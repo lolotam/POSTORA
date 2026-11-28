@@ -91,6 +91,11 @@ export async function dispatchOwnedAnalyticsDaily(input: DispatchInput): Promise
                 if (failed.complete) { completed++; break; }
                 continue;
               }
+              // A pending failure counter only schedules a retry of this ticket; an all-platform run still serves its peer.
+              if (failed.state === "pending" && input.platform === "all") {
+                partialReason ??= "admission_unavailable";
+                break;
+              }
               throw error;
             }
             if (!isTargetRefusal(error)) throw error;

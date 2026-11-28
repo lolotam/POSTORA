@@ -60,6 +60,7 @@ import {
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
 import {
   POST_COMMIT_DEADLINE_MS,
+  permissionRpcSignal,
   auditPermissionOutcome,
   postCommitTimeoutSignal,
   refreshCompanionInstagramPermissions,
@@ -1328,8 +1329,8 @@ Deno.serve(async (req) => {
               userId: user_id,
               receipt: committed.receipt,
               deadline: postCommitDeadline,
-              // The failed-state write keeps its own 5s budget: a slow permission read must not leave the companion ineligible.
-            rpc: async (name, args) => await supabase.rpc(name, args).abortSignal(AbortSignal.timeout(5_000)),
+              // Only the failed-state write keeps its own budget; the other permission RPCs share the post-commit deadline.
+              rpc: async (name, args) => await supabase.rpc(name, args).abortSignal(permissionRpcSignal(name, postCommitDeadline)),
             }),
           });
 

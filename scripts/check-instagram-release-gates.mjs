@@ -238,7 +238,7 @@ function history(root, revision) {
 function snapshot(context, revision) {
   const files = trackedTree(context.root, revision);
   const versions = migrationFiles(files).map((file) => file.version).sort();
-  const marker = committedBytes(context, BASELINE, revision).toString("utf8").match(/^-- BASELINE_MIGRATION: (\d{14})_[^\r\n]+/)?.[1];
+  const marker = committedBytes(context, BASELINE, revision).toString("utf8").match(/^-- BASELINE_MIGRATION: (\d{14})_[^ \r\n]*\.sql/)?.[1];
   if (!versions.length || !marker) throw new GateError("migration_snapshot_invalid", `Missing migration versions/baseline marker at ${revision}`);
   return { commit: revision, newestVersion: versions.at(-1), marker };
 }

@@ -15,6 +15,14 @@ export class MetaPermissionReadFailure extends Error {
 
 export const POST_COMMIT_DEADLINE_MS = 10_000;
 
+/**
+ * Signal for one permission-refresh RPC. The failed-state write always keeps its own bounded budget so a
+ * slow provider read cannot leave the account ineligible; every other step shares the post-commit deadline.
+ */
+export function permissionRpcSignal(rpcName: string, deadlineMs: number): AbortSignal {
+  return rpcName === WRITE_RPC ? AbortSignal.timeout(5_000) : postCommitTimeoutSignal(deadlineMs, 5_000);
+}
+
 /** An exhausted deadline yields an already-aborted signal so no further post-commit request can start. */
 export function postCommitTimeoutSignal(deadlineMs: number, stepMaxMs: number): AbortSignal {
   const remainingMs = deadlineMs - Date.now();
