@@ -103,6 +103,9 @@ export function useWhatsAppReconnect() {
         title: "WhatsApp reconnected",
         description: "Webhooks are subscribed again and messages will resume.",
       });
+      // The row leaves "Previously connected"; until that list refetches it would still offer
+      // a permanent delete that can only fail on a now-active account.
+      queryClient.invalidateQueries({ queryKey: ["whatsapp-reconnectable"] });
       queryClient.invalidateQueries({ queryKey: ["social_accounts"] });
       queryClient.invalidateQueries({ queryKey: ["messaging_accounts"] });
       queryClient.invalidateQueries({ queryKey: ["accounts-needing-reauth"] });

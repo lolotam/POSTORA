@@ -37,6 +37,18 @@ it("a partial remote disconnect tells the owner how to finish logout", async () 
   }));
 });
 
+it("a successful Meta reconnect refreshes Previously connected, so the row stops offering a delete", async () => {
+  const client = new QueryClient();
+  const listKey = ["whatsapp-reconnectable", "user-1"];
+  client.setQueryData(listKey, [{ id: "acc-1" }]);
+  mocks.invoke.mockResolvedValue({ data: { success: true }, error: null });
+  const { result } = renderHook(() => useWhatsAppReconnect(), { wrapper: wrapperFor(client) });
+
+  await act(() => result.current.mutateAsync("acc-1"));
+
+  expect(client.getQueryState(listKey)?.isInvalidated).toBe(true);
+});
+
 it.each([
   ["disconnect", useWhatsAppDisconnect],
   ["reconnect", useWhatsAppReconnect],

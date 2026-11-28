@@ -4,8 +4,12 @@ import { Loader2, RefreshCw, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 interface DisconnectedAccountActionsProps {
+  /** A reconnect of this row is running. */
   reconnectPending: boolean;
+  /** A delete of this row is running. */
   deletePending: boolean;
+  /** A delete of ANY row is running: one at a time, so no result or pending state is lost. */
+  deleteLocked: boolean;
   onReconnect: () => void;
   onDelete: () => void;
 }
@@ -15,16 +19,22 @@ interface DisconnectedAccountActionsProps {
  * red X that deletes the number for good. They are icons, not labelled buttons, so each
  * carries an accessible name and a tooltip. One component serves the Meta rows and the
  * Direct QR rows so the two lists cannot drift apart.
+ *
+ * Reconnect and delete on one row exclude each other: a reconnect changes the provider
+ * session and then saves the QR on the row, so a delete in between would leave the provider
+ * changed and the row gone.
  */
 export function DisconnectedAccountActions({
   reconnectPending,
   deletePending,
+  deleteLocked,
   onReconnect,
   onDelete,
 }: DisconnectedAccountActionsProps) {
   const { t } = useTranslation("whatsapp");
   const reconnectLabel = t("common:reconnect", "Reconnect");
   const deleteLabel = t("setup.deleteForever", "Delete permanently");
+  const rowBusy = reconnectPending || deletePending;
 
   return (
     <div className="flex shrink-0 items-center gap-0.5">
@@ -33,7 +43,7 @@ export function DisconnectedAccountActions({
         variant="ghost"
         size="icon"
         className="h-7 w-7 text-muted-foreground hover:text-foreground"
-        disabled={reconnectPending}
+        disabled={rowBusy}
         onClick={onReconnect}
         aria-label={reconnectLabel}
         title={reconnectLabel}
@@ -49,7 +59,7 @@ export function DisconnectedAccountActions({
         variant="ghost"
         size="icon"
         className="h-7 w-7 text-destructive hover:bg-destructive/10 hover:text-destructive"
-        disabled={deletePending}
+        disabled={rowBusy || deleteLocked}
         onClick={onDelete}
         aria-label={deleteLabel}
         title={deleteLabel}

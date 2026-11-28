@@ -3,7 +3,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { supabase } from "@/integrations/supabase/client";
-import { useDeleteDisconnectedWhatsApp } from "@/hooks/useDeleteDisconnectedWhatsApp";
+import { DELETE_BLOCKED_BY_RECORDS, useDeleteDisconnectedWhatsApp } from "@/hooks/useDeleteDisconnectedWhatsApp";
 
 const auth = vi.hoisted(() => ({ user: { id: "test-user-id" } as { id: string } | null }));
 vi.mock("@/hooks/useAuth", () => ({
@@ -60,6 +60,15 @@ describe("useDeleteDisconnectedWhatsApp", () => {
     const { result } = renderHook(() => useDeleteDisconnectedWhatsApp(), { wrapper });
     await act(async () => {
       await expect(result.current.mutateAsync("acc-gone")).rejects.toThrow("not_deleted");
+    });
+  });
+
+  it("reports a retained-records block apart from a transient failure", async () => {
+    deleteChain({ data: null, error: { code: "23503", message: "violates foreign key constraint partner_dispatch_intents_account_in_workspace" } });
+
+    const { result } = renderHook(() => useDeleteDisconnectedWhatsApp(), { wrapper });
+    await act(async () => {
+      await expect(result.current.mutateAsync("acc-partner")).rejects.toThrow(DELETE_BLOCKED_BY_RECORDS);
     });
   });
 
