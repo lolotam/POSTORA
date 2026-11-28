@@ -368,3 +368,54 @@ Deno.test("caller abort during provider admission never consumes a failure attem
   assertEquals((await response.json()).counts, { visited: 1, queued: 0, refused: 0 });
   assertEquals([commits, failureWrites], [1, 0]);
 });
+
+Deno.test("platform-local stop on facebook during all-platform dispatch still dispatches threads", async (test) => {
+  const fbAccount = "c3000000-0000-4000-8000-000000000001";
+  const thAccount = "c4000000-0000-4000-8000-000000000001";
+  const { credential_generation: _, ...baseAuthority } = authority;
+  const fbAuthority = {
+    ...baseAuthority,
+    connection_version: 1,
+    credential_id: fbAccount,
+    credential_revision: 1,
+    provider_user_id: "793001",
+  };
+  for (const stopReason of ["rate_limited", "dispatch_changed", "commit_dispatch_changed", "pending_admission_failure"] as const) {
+    await test.step(stopReason, async () => {
+      const committedPlatforms: string[] = [];
+      const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }),
+        app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
+        rpc: async (name, args) => {
+          if (name === "next_meta_analytics_dispatch_target") {
+            const platform = args.p_platform as "facebook" | "threads";
+            return { data: { state: "target", served_at: STAMP, ticket: {
+              ...ticket, platform, ...(platform === "facebook" ? { owner_id: OWNER, account_id: fbAccount } : { account_id: thAccount }),
+            } }, error: null };
+          }
+          if (name === "commit_meta_analytics_dispatch_target") {
+            const selected = args.p_ticket as typeof ticket;
+            committedPlatforms.push(selected.platform);
+            // A stale ticket reported by the commit RPC itself must also stay local to its platform.
+            if (stopReason === "commit_dispatch_changed" && selected.platform === "facebook") return { data: null, error: { code: "MAH04" } };
+            if (selected.platform === "facebook") return { data: { state: "needs_admission" }, error: null };
+            return { data: { state: "advanced", outcome: "queued", complete: true, refused_count: 0 }, error: null };
+          }
+          // The failure counter only records a retry for the stale facebook ticket; threads must still be served.
+          if (name === "record_meta_analytics_admission_failure") return { data: { state: "pending", attempts: 1 }, error: null };
+          if (stopReason === "dispatch_changed") return { data: null, error: { code: "MAH04" } };
+          return { data: { ...credential, account_id: fbAccount, authority: fbAuthority }, error: null };
+        },
+        fetch: async () => stopReason === "pending_admission_failure"
+          ? Response.json({ error: { code: 2 } }, { status: 503 })
+          : Response.json({ error: { code: 190 } }, { status: 429 }) });
+      const response = await handler(request("all"));
+      const body = await response.json();
+      assertEquals(response.status, 200);
+      assertEquals(body.status, "partial");
+      assertEquals(body.reason, stopReason === "commit_dispatch_changed" ? "dispatch_changed"
+        : stopReason === "pending_admission_failure" ? "admission_unavailable" : stopReason);
+      assertEquals(body.counts, { visited: 2, queued: 1, refused: 0 });
+      assertEquals(committedPlatforms, ["facebook", "threads"]);
+    });
+  }
+});

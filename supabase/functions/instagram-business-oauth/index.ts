@@ -76,7 +76,13 @@ import {
   PROTECTED_OPERATION_BUDGET_MS,
 } from "../_shared/metaOAuthProtectedBoundary.ts";
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
-import { auditPermissionOutcome, refreshPageLinkedInstagramPermissions } from "../_shared/pageLinkedInstagramPermissions.ts";
+import {
+  POST_COMMIT_DEADLINE_MS,
+  permissionRpcSignal,
+  auditPermissionOutcome,
+  postCommitTimeoutSignal,
+  refreshPageLinkedInstagramPermissions,
+} from "../_shared/pageLinkedInstagramPermissions.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -751,15 +757,18 @@ Deno.serve(async (req) => {
           selectionKey: selection_key,
           providerTokenPresent,
         });
+        const postCommitDeadline = Date.now() + POST_COMMIT_DEADLINE_MS;
         const permissions = await auditPermissionOutcome({
-          insert: async (row) => await supabase.from("system_logs").insert(row).abortSignal(AbortSignal.timeout(2_000)),
+          insert: async (row) => await supabase.from("system_logs").insert(row).abortSignal(postCommitTimeoutSignal(postCommitDeadline, 2_000)),
           source: "instagram-business-oauth",
           userId: user_id,
           socialAccountId: committed.receipt.socialAccountId,
           outcome: await refreshPageLinkedInstagramPermissions({
             userId: user_id,
             receipt: committed.receipt,
-            rpc: async (name, args) => await supabase.rpc(name, args).abortSignal(AbortSignal.timeout(5_000)),
+            deadline: postCommitDeadline,
+            // Only the failed-state write keeps its own budget; the other permission RPCs share the post-commit deadline.
+            rpc: async (name, args) => await supabase.rpc(name, args).abortSignal(permissionRpcSignal(name, postCommitDeadline)),
           }),
         });
         const subscription = await assertWebhookSubscription({
@@ -774,6 +783,7 @@ Deno.serve(async (req) => {
                 .eq("user_id", input.userId)
                 .eq("platform", input.platform)
                 .eq("platform_user_id", input.platformUserId)
+                .abortSignal(postCommitTimeoutSignal(postCommitDeadline, 2_000))
                 .maybeSingle();
               if (error || !data) return null;
               return typeof data.access_token === "string" ? data.access_token : null;

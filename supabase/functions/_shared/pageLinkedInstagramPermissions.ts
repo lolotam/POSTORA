@@ -13,12 +13,29 @@ export class MetaPermissionReadFailure extends Error {
   constructor(readonly reason: "token_invalid" | "permission_missing" | "unsupported" | "provider_error" | "rate_limited") { super(reason); }
 }
 
+export const POST_COMMIT_DEADLINE_MS = 10_000;
+
+/**
+ * Signal for one permission-refresh RPC. The failed-state write always keeps its own bounded budget so a
+ * slow provider read cannot leave the account ineligible; every other step shares the post-commit deadline.
+ */
+export function permissionRpcSignal(rpcName: string, deadlineMs: number): AbortSignal {
+  return rpcName === WRITE_RPC ? AbortSignal.timeout(5_000) : postCommitTimeoutSignal(deadlineMs, 5_000);
+}
+
+/** An exhausted deadline yields an already-aborted signal so no further post-commit request can start. */
+export function postCommitTimeoutSignal(deadlineMs: number, stepMaxMs: number): AbortSignal {
+  const remainingMs = deadlineMs - Date.now();
+  return remainingMs <= 0 ? AbortSignal.abort() : AbortSignal.timeout(Math.min(stepMaxMs, remainingMs));
+}
+
 type RefreshInput = {
   userId: string;
   receipt: MetaOAuthReceipt;
   rpc: ServiceRpcCaller;
   fetcher?: typeof fetch;
   now?: () => Date;
+  deadline?: number;
 };
 
 type PermissionEvidence =
@@ -85,7 +102,7 @@ async function refreshBoundPermissions(input: RefreshInput, authority: BoundAuth
     const startedAt = (input.now?.() ?? new Date()).toISOString();
     let payload: PermissionEvidence;
     try {
-      const scopes = await readPageLinkedPermissions(credential.token, input.fetcher);
+      const scopes = await readPageLinkedPermissions(credential.token, input.fetcher, { deadline: input.deadline });
       payload = { permission_read_state: "ok", granted_scopes: scopes, scopes_read_at: startedAt };
     } catch {
       // A failed read is evidence of failure, never an authoritative empty scope set.
@@ -173,9 +190,10 @@ export async function readPageLinkedPermissions(token: string, fetcher?: typeof 
       timeoutMs: Math.min(budget.take(8_000), (options.deadline ?? Infinity) - Date.now()), fetcher, maxBodyBytes: 65_536,
     });
     const body = response.body;
+    if (response.status === 429) throw new MetaPermissionReadFailure("rate_limited");
     if (isRecord(body) && isRecord(body.error)) {
       const code = body.error.code;
-      throw new MetaPermissionReadFailure(response.status === 429 || [4, 17, 32, 613].includes(Number(code)) ? "rate_limited" : code === 190 ? "token_invalid" : [10, 200].includes(Number(code)) && body.error.is_transient !== true
+      throw new MetaPermissionReadFailure(response.status === 429 || [4, 17, 32, 613, 80001, 80002].includes(Number(code)) ? "rate_limited" : code === 190 ? "token_invalid" : [10, 200].includes(Number(code)) && body.error.is_transient !== true
         ? "permission_missing" : code === 100 ? "unsupported" : "provider_error");
     }
     if (!response.ok || !isRecord(body) || body.error || body.error_message

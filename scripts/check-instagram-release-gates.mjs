@@ -238,7 +238,7 @@ function history(root, revision) {
 function snapshot(context, revision) {
   const files = trackedTree(context.root, revision);
   const versions = migrationFiles(files).map((file) => file.version).sort();
-  const marker = committedBytes(context, BASELINE, revision).toString().match(/^-- BASELINE_MIGRATION: (\d{14})_[^\r\n]+/m)?.[1];
+  const marker = committedBytes(context, BASELINE, revision).toString("utf8").match(/^-- BASELINE_MIGRATION: (\d{14})_[^ \r\n]*\.sql/)?.[1];
   if (!versions.length || !marker) throw new GateError("migration_snapshot_invalid", `Missing migration versions/baseline marker at ${revision}`);
   return { commit: revision, newestVersion: versions.at(-1), marker };
 }
@@ -252,7 +252,7 @@ function checkMigrationOrder(context, manifest) {
   for (const [member, suffix] of Object.entries(SERIES)) {
     const row = manifest.find((entry) => entry.member === member);
     if (!row || row.suffix !== suffix || !m4) throw new GateError("migration_manifest_invalid", `Missing or invalid ${member}/M4 manifest entry`);
-    if (row.version !== "*unassigned*" && row.version <= m4.version) context.report.failures.push(gap("migration_order_invalid", `${member} must sort after M4`));
+    if (row.version !== "*unassigned*" && (m4.version === "*unassigned*" || row.version <= m4.version)) context.report.failures.push(gap("migration_order_invalid", `${member} must sort after M4`));
   }
 }
 
@@ -363,6 +363,7 @@ function candidateManifestRules(context, manifest) {
 }
 
 function migrationChecks(context) {
+  context.manifest = [];
   const manifest = migrationManifest(committedBytes(context, context.spec).toString("utf8"));
   context.manifest = manifest;
   checkMigrationOrder(context, manifest);
@@ -468,7 +469,17 @@ function moduleImports(bytes, path) {
   if (syntax.parseDiagnostics.length) throw new GateError("runtime_parse_failed", path);
   const imports = [];
   function visit(node) {
-    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) imports.push(node.moduleSpecifier.text);
+    if (ts.isImportDeclaration(node) && node.moduleSpecifier) {
+      const clause = node.importClause;
+      const typeOnlyNamed = clause && !clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings)
+        && clause.namedBindings.elements.length > 0 && clause.namedBindings.elements.every((element) => element.isTypeOnly === true);
+      if (!clause?.isTypeOnly && !typeOnlyNamed) imports.push(node.moduleSpecifier.text);
+    }
+    if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+      const typeOnlyNamed = node.exportClause && ts.isNamedExports(node.exportClause)
+        && node.exportClause.elements.length > 0 && node.exportClause.elements.every((element) => element.isTypeOnly === true);
+      if (!node.isTypeOnly && !typeOnlyNamed) imports.push(node.moduleSpecifier.text);
+    }
     if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
       if (node.arguments.length !== 1 || !ts.isStringLiteral(node.arguments[0])) throw new GateError("runtime_import_unresolved", path);
       imports.push(node.arguments[0].text);
@@ -594,7 +605,7 @@ function playwrightProof(context, proof) {
 function validateProof(context, proof) {
   if (proof.candidate !== context.candidate || proof.tree !== context.report.tree) throw new GateError("proof_stale_candidate", ident(proof.id));
   if (proof.status !== "passed" || proof.exit !== 0 || proof.skipped !== 0 || proof.flaky !== 0 || proof.failures !== 0 || proof.attempts !== 1) throw new GateError("proof_not_clean", ident(proof.id));
-  if (/--no-check|(?:--allow-net(?:\s|$)(?![=]))|(?:test\.skip|--passWithNoTests)/.test(proof.command)) throw new GateError("proof_command_unsafe", ident(proof.id));
+  if (/(?:^|[\s'"])(?:-A|--allow-all)(?:[\s'"]|$)|--no-check|(?:--allow-net(?:\s|$)(?![=]))|(?:test\.skip|--passWithNoTests)/.test(proof.command)) throw new GateError("proof_command_unsafe", ident(proof.id));
   if (proof.environment === "live" && (proof.reporter !== "receipt" || /(?:localhost|127\.0\.0\.1|fixture|synthetic|playwright)/i.test(proof.command))) throw new GateError("proof_wrong_scope", ident(proof.id));
   if (context.sourceHashes.get(proof.source.path) !== proof.source.sha256 || digest(committedBytes(context, proof.source.path)) !== proof.source.sha256) throw new GateError("proof_wrong_source", ident(proof.id));
   artifactBytes(context, proof.artifact);
@@ -697,7 +708,10 @@ function actualCall(context, step) {
   const { syntax } = moduleImports(committedBytes(context, step.caller), step.caller);
   const bindings = new Map();
   for (const statement of syntax.statements.filter(ts.isImportDeclaration)) {
-    if (statement.importClause?.isTypeOnly || !/^(?:\.|@\/)/.test(statement.moduleSpecifier.text)) continue;
+    const typeOnlyNamed = statement.importClause && !statement.importClause.name && statement.importClause.namedBindings
+      && ts.isNamedImports(statement.importClause.namedBindings) && statement.importClause.namedBindings.elements.length > 0
+      && statement.importClause.namedBindings.elements.every((element) => element.isTypeOnly === true);
+    if (statement.importClause?.isTypeOnly || typeOnlyNamed || !/^(?:\.|@\/)/.test(statement.moduleSpecifier.text)) continue;
     const target = importedPath(context, step.caller, statement.moduleSpecifier.text);
     const clause = statement.importClause;
     if (clause?.name) bindings.set(clause.name.text, { target, symbol: "default" });

@@ -31,8 +31,17 @@ function importSpecifiers(source, path) {
   if (syntax.parseDiagnostics.length) throw new Error(`Unparseable runtime module: ${path}`);
   const imports = [];
   function visit(node) {
-    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
-      imports.push(node.moduleSpecifier.text);
+    if (ts.isImportDeclaration(node) && node.moduleSpecifier) {
+      const clause = node.importClause;
+      // Type-only imports are erased before runtime, so they never enter the owner closure.
+      const typeOnlyNamed = clause && !clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings)
+        && clause.namedBindings.elements.length > 0 && clause.namedBindings.elements.every((element) => element.isTypeOnly === true);
+      if (!clause?.isTypeOnly && !typeOnlyNamed) imports.push(node.moduleSpecifier.text);
+    }
+    if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+      const typeOnlyNamed = node.exportClause && ts.isNamedExports(node.exportClause)
+        && node.exportClause.elements.length > 0 && node.exportClause.elements.every((element) => element.isTypeOnly === true);
+      if (!node.isTypeOnly && !typeOnlyNamed) imports.push(node.moduleSpecifier.text);
     }
     if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
       if (node.arguments.length !== 1 || !ts.isStringLiteral(node.arguments[0])) {

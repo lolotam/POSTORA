@@ -1,7 +1,12 @@
-import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
+import { assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import type { MetaOAuthReceipt } from "./metaOAuthAttemptStore.ts";
 import {
-  auditPermissionOutcome, refreshCompanionInstagramPermissions, refreshPageLinkedInstagramPermissions,
+  MetaPermissionReadFailure,
+  auditPermissionOutcome,
+  postCommitTimeoutSignal,
+  readPageLinkedPermissions,
+  refreshCompanionInstagramPermissions,
+  refreshPageLinkedInstagramPermissions,
 } from "./pageLinkedInstagramPermissions.ts";
 
 const START = "2026-11-02T10:00:00.000Z";
@@ -55,9 +60,9 @@ function fixture(options: {
   };
   return {
     writes, requests,
-    run: () => refreshPageLinkedInstagramPermissions({ userId: "owner", receipt, rpc, fetcher, now: () => new Date(START) }),
-    runCompanion: (page: MetaOAuthReceipt = pageReceipt) =>
-      refreshCompanionInstagramPermissions({ userId: "owner", receipt: page, rpc, fetcher, now: () => new Date(START) }),
+    run: (deadline?: number) => refreshPageLinkedInstagramPermissions({ userId: "owner", receipt, rpc, fetcher, now: () => new Date(START), deadline }),
+    runCompanion: (page: MetaOAuthReceipt = pageReceipt, deadline?: number) =>
+      refreshCompanionInstagramPermissions({ userId: "owner", receipt: page, rpc, fetcher, now: () => new Date(START), deadline }),
   };
 }
 
@@ -184,4 +189,42 @@ Deno.test("an outcome that cannot be audited is reported as unconfirmed", async 
   assertEquals(await audit(() => Promise.resolve({ error: null })), outcome);
   assertEquals(await audit(() => Promise.resolve({ error: { message: "private-sql-error" } })), { status: "unconfirmed" });
   assertEquals(await audit(() => Promise.reject(new Error("private-network-error"))), { status: "unconfirmed" });
+});
+
+Deno.test("refreshPageLinkedInstagramPermissions forwards deadline and records failed state when already expired", async () => {
+  const test = fixture();
+  assertEquals(await test.run(Date.now() - 1), { status: "failed" });
+  assertEquals(test.requests, []);
+  assertEquals(test.writes, [{
+    login_kind: "page_linked",
+    expected_credential_generation: 7,
+    permission_read_state: "failed",
+    read_failed_at: START,
+    read_error_code: "permission_read_failed",
+  }]);
+});
+
+Deno.test("readPageLinkedPermissions classifies BUC codes 80001 and 80002 and envelope-free 429 as rate_limited", async () => {
+  const rateLimitedResponses = [
+    () => Response.json({ error: { code: 80001, message: "throttled" } }, { status: 400 }),
+    () => Response.json({ error: { code: 80002, message: "throttled" } }, { status: 400 }),
+    () => new Response("Too Many Requests", { status: 429 }),
+    () => Response.json({ message: "Too Many Requests" }, { status: 429 }),
+  ];
+  for (const makeResponse of rateLimitedResponses) {
+    const err = await assertRejects(
+      () => readPageLinkedPermissions("synthetic-grant", async () => makeResponse()),
+      MetaPermissionReadFailure,
+    );
+    assertEquals(err.reason, "rate_limited");
+  }
+});
+
+Deno.test("postCommitTimeoutSignal clamps step timeout to the remaining post-commit deadline", async () => {
+  const expiredSignal = postCommitTimeoutSignal(Date.now() - 100, 5_000);
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assertEquals(expiredSignal.aborted, true);
+
+  const activeSignal = postCommitTimeoutSignal(Date.now() + 5_000, 2_000);
+  assertEquals(activeSignal.aborted, false);
 });
