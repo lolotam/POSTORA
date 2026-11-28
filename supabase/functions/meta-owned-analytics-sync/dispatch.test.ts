@@ -380,7 +380,7 @@ Deno.test("platform-local stop on facebook during all-platform dispatch still di
     credential_revision: 1,
     provider_user_id: "793001",
   };
-  for (const stopReason of ["rate_limited", "dispatch_changed"] as const) {
+  for (const stopReason of ["rate_limited", "dispatch_changed", "commit_dispatch_changed"] as const) {
     await test.step(stopReason, async () => {
       const committedPlatforms: string[] = [];
       const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }),
@@ -395,6 +395,8 @@ Deno.test("platform-local stop on facebook during all-platform dispatch still di
           if (name === "commit_meta_analytics_dispatch_target") {
             const selected = args.p_ticket as typeof ticket;
             committedPlatforms.push(selected.platform);
+            // A stale ticket reported by the commit RPC itself must also stay local to its platform.
+            if (stopReason === "commit_dispatch_changed" && selected.platform === "facebook") return { data: null, error: { code: "MAH04" } };
             if (selected.platform === "facebook") return { data: { state: "needs_admission" }, error: null };
             return { data: { state: "advanced", outcome: "queued", complete: true, refused_count: 0 }, error: null };
           }
@@ -406,7 +408,7 @@ Deno.test("platform-local stop on facebook during all-platform dispatch still di
       const body = await response.json();
       assertEquals(response.status, 200);
       assertEquals(body.status, "partial");
-      assertEquals(body.reason, stopReason);
+      assertEquals(body.reason, stopReason === "commit_dispatch_changed" ? "dispatch_changed" : stopReason);
       assertEquals(body.counts, { visited: 2, queued: 1, refused: 0 });
       assertEquals(committedPlatforms, ["facebook", "threads"]);
     });

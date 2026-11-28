@@ -892,7 +892,7 @@ test("bounded read refuses shrinkage after fstat", () => {
 
 test("validateProof rejects standalone -A and --allow-all flags without false positives on substrings", async (context) => {
   const fixture = fullLedger(context);
-  for (const unsafe of ["deno test -A", "deno test --allow-all", "-A deno test", "--allow-all deno test", "deno test -A --quiet"]) {
+  for (const unsafe of ["deno test -A", "deno test --allow-all", "-A deno test", "--allow-all deno test", "deno test -A --quiet", "deno test '-A'", 'deno test "--allow-all"']) {
     await context.test(`rejects: ${unsafe}`, () => {
       const ledger = structuredClone(fixture.ledger);
       ledger.proofs[0].command = unsafe;
@@ -908,12 +908,10 @@ test("validateProof rejects standalone -A and --allow-all flags without false po
   }
 });
 
-test("baseline marker must be on line 1 (with optional UTF-8 BOM) and rejects line-2 markers", (context) => {
+test("baseline marker must be on line 1 and is read exactly as the database harness reads it", (context) => {
   const bomFixture = repository(context, { baselineText: "\uFEFF-- BASELINE_MIGRATION: 20260830120300_fixture.sql\n" });
   bomFixture.activate();
-  const bomReport = bomFixture.evaluate();
-  assert.ok(!codes(bomReport).includes("migration_snapshot_invalid"));
-  assert.equal(bomReport.migrationSnapshots.R1.marker, "20260830120300");
+  assert.ok(codes(bomFixture.evaluate()).includes("migration_snapshot_invalid"));
 
   const lateFixture = repository(context, { baselineText: "-- header comment\n-- BASELINE_MIGRATION: 20260830120300_fixture.sql\n" });
   lateFixture.activate();
@@ -947,6 +945,7 @@ test("type-only imports and exports do not enter the runtime module closure", (c
   const report = fixture.evaluate();
   assert.ok(!codes(report).includes("runtime_import_unresolved"), JSON.stringify(report.failures));
   assert.ok(!codes(report).includes("runtime_parse_failed"), JSON.stringify(report.failures));
+  assert.ok(!codes(report).includes("owner_source_inventory_incomplete"), JSON.stringify(report.failures));
 });
 
 test("failed migrationManifest parse records migration_manifest_invalid without crashing releaseSources", (context) => {

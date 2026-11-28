@@ -283,9 +283,9 @@ async function subscribeProtectedPageToWebhooks(
   const url = new URL(`https://graph.facebook.com/v22.0/${pageId}/subscribed_apps`);
   url.searchParams.set("subscribed_fields", PAGE_WEBHOOK_FIELDS);
   url.searchParams.set("access_token", pageToken);
-  const budgetMs = deadlineMs === undefined
-    ? PROTECTED_HTTP_TIMEOUT_MS
-    : Math.max(1, Math.min(PROTECTED_HTTP_TIMEOUT_MS, deadlineMs - Date.now()));
+  const remainingMs = deadlineMs === undefined ? Infinity : deadlineMs - Date.now();
+  if (remainingMs <= 0) throw new ProtectedProviderFailure("provider_timeout");
+  const budgetMs = Math.min(PROTECTED_HTTP_TIMEOUT_MS, remainingMs);
   await protectedWebhookSubscribe({
     url: url.toString(),
     budget: createOperationBudget(budgetMs),
@@ -1328,7 +1328,8 @@ Deno.serve(async (req) => {
               userId: user_id,
               receipt: committed.receipt,
               deadline: postCommitDeadline,
-              rpc: async (name, args) => await supabase.rpc(name, args).abortSignal(postCommitTimeoutSignal(postCommitDeadline, 5_000)),
+              // The failed-state write keeps its own 5s budget: a slow permission read must not leave the companion ineligible.
+            rpc: async (name, args) => await supabase.rpc(name, args).abortSignal(AbortSignal.timeout(5_000)),
             }),
           });
 

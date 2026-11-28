@@ -766,7 +766,8 @@ Deno.serve(async (req) => {
             userId: user_id,
             receipt: committed.receipt,
             deadline: postCommitDeadline,
-            rpc: async (name, args) => await supabase.rpc(name, args).abortSignal(postCommitTimeoutSignal(postCommitDeadline, 5_000)),
+            // The failed-state write keeps its own 5s budget: a slow permission read must not leave the account ineligible.
+            rpc: async (name, args) => await supabase.rpc(name, args).abortSignal(AbortSignal.timeout(5_000)),
           }),
         });
         const subscription = await assertWebhookSubscription({

@@ -15,8 +15,10 @@ export class MetaPermissionReadFailure extends Error {
 
 export const POST_COMMIT_DEADLINE_MS = 10_000;
 
+/** An exhausted deadline yields an already-aborted signal so no further post-commit request can start. */
 export function postCommitTimeoutSignal(deadlineMs: number, stepMaxMs: number): AbortSignal {
-  return AbortSignal.timeout(Math.max(1, Math.min(stepMaxMs, deadlineMs - Date.now())));
+  const remainingMs = deadlineMs - Date.now();
+  return remainingMs <= 0 ? AbortSignal.abort() : AbortSignal.timeout(Math.min(stepMaxMs, remainingMs));
 }
 
 type RefreshInput = {

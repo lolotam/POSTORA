@@ -70,40 +70,45 @@ DO $accounts$
 DECLARE a jsonb;v_prefix text;v_day date:=(clock_timestamp() AT TIME ZONE 'America/Los_Angeles')::date;v_metrics jsonb;v_index integer;v_keys jsonb;v_subject text;v_ids uuid[];v_table text;
 BEGIN
  SELECT array_agg((e->>'id')::uuid) INTO v_ids FROM jsonb_array_elements(${jsonSql(META_ACCOUNTS)}) e;
- IF EXISTS(SELECT 1 FROM public.fb_analytics_collection_jobs WHERE social_account_id=ANY(v_ids) AND claim_token IS NOT NULL AND lease_until>clock_timestamp()
-   UNION ALL SELECT 1 FROM public.threads_analytics_collection_jobs WHERE social_account_id=ANY(v_ids) AND claim_token IS NOT NULL AND lease_until>clock_timestamp()) THEN
-  RAISE EXCEPTION 'Refusing to reset Meta browser fixture while an analytics worker lease is active';
+ IF EXISTS(SELECT 1 FROM public.social_accounts WHERE id=ANY(v_ids)) THEN
+  -- Claims lock the account row first, so holding it here keeps a new lease from appearing between the check and the delete.
+  PERFORM 1 FROM public.social_accounts WHERE id=ANY(v_ids) ORDER BY id FOR UPDATE;
+  IF EXISTS(SELECT 1 FROM public.fb_analytics_collection_jobs WHERE social_account_id=ANY(v_ids) AND claim_token IS NOT NULL AND lease_until>clock_timestamp()
+    UNION ALL SELECT 1 FROM public.threads_analytics_collection_jobs WHERE social_account_id=ANY(v_ids) AND claim_token IS NOT NULL AND lease_until>clock_timestamp()) THEN
+   RAISE EXCEPTION 'Refusing to reset Meta browser fixture while an analytics worker lease is active';
+  END IF;
+  DELETE FROM public.facebook_user_credential_bindings WHERE social_account_id=ANY(v_ids);
+  DELETE FROM public.facebook_user_credential_connection_fences WHERE social_account_id=ANY(v_ids);
+  -- A credential still bound to an account outside this fixture is not ours to remove.
+  DELETE FROM public.facebook_user_credentials c WHERE c.id IN ('8e060000-0000-4000-8000-000000000001'::uuid,'8e060000-0000-4000-8000-000000000002'::uuid)
+   AND c.user_id IN ('${OWNER_RELEASE.ownerId}'::uuid,'${OWNER_RELEASE.otherOwnerId}'::uuid)
+   AND NOT EXISTS(SELECT 1 FROM public.facebook_user_credential_bindings b WHERE b.credential_id=c.id);
+  FOREACH v_table IN ARRAY ARRAY[
+   'fb_analytics_metric_values','threads_analytics_metric_values',
+   'fb_analytics_period_totals','threads_analytics_period_totals',
+   'fb_post_insight_snapshots','threads_post_insight_snapshots',
+   'fb_page_profile_observations','threads_account_profile_observations',
+   'fb_page_insight_daily','threads_account_insight_daily',
+   'fb_analytics_captures','threads_analytics_captures',
+   'fb_analytics_collection_operations','threads_analytics_collection_operations',
+   'fb_analytics_collection_checkpoints','threads_analytics_collection_checkpoints',
+   'fb_analytics_collection_jobs','threads_analytics_collection_jobs',
+   'fb_analytics_permission_observations','threads_analytics_permission_observations',
+   'fb_analytics_report_state','threads_analytics_report_state',
+   'threads_analytics_connection_fences','meta_analytics_retention_visits'
+  ] LOOP
+   EXECUTE format('DELETE FROM public.%I WHERE social_account_id=ANY($1)',v_table) USING v_ids;
+  END LOOP;
+  DELETE FROM public.meta_analytics_enqueue_sweeps WHERE platform IN ('facebook','threads');
+  UPDATE public.meta_analytics_worker_turns SET last_claimed_at='epoch' WHERE platform IN ('facebook','threads');
+  DELETE FROM public.instagram_provider_throttle_buckets WHERE bucket_key IN (
+   SELECT encode(sha256(convert_to(k,'utf8')),'hex') FROM (
+    SELECT unnest(ARRAY['owned_analytics:app:facebook:770001','owned_analytics:app:threads:770001','owned_analytics:facebook:770001','owned_analytics:threads:770001']) AS k
+    UNION ALL SELECT 'owned_analytics:account:'||(e->>'platform')||':'||(e->>'id') FROM jsonb_array_elements(${jsonSql(META_ACCOUNTS)}) e
+    UNION ALL SELECT 'owned_analytics:account:'||(e->>'platform')||':'||(e->>'providerId') FROM jsonb_array_elements(${jsonSql(META_ACCOUNTS)}) e
+   ) keys);
+  DELETE FROM public.social_accounts WHERE id=ANY(v_ids);
  END IF;
- DELETE FROM public.facebook_user_credential_bindings WHERE social_account_id=ANY(v_ids)
-  OR credential_id IN ('8e060000-0000-4000-8000-000000000001'::uuid,'8e060000-0000-4000-8000-000000000002'::uuid);
- DELETE FROM public.facebook_user_credential_connection_fences WHERE social_account_id=ANY(v_ids);
- DELETE FROM public.facebook_user_credentials WHERE id IN ('8e060000-0000-4000-8000-000000000001'::uuid,'8e060000-0000-4000-8000-000000000002'::uuid)
-  AND user_id IN ('${OWNER_RELEASE.ownerId}'::uuid,'${OWNER_RELEASE.otherOwnerId}'::uuid);
- FOREACH v_table IN ARRAY ARRAY[
-  'fb_analytics_metric_values','threads_analytics_metric_values',
-  'fb_analytics_period_totals','threads_analytics_period_totals',
-  'fb_post_insight_snapshots','threads_post_insight_snapshots',
-  'fb_page_profile_observations','threads_account_profile_observations',
-  'fb_page_insight_daily','threads_account_insight_daily',
-  'fb_analytics_captures','threads_analytics_captures',
-  'fb_analytics_collection_operations','threads_analytics_collection_operations',
-  'fb_analytics_collection_checkpoints','threads_analytics_collection_checkpoints',
-  'fb_analytics_collection_jobs','threads_analytics_collection_jobs',
-  'fb_analytics_permission_observations','threads_analytics_permission_observations',
-  'fb_analytics_report_state','threads_analytics_report_state',
-  'threads_analytics_connection_fences','meta_analytics_retention_visits'
- ] LOOP
-  EXECUTE format('DELETE FROM public.%I WHERE social_account_id=ANY($1)',v_table) USING v_ids;
- END LOOP;
- DELETE FROM public.meta_analytics_enqueue_sweeps WHERE platform IN ('facebook','threads');
- UPDATE public.meta_analytics_worker_turns SET last_claimed_at='epoch' WHERE platform IN ('facebook','threads');
- DELETE FROM public.instagram_provider_throttle_buckets WHERE bucket_key IN (
-  SELECT encode(sha256(convert_to(k,'utf8')),'hex') FROM (
-   SELECT unnest(ARRAY['owned_analytics:app:facebook:770001','owned_analytics:app:threads:770001','owned_analytics:facebook:770001','owned_analytics:threads:770001']) AS k
-   UNION ALL SELECT 'owned_analytics:account:'||(e->>'platform')||':'||(e->>'id') FROM jsonb_array_elements(${jsonSql(META_ACCOUNTS)}) e
-   UNION ALL SELECT 'owned_analytics:account:'||(e->>'platform')||':'||(e->>'providerId') FROM jsonb_array_elements(${jsonSql(META_ACCOUNTS)}) e
-  ) keys);
- DELETE FROM public.social_accounts WHERE id=ANY(v_ids);
  FOR a IN SELECT value FROM jsonb_array_elements(${jsonSql(META_ACCOUNTS)}) LOOP
   v_prefix:=CASE a->>'platform' WHEN 'facebook' THEN 'fb' ELSE 'threads' END;
   INSERT INTO public.social_accounts(id,user_id,platform,platform_user_id,platform_username,access_token,is_active,needs_reauth,connected_at)
@@ -133,7 +138,8 @@ BEGIN
 END;$accounts$;
 INSERT INTO public.facebook_user_credentials(id,user_id,token,provider_user_id,provenance_source,provenance_captured_at) VALUES
  ('8e060000-0000-4000-8000-000000000001','${OWNER_RELEASE.ownerId}','owned-user-primary','887001','oauth_exchange',clock_timestamp()),
- ('8e060000-0000-4000-8000-000000000002','${OWNER_RELEASE.otherOwnerId}','owned-user-foreign','887002','oauth_exchange',clock_timestamp());
+ ('8e060000-0000-4000-8000-000000000002','${OWNER_RELEASE.otherOwnerId}','owned-user-foreign','887002','oauth_exchange',clock_timestamp())
+ ON CONFLICT (id) DO NOTHING;
 INSERT INTO public.facebook_user_credential_connection_fences(social_account_id,user_id,platform)
  SELECT id,user_id,platform FROM public.social_accounts WHERE id IN (SELECT (a->>'id')::uuid FROM jsonb_array_elements(${jsonSql(META_ACCOUNTS)}) a) AND platform='facebook';
 INSERT INTO public.facebook_user_credential_bindings(social_account_id,user_id,platform,credential_id,verified_facebook_user_id,evidence_source)

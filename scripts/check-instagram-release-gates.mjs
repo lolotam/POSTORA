@@ -238,7 +238,7 @@ function history(root, revision) {
 function snapshot(context, revision) {
   const files = trackedTree(context.root, revision);
   const versions = migrationFiles(files).map((file) => file.version).sort();
-  const marker = committedBytes(context, BASELINE, revision).toString("utf8").replace(/^\uFEFF/, "").match(/^-- BASELINE_MIGRATION: (\d{14})_[^\r\n]+/)?.[1];
+  const marker = committedBytes(context, BASELINE, revision).toString("utf8").match(/^-- BASELINE_MIGRATION: (\d{14})_[^\r\n]+/)?.[1];
   if (!versions.length || !marker) throw new GateError("migration_snapshot_invalid", `Missing migration versions/baseline marker at ${revision}`);
   return { commit: revision, newestVersion: versions.at(-1), marker };
 }
@@ -605,7 +605,7 @@ function playwrightProof(context, proof) {
 function validateProof(context, proof) {
   if (proof.candidate !== context.candidate || proof.tree !== context.report.tree) throw new GateError("proof_stale_candidate", ident(proof.id));
   if (proof.status !== "passed" || proof.exit !== 0 || proof.skipped !== 0 || proof.flaky !== 0 || proof.failures !== 0 || proof.attempts !== 1) throw new GateError("proof_not_clean", ident(proof.id));
-  if (/(?:^|\s)(?:-A|--allow-all)(?:\s|$)|--no-check|(?:--allow-net(?:\s|$)(?![=]))|(?:test\.skip|--passWithNoTests)/.test(proof.command)) throw new GateError("proof_command_unsafe", ident(proof.id));
+  if (/(?:^|[\s'"])(?:-A|--allow-all)(?:[\s'"]|$)|--no-check|(?:--allow-net(?:\s|$)(?![=]))|(?:test\.skip|--passWithNoTests)/.test(proof.command)) throw new GateError("proof_command_unsafe", ident(proof.id));
   if (proof.environment === "live" && (proof.reporter !== "receipt" || /(?:localhost|127\.0\.0\.1|fixture|synthetic|playwright)/i.test(proof.command))) throw new GateError("proof_wrong_scope", ident(proof.id));
   if (context.sourceHashes.get(proof.source.path) !== proof.source.sha256 || digest(committedBytes(context, proof.source.path)) !== proof.source.sha256) throw new GateError("proof_wrong_source", ident(proof.id));
   artifactBytes(context, proof.artifact);

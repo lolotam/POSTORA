@@ -13,6 +13,14 @@ function isTargetRefusal(error: unknown): error is AnalyticsWorkerStopped {
     && ["MAH02", "MAH03", "MAH04"].includes(error.sqlstate ?? "");
 }
 
+/** A stale ticket (MAH04) concerns only the platform that owns it; null lets the caller stop that platform alone. */
+async function commitUnlessTicketChanged(store: OwnedAnalyticsStore, ...args: Parameters<OwnedAnalyticsStore["commitDispatch"]>) {
+  try { return await store.commitDispatch(...args); } catch (error) {
+    if (isTargetRefusal(error) && error.sqlstate === "MAH04") return null;
+    throw error;
+  }
+}
+
 /** Ranking is only a hint; actual tickets and commits repeat current SQL checks. */
 async function dispatchOrder(input: DispatchInput): Promise<{ platforms: OwnedAnalyticsPlatform[]; disabled: number; completed: number; refused: boolean }> {
   if (input.platform !== "all") return { platforms: [input.platform], disabled: 0, completed: 0, refused: false };
@@ -57,7 +65,11 @@ export async function dispatchOwnedAnalyticsDaily(input: DispatchInput): Promise
           break;
         }
         counts.visited++;
-        let receipt = await input.store.commitDispatch(next.ticket, "enqueue");
+        let receipt = await commitUnlessTicketChanged(input.store, next.ticket, "enqueue");
+        if (receipt === null) {
+          partialReason ??= "dispatch_changed";
+          break;
+        }
         if (receipt.state === "needs_admission") {
           const app = input.app(platform);
           if (!app) throw new AnalyticsWorkerStopped("configuration_unavailable");
@@ -93,8 +105,12 @@ export async function dispatchOwnedAnalyticsDaily(input: DispatchInput): Promise
             break;
           }
           // A refused commit is not an admission result and is never retried.
-          receipt = await input.store.commitDispatch(next.ticket, admitted.status === "complete" ? "enqueue" : "refused",
+          receipt = await commitUnlessTicketChanged(input.store, next.ticket, admitted.status === "complete" ? "enqueue" : "refused",
             admitted.status === "complete" ? null : admitted.reason);
+          if (receipt === null) {
+            partialReason ??= "dispatch_changed";
+            break;
+          }
         }
         if (receipt.state === "needs_admission") {
           partialReason ??= "admission_changed";
