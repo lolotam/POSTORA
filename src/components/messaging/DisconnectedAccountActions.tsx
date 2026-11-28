@@ -10,6 +10,8 @@ interface DisconnectedAccountActionsProps {
   deletePending: boolean;
   /** A delete of ANY row is running: one at a time, so no result or pending state is lost. */
   deleteLocked: boolean;
+  /** A reconnect of ANOTHER row is running: one at a time, so its lock is not lost. */
+  reconnectLocked?: boolean;
   onReconnect: () => void;
   onDelete: () => void;
 }
@@ -28,6 +30,7 @@ export function DisconnectedAccountActions({
   reconnectPending,
   deletePending,
   deleteLocked,
+  reconnectLocked = false,
   onReconnect,
   onDelete,
 }: DisconnectedAccountActionsProps) {
@@ -43,7 +46,7 @@ export function DisconnectedAccountActions({
         variant="ghost"
         size="icon"
         className="h-7 w-7 text-muted-foreground hover:text-foreground"
-        disabled={rowBusy}
+        disabled={rowBusy || reconnectLocked}
         onClick={onReconnect}
         aria-label={reconnectLabel}
         title={reconnectLabel}

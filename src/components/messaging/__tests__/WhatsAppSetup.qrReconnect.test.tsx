@@ -436,8 +436,8 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
   });
 
   it.each([
-    ["a Direct QR row", "Direct QR Support (96597950350)", "qr-acc-1"],
-    ["a Meta row", "Meta Support (15551234567)", "meta-acc-1"],
+    ["a Direct QR row", "Direct QR Support", "qr-acc-1"],
+    ["a Meta row", "Meta Support", "meta-acc-1"],
   ])("asks before deleting %s and deletes it only after the owner confirms", (_label, name, accountId) => {
     renderSetup();
 
@@ -468,7 +468,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
   it("still reconnects a Meta row from the icon", () => {
     renderSetup();
 
-    const row = screen.getByText("Meta Support (15551234567)").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const row = screen.getByText("Meta Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
     fireEvent.click(within(row).getByRole("button", { name: "Reconnect" }));
 
     expect(metaReconnect).toHaveBeenCalledWith("meta-acc-1");
@@ -478,7 +478,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     invoke.mockReturnValue(new Promise(() => {}));
     renderSetup();
 
-    const qrRow = screen.getByText("Direct QR Support (96597950350)").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const qrRow = screen.getByText("Direct QR Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
     fireEvent.click(within(qrRow).getByRole("button", { name: "Reconnect" }));
 
     await waitFor(() => expect(within(qrRow).getByRole("button", { name: "Delete permanently" })).toBeDisabled());
@@ -493,16 +493,16 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     for (const deleteIcon of screen.getAllByRole("button", { name: "Delete permanently" })) {
       expect(deleteIcon).toBeDisabled();
     }
-    const qrRow = screen.getByText("Direct QR Support (96597950350)").closest("[data-testid='reconnectable-account']") as HTMLElement;
-    const metaRow = screen.getByText("Meta Support (15551234567)").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const qrRow = screen.getByText("Direct QR Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const metaRow = screen.getByText("Meta Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
     expect(within(qrRow).getByRole("button", { name: "Reconnect" })).toBeDisabled();
     expect(within(metaRow).getByRole("button", { name: "Reconnect" })).toBeEnabled();
   });
 
   it.each([
-    ["Direct QR", "Direct QR Support (96597950350)", /Linked devices/],
-    ["Meta", "Meta Support (15551234567)", /registered with Meta/],
-  ])("warns a %s owner about what deleting leaves behind, and that a message being sent is not canceled", (_mode, name, hint) => {
+    ["Direct QR", "Direct QR Support", "Direct QR Support (96597950350)", /Linked devices/],
+    ["Meta", "Meta Support", "Meta Support (15551234567)", /registered with Meta/],
+  ])("warns a %s owner about what deleting leaves behind, and that a message being sent is not canceled", (_mode, name, fullLabel, hint) => {
     renderSetup();
 
     const row = screen.getByText(name).closest("[data-testid='reconnectable-account']") as HTMLElement;
@@ -511,7 +511,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     const dialog = screen.getByRole("alertdialog");
     expect(within(dialog).getByText(hint)).toBeInTheDocument();
     expect(within(dialog).getByText("A message that is already being sent is not canceled.")).toBeInTheDocument();
-    expect(within(dialog).getByText(name)).toBeInTheDocument();
+    expect(within(dialog).getByText(fullLabel)).toBeInTheDocument();
   });
 
   it("tells the owner a number with retained records cannot be deleted, instead of offering a retry", () => {
@@ -542,7 +542,64 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     );
   });
 
-  it("returns keyboard focus to the delete icon when the owner cancels, and to the list heading after a confirmed delete", async () => {
+  it("keeps a second Direct QR reconnect from starting while the first is running, and keeps the first row's delete locked", async () => {
+    mockQrAccounts.current = [qrAccount, { ...qrAccount, id: "qr-acc-2", platform_user_id: "96597950351" }];
+    mockMetaAccounts.current = [];
+    invoke.mockReturnValue(new Promise(() => {}));
+    renderSetup();
+
+    const [firstRow, secondRow] = screen.getAllByTestId("reconnectable-account");
+    fireEvent.click(within(firstRow).getByRole("button", { name: "Reconnect" }));
+
+    await waitFor(() => expect(within(secondRow).getByRole("button", { name: "Reconnect" })).toBeDisabled());
+    expect(within(firstRow).getByRole("button", { name: "Delete permanently" })).toBeDisabled();
+  });
+
+  it("shows the identifier as its own element, so a long name truncating cannot hide it", () => {
+    renderSetup();
+
+    const name = screen.getByText("Direct QR Support");
+    expect(name).toHaveClass("truncate");
+    const identifier = screen.getByText("(96597950350)");
+    expect(identifier).toHaveClass("shrink-0");
+    expect(identifier).not.toHaveClass("truncate");
+  });
+
+  it("shows a connection name that looks like markup literally in the confirmation", () => {
+    mockQrAccounts.current = [{ ...qrAccount, platform_username: "<b>Boss</b><!-- x -->" }];
+    mockMetaAccounts.current = [];
+    renderSetup();
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+
+    const dialog = screen.getByRole("alertdialog");
+    expect(within(dialog).getByText("<b>Boss</b><!-- x --> (96597950350)")).toBeInTheDocument();
+    expect(dialog.querySelector("b")).toBeNull();
+  });
+
+  it("puts focus on the always-present card title when the deleted row was the last one", async () => {
+    mockMetaAccounts.current = [];
+    const view = renderSetup();
+
+    const deleteIcon = screen.getByRole("button", { name: "Delete permanently" });
+    deleteIcon.focus();
+    fireEvent.click(deleteIcon);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+
+    mockQrAccounts.current = [];
+    view.rerender(
+      <QueryClientProvider client={currentQueryClient}>
+        <MemoryRouter>
+          <WhatsAppSetup connectedAccounts={[]} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.queryByText("Previously connected")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText("WhatsApp Business")).toHaveFocus());
+  });
+
+  it("returns keyboard focus to the delete icon when the owner cancels, and to the card title after a confirmed delete", async () => {
     renderSetup();
 
     const deleteIcon = screen.getAllByRole("button", { name: "Delete permanently" })[0];
@@ -553,7 +610,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
 
     fireEvent.click(deleteIcon);
     fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
-    await waitFor(() => expect(screen.getByText("Previously connected")).toHaveFocus());
+    await waitFor(() => expect(screen.getByText("WhatsApp Business")).toHaveFocus());
   });
 
   it("tells the owner when the delete fails", () => {

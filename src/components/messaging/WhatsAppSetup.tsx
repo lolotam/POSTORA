@@ -54,6 +54,7 @@ import { useReconnectableWhatsApp, type ReconnectableWhatsAppAccount } from "@/h
 import { useReconnectableQrAccounts } from "@/hooks/useReconnectableQrAccounts";
 import { DELETE_BLOCKED_BY_RECORDS, useDeleteDisconnectedWhatsApp } from "@/hooks/useDeleteDisconnectedWhatsApp";
 import { whatsappAccountLabel } from "@/lib/whatsappAccountLabel";
+import { WhatsAppAccountName } from "./WhatsAppAccountName";
 import { DisconnectedAccountActions } from "./DisconnectedAccountActions";
 import { useUserRole } from "@/hooks/useUserRole";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
@@ -105,7 +106,8 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
   const [qrReconnectingId, setQrReconnectingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ReconnectableWhatsAppAccount | null>(null);
   const deleteOpenerRef = useRef<HTMLElement | null>(null);
-  const previouslyConnectedHeadingRef = useRef<HTMLParagraphElement | null>(null);
+  // Always mounted, unlike the Previously connected list, which disappears with its last row.
+  const cardTitleRef = useRef<HTMLParagraphElement | null>(null);
   // Loaded while the dialog is open so the user sees what stays attached before
   // disconnecting — the reassurance that a disconnect is reversible.
   const disconnectSummary = useWhatsAppSetupSummary(disconnectTarget?.id ?? null);
@@ -245,7 +247,7 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
         });
       },
     });
-    // The row is about to leave the list, so focus goes to the list heading, not to a button
+    // The row is about to leave the list, so focus goes to the card title, not to a button
     // that will disappear. Cancelling keeps the opener (see onCloseAutoFocus).
     deleteOpenerRef.current = null;
     setDeleteTarget(null);
@@ -288,7 +290,7 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
                 <MessageSquare className="w-6 h-6 text-green-600" />
               </div>
               <div>
-                <CardTitle className="text-lg">{t("setup.title", "WhatsApp Business")}</CardTitle>
+                <CardTitle ref={cardTitleRef} tabIndex={-1} className="text-lg outline-none">{t("setup.title", "WhatsApp Business")}</CardTitle>
                 <CardDescription>
                   {t("setup.subtitle", "Connect your WhatsApp Business account to send and receive messages")}
                 </CardDescription>
@@ -408,13 +410,7 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
               account has the same problem, but comes back through a QR scan instead. */}
           {(qrAccountsError || reconnectable.length > 0 || reconnectableQr.length > 0) && (
             <div className="mt-4 space-y-2 border-t pt-4">
-              <p
-                ref={previouslyConnectedHeadingRef}
-                tabIndex={-1}
-                className="text-xs font-medium text-muted-foreground outline-none"
-              >
-                {t("setup.previouslyConnected", "Previously connected")}
-              </p>
+              <p className="text-xs font-medium text-muted-foreground">{t("setup.previouslyConnected", "Previously connected")}</p>
               {qrAccountsError && (
                 <div className="flex flex-wrap items-center gap-3 p-3 rounded-lg border border-dashed bg-muted/20">
                   <p className="flex-1 basis-48 text-xs text-muted-foreground">
@@ -439,9 +435,7 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
                 >
                   <Phone className="w-4 h-4 text-muted-foreground shrink-0" />
                   <div className="flex-1 min-w-0 basis-48">
-                    <p className="text-sm font-medium truncate">
-                      {whatsappAccountLabel(account)}
-                    </p>
+                    <WhatsAppAccountName account={account} />
                     <p className="text-xs text-muted-foreground">
                       {t("setup.disconnectedMeta", "Disconnected. The number is still registered with Meta — reconnect to resume messages.")}
                     </p>
@@ -463,15 +457,14 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
                 >
                   <Phone className="w-4 h-4 text-muted-foreground shrink-0" />
                   <div className="flex-1 min-w-0 basis-48">
-                    <p className="text-sm font-medium truncate">
-                      {whatsappAccountLabel(account)}
-                    </p>
+                    <WhatsAppAccountName account={account} />
                     <p className="text-xs text-muted-foreground">
                       {t("setup.qrDisconnectedHint", "Disconnected. Scan a new QR code with the same phone to restore it.")}
                     </p>
                   </div>
                   <DisconnectedAccountActions
                     reconnectPending={qrReconnectingId === account.id}
+                    reconnectLocked={qrReconnectingId !== null && qrReconnectingId !== account.id}
                     deletePending={isDeleting(account.id)}
                     deleteLocked={deleteDisconnected.isPending}
                     onReconnect={() => void handleQrReconnect(account.id)}
@@ -909,13 +902,14 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
         <AlertDialogContent
           // Opened from a button through a state setter, not a Radix trigger, so Radix has
           // nothing to give focus back to. Cancel and Escape return to the opener; a confirmed
-          // delete (opener cleared) lands on the list heading because that row is about to go.
+          // delete (opener cleared) lands on the card title because that row is about to go, and
+          // the list heading can go with it when it was the last row.
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             const opener = deleteOpenerRef.current;
             const target = opener?.isConnected && !(opener as HTMLButtonElement).disabled
               ? opener
-              : previouslyConnectedHeadingRef.current;
+              : cardTitleRef.current;
             target?.focus();
           }}
         >
@@ -923,16 +917,11 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
             <AlertDialogTitle>{t("setup.deleteForeverConfirm", "Delete this number permanently?")}</AlertDialogTitle>
             <AlertDialogDescription asChild>
               <div className="space-y-2 text-sm">
+                {/* The name is free text the owner typed, so it stays out of Trans: interpolation is
+                    not escaped in this app, and Trans would parse markup inside the name. */}
                 <p>
-                  <Trans
-                    ns="whatsapp"
-                    i18nKey="setup.deleteForeverDesc"
-                    values={{ name: deleteTarget ? whatsappAccountLabel(deleteTarget) : "" }}
-                    components={{ strong: <strong /> }}
-                  >
-                    <strong>{deleteTarget ? whatsappAccountLabel(deleteTarget) : ""}</strong>{" "}
-                    will be removed from Postora with all its conversations, messages and settings. This can't be undone.
-                  </Trans>
+                  <strong>{deleteTarget ? whatsappAccountLabel(deleteTarget) : ""}</strong>{" "}
+                  {t("setup.deleteForeverRemoved", "will be removed from Postora with all its conversations, messages and settings. This can't be undone.")}
                 </p>
                 <p className="text-muted-foreground">
                   {deleteTarget?.connection_mode === "evolution_qr"
