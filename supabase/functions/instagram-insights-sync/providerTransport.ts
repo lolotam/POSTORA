@@ -799,11 +799,21 @@ export class OwnerProviderTransport {
       const usagePercent = parseOwnerUsagePercent(response.headers);
       const throttledUntil = readRetryAfter(response.headers);
 
+      if (response.status === 401 || response.status === 429) {
+        void response.body?.cancel().catch(() => undefined);
+        throw classifyOwnerGraphError(
+          { code: null, mentionsScope: false },
+          response.status,
+          usagePercent,
+          throttledUntil,
+        );
+      }
+
       let bodyText: string;
       try {
         bodyText = await readBoundedBody(response, MAX_RESPONSE_BYTES, controller.signal);
       } catch (error) {
-        if (response.status === 429 || response.status === 401) {
+        if (!response.ok && usagePercent >= USAGE_STOP_PERCENT) {
           throw classifyOwnerGraphError(
             { code: null, mentionsScope: false },
             response.status,
@@ -832,7 +842,7 @@ export class OwnerProviderTransport {
         try {
           payload = JSON.parse(bodyText);
         } catch {
-          if (response.status === 429 || response.status === 401) {
+          if (!response.ok && usagePercent >= USAGE_STOP_PERCENT) {
             throw classifyOwnerGraphError(
               { code: null, mentionsScope: false },
               response.status,
