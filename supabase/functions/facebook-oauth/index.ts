@@ -58,7 +58,12 @@ import {
   PROTECTED_OPERATION_BUDGET_MS,
 } from "../_shared/metaOAuthProtectedBoundary.ts";
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
-import { auditPermissionOutcome, refreshCompanionInstagramPermissions } from "../_shared/pageLinkedInstagramPermissions.ts";
+import {
+  POST_COMMIT_DEADLINE_MS,
+  auditPermissionOutcome,
+  postCommitTimeoutSignal,
+  refreshCompanionInstagramPermissions,
+} from "../_shared/pageLinkedInstagramPermissions.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -273,13 +278,17 @@ async function subscribePageToWebhooks(pageId: string, pageToken: string): Promi
 async function subscribeProtectedPageToWebhooks(
   pageId: string,
   pageToken: string,
+  deadlineMs?: number,
 ): Promise<void> {
   const url = new URL(`https://graph.facebook.com/v22.0/${pageId}/subscribed_apps`);
   url.searchParams.set("subscribed_fields", PAGE_WEBHOOK_FIELDS);
   url.searchParams.set("access_token", pageToken);
+  const budgetMs = deadlineMs === undefined
+    ? PROTECTED_HTTP_TIMEOUT_MS
+    : Math.max(1, Math.min(PROTECTED_HTTP_TIMEOUT_MS, deadlineMs - Date.now()));
   await protectedWebhookSubscribe({
     url: url.toString(),
-    budget: createOperationBudget(PROTECTED_HTTP_TIMEOUT_MS),
+    budget: createOperationBudget(budgetMs),
   });
 }
 
@@ -1303,20 +1312,23 @@ Deno.serve(async (req) => {
           },
         );
 
+        const postCommitDeadline = Date.now() + POST_COMMIT_DEADLINE_MS;
+
         // The commit cleared the companion Instagram's permissions and advanced
         // its generation. Without this read the account can never pass the
         // collection fence (production 2026-11-05, xsellpoint_kw).
         const instagramPermissions = committed.receipt.companionSocialAccountId === null
           ? null
           : await auditPermissionOutcome({
-            insert: async (row) => await supabase.from("system_logs").insert(row).abortSignal(AbortSignal.timeout(2_000)),
+            insert: async (row) => await supabase.from("system_logs").insert(row).abortSignal(postCommitTimeoutSignal(postCommitDeadline, 2_000)),
             source: "facebook-oauth",
             userId: user_id,
             socialAccountId: committed.receipt.companionSocialAccountId,
             outcome: await refreshCompanionInstagramPermissions({
               userId: user_id,
               receipt: committed.receipt,
-              rpc: async (name, args) => await supabase.rpc(name, args).abortSignal(AbortSignal.timeout(5_000)),
+              deadline: postCommitDeadline,
+              rpc: async (name, args) => await supabase.rpc(name, args).abortSignal(postCommitTimeoutSignal(postCommitDeadline, 5_000)),
             }),
           });
 
@@ -1333,6 +1345,7 @@ Deno.serve(async (req) => {
                 .eq("user_id", input.userId)
                 .eq("platform", input.platform)
                 .eq("platform_user_id", input.platformUserId)
+                .abortSignal(postCommitTimeoutSignal(postCommitDeadline, 2_000))
                 .maybeSingle();
               if (error || !data) return null;
               return typeof data.access_token === "string" ? data.access_token : null;
@@ -1340,7 +1353,7 @@ Deno.serve(async (req) => {
           },
           subscription: {
             async subscribe(input: { platform: "facebook" | "instagram"; providerId: string; token: string }) {
-              await subscribeProtectedPageToWebhooks(input.providerId, input.token);
+              await subscribeProtectedPageToWebhooks(input.providerId, input.token, postCommitDeadline);
             },
           },
         });

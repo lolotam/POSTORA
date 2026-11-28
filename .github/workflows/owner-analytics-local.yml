@@ -11,6 +11,8 @@ on:
       - "supabase/functions/competitor-snapshot-sync/**"
       - "supabase/functions/competitor-retention/**"
       - "supabase/functions/competitor-tracking-report/**"
+      - "supabase/functions/facebook-page-insights/**"
+      - "supabase/functions/threads-insights/**"
       - "supabase/functions/meta-owned-analytics-*/**"
       - "supabase/functions/_shared/**"
       - "supabase/functions/n8n-api/**"

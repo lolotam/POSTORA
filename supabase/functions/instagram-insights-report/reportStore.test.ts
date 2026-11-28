@@ -55,6 +55,8 @@ Deno.test("failed snapshot reads and malformed readiness never turn into empty s
 function createMockClient(options: {
   account?: Record<string, unknown> | null;
   accountError?: Error | null;
+  expectedOwnerId?: string;
+  expectedAccountId?: string;
   media?: Record<string, unknown>[];
   daily?: Record<string, unknown>[];
   profiles?: Record<string, unknown>[];
@@ -62,11 +64,35 @@ function createMockClient(options: {
   readiness?: unknown;
   job?: Record<string, unknown>;
 }) {
+  const rpcCalls: { name: string; args: Record<string, unknown> }[] = [];
+  const expectedOwnerId = options.expectedOwnerId ?? OWNER_ID;
+  const expectedAccountId = options.expectedAccountId ?? ACCOUNT_ID;
   return {
-    rpc: () => {
-      const result = { data: { account_id: ACCOUNT_ID, owner_id: OWNER_ID, media: options.media ?? [], daily: options.daily ?? [], profiles: options.profiles ?? [], period_totals: options.periodTotals ?? [], collection: options.job ?? null, ...(options.readiness === undefined ? {} : { readiness: options.readiness }) },
-        error: options.account === null ? { code: "MAH02", message: "Not found" } : options.accountError ?? null };
-      return { abortSignal: () => Promise.resolve(result) };
+    rpcCalls,
+    rpc: (name: string, args: Record<string, unknown>) => {
+      rpcCalls.push({ name, args });
+      assertEquals(name, "read_instagram_owner_report_snapshot");
+      assertEquals(typeof args.p_as_of === "string" && Number.isFinite(Date.parse(args.p_as_of)), true);
+      const isScopeMismatch =
+        options.account === null ||
+        args.p_user_id !== expectedOwnerId ||
+        args.p_account_id !== expectedAccountId;
+      const response = isScopeMismatch
+        ? { data: null, error: { code: "MAH02", message: "Not found" } }
+        : {
+            data: {
+              account_id: expectedAccountId,
+              owner_id: expectedOwnerId,
+              media: options.media ?? [],
+              daily: options.daily ?? [],
+              profiles: options.profiles ?? [],
+              period_totals: options.periodTotals ?? [],
+              collection: options.job ?? null,
+              ...(options.readiness === undefined ? {} : { readiness: options.readiness }),
+            },
+            error: options.accountError ?? null,
+          };
+      return { abortSignal: () => Promise.resolve(response) };
     },
     from: (table: string) => {
       const history = table === "ig_media_insight_snapshots" ? options.media ?? []
@@ -179,6 +205,38 @@ Deno.test("ReportStore refuses cross-owner account with ACCOUNT_MISMATCH", async
       ),
     OwnerReportContractError
   );
+});
+
+Deno.test("loadReportData passes exact snapshot RPC arguments and rejects mismatched owner or account scope", async () => {
+  const now = new Date("2026-10-29T00:00:00Z");
+  const request = { periodDays: 30 as const, limit: 20, cursor: null };
+  const client = createMockClient({});
+  const store = new ReportStore(client as unknown as ReportStoreClient);
+
+  await store.loadReportData(ACCOUNT_ID, OWNER_ID, request, now);
+  assertEquals(client.rpcCalls, [
+    {
+      name: "read_instagram_owner_report_snapshot",
+      args: {
+        p_user_id: OWNER_ID,
+        p_account_id: ACCOUNT_ID,
+        p_as_of: now.toISOString(),
+      },
+    },
+  ]);
+
+  const foreignOwnerId = "11111111-2222-4333-8444-555555555555";
+  const mismatchedAccountId = "99999999-8888-4777-8666-555555555555";
+  for (const [accountId, ownerId] of [
+    [ACCOUNT_ID, foreignOwnerId],
+    [mismatchedAccountId, OWNER_ID],
+  ] as const) {
+    const err = await assertRejects(
+      () => store.loadReportData(accountId, ownerId, request, now),
+      OwnerReportContractError,
+    );
+    assertEquals(err.code, "ACCOUNT_MISMATCH");
+  }
 });
 
 Deno.test("ReportStore loads data and produces valid OwnerReport DTO", async () => {

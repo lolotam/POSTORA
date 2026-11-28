@@ -41,7 +41,7 @@ function repository(context, options = {}) {
   git("branch", "-M", "main");
   for (const path of [SPEC, SOURCE, TASK8]) put(path, readFileSync(join(ROOT, path)));
   if (options.unassigned) put(SPEC, MEMBERS.reduce((markdown, name) => markdown.replace(name, `*unassigned*${name.slice(14)}`), SPEC_TEXT));
-  put(BASELINE, "-- BASELINE_MIGRATION: 20260830120300_fixture.sql  BASELINE_COUNT: 0  BASELINE_SUM: synthetic\n");
+  put(BASELINE, options.baselineText ?? "-- BASELINE_MIGRATION: 20260830120300_fixture.sql  BASELINE_COUNT: 0  BASELINE_SUM: synthetic\n");
   for (const name of MIGRATIONS.slice(0, -3)) put(`supabase/migrations/${name}`, "-- synthetic migration\n");
   const baseline = commit();
   if (!options.unassigned) for (const name of MEMBERS) put(`supabase/migrations/${name}`, "-- synthetic series member\n");
@@ -888,4 +888,77 @@ test("bounded read refuses growth below the cap after fstat", () => {
 test("bounded read refuses shrinkage after fstat", () => {
   const path = boundedFile("shrink-after-stat.bin", Buffer.alloc(8));
   failsWith(() => readBoundedFile(path, 16, { ...precondition, afterFstat: () => writeFileSync(path, Buffer.alloc(7)) }), "artifact_changed_during_read");
+});
+
+test("validateProof rejects standalone -A and --allow-all flags without false positives on substrings", async (context) => {
+  const fixture = fullLedger(context);
+  for (const unsafe of ["deno test -A", "deno test --allow-all", "-A deno test", "--allow-all deno test", "deno test -A --quiet"]) {
+    await context.test(`rejects: ${unsafe}`, () => {
+      const ledger = structuredClone(fixture.ledger);
+      ledger.proofs[0].command = unsafe;
+      assert.ok(codes(fixture.evaluate({ evidence: ledger })).includes("proof_command_unsafe"));
+    });
+  }
+  for (const safe of ["npx playwright test --grep -Alpha", "npx playwright test --allow-allocated"]) {
+    await context.test(`allows: ${safe}`, () => {
+      const ledger = structuredClone(fixture.ledger);
+      ledger.proofs[0].command = safe;
+      assert.ok(!codes(fixture.evaluate({ evidence: ledger })).includes("proof_command_unsafe"));
+    });
+  }
+});
+
+test("baseline marker must be on line 1 (with optional UTF-8 BOM) and rejects line-2 markers", (context) => {
+  const bomFixture = repository(context, { baselineText: "\uFEFF-- BASELINE_MIGRATION: 20260830120300_fixture.sql\n" });
+  bomFixture.activate();
+  const bomReport = bomFixture.evaluate();
+  assert.ok(!codes(bomReport).includes("migration_snapshot_invalid"));
+  assert.equal(bomReport.migrationSnapshots.R1.marker, "20260830120300");
+
+  const lateFixture = repository(context, { baselineText: "-- header comment\n-- BASELINE_MIGRATION: 20260830120300_fixture.sql\n" });
+  lateFixture.activate();
+  assert.ok(codes(lateFixture.evaluate()).includes("migration_snapshot_invalid"));
+});
+
+test("checkMigrationOrder rejects an assigned series member when M4 is unassigned", (context) => {
+  const fixture = repository(context);
+  const m4Row = "20261030130000_competitor_retention_cron.sql";
+  assert.ok(SPEC_TEXT.includes(m4Row));
+  fixture.put(SPEC, SPEC_TEXT.replace(m4Row, `*unassigned*${m4Row.slice(14)}`));
+  const tip = fixture.commit();
+  fixture.git("update-ref", "refs/remotes/origin/main", tip);
+  const report = fixture.evaluate();
+  assert.ok(report.failures.some((entry) => entry.code === "migration_order_invalid" && entry.detail.includes("R1 must sort after M4")));
+});
+
+test("type-only imports and exports do not enter the runtime module closure", (context) => {
+  const fixture = fullLedger(context, (draft) => {
+    const target = "supabase/functions/instagram-insights-report/index.ts";
+    const existing = readFileSync(join(draft.root, target), "utf8");
+    const typeLines = [
+      'import type { GhostA } from "./nonexistentTypeA.ts";',
+      'import { type GhostB, type GhostC } from "./nonexistentTypeB.ts";',
+      'export type { GhostD } from "./nonexistentTypeD.ts";',
+      'export { type GhostE, type GhostF } from "./nonexistentTypeE.ts";',
+    ].join("\n");
+    // Appended, never prepended: the ledger records the line of each runtime call.
+    draft.put(target, `${existing}${typeLines}\n`);
+  });
+  const report = fixture.evaluate();
+  assert.ok(!codes(report).includes("runtime_import_unresolved"), JSON.stringify(report.failures));
+  assert.ok(!codes(report).includes("runtime_parse_failed"), JSON.stringify(report.failures));
+});
+
+test("failed migrationManifest parse records migration_manifest_invalid without crashing releaseSources", (context) => {
+  const fixture = fullLedger(context);
+  const brokenSpec = SPEC_TEXT.replace(MEMBERS[0], "invalid_manifest_entry.sql");
+  fixture.put(SPEC, brokenSpec);
+  const candidate = fixture.commit();
+  fixture.git("update-ref", "refs/remotes/origin/main", candidate);
+  const tree = fixture.git("rev-parse", `${candidate}^{tree}`);
+  const ledger = structuredClone(fixture.ledger);
+  ledger.candidate = candidate;
+  ledger.tree = tree;
+  const report = fixture.evaluate({ gate: undefined, evidence: ledger });
+  assert.ok(codes(report).includes("migration_manifest_invalid"));
 });
