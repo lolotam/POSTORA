@@ -16,8 +16,12 @@ export type StoredReportHandlerDeps = { authenticate: (req: Request, actingUserI
 
 const SAFE_ERROR_KINDS = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "URIError", "EvalError", "ReferenceError", "DOMException"]);
 function classifyErrorKind(error: unknown): string {
-  if (error instanceof Error && SAFE_ERROR_KINDS.has(error.name)) return error.name;
-  return "UnknownError";
+  try {
+    const name = error instanceof Error ? error.name : "";
+    return SAFE_ERROR_KINDS.has(name) ? name : "UnknownError";
+  } catch {
+    return "UnknownError";
+  }
 }
 
 function refusalMessage(reason: PersistedReportRefused["reason"]): string {

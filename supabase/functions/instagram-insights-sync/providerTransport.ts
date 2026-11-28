@@ -803,7 +803,25 @@ export class OwnerProviderTransport {
       try {
         bodyText = await readBoundedBody(response, MAX_RESPONSE_BYTES, controller.signal);
       } catch (error) {
-        if (error instanceof OwnerProviderError) throw error;
+        if (response.status === 429) {
+          throw classifyOwnerGraphError(
+            { code: null, mentionsScope: false },
+            response.status,
+            usagePercent,
+            throttledUntil,
+          );
+        }
+        if (error instanceof OwnerProviderError) {
+          throw new OwnerProviderError(error.message, {
+            kind: error.kind,
+            usagePercent: Math.max(usagePercent, error.usagePercent),
+            retryable: error.retryable,
+            statusCode: error.statusCode,
+            graphCode: error.graphCode,
+            graphSubcode: error.graphSubcode,
+            throttledUntil: error.throttledUntil ?? throttledUntil,
+          });
+        }
         throw new OwnerProviderError(
           "The provider response could not be read.",
           { kind: "provider_error", usagePercent },
@@ -815,6 +833,14 @@ export class OwnerProviderTransport {
         try {
           payload = JSON.parse(bodyText);
         } catch {
+          if (response.status === 429) {
+            throw classifyOwnerGraphError(
+              { code: null, mentionsScope: false },
+              response.status,
+              usagePercent,
+              throttledUntil,
+            );
+          }
           throw new OwnerProviderError(
             "The provider response was not valid JSON.",
             { kind: "provider_error", usagePercent },
@@ -875,18 +901,18 @@ export class OwnerProviderTransport {
  * A missing or non-array `data` is a malformed response. It is never read
  * as "the provider returned nothing".
  */
-export function requireProviderDataArray(payload: unknown): unknown[] {
+export function requireProviderDataArray(payload: unknown, usagePercent = 0): unknown[] {
   if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
     throw new OwnerProviderError(
       "The provider response was not an object.",
-      { kind: "provider_error" },
+      { kind: "provider_error", usagePercent },
     );
   }
   const data = (payload as Record<string, unknown>).data;
   if (!Array.isArray(data)) {
     throw new OwnerProviderError(
       "The provider response carried no data array.",
-      { kind: "provider_error" },
+      { kind: "provider_error", usagePercent },
     );
   }
   return data;
@@ -942,11 +968,11 @@ export function readAccountTotalValues(
   metrics: readonly string[],
   usagePercent: number,
 ): Record<string, number> {
-  const rows = requireProviderDataArray(payload);
+  const rows = requireProviderDataArray(payload, usagePercent);
   const totals: Record<string, number> = {};
 
   for (const row of rows) {
-    const record = requireProviderObject(row);
+    const record = requireProviderObject(row, usagePercent);
     const name = record.name;
     if (typeof name !== "string") {
       throw new OwnerProviderError(
@@ -973,7 +999,7 @@ export function readAccountTotalValues(
       continue;
     }
 
-    const raw = requireProviderObject(total).value;
+    const raw = requireProviderObject(total, usagePercent).value;
     if (typeof raw !== "number" || !Number.isFinite(raw) || !Number.isSafeInteger(raw) ||
       raw < 0) {
       throw new OwnerProviderError(
@@ -1005,11 +1031,11 @@ export function assertAccountPeriodRange(sinceDate: string, untilDate: string): 
   return days;
 }
 
-function requireProviderObject(value: unknown): Record<string, unknown> {
+function requireProviderObject(value: unknown, usagePercent = 0): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new OwnerProviderError(
       "The provider response was not an object.",
-      { kind: "provider_error" },
+      { kind: "provider_error", usagePercent },
     );
   }
   return value as Record<string, unknown>;
