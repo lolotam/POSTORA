@@ -50,8 +50,10 @@ import {
   useDiscardPendingWhatsAppQr,
   useWhatsAppRequestSync,
 } from "@/hooks/useWhatsAppConnect";
-import { useReconnectableWhatsApp } from "@/hooks/useReconnectableWhatsApp";
+import { useReconnectableWhatsApp, type ReconnectableWhatsAppAccount } from "@/hooks/useReconnectableWhatsApp";
 import { useReconnectableQrAccounts } from "@/hooks/useReconnectableQrAccounts";
+import { useDeleteDisconnectedWhatsApp } from "@/hooks/useDeleteDisconnectedWhatsApp";
+import { DisconnectedAccountActions } from "./DisconnectedAccountActions";
 import { useUserRole } from "@/hooks/useUserRole";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { useWhatsAppTpStatus } from "@/hooks/useWhatsAppTpStatus";
@@ -77,6 +79,7 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
   const disconnect = useWhatsAppDisconnect();
   const reconnect = useWhatsAppReconnect();
   const discardPendingQr = useDiscardPendingWhatsAppQr();
+  const deleteDisconnected = useDeleteDisconnectedWhatsApp();
   const { data: reconnectable = [] } = useReconnectableWhatsApp();
   const { data: reconnectableQr = [], isError: qrAccountsError, refetch: refetchQrAccounts } = useReconnectableQrAccounts();
   const requestSync = useWhatsAppRequestSync();
@@ -99,6 +102,7 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
   const [disconnectTarget, setDisconnectTarget] = useState<MessagingAccount | null>(null);
   const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
   const [qrReconnectingId, setQrReconnectingId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ReconnectableWhatsAppAccount | null>(null);
   // Loaded while the dialog is open so the user sees what stays attached before
   // disconnecting — the reassurance that a disconnect is reversible.
   const disconnectSummary = useWhatsAppSetupSummary(disconnectTarget?.id ?? null);
@@ -213,6 +217,30 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
     });
     setDisconnectTarget(null);
   };
+
+  // The delete cannot be undone: it removes the number with its conversations, messages and
+  // agent setup. The dialog is the only way in, and the list refreshes whatever the outcome.
+  const handleConfirmDelete = () => {
+    if (!deleteTarget) return;
+    deleteDisconnected.mutate(deleteTarget.id, {
+      onSuccess: () => {
+        toast({ platform: "whatsapp",
+          title: t("setup.deleteForeverDone", "WhatsApp number deleted"),
+          description: t("setup.deleteForeverDoneDesc", "The number and its data were removed from Postora."),
+        });
+      },
+      onError: () => {
+        toast({ platform: "whatsapp",
+          title: t("setup.deleteForeverFailed", "Couldn't delete the number"),
+          description: t("setup.tryAgain", "Please try again."),
+          variant: "destructive",
+        });
+      },
+    });
+    setDeleteTarget(null);
+  };
+
+  const isDeleting = (accountId: string) => deleteDisconnected.isPending && deleteDisconnected.variables === accountId;
 
   const hideConnectButtons = tpStatus === "not_started";
 
@@ -396,20 +424,12 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
                       {t("setup.disconnectedMeta", "Disconnected. The number is still registered with Meta — reconnect to resume messages.")}
                     </p>
                   </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={reconnect.isPending}
-                    onClick={() => reconnect.mutate(account.id)}
-                    className="gap-1.5"
-                  >
-                    {reconnect.isPending ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <RefreshCw className="w-3.5 h-3.5" />
-                    )}
-                    {t("common:reconnect", "Reconnect")}
-                  </Button>
+                  <DisconnectedAccountActions
+                    reconnectPending={reconnect.isPending}
+                    deletePending={isDeleting(account.id)}
+                    onReconnect={() => reconnect.mutate(account.id)}
+                    onDelete={() => setDeleteTarget(account)}
+                  />
                 </div>
               ))}
               {reconnectableQr.map((account) => (
@@ -427,20 +447,12 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
                       {t("setup.qrDisconnectedHint", "Disconnected. Scan a new QR code with the same phone to restore it.")}
                     </p>
                   </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={qrReconnectingId === account.id}
-                    onClick={() => void handleQrReconnect(account.id)}
-                    className="gap-1.5"
-                  >
-                    {qrReconnectingId === account.id ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <RefreshCw className="w-3.5 h-3.5" />
-                    )}
-                    {t("common:reconnect", "Reconnect")}
-                  </Button>
+                  <DisconnectedAccountActions
+                    reconnectPending={qrReconnectingId === account.id}
+                    deletePending={isDeleting(account.id)}
+                    onReconnect={() => void handleQrReconnect(account.id)}
+                    onDelete={() => setDeleteTarget(account)}
+                  />
                 </div>
               ))}
             </div>
@@ -863,6 +875,42 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
             <AlertDialogCancel>{t("common:cancel", "Cancel")}</AlertDialogCancel>
             <AlertDialogAction onClick={handleConfirmSwitch}>
               {t("setup.disconnectContinue", "Disconnect & continue")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Delete a disconnected number for good */}
+      <AlertDialog open={!!deleteTarget} onOpenChange={(o) => !o && setDeleteTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("setup.deleteForeverConfirm", "Delete this number permanently?")}</AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-2 text-sm">
+                <p>
+                  <Trans
+                    ns="whatsapp"
+                    i18nKey="setup.deleteForeverDesc"
+                    values={{ name: deleteTarget?.platform_username || deleteTarget?.platform_user_id }}
+                    components={{ strong: <strong /> }}
+                  >
+                    <strong>{deleteTarget?.platform_username || deleteTarget?.platform_user_id}</strong>{" "}
+                    will be removed from Postora with all its conversations, messages and settings. This can't be undone.
+                  </Trans>
+                </p>
+                <p className="text-muted-foreground">
+                  {t("setup.deleteForeverHint", "This only removes it from Postora. WhatsApp on your phone is not affected.")}
+                </p>
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("common:cancel", "Cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={handleConfirmDelete}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              {t("setup.deleteForever", "Delete permanently")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
