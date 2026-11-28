@@ -922,6 +922,31 @@ Deno.test("a rejected credential is never retried", async () => {
   assertEquals(attempts(), 1);
 });
 
+Deno.test("an envelope-free 503 with high usage is classified as rate_limited without retrying", async () => {
+  for (const body of ["", "{}", "upstream timeout"]) {
+    const { provider, attempts } = providerWith(() =>
+      new Response(body, {
+        status: 503,
+        headers: { "x-app-usage": JSON.stringify({ call_count: USAGE_STOP_PERCENT }) },
+      })
+    );
+
+    const error = await assertRejects(
+      () =>
+        provider.fetchAccountProfile({
+          igUserId: "1784140001",
+          token: "the-token",
+          signal: new AbortController().signal,
+        }),
+      OwnerProviderError,
+    );
+
+    assertEquals(error.kind, "rate_limited");
+    assertEquals(error.usagePercent, USAGE_STOP_PERCENT);
+    assertEquals(attempts(), 1);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // The pagination
 // ---------------------------------------------------------------------------

@@ -870,12 +870,6 @@ export class OwnerProviderTransport {
       }
 
       if (!response.ok) {
-        if (response.status >= 500) {
-          throw new OwnerProviderError(
-            "The provider request failed.",
-            { kind: "provider_error", usagePercent, retryable: true, statusCode: response.status },
-          );
-        }
         throw classifyOwnerGraphError(
           { code: null, mentionsScope: false },
           response.status,
