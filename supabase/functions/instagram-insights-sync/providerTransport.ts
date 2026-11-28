@@ -803,7 +803,7 @@ export class OwnerProviderTransport {
       try {
         bodyText = await readBoundedBody(response, MAX_RESPONSE_BYTES, controller.signal);
       } catch (error) {
-        if (response.status === 429) {
+        if (response.status === 429 || response.status === 401) {
           throw classifyOwnerGraphError(
             { code: null, mentionsScope: false },
             response.status,
@@ -818,7 +818,6 @@ export class OwnerProviderTransport {
             retryable: error.retryable,
             statusCode: error.statusCode,
             graphCode: error.graphCode,
-            graphSubcode: error.graphSubcode,
             throttledUntil: error.throttledUntil ?? throttledUntil,
           });
         }
@@ -833,7 +832,7 @@ export class OwnerProviderTransport {
         try {
           payload = JSON.parse(bodyText);
         } catch {
-          if (response.status === 429) {
+          if (response.status === 429 || response.status === 401) {
             throw classifyOwnerGraphError(
               { code: null, mentionsScope: false },
               response.status,
