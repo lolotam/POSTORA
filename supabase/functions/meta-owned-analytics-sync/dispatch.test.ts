@@ -1,5 +1,21 @@
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
-import { createOwnedAnalyticsSyncHandler } from "./handler.ts";
+import { createOwnedAnalyticsSyncHandler, type OwnedAnalyticsSyncDeps } from "./handler.ts";
+
+/** Admission reads and feeds the shared app throttle bucket; these fixtures focus on dispatch, so the bucket starts open, keeps what is written, and records every write. */
+const throttleWrites: { usage: unknown; until: unknown }[] = [];
+function createHandler(deps: OwnedAnalyticsSyncDeps) {
+  const buckets = new Map<unknown, { usage_percent: unknown; throttled_until: unknown }>();
+  return createOwnedAnalyticsSyncHandler({ ...deps, rpc: (name, args, signal) => {
+    if (name === "read_meta_analytics_provider_throttle") return Promise.resolve({ data: buckets.get(args.p_bucket_key) ?? null, error: null });
+    if (name === "record_instagram_provider_throttle_http") {
+      throttleWrites.push({ usage: args.p_usage_percent, until: args.p_throttled_until });
+      const bucket = { usage_percent: args.p_usage_percent, throttled_until: args.p_throttled_until };
+      buckets.set(args.p_bucket_key, bucket);
+      return Promise.resolve({ data: { bucket_key: args.p_bucket_key, ...bucket, job_id: null }, error: null });
+    }
+    return deps.rpc(name, args, signal);
+  } });
+}
 
 function request(platform: "facebook" | "threads" | "all", extra: Record<string, unknown> = {}) {
   return new Request("https://owned-analytics.invalid", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -8,7 +24,7 @@ function request(platform: "facebook" | "threads" | "all", extra: Record<string,
 
 Deno.test("disabled platforms perform no admission and return a truthful dispatch receipt", async () => {
   const visited: string[] = [];
-  const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }),
+  const handler = createHandler({ authorize: () => ({ ok: true }),
     app: () => { throw new Error("Disabled collection must not read app credentials"); },
     rpc: (name, args) => {
       assertEquals(name, "next_meta_analytics_dispatch_target");
@@ -40,7 +56,7 @@ Deno.test("the shared 50-target cap yields to an unstarted platform on the next 
   const rounds = { facebook: 0, threads: 0 };
   const committed = new Set<string>();
   const id = (platform: string, index: number) => `${platform === "facebook" ? "c3" : "c4"}000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`;
-  const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }),
+  const handler = createHandler({ authorize: () => ({ ok: true }),
     app: () => { throw new Error("A current grant does not need another provider request"); }, audit: async () => true,
     rpc: (name, args) => {
       if (name === "next_meta_analytics_dispatch_target") {
@@ -72,7 +88,7 @@ Deno.test("the shared 50-target cap yields to an unstarted platform on the next 
 Deno.test("an unknown commit stops the invocation without retrying or claiming a receipt", async () => {
   let writes = 0;
   let committed = false;
-  const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }), app: () => null, audit: async () => true,
+  const handler = createHandler({ authorize: () => ({ ok: true }), app: () => null, audit: async () => true,
     rpc: (name) => {
       if (name === "next_meta_analytics_dispatch_target") return Promise.resolve({ data: { state: "target", ticket, served_at: STAMP }, error: null });
       writes++;
@@ -91,10 +107,11 @@ Deno.test("an unknown commit stops the invocation without retrying or claiming a
 Deno.test("dispatch uses actual admission and leaves throttled or unknown work resumable", async (test) => {
   for (const scenario of ["normal", "permission_missing", "rate_limited", "unknown_observation", "stale_commit"] as const) {
     await test.step(scenario, async () => {
+      throttleWrites.length = 0;
       let commits = 0;
       let observes = 0;
       let providerCalls = 0;
-      const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
+      const handler = createHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
         rpc: (name, args) => {
           if (name === "next_meta_analytics_dispatch_target") return Promise.resolve({ data: { state: "target", ticket, served_at: STAMP }, error: null });
           if (name === "commit_meta_analytics_dispatch_target") {
@@ -127,12 +144,14 @@ Deno.test("dispatch uses actual admission and leaves throttled or unknown work r
       assertEquals(body.counts.refused, scenario === "permission_missing" ? 1 : 0);
       assertEquals(observes, scenario === "rate_limited" ? 0 : 1);
       assertEquals(providerCalls, scenario === "rate_limited" ? 1 : 2);
+      // A provider rate limit seen during admission parks the shared app bucket.
+      assertEquals(throttleWrites.some((write) => typeof write.until === "string"), scenario === "rate_limited");
     });
   }
 });
 
 Deno.test("malformed configuration is unavailable and a caller cannot choose dispatch position", async (test) => {
-  const unavailable = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }), app: () => null, audit: async () => true,
+  const unavailable = createHandler({ authorize: () => ({ ok: true }), app: () => null, audit: async () => true,
     rpc: () => Promise.resolve({ data: null, error: { code: "MAH05", message: "fixture-app" } }) });
   const response = await unavailable(request("threads"));
   assertEquals(response.status, 503);
@@ -140,7 +159,7 @@ Deno.test("malformed configuration is unavailable and a caller cannot choose dis
   for (const extra of [{ user_id: OWNER }, { limit: 1000 }, { due_on: "2026-10-31" }, { accountId: ACCOUNT }]) {
     await test.step(JSON.stringify(extra), async () => {
       let calls = 0;
-      const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }), app: () => null, audit: async () => true,
+      const handler = createHandler({ authorize: () => ({ ok: true }), app: () => null, audit: async () => true,
         rpc: () => { calls++; throw new Error("Untrusted dispatch must not read state"); } });
       assertEquals((await handler(request("all", extra))).status, 400);
       assertEquals(calls, 0);
@@ -152,7 +171,7 @@ Deno.test("transient or undecodable admission leaves the durable dispatch target
   for (const stage of ["debug_token", "me"]) for (const failure of ["transport", "server_error", "transient_error", "transient_permission", "transient_auth", "transient_app_mismatch", "invalid_response"]) {
     await test.step(`${stage}: ${failure}`, async () => {
       let commits = 0, observations = 0;
-      const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
+      const handler = createHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
         rpc: async (name) => {
           if (name === "next_meta_analytics_dispatch_target") return { data: { state: "target", ticket, served_at: STAMP }, error: null };
           if (name === "commit_meta_analytics_dispatch_target") { commits++; return { data: { state: "needs_admission" }, error: null }; }
@@ -187,7 +206,7 @@ Deno.test("transient or undecodable admission leaves the durable dispatch target
 Deno.test("credential rotation during admission leaves the dispatch ticket uncommitted", async (test) => {
   for (const stage of ["permit", "observation"] as const) await test.step(stage, async () => {
     let commits = 0, reads = 0;
-    const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
+    const handler = createHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
       rpc: async (name) => {
         if (name === "next_meta_analytics_dispatch_target") return { data: { state: "target", ticket, served_at: STAMP }, error: null };
         if (name === "commit_meta_analytics_dispatch_target") { commits++; return { data: { state: "needs_admission" }, error: null }; }
@@ -213,7 +232,7 @@ Deno.test("known permission and auth refusals advance without fabricated observa
   for (const providerError of [{ code: 10 }, { code: 200 }, { code: 190 }, { code: 100, error_subcode: 463 }])
     for (const stage of ["debug_token", "me"]) await test.step(`${JSON.stringify(providerError)}: ${stage}`, async () => {
     let commits = 0;
-    const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
+    const handler = createHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
       rpc: async (name, args) => {
         if (name === "next_meta_analytics_dispatch_target") return { data: { state: "target", ticket, served_at: STAMP }, error: null };
         if (name === "read_threads_analytics_admission_credential") return { data: credential, error: null };
@@ -234,7 +253,7 @@ Deno.test("known permission and auth refusals advance without fabricated observa
 // dispatch target "admission_unavailable" because this HTTP 500 read as transient.
 Deno.test("a token minted by another Meta app refuses as app_mismatch instead of retrying", async () => {
   let commits = 0;
-  const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
+  const handler = createHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
     rpc: async (name, args) => {
       if (name === "next_meta_analytics_dispatch_target") return { data: { state: "target", ticket, served_at: STAMP }, error: null };
       if (name === "read_threads_analytics_admission_credential") return { data: credential, error: null };
@@ -253,7 +272,7 @@ Deno.test("a token minted by another Meta app refuses as app_mismatch instead of
 Deno.test("persisted admission failures release the next account without reporting collection success", async () => {
   let attempts = 0, advanced = false;
   const attemptIds = new Set<unknown>();
-  const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
+  const handler = createHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
     rpc: async (name, args) => {
       if (name === "next_meta_analytics_dispatch_target") return { data: { state: "target", ticket: advanced
         ? { ...ticket, account_id: "c2000000-0000-4000-8000-000000000002", after_account_id: ACCOUNT } : ticket, served_at: STAMP }, error: null };
@@ -286,7 +305,7 @@ Deno.test("persisted admission failures release the next account without reporti
 
 Deno.test("unknown store contracts never consume a provider failure attempt", async () => {
   let attempts = 0;
-  const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
+  const handler = createHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
     rpc: async (name) => {
       if (name === "next_meta_analytics_dispatch_target") return { data: { state: "target", ticket, served_at: STAMP }, error: null };
       if (name === "commit_meta_analytics_dispatch_target") return { data: { state: "needs_admission" }, error: null };
@@ -303,7 +322,7 @@ Deno.test("unknown store contracts never consume a provider failure attempt", as
 Deno.test("a concurrent verified grant resumes dispatch and preserves round completion", async (test) => {
   for (const complete of [true, false]) for (const refusedCount of [0, 1]) await test.step(`complete=${complete}, prior refusals=${refusedCount}`, async () => {
     let visits = 0, commits = 0, failureWrites = 0;
-    const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
+    const handler = createHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
       rpc: async (name) => {
         if (name === "next_meta_analytics_dispatch_target") {
           visits++;
@@ -333,7 +352,7 @@ Deno.test("a concurrent verified grant resumes dispatch and preserves round comp
 Deno.test("an unacknowledged failure-counter write stops before advancing or visiting another target", async (test) => {
   for (const failure of ["lost_response", "invalid_receipt", "unexpected_admission"] as const) await test.step(failure, async () => {
     let visited = 0, commits = 0, failureWrites = 0;
-    const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
+    const handler = createHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
       rpc: async (name) => {
         if (name === "next_meta_analytics_dispatch_target") { visited++; return { data: { state: "target", ticket, served_at: STAMP }, error: null }; }
         if (name === "commit_meta_analytics_dispatch_target") { commits++; return { data: { state: "needs_admission" }, error: null }; }
@@ -355,7 +374,7 @@ Deno.test("an unacknowledged failure-counter write stops before advancing or vis
 Deno.test("caller abort during provider admission never consumes a failure attempt", async () => {
   let commits = 0, failureWrites = 0;
   const controller = new AbortController();
-  const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
+  const handler = createHandler({ authorize: () => ({ ok: true }), app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
     rpc: async (name) => {
       if (name === "next_meta_analytics_dispatch_target") return { data: { state: "target", ticket, served_at: STAMP }, error: null };
       if (name === "commit_meta_analytics_dispatch_target") { commits++; return { data: { state: "needs_admission" }, error: null }; }
@@ -380,10 +399,10 @@ Deno.test("platform-local stop on facebook during all-platform dispatch still di
     credential_revision: 1,
     provider_user_id: "793001",
   };
-  for (const stopReason of ["rate_limited", "dispatch_changed", "commit_dispatch_changed", "pending_admission_failure"] as const) {
+  for (const stopReason of ["rate_limited", "dispatch_changed", "commit_dispatch_changed", "pending_admission_failure", "failure_dispatch_changed"] as const) {
     await test.step(stopReason, async () => {
       const committedPlatforms: string[] = [];
-      const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }),
+      const handler = createHandler({ authorize: () => ({ ok: true }),
         app: () => ({ id: "790001", secret: "fixture-app" }), audit: async () => true,
         rpc: async (name, args) => {
           if (name === "next_meta_analytics_dispatch_target") {
@@ -401,18 +420,21 @@ Deno.test("platform-local stop on facebook during all-platform dispatch still di
             return { data: { state: "advanced", outcome: "queued", complete: true, refused_count: 0 }, error: null };
           }
           // The failure counter only records a retry for the stale facebook ticket; threads must still be served.
-          if (name === "record_meta_analytics_admission_failure") return { data: { state: "pending", attempts: 1 }, error: null };
+          // A ticket that changed during the provider call is refused by the failure RPC itself (MAH04) and stays local to facebook.
+          if (name === "record_meta_analytics_admission_failure") {
+            return stopReason === "failure_dispatch_changed" ? { data: null, error: { code: "MAH04" } } : { data: { state: "pending", attempts: 1 }, error: null };
+          }
           if (stopReason === "dispatch_changed") return { data: null, error: { code: "MAH04" } };
           return { data: { ...credential, account_id: fbAccount, authority: fbAuthority }, error: null };
         },
-        fetch: async () => stopReason === "pending_admission_failure"
+        fetch: async () => ["pending_admission_failure", "failure_dispatch_changed"].includes(stopReason)
           ? Response.json({ error: { code: 2 } }, { status: 503 })
           : Response.json({ error: { code: 190 } }, { status: 429 }) });
       const response = await handler(request("all"));
       const body = await response.json();
       assertEquals(response.status, 200);
       assertEquals(body.status, "partial");
-      assertEquals(body.reason, stopReason === "commit_dispatch_changed" ? "dispatch_changed"
+      assertEquals(body.reason, ["commit_dispatch_changed", "failure_dispatch_changed"].includes(stopReason) ? "dispatch_changed"
         : stopReason === "pending_admission_failure" ? "admission_unavailable" : stopReason);
       assertEquals(body.counts, { visited: 2, queued: 1, refused: 0 });
       assertEquals(committedPlatforms, ["facebook", "threads"]);

@@ -167,6 +167,10 @@ Deno.test("every worker database dependency bounds ignored cancellation and cann
 });
 
 Deno.test("permission HTTP and body stalls cannot become a committed grant or refusal", async (test) => {
+  // A response whose headers arrived before its body stalled still reports app usage to the shared bucket;
+  // that write is not a grant or a refusal, so only it may follow the stall.
+  const afterStall = (scenario: ReturnType<typeof fixture>) => scenario.events.slice(scenario.stopIndex)
+    .filter((event) => event !== "record_instagram_provider_throttle_http");
   for (const platform of ["facebook", "threads"] as const) for (const boundary of ["debugger", "debugger_body", "identity", "identity_body"]) {
     await test.step(`${platform} ${boundary}`, async () => {
       const scenario = fixture(platform, "admit", { boundary, mode: "timeout" });
@@ -178,10 +182,10 @@ Deno.test("permission HTTP and body stalls cannot become a committed grant or re
       assertEquals(receipt.reason, "provider_unavailable");
       assertEquals(scenario.audits.length, 1);
       assert(performance.now() - started < 7_000);
-      assertEquals(scenario.events.slice(scenario.stopIndex), ["audit"]);
+      assertEquals(afterStall(scenario), ["audit"]);
       scenario.release();
       await new Promise((resolve) => setTimeout(resolve, 0));
-      assertEquals(scenario.events.slice(scenario.stopIndex), ["audit"]);
+      assertEquals(afterStall(scenario), ["audit"]);
     });
   }
 });

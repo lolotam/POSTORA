@@ -3,13 +3,13 @@ import { analyticsDefinitions, ANALYTICS_PLATFORM_CONFIGURATION } from "../_shar
 import type { MetricDefinition } from "../_shared/analyticsContract.ts";
 import { FacebookInsightsProvider } from "../facebook-page-insights/provider.ts";
 import { ThreadsInsightsProvider } from "../threads-insights/provider.ts";
-import { CollectionProviderRefused, CollectionVisitPaused, type CollectionProvider } from "./collectionProvider.ts";
+import { CollectionProviderRefused, CollectionVisitPaused, type CollectionPost, type CollectionProvider } from "./collectionProvider.ts";
 import { AnalyticsWorkerDeadline, AnalyticsWorkerStopped, CompletionRefused } from "./deadline.ts";
 import { facebookCollection } from "./facebookCollection.ts";
 import { threadsCollection } from "./threadsCollection.ts";
 import { CollectionThrottle, collectionBucketKey } from "./throttle.ts";
 import type { AdmissionApp } from "./permissionProvider.ts";
-import { OwnedAnalyticsStore, type AnalyticsClaim, type AnalyticsWorkerState, type CaptureRequest, type OwnedAnalyticsPlatform } from "./store.ts";
+import { OwnedAnalyticsStore, type AnalyticsCapture, type AnalyticsClaim, type AnalyticsWorkerState, type CaptureRequest, type OwnedAnalyticsPlatform } from "./store.ts";
 
 export type DrainCounts = { visited: number; collected: number; partial: number; refused: number };
 export type DrainResult = { status: "complete" | "partial" | "disabled" | "unavailable"; counts: DrainCounts; reason: string | null };
@@ -43,6 +43,30 @@ async function capturePlan(job: AnalyticsClaim, state: AnalyticsWorkerState): Pr
   return plans;
 }
 
+/** The provider answered that this one post is gone or unreadable; the rest of the visit is unaffected. */
+class CollectionPostUnavailable extends Error {
+  constructor() { super("Owned analytics post is unavailable"); this.name = "CollectionPostUnavailable"; }
+}
+
+// Auth, permission and throttle answers keep their own terminal handling even when they arrive with a 404.
+const MISSING_POST_REASONS = ["provider_error", "not_found", "transient", "unknown"];
+
+/** Graph reports a deleted post as HTTP 404, code 803, Threads "does not exist", or code 100 with subcode 33. */
+function rejectMissingPost<Reply extends { status: number; error: { kind: string; reason: string; code?: number; subcode?: number } | null }>(reply: Reply): Reply {
+  const error = reply.error;
+  if (error?.kind !== "provider" || !MISSING_POST_REASONS.includes(error.reason)) return reply;
+  if (reply.status === 404 || error.reason === "not_found" || error.code === 803 || error.code === 100 && error.subcode === 33) throw new CollectionPostUnavailable();
+  return reply;
+}
+
+class OwnedFacebookProvider extends FacebookInsightsProvider {
+  override async post(postId: string) { return rejectMissingPost(await super.post(postId)); }
+}
+
+class OwnedThreadsProvider extends ThreadsInsightsProvider {
+  override async post(postId: string) { return rejectMissingPost(await super.post(postId)); }
+}
+
 async function collectionProvider(input: DrainInput, job: AnalyticsClaim, throttle: CollectionThrottle): Promise<CollectionProvider> {
   const token = await input.store.collectionCredential(job);
   const options = { token, signal: input.deadline.signal, startedAt: input.deadline.startedAt, budgetMs: 35_000, maxCalls: 20,
@@ -51,8 +75,8 @@ async function collectionProvider(input: DrainInput, job: AnalyticsClaim, thrott
       if (await input.store.collectionCredential(job) !== token) throw new AnalyticsWorkerStopped("admission_refused", "MAH04");
       if (input.deadline.remainingMs < 15_000) throw new CollectionVisitPaused();
     }, afterResponse: (status: number, headers: Headers) => throttle.afterResponse(status, headers) };
-  return job.platform === "facebook" ? facebookCollection(new FacebookInsightsProvider(options), job.authority.platform_user_id)
-    : threadsCollection(new ThreadsInsightsProvider(options), job.authority.platform_user_id, closedDays(job)[0]);
+  return job.platform === "facebook" ? facebookCollection(new OwnedFacebookProvider(options), job.authority.platform_user_id)
+    : threadsCollection(new OwnedThreadsProvider(options), job.authority.platform_user_id, closedDays(job)[0]);
 }
 
 async function inventory(input: DrainInput, job: AnalyticsClaim, provider: CollectionProvider): Promise<AnalyticsWorkerState> {
@@ -67,6 +91,16 @@ async function inventory(input: DrainInput, job: AnalyticsClaim, provider: Colle
   return state;
 }
 
+/** Post metadata for a post capture, `{}` for any other kind, or null when the provider says the post is unavailable. */
+async function postMetadata(provider: CollectionProvider, capture: AnalyticsCapture): Promise<Partial<CollectionPost> | null> {
+  if (capture.kind !== "post") return {};
+  try { return await provider.post(capture.subject_id); }
+  catch (error) {
+    if (error instanceof CollectionPostUnavailable) return null;
+    throw error;
+  }
+}
+
 async function captureVisit(input: DrainInput, job: AnalyticsClaim, provider: CollectionProvider, state: AnalyticsWorkerState): Promise<boolean> {
   const plans = await capturePlan(job, state);
   const operations = new Map(state.operations.map((operation) => [operation.operation_key, operation]));
@@ -76,7 +110,10 @@ async function captureVisit(input: DrainInput, job: AnalyticsClaim, provider: Co
   for (const plan of pending.slice(0, 8)) {
     if (input.deadline.remainingMs < 20_000) break;
     const capture = await input.store.reserveCapture(job, plan.key, plan.request);
-    const post = capture.kind === "post" ? await provider.post(capture.subject_id) : {};
+    const post = await postMetadata(provider, capture);
+    // The reservation stays pending and rotates to the back of the queue; no stored capture can describe a post that is gone,
+    // so the job is reported incomplete and later posts still get their turn.
+    if (!post) continue;
     const reply = await provider.metrics(capture, plan.definitions);
     const metrics = reply.cells;
     const receivedAt = new Date().toISOString();

@@ -3,6 +3,7 @@ import type { MetaOAuthReceipt } from "./metaOAuthAttemptStore.ts";
 import {
   MetaPermissionReadFailure,
   auditPermissionOutcome,
+  permissionRpcSignal,
   postCommitTimeoutSignal,
   readPageLinkedPermissions,
   refreshCompanionInstagramPermissions,
@@ -227,4 +228,30 @@ Deno.test("postCommitTimeoutSignal clamps step timeout to the remaining post-com
 
   const activeSignal = postCommitTimeoutSignal(Date.now() + 5_000, 2_000);
   assertEquals(activeSignal.aborted, false);
+});
+
+Deno.test("permissionRpcSignal gives only the failed-state write an independent budget", () => {
+  const expired = Date.now() - 1;
+  const writeRpc = "write_instagram_account_capability";
+  const failedWrite = permissionRpcSignal(writeRpc, { p_payload: { permission_read_state: "failed" } }, expired);
+  assertEquals(failedWrite.aborted, false);
+
+  const grantWrite = permissionRpcSignal(writeRpc, { p_payload: { permission_read_state: "ok" } }, expired);
+  assertEquals(grantWrite.aborted, true);
+  const credentialRead = permissionRpcSignal("read_facebook_user_account_credential", { p_user_id: "owner" }, expired);
+  assertEquals(credentialRead.aborted, true);
+  // A failed-state payload only earns the independent budget on the capability write RPC.
+  const otherRpc = permissionRpcSignal("read_facebook_user_account_credential", { p_payload: { permission_read_state: "failed" } }, expired);
+  assertEquals(otherRpc.aborted, true);
+});
+
+Deno.test("permissionRpcSignal falls back to the shared deadline for a malformed or missing payload", () => {
+  const expired = Date.now() - 1;
+  const writeRpc = "write_instagram_account_capability";
+  const payloads: unknown[] = [undefined, null, "failed", 7, ["failed"], {}, { permission_read_state: 1 }];
+  for (const p_payload of payloads) {
+    assertEquals(permissionRpcSignal(writeRpc, { p_payload }, expired).aborted, true);
+  }
+  assertEquals(permissionRpcSignal(writeRpc, {}, expired).aborted, true);
+  assertEquals(permissionRpcSignal(writeRpc, { p_payload: {} }, Date.now() + 5_000).aborted, false);
 });

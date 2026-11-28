@@ -768,7 +768,7 @@ Deno.serve(async (req) => {
             receipt: committed.receipt,
             deadline: postCommitDeadline,
             // Only the failed-state write keeps its own budget; the other permission RPCs share the post-commit deadline.
-            rpc: async (name, args) => await supabase.rpc(name, args).abortSignal(permissionRpcSignal(name, postCommitDeadline)),
+            rpc: async (name, args) => await supabase.rpc(name, args).abortSignal(permissionRpcSignal(name, args, postCommitDeadline)),
           }),
         });
         const subscription = await assertWebhookSubscription({

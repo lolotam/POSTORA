@@ -38,13 +38,13 @@ function permissionFailure(reply: MetaAnalyticsFailure<PermissionFailure>): Perm
 /** Debugger and operational identity requests share one authority permit, never one token role. */
 export async function verifyAdmissionPermission(input: {
   platform: OwnedAnalyticsPlatform; credential: AdmissionCredential; app: AdmissionApp; signal: AbortSignal;
-  startedAt: number; beforeRequest: () => Promise<void>; fetch?: typeof fetch;
+  startedAt: number; beforeRequest: () => Promise<void>; afterResponse?: (status: number, headers: Headers) => Promise<void>; fetch?: typeof fetch;
 }): Promise<PermissionVerification> {
   const { platform, credential, app } = input;
   const options = { origin: platform === "facebook" ? "https://graph.facebook.com" as const : "https://graph.threads.net" as const,
     version: platform === "facebook" ? "v25.0" : "v1.0", signal: input.signal, startedAt: input.startedAt,
     budgetMs: 30_000, maxCalls: 1, fetch: input.fetch, beforeRequest: input.beforeRequest,
-    fallbackReason: "provider_error" as const, rateLimitedReason: "rate_limited" as const,
+    afterResponse: input.afterResponse, fallbackReason: "provider_error" as const, rateLimitedReason: "rate_limited" as const,
     failureMessage: "Owned analytics permission verification failed.",
     classifyFailure: (status: number, payload: unknown, headers: Headers) => {
       const hasError = typeof payload === "object" && payload !== null && Object.hasOwn(payload, "error");
@@ -53,7 +53,7 @@ export async function verifyAdmissionPermission(input: {
           ? metaAnalyticsFailure(status, "invalid_response", "provider_error" as PermissionFailure, "Permission response version mismatch.") : null;
       }
       const error = parseMetaError(status, payload);
-      const reason: PermissionFailure = status === 429 || [4,17,32,613].includes(error.code ?? -1) ? "rate_limited"
+      const reason: PermissionFailure = status === 429 || [4,17,32,613,80001,80002].includes(error.code ?? -1) ? "rate_limited"
         : isForeignAppToken(error.code, error.message, payload) ? "app_mismatch"
         : isPermanentMetaError(error) || error.code === 190 && !error.transient ? "reauth_required"
         : !error.transient && [10, 200].includes(error.code ?? -1) ? "permission_missing" : "provider_error";

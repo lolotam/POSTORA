@@ -19,6 +19,8 @@ const syncRequest = z.discriminatedUnion("action", [
 ]).refine((input) => input.action !== "retention" || input.dryRun || input.continuation === undefined,
   { message: "Continuation is only valid for retention dry runs" });
 type WorkCounts = DispatchCounts | DrainCounts | RetentionCounts;
+/** Work stops within 40 seconds; the terminal audit then has this independent cap. */
+export const OWNED_ANALYTICS_AUDIT_TIMEOUT_MS = 5_000;
 export type OwnedAnalyticsAudit = { event: "owned_analytics_request" | "owned_analytics_enqueue" | "owned_analytics_admission" | "owned_analytics_dispatch" | "owned_analytics_drain" | "owned_analytics_retention"; status: string; reason: string | null;
   platform: OwnedAnalyticsPlatform | "all" | null; accountId: string | null; dryRun?: boolean; retentionFloor?: string; counts?: WorkCounts; resume?: DispatchResult };
 export type OwnedAnalyticsSyncDeps = {
@@ -79,9 +81,10 @@ export function createOwnedAnalyticsSyncHandler(deps: OwnedAnalyticsSyncDeps): (
       const { counts, continuation, resume } = details ?? {};
       let auditStored = false;
       const event = { enqueue: "owned_analytics_enqueue", admit: "owned_analytics_admission", "enqueue-daily": "owned_analytics_dispatch", drain: "owned_analytics_drain", retention: "owned_analytics_retention" } as const;
-      // A disconnected caller must not erase the terminal refusal receipt.
-      // Work stops within 40 seconds; this independent audit has a 5-second cap.
-      const auditSignal = AbortSignal.timeout(5_000);
+      // A disconnected caller or an exhausted worker deadline must not erase the
+      // terminal receipt after a committed write. The audit owns a fresh signal that
+      // derives from neither, and the response never waits past its cap.
+      const auditSignal = AbortSignal.timeout(OWNED_ANALYTICS_AUDIT_TIMEOUT_MS);
       try { auditStored = await awaitWithAbort(() => deps.audit({ event: action ? event[action] : "owned_analytics_request",
         status, reason, platform, accountId, ...(dryRun === null ? {} : { dryRun }), ...(retentionFloor ? { retentionFloor } : {}), ...(counts ? { counts } : {}), ...(resume ? { resume } : {}) }, auditSignal), auditSignal); }
       catch { auditStored = false; }

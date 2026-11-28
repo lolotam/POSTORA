@@ -80,7 +80,15 @@ export async function dispatchOwnedAnalyticsDaily(input: DispatchInput): Promise
               ...(next.ticket.platform === "facebook" ? { ownerId: next.ticket.owner_id } : {}) });
           } catch (error) {
             if (error instanceof AdmissionProviderUnavailable) {
-              const failed = await input.store.recordAdmissionFailure(next.ticket, error.reason, crypto.randomUUID());
+              let failed: Awaited<ReturnType<OwnedAnalyticsStore["recordAdmissionFailure"]>>;
+              try { failed = await input.store.recordAdmissionFailure(next.ticket, error.reason, crypto.randomUUID()); } catch (recordError) {
+                // The ticket can change during the provider call (commit inside the failure RPC raises MAH04); that stays local to this platform.
+                if (isTargetRefusal(recordError) && recordError.sqlstate === "MAH04") {
+                  partialReason ??= "dispatch_changed";
+                  break;
+                }
+                throw recordError;
+              }
               if (failed.state === "advanced") {
                 counts[failed.outcome]++;
                 refusedEarlier ||= failed.refused_count > 0;

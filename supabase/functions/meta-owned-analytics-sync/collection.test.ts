@@ -1,6 +1,6 @@
 import { assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { FacebookInsightsProvider } from "../facebook-page-insights/provider.ts";
-import { createOwnedAnalyticsSyncHandler, type OwnedAnalyticsAudit } from "./handler.ts";
+import { createOwnedAnalyticsSyncHandler, OWNED_ANALYTICS_AUDIT_TIMEOUT_MS, type OwnedAnalyticsAudit } from "./handler.ts";
 import type { MetricValue } from "../_shared/analyticsContract.ts";
 import { ThreadsInsightsProvider } from "../threads-insights/provider.ts";
 import { threadsCollection } from "./threadsCollection.ts";
@@ -282,5 +282,50 @@ Deno.test("pre-parse method, auth, and body refusals audit as owned_analytics_re
   }
 });
 
+/** A retention write commits, then the caller disconnects before the handler can read the receipt. */
+function abortedAfterWriteHandler(audit: (event: OwnedAnalyticsAudit, signal: AbortSignal) => PromiseLike<boolean>) {
+  const caller = new AbortController();
+  const handler = createOwnedAnalyticsSyncHandler({ authorize: () => ({ ok: true }), app: () => null, audit,
+    rpc: (name) => {
+      if (name === "list_meta_analytics_retention_targets") {
+        return Promise.resolve({ error: null, data: { state: "enabled", targets: [{ account_id: "c1000000-0000-4000-8000-000000000001", last_visited_at: null }] } });
+      }
+      caller.abort();
+      return Promise.resolve({ error: null, data: { deleted: 1, visible_deleted: 1, skipped: false, dry_run: false, report_revision: 1, floor: "2025-01-01T00:00:00.000Z" } });
+    } });
+  const request = new Request("https://owned-analytics.invalid", { method: "POST", signal: caller.signal,
+    body: JSON.stringify({ action: "retention", platform: "threads", dryRun: false }) });
+  return { caller, run: () => handler(request) };
+}
 
+Deno.test("a caller abort after a committed write still attempts the audit once with its own live signal", async () => {
+  const audits: { event: OwnedAnalyticsAudit; callerAborted: boolean; auditAborted: boolean }[] = [];
+  let caller: AbortController | null = null;
+  const scenario = abortedAfterWriteHandler(async (event, signal) => {
+    audits.push({ event, callerAborted: caller!.signal.aborted, auditAborted: signal.aborted });
+    return true;
+  });
+  caller = scenario.caller;
+  const response = await scenario.run();
+  assertEquals(caller.signal.aborted, true);
+  assertEquals(audits.length, 1);
+  assertEquals(audits[0].event.event, "owned_analytics_retention");
+  assertEquals(audits[0].callerAborted, true);
+  assertEquals(audits[0].auditAborted, false);
+  assertEquals((await response.json()).auditStored, true);
+});
 
+Deno.test("an audit that outlives its bound fails closed instead of hanging the response", async () => {
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  AbortSignal.timeout = (ms: number) => realTimeout(ms === OWNED_ANALYTICS_AUDIT_TIMEOUT_MS ? 25 : ms);
+  try {
+    let attempts = 0;
+    const scenario = abortedAfterWriteHandler(() => { attempts++; return new Promise<boolean>(() => undefined); });
+    const response = await scenario.run();
+    const body = await response.json();
+    assertEquals(attempts, 1);
+    assertEquals(response.status, 503);
+    assertEquals(body.auditStored, false);
+    assertEquals(body.reason, "audit_unavailable");
+  } finally { AbortSignal.timeout = realTimeout; }
+});

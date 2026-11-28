@@ -82,6 +82,13 @@ BEGIN
     UNION ALL SELECT 1 FROM public.threads_analytics_collection_jobs WHERE social_account_id=ANY(v_ids) AND claim_token IS NOT NULL AND lease_until>clock_timestamp()) THEN
    RAISE EXCEPTION 'Refusing to reset Meta browser fixture while an analytics worker lease is active';
   END IF;
+  -- The fixed credential ids are checked before anything is deleted, so a foreign row at a fixture id is never removed.
+  PERFORM 1 FROM public.facebook_user_credentials WHERE id IN ('8e060000-0000-4000-8000-000000000001'::uuid,'8e060000-0000-4000-8000-000000000002'::uuid) ORDER BY id FOR UPDATE;
+  IF EXISTS(SELECT 1 FROM public.facebook_user_credentials c WHERE c.id IN ('8e060000-0000-4000-8000-000000000001'::uuid,'8e060000-0000-4000-8000-000000000002'::uuid)
+    AND NOT ((c.id='8e060000-0000-4000-8000-000000000001'::uuid AND c.user_id='${OWNER_RELEASE.ownerId}'::uuid AND c.provider_user_id='887001')
+     OR (c.id='8e060000-0000-4000-8000-000000000002'::uuid AND c.user_id='${OWNER_RELEASE.otherOwnerId}'::uuid AND c.provider_user_id='887002'))) THEN
+   RAISE EXCEPTION 'Refusing to reset a foreign Meta browser fixture credential';
+  END IF;
   DELETE FROM public.facebook_user_credential_bindings WHERE social_account_id=ANY(v_ids);
   DELETE FROM public.facebook_user_credential_connection_fences WHERE social_account_id=ANY(v_ids);
   -- A credential still bound to an account outside this fixture is not ours to remove.
