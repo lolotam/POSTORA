@@ -27,7 +27,7 @@ vi.mock("@/hooks/useWhatsAppSetupSummary", () => ({
 
 const mockSummaryData = {
   agent_config: 1,
-  connectors: 1,
+  connectors: 0,
   connector_links: 0,
   store_bindings: 1,
   knowledge_sources: 5,
@@ -42,11 +42,20 @@ const mockSummaryData = {
   automation_handlers: [],
 };
 
+function summaryResult(data: typeof mockSummaryData) {
+  return { data, isLoading: false } as unknown as ReturnType<typeof useWhatsAppSetupSummary>;
+}
+
 const sampleAccount = {
   id: "wa-acc-123",
   platform_username: "xsellpoint",
   platform_user_id: "96597950350",
 };
+
+const IN_USE_TEXT =
+  "This account can't be deleted while connectors or partner integrations use it. Remove its connectors first, or disconnect it on the WhatsApp page instead.";
+const NOT_ALLOWED_TEXT =
+  "Only the person who connected this account can delete it, and they need the admin role in the workspace. Ask the workspace owner to make you an admin.";
 
 function renderDialog(props: DeleteWhatsAppAccountDialogProps) {
   const client = new QueryClient({
@@ -102,6 +111,7 @@ describe("DeleteWhatsAppAccountDialog", () => {
   it("renders warning, account name, summary lines, and WhatsApp page link when account is set", () => {
     const onCancel = vi.fn();
     const onConfirm = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(summaryResult({ ...mockSummaryData, connectors: 1 }));
 
     renderDialog({
       account: sampleAccount,
@@ -148,9 +158,9 @@ describe("DeleteWhatsAppAccountDialog", () => {
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
-  it("shows 23503 error text and stays open when onConfirm rejects with code 23503", async () => {
+  it("shows the in-use text and stays open when onConfirm rejects with code blocked_by_records", async () => {
     const onCancel = vi.fn();
-    const onConfirm = vi.fn().mockRejectedValue({ code: "23503" });
+    const onConfirm = vi.fn().mockRejectedValue({ code: "blocked_by_records" });
 
     renderDialog({
       account: sampleAccount,
@@ -161,15 +171,61 @@ describe("DeleteWhatsAppAccountDialog", () => {
     const confirmBtn = screen.getByRole("button", { name: /delete account/i });
     fireEvent.click(confirmBtn);
 
-    expect(
-      await screen.findByText(
-        "This account can't be deleted while connectors or partner integrations use it. Disconnect it from the WhatsApp page instead.",
-      ),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(IN_USE_TEXT)).toBeInTheDocument();
 
     expect(
       screen.getByText(/This permanently deletes the account and its AI agent setup/i),
     ).toBeInTheDocument();
+  });
+
+  it.each(["requires_admin", "requires_connector"])(
+    "shows the not-allowed text and stays open when onConfirm rejects with code %s",
+    async (code) => {
+      const onConfirm = vi.fn().mockRejectedValue({ code });
+
+      renderDialog({
+        account: sampleAccount,
+        onCancel: vi.fn(),
+        onConfirm,
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: /delete account/i }));
+
+      expect(await screen.findByText(NOT_ALLOWED_TEXT)).toBeInTheDocument();
+      expect(
+        screen.getByText(/This permanently deletes the account and its AI agent setup/i),
+      ).toBeInTheDocument();
+    },
+  );
+
+  it("does not treat a raw 23503 as the in-use answer any more: only the server code counts", async () => {
+    const onConfirm = vi.fn().mockRejectedValue({ code: "23503" });
+
+    renderDialog({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /delete account/i }));
+
+    expect(await screen.findByText("The account could not be deleted. Try again.")).toBeInTheDocument();
+  });
+
+  it("says the account is in use and does not call onConfirm while a connector is still bound to it", () => {
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(summaryResult({ ...mockSummaryData, connectors: 1 }));
+    const onConfirm = vi.fn().mockResolvedValue(undefined);
+
+    renderDialog({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /delete account/i }));
+
+    expect(screen.getByText(IN_USE_TEXT)).toBeInTheDocument();
+    expect(onConfirm).not.toHaveBeenCalled();
   });
 
   it("shows generic error text and stays open when onConfirm rejects with another error", async () => {

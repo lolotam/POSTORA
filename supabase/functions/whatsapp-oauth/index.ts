@@ -2,6 +2,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { handleRestrictedCorsOptions, restrictedJsonResponse, restrictedErrorResponse } from "../_shared/cors.ts";
 import { createEvolutionApi } from "../_shared/evolutionApi.ts";
 import { disconnectWhatsAppAccount, reconnectWhatsAppAccount, type WhatsAppDisconnectAdmin } from "../_shared/whatsappDisconnect.ts";
+import { deleteDisconnectedWhatsAppAccount, type WhatsAppDeleteAdmin } from "../_shared/whatsappDeleteDisconnected.ts";
 import { requireWhatsAppWorkspaceAccess, roleAtLeast, WhatsAppAccessError, type WhatsAppWorkspaceAccessClient, type WorkspaceRole } from "../_shared/whatsappWorkspaceAccess.ts";
 
 const GRAPH_API = "https://graph.facebook.com/v22.0";
@@ -29,6 +30,12 @@ interface ReconnectBody {
 interface RequestSyncBody {
   action: "request_sync";
   social_account_id: string;
+}
+
+interface DeleteDisconnectedBody {
+  action: "delete_disconnected";
+  social_account_id: string;
+  allow_active?: boolean;
 }
 
 type SmbSyncType = "smb_app_state_sync" | "history";
@@ -97,7 +104,7 @@ Deno.serve(async (req) => {
 
     const admin = createClient(supabaseUrl, serviceRoleKey);
     const whatsappAccessClient = admin as unknown as WhatsAppWorkspaceAccessClient;
-    const body = (await req.json()) as ExchangeBody | DisconnectBody | ReconnectBody | RequestSyncBody;
+    const body = (await req.json()) as ExchangeBody | DisconnectBody | ReconnectBody | RequestSyncBody | DeleteDisconnectedBody;
 
     async function requireWorkspaceAdmin(workspaceId: string): Promise<void> {
       const { data: member, error } = await admin
@@ -185,6 +192,26 @@ Deno.serve(async (req) => {
       );
 
       return restrictedJsonResponse(req, { success: true, teardown });
+    }
+
+    // ============ DELETE_DISCONNECTED (permanent) ============
+    // Only the user who connected the number may delete it, and only while they hold
+    // workspace role admin or above. The browser does not delete the row itself: this is
+    // where the rule is checked and where the deletion is recorded.
+    if (body.action === "delete_disconnected") {
+      const result = await deleteDisconnectedWhatsAppAccount(
+        { userId, socialAccountId: body.social_account_id, allowActive: body.allow_active },
+        { accessClient: whatsappAccessClient, admin: admin as unknown as WhatsAppDeleteAdmin },
+      );
+      if (result.status === 200) {
+        console.log("[whatsapp-oauth] account deleted", {
+          event: "whatsapp_account_deleted",
+          user_id: userId,
+          account_id: result.deleted.accountId,
+          workspace_id: result.deleted.workspaceId,
+        });
+      }
+      return restrictedJsonResponse(req, result.body, result.status);
     }
 
     // ============ REQUEST_SYNC (coexistence chat history + contacts) ============

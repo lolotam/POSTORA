@@ -13,6 +13,11 @@ import {
 } from "@/components/ui/alert-dialog";
 import { AccountSetupSummaryList } from "@/components/messaging/AccountSetupSummaryList";
 import { useWhatsAppSetupSummary } from "@/hooks/useWhatsAppSetupSummary";
+import {
+  DELETE_BLOCKED_BY_RECORDS,
+  DELETE_REQUIRES_ADMIN,
+  DELETE_REQUIRES_CONNECTOR,
+} from "@/lib/whatsappAccountDelete";
 
 // Structural minimum the dialog needs: the WhatsApp setup page and the Profiles
 // account rows both satisfy it, so the dialog never depends on the full row type.
@@ -26,15 +31,21 @@ export interface DeleteWhatsAppAccountDialogProps {
   onConfirm: (accountId: string) => Promise<void>;
 }
 
+const ACCOUNT_IN_USE = {
+  key: "deleteWhatsApp.inUse",
+  message: "This account can't be deleted while connectors or partner integrations use it. Remove its connectors first, or disconnect it on the WhatsApp page instead.",
+};
+
 // One place decides what a refused delete means: the key is what the dialog translates,
-// the message is the English fallback both callers share. 23503 = foreign key violation:
-// connectors or partner integrations still reference the account, so the server refused
-// the delete rather than orphaning them.
+// the message is the English fallback. The codes are the stable values whatsapp-oauth
+// answers with (see src/lib/whatsappAccountDelete.ts).
 export function deleteAccountError(error: unknown): { key: string; message: string } {
-  if ((error as { code?: string } | null)?.code === "23503") {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === DELETE_BLOCKED_BY_RECORDS) return ACCOUNT_IN_USE;
+  if (code === DELETE_REQUIRES_ADMIN || code === DELETE_REQUIRES_CONNECTOR) {
     return {
-      key: "deleteWhatsApp.inUse",
-      message: "This account can't be deleted while connectors or partner integrations use it. Disconnect it from the WhatsApp page instead.",
+      key: "deleteWhatsApp.notAllowed",
+      message: "Only the person who connected this account can delete it, and they need the admin role in the workspace. Ask the workspace owner to make you an admin.",
     };
   }
   return { key: "deleteWhatsApp.failed", message: "The account could not be deleted. Try again." };
@@ -63,6 +74,13 @@ export function DeleteWhatsAppAccountDialog({
 
   const handleConfirm = async () => {
     setErrorText(null);
+    // A connector still bound to this account makes the server refuse the delete. Saying so
+    // now avoids logging a Direct QR device out for a delete that cannot finish. UX only:
+    // the server decides.
+    if ((summary.data?.connectors ?? 0) > 0) {
+      setErrorText(t(ACCOUNT_IN_USE.key, ACCOUNT_IN_USE.message));
+      return;
+    }
     setDeleting(true);
     try {
       await onConfirm(account.id);

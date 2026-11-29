@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "./useAuth";
 import { Platform } from "@/lib/types";
+import { requestWhatsAppAccountDelete } from "@/lib/whatsappAccountDelete";
 
 export interface SocialProfile {
   id: string;
@@ -194,6 +195,31 @@ async function readInvokeErrorMessage(
   return fallback;
 }
 
+// WhatsApp rows are never deleted from the browser: whatsapp-oauth checks that the caller
+// connected the number and is a workspace admin, then deletes it. The account's connectors
+// are not removed first. If one still points at the account the server answers
+// blocked_by_records and nothing is lost; deleting them up front would be unrecoverable
+// whenever the account delete is then refused.
+async function deleteWhatsAppAccount(accountId: string, connectionMode: string | null): Promise<void> {
+  if (connectionMode === "evolution_qr") {
+    // Fail closed for Evolution QR teardown so workspace authorization and local deactivation
+    // commit before the account row is removed; remote logout failures inside whatsapp-oauth
+    // still succeed with warnings.
+    const { data: disconnectData, error: revokeError } = await supabase.functions.invoke("whatsapp-oauth", {
+      body: { action: "disconnect", social_account_id: accountId },
+    });
+    if (revokeError || !disconnectData?.success) {
+      throw new Error(await readInvokeErrorMessage(
+        disconnectData,
+        revokeError,
+        "Failed to disconnect WhatsApp account. Please try again.",
+      ));
+    }
+  }
+  // The Profiles page lists live numbers, so the delete must be allowed to match an active row.
+  await requestWhatsAppAccountDelete(accountId, { allowActive: true });
+}
+
 export function useDisconnectAccountFromProfile() {
   const queryClient = useQueryClient();
 
@@ -205,6 +231,10 @@ export function useDisconnectAccountFromProfile() {
         .eq("id", accountId)
         .maybeSingle();
       if (lookupError) throw lookupError;
+      if (account?.platform === "whatsapp") {
+        await deleteWhatsAppAccount(accountId, account.connection_mode);
+        return;
+      }
       if (account?.platform === "tiktok") {
         // Withdraw Postora's TikTok authorization first, so reconnecting shows TikTok's permission screen.
         const { error: revokeError } = await supabase.functions.invoke("tiktok-oauth", { body: { action: "disconnect", social_account_id: accountId } });
@@ -228,21 +258,6 @@ export function useDisconnectAccountFromProfile() {
             disconnectData,
             revokeError,
             "Failed to disconnect YouTube account. Please try again.",
-          ));
-        }
-      }
-      if (account?.platform === "whatsapp" && account.connection_mode === "evolution_qr") {
-        // Fail closed for Evolution QR teardown so workspace authorization and local deactivation
-        // commit before the account row is removed; remote logout failures inside whatsapp-oauth
-        // still succeed with warnings.
-        const { data: disconnectData, error: revokeError } = await supabase.functions.invoke("whatsapp-oauth", {
-          body: { action: "disconnect", social_account_id: accountId },
-        });
-        if (revokeError || !disconnectData?.success) {
-          throw new Error(await readInvokeErrorMessage(
-            disconnectData,
-            revokeError,
-            "Failed to disconnect WhatsApp account. Please try again.",
           ));
         }
       }

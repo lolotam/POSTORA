@@ -347,6 +347,7 @@
     "deleteForeverHintMeta": "الرقم هيفضل مسجّل عند Meta، فممكن تحتاج تشيله من هناك قبل ما تضيفه لـ Postora تاني.",
     "deleteForeverHintQr": "لو WhatsApp على موبايلك لسه شايل Postora في الأجهزة المرتبطة، شيله من هناك بنفسك. Postora مش هيقدر يعمل ده بعد حذف الرقم.",
     "deleteForeverInFlight": "أي رسالة بتتبعت دلوقتي مش هتتلغي.",
+    "deleteForeverNotAllowed": "اللي يقدر يحذف الرقم ده هو اللي ربطه بس، ولازم يكون أدمن في مساحة العمل. اطلب من صاحب مساحة العمل يخليك أدمن.",
     "deleteForeverRemoved": "هيتشال من Postora مع كل محادثاته ورسايله وإعداداته. مفيش رجوع.",
     "directQr": "وضع Direct QR",
     "directQrDesc": "اربط رقم WhatsApp موجود بمسح كود QR. الجلسة تفضل على موبايلك وعلى Postora.",

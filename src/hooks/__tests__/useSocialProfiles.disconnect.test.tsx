@@ -27,6 +27,15 @@ const createWrapper = () => {
   );
 };
 
+function refusal(status: number, code: string) {
+  return {
+    data: null,
+    error: Object.assign(new Error("Edge Function returned a non-2xx status code"), {
+      context: new Response(JSON.stringify({ error: "refused", code }), { status }),
+    }),
+  };
+}
+
 describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & account-scoped connectors)", () => {
   const invoke = supabase.functions.invoke as unknown as Mock;
   const from = supabase.from as unknown as Mock;
@@ -64,11 +73,37 @@ describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & 
     });
   };
 
+  const actionsInvoked = () => invoke.mock.calls.map(([, options]) => options.body.action);
+
+  const expectNoDirectDeletes = () => {
+    expect(toolsDeleteEq).not.toHaveBeenCalled();
+    expect(accountDeleteEq).not.toHaveBeenCalled();
+  };
+
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it("calls whatsapp-oauth disconnect before deleting ai_agent_tools and social_accounts for an Evolution QR WhatsApp account", async () => {
+  it.each(["cloud_api", "coexistence"])(
+    "deletes a %s WhatsApp account through whatsapp-oauth once, allowing an active row, with no direct delete",
+    async (connectionMode) => {
+      mockTables({ platform: "whatsapp", connection_mode: connectionMode });
+      invoke.mockResolvedValue({ data: { success: true }, error: null });
+
+      const { result } = renderHook(() => useDisconnectAccountFromProfile(), {
+        wrapper: createWrapper(),
+      });
+      await result.current.mutateAsync("acc-wa-meta");
+
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(invoke).toHaveBeenCalledWith("whatsapp-oauth", {
+        body: { action: "delete_disconnected", social_account_id: "acc-wa-meta", allow_active: true },
+      });
+      expectNoDirectDeletes();
+    },
+  );
+
+  it("disconnects an Evolution QR WhatsApp account first, then deletes it through whatsapp-oauth, with no direct delete", async () => {
     mockTables({ platform: "whatsapp", connection_mode: "evolution_qr" });
     invoke.mockResolvedValue({ data: { success: true }, error: null });
 
@@ -77,17 +112,16 @@ describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & 
     });
     await result.current.mutateAsync("acc-wa-1");
 
-    expect(invoke).toHaveBeenCalledWith("whatsapp-oauth", {
-      body: { action: "disconnect", social_account_id: "acc-wa-1" },
-    });
-    expect(toolsDeleteEq).toHaveBeenCalledWith("social_account_id", "acc-wa-1");
-    expect(accountDeleteEq).toHaveBeenCalledWith("id", "acc-wa-1");
-    expect(invoke.mock.invocationCallOrder[0]).toBeLessThan(
-      toolsDeleteEq.mock.invocationCallOrder[0],
-    );
-    expect(toolsDeleteEq.mock.invocationCallOrder[0]).toBeLessThan(
-      accountDeleteEq.mock.invocationCallOrder[0],
-    );
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke.mock.calls[0]).toEqual([
+      "whatsapp-oauth",
+      { body: { action: "disconnect", social_account_id: "acc-wa-1" } },
+    ]);
+    expect(invoke.mock.calls[1]).toEqual([
+      "whatsapp-oauth",
+      { body: { action: "delete_disconnected", social_account_id: "acc-wa-1", allow_active: true } },
+    ]);
+    expectNoDirectDeletes();
   });
 
   it("aborts deletion when whatsapp-oauth disconnect fails for an Evolution QR account", async () => {
@@ -99,24 +133,49 @@ describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & 
     });
     await expect(result.current.mutateAsync("acc-wa-2")).rejects.toThrow("Not authorized to disconnect");
 
-    expect(invoke).toHaveBeenCalledWith("whatsapp-oauth", {
-      body: { action: "disconnect", social_account_id: "acc-wa-2" },
-    });
-    expect(toolsDeleteEq).not.toHaveBeenCalled();
-    expect(accountDeleteEq).not.toHaveBeenCalled();
+    expect(actionsInvoked()).toEqual(["disconnect"]);
+    expectNoDirectDeletes();
   });
 
-  it("does not call whatsapp-oauth disconnect for Meta-hosted WhatsApp accounts so sibling WABA numbers stay subscribed", async () => {
-    mockTables({ platform: "whatsapp", connection_mode: "coexistence" });
+  it("surfaces blocked_by_records as the error code and removes no connector", async () => {
+    mockTables({ platform: "whatsapp", connection_mode: "cloud_api" });
+    invoke.mockResolvedValue(refusal(409, "blocked_by_records"));
 
     const { result } = renderHook(() => useDisconnectAccountFromProfile(), {
       wrapper: createWrapper(),
     });
-    await result.current.mutateAsync("acc-wa-meta");
+    await expect(result.current.mutateAsync("acc-wa-3")).rejects.toMatchObject({ code: "blocked_by_records" });
 
-    expect(invoke).not.toHaveBeenCalled();
-    expect(toolsDeleteEq).toHaveBeenCalledWith("social_account_id", "acc-wa-meta");
-    expect(accountDeleteEq).toHaveBeenCalledWith("id", "acc-wa-meta");
+    expectNoDirectDeletes();
+  });
+
+  it("surfaces requires_admin as the error code", async () => {
+    mockTables({ platform: "whatsapp", connection_mode: "cloud_api" });
+    invoke.mockResolvedValue(refusal(403, "requires_admin"));
+
+    const { result } = renderHook(() => useDisconnectAccountFromProfile(), {
+      wrapper: createWrapper(),
+    });
+    await expect(result.current.mutateAsync("acc-wa-4")).rejects.toMatchObject({ code: "requires_admin" });
+
+    expectNoDirectDeletes();
+  });
+
+  it("still removes connectors first and then the row directly for a non-WhatsApp platform", async () => {
+    mockTables({ platform: "facebook" });
+    invoke.mockResolvedValue({ data: { success: true }, error: null });
+
+    const { result } = renderHook(() => useDisconnectAccountFromProfile(), {
+      wrapper: createWrapper(),
+    });
+    await result.current.mutateAsync("acc-fb-1");
+
+    expect(actionsInvoked()).not.toContain("delete_disconnected");
+    expect(toolsDeleteEq).toHaveBeenCalledWith("social_account_id", "acc-fb-1");
+    expect(accountDeleteEq).toHaveBeenCalledWith("id", "acc-fb-1");
+    expect(toolsDeleteEq.mock.invocationCallOrder[0]).toBeLessThan(
+      accountDeleteEq.mock.invocationCallOrder[0],
+    );
   });
 
   it("aborts and rejects without deleting social_accounts when ai_agent_tools deletion fails", async () => {
