@@ -91,6 +91,8 @@ interface DeleteBehavior {
   // can hit. A missing row means no remote session is tracked for the account.
   instance?: { instance_name: string } | null;
   instanceError?: unknown;
+  // Whether the account row is live when the Direct QR check reads it.
+  accountActive?: boolean;
 }
 
 function recordingAdmin({
@@ -98,6 +100,7 @@ function recordingAdmin({
   deleteRow,
   instance = null,
   instanceError = null,
+  accountActive = false,
 }: DeleteBehavior = {}) {
   const calls = {
     tables: [] as string[],
@@ -129,13 +132,18 @@ function recordingAdmin({
           return filter;
         },
         select(_columns: string) {
+          const isStatusRead = table === "social_accounts";
           const instanceQuery = {
             eq(column: string, value: unknown) {
-              calls.instanceFilters.push([column, value]);
+              if (!isStatusRead) calls.instanceFilters.push([column, value]);
               return instanceQuery;
             },
             maybeSingle() {
-              return Promise.resolve({ data: instance, error: instanceError });
+              return Promise.resolve(
+                isStatusRead
+                  ? { data: { is_active: accountActive }, error: null }
+                  : { data: instance, error: instanceError },
+              );
             },
           };
           return instanceQuery;
@@ -426,8 +434,23 @@ Deno.test("a Direct QR account whose logout is confirmed is deleted", async () =
   assertEquals(calls.deletes, 1);
   assertEquals(provider.calls.logouts, 1);
   // The pairing row is read for this account, and for no other.
-  assertEquals(calls.tables, ["whatsapp_evolution_instances", "social_accounts"]);
+  assertEquals(calls.tables, ["social_accounts", "whatsapp_evolution_instances", "social_accounts"]);
   assertEquals(calls.instanceFilters, [["social_account_id", ACCOUNT_ID]]);
+});
+
+Deno.test("a Direct QR account that is live again is refused before any logout", async () => {
+  const provider = evolutionFake({ state: "close" });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { instance: { instance_name: "postora_qr" }, accountActive: true },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 404);
+  assertEquals(codeOf(result), "not_deleted");
+  assertEquals(calls.deletes, 0);
+  assertEquals(provider.calls.logouts, 0);
 });
 
 Deno.test("a Direct QR account whose session is still open after the retry is refused and nothing is deleted", async () => {

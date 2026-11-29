@@ -2,6 +2,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { handleRestrictedCorsOptions, restrictedJsonResponse, restrictedErrorResponse } from "../_shared/cors.ts";
 import { createEvolutionApi } from "../_shared/evolutionApi.ts";
 import { disconnectWhatsAppAccount, reconnectWhatsAppAccount, type WhatsAppDisconnectAdmin } from "../_shared/whatsappDisconnect.ts";
+import { logToDatabase } from "../_shared/logging.ts";
 import { deleteDisconnectedWhatsAppAccount, type WhatsAppDeleteAdmin } from "../_shared/whatsappDeleteDisconnected.ts";
 import { requireWhatsAppWorkspaceAccess, roleAtLeast, WhatsAppAccessError, type WhatsAppWorkspaceAccessClient, type WorkspaceRole } from "../_shared/whatsappWorkspaceAccess.ts";
 
@@ -231,6 +232,16 @@ Deno.serve(async (req) => {
           user_id: userId,
           account_id: body.social_account_id,
           code: result.body.code,
+        });
+        // The console line is not where operators look: AdminLogs reads system_logs.
+        // Only the ids and the stable code are stored, never a token or account metadata.
+        await logToDatabase(admin, {
+          level: "warn",
+          category: "edge",
+          source: "whatsapp-oauth",
+          message: "WhatsApp account delete refused",
+          user_id: userId,
+          metadata: { event: "whatsapp_account_delete_refused", account_id: body.social_account_id, code: result.body.code },
         });
       }
       return restrictedJsonResponse(req, result.body, result.status);

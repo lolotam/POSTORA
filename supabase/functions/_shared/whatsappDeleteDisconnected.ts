@@ -264,6 +264,18 @@ export async function deleteDisconnectedWhatsAppAccount(
   // refused, so the row, its connectors and everything else that cascades with it stay
   // exactly as they were.
   if (connectionMode === "evolution_qr") {
+    // The delete filter only matches a disconnected row, but it runs after the logout.
+    // A number reconnected in another tab since this request was prepared is live, and a
+    // refused delete must not end its working session, so the row is checked first.
+    const { data: statusRow, error: statusError } = await deps.admin
+      .from("social_accounts")
+      .select("is_active")
+      .eq("id", socialAccountId)
+      .maybeSingle();
+    if (statusError) throw statusError;
+    if ((statusRow as { is_active?: unknown } | null)?.is_active !== false) {
+      return refusal(404, "not_deleted", "WhatsApp account is not disconnected or no longer exists");
+    }
     const sessionClosed = await confirmEvolutionSessionLoggedOut(socialAccountId, deps);
     if (!sessionClosed) {
       return refusal(
