@@ -23,8 +23,8 @@ All facts below were read from `origin/main` at `369cd43c`. `supabase/tests/base
 | `authenticated` holds `GRANT ALL` on the table. No column-level grant exists. | baseline line 22988 |
 | No policy is `FOR ALL`, and none is `RESTRICTIVE`. RLS is enabled, not forced. | baseline lines 17202 to 18563, migration `:88` |
 | No trigger checks who deletes a row or who changes `workspace_id` or `platform`. The existing `BEFORE DELETE` triggers only clean up scheduled messages and YouTube upload sessions. | `20261002090000_…sql:68`, `20261118120000_…sql:4227` |
-| WhatsApp rows always have a workspace: `CHECK (platform <> 'whatsapp' OR workspace_id IS NOT NULL)`, validated. | `20260813120000_partner_api_foundation.sql:13` |
-| `public.workspace_role(p_workspace_id, p_user_id default auth.uid())` returns the caller's role. It is `SECURITY DEFINER` and already used by about twenty policies as `workspace_role(workspace_id) in ('owner','admin')`. | `20260726000001_…sql:461`, `:916` onward |
+| WhatsApp rows always have a workspace: `CHECK (platform <> 'whatsapp' OR workspace_id IS NOT NULL)`, validated in the same migration. | `20260813120000_partner_api_foundation.sql:13` and `:21`, baseline line 7790 |
+| `public.workspace_role(p_workspace_id, p_user_id default auth.uid())` returns the caller's role. It is `SECURITY DEFINER` and already used by about twenty policies as `workspace_role(workspace_id) in ('owner','admin')`. `authenticated` may execute it. | `20260726000001_…sql:461`, `:916` onward, `:1170` |
 
 ### 1.2 Every path that removes a WhatsApp row
 
@@ -61,7 +61,7 @@ A new edge action alone is bypassable through P1 (old tab), P2, P3, P4 and P5. *
 - It lets the row go when its workspace row or its user row no longer exists: that is a cascade from a parent delete that has its own authorisation (P8).
 - Otherwise it requires `workspace_role(OLD.workspace_id, auth.uid())` to be `owner` or `admin`.
 
-**D3. A `BEFORE UPDATE` guard closes P5.** A client role may not change `platform` or `workspace_id` on a row that is, or would become, a WhatsApp account. It uses the house pattern (`current_user NOT IN ('authenticated','anon')` passes), so `SECURITY DEFINER` functions and service-role code are unaffected. No browser code writes either column (checked: the only browser updates set `social_profile_id`, `is_active`, and the admin token-health fields).
+**D3. A `BEFORE UPDATE` guard closes P5.** A client role may not change `platform` or `workspace_id` on a row that is, or would become, a WhatsApp account. It uses the house pattern (`current_user NOT IN ('authenticated','anon')` passes), so `SECURITY DEFINER` functions and service-role code are unaffected. No browser code writes either column. Checked: the only browser updates of `social_accounts` set `social_profile_id` (`oauthUtils.ts:40`), `is_active` (`useSocialAccounts.tsx:91`, `TikTokAuth.tsx:108`), and `alerts_snoozed`, `needs_reauth`, `failure_count`, `last_refresh_error` (`AdminTokenHealth.tsx:203`, `:221`). There is no browser insert or upsert.
 
 **D4. The edge delete admits any workspace admin, not only the row's `user_id`.** This matches `disconnect` and `reconnect`. The UI lists only the signed-in user's own rows, so it does not widen what the UI offers, but the API does widen. Open question 3.
 
@@ -94,7 +94,9 @@ The active check is the delete's own `is_active = false` filter, so the answer a
 - `RESTRICTIVE` policy `USING (platform <> 'whatsapp')` and route everything through the edge: leaves P4 open, and during the deploy window an old tab on Profiles would delete connectors and then report a false success for admins too.
 - Database only, hook maps `42501`: smallest change and a real alternative. It gives no record of who deleted a number and no server-side step for items 2 and 3. Open question 1.
 
-**Known residual, not fixed here.** The update policy still lets the row owner set `is_active`, tokens and metadata directly, which goes around the admin check on `disconnect` and `reconnect`. It needs its own issue; the manager files it after the debate.
+**Known residuals, not fixed here.**
+- The update policy still lets the row owner set `is_active`, tokens and metadata directly, which goes around the admin check on `disconnect` and `reconnect`. It needs its own issue; the manager files it after the debate.
+- The delete trigger lets a row go when its user row is gone (D2). So when the connector's Postora account is deleted, the shared number they connected goes with it, whatever their role. No self-service account delete exists today (`auth.admin.deleteUser` is called only from `partner-api/platform/workspaces.ts` and `_shared/humanAgentOps.ts`, both service-side), so a user cannot trigger this alone. Re-homing a shared number before its connector is deleted is a separate design.
 
 ---
 
@@ -109,6 +111,7 @@ The active check is the delete's own `is_active = false` filter, so the answer a
 | `supabase/functions/_shared/whatsappDeleteDisconnected.ts` | new: the action's logic |
 | `supabase/functions/_shared/whatsappDeleteDisconnected.test.ts` | new: Deno tests |
 | `supabase/functions/whatsapp-oauth/index.ts` | body type, one action block that calls the module |
+| `.github/workflows/ci.yml` | one step that typechecks and runs the new Deno test (test registration only) |
 | `src/hooks/useDeleteDisconnectedWhatsApp.ts` | call the edge action, map codes |
 | `src/hooks/__tests__/useDeleteDisconnectedWhatsApp.test.tsx` | rewritten for `functions.invoke` |
 | `src/components/messaging/WhatsAppSetup.tsx` | one extra branch in `handleConfirmDelete` `onError` |
@@ -246,6 +249,8 @@ Notes for the implementer:
 
 Create `supabase/tests/whatsapp_delete_requires_admin.sql`. Copy the shape of `supabase/tests/whatsapp_account_continuity.sql`: one transaction, synthetic UUIDs and `@example.invalid` emails, labelled `ASSERT`s, expected refusals in nested `BEGIN … EXCEPTION WHEN insufficient_privilege` blocks that `RAISE … USING ERRCODE = 'assert_failure'` when the statement is wrongly accepted, `ROLLBACK`, and a last line `\echo '=== whatsapp_delete_requires_admin: ALL CHECKS PASSED ==='`.
 
+Every expected refusal must also check the message, because a missing table grant raises `42501` too and would pass for the wrong reason. Inside the handler: `ASSERT SQLERRM LIKE '%requires workspace role admin%', '<label> refused by the delete trigger';` for the delete cases, and `ASSERT SQLERRM LIKE '%may not change the platform or workspace%', '<label> refused by the scope guard';` for the update cases.
+
 `SET LOCAL ROLE` cannot run inside a `DO` block. Switch identity at top level, as that file does:
 
 ```sql
@@ -269,9 +274,11 @@ Cases, each with its own label:
 | U1 | B | `UPDATE … SET workspace_id = PB` on `wa_inactive` | `42501` |
 | U2 | B | `UPDATE … SET platform = 'facebook'` on `wa_inactive` | `42501` |
 | U3 | B | `UPDATE … SET social_profile_id = NULL` on `wa_in_profile` | allowed (the guard is narrow) |
+| U4 | `service_role` | `UPDATE … SET workspace_id = PB` on a WhatsApp row, then set it back | allowed (`exchange_signup` writes `workspace_id` on reconnect) |
 | D5 | A (`owner`) | delete `wa_a` | one row deleted |
 | D6 | B, after B's membership in W is removed as superuser | delete `wa_inactive` | `42501` |
 | D7 | `service_role` (`SET LOCAL ROLE service_role`, claims `role: service_role`) | delete `wa_active` | one row deleted |
+| D8 | B, after B's role in W is raised to `admin` as superuser (run before D6, on a WhatsApp row of B's kept for this case) | delete that row | one row deleted |
 | C1 | A (`owner`), claims of A | `DELETE FROM public.workspaces WHERE id = W` | succeeds, remaining WhatsApp rows of W are gone |
 | C2 | superuser with the claims of a non-admin `authenticated` user still set (models a definer self-delete) | `DELETE FROM auth.users WHERE id = <that user>` with a WhatsApp row of theirs in a workspace they do not administer | succeeds, the row is gone |
 | S1 | superuser | both triggers exist in `pg_trigger` for `public.social_accounts`, and `has_function_privilege('authenticated', 'public.social_accounts_whatsapp_delete_requires_admin()', 'EXECUTE')` is false | holds |
@@ -439,11 +446,25 @@ Create `supabase/functions/_shared/whatsappDeleteDisconnected.test.ts`, in the s
 8. Delete returns another error: the function rejects with that error (the entrypoint turns it into 500).
 9. `socialAccountId` is `undefined`, `""`, `42` or `"not-a-uuid"`: 400 `invalid_request`, and neither the access client nor the delete was touched.
 
-Run:
+Run, with typechecking on:
 
 ```sh
-deno test --no-config --no-lock --node-modules-dir=none supabase/functions/_shared/whatsappDeleteDisconnected.test.ts supabase/functions/_shared/whatsappWorkspaceAccess.test.ts
+deno check --node-modules-dir=none supabase/functions/_shared/whatsappDeleteDisconnected.ts
+deno test --node-modules-dir=none supabase/functions/_shared/whatsappDeleteDisconnected.test.ts supabase/functions/_shared/whatsappWorkspaceAccess.test.ts
 ```
+
+Register it in CI. The Deno job in `.github/workflows/ci.yml` lists test files one by one, so a new test file that is not listed never runs. Directly after the step named "Typecheck and test the WhatsApp disconnect alerts", add:
+
+```yaml
+      - name: Typecheck and test the WhatsApp permanent delete
+        run: |
+          set -euo pipefail
+          fn="supabase/functions"
+          deno check --node-modules-dir=none "${fn}/_shared/whatsappDeleteDisconnected.ts" "${fn}/_shared/whatsappWorkspaceAccess.ts"
+          deno test --node-modules-dir=none "${fn}/_shared/whatsappDeleteDisconnected.test.ts" "${fn}/_shared/whatsappWorkspaceAccess.test.ts"
+```
+
+`whatsappWorkspaceAccess.test.ts` exists but is in no CI step today; this step starts running it. If it fails on `main` as it stands, report that instead of editing it. This is the only CI edit: it registers a test and changes no job structure, cache or gate.
 
 ### Step 6. Hook
 
@@ -607,7 +628,8 @@ npm run test
 npm run lint
 npm run typecheck
 npm run build
-deno test --no-config --no-lock --node-modules-dir=none supabase/functions/_shared/whatsappDeleteDisconnected.test.ts supabase/functions/_shared/whatsappWorkspaceAccess.test.ts supabase/functions/_shared/whatsappDisconnect.test.ts
+deno check --node-modules-dir=none supabase/functions/_shared/whatsappDeleteDisconnected.ts
+deno test --node-modules-dir=none supabase/functions/_shared/whatsappDeleteDisconnected.test.ts supabase/functions/_shared/whatsappWorkspaceAccess.test.ts supabase/functions/_shared/whatsappDisconnect.test.ts
 bash scripts/db-harness.sh '<disposable database URL>'
 ```
 
@@ -637,7 +659,7 @@ Zero-dead-modules check to state in the PR body: `deleteDisconnectedWhatsAppAcco
 | --- | --- | --- |
 | The delete trigger fires inside cascades | A wrong rule would block deleting a workspace or a user | Parent-gone exemptions; C1 and C2 prove them. Failing either stops the work. |
 | `auth.role()` inside a cascade | The design assumes the JWT settings are readable there and `current_user` is not the browser role | D4 in the SQL suite proves the cascade is caught |
-| A definer RPC called with a user JWT deletes a WhatsApp row | It would now be judged by the caller's role | Checked: no SQL function deletes from `social_accounts` (only a one-off 2026-03 migration block). Recheck with `grep -rn -i "delete from public.social_accounts" supabase/migrations` before applying. |
+| A definer RPC called with a user JWT deletes a WhatsApp row | It would now be judged by the caller's role | Checked with single-line and split-line searches: no SQL function deletes from `social_accounts`; the only `DELETE FROM public.social_accounts` in the migrations is a one-off block in `20260318110457_…sql:53`. Deploy step 0 rechecks the live functions. |
 | Deleting a social profile now fails for a non-admin when it holds a shared WhatsApp number | New refusal on an existing feature | Intended (P4). Generic error only; mention in the PR body. |
 | Old tabs and the window between migration and deploy | The live frontend still deletes directly | Admins: unchanged. Non-admins: P1 shows the generic "Couldn't delete the number"; P2 on a Meta number deletes their connectors and then shows the dialog's generic failure. No false success. The window closes when the new frontend is live. |
 | New frontend live before the edge code | `delete_disconnected` answers 400 "Unknown action" | Hook shows the generic failure, nothing is deleted. Section 7 confirms the edge code first. |
@@ -651,10 +673,10 @@ Zero-dead-modules check to state in the PR body: `deleteDisconnectedWhatsAppAcco
 
 Waleed's card approval and the snapshot come **before** the merge. The migration is applied **before** the merge, because merging ships the edge code and the frontend.
 
-0. **Confirm the live schema (read-only).** On production, list the policies and triggers of `public.social_accounts` (`pg_policies`, `pg_trigger`), confirm `select count(*) from public.social_accounts where platform = 'whatsapp' and workspace_id is null` is `0`, and confirm no trigger with the two new names exists. Any difference from section 1.1 goes back to the manager before anything is applied.
+0. **Confirm the live schema (read-only).** On production, list the policies and triggers of `public.social_accounts` (`pg_policies`, `pg_trigger`), confirm no function body in `pg_proc` deletes from `social_accounts`, confirm `select count(*) from public.social_accounts where platform = 'whatsapp' and workspace_id is null` is `0`, and confirm no trigger with the two new names exists. Any difference from section 1.1 goes back to the manager before anything is applied.
 1. **Snapshot.** `pg_dump` of the production database, per the project's snapshot procedure. Keep the receipt (file name, size, checksum, time) for the merge report.
 2. **Apply the migration** as `supabase_admin` with `ON_ERROR_STOP=1`. It only creates functions and triggers and holds a short lock (`lock_timeout = '5s'`); if the lock times out, retry, do not raise the timeout.
-3. **Verify.** Both triggers present and enabled; as a throwaway check inside a transaction that is rolled back, an `authenticated` session of a non-admin cannot delete a WhatsApp row. Existing admin deletes still work from the live frontend.
+3. **Verify from the catalog only.** Both triggers present and enabled (`pg_trigger.tgenabled = 'O'`), both functions present with the expected `prosecdef`. Do not probe with a delete against a real number, not even inside a transaction that is rolled back; the harness suite is the behavioural proof.
 4. **Merge** after the card approval, with CI green on the exact head commit.
 5. **Edge code.** Do not assume it synced. Compare the SHA256 of `whatsapp-oauth/index.ts`, `_shared/whatsappDeleteDisconnected.ts` and `_shared/whatsappWorkspaceAccess.ts` in the functions volume with `git show origin/main:<path>`, as `docs/runbooks/deploy-edge-function.md` describes. If they do not match within a few minutes of the merge, deploy by that runbook (copy from a fetched ref, verify hashes, `docker compose up -d --no-deps functions`). Never `npx supabase functions deploy`.
 6. **Frontend** deploys through Dokploy on the push to `main`. Then smoke-test on production with the pilot user in the logged-in browser: delete a disposable disconnected number as a workspace admin (row gone, list refreshed, success toast), and confirm with a direct request that a non-admin gets 403 `requires_admin`.
@@ -670,6 +692,7 @@ Waleed's card approval and the snapshot come **before** the merge. The migration
 
 ## 9. Open questions for the debate round
 
+0. **Scope.** Item 1 as written covers one button. Closing it for real grew to every client delete of a WhatsApp row: the Profiles delete, the `social_profiles` cascade and a guard on `workspace_id`/`platform`. Accept that scope in one PR, or split it?
 1. **Edge action plus database guard, or database guard alone?** With the triggers in place the direct delete is already safe, and the hook could map `42501` to the non-admin message with no edge change. The edge action adds a deletion record, stable 403/404/409 codes, and the place items 2 and 3 of #527 will need. Is that worth the extra surface now?
 2. **Is a JWT-keyed `BEFORE DELETE` trigger the right mechanism, and does the guard on `workspace_id`/`platform` belong in this PR?** The trigger is the only thing that sees the `social_profiles` cascade, but it fires inside every cascade and relies on parent-gone exemptions. The alternative is a `RESTRICTIVE` policy plus a narrower fix for the profile cascade. Related: the owner update policy still allows `is_active` and token writes, which bypasses the admin check on disconnect and reconnect; fix here or in its own issue?
 3. **Who may delete?** The edge delete admits any workspace admin, including one who did not connect the number, while the row's connector now needs admin too. The Profiles delete and the profile delete change behaviour for non-admins as a result. Is "admin of the account's workspace" the whole rule, or should it be "the connector **and** admin"?
