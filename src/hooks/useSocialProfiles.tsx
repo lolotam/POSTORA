@@ -209,9 +209,10 @@ function invokeStatusCode(error: unknown): number | null {
 
 // WhatsApp rows are never deleted from the browser: whatsapp-oauth checks that the caller
 // connected the number and is a workspace admin, then deletes it. The account's connectors
-// are not removed first: the database cascades them with the account, so a refused delete
-// never leaves them orphaned, and deleting them up front would be unrecoverable whenever
-// the account delete is then refused.
+// are not removed first: ai_agent_tools.social_account_id is a single-column FK with
+// ON DELETE CASCADE (supabase/migrations/20260831130000_connector_scope_and_sharing.sql),
+// so the account delete cascades its connectors, and a refused delete therefore never
+// leaves them orphaned.
 async function deleteWhatsAppAccount(accountId: string, connectionMode: string | null): Promise<void> {
   if (connectionMode === "evolution_qr") {
     // Fail closed for Evolution QR teardown so workspace authorization and local deactivation
@@ -221,9 +222,12 @@ async function deleteWhatsAppAccount(accountId: string, connectionMode: string |
       body: { action: "disconnect", social_account_id: accountId },
     });
     if (revokeError || !disconnectData?.success) {
-      // The disconnect is admin-gated like the delete. A caller below admin is refused here
-      // first and the refusal carries no code, so it is mapped to the same answer the
-      // delete path gives.
+      // The disconnect needs workspace admin; the permanent delete needs admin AND the
+      // connector, so this is not the same gate as the delete. A caller below admin is
+      // refused here first and the refusal carries no code, so it is mapped to the same
+      // answer the delete path gives. A non-connector admin is refused by the delete
+      // itself; in the browser the confirm button is out of reach because the setup
+      // summary the dialog reads is owner-only.
       if (invokeStatusCode(revokeError) === 403) {
         throw new WhatsAppDeleteError(DELETE_REQUIRES_ADMIN);
       }
@@ -280,7 +284,12 @@ export function useDisconnectAccountFromProfile() {
         }
       }
 
-      // Remove account-scoped connectors first so ai_agent_tools_account_same_owner_platform does not block social_accounts deletion.
+      // The account-scoped connectors go first. The account delete would cascade them
+      // anyway: ai_agent_tools.social_account_id is a single-column FK with
+      // ON DELETE CASCADE (supabase/migrations/20260831130000_connector_scope_and_sharing.sql),
+      // so the composite owner+platform FK never blocks the delete. Removing them here
+      // only means the browser drops the rows it can see under its own RLS while the
+      // account still exists.
       const { error: toolsDeleteError } = await supabase
         .from("ai_agent_tools")
         .delete()

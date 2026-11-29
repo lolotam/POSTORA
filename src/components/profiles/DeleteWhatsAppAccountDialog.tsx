@@ -148,9 +148,12 @@ export function DeleteWhatsAppAccountDialog({
         {errorText && <p className="text-sm text-destructive">{errorText}</p>}
         <AlertDialogFooter>
           <AlertDialogCancel>{t("common:cancel", "Cancel")}</AlertDialogCancel>
+          {/* The button waits for the connector count: until the refetch lands the dialog
+              still shows the cached one, and nobody may confirm a delete against a count
+              that is already stale. */}
           <AlertDialogAction
             className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-            disabled={deleting || !summary.data}
+            disabled={deleting || !summary.data || summary.isFetching}
             onClick={(event) => {
               // Radix closes an AlertDialog on Action unless preventDefault is
               // called; the parent owns closing by clearing the account, and a

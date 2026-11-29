@@ -43,7 +43,12 @@ const mockSummaryData = {
 };
 
 function summaryResult(data: typeof mockSummaryData) {
-  return { data, isLoading: false, refetch: vi.fn() } as unknown as ReturnType<typeof useWhatsAppSetupSummary>;
+  return {
+    data,
+    isLoading: false,
+    isFetching: false,
+    refetch: vi.fn(),
+  } as unknown as ReturnType<typeof useWhatsAppSetupSummary>;
 }
 
 const sampleAccount = {
@@ -92,6 +97,7 @@ describe("DeleteWhatsAppAccountDialog", () => {
     vi.mocked(useWhatsAppSetupSummary).mockReturnValue({
       data: mockSummaryData,
       isLoading: false,
+      isFetching: false,
       refetch: vi.fn(),
     } as unknown as ReturnType<typeof useWhatsAppSetupSummary>);
   });
@@ -289,6 +295,47 @@ describe("DeleteWhatsAppAccountDialog", () => {
     vi.mocked(useWhatsAppSetupSummary).mockReturnValue({
       data: undefined,
       isLoading: true,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useWhatsAppSetupSummary>);
+
+    const onConfirm = vi.fn().mockResolvedValue(undefined);
+
+    renderDialog({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm,
+    });
+
+    const confirmBtn = screen.getByRole("button", { name: /delete account/i });
+    expect(confirmBtn).toBeDisabled();
+
+    fireEvent.click(confirmBtn);
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it("refetches the connector count exactly once when the dialog opens", () => {
+    const refetch = vi.fn();
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue({
+      data: mockSummaryData,
+      isLoading: false,
+      isFetching: false,
+      refetch,
+    } as unknown as ReturnType<typeof useWhatsAppSetupSummary>);
+
+    renderDialog({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm: vi.fn().mockResolvedValue(undefined),
+    });
+
+    expect(refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("disables the confirm button while the connector count is being refetched", () => {
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue({
+      data: mockSummaryData,
+      isLoading: false,
+      isFetching: true,
       refetch: vi.fn(),
     } as unknown as ReturnType<typeof useWhatsAppSetupSummary>);
 

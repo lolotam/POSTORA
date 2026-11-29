@@ -218,6 +218,42 @@ Deno.test("allowActive true never deletes an active evolution_qr row: the is_act
   assertEquals(calls.filters.at(-1), ["is_active", false]);
 });
 
+Deno.test("allowActive true deletes an inactive evolution_qr row: the is_active filter stays", async () => {
+  // The real Profiles path: a Direct QR number is disconnected first, which
+  // deactivates the row, and only then is it deleted.
+  const { promise, calls } = run(
+    { allowActive: true },
+    rowsFor("admin", accountRow({ connection_mode: "evolution_qr" })),
+  );
+  const result = await promise;
+  assertEquals(result.status, 200);
+  assertEquals(calls.filters.at(-1), ["is_active", false]);
+});
+
+Deno.test("allowActive true keeps the is_active filter for a row with no connection mode", async () => {
+  // An unknown mode proves nothing about the session behind an active row, so it
+  // unlocks nothing: only cloud_api and coexistence drop the filter.
+  const { promise, calls } = run(
+    { allowActive: true },
+    rowsFor("admin", accountRow({ connection_mode: null })),
+  );
+  const result = await promise;
+  assertEquals(result.status, 200);
+  assertEquals(calls.filters.at(-1), ["is_active", false]);
+});
+
+Deno.test("allowActive true never deletes an active row with no connection mode", async () => {
+  const { promise, calls } = run(
+    { allowActive: true },
+    rowsFor("admin", accountRow({ connection_mode: null })),
+    { data: [], error: null },
+  );
+  const result = await promise;
+  assertEquals(result.status, 404);
+  assertEquals(codeOf(result), "not_deleted");
+  assertEquals(calls.filters.at(-1), ["is_active", false]);
+});
+
 for (const allowActive of [false, undefined]) {
   Deno.test(`allowActive ${String(allowActive)} keeps the is_active = false filter`, async () => {
     const { promise, calls } = run({ allowActive }, rowsFor("admin"));

@@ -61,7 +61,9 @@ function refusal(
  * filter for the Profiles page, which lists live numbers; authorisation is the same.
  * A Direct QR (evolution_qr) row is never matched while it is active: the Profiles flow
  * disconnects it first, which deactivates it, so `allowActive` stays valid only for
- * cloud_api and coexistence.
+ * cloud_api and coexistence. A row whose connection mode is unknown (null) is treated
+ * like a Direct QR row, because an unknown mode proves nothing about the session behind
+ * an active row.
  *
  * The delete repeats every condition in its own filter (id, connector, platform,
  * workspace, and inactive unless allowed), so a row that changed after the access check
@@ -101,8 +103,11 @@ export async function deleteDisconnectedWhatsAppAccount(
   }
 
   // A Direct QR number is deleted only after it is disconnected: its session is logged out
-  // first, which deactivates the row. `allowActive` never unlocks a live QR session.
-  const matchesActiveRow = allowActive === true && connectionMode !== "evolution_qr";
+  // first, which deactivates the row. `allowActive` unlocks an active row only for the two
+  // modes the Profiles page lists as live numbers -- cloud_api and coexistence -- and for
+  // no other mode, including one that is not known at all.
+  const matchesActiveRow =
+    allowActive === true && (connectionMode === "cloud_api" || connectionMode === "coexistence");
 
   let filter = deps.admin
     .from("social_accounts")
