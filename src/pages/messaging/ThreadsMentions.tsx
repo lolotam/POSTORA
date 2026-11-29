@@ -101,8 +101,8 @@ export default function ThreadsMentions() {
   const { t } = useTranslation("inbox");
   const navigate = useNavigate();
   const { flags } = useFeatureFlags();
-  // The YouTube tile is flag-gated exactly as in the Comments Manager.
-  const platforms = PLATFORMS.filter((p) => p.id !== "youtube" || flags.youtubeComments);
+  // The YouTube tile links into the Comments Manager, so it needs that page open as well as its own flag.
+  const platforms = PLATFORMS.filter((p) => p.id !== "youtube" || (flags.youtubeComments && flags.commentManager));
   const { data: accounts = [], isLoading: accountsLoading } = useThreadsAccountOptions();
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
