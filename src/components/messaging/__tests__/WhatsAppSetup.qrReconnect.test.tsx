@@ -29,6 +29,7 @@ vi.mock("@/hooks/use-toast", () => ({ toast: toastSpy }));
 
 const invoke = vi.hoisted(() => vi.fn());
 const discardPendingQr = vi.hoisted(() => vi.fn());
+const metaReconnect = vi.hoisted(() => vi.fn());
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
     functions: { invoke },
@@ -55,16 +56,28 @@ vi.mock("@/hooks/useReconnectableQrAccounts", () => ({
   }),
 }));
 
+const mockMetaAccounts = vi.hoisted(() => ({ current: [] as ReconnectableWhatsAppAccount[] }));
 vi.mock("@/hooks/useReconnectableWhatsApp", () => ({
-  useReconnectableWhatsApp: () => ({ data: [], isLoading: false }),
+  useReconnectableWhatsApp: () => ({ data: mockMetaAccounts.current, isLoading: false }),
 }));
 
 vi.mock("@/hooks/useWhatsAppConnect", () => ({
   useWhatsAppConnect: () => ({ mutate: vi.fn(), isPending: false }),
   useWhatsAppDisconnect: () => ({ mutate: vi.fn(), isPending: false }),
-  useWhatsAppReconnect: () => ({ mutate: vi.fn(), isPending: false }),
+  useWhatsAppReconnect: () => ({ mutate: metaReconnect, isPending: false }),
   useWhatsAppRequestSync: () => ({ mutate: vi.fn(), isPending: false }),
   useDiscardPendingWhatsAppQr: () => ({ mutate: discardPendingQr, isPending: false }),
+}));
+
+const deleteMutate = vi.hoisted(() => vi.fn());
+const deleteState = vi.hoisted(() => ({ isPending: false, variables: undefined as string | undefined }));
+vi.mock("@/hooks/useDeleteDisconnectedWhatsApp", () => ({
+  DELETE_BLOCKED_BY_RECORDS: "blocked_by_records",
+  useDeleteDisconnectedWhatsApp: () => ({
+    mutate: deleteMutate,
+    isPending: deleteState.isPending,
+    variables: deleteState.variables,
+  }),
 }));
 
 vi.mock("@/hooks/useUserRole", () => ({
@@ -154,6 +167,7 @@ describe("WhatsAppSetup QR reconnect", () => {
     vi.clearAllMocks();
     scannerMounts.reset();
     mockQrAccounts.current = [sampleQrAccount];
+    mockMetaAccounts.current = [];
     mockQrAccounts.isError = false;
     mockQrAccounts.refetch = vi.fn();
   });
@@ -378,6 +392,238 @@ describe("WhatsAppSetup QR reconnect", () => {
 
     // Scanner must be remounted for the second id (fresh mount counter == 1)
     expect(scannerMounts.counts["qr-acc-2"]).toBe(1);
+  });
+});
+
+describe("WhatsAppSetup previously connected icons and permanent delete", () => {
+  const qrAccount: ReconnectableWhatsAppAccount = {
+    id: "qr-acc-1",
+    platform_user_id: "96597950350",
+    platform_username: "Direct QR Support",
+    connection_mode: "evolution_qr",
+    updated_at: "2026-10-01T12:00:00Z",
+  };
+  const metaAccount: ReconnectableWhatsAppAccount = {
+    id: "meta-acc-1",
+    platform_user_id: "15551234567",
+    platform_username: "Meta Support",
+    connection_mode: "coexistence",
+    updated_at: "2026-10-02T12:00:00Z",
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    // clearAllMocks keeps implementations, so the failing-delete test below would leak into the next one.
+    deleteMutate.mockReset();
+    deleteState.isPending = false;
+    deleteState.variables = undefined;
+    mockQrAccounts.current = [qrAccount];
+    mockQrAccounts.isError = false;
+    mockMetaAccounts.current = [metaAccount];
+  });
+
+  it("shows a small reconnect icon and a delete icon on every row, with no labelled button", () => {
+    renderSetup();
+
+    const reconnectIcons = screen.getAllByRole("button", { name: "Reconnect" });
+    const deleteIcons = screen.getAllByRole("button", { name: "Delete permanently" });
+    expect(reconnectIcons).toHaveLength(2);
+    expect(deleteIcons).toHaveLength(2);
+    for (const icon of [...reconnectIcons, ...deleteIcons]) {
+      expect(icon).toHaveTextContent("");
+      expect(icon).toHaveAttribute("title");
+    }
+  });
+
+  it.each([
+    ["a Direct QR row", "Direct QR Support", "qr-acc-1"],
+    ["a Meta row", "Meta Support", "meta-acc-1"],
+  ])("asks before deleting %s and deletes it only after the owner confirms", (_label, name, accountId) => {
+    renderSetup();
+
+    const row = screen.getByText(name).closest("[data-testid='reconnectable-account']") as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "Delete permanently" }));
+
+    const dialog = screen.getByRole("alertdialog");
+    expect(within(dialog).getByText("Delete this number permanently?")).toBeInTheDocument();
+    expect(deleteMutate).not.toHaveBeenCalled();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete permanently" }));
+
+    expect(deleteMutate).toHaveBeenCalledTimes(1);
+    expect(deleteMutate.mock.calls[0][0]).toBe(accountId);
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  });
+
+  it("deletes nothing when the owner cancels the confirmation", () => {
+    renderSetup();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
+
+    expect(deleteMutate).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  });
+
+  it("still reconnects a Meta row from the icon", () => {
+    renderSetup();
+
+    const row = screen.getByText("Meta Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "Reconnect" }));
+
+    expect(metaReconnect).toHaveBeenCalledWith("meta-acc-1");
+  });
+
+  it("locks both icons of a Direct QR row while its reconnect is running, so a delete cannot cut it off", async () => {
+    invoke.mockReturnValue(new Promise(() => {}));
+    renderSetup();
+
+    const qrRow = screen.getByText("Direct QR Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    fireEvent.click(within(qrRow).getByRole("button", { name: "Reconnect" }));
+
+    await waitFor(() => expect(within(qrRow).getByRole("button", { name: "Delete permanently" })).toBeDisabled());
+    expect(within(qrRow).getByRole("button", { name: "Reconnect" })).toBeDisabled();
+  });
+
+  it("locks every delete icon while one delete is running, and only that row's reconnect", () => {
+    deleteState.isPending = true;
+    deleteState.variables = "qr-acc-1";
+    renderSetup();
+
+    for (const deleteIcon of screen.getAllByRole("button", { name: "Delete permanently" })) {
+      expect(deleteIcon).toBeDisabled();
+    }
+    const qrRow = screen.getByText("Direct QR Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const metaRow = screen.getByText("Meta Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    expect(within(qrRow).getByRole("button", { name: "Reconnect" })).toBeDisabled();
+    expect(within(metaRow).getByRole("button", { name: "Reconnect" })).toBeEnabled();
+  });
+
+  it.each([
+    ["Direct QR", "Direct QR Support", "Direct QR Support (96597950350)", /Linked devices/],
+    ["Meta", "Meta Support", "Meta Support (15551234567)", /registered with Meta/],
+  ])("warns a %s owner about what deleting leaves behind, and that a message being sent is not canceled", (_mode, name, fullLabel, hint) => {
+    renderSetup();
+
+    const row = screen.getByText(name).closest("[data-testid='reconnectable-account']") as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "Delete permanently" }));
+
+    const dialog = screen.getByRole("alertdialog");
+    expect(within(dialog).getByText(hint)).toBeInTheDocument();
+    expect(within(dialog).getByText("A message that is already being sent is not canceled.")).toBeInTheDocument();
+    expect(within(dialog).getByText(fullLabel)).toBeInTheDocument();
+  });
+
+  it("tells the owner a number with retained records cannot be deleted, instead of offering a retry", () => {
+    deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
+      options?.onError?.(new Error("blocked_by_records")));
+    renderSetup();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+
+    expect(toastSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "This number can't be deleted", variant: "destructive" }),
+    );
+  });
+
+  it("says in the success toast that a send already in progress is not canceled", () => {
+    deleteMutate.mockImplementation((_id: string, options?: { onSuccess?: () => void }) => options?.onSuccess?.());
+    renderSetup();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+
+    expect(toastSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "WhatsApp number deleted",
+        description: expect.stringContaining("already being sent is not canceled"),
+      }),
+    );
+  });
+
+  it("keeps a second Direct QR reconnect from starting while the first is running, and keeps the first row's delete locked", async () => {
+    mockQrAccounts.current = [qrAccount, { ...qrAccount, id: "qr-acc-2", platform_user_id: "96597950351" }];
+    mockMetaAccounts.current = [];
+    invoke.mockReturnValue(new Promise(() => {}));
+    renderSetup();
+
+    const [firstRow, secondRow] = screen.getAllByTestId("reconnectable-account");
+    fireEvent.click(within(firstRow).getByRole("button", { name: "Reconnect" }));
+
+    await waitFor(() => expect(within(secondRow).getByRole("button", { name: "Reconnect" })).toBeDisabled());
+    expect(within(firstRow).getByRole("button", { name: "Delete permanently" })).toBeDisabled();
+  });
+
+  it("shows the identifier as its own element, so a long name truncating cannot hide it", () => {
+    renderSetup();
+
+    const name = screen.getByText("Direct QR Support");
+    expect(name).toHaveClass("truncate");
+    const identifier = screen.getByText("(96597950350)");
+    expect(identifier).toHaveClass("shrink-0");
+    expect(identifier).not.toHaveClass("truncate");
+  });
+
+  it("shows a connection name that looks like markup literally in the confirmation", () => {
+    mockQrAccounts.current = [{ ...qrAccount, platform_username: "<b>Boss</b><!-- x -->" }];
+    mockMetaAccounts.current = [];
+    renderSetup();
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+
+    const dialog = screen.getByRole("alertdialog");
+    expect(within(dialog).getByText("<b>Boss</b><!-- x --> (96597950350)")).toBeInTheDocument();
+    expect(dialog.querySelector("b")).toBeNull();
+  });
+
+  it("puts focus on the always-present card title when the deleted row was the last one", async () => {
+    mockMetaAccounts.current = [];
+    const view = renderSetup();
+
+    const deleteIcon = screen.getByRole("button", { name: "Delete permanently" });
+    deleteIcon.focus();
+    fireEvent.click(deleteIcon);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+
+    mockQrAccounts.current = [];
+    view.rerender(
+      <QueryClientProvider client={currentQueryClient}>
+        <MemoryRouter>
+          <WhatsAppSetup connectedAccounts={[]} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.queryByText("Previously connected")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText("WhatsApp Business")).toHaveFocus());
+  });
+
+  it("returns keyboard focus to the delete icon when the owner cancels, and to the card title after a confirmed delete", async () => {
+    renderSetup();
+
+    const deleteIcon = screen.getAllByRole("button", { name: "Delete permanently" })[0];
+    deleteIcon.focus();
+    fireEvent.click(deleteIcon);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(deleteIcon).toHaveFocus());
+
+    fireEvent.click(deleteIcon);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+    await waitFor(() => expect(screen.getByText("WhatsApp Business")).toHaveFocus());
+  });
+
+  it("tells the owner when the delete fails", () => {
+    deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
+      options?.onError?.(new Error("db down")));
+    renderSetup();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+
+    expect(toastSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Couldn't delete the number", variant: "destructive" }),
+    );
   });
 });
 
