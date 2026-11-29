@@ -45,6 +45,7 @@ import { ThreadsAuthorAvatarProvider } from "@/components/messaging/threads/Thre
 import { supabase } from "@/integrations/supabase/client";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/useAuth";
+import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { formatDistanceToNow } from "date-fns";
 import { Icon3D, GradientRingCard, GradientDivider, Reveal } from "@/components/fx";
 import { PlatformIcon } from "@/components/PlatformIcon";
@@ -57,7 +58,7 @@ interface ThreadsAccountOption {
 }
 
 interface PlatformOption {
-  id: "facebook" | "instagram" | "threads";
+  id: "facebook" | "instagram" | "threads" | "youtube";
   label: string;
   /** When set, clicking this platform navigates to that path instead of loading inline content */
   externalPath?: string;
@@ -69,6 +70,8 @@ const PLATFORMS: PlatformOption[] = [
   { id: "facebook", label: "Facebook", externalPath: "/comments?platform=facebook" },
   { id: "instagram", label: "Instagram", externalPath: "/comments?platform=instagram" },
   { id: "threads", label: "Threads" },
+  // Same tile and same flag as the Comments Manager, so both pages show the same channel bar.
+  { id: "youtube", label: "YouTube", externalPath: "/comments?platform=youtube" },
 ];
 
 function useThreadsAccountOptions() {
@@ -97,6 +100,9 @@ function useThreadsAccountOptions() {
 export default function ThreadsMentions() {
   const { t } = useTranslation("inbox");
   const navigate = useNavigate();
+  const { flags } = useFeatureFlags();
+  // The YouTube tile links into the Comments Manager, so it needs that page open as well as its own flag.
+  const platforms = PLATFORMS.filter((p) => p.id !== "youtube" || (flags.youtubeComments && flags.commentManager));
   const { data: accounts = [], isLoading: accountsLoading } = useThreadsAccountOptions();
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -165,7 +171,7 @@ export default function ThreadsMentions() {
               role="tablist"
               aria-label={t("threads.channelsAria", "Mention Channels")}
             >
-              {PLATFORMS.map((p) => {
+              {platforms.map((p) => {
                 const isSelected = p.id === "threads";
                 return (
                   <button
