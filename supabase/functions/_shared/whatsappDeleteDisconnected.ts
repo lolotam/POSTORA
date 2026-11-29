@@ -114,7 +114,10 @@ async function readEvolutionSessionState(
 ): Promise<EvolutionSessionState> {
   try {
     const state = readEvolutionConnectionState(await evolution.connectionState(instanceName));
-    if (state === "close") return { kind: "logged_out" };
+    // "qrcode" is a pairing screen waiting for a scan: no phone is linked in it, so a
+    // number that never finished pairing stays deletable. "connecting" is not
+    // conclusive either way and stays unconfirmed.
+    if (state === "close" || state === "qrcode") return { kind: "logged_out" };
     return { kind: "still_live", reason: state === "open" ? "open" : "unknown_state" };
   } catch (error) {
     if (isMissingEvolutionInstance(error)) return { kind: "logged_out" };

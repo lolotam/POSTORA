@@ -448,6 +448,32 @@ Deno.test("a Direct QR account whose session is still open after the retry is re
   assertEquals(provider.calls.states, 2);
 });
 
+Deno.test("a Direct QR account waiting for its first QR scan is deleted: no phone is linked", async () => {
+  const provider = evolutionFake({ state: "qrcode" });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 200);
+  assertEquals(calls.deletes, 1);
+});
+
+Deno.test("a Direct QR account still connecting is refused: the state proves nothing", async () => {
+  const provider = evolutionFake({ state: "connecting" });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 409);
+  assertEquals(calls.deletes, 0);
+});
+
 Deno.test("a Direct QR account whose Evolution server cannot be reached is refused and nothing is deleted", async () => {
   const provider = evolutionFake({
     logoutError: new Error("Evolution unreachable"),
