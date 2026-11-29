@@ -14,6 +14,10 @@ const FOREIGN_KEY_VIOLATION = "23503";
 // The first logout attempt plus one retry. A session that is still linked after both
 // is not provably logged out, and the delete is refused rather than assumed safe.
 const EVOLUTION_LOGOUT_ATTEMPTS = 2;
+// Evolution answers a logout before its state endpoint settles, so the state is read a
+// short while after the logout rather than in the same instant.
+const EVOLUTION_SETTLE_MS = 600;
+const LOGGED_OUT_STATES = new Set(["close", "timeout", "unpaired", "logged_out", "qr", "qrcode"]);
 
 export type WhatsAppDeleteCode =
   | "invalid_request"
@@ -114,10 +118,11 @@ async function readEvolutionSessionState(
 ): Promise<EvolutionSessionState> {
   try {
     const state = readEvolutionConnectionState(await evolution.connectionState(instanceName));
-    // "qrcode" is a pairing screen waiting for a scan: no phone is linked in it, so a
-    // number that never finished pairing stays deletable. "connecting" is not
-    // conclusive either way and stays unconfirmed.
-    if (state === "close" || state === "qrcode") return { kind: "logged_out" };
+    // The states the disconnect watcher already treats as terminal (whatsapp-disconnect-watch/run.ts):
+    // none of them has a phone linked, and "qrcode" is a pairing screen waiting for a
+    // scan, so a number that never finished pairing stays deletable. "connecting" is
+    // transient and proves nothing, so it stays unconfirmed.
+    if (state !== null && LOGGED_OUT_STATES.has(state)) return { kind: "logged_out" };
     return { kind: "still_live", reason: state === "open" ? "open" : "unknown_state" };
   } catch (error) {
     if (isMissingEvolutionInstance(error)) return { kind: "logged_out" };
@@ -141,6 +146,7 @@ async function attemptEvolutionLogout(
     if (isMissingEvolutionInstance(error)) return "logged_out";
     console.warn(`[whatsapp-delete] account ${accountId}: the Evolution logout call failed`);
   }
+  await new Promise((resolve) => setTimeout(resolve, EVOLUTION_SETTLE_MS));
   const state = await readEvolutionSessionState(instanceName, evolution);
   if (state.kind === "logged_out") return "logged_out";
   console.warn(

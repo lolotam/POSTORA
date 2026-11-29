@@ -474,6 +474,21 @@ Deno.test("a Direct QR account still connecting is refused: the state proves not
   assertEquals(calls.deletes, 0);
 });
 
+Deno.test("a Direct QR account reporting a terminal state other than close is deleted", async () => {
+  for (const state of ["timeout", "unpaired", "logged_out", "qr"]) {
+    const provider = evolutionFake({ state });
+    const { promise, calls } = run(
+      { allowActive: true },
+      QR_ROWS(),
+      { instance: { instance_name: "postora_qr" } },
+      provider.evolution,
+    );
+    const result = await promise;
+    assertEquals(result.status, 200, state);
+    assertEquals(calls.deletes, 1, state);
+  }
+});
+
 Deno.test("a Direct QR account whose Evolution server cannot be reached is refused and nothing is deleted", async () => {
   const provider = evolutionFake({
     logoutError: new Error("Evolution unreachable"),
