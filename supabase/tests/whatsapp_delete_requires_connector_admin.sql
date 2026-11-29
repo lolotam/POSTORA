@@ -4,8 +4,8 @@
 --
 -- THE RULE. A signed-in user may delete a WhatsApp social_accounts row only when
 -- row.user_id is that user AND that user's role in row.workspace_id is owner or
--- admin. Service-role code and parent cascades from a deleted workspace or
--- deleted user are not judged by it.
+-- admin. Service-role code, the parent cascade from a deleted workspace, and
+-- user deletes, which carry no browser JWT, are not judged by it.
 --
 -- Two identity modes, because RLS hides what the trigger decides:
 --   mode R -- browser shaped. SET LOCAL ROLE authenticated plus JWT claims, so
@@ -41,6 +41,7 @@ DECLARE
   prof_b  uuid := 'f4f4f4f4-2001-4111-8111-bbbbbbbbbbbb';
   prof_b2 uuid := 'f4f4f4f4-2002-4111-8111-bbbbbbbbbbbb';
   prof_c  uuid := 'f4f4f4f4-2003-4111-8111-cccccccccccc';
+  prof_c2 uuid := 'f4f4f4f4-2004-4111-8111-cccccccccccc';
 
   wa_b_inactive uuid := 'f4f4f4f4-3001-4111-8111-bbbbbbbbbbbb';
   wa_b_active   uuid := 'f4f4f4f4-3002-4111-8111-bbbbbbbbbbbb';
@@ -52,7 +53,11 @@ DECLARE
   wa_b_scope    uuid := 'f4f4f4f4-3008-4111-8111-bbbbbbbbbbbb';
   wa_b_not_conn uuid := 'f4f4f4f4-3009-4111-8111-bbbbbbbbbbbb';
   wa_anon       uuid := 'f4f4f4f4-3020-4111-8111-bbbbbbbbbbbb';
+  wa_anon_s     uuid := 'f4f4f4f4-3012-4111-8111-bbbbbbbbbbbb';
   fb_b          uuid := 'f4f4f4f4-3010-4111-8111-bbbbbbbbbbbb';
+  fb_b_platform uuid := 'f4f4f4f4-3013-4111-8111-bbbbbbbbbbbb';
+  fb_b_other_ws uuid := 'f4f4f4f4-3014-4111-8111-bbbbbbbbbbbb';
+  wa_b_on_c     uuid := 'f4f4f4f4-3011-4111-8111-bbbbbbbbbbbb';
   wa_c          uuid := 'f4f4f4f4-3101-4111-8111-cccccccccccc';
   wa_c_profile  uuid := 'f4f4f4f4-3102-4111-8111-cccccccccccc';
   wa_c_s1       uuid := 'f4f4f4f4-3103-4111-8111-cccccccccccc';
@@ -92,7 +97,8 @@ BEGIN
   INSERT INTO public.social_profiles (id, user_id, name) VALUES
     (prof_b,  u_b, 'delete fixture one'),
     (prof_b2, u_b, 'delete fixture two'),
-    (prof_c,  u_c, 'delete fixture three');
+    (prof_c,  u_c, 'delete fixture three'),
+    (prof_c2, u_c, 'delete fixture four');
 
   -- Every case owns its own row, so no case consumes another case's data.
   INSERT INTO public.social_accounts
@@ -108,7 +114,11 @@ BEGIN
     (wa_b_scope,    u_b, 'whatsapp', '96500000308', '', ws_w, NULL,         false, 'cloud_api', '{}'),
     (wa_b_not_conn, u_b, 'whatsapp', '96500000309', '', ws_w, NULL,         false, 'cloud_api', '{}'),
     (wa_anon,       u_b, 'whatsapp', '96500000320', '', ws_w, NULL,         false, 'cloud_api', '{}'),
+    (wa_anon_s,     u_b, 'whatsapp', '96500000340', '', ws_w, NULL,         false, 'cloud_api', '{}'),
     (fb_b,          u_b, 'facebook', '96500000310', '', NULL, NULL,         true,  'cloud_api', '{}'),
+    (fb_b_platform, u_b, 'facebook', '96500000341', '', ws_w, NULL,         true,  'cloud_api', '{}'),
+    (fb_b_other_ws, u_b, 'facebook', '96500000342', '', NULL, NULL,         true,  'cloud_api', '{}'),
+    (wa_b_on_c,     u_b, 'whatsapp', '96500000343', '', ws_w, prof_c2,      false, 'cloud_api', '{}'),
     (wa_c,          u_c, 'whatsapp', '96500000311', '', ws_w, NULL,         false, 'cloud_api', '{}'),
     (wa_c_profile,  u_c, 'whatsapp', '96500000312', '', ws_w, prof_c,      false, 'cloud_api', '{}'),
     (wa_c_s1,       u_c, 'whatsapp', '96500000313', '', ws_w, NULL,         false, 'cloud_api', '{}'),
@@ -227,6 +237,28 @@ BEGIN
 END $$;
 
 -- ===========================================================================
+-- Mode S: superuser with the claims of an anonymous caller. RLS is bypassed,
+-- so the delete reaches the trigger even though an anonymous caller may not
+-- see the row. The rule is judged for 'anon' as well as for 'authenticated',
+-- and an anonymous caller carries no user id, so the delete is refused.
+-- ===========================================================================
+SELECT set_config('request.jwt.claims', json_build_object('role', 'anon')::text, true);
+
+DO $$
+BEGIN
+  -- A2: the anonymous caller is refused by the rule.
+  BEGIN
+    DELETE FROM public.social_accounts WHERE id = 'f4f4f4f4-3012-4111-8111-bbbbbbbbbbbb';
+    RAISE EXCEPTION 'A2 failed: an anonymous caller deleted a WhatsApp account' USING ERRCODE = 'assert_failure';
+  EXCEPTION WHEN insufficient_privilege THEN
+    ASSERT SQLSTATE = '42501', 'A2 refused with 42501';
+    ASSERT SQLERRM LIKE '%only by the user who connected it%', 'A2 refused by the delete trigger';
+  END;
+  ASSERT EXISTS (SELECT 1 FROM public.social_accounts WHERE id = 'f4f4f4f4-3012-4111-8111-bbbbbbbbbbbb'),
+    'A2 the account is still there';
+END $$;
+
+-- ===========================================================================
 -- Mode R: C is the connector and an admin in W.
 -- ===========================================================================
 RESET ROLE;
@@ -263,6 +295,41 @@ BEGIN
     'R12 the account is gone';
   ASSERT NOT EXISTS (SELECT 1 FROM public.ai_agent_tools WHERE id = 'f4f4f4f4-4101-4111-8111-cccccccccccc'),
     'R12 the connector went with the account';
+END $$;
+
+-- ===========================================================================
+-- Mode R: C deletes a profile that holds another member's WhatsApp number.
+-- social_profile_id is client-writable, so X can attach their own number to
+-- Y's profile. Y's profile delete then cascades to X's number, the rule sees
+-- a row that is not Y's, and it refuses.
+--
+-- PINNED, NOT FIXED: this is issue #529. The case stays until that issue
+-- lands. It documents what the rule does today, so the behaviour changing is
+-- noticed here rather than discovered in production.
+-- ===========================================================================
+DO $$
+BEGIN
+  -- P1: the profile delete is refused.
+  BEGIN
+    DELETE FROM public.social_profiles WHERE id = 'f4f4f4f4-2004-4111-8111-cccccccccccc';
+    RAISE EXCEPTION 'P1 failed: a profile delete took another member''s WhatsApp account with it' USING ERRCODE = 'assert_failure';
+  EXCEPTION WHEN insufficient_privilege THEN
+    ASSERT SQLSTATE = '42501', 'P1 refused with 42501';
+    ASSERT SQLERRM LIKE '%only by the user who connected it%', 'P1 refused by the delete trigger';
+  END;
+  ASSERT EXISTS (SELECT 1 FROM public.social_profiles WHERE id = 'f4f4f4f4-2004-4111-8111-cccccccccccc'),
+    'P1 the profile is still there';
+END $$;
+
+RESET ROLE;
+
+-- The account belongs to another member, so RLS hides it from C: the check
+-- that it is still there runs as superuser. Under RLS the SELECT would see
+-- no row and the assertion would fail whatever the cascade did.
+DO $$
+BEGIN
+  ASSERT EXISTS (SELECT 1 FROM public.social_accounts WHERE id = 'f4f4f4f4-3011-4111-8111-bbbbbbbbbbbb'),
+    'P1 the other member''s account is still there';
 END $$;
 
 -- ===========================================================================
@@ -387,6 +454,33 @@ BEGIN
   ASSERT v_rows = 1, 'U4 the platform_user_id was written';
   ASSERT (SELECT platform_user_id FROM public.social_accounts WHERE id = 'f4f4f4f4-3001-4111-8111-bbbbbbbbbbbb') = '96500009999',
     'U4 the platform_user_id changed';
+
+  -- U6: laundering into WhatsApp is refused. The guard reads the new platform
+  -- as well as the old one, so a facebook row cannot be turned into a
+  -- WhatsApp one either.
+  BEGIN
+    UPDATE public.social_accounts
+       SET platform = 'whatsapp'
+     WHERE id = 'f4f4f4f4-3013-4111-8111-bbbbbbbbbbbb';
+    RAISE EXCEPTION 'U6 failed: the platform of a facebook account was changed to whatsapp' USING ERRCODE = 'assert_failure';
+  EXCEPTION WHEN insufficient_privilege THEN
+    ASSERT SQLSTATE = '42501', 'U6 refused with 42501';
+    ASSERT SQLERRM LIKE '%may not change the platform or workspace%', 'U6 refused by the scope guard';
+  END;
+  ASSERT (SELECT platform FROM public.social_accounts WHERE id = 'f4f4f4f4-3013-4111-8111-bbbbbbbbbbbb') = 'facebook',
+    'U6 the platform is unchanged';
+
+  -- U7: the guard is about WhatsApp rows only. A facebook row may move
+  -- between workspaces: the rule does not key on it, so the guard leaves it
+  -- alone.
+  UPDATE public.social_accounts
+     SET workspace_id = 'f4f4f4f4-1002-4111-8111-bbbbbbbbbbbb'
+   WHERE id = 'f4f4f4f4-3014-4111-8111-bbbbbbbbbbbb';
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  ASSERT v_rows = 1, 'U7 the facebook account moved';
+  ASSERT (SELECT workspace_id FROM public.social_accounts WHERE id = 'f4f4f4f4-3014-4111-8111-bbbbbbbbbbbb')
+         = 'f4f4f4f4-1002-4111-8111-bbbbbbbbbbbb'::uuid,
+    'U7 the facebook account is in the workspace the caller chose';
 END $$;
 
 -- ===========================================================================
@@ -598,11 +692,18 @@ BEGIN
   DELETE FROM public.workspaces WHERE id = 'f4f4f4f4-1003-4111-8111-c22222222222';
   GET DIAGNOSTICS v_rows = ROW_COUNT;
   ASSERT v_rows = 1, 'C1 the workspace was deleted';
-  ASSERT NOT EXISTS (SELECT 1 FROM public.social_accounts WHERE id = 'f4f4f4f4-3401-4111-8111-b22222222222'),
-    'C1 the account went with the workspace';
 END $$;
 
 RESET ROLE;
+
+-- The account belongs to another member, so RLS hides it from A2: the check
+-- that it is gone runs as superuser. Under RLS the SELECT would see no row
+-- and the NOT EXISTS would hold whatever the cascade did.
+DO $$
+BEGIN
+  ASSERT NOT EXISTS (SELECT 1 FROM public.social_accounts WHERE id = 'f4f4f4f4-3401-4111-8111-b22222222222'),
+    'C1 the account went with the workspace';
+END $$;
 
 -- ===========================================================================
 -- No claims: the Auth service deletes the user, and the cascade must not be
@@ -661,6 +762,7 @@ RESET ROLE;
 DO $$
 DECLARE
   v_triggers integer;
+  v_owner_reads_workspaces boolean;
 BEGIN
   SELECT count(*) INTO v_triggers
     FROM pg_trigger trigger
@@ -689,7 +791,12 @@ BEGIN
            'public.social_accounts_whatsapp_scope_client_guard()', 'EXECUTE'),
     'K1 service_role cannot execute the scope guard function';
 
-  ASSERT EXISTS (
+  -- The migration's own precondition, with the migration's own query: the
+  -- apply refuses to install the trigger unless this holds, so a false here
+  -- means the apply would have aborted. The harness runs as a superuser, so
+  -- it holds here. One query, two claims: the fact the rule rests on, and
+  -- the fact the apply checks.
+  SELECT EXISTS (
     SELECT 1
       FROM pg_proc function
       JOIN pg_roles owner_role ON owner_role.rolname = pg_get_userbyid(function.proowner)
@@ -699,8 +806,13 @@ BEGIN
      WHERE function.oid = 'public.social_accounts_whatsapp_delete_requires_connector_admin()'::regprocedure
        AND (owner_role.rolsuper
             OR owner_role.rolbypassrls
-            OR (workspaces.relowner = owner_role.oid AND NOT workspaces.relforcerowsecurity))),
+            OR (workspaces.relowner = owner_role.oid AND NOT workspaces.relforcerowsecurity)))
+    INTO v_owner_reads_workspaces;
+
+  ASSERT v_owner_reads_workspaces,
     'K1 the delete trigger owner reads public.workspaces without RLS';
+  ASSERT v_owner_reads_workspaces,
+    'K1 the migration precondition holds: the apply would not have aborted';
 END $$;
 
 ROLLBACK;

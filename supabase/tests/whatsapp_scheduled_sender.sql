@@ -642,14 +642,6 @@ END $$;
 
 RESET ROLE;
 
--- The block below is a server-side delete, so it must carry no browser JWT.
--- The claims of the previous "as user A" block are transaction-scoped and
--- would otherwise still be set here, which makes this session look like a
--- signed-in browser user to every claim-driven guard (auth.role() reads
--- request.jwt.claims). A server-side delete never has them: the service role
--- carries role=service_role and the Auth service carries none at all.
-SELECT set_config('request.jwt.claims', '', true);
-
 -- Once the file is no longer deleting, the same URL schedules fine.
 UPDATE public.media_files
 SET retention_state = NULL
@@ -659,6 +651,14 @@ INSERT INTO public.whatsapp_scheduled_messages
   (user_id, social_account_id, recipient_phone, scheduled_at, media_url, media_type)
 VALUES ('a1a1a1a1-a1a1-41a1-81a1-a1a1a1a1a1a1', 'e1e1e1e1-e1e1-41e1-81e1-e1e1e1e1e1e1',
         '96555510076', now() + interval '1 day', 'https://cdn.example/protected.pdf', 'document');
+
+-- The block below is a server-side delete, so it must carry no browser JWT.
+-- The claims of the previous "as user A" block are transaction-scoped and
+-- would otherwise still be set here, which makes this session look like a
+-- signed-in browser user to every claim-driven guard (auth.role() reads
+-- request.jwt.claims). A server-side delete never has them: the service role
+-- carries role=service_role and the Auth service carries none at all.
+SELECT set_config('request.jwt.claims', '', true);
 
 -- S16: deleting an account removes resting rows and nulls an in-flight one.
 -- A client still cannot insert or update a row onto a NULL account.

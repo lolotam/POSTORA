@@ -3,9 +3,10 @@
 --
 -- THE RULE. A signed-in user may delete a WhatsApp social_accounts row only when
 -- row.user_id is that user AND that user's role in row.workspace_id is owner or
--- admin. Service-role code and parent cascades from a deleted workspace or
--- deleted user are not judged by it. whatsapp-oauth (action delete_disconnected)
--- applies the same rule and is the product path; this file is the boundary.
+-- admin. Service-role code, the parent cascade from a deleted workspace, and
+-- user deletes, which carry no browser JWT, are not judged by it.
+-- whatsapp-oauth (action delete_disconnected) applies the same rule and is the
+-- product path; this file is the boundary.
 --
 -- WHY TRIGGERS. "Users can delete own social accounts" lets the connector delete
 -- the row whatever their role has become, and so does a cascade from their own
@@ -32,6 +33,7 @@
 -- Apply as supabase_admin with ON_ERROR_STOP=1.
 -- Rollback (no data is changed by this migration):
 --   BEGIN;
+--   SET LOCAL lock_timeout = '5s';
 --   DROP TRIGGER IF EXISTS social_accounts_whatsapp_delete_requires_connector_admin ON public.social_accounts;
 --   DROP TRIGGER IF EXISTS social_accounts_whatsapp_scope_client_guard ON public.social_accounts;
 --   DROP FUNCTION IF EXISTS public.social_accounts_whatsapp_delete_requires_connector_admin();
@@ -55,8 +57,9 @@ BEGIN
 
   -- The JWT role, not current_user: a cascade from social_profiles runs as the
   -- owner of social_accounts, so current_user cannot show the browser that
-  -- started it. Service-role requests, cron, the Auth service (user deletion)
-  -- and psql carry no browser JWT and are not judged here.
+  -- started it. Service-role requests, cron, the Auth service and psql carry no
+  -- browser JWT and are not judged here. A user delete is not an exemption of
+  -- its own: it carries no browser JWT, so the rule is not applied to it.
   IF coalesce(auth.role(), '') NOT IN ('authenticated', 'anon') THEN
     RETURN OLD;
   END IF;
@@ -91,6 +94,41 @@ CREATE TRIGGER social_accounts_whatsapp_delete_requires_connector_admin
   BEFORE DELETE ON public.social_accounts
   FOR EACH ROW
   EXECUTE FUNCTION public.social_accounts_whatsapp_delete_requires_connector_admin();
+
+-- THE OWNER MUST READ public.workspaces WITHOUT RLS, or the trigger fails open.
+--
+-- The trigger's workspace test is a SELECT on public.workspaces. The workspaces
+-- SELECT policy is "to authenticated" only, so a function owner that is subject
+-- to RLS sees no row for a workspace it does not own: the test would answer
+-- "this workspace is gone" for every row, and the trigger would wave every
+-- delete through. The trigger is SECURITY DEFINER, so it reads as its owner.
+--
+-- So the apply refuses to install the trigger unless that owner is exempt from
+-- RLS on public.workspaces: a superuser, a role with BYPASSRLS, or the table
+-- owner itself with RLS not forced. An aborted apply is recoverable; a trigger
+-- that lets every delete through is not.
+--
+-- The same query is asserted by the suite (K1), so the harness proves the
+-- precondition rather than restating it.
+DO $owner_check$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+      FROM pg_proc function
+      JOIN pg_roles owner_role ON owner_role.rolname = pg_get_userbyid(function.proowner)
+      JOIN pg_class workspaces
+        ON workspaces.relname = 'workspaces'
+       AND workspaces.relnamespace = 'public'::regnamespace
+     WHERE function.oid = 'public.social_accounts_whatsapp_delete_requires_connector_admin()'::regprocedure
+       AND (owner_role.rolsuper
+            OR owner_role.rolbypassrls
+            OR (workspaces.relowner = owner_role.oid AND NOT workspaces.relforcerowsecurity))
+  ) THEN
+    RAISE EXCEPTION 'social_accounts: the delete trigger function must be owned by a role that reads public.workspaces without RLS (a superuser, a role with BYPASSRLS, or the owner of public.workspaces with RLS not forced). Refusing to install a trigger whose workspace test would fail open.'
+      USING ERRCODE = '42501';
+  END IF;
+END;
+$owner_check$;
 
 CREATE OR REPLACE FUNCTION public.social_accounts_whatsapp_scope_client_guard()
 RETURNS trigger
