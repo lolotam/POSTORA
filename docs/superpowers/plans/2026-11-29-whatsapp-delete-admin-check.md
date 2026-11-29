@@ -27,17 +27,18 @@ Every fact below was read from `origin/main` at `369cd43c` and cites a migration
 
 | Fact | Source |
 | --- | --- |
-| RLS is enabled. Six policies exist in the migrations: own-row `SELECT`, `INSERT`, `UPDATE`, `DELETE`, plus two more `SELECT` policies (accounts of public profiles; app admins see all rows). None is `FOR ALL`, none is `RESTRICTIVE`. | `20260101204652_…sql:88` and `:108` to `:122`, `20260101232253_…sql`, `20260109075731_…sql` |
+| RLS is enabled. Five policies remain after the migrations: own-row `SELECT`, `INSERT`, `UPDATE`, `DELETE`, plus `"Admins can view all social accounts"` (`SELECT`). A sixth, `"Anyone can view accounts of public profiles"`, was created and later dropped. None is `FOR ALL`, none is `RESTRICTIVE`. | `20260101204652_…sql:88` and `:108` to `:122`, `20260109075731_…sql`; created in `20260101232253_…sql`, dropped in `20260109055816_…sql:20` |
 | `"Users can delete own social accounts"`: `FOR DELETE USING (auth.uid() = user_id)`. No role, platform or workspace term. | `20260101204652_…sql:120` |
 | `"Users can update own social accounts"`: `FOR UPDATE USING (auth.uid() = user_id)`, no `WITH CHECK`. Postgres then applies the `USING` expression to the new row as well, so the row's connector cannot hand the row to another `user_id`. | `20260101204652_…sql:116` |
 | `user_id` references `auth.users(id) ON DELETE CASCADE`. | `20260101204652_…sql` (table definition) |
 | `social_profile_id` references `social_profiles(id) ON DELETE CASCADE`; `"Users can delete own social profiles"` is own-row. | `20260101224551_…sql:28`, `:39` |
 | `workspace_id` references `workspaces(id) ON DELETE CASCADE`. Deleting a workspace is owner-only by policy. | `20260726000001_…sql:115`, `:919` |
 | WhatsApp rows always carry a workspace: `CHECK (platform <> 'whatsapp' OR workspace_id IS NOT NULL)`, validated in the same migration. | `20260813120000_partner_api_foundation.sql:13`, `:21` |
+| `public.get_whatsapp_account_setup_summary` is owner-only and its `connectors` key is `count(*)` of `ai_agent_tools` rows whose `social_account_id` is the account, which are exactly the rows the connector foreign key protects. | `20261004100000_…sql:13`, `:36` |
 | `public.workspace_role(p_workspace_id, p_user_id default auth.uid())` returns the member's role or NULL. `SECURITY DEFINER`, `search_path = public, pg_temp`. | `20260726000001_…sql:461` |
 | No trigger checks who deletes a row or who changes `workspace_id` or `platform`. The two `BEFORE DELETE` triggers only tidy scheduled messages and YouTube upload sessions. | `20261002090000_…sql:68`, `20261118120000_…sql:4227` |
 | No SQL function deletes from `social_accounts`. The only `DELETE FROM public.social_accounts` in the migrations is a one-off block. | `20260318110457_…sql:53` |
-| Foreign keys that refuse the delete (`23503`): `ai_agent_tools_account_same_owner_platform` (no `ON DELETE` action) and `partner_dispatch_intents` (`ON DELETE RESTRICT`). `ai_agent_configs` cascades. | `20260831130000_…sql:86`, `20260901120000_…sql:88`, `20260828190000_…sql:147` |
+| Foreign keys that refuse the delete (`23503`) include at least `ai_agent_tools_account_same_owner_platform` (no `ON DELETE` action) and `partner_dispatch_intents` (`ON DELETE RESTRICT`). `ai_agent_configs` cascades. The list was not checked to be complete; the action treats every `23503` the same way. | `20260831130000_…sql:86`, `20260901120000_…sql:88`, `20260828190000_…sql:147` |
 
 ### 1.2 Every path that removes a WhatsApp row
 
@@ -58,6 +59,7 @@ Facts that shape the design:
 - **The Profiles page lists active accounts only.** `useAllSocialAccounts` filters `.eq("user_id", user.id).eq("is_active", true)` (`src/hooks/useSocialProfiles.tsx:124`). So P2 always starts from an active row, and the caller is always the connector.
 - **`auth.admin.deleteUser` is called only from service-side code** (`supabase/functions/partner-api/platform/workspaces.ts:113`, `supabase/functions/_shared/humanAgentOps.ts:81`). GoTrue performs that delete on its own database connection, which carries no request JWT claims. No browser code and no SQL function deletes from `auth.users`.
 - **An app admin can see other users' rows** (`"Admins can view all social accounts"`), and `useReconnectableWhatsApp` has no `user_id` filter, so the "Previously connected" list can show an app admin a number they did not connect. The refusal for that case needs its own copy.
+- **Deleting a social profile is not offered in the UI.** `useDeleteProfile` (`src/hooks/useSocialProfiles.tsx`) is exported but has no production caller, and no page moves an account out of a profile. P4 is therefore reachable only by a hand-written request, and there is no screen on which to explain its refusal.
 - **Old tabs are not forced to reload.** `src/lib/staleChunk.tsx` prompts for a reload only when a dynamic import fails after a deploy. A tab that never requests a new chunk keeps running the old delete code.
 
 ### 1.3 Why both an edge action and a migration
@@ -133,7 +135,7 @@ The recovery path in the copy is the true one under the rule: only the person wh
 
 - **Update-policy hole.** The connector can still write `is_active`, tokens, `platform_user_id` and metadata directly, which goes around the admin check on `disconnect` and `reconnect`. The manager files a separate issue.
 - **A number can become undeletable from the product.** If the connector is below `admin`, or has left the workspace, nobody can delete the number in the UI: an admin is not the connector, and the connector is not an admin. Raising the connector's role fixes the first case. The second has no product path; it needs the workspace to be deleted or a service-side delete.
-- **Deleting your own social profile** takes an active WhatsApp number with it when the rule holds, with no teardown at Meta or Evolution. That is today's behaviour and stays.
+- **Deleting your own social profile** takes an active WhatsApp number with it when the rule holds, with no teardown at Meta or Evolution. That is today's behaviour and stays. It is reachable only by a hand-written request (section 1.2); after PR-B a refused one gets the database's `42501` and no product copy.
 - **Direct QR on Profiles, non-admin.** The existing `disconnect` call refuses with a message and no `code`, so the dialog shows its generic failure. Unchanged.
 - **Between PR-A and PR-B** the direct paths P3, P4 and P5 stay open, as they are today.
 
@@ -603,7 +605,7 @@ In `src/components/profiles/DeleteWhatsAppAccountDialog.tsx`:
      return;
    }
    ```
-   First open the SQL of `public.get_whatsapp_account_setup_summary` (search `supabase/migrations` for its latest definition) and confirm that its `connectors` key counts `ai_agent_tools` rows whose `social_account_id` is the account. If it counts something else, stop and report instead of using it.
+   `connectors` is the count of `ai_agent_tools` rows bound to the account (section 1.1), the same rows that make the server answer `blocked_by_records`.
 3. In `src/i18n/locales/ar/accounts.json`, inside `deleteWhatsApp` (this file uses formal Arabic; keep that register):
    - reword `inUse` to: `"لا يمكن حذف هذا الحساب بينما تستخدمه موصّلات أو تكاملات شركاء. احذف الموصّلات المرتبطة به أولًا، أو افصله من صفحة واتساب بدلًا من ذلك."`
    - add `"notAllowed": "لا يمكن حذف هذا الحساب إلا لمن ربطه، بشرط أن يكون مسؤولًا في مساحة العمل. اطلب من مالك مساحة العمل منحك صلاحية المسؤول.",`
@@ -899,7 +901,7 @@ Cases, each with its own label:
 | U1 | R, B | `UPDATE … SET workspace_id = PB` on `wa_b_inactive` | `42501` with the guard's message |
 | U2 | R, B | `UPDATE … SET platform = 'facebook'` on `wa_b_inactive` | `42501` |
 | U3 | R, B | `UPDATE … SET social_profile_id = NULL` on `wa_b_profile` (run after R4) | allowed |
-| U4 | R, B | `UPDATE … SET is_active = true` on `wa_b_inactive` | allowed (documents that the guard is not a scope lock) |
+| U4 | R, B | `UPDATE … SET platform_user_id = <another synthetic value>` on `wa_b_inactive` | allowed (documents that the guard is not a scope lock) |
 | U5 | `SET LOCAL ROLE service_role`, claims `role: service_role` | `UPDATE … SET workspace_id = PB` on a WhatsApp row, then set it back | allowed (`exchange_signup` writes `workspace_id` on reconnect) |
 | S1 | S, claims of A (`owner`, not the connector) | delete `wa_c_s1` | `42501` with the trigger's message; row still there |
 | S2 | S, claims of B (`agent`, not the connector) | delete `wa_c_s1` | `42501`; row still there |
@@ -918,7 +920,7 @@ Then:
 
 Gate: `bash scripts/db-harness.sh '<disposable database URL>'`, as the README describes. Never point it at production. The implementer then runs `test-guard` and `waleed-security-reviewer`; the manager runs `/code-review` once.
 
-PR body must state: the tier (HEAVY, migration and permissions); the single rule in its exact words; that the update guard is not a scope lock; that the migration is applied to production last, by the runbook in this plan; and the new refusal on deleting a social profile that holds a WhatsApp number when the rule does not hold.
+PR body must state: the tier (HEAVY, migration and permissions); the single rule in its exact words; that the update guard is not a scope lock; that the migration is applied to production last, by the runbook in this plan; and that a direct request to delete a social profile holding a WhatsApp number is now refused when the rule does not hold (no UI offers that delete).
 
 ### 4.4 Apply-last runbook
 
@@ -991,7 +993,7 @@ Each finding from the independent review, and what this plan does with it. Every
 | 5 | P2: `baseline_schema.sql` is not production | Accepted | Section 1 cites migration files only; production is confirmed read-only in runbook step 0. |
 | 6 | P2: do not add a Deno CI step whose outcome is unknown; mind std versions | Accepted | `whatsappWorkspaceAccess.test.ts` was run on `main` with CI's Deno 2.9.8: 11 passed. The new test uses `std@0.224.0`; the WhatsApp steps use no lock file. Fallback is written into step A3. |
 | 7 | P2: the scope guard is not column complete (`platform_user_id`) | Rejected for this work | Owner decision 3: the wider update-policy hole is a separate issue. The guard stays on `platform` and `workspace_id`, and the migration header says it is not a scope lock. |
-| 8 | P2: UI copy must give the recovery path | Adjusted | Copy added, but with the path that is true under the single rule: the connector needs the admin role, so "ask the workspace owner to make you an admin". "Ask a workspace admin" would be false. Connector case: "remove its connectors first". |
+| 8 | P2: UI copy must give the recovery path ("ask a workspace admin" / "remove the number from the profile first") | Adjusted, second half rejected | Copy added with the path that is true under the single rule: the connector needs the admin role, so "ask the workspace owner to make you an admin"; "ask a workspace admin" would be false. The 409 copy now says "remove its connectors first". No copy for a refused profile delete: `useDeleteProfile` has no production caller and no page moves a number out of a profile, so there is no screen to put it on and no such recovery path to offer. |
 | 9 | P2: `useQuotas.tsx:730` ignores the delete error | Accepted | Step A8, minimal: every step's error is checked and the success toast no longer fires on a refusal. Zero-row deletes filtered by RLS are stated as not covered. |
 | 10 | P2: the hook must key on `code` only | Accepted | One client function reads `code` and nothing else; a test proves a 403 without a code is `delete_failed`. |
 | 11 | P2: step 0 must check the trigger function owner can SELECT `public.workspaces` and `auth.users` | Adjusted | Step 0.6 checks the owner reads `workspaces` and `workspace_members` without RLS (a fail-open risk, also proven by R9). `auth.users` is no longer read, so it needs no privilege. |
