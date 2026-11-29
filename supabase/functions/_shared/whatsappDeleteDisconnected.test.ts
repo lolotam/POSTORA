@@ -60,6 +60,7 @@ function accountRow(overrides: FakeRow = {}): FakeRow {
     platform_username: "Postora WA",
     access_token: "token",
     connection_mode: "cloud_api",
+    is_active: true,
     account_metadata: {},
     ...overrides,
   };
@@ -76,7 +77,17 @@ function rowsFor(role: string | null, account: FakeRow = accountRow()) {
 }
 
 // Records every eq pair in order and resolves the configured result from select.
-function recordingAdmin(result: { data: unknown; error: unknown } = { data: [{ id: ACCOUNT_ID }], error: null }) {
+// When `deleteRow` is given, the row as it looks when the delete runs is matched
+// against the recorded filters, the way Postgres would: a row that no longer fits
+// the filter matches nothing.
+interface DeleteBehavior {
+  // What the delete returns regardless of the filters it was given.
+  result?: { data: unknown; error: unknown };
+  // The row as it looks when the delete runs. It decides the outcome.
+  deleteRow?: FakeRow;
+}
+
+function recordingAdmin({ result = { data: [{ id: ACCOUNT_ID }], error: null }, deleteRow }: DeleteBehavior = {}) {
   const calls = {
     tables: [] as string[],
     deletes: 0,
@@ -90,7 +101,11 @@ function recordingAdmin(result: { data: unknown; error: unknown } = { data: [{ i
     },
     select(columns: string) {
       calls.selected.push(columns);
-      return Promise.resolve(result);
+      if (!deleteRow) return Promise.resolve(result);
+      const matches = calls.filters.every(([column, value]) => deleteRow[column] === value);
+      return Promise.resolve(
+        matches ? { data: [{ id: deleteRow.id }], error: null } : { data: [], error: null },
+      );
     },
   };
   const admin: WhatsAppDeleteAdmin = {
@@ -110,10 +125,10 @@ function recordingAdmin(result: { data: unknown; error: unknown } = { data: [{ i
 function run(
   input: Partial<WhatsAppDeleteInput>,
   rows: Record<string, FakeRow[]>,
-  result?: { data: unknown; error: unknown },
+  behavior: DeleteBehavior = {},
 ) {
   const access = accessClient(rows);
-  const deleter = recordingAdmin(result);
+  const deleter = recordingAdmin(behavior);
   const promise = deleteDisconnectedWhatsAppAccount(
     { userId: CONNECTOR, socialAccountId: ACCOUNT_ID, ...input },
     { accessClient: access.client, admin: deleter.admin },
@@ -190,27 +205,46 @@ Deno.test("an account that is not WhatsApp gets not_found and nothing is deleted
   assertEquals(calls.deletes, 0);
 });
 
-Deno.test("allowActive true drops only the is_active filter", async () => {
-  const { promise, calls } = run({ allowActive: true }, rowsFor("admin"));
-  assertEquals((await promise).status, 200);
-  assertEquals(calls.filters.map(([column]) => column), ["id", "user_id", "platform", "workspace_id"]);
-});
+for (const mode of ["cloud_api", "coexistence"] as const) {
+  Deno.test(`allowActive true drops the is_active filter and pins the observed ${mode} connection mode`, async () => {
+    const { promise, calls } = run(
+      { allowActive: true },
+      rowsFor("admin", accountRow({ connection_mode: mode })),
+    );
+    assertEquals((await promise).status, 200);
+    assertEquals(calls.filters, [
+      ["id", ACCOUNT_ID],
+      ["user_id", CONNECTOR],
+      ["platform", "whatsapp"],
+      ["workspace_id", WORKSPACE_ID],
+      ["connection_mode", mode],
+    ]);
+  });
+}
 
-Deno.test("allowActive true drops the is_active filter for a coexistence row", async () => {
-  const { promise, calls } = run(
-    { allowActive: true },
-    rowsFor("admin", accountRow({ connection_mode: "coexistence" })),
-  );
-  assertEquals((await promise).status, 200);
-  assertEquals(calls.filters.map(([column]) => column), ["id", "user_id", "platform", "workspace_id"]);
-});
+for (const mode of ["cloud_api", "coexistence"] as const) {
+  Deno.test(`a ${mode} row whose connection mode changed after the access read is not deleted`, async () => {
+    // The access read sees a live number, then the row becomes a Direct QR number
+    // before the delete runs. The delete still pins the mode it read, so it matches
+    // nothing: the refusal is not_deleted, never a delete of the row that replaced it.
+    const { promise, calls } = run(
+      { allowActive: true },
+      rowsFor("admin", accountRow({ connection_mode: mode })),
+      { deleteRow: accountRow({ connection_mode: "evolution_qr" }) },
+    );
+    const result = await promise;
+    assertEquals(result.status, 404);
+    assertEquals(codeOf(result), "not_deleted");
+    assertEquals(calls.filters.at(-1), ["connection_mode", mode]);
+  });
+}
 
 Deno.test("allowActive true never deletes an active evolution_qr row: the is_active filter stays", async () => {
   const { promise, calls } = run(
     { allowActive: true },
     rowsFor("admin", accountRow({ connection_mode: "evolution_qr" })),
     // The row is still active, so the is_active = false filter matches nothing.
-    { data: [], error: null },
+    { result: { data: [], error: null } },
   );
   const result = await promise;
   assertEquals(result.status, 404);
@@ -246,7 +280,7 @@ Deno.test("allowActive true never deletes an active row with no connection mode"
   const { promise, calls } = run(
     { allowActive: true },
     rowsFor("admin", accountRow({ connection_mode: null })),
-    { data: [], error: null },
+    { result: { data: [], error: null } },
   );
   const result = await promise;
   assertEquals(result.status, 404);
@@ -263,14 +297,14 @@ for (const allowActive of [false, undefined]) {
 }
 
 Deno.test("a delete that matched no row is not_deleted, never a success", async () => {
-  const { promise } = run({}, rowsFor("admin"), { data: [], error: null });
+  const { promise } = run({}, rowsFor("admin"), { result: { data: [], error: null } });
   const result = await promise;
   assertEquals(result.status, 404);
   assertEquals(codeOf(result), "not_deleted");
 });
 
 Deno.test("a foreign key violation is blocked_by_records", async () => {
-  const { promise } = run({}, rowsFor("admin"), { data: null, error: { code: "23503" } });
+  const { promise } = run({}, rowsFor("admin"), { result: { data: null, error: { code: "23503" } } });
   const result = await promise;
   assertEquals(result.status, 409);
   assertEquals(codeOf(result), "blocked_by_records");
@@ -278,7 +312,7 @@ Deno.test("a foreign key violation is blocked_by_records", async () => {
 
 Deno.test("any other delete error is thrown for the entrypoint to sanitise", async () => {
   const failure = { code: "XX000", message: "boom" };
-  const { promise } = run({}, rowsFor("admin"), { data: null, error: failure });
+  const { promise } = run({}, rowsFor("admin"), { result: { data: null, error: failure } });
   const thrown = await assertRejects(() => promise);
   assertEquals(thrown, failure);
 });
@@ -311,7 +345,7 @@ Deno.test("a row without a workspace cannot match the delete filter and is refus
   const { promise, calls } = run(
     {},
     rowsFor("owner", accountRow({ workspace_id: null })),
-    { data: [], error: null },
+    { result: { data: [], error: null } },
   );
   const result = await promise;
   assertEquals(result.status, 404);

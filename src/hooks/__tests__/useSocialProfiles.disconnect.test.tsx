@@ -40,21 +40,20 @@ function refusal(status: number, code: string) {
 describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & account-scoped connectors)", () => {
   const invoke = supabase.functions.invoke as unknown as Mock;
   const from = supabase.from as unknown as Mock;
-  let toolsDeleteEq: Mock;
   let accountDeleteEq: Mock;
 
   const mockTables = (
     accountRow: { platform: string; auth_provider?: string; connection_mode?: string | null } | null,
-    toolsError: Error | null = null,
     accountDeleteError: Error | null = null,
   ) => {
-    toolsDeleteEq = vi.fn(async () => ({ error: toolsError }));
     accountDeleteEq = vi.fn(async () => ({ error: accountDeleteError }));
 
     from.mockImplementation((table: string) => {
       if (table === "ai_agent_tools") {
+        // The connectors are cascaded by the account delete. A separate connector delete
+        // is a regression, and expectNoConnectorDelete names the table it must never see.
         return {
-          delete: vi.fn(() => ({ eq: toolsDeleteEq })),
+          delete: vi.fn(() => ({ eq: vi.fn(async () => ({ error: null })) })),
         };
       }
       if (table === "social_accounts") {
@@ -76,8 +75,12 @@ describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & 
 
   const actionsInvoked = () => invoke.mock.calls.map(([, options]) => options.body.action);
 
+  const expectNoConnectorDelete = () => {
+    expect(from).not.toHaveBeenCalledWith("ai_agent_tools");
+  };
+
   const expectNoDirectDeletes = () => {
-    expect(toolsDeleteEq).not.toHaveBeenCalled();
+    expectNoConnectorDelete();
     expect(accountDeleteEq).not.toHaveBeenCalled();
   };
 
@@ -193,7 +196,7 @@ describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & 
     expectNoDirectDeletes();
   });
 
-  it("still removes connectors first and then the row directly for a non-WhatsApp platform", async () => {
+  it("deletes the row directly for a non-WhatsApp platform and lets the account delete cascade its connectors", async () => {
     mockTables({ platform: "facebook" });
     invoke.mockResolvedValue({ data: { success: true }, error: null });
 
@@ -203,16 +206,15 @@ describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & 
     await result.current.mutateAsync("acc-fb-1");
 
     expect(actionsInvoked()).not.toContain("delete_disconnected");
-    expect(toolsDeleteEq).toHaveBeenCalledWith("social_account_id", "acc-fb-1");
+    // No separate connector delete: ai_agent_tools.social_account_id cascades from the
+    // account delete, so one statement removes both and nothing is left half-deleted.
+    expectNoConnectorDelete();
     expect(accountDeleteEq).toHaveBeenCalledWith("id", "acc-fb-1");
-    expect(toolsDeleteEq.mock.invocationCallOrder[0]).toBeLessThan(
-      accountDeleteEq.mock.invocationCallOrder[0],
-    );
   });
 
-  it("aborts and rejects without deleting social_accounts when ai_agent_tools deletion fails", async () => {
-    const toolsFailure = new Error("RLS or DB error deleting connectors");
-    mockTables({ platform: "instagram" }, toolsFailure);
+  it("rejects when the account delete fails, and leaves the connectors to the cascade", async () => {
+    const accountFailure = new Error("RLS or DB error deleting the account");
+    mockTables({ platform: "instagram" }, accountFailure);
     invoke.mockResolvedValue({ data: { success: true }, error: null });
 
     const { result } = renderHook(() => useDisconnectAccountFromProfile(), {
@@ -220,9 +222,9 @@ describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & 
     });
 
     await expect(result.current.mutateAsync("acc-ig-1")).rejects.toThrow(
-      "RLS or DB error deleting connectors",
+      "RLS or DB error deleting the account",
     );
-    expect(toolsDeleteEq).toHaveBeenCalledWith("social_account_id", "acc-ig-1");
-    expect(accountDeleteEq).not.toHaveBeenCalled();
+    expectNoConnectorDelete();
+    expect(accountDeleteEq).toHaveBeenCalledWith("id", "acc-ig-1");
   });
 });

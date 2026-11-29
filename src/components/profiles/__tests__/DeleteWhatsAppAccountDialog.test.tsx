@@ -381,6 +381,37 @@ describe("DeleteWhatsAppAccountDialog", () => {
     expect(onConfirm).not.toHaveBeenCalled();
   });
 
+  it("disables confirm when the refetch fails even though cached data is on screen", () => {
+    // Cached data is still displayed, but the refetch that would prove it current
+    // failed: the count the user reads is unproven, so nobody may confirm a delete
+    // against it.
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue({
+      data: mockSummaryData,
+      isLoading: false,
+      isFetching: false,
+      isError: true,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useWhatsAppSetupSummary>);
+
+    const onConfirm = vi.fn().mockResolvedValue(undefined);
+
+    renderDialog({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm,
+    });
+
+    const confirmBtn = screen.getByRole("button", { name: /delete account/i });
+    expect(confirmBtn).toBeDisabled();
+
+    expect(
+      screen.getByText("We couldn't load what is attached to this account. Try again later."),
+    ).toBeInTheDocument();
+
+    fireEvent.click(confirmBtn);
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
   it("clears error text when re-rendered with null account and then a different account", async () => {
     const onCancel = vi.fn();
     const onConfirm = vi.fn().mockRejectedValue(new Error("unexpected error"));

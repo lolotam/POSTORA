@@ -67,7 +67,10 @@ function refusal(
  *
  * The delete repeats every condition in its own filter (id, connector, platform,
  * workspace, and inactive unless allowed), so a row that changed after the access check
- * matches nothing instead of being removed. Zero rows is a refusal, never a success.
+ * matches nothing instead of being removed. When an active row is unlocked, the filter
+ * also pins the connection mode observed at read time: a row that turned into a Direct QR
+ * number in between is not the row the caller proved they may delete.
+ * Zero rows is a refusal, never a success.
  * A WhatsApp row always has a workspace (social_accounts_whatsapp_needs_workspace); a
  * row without one cannot match the workspace filter and is refused, not deleted.
  * Unexpected errors are thrown for the entrypoint to sanitise.
@@ -106,8 +109,14 @@ export async function deleteDisconnectedWhatsAppAccount(
   // first, which deactivates the row. `allowActive` unlocks an active row only for the two
   // modes the Profiles page lists as live numbers -- cloud_api and coexistence -- and for
   // no other mode, including one that is not known at all.
-  const matchesActiveRow =
-    allowActive === true && (connectionMode === "cloud_api" || connectionMode === "coexistence");
+  //
+  // The unlocked mode is also part of the delete filter: the read proved the caller may
+  // delete a cloud_api (or coexistence) number, so a row that changed mode in between --
+  // a Direct QR number that went live, say -- is not that row and must match nothing.
+  const unlockedMode =
+    allowActive === true && (connectionMode === "cloud_api" || connectionMode === "coexistence")
+      ? connectionMode
+      : null;
 
   let filter = deps.admin
     .from("social_accounts")
@@ -116,7 +125,11 @@ export async function deleteDisconnectedWhatsAppAccount(
     .eq("user_id", input.userId)
     .eq("platform", "whatsapp")
     .eq("workspace_id", workspaceId);
-  if (!matchesActiveRow) filter = filter.eq("is_active", false);
+  if (unlockedMode) {
+    filter = filter.eq("connection_mode", unlockedMode);
+  } else {
+    filter = filter.eq("is_active", false);
+  }
   const { data, error } = await filter.select("id");
 
   if (error) {

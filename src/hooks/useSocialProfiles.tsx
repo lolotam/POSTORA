@@ -284,18 +284,13 @@ export function useDisconnectAccountFromProfile() {
         }
       }
 
-      // The account-scoped connectors go first. The account delete would cascade them
-      // anyway: ai_agent_tools.social_account_id is a single-column FK with
-      // ON DELETE CASCADE (supabase/migrations/20260831130000_connector_scope_and_sharing.sql),
-      // so the composite owner+platform FK never blocks the delete. Removing them here
-      // only means the browser drops the rows it can see under its own RLS while the
-      // account still exists.
-      const { error: toolsDeleteError } = await supabase
-        .from("ai_agent_tools")
-        .delete()
-        .eq("social_account_id", accountId);
-      if (toolsDeleteError) throw toolsDeleteError;
-
+      // The account delete cascades its account-scoped connectors: ai_agent_tools.social_account_id
+      // is a single-column FK with ON DELETE CASCADE
+      // (supabase/migrations/20260831130000_connector_scope_and_sharing.sql), and the cascade
+      // runs inside the same statement, so the composite owner+platform FK never blocks the
+      // delete. A separate connector delete first was not atomic: it removed the connectors of
+      // an account whose delete could still fail afterwards, and it only ever reached the rows
+      // the browser's own RLS lets it see.
       const { error } = await supabase
         .from("social_accounts")
         .delete()
