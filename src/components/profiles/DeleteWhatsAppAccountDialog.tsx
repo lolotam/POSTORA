@@ -17,6 +17,7 @@ import {
   DELETE_BLOCKED_BY_RECORDS,
   DELETE_REQUIRES_ADMIN,
   DELETE_REQUIRES_CONNECTOR,
+  DELETE_REMOTE_LOGOUT_UNCONFIRMED,
 } from "@/lib/whatsappAccountDelete";
 
 // Structural minimum the dialog needs: the WhatsApp setup page and the Profiles
@@ -78,6 +79,14 @@ export function DeleteWhatsAppAccountDialog({
       return t(
         "deleteWhatsApp.notConnector",
         "Only the person who connected this account can delete it.",
+      );
+    }
+    if (code === DELETE_REMOTE_LOGOUT_UNCONFIRMED) {
+      // The number stays: Postora could not confirm that the phone session is closed,
+      // and deleting the row would leave the session live with nothing left to revoke it.
+      return t(
+        "deleteWhatsApp.remoteLogoutUnconfirmed",
+        "This number is still linked on your phone. Remove the linked device in WhatsApp on your phone, then delete the account again.",
       );
     }
     return t("deleteWhatsApp.failed", "The account could not be deleted. Try again.");

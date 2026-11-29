@@ -3,7 +3,7 @@
 import type { WhatsAppNumberContext } from "./whatsappNumberOps.ts";
 import { normalizeConnectionName, syncEvolutionAccountConnection, NumberMismatchError } from "./evolutionQrAccount.ts";
 import { handleNumberMismatch } from "./numberMismatch.ts";
-import { createEvolutionApi, EvolutionApiError, type EvolutionApi } from "./evolutionApi.ts";
+import { createEvolutionApi, EvolutionApiError, readEvolutionConnectionState, type EvolutionApi } from "./evolutionApi.ts";
 import { WhatsAppOpError } from "./whatsappPartnerOps.ts";
 import { disconnectWhatsAppAccount, type WhatsAppDisconnectDeps } from "./whatsappDisconnect.ts";
 import { importEvolutionHistory, type SyncAccount } from "./whatsappSyncEngine.ts";
@@ -150,12 +150,6 @@ function extractQr(payload: unknown): string | null {
   return typeof code === "string" && code.length > 0 ? code : null;
 }
 
-function extractState(payload: unknown): string | null {
-  const root = object(payload);
-  const state = object(root.instance).state || root.state || root.connectionStatus;
-  return typeof state === "string" && state.length > 0 ? state.toLowerCase() : null;
-}
-
 async function savePairing(ctx: WhatsAppNumberContext, accountId: string, patch: Record<string, unknown>) {
   const { error } = await ctx.admin.from("whatsapp_evolution_instances")
     .update(patch).eq("social_account_id", accountId);
@@ -205,7 +199,7 @@ export async function startPairing(
     }
   });
   const qr = extractQr(connection);
-  const state = extractState(connection);
+  const state = readEvolutionConnectionState(connection);
   if (!qr && !state) throw new WhatsAppOpError("Invalid pairing response", "internal_error", 502, undefined, true);
   await savePairing(ctx, accountId, { last_qr: qr, last_connection_state: state });
   // A fresh pairing supersedes an earlier refusal: the durable mismatch flag is dropped
@@ -269,7 +263,7 @@ export async function pairingStatus(
     return { account_id: accountId, state: "number_mismatch", phone_number: null };
   }
   const api = configuredPairingApi(deps);
-  const state = extractState(await api.connectionState(instance.instance_name));
+  const state = readEvolutionConnectionState(await api.connectionState(instance.instance_name));
   if (!state) throw new WhatsAppOpError("Invalid pairing status response", "internal_error", 502);
   // The reconciler runs before the observed state is persisted, mirroring the bridge's
   // ordering contract: a refused phone must not have "open" stored over the

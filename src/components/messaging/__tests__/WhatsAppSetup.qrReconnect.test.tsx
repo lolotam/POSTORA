@@ -75,6 +75,7 @@ vi.mock("@/hooks/useDeleteDisconnectedWhatsApp", () => ({
   DELETE_BLOCKED_BY_RECORDS: "blocked_by_records",
   DELETE_REQUIRES_ADMIN: "requires_admin",
   DELETE_REQUIRES_CONNECTOR: "requires_connector",
+  DELETE_REMOTE_LOGOUT_UNCONFIRMED: "remote_logout_unconfirmed",
   useDeleteDisconnectedWhatsApp: () => ({
     mutate: deleteMutate,
     isPending: deleteState.isPending,
@@ -557,6 +558,24 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
       });
     },
   );
+
+  it("tells the owner the number is still linked on the phone after a remote_logout_unconfirmed refusal", () => {
+    // The server kept the number because it could not confirm the phone session is
+    // closed, so the owner has to end that session on the phone.
+    deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
+      options?.onError?.(new Error("remote_logout_unconfirmed")));
+    renderSetup();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+
+    expect(toastSpy).toHaveBeenCalledWith({
+      platform: "whatsapp",
+      title: "This number can't be deleted",
+      description: "This number is still linked on your phone. Remove the linked device in WhatsApp on your phone, then delete the number again.",
+      variant: "destructive",
+    });
+  });
 
   it("says in the success toast that a send already in progress is not canceled", () => {
     deleteMutate.mockImplementation((_id: string, options?: { onSuccess?: () => void }) => options?.onSuccess?.());

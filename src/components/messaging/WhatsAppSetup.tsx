@@ -56,6 +56,7 @@ import {
   DELETE_BLOCKED_BY_RECORDS,
   DELETE_REQUIRES_ADMIN,
   DELETE_REQUIRES_CONNECTOR,
+  DELETE_REMOTE_LOGOUT_UNCONFIRMED,
   useDeleteDisconnectedWhatsApp,
 } from "@/hooks/useDeleteDisconnectedWhatsApp";
 import { whatsappAccountLabel } from "@/lib/whatsappAccountLabel";
@@ -243,6 +244,9 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
         const blocked = error.message === DELETE_BLOCKED_BY_RECORDS;
         const requiresAdmin = error.message === DELETE_REQUIRES_ADMIN;
         const requiresConnector = error.message === DELETE_REQUIRES_CONNECTOR;
+        // The phone session is still linked, so the server kept the number. The user
+        // has to end that session on the phone before the number can go.
+        const remoteLogoutUnconfirmed = error.message === DELETE_REMOTE_LOGOUT_UNCONFIRMED;
         let description = t("setup.tryAgain", "Please try again.");
         if (blocked) {
           description = t("setup.deleteForeverBlockedDesc", "A record Postora has to keep still points at this number. Contact support to remove it.");
@@ -250,9 +254,11 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
           description = t("setup.deleteForeverNotAllowed", "Only the person who connected this number can delete it, and they need the admin role in the workspace. Ask the workspace owner to make you an admin.");
         } else if (requiresConnector) {
           description = t("setup.deleteForeverNotConnector", "Only the person who connected this number can delete it.");
+        } else if (remoteLogoutUnconfirmed) {
+          description = t("setup.deleteForeverRemoteLogoutUnconfirmed", "This number is still linked on your phone. Remove the linked device in WhatsApp on your phone, then delete the number again.");
         }
         toast({ platform: "whatsapp",
-          title: blocked || requiresAdmin || requiresConnector
+          title: blocked || requiresAdmin || requiresConnector || remoteLogoutUnconfirmed
             ? t("setup.deleteForeverBlocked", "This number can't be deleted")
             : t("setup.deleteForeverFailed", "Couldn't delete the number"),
           description,

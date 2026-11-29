@@ -5,13 +5,15 @@ export const DELETE_REQUIRES_ADMIN = "requires_admin";
 export const DELETE_REQUIRES_CONNECTOR = "requires_connector";
 export const DELETE_NOT_DELETED = "not_deleted";
 export const DELETE_FAILED = "delete_failed";
+export const DELETE_REMOTE_LOGOUT_UNCONFIRMED = "remote_logout_unconfirmed";
 
 export type WhatsAppDeleteFailure =
   | typeof DELETE_BLOCKED_BY_RECORDS
   | typeof DELETE_REQUIRES_ADMIN
   | typeof DELETE_REQUIRES_CONNECTOR
   | typeof DELETE_NOT_DELETED
-  | typeof DELETE_FAILED;
+  | typeof DELETE_FAILED
+  | typeof DELETE_REMOTE_LOGOUT_UNCONFIRMED;
 
 // What each server code means to the client. `not_found` and `not_deleted` are the same
 // outcome for the user: nothing was deleted.
@@ -21,6 +23,7 @@ const FAILURE_BY_SERVER_CODE: Record<string, WhatsAppDeleteFailure> = {
   requires_connector: DELETE_REQUIRES_CONNECTOR,
   not_deleted: DELETE_NOT_DELETED,
   not_found: DELETE_NOT_DELETED,
+  remote_logout_unconfirmed: DELETE_REMOTE_LOGOUT_UNCONFIRMED,
 };
 
 /** A refused or failed delete. `message` and `code` are the same stable value. */
@@ -48,6 +51,8 @@ async function readFailure(error: unknown): Promise<WhatsAppDeleteFailure> {
  * Asks whatsapp-oauth to permanently delete a WhatsApp account. The server allows it only
  * for the user who connected the number while they are a workspace admin or above.
  * `allowActive` is for the Profiles page, which lists live numbers.
+ * A Direct QR number whose phone session is still linked is refused by the server
+ * (`remote_logout_unconfirmed`) and nothing is deleted.
  * Resolves on a confirmed delete; every other outcome rejects with WhatsAppDeleteError.
  */
 export async function requestWhatsAppAccountDelete(

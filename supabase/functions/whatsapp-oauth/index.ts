@@ -199,9 +199,22 @@ Deno.serve(async (req) => {
     // workspace role admin or above. The browser does not delete the row itself: this is
     // where the rule is checked and where the deletion is recorded.
     if (body.action === "delete_disconnected") {
+      // Built inside its own try: a deployment without Evolution env vars must still be
+      // able to delete a Meta-hosted number, and a Direct QR delete is refused when the
+      // logout cannot be confirmed.
+      let evolution;
+      try {
+        evolution = createEvolutionApi();
+      } catch (e) {
+        console.warn("[whatsapp-oauth] Evolution client unavailable for delete:", e);
+      }
       const result = await deleteDisconnectedWhatsAppAccount(
         { userId, socialAccountId: body.social_account_id, allowActive: body.allow_active },
-        { accessClient: whatsappAccessClient, admin: admin as unknown as WhatsAppDeleteAdmin },
+        {
+          accessClient: whatsappAccessClient,
+          admin: admin as unknown as WhatsAppDeleteAdmin,
+          evolution,
+        },
       );
       if (result.status === 200) {
         console.log("[whatsapp-oauth] account deleted", {

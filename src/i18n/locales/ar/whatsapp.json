@@ -349,6 +349,7 @@
     "deleteForeverInFlight": "أي رسالة بتتبعت دلوقتي مش هتتلغي.",
     "deleteForeverNotAllowed": "اللي يقدر يحذف الرقم ده هو اللي ربطه بس، ولازم يكون أدمن في مساحة العمل. اطلب من صاحب مساحة العمل يخليك أدمن.",
     "deleteForeverNotConnector": "اللي يقدر يحذف الرقم ده هو اللي ربطه بس.",
+    "deleteForeverRemoteLogoutUnconfirmed": "الرقم ده لسه مربوط على موبايلك. شيل الجهاز من الأجهزة المرتبطة في واتساب على موبايلك، وبعدين حاول تحذف الرقم تاني.",
     "deleteForeverRemoved": "هيتشال من Postora مع كل محادثاته ورسايله وإعداداته. مفيش رجوع.",
     "directQr": "وضع Direct QR",
     "directQrDesc": "اربط رقم WhatsApp موجود بمسح كود QR. الجلسة تفضل على موبايلك وعلى Postora.",
