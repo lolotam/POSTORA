@@ -155,6 +155,7 @@ SUITES=(
   whatsapp_number_mismatch.sql
   whatsapp_account_setup_move.sql
   whatsapp_disconnect_alerts.sql
+  whatsapp_delete_requires_connector_admin.sql
   instagram_capabilities.sql
   analytics_legacy_bootstrap.sql
   analytics_legacy_bootstrap_races.sql
