@@ -721,18 +721,26 @@ export function useAdminQuotas() {
 
   const bulkDeleteUsersMutation = useMutation({
     mutationFn: async (userIds: string[]) => {
-      // Delete user data in order due to foreign key constraints
-      // First delete related data
-      await supabase.from("platform_posts").delete().in("post_id", 
-        (await supabase.from("posts").select("id").in("user_id", userIds)).data?.map(p => p.id) || []
-      );
-      await supabase.from("posts").delete().in("user_id", userIds);
-      await supabase.from("social_accounts").delete().in("user_id", userIds);
-      await supabase.from("social_profiles").delete().in("user_id", userIds);
-      await supabase.from("user_quotas").delete().in("user_id", userIds);
-      await supabase.from("user_roles").delete().in("user_id", userIds);
-      await supabase.from("profiles").delete().in("id", userIds);
-      
+      // Each step must succeed before the next: a refused step used to be ignored and the
+      // toast still reported the users as deleted.
+      const { data: posts, error: postsError } = await supabase.from("posts").select("id").in("user_id", userIds);
+      if (postsError) throw postsError;
+      const steps = [
+        () => supabase.from("platform_posts").delete().in("post_id", (posts ?? []).map((post) => post.id)),
+        () => supabase.from("posts").delete().in("user_id", userIds),
+        () => supabase.from("social_accounts").delete().in("user_id", userIds),
+        () => supabase.from("social_profiles").delete().in("user_id", userIds),
+        () => supabase.from("user_quotas").delete().in("user_id", userIds),
+        () => supabase.from("user_roles").delete().in("user_id", userIds),
+        () => supabase.from("profiles").delete().in("id", userIds),
+      ];
+      for (const step of steps) {
+        const { error } = await step();
+        // Only a reported error stops the run. A step that RLS quietly empties returns no
+        // error and no rows, and that zero-row result is not detected here.
+        if (error) throw error;
+      }
+
       // Note: The actual auth.users deletion requires Supabase Admin API
       // which is not available from the client
     },
@@ -744,6 +752,9 @@ export function useAdminQuotas() {
       });
     },
     onError: (error) => {
+      // A step that failed half-way leaves the list in an unknown state, so it is refetched
+      // instead of kept as it was.
+      queryClient.invalidateQueries({ queryKey: ["admin-users"] });
       toast({
         title: "Error",
         description: error instanceof Error ? error.message : "Failed to delete users",

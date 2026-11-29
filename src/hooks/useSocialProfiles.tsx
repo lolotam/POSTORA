@@ -2,6 +2,11 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "./useAuth";
 import { Platform } from "@/lib/types";
+import {
+  DELETE_REQUIRES_ADMIN,
+  WhatsAppDeleteError,
+  requestWhatsAppAccountDelete,
+} from "@/lib/whatsappAccountDelete";
 
 export interface SocialProfile {
   id: string;
@@ -194,6 +199,49 @@ async function readInvokeErrorMessage(
   return fallback;
 }
 
+// A refused edge call carries the HTTP status on the error's Response. The status says
+// who refused; the body only says why.
+function invokeStatusCode(error: unknown): number | null {
+  const context = (error as { context?: unknown } | null)?.context;
+  const status = (context as { status?: unknown } | null)?.status;
+  return typeof status === "number" ? status : null;
+}
+
+// WhatsApp rows are never deleted from the browser: whatsapp-oauth checks that the caller
+// connected the number and is a workspace admin, then deletes it. The account's connectors
+// are not removed first: ai_agent_tools.social_account_id is a single-column FK with
+// ON DELETE CASCADE (supabase/migrations/20260831130000_connector_scope_and_sharing.sql),
+// so the account delete cascades its connectors, and a refused delete therefore never
+// leaves them orphaned.
+async function deleteWhatsAppAccount(accountId: string, connectionMode: string | null): Promise<void> {
+  if (connectionMode === "evolution_qr") {
+    // Fail closed for Evolution QR teardown so workspace authorization and local deactivation
+    // commit before the account row is removed; remote logout failures inside whatsapp-oauth
+    // still succeed with warnings.
+    const { data: disconnectData, error: revokeError } = await supabase.functions.invoke("whatsapp-oauth", {
+      body: { action: "disconnect", social_account_id: accountId },
+    });
+    if (revokeError || !disconnectData?.success) {
+      // The disconnect needs workspace admin; the permanent delete needs admin AND the
+      // connector, so this is not the same gate as the delete. A caller below admin is
+      // refused here first and the refusal carries no code, so it is mapped to the same
+      // answer the delete path gives. A non-connector admin is refused by the delete
+      // itself; in the browser the confirm button is out of reach because the setup
+      // summary the dialog reads is owner-only.
+      if (invokeStatusCode(revokeError) === 403) {
+        throw new WhatsAppDeleteError(DELETE_REQUIRES_ADMIN);
+      }
+      throw new Error(await readInvokeErrorMessage(
+        disconnectData,
+        revokeError,
+        "Failed to disconnect WhatsApp account. Please try again.",
+      ));
+    }
+  }
+  // The Profiles page lists live numbers, so the delete must be allowed to match an active row.
+  await requestWhatsAppAccountDelete(accountId, { allowActive: true });
+}
+
 export function useDisconnectAccountFromProfile() {
   const queryClient = useQueryClient();
 
@@ -205,6 +253,10 @@ export function useDisconnectAccountFromProfile() {
         .eq("id", accountId)
         .maybeSingle();
       if (lookupError) throw lookupError;
+      if (account?.platform === "whatsapp") {
+        await deleteWhatsAppAccount(accountId, account.connection_mode);
+        return;
+      }
       if (account?.platform === "tiktok") {
         // Withdraw Postora's TikTok authorization first, so reconnecting shows TikTok's permission screen.
         const { error: revokeError } = await supabase.functions.invoke("tiktok-oauth", { body: { action: "disconnect", social_account_id: accountId } });
@@ -231,29 +283,14 @@ export function useDisconnectAccountFromProfile() {
           ));
         }
       }
-      if (account?.platform === "whatsapp" && account.connection_mode === "evolution_qr") {
-        // Fail closed for Evolution QR teardown so workspace authorization and local deactivation
-        // commit before the account row is removed; remote logout failures inside whatsapp-oauth
-        // still succeed with warnings.
-        const { data: disconnectData, error: revokeError } = await supabase.functions.invoke("whatsapp-oauth", {
-          body: { action: "disconnect", social_account_id: accountId },
-        });
-        if (revokeError || !disconnectData?.success) {
-          throw new Error(await readInvokeErrorMessage(
-            disconnectData,
-            revokeError,
-            "Failed to disconnect WhatsApp account. Please try again.",
-          ));
-        }
-      }
 
-      // Remove account-scoped connectors first so ai_agent_tools_account_same_owner_platform does not block social_accounts deletion.
-      const { error: toolsDeleteError } = await supabase
-        .from("ai_agent_tools")
-        .delete()
-        .eq("social_account_id", accountId);
-      if (toolsDeleteError) throw toolsDeleteError;
-
+      // The account delete cascades its account-scoped connectors: ai_agent_tools.social_account_id
+      // is a single-column FK with ON DELETE CASCADE
+      // (supabase/migrations/20260831130000_connector_scope_and_sharing.sql), and the cascade
+      // runs inside the same statement, so the composite owner+platform FK never blocks the
+      // delete. A separate connector delete first was not atomic: it removed the connectors of
+      // an account whose delete could still fail afterwards, and it only ever reached the rows
+      // the browser's own RLS lets it see.
       const { error } = await supabase
         .from("social_accounts")
         .delete()
@@ -261,7 +298,10 @@ export function useDisconnectAccountFromProfile() {
 
       if (error) throw error;
     },
-    onSuccess: async () => {
+    // A Direct QR account is disconnected before it is deleted, so a failed delete can
+    // leave the row deactivated. Refetching on every outcome keeps the list from showing
+    // a row that is no longer there.
+    onSettled: async () => {
       await queryClient.refetchQueries({ queryKey: ["social_accounts"] });
       await queryClient.refetchQueries({ queryKey: ["social_accounts_by_profile"] });
       await queryClient.refetchQueries({ queryKey: ["social_profiles"] });

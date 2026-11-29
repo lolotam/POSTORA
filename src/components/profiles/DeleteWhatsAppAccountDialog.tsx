@@ -13,6 +13,11 @@ import {
 } from "@/components/ui/alert-dialog";
 import { AccountSetupSummaryList } from "@/components/messaging/AccountSetupSummaryList";
 import { useWhatsAppSetupSummary } from "@/hooks/useWhatsAppSetupSummary";
+import {
+  DELETE_BLOCKED_BY_RECORDS,
+  DELETE_REQUIRES_ADMIN,
+  DELETE_REQUIRES_CONNECTOR,
+} from "@/lib/whatsappAccountDelete";
 
 // Structural minimum the dialog needs: the WhatsApp setup page and the Profiles
 // account rows both satisfy it, so the dialog never depends on the full row type.
@@ -24,24 +29,6 @@ export interface DeleteWhatsAppAccountDialogProps {
   } | null;
   onCancel: () => void;
   onConfirm: (accountId: string) => Promise<void>;
-}
-
-// One place decides what a refused delete means: the key is what the dialog translates,
-// the message is the English fallback both callers share. 23503 = foreign key violation:
-// connectors or partner integrations still reference the account, so the server refused
-// the delete rather than orphaning them.
-export function deleteAccountError(error: unknown): { key: string; message: string } {
-  if ((error as { code?: string } | null)?.code === "23503") {
-    return {
-      key: "deleteWhatsApp.inUse",
-      message: "This account can't be deleted while connectors or partner integrations use it. Disconnect it from the WhatsApp page instead.",
-    };
-  }
-  return { key: "deleteWhatsApp.failed", message: "The account could not be deleted. Try again." };
-}
-
-export function deleteAccountErrorMessage(error: unknown): string {
-  return deleteAccountError(error).message;
 }
 
 export function DeleteWhatsAppAccountDialog({
@@ -59,7 +46,44 @@ export function DeleteWhatsAppAccountDialog({
     setDeleting(false);
   }, [account?.id]);
 
+  // The setup summary is cached app-wide for five minutes, so the connector count is
+  // refetched when the dialog opens: the number the user reads has to be the current one.
+  const refetchSummary = summary.refetch;
+  useEffect(() => {
+    if (!account?.id) return;
+    void refetchSummary();
+  }, [account?.id, refetchSummary]);
+
   if (!account) return null;
+
+  // One place decides what a refused delete means: each branch names the key the dialog
+  // translates and the English fallback. The codes are the stable values whatsapp-oauth
+  // answers with (see src/lib/whatsappAccountDelete.ts). Each key is a literal here on
+  // purpose, because the i18n gate only sees a key that is handed straight to t().
+  const translateError = (error: unknown): string => {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === DELETE_BLOCKED_BY_RECORDS) {
+      return t(
+        "deleteWhatsApp.inUse",
+        "A record Postora has to keep still points at this account. Contact support to remove it.",
+      );
+    }
+    if (code === DELETE_REQUIRES_ADMIN) {
+      return t(
+        "deleteWhatsApp.notAllowed",
+        "Only the person who connected this account can delete it, and they need the admin role in the workspace. Ask the workspace owner to make you an admin.",
+      );
+    }
+    if (code === DELETE_REQUIRES_CONNECTOR) {
+      return t(
+        "deleteWhatsApp.notConnector",
+        "Only the person who connected this account can delete it.",
+      );
+    }
+    return t("deleteWhatsApp.failed", "The account could not be deleted. Try again.");
+  };
+
+  const connectorCount = summary.data?.connectors ?? 0;
 
   const handleConfirm = async () => {
     setErrorText(null);
@@ -67,8 +91,7 @@ export function DeleteWhatsAppAccountDialog({
     try {
       await onConfirm(account.id);
     } catch (error) {
-      const { key, message } = deleteAccountError(error);
-      setErrorText(t(key, message));
+      setErrorText(translateError(error));
     } finally {
       setDeleting(false);
     }
@@ -94,6 +117,15 @@ export function DeleteWhatsAppAccountDialog({
                 {t("deleteWhatsApp.warning", "This permanently deletes the account and its AI agent setup.")}
               </p>
               <AccountSetupSummaryList summary={summary.data} />
+              {connectorCount > 0 && (
+                <p className="text-muted-foreground">
+                  {t(
+                    "deleteWhatsApp.connectorsDeleted",
+                    "The connectors attached to this account ({{count}}) are deleted with it.",
+                    { count: connectorCount },
+                  )}
+                </p>
+              )}
               <p className="text-muted-foreground">
                 <Link
                   to="/messaging/whatsapp/setup"
@@ -116,9 +148,13 @@ export function DeleteWhatsAppAccountDialog({
         {errorText && <p className="text-sm text-destructive">{errorText}</p>}
         <AlertDialogFooter>
           <AlertDialogCancel>{t("common:cancel", "Cancel")}</AlertDialogCancel>
+          {/* The button waits for the connector count: until the refetch lands the dialog
+              still shows the cached one, and nobody may confirm a delete against a count
+              that is already stale. A failed refetch is worse than a stale count: the
+              cached one is then unproven, so the delete stays locked too. */}
           <AlertDialogAction
             className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-            disabled={deleting || !summary.data}
+            disabled={deleting || !summary.data || summary.isFetching || summary.isError}
             onClick={(event) => {
               // Radix closes an AlertDialog on Action unless preventDefault is
               // called; the parent owns closing by clearing the account, and a

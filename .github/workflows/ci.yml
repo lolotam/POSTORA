@@ -369,6 +369,13 @@ jobs:
           deno check --node-modules-dir=none "${fn}/_shared/evolutionQrAccount.ts" "${fn}/_shared/whatsappDisconnect.ts"
           deno test --node-modules-dir=none "${fn}/_shared/evolutionQrAccount.test.ts" "${fn}/_shared/whatsappDisconnect.test.ts"
 
+      - name: Typecheck and test the WhatsApp permanent delete
+        run: |
+          set -euo pipefail
+          fn="supabase/functions"
+          deno check --node-modules-dir=none "${fn}/_shared/whatsappDeleteDisconnected.ts" "${fn}/_shared/whatsappWorkspaceAccess.ts"
+          deno test --node-modules-dir=none "${fn}/_shared/whatsappDeleteDisconnected.test.ts" "${fn}/_shared/whatsappWorkspaceAccess.test.ts"
+
       - name: Typecheck and test the AI image jobs and the staging sweep
         run: |
           set -euo pipefail

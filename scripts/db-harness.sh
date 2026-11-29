@@ -150,6 +150,7 @@ SUITES=(
   cron_run_lease.sql
   tiktok_review_lifecycle.sql
   whatsapp_account_continuity.sql
+  whatsapp_account_delete_cascades_connectors.sql
   store_webhook_silence.sql
   whatsapp_number_mismatch.sql
   whatsapp_account_setup_move.sql

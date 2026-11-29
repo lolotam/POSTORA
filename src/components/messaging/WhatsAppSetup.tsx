@@ -52,7 +52,12 @@ import {
 } from "@/hooks/useWhatsAppConnect";
 import { useReconnectableWhatsApp, type ReconnectableWhatsAppAccount } from "@/hooks/useReconnectableWhatsApp";
 import { useReconnectableQrAccounts } from "@/hooks/useReconnectableQrAccounts";
-import { DELETE_BLOCKED_BY_RECORDS, useDeleteDisconnectedWhatsApp } from "@/hooks/useDeleteDisconnectedWhatsApp";
+import {
+  DELETE_BLOCKED_BY_RECORDS,
+  DELETE_REQUIRES_ADMIN,
+  DELETE_REQUIRES_CONNECTOR,
+  useDeleteDisconnectedWhatsApp,
+} from "@/hooks/useDeleteDisconnectedWhatsApp";
 import { whatsappAccountLabel } from "@/lib/whatsappAccountLabel";
 import { WhatsAppAccountName } from "./WhatsAppAccountName";
 import { DisconnectedAccountActions } from "./DisconnectedAccountActions";
@@ -236,13 +241,21 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
       },
       onError: (error) => {
         const blocked = error.message === DELETE_BLOCKED_BY_RECORDS;
+        const requiresAdmin = error.message === DELETE_REQUIRES_ADMIN;
+        const requiresConnector = error.message === DELETE_REQUIRES_CONNECTOR;
+        let description = t("setup.tryAgain", "Please try again.");
+        if (blocked) {
+          description = t("setup.deleteForeverBlockedDesc", "A record Postora has to keep still points at this number. Contact support to remove it.");
+        } else if (requiresAdmin) {
+          description = t("setup.deleteForeverNotAllowed", "Only the person who connected this number can delete it, and they need the admin role in the workspace. Ask the workspace owner to make you an admin.");
+        } else if (requiresConnector) {
+          description = t("setup.deleteForeverNotConnector", "Only the person who connected this number can delete it.");
+        }
         toast({ platform: "whatsapp",
-          title: blocked
+          title: blocked || requiresAdmin || requiresConnector
             ? t("setup.deleteForeverBlocked", "This number can't be deleted")
             : t("setup.deleteForeverFailed", "Couldn't delete the number"),
-          description: blocked
-            ? t("setup.deleteForeverBlockedDesc", "Postora has to keep records that still point at it, such as Partner API history. Disconnecting it is enough.")
-            : t("setup.tryAgain", "Please try again."),
+          description,
           variant: "destructive",
         });
       },

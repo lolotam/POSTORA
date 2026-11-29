@@ -73,6 +73,8 @@ const deleteMutate = vi.hoisted(() => vi.fn());
 const deleteState = vi.hoisted(() => ({ isPending: false, variables: undefined as string | undefined }));
 vi.mock("@/hooks/useDeleteDisconnectedWhatsApp", () => ({
   DELETE_BLOCKED_BY_RECORDS: "blocked_by_records",
+  DELETE_REQUIRES_ADMIN: "requires_admin",
+  DELETE_REQUIRES_CONNECTOR: "requires_connector",
   useDeleteDisconnectedWhatsApp: () => ({
     mutate: deleteMutate,
     isPending: deleteState.isPending,
@@ -523,9 +525,38 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
 
     expect(toastSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ title: "This number can't be deleted", variant: "destructive" }),
+      expect.objectContaining({
+        title: "This number can't be deleted",
+        description: "A record Postora has to keep still points at this number. Contact support to remove it.",
+        variant: "destructive",
+      }),
     );
   });
+
+  it.each([
+    [
+      "requires_admin",
+      "Only the person who connected this number can delete it, and they need the admin role in the workspace. Ask the workspace owner to make you an admin.",
+    ],
+    ["requires_connector", "Only the person who connected this number can delete it."],
+  ])(
+    "tells the owner who can delete the number after a %s refusal, instead of offering a retry",
+    (code, description) => {
+      deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
+        options?.onError?.(new Error(code)));
+      renderSetup();
+
+      fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
+      fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+
+      expect(toastSpy).toHaveBeenCalledWith({
+        platform: "whatsapp",
+        title: "This number can't be deleted",
+        description,
+        variant: "destructive",
+      });
+    },
+  );
 
   it("says in the success toast that a send already in progress is not canceled", () => {
     deleteMutate.mockImplementation((_id: string, options?: { onSuccess?: () => void }) => options?.onSuccess?.());

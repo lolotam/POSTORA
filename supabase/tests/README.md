@@ -30,6 +30,7 @@ below). So the harness does not replay history. It:
 | `log_system_event.sql` | consent-log RPC: actor binding, service allow-list, grant surface; self-cleaning |
 | `whatsapp_workspace_crm.sql` | pgTAP; rolls itself back |
 | `import_whatsapp_contacts_to_workspace.sql` | pgTAP; rolls itself back |
+| `whatsapp_account_delete_cascades_connectors.sql` | the permanent WhatsApp account delete: `ai_agent_tools.social_account_id` is a single-column FK with `ON DELETE CASCADE`, so deleting the account removes its account-scoped connector and leaves a connector that belongs to no account alone; rolls back |
 | `instagram_capabilities.sql` | capability generations, credential access and stale-response fencing; rolls back |
 | `facebook_user_credential_bindings.sql` | protected User-token authority, ownership, account connection versions, detach/rebind fencing and grant surface; rolls back |
 | `instagram_tracking_schema.sql` | tracking quotas, snapshots, retention and soft removal; rolls back |
