@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, type Mock } from "vitest";
-import { renderHook } from "@testing-library/react";
+import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ReactNode } from "react";
 import { useDisconnectAccountFromProfile } from "../useSocialProfiles";
@@ -22,9 +22,10 @@ const createWrapper = () => {
       },
     },
   });
-  return ({ children }: { children: ReactNode }) => (
+  const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
   );
+  return { wrapper, queryClient };
 };
 
 function refusal(status: number, code: string) {
@@ -91,7 +92,7 @@ describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & 
       invoke.mockResolvedValue({ data: { success: true }, error: null });
 
       const { result } = renderHook(() => useDisconnectAccountFromProfile(), {
-        wrapper: createWrapper(),
+        wrapper: createWrapper().wrapper,
       });
       await result.current.mutateAsync("acc-wa-meta");
 
@@ -108,7 +109,7 @@ describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & 
     invoke.mockResolvedValue({ data: { success: true }, error: null });
 
     const { result } = renderHook(() => useDisconnectAccountFromProfile(), {
-      wrapper: createWrapper(),
+      wrapper: createWrapper().wrapper,
     });
     await result.current.mutateAsync("acc-wa-1");
 
@@ -129,7 +130,7 @@ describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & 
     invoke.mockResolvedValue({ data: null, error: new Error("Not authorized to disconnect") });
 
     const { result } = renderHook(() => useDisconnectAccountFromProfile(), {
-      wrapper: createWrapper(),
+      wrapper: createWrapper().wrapper,
     });
     await expect(result.current.mutateAsync("acc-wa-2")).rejects.toThrow("Not authorized to disconnect");
 
@@ -137,12 +138,43 @@ describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & 
     expectNoDirectDeletes();
   });
 
+  it("maps a 403 from the disconnect to the requires_admin answer the delete path gives", async () => {
+    mockTables({ platform: "whatsapp", connection_mode: "evolution_qr" });
+    invoke.mockResolvedValue(refusal(403, "requires_admin"));
+
+    const { result } = renderHook(() => useDisconnectAccountFromProfile(), {
+      wrapper: createWrapper().wrapper,
+    });
+    await expect(result.current.mutateAsync("acc-wa-5")).rejects.toMatchObject({ code: "requires_admin" });
+
+    expect(actionsInvoked()).toEqual(["disconnect"]);
+    expectNoDirectDeletes();
+  });
+
+  it("refetches the account lists when the delete fails, so a row the disconnect deactivated does not stay on screen", async () => {
+    mockTables({ platform: "whatsapp", connection_mode: "evolution_qr" });
+    invoke
+      .mockResolvedValueOnce({ data: { success: true }, error: null })
+      .mockResolvedValueOnce(refusal(409, "blocked_by_records"));
+
+    const { wrapper, queryClient } = createWrapper();
+    const refetch = vi.spyOn(queryClient, "refetchQueries");
+    const { result } = renderHook(() => useDisconnectAccountFromProfile(), { wrapper });
+
+    await expect(result.current.mutateAsync("acc-wa-6")).rejects.toMatchObject({ code: "blocked_by_records" });
+
+    await waitFor(() => {
+      expect(refetch).toHaveBeenCalledWith({ queryKey: ["social_accounts"] });
+      expect(refetch).toHaveBeenCalledWith({ queryKey: ["all_social_accounts"] });
+    });
+  });
+
   it("surfaces blocked_by_records as the error code and removes no connector", async () => {
     mockTables({ platform: "whatsapp", connection_mode: "cloud_api" });
     invoke.mockResolvedValue(refusal(409, "blocked_by_records"));
 
     const { result } = renderHook(() => useDisconnectAccountFromProfile(), {
-      wrapper: createWrapper(),
+      wrapper: createWrapper().wrapper,
     });
     await expect(result.current.mutateAsync("acc-wa-3")).rejects.toMatchObject({ code: "blocked_by_records" });
 
@@ -154,7 +186,7 @@ describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & 
     invoke.mockResolvedValue(refusal(403, "requires_admin"));
 
     const { result } = renderHook(() => useDisconnectAccountFromProfile(), {
-      wrapper: createWrapper(),
+      wrapper: createWrapper().wrapper,
     });
     await expect(result.current.mutateAsync("acc-wa-4")).rejects.toMatchObject({ code: "requires_admin" });
 
@@ -166,7 +198,7 @@ describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & 
     invoke.mockResolvedValue({ data: { success: true }, error: null });
 
     const { result } = renderHook(() => useDisconnectAccountFromProfile(), {
-      wrapper: createWrapper(),
+      wrapper: createWrapper().wrapper,
     });
     await result.current.mutateAsync("acc-fb-1");
 
@@ -184,7 +216,7 @@ describe("useDisconnectAccountFromProfile — Issue #253 (WhatsApp disconnect & 
     invoke.mockResolvedValue({ data: { success: true }, error: null });
 
     const { result } = renderHook(() => useDisconnectAccountFromProfile(), {
-      wrapper: createWrapper(),
+      wrapper: createWrapper().wrapper,
     });
 
     await expect(result.current.mutateAsync("acc-ig-1")).rejects.toThrow(

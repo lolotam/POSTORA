@@ -525,13 +525,23 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
 
     expect(toastSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ title: "This number can't be deleted", variant: "destructive" }),
+      expect.objectContaining({
+        title: "This number can't be deleted",
+        description: "A record Postora has to keep still points at this number. Contact support to remove it.",
+        variant: "destructive",
+      }),
     );
   });
 
-  it.each(["requires_admin", "requires_connector"])(
-    "tells the owner a %s refusal needs the connector to be a workspace admin, instead of offering a retry",
-    (code) => {
+  it.each([
+    [
+      "requires_admin",
+      "Only the person who connected this number can delete it, and they need the admin role in the workspace. Ask the workspace owner to make you an admin.",
+    ],
+    ["requires_connector", "Only the person who connected this number can delete it."],
+  ])(
+    "tells the owner who can delete the number after a %s refusal, instead of offering a retry",
+    (code, description) => {
       deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
         options?.onError?.(new Error(code)));
       renderSetup();
@@ -542,7 +552,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
       expect(toastSpy).toHaveBeenCalledWith({
         platform: "whatsapp",
         title: "This number can't be deleted",
-        description: "Only the person who connected this number can delete it, and they need the admin role in the workspace. Ask the workspace owner to make you an admin.",
+        description,
         variant: "destructive",
       });
     },

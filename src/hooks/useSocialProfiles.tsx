@@ -2,7 +2,11 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "./useAuth";
 import { Platform } from "@/lib/types";
-import { requestWhatsAppAccountDelete } from "@/lib/whatsappAccountDelete";
+import {
+  DELETE_REQUIRES_ADMIN,
+  WhatsAppDeleteError,
+  requestWhatsAppAccountDelete,
+} from "@/lib/whatsappAccountDelete";
 
 export interface SocialProfile {
   id: string;
@@ -195,11 +199,19 @@ async function readInvokeErrorMessage(
   return fallback;
 }
 
+// A refused edge call carries the HTTP status on the error's Response. The status says
+// who refused; the body only says why.
+function invokeStatusCode(error: unknown): number | null {
+  const context = (error as { context?: unknown } | null)?.context;
+  const status = (context as { status?: unknown } | null)?.status;
+  return typeof status === "number" ? status : null;
+}
+
 // WhatsApp rows are never deleted from the browser: whatsapp-oauth checks that the caller
 // connected the number and is a workspace admin, then deletes it. The account's connectors
-// are not removed first. If one still points at the account the server answers
-// blocked_by_records and nothing is lost; deleting them up front would be unrecoverable
-// whenever the account delete is then refused.
+// are not removed first: the database cascades them with the account, so a refused delete
+// never leaves them orphaned, and deleting them up front would be unrecoverable whenever
+// the account delete is then refused.
 async function deleteWhatsAppAccount(accountId: string, connectionMode: string | null): Promise<void> {
   if (connectionMode === "evolution_qr") {
     // Fail closed for Evolution QR teardown so workspace authorization and local deactivation
@@ -209,6 +221,12 @@ async function deleteWhatsAppAccount(accountId: string, connectionMode: string |
       body: { action: "disconnect", social_account_id: accountId },
     });
     if (revokeError || !disconnectData?.success) {
+      // The disconnect is admin-gated like the delete. A caller below admin is refused here
+      // first and the refusal carries no code, so it is mapped to the same answer the
+      // delete path gives.
+      if (invokeStatusCode(revokeError) === 403) {
+        throw new WhatsAppDeleteError(DELETE_REQUIRES_ADMIN);
+      }
       throw new Error(await readInvokeErrorMessage(
         disconnectData,
         revokeError,
@@ -276,7 +294,10 @@ export function useDisconnectAccountFromProfile() {
 
       if (error) throw error;
     },
-    onSuccess: async () => {
+    // A Direct QR account is disconnected before it is deleted, so a failed delete can
+    // leave the row deactivated. Refetching on every outcome keeps the list from showing
+    // a row that is no longer there.
+    onSettled: async () => {
       await queryClient.refetchQueries({ queryKey: ["social_accounts"] });
       await queryClient.refetchQueries({ queryKey: ["social_accounts_by_profile"] });
       await queryClient.refetchQueries({ queryKey: ["social_profiles"] });

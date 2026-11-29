@@ -196,6 +196,28 @@ Deno.test("allowActive true drops only the is_active filter", async () => {
   assertEquals(calls.filters.map(([column]) => column), ["id", "user_id", "platform", "workspace_id"]);
 });
 
+Deno.test("allowActive true drops the is_active filter for a coexistence row", async () => {
+  const { promise, calls } = run(
+    { allowActive: true },
+    rowsFor("admin", accountRow({ connection_mode: "coexistence" })),
+  );
+  assertEquals((await promise).status, 200);
+  assertEquals(calls.filters.map(([column]) => column), ["id", "user_id", "platform", "workspace_id"]);
+});
+
+Deno.test("allowActive true never deletes an active evolution_qr row: the is_active filter stays", async () => {
+  const { promise, calls } = run(
+    { allowActive: true },
+    rowsFor("admin", accountRow({ connection_mode: "evolution_qr" })),
+    // The row is still active, so the is_active = false filter matches nothing.
+    { data: [], error: null },
+  );
+  const result = await promise;
+  assertEquals(result.status, 404);
+  assertEquals(codeOf(result), "not_deleted");
+  assertEquals(calls.filters.at(-1), ["is_active", false]);
+});
+
 for (const allowActive of [false, undefined]) {
   Deno.test(`allowActive ${String(allowActive)} keeps the is_active = false filter`, async () => {
     const { promise, calls } = run({ allowActive }, rowsFor("admin"));
@@ -247,8 +269,16 @@ for (const allowActive of ["true", 1]) {
   });
 }
 
-Deno.test("a row without a workspace is resolved to the connector personal workspace for the delete filter", async () => {
-  const { promise, calls } = run({}, rowsFor("owner", accountRow({ workspace_id: null })));
-  assertEquals((await promise).status, 200);
+Deno.test("a row without a workspace cannot match the delete filter and is refused not_deleted", async () => {
+  // The row has no workspace, so it cannot match workspace_id = <personal workspace>.
+  // The fake honours that here: the delete matched no row.
+  const { promise, calls } = run(
+    {},
+    rowsFor("owner", accountRow({ workspace_id: null })),
+    { data: [], error: null },
+  );
+  const result = await promise;
+  assertEquals(result.status, 404);
+  assertEquals(codeOf(result), "not_deleted");
   assertEquals(calls.filters[3], ["workspace_id", PERSONAL_WORKSPACE_ID]);
 });

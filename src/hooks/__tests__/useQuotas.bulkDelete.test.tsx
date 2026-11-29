@@ -44,9 +44,10 @@ function createWrapper() {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  return ({ children }: { children: ReactNode }) => (
+  const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
   );
+  return { wrapper, queryClient };
 }
 
 describe("useAdminQuotas bulkDeleteUsers", () => {
@@ -56,7 +57,7 @@ describe("useAdminQuotas bulkDeleteUsers", () => {
 
   it("shows the success toast once when every step succeeds", async () => {
     const deletedTables = fakeTables();
-    const { result } = renderHook(() => useAdminQuotas(), { wrapper: createWrapper() });
+    const { result } = renderHook(() => useAdminQuotas(), { wrapper: createWrapper().wrapper });
 
     result.current.bulkDeleteUsers(["user-1"]);
 
@@ -74,10 +75,12 @@ describe("useAdminQuotas bulkDeleteUsers", () => {
   });
 
   it("reports a refused social_accounts delete as an error and issues no later step", async () => {
+    // The step reports an error. A step that RLS empties returns no error and no rows
+    // instead, and that case is not detected by the hook.
     const deletedTables = fakeTables({
-      failing: { social_accounts: { error: { code: "42501", message: "refused" } } },
+      failing: { social_accounts: { error: { message: "delete refused" } } },
     });
-    const { result } = renderHook(() => useAdminQuotas(), { wrapper: createWrapper() });
+    const { result } = renderHook(() => useAdminQuotas(), { wrapper: createWrapper().wrapper });
 
     result.current.bulkDeleteUsers(["user-1"]);
 
@@ -87,9 +90,21 @@ describe("useAdminQuotas bulkDeleteUsers", () => {
     expect(deletedTables).toEqual(["platform_posts", "posts", "social_accounts"]);
   });
 
+  it("invalidates the admin users list when a step fails, so it does not stay stale", async () => {
+    fakeTables({ failing: { social_accounts: { error: { message: "delete refused" } } } });
+    const { wrapper, queryClient } = createWrapper();
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const { result } = renderHook(() => useAdminQuotas(), { wrapper });
+
+    result.current.bulkDeleteUsers(["user-1"]);
+
+    await waitFor(() => expect(toastSpy).toHaveBeenCalledTimes(1));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["admin-users"] });
+  });
+
   it("deletes nothing when the first posts select fails", async () => {
     const deletedTables = fakeTables({ postsSelect: { data: null, error: new Error("read failed") } });
-    const { result } = renderHook(() => useAdminQuotas(), { wrapper: createWrapper() });
+    const { result } = renderHook(() => useAdminQuotas(), { wrapper: createWrapper().wrapper });
 
     result.current.bulkDeleteUsers(["user-1"]);
 

@@ -736,6 +736,8 @@ export function useAdminQuotas() {
       ];
       for (const step of steps) {
         const { error } = await step();
+        // Only a reported error stops the run. A step that RLS quietly empties returns no
+        // error and no rows, and that zero-row result is not detected here.
         if (error) throw error;
       }
 
@@ -750,6 +752,9 @@ export function useAdminQuotas() {
       });
     },
     onError: (error) => {
+      // A step that failed half-way leaves the list in an unknown state, so it is refetched
+      // instead of kept as it was.
+      queryClient.invalidateQueries({ queryKey: ["admin-users"] });
       toast({
         title: "Error",
         description: error instanceof Error ? error.message : "Failed to delete users",

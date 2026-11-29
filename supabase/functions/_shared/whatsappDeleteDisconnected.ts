@@ -59,6 +59,9 @@ function refusal(
  *
  * By default only a disconnected (inactive) row can match. `allowActive` drops that one
  * filter for the Profiles page, which lists live numbers; authorisation is the same.
+ * A Direct QR (evolution_qr) row is never matched while it is active: the Profiles flow
+ * disconnects it first, which deactivates it, so `allowActive` stays valid only for
+ * cloud_api and coexistence.
  *
  * The delete repeats every condition in its own filter (id, connector, platform,
  * workspace, and inactive unless allowed), so a row that changed after the access check
@@ -80,6 +83,7 @@ export async function deleteDisconnectedWhatsAppAccount(
   }
 
   let workspaceId: string;
+  let connectionMode: "cloud_api" | "coexistence" | "evolution_qr" | null;
   try {
     const access = await requireWhatsAppWorkspaceAccess(
       deps.accessClient, input.userId, socialAccountId, "admin",
@@ -88,12 +92,17 @@ export async function deleteDisconnectedWhatsAppAccount(
       return refusal(403, "requires_connector", "Only the user who connected this WhatsApp account can delete it");
     }
     workspaceId = access.workspaceId;
+    connectionMode = access.connectionMode;
   } catch (err) {
     if (!(err instanceof WhatsAppAccessError)) throw err;
     return err.status === 403
       ? refusal(403, "requires_admin", "WhatsApp workspace role 'admin' or above required")
       : refusal(404, "not_found", "WhatsApp account not found");
   }
+
+  // A Direct QR number is deleted only after it is disconnected: its session is logged out
+  // first, which deactivates the row. `allowActive` never unlocks a live QR session.
+  const matchesActiveRow = allowActive === true && connectionMode !== "evolution_qr";
 
   let filter = deps.admin
     .from("social_accounts")
@@ -102,7 +111,7 @@ export async function deleteDisconnectedWhatsAppAccount(
     .eq("user_id", input.userId)
     .eq("platform", "whatsapp")
     .eq("workspace_id", workspaceId);
-  if (allowActive !== true) filter = filter.eq("is_active", false);
+  if (!matchesActiveRow) filter = filter.eq("is_active", false);
   const { data, error } = await filter.select("id");
 
   if (error) {

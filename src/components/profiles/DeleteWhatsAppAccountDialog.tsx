@@ -31,30 +31,6 @@ export interface DeleteWhatsAppAccountDialogProps {
   onConfirm: (accountId: string) => Promise<void>;
 }
 
-const ACCOUNT_IN_USE = {
-  key: "deleteWhatsApp.inUse",
-  message: "This account can't be deleted while connectors or partner integrations use it. Remove its connectors first, or disconnect it on the WhatsApp page instead.",
-};
-
-// One place decides what a refused delete means: the key is what the dialog translates,
-// the message is the English fallback. The codes are the stable values whatsapp-oauth
-// answers with (see src/lib/whatsappAccountDelete.ts).
-export function deleteAccountError(error: unknown): { key: string; message: string } {
-  const code = (error as { code?: unknown } | null)?.code;
-  if (code === DELETE_BLOCKED_BY_RECORDS) return ACCOUNT_IN_USE;
-  if (code === DELETE_REQUIRES_ADMIN || code === DELETE_REQUIRES_CONNECTOR) {
-    return {
-      key: "deleteWhatsApp.notAllowed",
-      message: "Only the person who connected this account can delete it, and they need the admin role in the workspace. Ask the workspace owner to make you an admin.",
-    };
-  }
-  return { key: "deleteWhatsApp.failed", message: "The account could not be deleted. Try again." };
-}
-
-export function deleteAccountErrorMessage(error: unknown): string {
-  return deleteAccountError(error).message;
-}
-
 export function DeleteWhatsAppAccountDialog({
   account,
   onCancel,
@@ -70,23 +46,52 @@ export function DeleteWhatsAppAccountDialog({
     setDeleting(false);
   }, [account?.id]);
 
+  // The setup summary is cached app-wide for five minutes, so the connector count is
+  // refetched when the dialog opens: the number the user reads has to be the current one.
+  const refetchSummary = summary.refetch;
+  useEffect(() => {
+    if (!account?.id) return;
+    void refetchSummary();
+  }, [account?.id, refetchSummary]);
+
   if (!account) return null;
+
+  // One place decides what a refused delete means: each branch names the key the dialog
+  // translates and the English fallback. The codes are the stable values whatsapp-oauth
+  // answers with (see src/lib/whatsappAccountDelete.ts). Each key is a literal here on
+  // purpose, because the i18n gate only sees a key that is handed straight to t().
+  const translateError = (error: unknown): string => {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === DELETE_BLOCKED_BY_RECORDS) {
+      return t(
+        "deleteWhatsApp.inUse",
+        "A record Postora has to keep still points at this account. Contact support to remove it.",
+      );
+    }
+    if (code === DELETE_REQUIRES_ADMIN) {
+      return t(
+        "deleteWhatsApp.notAllowed",
+        "Only the person who connected this account can delete it, and they need the admin role in the workspace. Ask the workspace owner to make you an admin.",
+      );
+    }
+    if (code === DELETE_REQUIRES_CONNECTOR) {
+      return t(
+        "deleteWhatsApp.notConnector",
+        "Only the person who connected this account can delete it.",
+      );
+    }
+    return t("deleteWhatsApp.failed", "The account could not be deleted. Try again.");
+  };
+
+  const connectorCount = summary.data?.connectors ?? 0;
 
   const handleConfirm = async () => {
     setErrorText(null);
-    // A connector still bound to this account makes the server refuse the delete. Saying so
-    // now avoids logging a Direct QR device out for a delete that cannot finish. UX only:
-    // the server decides.
-    if ((summary.data?.connectors ?? 0) > 0) {
-      setErrorText(t(ACCOUNT_IN_USE.key, ACCOUNT_IN_USE.message));
-      return;
-    }
     setDeleting(true);
     try {
       await onConfirm(account.id);
     } catch (error) {
-      const { key, message } = deleteAccountError(error);
-      setErrorText(t(key, message));
+      setErrorText(translateError(error));
     } finally {
       setDeleting(false);
     }
@@ -112,6 +117,15 @@ export function DeleteWhatsAppAccountDialog({
                 {t("deleteWhatsApp.warning", "This permanently deletes the account and its AI agent setup.")}
               </p>
               <AccountSetupSummaryList summary={summary.data} />
+              {connectorCount > 0 && (
+                <p className="text-muted-foreground">
+                  {t(
+                    "deleteWhatsApp.connectorsDeleted",
+                    "The connectors attached to this account ({{count}}) are deleted with it.",
+                    { count: connectorCount },
+                  )}
+                </p>
+              )}
               <p className="text-muted-foreground">
                 <Link
                   to="/messaging/whatsapp/setup"

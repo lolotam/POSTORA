@@ -210,6 +210,15 @@ Deno.serve(async (req) => {
           account_id: result.deleted.accountId,
           workspace_id: result.deleted.workspaceId,
         });
+      } else if (result.status === 403 || result.status === 404 || result.status === 409) {
+        // A refusal is recorded like a deletion, with the ids and the stable code only:
+        // no token, no request body, no account metadata.
+        console.log("[whatsapp-oauth] account delete refused", {
+          event: "whatsapp_account_delete_refused",
+          user_id: userId,
+          account_id: body.social_account_id,
+          code: result.body.code,
+        });
       }
       return restrictedJsonResponse(req, result.body, result.status);
     }

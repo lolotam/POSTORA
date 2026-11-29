@@ -43,7 +43,7 @@ const mockSummaryData = {
 };
 
 function summaryResult(data: typeof mockSummaryData) {
-  return { data, isLoading: false } as unknown as ReturnType<typeof useWhatsAppSetupSummary>;
+  return { data, isLoading: false, refetch: vi.fn() } as unknown as ReturnType<typeof useWhatsAppSetupSummary>;
 }
 
 const sampleAccount = {
@@ -53,9 +53,13 @@ const sampleAccount = {
 };
 
 const IN_USE_TEXT =
-  "This account can't be deleted while connectors or partner integrations use it. Remove its connectors first, or disconnect it on the WhatsApp page instead.";
+  "A record Postora has to keep still points at this account. Contact support to remove it.";
 const NOT_ALLOWED_TEXT =
   "Only the person who connected this account can delete it, and they need the admin role in the workspace. Ask the workspace owner to make you an admin.";
+const NOT_CONNECTOR_TEXT =
+  "Only the person who connected this account can delete it.";
+const CONNECTORS_DELETED_TEXT =
+  "The connectors attached to this account (2) are deleted with it.";
 
 function renderDialog(props: DeleteWhatsAppAccountDialogProps) {
   const client = new QueryClient({
@@ -88,7 +92,8 @@ describe("DeleteWhatsAppAccountDialog", () => {
     vi.mocked(useWhatsAppSetupSummary).mockReturnValue({
       data: mockSummaryData,
       isLoading: false,
-    } as any);
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useWhatsAppSetupSummary>);
   });
 
   it("renders nothing when account is null", () => {
@@ -178,9 +183,12 @@ describe("DeleteWhatsAppAccountDialog", () => {
     ).toBeInTheDocument();
   });
 
-  it.each(["requires_admin", "requires_connector"])(
-    "shows the not-allowed text and stays open when onConfirm rejects with code %s",
-    async (code) => {
+  it.each([
+    ["requires_admin", NOT_ALLOWED_TEXT],
+    ["requires_connector", NOT_CONNECTOR_TEXT],
+  ])(
+    "shows who can delete the account and stays open when onConfirm rejects with code %s",
+    async (code, expectedText) => {
       const onConfirm = vi.fn().mockRejectedValue({ code });
 
       renderDialog({
@@ -191,7 +199,7 @@ describe("DeleteWhatsAppAccountDialog", () => {
 
       fireEvent.click(screen.getByRole("button", { name: /delete account/i }));
 
-      expect(await screen.findByText(NOT_ALLOWED_TEXT)).toBeInTheDocument();
+      expect(await screen.findByText(expectedText)).toBeInTheDocument();
       expect(
         screen.getByText(/This permanently deletes the account and its AI agent setup/i),
       ).toBeInTheDocument();
@@ -212,8 +220,8 @@ describe("DeleteWhatsAppAccountDialog", () => {
     expect(await screen.findByText("The account could not be deleted. Try again.")).toBeInTheDocument();
   });
 
-  it("says the account is in use and does not call onConfirm while a connector is still bound to it", () => {
-    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(summaryResult({ ...mockSummaryData, connectors: 1 }));
+  it("warns how many connectors go with the account and still deletes it", async () => {
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(summaryResult({ ...mockSummaryData, connectors: 2 }));
     const onConfirm = vi.fn().mockResolvedValue(undefined);
 
     renderDialog({
@@ -224,8 +232,8 @@ describe("DeleteWhatsAppAccountDialog", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /delete account/i }));
 
-    expect(screen.getByText(IN_USE_TEXT)).toBeInTheDocument();
-    expect(onConfirm).not.toHaveBeenCalled();
+    expect(screen.getByText(CONNECTORS_DELETED_TEXT)).toBeInTheDocument();
+    expect(onConfirm).toHaveBeenCalledWith("wa-acc-123");
   });
 
   it("shows generic error text and stays open when onConfirm rejects with another error", async () => {
@@ -281,7 +289,8 @@ describe("DeleteWhatsAppAccountDialog", () => {
     vi.mocked(useWhatsAppSetupSummary).mockReturnValue({
       data: undefined,
       isLoading: true,
-    } as any);
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useWhatsAppSetupSummary>);
 
     const onConfirm = vi.fn().mockResolvedValue(undefined);
 
@@ -303,7 +312,8 @@ describe("DeleteWhatsAppAccountDialog", () => {
       data: undefined,
       isLoading: false,
       isError: true,
-    } as any);
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useWhatsAppSetupSummary>);
 
     const onConfirm = vi.fn().mockResolvedValue(undefined);
 
