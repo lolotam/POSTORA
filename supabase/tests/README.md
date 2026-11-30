@@ -32,6 +32,7 @@ below). So the harness does not replay history. It:
 | `import_whatsapp_contacts_to_workspace.sql` | pgTAP; rolls itself back |
 | `whatsapp_account_delete_cascades_connectors.sql` | the permanent WhatsApp account delete: `ai_agent_tools.social_account_id` is a single-column FK with `ON DELETE CASCADE`, so deleting the account removes its account-scoped connector and leaves a connector that belongs to no account alone; rolls back |
 | `whatsapp_delete_requires_connector_admin.sql` | WhatsApp row delete needs the connector with workspace admin: direct, profile cascade, non-connector admins, scope laundering, service role, workspace and user cascades; rolls back |
+| `whatsapp_account_operation_claims.sql` | the WhatsApp account operation claim: the service-only claim table and its four RPCs, the exclusive acquire with its scope refusals and its takeover, the release, the fenced QR save, the fenced delete that repeats the connector-and-admin rule of `20261129120000` in SQL, the new BEFORE DELETE trigger that refuses a browser delete while a claim is live (55P03) without weakening the two live triggers, and four two-session dblink races; rolls back |
 | `instagram_capabilities.sql` | capability generations, credential access and stale-response fencing; rolls back |
 | `facebook_user_credential_bindings.sql` | protected User-token authority, ownership, account connection versions, detach/rebind fencing and grant surface; rolls back |
 | `instagram_tracking_schema.sql` | tracking quotas, snapshots, retention and soft removal; rolls back |
