@@ -115,6 +115,7 @@ import {
 import { validateRequestBody, validationErrorResponse } from "../_shared/validate.ts";
 import { postWebhook, validateWebhookTarget } from "../_shared/webhookSecurity.ts";
 import { getMissingMediaFileIds, orderPostMediaFiles } from "../_shared/post-media.ts";
+import { resolveReelCoverUrl } from "../_shared/instagramReelCover.ts";
 import {
   actionProcessingRefusalMessage,
   claimPostForActionProcessing,
@@ -472,6 +473,8 @@ interface PlatformMetadata
   instagram_collaborator?: string | null;
   instagram_share_to_feed?: boolean;
   instagram_cover_thumbnail_offset?: number | null;
+  /** The public URL of the Reel's cover image. The Reel container only. */
+  instagram_cover_url?: string | null;
   instagram_audio_name?: string | null;
   instagram_location_id?: string | null;
   instagram_alt_text?: string | null;
@@ -5757,6 +5760,10 @@ export async function postToInstagram(
   const igAltText = metadata?.instagram_alt_text;
   const disableComments = metadata?.instagram_disable_comments === true;
   const shareToStory = metadata?.instagram_share_to_story === true;
+  // The Reel's own cover. Only the Reel container carries it: the Story container
+  // and a Threads post publish the video as it is. A missing or unusable cover is
+  // not a failure — the Reel is published without it.
+  const reelCoverUrl = resolveReelCoverUrl(metadata);
   const warnings: string[] = [];
 
   // ── Location Debug Mode ────────────────────────────────────────────────
@@ -6283,6 +6290,11 @@ export async function postToInstagram(
       reelsBody.thumb_offset = coverThumbnailOffset;
     }
 
+    // The cover image of the Reel. The Story container below never carries one.
+    if (reelCoverUrl) {
+      reelsBody.cover_url = reelCoverUrl;
+    }
+
     // Add audio name for original audio
     if (audioName) {
       reelsBody.audio_name = audioName;
@@ -6780,6 +6792,10 @@ async function postToInstagramBusinessLogin(
   const igAltText = metadata?.instagram_alt_text;
   const disableComments = metadata?.instagram_disable_comments === true;
   const shareToStory = metadata?.instagram_share_to_story === true;
+  // The Reel's own cover. Only the Reel container carries it: the Story container
+  // and a Threads post publish the video as it is. A missing or unusable cover is
+  // not a failure — the Reel is published without it.
+  const reelCoverUrl = resolveReelCoverUrl(metadata);
   const warnings: string[] = [];
   const subResults: NonNullable<PlatformPostResult["subResults"]> = [];
 
@@ -7215,6 +7231,8 @@ async function postToInstagramBusinessLogin(
         access_token: accessToken,
       };
       if (coverThumbnailOffset > 0) reelsBody.thumb_offset = coverThumbnailOffset;
+      // The cover image of the Reel. The Story container above never carries one.
+      if (reelCoverUrl) reelsBody.cover_url = reelCoverUrl;
       if (audioName) reelsBody.audio_name = audioName;
       if (collaborator) {
         const cleanCollaborator = collaborator.replace("@", "").trim();
@@ -8217,9 +8235,13 @@ async function postToReddit(
 // └─────────────────────────────────────────────────────────────────────────┘
 
 /**
- * Post to Threads (Meta's Twitter alternative)
+ * Post to Threads (Meta's Twitter alternative).
+ *
+ * Exported for the publisher's own suite: the Threads container is built from
+ * the Threads settings alone, so the suite can prove that nothing from another
+ * platform (the Instagram Reel's cover, for one) reaches it.
  */
-async function postToThreads(
+export async function postToThreads(
   account: SocialAccount,
   post: PostData,
   mediaUrls: string[],

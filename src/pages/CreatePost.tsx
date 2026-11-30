@@ -265,7 +265,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   } = postForm;
 
   // Platform settings hook
-  const platformSettings = usePlatformSettings(user?.id, selectedAccountIds, selectedPlatforms);
+  const platformSettings = usePlatformSettings(user?.id, selectedAccountIds, selectedPlatforms, hasVideo);
 
   // Music copyright hook
   const { checkMusicCopyright, isChecking: isCheckingMusic, result: musicCopyrightResult } = useMusicCopyright();

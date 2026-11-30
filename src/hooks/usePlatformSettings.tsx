@@ -64,7 +64,18 @@ export interface PinterestBoard {
   pin_count?: number;
 }
 
-export function usePlatformSettings(userId: string | undefined, selectedAccountIds: string[], selectedPlatforms: Platform[]) {
+/**
+ * The settings of every platform, and the metadata a post is saved with.
+ *
+ * `hasVideo` decides whether an Instagram Reel exists at all: only a video is
+ * published as a Reel, so only a video may carry a Reel cover.
+ */
+export function usePlatformSettings(
+  userId: string | undefined,
+  selectedAccountIds: string[],
+  selectedPlatforms: Platform[],
+  hasVideo: boolean,
+) {
   const { toast } = useToast();
   const { t } = useTranslation("postsettings");
 
@@ -127,6 +138,8 @@ export function usePlatformSettings(userId: string | undefined, selectedAccountI
   const [instagramLocationId, setInstagramLocationId] = useState("");
   const [instagramLocationName, setInstagramLocationName] = useState("");
   const [instagramShareToStory, setInstagramShareToStory] = useState(false);
+  // The public URL of the chosen Reel cover image.
+  const [instagramCoverUrl, setInstagramCoverUrl] = useState("");
 
   // Structured location objects (full place details for each platform)
   const [facebookLocationObject, setFacebookLocationObject] = useState<LocationObject | null>(null);
@@ -526,6 +539,9 @@ export function usePlatformSettings(userId: string | undefined, selectedAccountI
           ? (instagramLocationId.startsWith("osm_") ? "osm_reference" : "not_taggable")
           : null,
       instagram_share_to_story: selectedPlatforms.includes("instagram") ? instagramShareToStory : null,
+      // The cover belongs to the Reel, and only a video is published as one.
+      instagram_cover_url:
+        selectedPlatforms.includes("instagram") && hasVideo ? instagramCoverUrl || null : null,
       // Twitter settings
       twitter_thread_mode: selectedPlatforms.includes("twitter") ? twitterThreadMode : null,
       twitter_post_as_long_tweet: selectedPlatforms.includes("twitter") ? twitterPostAsLongTweet : null,
@@ -861,6 +877,7 @@ export function usePlatformSettings(userId: string | undefined, selectedAccountI
     instagramLocationName, setInstagramLocationName,
     instagramLocationObject, setInstagramLocationObject,
     instagramShareToStory, setInstagramShareToStory,
+    instagramCoverUrl, setInstagramCoverUrl,
 
     // Twitter
     twitterThreadMode, setTwitterThreadMode,

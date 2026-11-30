@@ -251,6 +251,9 @@ export function PlatformSettingsSection({
                    selectedAccountId={getSelectedAccountsForPlatform("instagram")[0]?.id}
                    shareToStory={platformSettings.instagramShareToStory}
                    setShareToStory={platformSettings.setInstagramShareToStory}
+                   shareToThreads={selectedPlatforms.includes("threads")}
+                   coverUrl={platformSettings.instagramCoverUrl}
+                   setCoverUrl={platformSettings.setInstagramCoverUrl}
                    onSelectPlace={(place) => {
                      if (!place || !place.id) {
                        platformSettings.setInstagramLocationObject(null);
