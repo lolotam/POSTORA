@@ -22,6 +22,16 @@
 # routes with synthetic infrastructure ports and needs the locked npm esbuild
 # dependency, but no runtime network permission. There is no blanket --no-check.
 #
+# The WhatsApp evolution bridge and the partner API run in their own Deno job.
+# Their suite files ran only on a developer machine until now. The job needs
+# no npm tree, so it starts as soon as its checkout and Deno setup finish.
+# Three of those files do not typecheck on main; they still run there, and
+# only their type check waits for the product change that fixes it. The
+# required gate still names Deno service proxy and MCP, and it now fails when
+# the bridge and partner-api job fails, is cancelled or is skipped, so the
+# wall-time endpoint and the runner-minute sum recorded in
+# docs/runbooks/ci-critical-path.md include that job.
+#
 # SQL uses scripts/db-harness.sh against a disposable supabase/postgres
 # container (baseline snapshot plus newer migrations). History is not replayed.
 # The competitor collection worker and its actual registered route are
@@ -887,18 +897,88 @@ jobs:
       - name: Prove owned analytics dependency termination with real timeout ceilings
         run: deno test --no-config --import-map=scripts/ci/deno-analytics.import-map.json --lock=scripts/ci/deno-analytics.lock --frozen --node-modules-dir=none --allow-env supabase/functions/meta-owned-analytics-sync/termination.test.ts
 
+  deno-bridge-partner-api:
+    name: Deno WhatsApp bridge and partner-api suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Deno 2.9.8
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: "2.9.8"
+
+      # The WhatsApp evolution bridge and the partner API are the two edge
+      # functions whose Deno suites used to run only on a developer machine.
+      # They share this job because neither needs the npm tree: the suites
+      # resolve their own npm: and https: specifiers, so the job starts as
+      # soon as the checkout and the Deno setup finish, in parallel with the
+      # other Deno suites.
+      #
+      # Three of the suite files do not typecheck on main, for reasons that
+      # predate this workflow: an implicit-any and an argument type in the
+      # partner-api test files. Their runtime assertions are green, so they
+      # still run here; only their type check waits for the product change
+      # that fixes it.
+      - name: Typecheck and test the WhatsApp bridge and partner-api suites
+        run: |
+          set -euo pipefail
+          # No npm tree and no network permission: the suites resolve their own
+          # npm: and https: specifiers, and the only suite that needs a live
+          # database registers its tests as ignored when that database is not
+          # configured.
+          deno_flags=(--no-config --no-lock --node-modules-dir=none --allow-env --allow-read)
+          suite_dirs=(
+            supabase/functions/whatsapp-evolution-bridge
+            supabase/functions/partner-api
+          )
+          deferred_typecheck=(
+            supabase/functions/partner-api/v1/connectors.test.ts
+            supabase/functions/partner-api/v1/posts.test.ts
+            supabase/functions/partner-api/v1/reads.test.ts
+          )
+          typechecked=()
+          for dir in "${suite_dirs[@]}"; do
+            if [ ! -d "${dir}" ]; then
+              echo "Suite directory is required: ${dir}"
+              exit 1
+            fi
+            while IFS= read -r file; do
+              deferred=false
+              for deferred_file in "${deferred_typecheck[@]}"; do
+                if [ "${file}" = "${deferred_file}" ]; then
+                  deferred=true
+                fi
+              done
+              if [ "${deferred}" = false ]; then
+                typechecked+=("${file}")
+              fi
+            done < <(find "${dir}" -type f -name '*.test.ts' | sort)
+          done
+          if [ "${#typechecked[@]}" -eq 0 ]; then
+            echo "No WhatsApp bridge or partner-api suite file was found. These suites are required."
+            exit 1
+          fi
+          deno test "${deno_flags[@]}" "${typechecked[@]}"
+          deno test "${deno_flags[@]}" --no-check "${deferred_typecheck[@]}"
+
   deno-proxy-mcp:
     name: Deno service proxy and MCP
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    needs: [deno-service-suites, deno-analytics-termination]
+    needs: [deno-service-suites, deno-analytics-termination, deno-bridge-partner-api]
     if: ${{ always() }}
     env:
       SERVICE_RESULT: ${{ needs.deno-service-suites.result }}
       DEADLINE_RESULT: ${{ needs.deno-analytics-termination.result }}
+      BRIDGE_RESULT: ${{ needs.deno-bridge-partner-api.result }}
     steps:
-      - name: Require both Deno suites to succeed
-        run: test "$SERVICE_RESULT" = success && test "$DEADLINE_RESULT" = success
+      - name: Require every Deno suite to succeed
+        run: test "$SERVICE_RESULT" = success && test "$DEADLINE_RESULT" = success && test "$BRIDGE_RESULT" = success
 
   db-harness:
     name: Postgres baseline plus delta
