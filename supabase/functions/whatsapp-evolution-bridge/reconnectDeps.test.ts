@@ -1,5 +1,6 @@
 import { assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { buildReconnectDeps } from "./reconnectDeps.ts";
+import type { ReconnectDeps } from "./reconnect.ts";
 
 interface RpcCall {
   name: string;
@@ -220,7 +221,7 @@ Deno.test("buildReconnectDeps: the claim calls the three claim RPCs with the cal
     },
   });
   const ctx = { userId: "user-123", webhookBaseUrl: "https://api.postora.cloud" };
-  const deps = buildReconnectDeps(admin, ctx, {} as any);
+  const deps = buildReconnectDeps(admin, ctx, {} as unknown as ReconnectDeps["api"]);
 
   const acquired = await deps.claim.acquire({
     accountId: "acc-1",

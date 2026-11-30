@@ -1,5 +1,6 @@
 import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { createWhatsAppAccountOperationClaim } from "../_shared/whatsappAccountOperationClaim.ts";
+import type { EvolutionApi } from "../_shared/evolutionApi.ts";
 
 type GetQrStatusResultFn = (deps: any, input: any) => Promise<any>;
 
@@ -498,7 +499,7 @@ Deno.test("buildQrStatusDeps: the claim is scoped to the caller's user id and na
     rpcResult: { data: { ok: true, claim_token: "token-1", expires_at: "2026-11-30T00:01:00.000Z" }, error: null },
   });
   const ctx = { userId: "user-123" };
-  const deps = buildQrStatusDeps(admin, ctx, {} as any);
+  const deps = buildQrStatusDeps(admin, ctx, {} as unknown as EvolutionApi);
 
   await deps.claim.acquire({ accountId: "acc-1", operation: "pairing", ttlSeconds: 60 });
 

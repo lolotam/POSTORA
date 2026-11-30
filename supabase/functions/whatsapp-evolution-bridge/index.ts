@@ -203,7 +203,7 @@ async function findInstance(admin: any, socialAccountId: string): Promise<Evolut
  * row another operation owns.
  */
 async function removeProvisionedAccount(
-  admin: any,
+  admin: SupabaseClient,
   claim: WhatsAppAccountOperationClaim,
   handle: WhatsAppClaimHandle,
   scope: { userId: string; workspaceId: string },
