@@ -78,60 +78,49 @@ function rowsFor(role: string | null, account: FakeRow = accountRow()) {
   };
 }
 
-// Records every eq pair in order and resolves the configured result from select.
-// When `deleteRow` is given, the row as it looks when the delete runs is matched
-// against the recorded filters, the way Postgres would: a row that no longer fits
-// the filter matches nothing.
-interface DeleteBehavior {
-  // What the delete returns regardless of the filters it was given.
-  result?: { data: unknown; error: unknown };
-  // The row as it looks when the delete runs. It decides the outcome.
-  deleteRow?: FakeRow;
-  // The pairing row that names the Evolution instance, and the failure its read
-  // can hit. A missing row means no remote session is tracked for the account.
-  instance?: { instance_name: string } | null;
-  instanceError?: unknown;
-  // Whether the account row is live when the Direct QR check reads it.
-  accountActive?: boolean;
+/** The row as it looks when the delete runs. The RPC's own arguments decide the outcome. */
+interface AccountState {
+  is_active: boolean;
+  connection_mode: string | null;
 }
 
+interface DeleteBehavior {
+  /** The row the access read sees. */
+  account?: AccountState;
+  /** The pairing row that names the Evolution instance, and the failure its read can hit. */
+  instance?: { instance_name: string } | null;
+  instanceError?: unknown;
+  /** What the acquire RPC answers instead of a token. */
+  claim?: { data: unknown; error: unknown };
+  /** What the fenced delete RPC answers instead of a successful delete. */
+  deleteRefusal?: string;
+  /** A raw error of the fenced delete RPC, e.g. a foreign-key violation. */
+  deleteError?: unknown;
+}
+
+const DEFAULT_ACCOUNT: AccountState = { is_active: false, connection_mode: "cloud_api" };
+
 function recordingAdmin({
-  result = { data: [{ id: ACCOUNT_ID }], error: null },
-  deleteRow,
+  account = DEFAULT_ACCOUNT,
   instance = null,
   instanceError = null,
-  accountActive = false,
+  claim,
+  deleteRefusal,
+  deleteError,
 }: DeleteBehavior = {}) {
   const calls = {
     tables: [] as string[],
-    deletes: 0,
     filters: [] as Array<[string, unknown]>,
     selected: [] as string[],
     instanceFilters: [] as Array<[string, unknown]>,
-  };
-  const filter = {
-    eq(column: string, value: unknown) {
-      calls.filters.push([column, value]);
-      return filter;
-    },
-    select(columns: string) {
-      calls.selected.push(columns);
-      if (!deleteRow) return Promise.resolve(result);
-      const matches = calls.filters.every(([column, value]) => deleteRow[column] === value);
-      return Promise.resolve(
-        matches ? { data: [{ id: deleteRow.id }], error: null } : { data: [], error: null },
-      );
-    },
+    rpcs: [] as Array<{ name: string; args: Record<string, unknown> }>,
   };
   const admin: WhatsAppDeleteAdmin = {
     from(table: string) {
       calls.tables.push(table);
       return {
-        delete() {
-          calls.deletes += 1;
-          return filter;
-        },
-        select(_columns: string) {
+        select(columns: string) {
+          calls.selected.push(columns);
           const isStatusRead = table === "social_accounts";
           const instanceQuery = {
             eq(column: string, value: unknown) {
@@ -141,7 +130,7 @@ function recordingAdmin({
             maybeSingle() {
               return Promise.resolve(
                 isStatusRead
-                  ? { data: { is_active: accountActive }, error: null }
+                  ? { data: { is_active: account.is_active, connection_mode: account.connection_mode }, error: null }
                   : { data: instance, error: instanceError },
               );
             },
@@ -149,6 +138,36 @@ function recordingAdmin({
           return instanceQuery;
         },
       };
+    },
+    rpc(name: string, args: Record<string, unknown>) {
+      calls.rpcs.push({ name, args });
+      if (name === "acquire_whatsapp_account_operation_claim") {
+        return Promise.resolve(
+          claim ?? {
+            data: { ok: true, claim_token: "claim-token-1", expires_at: "2026-11-30T00:03:00.000Z" },
+            error: null,
+          },
+        );
+      }
+      if (name === "release_whatsapp_account_operation_claim") {
+        return Promise.resolve({ data: true, error: null });
+      }
+      if (name === "delete_whatsapp_account_with_claim") {
+        if (deleteError) return Promise.resolve({ data: null, error: deleteError });
+        if (deleteRefusal) {
+          return Promise.resolve({ data: { ok: false, reason: deleteRefusal }, error: null });
+        }
+        // The row decides the outcome, the way Postgres would: a row whose mode
+        // changed, or that is live while the delete demanded an inactive one,
+        // matches nothing.
+        const modeMatches = args.p_connection_mode === account.connection_mode;
+        const inactiveOk = args.p_require_inactive !== true || account.is_active === false;
+        if (!modeMatches || !inactiveOk) {
+          return Promise.resolve({ data: { ok: false, reason: "not_deleted" }, error: null });
+        }
+        return Promise.resolve({ data: { ok: true }, error: null });
+      }
+      return Promise.resolve({ data: null, error: null });
     },
   };
   return { admin, calls };
@@ -161,10 +180,13 @@ interface EvolutionBehavior {
   state?: string;
   logoutError?: unknown;
   stateError?: unknown;
+  deleteInstanceError?: unknown;
+  /** Called after every state read, so a test can move the claim's clock. */
+  onStateRead?: () => void;
 }
 
 function evolutionFake(behavior: EvolutionBehavior = {}) {
-  const calls = { logouts: 0, states: 0 };
+  const calls = { logouts: 0, states: 0, instanceDeletes: 0 };
   const evolution: WhatsAppDeleteDeps["evolution"] = {
     logout(_instanceName: string) {
       calls.logouts += 1;
@@ -174,9 +196,16 @@ function evolutionFake(behavior: EvolutionBehavior = {}) {
     },
     connectionState(_instanceName: string) {
       calls.states += 1;
+      behavior.onStateRead?.();
       return behavior.stateError
         ? Promise.reject(behavior.stateError)
         : Promise.resolve({ instance: { state: behavior.state ?? "close" } });
+    },
+    deleteInstance(_instanceName: string) {
+      calls.instanceDeletes += 1;
+      return behavior.deleteInstanceError
+        ? Promise.reject(behavior.deleteInstanceError)
+        : Promise.resolve({});
     },
   };
   return { evolution, calls };
@@ -187,12 +216,13 @@ function run(
   rows: Record<string, FakeRow[]>,
   behavior: DeleteBehavior = {},
   evolution?: WhatsAppDeleteDeps["evolution"],
+  now?: () => number,
 ) {
   const access = accessClient(rows);
   const deleter = recordingAdmin(behavior);
   const promise = deleteDisconnectedWhatsAppAccount(
     { userId: CONNECTOR, socialAccountId: ACCOUNT_ID, ...input },
-    { accessClient: access.client, admin: deleter.admin, evolution },
+    { accessClient: access.client, admin: deleter.admin, evolution, now },
   );
   return { promise, access, calls: deleter.calls };
 }
@@ -201,20 +231,44 @@ function codeOf(result: { body: unknown }): unknown {
   return (result.body as { code?: unknown }).code;
 }
 
-Deno.test("connector with role admin deletes an inactive row with every condition in the filter", async () => {
+function rpcNames(calls: { rpcs: Array<{ name: string }> }): string[] {
+  return calls.rpcs.map((call) => call.name);
+}
+
+function rpcArgs(
+  calls: { rpcs: Array<{ name: string; args: Record<string, unknown> }> },
+  name: string,
+): Record<string, unknown>[] {
+  return calls.rpcs.filter((call) => call.name === name).map((call) => call.args);
+}
+
+Deno.test("connector with role admin deletes an inactive row and the whole delete rule travels in the RPC", async () => {
   const { promise, calls } = run({}, rowsFor("admin"));
   const result = await promise;
   assertEquals(result.status, 200);
   assertEquals(result.body, { success: true });
-  assertEquals(calls.tables, ["social_accounts"]);
-  assertEquals(calls.filters, [
-    ["id", ACCOUNT_ID],
-    ["user_id", CONNECTOR],
-    ["platform", "whatsapp"],
-    ["workspace_id", WORKSPACE_ID],
-    ["is_active", false],
-  ]);
-  assertEquals(calls.selected, ["id"]);
+  // The filters live in SQL now, so the fake asserts the RPC arguments.
+  assertEquals(rpcArgs(calls, "acquire_whatsapp_account_operation_claim").length, 1);
+  assertEquals(rpcArgs(calls, "acquire_whatsapp_account_operation_claim")[0], {
+    p_account_id: ACCOUNT_ID,
+    p_operation: "delete",
+    p_holder_source: "whatsapp-oauth",
+    p_ttl_seconds: 180,
+    p_user_id: CONNECTOR,
+    p_workspace_id: WORKSPACE_ID,
+    p_holder_user_id: CONNECTOR,
+  });
+  assertEquals(rpcArgs(calls, "delete_whatsapp_account_with_claim"), [{
+    p_account_id: ACCOUNT_ID,
+    p_claim_token: "claim-token-1",
+    p_user_id: CONNECTOR,
+    p_workspace_id: WORKSPACE_ID,
+    p_connection_mode: "cloud_api",
+    p_require_inactive: true,
+  }]);
+  // The fenced delete removed the claim row with the account, so there is
+  // nothing left to release.
+  assertEquals(rpcNames(calls).includes("release_whatsapp_account_operation_claim"), false);
 });
 
 Deno.test("connector with role owner deletes", async () => {
@@ -228,7 +282,7 @@ for (const role of ["agent", "viewer"]) {
     const result = await promise;
     assertEquals(result.status, 403);
     assertEquals(codeOf(result), "requires_admin");
-    assertEquals(calls.deletes, 0);
+    assertEquals(calls.rpcs.length, 0);
   });
 }
 
@@ -238,7 +292,7 @@ for (const role of ["admin", "owner"]) {
     const result = await promise;
     assertEquals(result.status, 403);
     assertEquals(codeOf(result), "requires_connector");
-    assertEquals(calls.deletes, 0);
+    assertEquals(calls.rpcs.length, 0);
   });
 }
 
@@ -247,7 +301,7 @@ Deno.test("a caller who is not a member of the workspace gets not_found and noth
   const result = await promise;
   assertEquals(result.status, 404);
   assertEquals(codeOf(result), "not_found");
-  assertEquals(calls.deletes, 0);
+  assertEquals(calls.rpcs.length, 0);
 });
 
 Deno.test("an account id that does not exist gets not_found and nothing is deleted", async () => {
@@ -255,7 +309,7 @@ Deno.test("an account id that does not exist gets not_found and nothing is delet
   const result = await promise;
   assertEquals(result.status, 404);
   assertEquals(codeOf(result), "not_found");
-  assertEquals(calls.deletes, 0);
+  assertEquals(calls.rpcs.length, 0);
 });
 
 Deno.test("an account that is not WhatsApp gets not_found and nothing is deleted", async () => {
@@ -263,112 +317,133 @@ Deno.test("an account that is not WhatsApp gets not_found and nothing is deleted
   const result = await promise;
   assertEquals(result.status, 404);
   assertEquals(codeOf(result), "not_found");
-  assertEquals(calls.deletes, 0);
+  assertEquals(calls.rpcs.length, 0);
 });
 
 for (const mode of ["cloud_api", "coexistence"] as const) {
-  Deno.test(`allowActive true drops the is_active filter and pins the observed ${mode} connection mode`, async () => {
+  Deno.test(`allowActive true drops the inactive rule and pins the observed ${mode} connection mode`, async () => {
     const { promise, calls } = run(
       { allowActive: true },
       rowsFor("admin", accountRow({ connection_mode: mode })),
+      { account: { is_active: true, connection_mode: mode } },
     );
     assertEquals((await promise).status, 200);
-    assertEquals(calls.filters, [
-      ["id", ACCOUNT_ID],
-      ["user_id", CONNECTOR],
-      ["platform", "whatsapp"],
-      ["workspace_id", WORKSPACE_ID],
-      ["connection_mode", mode],
-    ]);
+    assertEquals(rpcArgs(calls, "delete_whatsapp_account_with_claim")[0], {
+      p_account_id: ACCOUNT_ID,
+      p_claim_token: "claim-token-1",
+      p_user_id: CONNECTOR,
+      p_workspace_id: WORKSPACE_ID,
+      p_connection_mode: mode,
+      p_require_inactive: false,
+    });
   });
 }
 
 for (const mode of ["cloud_api", "coexistence"] as const) {
   Deno.test(`a ${mode} row whose connection mode changed after the access read is not deleted`, async () => {
-    // The access read sees a live number, then the row becomes a Direct QR number
-    // before the delete runs. The delete still pins the mode it read, so it matches
-    // nothing: the refusal is not_deleted, never a delete of the row that replaced it.
+    // The access read sees a live number, then the row becomes a Direct QR
+    // number before the delete runs. The delete still pins the mode it read, so
+    // it matches nothing: the refusal is not_deleted, never a delete of the row
+    // that replaced it.
     const { promise, calls } = run(
       { allowActive: true },
       rowsFor("admin", accountRow({ connection_mode: mode })),
-      { deleteRow: accountRow({ connection_mode: "evolution_qr" }) },
+      { account: { is_active: true, connection_mode: "evolution_qr" } },
     );
     const result = await promise;
     assertEquals(result.status, 404);
     assertEquals(codeOf(result), "not_deleted");
-    assertEquals(calls.filters.at(-1), ["connection_mode", mode]);
+    assertEquals(rpcArgs(calls, "delete_whatsapp_account_with_claim")[0].p_connection_mode, mode);
   });
 }
 
-Deno.test("allowActive true never deletes an active evolution_qr row: the is_active filter stays", async () => {
+Deno.test("allowActive true never deletes an active evolution_qr row: the inactive rule stays", async () => {
+  const provider = evolutionFake({ state: "close" });
   const { promise, calls } = run(
     { allowActive: true },
     rowsFor("admin", accountRow({ connection_mode: "evolution_qr" })),
-    // The row is still active, so the is_active = false filter matches nothing.
-    { result: { data: [], error: null } },
+    { account: { is_active: true, connection_mode: "evolution_qr" }, instance: { instance_name: "postora_qr" } },
+    provider.evolution,
   );
   const result = await promise;
   assertEquals(result.status, 404);
   assertEquals(codeOf(result), "not_deleted");
-  assertEquals(calls.filters.slice(-2), [["is_active", false], ["connection_mode", "evolution_qr"]]);
+  // The row is live, so the delete is refused before any provider call and
+  // before the fenced delete.
+  assertEquals(provider.calls.logouts, 0);
+  assertEquals(rpcNames(calls).includes("delete_whatsapp_account_with_claim"), false);
 });
 
-Deno.test("allowActive true deletes an inactive evolution_qr row: the is_active filter stays", async () => {
+Deno.test("allowActive true deletes an inactive evolution_qr row: the inactive rule stays", async () => {
   // The real Profiles path: a Direct QR number is disconnected first, which
   // deactivates the row, and only then is it deleted.
   const provider = evolutionFake({ state: "close" });
   const { promise, calls } = run(
     { allowActive: true },
     rowsFor("admin", accountRow({ connection_mode: "evolution_qr" })),
-    { instance: { instance_name: "postora_qr" } },
+    { account: { is_active: false, connection_mode: "evolution_qr" }, instance: { instance_name: "postora_qr" } },
     provider.evolution,
   );
   const result = await promise;
   assertEquals(result.status, 200);
-  assertEquals(calls.filters.slice(-2), [["is_active", false], ["connection_mode", "evolution_qr"]]);
+  assertEquals(rpcArgs(calls, "delete_whatsapp_account_with_claim")[0].p_require_inactive, true);
 });
 
-Deno.test("allowActive true keeps the is_active filter for a row with no connection mode", async () => {
+Deno.test("allowActive true keeps the inactive rule for a row with no connection mode", async () => {
   // An unknown mode proves nothing about the session behind an active row, so it
-  // unlocks nothing: only cloud_api and coexistence drop the filter.
+  // unlocks nothing: only cloud_api and coexistence drop the rule.
   const { promise, calls } = run(
     { allowActive: true },
     rowsFor("admin", accountRow({ connection_mode: null })),
+    { account: { is_active: false, connection_mode: null } },
   );
   const result = await promise;
   assertEquals(result.status, 200);
-  assertEquals(calls.filters.at(-1), ["is_active", false]);
+  assertEquals(rpcArgs(calls, "delete_whatsapp_account_with_claim")[0].p_require_inactive, true);
 });
 
 Deno.test("allowActive true never deletes an active row with no connection mode", async () => {
-  const { promise, calls } = run(
+  const { promise } = run(
     { allowActive: true },
     rowsFor("admin", accountRow({ connection_mode: null })),
-    { result: { data: [], error: null } },
+    { account: { is_active: true, connection_mode: null } },
   );
   const result = await promise;
   assertEquals(result.status, 404);
   assertEquals(codeOf(result), "not_deleted");
-  assertEquals(calls.filters.at(-1), ["is_active", false]);
 });
 
 for (const allowActive of [false, undefined]) {
-  Deno.test(`allowActive ${String(allowActive)} keeps the is_active = false filter`, async () => {
+  Deno.test(`allowActive ${String(allowActive)} keeps the inactive rule`, async () => {
     const { promise, calls } = run({ allowActive }, rowsFor("admin"));
     assertEquals((await promise).status, 200);
-    assertEquals(calls.filters.at(-1), ["is_active", false]);
+    assertEquals(rpcArgs(calls, "delete_whatsapp_account_with_claim")[0].p_require_inactive, true);
   });
 }
 
 Deno.test("a delete that matched no row is not_deleted, never a success", async () => {
-  const { promise } = run({}, rowsFor("admin"), { result: { data: [], error: null } });
+  const { promise } = run({}, rowsFor("admin"), { deleteRefusal: "not_deleted" });
   const result = await promise;
   assertEquals(result.status, 404);
   assertEquals(codeOf(result), "not_deleted");
 });
 
+Deno.test("a delete the SQL refused as unauthorised is requires_admin", async () => {
+  const { promise } = run({}, rowsFor("admin"), { deleteRefusal: "not_authorised" });
+  const result = await promise;
+  assertEquals(result.status, 403);
+  assertEquals(codeOf(result), "requires_admin");
+});
+
+Deno.test("a delete that lost its claim is account_operation_in_progress", async () => {
+  const { promise } = run({}, rowsFor("admin"), { deleteRefusal: "claim_lost" });
+  const result = await promise;
+  assertEquals(result.status, 409);
+  assertEquals(codeOf(result), "account_operation_in_progress");
+});
+
 Deno.test("a foreign key violation is blocked_by_records", async () => {
-  const { promise } = run({}, rowsFor("admin"), { result: { data: null, error: { code: "23503" } } });
+  const { promise } = run({}, rowsFor("admin"), { deleteError: { code: "23503" } });
   const result = await promise;
   assertEquals(result.status, 409);
   assertEquals(codeOf(result), "blocked_by_records");
@@ -376,7 +451,7 @@ Deno.test("a foreign key violation is blocked_by_records", async () => {
 
 Deno.test("any other delete error is thrown for the entrypoint to sanitise", async () => {
   const failure = { code: "XX000", message: "boom" };
-  const { promise } = run({}, rowsFor("admin"), { result: { data: null, error: failure } });
+  const { promise } = run({}, rowsFor("admin"), { deleteError: failure });
   const thrown = await assertRejects(() => promise);
   assertEquals(thrown, failure);
 });
@@ -388,7 +463,7 @@ for (const socialAccountId of [undefined, "", 42, "not-a-uuid"]) {
     assertEquals(result.status, 400);
     assertEquals(codeOf(result), "invalid_request");
     assertEquals(access.touched.count, 0);
-    assertEquals(calls.deletes, 0);
+    assertEquals(calls.rpcs.length, 0);
   });
 }
 
@@ -399,42 +474,42 @@ for (const allowActive of ["true", 1]) {
     assertEquals(result.status, 400);
     assertEquals(codeOf(result), "invalid_request");
     assertEquals(access.touched.count, 0);
-    assertEquals(calls.deletes, 0);
+    assertEquals(calls.rpcs.length, 0);
   });
 }
 
-Deno.test("a row without a workspace cannot match the delete filter and is refused not_deleted", async () => {
-  // The row has no workspace, so it cannot match workspace_id = <personal workspace>.
-  // The fake honours that here: the delete matched no row.
+Deno.test("a row without a workspace cannot match the delete scope and is refused not_deleted", async () => {
+  // The row has no workspace, so it cannot match the workspace scope the RPC
+  // repeats. The fake honours that here: the delete matched no row.
   const { promise, calls } = run(
     {},
     rowsFor("owner", accountRow({ workspace_id: null })),
-    { result: { data: [], error: null } },
+    { deleteRefusal: "not_deleted" },
   );
   const result = await promise;
   assertEquals(result.status, 404);
   assertEquals(codeOf(result), "not_deleted");
-  assertEquals(calls.filters[3], ["workspace_id", PERSONAL_WORKSPACE_ID]);
+  assertEquals(rpcArgs(calls, "delete_whatsapp_account_with_claim")[0].p_workspace_id, PERSONAL_WORKSPACE_ID);
 });
 
 // The Direct QR delete: the row is the only record of the phone session, so the
 // session has to be confirmed closed before the row goes.
 const QR_ROWS = () => rowsFor("admin", accountRow({ connection_mode: "evolution_qr" }));
+const QR_ACCOUNT = { is_active: false, connection_mode: "evolution_qr" };
 
 Deno.test("a Direct QR account whose logout is confirmed is deleted", async () => {
   const provider = evolutionFake({ state: "close" });
   const { promise, calls } = run(
     { allowActive: true },
     QR_ROWS(),
-    { instance: { instance_name: "postora_qr" } },
+    { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } },
     provider.evolution,
   );
   const result = await promise;
   assertEquals(result.status, 200);
-  assertEquals(calls.deletes, 1);
   assertEquals(provider.calls.logouts, 1);
   // The pairing row is read for this account, and for no other.
-  assertEquals(calls.tables, ["social_accounts", "whatsapp_evolution_instances", "social_accounts"]);
+  assertEquals(calls.tables, ["social_accounts", "whatsapp_evolution_instances"]);
   assertEquals(calls.instanceFilters, [["social_account_id", ACCOUNT_ID]]);
 });
 
@@ -443,14 +518,14 @@ Deno.test("a Direct QR account that is live again is refused before any logout",
   const { promise, calls } = run(
     { allowActive: true },
     QR_ROWS(),
-    { instance: { instance_name: "postora_qr" }, accountActive: true },
+    { account: { is_active: true, connection_mode: "evolution_qr" }, instance: { instance_name: "postora_qr" } },
     provider.evolution,
   );
   const result = await promise;
   assertEquals(result.status, 404);
   assertEquals(codeOf(result), "not_deleted");
-  assertEquals(calls.deletes, 0);
   assertEquals(provider.calls.logouts, 0);
+  assertEquals(rpcNames(calls).includes("delete_whatsapp_account_with_claim"), false);
 });
 
 Deno.test("a Direct QR account whose session is still open after the retry is refused and nothing is deleted", async () => {
@@ -458,30 +533,31 @@ Deno.test("a Direct QR account whose session is still open after the retry is re
   const { promise, calls } = run(
     { allowActive: true },
     QR_ROWS(),
-    { instance: { instance_name: "postora_qr" } },
+    { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } },
     provider.evolution,
   );
   const result = await promise;
   assertEquals(result.status, 409);
   assertEquals(codeOf(result), "remote_logout_unconfirmed");
-  assertEquals(calls.deletes, 0);
   // The logout is retried once before the delete is refused, and the session is
   // read after each attempt.
   assertEquals(provider.calls.logouts, 2);
   assertEquals(provider.calls.states, 2);
+  assertEquals(rpcNames(calls).includes("delete_whatsapp_account_with_claim"), false);
+  // The claim is released on every refusal after the acquire.
+  assertEquals(rpcNames(calls).includes("release_whatsapp_account_operation_claim"), true);
 });
 
 Deno.test("a Direct QR account waiting for its first QR scan is deleted: no phone is linked", async () => {
   const provider = evolutionFake({ state: "qrcode" });
-  const { promise, calls } = run(
+  const { promise } = run(
     { allowActive: true },
     QR_ROWS(),
-    { instance: { instance_name: "postora_qr" } },
+    { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } },
     provider.evolution,
   );
   const result = await promise;
   assertEquals(result.status, 200);
-  assertEquals(calls.deletes, 1);
 });
 
 Deno.test("a Direct QR account still connecting is refused: the state proves nothing", async () => {
@@ -489,26 +565,26 @@ Deno.test("a Direct QR account still connecting is refused: the state proves not
   const { promise, calls } = run(
     { allowActive: true },
     QR_ROWS(),
-    { instance: { instance_name: "postora_qr" } },
+    { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } },
     provider.evolution,
   );
   const result = await promise;
   assertEquals(result.status, 409);
-  assertEquals(calls.deletes, 0);
+  assertEquals(codeOf(result), "remote_logout_unconfirmed");
+  assertEquals(rpcNames(calls).includes("delete_whatsapp_account_with_claim"), false);
 });
 
 Deno.test("a Direct QR account reporting a terminal state other than close is deleted", async () => {
   for (const state of ["timeout", "unpaired", "logged_out", "qr"]) {
     const provider = evolutionFake({ state });
-    const { promise, calls } = run(
+    const { promise } = run(
       { allowActive: true },
       QR_ROWS(),
-      { instance: { instance_name: "postora_qr" } },
+      { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } },
       provider.evolution,
     );
     const result = await promise;
     assertEquals(result.status, 200, state);
-    assertEquals(calls.deletes, 1, state);
   }
 });
 
@@ -520,13 +596,14 @@ Deno.test("a Direct QR account whose Evolution server cannot be reached is refus
   const { promise, calls } = run(
     { allowActive: true },
     QR_ROWS(),
-    { instance: { instance_name: "postora_qr" } },
+    { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } },
     provider.evolution,
   );
   const result = await promise;
   assertEquals(result.status, 409);
   assertEquals(codeOf(result), "remote_logout_unconfirmed");
-  assertEquals(calls.deletes, 0);
+  assertEquals(rpcNames(calls).includes("delete_whatsapp_account_with_claim"), false);
+  assertEquals(rpcNames(calls).includes("release_whatsapp_account_operation_claim"), true);
 });
 
 Deno.test("a Direct QR account whose Evolution instance is gone is deleted", async () => {
@@ -534,28 +611,26 @@ Deno.test("a Direct QR account whose Evolution instance is gone is deleted", asy
   const provider = evolutionFake({
     logoutError: new EvolutionApiError("Evolution API request failed with status 404", 404, null),
   });
-  const { promise, calls } = run(
+  const { promise } = run(
     { allowActive: true },
     QR_ROWS(),
-    { instance: { instance_name: "postora_qr" } },
+    { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } },
     provider.evolution,
   );
   const result = await promise;
   assertEquals(result.status, 200);
-  assertEquals(calls.deletes, 1);
 });
 
 Deno.test("a Direct QR account with no pairing row is deleted: no remote session is tracked", async () => {
   const provider = evolutionFake({ state: "open" });
-  const { promise, calls } = run(
+  const { promise } = run(
     { allowActive: true },
     QR_ROWS(),
-    { instance: null },
+    { account: QR_ACCOUNT, instance: null },
     provider.evolution,
   );
   const result = await promise;
   assertEquals(result.status, 200);
-  assertEquals(calls.deletes, 1);
   assertEquals(provider.calls.logouts, 0);
 });
 
@@ -563,12 +638,13 @@ Deno.test("a Direct QR account is refused when Evolution is not configured", asy
   const { promise, calls } = run(
     { allowActive: true },
     QR_ROWS(),
-    { instance: { instance_name: "postora_qr" } },
+    { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } },
   );
   const result = await promise;
   assertEquals(result.status, 409);
   assertEquals(codeOf(result), "remote_logout_unconfirmed");
-  assertEquals(calls.deletes, 0);
+  assertEquals(rpcNames(calls).includes("delete_whatsapp_account_with_claim"), false);
+  assertEquals(rpcNames(calls).includes("release_whatsapp_account_operation_claim"), true);
 });
 
 Deno.test("a Direct QR account whose pairing row cannot be read is refused", async () => {
@@ -578,14 +654,14 @@ Deno.test("a Direct QR account whose pairing row cannot be read is refused", asy
   const { promise, calls } = run(
     { allowActive: true },
     QR_ROWS(),
-    { instance: null, instanceError: { code: "XX000" } },
+    { account: QR_ACCOUNT, instance: null, instanceError: { code: "XX000" } },
     provider.evolution,
   );
   const result = await promise;
   assertEquals(result.status, 409);
   assertEquals(codeOf(result), "remote_logout_unconfirmed");
-  assertEquals(calls.deletes, 0);
   assertEquals(provider.calls.logouts, 0);
+  assertEquals(rpcNames(calls).includes("release_whatsapp_account_operation_claim"), true);
 });
 
 Deno.test("a Meta account is deleted without touching Evolution", async () => {
@@ -593,14 +669,37 @@ Deno.test("a Meta account is deleted without touching Evolution", async () => {
   const { promise, calls } = run(
     {},
     rowsFor("admin"),
-    { instance: { instance_name: "postora_qr" } },
+    { account: { is_active: false, connection_mode: "cloud_api" }, instance: { instance_name: "postora_qr" } },
     provider.evolution,
   );
   const result = await promise;
   assertEquals(result.status, 200);
-  assertEquals(calls.deletes, 1);
-  assertEquals(calls.tables, ["social_accounts"]);
   assertEquals(provider.calls.logouts, 0);
+  assertEquals(calls.tables, ["whatsapp_evolution_instances"]);
+});
+
+Deno.test("a Meta-mode row with a leftover pairing row is deleted without Evolution and without a refusal", async () => {
+  // The leftover pairing row of a converted Direct QR row (G6). There is no
+  // phone session to confirm on a Meta row, so the delete proceeds and the
+  // instance removal is best effort: it is logged, never a refusal.
+  const { promise, calls } = run(
+    {},
+    rowsFor("admin", accountRow({ connection_mode: "cloud_api" })),
+    { account: { is_active: false, connection_mode: "cloud_api" }, instance: { instance_name: "postora_qr" } },
+  );
+  const result = await promise;
+  assertEquals(result.status, 200);
+  assertEquals(rpcNames(calls).includes("delete_whatsapp_account_with_claim"), true);
+});
+
+Deno.test("a Meta-mode row with a leftover pairing row and no Evolution client is still deleted", async () => {
+  const { promise } = run(
+    {},
+    rowsFor("admin", accountRow({ connection_mode: "cloud_api" })),
+    { account: { is_active: false, connection_mode: "cloud_api" }, instance: { instance_name: "postora_qr" } },
+  );
+  const result = await promise;
+  assertEquals(result.status, 200);
 });
 
 Deno.test("a caller below admin is refused before any logout attempt", async () => {
@@ -608,12 +707,222 @@ Deno.test("a caller below admin is refused before any logout attempt", async () 
   const { promise, calls } = run(
     { allowActive: true },
     rowsFor("viewer", accountRow({ connection_mode: "evolution_qr" })),
-    { instance: { instance_name: "postora_qr" } },
+    { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } },
     provider.evolution,
   );
   const result = await promise;
   assertEquals(result.status, 403);
   assertEquals(codeOf(result), "requires_admin");
   assertEquals(provider.calls.logouts, 0);
-  assertEquals(calls.deletes, 0);
+  assertEquals(calls.rpcs.length, 0);
+});
+
+// ---- The operation claim -------------------------------------------------
+
+Deno.test("a claim held by another operation is refused with account_operation_in_progress and nothing else happens", async () => {
+  const provider = evolutionFake({ state: "close" });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    {
+      account: QR_ACCOUNT,
+      instance: { instance_name: "postora_qr" },
+      claim: { data: { ok: false, reason: "claim_held", operation: "pairing" }, error: null },
+    },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 409);
+  assertEquals(codeOf(result), "account_operation_in_progress");
+  // Zero provider calls and zero delete calls.
+  assertEquals(provider.calls.logouts, 0);
+  assertEquals(provider.calls.states, 0);
+  assertEquals(provider.calls.instanceDeletes, 0);
+  assertEquals(rpcNames(calls), ["acquire_whatsapp_account_operation_claim"]);
+});
+
+Deno.test("an account that vanished before the claim is acquired is not_deleted", async () => {
+  const { promise, calls } = run(
+    {},
+    rowsFor("admin"),
+    { claim: { data: { ok: false, reason: "account_not_found" }, error: null } },
+  );
+  const result = await promise;
+  assertEquals(result.status, 404);
+  assertEquals(codeOf(result), "not_deleted");
+  assertEquals(rpcNames(calls), ["acquire_whatsapp_account_operation_claim"]);
+});
+
+Deno.test("a failed acquire is thrown, never read as a free claim", async () => {
+  const failure = { code: "XX000", message: "boom" };
+  const { promise } = run({}, rowsFor("admin"), { claim: { data: null, error: failure } });
+  const thrown = await assertRejects(() => promise);
+  assertEquals(thrown, failure);
+});
+
+Deno.test("the claim is released on every refusal after the acquire", async () => {
+  const cases = [
+    {
+      label: "the inactive check",
+      input: { allowActive: true },
+      rows: QR_ROWS(),
+      behavior: {
+        account: { is_active: true, connection_mode: "evolution_qr" },
+        instance: { instance_name: "postora_qr" },
+      } as DeleteBehavior,
+      evolution: evolutionFake({ state: "close" }).evolution,
+    },
+    {
+      label: "an unreadable pairing row",
+      input: { allowActive: true },
+      rows: QR_ROWS(),
+      behavior: {
+        account: QR_ACCOUNT,
+        instance: null,
+        instanceError: { code: "XX000" },
+      } as DeleteBehavior,
+      evolution: evolutionFake({ state: "close" }).evolution,
+    },
+    {
+      label: "an unconfirmed logout",
+      input: { allowActive: true },
+      rows: QR_ROWS(),
+      behavior: { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } } as DeleteBehavior,
+      evolution: evolutionFake({ state: "open" }).evolution,
+    },
+    {
+      label: "a failed instance removal",
+      input: { allowActive: true },
+      rows: QR_ROWS(),
+      behavior: { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } } as DeleteBehavior,
+      evolution: evolutionFake({
+        state: "close",
+        deleteInstanceError: new Error("Evolution unreachable"),
+      }).evolution,
+    },
+    {
+      label: "not_deleted",
+      input: {},
+      rows: rowsFor("admin"),
+      behavior: { deleteRefusal: "not_deleted" } as DeleteBehavior,
+    },
+    {
+      label: "claim_lost",
+      input: {},
+      rows: rowsFor("admin"),
+      behavior: { deleteRefusal: "claim_lost" } as DeleteBehavior,
+    },
+    {
+      label: "a foreign-key violation",
+      input: {},
+      rows: rowsFor("admin"),
+      behavior: { deleteError: { code: "23503" } } as DeleteBehavior,
+    },
+  ];
+
+  for (const testCase of cases) {
+    const { promise, calls } = run(
+      testCase.input,
+      testCase.rows,
+      testCase.behavior,
+      testCase.evolution,
+    );
+    await promise;
+    assertEquals(
+      rpcNames(calls).includes("release_whatsapp_account_operation_claim"),
+      true,
+      testCase.label,
+    );
+  }
+});
+
+Deno.test("the Evolution instance is removed after the logout confirmation and before the delete", async () => {
+  const order: string[] = [];
+  const provider = evolutionFake({ state: "close" });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } },
+    {
+      logout: (name: string) => {
+        order.push("logout");
+        return provider.evolution!.logout(name);
+      },
+      connectionState: (name: string) => {
+        order.push("connectionState");
+        return provider.evolution!.connectionState(name);
+      },
+      deleteInstance: (name: string) => {
+        order.push("deleteInstance");
+        return provider.evolution!.deleteInstance(name);
+      },
+    },
+  );
+  const result = await promise;
+  assertEquals(result.status, 200);
+  assertEquals(order, ["logout", "connectionState", "deleteInstance"]);
+  const names = rpcNames(calls);
+  assertEquals(
+    names.indexOf("delete_whatsapp_account_with_claim") > names.indexOf("acquire_whatsapp_account_operation_claim"),
+    true,
+  );
+  assertEquals(provider.calls.instanceDeletes, 1);
+});
+
+Deno.test("a 404 from the instance removal continues: the instance cannot hold a linked phone", async () => {
+  const provider = evolutionFake({
+    state: "close",
+    deleteInstanceError: new EvolutionApiError("Evolution API request failed with status 404", 404, null),
+  });
+  const { promise } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 200);
+});
+
+Deno.test("a failed instance removal refuses the delete with remote_logout_unconfirmed", async () => {
+  const provider = evolutionFake({
+    state: "close",
+    deleteInstanceError: new Error("Evolution unreachable"),
+  });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 409);
+  assertEquals(codeOf(result), "remote_logout_unconfirmed");
+  assertEquals(rpcNames(calls).includes("delete_whatsapp_account_with_claim"), false);
+});
+
+Deno.test("the deadline stops the second logout attempt and answers account_operation_in_progress", async () => {
+  let clock = 0;
+  const provider = evolutionFake({
+    state: "open",
+    // The claim's window is ttl minus the 30 s provider guard, so the clock
+    // jumps past it once the first attempt has read the session.
+    onStateRead: () => {
+      clock = 200_000;
+    },
+  });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+    () => clock,
+  );
+  const result = await promise;
+  assertEquals(result.status, 409);
+  assertEquals(codeOf(result), "account_operation_in_progress");
+  // Only the first attempt ran: the second logout never started.
+  assertEquals(provider.calls.logouts, 1);
+  assertEquals(rpcNames(calls).includes("delete_whatsapp_account_with_claim"), false);
+  assertEquals(rpcNames(calls).includes("release_whatsapp_account_operation_claim"), true);
 });

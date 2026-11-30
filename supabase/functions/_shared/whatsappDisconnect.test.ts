@@ -3,6 +3,7 @@ import { createEvolutionApi } from "./evolutionApi.ts";
 import {
   disconnectWhatsAppAccount,
   reconnectWhatsAppAccount,
+  WhatsAppReconnectRefusal,
   type WhatsAppDisconnectAdmin,
 } from "./whatsappDisconnect.ts";
 
@@ -37,6 +38,10 @@ function recordingAdmin(
     updateError?: { table: string; error: unknown };
     rpcError?: unknown;
     rpcData?: unknown;
+    /** What the claim acquire RPC answers instead of a token. */
+    claim?: { data: unknown; error: unknown };
+    /** The rows the reactivation wrote. Empty means the row did not match. */
+    reactivated?: unknown[];
   } = {},
 ) {
   const updates: RecordedUpdate[] = [];
@@ -51,6 +56,17 @@ function recordingAdmin(
           filters: args.p_workspace_id ? [["id", args.p_account_id], ["workspace_id", args.p_workspace_id]] : [["id", args.p_account_id]],
         });
         return Promise.resolve({ data: options.rpcData === undefined ? true : options.rpcData, error });
+      }
+      if (name === "acquire_whatsapp_account_operation_claim") {
+        return Promise.resolve(
+          options.claim ?? {
+            data: { ok: true, claim_token: "claim-token-1", expires_at: "2026-11-30T00:01:00.000Z" },
+            error: null,
+          },
+        );
+      }
+      if (name === "release_whatsapp_account_operation_claim") {
+        return Promise.resolve({ data: true, error: null });
       }
       return Promise.resolve({
         data: options.rpcData === undefined ? true : options.rpcData,
@@ -92,6 +108,18 @@ function recordingAdmin(
                 onFulfilled as never,
                 onRejected as never,
               );
+            },
+            // The reactivation reads the rows it wrote, so a row that did not
+            // match is visible instead of silent.
+            select(_columns: string) {
+              updates.push({ table, values: { ...values }, filters: [...filters] });
+              const error = options.updateError?.table === table
+                ? options.updateError.error
+                : null;
+              return Promise.resolve({
+                data: error ? null : (options.reactivated ?? [{ id: "acc-1" }]),
+                error,
+              });
             },
           };
           return chain;
@@ -498,7 +526,7 @@ Deno.test("reconnect resubscribes the WABA webhook and reactivates the account",
     values: { is_active: true },
     filters: [["id", "acc-9"], ["workspace_id", "ws-9"]],
   });
-  assertEquals(rpcs, [{
+  assertEquals(rpcs.filter((rpc) => rpc.name === "clear_undelivered_store_events"), [{
     name: "clear_undelivered_store_events",
     args: { p_account_id: "acc-9" },
   }]);
@@ -520,11 +548,7 @@ Deno.test("reconnect succeeds even when clear_undelivered_store_events RPC fails
   );
 
   assertEquals(result.deactivated, false);
-  assertEquals(rpcs.length, 1);
-  assertEquals(rpcs[0], {
-    name: "clear_undelivered_store_events",
-    args: { p_account_id: "acc-9" },
-  });
+  assertEquals(rpcs.filter((rpc) => rpc.name === "clear_undelivered_store_events").length, 1);
   assertEquals(deactivationOf(updates)?.values, { is_active: true });
 });
 
@@ -577,4 +601,181 @@ Deno.test("reconnect refuses an account missing its WABA id or token", async () 
   );
 
   assertEquals(updates.length, 0);
+});
+
+// ---- The operation claim -------------------------------------------------
+
+const CLAIM_RPCS = [
+  "acquire_whatsapp_account_operation_claim",
+  "release_whatsapp_account_operation_claim",
+];
+
+Deno.test("a Meta reconnect that loses the claim is refused and makes no Graph call", async () => {
+  const { admin, rpcs } = recordingAdmin({
+    claim: { data: { ok: false, reason: "claim_held", operation: "delete" }, error: null },
+  });
+  const graphCalls: Array<{ url: string; method?: string }> = [];
+
+  const error = await assertRejects(() =>
+    reconnectWhatsAppAccount(
+      {
+        accountId: "acc-20",
+        workspaceId: "ws-20",
+        connectionMode: "coexistence",
+        wabaId: "waba-20",
+        accessToken: "token-20",
+      },
+      { admin, fetcher: graphRecorder(graphCalls) },
+    )
+  );
+
+  assertEquals(error instanceof WhatsAppReconnectRefusal, true);
+  assertEquals((error as WhatsAppReconnectRefusal).code, "account_operation_in_progress");
+  assertEquals((error as WhatsAppReconnectRefusal).status, 409);
+  assertEquals(graphCalls, []);
+  assertEquals(rpcs.map((rpc) => rpc.name), ["acquire_whatsapp_account_operation_claim"]);
+});
+
+Deno.test("a Meta reconnect for an account that no longer exists is a 404", async () => {
+  const { admin } = recordingAdmin({
+    claim: { data: { ok: false, reason: "account_not_found" }, error: null },
+  });
+  const graphCalls: Array<{ url: string; method?: string }> = [];
+
+  const error = await assertRejects(() =>
+    reconnectWhatsAppAccount(
+      {
+        accountId: "acc-21",
+        workspaceId: "ws-21",
+        connectionMode: "coexistence",
+        wabaId: "waba-21",
+        accessToken: "token-21",
+      },
+      { admin, fetcher: graphRecorder(graphCalls) },
+    )
+  );
+
+  assertEquals(error instanceof WhatsAppReconnectRefusal, true);
+  assertEquals((error as WhatsAppReconnectRefusal).code, "not_found");
+  assertEquals((error as WhatsAppReconnectRefusal).status, 404);
+  assertEquals(graphCalls, []);
+});
+
+Deno.test("the Meta reconnect claim is scoped to the workspace and released on every path", async () => {
+  const { admin, rpcs } = recordingAdmin();
+  const graphCalls: Array<{ url: string; method?: string }> = [];
+
+  await reconnectWhatsAppAccount(
+    {
+      accountId: "acc-22",
+      workspaceId: "ws-22",
+      connectionMode: "coexistence",
+      wabaId: "waba-22",
+      accessToken: "token-22",
+    },
+    { admin, fetcher: graphRecorder(graphCalls) },
+  );
+
+  assertEquals(rpcs.find((rpc) => rpc.name === "acquire_whatsapp_account_operation_claim")?.args, {
+    p_account_id: "acc-22",
+    p_operation: "meta_reconnect",
+    p_holder_source: "whatsapp-oauth",
+    p_ttl_seconds: 60,
+    p_user_id: null,
+    p_workspace_id: "ws-22",
+    p_holder_user_id: null,
+  });
+  assertEquals(rpcs.some((rpc) => rpc.name === "release_whatsapp_account_operation_claim"), true);
+});
+
+Deno.test("the Meta reconnect releases the claim when the resubscribe fails", async () => {
+  const { admin, rpcs } = recordingAdmin();
+
+  await assertRejects(() =>
+    reconnectWhatsAppAccount(
+      {
+        accountId: "acc-23",
+        workspaceId: "ws-23",
+        connectionMode: "coexistence",
+        wabaId: "waba-23",
+        accessToken: "token-23",
+      },
+      { admin, fetcher: () => Promise.resolve(response({ error: "nope" }, 400)) },
+    )
+  );
+
+  assertEquals(rpcs.some((rpc) => rpc.name === "release_whatsapp_account_operation_claim"), true);
+});
+
+Deno.test("a reactivation that matched no row unsubscribes the WABA and reports the failure", async () => {
+  // The row was deleted between the resubscribe and the write. The WABA is
+  // still subscribed, so the remote side is undone before the error leaves.
+  const { admin, rpcs, updates } = recordingAdmin({ reactivated: [] });
+  const graphCalls: Array<{ url: string; method?: string }> = [];
+
+  await assertRejects(() =>
+    reconnectWhatsAppAccount(
+      {
+        accountId: "acc-24",
+        workspaceId: "ws-24",
+        connectionMode: "coexistence",
+        wabaId: "waba-24",
+        accessToken: "token-24",
+      },
+      { admin, fetcher: graphRecorder(graphCalls) },
+    )
+  );
+
+  assertEquals(graphCalls.map((call) => call.method), ["POST", "DELETE"]);
+  assertEquals(deactivationOf(updates)?.values, { is_active: true });
+  assertEquals(rpcs.some((rpc) => rpc.name === "release_whatsapp_account_operation_claim"), true);
+});
+
+Deno.test("the Graph resubscribe carries an abort signal", async () => {
+  // ARCHITECTURE.md section 13: a network call without an explicit timeout is
+  // never allowed.
+  const { admin } = recordingAdmin();
+  const signals: Array<AbortSignal | null | undefined> = [];
+  const fetcher = async (url: string | URL | Request, init?: RequestInit) => {
+    signals.push(init?.signal ?? null);
+    return response({ success: true });
+  };
+
+  await reconnectWhatsAppAccount(
+    {
+      accountId: "acc-25",
+      workspaceId: "ws-25",
+      connectionMode: "coexistence",
+      wabaId: "waba-25",
+      accessToken: "token-25",
+    },
+    { admin, fetcher },
+  );
+
+  assertEquals(signals.length, 1);
+  assertEquals(signals[0] instanceof AbortSignal, true);
+});
+
+Deno.test("a disconnect makes no claim call in any mode", async () => {
+  // Disconnect is the safety action: it takes no claim, so it is never refused
+  // because another operation holds the account.
+  const qr = recordingAdmin({ instanceRow: { instance_name: "postora_acc-1" } });
+  await disconnectWhatsAppAccount(
+    { accountId: "acc-1", workspaceId: "ws-1", connectionMode: "evolution_qr" },
+    { admin: qr.admin, evolution: evolutionRecorder([]), fetcher: graphRecorder([]) },
+  );
+  assertEquals(qr.rpcs.some((rpc) => CLAIM_RPCS.includes(rpc.name)), false);
+
+  const meta = recordingAdmin();
+  await disconnectWhatsAppAccount(
+    {
+      accountId: "acc-2",
+      workspaceId: "ws-2",
+      connectionMode: "coexistence",
+      wabaId: "waba-2",
+      accessToken: "token-2",
+    },
+    { admin: meta.admin, fetcher: graphRecorder([]) },
+  );
+  assertEquals(meta.rpcs.some((rpc) => CLAIM_RPCS.includes(rpc.name)), false);
 });
