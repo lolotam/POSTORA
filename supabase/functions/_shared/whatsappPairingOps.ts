@@ -8,6 +8,11 @@ import { WhatsAppOpError } from "./whatsappPartnerOps.ts";
 import { disconnectWhatsAppAccount, type WhatsAppDisconnectDeps } from "./whatsappDisconnect.ts";
 import { importEvolutionHistory, type SyncAccount } from "./whatsappSyncEngine.ts";
 import { enqueuePartnerWebhookEvent } from "./partnerWebhookEvents.ts";
+import {
+  claimClientFrom,
+  createWhatsAppAccountOperationClaim,
+  WHATSAPP_CLAIM_TTL_SECONDS,
+} from "./whatsappAccountOperationClaim.ts";
 
 export const DIRECT_QR_CONSENT_VERSION = "direct-qr-2026-09-10";
 
@@ -103,7 +108,9 @@ interface PairingInstance {
 
 // logout is part of the pairing contract since the mismatch flow: a refused phone has its
 // remote session killed, and this module owns that call for the partner path.
-type PairingApi = Pick<EvolutionApi, "createInstance" | "connect" | "connectionState" | "fetchInstance" | "logout">;
+// deleteInstance is here for the same reason: a pairing whose account was deleted
+// under it leaves an orphaned instance behind.
+type PairingApi = Pick<EvolutionApi, "createInstance" | "connect" | "connectionState" | "fetchInstance" | "logout" | "deleteInstance">;
 interface PairingDependencies { api?: PairingApi; webhookBaseUrl?: string }
 
 function configuredPairingApi(deps: PairingDependencies): PairingApi {
@@ -160,63 +167,121 @@ export async function startPairing(
   ctx: PairingContext, accountId: string, deps: PairingDependencies = {},
 ) {
   const account = await pairingAccount(ctx, accountId);
-  let instance = await pairingInstance(ctx, accountId);
-  const api = configuredPairingApi(deps);
-  if (!instance) {
-    const webhookUrl = pairingWebhookUrl(deps);
-    const instanceName = `postora_${accountId}`;
-    const jwtKeyBytes = crypto.getRandomValues(new Uint8Array(32));
-    const jwtKey = btoa(String.fromCharCode(...jwtKeyBytes))
-      .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-    const { error } = await ctx.admin.from("whatsapp_evolution_instances").insert({
-      social_account_id: accountId, instance_name: instanceName, jwt_key: jwtKey,
-    });
-    // Never upsert: a racing attempt must not replace the webhook credential.
-    if (error) throw new WhatsAppOpError("Unable to create pairing", "internal_error", 500, undefined, error.code !== "23505");
-    instance = { instance_name: instanceName, jwt_key: jwtKey, last_qr: null };
-    try {
-      await createProviderInstance(api, instance, webhookUrl);
-    } catch (error) {
-      if (definiteRejection(error)) {
-        // Remove only this reservation, never a different racing instance.
-        const { error: cleanupError } = await ctx.admin.from("whatsapp_evolution_instances").delete()
-          .eq("social_account_id", accountId).eq("instance_name", instanceName);
-        if (cleanupError) throw new WhatsAppOpError("Pairing cleanup outcome unknown", "internal_error", 500, undefined, true);
-      }
-      throw pairingFailure(error);
-    }
-  }
-  const current = instance;
-  const connection = await pairingWrite(async () => {
-    try {
-      return await api.connect(current.instance_name);
-    } catch (error) {
-      if (!(error instanceof EvolutionApiError) || error.status !== 404) throw error;
-      // A retained local reservation may outlive the provider instance. Reuse
-      // its credential and recreate once; a second failure is never looped.
-      await createProviderInstance(api, current, pairingWebhookUrl(deps));
-      return await api.connect(current.instance_name);
-    }
+  // The claim: one exclusive hold on this number, so a delete or a reconnect of
+  // it cannot interleave with the pairing this request starts. It is scoped to
+  // the workspace, because no owner identity crosses this partner boundary.
+  const claim = createWhatsAppAccountOperationClaim(claimClientFrom(ctx.admin), {
+    scope: {
+      userId: null,
+      workspaceId: ctx.workspaceId,
+      holderUserId: null,
+      holderSource: "partner-api",
+    },
   });
-  const qr = extractQr(connection);
-  const state = readEvolutionConnectionState(connection);
-  if (!qr && !state) throw new WhatsAppOpError("Invalid pairing response", "internal_error", 502, undefined, true);
-  await savePairing(ctx, accountId, { last_qr: qr, last_connection_state: state });
-  // A fresh pairing supersedes an earlier refusal: the durable mismatch flag is dropped
-  // so the next status poll reads the live provider state again. A failed start throws
-  // before this point, so the flag survives a refused pairing. The clear runs through
-  // the RPC with the workspace as the tenant scope -- no owner identity crosses this
-  // partner-API boundary, and only the number_mismatch key changes, atomically.
-  if (account.account_metadata?.number_mismatch === true) {
-    const { error } = await ctx.admin.rpc("clear_whatsapp_number_mismatch", {
-      p_account_id: accountId,
-      p_user_id: null,
-      p_workspace_id: ctx.workspaceId,
-    });
-    if (error) throw error;
+  const acquired = await claim.acquire({
+    accountId,
+    operation: "pairing",
+    ttlSeconds: WHATSAPP_CLAIM_TTL_SECONDS.long,
+  });
+  if (!acquired.ok) {
+    if (acquired.reason === "claim_held") {
+      // A definite refusal, not an indeterminate one: the partner retries with
+      // a new Idempotency-Key once the other operation is done.
+      throw new WhatsAppOpError("Another operation is in progress on this number", "account_operation_in_progress", 409);
+    }
+    if (acquired.reason === "account_not_found") {
+      throw new WhatsAppOpError("Number not found", "resource_not_found", 404);
+    }
+    console.error("[partner-api] the pairing claim request was refused as invalid");
+    throw new WhatsAppOpError("Pairing could not be started", "internal_error", 500);
   }
-  // Evolution does not provide a reliable expiry timestamp; never invent one.
-  return { account_id: accountId, qr: qr ? { code: qr, expires_at: null } : null, state };
+  const handle = acquired.handle;
+  try {
+    let instance = await pairingInstance(ctx, accountId);
+    const api = configuredPairingApi(deps);
+    if (!instance) {
+      const webhookUrl = pairingWebhookUrl(deps);
+      const instanceName = `postora_${accountId}`;
+      const jwtKeyBytes = crypto.getRandomValues(new Uint8Array(32));
+      const jwtKey = btoa(String.fromCharCode(...jwtKeyBytes))
+        .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      const { error } = await ctx.admin.from("whatsapp_evolution_instances").insert({
+        social_account_id: accountId, instance_name: instanceName, jwt_key: jwtKey,
+      });
+      // Never upsert: a racing attempt must not replace the webhook credential.
+      if (error) throw new WhatsAppOpError("Unable to create pairing", "internal_error", 500, undefined, error.code !== "23505");
+      instance = { instance_name: instanceName, jwt_key: jwtKey, last_qr: null };
+      try {
+        await createProviderInstance(api, instance, webhookUrl);
+      } catch (error) {
+        if (definiteRejection(error)) {
+          // Remove only this reservation, never a different racing instance.
+          const { error: cleanupError } = await ctx.admin.from("whatsapp_evolution_instances").delete()
+            .eq("social_account_id", accountId).eq("instance_name", instanceName);
+          if (cleanupError) throw new WhatsAppOpError("Pairing cleanup outcome unknown", "internal_error", 500, undefined, true);
+        }
+        throw pairingFailure(error);
+      }
+    }
+    const current = instance;
+    const connection = await pairingWrite(async () => {
+      try {
+        return await api.connect(current.instance_name);
+      } catch (error) {
+        if (!(error instanceof EvolutionApiError) || error.status !== 404) throw error;
+        // A retained local reservation may outlive the provider instance. Reuse
+        // its credential and recreate once; a second failure is never looped.
+        await createProviderInstance(api, current, pairingWebhookUrl(deps));
+        return await api.connect(current.instance_name);
+      }
+    });
+    const qr = extractQr(connection);
+    const state = readEvolutionConnectionState(connection);
+    if (!qr && !state) throw new WhatsAppOpError("Invalid pairing response", "internal_error", 502, undefined, true);
+    // The fenced save: the QR is written only while this request still holds
+    // the claim, and the claim is released in the same transaction.
+    const saved = await claim.savePairing(handle, qr, state);
+    if (!saved.ok) {
+      if (saved.reason === "account_not_found") {
+        // The row was deleted during this request, so the instance is orphaned.
+        await deleteInstanceBestEffort(api, current.instance_name);
+        throw new WhatsAppOpError("Number not found", "resource_not_found", 404);
+      }
+      if (saved.reason === "claim_lost") {
+        throw new WhatsAppOpError("Another operation is in progress on this number", "account_operation_in_progress", 409);
+      }
+      throw new WhatsAppOpError("Unable to save pairing", "internal_error", 500, undefined, true);
+    }
+    // A fresh pairing supersedes an earlier refusal: the durable mismatch flag is dropped
+    // so the next status poll reads the live provider state again. A failed start throws
+    // before this point, so the flag survives a refused pairing. The clear runs through
+    // the RPC with the workspace as the tenant scope -- no owner identity crosses this
+    // partner-API boundary, and only the number_mismatch key changes, atomically.
+    if (account.account_metadata?.number_mismatch === true) {
+      const { error } = await ctx.admin.rpc("clear_whatsapp_number_mismatch", {
+        p_account_id: accountId,
+        p_user_id: null,
+        p_workspace_id: ctx.workspaceId,
+      });
+      if (error) throw error;
+    }
+    // Evolution does not provide a reliable expiry timestamp; never invent one.
+    return { account_id: accountId, qr: qr ? { code: qr, expires_at: null } : null, state };
+  } finally {
+    await claim.release(handle);
+  }
+}
+
+/** Removes an Evolution instance whose account was deleted under the pairing.
+ *
+ * Nothing manages the instance any more, so a failed removal is logged, never
+ * raised: the account itself is the fact the caller needs. */
+async function deleteInstanceBestEffort(api: PairingApi, instanceName: string): Promise<void> {
+  try {
+    await api.deleteInstance(instanceName);
+  } catch {
+    console.error(`[partner-api] the orphaned Evolution instance ${instanceName} could not be removed`);
+  }
 }
 
 async function pairingWrite(call: () => Promise<unknown>): Promise<unknown> {
@@ -270,6 +335,11 @@ export async function pairingStatus(
   // number_mismatch state the mismatch handler writes, and a failed reconcile must not
   // leave behind a state this request could not actually verify.
   const result = await reconcileAccountConnection(ctx, api, { account, instanceName: instance.instance_name, state });
+  if (result.skipped === "claim_held") {
+    // The activation was skipped, so no state is stored: the session belongs
+    // to an operation that is replacing it. The number is still connecting.
+    return { account_id: accountId, state: "connecting", phone_number: null };
+  }
   if (!result.mismatch) {
     await savePairing(ctx, accountId, { last_connection_state: state });
   }
@@ -285,6 +355,8 @@ export async function pairingStatus(
 interface ReconcileResult {
   ownerNumber: string;
   mismatch: boolean;
+  /** Set when the activation was skipped because another operation holds the account's claim. */
+  skipped?: "claim_held";
 }
 
 async function reconcileAccountConnection(
@@ -310,20 +382,51 @@ async function reconcileAccountConnection(
     if (account.is_active && !account.platform_user_id.startsWith("pending_")) {
       return { ownerNumber: account.platform_user_id, mismatch: false };
     }
-    try {
-      // The partner path has no owner identity; its workspace is the tenant scope the
-      // mismatch flag requires, and no user id crosses this boundary.
-      const ownerNumber = await syncEvolutionAccountConnection(scopedAdmin, account, state, await api.fetchInstance(instanceName), {
+    // The activation writes the account row, so it holds the claim: a delete or
+    // a reconnect of the same number must not interleave with it. The scope is
+    // the workspace, because no owner identity crosses this boundary.
+    const claim = createWhatsAppAccountOperationClaim(claimClientFrom(ctx.admin), {
+      scope: {
+        userId: null,
         workspaceId: ctx.workspaceId,
-      });
-      return { ownerNumber, mismatch: false };
-    } catch (error) {
-      if (!(error instanceof NumberMismatchError)) throw error;
-      // The stored number and the linked phone disagree: the flag RPC inside the sync
-      // already recorded the refusal on the account row and its instance state; the
-      // shared handler kills the remote session so it stops answering polls.
-      await handleNumberMismatch(api, { instanceName });
-      return { ownerNumber: account.platform_user_id, mismatch: true };
+        holderUserId: null,
+        holderSource: "partner-api",
+      },
+    });
+    const acquired = await claim.acquire({
+      accountId: account.id,
+      operation: "pairing",
+      ttlSeconds: WHATSAPP_CLAIM_TTL_SECONDS.short,
+    });
+    if (!acquired.ok) {
+      if (acquired.reason === "claim_held" || acquired.reason === "account_not_found") {
+        // The activation is skipped: the next poll either activates the number
+        // or finds the row gone.
+        console.log(`[partner-api] account ${account.id}: the activation was skipped (${acquired.reason})`);
+        return { ownerNumber: account.platform_user_id, mismatch: false, skipped: "claim_held" };
+      }
+      console.error("[partner-api] the activation claim request was refused as invalid");
+      throw new WhatsAppOpError("Pairing could not be activated", "internal_error", 500);
+    }
+    const handle = acquired.handle;
+    try {
+      try {
+        // The partner path has no owner identity; its workspace is the tenant scope the
+        // mismatch flag requires, and no user id crosses this boundary.
+        const ownerNumber = await syncEvolutionAccountConnection(scopedAdmin, account, state, await api.fetchInstance(instanceName), {
+          workspaceId: ctx.workspaceId,
+        });
+        return { ownerNumber, mismatch: false };
+      } catch (error) {
+        if (!(error instanceof NumberMismatchError)) throw error;
+        // The stored number and the linked phone disagree: the flag RPC inside the sync
+        // already recorded the refusal on the account row and its instance state; the
+        // shared handler kills the remote session so it stops answering polls.
+        await handleNumberMismatch(api, { instanceName });
+        return { ownerNumber: account.platform_user_id, mismatch: true };
+      }
+    } finally {
+      await claim.release(handle);
     }
   }
   if (state === "close" && account.is_active) await syncEvolutionAccountConnection(scopedAdmin, account, state, null);

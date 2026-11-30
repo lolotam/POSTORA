@@ -3010,6 +3010,13 @@ components:
           when the history-sync domain lease is held by any trigger. This is distinct
           from `idempotency_in_progress`, which refers to a particular request key.
 
+        - `_shared/whatsappPairingOps.ts`: `account_operation_in_progress` (409,
+          retryable) when the WhatsApp account's operation claim is held by another
+          operation (a pairing, a reconnect or a delete of the same number). Like the
+          sync lease, a domain claim no partner key can see: retry with a NEW
+          Idempotency-Key once the other operation is done, because the same key
+          replays this refusal.
+
         THIS ENUM IS THE AUTHORITATIVE LIST. Other documents describe the
         error surface in prose; where any of them disagrees with this enum,
         this enum is right and the other is stale. The "exhaustive" table in
@@ -3022,6 +3029,7 @@ components:
       enum:
         - account_needs_reauth
         - account_not_connected
+        - account_operation_in_progress
         - connection_inactive
         - connector_tool_not_allowed
         - connector_type_not_connectable
