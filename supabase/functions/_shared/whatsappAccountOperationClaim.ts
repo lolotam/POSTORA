@@ -297,18 +297,12 @@ export function createWhatsAppAccountOperationClaim(
         reason,
         // The held operation and its expiry are diagnostic only. The live
         // holder's token is never returned by the RPC, and never leaves here.
-        heldOperation: typeof payload.operation === "string"
-          ? payload.operation
-          : null,
-        heldExpiresAt: typeof payload.expires_at === "string"
-          ? payload.expires_at
-          : null,
+        heldOperation: typeof payload.operation === "string" ? payload.operation : null,
+        heldExpiresAt: typeof payload.expires_at === "string" ? payload.expires_at : null,
       };
     }
     throw new Error(
-      `The WhatsApp account claim acquire answered an unknown reason: ${
-        String(reason)
-      }`,
+      `The WhatsApp account claim acquire answered an unknown reason: ${String(reason)}`,
     );
   }
 
@@ -378,9 +372,7 @@ export function createWhatsAppAccountOperationClaim(
       return { ok: false, reason };
     }
     throw new Error(
-      `The WhatsApp account claim pairing save answered an unknown reason: ${
-        String(reason)
-      }`,
+      `The WhatsApp account claim pairing save answered an unknown reason: ${String(reason)}`,
     );
   }
 
@@ -423,9 +415,7 @@ export function createWhatsAppAccountOperationClaim(
       return { ok: false, reason };
     }
     throw new Error(
-      `The WhatsApp account claim delete answered an unknown reason: ${
-        String(reason)
-      }`,
+      `The WhatsApp account claim delete answered an unknown reason: ${String(reason)}`,
     );
   }
 

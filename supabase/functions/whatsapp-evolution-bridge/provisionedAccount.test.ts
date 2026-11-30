@@ -118,9 +118,7 @@ Deno.test("removeProvisionedAccount removes the row through a delete claim of it
   assertEquals(deletedAccounts, [ACCOUNT.socialAccountId]);
   // The removal took a delete claim, because the fenced delete refuses any
   // other kind of claim.
-  const acquires = calls.filter((call) =>
-    call.name === "acquire_whatsapp_account_operation_claim"
-  );
+  const acquires = calls.filter((call) => call.name === "acquire_whatsapp_account_operation_claim");
   assertEquals(acquires.length, 1);
   assertEquals(acquires[0].args.p_operation, "delete");
   assertEquals(acquires[0].args.p_user_id, ACCOUNT.userId);
@@ -156,8 +154,7 @@ Deno.test("a pairing claim cannot remove the row: the SQL refuses it, so the rel
       p_holder_source: "whatsapp-evolution-bridge",
     },
   );
-  const pairingToken =
-    (pairingAcquired.data as { claim_token: string }).claim_token;
+  const pairingToken = (pairingAcquired.data as { claim_token: string }).claim_token;
 
   const refused = await admin.rpc("delete_whatsapp_account_with_claim", {
     p_account_id: ACCOUNT.socialAccountId,
@@ -186,9 +183,7 @@ Deno.test("a pairing claim cannot remove the row: the SQL refuses it, so the rel
   });
   assertEquals(removed, true);
   assertEquals(deletedAccounts, [ACCOUNT.socialAccountId]);
-  const deletes = calls.filter((call) =>
-    call.name === "delete_whatsapp_account_with_claim"
-  );
+  const deletes = calls.filter((call) => call.name === "delete_whatsapp_account_with_claim");
   assertEquals(deletes.length, 2);
 });
 

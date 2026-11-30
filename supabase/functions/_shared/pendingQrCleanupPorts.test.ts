@@ -90,9 +90,7 @@ Deno.test("a deleted pending attempt releases no claim: the cascade took the cla
 
   assertEquals(deleted, true);
   assertEquals(
-    rpcCalls.some((call) =>
-      call.name === "release_whatsapp_account_operation_claim"
-    ),
+    rpcCalls.some((call) => call.name === "release_whatsapp_account_operation_claim"),
     false,
   );
 });
@@ -109,9 +107,7 @@ Deno.test("a pending attempt that was not deleted still releases its claim", asy
 
   assertEquals(deleted, false);
   assertEquals(
-    rpcCalls.filter((call) =>
-      call.name === "release_whatsapp_account_operation_claim"
-    ).length,
+    rpcCalls.filter((call) => call.name === "release_whatsapp_account_operation_claim").length,
     1,
   );
 });
@@ -126,29 +122,21 @@ Deno.test("the cleanup takes the claim before it deletes, scoped to the row's ow
 
   await ports.deleteIfPending(ACCOUNT_ID, "user-1");
 
-  const acquire = rpcCalls.find((call) =>
-    call.name === "acquire_whatsapp_account_operation_claim"
-  );
+  const acquire = rpcCalls.find((call) => call.name === "acquire_whatsapp_account_operation_claim");
   assertEquals(acquire?.args.p_operation, "delete");
   assertEquals(acquire?.args.p_user_id, "user-1");
   assertEquals(acquire?.args.p_workspace_id, "ws-1");
   // The delete keeps its own rule: a pending attempt that never paired.
   assertEquals(
-    deletes.some(([column, value]) =>
-      column === "user_id" && value === "user-1"
-    ),
+    deletes.some(([column, value]) => column === "user_id" && value === "user-1"),
     true,
   );
   assertEquals(
-    deletes.some(([column, value]) =>
-      column === "platform" && value === "whatsapp"
-    ),
+    deletes.some(([column, value]) => column === "platform" && value === "whatsapp"),
     true,
   );
   assertEquals(
-    deletes.some(([column, value]) =>
-      column === "platform_user_id" && value === "pending_%"
-    ),
+    deletes.some(([column, value]) => column === "platform_user_id" && value === "pending_%"),
     true,
   );
 });

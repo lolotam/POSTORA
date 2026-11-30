@@ -38,8 +38,7 @@ export async function logTheAccountOperationRefusal(
     level: "warn",
     category: "edge",
     source,
-    message:
-      `WhatsApp ${refusal.operation} refused: the account operation was not granted`,
+    message: `WhatsApp ${refusal.operation} refused: the account operation was not granted`,
     metadata: {
       event: "whatsapp_account_operation_refused",
       account_id: refusal.accountId,
