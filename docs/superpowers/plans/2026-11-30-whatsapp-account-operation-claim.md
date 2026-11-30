@@ -748,3 +748,27 @@ After PR-B is live: verify one delete and one QR reconnect on a spare number, an
 4. **Should the database refuse every browser-JWT `DELETE` of a WhatsApp row**, so that `whatsapp-oauth` is the only delete path (U6)? It is a permission change and a separate migration. It is safe only once no bundle older than PR #530 is in use.
 5. **A new public Partner API error code**, `account_operation_in_progress` (409, retryable), on pairing start. Approve the name, or name an existing code to reuse.
 6. **After a crashed request the account refuses reconnect and delete for up to 180 s.** Accept this window, or ask for a shorter TTL together with shorter Evolution timeouts.
+
+## 9. Debate round 1 outcome and owner decisions (2026-11-30)
+
+The one-round debate (OpenCode `opencode-go/glm-5.3-flash`; the Codex lane is suspended and the first debater lane ran out of balance) found no P0 and no factual error against `origin/main`. Its three P1 findings change this plan as follows. PR-A, PR-B and PR-C are written against this section where it differs from sections 3 and 7.
+
+### 9.1 Changes to the plan
+
+1. **Activation skip must short-circuit the whole tail (section 3.3).** `reconcileAccountConnection` must return a `skipped: "claim_held"` outcome, and the two callers (`getQrStatusResult` in `qrStatus.ts` and `pairingStatus` in `whatsappPairingOps.ts`) must, on that outcome, return state `connecting` and skip `saveConnectionState`, `autoImport` and `savePairing`. The existing assertion "saves no state and starts no import" stays as the proof, and each caller gets its own test.
+2. **Meta-mode rows with a leftover pairing row (section 3.1 step 5 and pre-flight check 8).** The logout confirmation keeps its current scope: it runs for `evolution_qr` rows only. For any other mode the delete proceeds without Evolution, and removes the instance on a best-effort basis (a failure is logged, never a refusal). A Deno case covers "Meta-mode row with a pairing row and no Evolution client". Pre-flight check 8 stays informational.
+3. **PR-C ships in the same release window as PR-B (section 7).** A 200 answer with `qr_refresh_skipped: true` makes the old scanner restart its countdown over a dead code, so PR-C merges the same day and the runbook says so.
+4. P2 items taken into the plan: document the deliberate exception that `release` locks only the claim row and forbid writes after it; the activation wrapper requires a scope and maps `invalid_request` to a logged internal error; section 5.3 names the two other live BEFORE DELETE triggers (`whatsapp_scheduled_drop_resting_on_account_delete`, `youtube_upload_terminalize_account_sessions`) and keeps pre-flight check 3 as the proof; the runbook says a workspace cascade delete can fail with 55P03 while any row claim is live and is retried after at most 180 s; add the Deno test for the QR refresh success path (connect, save with the token, release); add a test asserting WhatsApp rows always have a workspace; check that admin-log consumers accept the new `ReconnectRefusalReason`; capture the real HTTP status and message of 55P03 on the spare number during the PR-B gate.
+
+### 9.2 Owner questions (section 8): decisions
+
+The owner asked on 2026-11-30 for the recommended answers on every open question, because they were away. These were taken, and the owner can reverse any of them:
+
+1. A QR on screen does not block a delete from another tab: **no** (keep U1).
+2. The delete also removes the Evolution instance for Direct QR rows and refuses when it fails: **accepted**, with the narrowed scope of 9.1 item 2.
+3. `exchange_signup` refuses to convert a Direct QR row into a Meta number in place: **accepted**.
+4. Database refusal of every browser-JWT delete of a WhatsApp row: **deferred** to its own migration and its own owner card.
+5. New public Partner API code `account_operation_in_progress`: **approved**.
+6. The 180 s lockout after a crashed request: **accepted**.
+
+Nothing in these decisions touches production. Applying the PR-A migration and merging PR-A and PR-B stay behind the owner's card, a snapshot and the pre-flight in section 5.
