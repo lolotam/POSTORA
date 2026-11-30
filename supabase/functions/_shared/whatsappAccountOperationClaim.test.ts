@@ -1,10 +1,14 @@
 // deno-lint-ignore-file no-import-prefix
-import { assertEquals, assertRejects, assertThrows } from "https://deno.land/std@0.224.0/assert/mod.ts";
+import {
+  assertEquals,
+  assertRejects,
+  assertThrows,
+} from "https://deno.land/std@0.224.0/assert/mod.ts";
 import {
   createWhatsAppAccountOperationClaim,
-  WhatsAppClaimDeadlineError,
   WHATSAPP_CLAIM_TTL_SECONDS,
   type WhatsAppClaimClient,
+  WhatsAppClaimDeadlineError,
   type WhatsAppClaimScope,
 } from "./whatsappAccountOperationClaim.ts";
 
@@ -27,18 +31,31 @@ interface RpcAnswer {
 }
 
 /** A client whose answers are per RPC name, and whose calls are recorded. */
-function fakeClient(answers: Record<string, RpcAnswer | ((args: Record<string, unknown>) => RpcAnswer)>) {
+function fakeClient(
+  answers: Record<
+    string,
+    RpcAnswer | ((args: Record<string, unknown>) => RpcAnswer)
+  >,
+) {
   const calls: RpcCall[] = [];
   const client: WhatsAppClaimClient = {
     rpc(name: string, args: Record<string, unknown>) {
       calls.push({ name, args });
       const answer = answers[name];
-      if (answer === undefined) return Promise.resolve({ data: null, error: null });
+      if (answer === undefined) {
+        return Promise.resolve({ data: null, error: null });
+      }
       if (typeof answer === "function") {
         const resolved = answer(args);
-        return Promise.resolve({ data: resolved.data, error: resolved.error ?? null });
+        return Promise.resolve({
+          data: resolved.data,
+          error: resolved.error ?? null,
+        });
       }
-      return Promise.resolve({ data: answer.data, error: answer.error ?? null });
+      return Promise.resolve({
+        data: answer.data,
+        error: answer.error ?? null,
+      });
     },
   };
   return { client, calls };
@@ -56,19 +73,42 @@ function claimFor(
 }
 
 const ACQUIRED = {
-  data: { ok: true, claim_token: "token-1", expires_at: "2026-11-30T00:03:00.000Z" },
+  data: {
+    ok: true,
+    claim_token: "token-1",
+    expires_at: "2026-11-30T00:03:00.000Z",
+  },
   error: null,
 };
 
 Deno.test("acquire maps every refusal of the RPC to its typed result and never to a handle", async () => {
   const cases = [
-    { data: { ok: false, reason: "claim_held", operation: "delete", expires_at: "2026-11-30T00:02:00.000Z" }, reason: "claim_held" },
-    { data: { ok: false, reason: "account_not_found" }, reason: "account_not_found" },
-    { data: { ok: false, reason: "invalid_request" }, reason: "invalid_request" },
+    {
+      data: {
+        ok: false,
+        reason: "claim_held",
+        operation: "delete",
+        expires_at: "2026-11-30T00:02:00.000Z",
+      },
+      reason: "claim_held",
+    },
+    {
+      data: { ok: false, reason: "account_not_found" },
+      reason: "account_not_found",
+    },
+    {
+      data: { ok: false, reason: "invalid_request" },
+      reason: "invalid_request",
+    },
   ] as const;
 
   for (const testCase of cases) {
-    const { client } = fakeClient({ acquire_whatsapp_account_operation_claim: { data: testCase.data, error: null } });
+    const { client } = fakeClient({
+      acquire_whatsapp_account_operation_claim: {
+        data: testCase.data,
+        error: null,
+      },
+    });
     const claim = claimFor(client);
     const result = await claim.acquire({
       accountId: ACCOUNT_ID,
@@ -87,7 +127,12 @@ Deno.test("acquire maps every refusal of the RPC to its typed result and never t
 Deno.test("a held refusal carries the held operation and its expiry, and no token", async () => {
   const { client } = fakeClient({
     acquire_whatsapp_account_operation_claim: {
-      data: { ok: false, reason: "claim_held", operation: "pairing", expires_at: "2026-11-30T00:02:00.000Z" },
+      data: {
+        ok: false,
+        reason: "claim_held",
+        operation: "pairing",
+        expires_at: "2026-11-30T00:02:00.000Z",
+      },
       error: null,
     },
   });
@@ -123,7 +168,10 @@ Deno.test("a failed acquire RPC is thrown, never read as free and never read as 
 
 Deno.test("an acquire that answers neither ok nor a known reason is thrown, never read as free", async () => {
   const { client } = fakeClient({
-    acquire_whatsapp_account_operation_claim: { data: { ok: false, reason: "something_new" }, error: null },
+    acquire_whatsapp_account_operation_claim: {
+      data: { ok: false, reason: "something_new" },
+      error: null,
+    },
   });
   const claim = claimFor(client);
   await assertRejects(
@@ -140,7 +188,10 @@ Deno.test("an acquire that answers neither ok nor a known reason is thrown, neve
 
 Deno.test("an acquire that answers without a claim token is thrown", async () => {
   const { client } = fakeClient({
-    acquire_whatsapp_account_operation_claim: { data: { ok: true, expires_at: "x" }, error: null },
+    acquire_whatsapp_account_operation_claim: {
+      data: { ok: true, expires_at: "x" },
+      error: null,
+    },
   });
   const claim = claimFor(client);
   await assertRejects(
@@ -156,9 +207,16 @@ Deno.test("an acquire that answers without a claim token is thrown", async () =>
 });
 
 Deno.test("acquire calls the RPC with the scope, the operation, the source and the TTL", async () => {
-  const { client, calls } = fakeClient({ acquire_whatsapp_account_operation_claim: ACQUIRED });
+  const { client, calls } = fakeClient({
+    acquire_whatsapp_account_operation_claim: ACQUIRED,
+  });
   const claim = claimFor(client, {
-    scope: { userId: null, workspaceId: "ws-9", holderUserId: null, holderSource: "partner-api" },
+    scope: {
+      userId: null,
+      workspaceId: "ws-9",
+      holderUserId: null,
+      holderSource: "partner-api",
+    },
   });
   await claim.acquire({
     accountId: ACCOUNT_ID,
@@ -179,13 +237,17 @@ Deno.test("acquire calls the RPC with the scope, the operation, the source and t
   }]);
 });
 
-for (const [label, ttl] of [
-  ["a 180 s claim", WHATSAPP_CLAIM_TTL_SECONDS.long],
-  ["a 60 s claim", WHATSAPP_CLAIM_TTL_SECONDS.short],
-] as const) {
+for (
+  const [label, ttl] of [
+    ["a 180 s claim", WHATSAPP_CLAIM_TTL_SECONDS.long],
+    ["a 60 s claim", WHATSAPP_CLAIM_TTL_SECONDS.short],
+  ] as const
+) {
   Deno.test(`${label} refuses a provider call once ttl minus the 30 s provider guard has passed`, async () => {
     let clock = 1_000_000;
-    const { client } = fakeClient({ acquire_whatsapp_account_operation_claim: ACQUIRED });
+    const { client } = fakeClient({
+      acquire_whatsapp_account_operation_claim: ACQUIRED,
+    });
     const claim = claimFor(client, { now: () => clock });
     const acquired = await claim.acquire({
       accountId: ACCOUNT_ID,
@@ -201,7 +263,10 @@ for (const [label, ttl] of [
     claim.beforeProviderCall(handle);
 
     clock += 1;
-    const thrown = assertThrows(() => claim.beforeProviderCall(handle), WhatsAppClaimDeadlineError);
+    const thrown = assertThrows(
+      () => claim.beforeProviderCall(handle),
+      WhatsAppClaimDeadlineError,
+    );
     assertEquals(thrown.accountId, ACCOUNT_ID);
   });
 }
@@ -214,7 +279,10 @@ Deno.test("release swallows and logs a failed release", async () => {
   };
   try {
     const { client, calls } = fakeClient({
-      release_whatsapp_account_operation_claim: { data: null, error: { message: "row is locked" } },
+      release_whatsapp_account_operation_claim: {
+        data: null,
+        error: { message: "row is locked" },
+      },
     });
     const claim = claimFor(client);
     await claim.release({
@@ -225,7 +293,10 @@ Deno.test("release swallows and logs a failed release", async () => {
       consumed: false,
     });
     assertEquals(calls.length, 1);
-    assertEquals(calls[0].args, { p_account_id: ACCOUNT_ID, p_claim_token: "token-1" });
+    assertEquals(calls[0].args, {
+      p_account_id: ACCOUNT_ID,
+      p_claim_token: "token-1",
+    });
     assertEquals(logs.length, 1);
     assertEquals(String(logs[0][0]).includes(ACCOUNT_ID), true);
   } finally {
@@ -260,7 +331,9 @@ Deno.test("release swallows a thrown release call too", async () => {
 });
 
 Deno.test("a consumed claim is never released: the fenced write already removed the row", async () => {
-  const { client, calls } = fakeClient({ release_whatsapp_account_operation_claim: { data: true, error: null } });
+  const { client, calls } = fakeClient({
+    release_whatsapp_account_operation_claim: { data: true, error: null },
+  });
   const claim = claimFor(client);
   await claim.release({
     accountId: ACCOUNT_ID,
@@ -299,10 +372,18 @@ Deno.test("the fenced save writes through the token and records that it consumed
 });
 
 Deno.test("the fenced save maps every refusal to its typed reason and keeps the claim on instance_not_found", async () => {
-  const reasons = ["claim_lost", "account_not_found", "instance_not_found", "invalid_request"] as const;
+  const reasons = [
+    "claim_lost",
+    "account_not_found",
+    "instance_not_found",
+    "invalid_request",
+  ] as const;
   for (const reason of reasons) {
     const { client } = fakeClient({
-      save_whatsapp_pairing_with_claim: { data: { ok: false, reason }, error: null },
+      save_whatsapp_pairing_with_claim: {
+        data: { ok: false, reason },
+        error: null,
+      },
     });
     const claim = claimFor(client);
     const handle = {
@@ -326,7 +407,13 @@ Deno.test("a failed fenced save is thrown, never read as a successful write", as
   const claim = claimFor(client);
   const thrown = await assertRejects(() =>
     claim.savePairing(
-      { accountId: ACCOUNT_ID, operation: "pairing", claimToken: "t", deadlineAt: 0, consumed: false },
+      {
+        accountId: ACCOUNT_ID,
+        operation: "pairing",
+        claimToken: "t",
+        deadlineAt: 0,
+        consumed: false,
+      },
       "qr",
       null,
     )
@@ -368,10 +455,18 @@ Deno.test("the fenced delete sends the mode, the scope and the inactive rule, an
 });
 
 Deno.test("the fenced delete maps every refusal to its typed reason and keeps the claim", async () => {
-  const reasons = ["claim_lost", "not_deleted", "not_authorised", "invalid_request"] as const;
+  const reasons = [
+    "claim_lost",
+    "not_deleted",
+    "not_authorised",
+    "invalid_request",
+  ] as const;
   for (const reason of reasons) {
     const { client } = fakeClient({
-      delete_whatsapp_account_with_claim: { data: { ok: false, reason }, error: null },
+      delete_whatsapp_account_with_claim: {
+        data: { ok: false, reason },
+        error: null,
+      },
     });
     const claim = claimFor(client);
     const handle = {
@@ -400,8 +495,19 @@ Deno.test("a failed fenced delete is thrown, so a foreign-key violation reaches 
   const claim = claimFor(client);
   const thrown = await assertRejects(() =>
     claim.deleteAccount(
-      { accountId: ACCOUNT_ID, operation: "delete", claimToken: "t", deadlineAt: 0, consumed: false },
-      { userId: "user-1", workspaceId: "ws-1", connectionMode: "cloud_api", requireInactive: false },
+      {
+        accountId: ACCOUNT_ID,
+        operation: "delete",
+        claimToken: "t",
+        deadlineAt: 0,
+        consumed: false,
+      },
+      {
+        userId: "user-1",
+        workspaceId: "ws-1",
+        connectionMode: "cloud_api",
+        requireInactive: false,
+      },
     )
   );
   assertEquals(thrown, failure);

@@ -632,6 +632,11 @@ Deno.test("a Meta reconnect that loses the claim is refused and makes no Graph c
   assertEquals(error instanceof WhatsAppReconnectRefusal, true);
   assertEquals((error as WhatsAppReconnectRefusal).code, "account_operation_in_progress");
   assertEquals((error as WhatsAppReconnectRefusal).status, 409);
+  // The operator's log carries what the live holder owns, and never a token.
+  assertEquals((error as WhatsAppReconnectRefusal).refusal, {
+    reason: "claim_held",
+    heldOperation: "delete",
+  });
   assertEquals(graphCalls, []);
   assertEquals(rpcs.map((rpc) => rpc.name), ["acquire_whatsapp_account_operation_claim"]);
 });
@@ -754,6 +759,33 @@ Deno.test("the Graph resubscribe carries an abort signal", async () => {
 
   assertEquals(signals.length, 1);
   assertEquals(signals[0] instanceof AbortSignal, true);
+});
+
+Deno.test("a Meta reconnect for an account without a workspace is refused before any claim or Graph call", async () => {
+  // The reconnect scopes both the claim and the reactivation by workspace, so
+  // an account without one cannot be reconnected. It must not reach the RPCs
+  // with an empty scope, which the database answers invalid_request.
+  const { admin, rpcs } = recordingAdmin();
+  const graphCalls: Array<{ url: string; method?: string }> = [];
+
+  const error = await assertRejects(() =>
+    reconnectWhatsAppAccount(
+      {
+        accountId: "acc-30",
+        workspaceId: null,
+        connectionMode: "coexistence",
+        wabaId: "waba-30",
+        accessToken: "token-30",
+      },
+      { admin, fetcher: graphRecorder(graphCalls) },
+    )
+  );
+
+  assertEquals(error instanceof WhatsAppReconnectRefusal, true);
+  assertEquals((error as WhatsAppReconnectRefusal).code, "workspace_missing");
+  assertEquals((error as WhatsAppReconnectRefusal).status, 409);
+  assertEquals(graphCalls, []);
+  assertEquals(rpcs, []);
 });
 
 Deno.test("a disconnect makes no claim call in any mode", async () => {

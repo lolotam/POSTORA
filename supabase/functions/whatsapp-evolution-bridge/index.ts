@@ -15,10 +15,12 @@ import { createPendingQrCleanupPorts } from "../_shared/pendingQrCleanupPorts.ts
 import {
   claimClientFrom,
   createWhatsAppAccountOperationClaim,
+  WhatsAppClaimDeadlineError,
   WHATSAPP_CLAIM_TTL_SECONDS,
-  type WhatsAppAccountOperationClaim,
-  type WhatsAppClaimHandle,
 } from "../_shared/whatsappAccountOperationClaim.ts";
+import { logToDatabase } from "../_shared/logging.ts";
+import { logTheAccountOperationRefusal } from "../_shared/whatsappOperationRefusalLog.ts";
+import { removeProvisionedAccount } from "./provisionedAccount.ts";
 import { extractQr, extractState } from "./qr.ts";
 import { buildQrStatusDeps, getQrStatusResult, QrStatusError } from "./qrStatus.ts";
 import { reconnectQr, ReconnectError } from "./reconnect.ts";
@@ -197,33 +199,10 @@ async function findInstance(admin: any, socialAccountId: string): Promise<Evolut
 /**
  * Removes an account this request has just provisioned.
  *
- * The account is removed through the fenced delete, on the claim this request
- * holds: a service-role delete is not stopped by the database's own claim
- * trigger, so routing it through the claim RPC is what keeps it from removing a
- * row another operation owns.
+ * The cleanup lives in its own module because the fenced delete refuses a
+ * claim that is not a `delete` claim, and the new connection holds a `pairing`
+ * claim: the removal releases that one and takes a delete claim of its own.
  */
-async function removeProvisionedAccount(
-  admin: SupabaseClient,
-  claim: WhatsAppAccountOperationClaim,
-  handle: WhatsAppClaimHandle,
-  account: { socialAccountId: string; userId: string; workspaceId: string },
-): Promise<void> {
-  // The instance row goes first: it names the remote instance, and the cascade
-  // would take it with the account anyway.
-  await admin.from("whatsapp_evolution_instances").delete().eq("social_account_id", account.socialAccountId);
-  const deleted = await claim.deleteAccount(handle, {
-    userId: account.userId,
-    workspaceId: account.workspaceId,
-    connectionMode: "evolution_qr",
-    requireInactive: true,
-  });
-  if (!deleted.ok) {
-    // The row is gone or its scope changed. The pending attempt is left for the
-    // sweep rather than removed with an unfenced delete.
-    console.error(`[whatsapp-evolution-bridge] account ${account.socialAccountId}: the provisioned account was not removed (${deleted.reason})`);
-  }
-}
-
 async function createAndGetQr(context: Awaited<ReturnType<typeof authenticateRequest>>, body: BridgeBody, req: Request) {
   const workspaceId = await resolveWorkspaceId(
     context.admin,
@@ -280,20 +259,31 @@ async function createAndGetQr(context: Awaited<ReturnType<typeof authenticateReq
       holderSource: "whatsapp-evolution-bridge",
     },
   });
+  const account = { socialAccountId, userId: context.user.id, workspaceId };
   const acquired = await claim.acquire({
     accountId: socialAccountId,
     operation: "pairing",
     ttlSeconds: WHATSAPP_CLAIM_TTL_SECONDS.long,
   });
   if (!acquired.ok) {
+    // The row this request inserted has no instance yet, and no claim covers
+    // it, so the removal takes a delete claim of its own.
+    const removed = await removeProvisionedAccount({ admin: context.admin, account });
+    if (!removed) {
+      console.error(`[whatsapp-evolution-bridge] account ${socialAccountId}: the provisioned account was not removed`);
+    }
+    await logTheAccountOperationRefusal(context.admin, "whatsapp-evolution-bridge", {
+      accountId: socialAccountId,
+      operation: "pairing",
+      reason: acquired.reason,
+      heldOperation: acquired.heldOperation,
+    });
     if (acquired.reason === "account_not_found") {
       throw new BridgeError("WhatsApp Direct QR account not found", 404);
     }
-    console.error(`[whatsapp-evolution-bridge] the new connection claim was refused as ${acquired.reason}`);
     throw new BridgeError("Direct QR connection failed", 500);
   }
   const handle = acquired.handle;
-  const account = { socialAccountId, userId: context.user.id, workspaceId };
 
   try {
     const { error: instanceError } = await context.admin.from("whatsapp_evolution_instances").insert({
@@ -302,13 +292,20 @@ async function createAndGetQr(context: Awaited<ReturnType<typeof authenticateReq
       jwt_key: jwtKey,
     });
     if (instanceError) {
-      await removeProvisionedAccount(context.admin, claim, handle, account);
+      await removeProvisionedAccount({
+        admin: context.admin,
+        account,
+        releasePairingClaim: () => claim.release(handle),
+      });
       throw instanceError;
     }
 
     const api = createEvolutionApi();
     let evolutionCreated = false;
     try {
+      // No provider call may start after the holder's own deadline: the claim
+      // would then expire while the call is still changing remote state.
+      claim.beforeProviderCall(handle);
       await api.createInstance({
         instanceName,
         webhook: {
@@ -318,6 +315,7 @@ async function createAndGetQr(context: Awaited<ReturnType<typeof authenticateReq
         },
       });
       evolutionCreated = true;
+      claim.beforeProviderCall(handle);
       const connection = await api.connect(instanceName);
       const qr = extractQr(connection);
       const state = extractState(connection);
@@ -332,7 +330,16 @@ async function createAndGetQr(context: Awaited<ReturnType<typeof authenticateReq
       if (evolutionCreated) {
         await api.deleteInstance(instanceName).catch(() => undefined);
       }
-      await removeProvisionedAccount(context.admin, claim, handle, account);
+      await removeProvisionedAccount({
+        admin: context.admin,
+        account,
+        releasePairingClaim: () => claim.release(handle),
+      });
+      // The holder's own window closed: the user's next step is the same as for
+      // a lost race, so it is a 409 and not a 500.
+      if (error instanceof WhatsAppClaimDeadlineError) {
+        throw new BridgeError("account_operation_in_progress", 409);
+      }
       throw error;
     }
   } finally {

@@ -389,3 +389,48 @@ Deno.test("reconcileAccountConnection: the close branch takes no claim", async (
 
   assertEquals(admin.rpcs.filter((r) => r.name === "acquire_whatsapp_account_operation_claim").length, 0);
 });
+
+Deno.test("reconcileAccountConnection: an activation that finds no account is not reported as a held claim", async () => {
+  const admin = fakeAdmin({
+    claim: { data: { ok: false, reason: "account_not_found" }, error: null },
+  });
+  const api = fakeApi();
+
+  const result = await reconcileAccountConnection({
+    admin,
+    api: api as unknown as EvolutionApi,
+    account: { id: "acc-established", platform_user_id: "pending_acc", is_active: false },
+    instanceName: "postora_acc-established",
+    state: "open",
+    userId: "user-bridge-123",
+  });
+
+  assertEquals(result.skipped, "account_not_found");
+  assertEquals(result.mismatch, false);
+  assertEquals(api.calls, []);
+});
+
+Deno.test("reconcileAccountConnection: an activation whose claim window closed is skipped, not activated", async () => {
+  // The clock reads zero when the claim is taken, so the window is the usual 30
+  // seconds of the short TTL, and it is past the window by the time the
+  // provider would be called.
+  let clockCalls = 0;
+  const now = () => (clockCalls++ === 0 ? 0 : 200_000);
+  const admin = fakeAdmin();
+  const api = fakeApi();
+
+  const result = await reconcileAccountConnection({
+    admin,
+    api: api as unknown as EvolutionApi,
+    account: { id: "acc-established", platform_user_id: "pending_acc", is_active: false },
+    instanceName: "postora_acc-established",
+    state: "open",
+    userId: "user-bridge-123",
+    now,
+  });
+
+  assertEquals(result.skipped, "claim_deadline");
+  // No provider call started after the window closed.
+  assertEquals(api.calls, []);
+  assertEquals(admin.updates, []);
+});

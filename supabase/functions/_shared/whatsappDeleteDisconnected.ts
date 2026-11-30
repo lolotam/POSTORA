@@ -260,6 +260,9 @@ async function removeEvolutionInstance(
     return "removed";
   } catch (error) {
     if (isMissingEvolutionInstance(error)) return "removed";
+    // A lapsed deadline is not a failed removal: the claim window closed, so the
+    // delete must stop rather than report a session it could not confirm.
+    if (error instanceof WhatsAppClaimDeadlineError) throw error;
     console.warn(`[whatsapp-delete] account ${accountId}: the Evolution instance could not be removed`);
     return "failed";
   }
@@ -322,8 +325,10 @@ async function confirmTheRemoteSessionIsClosed(
 
 /** Removes the instance of a row that has no phone session behind it.
  *
- * Best effort by design: the removal failing is logged, never a refusal, because
- * there is no phone session here that a refusal would protect. */
+ * Best effort by design: a provider failure in the removal is logged inside it
+ * and never a refusal, because there is no phone session here that a refusal
+ * would protect. A lapsed deadline is the exception: the claim window closed,
+ * so the delete stops instead of writing after it. */
 async function removeTheLeftoverInstance(
   row: WhatsAppDeleteRow,
   deps: WhatsAppDeleteDeps,
@@ -335,14 +340,12 @@ async function removeTheLeftoverInstance(
     return;
   }
   if (instance.kind !== "found" || !deps.evolution) return;
-  try {
-    await removeEvolutionInstance(row.socialAccountId, instance.instanceName, deps.evolution, beforeProviderCall);
-  } catch (error) {
-    // The removal is best effort here, so a lapsed deadline is logged with it
-    // instead of refusing a delete that has no session to protect.
-    if (!(error instanceof WhatsAppClaimDeadlineError)) throw error;
-    console.warn(`[whatsapp-delete] account ${row.socialAccountId}: the Evolution instance was not removed in time`);
-  }
+  await removeEvolutionInstance(
+    row.socialAccountId,
+    instance.instanceName,
+    deps.evolution,
+    beforeProviderCall,
+  );
 }
 
 /** The fenced delete: the whole delete rule repeated in SQL, on the claim.

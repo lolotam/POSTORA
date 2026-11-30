@@ -7,6 +7,7 @@ import type { EvolutionApi } from "../_shared/evolutionApi.ts";
 import {
   claimClientFrom,
   createWhatsAppAccountOperationClaim,
+  WhatsAppClaimDeadlineError,
   WHATSAPP_CLAIM_TTL_SECONDS,
   type WhatsAppAccountOperationClaim,
 } from "../_shared/whatsappAccountOperationClaim.ts";
@@ -22,8 +23,15 @@ export type ReconcileAdmin = Parameters<typeof syncEvolutionAccountConnection>[0
  * operation holds the account's claim. The caller must then report the account as
  * still connecting and must not store a state or start an import: the session the
  * poll saw belongs to an operation that is replacing it.
+ *
+ * `skipped: "account_not_found"` means the row is gone, which is a different
+ * fact: the caller answers 404 rather than reporting a number as connecting.
  */
-export type ReconcileResult = { ownerNumber: string; mismatch: boolean; skipped?: "claim_held" };
+export type ReconcileResult = {
+  ownerNumber: string;
+  mismatch: boolean;
+  skipped?: "claim_held" | "account_not_found" | "claim_deadline";
+};
 
 // A refused phone is a state the owner must see, not an error to swallow. The flag lives
 // in account_metadata because getQrStatus checks it BEFORE any provider call, so a stale
@@ -60,6 +68,8 @@ export async function reconcileAccountConnection(reconciliation: {
   userId?: string;
   /** The account's operation claim. Built from the admin client when it is absent. */
   claim?: WhatsAppAccountOperationClaim;
+  /** The clock the claim deadline is measured against. Defaults to Date.now. */
+  now?: () => number;
 }): Promise<ReconcileResult> {
   const { admin, api, account, instanceName } = reconciliation;
   const connection = reconciliation.state.toLowerCase();
@@ -73,6 +83,7 @@ export async function reconcileAccountConnection(reconciliation: {
     const claim = reconciliation.claim ?? createWhatsAppAccountOperationClaim(
       claimClientFrom(admin),
       {
+        now: reconciliation.now,
         scope: {
           userId: reconciliation.userId ?? null,
           workspaceId: null,
@@ -87,12 +98,18 @@ export async function reconcileAccountConnection(reconciliation: {
       ttlSeconds: WHATSAPP_CLAIM_TTL_SECONDS.short,
     });
     if (!acquired.ok) {
-      if (acquired.reason === "claim_held" || acquired.reason === "account_not_found") {
+      if (acquired.reason === "account_not_found") {
+        // The row is gone. Reporting it as still connecting would be a lie, so
+        // the caller answers 404 instead.
+        console.log(`[whatsapp-evolution-bridge] account ${account.id}: the activation found no account`);
+        return { ownerNumber: account.platform_user_id, mismatch: false, skipped: "account_not_found" };
+      }
+      if (acquired.reason === "claim_held") {
         // The activation is skipped: the next poll two seconds later either
         // activates the account or finds the row gone. Writing a state here
         // would report a session that another operation is still replacing.
         console.log(
-          `[whatsapp-evolution-bridge] account ${account.id}: the activation was skipped (${acquired.reason})`,
+          `[whatsapp-evolution-bridge] account ${account.id}: the activation was skipped (claim_held)`,
         );
         return { ownerNumber: account.platform_user_id, mismatch: false, skipped: "claim_held" };
       }
@@ -102,15 +119,22 @@ export async function reconcileAccountConnection(reconciliation: {
       throw new Error("The WhatsApp account operation claim request was invalid");
     }
     const handle = acquired.handle;
+    // No provider call and no write may start after the holder's own deadline:
+    // the claim would then expire while the activation is still changing the
+    // account, and the activation's write is not fenced by the claim.
+    const beforeProviderCall = () => claim.beforeProviderCall(handle);
     try {
       try {
         // The bridge runs behind an authenticated user session, so the caller's user id is
         // the tenant scope the mismatch flag requires.
+        beforeProviderCall();
+        const identity = await api.fetchInstance(instanceName);
+        beforeProviderCall();
         const ownerNumber = await syncEvolutionAccountConnection(
           admin,
           account,
           connection,
-          await api.fetchInstance(instanceName),
+          identity,
           { userId: reconciliation.userId },
         );
         return { ownerNumber, mismatch: false };
@@ -120,9 +144,19 @@ export async function reconcileAccountConnection(reconciliation: {
         // recorded the refusal on the account row and its instance state. The shared
         // handler kills the remote session so it stops answering polls -- a logout
         // failure must not hide the mismatch, the flag is the durable record.
+        beforeProviderCall();
         await handleNumberMismatch(api, { instanceName });
         return { ownerNumber: account.platform_user_id, mismatch: true };
       }
+    } catch (error) {
+      // The holder's own window closed: the activation did not happen, and the
+      // next poll either activates the account or finds the row gone. The poll
+      // answers 200 by design, so this is a skip and not an error.
+      if (error instanceof WhatsAppClaimDeadlineError) {
+        console.log(`[whatsapp-evolution-bridge] account ${account.id}: the activation was skipped (claim_deadline)`);
+        return { ownerNumber: account.platform_user_id, mismatch: false, skipped: "claim_deadline" };
+      }
+      throw error;
     } finally {
       await claim.release(handle);
     }

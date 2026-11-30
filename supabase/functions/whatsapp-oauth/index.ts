@@ -8,6 +8,7 @@ import {
   type WhatsAppDisconnectAdmin,
 } from "../_shared/whatsappDisconnect.ts";
 import { logToDatabase } from "../_shared/logging.ts";
+import { logTheAccountOperationRefusal } from "../_shared/whatsappOperationRefusalLog.ts";
 import { deleteDisconnectedWhatsAppAccount, type WhatsAppDeleteAdmin } from "../_shared/whatsappDeleteDisconnected.ts";
 import { requireWhatsAppWorkspaceAccess, roleAtLeast, WhatsAppAccessError, type WhatsAppWorkspaceAccessClient, type WorkspaceRole } from "../_shared/whatsappWorkspaceAccess.ts";
 
@@ -203,6 +204,16 @@ Deno.serve(async (req) => {
         // A refusal with a stable code: another operation holds the account, or
         // the account is gone. The user retries, so it is not a 500.
         if (error instanceof WhatsAppReconnectRefusal) {
+          // The refusal is recorded like a deletion: the account id, the
+          // operation, the reason and what the live holder owns. No token and
+          // no user identity ever reach the row.
+          await logTheAccountOperationRefusal(admin, "whatsapp-oauth", {
+            accountId: account.accountId,
+            operation: "meta_reconnect",
+            reason: error.refusal?.reason ?? error.code,
+            heldOperation: error.refusal?.heldOperation ?? null,
+            actorId: userId,
+          });
           return restrictedJsonResponse(req, { error: error.message, code: error.code }, error.status);
         }
         throw error;

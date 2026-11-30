@@ -926,3 +926,29 @@ Deno.test("the deadline stops the second logout attempt and answers account_oper
   assertEquals(rpcNames(calls).includes("delete_whatsapp_account_with_claim"), false);
   assertEquals(rpcNames(calls).includes("release_whatsapp_account_operation_claim"), true);
 });
+
+Deno.test("the deadline before the instance removal answers account_operation_in_progress, not remote_logout_unconfirmed", async () => {
+  // The session WAS confirmed closed, so a refusal here would lie about the
+  // session. The claim window closed instead, which is the busy answer.
+  let clock = 0;
+  const provider = evolutionFake({
+    state: "close",
+    onStateRead: () => {
+      clock = 200_000;
+    },
+  });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+    () => clock,
+  );
+  const result = await promise;
+  assertEquals(result.status, 409);
+  assertEquals(codeOf(result), "account_operation_in_progress");
+  // The instance removal never started.
+  assertEquals(provider.calls.instanceDeletes, 0);
+  assertEquals(rpcNames(calls).includes("delete_whatsapp_account_with_claim"), false);
+  assertEquals(rpcNames(calls).includes("release_whatsapp_account_operation_claim"), true);
+});

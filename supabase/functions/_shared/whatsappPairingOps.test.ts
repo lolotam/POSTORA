@@ -166,7 +166,7 @@ for (const [data, error, expected] of [
   });
 }
 
-function fixture(options: { existing?: boolean; active?: boolean; resolved?: boolean; failTable?: string; mode?: string; leaseHeld?: boolean; noWorkspace?: boolean; metadata?: Record<string, unknown>; claimHeld?: boolean } = {}) {
+function fixture(options: { existing?: boolean; active?: boolean; resolved?: boolean; failTable?: string; mode?: string; leaseHeld?: boolean; noWorkspace?: boolean; metadata?: Record<string, unknown>; claimHeld?: boolean; accountGone?: boolean } = {}) {
   const calls: Array<{ url: URL; method: string; body: Record<string, unknown> }> = [];
   // Advances per read, standing in for Postgres bumping updated_at on write.
   let accountReads = 0;
@@ -184,6 +184,9 @@ function fixture(options: { existing?: boolean; active?: boolean; resolved?: boo
       if (table === "claim_whatsapp_history_sync") return Promise.resolve(Response.json(!options.leaseHeld));
       // The WhatsApp account operation claim.
       if (table === "acquire_whatsapp_account_operation_claim") {
+        if (options.accountGone) {
+          return Promise.resolve(Response.json({ ok: false, reason: "account_not_found" }));
+        }
         return Promise.resolve(Response.json(options.claimHeld
           ? { ok: false, reason: "claim_held", operation: "delete", expires_at: "2026-11-30T00:03:00.000Z" }
           : { ok: true, claim_token: "claim-token-1", expires_at: "2026-11-30T00:03:00.000Z" }));
@@ -601,4 +604,64 @@ Deno.test("the session end takes no claim", async () => {
   } });
   assertEquals(rpcCalls(db, "acquire_whatsapp_account_operation_claim").length, 0);
   assertEquals(rpcCalls(db, "release_whatsapp_account_operation_claim").length, 0);
+});
+
+Deno.test("the refused pairing writes the operator's row and never a token", async () => {
+  const db = fixture({ claimHeld: true });
+  const remote = provider();
+
+  await assertRejects(
+    () => startPairing({ ...CTX, admin: db.admin }, ID, { api: remote.api, webhookBaseUrl: "https://api.example" }),
+    WhatsAppOpError,
+  );
+
+  const logs = db.calls.filter((call) => call.method === "POST" && call.url.pathname.endsWith("/system_logs"));
+  assertEquals(logs.length, 1);
+  assertEquals(logs[0].body.metadata, {
+    event: "whatsapp_account_operation_refused",
+    account_id: ID,
+    operation: "pairing",
+    reason: "claim_held",
+    held_operation: "delete",
+  });
+  // No user identity and no token ever reach the row.
+  assertEquals(logs[0].body.user_id, null);
+  assertEquals(JSON.stringify(logs[0].body).includes("token"), false);
+});
+
+Deno.test("a pairing whose claim window closed before the provider call is refused with account_operation_in_progress", async () => {
+  // The clock reads zero when the claim is taken, so the window is the usual 150
+  // seconds, and it is past the window by the time the provider would be called.
+  let clockCalls = 0;
+  const now = () => (clockCalls++ === 0 ? 0 : 200_000);
+  const db = fixture();
+  const remote = provider();
+
+  const caught = await assertRejects(
+    () =>
+      startPairing({ ...CTX, admin: db.admin }, ID, {
+        api: remote.api,
+        webhookBaseUrl: "https://api.example",
+        now,
+      }),
+    WhatsAppOpError,
+  );
+
+  assertEquals(caught.code, "account_operation_in_progress");
+  assertEquals(caught.status, 409);
+  // No provider call started after the window closed.
+  assertEquals(remote.calls, []);
+});
+
+Deno.test("the pairing poll answers 404 when the account is gone, not still connecting", async () => {
+  const db = fixture({ existing: true, claimHeld: true, accountGone: true });
+  const remote = provider("open");
+
+  const caught = await assertRejects(
+    () => pairingStatus({ ...CTX, admin: db.admin }, ID, { api: remote.api }),
+    WhatsAppOpError,
+  );
+
+  assertEquals(caught.code, "resource_not_found");
+  assertEquals(caught.status, 404);
 });

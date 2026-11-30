@@ -16,7 +16,7 @@ interface RecordedCall {
 
 function createDeps(overrides: {
   connectionState?: () => Promise<unknown>;
-  reconcileResult?: { ownerNumber: string; mismatch: boolean; skipped?: "claim_held" };
+  reconcileResult?: { ownerNumber: string; mismatch: boolean; skipped?: "claim_held" | "account_not_found" | "claim_deadline" };
   reconcileError?: unknown;
   /** What the claim acquire RPC answers instead of a token. */
   claim?: { data: unknown; error: unknown };
@@ -384,6 +384,25 @@ Deno.test("getQrStatusResult: a skipped activation reports connecting, saves no 
   assertEquals(result.state, "connecting");
   assertEquals(calls.some((c) => c.target === "saveConnectionState"), false);
   assertEquals(calls.some((c) => c.target === "autoImport"), false);
+});
+
+Deno.test("getQrStatusResult: an activation that finds no account answers 404, not still connecting", async () => {
+  const getQrStatusResult = await loadGetQrStatusResult();
+  const { deps } = createDeps({
+    reconcileResult: { ownerNumber: "96597950350", mismatch: false, skipped: "account_not_found" },
+  });
+
+  const { QrStatusError } = await import("./qrStatus.ts");
+  const error = await assertRejects(
+    () =>
+      getQrStatusResult(deps, {
+        account: { id: "acc-1", platform_user_id: "pending_acc-1", account_metadata: {} },
+        instance: { instance_name: "postora_acc-1", last_qr: "existing-qr" },
+        refreshQr: false,
+      }),
+    QrStatusError,
+  );
+  assertEquals((error as { status?: number }).status, 404);
 });
 
 type BuildQrStatusDepsFn = (

@@ -210,7 +210,7 @@ export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput
     : null;
   const qr = refreshed ? refreshed.qr : instance.last_qr;
   // The flag travels with the answer: the scanner keeps its own countdown.
-  const skipped = refreshed?.skipped === true ? { qr_refresh_skipped: true } : {};
+  const refreshFlag = refreshed?.skipped === true ? { qr_refresh_skipped: true } : {};
   const state = extractState(await deps.api.connectionState(instance.instance_name));
   if (state) {
     // The reconciler deactivates the account when the remote session closed; it must
@@ -220,7 +220,12 @@ export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput
     // Reconciliation may have just replaced the provisional owner id, and conversation
     // ids are built from it, so the sweep uses the value the reconciler returns rather
     // than the one loaded at the top of this request.
-    if (result.skipped === "claim_held") {
+    if (result.skipped === "account_not_found") {
+      // The account is gone: the poll answers 404 rather than reporting a
+      // number that no longer exists as still connecting.
+      throw new QrStatusError("WhatsApp Direct QR account not found", 404);
+    }
+    if (result.skipped) {
       // The activation was skipped, so no state is stored and no history import
       // starts: the session belongs to an operation that is replacing it.
       return {
@@ -228,7 +233,7 @@ export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput
         social_account_id: account.id,
         qr,
         state: "connecting",
-        ...skipped,
+        ...refreshFlag,
       };
     }
     if (result.mismatch) {
@@ -251,6 +256,6 @@ export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput
     social_account_id: account.id,
     qr,
     state,
-    ...skipped,
+    ...refreshFlag,
   };
 }

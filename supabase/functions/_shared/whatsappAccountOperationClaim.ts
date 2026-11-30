@@ -63,7 +63,10 @@ const WHATSAPP_CLAIM_PROVIDER_GUARD_SECONDS = 30;
 
 /** The client surface the claim RPCs need. Structural, like every other seam. */
 export interface WhatsAppClaimClient {
-  rpc(name: string, args: Record<string, unknown>): PromiseLike<{ data?: unknown; error: unknown }>;
+  rpc(
+    name: string,
+    args: Record<string, unknown>,
+  ): PromiseLike<{ data?: unknown; error: unknown }>;
 }
 
 /**
@@ -96,7 +99,10 @@ export interface WhatsAppClaimHandle {
 }
 
 /** Why an acquire was refused. */
-export type WhatsAppClaimRefusalReason = "claim_held" | "account_not_found" | "invalid_request";
+export type WhatsAppClaimRefusalReason =
+  | "claim_held"
+  | "account_not_found"
+  | "invalid_request";
 
 export interface WhatsAppClaimRefusal {
   ok: false;
@@ -157,9 +163,16 @@ export interface WhatsAppAccountOperationClaim {
   /** Throws once the holder's deadline has passed. */
   beforeProviderCall(handle: WhatsAppClaimHandle): void;
   /** The fenced QR save: it writes the pairing row and releases the claim together. */
-  savePairing(handle: WhatsAppClaimHandle, qr: string | null, state: string | null): Promise<WhatsAppClaimSaveResult>;
+  savePairing(
+    handle: WhatsAppClaimHandle,
+    qr: string | null,
+    state: string | null,
+  ): Promise<WhatsAppClaimSaveResult>;
   /** The fenced delete: it repeats the whole delete rule in SQL and removes the row. */
-  deleteAccount(handle: WhatsAppClaimHandle, input: WhatsAppClaimDeleteInput): Promise<WhatsAppClaimDeleteResult>;
+  deleteAccount(
+    handle: WhatsAppClaimHandle,
+    input: WhatsAppClaimDeleteInput,
+  ): Promise<WhatsAppClaimDeleteResult>;
 }
 
 /**
@@ -205,7 +218,10 @@ function asRecord(value: unknown): Record<string, unknown> | null {
  */
 export function claimClientFrom(admin: unknown): WhatsAppClaimClient {
   const client = admin as {
-    rpc(name: string, args: Record<string, unknown>): PromiseLike<{ data?: unknown; error: unknown }>;
+    rpc(
+      name: string,
+      args: Record<string, unknown>,
+    ): PromiseLike<{ data?: unknown; error: unknown }>;
   };
   return { rpc: (name, args) => client.rpc(name, args) };
 }
@@ -213,10 +229,13 @@ export function claimClientFrom(admin: unknown): WhatsAppClaimClient {
 export function createWhatsAppAccountOperationClaim(
   client: WhatsAppClaimClient,
   options: WhatsAppClaimOptions,
-): WhatsAppAccountOperationClaim {  const now = options.now ?? (() => Date.now());
+): WhatsAppAccountOperationClaim {
+  const now = options.now ?? (() => Date.now());
   const scope = options.scope;
 
-  async function acquire(input: WhatsAppClaimAcquireInput): Promise<WhatsAppClaimAcquisition> {
+  async function acquire(
+    input: WhatsAppClaimAcquireInput,
+  ): Promise<WhatsAppClaimAcquisition> {
     // The deadline is measured from just before the acquire, so the wait the
     // acquire itself costs is inside the holder's own budget.
     const startedAt = now();
@@ -235,12 +254,16 @@ export function createWhatsAppAccountOperationClaim(
     if (error) throw error;
     const payload = asRecord(data);
     if (!payload) {
-      throw new Error("The WhatsApp account claim acquire answered without a result");
+      throw new Error(
+        "The WhatsApp account claim acquire answered without a result",
+      );
     }
     if (payload.ok === true) {
       const claimToken = payload.claim_token;
       if (typeof claimToken !== "string" || !claimToken) {
-        throw new Error("The WhatsApp account claim acquire answered without a claim token");
+        throw new Error(
+          "The WhatsApp account claim acquire answered without a claim token",
+        );
       }
       return {
         ok: true,
@@ -255,17 +278,28 @@ export function createWhatsAppAccountOperationClaim(
       };
     }
     const reason = payload.reason;
-    if (reason === "claim_held" || reason === "account_not_found" || reason === "invalid_request") {
+    if (
+      reason === "claim_held" || reason === "account_not_found" ||
+      reason === "invalid_request"
+    ) {
       return {
         ok: false,
         reason,
         // The held operation and its expiry are diagnostic only. The live
         // holder's token is never returned by the RPC, and never leaves here.
-        heldOperation: typeof payload.operation === "string" ? payload.operation : null,
-        heldExpiresAt: typeof payload.expires_at === "string" ? payload.expires_at : null,
+        heldOperation: typeof payload.operation === "string"
+          ? payload.operation
+          : null,
+        heldExpiresAt: typeof payload.expires_at === "string"
+          ? payload.expires_at
+          : null,
       };
     }
-    throw new Error(`The WhatsApp account claim acquire answered an unknown reason: ${String(reason)}`);
+    throw new Error(
+      `The WhatsApp account claim acquire answered an unknown reason: ${
+        String(reason)
+      }`,
+    );
   }
 
   async function release(handle: WhatsAppClaimHandle): Promise<void> {
@@ -314,7 +348,9 @@ export function createWhatsAppAccountOperationClaim(
     if (error) throw error;
     const payload = asRecord(data);
     if (!payload) {
-      throw new Error("The WhatsApp account claim pairing save answered without a result");
+      throw new Error(
+        "The WhatsApp account claim pairing save answered without a result",
+      );
     }
     if (payload.ok === true) {
       // The save released the claim in the same transaction.
@@ -331,27 +367,36 @@ export function createWhatsAppAccountOperationClaim(
       // `instance_not_found` keeps the claim: the caller releases it.
       return { ok: false, reason };
     }
-    throw new Error(`The WhatsApp account claim pairing save answered an unknown reason: ${String(reason)}`);
+    throw new Error(
+      `The WhatsApp account claim pairing save answered an unknown reason: ${
+        String(reason)
+      }`,
+    );
   }
 
   async function deleteAccount(
     handle: WhatsAppClaimHandle,
     input: WhatsAppClaimDeleteInput,
   ): Promise<WhatsAppClaimDeleteResult> {
-    const { data, error } = await client.rpc(WHATSAPP_CLAIM_DELETE_ACCOUNT_RPC, {
-      p_account_id: handle.accountId,
-      p_claim_token: handle.claimToken,
-      p_user_id: input.userId,
-      p_workspace_id: input.workspaceId,
-      p_connection_mode: input.connectionMode,
-      p_require_inactive: input.requireInactive,
-    });
+    const { data, error } = await client.rpc(
+      WHATSAPP_CLAIM_DELETE_ACCOUNT_RPC,
+      {
+        p_account_id: handle.accountId,
+        p_claim_token: handle.claimToken,
+        p_user_id: input.userId,
+        p_workspace_id: input.workspaceId,
+        p_connection_mode: input.connectionMode,
+        p_require_inactive: input.requireInactive,
+      },
+    );
     // A foreign-key violation (23503) is raised by the RPC, never caught
     // there, so it arrives here as an error and is the caller's to map.
     if (error) throw error;
     const payload = asRecord(data);
     if (!payload) {
-      throw new Error("The WhatsApp account claim delete answered without a result");
+      throw new Error(
+        "The WhatsApp account claim delete answered without a result",
+      );
     }
     if (payload.ok === true) {
       // The cascade removed the claim row with the account.
@@ -367,7 +412,11 @@ export function createWhatsAppAccountOperationClaim(
     ) {
       return { ok: false, reason };
     }
-    throw new Error(`The WhatsApp account claim delete answered an unknown reason: ${String(reason)}`);
+    throw new Error(
+      `The WhatsApp account claim delete answered an unknown reason: ${
+        String(reason)
+      }`,
+    );
   }
 
   return { acquire, release, beforeProviderCall, savePairing, deleteAccount };

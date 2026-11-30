@@ -11,10 +11,12 @@ import { enqueuePartnerWebhookEvent } from "./partnerWebhookEvents.ts";
 import {
   claimClientFrom,
   createWhatsAppAccountOperationClaim,
+  WhatsAppClaimDeadlineError,
   WHATSAPP_CLAIM_TTL_SECONDS,
   type WhatsAppAccountOperationClaim,
   type WhatsAppClaimHandle,
 } from "./whatsappAccountOperationClaim.ts";
+import { logTheAccountOperationRefusal } from "./whatsappOperationRefusalLog.ts";
 
 export const DIRECT_QR_CONSENT_VERSION = "direct-qr-2026-09-10";
 
@@ -113,7 +115,12 @@ interface PairingInstance {
 // deleteInstance is here for the same reason: a pairing whose account was deleted
 // under it leaves an orphaned instance behind.
 type PairingApi = Pick<EvolutionApi, "createInstance" | "connect" | "connectionState" | "fetchInstance" | "logout" | "deleteInstance">;
-interface PairingDependencies { api?: PairingApi; webhookBaseUrl?: string }
+interface PairingDependencies {
+  api?: PairingApi;
+  webhookBaseUrl?: string;
+  /** The clock the claim deadline is measured against. Defaults to Date.now. */
+  now?: () => number;
+}
 
 function configuredPairingApi(deps: PairingDependencies): PairingApi {
   if (deps.api) return deps.api;
@@ -174,6 +181,8 @@ interface PairingRun {
   accountId: string;
   api: PairingApi;
   deps: PairingDependencies;
+  /** No provider call may start after the holder's own deadline. */
+  beforeProviderCall: () => void;
 }
 
 /** The claim, taken before the pairing row is read.
@@ -182,6 +191,7 @@ interface PairingRun {
  * interleave with the pairing this request starts. It is scoped to the
  * workspace, because no owner identity crosses this partner boundary. */
 async function acquireThePairingClaim(
+  ctx: WhatsAppNumberContext,
   claim: WhatsAppAccountOperationClaim,
   accountId: string,
 ): Promise<WhatsAppClaimHandle> {
@@ -192,6 +202,15 @@ async function acquireThePairingClaim(
   });
   if (acquired.ok) return acquired.handle;
   if (acquired.reason === "claim_held") {
+    // The refusal is recorded: an operator reading system_logs can see which
+    // operation holds the number. No token and no user identity ever reach the
+    // row.
+    await logTheAccountOperationRefusal(ctx.admin, "partner-api", {
+      accountId,
+      operation: "pairing",
+      reason: acquired.reason,
+      heldOperation: acquired.heldOperation,
+    });
     // A definite refusal, not an indeterminate one: the partner retries with
     // a new Idempotency-Key once the other operation is done.
     throw new WhatsAppOpError("Another operation is in progress on this number", "account_operation_in_progress", 409);
@@ -223,8 +242,12 @@ async function provisionThePairingInstance(run: PairingRun): Promise<PairingInst
   }
   const instance: PairingInstance = { instance_name: instanceName, jwt_key: jwtKey, last_qr: null };
   try {
+    run.beforeProviderCall();
     await createProviderInstance(run.api, instance, webhookUrl);
   } catch (error) {
+    if (error instanceof WhatsAppClaimDeadlineError) {
+      throw new WhatsAppOpError("Another operation is in progress on this number", "account_operation_in_progress", 409);
+    }
     if (definiteRejection(error)) {
       // Remove only this reservation, never a different racing instance.
       const { error: cleanupError } = await run.ctx.admin.from("whatsapp_evolution_instances").delete()
@@ -243,12 +266,18 @@ async function connectTheProviderInstance(
 ): Promise<unknown> {
   return await pairingWrite(async () => {
     try {
+      run.beforeProviderCall();
       return await run.api.connect(current.instance_name);
     } catch (error) {
+      if (error instanceof WhatsAppClaimDeadlineError) {
+        throw new WhatsAppOpError("Another operation is in progress on this number", "account_operation_in_progress", 409);
+      }
       if (!(error instanceof EvolutionApiError) || error.status !== 404) throw error;
       // A retained local reservation may outlive the provider instance. Reuse
       // its credential and recreate once; a second failure is never looped.
+      run.beforeProviderCall();
       await createProviderInstance(run.api, current, pairingWebhookUrl(run.deps));
+      run.beforeProviderCall();
       return await run.api.connect(current.instance_name);
     }
   });
@@ -295,6 +324,7 @@ export async function startPairing(
 ) {
   const account = await pairingAccount(ctx, accountId);
   const claim = createWhatsAppAccountOperationClaim(claimClientFrom(ctx.admin), {
+    now: deps.now,
     scope: {
       userId: null,
       workspaceId: ctx.workspaceId,
@@ -302,7 +332,7 @@ export async function startPairing(
       holderSource: "partner-api",
     },
   });
-  const handle = await acquireThePairingClaim(claim, accountId);
+  const handle = await acquireThePairingClaim(ctx, claim, accountId);
   const run: PairingRun = {
     ctx,
     claim,
@@ -311,6 +341,7 @@ export async function startPairing(
     accountId,
     api: configuredPairingApi(deps),
     deps,
+    beforeProviderCall: () => claim.beforeProviderCall(handle),
   };
   try {
     const current = await provisionThePairingInstance(run);
@@ -388,10 +419,20 @@ export async function pairingStatus(
   // ordering contract: a refused phone must not have "open" stored over the
   // number_mismatch state the mismatch handler writes, and a failed reconcile must not
   // leave behind a state this request could not actually verify.
-  const result = await reconcileAccountConnection(ctx, api, { account, instanceName: instance.instance_name, state });
-  if (result.skipped === "claim_held") {
-    // The activation was skipped, so no state is stored: the session belongs
-    // to an operation that is replacing it. The number is still connecting.
+  const result = await reconcileAccountConnection(ctx, api, {
+    account,
+    instanceName: instance.instance_name,
+    state,
+    now: deps.now,
+  });
+  if (result.skipped === "account_not_found") {
+    // The number is gone: the poll answers 404 rather than reporting a number
+    // that no longer exists as still connecting.
+    throw new WhatsAppOpError("Number not found", "resource_not_found", 404);
+  }
+  if (result.skipped) {
+    // The activation was skipped, so no state is stored: the session belongs to
+    // an operation that is replacing it. The number is still connecting.
     return { account_id: accountId, state: "connecting", phone_number: null };
   }
   if (!result.mismatch) {
@@ -409,13 +450,16 @@ export async function pairingStatus(
 interface ReconcileResult {
   ownerNumber: string;
   mismatch: boolean;
-  /** Set when the activation was skipped because another operation holds the account's claim. */
-  skipped?: "claim_held";
+  /**
+   * Set when the activation was not attempted: another operation holds the
+   * claim, the row is gone, or the holder's own window closed.
+   */
+  skipped?: "claim_held" | "account_not_found" | "claim_deadline";
 }
 
 async function reconcileAccountConnection(
   ctx: WhatsAppNumberContext, api: PairingApi,
-  input: { account: PairingAccount; instanceName: string; state: string },
+  input: { account: PairingAccount; instanceName: string; state: string; now?: () => number },
 ): Promise<ReconcileResult> {
   const { account, instanceName, state } = input;
   // Keep all reads/metadata merges/writes in the existing reconciler scoped to
@@ -440,6 +484,7 @@ async function reconcileAccountConnection(
     // a reconnect of the same number must not interleave with it. The scope is
     // the workspace, because no owner identity crosses this boundary.
     const claim = createWhatsAppAccountOperationClaim(claimClientFrom(ctx.admin), {
+      now: input.now,
       scope: {
         userId: null,
         workspaceId: ctx.workspaceId,
@@ -453,21 +498,34 @@ async function reconcileAccountConnection(
       ttlSeconds: WHATSAPP_CLAIM_TTL_SECONDS.short,
     });
     if (!acquired.ok) {
-      if (acquired.reason === "claim_held" || acquired.reason === "account_not_found") {
+      if (acquired.reason === "account_not_found") {
+        // The row is gone. Reporting it as still connecting would be a lie, so
+        // the caller answers 404 instead.
+        console.log(`[partner-api] account ${account.id}: the activation found no account`);
+        return { ownerNumber: account.platform_user_id, mismatch: false, skipped: "account_not_found" };
+      }
+      if (acquired.reason === "claim_held") {
         // The activation is skipped: the next poll either activates the number
         // or finds the row gone.
-        console.log(`[partner-api] account ${account.id}: the activation was skipped (${acquired.reason})`);
+        console.log(`[partner-api] account ${account.id}: the activation was skipped (claim_held)`);
         return { ownerNumber: account.platform_user_id, mismatch: false, skipped: "claim_held" };
       }
       console.error("[partner-api] the activation claim request was refused as invalid");
       throw new WhatsAppOpError("Pairing could not be activated", "internal_error", 500);
     }
     const handle = acquired.handle;
+    // No provider call and no write may start after the holder's own deadline:
+    // the claim would then expire while the activation is still changing the
+    // account, and the activation's write is not fenced by the claim.
+    const beforeProviderCall = () => claim.beforeProviderCall(handle);
     try {
       try {
         // The partner path has no owner identity; its workspace is the tenant scope the
         // mismatch flag requires, and no user id crosses this boundary.
-        const ownerNumber = await syncEvolutionAccountConnection(scopedAdmin, account, state, await api.fetchInstance(instanceName), {
+        beforeProviderCall();
+        const identity = await api.fetchInstance(instanceName);
+        beforeProviderCall();
+        const ownerNumber = await syncEvolutionAccountConnection(scopedAdmin, account, state, identity, {
           workspaceId: ctx.workspaceId,
         });
         return { ownerNumber, mismatch: false };
@@ -476,9 +534,19 @@ async function reconcileAccountConnection(
         // The stored number and the linked phone disagree: the flag RPC inside the sync
         // already recorded the refusal on the account row and its instance state; the
         // shared handler kills the remote session so it stops answering polls.
+        beforeProviderCall();
         await handleNumberMismatch(api, { instanceName });
         return { ownerNumber: account.platform_user_id, mismatch: true };
       }
+    } catch (error) {
+      // The holder's own window closed: the activation did not happen, and the
+      // next poll either activates the number or finds the row gone. The poll
+      // answers 200 by design, so this is a skip and not an error.
+      if (error instanceof WhatsAppClaimDeadlineError) {
+        console.log(`[partner-api] account ${account.id}: the activation was skipped (claim_deadline)`);
+        return { ownerNumber: account.platform_user_id, mismatch: false, skipped: "claim_deadline" };
+      }
+      throw error;
     } finally {
       await claim.release(handle);
     }

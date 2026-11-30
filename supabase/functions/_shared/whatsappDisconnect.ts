@@ -25,8 +25,13 @@ export type WhatsAppDisconnectStep = "ok" | "failed" | "skipped";
 export class WhatsAppReconnectRefusal extends Error {
   constructor(
     message: string,
-    public readonly code: "account_operation_in_progress" | "not_found",
+    public readonly code: "account_operation_in_progress" | "not_found" | "workspace_missing",
     public readonly status: 404 | 409,
+    /**
+     * Why the refusal happened and what the live holder owns, for the operator's
+     * log. Never a claim token.
+     */
+    public readonly refusal?: { reason: string; heldOperation: string | null },
   ) {
     super(message);
     this.name = "WhatsAppReconnectRefusal";
@@ -231,14 +236,12 @@ async function resubscribeTheWaba(
  * disconnected. */
 async function reactivateTheAccount(
   input: WhatsAppDisconnectInput,
+  workspaceId: string,
   deps: WhatsAppDisconnectDeps,
 ): Promise<void> {
-  const reactivation = input.workspaceId !== null
-    ? deps.admin.from("social_accounts").update({ is_active: true })
-      .eq("id", input.accountId)
-      .eq("workspace_id", input.workspaceId)
-    : deps.admin.from("social_accounts").update({ is_active: true })
-      .eq("id", input.accountId);
+  const reactivation = deps.admin.from("social_accounts").update({ is_active: true })
+    .eq("id", input.accountId)
+    .eq("workspace_id", workspaceId);
   const { data: reactivated, error: reactivateError } = await reactivation.select("id");
   if (reactivateError) throw reactivateError;
   if (!Array.isArray(reactivated) || reactivated.length === 0) {
@@ -276,6 +279,17 @@ export async function reconnectWhatsAppAccount(
   if (!input.wabaId || !input.accessToken) {
     throw new Error("Reconnect needs the account's WABA id and access token");
   }
+  if (input.workspaceId === null) {
+    // The reconnect scopes both the claim and the reactivation by workspace, so
+    // an account without one cannot be reconnected. The production path always
+    // has one: whatsapp-oauth resolves the personal workspace before it calls.
+    throw new WhatsAppReconnectRefusal(
+      "This WhatsApp account has no workspace and cannot be reconnected",
+      "workspace_missing",
+      409,
+    );
+  }
+  const workspaceId = input.workspaceId;
   const adminRpc = deps.admin.rpc;
   if (!adminRpc) {
     throw new Error("The admin client cannot reach the WhatsApp account operation claim RPCs");
@@ -286,7 +300,7 @@ export async function reconnectWhatsAppAccount(
       now: deps.now,
       scope: {
         userId: null,
-        workspaceId: input.workspaceId,
+        workspaceId,
         holderUserId: null,
         holderSource: "whatsapp-oauth",
       },
@@ -303,6 +317,7 @@ export async function reconnectWhatsAppAccount(
         "This WhatsApp number is busy with another action right now. Wait a minute and try again",
         "account_operation_in_progress",
         409,
+        { reason: acquired.reason, heldOperation: acquired.heldOperation },
       );
     }
     if (acquired.reason === "account_not_found") {
@@ -328,7 +343,7 @@ export async function reconnectWhatsAppAccount(
         `Could not resubscribe to WhatsApp webhooks; account left disconnected. ${subscribed.warnings.join(" ")}`,
       );
     }
-    await reactivateTheAccount(input, deps);
+    await reactivateTheAccount(input, workspaceId, deps);
     // The reconnect already succeeded, so a held store-order flag can now be released.
     // Best effort: this module's admin contract predates rpc, and a failed clear must
     // never turn a completed reconnect into an error for the user.
