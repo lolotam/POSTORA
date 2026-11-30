@@ -23,6 +23,8 @@ Nothing else changes. The two live triggers of `20261129120000` are **not** edit
 
 **Apply as `supabase_admin`** with `ON_ERROR_STOP` on. `postgres` is not a superuser on this stack. A `REVOKE` issued by a role that does not own the object is a WARNING that changes nothing, so the role this runs as is load-bearing.
 
+**Known unfenced paths.** The new trigger judges browser-JWT deletes only. Service-role code that deletes a WhatsApp row with a raw `DELETE` is not stopped by a live claim: the pending-QR reaper (`pendingQrCleanupPorts.ts`, `deleteIfPending`) and the bridge's `removeProvisionedAccount`. PR-B must either route each of them through `delete_whatsapp_account_with_claim` or take a claim first; this PR does not change them.
+
 **Apply the migration BEFORE PR-B merges.** Edge code without the migration answers 500 on every reconnect and delete, because a failed acquire is thrown and never read as "free".
 
 ## Order of the release
@@ -39,7 +41,7 @@ The database goes first. A merge to `main` syncs the edge functions within about
 
 ## Pre-flight (read-only, production)
 
-All eight checks are read-only. Any answer other than the expected one stops the release.
+All eight checks are read-only. Checks 1 to 6 are gating: any answer other than the expected one stops the release. Checks 7 and 8 are baselines: record the answer, it does not gate the apply (check 8 may be non-zero).
 
 ```sql
 -- 1. Nothing this migration creates exists yet: expected NULL, 0 rows, 0 rows.
@@ -171,9 +173,10 @@ select tgname from pg_trigger
 -- 4. The claim table is empty: expected 0.
 select count(*) from public.whatsapp_account_operation_claims;
 
--- 5. The grant surface: no role may read or write the table, only
---    service_role may execute the four RPCs, and nobody may execute the
---    trigger function.
+-- 5. The grant surface, sampled: no role may read the table, and only
+--    service_role may execute the acquire RPC. The apply itself asserts the
+--    rest (all five functions, the trigger function); this query is a drift
+--    sample, not a full proof.
 select has_table_privilege('anon', 'public.whatsapp_account_operation_claims', 'SELECT') as anon_read,
        has_table_privilege('authenticated', 'public.whatsapp_account_operation_claims', 'SELECT') as auth_read,
        has_table_privilege('service_role', 'public.whatsapp_account_operation_claims', 'SELECT') as svc_read,
