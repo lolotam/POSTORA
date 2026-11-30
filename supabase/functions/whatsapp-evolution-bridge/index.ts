@@ -12,8 +12,15 @@ import { disconnectWhatsAppAccount, type WhatsAppDisconnectAdmin } from "../_sha
 import { resolveMaxSocialAccounts, type SocialAccountQuotaClient } from "../_shared/socialAccountQuota.ts";
 import { discardPendingQrAccount } from "../_shared/pendingQrCleanup.ts";
 import { createPendingQrCleanupPorts } from "../_shared/pendingQrCleanupPorts.ts";
+import {
+  claimClientFrom,
+  createWhatsAppAccountOperationClaim,
+  WHATSAPP_CLAIM_TTL_SECONDS,
+  type WhatsAppAccountOperationClaim,
+  type WhatsAppClaimHandle,
+} from "../_shared/whatsappAccountOperationClaim.ts";
 import { extractQr, extractState } from "./qr.ts";
-import { buildQrStatusDeps, getQrStatusResult } from "./qrStatus.ts";
+import { buildQrStatusDeps, getQrStatusResult, QrStatusError } from "./qrStatus.ts";
 import { reconnectQr, ReconnectError } from "./reconnect.ts";
 import { buildReconnectDeps, EVOLUTION_EVENTS } from "./reconnectDeps.ts";
 import {
@@ -187,9 +194,35 @@ async function findInstance(admin: any, socialAccountId: string): Promise<Evolut
   return data as EvolutionInstanceRow;
 }
 
-async function removeProvisionedAccount(admin: any, socialAccountId: string): Promise<void> {
+/**
+ * Removes an account this request has just provisioned.
+ *
+ * The account is removed through the fenced delete, on the claim this request
+ * holds: a service-role delete is not stopped by the database's own claim
+ * trigger, so routing it through the claim RPC is what keeps it from removing a
+ * row another operation owns.
+ */
+async function removeProvisionedAccount(
+  admin: any,
+  claim: WhatsAppAccountOperationClaim,
+  handle: WhatsAppClaimHandle,
+  scope: { userId: string; workspaceId: string },
+  socialAccountId: string,
+): Promise<void> {
+  // The instance row goes first: it names the remote instance, and the cascade
+  // would take it with the account anyway.
   await admin.from("whatsapp_evolution_instances").delete().eq("social_account_id", socialAccountId);
-  await admin.from("social_accounts").delete().eq("id", socialAccountId);
+  const deleted = await claim.deleteAccount(handle, {
+    userId: scope.userId,
+    workspaceId: scope.workspaceId,
+    connectionMode: "evolution_qr",
+    requireInactive: true,
+  });
+  if (!deleted.ok) {
+    // The row is gone or its scope changed. The pending attempt is left for the
+    // sweep rather than removed with an unfenced delete.
+    console.error(`[whatsapp-evolution-bridge] account ${socialAccountId}: the provisioned account was not removed (${deleted.reason})`);
+  }
 }
 
 async function createAndGetQr(context: Awaited<ReturnType<typeof authenticateRequest>>, body: BridgeBody, req: Request) {
@@ -238,43 +271,73 @@ async function createAndGetQr(context: Awaited<ReturnType<typeof authenticateReq
   });
   if (accountError) throw accountError;
 
-  const { error: instanceError } = await context.admin.from("whatsapp_evolution_instances").insert({
-    social_account_id: socialAccountId,
-    instance_name: instanceName,
-    jwt_key: jwtKey,
+  // The claim is taken right after the row exists, so nothing else can remove
+  // or take over the account while this request provisions it.
+  const claim = createWhatsAppAccountOperationClaim(claimClientFrom(context.admin), {
+    scope: {
+      userId: context.user.id,
+      workspaceId,
+      holderUserId: context.user.id,
+      holderSource: "whatsapp-evolution-bridge",
+    },
   });
-  if (instanceError) {
-    await removeProvisionedAccount(context.admin, socialAccountId);
-    throw instanceError;
-  }
-
-  const api = createEvolutionApi();
-  let evolutionCreated = false;
-  try {
-    await api.createInstance({
-      instanceName,
-      webhook: {
-        url: `${context.webhookBaseUrl}/functions/v1/whatsapp-evolution-webhook`,
-        headers: { jwt_key: jwtKey },
-        events: EVOLUTION_EVENTS,
-      },
-    });
-    evolutionCreated = true;
-    const connection = await api.connect(instanceName);
-    const qr = extractQr(connection);
-    const state = extractState(connection);
-    const { error: qrError } = await context.admin
-      .from("whatsapp_evolution_instances")
-      .update({ last_qr: qr, last_connection_state: state })
-      .eq("social_account_id", socialAccountId);
-    if (qrError) throw qrError;
-    return { success: true, social_account_id: socialAccountId, qr, state };
-  } catch (error) {
-    if (evolutionCreated) {
-      await api.deleteInstance(instanceName).catch(() => undefined);
+  const acquired = await claim.acquire({
+    accountId: socialAccountId,
+    operation: "pairing",
+    ttlSeconds: WHATSAPP_CLAIM_TTL_SECONDS.long,
+  });
+  if (!acquired.ok) {
+    if (acquired.reason === "account_not_found") {
+      throw new BridgeError("WhatsApp Direct QR account not found", 404);
     }
-    await removeProvisionedAccount(context.admin, socialAccountId);
-    throw error;
+    console.error(`[whatsapp-evolution-bridge] the new connection claim was refused as ${acquired.reason}`);
+    throw new BridgeError("Direct QR connection failed", 500);
+  }
+  const handle = acquired.handle;
+  const scope = { userId: context.user.id, workspaceId };
+
+  try {
+    const { error: instanceError } = await context.admin.from("whatsapp_evolution_instances").insert({
+      social_account_id: socialAccountId,
+      instance_name: instanceName,
+      jwt_key: jwtKey,
+    });
+    if (instanceError) {
+      await removeProvisionedAccount(context.admin, claim, handle, scope, socialAccountId);
+      throw instanceError;
+    }
+
+    const api = createEvolutionApi();
+    let evolutionCreated = false;
+    try {
+      await api.createInstance({
+        instanceName,
+        webhook: {
+          url: `${context.webhookBaseUrl}/functions/v1/whatsapp-evolution-webhook`,
+          headers: { jwt_key: jwtKey },
+          events: EVOLUTION_EVENTS,
+        },
+      });
+      evolutionCreated = true;
+      const connection = await api.connect(instanceName);
+      const qr = extractQr(connection);
+      const state = extractState(connection);
+      // The fenced save: the QR is written only while this request still holds
+      // the claim, and the claim is released in the same transaction.
+      const saved = await claim.savePairing(handle, qr, state);
+      if (!saved.ok) {
+        throw new Error(`the QR could not be stored (${saved.reason})`);
+      }
+      return { success: true, social_account_id: socialAccountId, qr, state };
+    } catch (error) {
+      if (evolutionCreated) {
+        await api.deleteInstance(instanceName).catch(() => undefined);
+      }
+      await removeProvisionedAccount(context.admin, claim, handle, scope, socialAccountId);
+      throw error;
+    }
+  } finally {
+    await claim.release(handle);
   }
 }
 
@@ -337,12 +400,19 @@ async function getQrStatus(admin: any, userId: string, body: BridgeBody) {
   const account = await findOwnedAccount(admin, userId, body.social_account_id);
   const instance = await findInstance(admin, body.social_account_id);
   const api = createEvolutionApi();
-  return await getQrStatusResult({
-    ...buildQrStatusDeps(admin, { userId }, api),
-    autoImport: (linked, instanceRow) =>
-      // instanceRow is the same row passed in as input; qrStatus only narrows its type.
-      runInBackground("whatsapp history sync", () => autoImportHistory(admin, linked, instanceRow as EvolutionInstanceRow)),
-  }, { account, instance, refreshQr: body.refresh_qr === true });
+  try {
+    return await getQrStatusResult({
+      ...buildQrStatusDeps(admin, { userId }, api),
+      autoImport: (linked, instanceRow) =>
+        // instanceRow is the same row passed in as input; qrStatus only narrows its type.
+        runInBackground("whatsapp history sync", () => autoImportHistory(admin, linked, instanceRow as EvolutionInstanceRow)),
+    }, { account, instance, refreshQr: body.refresh_qr === true });
+  } catch (error) {
+    // A refusal the poll must answer with a status, not a 500: the account the
+    // poll was watching is gone.
+    if (error instanceof QrStatusError) throw new BridgeError(error.message, error.status);
+    throw error;
+  }
 }
 
 // Deps for the setup-move actions. Ownership uses the any-mode WhatsApp lookup and
