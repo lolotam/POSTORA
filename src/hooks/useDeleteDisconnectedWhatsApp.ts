@@ -3,7 +3,9 @@ import { useAuth } from "@/hooks/useAuth";
 import { requestWhatsAppAccountDelete } from "@/lib/whatsappAccountDelete";
 
 export {
+  DELETE_ACCOUNT_BUSY,
   DELETE_BLOCKED_BY_RECORDS,
+  DELETE_INSTANCE_REMOVAL_FAILED,
   DELETE_REQUIRES_ADMIN,
   DELETE_REQUIRES_CONNECTOR,
   DELETE_REMOTE_LOGOUT_UNCONFIRMED,

@@ -6,6 +6,7 @@ import {
   DELETE_REQUIRES_ADMIN,
   WhatsAppDeleteError,
   requestWhatsAppAccountDelete,
+  whatsappBrowserDeleteError,
 } from "@/lib/whatsappAccountDelete";
 
 export interface SocialProfile {
@@ -296,7 +297,10 @@ export function useDisconnectAccountFromProfile() {
         .delete()
         .eq("id", accountId);
 
-      if (error) throw error;
+      // A delete the browser sends itself can reach a WhatsApp row another operation
+      // holds claimed; the database refuses that with 55P03 and the refusal becomes the
+      // same busy answer the edge function gives for the same race.
+      if (error) throw whatsappBrowserDeleteError(error);
     },
     // A Direct QR account is disconnected before it is deleted, so a failed delete can
     // leave the row deactivated. Refetching on every outcome keeps the list from showing
@@ -320,7 +324,10 @@ export function useDeleteProfile() {
         .delete()
         .eq("id", id);
 
-      if (error) throw error;
+      // Deleting a profile cascades onto its accounts, and one of them can be a WhatsApp
+      // number another operation holds claimed. The database refuses that cascade with
+      // 55P03, so the refusal is reported as the busy number it is.
+      if (error) throw whatsappBrowserDeleteError(error);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["social_profiles"] });

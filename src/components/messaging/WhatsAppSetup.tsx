@@ -53,12 +53,18 @@ import {
 import { useReconnectableWhatsApp, type ReconnectableWhatsAppAccount } from "@/hooks/useReconnectableWhatsApp";
 import { useReconnectableQrAccounts } from "@/hooks/useReconnectableQrAccounts";
 import {
+  DELETE_ACCOUNT_BUSY,
   DELETE_BLOCKED_BY_RECORDS,
+  DELETE_INSTANCE_REMOVAL_FAILED,
   DELETE_REQUIRES_ADMIN,
   DELETE_REQUIRES_CONNECTOR,
   DELETE_REMOTE_LOGOUT_UNCONFIRMED,
   useDeleteDisconnectedWhatsApp,
 } from "@/hooks/useDeleteDisconnectedWhatsApp";
+import {
+  WHATSAPP_OPERATION_IN_PROGRESS,
+  readBridgeRefusalCode,
+} from "@/lib/whatsappOperationCodes";
 import { whatsappAccountLabel } from "@/lib/whatsappAccountLabel";
 import { WhatsAppAccountName } from "./WhatsAppAccountName";
 import { DisconnectedAccountActions } from "./DisconnectedAccountActions";
@@ -187,6 +193,22 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
         body: { action: "reconnect_qr", social_account_id: accountId },
       });
       if (error || data?.error) {
+        // The bridge answers a refusal with the code as its message, so the code is read
+        // from the refused call: another operation holding the number is a case the owner
+        // can retry, not a broken connection.
+        const code = await readBridgeRefusalCode({ data, error });
+        if (code === WHATSAPP_OPERATION_IN_PROGRESS) {
+          toast({
+            platform: "whatsapp",
+            title: t("setup.qrReconnectBusyTitle", "Couldn't start the reconnect"),
+            description: t(
+              "setup.qrReconnectBusyDesc",
+              "This number is busy with another action right now. Wait a minute and try again.",
+            ),
+            variant: "destructive",
+          });
+          return;
+        }
         toast({ platform: "whatsapp", title: t("setup.qrReconnectFailed", "Couldn't start the reconnect. Try again in a minute."), variant: "destructive" });
         return;
       }
@@ -247,6 +269,12 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
         // The phone session is still linked, so the server kept the number. The user
         // has to end that session on the phone before the number can go.
         const remoteLogoutUnconfirmed = error.message === DELETE_REMOTE_LOGOUT_UNCONFIRMED;
+        // Another change to this number is still running. Nothing is wrong with the
+        // number, so the same delete works once that change is done.
+        const busy = error.message === DELETE_ACCOUNT_BUSY;
+        // The session was closed but the provider still holds the instance, so the
+        // number stays and the server has to remove it first.
+        const instanceRemovalFailed = error.message === DELETE_INSTANCE_REMOVAL_FAILED;
         let description = t("setup.tryAgain", "Please try again.");
         if (blocked) {
           description = t("setup.deleteForeverBlockedDesc", "A record Postora has to keep still points at this number. Contact support to remove it.");
@@ -256,9 +284,13 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
           description = t("setup.deleteForeverNotConnector", "Only the person who connected this number can delete it.");
         } else if (remoteLogoutUnconfirmed) {
           description = t("setup.deleteForeverRemoteLogoutUnconfirmed", "This number is still linked on your phone. Remove the linked device in WhatsApp on your phone, then delete the number again.");
+        } else if (busy) {
+          description = t("setup.deleteForeverBusyDesc", "This number is busy with another action right now. Wait a minute and try again.");
+        } else if (instanceRemovalFailed) {
+          description = t("setup.deleteForeverInstanceRemovalFailed", "This WhatsApp number's connection could not be removed. Try again in a minute.");
         }
         toast({ platform: "whatsapp",
-          title: blocked || requiresAdmin || requiresConnector || remoteLogoutUnconfirmed
+          title: blocked || requiresAdmin || requiresConnector || remoteLogoutUnconfirmed || instanceRemovalFailed
             ? t("setup.deleteForeverBlocked", "This number can't be deleted")
             : t("setup.deleteForeverFailed", "Couldn't delete the number"),
           description,

@@ -1,4 +1,10 @@
 import { supabase } from "@/integrations/supabase/client";
+import {
+  POSTGREST_CLAIM_REFUSAL,
+  WHATSAPP_INSTANCE_REMOVAL_FAILED,
+  WHATSAPP_OPERATION_IN_PROGRESS,
+  readEdgeRefusalCode,
+} from "@/lib/whatsappOperationCodes";
 
 export const DELETE_BLOCKED_BY_RECORDS = "blocked_by_records";
 export const DELETE_REQUIRES_ADMIN = "requires_admin";
@@ -6,6 +12,10 @@ export const DELETE_REQUIRES_CONNECTOR = "requires_connector";
 export const DELETE_NOT_DELETED = "not_deleted";
 export const DELETE_FAILED = "delete_failed";
 export const DELETE_REMOTE_LOGOUT_UNCONFIRMED = "remote_logout_unconfirmed";
+/** Another operation owns the number right now. The same delete succeeds later. */
+export const DELETE_ACCOUNT_BUSY = "account_busy";
+/** The phone session was closed, but the provider's instance could not be removed. */
+export const DELETE_INSTANCE_REMOVAL_FAILED = "instance_removal_failed";
 
 export type WhatsAppDeleteFailure =
   | typeof DELETE_BLOCKED_BY_RECORDS
@@ -13,7 +23,9 @@ export type WhatsAppDeleteFailure =
   | typeof DELETE_REQUIRES_CONNECTOR
   | typeof DELETE_NOT_DELETED
   | typeof DELETE_FAILED
-  | typeof DELETE_REMOTE_LOGOUT_UNCONFIRMED;
+  | typeof DELETE_REMOTE_LOGOUT_UNCONFIRMED
+  | typeof DELETE_ACCOUNT_BUSY
+  | typeof DELETE_INSTANCE_REMOVAL_FAILED;
 
 // What each server code means to the client. `not_found` and `not_deleted` are the same
 // outcome for the user: nothing was deleted.
@@ -24,6 +36,8 @@ const FAILURE_BY_SERVER_CODE: Record<string, WhatsAppDeleteFailure> = {
   not_deleted: DELETE_NOT_DELETED,
   not_found: DELETE_NOT_DELETED,
   remote_logout_unconfirmed: DELETE_REMOTE_LOGOUT_UNCONFIRMED,
+  [WHATSAPP_OPERATION_IN_PROGRESS]: DELETE_ACCOUNT_BUSY,
+  [WHATSAPP_INSTANCE_REMOVAL_FAILED]: DELETE_INSTANCE_REMOVAL_FAILED,
 };
 
 /** A refused or failed delete. `message` and `code` are the same stable value. */
@@ -37,14 +51,35 @@ export class WhatsAppDeleteError extends Error {
 // A non-2xx answer arrives as an error whose `context` is the Response. Only the `code`
 // field of its JSON body is read: no status fallback and no message parsing.
 async function readFailure(error: unknown): Promise<WhatsAppDeleteFailure> {
-  const context = (error as { context?: unknown } | null)?.context;
-  if (!context || typeof (context as Response).clone !== "function") return DELETE_FAILED;
-  const body = await (context as Response).clone().json().catch(() => null);
-  const code = body && typeof body === "object" ? (body as { code?: unknown }).code : null;
+  const code = await readEdgeRefusalCode(error);
   // Own-property check, so a code such as "constructor" cannot match an inherited property.
   // (Object.hasOwn is not in this project's TypeScript lib.)
-  if (typeof code !== "string" || !Object.prototype.hasOwnProperty.call(FAILURE_BY_SERVER_CODE, code)) return DELETE_FAILED;
+  if (!code || !Object.prototype.hasOwnProperty.call(FAILURE_BY_SERVER_CODE, code)) return DELETE_FAILED;
   return FAILURE_BY_SERVER_CODE[code];
+}
+
+/**
+ * The failure a browser-side delete of a WhatsApp row was refused with, or null when the
+ * delete failed for another reason.
+ *
+ * A delete the browser sends itself can reach a row another operation holds claimed. The
+ * database refuses it with SQLSTATE 55P03, which PostgREST reports as a 500: only the
+ * code in the body says what happened, so the status is never read.
+ */
+export function whatsappBrowserDeleteFailure(error: unknown): WhatsAppDeleteFailure | null {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === POSTGREST_CLAIM_REFUSAL ? DELETE_ACCOUNT_BUSY : null;
+}
+
+/**
+ * The error a browser-side delete should report for a claimed WhatsApp row.
+ *
+ * The same race refuses the edge function's delete with `account_operation_in_progress`,
+ * so a direct delete answers with the same stable failure and the same message.
+ */
+export function whatsappBrowserDeleteError(error: unknown): unknown {
+  const failure = whatsappBrowserDeleteFailure(error);
+  return failure ? new WhatsAppDeleteError(failure) : error;
 }
 
 /**
@@ -52,7 +87,8 @@ async function readFailure(error: unknown): Promise<WhatsAppDeleteFailure> {
  * for the user who connected the number while they are a workspace admin or above.
  * `allowActive` is for the Profiles page, which lists live numbers.
  * A Direct QR number whose phone session is still linked is refused by the server
- * (`remote_logout_unconfirmed`) and nothing is deleted.
+ * (`remote_logout_unconfirmed`) and nothing is deleted. A number another operation holds
+ * claimed is refused as busy (`account_operation_in_progress`) and nothing is deleted.
  * Resolves on a confirmed delete; every other outcome rejects with WhatsAppDeleteError.
  */
 export async function requestWhatsAppAccountDelete(

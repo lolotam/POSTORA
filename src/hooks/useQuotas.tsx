@@ -5,6 +5,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { useUserRole } from "@/hooks/useUserRole";
 import { useSubscription } from "@/hooks/useSubscription";
+import { whatsappBrowserDeleteFailure } from "@/lib/whatsappAccountDelete";
 
 // Round-2 fix (final review I2): the five max_* columns are NULL-means-inherit
 // (see resolvePlanLimits below and supabase/migrations/20260823140100). This
@@ -738,7 +739,16 @@ export function useAdminQuotas() {
         const { error } = await step();
         // Only a reported error stops the run. A step that RLS quietly empties returns no
         // error and no rows, and that zero-row result is not detected here.
-        if (error) throw error;
+        if (!error) continue;
+        // A delete the browser sends itself can reach a WhatsApp row another operation
+        // holds claimed. The database refuses that with SQLSTATE 55P03, which PostgREST
+        // reports as a 500: only the code in the body says the row was claimed.
+        if (whatsappBrowserDeleteFailure(error)) {
+          throw new Error(
+            "A WhatsApp number in this batch is busy with another action right now. Wait a minute and try again.",
+          );
+        }
+        throw error;
       }
 
       // Note: The actual auth.users deletion requires Supabase Admin API
