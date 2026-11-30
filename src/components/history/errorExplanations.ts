@@ -43,12 +43,24 @@ const errorPatterns: ErrorPattern[] = [
     },
   },
   {
-    pattern: /^story_account_not_eligible$/,
+    pattern: /^story_account_not_business$/,
     platform: "instagram",
     result: {
       title: "Story publishing unavailable",
       explanation: "This Instagram account is not a Business account, and only a Business account can publish Stories. The published Reel is unchanged.",
       recommendation: "Share the Story from a Business account instead. Reconnecting the same account does not change this.",
+      icon: "permission",
+    },
+  },
+  {
+    // Written before the two reasons were told apart, mostly for a permission
+    // that could not be read, so its advice stays neutral.
+    pattern: /^story_account_not_eligible$/,
+    platform: "instagram",
+    result: {
+      title: "Story publishing unavailable",
+      explanation: "Postora could not confirm Story publishing for this Instagram connection. The published Reel is unchanged.",
+      recommendation: "Reconnect the Instagram account in the Profiles page, then retry the Story. Stories also need a Business account.",
       icon: "permission",
     },
   },

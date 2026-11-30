@@ -88,10 +88,13 @@ export function createDependencies(): HttpDependencies {
           });
           status = response.status;
           await response.text();
-          // 409 means the post was rescheduled or another run owns it, and 503
-          // means the worker is stopping and the post stays claimable: neither
-          // is a failure of this post. Every other answer is, including the
-          // 500 process-post returns when it fails after it claimed the post.
+          // A 409 is not logged as a failed kick: most 409s are a claim refusal
+          // (the post was rescheduled or another run owns it), but process-post
+          // also answers 409 for an uncertain Threads outcome or a run that was
+          // superseded mid-publish; those are reported by process-post itself,
+          // not here. A 503 means the worker is stopping and the post stays
+          // claimable. Every other answer is a failed kick, including the 500
+          // process-post returns when it fails after it claimed the post.
           // Nothing retries the kick itself: a post the scheduler still sees as
           // pending is picked up again, and an already claimed post waits for
           // the stale-post sweeper.

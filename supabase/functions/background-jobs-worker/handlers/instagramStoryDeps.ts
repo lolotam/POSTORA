@@ -39,6 +39,9 @@ export function validStoryMedia(file: Record<string, unknown>): boolean {
     positive(meta.duration) && meta.duration >= 3 && meta.duration <= 60;
 }
 
+/** Account types Meta reports for an Instagram account that is definitely not a Business account. */
+const NON_BUSINESS_ACCOUNT_TYPES = new Set(["MEDIA_CREATOR", "CREATOR", "PERSONAL"]);
+
 /**
  * The Story permission Postora may act on, or the reason it may not.
  *
@@ -129,11 +132,14 @@ export function createInstagramStoryPorts(admin: SupabaseClient, fetcher: typeof
       video = file.mime_type.startsWith("video/");
       if (deadline - now() < 6000) throw new Error("story_deadline");
       const identity = await request(`${account}?fields=account_type`, Math.min(10_000, deadline - now() - 5000));
-      // The permission is confirmed now, so the account type decides. A
-      // verified account that is not a Business account is the one refusal
-      // that no reconnect changes.
-      context.eligible = identity.account_type === "BUSINESS";
-      if (!context.eligible) context.ineligibleReason = "account_not_business";
+      // The permission is confirmed now, so the account type decides. Only a
+      // type Meta names as not Business is a definite refusal; a missing or
+      // unrecognised answer stays unknown, never a confirmed "no".
+      const accountType = typeof identity.account_type === "string" ? identity.account_type.toUpperCase() : "";
+      context.eligible = accountType === "BUSINESS";
+      if (!context.eligible) {
+        context.ineligibleReason = NON_BUSINESS_ACCOUNT_TYPES.has(accountType) ? "account_not_business" : "capability_unverified";
+      }
       return { work, context };
     },
     async checkpoint(job, work) {

@@ -80,7 +80,7 @@ for (const loginKind of ["direct", "page_linked"]) {
  * what the provider answers for the account. The settled error is returned so
  * a test can read which refusal the owner is told about.
  */
-async function runStoryAgainst(capability: Record<string, unknown>, accountType: string): Promise<string | null> {
+async function runStoryAgainst(capability: Record<string, unknown>, accountType: string | undefined): Promise<string | null> {
   const state: Record<string, unknown> = { id: uid(7), postId: uid(2), accountId: uid(3), resultId: uid(4), generation: 1,
     consentVersion: "version", giveUpAt: 100_000, phase: "queued", containerId: null, mediaId: null,
     mediaFileId: uid(5), authorized: true, primarySucceeded: true };
@@ -126,6 +126,14 @@ for (const unreadable of [
   });
 }
 
-Deno.test("a verified account that is not a Business account is reported as ineligible", async () => {
-  assertEquals(await runStoryAgainst({ capability_present: true }, "CREATOR"), "story_account_not_eligible");
-});
+for (const accountType of ["MEDIA_CREATOR", "creator", "PERSONAL"]) {
+  Deno.test(`a verified ${accountType} account is reported as not a Business account`, async () => {
+    assertEquals(await runStoryAgainst({ capability_present: true }, accountType), "story_account_not_business");
+  });
+}
+
+for (const accountType of [undefined, "SOMETHING_NEW"]) {
+  Deno.test(`an account type of ${accountType ?? "missing"} is unknown, never a confirmed refusal`, async () => {
+    assertEquals(await runStoryAgainst({ capability_present: true }, accountType), "story_account_capability_unverified");
+  });
+}

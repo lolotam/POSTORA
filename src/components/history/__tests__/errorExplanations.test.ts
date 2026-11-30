@@ -4,11 +4,11 @@ import { getErrorExplanation } from "../errorExplanations";
 describe("Instagram Story refusals", () => {
   it("tells an unverified permission apart from a non-Business account", () => {
     const unverified = getErrorExplanation("story_account_capability_unverified", "instagram");
-    const ineligible = getErrorExplanation("story_account_not_eligible", "instagram");
+    const notBusiness = getErrorExplanation("story_account_not_business", "instagram");
     expect(unverified).not.toBeNull();
-    expect(ineligible).not.toBeNull();
-    expect(unverified?.title).not.toBe(ineligible?.title);
-    expect(unverified?.explanation).not.toBe(ineligible?.explanation);
+    expect(notBusiness).not.toBeNull();
+    expect(unverified?.title).not.toBe(notBusiness?.title);
+    expect(unverified?.explanation).not.toBe(notBusiness?.explanation);
   });
 
   it("asks the owner to reconnect the account when the permission could not be read", () => {
@@ -17,10 +17,16 @@ describe("Instagram Story refusals", () => {
     expect(unverified?.explanation).not.toContain("not a Business account");
   });
 
-  it("keeps the ineligible code for an account that is not a Business account", () => {
-    const ineligible = getErrorExplanation("story_account_not_eligible", "instagram");
-    expect(ineligible?.explanation).toContain("Business account");
-    expect(ineligible?.recommendation).not.toContain("Reconnect the Instagram account");
+  it("tells a verified non-Business account that reconnecting does not help", () => {
+    const notBusiness = getErrorExplanation("story_account_not_business", "instagram");
+    expect(notBusiness?.explanation).toContain("not a Business account");
+    expect(notBusiness?.recommendation).not.toContain("Reconnect the Instagram account");
+  });
+
+  it("keeps neutral advice for refusals recorded before the reasons were told apart", () => {
+    const legacy = getErrorExplanation("story_account_not_eligible", "instagram");
+    expect(legacy?.explanation).not.toContain("not a Business account");
+    expect(legacy?.recommendation).toContain("Reconnect the Instagram account");
   });
 
   it("does not let the unverified code fall back to a generic explanation", () => {

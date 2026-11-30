@@ -102,6 +102,8 @@ export async function runInstagramStory(job: ClaimedJob, ports: InstagramStoryPo
   if (!context.eligible) {
     const failureCode = context.ineligibleReason === "capability_unverified"
       ? "story_account_capability_unverified"
+      : context.ineligibleReason === "account_not_business"
+      ? "story_account_not_business"
       : "story_account_not_eligible";
     return fail(failureCode, work.phase === "publishing");
   }

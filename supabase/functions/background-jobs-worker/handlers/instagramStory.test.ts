@@ -65,7 +65,7 @@ for (const refusal of ["authorized", "eligible", "mediaValid"] as const) {
 
 for (const refusal of [
   { reason: "capability_unverified", error: "story_account_capability_unverified" },
-  { reason: "account_not_business", error: "story_account_not_eligible" },
+  { reason: "account_not_business", error: "story_account_not_business" },
 ] as const) {
   Deno.test(`an ineligible Story account reports ${refusal.reason} as ${refusal.error}`, async () => {
     const f = fixture("queued");
