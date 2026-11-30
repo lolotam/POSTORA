@@ -226,6 +226,16 @@ export function claimClientFrom(admin: unknown): WhatsAppClaimClient {
   return { rpc: (name, args) => client.rpc(name, args) };
 }
 
+/**
+ * Marks the claim as consumed, so the release is skipped.
+ *
+ * A write that removed the account row took the claim row with it (the
+ * cascade), so there is nothing left to release.
+ */
+export function consumeTheClaim(handle: WhatsAppClaimHandle): void {
+  handle.consumed = true;
+}
+
 export function createWhatsAppAccountOperationClaim(
   client: WhatsAppClaimClient,
   options: WhatsAppClaimOptions,

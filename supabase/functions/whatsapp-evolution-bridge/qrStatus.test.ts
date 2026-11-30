@@ -348,6 +348,23 @@ Deno.test("getQrStatusResult: a refresh that wins the claim connects, saves thro
   assertEquals(calls.some((c) => c.target === "release_whatsapp_account_operation_claim"), false);
 });
 
+Deno.test("getQrStatusResult: a refresh whose save failed returns the fresh QR, not the stale one", async () => {
+  const getQrStatusResult = await loadGetQrStatusResult();
+  const { deps } = createDeps({
+    save: { data: { ok: false, reason: "claim_lost" }, error: null },
+  });
+
+  const result = await getQrStatusResult(deps, {
+    account: { id: "acc-1", platform_user_id: "pending_acc-1", account_metadata: {} },
+    instance: { instance_name: "postora_acc-1", last_qr: "stale-qr" },
+    refreshQr: true,
+  });
+
+  // The provider issued a new code; it is the only one the owner can scan.
+  assertEquals(result.qr, "qr-data");
+  assertEquals(result.qr_refresh_skipped, true);
+});
+
 Deno.test("getQrStatusResult: a refresh whose save finds the account gone deletes the instance and answers 404", async () => {
   const getQrStatusResult = await loadGetQrStatusResult();
   const { deps, calls } = createDeps({

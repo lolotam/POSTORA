@@ -34,6 +34,7 @@ export type WhatsAppDeleteCode =
   | "not_deleted"
   | "blocked_by_records"
   | "remote_logout_unconfirmed"
+  | "instance_removal_failed"
   | "account_operation_in_progress";
 
 // Structural types, like whatsappDisconnect.ts: the module needs the one query it
@@ -109,9 +110,10 @@ const OPERATION_IN_PROGRESS_MESSAGE =
 const SESSION_STILL_LINKED_MESSAGE =
   "The WhatsApp session on the phone is still linked; remove the linked device from WhatsApp on your phone and try again";
 
-// The session could not be confirmed closed, and the instance could not be removed.
-const SESSION_NOT_CONFIRMED_MESSAGE =
-  "The WhatsApp session on the phone could not be confirmed closed; remove the linked device from WhatsApp on your phone and try again";
+// The session was confirmed closed, but the connection behind it could not be
+// removed. Unlinking the phone would not help: the phone is already unlinked.
+const INSTANCE_REMOVAL_FAILED_MESSAGE =
+  "This WhatsApp number's connection could not be removed. Try again in a minute";
 
 /** The account as the authorisation read it. The delete pins this scope. */
 interface WhatsAppDeleteRow {
@@ -291,17 +293,20 @@ async function theRowIsStillInactive(
 /** Confirms the remote session of a Direct QR row and removes its instance.
  *
  * The instance goes between the confirmation and the delete: an on-screen QR must
- * not be able to link a session nobody can manage any more. */
+ * not be able to link a session nobody can manage any more.
+ *
+ * A failed removal has its own code: the session WAS confirmed closed, so
+ * telling the owner to unlink the phone would be a lie about the phone. */
 async function confirmTheRemoteSessionIsClosed(
   row: WhatsAppDeleteRow,
   deps: WhatsAppDeleteDeps,
   beforeProviderCall: () => void,
-): Promise<{ ok: true } | { ok: false; message: string }> {
+): Promise<{ ok: true } | { ok: false; code: WhatsAppDeleteCode; message: string }> {
   const instance = await readEvolutionInstanceName(row.socialAccountId, deps);
   // A pairing row that cannot be read proves nothing about the session, so the
   // delete waits for a confirmation that never came.
   if (instance.kind === "unreadable") {
-    return { ok: false, message: SESSION_STILL_LINKED_MESSAGE };
+    return { ok: false, code: "remote_logout_unconfirmed", message: SESSION_STILL_LINKED_MESSAGE };
   }
   // No pairing row means there is no remote session tracked for this account.
   if (instance.kind === "absent") return { ok: true };
@@ -311,41 +316,66 @@ async function confirmTheRemoteSessionIsClosed(
     deps,
     beforeProviderCall,
   );
-  if (!closed) return { ok: false, message: SESSION_STILL_LINKED_MESSAGE };
-  if (!deps.evolution) return { ok: false, message: SESSION_NOT_CONFIRMED_MESSAGE };
+  if (!closed) {
+    return { ok: false, code: "remote_logout_unconfirmed", message: SESSION_STILL_LINKED_MESSAGE };
+  }
+  // Without a provider client nothing can confirm the session, so the delete
+  // waits for a confirmation that never came.
+  if (!deps.evolution) {
+    return { ok: false, code: "remote_logout_unconfirmed", message: SESSION_STILL_LINKED_MESSAGE };
+  }
   const removed = await removeEvolutionInstance(
     row.socialAccountId,
     instance.instanceName,
     deps.evolution,
     beforeProviderCall,
   );
-  if (removed === "failed") return { ok: false, message: SESSION_NOT_CONFIRMED_MESSAGE };
+  if (removed === "failed") {
+    return { ok: false, code: "instance_removal_failed", message: INSTANCE_REMOVAL_FAILED_MESSAGE };
+  }
   return { ok: true };
 }
 
-/** Removes the instance of a row that has no phone session behind it.
+/** The instance of a row that has no phone session behind it.
  *
- * Best effort by design: a provider failure in the removal is logged inside it
- * and never a refusal, because there is no phone session here that a refusal
- * would protect. A lapsed deadline is the exception: the claim window closed,
- * so the delete stops instead of writing after it. */
+ * The name is read BEFORE the row is deleted, because the pairing row goes
+ * with the account and the remote instance is then orphaned. */
+async function readTheLeftoverInstance(
+  row: WhatsAppDeleteRow,
+  deps: WhatsAppDeleteDeps,
+): Promise<string | null> {
+  const instance = await readEvolutionInstanceName(row.socialAccountId, deps);
+  if (instance.kind === "unreadable") {
+    console.warn(`[whatsapp-delete] account ${row.socialAccountId}: the Evolution instance row could not be read`);
+    return null;
+  }
+  return instance.kind === "found" ? instance.instanceName : null;
+}
+
+/** Removes the remote instance of a row that is already gone.
+ *
+ * Best effort by design: the row is deleted at this point, so a provider
+ * failure is logged and never a refusal. A lapsed deadline is logged with it
+ * for the same reason: the delete already happened, and answering "busy" now
+ * would hide a completed delete. */
 async function removeTheLeftoverInstance(
+  instanceName: string | null,
   row: WhatsAppDeleteRow,
   deps: WhatsAppDeleteDeps,
   beforeProviderCall: () => void,
 ): Promise<void> {
-  const instance = await readEvolutionInstanceName(row.socialAccountId, deps);
-  if (instance.kind === "unreadable") {
-    console.warn(`[whatsapp-delete] account ${row.socialAccountId}: the Evolution instance row could not be read`);
-    return;
+  if (!instanceName || !deps.evolution) return;
+  try {
+    await removeEvolutionInstance(
+      row.socialAccountId,
+      instanceName,
+      deps.evolution,
+      beforeProviderCall,
+    );
+  } catch (error) {
+    if (!(error instanceof WhatsAppClaimDeadlineError)) throw error;
+    console.warn(`[whatsapp-delete] account ${row.socialAccountId}: the Evolution instance was not removed in time`);
   }
-  if (instance.kind !== "found" || !deps.evolution) return;
-  await removeEvolutionInstance(
-    row.socialAccountId,
-    instance.instanceName,
-    deps.evolution,
-    beforeProviderCall,
-  );
 }
 
 /** The fenced delete: the whole delete rule repeated in SQL, on the claim.
@@ -534,9 +564,10 @@ export async function deleteDisconnectedWhatsAppAccount(
     };
   } catch (error) {
     // The deadline is the one provider-side refusal with its own code: the
-    // holder's own window closed, so the next step is the same as for a lost race.
+    // holder's own window closed, so the next step is the same as for a lost
+    // race. The reason travels with it, so the operator's row says why.
     if (error instanceof WhatsAppClaimDeadlineError) {
-      return refusal(409, "account_operation_in_progress", OPERATION_IN_PROGRESS_MESSAGE);
+      return claimRefused("claim_deadline", null);
     }
     throw error;
   } finally {
@@ -572,13 +603,25 @@ async function runTheDeleteUnderTheClaim(
     }
   }
   if (isDirectQr) {
+    // The plan's order for a Direct QR row: the logout is confirmed, the
+    // instance is removed, and only then is the row deleted. The plan accepts
+    // "the instance is gone and the row refused" as recoverable, because
+    // reconnectQr recreates a missing instance (plan section 3.1). The
+    // instance therefore goes first here, so an on-screen QR cannot link a
+    // session nobody can manage any more.
     const confirmed = await confirmTheRemoteSessionIsClosed(row, deps, beforeProviderCall);
     if (!confirmed.ok) {
-      return refusal(409, "remote_logout_unconfirmed", confirmed.message);
+      return refusal(409, confirmed.code, confirmed.message);
     }
-  } else {
-    // Any other mode has no Evolution session to confirm.
-    await removeTheLeftoverInstance(row, deps, beforeProviderCall);
+    return await runTheFencedDelete(claim, handle, row);
   }
-  return await runTheFencedDelete(claim, handle, row);
+  // Any other mode has no Evolution session to confirm. Its leftover instance
+  // is removed only AFTER the row is gone: the removal is best effort, and
+  // doing it first would leave a live Meta row without its instance when the
+  // delete refuses.
+  const leftover = await readTheLeftoverInstance(row, deps);
+  const refused = await runTheFencedDelete(claim, handle, row);
+  if (refused) return refused;
+  await removeTheLeftoverInstance(leftover, row, deps, beforeProviderCall);
+  return null;
 }

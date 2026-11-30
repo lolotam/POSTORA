@@ -665,3 +665,45 @@ Deno.test("the pairing poll answers 404 when the account is gone, not still conn
   assertEquals(caught.code, "resource_not_found");
   assertEquals(caught.status, 404);
 });
+
+Deno.test("a pairing whose 404 recovery runs past the claim window is refused with account_operation_in_progress", async () => {
+  // The clock reads zero when the claim is taken, is inside the window for the
+  // first connect, and is past it when the recovery would run.
+  const values = [0, 1, 200_000];
+  let clockCalls = 0;
+  const now = () => values[Math.min(clockCalls++, values.length - 1)];
+  const db = fixture({ existing: true });
+  const remote = provider();
+  remote.api.connect = () => Promise.reject(new EvolutionApiError("missing", 404, {}));
+
+  const caught = await assertRejects(
+    () =>
+      startPairing({ ...CTX, admin: db.admin }, ID, {
+        api: remote.api,
+        webhookBaseUrl: "https://api.example",
+        now,
+      }),
+    WhatsAppOpError,
+  );
+
+  assertEquals(caught.code, "account_operation_in_progress");
+  assertEquals(caught.status, 409);
+  // The recreate never started.
+  assertEquals(remote.calls.filter((call) => call.method === "create").length, 0);
+});
+
+Deno.test("the durable mismatch flag is cleared before the fenced save releases the claim", async () => {
+  const db = fixture({ existing: true, resolved: true, metadata: { number_mismatch: true } });
+  const remote = provider("connecting");
+
+  await startPairing({ ...CTX, admin: db.admin }, ID, { api: remote.api });
+
+  const calls = db.calls.map((call) => call.url.pathname);
+  const clearIndex = calls.findIndex((path) => path.endsWith("/rpc/clear_whatsapp_number_mismatch"));
+  const saveIndex = calls.findIndex((path) => path.endsWith("/rpc/save_whatsapp_pairing_with_claim"));
+  assertEquals(clearIndex !== -1, true);
+  assertEquals(saveIndex !== -1, true);
+  // The clear runs under the claim: the fenced save releases it in the same
+  // transaction, so a clear after it would write without the claim.
+  assertEquals(clearIndex < saveIndex, true);
+});

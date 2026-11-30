@@ -275,10 +275,19 @@ async function connectTheProviderInstance(
       if (!(error instanceof EvolutionApiError) || error.status !== 404) throw error;
       // A retained local reservation may outlive the provider instance. Reuse
       // its credential and recreate once; a second failure is never looped.
-      run.beforeProviderCall();
-      await createProviderInstance(run.api, current, pairingWebhookUrl(run.deps));
-      run.beforeProviderCall();
-      return await run.api.connect(current.instance_name);
+      try {
+        run.beforeProviderCall();
+        await createProviderInstance(run.api, current, pairingWebhookUrl(run.deps));
+        run.beforeProviderCall();
+        return await run.api.connect(current.instance_name);
+      } catch (recoveryError) {
+        // The recovery runs under the same claim, so a lapsed deadline there is
+        // the busy answer and not a provider failure.
+        if (recoveryError instanceof WhatsAppClaimDeadlineError) {
+          throw new WhatsAppOpError("Another operation is in progress on this number", "account_operation_in_progress", 409);
+        }
+        throw recoveryError;
+      }
     }
   });
 }
@@ -290,6 +299,23 @@ async function saveThePairingQr(
   qr: string | null,
   state: string | null,
 ): Promise<void> {
+  // A fresh pairing supersedes an earlier refusal: the durable mismatch flag is dropped
+  // so the next status poll reads the live provider state again. A failed start throws
+  // before this point, so the flag survives a refused pairing. The clear runs through
+  // the RPC with the workspace as the tenant scope -- no owner identity crosses this
+  // partner-API boundary, and only the number_mismatch key changes, atomically.
+  //
+  // The clear runs BEFORE the fenced save: the save releases the claim in the same
+  // transaction, so a clear after it would write without the claim and race the next
+  // operation.
+  if (run.account.account_metadata?.number_mismatch === true) {
+    const { error } = await run.ctx.admin.rpc("clear_whatsapp_number_mismatch", {
+      p_account_id: run.accountId,
+      p_user_id: null,
+      p_workspace_id: run.ctx.workspaceId,
+    });
+    if (error) throw error;
+  }
   // The fenced save: the QR is written only while this request still holds
   // the claim, and the claim is released in the same transaction.
   const saved = await run.claim.savePairing(run.handle, qr, state);
@@ -303,19 +329,6 @@ async function saveThePairingQr(
       throw new WhatsAppOpError("Another operation is in progress on this number", "account_operation_in_progress", 409);
     }
     throw new WhatsAppOpError("Unable to save pairing", "internal_error", 500, undefined, true);
-  }
-  // A fresh pairing supersedes an earlier refusal: the durable mismatch flag is dropped
-  // so the next status poll reads the live provider state again. A failed start throws
-  // before this point, so the flag survives a refused pairing. The clear runs through
-  // the RPC with the workspace as the tenant scope -- no owner identity crosses this
-  // partner-API boundary, and only the number_mismatch key changes, atomically.
-  if (run.account.account_metadata?.number_mismatch === true) {
-    const { error } = await run.ctx.admin.rpc("clear_whatsapp_number_mismatch", {
-      p_account_id: run.accountId,
-      p_user_id: null,
-      p_workspace_id: run.ctx.workspaceId,
-    });
-    if (error) throw error;
   }
 }
 

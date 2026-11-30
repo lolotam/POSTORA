@@ -263,6 +263,7 @@ Deno.serve(async (req) => {
         // cannot fill the table. user_id stays out of the entry on purpose: logToDatabase
         // would enrich it with the caller's email, name and plan, and the ids are enough.
         if (result.body.code === "remote_logout_unconfirmed" ||
+          result.body.code === "instance_removal_failed" ||
           result.body.code === "account_operation_in_progress") {
           await logToDatabase(admin, {
             level: "warn",
@@ -270,6 +271,8 @@ Deno.serve(async (req) => {
             source: "whatsapp-oauth",
             message: result.body.code === "remote_logout_unconfirmed"
               ? "WhatsApp account delete refused: remote logout not confirmed"
+              : result.body.code === "instance_removal_failed"
+              ? "WhatsApp account delete refused: the Evolution instance could not be removed"
               : "WhatsApp account delete refused: another operation is in progress on this number",
             metadata: {
               event: "whatsapp_account_delete_refused",

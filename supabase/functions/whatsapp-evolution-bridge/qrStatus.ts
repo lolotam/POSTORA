@@ -187,11 +187,13 @@ async function refreshTheStoredQr(
       throw new QrStatusError("WhatsApp Direct QR account not found", 404);
     }
     // Another operation owns the account, or the pairing row is gone: the
-    // refresh did not store a QR, and the next poll tries again.
+    // refresh did not store a QR, and the next poll tries again. The FRESH QR
+    // is returned: it is the code the provider issued, and it is the only one
+    // the owner can scan.
     console.error(
       `[whatsapp-evolution-bridge] account ${account.id}: the QR refresh was not stored (${saved.reason})`,
     );
-    return { qr: instance.last_qr, skipped: true };
+    return { qr, skipped: true };
   } finally {
     await deps.claim.release(handle);
   }

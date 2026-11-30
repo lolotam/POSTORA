@@ -678,6 +678,64 @@ Deno.test("a Meta account is deleted without touching Evolution", async () => {
   assertEquals(calls.tables, ["whatsapp_evolution_instances"]);
 });
 
+Deno.test("an active Meta row without allow_active is refused not_deleted and makes no Evolution call", async () => {
+  // The leftover instance is removed only AFTER the row is gone, so a refused
+  // delete leaves the instance alone.
+  const provider = evolutionFake({ state: "open" });
+  const { promise, calls } = run(
+    {},
+    rowsFor("admin", accountRow({ connection_mode: "cloud_api" })),
+    { account: { is_active: true, connection_mode: "cloud_api" }, instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 404);
+  assertEquals(codeOf(result), "not_deleted");
+  assertEquals(provider.calls.instanceDeletes, 0);
+  assertEquals(provider.calls.logouts, 0);
+  assertEquals(rpcNames(calls).includes("delete_whatsapp_account_with_claim"), true);
+});
+
+Deno.test("the leftover instance of a Meta row is removed only after the row is gone", async () => {
+  const order: string[] = [];
+  const provider = evolutionFake({ state: "open" });
+  const { promise } = run(
+    {},
+    rowsFor("admin", accountRow({ connection_mode: "cloud_api" })),
+    { account: { is_active: false, connection_mode: "cloud_api" }, instance: { instance_name: "postora_qr" } },
+    {
+      logout: (name: string) => provider.evolution!.logout(name),
+      connectionState: (name: string) => provider.evolution!.connectionState(name),
+      deleteInstance: (name: string) => {
+        order.push("deleteInstance");
+        return provider.evolution!.deleteInstance(name);
+      },
+    },
+  );
+  const result = await promise;
+  assertEquals(result.status, 200);
+  assertEquals(order, ["deleteInstance"]);
+  assertEquals(provider.calls.instanceDeletes, 1);
+});
+
+Deno.test("a 23503 after a successful instance removal answers blocked_by_records and releases the claim", async () => {
+  // The plan accepts "the instance is gone and the row refused" as recoverable,
+  // because reconnectQr recreates a missing instance (plan section 3.1).
+  const provider = evolutionFake({ state: "close" });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { account: QR_ACCOUNT, instance: { instance_name: "postora_qr" }, deleteError: { code: "23503" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 409);
+  assertEquals(codeOf(result), "blocked_by_records");
+  // The instance was removed before the refusal, as the plan's order has it.
+  assertEquals(provider.calls.instanceDeletes, 1);
+  assertEquals(rpcNames(calls).includes("release_whatsapp_account_operation_claim"), true);
+});
+
 Deno.test("a Meta-mode row with a leftover pairing row is deleted without Evolution and without a refusal", async () => {
   // The leftover pairing row of a converted Direct QR row (G6). There is no
   // phone session to confirm on a Meta row, so the delete proceeds and the
@@ -884,7 +942,9 @@ Deno.test("a 404 from the instance removal continues: the instance cannot hold a
   assertEquals(result.status, 200);
 });
 
-Deno.test("a failed instance removal refuses the delete with remote_logout_unconfirmed", async () => {
+Deno.test("a failed instance removal refuses the delete with instance_removal_failed", async () => {
+  // The logout WAS confirmed, so telling the owner to unlink the phone would
+  // be a lie about the phone: the phone is already unlinked.
   const provider = evolutionFake({
     state: "close",
     deleteInstanceError: new Error("Evolution unreachable"),
@@ -897,8 +957,13 @@ Deno.test("a failed instance removal refuses the delete with remote_logout_uncon
   );
   const result = await promise;
   assertEquals(result.status, 409);
-  assertEquals(codeOf(result), "remote_logout_unconfirmed");
+  assertEquals(codeOf(result), "instance_removal_failed");
+  assertEquals(
+    (result.body as { error?: string }).error,
+    "This WhatsApp number's connection could not be removed. Try again in a minute",
+  );
   assertEquals(rpcNames(calls).includes("delete_whatsapp_account_with_claim"), false);
+  assertEquals(rpcNames(calls).includes("release_whatsapp_account_operation_claim"), true);
 });
 
 Deno.test("the deadline stops the second logout attempt and answers account_operation_in_progress", async () => {
@@ -921,6 +986,11 @@ Deno.test("the deadline stops the second logout attempt and answers account_oper
   const result = await promise;
   assertEquals(result.status, 409);
   assertEquals(codeOf(result), "account_operation_in_progress");
+  // The reason travels with the refusal, so the operator's row says why.
+  assertEquals(
+    (result as { refusal?: { reason: string; heldOperation: string | null } }).refusal,
+    { reason: "claim_deadline", heldOperation: null },
+  );
   // Only the first attempt ran: the second logout never started.
   assertEquals(provider.calls.logouts, 1);
   assertEquals(rpcNames(calls).includes("delete_whatsapp_account_with_claim"), false);

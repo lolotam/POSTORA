@@ -6,6 +6,7 @@ import { logToDatabase } from "./logging.ts";
 import type { PendingQrCleanupPorts } from "./pendingQrCleanup.ts";
 import {
   claimClientFrom,
+  consumeTheClaim,
   createWhatsAppAccountOperationClaim,
   WHATSAPP_CLAIM_TTL_SECONDS,
 } from "./whatsappAccountOperationClaim.ts";
@@ -73,7 +74,13 @@ export function createPendingQrCleanupPorts(
         if (ownerId) query = query.eq("user_id", ownerId);
         const { data, error } = await query.select("id");
         if (error) throw new Error(error.message ?? "account delete failed");
-        return Array.isArray(data) && data.length > 0;
+        const deleted = Array.isArray(data) && data.length > 0;
+        if (deleted) {
+          // The account row is gone, so the claim row went with it (the
+          // cascade): there is nothing left to release.
+          consumeTheClaim(handle);
+        }
+        return deleted;
       } finally {
         await claim.release(handle);
       }

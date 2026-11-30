@@ -281,6 +281,13 @@ async function createAndGetQr(context: Awaited<ReturnType<typeof authenticateReq
     if (acquired.reason === "account_not_found") {
       throw new BridgeError("WhatsApp Direct QR account not found", 404);
     }
+    if (acquired.reason === "claim_held") {
+      // Another operation owns the account: the user's next step is to wait and
+      // try again, which is a 409 and not a 500.
+      throw new BridgeError("account_operation_in_progress", 409);
+    }
+    // invalid_request means the arguments were refused, which is a defect here
+    // and not a fact about the account.
     throw new BridgeError("Direct QR connection failed", 500);
   }
   const handle = acquired.handle;
@@ -330,11 +337,23 @@ async function createAndGetQr(context: Awaited<ReturnType<typeof authenticateReq
       if (evolutionCreated) {
         await api.deleteInstance(instanceName).catch(() => undefined);
       }
-      await removeProvisionedAccount({
-        admin: context.admin,
-        account,
-        releasePairingClaim: () => claim.release(handle),
-      });
+      // The cleanup is best effort: a failure in it must not replace the error
+      // that decides the answer.
+      try {
+        const removed = await removeProvisionedAccount({
+          admin: context.admin,
+          account,
+          releasePairingClaim: () => claim.release(handle),
+        });
+        if (!removed) {
+          console.error(`[whatsapp-evolution-bridge] account ${socialAccountId}: the provisioned account was not removed`);
+        }
+      } catch (cleanupError) {
+        console.error(
+          `[whatsapp-evolution-bridge] account ${socialAccountId}: the provisioned account was not removed:`,
+          cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+        );
+      }
       // The holder's own window closed: the user's next step is the same as for
       // a lost race, so it is a 409 and not a 500.
       if (error instanceof WhatsAppClaimDeadlineError) {
