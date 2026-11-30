@@ -139,7 +139,10 @@ export function createInstagramStoryPorts(admin: SupabaseClient, fetcher: typeof
       // recognise a refusal, never to admit an account.
       context.eligible = identity.account_type === "BUSINESS";
       if (!context.eligible) {
-        const accountType = typeof identity.account_type === "string" ? identity.account_type.toUpperCase() : "";
+        // ASCII only: Unicode case folding (a dotless i) must not turn an
+        // unknown value into a recognised refusal.
+        const raw = identity.account_type;
+        const accountType = typeof raw === "string" && /^[A-Za-z_]+$/.test(raw) ? raw.toUpperCase() : "";
         context.ineligibleReason = NON_BUSINESS_ACCOUNT_TYPES.has(accountType) ? "account_not_business" : "capability_unverified";
       }
       return { work, context };
