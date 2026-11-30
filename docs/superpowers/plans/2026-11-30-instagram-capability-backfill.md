@@ -7,6 +7,21 @@
 
 Line numbers below were read on `origin/main` at `1919a3f8`. They drift; the function names are the stable reference.
 
+## Changes since `1bea9c4d` (review round 1)
+
+For the implementer already building the revert script, its SQL test, the inventory and the runbook on `feat/ig-capability-backfill-tooling`. Each item names what it changes.
+
+1. **Revert script: refuse on a pre-existing row (section 3.5).** The install updates an existing capability row in place, so the script must refuse when the capability row, the binding or the credential existed before the run (`created_at` earlier than the run start passed as a parameter). A pre-existing connection fence or job is kept, not deleted. New refusal test on a pre-existing capability row.
+2. **Revert script: lifecycle locks (section 3.5).** Take `meta_account_refresh_lock_scope` first and re-check every guard under the lock. New concurrent-refresh refusal test.
+3. **Revert script: what "refreshed" means (sections 3.5, 3.10).** A Page-linked protected refresh does not touch the credential. It rewrites the account's operational token, sets `token_expires_at` to NULL and advances the capability generation with reason `credential_refreshed`. The "no refresh since install" guard is therefore the capability generation and its reason only, not the credential revision.
+4. **Inventory query (section 2).** The scope hint uses a nested `CASE` and returns only a boolean (the raw metadata value is no longer returned). The linked Page's own protected User grant is now considered, as the worker does. Two new output columns: `page_protected_user_token_usable` and `attaches_shared_grant`.
+5. **Runbook: dispatch preflight before every run (section 3.8).** Eligibility and current dispatchability are separate; a read-only preflight mirrors the dispatch checks.
+6. **Runbook: reconcile against database rows after every run (sections 3.7, 3.8).** The response is not a transaction receipt.
+7. **Runbook: the supervised refresh is gated on Story readiness (sections 3.7, 3.8, 3.9)**, and its accepted outcomes changed: `token_expires_at` becomes NULL on success, and a deferral is not a failure.
+8. **Runbook: guarded settings updates and a disabled final state (sections 3.2, 3.7, 3.8, 4.5).**
+9. **Runbook: the probe and the in-database calls enqueue in pg_net (sections 3.2, 3.3, 4.4)**, with a preflight; the probe result table distinguishes "unsupported" from "inconclusive".
+10. **Runbook: pinned commit and a deploy freeze (section 3.2)**; the owner card lists both canary publications (section 3.6); verification counts are per-account transitions (section 4.6).
+
 ## 0. Summary
 
 An Instagram Story is refused as `story_account_capability_unverified` when the account has no usable row in `instagram_account_capabilities`. About 21 of 25 active Instagram accounts are in that state.
@@ -114,7 +129,7 @@ ig AS (
          NULLIF(btrim(a.access_token), '') IS NOT NULL            AS operational_token_present,
          a.account_metadata ->> 'token_type'                      AS metadata_token_type,
          a.account_metadata ->> 'flow'                            AS metadata_flow,
-         -- Scope names only. What the legacy connect recorded; a hint, not evidence.
+         -- Used only to compute a boolean hint below. Never returned.
          a.account_metadata -> 'granted_scopes'                   AS metadata_granted_scopes,
          COALESCE(b.verified_facebook_page_id,
                   a.account_metadata ->> 'facebook_page_id')      AS page_id,
@@ -146,6 +161,9 @@ joined AS (
                                                                   AS page_row_usable,
          NULLIF(btrim(p.account_metadata ->> 'user_token'), '') IS NOT NULL
                                                                   AS page_user_token_present,
+         -- The worker also accepts a protected User grant bound to the linked Page
+         -- (begin_analytics_legacy_bootstrap: b.social_account_id IN (a.id, source.id)).
+         COALESCE(p.page_protected_user_token_usable, false)      AS page_protected_user_token_usable,
          j.state AS bootstrap_state, j.reason_code AS bootstrap_reason, j.installed AS bootstrap_installed,
          j.attempts AS bootstrap_attempts, j.retry_at AS bootstrap_retry_at, j.updated_at AS bootstrap_updated_at,
          (SELECT account_ids FROM policy) @> jsonb_build_array(ig.id::text) AS in_bootstrap_policy,
@@ -154,7 +172,16 @@ joined AS (
     LEFT JOIN public.instagram_account_capabilities c
            ON c.social_account_id = ig.id AND c.user_id = ig.user_id
     LEFT JOIN LATERAL (
-           SELECT s.id, s.is_active, s.needs_reauth, s.account_metadata
+           SELECT s.id, s.is_active, s.needs_reauth, s.account_metadata,
+                  EXISTS (SELECT 1
+                            FROM public.facebook_user_credential_bindings pb
+                            JOIN public.facebook_user_credentials pg
+                              ON pg.id = pb.credential_id AND pg.user_id = pb.user_id
+                           WHERE pb.social_account_id = s.id AND pb.user_id = s.user_id
+                             AND pg.lifecycle = 'active'
+                             AND NULLIF(btrim(pg.token), '') IS NOT NULL
+                             AND (pg.token_expires_at IS NULL OR pg.token_expires_at > now()))
+                                                                  AS page_protected_user_token_usable
              FROM public.social_accounts s
             WHERE s.user_id = ig.user_id AND s.platform = 'facebook'
               AND s.platform_user_id = ig.page_id
@@ -178,11 +205,16 @@ classified AS (
 hinted AS (
   SELECT classified.*,
          -- true: the stored hint lists the publish scope. false: it lists scopes but not that one.
-         -- null: no usable hint.
-         CASE WHEN jsonb_typeof(metadata_granted_scopes) = 'array'
-                   AND jsonb_array_length(metadata_granted_scopes) > 0
-              THEN metadata_granted_scopes @> to_jsonb(required_scope) END
-                                                                  AS publish_scope_hint
+         -- null: no usable hint (absent, JSON null, object, scalar or empty array).
+         -- Nested CASE: AND does not guarantee that the type check runs before the length.
+         CASE WHEN jsonb_typeof(metadata_granted_scopes) = 'array' THEN
+           CASE WHEN jsonb_array_length(metadata_granted_scopes) > 0
+                THEN metadata_granted_scopes @> to_jsonb(required_scope) END
+         END                                                      AS publish_scope_hint,
+         -- An existing protected grant is reused, so the install attaches this account
+         -- to a credential that other accounts may already share.
+         (protected_user_token_usable OR page_protected_user_token_usable)
+                                                                  AS attaches_shared_grant
     FROM classified
 )
 SELECT id AS social_account_id, user_id, platform_username, connected_at,
@@ -191,8 +223,9 @@ SELECT id AS social_account_id, user_id, platform_username, connected_at,
        operational_token_present, needs_reauth,
        (token_expires_at IS NOT NULL AND token_expires_at <= now()) AS token_expired,
        platform_user_id ~ '^[0-9]+$'                              AS platform_user_id_numeric,
-       metadata_token_type, metadata_flow, metadata_granted_scopes, publish_scope_hint,
+       metadata_token_type, metadata_flow, publish_scope_hint,
        has_binding, binding_evidence_source, protected_user_token_usable,
+       page_protected_user_token_usable, attaches_shared_grant,
        page_id IS NOT NULL AS page_id_known, page_row_present, page_row_usable, page_user_token_present,
        in_bootstrap_policy, bootstrap_state, bootstrap_reason, bootstrap_installed,
        bootstrap_attempts, bootstrap_retry_at, bootstrap_updated_at,
@@ -202,9 +235,8 @@ SELECT id AS social_account_id, user_id, platform_username, connected_at,
               OR (token_expires_at IS NOT NULL AND token_expires_at <= now())
               OR platform_user_id !~ '^[0-9]+$'                   THEN 'reconnect_token_unusable'
          WHEN login_kind = 'direct'                               THEN 'reconnect_direct_login'
-         WHEN NOT protected_user_token_usable AND NOT page_row_usable
-                                                                  THEN 'reconnect_linked_page_unavailable'
-         WHEN NOT protected_user_token_usable AND NOT page_user_token_present
+         WHEN NOT attaches_shared_grant AND NOT page_row_usable   THEN 'reconnect_linked_page_unavailable'
+         WHEN NOT attaches_shared_grant AND NOT page_user_token_present
                                                                   THEN 'reconnect_page_token_only'
          WHEN bootstrap_state IN ('needs_reconnect', 'blocked')   THEN 'reconnect_bootstrap_already_refused'
          WHEN publish_scope_hint IS FALSE                         THEN 'bootstrap_no_story_gain'
@@ -227,10 +259,12 @@ Reading the result:
 
 - `predicted_outcome = 'bootstrap'` is the candidate list for the allowlist.
 - `bootstrap_no_story_gain` is the "will not gain Stories" class. The bootstrap could verify these accounts, but the scopes recorded at connect do not include `instagram_content_publish`, so the live read is expected to confirm that the publish permission was never granted. Installing them would move the account to protected refresh for no Story benefit. They are **not** backfilled unless the owner asks for it on the card because he wants owner analytics for them. They also need the customer to reconnect and grant the permission before Stories can work.
+  **What this exclusion is based on:** the scope list the legacy connect stored in `social_accounts.account_metadata.granted_scopes` at connect time (section 1.4), not a live read. It is a stored hint and can be stale in either direction. No live check is made for these accounts, on purpose: the only live read available is the bootstrap's own `/me/permissions`, which runs after the install, and installing is the step the exclusion avoids. The card states the count and this basis, and the owner can move any of them to the `bootstrap` list, where the live read decides.
 - `publish_scope_hint` is null when the legacy connect recorded nothing. Those accounts stay in `bootstrap`: the live read decides.
 - Every `reconnect_*` value belongs in the reconnect report of section 3.4. `reconnect_linked_page_unavailable` is the case the bootstrap itself reports as `linked_page_unavailable` (the same-owner Facebook Page row is missing, inactive or needs re-authentication); `reconnect_page_token_only` is the case it reports as `stored_user_credential_missing`.
-- `bootstrap_state` decides whether enabling the worker does anything for an account. `dispatch_analytics_legacy_bootstrap` re-picks only jobs in `pending`, `verifying`, `permission_pending` or `retry`, plus a few terminal reasons whose input fence changed (`20261114190000:7-49`). A job already at `needs_reconnect` or `blocked` is not retried, and this plan does not edit job rows by hand, so those accounts are reported for reconnect.
-- `has_binding = true` on an affected account marks a pre-existing, unverified binding. The install replaces it, which the revert script cannot undo (section 4.5), so the card lists these accounts separately.
+- **Eligibility is not dispatchability.** This query says whether an account is a sensible candidate. Whether the worker will pick it in a given run is a separate question, answered by the preflight of section 3.8 immediately before that run. `dispatch_analytics_legacy_bootstrap` picks an account with no job; a job in `pending`, `verifying`, `permission_pending` or `retry`; and a terminal job whose fence, capability generation or connection version has moved since its capture. It also requires `retry_at` to have passed, no live lease, and fewer attempts in the last 24 hours than the policy allows (`20261114190000:7-49`). So a `reconnect_bootstrap_already_refused` account can become dispatchable again after its inputs change, and a `bootstrap` account can be skipped because of `retry_at` or the attempt budget. The preflight decides; this plan does not edit job rows by hand.
+- `publish_scope_hint` and every token column are reduced to booleans. No stored scope list or metadata value is returned.
+- **Accounts the revert cannot undo** (section 3.5), listed separately on the card: `has_binding = true` (a pre-existing binding is replaced), `capability_state = 'not_authoritative'` (a pre-existing capability row is updated in place, `20261114160000:479-488`), and `attaches_shared_grant = true` (the account joins an existing credential that other accounts use).
 - `predicted_outcome` is a forecast. The bootstrap makes the real decision from live Graph reads, and an account forecast as `bootstrap` can still end in a refusal.
 
 ## 3. Backfill mechanism
@@ -241,7 +275,7 @@ The mechanism is the existing `analytics-legacy-bootstrap` worker, unchanged. Th
 |---|---|---|
 | On-server snapshot | 3.1 | Reads only; runs on the server, so it is requested from Waleed first |
 | Dry-run inventory and preconditions | 3.2 | Reads only |
-| `account_type` probe | 3.3 | One read-only Graph request; requested from Waleed first |
+| `account_type` probe | 3.3 | One read-only Graph request. It changes no application data, but it enqueues a credential-bearing request in pg_net; authorised by Waleed first |
 | Reconnect report (forecast) | 3.4 | No |
 | Revert rehearsal | 3.5 | No. Disposable harness and CI only |
 | **Owner card** | 3.6 | — |
@@ -259,13 +293,16 @@ Every item is read-only. Any item that fails stops the plan before the owner car
 
 1. **Inventory.** Run the inventory query and the grouped count of section 2. Record both in the operator's private notes.
 2. **Deployed code is the reviewed code.**
-   - The `analytics-legacy-bootstrap` copy in the functions volume matches `origin/main` by SHA256 (`docs/runbooks/deploy-edge-function.md`), and `FACEBOOK_APP_ID` and `FACEBOOK_APP_SECRET` are set for the functions container.
+   - **Pin a commit.** Record the `origin/main` commit SHA that the checks below are made against. Every later comparison uses that SHA, not a moving branch.
+   - The functions volume matches that commit by SHA256 (`docs/runbooks/deploy-edge-function.md`) for every path the backfill executes: `analytics-legacy-bootstrap/` (install), `background-jobs-worker/` (the Story path the canary exercises), `refresh-tokens/` (the supervised refresh, which that runbook records as having drifted on the server before) and the `_shared/` modules they import. `FACEBOOK_APP_ID` and `FACEBOOK_APP_SECRET` are set for the functions container.
+   - **Deploy freeze.** The `Edge Functions Sync (POSTORA)` schedule deploys `origin/main` every two minutes (`docs/runbooks/deploy-edge-function.md:13`), so a merge during the backfill changes the runtime under it. From the canary until the last supervised refresh, no PR that touches those paths is merged. The hash comparison is repeated before the canary, before each fleet run and before each batch of refreshes; a difference stops the run.
    - The five migrations that define the bootstrap are recorded in `supabase_migrations.schema_migrations`: `20261114160000_analytics_legacy_bootstrap`, `20261114160100_analytics_legacy_bootstrap_cron`, `20261114160200_analytics_bootstrap_authority_readers`, `20261114190000_analytics_direct_identity_recovery` and `20261115100000_facebook_analytics_all`. Check the name as well as the version: `20261114160000` is shared with `ai_agent_auth_tools`.
    - The live bodies of `dispatch_analytics_legacy_bootstrap`, `begin_analytics_legacy_bootstrap`, `commit_analytics_legacy_bootstrap` and `complete_analytics_legacy_bootstrap` equal the ones `origin/main` produces. Compare `md5(pg_get_functiondef(oid))` on production with the same expression on a harness database built from `origin/main`. A difference means production runs something this plan did not read.
 3. **Nothing is running, and nothing can start by itself.**
    - `cron.job.active` is `false` for `analytics-legacy-bootstrap-drain`. This is a hard precondition, and it stays inactive for the whole backfill. An active cron would dispatch on its own schedule and break the isolation of section 3.7.
    - `analytics_legacy_bootstrap_run.lease_until` and every `analytics_legacy_bootstrap_jobs.lease_until` are null or in the past.
-   - Record the current values of `analytics_legacy_bootstrap_enabled` and `analytics_legacy_bootstrap_policy`. List the ids the allowlist holds today with their platform, job state and reason. Any Facebook Page id or Instagram id on it that nobody approved for this backfill is named on the card; none of them will be dispatched (section 3.7).
+   - Record the current values of `analytics_legacy_bootstrap_enabled` and `analytics_legacy_bootstrap_policy` as the **baseline**. The baseline master switch must be `false`. If it is `true`, another rollout is using the worker: stop and put that on the card instead of proceeding. List the ids the allowlist holds today with their platform, job state and reason. Any Facebook Page id or Instagram id on it that nobody approved for this backfill is named on the card; none of them will be dispatched (section 3.7).
+   - **pg_net preflight.** The probe, the worker invocation and the supervised refresh are sent with pg_net from inside the database. pg_net stores each request, headers included, in its queue until its background worker sends it. Before using it: record the installed pg_net version; confirm that `anon`, `authenticated` and `service_role` cannot read the `net` schema's queue and response tables; and confirm that statement logging would not capture a header (the statements below never contain a token or the secret as text; they read them from a column or from `get_cron_secret()` inside the statement). The cron secret already travels this way every time an existing cron job fires. A Page token in that queue is new, which is why the probe is authorised separately (section 3.3).
 4. **Page-linked Story history.** Among accounts that already have an eligible row: has a Page-linked one ever reached `instagram_story_jobs.phase = 'published'`? One such job proves the Story path works for Page-linked accounts. **If none exists, this item is inconclusive, not a pass.** In both cases the probe of section 3.3 still runs.
 5. **Analytics collection settings.** Read `collection_instagram_insights_enabled` and `collection_instagram_rollout_policy` and put their values on the card. A backfilled account stops being refused at owner-analytics enqueue (section 3.10), so the owner must see whether collection would then admit it.
 6. **Connect branch.** Read `credential_facebook_user_mode` and `credential_facebook_user_protected_pilot_user_ids` (needed for sections 3.9 and 7.3).
@@ -279,16 +316,18 @@ Section 7.2 explains why a capability row may not be enough for a Page-linked St
 
 - **Account:** one Page-linked Instagram account that is owner-controlled and **already has an eligible capability row**. If no such account exists, the probe cannot be run as specified; stop and ask the owner which account to use.
 - **Request:** exactly one `GET https://graph.facebook.com/v21.0/<ig-user-id>?fields=account_type`, with that account's stored operational token (the Page token) in the `Authorization` header. This is the request `load` makes (`instagramStoryDeps.ts:134`).
-- **How:** from inside the database, so the token never appears on a command line or in a shell history. One statement selects the token and passes it straight to `net.http_get`; the operator then reads the status and body from pg_net's response table. The statement and its output contain no token.
-- **It is read-only**, but it is an outbound request with a stored credential, so it is requested from Waleed before it is run, like the snapshot.
+- **How:** from inside the database, so the token never appears on a command line or in a shell history. One statement selects the token and passes it straight to `net.http_get`. The operator then reads only three things from pg_net's response row: the HTTP status, the value of `account_type` if the body has one, and the numeric `error.code` if the body has one. The raw body is not copied anywhere.
+- **What it writes.** The Graph request reads and changes nothing at Meta, and no application table is written. It is not free of local writes: `net.http_get` cannot run in a read-only transaction, and it places the request, with the Page token in its `Authorization` header, in pg_net's queue until the request is sent, then stores the response. The preflight of section 3.2 covers who can read those tables. Waleed authorises the probe with that stated, before it is run. It is the one credential-bearing action before the owner card; the first write to application data is still the canary.
 
-The result goes on the owner card:
+The result goes on the owner card. Only the exact value `BUSINESS` lets the plan continue, which is the rule the runtime applies (`instagramStoryDeps.ts:140`):
 
 | Result | Meaning | Next |
 |---|---|---|
-| HTTP 200 with `account_type: "BUSINESS"` | The Story path can work for Page-linked accounts | Continue |
-| HTTP 200 with another named type | That account is not a Business account | Repeat once on another owner-controlled eligible account, with Waleed's agreement |
-| HTTP 200 without the field, or an error body | Meta does not serve the field on this host. A capability row cannot make a Page-linked Story work | **Stop. No backfill.** Fix the Story path first (separate plan), then return to this one |
+| HTTP 200 with `account_type` exactly `"BUSINESS"` | The Story path can work for Page-linked accounts | Continue |
+| HTTP 200 with a type Meta names as not Business | That account is not a Business account. Nothing is learned about the field | Repeat once on another owner-controlled eligible account, with Waleed's agreement |
+| HTTP 200 without the field, or an error whose code says the field does not exist on the node (code 100) | Meta does not serve the field on this host. A capability row cannot make a Page-linked Story work | **Stop. No backfill.** Fix the Story path first (separate plan), then return to this one |
+| HTTP 200 with a value the runtime does not recognise | **Inconclusive.** The runtime treats it as unknown, not as a refusal (`instagramStoryDeps.ts:144-146`) | Stop writes. Report the value on the card; the owner decides |
+| Token invalid (code 190), rate limit (HTTP 429 or codes 4, 17, 32, 613), a transport failure or any other error | **Inconclusive.** It says nothing about the field | Stop writes. Repeat later, or on another eligible account, with Waleed's agreement. Do not open a Story-path fix on this result |
 
 ### 3.4 The reconnect report
 
@@ -319,71 +358,109 @@ Before a notice is sent, section 7.3 must be settled: a reconnect on the legacy 
 
 The canary does not run until this has passed in CI on the exact head of the follow-up PR.
 
-- `scripts/ops/revert-instagram-capability-bootstrap.sql` (new). Input: one `social_account_id`. It refuses unless the account's binding has `evidence_source = 'verified_legacy_bootstrap'`, its credential has `provenance_source = 'verified_legacy_bootstrap'` and is bound to no other account, the capability row has `generation_reason = 'verified_legacy_bootstrap'`, and no protected refresh has happened since the install (the credential revision and the capability generation still equal the ones on the install receipt). It then removes, in one transaction and in foreign-key order, the binding, the credential, the capability row, the connection fence and the job. The receipt and the audit rows are kept as the record of what happened.
-- `supabase/tests/instagram_capability_bootstrap_revert.sql` (new), registered in `scripts/db-harness.sh`. On the harness it installs an account through the real `begin_`, `commit_` and `complete_` RPCs, runs the revert script, and asserts: the account is back to "no binding, no capability row"; `read_instagram_account_capability` reports `capability_present = false`; the legacy `social_accounts` row is byte-for-byte unchanged; the provenance and linkage triggers on the credential tables did not block the deletes; a second bootstrap of the same account succeeds afterwards. Negative controls: the script refuses an account installed through OAuth, an account whose credential is shared, and an account whose generation moved after the install.
+- `scripts/ops/revert-instagram-capability-bootstrap.sql` (new). Inputs: one `social_account_id` and the start time of the run that installed it (the time the operator recorded when committing that run's settings). In one transaction it:
+  1. **Takes the lifecycle locks first**, with `meta_account_refresh_lock_scope` for the account, its bound set and its credential, the same order the bootstrap and the refresh use (`20261114190000:99`). Every guard below is evaluated after the locks are held, so a refresh cannot slip between the checks and the deletes; a refresh that is already running makes the script wait and then refuse.
+  2. **Proves the rows are this install's.** The binding has `evidence_source = 'verified_legacy_bootstrap'` and a `bootstrap_receipt_id` whose receipt belongs to this account; the credential has `provenance_source = 'verified_legacy_bootstrap'` and is bound to no other account; the capability row has `generation_reason = 'verified_legacy_bootstrap'` and a `credential_generation` equal to the receipt's `capability_generation`.
+  3. **Proves nothing predates the run.** The capability row, the binding and the credential each have `created_at` at or after the run start. A row that existed before the run was updated in place by the install (the capability upsert of `commit_analytics_legacy_bootstrap`, `20261114160000:479-488`), and the script cannot restore its earlier content, so it **refuses** instead of deleting it.
+  4. **Proves no protected refresh has happened.** A Page-linked protected refresh does not change the credential: it rewrites the account's operational token, sets `token_expires_at` to NULL and advances the capability generation with reason `credential_refreshed` (`write_meta_page_reconciliation_success`, `20261028110000:662-682`). The generation and reason checks of item 2 therefore fail after a refresh, and the script refuses.
+  5. Deletes, in foreign-key order, the binding, the credential and the capability row. It deletes the connection fence and the job only when they too were created at or after the run start; a fence or a job that existed before is left as it is. The receipt and the audit rows are always kept as the record of what happened.
+- `supabase/tests/instagram_capability_bootstrap_revert.sql` (new), registered in `scripts/db-harness.sh`. On the harness it installs an account through the real `begin_`, `commit_` and `complete_` RPCs, runs the revert script, and asserts: the account is back to "no binding, no capability row"; `read_instagram_account_capability` reports `capability_present = false`; the legacy `social_accounts` row is byte-for-byte unchanged; the provenance and linkage triggers on the credential tables did not block the deletes; a second bootstrap of the same account succeeds afterwards. Negative controls, each asserting that the script refuses and changes nothing: an account installed through OAuth; an account whose credential is shared; **an account that had a non-authoritative capability row before the install**; an account that had a binding before the install; an account whose generation moved after the install through the real reconciliation writer; and **a concurrent refresh** (a second session holding the lifecycle lock commits a refresh while the script waits). A pre-existing fence and a pre-existing job survive a successful revert unchanged.
 
-**Point of no return.** The revert is supported only until the first protected refresh of an installed account. That refresh rewrites the credential and the account's operational token and advances the generation, and the script refuses from then on. After it, the only way back to a legacy account is a reconnect. For the canary the refresh is triggered deliberately, as the last step (section 3.7), so every earlier check happens while the revert is still available.
+**Point of no return.** The revert is supported only until the first protected refresh of an installed account. After it the script refuses, and the only way back to a legacy account is a reconnect.
 
-Two limits of the revert, stated on the card:
+**That window is not fully under the operator's control.** The binding puts the account on the protected refresh path the moment the install commits (section 3.10). The inactive cron of section 3.2 is the bootstrap's, not the hourly token sweep, which keeps running and can refresh the account whenever its token is inside the refresh window; an administrator can also press refresh. So the plan does three things: the canary is an account whose `token_expires_at` is outside the sweep's refresh window for the whole canary (section 3.7); nobody triggers a manual refresh for the run's accounts until the supervised step; and the script's locks and guards make a revert that lost the race refuse cleanly instead of deleting a refreshed account. If a refresh does happen first, the account is simply past the point of no return earlier than planned, and that is reported.
 
-- An account that already had an unverified binding before the install (`has_binding` in the inventory) cannot be reverted: the install replaces that binding and may delete its old credential (`20261114160000:510-511`), and the snapshot holds no tokens to restore it from.
+Limits of the revert, stated on the card with the accounts they apply to (the inventory names them, section 2):
+
+- An account that already had a binding before the install cannot be reverted: the install replaces that binding and may delete its old credential (`20261114160000:510-511`), and the snapshot holds no tokens to restore it from.
+- An account that already had a capability row before the install (the `not_authoritative` class) cannot be reverted: the row is updated in place.
+- An account that attaches to an existing protected grant cannot be reverted: its credential is shared.
 - The revert does not restore the allowlist; that is the settings restore of section 4.5.
 
 ### 3.6 The owner card (required before the first production write)
 
 Nothing in section 3.7 or later runs before Waleed answers a card that states:
 
-- the inventory counts per class: how many accounts will be backfilled, how many are "will not gain Stories" (and whether he wants them installed for analytics), how many reconnect;
+- the inventory counts per class: how many accounts will be backfilled, how many reconnect, and how many are "will not gain Stories". For that last class the card asks two separate questions: whether a stored, possibly stale scope hint should keep them out of the Story backfill (the alternative is to move them to the `bootstrap` list, where the live read decides), and whether he wants them installed for analytics;
 - the result of the `account_type` probe, and whether item 4 of section 3.2 was conclusive;
-- the canary account, and the fact that the canary **publishes one real, public Reel and its Story** on that account;
-- the exact settings statements of section 3.7, and the saved previous values;
+- the canary account with its `token_expires_at`, and **every publication the canary makes on it: one real, public Reel, its Story, and a second ordinary post after the supervised refresh.** If the canary is a customer account, the customer's agreement must cover all three;
+- the exact settings statements of section 3.7, and the baseline values;
 - any unapproved id found on the current allowlist;
 - the values of `collection_instagram_insights_enabled` and `collection_instagram_rollout_policy`;
-- the accounts that cannot be reverted, and the point of no return;
+- the accounts that cannot be reverted, by reason (pre-existing binding, pre-existing capability row, shared grant), and the point of no return, including that a scheduled refresh can reach it earlier than planned;
+- for every account that attaches to an existing protected grant, the other accounts bound to that grant;
+- that the in-database calls place the cron secret, and for the probe a Page token, in pg_net's queue until they are sent;
 - that the curemedkw accounts go last, in their own run, with a second, shorter card before it (section 3.9).
 
 ### 3.7 Step 5: one canary account
 
-1. **Canary choice.** A Page-linked account from the `bootstrap` list, owner-controlled, with `has_binding = false`. It is never a curemedkw account. If the affected set holds no owner-controlled Page-linked account, stop and ask the owner; a customer account is a canary only with his decision and the customer's agreement to the public Reel.
-2. **Isolation.** In one transaction, with the previous values saved:
-   - set `analytics_legacy_bootstrap_policy.account_ids` to **exactly `[canary id]`** and `max_accounts_per_run` to 1. The ids that were on the list are parked, not lost; the saved value is restored at the end (section 3.8). Dispatch requires allowlist membership, so no other account, and no unapproved Facebook Page, can be picked.
-   - Before committing, confirm that none of the parked ids has a job in `verifying` or `permission_pending`; parking such a job would strand it mid-install. If one does, stop and report.
-   - set `analytics_legacy_bootstrap_enabled` to `true`.
-3. **Invoke once, from inside the database.** The statement is the cron job's own command (`20261114160100:9-11`): `net.http_post` to the function URL with the header built from `public.get_cron_secret()` and the body `{"action":"drain"}`. The secret is never typed, echoed or placed on a command line. Read the status and body from pg_net's response table.
-4. **Check the response before anything else.** `status` is `dispatched` and `accounts` lists exactly one entry whose `account_id` is the canary. Any other id, an entry without an id, or more than one entry: set `analytics_legacy_bootstrap_enabled` to `false` and stop.
-5. **Check the row.** `permission_read_state = 'ok'`, non-null `scopes_read_at`, `instagram_content_publish` in `granted_scopes`, `login_kind = 'page_linked'`, `generation_reason = 'verified_legacy_bootstrap'`.
+1. **Canary choice.** A Page-linked account from the `bootstrap` list that is owner-controlled and revertible: `has_binding = false`, no capability row at all (`capability_state = 'missing'`), and `attaches_shared_grant = false`. Its `token_expires_at` is recorded on the card and is more than 8 days away: the hourly sweep refreshes an Instagram account only inside the 7 days before expiry (`_shared/tokenExpiryConstants.ts:83-84, 143-152`), so the sweep cannot reach it before step 8 and close the revert window. If no candidate satisfies this, choose another or have the owner accept on the card that this canary may lose its revert. It has no scheduled post in the next two hours. It is never a curemedkw account. If the affected set holds no such owner-controlled account, stop and ask the owner; a customer account is a canary only with his decision and the customer's agreement to all three publications.
+2. **Isolation, with guarded updates.** Record the run start time. In one transaction:
+   - update `analytics_legacy_bootstrap_policy` to `account_ids` = **exactly `[canary id]`** and `max_accounts_per_run` = 1, **only where the stored value still equals the baseline** recorded in section 3.2; update `analytics_legacy_bootstrap_enabled` to `true` only where it is still `false`. If either update matches no row, someone else changed the settings: roll back and stop. The ids that were on the list are parked, not lost. Dispatch requires allowlist membership, so no other account, and no unapproved Facebook Page, can be picked.
+   - Before committing, confirm that none of the parked ids has a job in `verifying` or `permission_pending`; parking such a job would strand it mid-install. If one does, roll back and report.
+3. **Preflight, then invoke once, from inside the database.** Run the dispatch preflight of section 3.8 and confirm the canary is dispatchable now. The invocation is the cron job's own command (`20261114160100:9-11`): `net.http_post` to the function URL with the header built from `public.get_cron_secret()` and the body `{"action":"drain"}`. The secret is never typed, echoed or placed on a command line. Read the status and body from pg_net's response row.
+4. **Reconcile against the database, whatever the response says.** The response is a report, not a transaction receipt: the worker commits account by account, can stop early, and can answer `503` after a commit. So:
+   - Set `analytics_legacy_bootstrap_enabled` to `false` (guarded on `true`) and wait for the leases to expire (45 s for the run, 40 s per job).
+   - For the canary id, read its job (`state`, `reason_code`, `installed`), its receipt, its binding and its capability row, and classify it with the table of section 3.8.
+   - Check for isolation failures directly: no job, receipt, binding or capability row was created or changed at or after the run start for any account other than the canary. Any such row stops the plan and is reported as an isolation failure.
+   - Then read the response: `status` is `dispatched` and `accounts` lists exactly one entry whose `account_id` is the canary. A missing or lost response is an unknown outcome and is resolved by the database rows above, never by invoking again blindly. An unexpected id is an isolation failure.
+5. **Check the row.** `permission_read_state = 'ok'`, non-null `scopes_read_at`, `instagram_content_publish` in `granted_scopes`, `login_kind = 'page_linked'`, `generation_reason = 'verified_legacy_bootstrap'`. If the job is `permission_pending` (the permission read failed), run the worker again after its `retry_at`, with the same isolation, before going further. If the read succeeded without the publish scope, the canary cannot prove the Story path: revert it and choose another.
 6. **Publish one real Reel with a Story** on the canary. A Story job starts as `awaiting_reel` and is queued only after the Reel of the same post succeeds (`enqueue_instagram_story_after_reel`, `20261108160000:77-99`), so this is a real public Reel followed by a real public Story. Follow the Story job to `published`. Section 7.2 lists what each failure means.
 7. **Check the logs.** Search the functions container log since step 3 for strings shaped like Meta tokens, `access_token=` and `Bearer ` followed by a long value, printing only the match count. The expected count is zero. A non-zero count stops the plan and is reported without the matched text.
-8. **Supervised force refresh. This is itself a production write and the point of no return for the canary.** Invoke `refresh-tokens` from inside the database, the same way as step 3, with the body `{"accountId":"<canary id>","force":true}` (single-account mode, `refresh-tokens/index.ts:1158-1200`, which reaches `runProtectedRefresh` first). Expect a refreshed result, `needs_reauth = false`, and a later `token_expires_at`. Waiting for the scheduled sweep instead would prove less and take longer.
-9. **Publish a second ordinary post** (not a Story) on the canary after the refresh, to prove ordinary publishing still works on the protected path.
-10. Stop if any of 4 to 9 fails. Set `analytics_legacy_bootstrap_enabled` back to `false` and report. Before step 8 the canary can be reverted (section 3.5).
+8. **Supervised force refresh. This is itself a production write and the planned point of no return for the canary.** First confirm with the generation check of step 5 that no refresh has happened already. Then invoke `refresh-tokens` from inside the database, the same way as step 3, with the body `{"accountId":"<canary id>","force":true}` (single-account mode, `refresh-tokens/index.ts:1158-1200`, which reaches `runProtectedRefresh` first). What it does and whom it touches: for a Page-linked account the protected path is the Page reconciliation. It captures the shared User grant with exactly one explicit target, leaves that grant unchanged, and writes only the selected account's operational token (`protectedPageReconciliation.ts:483-493`, `protectedMetaRefresh.ts:15-22`, `20261028110000:662-668`). Other accounts bound to the same grant are not written. The 24-hour minimum age of the direct path does not apply to this branch, and `force` bypasses the cooldown (`protectedPageReconciliation.ts:483-489`). Read the result:
+
+   | Result `status` | Meaning | Next |
+   |---|---|---|
+   | `refreshed` | Committed. Past the point of no return | Verify as below |
+   | `skipped` or `cooldown` | Deferred (for example the operation's time budget ran out). Nothing was written. Not a failure and not a reason to reconnect | Invoke again later; the account is still revertible |
+   | `error` | Indeterminate: the outcome is unknown | Read the capability generation and reason to learn whether it committed; do not repeat blindly |
+   | `failed` | A committed failure that did not latch re-authentication | Stop and report |
+   | `needs_reauth` | The account is latched | Stop; recovery path of section 3.9, item 5 |
+
+   A committed refresh is verified by: `needs_reauth = false`; `failure_count` and `last_refresh_error` cleared; the capability generation one higher than the install receipt's, with `generation_reason = 'credential_refreshed'`; and `permission_read_state` still `ok` with the publish scope. **`social_accounts.token_expires_at` is NULL after a successful reconciliation** (the writer stores an explicit unknown expiry), so a later expiry is not a success criterion. The grant's own expiry is read from the bound `facebook_user_credentials.token_expires_at`.
+9. **Publish a second ordinary post** (not a Story) on the canary after the refresh, to prove ordinary publishing still works on the protected path. This is the third publication named on the card.
+10. Stop if any of 4 to 9 fails. Confirm `analytics_legacy_bootstrap_enabled` is `false` and report. Before a refresh has committed, the canary can be reverted (section 3.5).
 
 ### 3.8 Step 6: the fleet, at most 5 per run
 
-- **Window.** Run in a low-activity window: no scheduled posts for the run's users in the next two hours (`posts.scheduled_at`), and outside the hours the scheduled token sweep is busy. A publish or refresh that touches an account mid-run makes its job end `stale_capture`, which is harmless but wastes one of three daily attempts.
-- **Per run:** set the allowlist to exactly the run's ids (at most 5, Instagram ids only, never a curemedkw account) with `max_accounts_per_run` 5, the SQL ceiling. Invoke once from inside the database. Require that the response's `accounts` list contains exactly the run's ids, no other id and no entry without an id; otherwise disable the worker and stop. Wait at least five minutes before the next run.
+- **Window.** Run in a low-activity window: no scheduled posts for the run's users in the next two hours (`posts.scheduled_at`), and outside the minutes around the top of the hour, when the token sweep runs. A publish or refresh that touches an account mid-run makes its job end `stale_capture`, which is harmless but wastes one of three daily attempts.
+- **Dispatch preflight (read-only, immediately before each run).** For each id intended for the run, evaluate what `dispatch_analytics_legacy_bootstrap` evaluates (`20261114190000:7-49`): the account is Instagram and active; it has no job, or its job is in `pending`, `verifying`, `permission_pending` or `retry`, or it is terminal with a fence, capability generation or connection version that has moved; `retry_at` is null or past; no lease is live; and the attempts in the last 24 hours are below `max_attempts_per_account_per_day`. Only ids that pass go on the run's allowlist. An id that fails is not a failed run: it waits for its `retry_at` or its attempt budget, or, if its job is terminal and nothing has moved, it goes to the reconnect report. This is what makes the response check below meaningful.
+- **Per run:** record the run start time. With guarded updates (the stored policy still equals the value this backfill last wrote or the baseline; the switch is still `false`), set the allowlist to exactly the run's ids (at most 5, Instagram ids only, never a curemedkw account) with `max_accounts_per_run` 5, the SQL ceiling, and enable the worker. Invoke once from inside the database.
+- **Reconcile every run against the database.** Disable the worker (guarded) and wait for the leases to expire. Then classify **every id of the run** from its rows, not from the response:
+
+  | Database state of the id | Meaning | Next |
+  |---|---|---|
+  | No job change since the run start | Not visited (the worker stopped early or ran out of time) | Include in a later run |
+  | Job `retry` with `retry_at`, `installed = false` | Transient refusal before install | Later run, after `retry_at` |
+  | Job `needs_reconnect` or `blocked`, `installed = false` | Terminal refusal, nothing installed | Reconnect report |
+  | `installed = true`, job `permission_pending` | **Installed, permission read not completed.** The account is already protected | Run again after `retry_at` until the read completes. No refresh yet |
+  | `installed = true`, capability `ok` with the publish scope | Installed and Story-ready | Eligible for the supervised refresh |
+  | `installed = true`, capability `ok` without the publish scope | Installed, will not gain Stories | No refresh under this plan. Revert it if it is revertible, unless the owner approved it for analytics on the card; then report for reconnect |
+
+  Then check isolation: no job, receipt, binding or capability row was created or changed since the run start for an account outside the run. Finally compare with the response: every entry's `account_id` is in the run. Ids of the run that are missing from the response are unknown outcomes resolved by the table above; an id outside the run, or an entry without an id, is an isolation failure that stops the fleet.
 - Stop the fleet if a run returns `rate_limited`, `app_mismatch` or `identity_mismatch`. The worker stops its own run on those (`worker.ts:143`), and an app mismatch pauses the worker for a day.
-- An account left in `retry` or `permission_pending` is included in a later run, after its `retry_at`.
-- After each run, publish nothing on customer accounts. For each installed account, run the supervised force refresh of step 3.7.8 and confirm it; this is a production write per account and is listed on the card.
-- When every job is terminal: set `analytics_legacy_bootstrap_enabled` to `false`, and restore `analytics_legacy_bootstrap_policy` to the value saved in step 3.2. The installed accounts do not need to stay on the allowlist: their authority rests on the binding and its receipt, not on the policy.
+- **Supervised refresh, only for Story-ready accounts.** The refresh is the point of no return, so it is not triggered on installation alone. An account is refreshed only when the table above says "installed and Story-ready", or when the owner approved it as analytics-only on the card. An account in `permission_pending`, or without the publish scope and not approved, is resolved or reverted first. The refresh and its result table are those of section 3.7, item 8; each one is a production write per account and is listed on the card. Nothing is published on customer accounts.
+- **Close.** When every id is terminal: with a guarded update, restore `analytics_legacy_bootstrap_policy` to the baseline value, and leave `analytics_legacy_bootstrap_enabled` at `false`. If the stored policy is not the value this backfill last wrote, someone else changed it: stop and report instead of overwriting. The installed accounts do not need to stay on the allowlist: their authority rests on the binding and its receipt, not on the policy.
 
 ### 3.9 The curemedkw accounts, last
 
 The customer named in issue #538 has five Instagram accounts without a row. They are never the canary and never in the first fleet run. They go last, in a run of their own, after the canary and the rest of the fleet have succeeded and after a second, shorter owner card that shows the results so far.
 
-1. **Pre-write health check (read-only).** For each of their Instagram rows and each linked Facebook Page row: `is_active`, `needs_reauth`, `token_expires_at`, `failure_count`, `last_refresh_error`, `last_refresh_attempt_at`, and the inventory's `page_row_usable`, `page_user_token_present` and `publish_scope_hint`. Any row that is not healthy takes its account out of the run and into the reconnect report.
+1. **Pre-write health check (read-only).** For each of their Instagram rows and each linked Facebook Page row: `is_active`, `needs_reauth`, `token_expires_at`, `failure_count`, `last_refresh_error`, `last_refresh_attempt_at`, and the inventory's `page_row_usable`, `page_user_token_present`, `publish_scope_hint`, `attaches_shared_grant` and revertibility. Any row that is not healthy takes its account out of the run and into the reconnect report.
 2. **Posting window.** Read their scheduled posts and the hours of their recent posts. The run starts when no post is scheduled for at least two hours before and after it.
-3. **Run** as in section 3.8, with only their accounts on the allowlist.
-4. **Supervised force refresh** of each installed account immediately afterwards, one at a time, checking the result before the next.
-5. **Recovery path if a refresh fails or the account ends `needs_reauth`.** The account is then protected and cannot refresh, and a reconnect on the legacy branch would not repair it. The recovery is a reconnect on the protected branch: add the customer's user id to `credential_facebook_user_protected_pilot_user_ids` (a settings write, pre-approved on the second card), then the customer reconnects the Facebook Page and the Instagram accounts from `/profiles`. Ordinary publishing uses the account's operational token and keeps working until that token expires, so the recovery is urgent but not immediate; the date is read from `token_expires_at` and stated in the report.
+3. **Run** as in section 3.8, with only their accounts on the allowlist, including the preflight and the reconciliation. The fleet's close left the worker disabled and the policy at the baseline, so this run starts with the same guarded updates as any other: set the allowlist to exactly their ids **and set `analytics_legacy_bootstrap_enabled` back to `true`** (guarded on `false`), then disable it again when the run is reconciled and restore the baseline policy as in the close of section 3.8.
+4. **Supervised force refresh**, one account at a time, only for accounts that are installed and Story-ready (section 3.8), checking the result before the next. A `skipped` or `cooldown` result is a deferral: the refresh is tried again later, and the customer is not asked to reconnect because of it.
+5. **Recovery path if a refresh ends `needs_reauth`, or `failed` twice.** The account is then protected and cannot refresh, and a reconnect on the legacy branch would not repair it. The recovery is a reconnect on the protected branch: add the customer's user id to `credential_facebook_user_protected_pilot_user_ids` (a settings write, pre-approved on the second card), then the customer reconnects the Facebook Page and the Instagram accounts from `/profiles`. Ordinary publishing uses the account's operational token (`process-post` does not read the protected credential), so it keeps working while that token is valid; the recovery is urgent but not immediate.
 6. One previously refused Story of theirs is retried with their agreement, as the proof for the account the issue was opened for.
 
 ### 3.10 What the bootstrap changes besides the capability row
 
 It writes a `facebook_user_credentials` row or attachment, a `facebook_user_credential_bindings` row, a connection fence, a receipt, a job and audit rows. A binding makes the account run in protected mode from then on (`protectedAccountCutover.ts:14-26`). The owner approved this on 2026-11-30 for every backfilled account, curemedkw included. What it means in operation:
 
-- **Refresh.** `refresh-tokens` reaches `runProtectedRefresh` for the account before any legacy handling (`refresh-tokens/index.ts:985`, called from the single-account path at `:1158-1200`). The legacy refresh, its failure counter and its attempt marker no longer apply to the account. Nothing moves an account back to legacy.
+- **Refresh.** `refresh-tokens` reaches `runProtectedRefresh` for the account before any legacy handling (`refresh-tokens/index.ts:985`, called from the single-account path at `:1158-1200`), from the moment the install commits, on the hourly sweep as well as on a manual trigger. The legacy refresh, its failure counter and its attempt marker no longer apply to the account. Nothing moves an account back to legacy.
+- **What a protected refresh writes for a Page-linked account.** It is the Page reconciliation: the shared User grant is captured with one explicit target and is not renewed; only the selected account's operational token is rewritten, `token_expires_at` is set to NULL, the failure evidence is cleared, and the capability generation advances with reason `credential_refreshed` (`protectedPageReconciliation.ts:483-493`, `20261028110000:662-682`). Sibling accounts on the same grant are not written. Renewing the grant itself stays a reconnect.
 - **Monitoring goes silent.** Protected Facebook and Instagram accounts are left out of the health population that the sweep alerts on (`refresh-tokens/index.ts:1793-1803`). A backfilled account whose grant later expires does not raise the alert a legacy account would. Section 7.4 holds the follow-up for a recurring check.
+- **The sweep may not come back.** The sweep's account query requires a non-null `token_expires_at` (`refresh-tokens/index.ts:1310-1314`), `tokenNeedsRefresh` returns false for a null expiry (`_shared/tokenExpiryConstants.ts:143-144`), and a successful reconciliation stores NULL. On this reading a reconciled account is not picked up by the scheduled sweep again and is refreshed only by a manual trigger. That was read from the code, not observed in production; it is part of the follow-up of section 7.4 and of the two-week recheck.
 - **Story jobs that straddle a refresh.** A protected refresh advances `credential_generation`. A Story job that captured the earlier generation then fails its next checkpoint (`20261108160000:136-142`) and needs a retry. This is why the canary publishes its Story before the forced refresh, and why the fleet runs in a window without scheduled posts.
 
 Other consumers of the row, for a backfilled Page-linked account:
@@ -421,33 +498,33 @@ The throttle bucket is shared. The bootstrap reads and writes the same `owned_an
 
 - The worker's HTTP response and its console lines carry states and reason codes only (`handler.ts`, `worker.ts`); the secret-bearing executor projection never leaves the service boundary.
 - The inventory query returns booleans for every token, and scope names only from the metadata.
-- The probe, the worker invocation and the force refresh are sent from inside the database, so neither a token nor the cron secret appears on a command line, in a shell history or in a process list.
+- The probe, the worker invocation and the force refresh are sent from inside the database, so neither a token nor the cron secret appears on a command line, in a shell history or in a process list. They do appear in pg_net's queue until the request is sent: the cron secret for the invocation and the refresh (as for every existing cron job), and a Page token for the probe. The pg_net preflight of section 3.2 checks who can read that queue and the response table, and the operator copies only the status, `account_type` and a numeric error code out of a response.
 - The snapshot holds no token columns.
 - After the canary the functions log is searched for token-shaped strings, by count only (section 3.7, item 7).
 - Operator notes, the owner card, the PR and the final report contain no token and no snapshot content.
 
 ### 4.5 Rollback
 
-Stop first: set `analytics_legacy_bootstrap_enabled` to `false`, confirm the cron job is still inactive, and wait for leases to expire (45 s for the run, 40 s per job). Restore `analytics_legacy_bootstrap_policy` from the value saved in step 3.2.
+Stop first: set `analytics_legacy_bootstrap_enabled` to `false`, confirm the cron job is still inactive, and wait for leases to expire (45 s for the run, 40 s per job). Reconcile every id of the interrupted run against its database rows (section 3.8) before deciding anything else. Restore `analytics_legacy_bootstrap_policy` to the baseline with a guarded update: only where the stored value is the one this backfill last wrote. If it is not, another operator changed it; report instead of overwriting.
 
 Undoing an installed account is **not** a capability-row delete. The bootstrap installed a credential, a binding, a fence and a receipt together with the row, and it moved the account to protected refresh. Deleting only the capability row would leave a protected account that the refresh path then refuses (`MAR03`, section 1.3).
 
-- **Before the account's first protected refresh:** run the rehearsed script of section 3.5 for that account, under its own owner card. It deletes the binding, the credential, the capability row, the fence and the job, and keeps the receipt and the audit rows.
-- **After the first protected refresh (the point of no return):** the script refuses. The account stays protected. If it is unhealthy, the way forward is the recovery path of section 3.9, item 5: a reconnect on the protected branch.
-- **Accounts with a pre-existing unverified binding** cannot be reverted at any time (section 3.5).
+- **Before the account's first protected refresh:** run the rehearsed script of section 3.5 for that account, under its own owner card. It takes the lifecycle locks, re-checks its guards under them, deletes the binding, the credential and the capability row (and the fence and job only if this run created them), and keeps the receipt and the audit rows.
+- **After the first protected refresh (the point of no return):** the script refuses. That refresh may be the supervised one or an earlier scheduled one (section 3.5). The account stays protected. If it is unhealthy, the way forward is the recovery path of section 3.9, item 5: a reconnect on the protected branch.
+- **Accounts with a pre-existing binding, a pre-existing capability row, or a shared grant** cannot be reverted at any time (section 3.5). They are named on the card before they are installed.
 - The preferred response to a problem that does not affect an account's health is to disable the worker and fix forward. Accounts already installed keep working like the ones installed before 2026-11-15.
 
 ### 4.6 Verification
 
-1. Grouped counts before and after (section 2). Expected: `missing` falls by the number of accounts the bootstrap completed with an `ok` read; `eligible` rises by the number of those whose grant includes the publish scope; nothing moves for accounts that were already eligible or were never on a run's allowlist.
-2. For every backfilled row: `permission_read_state = 'ok'`, non-null `scopes_read_at`, `login_kind = 'page_linked'`, `generation_reason = 'verified_legacy_bootstrap'`.
-3. Every run's response listed exactly that run's ids. Every account that was in a run has a terminal job, and each terminal refusal appears in the final reconnect report. No job exists for an account that was never in a run and had none before.
+1. **Per-account transitions, from the snapshot to the after-query.** The grouped counts are a summary, not the proof, because one install moves two things at different moments. `missing` falls by the number of accounts that had no row and were installed, whether or not their permission read then succeeded (the install inserts the row as `unknown`). `not_authoritative` changes by the accounts whose read completed. `eligible` rises by the number of accounts, from either starting state, that now have an `ok` read with the publish scope. Each account that was in a run is listed with its state before and after; nothing moves for an account that was never in a run.
+2. For every backfilled row: `permission_read_state = 'ok'`, non-null `scopes_read_at` and `login_kind = 'page_linked'`. Provenance is established by the retained install receipt (`analytics_legacy_bootstrap_receipts` for the account and its `capability_generation`), not by `generation_reason`: that column reads `verified_legacy_bootstrap` only between the install and the first refresh, where it is checked (section 3.7, item 5), and `credential_refreshed` afterwards, with a generation higher than the receipt's.
+3. Every id of every run was reconciled against its database rows (section 3.8) and has a terminal job; each terminal refusal appears in the final reconnect report; every response entry belonged to its run. No job, receipt, binding or capability row was created or changed for an account that was never in a run.
 4. The canary's Reel and Story are `published`, and its second ordinary post succeeded after the forced refresh.
-5. The supervised force refresh succeeded for every installed account (`needs_reauth = false`, later `token_expires_at`). Each of these was a production write and is listed in the report.
+5. The supervised force refresh committed for every account that was refreshed (section 3.7, item 8): `needs_reauth = false`, failure evidence cleared, generation advanced with reason `credential_refreshed`, permission state still `ok`. `social_accounts.token_expires_at` is NULL after a successful reconciliation and is not a criterion; the bound credential's `token_expires_at` is read instead. Accounts installed but deliberately not refreshed (not Story-ready, or deferred) are listed with their reason. Each refresh was a production write and is listed in the report.
 6. The log search of section 3.7 found zero token-shaped strings.
 7. One previously refused curemedkw Story retried with their agreement and `published`.
-8. The allowlist and the master switch are back at their saved values, and the cron job is inactive.
-9. Two weeks later: the after-query again; the backfilled accounts are still `needs_reauth = false` with an unexpired token (they are outside the health population, section 3.10); and a count of active Instagram accounts connected since the backfill that have no row, which measures the recurrence of section 7.3.
+8. `analytics_legacy_bootstrap_policy` equals the baseline, `analytics_legacy_bootstrap_enabled` is `false` (the required baseline and the final state), and the cron job is inactive.
+9. Two weeks later: the after-query again; the backfilled accounts are still `needs_reauth = false`, their bound credential has not expired, and a refresh attempt has been recorded for them since the backfill (they are outside the health population and may be outside the sweep, section 3.10); and a count of active Instagram accounts connected since the backfill that have no row, which measures the recurrence of section 7.3.
 
 ## 5. Migration
 
@@ -463,12 +540,12 @@ No Edge Function and no migration changes. The PR that follows this plan adds th
 
 | File | Change |
 |---|---|
-| `scripts/ops/revert-instagram-capability-bootstrap.sql` (new) | The revert of section 3.5, with its refusal conditions. |
-| `supabase/tests/instagram_capability_bootstrap_revert.sql` (new), registered in `scripts/db-harness.sh` | The rehearsal of section 3.5: install through the real RPCs, revert, assert the legacy state, re-bootstrap; negative controls for an OAuth install, a shared credential and a moved generation. **Hard gate before the canary.** |
+| `scripts/ops/revert-instagram-capability-bootstrap.sql` (new) | The revert of section 3.5: lifecycle locks first, guards re-checked under the locks, refusal on any pre-existing capability row, binding or credential, pre-existing fence and job kept. |
+| `supabase/tests/instagram_capability_bootstrap_revert.sql` (new), registered in `scripts/db-harness.sh` | The rehearsal of section 3.5: install through the real RPCs, revert, assert the legacy state, re-bootstrap; negative controls for an OAuth install, a shared credential, a pre-existing capability row, a pre-existing binding, a generation moved by the real reconciliation writer, and a concurrent refresh; a pre-existing fence and job survive. **Hard gate before the canary.** |
 | `supabase/tests/analytics_legacy_bootstrap.sql` | Add: after `commit_analytics_legacy_bootstrap` and `complete_analytics_legacy_bootstrap` with scopes that include `instagram_content_publish` but not `instagram_manage_insights`, the job ends `permissions_missing`, the capability row is `ok` and carries the publish scope, and `checkpoint_instagram_story(..., 'creating', ...)` returns true for a Story job prepared afterwards. Negative controls: without the publish scope the checkpoint returns false; with a `failed` permission read the row is not authoritative and the checkpoint returns false. Add: with an allowlist of exactly one id, `dispatch_analytics_legacy_bootstrap` returns only that id even when other accounts, including a Facebook Page, have dispatchable jobs. |
 | `supabase/tests/instagram_story_jobs.sql` | Add: a Story job prepared before the row existed (null captured generation) stays refused after the row appears, and `retry_instagram_story` adopts the new generation. Add: a Story job whose captured generation is behind the live one (a refresh in between) fails its checkpoint and succeeds after a retry. |
 | `supabase/functions/background-jobs-worker/handlers/instagramStoryDeps.test.ts` | Add, for the Page-linked host: a response without `account_type` yields the `capability_unverified` reason even though the capability row is eligible. This pins the behaviour section 7.2 describes. |
-| `docs/runbooks/instagram-capability-backfill.md` (new) | The operator procedure of sections 2, 3 and 4 with placeholders instead of ids: the in-database statements for the probe, the invocation and the force refresh, the two owner cards, the exact-allowlist rule, the response check, the log search and the reconnect report format. Run `docs-guard` on it. |
+| `docs/runbooks/instagram-capability-backfill.md` (new) | The operator procedure of sections 2, 3 and 4 with placeholders instead of ids: the pinned commit and deploy freeze, the pg_net preflight, the in-database statements for the probe, the invocation and the force refresh, the two owner cards, guarded settings updates against the baseline, the dispatch preflight, the exact-allowlist rule, the per-id database reconciliation table, the refresh gate and its result table, the log search and the reconnect report format. Run `docs-guard` on it. |
 
 `analytics-legacy-bootstrap/**`, `refresh-tokens/**`, `_shared/pageLinkedInstagramPermissions.ts`, `_shared/facebookUserCredentialStore.ts`, `instagramStoryDeps.ts` and every migration stay unchanged. No Edge Function is added or redeployed.
 
@@ -551,6 +628,8 @@ Follow-up issue to open when this plan is accepted (text ready to file):
 > **Problem.** `refresh-tokens` excludes protected Facebook and Instagram accounts from the health population it alerts on (`refresh-tokens/index.ts`, the filter that calls `protectedContext.accountMode`), because their lifecycle is owned by the protected refresh. Nothing else watches them. A protected account whose Facebook User grant expires, whose data access expires, or whose protected refresh keeps being refused goes quiet: no alert, and the customer finds out when a post fails. The 2026-11-30 capability backfill moves more customer accounts, including curemedkw's, onto the protected path.
 >
 > **Wanted outcome.** A scheduled, read-only check that lists protected Facebook and Instagram accounts that are `needs_reauth`, whose operational token or bound credential expires within a set number of days, or whose last successful protected refresh is older than the refresh window, and that raises the same kind of alert the legacy health check raises. It reads no token and calls no provider.
+>
+> **Also check.** A successful Page reconciliation stores a NULL `social_accounts.token_expires_at`, and the sweep's account query in `refresh-tokens/index.ts` requires a non-null value. Establish whether a reconciled protected account is ever picked up by the scheduled sweep again; if it is not, that is a second gap this check must cover, and it may need its own fix.
 >
 > **Notes.** Decide the thresholds from the protected refresh window. Include the credential's own expiry (`facebook_user_credentials.token_expires_at`) as well as `social_accounts.token_expires_at`. Report by account id; never log a token. Add a test with one healthy and one expiring protected account.
 >
