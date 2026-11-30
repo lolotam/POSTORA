@@ -39,6 +39,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 
 /** Archive every file the disposable database harness needs, from one immutable candidate. */
 export function archiveOwnerDatabaseInputs({ root, candidate, archive }) {
+  // `scripts/ops` holds the operator scripts that suites include with \ir, so
+  // a suite that exercises the operator's own file runs the same file here.
   execFileSync("git", ["-c", "core.autocrlf=false", "archive", "--format=tar", `--output=${archive}`,
-    candidate, "scripts/db-harness.sh", "scripts/sql", "supabase/tests", "supabase/migrations", "supabase/manual-sql"], { cwd: root });
+    candidate, "scripts/db-harness.sh", "scripts/sql", "scripts/ops", "supabase/tests", "supabase/migrations", "supabase/manual-sql"], { cwd: root });
 }
