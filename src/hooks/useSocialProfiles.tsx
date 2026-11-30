@@ -327,13 +327,14 @@ export function useDeleteProfile() {
 
       // Deleting a profile cascades onto its accounts, and one of them can be locked by
       // another change. The database refuses that cascade with 55P03. The lock is not a
-      // WhatsApp claim of its own, so the message stays true for any lock wait.
+      // WhatsApp claim of its own, and it does not say which record was locked, so the
+      // message names neither.
       if (error) {
         throw whatsappBrowserDeleteError(
           error,
           t(
             "errors.profileDeleteBusy",
-            "One of this profile's accounts is busy with another change. Try again in a moment.",
+            "Deleting this profile is blocked by another change. Try again in a moment.",
           ),
         );
       }

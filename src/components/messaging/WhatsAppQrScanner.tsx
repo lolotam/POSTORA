@@ -34,8 +34,22 @@ interface PollAnswer {
 interface KnownCodes {
   /** The code the server last reported as the stored one. */
   storedQr: string | null;
-  /** The code the server issued but could not store. */
-  pinnedQr: string | null;
+  /** The code the server issued but could not store, and the stored code it replaced. */
+  pinned: PinnedCode | null;
+}
+
+/**
+ * A code the server issued but could not store.
+ *
+ * It is the only code the owner can scan and the stored one is older, so it stays on
+ * screen until it expires or until the stored code changes: a newer stored code means
+ * another tab renewed the session, and that code is the newer one.
+ */
+interface PinnedCode {
+  /** The code the server issued. */
+  qr: string;
+  /** The stored code this one replaced. */
+  storedQr: string;
 }
 
 /** What an answer means for the code on screen. */
@@ -47,7 +61,7 @@ interface AnswerMeaning {
   /** The code the server last reported as the stored one. */
   storedQr: string | null;
   /** The code the server issued but could not store. */
-  pinnedQr: string | null;
+  pinned: PinnedCode | null;
 }
 
 /**
@@ -71,20 +85,39 @@ function readAnswer(
   const nextQr = answer.qr || null;
   if (!renewal) {
     // An ordinary poll answers with the stored code. A pinned code is newer than the
-    // stored one, so the poll must not replace it.
-    return { shownQr: known.pinnedQr ?? nextQr, fresh: false, storedQr: nextQr, pinnedQr: known.pinnedQr };
+    // stored one, so the poll must not replace it — unless the stored code itself
+    // changed, which means another tab renewed the session with a newer one.
+    if (known.pinned && nextQr !== known.pinned.storedQr) {
+      return { shownQr: nextQr, fresh: false, storedQr: nextQr, pinned: null };
+    }
+    return {
+      shownQr: known.pinned ? known.pinned.qr : nextQr,
+      fresh: false,
+      storedQr: nextQr,
+      pinned: known.pinned,
+    };
   }
   if (!answer.qr_refresh_skipped) {
     // The server stored the code it issued: it is fresh, and it is the stored one now.
-    return { shownQr: nextQr, fresh: true, storedQr: nextQr, pinnedQr: null };
+    return { shownQr: nextQr, fresh: true, storedQr: nextQr, pinned: null };
   }
-  if (known.storedQr !== null && nextQr !== known.storedQr) {
+  if (nextQr !== null && known.storedQr !== null && nextQr !== known.storedQr) {
     // The server issued a code and could not store it: it is the only one the owner can
     // scan, so it is pinned and the ordinary polls must not downgrade it.
-    return { shownQr: nextQr, fresh: true, storedQr: known.storedQr, pinnedQr: nextQr };
+    return {
+      shownQr: nextQr,
+      fresh: true,
+      storedQr: known.storedQr,
+      pinned: { qr: nextQr, storedQr: known.storedQr },
+    };
   }
-  // The stored code: nobody can scan it. A pinned code stays on screen.
-  return { shownQr: known.pinnedQr ?? nextQr, fresh: false, storedQr: known.storedQr, pinnedQr: known.pinnedQr };
+  // The stored code, or no code at all: nobody can scan it. A pinned code stays.
+  return {
+    shownQr: known.pinned ? known.pinned.qr : nextQr,
+    fresh: false,
+    storedQr: known.storedQr,
+    pinned: known.pinned,
+  };
 }
 
 const QR_LIFETIME_MS = 45_000;
@@ -140,10 +173,10 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
   // The code the server last reported as the stored one. An ordinary poll always answers
   // with it, and a renewal that stored its code answers with the new stored one.
   const storedQrRef = useRef<string | null>(null);
-  // A code the server issued but could not store: the provider's code is the only one the
-  // owner can scan and the stored one is older, so nothing may replace it until it
-  // expires or a newer one arrives.
-  const pinnedQrRef = useRef<string | null>(null);
+  // A code the server issued but could not store. It is newer than the stored one and it
+  // is the only one the owner can scan, so nothing may replace it until it expires or the
+  // stored code changes.
+  const pinnedQrRef = useRef<PinnedCode | null>(null);
   // The state the scanner last read, so the retry timer can check it without being
   // recreated on every render.
   const statusRef = useRef(status);
@@ -211,10 +244,10 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
     if (generation !== pollGeneration.current) return null;
     const meaning = readAnswer(data, refreshQr, {
       storedQr: storedQrRef.current,
-      pinnedQr: pinnedQrRef.current,
+      pinned: pinnedQrRef.current,
     });
     storedQrRef.current = meaning.storedQr;
-    pinnedQrRef.current = meaning.pinnedQr;
+    pinnedQrRef.current = meaning.pinned;
     setStatus((prev) => ({
       qr: meaning.shownQr,
       state: data.state || null,
@@ -369,6 +402,9 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
           <p className="text-sm font-medium text-destructive">
             {t("qr.mismatch", "You scanned a different phone. This connection belongs to the number ending {{last4}}.", { last4: status.expectedLast4 ?? "" })}
           </p>
+          {/* The mismatch card replaces the scanner card, so the notice is repeated here:
+              a refused rescan has to stay visible after the toast is gone. */}
+          {busyNotice && <p className="text-sm text-destructive">{busyNotice}</p>}
           <div className="flex flex-col gap-2 sm:flex-row">
             <Button variant="outline" className="gap-2" onClick={() => void restartScan()} disabled={isReconnecting}>
               {isReconnecting ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}

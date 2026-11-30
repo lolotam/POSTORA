@@ -750,13 +750,13 @@ export function useAdminQuotas() {
         // themselves, and the profiles that cascade onto them. While another change
         // holds one of those rows the database refuses the delete with SQLSTATE 55P03,
         // which PostgREST reports as a 500, so only the code in the body says the row
-        // was locked. The lock is not a WhatsApp claim of its own, so the message stays
-        // true for any lock wait.
+        // was locked. The lock is not a WhatsApp claim of its own, and it does not say
+        // which record was locked, so the message names neither.
         if (WHATSAPP_REACHABLE_TABLES.has(table) && whatsappBrowserDeleteFailure(error)) {
           throw new Error(
             t(
               "errors.bulkDeleteBusy",
-              "Some of these users' accounts are busy with another change. Try again in a moment.",
+              "Deleting these users is blocked by another change. Try again in a moment.",
             ),
           );
         }

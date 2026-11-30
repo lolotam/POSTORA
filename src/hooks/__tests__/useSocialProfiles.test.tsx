@@ -297,7 +297,7 @@ describe("useDeleteProfile", () => {
         expect((error as WhatsAppDeleteError).code).toBe(DELETE_ACCOUNT_BUSY);
         // The message the reader sees is the copy, not the raw code.
         expect((error as Error).message).toBe(
-            "One of this profile's accounts is busy with another change. Try again in a moment.",
+            "Deleting this profile is blocked by another change. Try again in a moment.",
         );
     });
 

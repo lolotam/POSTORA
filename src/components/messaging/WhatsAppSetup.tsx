@@ -118,6 +118,10 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
   const [qrReconnectingId, setQrReconnectingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ReconnectableWhatsAppAccount | null>(null);
   const deleteOpenerRef = useRef<HTMLElement | null>(null);
+  // The confirmation the delete belongs to. A request that settles after the owner closed
+  // and reopened the confirmation must not close the newer one.
+  const deleteTargetRef = useRef<ReconnectableWhatsAppAccount | null>(null);
+  deleteTargetRef.current = deleteTarget;
   // Always mounted, unlike the Previously connected list, which disappears with its last row.
   const cardTitleRef = useRef<HTMLParagraphElement | null>(null);
   // Loaded while the dialog is open so the user sees what stays attached before
@@ -255,12 +259,16 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
   // agent setup. The dialog is the only way in, and the list refreshes whatever the outcome.
   const handleConfirmDelete = () => {
     if (!deleteTarget) return;
-    deleteDisconnected.mutate(deleteTarget.id, {
+    const accountId = deleteTarget.id;
+    deleteDisconnected.mutate(accountId, {
       onSuccess: () => {
         toast({ platform: "whatsapp",
           title: t("setup.deleteForeverDone", "WhatsApp number deleted"),
           description: t("setup.deleteForeverDoneDesc", "The number was removed from Postora. A message that is already being sent is not canceled."),
         });
+        // The owner may have closed and reopened the confirmation while the request was
+        // running, so only the confirmation this request belongs to is closed.
+        if (deleteTargetRef.current?.id !== accountId) return;
         // The row is about to leave the list, so focus goes to the card title, not to a
         // button that will disappear. Cancelling keeps the opener (see onCloseAutoFocus).
         deleteOpenerRef.current = null;
@@ -307,7 +315,7 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
           // Every other refusal is answered by the toast, not by another try from here.
           // A busy refusal keeps the confirmation open: the same delete works a minute
           // later, and the owner should not have to find the number again.
-          setDeleteTarget(null);
+          if (deleteTargetRef.current?.id === accountId) setDeleteTarget(null);
         }
       },
     });

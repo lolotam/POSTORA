@@ -131,7 +131,7 @@ describe("useAdminQuotas bulkDeleteUsers", () => {
         expect.objectContaining({
           title: "Error",
           description:
-            "Some of these users' accounts are busy with another change. Try again in a moment.",
+            "Deleting these users is blocked by another change. Try again in a moment.",
           variant: "destructive",
         }),
       );

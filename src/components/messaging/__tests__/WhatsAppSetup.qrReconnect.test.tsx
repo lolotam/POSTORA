@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { WhatsAppSetup } from "../WhatsAppSetup";
@@ -516,6 +516,28 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     // The owner can try again from the same dialog.
     fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
     expect(deleteMutate).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not close another number's confirmation when a pending delete settles", () => {
+    // The owner cancels the first confirmation while the delete is running and opens
+    // the confirmation for the other number. The first request must not close the
+    // confirmation that is on screen now.
+    let settle: ((error: Error) => void) | undefined;
+    deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) => {
+      settle = (error) => options?.onError?.(error);
+    });
+    renderSetup();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[1]);
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+
+    act(() => settle?.(refusal("requires_connector")));
+
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
   });
 
   it("closes the delete confirmation when the refusal is not one the owner can retry", () => {

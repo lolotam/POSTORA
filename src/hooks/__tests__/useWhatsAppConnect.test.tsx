@@ -86,7 +86,7 @@ it.each([
   ],
   [
     "workspace_missing",
-    "This WhatsApp number has no workspace, so it cannot be reconnected. Connect the number again from the WhatsApp page to restore it.",
+    "This WhatsApp number has no workspace, so it cannot be reconnected. Contact support to restore it.",
   ],
 ])("a Meta reconnect refused with %s says what to do", async (code, description) => {
   // Another change to this number is still running, or the account has no workspace. Both
