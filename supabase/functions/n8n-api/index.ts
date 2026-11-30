@@ -278,6 +278,8 @@ interface PlatformMetadata {
   instagram_first_comment?: string;
   instagram_audio_name?: string;
   instagram_share_to_feed?: boolean;
+  /** The public URL of the Reel's cover image. The Reel container only. */
+  instagram_cover_url?: string;
 
   // Facebook
   facebook_page_id?: string;

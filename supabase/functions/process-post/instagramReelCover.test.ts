@@ -148,6 +148,45 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
       assertEquals("cover_url" in story, false, "A Story never carries the Reel's cover");
     });
 
+    await test.step("a cover takes the place of the frame", async () => {
+      containers.length = 0;
+      await postToInstagram(
+        instagramAccount() as never,
+        reelPost({
+          instagram_post_type: ["reel"],
+          instagram_cover_thumbnail_offset: 2000,
+          instagram_cover_url: COVER,
+          selected_account_ids: [ACCOUNT],
+        }) as never,
+        [REEL_VIDEO],
+        REEL_MEDIA_FILES as never,
+      );
+
+      const reel = containers.find((body) => body.media_type === "REELS");
+      assert(reel, "The Reel container must be created");
+      assertEquals(reel.cover_url, COVER);
+      assertEquals("thumb_offset" in reel, false, "A cover image replaces the chosen frame");
+    });
+
+    await test.step("a frame is still sent when there is no cover", async () => {
+      containers.length = 0;
+      await postToInstagram(
+        instagramAccount() as never,
+        reelPost({
+          instagram_post_type: ["reel"],
+          instagram_cover_thumbnail_offset: 2000,
+          selected_account_ids: [ACCOUNT],
+        }) as never,
+        [REEL_VIDEO],
+        REEL_MEDIA_FILES as never,
+      );
+
+      const reel = containers.find((body) => body.media_type === "REELS");
+      assert(reel, "The Reel container must be created");
+      assertEquals(reel.thumb_offset, 2000);
+      assertEquals("cover_url" in reel, false);
+    });
+
     await test.step("a post without a usable cover sends none and is still published", async () => {
       for (const cover of [null, "http://cdn.example.com/cover.jpg"]) {
         containers.length = 0;

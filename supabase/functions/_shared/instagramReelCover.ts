@@ -43,3 +43,34 @@ export function resolveReelCoverUrl(metadata: unknown): string | null {
   if (url.username || url.password) return null;
   return trimmed;
 }
+
+/**
+ * Whether the post is published as a Reel.
+ *
+ * Meta publishes a video as a Reel, and the worker decides by the FIRST media
+ * file: a post whose first file is an image is published as an image or a
+ * carousel, even when a later file is a video. The cover belongs to the Reel,
+ * so it is offered only where a Reel will really be published.
+ *
+ * The browser asks the same question with the same function, so the two cannot
+ * drift apart.
+ */
+export function publishesAsReel(
+  firstMedia: { file_type?: string | null; mime_type?: string | null } | null | undefined,
+): boolean {
+  if (!firstMedia) return false;
+  const fileType = firstMedia.file_type ||
+    (firstMedia.mime_type?.startsWith("video/") ? "video" : "image");
+  return fileType === "video";
+}
+
+/**
+ * Whether the post goes to the Story and nowhere else.
+ *
+ * A Story-only post returns before the Reel path, so it has no Reel and no
+ * Reel cover.
+ */
+export function isStoryOnlyInstagramPost(postTypes: readonly string[] | null | undefined): boolean {
+  if (!Array.isArray(postTypes) || postTypes.length !== 1) return false;
+  return postTypes[0] === "story";
+}

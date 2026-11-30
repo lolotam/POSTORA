@@ -6,6 +6,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { buildYoutubeDeclarationProof } from "@/lib/youtubePublishSafety";
 import { resolveYoutubePublishAt } from "../../supabase/functions/_shared/youtubePublishOptions";
 import { validateCaptionUploadInput } from "../../supabase/functions/_shared/captionFile";
+import { isStoryOnlyInstagramPost } from "../../supabase/functions/_shared/instagramReelCover";
 
 export interface YouTubeUploadCaptionState {
   language: string;
@@ -67,14 +68,15 @@ export interface PinterestBoard {
 /**
  * The settings of every platform, and the metadata a post is saved with.
  *
- * `hasVideo` decides whether an Instagram Reel exists at all: only a video is
- * published as a Reel, so only a video may carry a Reel cover.
+ * `publishesAsReel` says whether the worker will publish the post as an
+ * Instagram Reel: only a video is published as one, so only a video may carry
+ * a Reel cover.
  */
 export function usePlatformSettings(
   userId: string | undefined,
   selectedAccountIds: string[],
   selectedPlatforms: Platform[],
-  hasVideo: boolean,
+  publishesAsReel: boolean,
 ) {
   const { toast } = useToast();
   const { t } = useTranslation("postsettings");
@@ -432,6 +434,10 @@ export function usePlatformSettings(
 
   // Build post metadata
   const buildPostMetadata = () => {
+    // A Story-only Instagram post never reaches the Reel path, so it carries no
+    // Reel cover.
+    const isStoryOnly = isStoryOnlyInstagramPost(instagramPostTypes);
+
     // Pre-publish safety net: strip Instagram/Threads location if the stored
     // selected place is not actually taggable. Mirrors LocationAutocomplete's
     // strict selection rules so a stale or programmatic selection can never
@@ -539,9 +545,12 @@ export function usePlatformSettings(
           ? (instagramLocationId.startsWith("osm_") ? "osm_reference" : "not_taggable")
           : null,
       instagram_share_to_story: selectedPlatforms.includes("instagram") ? instagramShareToStory : null,
-      // The cover belongs to the Reel, and only a video is published as one.
+      // The cover belongs to the Reel, and only a video is published as one. A
+      // Story-only post never reaches the Reel path, so it carries no cover.
       instagram_cover_url:
-        selectedPlatforms.includes("instagram") && hasVideo ? instagramCoverUrl || null : null,
+        selectedPlatforms.includes("instagram") && publishesAsReel && !isStoryOnly
+          ? instagramCoverUrl || null
+          : null,
       // Twitter settings
       twitter_thread_mode: selectedPlatforms.includes("twitter") ? twitterThreadMode : null,
       twitter_post_as_long_tweet: selectedPlatforms.includes("twitter") ? twitterPostAsLongTweet : null,

@@ -62,6 +62,7 @@ function renderSettings(overrides: Partial<SettingsProps> = {}) {
         collaborator=""
         setCollaborator={vi.fn()}
         hasVideo
+        publishesAsReel
         {...overrides}
         coverUrl={coverUrl}
         setCoverUrl={(url) => {
@@ -88,14 +89,14 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("the Instagram Reel cover", () => {
-  const COVER_CASES = [
-    { label: "a video published as a Reel", overrides: { hasVideo: true, postTypes: ["reel"] }, offered: true },
-    // Meta publishes a video as a Reel even when the feed is the chosen destination.
-    { label: "a video published to the feed", overrides: { hasVideo: true, postTypes: ["feed"] }, offered: true },
-    { label: "an image post", overrides: { hasVideo: false, postTypes: ["feed"] }, offered: false },
-    { label: "a carousel", overrides: { hasVideo: false, postTypes: ["feed", "story"] }, offered: false },
+  const COVER_CASES: Array<{ label: string; overrides: Partial<SettingsProps>; offered: boolean }> = [
+    { label: "a video published as a Reel", overrides: { publishesAsReel: true, postTypes: ["reel"] }, offered: true },
+    // A video is published as a Reel even when the feed is the chosen destination.
+    { label: "a video published to the feed", overrides: { publishesAsReel: true, postTypes: ["feed"] }, offered: true },
+    { label: "an image post", overrides: { publishesAsReel: false, postTypes: ["feed"] }, offered: false },
+    { label: "a carousel", overrides: { publishesAsReel: false, postTypes: ["feed", "story"] }, offered: false },
     // A Story-only post never reaches the Reel path, so it has no Reel to cover.
-    { label: "a Story-only post", overrides: { hasVideo: true, postTypes: ["story"] }, offered: false },
+    { label: "a Story-only post", overrides: { publishesAsReel: true, postTypes: ["story"] }, offered: false },
   ];
 
   it.each(COVER_CASES)("offers the cover field for $label", ({ overrides, offered }) => {
@@ -103,9 +104,10 @@ describe("the Instagram Reel cover", () => {
     expect(screen.queryByLabelText("Cover Image (optional)") !== null).toBe(offered);
   });
 
-  const NOTE_CASES = [
+  const NOTE_CASES: Array<{ label: string; overrides: Partial<SettingsProps>; noted: boolean }> = [
     { label: "the Story is on", overrides: { coverUrl: COVER, shareToStory: true }, noted: true },
     { label: "the Threads post is on", overrides: { coverUrl: COVER, shareToThreads: true }, noted: true },
+    { label: "a Story is among the destinations", overrides: { coverUrl: COVER, postTypes: ["reel", "story"] }, noted: true },
     { label: "neither of them is on", overrides: { coverUrl: COVER }, noted: false },
     { label: "no cover was chosen", overrides: { shareToStory: true }, noted: false },
   ];
@@ -149,8 +151,8 @@ describe("the Instagram Reel cover", () => {
     expect(screen.queryByTestId(ERROR)).toBeNull();
   });
 
-  it("shows the reason when the cover cannot be uploaded and keeps the post without it", async () => {
-    uploadReelCoverImage.mockRejectedValue(new Error("The cover image could not be uploaded."));
+  it("shows the translated reason when the cover cannot be uploaded and keeps the post without it", async () => {
+    uploadReelCoverImage.mockRejectedValue(new Error("the storage provider refused the file"));
     const { onCoverUrlChange } = renderSettings();
     const input = screen.getByLabelText("Cover Image (optional)");
 
@@ -159,6 +161,8 @@ describe("the Instagram Reel cover", () => {
     await waitFor(() =>
       expect(screen.getByTestId(ERROR)).toHaveTextContent("The cover image could not be uploaded."),
     );
+    // The provider's own words stay in the log, not in front of the creator.
+    expect(screen.getByTestId(ERROR)).not.toHaveTextContent("the storage provider refused the file");
     expect(onCoverUrlChange).not.toHaveBeenCalled();
   });
 });

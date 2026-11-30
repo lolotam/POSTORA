@@ -16,6 +16,7 @@ import { useUnsplashAttribution } from "@/hooks/useUnsplashAttribution";
 import { supabase } from "@/integrations/supabase/client";
 import { TIKTOK_PHOTO_WARNING } from "@/lib/platformConstants";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
+import { publishesAsInstagramReel } from "@/features/instagram-reel-cover";
 import { TikTokSettingsState } from "@/components/post/settings/TikTokSettings";
 import { YouTubeSettingsState } from "@/components/post/settings/YouTubeSettings";
 import { missingYoutubeDeclarations, youtubeDeclarationProofOf } from "@/lib/youtubePublishSafety";
@@ -265,7 +266,14 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   } = postForm;
 
   // Platform settings hook
-  const platformSettings = usePlatformSettings(user?.id, selectedAccountIds, selectedPlatforms, hasVideo);
+  // The worker decides by the first media file whether the post is an Instagram
+  // Reel, so the settings ask the same question about the same media.
+  const platformSettings = usePlatformSettings(
+    user?.id,
+    selectedAccountIds,
+    selectedPlatforms,
+    publishesAsInstagramReel(files),
+  );
 
   // Music copyright hook
   const { checkMusicCopyright, isChecking: isCheckingMusic, result: musicCopyrightResult } = useMusicCopyright();

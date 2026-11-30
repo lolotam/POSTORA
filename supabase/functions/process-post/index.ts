@@ -115,7 +115,7 @@ import {
 import { validateRequestBody, validationErrorResponse } from "../_shared/validate.ts";
 import { postWebhook, validateWebhookTarget } from "../_shared/webhookSecurity.ts";
 import { getMissingMediaFileIds, orderPostMediaFiles } from "../_shared/post-media.ts";
-import { resolveReelCoverUrl } from "../_shared/instagramReelCover.ts";
+import { publishesAsReel, resolveReelCoverUrl } from "../_shared/instagramReelCover.ts";
 import {
   actionProcessingRefusalMessage,
   claimPostForActionProcessing,
@@ -6112,8 +6112,8 @@ export async function postToInstagram(
   };
   let mediaType = "IMAGE";
   if (mediaFiles && mediaFiles.length > 0) {
-    const fileType = mediaFiles[0].file_type || (mediaFiles[0].mime_type?.startsWith("video/") ? "video" : "image");
-    if (fileType === "video") mediaType = "VIDEO";
+    // The first media file decides, the same way the browser asks it.
+    if (publishesAsReel(mediaFiles[0])) mediaType = "VIDEO";
   } else if (isVideoUrl(mediaUrls[0])) {
     mediaType = "VIDEO";
   }
@@ -6285,12 +6285,13 @@ export async function postToInstagram(
       access_token: accessToken,
     };
 
-    // Add cover thumbnail offset (in milliseconds)
-    if (coverThumbnailOffset > 0) {
+    // Add cover thumbnail offset (in milliseconds). A cover image takes the place
+    // of the frame, so the two are never sent together.
+    if (coverThumbnailOffset > 0 && !reelCoverUrl) {
       reelsBody.thumb_offset = coverThumbnailOffset;
     }
 
-    // The cover image of the Reel. The Story container below never carries one.
+    // The cover image of the Reel. The Story container above never carries one.
     if (reelCoverUrl) {
       reelsBody.cover_url = reelCoverUrl;
     }
@@ -6866,8 +6867,8 @@ async function postToInstagramBusinessLogin(
   // Detect media type
   let mediaType = "IMAGE";
   if (mediaFiles && mediaFiles.length > 0) {
-    const fileType = mediaFiles[0].file_type || (mediaFiles[0].mime_type?.startsWith("video/") ? "video" : "image");
-    if (fileType === "video") mediaType = "VIDEO";
+    // The first media file decides, the same way the browser asks it.
+    if (publishesAsReel(mediaFiles[0])) mediaType = "VIDEO";
   } else if (isVideoUrl(mediaUrls[0])) {
     mediaType = "VIDEO";
   }
@@ -7230,7 +7231,8 @@ async function postToInstagramBusinessLogin(
         share_to_feed: shareToFeed,
         access_token: accessToken,
       };
-      if (coverThumbnailOffset > 0) reelsBody.thumb_offset = coverThumbnailOffset;
+      // A cover image takes the place of the frame, so the two are never sent together.
+      if (coverThumbnailOffset > 0 && !reelCoverUrl) reelsBody.thumb_offset = coverThumbnailOffset;
       // The cover image of the Reel. The Story container above never carries one.
       if (reelCoverUrl) reelsBody.cover_url = reelCoverUrl;
       if (audioName) reelsBody.audio_name = audioName;

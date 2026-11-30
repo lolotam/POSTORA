@@ -25,6 +25,7 @@ import { YouTubeShortsPreview } from "./YouTubeShortsPreview";
 import { FacebookReelsPreview } from "./FacebookReelsPreview";
 import { InstagramCarouselPreview } from "./InstagramCarouselPreview";
 import { InstagramReelsPreview } from "./InstagramReelsPreview";
+import { publishesAsInstagramReel } from "@/features/instagram-reel-cover";
 import { TwitterPostPreview } from "./TwitterPostPreview";
 import { TikTokVideoPreview } from "./TikTokVideoPreview";
 import { LinkedInPostPreview } from "./LinkedInPostPreview";
@@ -231,6 +232,7 @@ export function PlatformSettingsSection({
                   collaborator={platformSettings.instagramCollaborator}
                   setCollaborator={platformSettings.setInstagramCollaborator}
                   hasVideo={hasVideo}
+                  publishesAsReel={publishesAsInstagramReel(files)}
                   shareToFeed={platformSettings.instagramShareToFeed}
                   setShareToFeed={platformSettings.setInstagramShareToFeed}
                   coverThumbnailOffset={platformSettings.instagramCoverThumbnailOffset}

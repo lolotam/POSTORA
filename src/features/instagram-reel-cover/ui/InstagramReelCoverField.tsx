@@ -43,9 +43,9 @@ export function InstagramReelCoverField({ coverUrl, onCoverUrlChange }: Instagra
     try {
       onCoverUrlChange(await uploadReelCoverImage(file));
     } catch (uploadError) {
-      setError(uploadError instanceof Error && uploadError.message
-        ? uploadError.message
-        : t("instagram.coverImageErrorUpload", "The cover image could not be uploaded."));
+      // The reason belongs in the log; the creator reads the translated sentence.
+      console.error("[instagram] Reel cover upload failed:", uploadError);
+      setError(t("instagram.coverImageErrorUpload", "The cover image could not be uploaded."));
     } finally {
       setUploading(false);
     }

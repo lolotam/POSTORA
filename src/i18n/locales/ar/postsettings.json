@@ -294,6 +294,7 @@
     "coverImageNote": "الغلاف بيطبق على الريل بس. الستوري ومنشور Threads بيستخدموا الفيديو زي ما هو.",
     "coverImageRemove": "شيل صورة الغلاف",
     "coverImageReplace": "غيّر صورة الغلاف",
+    "coverImageTakesPrecedence": "صورة الغلاف بتغني عن اللقطة المختارة.",
     "coverImageUploading": "بنرفع صورة الغلاف...",
     "coverThumbnail": "صورة الغلاف المصغرة",
     "coverThumbnailHelp": "اختار اللقطة اللي تظهر كصورة غلاف",
