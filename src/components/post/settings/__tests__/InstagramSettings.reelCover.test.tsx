@@ -37,7 +37,11 @@ vi.mock("../SavedSuggestionsInput", () => ({ SavedSuggestionsInput: () => null }
 
 const uploadReelCoverImage = vi.hoisted(() => vi.fn());
 vi.mock("@/features/instagram-reel-cover/infrastructure/uploadReelCover", () => ({
-  uploadReelCoverImage: (file: File) => uploadReelCoverImage(file),
+  uploadReelCoverImage: (file: File, kind: string) => uploadReelCoverImage(file, kind),
+  readFileHeader: async (file: File) => {
+    const buffer = await file.slice(0, 16).arrayBuffer();
+    return new Uint8Array(buffer);
+  },
 }));
 
 const COVER = "https://cdn.example.com/cover.jpg";
@@ -63,6 +67,7 @@ function renderSettings(overrides: Partial<SettingsProps> = {}) {
         setCollaborator={vi.fn()}
         hasVideo
         publishesAsReel
+        canHaveCover
         {...overrides}
         coverUrl={coverUrl}
         setCoverUrl={(url) => {
@@ -77,9 +82,14 @@ function renderSettings(overrides: Partial<SettingsProps> = {}) {
   return { onCoverUrlChange };
 }
 
-function imageFile(name: string, type: string, size: number): File {
-  return new File([new Uint8Array(size)], name, { type });
+/** A file whose bytes say what it is: the picker reads the header, not the name. */
+function imageFile(name: string, type: string, header: number[]): File {
+  return new File([new Uint8Array(header)], name, { type });
 }
+
+const JPEG_BYTES = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+const PNG_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const GIF_BYTES = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61];
 
 beforeEach(() => {
   uploadReelCoverImage.mockReset();
@@ -90,13 +100,15 @@ afterEach(cleanup);
 
 describe("the Instagram Reel cover", () => {
   const COVER_CASES: Array<{ label: string; overrides: Partial<SettingsProps>; offered: boolean }> = [
-    { label: "a video published as a Reel", overrides: { publishesAsReel: true, postTypes: ["reel"] }, offered: true },
+    { label: "a video published as a Reel", overrides: { publishesAsReel: true, canHaveCover: true, postTypes: ["reel"] }, offered: true },
     // A video is published as a Reel even when the feed is the chosen destination.
-    { label: "a video published to the feed", overrides: { publishesAsReel: true, postTypes: ["feed"] }, offered: true },
-    { label: "an image post", overrides: { publishesAsReel: false, postTypes: ["feed"] }, offered: false },
-    { label: "a carousel", overrides: { publishesAsReel: false, postTypes: ["feed", "story"] }, offered: false },
+    { label: "a video published to the feed", overrides: { publishesAsReel: true, canHaveCover: true, postTypes: ["feed"] }, offered: true },
+    { label: "an image post", overrides: { publishesAsReel: false, canHaveCover: false, postTypes: ["feed"] }, offered: false },
+    { label: "a carousel", overrides: { publishesAsReel: false, canHaveCover: false, postTypes: ["feed", "story"] }, offered: false },
+    // More than one video has no single picture to cover.
+    { label: "a video with another item", overrides: { publishesAsReel: true, canHaveCover: false, postTypes: ["reel"] }, offered: false },
     // A Story-only post never reaches the Reel path, so it has no Reel to cover.
-    { label: "a Story-only post", overrides: { publishesAsReel: true, postTypes: ["story"] }, offered: false },
+    { label: "a Story-only post", overrides: { publishesAsReel: true, canHaveCover: false, postTypes: ["story"] }, offered: false },
   ];
 
   it.each(COVER_CASES)("offers the cover field for $label", ({ overrides, offered }) => {
@@ -117,16 +129,22 @@ describe("the Instagram Reel cover", () => {
     expect(screen.queryByText(NOTE) !== null).toBe(noted);
   });
 
+  it("replaces the frame selector while a cover image is set", () => {
+    renderSettings({ coverUrl: COVER });
+    expect(screen.getByText("The cover image replaces the chosen frame.")).toBeInTheDocument();
+    expect(screen.queryByText("Choose which frame appears as the cover image")).toBeNull();
+  });
+
   const REFUSAL_CASES = [
     {
       label: "an image that is not a JPEG or a PNG",
-      file: imageFile("cover.gif", "image/gif", 1024),
+      file: imageFile("cover.gif", "image/gif", GIF_BYTES),
       message: "The cover must be a JPEG or PNG image.",
     },
     {
-      label: "a cover over 8 MB",
-      file: imageFile("cover.png", "image/png", 8 * 1024 * 1024 + 1),
-      message: "The cover must be 8 MB or smaller.",
+      label: "a JPEG that calls itself a PNG",
+      file: imageFile("cover.png", "image/png", GIF_BYTES),
+      message: "The cover must be a JPEG or PNG image.",
     },
   ];
 
@@ -141,12 +159,29 @@ describe("the Instagram Reel cover", () => {
     expect(onCoverUrlChange).not.toHaveBeenCalled();
   });
 
+  it("refuses a cover over 8 MB", async () => {
+    const { onCoverUrlChange } = renderSettings();
+    const input = screen.getByLabelText("Cover Image (optional)");
+    const oversized = new File([new Uint8Array([...JPEG_BYTES, ...new Array(8 * 1024 * 1024).fill(0)])], "cover.jpg", { type: "image/jpeg" });
+
+    fireEvent.change(input, { target: { files: [oversized] } });
+
+    await waitFor(() =>
+      expect(screen.getByTestId(ERROR)).toHaveTextContent("The cover must be 8 MB or smaller."),
+    );
+    expect(uploadReelCoverImage).not.toHaveBeenCalled();
+    expect(onCoverUrlChange).not.toHaveBeenCalled();
+  });
+
   it("uploads a chosen cover and keeps the URL the post publishes with", async () => {
     const { onCoverUrlChange } = renderSettings();
     const input = screen.getByLabelText("Cover Image (optional)");
 
-    fireEvent.change(input, { target: { files: [imageFile("cover.png", "image/png", 2048)] } });
+    fireEvent.change(input, { target: { files: [imageFile("cover.png", "image/png", PNG_BYTES)] } });
 
+    await waitFor(() => expect(uploadReelCoverImage).toHaveBeenCalledTimes(1));
+    // The bytes decide what is uploaded, so the endpoint and the picker agree.
+    expect(uploadReelCoverImage.mock.calls[0][1]).toBe("png");
     await waitFor(() => expect(onCoverUrlChange).toHaveBeenCalledWith(COVER));
     expect(screen.queryByTestId(ERROR)).toBeNull();
   });
@@ -156,7 +191,7 @@ describe("the Instagram Reel cover", () => {
     const { onCoverUrlChange } = renderSettings();
     const input = screen.getByLabelText("Cover Image (optional)");
 
-    fireEvent.change(input, { target: { files: [imageFile("cover.jpg", "image/jpeg", 2048)] } });
+    fireEvent.change(input, { target: { files: [imageFile("cover.jpg", "image/jpeg", JPEG_BYTES)] } });
 
     await waitFor(() =>
       expect(screen.getByTestId(ERROR)).toHaveTextContent("The cover image could not be uploaded."),

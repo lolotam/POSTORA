@@ -68,15 +68,14 @@ export interface PinterestBoard {
 /**
  * The settings of every platform, and the metadata a post is saved with.
  *
- * `publishesAsReel` says whether the worker will publish the post as an
- * Instagram Reel: only a video is published as one, so only a video may carry
- * a Reel cover.
+ * `canHaveReelCover` says whether the post is a single video, the one shape
+ * that has a picture to use as an Instagram Reel cover.
  */
 export function usePlatformSettings(
   userId: string | undefined,
   selectedAccountIds: string[],
   selectedPlatforms: Platform[],
-  publishesAsReel: boolean,
+  canHaveReelCover: boolean,
 ) {
   const { toast } = useToast();
   const { t } = useTranslation("postsettings");
@@ -545,10 +544,10 @@ export function usePlatformSettings(
           ? (instagramLocationId.startsWith("osm_") ? "osm_reference" : "not_taggable")
           : null,
       instagram_share_to_story: selectedPlatforms.includes("instagram") ? instagramShareToStory : null,
-      // The cover belongs to the Reel, and only a video is published as one. A
+      // The cover belongs to the Reel, and only a single video is one. A
       // Story-only post never reaches the Reel path, so it carries no cover.
       instagram_cover_url:
-        selectedPlatforms.includes("instagram") && publishesAsReel && !isStoryOnly
+        selectedPlatforms.includes("instagram") && canHaveReelCover && !isStoryOnly
           ? instagramCoverUrl || null
           : null,
       // Twitter settings

@@ -45,6 +45,17 @@ export function resolveReelCoverUrl(metadata: unknown): string | null {
 }
 
 /**
+ * The kind of a media file: what the worker publishes it as.
+ *
+ * A row without a file type is judged by its MIME type, the same way the worker
+ * has always judged it.
+ */
+export function mediaKind(file: { file_type?: string | null; mime_type?: string | null } | null | undefined): string {
+  if (!file) return "image";
+  return file.file_type || (file.mime_type?.startsWith("video/") ? "video" : "image");
+}
+
+/**
  * Whether the post is published as a Reel.
  *
  * Meta publishes a video as a Reel, and the worker decides by the FIRST media
@@ -55,13 +66,8 @@ export function resolveReelCoverUrl(metadata: unknown): string | null {
  * The browser asks the same question with the same function, so the two cannot
  * drift apart.
  */
-export function publishesAsReel(
-  firstMedia: { file_type?: string | null; mime_type?: string | null } | null | undefined,
-): boolean {
-  if (!firstMedia) return false;
-  const fileType = firstMedia.file_type ||
-    (firstMedia.mime_type?.startsWith("video/") ? "video" : "image");
-  return fileType === "video";
+export function publishesAsReel(firstMediaKind: string | null | undefined): boolean {
+  return firstMediaKind === "video";
 }
 
 /**

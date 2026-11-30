@@ -3,18 +3,25 @@
  *
  * The cover is a property of the Reel, so it travels with the Reel container
  * only: the Story container and the Threads post publish the video as it is.
- * A post without a cover sends none, and a cover that cannot be fetched is
- * left out rather than failing the post.
+ * A post without a cover sends none, a cover that Meta cannot fetch is left
+ * out, and a cover Meta refuses never fails the Reel.
  */
 
 import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
-import { resolveReelCoverUrl } from "../_shared/instagramReelCover.ts";
+import {
+  isStoryOnlyInstagramPost,
+  mediaKind,
+  publishesAsReel,
+  resolveReelCoverUrl,
+} from "../_shared/instagramReelCover.ts";
 
 const OWNER = "e1000000-0000-4000-8000-000000000001";
 const ACCOUNT = "e2000000-0000-4000-8000-000000000001";
 const POST = "e3000000-0000-4000-8000-000000000001";
 const IG_USER = "992001";
-const COVER = "https://cdn.example.com/cover.jpg";
+const CDN_ORIGIN = "https://media-fixture.invalid";
+const COVER = `${CDN_ORIGIN}/cover.jpg`;
+const FOREIGN_COVER = "https://stranger.example/cover.jpg";
 const REEL_VIDEO = "https://media.example.invalid/reel.mp4";
 
 /** The entrypoint, loaded with its serve stubbed. */
@@ -38,7 +45,7 @@ function instagramAccount() {
     platform: "instagram",
     platform_user_id: IG_USER,
     platform_username: "fixture",
-    access_token: "fixture-provider-token",
+    access_token: "test-token",
     refresh_token: null,
     account_metadata: {},
   };
@@ -66,6 +73,31 @@ const REEL_MEDIA_FILES = [{
   mime_type: "video/mp4",
 }];
 
+/**
+ * The service-role client the publisher uses.
+ *
+ * It answers the one read the cover policy makes (the configured CDN origin)
+ * and the settlement write, and nothing else.
+ */
+function serviceClient() {
+  return {
+    from: (table: string) => ({
+      select: () => ({
+        eq: () => ({
+          maybeSingle: async () => ({
+            data: table === "app_settings"
+              ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
+              : null,
+            error: null,
+          }),
+        }),
+      }),
+      update: () => ({ eq: () => ({ select: () => ({ single: async () => ({ data: null, error: null }) }) }) }),
+    }),
+    rpc: async () => ({ data: { platform_post_id: "row-1" }, error: null }),
+  } as never;
+}
+
 Deno.test("the cover is read from the metadata only when Meta can fetch it", () => {
   const cases: Array<[string, unknown, string | null]> = [
     ["a stored https URL", { instagram_cover_url: COVER }, COVER],
@@ -86,25 +118,42 @@ Deno.test("the cover is read from the metadata only when Meta can fetch it", () 
   }
 });
 
+Deno.test("the worker and the browser agree on what is a Reel", () => {
+  assertEquals(publishesAsReel(mediaKind({ file_type: "video" })), true);
+  assertEquals(publishesAsReel(mediaKind({ file_type: "image" })), false);
+  assertEquals(publishesAsReel(mediaKind({ mime_type: "video/mp4" })), true);
+  assertEquals(publishesAsReel(mediaKind({ mime_type: "image/png" })), false);
+  assertEquals(publishesAsReel(mediaKind(null)), false);
+  assertEquals(isStoryOnlyInstagramPost(["story"]), true);
+  assertEquals(isStoryOnlyInstagramPost(["story", "reel"]), false);
+  assertEquals(isStoryOnlyInstagramPost([]), false);
+});
+
 Deno.test("the cover travels with the Reel container only", async (test) => {
   const previousFetch = globalThis.fetch;
   const containers: Record<string, unknown>[] = [];
   const threadsContainers: Record<string, string>[] = [];
+  let refuseCoverOnce = false;
 
   globalThis.fetch = async (input, init) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
 
-    if (url.hostname === "graph.facebook.com") {
+    if (url.hostname === "graph.facebook.com" || url.hostname === "graph.instagram.com") {
       if (url.pathname.endsWith("/media") && request.method === "POST") {
         const body = await request.json() as Record<string, unknown>;
         containers.push(body);
+        // Meta refuses the whole container when it cannot use the cover.
+        if (body.cover_url && refuseCoverOnce) {
+          refuseCoverOnce = false;
+          return Response.json({ error: { code: 9007, message: "The cover image could not be fetched" } });
+        }
         return Response.json({ id: `container-${containers.length}` });
       }
       if (url.pathname.endsWith("/media_publish")) return Response.json({ id: "published-media" });
       if (url.searchParams.get("fields")?.includes("status_code")) return Response.json({ status_code: "FINISHED" });
       if (url.searchParams.get("fields")?.includes("permalink")) {
-        return Response.json({ permalink: "https://www.instagram.com/reel/fixture/" });
+        return Response.json({ permalink: "https://www.instagram.com/reel/fixture/", shortcode: "fixture" });
       }
       throw new Error(`Unexpected Graph call ${request.method} ${url.pathname}`);
     }
@@ -123,7 +172,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
   };
 
   try {
-    const { postToInstagram, postToThreads } = await loadProcessPost();
+    const { postToInstagram, postToInstagramBusinessLogin, postToThreads } = await loadProcessPost();
 
     await test.step("the Reel container carries the cover and the Story container does not", async () => {
       containers.length = 0;
@@ -137,6 +186,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
         }) as never,
         [REEL_VIDEO],
         REEL_MEDIA_FILES as never,
+        serviceClient(),
       );
 
       const reel = containers.find((body) => body.media_type === "REELS");
@@ -148,7 +198,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
       assertEquals("cover_url" in story, false, "A Story never carries the Reel's cover");
     });
 
-    await test.step("a cover takes the place of the frame", async () => {
+    await test.step("a cover replaces the frame", async () => {
       containers.length = 0;
       await postToInstagram(
         instagramAccount() as never,
@@ -160,6 +210,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
         }) as never,
         [REEL_VIDEO],
         REEL_MEDIA_FILES as never,
+        serviceClient(),
       );
 
       const reel = containers.find((body) => body.media_type === "REELS");
@@ -179,12 +230,32 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
         }) as never,
         [REEL_VIDEO],
         REEL_MEDIA_FILES as never,
+        serviceClient(),
       );
 
       const reel = containers.find((body) => body.media_type === "REELS");
       assert(reel, "The Reel container must be created");
       assertEquals(reel.thumb_offset, 2000);
       assertEquals("cover_url" in reel, false);
+    });
+
+    await test.step("a cover on a host of ours is the only one that is sent", async () => {
+      containers.length = 0;
+      await postToInstagram(
+        instagramAccount() as never,
+        reelPost({
+          instagram_post_type: ["reel"],
+          instagram_cover_url: FOREIGN_COVER,
+          selected_account_ids: [ACCOUNT],
+        }) as never,
+        [REEL_VIDEO],
+        REEL_MEDIA_FILES as never,
+        serviceClient(),
+      );
+
+      const reel = containers.find((body) => body.media_type === "REELS");
+      assert(reel, "The Reel container must be created");
+      assertEquals("cover_url" in reel, false, "A cover on a foreign host is left out");
     });
 
     await test.step("a post without a usable cover sends none and is still published", async () => {
@@ -199,12 +270,56 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
           }) as never,
           [REEL_VIDEO],
           REEL_MEDIA_FILES as never,
+          serviceClient(),
         );
 
         const reel = containers.find((body) => body.media_type === "REELS");
         assert(reel, "The Reel container must be created");
         assertEquals("cover_url" in reel, false, `A cover of ${String(cover)} is not sent`);
       }
+    });
+
+    await test.step("a refused cover does not fail the Reel (Page Login)", async () => {
+      containers.length = 0;
+      refuseCoverOnce = true;
+      await postToInstagram(
+        instagramAccount() as never,
+        reelPost({
+          instagram_post_type: ["reel"],
+          instagram_cover_url: COVER,
+          selected_account_ids: [ACCOUNT],
+        }) as never,
+        [REEL_VIDEO],
+        REEL_MEDIA_FILES as never,
+        serviceClient(),
+      );
+
+      const reels = containers.filter((body) => body.media_type === "REELS");
+      assertEquals(reels.length, 2, "The container is asked once more without the cover");
+      assertEquals(reels[0].cover_url, COVER);
+      assertEquals("cover_url" in reels[1], false, "The second attempt carries no cover");
+    });
+
+    await test.step("a refused cover does not fail the Reel (Business Login)", async () => {
+      containers.length = 0;
+      refuseCoverOnce = true;
+      await postToInstagramBusinessLogin(
+        instagramAccount() as never,
+        reelPost({
+          instagram_post_type: ["reel"],
+          instagram_cover_url: COVER,
+          selected_account_ids: [ACCOUNT],
+        }) as never,
+        [REEL_VIDEO],
+        REEL_MEDIA_FILES as never,
+        serviceClient(),
+        POST,
+      );
+
+      const reels = containers.filter((body) => body.media_type === "REELS");
+      assertEquals(reels.length, 2, "The container is asked once more without the cover");
+      assertEquals(reels[0].cover_url, COVER);
+      assertEquals("cover_url" in reels[1], false, "The second attempt carries no cover");
     });
 
     await test.step("the Threads post never carries the cover", async () => {

@@ -25,7 +25,6 @@ import { YouTubeShortsPreview } from "./YouTubeShortsPreview";
 import { FacebookReelsPreview } from "./FacebookReelsPreview";
 import { InstagramCarouselPreview } from "./InstagramCarouselPreview";
 import { InstagramReelsPreview } from "./InstagramReelsPreview";
-import { publishesAsInstagramReel } from "@/features/instagram-reel-cover";
 import { TwitterPostPreview } from "./TwitterPostPreview";
 import { TikTokVideoPreview } from "./TikTokVideoPreview";
 import { LinkedInPostPreview } from "./LinkedInPostPreview";
@@ -60,6 +59,12 @@ interface PlatformSettingsSectionProps {
   onOpenChange: (open: boolean) => void;
   uploadMethod: string;
   files: MediaFile[];
+  /** The worker will publish the post as an Instagram Reel: the first media file is a video. */
+  publishesAsReel: boolean;
+  /** The post is a single video, so it has one picture that can be its cover. */
+  canHaveCover: boolean;
+  /** The composer refuses the submission while a cover is uploading. */
+  onCoverUploadingChange?: (uploading: boolean) => void;
   caption: string;
   setCaption: (caption: string) => void;
   hasVideo: boolean;
@@ -100,6 +105,9 @@ export function PlatformSettingsSection({
   onOpenChange,
   uploadMethod,
   files,
+  publishesAsReel,
+  canHaveCover,
+  onCoverUploadingChange,
   caption,
   setCaption,
   hasVideo,
@@ -232,7 +240,8 @@ export function PlatformSettingsSection({
                   collaborator={platformSettings.instagramCollaborator}
                   setCollaborator={platformSettings.setInstagramCollaborator}
                   hasVideo={hasVideo}
-                  publishesAsReel={publishesAsInstagramReel(files)}
+                  publishesAsReel={publishesAsReel}
+                  canHaveCover={canHaveCover}
                   shareToFeed={platformSettings.instagramShareToFeed}
                   setShareToFeed={platformSettings.setInstagramShareToFeed}
                   coverThumbnailOffset={platformSettings.instagramCoverThumbnailOffset}
@@ -256,6 +265,7 @@ export function PlatformSettingsSection({
                    shareToThreads={selectedPlatforms.includes("threads")}
                    coverUrl={platformSettings.instagramCoverUrl}
                    setCoverUrl={platformSettings.setInstagramCoverUrl}
+                   onCoverUploadingChange={onCoverUploadingChange}
                    onSelectPlace={(place) => {
                      if (!place || !place.id) {
                        platformSettings.setInstagramLocationObject(null);

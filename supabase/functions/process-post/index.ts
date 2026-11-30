@@ -115,7 +115,7 @@ import {
 import { validateRequestBody, validationErrorResponse } from "../_shared/validate.ts";
 import { postWebhook, validateWebhookTarget } from "../_shared/webhookSecurity.ts";
 import { getMissingMediaFileIds, orderPostMediaFiles } from "../_shared/post-media.ts";
-import { publishesAsReel, resolveReelCoverUrl } from "../_shared/instagramReelCover.ts";
+import { mediaKind, publishesAsReel, resolveReelCoverUrl } from "../_shared/instagramReelCover.ts";
 import {
   actionProcessingRefusalMessage,
   claimPostForActionProcessing,
@@ -3302,7 +3302,7 @@ Deno.serve(async (req) => {
             break;
           case "instagram": {
             const primaryIsVideo = mediaFiles.length > 0
-              ? (mediaFiles[0].file_type || (mediaFiles[0].mime_type?.startsWith("video/") ? "video" : "image")) === "video"
+              ? publishesAsReel(mediaKind(mediaFiles[0]))
               : isVideoUrl(mediaUrls[0]);
             const primaryPost = await prepareIndependentStory(post, account.id, primaryIsVideo, async (postId, accountId, userId) => {
               const { data, error } = await supabase.rpc("prepare_instagram_story", {
@@ -3327,7 +3327,7 @@ Deno.serve(async (req) => {
                 else fanoutWriteFailed = true;
               }, observeMetaReply);
             } else {
-              result = await postToInstagram(account, primaryPost, mediaUrls, mediaFiles, timingForAccount, (story) =>
+              result = await postToInstagram(account, primaryPost, mediaUrls, mediaFiles, supabase, timingForAccount, (story) =>
                 recordLiveStory(supabase, { postId: post_id, account, story, onRecorded: (id) => exactPlatformPostIds.push(id) }, stories), retry, async (error) => {
                 const settled = await settlePlatformPost(supabase, {
                   platformPostId: null,
@@ -5712,6 +5712,24 @@ function publishInstagramMedia(
 }
 
 /**
+ * The cover the Reel may carry: ours, public, and fetchable by Meta.
+ *
+ * A cover on a host Postora does not serve media from was never written by
+ * Postora, so it is left out and the Reel is published without it. The cover
+ * never fails the post.
+ */
+async function approvedReelCoverUrl(supabase: SupabaseClient, metadata: unknown): Promise<string | null> {
+  const url = resolveReelCoverUrl(metadata);
+  if (!url) return null;
+  const hosts = await approvedMediaHostSet(supabase);
+  if (!isApprovedMediaUrl(url, hosts)) {
+    console.warn("[process-post] the Reel cover is not on an approved media host; publishing without it");
+    return null;
+  }
+  return url;
+}
+
+/**
  * Post to Instagram (feed posts, Reels, carousels)
  *
  * `observeReply` watches the native publishing requests of this host: the
@@ -5727,6 +5745,7 @@ export async function postToInstagram(
   post: PostData,
   mediaUrls: string[],
   mediaFiles: MediaFile[],
+  supabase: SupabaseClient,
   timing: PublishTiming = NO_DEFERRAL,
   // Writes the story's own row (answering an error, or null) once it is live and the reel is
   // still to come, so a reel that defers or fails does not lose it. See instagramStory.ts.
@@ -5763,7 +5782,7 @@ export async function postToInstagram(
   // The Reel's own cover. Only the Reel container carries it: the Story container
   // and a Threads post publish the video as it is. A missing or unusable cover is
   // not a failure — the Reel is published without it.
-  const reelCoverUrl = resolveReelCoverUrl(metadata);
+  const reelCoverUrl = await approvedReelCoverUrl(supabase, metadata);
   const warnings: string[] = [];
 
   // ── Location Debug Mode ────────────────────────────────────────────────
@@ -6113,7 +6132,7 @@ export async function postToInstagram(
   let mediaType = "IMAGE";
   if (mediaFiles && mediaFiles.length > 0) {
     // The first media file decides, the same way the browser asks it.
-    if (publishesAsReel(mediaFiles[0])) mediaType = "VIDEO";
+    if (publishesAsReel(mediaKind(mediaFiles[0]))) mediaType = "VIDEO";
   } else if (isVideoUrl(mediaUrls[0])) {
     mediaType = "VIDEO";
   }
@@ -6354,6 +6373,21 @@ export async function postToInstagram(
           reelsBody,
         );
         console.log("Instagram REELS retry response:", metaReplyDiagnostic(createData));
+      }
+
+      // A rejected cover must not fail the Reel. Meta refuses the whole
+      // container when it cannot use the image, so the container is asked once
+      // more without it. Only the container is asked again: a publish that went
+      // unanswered is never retried here.
+      if (createData.error && reelCoverUrl) {
+        console.warn("The Reel cover was refused by Instagram, retrying without it:", metaFailureSummary(createData.error, accessToken));
+        delete reelsBody.cover_url;
+        warnings.push("The Reel cover image was refused by Instagram, so the Reel was published without it.");
+        createData = await igMediaCreateWithLocationRetry(
+          `https://graph.facebook.com/v18.0/${igUserId}/media`,
+          reelsBody,
+        );
+        console.log("Instagram REELS retry without cover response:", metaReplyDiagnostic(createData));
       }
 
       if (createData.error) throw new Error(metaFailureSummary(createData.error, accessToken));
@@ -6761,8 +6795,11 @@ function publishBusinessLoginMedia(
  * Uses graph.instagram.com endpoints instead of graph.facebook.com
  * Uses account.access_token directly (no page_access_token needed)
  * @updated 2026-04-09 - force redeploy
+ *
+ * Exported for the publisher's own suite: the suite drives this path to prove
+ * that a Reel it cannot publish with a cover is still published without one.
  */
-async function postToInstagramBusinessLogin(
+export async function postToInstagramBusinessLogin(
   account: SocialAccount,
   post: PostData,
   mediaUrls: string[],
@@ -6796,7 +6833,7 @@ async function postToInstagramBusinessLogin(
   // The Reel's own cover. Only the Reel container carries it: the Story container
   // and a Threads post publish the video as it is. A missing or unusable cover is
   // not a failure — the Reel is published without it.
-  const reelCoverUrl = resolveReelCoverUrl(metadata);
+  const reelCoverUrl = await approvedReelCoverUrl(supabase, metadata);
   const warnings: string[] = [];
   const subResults: NonNullable<PlatformPostResult["subResults"]> = [];
 
@@ -6868,7 +6905,7 @@ async function postToInstagramBusinessLogin(
   let mediaType = "IMAGE";
   if (mediaFiles && mediaFiles.length > 0) {
     // The first media file decides, the same way the browser asks it.
-    if (publishesAsReel(mediaFiles[0])) mediaType = "VIDEO";
+    if (publishesAsReel(mediaKind(mediaFiles[0]))) mediaType = "VIDEO";
   } else if (isVideoUrl(mediaUrls[0])) {
     mediaType = "VIDEO";
   }
@@ -7254,6 +7291,18 @@ async function postToInstagramBusinessLogin(
         const skipped = (reelsBody.collaborators as string[])[0];
         delete reelsBody.collaborators;
         warnings.push(`Collaborator @${skipped} skipped — must be a Business or Creator account.`);
+        createData = await blMediaCreateWithLocationRetry(
+          `https://graph.instagram.com/v22.0/${igUserId}/media`,
+          reelsBody,
+        );
+      }
+
+      // A rejected cover must not fail the Reel: the container is asked once
+      // more without it. Only the container is asked again.
+      if (createData.error && reelCoverUrl) {
+        console.warn("The Reel cover was refused by Instagram, retrying without it:", metaFailureSummary(createData.error, accessToken));
+        delete reelsBody.cover_url;
+        warnings.push("The Reel cover image was refused by Instagram, so the Reel was published without it.");
         createData = await blMediaCreateWithLocationRetry(
           `https://graph.instagram.com/v22.0/${igUserId}/media`,
           reelsBody,

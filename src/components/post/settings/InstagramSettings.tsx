@@ -48,6 +48,8 @@ interface InstagramSettingsProps {
   hasVideo: boolean;
   /** The worker will publish this post as a Reel: the first media file is a video. */
   publishesAsReel?: boolean;
+  /** The post is a single video, so it has one picture that can be its cover. */
+  canHaveCover?: boolean;
   shareToFeed?: boolean;
   setShareToFeed?: (v: boolean) => void;
   coverThumbnailOffset?: number;
@@ -73,6 +75,8 @@ interface InstagramSettingsProps {
   /** The public URL of the chosen Reel cover, empty when there is none. */
   coverUrl?: string;
   setCoverUrl?: (v: string) => void;
+  /** The composer refuses the submission while a cover is uploading. */
+  onCoverUploadingChange?: (uploading: boolean) => void;
   onSelectPlace?: (place: any) => void;
 }
 
@@ -87,6 +91,7 @@ export function InstagramSettings({
   setCollaborator,
   hasVideo,
   publishesAsReel = false,
+  canHaveCover = false,
   shareToFeed = true,
   setShareToFeed,
   coverThumbnailOffset = 0,
@@ -110,6 +115,7 @@ export function InstagramSettings({
   shareToThreads = false,
   coverUrl = "",
   setCoverUrl,
+  onCoverUploadingChange,
   onSelectPlace,
 }: InstagramSettingsProps) {
   const hasStoryOnly = isStoryOnlyInstagramPost(postTypes);
@@ -283,10 +289,13 @@ export function InstagramSettings({
           )}
 
           {/* Cover image — the Reel's own cover, sent with the Reel container only. */}
-          <InstagramReelCoverField
-            coverUrl={coverUrl}
-            onCoverUrlChange={(url) => setCoverUrl?.(url)}
-          />
+          {canHaveCover && (
+            <InstagramReelCoverField
+              coverUrl={coverUrl}
+              onCoverUrlChange={(url) => setCoverUrl?.(url)}
+              onUploadingChange={onCoverUploadingChange}
+            />
+          )}
 
           {coverUrl && (shareToStory || shareToThreads || hasStory) && (
             <p className="text-xs text-muted-foreground flex items-start gap-1">
