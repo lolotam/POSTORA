@@ -166,7 +166,7 @@ for (const [data, error, expected] of [
   });
 }
 
-function fixture(options: { existing?: boolean; active?: boolean; resolved?: boolean; failTable?: string; mode?: string; leaseHeld?: boolean; noWorkspace?: boolean; metadata?: Record<string, unknown> } = {}) {
+function fixture(options: { existing?: boolean; active?: boolean; resolved?: boolean; failTable?: string; mode?: string; leaseHeld?: boolean; noWorkspace?: boolean; metadata?: Record<string, unknown>; claimHeld?: boolean; accountGone?: boolean } = {}) {
   const calls: Array<{ url: URL; method: string; body: Record<string, unknown> }> = [];
   // Advances per read, standing in for Postgres bumping updated_at on write.
   let accountReads = 0;
@@ -182,6 +182,17 @@ function fixture(options: { existing?: boolean; active?: boolean; resolved?: boo
       if (options.failTable === table) return Promise.resolve(Response.json({ code: "57014", message: "private failure" }, { status: 500 }));
       if (table === "activate_evolution_qr_account") return Promise.resolve(Response.json("15550001111"));
       if (table === "claim_whatsapp_history_sync") return Promise.resolve(Response.json(!options.leaseHeld));
+      // The WhatsApp account operation claim.
+      if (table === "acquire_whatsapp_account_operation_claim") {
+        if (options.accountGone) {
+          return Promise.resolve(Response.json({ ok: false, reason: "account_not_found" }));
+        }
+        return Promise.resolve(Response.json(options.claimHeld
+          ? { ok: false, reason: "claim_held", operation: "delete", expires_at: "2026-11-30T00:03:00.000Z" }
+          : { ok: true, claim_token: "claim-token-1", expires_at: "2026-11-30T00:03:00.000Z" }));
+      }
+      if (table === "release_whatsapp_account_operation_claim") return Promise.resolve(Response.json(true));
+      if (table === "save_whatsapp_pairing_with_claim") return Promise.resolve(Response.json({ ok: true }));
       if (table === "clear_whatsapp_number_mismatch") {
         if (metadata && typeof metadata === "object") {
           const copy = { ...metadata };
@@ -275,16 +286,24 @@ function provider(state = "connecting") {
     connectionState: (input: string) => { calls.push({ method: "state", input }); return Promise.resolve({ instance: { state } }); },
     fetchInstance: (input: string) => { calls.push({ method: "identity", input }); return Promise.resolve({ ownerJid: "15550001111@s.whatsapp.net", profileName: "Provider Name" }); },
     logout: (input: string) => { calls.push({ method: "logout", input }); return Promise.resolve({}); },
+    deleteInstance: (input: string) => { calls.push({ method: "deleteInstance", input }); return Promise.resolve({}); },
   };
   return { api, calls };
 }
+
+const rpcCalls = (db: { calls: Array<{ url: URL; method: string; body: Record<string, unknown> }> }, name: string) =>
+  db.calls.filter((call) => call.url.pathname.endsWith(`/rpc/${name}`));
+
+/** The writes to the pairing table, which the claim RPCs are not. */
+const pairingRowWrites = (db: { calls: Array<{ url: URL; method: string }> }) =>
+  db.calls.filter((call) => call.url.pathname.endsWith("/whatsapp_evolution_instances") && call.method === "POST");
 
 Deno.test("pairing provisions the bridge instance, credential and webhook and persists the QR", async () => {
   const db = fixture();
   const remote = provider();
   const response = await startPairing({ ...CTX, admin: db.admin }, ID, { api: remote.api, webhookBaseUrl: "https://api.example/" });
   assertEquals(response, { account_id: ID, qr: { code: "qr-image", expires_at: null }, state: "connecting" });
-  const instance = db.calls.find((call) => call.method === "POST")!.body;
+  const instance = db.calls.find((call) => call.method === "POST" && call.url.pathname.endsWith("/whatsapp_evolution_instances"))!.body;
   assertEquals(instance.instance_name, `postora_${ID}`);
   assert(/^[A-Za-z0-9_-]{43}$/.test(String(instance.jwt_key)));
   assertEquals(remote.calls, [
@@ -293,7 +312,16 @@ Deno.test("pairing provisions the bridge instance, credential and webhook and pe
       events: ["MESSAGES_UPSERT", "MESSAGES_UPDATE", "CONNECTION_UPDATE", "QRCODE_UPDATED"],
     } } }, { method: "connect", input: `postora_${ID}` },
   ]);
-  assertEquals(db.calls.at(-1)!.body, { last_qr: "qr-image", last_connection_state: "connecting" });
+  // The QR is written through the fenced pairing save, on the claim the
+  // pairing holds.
+  const save = rpcCalls(db, "save_whatsapp_pairing_with_claim");
+  assertEquals(save.length, 1);
+  assertEquals(save[0].body, {
+    p_account_id: ID,
+    p_claim_token: "claim-token-1",
+    p_qr: "qr-image",
+    p_state: "connecting",
+  });
   assertEquals(db.calls[0].url.searchParams.get("workspace_id"), "eq.ws-1");
   assert(!JSON.stringify(response).includes(String(instance.jwt_key)));
 });
@@ -303,7 +331,7 @@ Deno.test("pairing refresh keeps an existing instance and its webhook key", asyn
   const remote = provider();
   await startPairing({ ...CTX, admin: db.admin }, ID, { api: remote.api });
   assertEquals(remote.calls.map((call) => call.method), ["connect"]);
-  assert(!db.calls.some((call) => call.method === "POST"));
+  assertEquals(pairingRowWrites(db).length, 0);
 });
 
 Deno.test("a 429 from createInstance removes the reservation and the next attempt creates again", async () => {
@@ -314,14 +342,14 @@ Deno.test("a 429 from createInstance removes the reservation and the next attemp
     ? Promise.reject(new EvolutionApiError("private rejection", 429, {})) : Promise.resolve({});
   const deps = { api: remote.api, webhookBaseUrl: "https://api.example" };
   await assertRejects(() => startPairing({ ...CTX, admin: db.admin }, ID, deps), WhatsAppOpError);
-  assertEquals(db.calls.filter((call) => call.method === "POST").length, 1);
+  assertEquals(pairingRowWrites(db).length, 1);
   const deletions = db.calls.filter((call) => call.method === "DELETE");
   assertEquals(deletions.length, 1);
   assertEquals(deletions[0].url.searchParams.get("social_account_id"), `eq.${ID}`);
   assertEquals(deletions[0].url.searchParams.get("instance_name"), `eq.postora_${ID}`);
   await startPairing({ ...CTX, admin: db.admin }, ID, deps);
   assertEquals(creates, 2);
-  assertEquals(db.calls.filter((call) => call.method === "POST").length, 2);
+  assertEquals(pairingRowWrites(db).length, 2);
 });
 
 Deno.test("connect 404 on a known instance recreates and retries once", async () => {
@@ -339,7 +367,7 @@ Deno.test("connect 404 on a known instance recreates and retries once", async ()
       events: ["MESSAGES_UPSERT", "MESSAGES_UPDATE", "CONNECTION_UPDATE", "QRCODE_UPDATED"],
     },
   } }]);
-  assertEquals(db.calls.some((call) => call.method === "POST"), false);
+  assertEquals(db.calls.some((call) => call.method === "POST" && call.url.pathname.endsWith("/whatsapp_evolution_instances")), false);
 });
 
 Deno.test("a definite rejection is not a 5xx", async () => {
@@ -487,3 +515,195 @@ for (const [error, indeterminate] of [[new Error("lost response"), true], [new E
     assertEquals(caught.indeterminate, indeterminate);
   });
 }
+
+// ---- The operation claim -------------------------------------------------
+
+Deno.test("a pairing that loses the account claim is refused with account_operation_in_progress, not indeterminate", async () => {
+  const db = fixture({ claimHeld: true });
+  const remote = provider();
+
+  const caught = await assertRejects(
+    () => startPairing({ ...CTX, admin: db.admin }, ID, { api: remote.api, webhookBaseUrl: "https://api.example" }),
+    WhatsAppOpError,
+  );
+  assertEquals(caught.code, "account_operation_in_progress");
+  assertEquals(caught.status, 409);
+  assertEquals(caught.indeterminate, false);
+  // Zero provider calls and no pairing row inserted.
+  assertEquals(remote.calls, []);
+  assertEquals(pairingRowWrites(db).length, 0);
+});
+
+Deno.test("the pairing claim is scoped to the workspace and taken before the pairing row is read", async () => {
+  const db = fixture();
+  const remote = provider();
+  await startPairing({ ...CTX, admin: db.admin }, ID, { api: remote.api, webhookBaseUrl: "https://api.example" });
+
+  const acquire = rpcCalls(db, "acquire_whatsapp_account_operation_claim");
+  assertEquals(acquire.length, 1);
+  assertEquals(acquire[0].body, {
+    p_account_id: ID,
+    p_operation: "pairing",
+    p_holder_source: "partner-api",
+    p_ttl_seconds: 180,
+    p_user_id: null,
+    p_workspace_id: CTX.workspaceId,
+    p_holder_user_id: null,
+  });
+});
+
+Deno.test("a pairing that fails on the provider releases the claim", async () => {
+  for (const error of [new EvolutionApiError("refused", 400, {}), new EvolutionApiError("failed", 503, {})]) {
+    const db = fixture({ existing: true });
+    const remote = provider();
+    remote.api.connect = () => Promise.reject(error);
+    await assertRejects(
+      () => startPairing({ ...CTX, admin: db.admin }, ID, { api: remote.api, webhookBaseUrl: "https://api.example" }),
+      WhatsAppOpError,
+    );
+    assertEquals(rpcCalls(db, "release_whatsapp_account_operation_claim").length, 1);
+  }
+});
+
+Deno.test("a pairing whose fenced save consumed the claim is never released", async () => {
+  const db = fixture();
+  const remote = provider();
+  await startPairing({ ...CTX, admin: db.admin }, ID, { api: remote.api, webhookBaseUrl: "https://api.example" });
+  assertEquals(rpcCalls(db, "save_whatsapp_pairing_with_claim").length, 1);
+  assertEquals(rpcCalls(db, "release_whatsapp_account_operation_claim").length, 0);
+});
+
+Deno.test("the pairing poll skips the activation when it loses the account claim", async () => {
+  const db = fixture({ existing: true, claimHeld: true });
+  const remote = provider("open");
+
+  const response = await pairingStatus({ ...CTX, admin: db.admin }, ID, { api: remote.api });
+
+  assertEquals(response, { account_id: ID, state: "connecting", phone_number: null });
+  // No activation and no stored state.
+  assertEquals(rpcCalls(db, "activate_evolution_qr_account").length, 0);
+  assertEquals(db.calls.filter((call) => call.method === "PATCH").length, 0);
+});
+
+Deno.test("the pairing poll holds the claim for the activation and releases it", async () => {
+  const db = fixture({ existing: true });
+  const remote = provider("open");
+  await pairingStatus({ ...CTX, admin: db.admin }, ID, { api: remote.api });
+  const acquire = rpcCalls(db, "acquire_whatsapp_account_operation_claim");
+  assertEquals(acquire.length, 1);
+  assertEquals(acquire[0].body.p_ttl_seconds, 60);
+  assertEquals(acquire[0].body.p_holder_source, "partner-api");
+  assertEquals(rpcCalls(db, "release_whatsapp_account_operation_claim").length, 1);
+});
+
+Deno.test("the session end takes no claim", async () => {
+  const db = fixture({ existing: true, active: true, resolved: true });
+  await endSession({ ...CTX, admin: db.admin }, ID, { evolution: {
+    logout: () => Promise.resolve({}),
+    deleteInstance: () => Promise.resolve({}),
+  } });
+  assertEquals(rpcCalls(db, "acquire_whatsapp_account_operation_claim").length, 0);
+  assertEquals(rpcCalls(db, "release_whatsapp_account_operation_claim").length, 0);
+});
+
+Deno.test("the refused pairing writes the operator's row and never a token", async () => {
+  const db = fixture({ claimHeld: true });
+  const remote = provider();
+
+  await assertRejects(
+    () => startPairing({ ...CTX, admin: db.admin }, ID, { api: remote.api, webhookBaseUrl: "https://api.example" }),
+    WhatsAppOpError,
+  );
+
+  const logs = db.calls.filter((call) => call.method === "POST" && call.url.pathname.endsWith("/system_logs"));
+  assertEquals(logs.length, 1);
+  assertEquals(logs[0].body.metadata, {
+    event: "whatsapp_account_operation_refused",
+    account_id: ID,
+    operation: "pairing",
+    reason: "claim_held",
+    held_operation: "delete",
+  });
+  // No user identity and no token ever reach the row.
+  assertEquals(logs[0].body.user_id, null);
+  assertEquals(JSON.stringify(logs[0].body).includes("token"), false);
+});
+
+Deno.test("a pairing whose claim window closed before the provider call is refused with account_operation_in_progress", async () => {
+  // The clock reads zero when the claim is taken, so the window is the usual 150
+  // seconds, and it is past the window by the time the provider would be called.
+  let clockCalls = 0;
+  const now = () => (clockCalls++ === 0 ? 0 : 200_000);
+  const db = fixture();
+  const remote = provider();
+
+  const caught = await assertRejects(
+    () =>
+      startPairing({ ...CTX, admin: db.admin }, ID, {
+        api: remote.api,
+        webhookBaseUrl: "https://api.example",
+        now,
+      }),
+    WhatsAppOpError,
+  );
+
+  assertEquals(caught.code, "account_operation_in_progress");
+  assertEquals(caught.status, 409);
+  // No provider call started after the window closed.
+  assertEquals(remote.calls, []);
+});
+
+Deno.test("the pairing poll answers 404 when the account is gone, not still connecting", async () => {
+  const db = fixture({ existing: true, claimHeld: true, accountGone: true });
+  const remote = provider("open");
+
+  const caught = await assertRejects(
+    () => pairingStatus({ ...CTX, admin: db.admin }, ID, { api: remote.api }),
+    WhatsAppOpError,
+  );
+
+  assertEquals(caught.code, "resource_not_found");
+  assertEquals(caught.status, 404);
+});
+
+Deno.test("a pairing whose 404 recovery runs past the claim window is refused with account_operation_in_progress", async () => {
+  // The clock reads zero when the claim is taken, is inside the window for the
+  // first connect, and is past it when the recovery would run.
+  const values = [0, 1, 200_000];
+  let clockCalls = 0;
+  const now = () => values[Math.min(clockCalls++, values.length - 1)];
+  const db = fixture({ existing: true });
+  const remote = provider();
+  remote.api.connect = () => Promise.reject(new EvolutionApiError("missing", 404, {}));
+
+  const caught = await assertRejects(
+    () =>
+      startPairing({ ...CTX, admin: db.admin }, ID, {
+        api: remote.api,
+        webhookBaseUrl: "https://api.example",
+        now,
+      }),
+    WhatsAppOpError,
+  );
+
+  assertEquals(caught.code, "account_operation_in_progress");
+  assertEquals(caught.status, 409);
+  // The recreate never started.
+  assertEquals(remote.calls.filter((call) => call.method === "create").length, 0);
+});
+
+Deno.test("the durable mismatch flag is cleared before the fenced save releases the claim", async () => {
+  const db = fixture({ existing: true, resolved: true, metadata: { number_mismatch: true } });
+  const remote = provider("connecting");
+
+  await startPairing({ ...CTX, admin: db.admin }, ID, { api: remote.api });
+
+  const calls = db.calls.map((call) => call.url.pathname);
+  const clearIndex = calls.findIndex((path) => path.endsWith("/rpc/clear_whatsapp_number_mismatch"));
+  const saveIndex = calls.findIndex((path) => path.endsWith("/rpc/save_whatsapp_pairing_with_claim"));
+  assertEquals(clearIndex !== -1, true);
+  assertEquals(saveIndex !== -1, true);
+  // The clear runs under the claim: the fenced save releases it in the same
+  // transaction, so a clear after it would write without the claim.
+  assertEquals(clearIndex < saveIndex, true);
+});

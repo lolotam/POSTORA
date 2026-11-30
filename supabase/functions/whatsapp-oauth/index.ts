@@ -1,8 +1,14 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { handleRestrictedCorsOptions, restrictedJsonResponse, restrictedErrorResponse } from "../_shared/cors.ts";
 import { createEvolutionApi } from "../_shared/evolutionApi.ts";
-import { disconnectWhatsAppAccount, reconnectWhatsAppAccount, type WhatsAppDisconnectAdmin } from "../_shared/whatsappDisconnect.ts";
+import {
+  disconnectWhatsAppAccount,
+  reconnectWhatsAppAccount,
+  WhatsAppReconnectRefusal,
+  type WhatsAppDisconnectAdmin,
+} from "../_shared/whatsappDisconnect.ts";
 import { logToDatabase } from "../_shared/logging.ts";
+import { logTheAccountOperationRefusal } from "../_shared/whatsappOperationRefusalLog.ts";
 import { deleteDisconnectedWhatsAppAccount, type WhatsAppDeleteAdmin } from "../_shared/whatsappDeleteDisconnected.ts";
 import { requireWhatsAppWorkspaceAccess, roleAtLeast, WhatsAppAccessError, type WhatsAppWorkspaceAccessClient, type WorkspaceRole } from "../_shared/whatsappWorkspaceAccess.ts";
 
@@ -181,18 +187,37 @@ Deno.serve(async (req) => {
       }
 
       const reconnectMeta = (account.accountMetadata || {}) as Record<string, unknown>;
-      const teardown = await reconnectWhatsAppAccount(
-        {
-          accountId: account.accountId,
-          workspaceId: account.workspaceId,
-          connectionMode: account.connectionMode,
-          wabaId: typeof reconnectMeta.waba_id === "string" ? reconnectMeta.waba_id : null,
-          accessToken: account.accessToken || null,
-        },
-        { admin: admin as unknown as WhatsAppDisconnectAdmin, fetcher: fetch },
-      );
+      try {
+        const teardown = await reconnectWhatsAppAccount(
+          {
+            accountId: account.accountId,
+            workspaceId: account.workspaceId,
+            connectionMode: account.connectionMode,
+            wabaId: typeof reconnectMeta.waba_id === "string" ? reconnectMeta.waba_id : null,
+            accessToken: account.accessToken || null,
+          },
+          { admin: admin as unknown as WhatsAppDisconnectAdmin, fetcher: fetch },
+        );
 
-      return restrictedJsonResponse(req, { success: true, teardown });
+        return restrictedJsonResponse(req, { success: true, teardown });
+      } catch (error) {
+        // A refusal with a stable code: another operation holds the account, or
+        // the account is gone. The user retries, so it is not a 500.
+        if (error instanceof WhatsAppReconnectRefusal) {
+          // The refusal is recorded like a deletion: the account id, the
+          // operation, the reason and what the live holder owns. No token and
+          // no user identity ever reach the row.
+          await logTheAccountOperationRefusal(admin, "whatsapp-oauth", {
+            accountId: account.accountId,
+            operation: "meta_reconnect",
+            reason: error.refusal?.reason ?? error.code,
+            heldOperation: error.refusal?.heldOperation ?? null,
+            actorId: userId,
+          });
+          return restrictedJsonResponse(req, { error: error.message, code: error.code }, error.status);
+        }
+        throw error;
+      }
     }
 
     // ============ DELETE_DISCONNECTED (permanent) ============
@@ -237,17 +262,29 @@ Deno.serve(async (req) => {
         // the refusal that needs an operator is persisted, so a stream of unknown ids
         // cannot fill the table. user_id stays out of the entry on purpose: logToDatabase
         // would enrich it with the caller's email, name and plan, and the ids are enough.
-        if (result.body.code === "remote_logout_unconfirmed") {
+        if (result.body.code === "remote_logout_unconfirmed" ||
+          result.body.code === "instance_removal_failed" ||
+          result.body.code === "account_operation_in_progress") {
           await logToDatabase(admin, {
             level: "warn",
             category: "edge",
             source: "whatsapp-oauth",
-            message: "WhatsApp account delete refused: remote logout not confirmed",
+            message: result.body.code === "remote_logout_unconfirmed"
+              ? "WhatsApp account delete refused: remote logout not confirmed"
+              : result.body.code === "instance_removal_failed"
+              ? "WhatsApp account delete refused: the Evolution instance could not be removed"
+              : "WhatsApp account delete refused: another operation is in progress on this number",
             metadata: {
               event: "whatsapp_account_delete_refused",
               actor_id: userId,
               account_id: body.social_account_id,
               code: result.body.code,
+              operation: "delete",
+              // The reason and the operation the other holder owns, so an
+              // operator can tell a live claim from a lost one. Never a token.
+              ...(result.refusal
+                ? { refusal_reason: result.refusal.reason, held_operation: result.refusal.heldOperation }
+                : {}),
             },
           });
         }
@@ -320,7 +357,7 @@ Deno.serve(async (req) => {
 
     const { data: existingAccount, error: existingAccountError } = await admin
       .from("social_accounts")
-      .select("id, workspace_id, account_metadata")
+      .select("id, workspace_id, account_metadata, connection_mode")
       .eq("platform", "whatsapp")
       .eq("platform_user_id", phone_number_id)
       .maybeSingle();
@@ -335,6 +372,16 @@ Deno.serve(async (req) => {
         throw new WhatsAppAccessError(
           "An existing WhatsApp account cannot be moved between workspaces during reconnect", 403,
         );
+      }
+      // A Direct QR row carries a phone session on the owner's device. Converting
+      // it to a Meta row in place would leave the Evolution pairing row behind
+      // and the session unmanageable, so the conversion is refused BEFORE the
+      // token is exchanged: nothing at Meta happens for a refused signup.
+      if (existingAccount.connection_mode === "evolution_qr") {
+        return restrictedJsonResponse(req, {
+          error: "This WhatsApp number is connected in Direct QR mode; disconnect it before connecting it through Meta",
+          code: "direct_qr_connection_conflict",
+        }, 409);
       }
       targetWorkspaceId = existingAccess.workspaceId;
     } else {
@@ -469,7 +516,12 @@ Deno.serve(async (req) => {
       const scopedUpdate = existingAccount.workspace_id
         ? updateBuilder.eq("workspace_id", existingAccount.workspace_id)
         : updateBuilder.is("workspace_id", null);
-      const { error: saveError } = await scopedUpdate.select("id").single();
+      // The mode read at the match is pinned, so a row that changed under this
+      // request matches nothing and is never overwritten with a Meta mode.
+      const modePinned = existingAccount.connection_mode === null
+        ? scopedUpdate.is("connection_mode", null)
+        : scopedUpdate.eq("connection_mode", existingAccount.connection_mode);
+      const { error: saveError } = await modePinned.select("id").single();
       if (saveError) {
         console.error("[whatsapp-oauth] Account update failed:", { code: saveError.code ?? "unknown" });
         return restrictedErrorResponse(req, "Failed to save WhatsApp account", 500);

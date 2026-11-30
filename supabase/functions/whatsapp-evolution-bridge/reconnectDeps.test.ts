@@ -1,5 +1,6 @@
 import { assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { buildReconnectDeps } from "./reconnectDeps.ts";
+import type { ReconnectDeps } from "./reconnect.ts";
 
 interface RpcCall {
   name: string;
@@ -120,60 +121,32 @@ Deno.test("buildReconnectDeps: findInstance throws when get_owned_evolution_inst
   );
 });
 
-Deno.test("buildReconnectDeps: saveQr makes exactly one admin.rpc('save_owned_evolution_qr') with user scope and no .from('whatsapp_evolution_instances')", async () => {
+Deno.test("buildReconnectDeps: the QR is written through the fenced save, never through a direct instance update", async () => {
+  // The owner-scoped save RPC is gone: the QR is written by the fenced pairing
+  // save, on the claim the reconnect holds.
   const { admin, rpcCalls, fromCalls } = createMockAdmin({
-    rpcResult: { data: true, error: null },
-  });
-  const ctx = { userId: "user-123", webhookBaseUrl: "https://api.postora.cloud" };
-  const fakeApi = {} as any;
-  const deps = buildReconnectDeps(admin, ctx, fakeApi);
-
-  await deps.saveQr("acc-1", "qr-base64", "connecting");
-
-  assertEquals(rpcCalls.length, 1);
-  assertEquals(rpcCalls[0], {
-    name: "save_owned_evolution_qr",
-    args: {
-      p_account_id: "acc-1",
-      p_user_id: "user-123",
-      p_qr: "qr-base64",
-      p_state: "connecting",
+    rpcHandler: (name: string) => {
+      if (name === "acquire_whatsapp_account_operation_claim") {
+        return {
+          data: { ok: true, claim_token: "claim-token-1", expires_at: "2026-11-30T00:03:00.000Z" },
+          error: null,
+        };
+      }
+      if (name === "save_whatsapp_pairing_with_claim") return { data: { ok: true }, error: null };
+      return { data: null, error: null };
     },
   });
+  const ctx = { userId: "user-123", webhookBaseUrl: "https://api.postora.cloud" };
+  const fakeApi = {} as any;
+  const deps = buildReconnectDeps(admin, ctx, fakeApi);
+
+  const acquired = await deps.claim.acquire({ accountId: "acc-1", operation: "pairing", ttlSeconds: 180 });
+  if (!acquired.ok) throw new Error("expected the claim to be acquired");
+  await deps.claim.savePairing(acquired.handle, "qr-base64", "connecting");
+
+  assertEquals(rpcCalls.some((call) => call.name === "save_owned_evolution_qr"), false);
   const instanceFromCalls = fromCalls.filter((c) => c.table === "whatsapp_evolution_instances");
   assertEquals(instanceFromCalls.length, 0, "Must not update whatsapp_evolution_instances directly");
-});
-
-Deno.test("buildReconnectDeps: saveQr throws 'instance not found for owner' when save_owned_evolution_qr returns false", async () => {
-  const { admin, rpcCalls } = createMockAdmin({
-    rpcResult: { data: false, error: null },
-  });
-  const ctx = { userId: "user-123", webhookBaseUrl: "https://api.postora.cloud" };
-  const fakeApi = {} as any;
-  const deps = buildReconnectDeps(admin, ctx, fakeApi);
-
-  await assertRejects(
-    () => deps.saveQr("acc-alien", "qr-code", "connecting"),
-    Error,
-    "instance not found for owner",
-  );
-  assertEquals(rpcCalls.length, 1);
-});
-
-Deno.test("buildReconnectDeps: saveQr throws when save_owned_evolution_qr returns an rpc error", async () => {
-  const dbError = new Error("save_owned_evolution_qr rpc failure");
-  const { admin } = createMockAdmin({
-    rpcResult: { data: null, error: dbError },
-  });
-  const ctx = { userId: "user-123", webhookBaseUrl: "https://api.postora.cloud" };
-  const fakeApi = {} as any;
-  const deps = buildReconnectDeps(admin, ctx, fakeApi);
-
-  await assertRejects(
-    () => deps.saveQr("acc-1", "qr-code", "connecting"),
-    Error,
-    "save_owned_evolution_qr rpc failure",
-  );
 });
 
 Deno.test("buildReconnectDeps: clearMismatch uses clear_whatsapp_number_mismatch with p_user_id ctx.userId", async () => {
@@ -229,4 +202,71 @@ Deno.test("buildReconnectDeps: logRefusal inserts the system_logs row", async ()
     user_id: "user-123",
     metadata: { account_id: "acc-1", reason: "not_reconnectable" },
   });
+});
+
+// ---- The operation claim -------------------------------------------------
+
+Deno.test("buildReconnectDeps: the claim calls the three claim RPCs with the caller's user id as scope and the source name", async () => {
+  const { admin, rpcCalls } = createMockAdmin({
+    rpcHandler: (name: string) => {
+      if (name === "acquire_whatsapp_account_operation_claim") {
+        return {
+          data: { ok: true, claim_token: "claim-token-1", expires_at: "2026-11-30T00:03:00.000Z" },
+          error: null,
+        };
+      }
+      if (name === "save_whatsapp_pairing_with_claim") return { data: { ok: true }, error: null };
+      if (name === "release_whatsapp_account_operation_claim") return { data: true, error: null };
+      return { data: null, error: null };
+    },
+  });
+  const ctx = { userId: "user-123", webhookBaseUrl: "https://api.postora.cloud" };
+  const deps = buildReconnectDeps(admin, ctx, {} as unknown as ReconnectDeps["api"]);
+
+  const acquired = await deps.claim.acquire({
+    accountId: "acc-1",
+    operation: "pairing",
+    ttlSeconds: 180,
+  });
+  assertEquals(acquired.ok, true);
+  if (!acquired.ok) return;
+
+  const saved = await deps.claim.savePairing(acquired.handle, "qr-base64", "connecting");
+  assertEquals(saved, { ok: true });
+
+  // A second claim is released, because the fenced save consumed the first one.
+  const second = await deps.claim.acquire({
+    accountId: "acc-1",
+    operation: "pairing",
+    ttlSeconds: 180,
+  });
+  if (!second.ok) throw new Error("expected the second claim to be acquired");
+  await deps.claim.release(second.handle);
+
+  const names = rpcCalls.map((call) => call.name);
+  assertEquals(names.includes("acquire_whatsapp_account_operation_claim"), true);
+  assertEquals(names.includes("save_whatsapp_pairing_with_claim"), true);
+  assertEquals(names.includes("release_whatsapp_account_operation_claim"), true);
+
+  const acquire = rpcCalls.find((call) => call.name === "acquire_whatsapp_account_operation_claim");
+  assertEquals(acquire?.args, {
+    p_account_id: "acc-1",
+    p_operation: "pairing",
+    p_holder_source: "whatsapp-evolution-bridge",
+    p_ttl_seconds: 180,
+    p_user_id: "user-123",
+    p_workspace_id: null,
+    p_holder_user_id: "user-123",
+  });
+
+  const save = rpcCalls.find((call) => call.name === "save_whatsapp_pairing_with_claim");
+  assertEquals(save?.args, {
+    p_account_id: "acc-1",
+    p_claim_token: "claim-token-1",
+    p_qr: "qr-base64",
+    p_state: "connecting",
+  });
+
+  const release = rpcCalls.find((call) => call.name === "release_whatsapp_account_operation_claim");
+  assertEquals(release?.args, { p_account_id: "acc-1", p_claim_token: "claim-token-1" });
 });

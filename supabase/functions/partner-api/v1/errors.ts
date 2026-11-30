@@ -215,6 +215,15 @@ export const V1_ERROR_POLICY = {
     status: 409, retryable: true,
     message: "History sync is already running; poll history-sync for progress",
   },
+  // Another operation holds the number: a pairing, a reconnect or a delete of
+  // the same WhatsApp account. Like the sync lease above, a domain claim that
+  // no partner key can see -- and the partner's correct move is to retry with
+  // a NEW Idempotency-Key once the other operation is done. The same key
+  // replays this refusal.
+  account_operation_in_progress: {
+    status: 409, retryable: true,
+    message: "Another operation is in progress on this number; retry shortly",
+  },
   template_not_approved: {
     status: 422, retryable: false,
     message: "Template rejected by Meta",

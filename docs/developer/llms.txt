@@ -49,7 +49,7 @@ Read these before the reference. Each one is a mistake an implementation makes w
 - [Changelog](changelog.md)
 - [OAuth](oauth.md)
 - [Contacts](contacts.md)
-- [Analytics](analytics.md)
+- [Analytics tools](analytics.md)
 - [AI](ai.md)
 
 ## Machine-readable

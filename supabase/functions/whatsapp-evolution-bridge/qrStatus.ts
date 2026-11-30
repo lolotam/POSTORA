@@ -3,8 +3,18 @@
 // call, a just-detected one never reaches the history import, and only a genuinely
 // open session starts one.
 import { extractQr, extractState } from "./qr.ts";
-import { mismatchStatus, reconcileAccountConnection, type ReconcileResult } from "./reconcile.ts";
+import {
+  mismatchStatus,
+  reconcileAccountConnection,
+  type ReconcileAdmin,
+  type ReconcileResult,
+} from "./reconcile.ts";
 import type { EvolutionApi } from "../_shared/evolutionApi.ts";
+import {
+  createWhatsAppAccountOperationClaim,
+  WHATSAPP_CLAIM_TTL_SECONDS,
+  type WhatsAppAccountOperationClaim,
+} from "../_shared/whatsappAccountOperationClaim.ts";
 
 export interface QrStatusAccount {
   id: string;
@@ -17,13 +27,27 @@ export interface QrStatusInstance {
   last_qr: string | null;
 }
 
+/**
+ * A refusal the bridge must answer with a status instead of a 500.
+ *
+ * The poll path answers 200 for everything the scanner can act on, so a refusal
+ * here means the account itself is gone.
+ */
+export class QrStatusError extends Error {
+  constructor(message: string, public readonly status: 404 | 500) {
+    super(message);
+    this.name = "QrStatusError";
+  }
+}
+
 export interface QrStatusDeps {
   api: {
     connect(instanceName: string): Promise<unknown>;
     connectionState(instanceName: string): Promise<unknown>;
+    /** Removes an instance whose account was deleted under the poll. */
+    deleteInstance(instanceName: string): Promise<unknown>;
   };
   saveConnectionState(socialAccountId: string, state: string): Promise<void>;
-  saveQr?(socialAccountId: string, qr: string | null): Promise<void>;
   reconcile(input: {
     api: QrStatusDeps["api"];
     account: QrStatusAccount & { is_active: boolean };
@@ -31,6 +55,8 @@ export interface QrStatusDeps {
     state: string;
   }): Promise<ReconcileResult>;
   autoImport(account: QrStatusAccount, instance: QrStatusInstance): Promise<unknown> | unknown;
+  /** The account's operation claim. The refresh and the activation both hold it. */
+  claim: WhatsAppAccountOperationClaim;
 }
 
 export interface QrStatusInput {
@@ -53,6 +79,22 @@ interface QrStatusAdmin {
 
 type BuiltQrStatusDeps = Omit<QrStatusDeps, "autoImport">;
 
+/** Removes an Evolution instance whose account was deleted under the poll.
+ *
+ * Nothing manages the instance any more, so a failed removal is logged, never
+ * raised: the account itself is the fact the caller needs. */
+async function deleteInstanceBestEffort(
+  deps: QrStatusDeps,
+  accountId: string,
+  instanceName: string,
+): Promise<void> {
+  try {
+    await deps.api.deleteInstance(instanceName);
+  } catch {
+    console.error(`[whatsapp-evolution-bridge] account ${accountId}: the orphaned Evolution instance could not be removed`);
+  }
+}
+
 // Everything the poller's decision tree needs that the admin client and the caller's
 // user id can construct; index.ts adds only the background autoImport wiring. Every
 // write goes through a SECURITY DEFINER RPC scoped by ctx.userId, so a guessed account
@@ -63,8 +105,19 @@ export function buildQrStatusDeps(
   ctx: { userId: string },
   api: EvolutionApi,
 ): BuiltQrStatusDeps {
+  // One claim for the whole request: the refresh and the activation of the same
+  // account must not both hold one.
+  const claim = createWhatsAppAccountOperationClaim(admin, {
+    scope: {
+      userId: ctx.userId,
+      workspaceId: null,
+      holderUserId: ctx.userId,
+      holderSource: "whatsapp-evolution-bridge",
+    },
+  });
   return {
     api,
+    claim,
     saveConnectionState: async (socialAccountId, state) => {
       const { data, error } = await admin.rpc("save_owned_evolution_state", {
         p_account_id: socialAccountId,
@@ -76,19 +129,74 @@ export function buildQrStatusDeps(
       // that as success would report a state this request never actually stored.
       if (data === false) throw new Error("instance not found for owner");
     },
-    saveQr: async (socialAccountId, qr) => {
-      const { data, error } = await admin.rpc("save_owned_evolution_qr", {
-        p_account_id: socialAccountId,
-        p_user_id: ctx.userId,
-        p_qr: qr,
-        p_state: null,
-      });
-      if (error) throw error;
-      if (data === false) throw new Error("instance not found for owner");
-    },
     reconcile: ({ account, instanceName, state }) =>
-      reconcileAccountConnection({ admin, api, account, instanceName, state, userId: ctx.userId }),
+      reconcileAccountConnection({
+        // The reconciler is typed against the Supabase client, whose query builder no
+        // structural fake can match. The admin seam here is that same client in
+        // production, so the narrowing happens once, at this boundary.
+        admin: admin as unknown as ReconcileAdmin,
+        api,
+        account,
+        instanceName,
+        state,
+        userId: ctx.userId,
+        claim,
+      }),
   };
+}
+
+/** The refresh: a fresh QR from the provider, written through the fenced save.
+ *
+ * The stored QR is returned when the refresh could not take the claim, and the
+ * caller learns it through `skipped`: the scanner polls every two seconds and
+ * must never see an error for losing a race it did not start. */
+async function refreshTheStoredQr(
+  deps: QrStatusDeps,
+  account: QrStatusAccount,
+  instance: QrStatusInstance,
+): Promise<{ qr: string | null; skipped: boolean }> {
+  const acquired = await deps.claim.acquire({
+    accountId: account.id,
+    operation: "pairing",
+    ttlSeconds: WHATSAPP_CLAIM_TTL_SECONDS.short,
+  });
+  if (!acquired.ok) {
+    if (acquired.reason === "claim_held") {
+      console.log(
+        `[whatsapp-evolution-bridge] account ${account.id}: the QR refresh was skipped, another operation holds the claim`,
+      );
+      return { qr: instance.last_qr, skipped: true };
+    }
+    if (acquired.reason === "account_not_found") {
+      throw new QrStatusError("WhatsApp Direct QR account not found", 404);
+    }
+    console.error("[whatsapp-evolution-bridge] the QR refresh claim request was refused as invalid");
+    throw new QrStatusError("The QR refresh could not be started", 500);
+  }
+  const handle = acquired.handle;
+  try {
+    deps.claim.beforeProviderCall(handle);
+    const qr = extractQr(await deps.api.connect(instance.instance_name));
+    // The fenced save: it writes the QR only while this request still holds
+    // the claim, and it releases the claim in the same transaction.
+    const saved = await deps.claim.savePairing(handle, qr, null);
+    if (saved.ok) return { qr, skipped: false };
+    if (saved.reason === "account_not_found") {
+      // The row was deleted during this request, so the instance is orphaned.
+      await deleteInstanceBestEffort(deps, account.id, instance.instance_name);
+      throw new QrStatusError("WhatsApp Direct QR account not found", 404);
+    }
+    // Another operation owns the account, or the pairing row is gone: the
+    // refresh did not store a QR, and the next poll tries again. The FRESH QR
+    // is returned: it is the code the provider issued, and it is the only one
+    // the owner can scan.
+    console.error(
+      `[whatsapp-evolution-bridge] account ${account.id}: the QR refresh was not stored (${saved.reason})`,
+    );
+    return { qr, skipped: true };
+  } finally {
+    await deps.claim.release(handle);
+  }
 }
 
 export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput) {
@@ -99,11 +207,12 @@ export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput
   const durable = mismatchStatus(account);
   if (durable) return durable;
 
-  let qr = instance.last_qr;
-  if (input.refreshQr) {
-    qr = extractQr(await deps.api.connect(instance.instance_name));
-    await deps.saveQr?.(account.id, qr);
-  }
+  const refreshed = input.refreshQr
+    ? await refreshTheStoredQr(deps, account, instance)
+    : null;
+  const qr = refreshed ? refreshed.qr : instance.last_qr;
+  // The flag travels with the answer: the scanner keeps its own countdown.
+  const refreshFlag = refreshed?.skipped === true ? { qr_refresh_skipped: true } : {};
   const state = extractState(await deps.api.connectionState(instance.instance_name));
   if (state) {
     // The reconciler deactivates the account when the remote session closed; it must
@@ -113,6 +222,22 @@ export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput
     // Reconciliation may have just replaced the provisional owner id, and conversation
     // ids are built from it, so the sweep uses the value the reconciler returns rather
     // than the one loaded at the top of this request.
+    if (result.skipped === "account_not_found") {
+      // The account is gone: the poll answers 404 rather than reporting a
+      // number that no longer exists as still connecting.
+      throw new QrStatusError("WhatsApp Direct QR account not found", 404);
+    }
+    if (result.skipped) {
+      // The activation was skipped, so no state is stored and no history import
+      // starts: the session belongs to an operation that is replacing it.
+      return {
+        success: true,
+        social_account_id: account.id,
+        qr,
+        state: "connecting",
+        ...refreshFlag,
+      };
+    }
     if (result.mismatch) {
       // On a mismatch the scoped flag RPC already stored 'number_mismatch' on the
       // instance, so saving the observed provider state here would overwrite the very
@@ -128,5 +253,11 @@ export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput
       await deps.autoImport({ ...account, platform_user_id: result.ownerNumber }, instance);
     }
   }
-  return { success: true, social_account_id: account.id, qr, state };
+  return {
+    success: true,
+    social_account_id: account.id,
+    qr,
+    state,
+    ...refreshFlag,
+  };
 }
