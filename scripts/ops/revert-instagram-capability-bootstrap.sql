@@ -82,13 +82,16 @@
 --      capability row and THE JOB. The job is deleted whether or not it
 --      existed before the run; leaving it would keep a terminal
 --      `installed = true` job that the dispatcher skips, so the account could
---      never be bootstrapped again. The connection fence is deleted only when
---      THIS install created it: the install creates it in the same
---      transaction as the other three rows, so its created_at is theirs, and
---      a fence another writer created keeps its own created_at and survives
---      (the unbind trigger advances its version, which is safe: it is a
---      monotonic high-water mark, never a secret). The receipt and the
---      install's own audit rows are kept as the record of what happened.
+--      never be bootstrapped again. What is lost is the job's attempt
+--      counters, which item 5 records before they are lost; the audit rows
+--      keep the history. The connection fence is KEPT, whoever created it:
+--      the unbind trigger has already advanced it, and that advance is the
+--      burn that stops a later bind from handing out a connection version a
+--      caller already captured. Deleting the fence would throw the burn away
+--      and let the next bind recycle a stale capture. The fence holds no
+--      secret and the account has no binding left, so keeping it costs
+--      nothing. The receipt and the install's own audit rows are kept as the
+--      record of what happened.
 --
 -- REFUSALS (the script changes nothing and raises)
 --   REVERT_INPUT_INVALID            a missing or non-finite input
@@ -163,7 +166,7 @@ DECLARE
   v_deleted_binding bigint := 0;
   v_deleted_capability bigint := 0;
   v_deleted_job bigint := 0;
-  v_deleted_fence bigint := 0;
+  v_fence_version bigint;
 BEGIN
   -- 1. The inputs. Nothing is read before they are proven usable.
   IF p_social_account_id IS NULL THEN
@@ -211,9 +214,6 @@ BEGIN
   SELECT * INTO v_capability
     FROM public.instagram_account_capabilities AS c
    WHERE c.social_account_id = p_social_account_id AND c.user_id = v_user_id;
-  SELECT f.created_at INTO v_fence_created_at
-    FROM public.facebook_user_credential_connection_fences AS f
-   WHERE f.social_account_id = p_social_account_id AND f.user_id = v_user_id;
 
   -- 5. The guards. Each one refuses; none of them changes anything.
   IF v_binding.social_account_id IS NULL THEN
@@ -327,17 +327,16 @@ BEGIN
   DELETE FROM public.analytics_legacy_bootstrap_jobs
    WHERE id = v_job.id AND user_id = v_user_id;
   GET DIAGNOSTICS v_deleted_job = ROW_COUNT;
-  -- The fence is deleted only when THIS install created it. The install
-  -- creates it in the same transaction as the other three rows, so its
-  -- created_at is theirs. A fence another writer created, before or after
-  -- the run started, keeps its own created_at and survives: it is a
-  -- high-water mark this install did not write, and losing it would let a
-  -- later bind recycle a connection version a caller already captured.
-  IF v_fence_created_at IS NOT NULL AND v_fence_created_at = v_binding.created_at THEN
-    DELETE FROM public.facebook_user_credential_connection_fences
-     WHERE social_account_id = p_social_account_id AND user_id = v_user_id;
-    GET DIAGNOSTICS v_deleted_fence = ROW_COUNT;
-  END IF;
+  -- The connection fence is KEPT, whoever created it. The unbind trigger has
+  -- already advanced it, and that advance is the burn: it stops a later bind
+  -- from handing out a connection version a caller already captured. Deleting
+  -- the fence would throw that burn away, and the next bind would start the
+  -- counter afresh, so a stale capture could match the new binding. The fence
+  -- holds no secret and the account has no binding left, so keeping it costs
+  -- nothing and preserves the high-water mark.
+  SELECT connection_version INTO v_fence_version
+    FROM public.facebook_user_credential_connection_fences
+   WHERE social_account_id = p_social_account_id AND user_id = v_user_id;
 
   RETURN jsonb_build_object(
     'status', 'reverted',
@@ -351,7 +350,7 @@ BEGIN
          WHERE c.id = v_credential_id AND c.user_id = v_user_id),
       'capability', v_deleted_capability,
       'job', v_deleted_job,
-      'fence', v_deleted_fence),
+      'fence', v_fence_version),
     'attempt_budget', jsonb_build_object(
       'attempts_in_24h', v_attempts_in_window,
       'latest_attempt', v_latest_attempt,

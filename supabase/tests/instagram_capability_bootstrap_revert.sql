@@ -78,10 +78,15 @@ BEGIN
   DELETE FROM public.analytics_legacy_bootstrap_epochs WHERE subject_id::text LIKE 'ac040000-%';
   DELETE FROM auth.users WHERE id = 'ac040000-0000-4000-8000-000000000001';
   -- The settings are restored ONLY when a previous rehearsal of THIS suite
-  -- left its own marker. Without that marker the database is somebody else's
-  -- state, and the baseline assertion below refuses it instead of silently
-  -- replacing it.
-  IF to_regclass('public.revert_test_saved_settings') IS NOT NULL THEN
+  -- left its own marker AND the current allowlist holds nothing but this
+  -- suite's own fixture accounts. A marker that outlived its rehearsal must
+  -- not overwrite the state of a run that took over after it.
+  IF to_regclass('public.revert_test_saved_settings') IS NOT NULL
+     AND NOT EXISTS (SELECT 1
+                       FROM jsonb_array_elements_text(
+                         (SELECT value -> 'account_ids' FROM public.app_settings
+                           WHERE key = 'analytics_legacy_bootstrap_policy')) AS t(id)
+                      WHERE t.id NOT LIKE 'ac040000-%') THEN
     UPDATE public.app_settings SET value = 'false'::jsonb
      WHERE key = 'analytics_legacy_bootstrap_enabled';
     UPDATE public.app_settings SET value = jsonb_build_object(
@@ -105,6 +110,12 @@ BEGIN
     'the baseline master switch must be false';
   ASSERT (SELECT value -> 'account_ids' = '[]'::jsonb FROM public.app_settings WHERE key = 'analytics_legacy_bootstrap_policy'),
     'the baseline allowlist must be empty';
+  -- A worker that holds a lease or a pause is somebody else's state, even
+  -- with the switch off and an empty allowlist.
+  ASSERT (SELECT lease_until IS NULL OR lease_until < clock_timestamp() FROM public.analytics_legacy_bootstrap_run),
+    'the baseline worker must hold no live lease';
+  ASSERT (SELECT pause_until IS NULL OR pause_until <= clock_timestamp() FROM public.analytics_legacy_bootstrap_run),
+    'the baseline worker must not be paused';
 END;
 $baseline$;
 
@@ -419,8 +430,8 @@ BEGIN
     'S1 the capability row is gone';
   ASSERT (SELECT count(*) = 0 FROM public.analytics_legacy_bootstrap_jobs WHERE social_account_id = v_a1),
     'S1 the job is gone';
-  ASSERT (SELECT count(*) = 0 FROM public.facebook_user_credential_connection_fences WHERE social_account_id = v_a1),
-    'S1 the fence this run created is gone';
+  ASSERT (SELECT count(*) = 1 FROM public.facebook_user_credential_connection_fences WHERE social_account_id = v_a1),
+    'S1 the fence survives the revert: its advanced version is the burn';
   ASSERT (SELECT count(*) = 0 FROM public.facebook_user_credentials c
             JOIN public.analytics_legacy_bootstrap_receipts r ON r.id = c.bootstrap_receipt_id
            WHERE r.social_account_id = v_a1),
@@ -431,14 +442,17 @@ BEGIN
     'S1 the audit rows are kept';
   ASSERT public.read_instagram_account_capability(v_a1, v_owner) ->> 'capability_present' = 'false',
     'S1 the account reads as having no capability';
+  -- The fence is kept: the unbind advanced it, and that advance is the burn
+  -- that stops a later bind from recycling a captured connection version.
+  SELECT connection_version INTO v_fence_version
+    FROM public.facebook_user_credential_connection_fences WHERE social_account_id = v_a1;
+  ASSERT v_fence_version > 1, 'S1 the unbind advanced the fence instead of leaving it at one';
   v_after := public.revert_test_state(v_a1);
   ASSERT v_after -> 'account' IS NOT DISTINCT FROM v_before -> 'account',
     'S1 the legacy social_accounts row is byte-for-byte unchanged';
 
-  -- S2. The account can be bootstrapped again, and the FIRST receipt no
-  --     longer names the install that is in place. A second install of the
-  --     same account produces the same timestamps and the same capability
-  --     generation, so only the receipt id tells the two apart.
+  -- S2. The account can be bootstrapped again, and the second install gets a
+  --     higher connection version than the first, because the fence survived.
   v_result := public.revert_test_install(v_a1, v_scopes);
   v_second_receipt := (v_result ->> 'receipt_id')::uuid;
   ASSERT v_second_receipt <> v_receipt, 'S2 the second install wrote its own receipt';
@@ -450,6 +464,17 @@ BEGIN
   ASSERT (SELECT credential_generation = 1
            FROM public.instagram_account_capabilities WHERE social_account_id = v_a1),
     'S2 the second install has the same generation as the first one';
+  ASSERT (SELECT b.connection_version > v_fence_version
+           FROM public.facebook_user_credential_bindings AS b
+           WHERE b.social_account_id = v_a1),
+    'S2 the second install gets a higher connection version, so a stale capture cannot match';
+  -- The FIRST receipt no longer names the install that is in place. A second
+  -- install of the same account produces the same timestamps and the same
+  -- capability generation, so only the receipt id tells the two apart.
+  v_reason := (SELECT public.revert_test_refuse(v_a1, v_receipt, v_run, '22023', 'REVERT_RECEIPT_MISMATCH'));
+  ASSERT v_reason LIKE 'REVERT_RECEIPT_MISMATCH%', 'S2 replaying the first receipt id refuses';
+  ASSERT (SELECT count(*) = 1 FROM public.instagram_account_capabilities WHERE social_account_id = v_a1),
+    'S2 the refused replay kept the second install';
   v_reason := (SELECT public.revert_test_refuse(v_a1, v_receipt, v_run, '22023', 'REVERT_RECEIPT_MISMATCH'));
   ASSERT v_reason LIKE 'REVERT_RECEIPT_MISMATCH%', 'S2 replaying the first receipt id refuses';
   ASSERT (SELECT count(*) = 1 FROM public.instagram_account_capabilities WHERE social_account_id = v_a1),

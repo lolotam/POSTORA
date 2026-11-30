@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, existsSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { archiveOwnerDatabaseInputs } from "./instagram-owner-execution-source.mjs";
 import { test } from "node:test";
@@ -123,12 +123,14 @@ test("every file an archived suite includes with \\ir is inside the same archive
     // The harness runs from this archive, so a file a suite includes and the
     // archive does not carry is a suite that fails only in the isolated
     // fixture. The real path must also stay inside the extraction, so an
-    // include cannot reach the host.
+    // include cannot reach the host: a prefix comparison would accept a
+    // sibling directory whose name starts with the extraction's name.
     assert.ok(member && !member.startsWith("../") && !member.includes("/../"),
       `${member} is included by a suite but leaves the archive`);
     assert.ok(members.has(member), `${member} is included by a suite but is not in the archive`);
     assert.ok(existsSync(target), `${member} is included by a suite but is not in the archive`);
-    assert.ok(realpathSync(target).startsWith(realpathSync(extracted)),
+    const inside = relative(realpathSync(extracted), realpathSync(target));
+    assert.ok(inside && !inside.startsWith("..") && !isAbsolute(inside),
       `${member} is included by a suite but resolves outside the archive`);
   }
 });

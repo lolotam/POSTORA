@@ -751,11 +751,18 @@ not prove that the gateway discarded the request or that the Edge handler
 finished, and a request that has not reached dispatch yet holds no lease at
 all. The request has finished only when the **server side** says so:
 
-- **the response row for the recorded request id carries the function's own
-  answer**: a JSON body with a `status` key (the drain report) or an `error`
-  key, which is what the handler returns — 200 with the report, or 503 with
-  `audit_or_store_unavailable` after a commit. The handler answered, so the
-  drain is over;
+- **the response row for the recorded request id carries the handler's own
+  answer**: a status and a body that only the handler produces —
+  - HTTP 200 with a body that has both `status` and `accounts` (the drain
+    report);
+  - HTTP 400 or 405 with `error` = `invalid_request` or `invalid_method`;
+  - HTTP 401 or 403 with `error` = `unauthorized`;
+  - HTTP 503 with `error` = `audit_or_store_unavailable` (the handler's
+    answer after a commit).
+
+  A **gateway** answer is not the handler's answer, even when it is JSON: a
+  502, a 504, a body with some other `error` value, or a body without those
+  exact keys is unknown delivery;
 - **or the functions log shows the drain for that request id finishing**.
 
 Both are tied to the recorded request id. **Nothing else releases the gate.**
@@ -912,7 +919,7 @@ Read the result:
 | `skipped` with `error_code` `page_user_grant_expired` | the bound Facebook User grant has passed its known expiry. Waiting will not help | do not retry. Confirm the bound credential's `token_expires_at`, then revert the account if it is still revertible, or take the recovery path of §7.4 |
 | `skipped` with any other `error_code` (for example `page_user_material_missing`, `page_binding_missing`, `page_authority_unknown`) | the protected authority is not usable as stored | stop and report; do not retry blindly |
 | `error` | indeterminate: the outcome is unknown | read the capability generation and reason to learn whether it committed; that proves a commit and nothing else. Keep the account blocked until the recorded request id is known to have finished, then do not repeat blindly |
-| `failed` | a committed failure that did not latch re-authentication | stop and report |
+| `failed` | a committed failure that did not latch re-authentication | stop and report. One further hand-invoked refresh is allowed, so that a repeat can be told apart from a one-off; a second `failed` result is the recovery trigger of §7.4 item 5 |
 | `needs_reauth` | the account is latched | stop; recovery path of §7.4 |
 
 A committed refresh is verified by: `needs_reauth = false`; `failure_count` and
@@ -1238,18 +1245,22 @@ and after owner card 3.
    deferral: the refresh is tried again later, and the customer is not asked
    to reconnect because of it. A `skipped` with `error_code`
    `page_user_grant_expired` is not a deferral and is not retried: the bound
-   grant has expired, so the account is reverted if it is still revertible, and
-   otherwise it goes to the recovery path of item 5. Any other `error_code`,
+   grant has expired, so the account is reverted if it is still revertible,
+   and otherwise it goes to the recovery path of item 5 — **which needs its
+   own owner card before the settings write, because an expired grant is not
+   one of the two triggers card 3 approves.** Any other `error_code`,
    an `error`, a `failed` and a `needs_reauth` each follow the table of §6.8.
 5. **Recovery path if a refresh ends `needs_reauth`, or `failed` twice.** The
    account is then protected and cannot refresh, and a reconnect on the legacy
    branch would not repair it. The recovery is a reconnect on the protected
    branch: add the customer's user id to
    `credential_facebook_user_protected_pilot_user_ids` (a settings write,
-   pre-approved on **card 3**), then the customer reconnects the Facebook
-   Page and the Instagram accounts from `/profiles`. Ordinary publishing uses
-   the account's operational token, so it keeps working while that token is
-   valid; the recovery is urgent but not immediate.
+   pre-approved on **card 3** for these two triggers), then the customer
+   reconnects the Facebook Page and the Instagram accounts from `/profiles`.
+   Ordinary publishing uses the account's operational token, so it keeps
+   working while that token is valid; the recovery is urgent but not
+   immediate. **Any other path to this settings write needs its own owner
+   card first.**
 6. One previously refused Story of theirs is retried with their agreement, as
    the proof for the account the issue was opened for.
 
@@ -1378,8 +1389,12 @@ What it does, in one transaction:
    row and **the job**. The job is deleted whether or not it existed before the
    run; leaving it would keep a terminal `installed = true` job that the
    dispatcher skips, so the account could never be bootstrapped again. The
-   connection fence is deleted only when this run created it; a fence that
-   existed before survives. The receipt and the install's own audit rows are
+   connection fence is **kept**, whoever created it: the unbind trigger has
+   already advanced it, and that advance is the burn that stops a later bind
+   from handing out a connection version a caller already captured. Deleting
+   it would throw the burn away and let the next bind recycle a stale
+   capture. The fence holds no secret and the account has no binding left, so
+   keeping it costs nothing. The receipt and the install's own audit rows are
    kept as the record of what happened.
 
 Refusals (the script changes nothing and raises):
