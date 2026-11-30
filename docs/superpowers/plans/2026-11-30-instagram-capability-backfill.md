@@ -262,7 +262,7 @@ Requires the owner card.
 ### 3.5 Step 4: the fleet, at most 5 per run
 
 1. Add the remaining `bootstrap` ids to the allowlist and set `max_accounts_per_run` to 5 (the SQL ceiling; `analytics_bootstrap_policy` refuses a higher value).
-2. Invoke by hand, one run at a time, until every listed job is terminal. With about 21 affected accounts, of which only a part is on the list, this is a handful of runs. Wait at least five minutes between runs. Stop if a run returns `rate_limited`, `app_mismatch` or `identity_mismatch` for an account; the worker also stops its own run on those (`worker.ts:141`).
+2. Invoke by hand, one run at a time, until every listed job is terminal. With about 21 affected accounts, of which only a part is on the list, this is a handful of runs. Wait at least five minutes between runs. Stop if a run returns `rate_limited`, `app_mismatch` or `identity_mismatch` for an account; the worker also stops its own run on those (`worker.ts:143`).
 3. Set `analytics_legacy_bootstrap_enabled` back to its previous value. Leave the allowlist as it is: removing an id while its job is in flight makes `analytics_bootstrap_lock_job` refuse the completion.
 4. Run the verification of section 4.6 and produce the final reconnect report.
 
