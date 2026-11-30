@@ -7,10 +7,10 @@ and
 [`scripts/ops/revert-instagram-capability-bootstrap.sql`](../../scripts/ops/revert-instagram-capability-bootstrap.sql).
 
 > **This runbook authorizes NOTHING.** Every production step below is listed so
-> it can be reviewed, not so it can be run. Two owner cards are required: one
-> before the first production write (the canary) and one before the fleet and
-> the `curemedkw` run. A green CI run, this document, the plan and the test
-> suites are none of them an approval.
+> it can be reviewed, not so it can be run. Three owner cards are required: one
+> before the canary (§5.1), one before the fleet (§5.2) and one before the
+> `curemedkw` run (§5.3). A green CI run, this document, the plan and the
+> test suites are none of them an approval.
 
 Every id in this document is a **placeholder**. Replace `<...>` with the value
 the operator recorded at the time. Never paste a customer id into chat, an
@@ -66,12 +66,19 @@ next step.
 | 3. The `account_type` probe | [§3.3](#33-step-3-the-account_type-probe) | one read-only Graph request; enqueues a credential-bearing request in pg_net |
 | 4. Reconnect report (forecast) | [§4](#4-the-reconnect-report) | no |
 | 5. Revert rehearsal | CI, on the harness | no |
-| 6. **Owner card 1** | [§5](#5-the-owner-cards) | no |
+| 6. **Owner card 1** | [§5.1](#51-owner-card-1-before-the-canary) | no |
 | 7. One canary | [§6](#6-step-5-one-canary-account) | **the first production write** |
-| 8. The fleet, at most 5 per run | [§7](#7-step-6-the-fleet-at-most-5-per-run) | writes |
-| 9. **Owner card 2** | [§5.2](#52-owner-card-2-before-the-fleet) | no |
-| 10. The `curemedkw` accounts | [§7.4](#74-the-curemedkw-accounts-last) | writes |
-| 11. Verification and the final report | [§11](#11-verification) | reads |
+| 8. **Owner card 2 (the fleet card)** | [§5.2](#52-owner-card-2-the-fleet-card) | no |
+| 9. The fleet, at most 5 per run | [§7](#7-step-6-the-fleet-at-most-5-per-run) | writes |
+| 10. **Owner card 3 (before the `curemedkw` run)** | [§5.3](#53-owner-card-3-before-the-curemedkw-run) | no |
+| 11. The `curemedkw` accounts | [§7.4](#74-the-curemedkw-accounts-last) | writes |
+| 12. Verification and the final report | [§11](#11-verification) | reads |
+
+**A card comes before the writes it approves.** Card 1 approves the canary,
+card 2 approves the fleet (it carries the refresh decision of §7.5, the
+candidate list and the grant-expiry monitoring), and card 3 approves the
+`curemedkw` run. No fleet run and no `curemedkw` run starts before its card
+is answered.
 
 **Every exit goes through the close transaction of §7.3.** From the moment the
 settings are committed to the moment they are restored, a failed enqueue, an
@@ -149,6 +156,14 @@ Reading the result:
 - `publish_scope_hint` is null when the legacy connect recorded nothing. Those
   accounts stay in `bootstrap`: the live read decides.
 - Every `reconnect_*` value belongs in the reconnect report of §4.
+- **`reconnect_bootstrap_already_refused` is not final.** The dispatcher can
+  take an account again whose inputs moved since its refusal: a job whose
+  reason is `stored_user_credential_missing`, `linked_page_missing` or
+  `linked_page_unavailable` becomes dispatchable when its input fence
+  differs from the current one, or when its Page row is no longer the one
+  that is found now. So an account in this class is **re-evaluated by the
+  dispatch preflight of §7.2**, which runs over these accounts as well; one
+  that the preflight still refuses goes to the reconnect report.
 - **Eligibility is not dispatchability.** This query says whether an account is
   a sensible candidate. Whether the worker picks it in a given run is answered
   by the dispatch preflight of §7.2, immediately before that run.
@@ -349,6 +364,7 @@ before anything is written.
   DECLARE
     v_row net._http_response;
     v_body jsonb := '{}'::jsonb;
+    v_message text;
   BEGIN
     SELECT * INTO STRICT v_row FROM net._http_response WHERE id = '<request-id>'::bigint;
     BEGIN
@@ -356,12 +372,16 @@ before anything is written.
     EXCEPTION WHEN others THEN
       v_body := '{}'::jsonb;   -- the raw body is never printed
     END;
-    RAISE NOTICE 'status=% account_type=% error_code=% error_names_a_missing_field=%',
+    v_message := v_body #>> '{error,message}';
+    RAISE NOTICE 'status=% account_type=% error_code=% names_the_field=% says_the_field_is_not_valid=%',
       v_row.status_code,
       v_body ->> 'account_type',
       CASE WHEN (v_body -> 'error' ->> 'code') ~ '^[0-9]+$'
            THEN (v_body -> 'error' ->> 'code')::integer END,
-      ((v_body #>> '{error,message}') ILIKE '%account_type%');
+      (v_message ILIKE '%account_type%'),
+      (v_message ILIKE '%account_type%'
+       AND (v_message ILIKE '%not valid%' OR v_message ILIKE '%does not exist%'
+            OR v_message ILIKE '%unknown field%' OR v_message ILIKE '%unsupported field%'));
   END;
   $probe_result$;
   ```
@@ -370,14 +390,16 @@ before anything is written.
   response row does not exist yet, the probe has not run: wait and re-read, do
   not issue a second request.
 
-  Read the result as follows:
+  Read the result as follows. The two field booleans are separate on purpose:
+  an error that merely mentions the field is not a statement about the field.
 
   | Result | Meaning | Next |
   |---|---|---|
   | HTTP 200 with `account_type` exactly `BUSINESS` | the Story path can work for Page-linked accounts | continue |
   | HTTP 200 with a type Meta names as not Business | that account is not a Business account; nothing is learned about the field | repeat once on another owner-controlled eligible account, with Waleed's agreement |
-  | HTTP 200 without the field, or an error that names `account_type` as a nonexistent field | Meta does not serve the field on this host; a capability row cannot make a Page-linked Story work | **Stop. No backfill.** Fix the Story path first (separate plan), then return to this one |
-  | Error code 100 without that diagnostic | inconclusive: code 100 also covers a bad object id or a malformed request | stop writes; check the request and the account, then repeat with Waleed's agreement |
+  | HTTP 200 with **no** `account_type` at all | the host did not answer the field **for this request**. The Story path would refuse this account as an unverified permission, whatever the reason. Nothing here proves the host cannot serve the field | **Stop. No backfill.** Fix the Story path first (separate plan), then return to this one |
+  | an error that **says the field is not valid** (the provider's own diagnostic) | the provider rejected the field | **Stop. No backfill.** Fix the Story path first, then return to this one |
+  | an error that **only mentions** the field, or error code 100 without that diagnostic | inconclusive: code 100 also covers a bad object id or a malformed request | stop writes; check the request and the account, then repeat with Waleed's agreement |
   | HTTP 200 with a value the runtime does not recognise | inconclusive: the runtime treats it as unknown, not as a refusal | stop writes; report the value on the card; the owner decides |
   | Token invalid (190), rate limit (HTTP 429 or codes 4, 17, 32, 613), a transport failure or any other error | inconclusive | stop writes; repeat later, or on another eligible account, with Waleed's agreement |
 
@@ -441,7 +463,7 @@ sent to a user who still takes the legacy branch would not fix their Stories.
 
 ## 5. The owner cards
 
-### 5.1 Owner card 1 (before the first production write)
+### 5.1 Owner card 1 (before the canary)
 
 Nothing in §6 or later runs before Waleed answers a card that states:
 
@@ -477,16 +499,17 @@ Nothing in §6 or later runs before Waleed answers a card that states:
 - that the in-database calls place the cron secret, and for the probe and the
   per-account Business check a Page token, in pg_net's queue until they are
   sent;
-- that the `curemedkw` accounts go last, in their own run, with a second,
-  shorter card before it (§7.4).
+- that the `curemedkw` accounts go last, in their own run, with the shorter
+  card of §5.3 before it (§7.4).
 
-### 5.2 Owner card 2 (before the fleet)
+### 5.2 Owner card 2 (the fleet card)
 
-The card shows the canary's result (its three publications, its refresh
-outcome, its generation and reason), the fleet's candidate list with each
-account's `token_expires_at` and its expiry-buffer date, the fleet blocker of
-§7.5 with the evidence for the accounts protected before 2026-11-15, and the
-names of the accounts that cannot be reverted.
+No fleet run starts before this card is answered. It shows the canary's
+result (its three publications, its refresh outcome, its generation and
+reason), the fleet's candidate list with each account's `token_expires_at`
+and its expiry-buffer date, the fleet blocker of §7.5 with the evidence for
+the accounts protected before 2026-11-15, and the names of the accounts that
+cannot be reverted.
 
 **The card also names who monitors the bound Facebook User grant's expiry**
 for the backfilled accounts, **when that person starts a protected
@@ -498,6 +521,21 @@ expiry passes even a faithfully executed manual refresh defers with
 therefore states the monitoring owner, the monitoring cadence, the reconnect
 deadline and the path that starts it, which is the protected reconnect of
 §7.4.
+
+### 5.3 Owner card 3 (before the `curemedkw` run)
+
+The shorter card for the last run. It shows the fleet's results (how many
+installed and Story-ready, how many reverted, how many went to the reconnect
+report), the `curemedkw` accounts' pre-write health check (§7.4 item 1), the
+recovery path if a refresh ends `needs_reauth` (the protected reconnect, with
+the `credential_facebook_user_protected_pilot_user_ids` write pre-approved),
+and the third publication each of their Stories needs.
+
+### 5.4 What a card is not
+
+A card is the owner's answer. Nothing in this document, in the plan, in the
+CI run or in the test suites substitutes for it, and a green run is not an
+approval.
 
 ---
 
@@ -539,58 +577,67 @@ must be the instant *before* the settings commit:
 SELECT clock_timestamp() AS run_started_at;
 ```
 
-**Isolation, with guarded updates.** In one transaction, locking both
-`app_settings` rows:
+**Isolation, with guarded updates.** One transaction that fails closed: it
+locks both settings rows, refuses a parked id that is mid-install, writes
+both rows only from the recorded baseline, and **raises unless both writes
+landed exactly one row**. Nothing is left half-applied, and a comment asking
+the operator to check a row count is not the check.
 
 ```sql
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 
--- Both rows are locked before either is written, so no other writer can
--- change the settings between the two updates.
-SELECT key, value
-  FROM public.app_settings
- WHERE key IN ('analytics_legacy_bootstrap_enabled','analytics_legacy_bootstrap_policy')
- ORDER BY key FOR UPDATE;
+DO $isolation$
+DECLARE
+  v_switch integer;
+  v_policy integer;
+BEGIN
+  -- Both rows are locked, in a fixed order, before either is written.
+  PERFORM key FROM public.app_settings
+   WHERE key IN ('analytics_legacy_bootstrap_enabled','analytics_legacy_bootstrap_policy')
+   ORDER BY key FOR UPDATE;
 
--- The switch: only from the recorded baseline.
-UPDATE public.app_settings
-   SET value = 'true'::jsonb
- WHERE key = 'analytics_legacy_bootstrap_enabled'
-   AND value = 'false'::jsonb;
+  -- No parked id may be mid-install: parking such a job would strand it.
+  IF EXISTS (SELECT 1
+               FROM public.analytics_legacy_bootstrap_jobs AS j
+               JOIN public.social_accounts AS a ON a.id = j.social_account_id
+              WHERE a.id <> '<canary-id>'::uuid
+                AND j.state IN ('verifying','permission_pending')) THEN
+    RAISE EXCEPTION 'a parked id is mid-install; the run does not start';
+  END IF;
 
--- The policy: only from the recorded baseline.
-UPDATE public.app_settings
-   SET value = jsonb_build_object(
-     'version', 1,
-     'account_ids', jsonb_build_array('<canary-id>'::text),
-     'max_accounts_per_run', 1,
-     'max_attempts_per_account_per_day', 3)
- WHERE key = 'analytics_legacy_bootstrap_policy'
-   AND value = '<the-baseline-policy-json>'::jsonb;
+  -- The switch: only from the recorded baseline.
+  UPDATE public.app_settings
+     SET value = 'true'::jsonb
+   WHERE key = 'analytics_legacy_bootstrap_enabled'
+     AND value = 'false'::jsonb;
+  GET DIAGNOSTICS v_switch = ROW_COUNT;
 
--- Both rows must have been updated. If not, someone else changed the
--- settings: ROLLBACK and stop.
+  -- The policy: only from the recorded baseline.
+  UPDATE public.app_settings
+     SET value = jsonb_build_object(
+       'version', 1,
+       'account_ids', jsonb_build_array('<canary-id>'::text),
+       'max_accounts_per_run', 1,
+       'max_attempts_per_account_per_day', 3)
+   WHERE key = 'analytics_legacy_bootstrap_policy'
+     AND value = '<the-baseline-policy-json>'::jsonb;
+  GET DIAGNOSTICS v_policy = ROW_COUNT;
+
+  -- Somebody else changed the settings: this transaction rolls back whole.
+  IF v_switch <> 1 OR v_policy <> 1 THEN
+    RAISE EXCEPTION 'the settings were changed by somebody else (switch=%, policy=%)',
+      v_switch, v_policy;
+  END IF;
+END;
+$isolation$;
+
 COMMIT;
 ```
 
 The ids that were on the list are **parked, not lost**. Dispatch requires
 allowlist membership, so no other account, and no unapproved Facebook Page,
 can be picked.
-
-Before committing, confirm that none of the parked ids has a job in
-`verifying` or `permission_pending`; parking such a job would strand it
-mid-install. If one does, roll back and report:
-
-```sql
-SELECT j.social_account_id, j.state
-  FROM public.analytics_legacy_bootstrap_jobs AS j
-  JOIN public.social_accounts AS a ON a.id = j.social_account_id
- WHERE a.id <> '<canary-id>'::uuid
-   AND j.state IN ('verifying','permission_pending');
-```
-
-An empty result is the only result that may commit.
 
 **From this commit on, every exit goes through the shutdown of §6.4**, including
 a failed enqueue, an operator error and a decision to stop.
@@ -645,30 +692,44 @@ immediately, exactly as the guarded shutdown below describes, and keep the
 no-reenable gate in place until the earlier request is resolved. The request is
 not reissued, and the worker is never left enabled with a temporary allowlist.
 
-**Guarded shutdown.** In one transaction, locking both rows: set
-`analytics_legacy_bootstrap_enabled` to `false` **only where** the switch is
-`true` **and** the stored policy is exactly the value this run wrote. If the
-policy is not ours, another rollout has taken the worker: do not disable it,
-do not restore anything, and escalate to the owner.
+**Guarded shutdown.** One transaction that fails closed: it locks both rows,
+sets `analytics_legacy_bootstrap_enabled` to `false` **only where** the switch
+is `true` **and** the stored policy is exactly the value this run wrote, and
+raises unless that write landed exactly one row. If the policy is not ours,
+another rollout has taken the worker: the transaction changes nothing, the
+operator does not disable it, does not restore anything, and escalates to the
+owner.
 
 ```sql
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 
-SELECT key, value
-  FROM public.app_settings
- WHERE key IN ('analytics_legacy_bootstrap_enabled','analytics_legacy_bootstrap_policy')
- ORDER BY key FOR UPDATE;
+DO $shutdown$
+DECLARE
+  v_switch integer;
+BEGIN
+  PERFORM key FROM public.app_settings
+   WHERE key IN ('analytics_legacy_bootstrap_enabled','analytics_legacy_bootstrap_policy')
+   ORDER BY key FOR UPDATE;
 
-UPDATE public.app_settings
-   SET value = 'false'::jsonb
- WHERE key = 'analytics_legacy_bootstrap_enabled'
-   AND value = 'true'::jsonb
-   AND EXISTS (SELECT 1 FROM public.app_settings
-                WHERE key = 'analytics_legacy_bootstrap_policy'
-                  AND value = '<the-policy-this-run-wrote>'::jsonb);
+  UPDATE public.app_settings
+     SET value = 'false'::jsonb
+   WHERE key = 'analytics_legacy_bootstrap_enabled'
+     AND value = 'true'::jsonb
+     AND EXISTS (SELECT 1 FROM public.app_settings
+                  WHERE key = 'analytics_legacy_bootstrap_policy'
+                    AND value = '<the-policy-this-run-wrote>'::jsonb);
+  GET DIAGNOSTICS v_switch = ROW_COUNT;
 
--- One row updated: the shutdown was ours. Zero rows: escalate, do not force.
+  -- Zero rows: the policy is not ours, or the switch was already off
+  -- because somebody else took the worker. Either way this transaction
+  -- changes nothing and the operator escalates instead of forcing.
+  IF v_switch <> 1 THEN
+    RAISE EXCEPTION 'the worker is not ours to shut down (rows=%)', v_switch;
+  END IF;
+END;
+$shutdown$;
+
 COMMIT;
 ```
 
@@ -678,15 +739,29 @@ not prove that the gateway discarded the request or that the Edge handler
 finished, and a request that has not reached dispatch yet holds no lease at
 all. The request has finished only when the **server side** says so:
 
-- a response row for the recorded request id exists in pg_net **and carries an
-  HTTP status**; or
-- the functions log shows the drain for that request id finishing; or
-- the database shows the drain's own writes for the run (a job that moved, an
-  audit row for the run).
+- **the response row carries the function's own answer**: a JSON body with
+  a `status` key (the drain report) or an `error` key, which is what the
+  handler returns — 200 with the report, or 503 with
+  `audit_or_store_unavailable` after a commit. The handler answered, so the
+  drain is over;
+- **or the functions log shows the drain for that request id finishing**;
+- **or the database shows the run finished**: every id of the run has a
+  terminal job (`ready`, `needs_reconnect`, `permissions_missing` or
+  `blocked`), which the drain does not advance.
 
-A response row that carries **only an error or a timeout** is **unknown
-delivery**, not completion, and so is a transport error or a timeout with no
-response row at all. In that case the worker stays disabled, no new request is
+Everything else is **unknown delivery**, not completion:
+
+- a response row whose body is empty or is not the function's JSON answer —
+  a gateway 502, a 504 or an empty body means the gateway stopped waiting,
+  and the handler may still be running;
+- a response row that carries only an error or a timeout;
+- a transport error or a timeout with no response row at all;
+- **a job that merely moved, or an audit row that appeared**. Those prove the
+  drain **started**, not that it finished: the worker commits `begin` and
+  install writes before its permission reads and processes the accounts one
+  after another.
+
+In the unknown-delivery case the worker stays disabled, no new request is
 issued, and nothing is re-enabled until server-side completion or
 cancellation is established for that request id. Expired leases alone are not
 enough, because a request that is still queued holds no lease yet.
@@ -757,19 +832,25 @@ This is itself a production write. First confirm with the generation check of
 
 Then invoke `refresh-tokens` from inside the database, the same way as §6.3:
 
-**The URL is the one the server's own `refresh-tokens` cron job uses.** Read it
-during the preflight (§3.2.3) and copy it exactly:
+**The URL is checked against the approved endpoint before the secret is
+attached.** Read the cron job's command during the preflight (§3.2.3):
 
 ```sql
 SELECT jobname, command FROM cron.job WHERE jobname LIKE 'refresh-tokens%';
 ```
 
-The refresh cron has drifted on the server before, and a URL that answers
-something else is a silent no-op.
+The approved endpoint is exactly
+`https://api.postora.cloud/functions/v1/refresh-tokens`. **If the cron job
+names any other origin or path, stop and escalate.** A request that carries
+the cron secret must not be sent to a host nobody approved: the secret is
+the bearer credential for every cron-invokable function, and an answer from
+an unintended host cannot take it back. The migrations that created that cron
+job still name the historical Supabase Cloud host, so drift is expected here,
+and drift is escalated rather than copied.
 
 ```sql
 SELECT net.http_post(
-  url := '<the-refresh-tokens-url-the-cron-job-uses>',
+  url := 'https://api.postora.cloud/functions/v1/refresh-tokens',
   headers := jsonb_build_object(
     'Content-Type', 'application/json',
     'Authorization', 'Bearer ' || public.get_cron_secret()),
@@ -800,12 +881,14 @@ generation check verifies a commit, never the end of a request.**
 
 So the account's revert, its retry and the run's progression are blocked until
 the recorded request id is known to have finished, by the same server-side
-evidence as the drain: a pg_net response row for that id that carries an HTTP
-status, or the functions log showing that refresh finishing, or the database
-showing the refresh's own writes. A response row that carries only an error or
-a timeout is unknown delivery, and so is a transport error with no response
-row, so the account stays blocked in that case too. Until then the account
-stays as it is and the operator reports it.
+evidence as the drain (§6.4): a pg_net response row for that id whose body is
+the function's own JSON answer, or the functions log showing that refresh
+finishing. A response row that carries only an error or a timeout, a gateway
+status, a transport error with no response row, or a job that merely moved
+(the refresh writes the account's token before it finishes) is unknown
+delivery, and so is a request that has not started at all. The account stays
+blocked in every one of those cases. Until then the account stays as it is and
+the operator reports it.
 
 Read the result:
 
@@ -942,6 +1025,16 @@ an allowlist before that moment, whatever the SQL says.** The list is read
 before the settings are written, and an entry leaves it only when its moment
 has passed.
 
+**The preflight also covers the refused accounts.** An account whose bootstrap
+job is terminal but whose inputs have moved — the reason is
+`stored_user_credential_missing`, `linked_page_missing` or
+`linked_page_unavailable` and its fence or its Page row differs from the
+current one — is dispatchable again, so the preflight is run over the
+accounts the inventory classified as `reconnect_bootstrap_already_refused` as
+well. An account the preflight still refuses goes to the reconnect report; an
+account it admits becomes a candidate. The inventory's class is a forecast
+(§3.2.1), not the decision.
+
 Only ids that pass both go on the run's allowlist. An id that fails is not a
 failed run: it waits for its `retry_at` or its attempt budget, or, if its job
 is terminal and nothing has moved, it goes to the reconnect report.
@@ -1020,22 +1113,29 @@ SELECT net.http_get(
  WHERE a.id = '<account-id>' AND a.user_id = '<owner-id>';
 ```
 
-Only an exact `BUSINESS` admits the refresh. A type Meta names as not
+Only an exact `BUSINESS` admits the refresh, **for every account, including
+one the owner approved for analytics only**. A type Meta names as not
 Business, a missing value and an unrecognised value all mean the same thing
 here: **no refresh**, because the refresh is the point of no return and would
 leave the account with no Story capability. Such an account is reported as
 installed and not Story-ready and is handled by the reconciliation row above,
-not by a refresh. An account the owner approved as analytics-only on the card
-also gets the read, so the card records what the account is.
+not by a refresh.
+
+An account the owner approved as analytics-only on the card still gets the
+read, so the card records what the account is. The approval waives the
+**publish scope** requirement of the reconciliation table above, and nothing
+else: it does not waive the Business gate, because §11.5 requires the
+Business check on record for every account that was refreshed.
 
 **Supervised refresh, only for Story-ready accounts.** The refresh is the point
 of no return, so it is not triggered on installation alone. An account is
-refreshed only when the table above says the publish permission is granted, the
-per-account Business check has returned `BUSINESS`, and the owner did not
-withhold approval; an account the owner approved as analytics-only on the card
-is refreshed under that approval, with the Business check still read. An
-account in `permission_pending`, or without the publish scope and not approved,
-is resolved or reverted first. The refresh and its result table are those of
+refreshed only when the table above says the publish permission is granted,
+the per-account Business check has returned `BUSINESS`, and the owner did not
+withhold approval. An account the owner approved as analytics-only on the
+card is refreshed under that approval, and the Business check applies to it
+exactly as it applies to every other account. An account in
+`permission_pending`, or without the publish scope and not approved, is
+resolved or reverted first. The refresh and its result table are those of
 §6.8; each one is a production write per account and is listed on the card.
 Nothing is published on customer accounts.
 
@@ -1088,7 +1188,7 @@ not on the policy.
 The customer named in issue #538 has five Instagram accounts without a row.
 They are never the canary and never in the first fleet run. They go last, in
 a run of their own, after the canary and the rest of the fleet have succeeded
-and after owner card 2.
+and after owner card 3.
 
 1. **Pre-write health check (read-only).** For each of their Instagram rows
    and each linked Facebook Page row: `is_active`, `needs_reauth`,
@@ -1227,20 +1327,30 @@ What it does, in one transaction:
    bound to no other account, and the capability row carries the install's
    generation reason and the receipt's generation. A mismatch refuses the
    script and changes nothing.
-3. Proves **nothing pre-dates the run**. A row that existed before the run was
-   updated in place by the install, and the script cannot restore its earlier
-   content, so it refuses instead of deleting it.
+3. Proves **nothing pre-dates the run**, and that the three rows were
+   **inserted together**. The install writes the capability row, the binding
+   and the credential in one transaction, so their `created_at` are equal. A
+   row that existed before the run was updated in place by the install, and
+   the script cannot restore its earlier content, so it refuses instead of
+   deleting it. A row another writer created **after** the run started but
+   before the install updated it in place keeps its own `created_at`, so it
+   cannot match the other two and the script refuses as well: the run start
+   proves a row is not older than the run, the equality proves this install
+   created it.
 4. Proves **no protected refresh has happened**. A refresh advances the
    capability generation and replaces the reason, so the generation and reason
    checks of step 2 fail and the script refuses.
 5. **Records the discarded attempt budget before it deletes the job.** The
    job's `attempt_times` array is the rolling budget that dispatch counts. The
-   script reads the timestamps inside the 24-hour window and returns the latest
-   of them and the moment that last one ages out (the latest timestamp plus 24
-   hours); it writes an audit row with the event `revert` whose reason carries
-   that moment. **The operator copies that moment into the exclusion list of
-   §7.2** and keeps the account off every allowlist until then. The script
-   refuses when it cannot read the array.
+   script reads the timestamps inside the 24-hour window and returns the
+   latest of them and the moment that last one ages out (the latest timestamp
+   plus 24 hours). It writes an audit row with the event `revert` **whether or
+   not there was a recent attempt**: a revert with no attempt to age out
+   still has to leave a record that the destructive operation happened. The
+   reason carries the ageing-out moment, or `none` when there is none. When
+   there was a recent attempt, the operator copies that moment into the
+   exclusion list of §7.2 and keeps the account off every allowlist until
+   then. The script refuses when it cannot read the array.
 6. Deletes, in foreign-key order: the binding, the credential, the capability
    row and **the job**. The job is deleted whether or not it existed before the
    run; leaving it would keep a terminal `installed = true` job that the
@@ -1257,7 +1367,7 @@ Refusals (the script changes nothing and raises):
 | `REVERT_ACCOUNT_NOT_FOUND` | no Instagram account with that id |
 | `REVERT_NOT_INSTALLED` | the account has no credential binding |
 | `REVERT_RECEIPT_MISMATCH` | the named receipt is not this install's |
-| `REVERT_NOT_BOOTSTRAP_ROWS` | the rows are not this install's |
+| `REVERT_NOT_BOOTSTRAP_ROWS` | the rows are not this install's, or they were not inserted together by it |
 | `REVERT_SHARED_CREDENTIAL` | the credential is bound to another account |
 | `REVERT_GENERATION_MOVED` | the capability generation moved after the install: a protected refresh happened |
 | `REVERT_PREDATES_RUN` | a row existed before the run |

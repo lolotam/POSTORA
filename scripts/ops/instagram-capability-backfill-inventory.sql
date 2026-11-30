@@ -26,6 +26,13 @@
 --   Every 'reconnect_*' value belongs in the reconnect report. The query is a
 --   forecast; the worker makes the real decision from live Graph reads.
 --
+--   A forecast is not a verdict. 'reconnect_bootstrap_already_refused' is
+--   NOT final: the dispatcher takes an account again whose inputs moved
+--   since its refusal, so an account in that class is re-evaluated by the
+--   dispatch preflight (the runbook's section 7.2) before it is reported as
+--   a reconnect. The preflight decides; this plan does not edit job rows by
+--   hand.
+--
 --   Eligibility is not dispatchability. Whether the worker picks an account
 --   in a given run is answered by the dispatch preflight in
 --   docs/runbooks/instagram-capability-backfill.md, immediately before that

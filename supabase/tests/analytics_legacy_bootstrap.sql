@@ -565,7 +565,7 @@ BEGIN
   INSERT INTO public.user_quotas(user_id,max_posts_per_day) VALUES(owner_id,4)
     ON CONFLICT (user_id) DO UPDATE SET max_posts_per_day=EXCLUDED.max_posts_per_day;
   INSERT INTO public.social_accounts(id,user_id,platform,platform_user_id,platform_username,access_token,account_metadata,ig_auth_type)
-   VALUES(page_id,owner_id,'facebook','100090','story_page',gen_random_uuid()::text,'{"user_token":"synthetic-user-token"}',NULL);
+   VALUES(page_id,owner_id,'facebook','100090','story_page',gen_random_uuid()::text,jsonb_build_object('user_token',gen_random_uuid()::text),NULL);
   INSERT INTO public.media_files(id,user_id,file_path,file_type,file_size,mime_type,storage_bucket)
    VALUES(media_id,owner_id,'synthetic.jpg','image',100,'image/jpeg','media');
   FOREACH scenario IN ARRAY ARRAY['publish_only','insights_only','failed_read'] LOOP

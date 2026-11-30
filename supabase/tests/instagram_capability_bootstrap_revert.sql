@@ -44,18 +44,6 @@
 
 CREATE EXTENSION IF NOT EXISTS dblink WITH SCHEMA extensions;
 
--- The baseline the operator starts from: the master switch off and an empty
--- allowlist. A suite that finds anything else is running against a database
--- another run left dirty, and it says so instead of restoring a dirty value.
-DO $baseline$
-BEGIN
-  ASSERT (SELECT value = 'false'::jsonb FROM public.app_settings WHERE key = 'analytics_legacy_bootstrap_enabled'),
-    'the baseline master switch must be false';
-  ASSERT (SELECT value -> 'account_ids' = '[]'::jsonb FROM public.app_settings WHERE key = 'analytics_legacy_bootstrap_policy'),
-    'the baseline allowlist must be empty';
-END;
-$baseline$;
-
 -- ---------------------------------------------------------------------------
 -- Fixtures.
 --
@@ -72,23 +60,47 @@ $baseline$;
 --   A8       ...-0019  a connection fence that existed before the run
 --   A9       ...-0020  the concurrent refresh
 --   A10      ...-0021  a job whose attempt budget is about to be discarded
+--   A11      ...-0022  a job whose attempts have all aged out
+--   A12      ...-0023  a capability row another writer created after the run
 -- ---------------------------------------------------------------------------
 -- A committed secret must have a binding: the deferred constraint trigger on
 -- the credential table fires at commit, so the fixtures commit together.
 -- The suite is re-runnable: a previous run that failed half-way leaves its
--- fixtures behind, and they are dropped first.
+-- fixtures and its settings behind, and they are restored first.
 DROP TABLE IF EXISTS public.revert_test_saved_settings;
-DROP FUNCTION IF EXISTS public.revert_test_policy(uuid[]), public.revert_test_install(uuid, jsonb),
+DROP FUNCTION IF EXISTS public.revert_test_policy(uuid[]), public.revert_test_install(uuid, jsonb, timestamptz),
   public.revert_test_state(uuid), public.revert_test_refuse(uuid, uuid, timestamptz, text, text),
   public.revert_test_hold_guard(uuid), public.revert_test_wait_writer();
-
 DO $precleanup$
 BEGIN
   DELETE FROM public.analytics_legacy_bootstrap_audit WHERE social_account_id::text LIKE 'ac040000-%';
   DELETE FROM public.analytics_legacy_bootstrap_epochs WHERE subject_id::text LIKE 'ac040000-%';
   DELETE FROM auth.users WHERE id = 'ac040000-0000-4000-8000-000000000001';
+  -- The migration defaults (20261114160000). The suite is the only writer of
+  -- these two rows in this database, so a run that failed half-way left them
+  -- enabled with a temporary allowlist.
+  UPDATE public.app_settings SET value = 'false'::jsonb
+   WHERE key = 'analytics_legacy_bootstrap_enabled';
+  UPDATE public.app_settings SET value = jsonb_build_object(
+    'version', 1, 'account_ids', jsonb_build_array(), 'max_accounts_per_run', 5,
+    'max_attempts_per_account_per_day', 3)
+   WHERE key = 'analytics_legacy_bootstrap_policy';
+  UPDATE public.analytics_legacy_bootstrap_run
+     SET holder = NULL, lease_until = NULL, calls = 0, pause_until = NULL;
 END;
 $precleanup$;
+
+-- The baseline the operator starts from: the master switch off and an empty
+-- allowlist. The precleanup above restores it, so a re-run starts from the
+-- same place as the first one.
+DO $baseline$
+BEGIN
+  ASSERT (SELECT value = 'false'::jsonb FROM public.app_settings WHERE key = 'analytics_legacy_bootstrap_enabled'),
+    'the baseline master switch must be false';
+  ASSERT (SELECT value -> 'account_ids' = '[]'::jsonb FROM public.app_settings WHERE key = 'analytics_legacy_bootstrap_policy'),
+    'the baseline allowlist must be empty';
+END;
+$baseline$;
 
 BEGIN;
 
@@ -100,40 +112,46 @@ INSERT INTO public.social_accounts
    token_expires_at, is_active, account_metadata, ig_auth_type)
 VALUES
   ('ac040000-0000-4000-8000-000000000010', 'ac040000-0000-4000-8000-000000000001',
-   'facebook', '400010', 'revert_page', 'synthetic-page-token', '2099-01-01T00:00:00Z',
-   true, '{"user_token":"synthetic-user-token"}'::jsonb, NULL),
+   'facebook', '400010', 'revert_page', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
+   true, jsonb_build_object('user_token',gen_random_uuid()::text), NULL),
   ('ac040000-0000-4000-8000-000000000011', 'ac040000-0000-4000-8000-000000000001',
-   'instagram', '400011', 'revert_a1', 'synthetic-instagram-token', '2099-01-01T00:00:00Z',
+   'instagram', '400011', 'revert_a1', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
    true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page'),
   ('ac040000-0000-4000-8000-000000000012', 'ac040000-0000-4000-8000-000000000001',
-   'instagram', '400012', 'revert_a2', 'synthetic-instagram-token', '2099-01-01T00:00:00Z',
+   'instagram', '400012', 'revert_a2', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
    true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page'),
   ('ac040000-0000-4000-8000-000000000013', 'ac040000-0000-4000-8000-000000000001',
-   'instagram', '400013', 'revert_a3', 'synthetic-instagram-token', '2099-01-01T00:00:00Z',
+   'instagram', '400013', 'revert_a3', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
    true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page'),
   ('ac040000-0000-4000-8000-000000000014', 'ac040000-0000-4000-8000-000000000001',
-   'instagram', '400014', 'revert_a4', 'synthetic-instagram-token', '2099-01-01T00:00:00Z',
+   'instagram', '400014', 'revert_a4', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
    true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page'),
   ('ac040000-0000-4000-8000-000000000015', 'ac040000-0000-4000-8000-000000000001',
-   'instagram', '400015', 'revert_a5', 'synthetic-instagram-token', '2099-01-01T00:00:00Z',
+   'instagram', '400015', 'revert_a5', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
    true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page'),
   ('ac040000-0000-4000-8000-000000000016', 'ac040000-0000-4000-8000-000000000001',
-   'instagram', '400016', 'revert_a5b', 'synthetic-instagram-token', '2099-01-01T00:00:00Z',
+   'instagram', '400016', 'revert_a5b', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
    true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page'),
   ('ac040000-0000-4000-8000-000000000017', 'ac040000-0000-4000-8000-000000000001',
-   'instagram', '400017', 'revert_a6', 'synthetic-instagram-token', '2099-01-01T00:00:00Z',
+   'instagram', '400017', 'revert_a6', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
    true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page'),
   ('ac040000-0000-4000-8000-000000000018', 'ac040000-0000-4000-8000-000000000001',
-   'instagram', '400018', 'revert_a7', 'synthetic-instagram-token', '2099-01-01T00:00:00Z',
+   'instagram', '400018', 'revert_a7', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
    true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page'),
   ('ac040000-0000-4000-8000-000000000019', 'ac040000-0000-4000-8000-000000000001',
-   'instagram', '400019', 'revert_a8', 'synthetic-instagram-token', '2099-01-01T00:00:00Z',
+   'instagram', '400019', 'revert_a8', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
    true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page'),
   ('ac040000-0000-4000-8000-000000000020', 'ac040000-0000-4000-8000-000000000001',
-   'instagram', '400020', 'revert_a9', 'synthetic-instagram-token', '2099-01-01T00:00:00Z',
+   'instagram', '400020', 'revert_a9', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
    true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page'),
   ('ac040000-0000-4000-8000-000000000021', 'ac040000-0000-4000-8000-000000000001',
-   'instagram', '400021', 'revert_a10', 'synthetic-instagram-token', '2099-01-01T00:00:00Z',
+   'instagram', '400021', 'revert_a10', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
+   true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page'),
+  ('ac040000-0000-4000-8000-000000000022', 'ac040000-0000-4000-8000-000000000001',
+   'instagram', '400022', 'revert_a11', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
+   true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page'),
+  ('ac040000-0000-4000-8000-000000000023', 'ac040000-0000-4000-8000-000000000001',
+   'instagram', '400023', 'revert_a12', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
    true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page');
 
 -- A2: a capability row that existed before the run. It is not authoritative,
@@ -148,7 +166,7 @@ VALUES ('ac040000-0000-4000-8000-000000000012', 'ac040000-0000-4000-8000-0000000
 INSERT INTO public.facebook_user_credentials
   (id, user_id, token, provider_user_id, provenance_source, provenance_captured_at, token_expires_at, created_at)
 VALUES ('ac040000-0000-4000-8000-000000000040', 'ac040000-0000-4000-8000-000000000001',
-  'synthetic-stale-user-token', '300010', 'oauth_exchange', now() - interval '2 hours',
+  gen_random_uuid()::text, '300010', 'oauth_exchange', now() - interval '2 hours',
   now() - interval '1 day', now() - interval '1 hour');
 INSERT INTO public.facebook_user_credential_bindings
   (social_account_id, user_id, platform, credential_id, evidence_source, connection_version, created_at)
@@ -161,7 +179,7 @@ VALUES ('ac040000-0000-4000-8000-000000000013', 'ac040000-0000-4000-8000-0000000
 INSERT INTO public.facebook_user_credentials
   (id, user_id, token, provider_user_id, provenance_source, provenance_captured_at, token_expires_at)
 VALUES ('ac040000-0000-4000-8000-000000000041', 'ac040000-0000-4000-8000-000000000001',
-  'synthetic-oauth-user-token', '300010', 'oauth_exchange', now(), now() + interval '1 hour');
+  gen_random_uuid()::text, '300010', 'oauth_exchange', now(), now() + interval '1 hour');
 INSERT INTO public.facebook_user_credential_bindings
   (social_account_id, user_id, platform, credential_id, verified_facebook_user_id,
    verified_facebook_page_id, verified_instagram_user_id, evidence_source, connection_version)
@@ -210,8 +228,10 @@ CREATE TABLE pg_temp.revert_test_runs (account_id uuid PRIMARY KEY, run_started_
 -- The install, through the real RPCs. The run start is the instant of the
 -- transaction that installs, which is what the operator records when
 -- committing that run's settings. The receipt id of the install is returned:
--- it is what a revert of that install names.
-CREATE FUNCTION public.revert_test_install(p_account uuid, p_scopes jsonb) RETURNS jsonb
+-- it is what a revert of that install names. A caller that needs a run start
+-- from before the install passes it, which is how a row another writer
+-- created after the run started is modelled.
+CREATE FUNCTION public.revert_test_install(p_account uuid, p_scopes jsonb, p_run_started_at timestamptz DEFAULT NULL) RETURNS jsonb
 LANGUAGE plpgsql SET search_path = public, pg_temp AS $fn$
 DECLARE
   v_run_id uuid := gen_random_uuid();
@@ -222,7 +242,8 @@ DECLARE
 BEGIN
   PERFORM set_config('request.jwt.claim.role', 'service_role', true);
   PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true);
-  INSERT INTO pg_temp.revert_test_runs (account_id, run_started_at) VALUES (p_account, now())
+  INSERT INTO pg_temp.revert_test_runs (account_id, run_started_at)
+    VALUES (p_account, COALESCE(p_run_started_at, now()))
     ON CONFLICT (account_id) DO UPDATE SET run_started_at = EXCLUDED.run_started_at;
   PERFORM public.revert_test_policy(ARRAY[p_account]);
   PERFORM public.dispatch_analytics_legacy_bootstrap(v_run_id);
@@ -322,7 +343,7 @@ BEGIN
 END;
 $fn$;
 
-REVOKE ALL ON FUNCTION public.revert_test_policy(uuid[]), public.revert_test_install(uuid, jsonb),
+REVOKE ALL ON FUNCTION public.revert_test_policy(uuid[]), public.revert_test_install(uuid, jsonb, timestamptz),
   public.revert_test_state(uuid), public.revert_test_refuse(uuid, uuid, timestamptz, text, text),
   public.revert_test_hold_guard(uuid), public.revert_test_wait_writer()
   FROM PUBLIC, anon, authenticated, service_role;
@@ -345,6 +366,8 @@ DECLARE
   v_a7 uuid := 'ac040000-0000-4000-8000-000000000018';
   v_a8 uuid := 'ac040000-0000-4000-8000-000000000019';
   v_a10 uuid := 'ac040000-0000-4000-8000-000000000021';
+  v_a11 uuid := 'ac040000-0000-4000-8000-000000000022';
+  v_a12 uuid := 'ac040000-0000-4000-8000-000000000023';
   v_scopes jsonb := '["instagram_content_publish","instagram_manage_insights"]'::jsonb;
   v_run timestamptz;
   v_before jsonb;
@@ -487,7 +510,7 @@ BEGIN
       'social_account_id', v_a6, 'operation', 'facebook_user_token'))));
   v_result := public.write_meta_page_reconciliation_success(v_owner, jsonb_build_object(
     'capture_id', (v_result ->> 'capture_id')::uuid, 'operation', 'page_reconciliation',
-    'fields', jsonb_build_object('access_token', 'synthetic-derived-page-token',
+    'fields', jsonb_build_object('access_token', gen_random_uuid()::text,
       'facebook_page_id', '400010', 'instagram_user_id', '400017', 'token_expires_at', NULL)));
   ASSERT (SELECT credential_generation = v_generation + 1
            FROM public.instagram_account_capabilities WHERE social_account_id = v_a6),
@@ -569,6 +592,42 @@ BEGIN
   v_result := public.dispatch_analytics_legacy_bootstrap(gen_random_uuid());
   ASSERT v_result -> 'account_ids' = jsonb_build_array(v_a10),
     'S10 the database alone does not enforce the discarded budget';
+
+  -- S11. A revert with no attempt left to age out still has to leave a
+  --      record that the destructive operation happened.
+  v_result := public.revert_test_install(v_a11, v_scopes);
+  v_receipt := (v_result ->> 'receipt_id')::uuid;
+  SELECT run_started_at INTO v_run FROM pg_temp.revert_test_runs WHERE account_id = v_a11;
+  UPDATE public.analytics_legacy_bootstrap_jobs
+     SET attempt_times = ARRAY[clock_timestamp() - interval '30 hours']
+   WHERE social_account_id = v_a11;
+  v_result := pg_temp.revert_instagram_capability_bootstrap(v_a11, v_receipt, v_run);
+  ASSERT (v_result -> 'attempt_budget' ->> 'attempts_in_24h')::bigint = 0,
+    'S11 the revert counted no attempt inside the window';
+  ASSERT (v_result -> 'attempt_budget' ->> 'ages_out_at') IS NULL,
+    'S11 there is no moment to age out';
+  ASSERT EXISTS (SELECT 1 FROM public.analytics_legacy_bootstrap_audit
+                  WHERE social_account_id = v_a11 AND event = 'revert'
+                    AND reason_code = 'attempt_budget_ages_out_at=none'),
+    'S11 the revert is audited even when no attempt has to age out';
+
+  -- S12. A capability row another writer created AFTER the run started. The
+  --      install updates it in place, so its created_at is not the install's
+  --      and the revert refuses instead of deleting a row this install did
+  --      not create.
+  v_run := clock_timestamp();
+  INSERT INTO public.instagram_account_capabilities
+    (social_account_id, user_id, login_kind, permission_read_state, credential_generation, created_at)
+    VALUES (v_a12, v_owner, 'page_linked', 'unknown', 0, v_run);
+  v_result := public.revert_test_install(v_a12, v_scopes, v_run - interval '1 second');
+  v_receipt := (v_result ->> 'receipt_id')::uuid;
+  SELECT run_started_at INTO v_run FROM pg_temp.revert_test_runs WHERE account_id = v_a12;
+  ASSERT (SELECT created_at > v_run FROM public.instagram_account_capabilities WHERE social_account_id = v_a12),
+    'S12 the other writer''s row did not pre-date the run';
+  v_reason := (SELECT public.revert_test_refuse(v_a12, v_receipt, v_run, '22023', 'REVERT_NOT_BOOTSTRAP_ROWS'));
+  ASSERT v_reason LIKE 'REVERT_NOT_BOOTSTRAP_ROWS%', 'S12 a row this install did not create refuses the revert';
+  ASSERT (SELECT count(*) = 1 FROM public.instagram_account_capabilities WHERE social_account_id = v_a12),
+    'S12 the refused revert kept the other writer''s row';
 END;
 $revert_controls$;
 
@@ -582,6 +641,16 @@ ROLLBACK;
 BEGIN;
 SELECT public.revert_test_install('ac040000-0000-4000-8000-000000000020',
   '["instagram_content_publish","instagram_manage_insights"]'::jsonb);
+-- The second session needs the installed account and its lifecycle lock, not
+-- a live worker. The settings go back to the baseline before this
+-- transaction commits, so a failed race never leaves the worker enabled with
+-- a temporary allowlist.
+UPDATE public.app_settings SET value = 'false'::jsonb
+ WHERE key = 'analytics_legacy_bootstrap_enabled';
+UPDATE public.app_settings SET value = jsonb_build_object(
+  'version', 1, 'account_ids', jsonb_build_array(), 'max_accounts_per_run', 5,
+  'max_attempts_per_account_per_day', 3)
+ WHERE key = 'analytics_legacy_bootstrap_policy';
 COMMIT;
 
 SELECT extensions.dblink_connect('revert_writer',
@@ -633,7 +702,7 @@ UPDATE public.app_settings a SET value = s.value FROM public.revert_test_saved_s
 UPDATE public.analytics_legacy_bootstrap_run SET holder = NULL, lease_until = NULL, calls = 0, pause_until = NULL;
 DELETE FROM auth.users WHERE id = 'ac040000-0000-4000-8000-000000000001';
 DROP TABLE public.revert_test_saved_settings;
-DROP FUNCTION public.revert_test_policy(uuid[]), public.revert_test_install(uuid, jsonb),
+DROP FUNCTION public.revert_test_policy(uuid[]), public.revert_test_install(uuid, jsonb, timestamptz),
   public.revert_test_state(uuid), public.revert_test_refuse(uuid, uuid, timestamptz, text, text),
   public.revert_test_hold_guard(uuid), public.revert_test_wait_writer();
 COMMIT;

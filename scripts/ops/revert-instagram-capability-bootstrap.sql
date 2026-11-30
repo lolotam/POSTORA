@@ -59,7 +59,11 @@
 --      install's generation reason and the receipt's generation.
 --   3. Proves NOTHING PREDATES THE RUN. A row that existed before the run
 --      was updated in place by the install, and this script cannot restore
---      its earlier content, so it refuses instead of deleting it.
+--      its earlier content, so it refuses instead of deleting it. The three
+--      rows must also have been INSERTED by one transaction, the one that
+--      wrote the named receipt: a row another writer created before the
+--      install updated it in place keeps its own created_at and cannot match
+--      the other two.
 --   4. Proves no protected refresh has happened: a refresh advances the
 --      capability generation and replaces the reason, so the generation and
 --      reason checks of step 2 fail and this script refuses.
@@ -68,9 +72,12 @@
 --      counts. The script reads the timestamps inside the 24-hour window,
 --      returns the latest of them and the moment that last one ages out
 --      (the latest timestamp plus 24 hours), and writes an audit row with the
---      event `revert` whose reason carries that moment. The operator keeps the
---      account out of every allowlist until that moment. The script refuses
---      when it cannot read the array.
+--      event `revert`. The audit row is written whether or not there was a
+--      recent attempt: a revert with no attempt to age out still has to leave
+--      a record that the destructive operation happened. When there was a
+--      recent attempt, the reason carries the ageing-out moment and the
+--      operator keeps the account out of every allowlist until then. The
+--      script refuses when it cannot read the array.
 --   6. Deletes, in foreign-key order: the binding, the credential, the
 --      capability row and THE JOB. The job is deleted whether or not it
 --      existed before the run; leaving it would keep a terminal
@@ -265,6 +272,18 @@ BEGIN
       USING ERRCODE = '22023';
   END IF;
 
+  -- The three rows must have been INSERTED by one transaction: the one that
+  -- wrote the named receipt. The install writes all three with that
+  -- transaction's timestamp, so their created_at are equal. A row another
+  -- writer created before the install updated it in place keeps its own
+  -- created_at, so it cannot match the other two and the script refuses
+  -- instead of deleting a row this install did not create.
+  IF v_capability.created_at IS DISTINCT FROM v_binding.created_at
+     OR v_binding.created_at IS DISTINCT FROM v_credential.created_at THEN
+    RAISE EXCEPTION 'REVERT_NOT_BOOTSTRAP_ROWS: the rows of % were not inserted together',
+      p_social_account_id USING ERRCODE = '22023';
+  END IF;
+
   -- 6. The discarded attempt budget, read before the job is deleted.
   SELECT * INTO v_job
     FROM public.analytics_legacy_bootstrap_jobs AS j
@@ -284,9 +303,13 @@ BEGIN
   IF v_attempts_in_window > 0 THEN
     -- The moment the last attempt inside the window ages out.
     v_ages_out_at := v_latest_attempt + interval '24 hours';
-    PERFORM public.analytics_bootstrap_audit(v_job.correlation_id, p_social_account_id, 'revert',
-      'attempt_budget_ages_out_at=' || to_char(v_ages_out_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'));
   END IF;
+  -- The audit row is written whether or not there was a recent attempt: a
+  -- revert with no attempt to age out still has to leave a record that the
+  -- destructive operation happened.
+  PERFORM public.analytics_bootstrap_audit(v_job.correlation_id, p_social_account_id, 'revert',
+    'attempt_budget_ages_out_at=' || CASE WHEN v_ages_out_at IS NULL THEN 'none'
+      ELSE to_char(v_ages_out_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') END);
 
   -- 7. The deletes, in foreign-key order. The binding delete purges the
   --    credential that no binding is left to own, so the explicit delete is
