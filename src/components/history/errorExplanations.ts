@@ -38,7 +38,7 @@ const errorPatterns: ErrorPattern[] = [
     result: {
       title: "Story permission not confirmed",
       explanation: "Postora could not confirm that this Instagram connection is allowed to publish Stories. The published Reel is unchanged.",
-      recommendation: "Reconnect the Instagram account in the Profiles page so its Story permission can be read, then retry the Story. If the connection is healthy, try again later.",
+      recommendation: "First check the Instagram account: if the Story is already there, do nothing. Otherwise reconnect the Instagram account in the Profiles page so its Story permission can be read, then retry the Story.",
       icon: "permission",
     },
   },
@@ -60,7 +60,7 @@ const errorPatterns: ErrorPattern[] = [
     result: {
       title: "Story publishing unavailable",
       explanation: "Postora could not confirm Story publishing for this Instagram connection. The published Reel is unchanged.",
-      recommendation: "Reconnect the Instagram account in the Profiles page, then retry the Story. Stories also need a Business account.",
+      recommendation: "First check the Instagram account: if the Story is already there, do nothing. Otherwise reconnect the Instagram account in the Profiles page, then retry the Story. Stories also need a Business account.",
       icon: "permission",
     },
   },

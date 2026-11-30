@@ -132,7 +132,7 @@ for (const accountType of ["MEDIA_CREATOR", "creator", "PERSONAL"]) {
   });
 }
 
-for (const accountType of [undefined, "SOMETHING_NEW"]) {
+for (const accountType of [undefined, "SOMETHING_NEW", "business", "BUSıNESS"]) {
   Deno.test(`an account type of ${accountType ?? "missing"} is unknown, never a confirmed refusal`, async () => {
     assertEquals(await runStoryAgainst({ capability_present: true }, accountType), "story_account_capability_unverified");
   });

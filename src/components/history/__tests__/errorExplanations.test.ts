@@ -13,20 +13,26 @@ describe("Instagram Story refusals", () => {
 
   it("asks the owner to reconnect the account when the permission could not be read", () => {
     const unverified = getErrorExplanation("story_account_capability_unverified", "instagram");
-    expect(unverified?.recommendation).toContain("Reconnect the Instagram account");
+    expect(unverified?.recommendation).toContain("reconnect the Instagram account");
     expect(unverified?.explanation).not.toContain("not a Business account");
   });
 
   it("tells a verified non-Business account that reconnecting does not help", () => {
     const notBusiness = getErrorExplanation("story_account_not_business", "instagram");
     expect(notBusiness?.explanation).toContain("not a Business account");
-    expect(notBusiness?.recommendation).not.toContain("Reconnect the Instagram account");
+    expect(notBusiness?.recommendation).not.toMatch(/reconnect the instagram account/i);
   });
 
   it("keeps neutral advice for refusals recorded before the reasons were told apart", () => {
     const legacy = getErrorExplanation("story_account_not_eligible", "instagram");
     expect(legacy?.explanation).not.toContain("not a Business account");
-    expect(legacy?.recommendation).toContain("Reconnect the Instagram account");
+    expect(legacy?.recommendation).toContain("reconnect the Instagram account");
+  });
+
+  it("asks the owner to check for a live Story before retrying, since a refusal can follow a dispatch", () => {
+    for (const code of ["story_account_capability_unverified", "story_account_not_eligible"]) {
+      expect(getErrorExplanation(code, "instagram")?.recommendation).toContain("if the Story is already there, do nothing");
+    }
   });
 
   it("does not let the unverified code fall back to a generic explanation", () => {

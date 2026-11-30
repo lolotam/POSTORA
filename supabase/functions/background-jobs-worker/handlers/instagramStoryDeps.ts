@@ -135,9 +135,11 @@ export function createInstagramStoryPorts(admin: SupabaseClient, fetcher: typeof
       // The permission is confirmed now, so the account type decides. Only a
       // type Meta names as not Business is a definite refusal; a missing or
       // unrecognised answer stays unknown, never a confirmed "no".
-      const accountType = typeof identity.account_type === "string" ? identity.account_type.toUpperCase() : "";
-      context.eligible = accountType === "BUSINESS";
+      // Eligibility needs Meta's exact value; case folding is used only to
+      // recognise a refusal, never to admit an account.
+      context.eligible = identity.account_type === "BUSINESS";
       if (!context.eligible) {
+        const accountType = typeof identity.account_type === "string" ? identity.account_type.toUpperCase() : "";
         context.ineligibleReason = NON_BUSINESS_ACCOUNT_TYPES.has(accountType) ? "account_not_business" : "capability_unverified";
       }
       return { work, context };

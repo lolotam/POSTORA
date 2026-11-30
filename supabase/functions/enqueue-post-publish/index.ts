@@ -93,8 +93,10 @@ export function createDependencies(): HttpDependencies {
           // also answers 409 for an uncertain Threads outcome or a run that was
           // superseded mid-publish; those are reported by process-post itself,
           // not here. A 503 means the worker is stopping and the post stays
-          // claimable. Every other answer is a failed kick, including the 500
-          // process-post returns when it fails after it claimed the post.
+          // claimable. Every other non-OK answer is a failed kick, including the
+          // 500 process-post returns when it fails after it claimed the post. A
+          // 409 or 503 whose body cannot be read is logged as a failed kick too,
+          // because the read throws before this check.
           // Nothing retries the kick itself: a post the scheduler still sees as
           // pending is picked up again, and an already claimed post waits for
           // the stale-post sweeper.
