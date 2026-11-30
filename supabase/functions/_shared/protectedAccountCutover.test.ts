@@ -6,6 +6,7 @@ import {
   parseProtectedPilotUserIds,
   readProtectedAuthorities,
   resolveAccountCredentialMode,
+  userOwnsProtectedAuthority,
 } from "./protectedAccountCutover.ts";
 
 const OWNER = "0f300001-0000-4000-8000-000000000001";
@@ -20,6 +21,7 @@ interface Recorded {
   table: string;
   columns: string;
   inValues: unknown[] | null;
+  eqValues: Array<{ column: string; value: unknown }>;
 }
 
 function fakeClient(
@@ -29,7 +31,7 @@ function fakeClient(
   const reads: Recorded[] = [];
   const client: AuthorityReaderClient = {
     from(table: string) {
-      const record: Recorded = { table, columns: "", inValues: null };
+      const record: Recorded = { table, columns: "", inValues: null, eqValues: [] };
       const query = {
         select(columns: string) {
           record.columns = columns;
@@ -38,6 +40,10 @@ function fakeClient(
         },
         in(_column: string, values: readonly string[]) {
           record.inValues = [...values];
+          return query;
+        },
+        eq(column: string, value: unknown) {
+          record.eqValues.push({ column, value });
           return query;
         },
         then(ok: (value: unknown) => unknown, bad?: (reason: unknown) => unknown) {
@@ -49,9 +55,12 @@ function fakeClient(
             return Promise.resolve({ data: [{ social_account_id: 7 }], error: null }).then(ok, bad);
           }
           const all = rows[table] ?? [];
-          const data = record.inValues
+          let data = record.inValues
             ? all.filter((row) => record.inValues!.includes(row.social_account_id))
             : all;
+          for (const filter of record.eqValues) {
+            data = data.filter((row) => row[filter.column] === filter.value);
+          }
           return Promise.resolve({ data, error: null }).then(ok, bad);
         },
       };
@@ -180,4 +189,55 @@ Deno.test("the pilot list parses strictly and reads absent as nobody", () => {
   assertEquals(parseProtectedPilotUserIds({ ids: [OWNER] }), null);
   assertEquals(parseProtectedPilotUserIds([OWNER, null]), null);
   assertEquals(parseProtectedPilotUserIds(["0f300001"]), null);
+});
+
+// ---------------------------------------------------------------------------
+// The user-level authority read: the OAuth gate needs the answer per user.
+// ---------------------------------------------------------------------------
+
+Deno.test("a user who owns a protected authority is recognised", async () => {
+  const { client } = fakeClient(ROWS);
+  assertEquals(await userOwnsProtectedAuthority(client, OWNER), true);
+});
+
+Deno.test("a user who owns nothing is not recognised", async () => {
+  const { client } = fakeClient(ROWS);
+  assertEquals(await userOwnsProtectedAuthority(client, OTHER), false);
+});
+
+Deno.test("the user authority read selects existence columns only", async () => {
+  const { client, reads } = fakeClient(ROWS);
+  assertEquals(await userOwnsProtectedAuthority(client, OTHER), false);
+  assertEquals(reads.map((read) => read.table), [
+    "facebook_user_credential_bindings",
+    "instagram_account_credentials",
+  ]);
+  for (const read of reads) {
+    assertEquals(read.columns, "social_account_id, user_id");
+    assertEquals(read.inValues, null);
+    assertEquals(read.eqValues, [{ column: "user_id", value: OTHER }]);
+  }
+});
+
+Deno.test("a failed authority read answers nobody instead of throwing", async () => {
+  // The first table fails: the answer is nobody even for an owner.
+  {
+    const { client } = fakeClient(ROWS, { fail: "facebook_user_credential_bindings" });
+    assertEquals(await userOwnsProtectedAuthority(client, OWNER), false);
+  }
+  // The second table fails: the first one already answered, so the read
+  // never reaches it. Both tables are read for a user who owns nothing.
+  for (const options of [
+    { fail: "instagram_account_credentials" },
+    { reject: "instagram_account_credentials" },
+  ]) {
+    const { client } = fakeClient(ROWS, options);
+    assertEquals(await userOwnsProtectedAuthority(client, OTHER), false);
+  }
+});
+
+Deno.test("an empty owner never reads the authority tables", async () => {
+  const { client, reads } = fakeClient(ROWS);
+  assertEquals(await userOwnsProtectedAuthority(client, "  "), false);
+  assertEquals(reads.length, 0);
 });

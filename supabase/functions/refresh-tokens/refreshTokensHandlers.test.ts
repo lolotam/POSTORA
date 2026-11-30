@@ -132,6 +132,16 @@ interface Probe {
   directCredentials: Array<{ social_account_id: string; user_id: string }>;
   /** The per-account cutover read of the two authority tables. */
   authorityMode: "ok" | "error";
+  /** The protected cadence rollout setting. */
+  cadenceSetting: "off" | "report" | "on" | "invalid" | "absent";
+  /** The protected cadence bookkeeping rows. */
+  cadenceRows: Array<{ social_account_id: string; last_success_at: string | null }>;
+  /** The bound User grant expiries, keyed by credential id. */
+  grantExpiries: Array<{ id: string; token_expires_at: string | null }>;
+  /** The Instagram Story jobs in flight. */
+  storyJobs: Array<{ social_account_id: string; phase: string }>;
+  /** The legacy analytics bootstrap master switch. */
+  bootstrapEnabled: boolean;
   /** Every select: the table and the columns it asked for. */
   selects: Array<{ table: string; columns: string }>;
   /** The account the last Page capture was taken for. */
@@ -190,6 +200,11 @@ function probe(overrides: Partial<Probe> = {}): Probe {
     bindings: [],
     directCredentials: [],
     authorityMode: "ok",
+    cadenceSetting: "off",
+    cadenceRows: [],
+    grantExpiries: [],
+    storyJobs: [],
+    bootstrapEnabled: false,
     selects: [],
     pageCaptureAccountId: null,
     ...overrides,
@@ -436,6 +451,7 @@ function installClient(current: Probe) {
     table: string;
     filters: Record<string, unknown> = {};
     inFilter: { column: string; values: unknown[] } | null = null;
+    isFilters: Array<{ column: string; value: unknown }> = [];
     orFilters: string[] = [];
     op = "select";
     one = false;
@@ -466,6 +482,10 @@ function installClient(current: Probe) {
     }
     in(column: string, values: unknown[]) {
       this.inFilter = { column, values };
+      return this;
+    }
+    is(column: string, value: unknown) {
+      this.isFilters.push({ column, value });
       return this;
     }
     not() {
@@ -606,6 +626,34 @@ function installClient(current: Probe) {
         return { data: this.one ? (rows[0] ?? null) : rows, error: null };
       }
 
+      if (this.table === "meta_protected_refresh_cadence") {
+        const rows = current.cadenceRows.filter((row) => {
+          if (this.inFilter && !this.inFilter.values.includes(row.social_account_id)) {
+            return false;
+          }
+          return true;
+        });
+        return { data: this.one ? (rows[0] ?? null) : rows, error: null };
+      }
+
+      if (this.table === "facebook_user_credentials") {
+        const rows = current.grantExpiries.filter((row) => {
+          if (this.inFilter && !this.inFilter.values.includes(row.id)) return false;
+          return true;
+        });
+        return { data: this.one ? (rows[0] ?? null) : rows, error: null };
+      }
+
+      if (this.table === "instagram_story_jobs") {
+        const rows = current.storyJobs.filter((row) => {
+          if (this.inFilter && !this.inFilter.values.includes(row.social_account_id)) {
+            return false;
+          }
+          return true;
+        });
+        return { data: rows, error: null };
+      }
+
       let rows = current.accounts.filter((row) => {
         if (this.filters.id !== undefined && row.id !== this.filters.id) return false;
         if (this.filters.user_id !== undefined && row.user_id !== this.filters.user_id) return false;
@@ -616,6 +664,10 @@ function installClient(current: Probe) {
         if (this.inFilter) {
           const value = this.inFilter.column === "id" ? row.id : row.platform;
           if (!this.inFilter.values.includes(value)) return false;
+        }
+        for (const filter of this.isFilters) {
+          const value = (row as unknown as Record<string, unknown>)[filter.column];
+          if (filter.value === null ? value !== null : value !== filter.value) return false;
         }
         for (const group of this.orFilters) {
           if (!matchesOr(group, row)) return false;
@@ -658,6 +710,24 @@ function settingsRow(current: Probe, key: string) {
     return { data: null, error: { message: `settings outage ${LEGACY_TOKEN}` } };
   }
   if (current.setting === "malformed") return { data: { unexpected: true }, error: null };
+  if (key === "protected_page_refresh_cadence") {
+    if (current.cadenceSetting === "absent") return { data: null, error: null };
+    if (current.cadenceSetting === "invalid") {
+      return {
+        data: { value: { version: 1, mode: "on", interval_days: 99, max_per_run: 1 } },
+        error: null,
+      };
+    }
+    return {
+      data: {
+        value: { version: 1, mode: current.cadenceSetting, interval_days: 7, max_per_run: 1 },
+      },
+      error: null,
+    };
+  }
+  if (key === "analytics_legacy_bootstrap_enabled") {
+    return { data: { value: current.bootstrapEnabled ? "true" : "false" }, error: null };
+  }
   if (current.setting === "absent" || key !== "credential_facebook_user_mode") {
     return { data: null, error: null };
   }
@@ -774,6 +844,23 @@ function rpcResult(current: Probe, name: string, args: Record<string, unknown>) 
       },
       error: null,
     };
+  }
+
+  if (name === "record_meta_protected_refresh_outcome") {
+    // The one cadence writer. It is the ONLY way the bookkeeping table
+    // changes, so a call here is the proof that an outcome was recorded.
+    const outcome = String(args.p_outcome ?? "");
+    const accountId = String(args.p_social_account_id ?? "");
+    const row = current.cadenceRows.find((candidate) => candidate.social_account_id === accountId);
+    if (row) {
+      if (outcome === "refreshed") row.last_success_at = new Date().toISOString();
+    } else {
+      current.cadenceRows.push({
+        social_account_id: accountId,
+        last_success_at: outcome === "refreshed" ? new Date().toISOString() : null,
+      });
+    }
+    return { data: null, error: null };
   }
 
   // The legacy failure handler. It must never be reached for a protected
@@ -1894,4 +1981,276 @@ routeTest("a profile that is not the owner does not receive the failure email", 
     current.http.filter((entry) => entry.url.includes("send-token-failure-alert")).length,
     0,
   );
+});
+
+// ---------------------------------------------------------------------------
+// The protected cadence: a protected Meta account with an UNKNOWN token
+// expiry is reconciled on its own interval, measured from its last
+// SUCCESSFUL reconciliation.
+// ---------------------------------------------------------------------------
+
+const CADENCE_ACCOUNT_ID = "0f1a0004-0000-4000-8000-000000000014";
+const CADENCE_ACCOUNT_ID_2 = "0f1a0005-0000-4000-8000-000000000015";
+
+function cadenceAccount(overrides: Partial<AccountRow> = {}): AccountRow {
+  return account({
+    id: CADENCE_ACCOUNT_ID,
+    platform: "instagram",
+    platform_user_id: INSTAGRAM_ID,
+    platform_username: "ig_cadence",
+    access_token: LEGACY_TOKEN,
+    token_expires_at: null,
+    ig_auth_type: "business_login",
+    loginKind: "page_linked",
+    ...overrides,
+  });
+}
+
+function cadenceBinding(accountId: string) {
+  return {
+    social_account_id: accountId,
+    user_id: OWNER_ID,
+    platform: "instagram",
+    credential_id: CREDENTIAL_ID,
+    connection_version: BINDING_CONNECTION_VERSION,
+    verified_facebook_user_id: PROVIDER_USER_ID,
+    verified_facebook_page_id: PAGE_ID,
+    verified_instagram_user_id: INSTAGRAM_ID,
+  };
+}
+
+function cadenceProbe(overrides: Partial<Probe> = {}): Probe {
+  return probe({
+    accounts: [cadenceAccount()],
+    bindings: [cadenceBinding(CADENCE_ACCOUNT_ID)],
+    ...overrides,
+  });
+}
+
+/**
+ * The cadence fragment of a sweep response.
+ *
+ * It carries identifiers and counts only, never a token.
+ */
+function cadenceOf(result: { json: Record<string, unknown> }): {
+  mode: string;
+  due: string[];
+  started: string[];
+  backlog: number;
+  oldest_due_days: number;
+} {
+  return result.json.cadence as {
+    mode: string;
+    due: string[];
+    started: string[];
+    backlog: number;
+    oldest_due_days: number;
+  };
+}
+
+routeTest("the protected cadence is inert while the rollout is off", async () => {
+  const current = cadenceProbe({ cadenceSetting: "off" });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  // The response is exactly what it was before this feature existed.
+  assertEquals(result.json.cadence, undefined);
+  assertEquals(current.rpc.includes("begin_meta_account_refresh"), false);
+  assertEquals(current.rpc.includes("record_meta_protected_refresh_outcome"), false);
+});
+
+routeTest("report mode lists the due accounts and begins no capture", async () => {
+  const current = cadenceProbe({ cadenceSetting: "report" });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(cadenceOf(result).mode, "report");
+  assertEquals(cadenceOf(result).due, [CADENCE_ACCOUNT_ID]);
+  assertEquals(cadenceOf(result).started, []);
+  assertEquals(cadenceOf(result).backlog, 1);
+  assertEquals(current.rpc.includes("begin_meta_account_refresh"), false);
+  assertEquals(current.rpc.includes("write_meta_page_reconciliation_success"), false);
+});
+
+routeTest("an invalid cadence setting reads as off", async () => {
+  const current = cadenceProbe({ cadenceSetting: "invalid" });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(result.json.cadence, undefined);
+  assertEquals(current.rpc.includes("begin_meta_account_refresh"), false);
+});
+
+routeTest("on mode reconciles one due account and records its outcome", async () => {
+  const current = cadenceProbe({ cadenceSetting: "on" });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(cadenceOf(result).mode, "on");
+  assertEquals(cadenceOf(result).due, [CADENCE_ACCOUNT_ID]);
+  assertEquals(cadenceOf(result).started, [CADENCE_ACCOUNT_ID]);
+  assertEquals(cadenceOf(result).backlog, 0);
+
+  // The reconciliation really ran, and its outcome was recorded through the
+  // one writer of the cadence table.
+  assertEquals(current.rpc.includes("write_meta_page_reconciliation_success"), true);
+  const records = current.rpcArgs.filter(
+    (entry) => entry.name === "record_meta_protected_refresh_outcome",
+  );
+  assertEquals(records.length, 1);
+  assertEquals(
+    (records[0].args as { p_outcome: string }).p_outcome,
+    "refreshed",
+  );
+  assertEquals(
+    (records[0].args as { p_social_account_id: string }).p_social_account_id,
+    CADENCE_ACCOUNT_ID,
+  );
+});
+
+routeTest("the cadence starts at most one account per run", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    accounts: [
+      cadenceAccount(),
+      cadenceAccount({
+        id: CADENCE_ACCOUNT_ID_2,
+        platform_username: "ig_cadence_2",
+      }),
+    ],
+    bindings: [cadenceBinding(CADENCE_ACCOUNT_ID), cadenceBinding(CADENCE_ACCOUNT_ID_2)],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(cadenceOf(result).due.length, 2);
+  assertEquals(cadenceOf(result).started.length, 1);
+  assertEquals(cadenceOf(result).backlog, 1);
+});
+
+routeTest("a cadence account that was reconciled recently is not due", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    cadenceRows: [
+      {
+        social_account_id: CADENCE_ACCOUNT_ID,
+        last_success_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      },
+    ],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(cadenceOf(result).due, []);
+  assertEquals(current.rpc.includes("begin_meta_account_refresh"), false);
+});
+
+routeTest("the legacy bootstrap switch skips the cadence account", async () => {
+  const current = cadenceProbe({ cadenceSetting: "on", bootstrapEnabled: true });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(cadenceOf(result).due, [CADENCE_ACCOUNT_ID]);
+  assertEquals(cadenceOf(result).started, []);
+  assertEquals(current.rpc.includes("begin_meta_account_refresh"), false);
+});
+
+routeTest("an Instagram Story job in flight skips the cadence account", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    storyJobs: [{ social_account_id: CADENCE_ACCOUNT_ID, phase: "processing" }],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(cadenceOf(result).started, []);
+  assertEquals(current.rpc.includes("begin_meta_account_refresh"), false);
+});
+
+routeTest("a finished Instagram Story job does not skip the cadence account", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    storyJobs: [{ social_account_id: CADENCE_ACCOUNT_ID, phase: "published" }],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(cadenceOf(result).started, [CADENCE_ACCOUNT_ID]);
+});
+
+routeTest("a force request never runs the cadence", async () => {
+  const current = cadenceProbe({ cadenceSetting: "on" });
+  const handler = await loadHandler(current);
+  const result = await callJson(
+    handler,
+    { accountId: CADENCE_ACCOUNT_ID, force: true },
+    adminHeaders(),
+  );
+
+  assertEquals(result.status, 200);
+  // A force response is the single-account response: it never carries the
+  // cadence fragment, and the cadence selection never runs.
+  assertEquals(result.json.cadence, undefined);
+  // The outcome of the supervised refresh is still recorded, so the clock
+  // does not make the account due again.
+  assertEquals(
+    current.rpcArgs.filter(
+      (entry) => entry.name === "record_meta_protected_refresh_outcome",
+    ).length,
+    1,
+  );
+});
+
+routeTest("a null expiry is never expired and the protected counts are reported", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    accounts: [
+      cadenceAccount(),
+      account({
+        id: TIKTOK_ACCOUNT_ID,
+        platform: "tiktok",
+        platform_user_id: "tt-1",
+        platform_username: "tt_1",
+        access_token: "tiktok-token",
+        refresh_token: "tiktok-refresh",
+        ig_auth_type: null,
+        token_expires_at: "2020-01-01T00:00:00.000Z",
+      }),
+    ],
+    grantExpiries: [
+      { id: CREDENTIAL_ID, token_expires_at: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString() },
+    ],
+  });
+  const handler = await loadHandler(current);
+  await callJson(handler, {}, cronHeaders());
+
+  const healthAlerts = current.http.filter((entry) => {
+    if (!entry.url.includes("send-token-failure-alert")) return false;
+    return (entry.body ?? "").includes("healthAlert");
+  });
+  assertEquals(healthAlerts.length, 1);
+  const body = JSON.parse(healthAlerts[0].body ?? "{}") as {
+    healthAlert: {
+      expiredCount: number;
+      needsReauthCount: number;
+      protectedStaleCount: number;
+      grantExpiringCount: number;
+    };
+  };
+  // Only the legacy account with a passed expiry is expired. The protected
+  // account has an unknown expiry, which is not a passed one.
+  assertEquals(body.healthAlert.expiredCount, 1);
+  assertEquals(body.healthAlert.needsReauthCount, 0);
+  assertEquals(body.healthAlert.protectedStaleCount, 0);
+  // The bound grant expires inside the warning window, so it is reported.
+  assertEquals(body.healthAlert.grantExpiringCount, 1);
 });

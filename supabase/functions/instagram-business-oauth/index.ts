@@ -680,6 +680,10 @@ Deno.serve(async (req) => {
           },
       attemptOwned: classification.kind === "protected",
       userId: user_id,
+      // A user who already owns a protected Meta authority reconnects on the
+      // protected branch. The read is existence only and never selects a
+      // token; a failed read keeps the legacy branch.
+      authorityReader: supabase,
     });
     if (isLifecycleRefusal(decision)) {
       return jsonResponse(req, {

@@ -1,0 +1,487 @@
+/**
+ * The protected Page reconciliation cadence.
+ *
+ * WHY THIS EXISTS
+ *
+ *   A protected Facebook Page or Page-linked Instagram account is refreshed by
+ *   the Page reconciliation. On success that writer stores an EXPLICIT NULL
+ *   `token_expires_at`, because a Page token derived from a User grant has no
+ *   expiry of its own.
+ *
+ *   The scheduled sweep selects accounts with a NON-NULL expiry, and
+ *   `tokenNeedsRefresh` answers "not due" for a null expiry on every platform.
+ *   So a reconciled protected account was never selected again, and it was
+ *   also filtered out of the health population. Nothing refreshed it and
+ *   nothing watched it.
+ *
+ *   This module is the decision layer for the SECOND selection that closes
+ *   that gap. It is pure: no Supabase client, no `fetch`, no clock of its own.
+ *   The caller owns the reads, the writes and the clock.
+ *
+ * WHAT IT DOES NOT OWN
+ *
+ *   `tokenNeedsRefresh` is NOT changed. A null expiry keeps meaning "not due
+ *   by expiry" for every platform. The cadence is a separate selection with a
+ *   separate clock, appended AFTER the expiry-driven list.
+ *
+ *   Protected accounts that DO have a known expiry are deliberately left to
+ *   the existing 7-day rule. The capability backfill (PR #540) depends on
+ *   that path, and this module must not bring its first protected refresh
+ *   forward.
+ *
+ * THE CLOCK
+ *
+ *   The clock is the last SUCCESSFUL reconciliation, not
+ *   `last_refresh_attempt_at`. The attempt marker is stamped when the capture
+ *   begins, so it also moves when the attempt then defers; a clock based on it
+ *   would treat an account that keeps deferring as freshly handled for a whole
+ *   interval. The successful-reconciliation time lives in the cadence table
+ *   and is read by the caller.
+ *
+ * SECRETS
+ *
+ *   Nothing here reads, returns or logs a token. The settings, the selection
+ *   and the health classification work on identifiers, timestamps and flags.
+ */
+
+/** The one setting that drives the whole feature. */
+export const PROTECTED_CADENCE_SETTING_KEY = "protected_page_refresh_cadence";
+
+/**
+ * The three stages of the rollout.
+ *
+ *   - `off`    the merged code is inert. Nothing is selected, nothing is
+ *              recorded, the response is unchanged.
+ *   - `report` the cadence and the health classification are computed and
+ *              reported. No capture is begun and no account is reconciled.
+ *   - `on`     due accounts are reconciled, one batch per run, and the health
+ *              population includes the protected accounts.
+ */
+export type ProtectedCadenceMode = "off" | "report" | "on";
+
+export interface ProtectedCadenceSettings {
+  mode: ProtectedCadenceMode;
+  /** Days between two reconciliations of the same account. */
+  intervalDays: number;
+  /** How many cadence accounts one run may start. */
+  maxPerRun: number;
+}
+
+export const PROTECTED_CADENCE_DEFAULT_INTERVAL_DAYS = 7;
+export const PROTECTED_CADENCE_MIN_INTERVAL_DAYS = 1;
+export const PROTECTED_CADENCE_MAX_INTERVAL_DAYS = 30;
+export const PROTECTED_CADENCE_DEFAULT_MAX_PER_RUN = 1;
+export const PROTECTED_CADENCE_MAX_MAX_PER_RUN = 3;
+
+/**
+ * How far ahead a bound User grant expiry is reported to the admin.
+ *
+ * A grant inside this window, or already past it, is counted in
+ * `grantExpiringCount`. The account is NOT latched: an expired Facebook User
+ * grant is reported, and the owner reconnects when they choose to.
+ */
+export const PROTECTED_CADENCE_GRANT_WARNING_DAYS = 14;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** The stored setting document. Every key is known; an unknown one is invalid. */
+const SETTING_KEYS = ["version", "mode", "interval_days", "max_per_run"] as const;
+
+const CADENCE_MODES: readonly ProtectedCadenceMode[] = ["off", "report", "on"];
+
+/** The reasons the cadence table accepts. */
+const REASON_PATTERN = /^[a-z][a-z0-9_]{0,99}$/;
+
+export interface ProtectedCadenceParseResult {
+  settings: ProtectedCadenceSettings;
+  /**
+   * False when the stored document is not exactly the accepted shape. The
+   * settings are still returned, and they read as `off`: an unreadable or
+   * mistyped setting never enables anything.
+   */
+  valid: boolean;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function isIntegerInRange(value: unknown, min: number, max: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
+/**
+ * Parses the stored setting document.
+ *
+ * The parse is STRICT. An absent setting, a non-object, an unknown key, a
+ * wrong type, an unknown mode, an `interval_days` outside 1..30 or a
+ * `max_per_run` outside 1..3 all read as `off`. A setting that cannot be
+ * understood must never widen what the sweep does.
+ */
+export function parseProtectedCadenceSettings(raw: unknown): ProtectedCadenceParseResult {
+  const fallback: ProtectedCadenceSettings = {
+    mode: "off",
+    intervalDays: PROTECTED_CADENCE_DEFAULT_INTERVAL_DAYS,
+    maxPerRun: PROTECTED_CADENCE_DEFAULT_MAX_PER_RUN,
+  };
+
+  if (raw === null || raw === undefined) return { settings: fallback, valid: false };
+  if (!isPlainRecord(raw)) return { settings: fallback, valid: false };
+
+  for (const key of Object.keys(raw)) {
+    if (!(SETTING_KEYS as readonly string[]).includes(key)) {
+      return { settings: fallback, valid: false };
+    }
+  }
+
+  if (raw.version !== 1) return { settings: fallback, valid: false };
+
+  const mode = raw.mode;
+  if (typeof mode !== "string" || !CADENCE_MODES.includes(mode as ProtectedCadenceMode)) {
+    return { settings: fallback, valid: false };
+  }
+
+  if (
+    !isIntegerInRange(
+      raw.interval_days,
+      PROTECTED_CADENCE_MIN_INTERVAL_DAYS,
+      PROTECTED_CADENCE_MAX_INTERVAL_DAYS,
+    )
+  ) {
+    return { settings: fallback, valid: false };
+  }
+
+  if (
+    !isIntegerInRange(
+      raw.max_per_run,
+      PROTECTED_CADENCE_DEFAULT_MAX_PER_RUN,
+      PROTECTED_CADENCE_MAX_MAX_PER_RUN,
+    )
+  ) {
+    return { settings: fallback, valid: false };
+  }
+
+  return {
+    settings: {
+      mode: mode as ProtectedCadenceMode,
+      intervalDays: raw.interval_days,
+      maxPerRun: raw.max_per_run,
+    },
+    valid: true,
+  };
+}
+
+/** The account columns the cadence decisions need. Never a token. */
+export interface CadenceAccountView {
+  id: string;
+  user_id: string;
+  platform: string;
+  token_expires_at: string | null;
+  is_active: boolean;
+  needs_reauth: boolean;
+}
+
+/** One row of the cadence bookkeeping table. */
+export interface CadenceRowView {
+  social_account_id: string;
+  /** The last SUCCESSFUL reconciliation. Null when there was never one. */
+  last_success_at: string | null;
+}
+
+/**
+ * Whether the account belongs to the cadence selection.
+ *
+ * Every condition is required:
+ *
+ *   - the account runs protected. A legacy Meta account is not selected, so
+ *     the legacy refresh path keeps owning it;
+ *   - the platform is Facebook or Instagram. No other platform has a Page
+ *     reconciliation;
+ *   - the account is active and not `needs_reauth`;
+ *   - the token expiry is NULL. An account with a KNOWN expiry stays on the
+ *     existing 7-day rule.
+ */
+export function isCadenceCandidate(
+  account: CadenceAccountView,
+  isProtected: boolean,
+): boolean {
+  if (!isProtected) return false;
+  if (account.platform !== "facebook" && account.platform !== "instagram") return false;
+  if (account.is_active !== true) return false;
+  if (account.needs_reauth === true) return false;
+  return account.token_expires_at === null;
+}
+
+function parseTimestamp(value: string | null | undefined): number | null {
+  if (typeof value !== "string" || value === "") return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Whether the account is due.
+ *
+ * An account with no row is due: it has never been reconciled under the
+ * cadence. An account whose recorded success is null is due as well: it was
+ * attempted and never succeeded, so it has to stay due.
+ */
+export function isCadenceAccountDue(input: {
+  lastSuccessAt: string | null;
+  hasRow: boolean;
+  intervalDays: number;
+  nowMs: number;
+}): boolean {
+  if (!input.hasRow) return true;
+  const lastSuccessMs = parseTimestamp(input.lastSuccessAt);
+  if (lastSuccessMs === null) return true;
+  return input.nowMs - lastSuccessMs > input.intervalDays * DAY_MS;
+}
+
+/**
+ * The due accounts, in the order they are worked through.
+ *
+ * Never recorded first, then the oldest recorded success. The order matters:
+ * the sweep starts at most `maxPerRun` of them per run, so a stable order is
+ * what keeps the tail from starving.
+ */
+export function dueCadenceAccounts(input: {
+  accounts: readonly CadenceAccountView[];
+  rows: readonly CadenceRowView[];
+  intervalDays: number;
+  nowMs: number;
+  isProtected: (account: CadenceAccountView) => boolean;
+}): CadenceAccountView[] {
+  const rowsByAccount = new Map<string, CadenceRowView>();
+  for (const row of input.rows) {
+    if (!rowsByAccount.has(row.social_account_id)) {
+      rowsByAccount.set(row.social_account_id, row);
+    }
+  }
+
+  const due = input.accounts.filter((account) => {
+    if (!isCadenceCandidate(account, input.isProtected(account))) return false;
+    const row = rowsByAccount.get(account.id);
+    return isCadenceAccountDue({
+      lastSuccessAt: row?.last_success_at ?? null,
+      hasRow: row !== undefined,
+      intervalDays: input.intervalDays,
+      nowMs: input.nowMs,
+    });
+  });
+
+  return due.sort((left, right) => {
+    const leftRow = rowsByAccount.get(left.id);
+    const rightRow = rowsByAccount.get(right.id);
+    const leftRecorded = leftRow !== undefined;
+    const rightRecorded = rightRow !== undefined;
+    if (leftRecorded !== rightRecorded) return leftRecorded ? 1 : -1;
+
+    const leftMs = parseTimestamp(leftRow?.last_success_at ?? null);
+    const rightMs = parseTimestamp(rightRow?.last_success_at ?? null);
+    if (leftMs === null && rightMs === null) return 0;
+    if (leftMs === null) return -1;
+    if (rightMs === null) return 1;
+    if (leftMs === rightMs) return 0;
+    return leftMs < rightMs ? -1 : 1;
+  });
+}
+
+/**
+ * The accounts this run may start.
+ *
+ * The cap is applied AFTER the guards, so an account that is skipped for a
+ * reason that is not its own fault does not consume the run's slot.
+ */
+export function capCadenceSelection<T extends CadenceAccountView>(
+  eligible: readonly T[],
+  maxPerRun: number,
+): T[] {
+  const limit = Math.max(0, Math.trunc(maxPerRun));
+  return eligible.slice(0, limit);
+}
+
+/**
+ * The age of the oldest recorded success among the due accounts, in whole
+ * days.
+ *
+ * An account that has never been reconciled has no recorded success and
+ * contributes nothing: it is due, but nothing about it is overdue yet.
+ */
+export function oldestDueDays(input: {
+  due: readonly CadenceAccountView[];
+  rows: readonly CadenceRowView[];
+  nowMs: number;
+}): number {
+  const rowsByAccount = new Map<string, CadenceRowView>();
+  for (const row of input.rows) rowsByAccount.set(row.social_account_id, row);
+
+  let oldest = 0;
+  for (const account of input.due) {
+    const lastSuccessMs = parseTimestamp(
+      rowsByAccount.get(account.id)?.last_success_at ?? null,
+    );
+    if (lastSuccessMs === null) continue;
+    const ageDays = Math.floor((input.nowMs - lastSuccessMs) / DAY_MS);
+    if (ageDays > oldest) oldest = ageDays;
+  }
+  return oldest;
+}
+
+export interface HealthClassification {
+  /** The account counts as healthy in the health population. */
+  healthy: boolean;
+  /** The account counts as expired in the health population. */
+  expired: boolean;
+  /** The account carries the reconnect flag. */
+  needsReauth: boolean;
+  /**
+   * A protected account with an unknown expiry that has no recent evidence of
+   * a successful reconciliation.
+   */
+  protectedStale: boolean;
+}
+
+/**
+ * Classifies one account for the health population.
+ *
+ * A protected account has its OWN definition, because the existing rule
+ * counts a null expiry as unhealthy and adding protected accounts under that
+ * rule would report every reconciled account as expired.
+ *
+ *   - protected, KNOWN expiry: the existing rule. Not `needs_reauth` and the
+ *     expiry is in the future.
+ *   - protected, NULL expiry: not `needs_reauth`, and the cadence table holds
+ *     a successful reconciliation from within twice the interval.
+ *
+ *     An account with NO cadence row has never been reconciled under the
+ *     cadence, so there is no evidence that it is stale. It is not counted as
+ *     expired, and a null expiry alone never trips the health alert. Once the
+ *     cadence reconciles it, the recorded success takes over: a row without a
+ *     successful reconciliation, or one whose success is older than twice the
+ *     interval, is stale.
+ *
+ *   - every other account: the existing rule, unchanged.
+ */
+export function classifyAccountHealth(input: {
+  tokenExpiresAt: string | null;
+  needsReauth: boolean;
+  isProtected: boolean;
+  hasCadenceRow: boolean;
+  lastSuccessAt: string | null;
+  intervalDays: number;
+  nowMs: number;
+}): HealthClassification {
+  const needsReauth = input.needsReauth === true;
+  const expiryMs = parseTimestamp(input.tokenExpiresAt);
+
+  if (!input.isProtected) {
+    const hasExpiry = expiryMs !== null;
+    return {
+      healthy: !needsReauth && hasExpiry && expiryMs > input.nowMs,
+      expired: !needsReauth && (!hasExpiry || (expiryMs as number) <= input.nowMs),
+      needsReauth,
+      protectedStale: false,
+    };
+  }
+
+  // A protected account is never "expired": its token expiry is unknown by
+  // design, and an unknown expiry is not a passed one.
+  if (expiryMs !== null) {
+    return {
+      healthy: !needsReauth && expiryMs > input.nowMs,
+      expired: false,
+      needsReauth,
+      protectedStale: false,
+    };
+  }
+
+  if (needsReauth) {
+    return { healthy: false, expired: false, needsReauth, protectedStale: false };
+  }
+
+  if (!input.hasCadenceRow) {
+    return { healthy: true, expired: false, needsReauth, protectedStale: false };
+  }
+
+  const lastSuccessMs = parseTimestamp(input.lastSuccessAt);
+  const fresh = lastSuccessMs !== null &&
+    input.nowMs - lastSuccessMs <= input.intervalDays * 2 * DAY_MS;
+
+  return {
+    healthy: fresh,
+    expired: false,
+    needsReauth,
+    protectedStale: !fresh,
+  };
+}
+
+/**
+ * Whether a bound User grant has to be reported to the admin.
+ *
+ * A grant that has already expired, or that expires inside the warning
+ * window, needs a reconnect that only the owner can perform. The account is
+ * reported; it is never latched.
+ */
+export function isGrantExpiring(input: {
+  grantExpiresAt: string | null;
+  nowMs: number;
+}): boolean {
+  const expiryMs = parseTimestamp(input.grantExpiresAt);
+  if (expiryMs === null) return false;
+  return expiryMs <= input.nowMs + PROTECTED_CADENCE_GRANT_WARNING_DAYS * DAY_MS;
+}
+
+/** The outcomes the cadence table accepts. */
+export const PROTECTED_CADENCE_OUTCOMES = [
+  "refreshed",
+  "committed_failure",
+  "deferred",
+  "local_failure",
+  "indeterminate",
+  "unsupported",
+] as const;
+
+export type ProtectedCadenceOutcome = (typeof PROTECTED_CADENCE_OUTCOMES)[number];
+
+/**
+ * The shape of one protected account outcome, as the cadence needs it.
+ *
+ * It is deliberately narrower than the reconciliation outcome: only the kind
+ * and the stable reason cross this boundary.
+ */
+export interface CadenceOutcomeInput {
+  kind: ProtectedCadenceOutcome;
+  /** The stable reason of a deferral, a local failure or an indeterminate. */
+  reason?: string | null;
+  /** The committed failure category. */
+  category?: string | null;
+}
+
+/**
+ * Maps one protected account outcome onto the recorded outcome.
+ *
+ * The reason is sanitized to the shape the table accepts. A reason that does
+ * not fit is dropped rather than refused: the outcome is still worth
+ * recording, and a malformed reason must never fail the write.
+ */
+export function cadenceOutcomeRecord(input: CadenceOutcomeInput): {
+  outcome: ProtectedCadenceOutcome;
+  reason: string | null;
+} {
+  const rawReason = input.kind === "committed_failure"
+    ? input.category ?? null
+    : input.reason ?? null;
+  return {
+    outcome: input.kind,
+    reason: sanitizeCadenceReason(rawReason),
+  };
+}
+
+/** Keeps only a reason the cadence table accepts. */
+export function sanitizeCadenceReason(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return REASON_PATTERN.test(trimmed) ? trimmed : null;
+}

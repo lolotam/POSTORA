@@ -25,6 +25,18 @@ interface HealthAlert {
   healthyCount: number;
   expiredCount: number;
   needsReauthCount: number;
+  /**
+   * The protected Meta accounts with an unknown token expiry that have no
+   * recent evidence of a successful reconciliation. Optional: an older
+   * caller does not send it.
+   */
+  protectedStaleCount?: number;
+  /**
+   * The protected Meta accounts whose bound Facebook User grant expires
+   * inside the warning window, or that has already expired. Optional: an
+   * older caller does not send it. A grant is REPORTED, never latched.
+   */
+  grantExpiringCount?: number;
   timestamp: string;
 }
 
@@ -206,7 +218,25 @@ Deno.serve(async (req) => {
                     <td style="padding: 12px; color: #dc2626;">🔄 Needs Reconnect</td>
                     <td style="padding: 12px; text-align: right; font-weight: 600; color: #dc2626;">${healthAlert.needsReauthCount}</td>
                   </tr>
+                  ${typeof healthAlert.protectedStaleCount === 'number' ? `
+                  <tr>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #f59e0b;">🕓 Protected, Not Reconciled</td>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600; color: #f59e0b;">${healthAlert.protectedStaleCount}</td>
+                  </tr>` : ''}
+                  ${typeof healthAlert.grantExpiringCount === 'number' ? `
+                  <tr>
+                    <td style="padding: 12px; color: #f59e0b;">⏳ Protected Grant Expiring</td>
+                    <td style="padding: 12px; text-align: right; font-weight: 600; color: #f59e0b;">${healthAlert.grantExpiringCount}</td>
+                  </tr>` : ''}
                 </table>
+
+                ${typeof healthAlert.grantExpiringCount === 'number' && healthAlert.grantExpiringCount > 0 ? `
+                <div style="margin: 24px 0; padding: 16px; background-color: #fffbeb; border-radius: 8px; border-left: 4px solid #f59e0b;">
+                  <p style="margin: 0; color: #92400e; font-size: 14px;">
+                    <strong>${healthAlert.grantExpiringCount} protected account(s)</strong> hold a Facebook User grant that expires soon, or that has already expired.
+                    Their Page tokens keep publishing, but the grant can no longer be renewed automatically: the owner has to reconnect the account.
+                  </p>
+                </div>` : ''}
                 
                 <div style="margin: 24px 0; padding: 16px; background-color: #fef2f2; border-radius: 8px; border-left: 4px solid #dc2626;">
                   <p style="margin: 0; color: #991b1b; font-size: 14px;">

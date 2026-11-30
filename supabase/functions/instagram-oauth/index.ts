@@ -729,6 +729,10 @@ Deno.serve(async (req) => {
             // stays refused in protected mode.
             undefined,
       userId: user_id,
+      // A user who already owns a protected Meta authority reconnects on the
+      // protected branch. The read is existence only and never selects a
+      // token; a failed read keeps the legacy branch.
+      authorityReader: createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY),
     });
     if (isLifecycleRefusal(decision)) {
       return jsonResponse(req, {

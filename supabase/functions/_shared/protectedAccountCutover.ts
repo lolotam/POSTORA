@@ -18,8 +18,14 @@
  *       (a Facebook User credential binding, or a direct Instagram
  *       credential) owned by the same user. Every other account stays legacy;
  *     - a USER listed in `credential_facebook_user_protected_pilot_user_ids`
- *       starts OAuth `authorize` on the protected branch, which is the only
- *       way an account gets a protected authority in the first place.
+ *       starts OAuth `authorize` on the protected branch, which is one way an
+ *       account gets a protected authority in the first place;
+ *     - a USER who ALREADY owns a protected authority also starts OAuth
+ *       `authorize` on the protected branch. Without it, a reconnect under a
+ *       global `legacy` mode would run the legacy writer, which does not
+ *       renew the protected User grant, and the account would latch again on
+ *       the next sweep. The existence-only reader is
+ *       `userOwnsProtectedAuthority`.
  *
  *   With the global mode set to `protected`, both answers are `protected`, as
  *   before. Nothing here can move an account from protected back to legacy.
@@ -52,6 +58,7 @@ export interface AuthorityReaderClient {
 
 interface AuthorityQuery extends PromiseLike<{ data?: unknown; error?: unknown }> {
   in(column: string, values: string[]): AuthorityQuery;
+  eq(column: string, value: string): AuthorityQuery;
 }
 
 interface AuthorityTable {
@@ -137,14 +144,69 @@ export async function readProtectedAuthorities(
 }
 
 /**
+ * Whether this USER already owns a protected Meta authority.
+ *
+ * The OAuth gate needs the answer per user, not per account: a user who
+ * already owns a protected account has to reconnect on the protected branch,
+ * or the reconnect cannot renew the protected grant and the account latches
+ * again on the next sweep.
+ *
+ * The read is EXISTENCE ONLY, on the same two authority tables, and it never
+ * selects a token. Only `social_account_id` and `user_id` are read.
+ *
+ * A failed or malformed read answers `false` and logs. It never throws: the
+ * gate falls back to the legacy branch, which is the behaviour of a user who
+ * owns nothing. Refusing the whole request over an unreadable authority
+ * table would block every Meta connect for a reason that has nothing to do
+ * with the caller.
+ */
+export async function userOwnsProtectedAuthority(
+  client: AuthorityReaderClient,
+  userId: string,
+): Promise<boolean> {
+  const owner = typeof userId === "string" ? userId.trim().toLowerCase() : "";
+  if (!owner) return false;
+
+  for (const table of AUTHORITY_TABLES) {
+    let query = (client.from(table) as AuthorityTable)
+      .select("social_account_id, user_id")
+      .eq("user_id", owner);
+
+    let response: { data?: unknown; error?: unknown };
+    try {
+      response = await query;
+    } catch {
+      logAuthorityReadFailure(table);
+      return false;
+    }
+    if (!response || response.error || !Array.isArray(response.data)) {
+      logAuthorityReadFailure(table);
+      return false;
+    }
+
+    for (const row of response.data as Array<Record<string, unknown>>) {
+      if (typeof row?.user_id !== "string") {
+        logAuthorityReadFailure(table);
+        return false;
+      }
+      // The filter is applied by the database. The comparison here is the
+      // second half of the same check: a row that is not owned by this user
+      // is not this user's authority.
+      if (row.user_id.trim().toLowerCase() === owner) return true;
+    }
+  }
+
+  return false;
+}
+
+/**
  * The credential mode one account runs in.
  *
  * Only Facebook and Instagram accounts are ever protected. A global
  * `protected` keeps today's behaviour for every Meta account. Under a global
  * `legacy`, a Meta account is protected exactly when it holds an authority
  * owned by the same user.
- */
-export function accountCredentialMode(
+ */export function accountCredentialMode(
   globalMode: FacebookCredentialMode,
   authorities: ProtectedAuthoritySet,
   account: CutoverAccount,

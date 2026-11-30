@@ -47,7 +47,7 @@ import {
   type ProtectedReceiptReader,
   type ProtectedRouteContext,
 } from "../_shared/metaOAuthProtectedFlow.ts";
-import { isProtectedPilotUser } from "../_shared/protectedAccountCutover.ts";
+import { isProtectedPilotUser, userOwnsProtectedAuthority, type AuthorityReaderClient } from "../_shared/protectedAccountCutover.ts";
 
 export interface OAuthLifecyclePorts {
   provider: () => Promise<unknown>;
@@ -131,8 +131,11 @@ export function isProtectedActionSupported(flow: OAuthGateFlow, action: string):
  * a captured attempt never downgrades to the legacy writer.
  *
  * Under a global `legacy`, `authorize` for a user in the protected pilot list
- * (`protectedAccountCutover.ts`) begins a protected attempt. That is the one
- * way an account gets a protected authority while everyone else stays legacy.
+ * (`protectedAccountCutover.ts`) begins a protected attempt. So does
+ * `authorize` for a user who ALREADY owns a protected Meta authority: a
+ * reconnect has to reach the protected branch, or it runs the legacy writer,
+ * which does not renew the protected User grant, and the account latches
+ * again on the next sweep.
  */
 export async function beginOAuthRequest<T>(input: {
   lookup: AppSettingLookup;
@@ -149,12 +152,20 @@ export async function beginOAuthRequest<T>(input: {
    * protected pilot list, and only for `authorize` under a global `legacy`.
    */
   userId?: string;
+  /**
+   * The reader used to ask whether this user already owns a protected Meta
+   * authority. Only used for `authorize` under a global `legacy`. When it is
+   * absent, or when the read fails, the request stays on the legacy branch.
+   */
+  authorityReader?: AuthorityReaderClient;
 }): Promise<LifecycleRefusal | T> {
   const { credentialMode } = await loadFacebookCredentialSettings(input.lookup);
-  const protectedPilot = credentialMode === "legacy" &&
+  const protectedAuthorize = credentialMode === "legacy" &&
     input.action === "authorize" &&
     typeof input.userId === "string" &&
-    await isProtectedPilotUser(input.lookup, input.userId);
+    (await isProtectedPilotUser(input.lookup, input.userId) ||
+      (input.authorityReader !== undefined &&
+        await userOwnsProtectedAuthority(input.authorityReader, input.userId)));
   return continueOAuthRequest({
     mode: credentialMode,
     flow: input.flow,
@@ -163,7 +174,7 @@ export async function beginOAuthRequest<T>(input: {
     legacy: input.legacy,
     protected: input.protected,
     attemptOwned: input.attemptOwned,
-    protectedPilot,
+    protectedPilot: protectedAuthorize,
   });
 }
 
@@ -177,9 +188,11 @@ export async function continueOAuthRequest<T>(input: {
   /** True when the request is owned by a captured OAuth attempt. */
   attemptOwned?: boolean;
   /**
-   * True when a pilot user starts `authorize` under a global `legacy`. The
-   * protected attempt it begins then carries the rest of the lifecycle
-   * through `attemptOwned`, so no later step needs the pilot list.
+   * True when `authorize` starts on the protected branch under a global
+   * `legacy`: the user is in the protected pilot list, or the user already
+   * owns a protected Meta authority. The protected attempt it begins then
+   * carries the rest of the lifecycle through `attemptOwned`, so no later step
+   * needs the pilot list.
    */
   protectedPilot?: boolean;
 }): Promise<LifecycleRefusal | T> {
