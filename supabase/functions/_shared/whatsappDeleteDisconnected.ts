@@ -3,9 +3,21 @@ import {
   WhatsAppAccessError,
   type WhatsAppWorkspaceAccessClient,
 } from "./whatsappWorkspaceAccess.ts";
+import {
+  EvolutionApiError,
+  readEvolutionConnectionState,
+  type EvolutionApi,
+} from "./evolutionApi.ts";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const FOREIGN_KEY_VIOLATION = "23503";
+// The first logout attempt plus one retry. A session that is still linked after both
+// is not provably logged out, and the delete is refused rather than assumed safe.
+const EVOLUTION_LOGOUT_ATTEMPTS = 2;
+// Evolution answers a logout before its state endpoint settles, so the state is read a
+// short while after the logout rather than in the same instant.
+const EVOLUTION_SETTLE_MS = 600;
+const LOGGED_OUT_STATES = new Set(["close", "timeout", "unpaired", "logged_out", "qr", "qrcode"]);
 
 export type WhatsAppDeleteCode =
   | "invalid_request"
@@ -13,7 +25,8 @@ export type WhatsAppDeleteCode =
   | "requires_connector"
   | "not_found"
   | "not_deleted"
-  | "blocked_by_records";
+  | "blocked_by_records"
+  | "remote_logout_unconfirmed";
 
 // Structural types, like whatsappDisconnect.ts: the module needs the one query it
 // issues, and a hand-written fake of exactly this shape keeps the tests dependency-free.
@@ -22,13 +35,27 @@ export interface WhatsAppDeleteFilter {
   select(columns: string): PromiseLike<{ data: unknown; error: unknown }>;
 }
 
+/** The pairing row lookup: one row of the table that names the Evolution instance. */
+export interface WhatsAppDeleteInstanceSelect {
+  eq(column: string, value: unknown): WhatsAppDeleteInstanceSelect;
+  maybeSingle(): PromiseLike<{ data: unknown; error: unknown }>;
+}
+
 export interface WhatsAppDeleteAdmin {
-  from(table: string): { delete(): WhatsAppDeleteFilter };
+  from(table: string): {
+    delete(): WhatsAppDeleteFilter;
+    select(columns: string): WhatsAppDeleteInstanceSelect;
+  };
 }
 
 export interface WhatsAppDeleteDeps {
   accessClient: WhatsAppWorkspaceAccessClient;
   admin: WhatsAppDeleteAdmin;
+  // Only the two calls the logout confirmation needs, so a test double (or a lighter
+  // client) does not have to satisfy the whole Evolution surface. Absent when the
+  // deployment has no Evolution configured: a Direct QR delete is then refused,
+  // because nothing could confirm the session is closed.
+  evolution?: Pick<EvolutionApi, "logout" | "connectionState">;
 }
 
 export interface WhatsAppDeleteInput {
@@ -47,6 +74,113 @@ function refusal(
   error: string,
 ): WhatsAppDeleteResult {
   return { status, body: { error, code } };
+}
+
+/** What the pairing table says about the remote session behind an account. */
+type EvolutionInstanceLookup =
+  | { kind: "found"; instanceName: string }
+  | { kind: "absent" }
+  | { kind: "unreadable" };
+
+async function readEvolutionInstanceName(
+  accountId: string,
+  deps: WhatsAppDeleteDeps,
+): Promise<EvolutionInstanceLookup> {
+  const { data, error } = await deps.admin
+    .from("whatsapp_evolution_instances")
+    .select("instance_name")
+    .eq("social_account_id", accountId)
+    .maybeSingle();
+  // A read that failed proves nothing about the session, and must not read as an
+  // account that never had one.
+  if (error) return { kind: "unreadable" };
+  if (data === null) return { kind: "absent" };
+  const instanceName = (data as { instance_name?: unknown } | null)?.instance_name;
+  if (typeof instanceName !== "string" || !instanceName) return { kind: "unreadable" };
+  return { kind: "found", instanceName };
+}
+
+/** An instance the provider no longer knows cannot hold a linked phone. */
+function isMissingEvolutionInstance(error: unknown): boolean {
+  return error instanceof EvolutionApiError && error.status === 404;
+}
+
+/** What the provider says about the session behind an instance. */
+type EvolutionSessionState =
+  | { kind: "logged_out" }
+  | { kind: "still_live"; reason: "open" | "unknown_state" | "unreadable" };
+
+/** The provider's own answer about the session. Only a closed session counts as
+ *  logged out: every other state leaves the question open. */
+async function readEvolutionSessionState(
+  instanceName: string,
+  evolution: Pick<EvolutionApi, "connectionState">,
+): Promise<EvolutionSessionState> {
+  try {
+    const state = readEvolutionConnectionState(await evolution.connectionState(instanceName));
+    // The states the disconnect watcher already treats as terminal (whatsapp-disconnect-watch/run.ts):
+    // none of them has a phone linked, and "qrcode" is a pairing screen waiting for a
+    // scan, so a number that never finished pairing stays deletable. "connecting" is
+    // transient and proves nothing, so it stays unconfirmed.
+    if (state !== null && LOGGED_OUT_STATES.has(state)) return { kind: "logged_out" };
+    return { kind: "still_live", reason: state === "open" ? "open" : "unknown_state" };
+  } catch (error) {
+    if (isMissingEvolutionInstance(error)) return { kind: "logged_out" };
+    return { kind: "still_live", reason: "unreadable" };
+  }
+}
+
+/** One attempt at the remote logout.
+ *
+ * The provider call is best effort and the state read is the authority: a logout
+ * that errors can still have ended the session, and a logout that succeeds can
+ * still be reported as open for a moment. */
+async function attemptEvolutionLogout(
+  accountId: string,
+  instanceName: string,
+  evolution: Pick<EvolutionApi, "logout" | "connectionState">,
+): Promise<"logged_out" | "still_live"> {
+  try {
+    await evolution.logout(instanceName);
+  } catch (error) {
+    if (isMissingEvolutionInstance(error)) return "logged_out";
+    console.warn(`[whatsapp-delete] account ${accountId}: the Evolution logout call failed`);
+  }
+  await new Promise((resolve) => setTimeout(resolve, EVOLUTION_SETTLE_MS));
+  const state = await readEvolutionSessionState(instanceName, evolution);
+  if (state.kind === "logged_out") return "logged_out";
+  console.warn(
+    state.reason === "open"
+      ? `[whatsapp-delete] account ${accountId}: Evolution still reports the session as open`
+      : state.reason === "unreadable"
+      ? `[whatsapp-delete] account ${accountId}: the Evolution session state could not be read`
+      : `[whatsapp-delete] account ${accountId}: Evolution reported an unconfirmed session state`,
+  );
+  return "still_live";
+}
+
+/** Confirms that the phone session behind a Direct QR account is no longer linked.
+ *
+ * A Direct QR account keeps a WhatsApp session on the owner's device, and the row
+ * this delete removes is the only record of it. Dropping that row while the session
+ * is live leaves the owner unable to revoke the session from Postora, so the logout
+ * is confirmed first and the delete is refused when it cannot be. */
+async function confirmEvolutionSessionLoggedOut(
+  accountId: string,
+  deps: WhatsAppDeleteDeps,
+): Promise<boolean> {
+  const instance = await readEvolutionInstanceName(accountId, deps);
+  // No pairing row means there is no remote session tracked for this account.
+  if (instance.kind === "absent") return true;
+  // A pairing row that cannot be read, and a deployment without Evolution, prove
+  // nothing: the delete waits for a confirmation that never came.
+  if (instance.kind === "unreadable") return false;
+  if (!deps.evolution) return false;
+  for (let attempt = 1; attempt <= EVOLUTION_LOGOUT_ATTEMPTS; attempt += 1) {
+    const outcome = await attemptEvolutionLogout(accountId, instance.instanceName, deps.evolution);
+    if (outcome === "logged_out") return true;
+  }
+  return false;
 }
 
 /**
@@ -73,6 +207,13 @@ function refusal(
  * Zero rows is a refusal, never a success.
  * A WhatsApp row always has a workspace (social_accounts_whatsapp_needs_workspace); a
  * row without one cannot match the workspace filter and is refused, not deleted.
+ *
+ * A Direct QR row carries a phone session on the owner's device, and this row is the
+ * only record of it. A disconnect that could not confirm the remote logout leaves that
+ * session live, so the delete confirms it first: the logout is retried once, and a
+ * session that is still linked refuses the delete with 409 and leaves the row (and
+ * everything that cascades with it) untouched. Meta-hosted rows have no Evolution
+ * instance and are unaffected.
  * Unexpected errors are thrown for the entrypoint to sanitise.
  */
 export async function deleteDisconnectedWhatsAppAccount(
@@ -118,6 +259,36 @@ export async function deleteDisconnectedWhatsAppAccount(
       ? connectionMode
       : null;
 
+  // The authorisation above is settled first; the remote logout is confirmed next and
+  // the row is deleted last. A Direct QR row whose phone session is still linked is
+  // refused, so the row, its connectors and everything else that cascades with it stay
+  // exactly as they were.
+  if (connectionMode === "evolution_qr") {
+    // The delete filter only matches a disconnected row, but it runs after the logout.
+    // A number reconnected in another tab since this request was prepared is live, and a
+    // refused delete must not end its working session, so the row is checked first.
+    const { data: statusRow, error: statusError } = await deps.admin
+      .from("social_accounts")
+      .select("is_active")
+      .eq("id", socialAccountId)
+      .eq("user_id", input.userId)
+      .eq("workspace_id", workspaceId)
+      .eq("connection_mode", "evolution_qr")
+      .maybeSingle();
+    if (statusError) throw statusError;
+    if ((statusRow as { is_active?: unknown } | null)?.is_active !== false) {
+      return refusal(404, "not_deleted", "WhatsApp account is not disconnected or no longer exists");
+    }
+    const sessionClosed = await confirmEvolutionSessionLoggedOut(socialAccountId, deps);
+    if (!sessionClosed) {
+      return refusal(
+        409,
+        "remote_logout_unconfirmed",
+        "The WhatsApp session on the phone is still linked; remove the linked device from WhatsApp on your phone and try again",
+      );
+    }
+  }
+
   let filter = deps.admin
     .from("social_accounts")
     .delete()
@@ -129,6 +300,8 @@ export async function deleteDisconnectedWhatsAppAccount(
     filter = filter.eq("connection_mode", unlockedMode);
   } else {
     filter = filter.eq("is_active", false);
+    // The logout was confirmed for a Direct QR row, so the delete matches only that mode.
+    if (connectionMode === "evolution_qr") filter = filter.eq("connection_mode", "evolution_qr");
   }
   const { data, error } = await filter.select("id");
 

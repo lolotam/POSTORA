@@ -63,6 +63,8 @@ const NOT_ALLOWED_TEXT =
   "Only the person who connected this account can delete it, and they need the admin role in the workspace. Ask the workspace owner to make you an admin.";
 const NOT_CONNECTOR_TEXT =
   "Only the person who connected this account can delete it.";
+const REMOTE_LOGOUT_TEXT =
+  "This number is still linked on your phone. Remove the linked device in WhatsApp on your phone, then delete the account again.";
 const CONNECTORS_DELETED_TEXT =
   "The connectors attached to this account (2) are deleted with it.";
 
@@ -211,6 +213,23 @@ describe("DeleteWhatsAppAccountDialog", () => {
       ).toBeInTheDocument();
     },
   );
+
+  it("tells the user the phone session is still linked and stays open when onConfirm rejects with code remote_logout_unconfirmed", async () => {
+    const onConfirm = vi.fn().mockRejectedValue({ code: "remote_logout_unconfirmed" });
+
+    renderDialog({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /delete account/i }));
+
+    expect(await screen.findByText(REMOTE_LOGOUT_TEXT)).toBeInTheDocument();
+    expect(
+      screen.getByText(/This permanently deletes the account and its AI agent setup/i),
+    ).toBeInTheDocument();
+  });
 
   it("does not treat a raw 23503 as the in-use answer any more: only the server code counts", async () => {
     const onConfirm = vi.fn().mockRejectedValue({ code: "23503" });

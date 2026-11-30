@@ -6,6 +6,7 @@ import {
   DELETE_NOT_DELETED,
   DELETE_REQUIRES_ADMIN,
   DELETE_REQUIRES_CONNECTOR,
+  DELETE_REMOTE_LOGOUT_UNCONFIRMED,
   WhatsAppDeleteError,
   requestWhatsAppAccountDelete,
 } from "@/lib/whatsappAccountDelete";
@@ -67,6 +68,7 @@ describe("requestWhatsAppAccountDelete", () => {
     [403, "requires_connector", DELETE_REQUIRES_CONNECTOR],
     [404, "not_deleted", DELETE_NOT_DELETED],
     [404, "not_found", DELETE_NOT_DELETED],
+    [409, "remote_logout_unconfirmed", DELETE_REMOTE_LOGOUT_UNCONFIRMED],
   ])("maps the %i answer with code %s to %s", async (status, serverCode, expected) => {
     invoke.mockResolvedValue(refusal(status, { error: "refused", code: serverCode }));
 

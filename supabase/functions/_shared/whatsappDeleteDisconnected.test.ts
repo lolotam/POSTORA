@@ -1,8 +1,10 @@
 // deno-lint-ignore-file no-import-prefix
 import { assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
+import { EvolutionApiError } from "./evolutionApi.ts";
 import {
   deleteDisconnectedWhatsAppAccount,
   type WhatsAppDeleteAdmin,
+  type WhatsAppDeleteDeps,
   type WhatsAppDeleteInput,
 } from "./whatsappDeleteDisconnected.ts";
 
@@ -85,14 +87,27 @@ interface DeleteBehavior {
   result?: { data: unknown; error: unknown };
   // The row as it looks when the delete runs. It decides the outcome.
   deleteRow?: FakeRow;
+  // The pairing row that names the Evolution instance, and the failure its read
+  // can hit. A missing row means no remote session is tracked for the account.
+  instance?: { instance_name: string } | null;
+  instanceError?: unknown;
+  // Whether the account row is live when the Direct QR check reads it.
+  accountActive?: boolean;
 }
 
-function recordingAdmin({ result = { data: [{ id: ACCOUNT_ID }], error: null }, deleteRow }: DeleteBehavior = {}) {
+function recordingAdmin({
+  result = { data: [{ id: ACCOUNT_ID }], error: null },
+  deleteRow,
+  instance = null,
+  instanceError = null,
+  accountActive = false,
+}: DeleteBehavior = {}) {
   const calls = {
     tables: [] as string[],
     deletes: 0,
     filters: [] as Array<[string, unknown]>,
     selected: [] as string[],
+    instanceFilters: [] as Array<[string, unknown]>,
   };
   const filter = {
     eq(column: string, value: unknown) {
@@ -116,22 +131,68 @@ function recordingAdmin({ result = { data: [{ id: ACCOUNT_ID }], error: null }, 
           calls.deletes += 1;
           return filter;
         },
+        select(_columns: string) {
+          const isStatusRead = table === "social_accounts";
+          const instanceQuery = {
+            eq(column: string, value: unknown) {
+              if (!isStatusRead) calls.instanceFilters.push([column, value]);
+              return instanceQuery;
+            },
+            maybeSingle() {
+              return Promise.resolve(
+                isStatusRead
+                  ? { data: { is_active: accountActive }, error: null }
+                  : { data: instance, error: instanceError },
+              );
+            },
+          };
+          return instanceQuery;
+        },
       };
     },
   };
   return { admin, calls };
 }
 
+// Stands in for the Evolution client: the assertions are on what the delete did
+// with the provider's answers, not on how it called the client.
+interface EvolutionBehavior {
+  // The state the provider reports once the logout ran. "open" is a live session.
+  state?: string;
+  logoutError?: unknown;
+  stateError?: unknown;
+}
+
+function evolutionFake(behavior: EvolutionBehavior = {}) {
+  const calls = { logouts: 0, states: 0 };
+  const evolution: WhatsAppDeleteDeps["evolution"] = {
+    logout(_instanceName: string) {
+      calls.logouts += 1;
+      return behavior.logoutError
+        ? Promise.reject(behavior.logoutError)
+        : Promise.resolve({});
+    },
+    connectionState(_instanceName: string) {
+      calls.states += 1;
+      return behavior.stateError
+        ? Promise.reject(behavior.stateError)
+        : Promise.resolve({ instance: { state: behavior.state ?? "close" } });
+    },
+  };
+  return { evolution, calls };
+}
+
 function run(
   input: Partial<WhatsAppDeleteInput>,
   rows: Record<string, FakeRow[]>,
   behavior: DeleteBehavior = {},
+  evolution?: WhatsAppDeleteDeps["evolution"],
 ) {
   const access = accessClient(rows);
   const deleter = recordingAdmin(behavior);
   const promise = deleteDisconnectedWhatsAppAccount(
     { userId: CONNECTOR, socialAccountId: ACCOUNT_ID, ...input },
-    { accessClient: access.client, admin: deleter.admin },
+    { accessClient: access.client, admin: deleter.admin, evolution },
   );
   return { promise, access, calls: deleter.calls };
 }
@@ -249,19 +310,22 @@ Deno.test("allowActive true never deletes an active evolution_qr row: the is_act
   const result = await promise;
   assertEquals(result.status, 404);
   assertEquals(codeOf(result), "not_deleted");
-  assertEquals(calls.filters.at(-1), ["is_active", false]);
+  assertEquals(calls.filters.slice(-2), [["is_active", false], ["connection_mode", "evolution_qr"]]);
 });
 
 Deno.test("allowActive true deletes an inactive evolution_qr row: the is_active filter stays", async () => {
   // The real Profiles path: a Direct QR number is disconnected first, which
   // deactivates the row, and only then is it deleted.
+  const provider = evolutionFake({ state: "close" });
   const { promise, calls } = run(
     { allowActive: true },
     rowsFor("admin", accountRow({ connection_mode: "evolution_qr" })),
+    { instance: { instance_name: "postora_qr" } },
+    provider.evolution,
   );
   const result = await promise;
   assertEquals(result.status, 200);
-  assertEquals(calls.filters.at(-1), ["is_active", false]);
+  assertEquals(calls.filters.slice(-2), [["is_active", false], ["connection_mode", "evolution_qr"]]);
 });
 
 Deno.test("allowActive true keeps the is_active filter for a row with no connection mode", async () => {
@@ -351,4 +415,205 @@ Deno.test("a row without a workspace cannot match the delete filter and is refus
   assertEquals(result.status, 404);
   assertEquals(codeOf(result), "not_deleted");
   assertEquals(calls.filters[3], ["workspace_id", PERSONAL_WORKSPACE_ID]);
+});
+
+// The Direct QR delete: the row is the only record of the phone session, so the
+// session has to be confirmed closed before the row goes.
+const QR_ROWS = () => rowsFor("admin", accountRow({ connection_mode: "evolution_qr" }));
+
+Deno.test("a Direct QR account whose logout is confirmed is deleted", async () => {
+  const provider = evolutionFake({ state: "close" });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 200);
+  assertEquals(calls.deletes, 1);
+  assertEquals(provider.calls.logouts, 1);
+  // The pairing row is read for this account, and for no other.
+  assertEquals(calls.tables, ["social_accounts", "whatsapp_evolution_instances", "social_accounts"]);
+  assertEquals(calls.instanceFilters, [["social_account_id", ACCOUNT_ID]]);
+});
+
+Deno.test("a Direct QR account that is live again is refused before any logout", async () => {
+  const provider = evolutionFake({ state: "close" });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { instance: { instance_name: "postora_qr" }, accountActive: true },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 404);
+  assertEquals(codeOf(result), "not_deleted");
+  assertEquals(calls.deletes, 0);
+  assertEquals(provider.calls.logouts, 0);
+});
+
+Deno.test("a Direct QR account whose session is still open after the retry is refused and nothing is deleted", async () => {
+  const provider = evolutionFake({ state: "open" });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 409);
+  assertEquals(codeOf(result), "remote_logout_unconfirmed");
+  assertEquals(calls.deletes, 0);
+  // The logout is retried once before the delete is refused, and the session is
+  // read after each attempt.
+  assertEquals(provider.calls.logouts, 2);
+  assertEquals(provider.calls.states, 2);
+});
+
+Deno.test("a Direct QR account waiting for its first QR scan is deleted: no phone is linked", async () => {
+  const provider = evolutionFake({ state: "qrcode" });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 200);
+  assertEquals(calls.deletes, 1);
+});
+
+Deno.test("a Direct QR account still connecting is refused: the state proves nothing", async () => {
+  const provider = evolutionFake({ state: "connecting" });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 409);
+  assertEquals(calls.deletes, 0);
+});
+
+Deno.test("a Direct QR account reporting a terminal state other than close is deleted", async () => {
+  for (const state of ["timeout", "unpaired", "logged_out", "qr"]) {
+    const provider = evolutionFake({ state });
+    const { promise, calls } = run(
+      { allowActive: true },
+      QR_ROWS(),
+      { instance: { instance_name: "postora_qr" } },
+      provider.evolution,
+    );
+    const result = await promise;
+    assertEquals(result.status, 200, state);
+    assertEquals(calls.deletes, 1, state);
+  }
+});
+
+Deno.test("a Direct QR account whose Evolution server cannot be reached is refused and nothing is deleted", async () => {
+  const provider = evolutionFake({
+    logoutError: new Error("Evolution unreachable"),
+    stateError: new Error("Evolution unreachable"),
+  });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 409);
+  assertEquals(codeOf(result), "remote_logout_unconfirmed");
+  assertEquals(calls.deletes, 0);
+});
+
+Deno.test("a Direct QR account whose Evolution instance is gone is deleted", async () => {
+  // An instance the provider no longer knows cannot hold a linked phone.
+  const provider = evolutionFake({
+    logoutError: new EvolutionApiError("Evolution API request failed with status 404", 404, null),
+  });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 200);
+  assertEquals(calls.deletes, 1);
+});
+
+Deno.test("a Direct QR account with no pairing row is deleted: no remote session is tracked", async () => {
+  const provider = evolutionFake({ state: "open" });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { instance: null },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 200);
+  assertEquals(calls.deletes, 1);
+  assertEquals(provider.calls.logouts, 0);
+});
+
+Deno.test("a Direct QR account is refused when Evolution is not configured", async () => {
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { instance: { instance_name: "postora_qr" } },
+  );
+  const result = await promise;
+  assertEquals(result.status, 409);
+  assertEquals(codeOf(result), "remote_logout_unconfirmed");
+  assertEquals(calls.deletes, 0);
+});
+
+Deno.test("a Direct QR account whose pairing row cannot be read is refused", async () => {
+  // A failed read proves nothing about the session and must not read as an account
+  // that never had one.
+  const provider = evolutionFake({ state: "close" });
+  const { promise, calls } = run(
+    { allowActive: true },
+    QR_ROWS(),
+    { instance: null, instanceError: { code: "XX000" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 409);
+  assertEquals(codeOf(result), "remote_logout_unconfirmed");
+  assertEquals(calls.deletes, 0);
+  assertEquals(provider.calls.logouts, 0);
+});
+
+Deno.test("a Meta account is deleted without touching Evolution", async () => {
+  const provider = evolutionFake({ state: "open" });
+  const { promise, calls } = run(
+    {},
+    rowsFor("admin"),
+    { instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 200);
+  assertEquals(calls.deletes, 1);
+  assertEquals(calls.tables, ["social_accounts"]);
+  assertEquals(provider.calls.logouts, 0);
+});
+
+Deno.test("a caller below admin is refused before any logout attempt", async () => {
+  const provider = evolutionFake({ state: "close" });
+  const { promise, calls } = run(
+    { allowActive: true },
+    rowsFor("viewer", accountRow({ connection_mode: "evolution_qr" })),
+    { instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 403);
+  assertEquals(codeOf(result), "requires_admin");
+  assertEquals(provider.calls.logouts, 0);
+  assertEquals(calls.deletes, 0);
 });

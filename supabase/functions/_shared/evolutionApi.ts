@@ -82,6 +82,23 @@ export function normalizeEvolutionEvent(event: unknown): string {
   return String(event ?? "").replace(/[.-]/g, "_").toUpperCase();
 }
 
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
+}
+
+/** The connection state Evolution reports for an instance, lowercased.
+ *
+ * `connectionState` nests the state under `instance` on some versions and answers with
+ * it at the root on others, and `connectionStatus` is the older name for the same
+ * field. A payload carrying none of them reads as null: the caller has no proof
+ * either way, which is not the same as an open session.
+ */
+export function readEvolutionConnectionState(payload: unknown): string | null {
+  const root = asRecord(payload);
+  const state = asRecord(root.instance).state || root.state || root.connectionStatus;
+  return typeof state === "string" && state.length > 0 ? state.toLowerCase() : null;
+}
+
 type Fetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 interface EvolutionApiOptions {

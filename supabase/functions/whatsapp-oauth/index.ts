@@ -2,6 +2,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { handleRestrictedCorsOptions, restrictedJsonResponse, restrictedErrorResponse } from "../_shared/cors.ts";
 import { createEvolutionApi } from "../_shared/evolutionApi.ts";
 import { disconnectWhatsAppAccount, reconnectWhatsAppAccount, type WhatsAppDisconnectAdmin } from "../_shared/whatsappDisconnect.ts";
+import { logToDatabase } from "../_shared/logging.ts";
 import { deleteDisconnectedWhatsAppAccount, type WhatsAppDeleteAdmin } from "../_shared/whatsappDeleteDisconnected.ts";
 import { requireWhatsAppWorkspaceAccess, roleAtLeast, WhatsAppAccessError, type WhatsAppWorkspaceAccessClient, type WorkspaceRole } from "../_shared/whatsappWorkspaceAccess.ts";
 
@@ -199,9 +200,22 @@ Deno.serve(async (req) => {
     // workspace role admin or above. The browser does not delete the row itself: this is
     // where the rule is checked and where the deletion is recorded.
     if (body.action === "delete_disconnected") {
+      // Built inside its own try: a deployment without Evolution env vars must still be
+      // able to delete a Meta-hosted number, and a Direct QR delete is refused when the
+      // logout cannot be confirmed.
+      let evolution;
+      try {
+        evolution = createEvolutionApi();
+      } catch (e) {
+        console.warn("[whatsapp-oauth] Evolution client unavailable for delete:", e);
+      }
       const result = await deleteDisconnectedWhatsAppAccount(
         { userId, socialAccountId: body.social_account_id, allowActive: body.allow_active },
-        { accessClient: whatsappAccessClient, admin: admin as unknown as WhatsAppDeleteAdmin },
+        {
+          accessClient: whatsappAccessClient,
+          admin: admin as unknown as WhatsAppDeleteAdmin,
+          evolution,
+        },
       );
       if (result.status === 200) {
         console.log("[whatsapp-oauth] account deleted", {
@@ -219,6 +233,24 @@ Deno.serve(async (req) => {
           account_id: body.social_account_id,
           code: result.body.code,
         });
+        // The console line is not where operators look: AdminLogs reads system_logs. Only
+        // the refusal that needs an operator is persisted, so a stream of unknown ids
+        // cannot fill the table. user_id stays out of the entry on purpose: logToDatabase
+        // would enrich it with the caller's email, name and plan, and the ids are enough.
+        if (result.body.code === "remote_logout_unconfirmed") {
+          await logToDatabase(admin, {
+            level: "warn",
+            category: "edge",
+            source: "whatsapp-oauth",
+            message: "WhatsApp account delete refused: remote logout not confirmed",
+            metadata: {
+              event: "whatsapp_account_delete_refused",
+              actor_id: userId,
+              account_id: body.social_account_id,
+              code: result.body.code,
+            },
+          });
+        }
       }
       return restrictedJsonResponse(req, result.body, result.status);
     }
