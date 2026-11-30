@@ -61,6 +61,17 @@ function database(opts: {
         writes.push({ table, row: JSON.parse(String(init?.body)) });
         return Promise.resolve(Response.json(!opts.leaseHeld));
       }
+      // The WhatsApp account operation claim.
+      if (table === "acquire_whatsapp_account_operation_claim") {
+        return Promise.resolve(Response.json({ ok: true, claim_token: "claim-token-1",
+          expires_at: "2026-11-30T00:03:00.000Z" }));
+      }
+      if (table === "release_whatsapp_account_operation_claim") {
+        return Promise.resolve(Response.json(true));
+      }
+      if (table === "save_whatsapp_pairing_with_claim") {
+        return Promise.resolve(Response.json({ ok: true }));
+      }
       if (table === "deactivate_whatsapp_deliberately") {
         writes.push({ table, row: JSON.parse(String(init?.body)) });
         if (opts.deactivationFails) return Promise.resolve(Response.json({ message: "private failure" }, { status: 500 }));
