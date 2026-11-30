@@ -310,7 +310,7 @@ Deno.test("allowActive true never deletes an active evolution_qr row: the is_act
   const result = await promise;
   assertEquals(result.status, 404);
   assertEquals(codeOf(result), "not_deleted");
-  assertEquals(calls.filters.at(-1), ["is_active", false]);
+  assertEquals(calls.filters.slice(-2), [["is_active", false], ["connection_mode", "evolution_qr"]]);
 });
 
 Deno.test("allowActive true deletes an inactive evolution_qr row: the is_active filter stays", async () => {
@@ -325,7 +325,7 @@ Deno.test("allowActive true deletes an inactive evolution_qr row: the is_active 
   );
   const result = await promise;
   assertEquals(result.status, 200);
-  assertEquals(calls.filters.at(-1), ["is_active", false]);
+  assertEquals(calls.filters.slice(-2), [["is_active", false], ["connection_mode", "evolution_qr"]]);
 });
 
 Deno.test("allowActive true keeps the is_active filter for a row with no connection mode", async () => {

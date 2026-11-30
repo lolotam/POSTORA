@@ -300,6 +300,8 @@ export async function deleteDisconnectedWhatsAppAccount(
     filter = filter.eq("connection_mode", unlockedMode);
   } else {
     filter = filter.eq("is_active", false);
+    // The logout was confirmed for a Direct QR row, so the delete matches only that mode.
+    if (connectionMode === "evolution_qr") filter = filter.eq("connection_mode", "evolution_qr");
   }
   const { data, error } = await filter.select("id");
 
