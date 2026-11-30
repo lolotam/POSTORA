@@ -114,4 +114,46 @@ describe("useAdminQuotas bulkDeleteUsers", () => {
     );
     expect(deletedTables).toEqual([]);
   });
+
+  it.each(["social_accounts", "social_profiles"])(
+    "reports a claimed WhatsApp number as busy when the %s delete is refused with 55P03",
+    async (table) => {
+      // A WhatsApp row another operation holds claimed refuses the delete with SQLSTATE
+      // 55P03, which PostgREST reports as a 500: only the code in the body says so.
+      const refusal = Object.assign(new Error("lock not available"), { code: "55P03" });
+      fakeTables({ failing: { [table]: { error: refusal } } });
+      const { result } = renderHook(() => useAdminQuotas(), { wrapper: createWrapper().wrapper });
+
+      result.current.bulkDeleteUsers(["user-1"]);
+
+      await waitFor(() => expect(toastSpy).toHaveBeenCalledTimes(1));
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Error",
+          description:
+            "A WhatsApp number in this batch is busy with another action right now. Wait a minute and try again.",
+          variant: "destructive",
+        }),
+      );
+    },
+  );
+
+  it("does not read a 55P03 on a table that cannot reach a WhatsApp number as busy", async () => {
+    // The posts table holds no WhatsApp row, so a claim refusal there is not the
+    // WhatsApp one and must not be described as one.
+    const refusal = Object.assign(new Error("lock not available"), { code: "55P03" });
+    fakeTables({ failing: { posts: { error: refusal } } });
+    const { result } = renderHook(() => useAdminQuotas(), { wrapper: createWrapper().wrapper });
+
+    result.current.bulkDeleteUsers(["user-1"]);
+
+    await waitFor(() => expect(toastSpy).toHaveBeenCalledTimes(1));
+    expect(toastSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Error",
+        description: "lock not available",
+        variant: "destructive",
+      }),
+    );
+  });
 });

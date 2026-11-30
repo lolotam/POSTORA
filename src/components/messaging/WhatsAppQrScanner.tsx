@@ -24,20 +24,18 @@ interface QrStatus {
   expectedLast4: string | null;
 }
 
-/** What the bridge answers a status poll with. */
-interface QrStatusAnswer {
-  qr?: string | null;
-  state?: string | null;
-  expected_last4?: string | null;
-  /** The refresh was skipped because another operation holds the number. */
-  qr_refresh_skipped?: boolean;
+/** What a status poll made of the answer. */
+interface PollAnswer {
+  /** The refresh was skipped and the code on screen is the one nobody can scan. */
+  skipped: boolean;
 }
 
 const QR_LIFETIME_MS = 45_000;
-// A skipped refresh is retried after this pause. The claim that caused it is
-// short-lived, so a later attempt usually lands, and the pause keeps the retry
-// slower than the status poll.
-const SKIPPED_REFRESH_RETRY_MS = 3_000;
+// How long to wait before each retry of a refresh the server skipped. The claim that
+// caused it is short-lived, so the first retry usually lands; the later ones back off,
+// so a long claim does not turn into a tight loop. After the last one the owner is told
+// why the code is not renewing and the manual refresh is theirs.
+const SKIPPED_REFRESH_BACKOFF_MS = [3_000, 6_000, 12_000, 24_000];
 
 function secondsUntil(deadline: number): number {
   return Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
@@ -74,6 +72,15 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
   const renewalInFlight = useRef(false);
   // The pending retry of a refresh the server skipped. Null when no retry is scheduled.
   const skippedRetryTimer = useRef<number | null>(null);
+  // How many skipped refreshes have already been retried, for the backoff.
+  const skippedRetryCount = useRef(0);
+  // The code the scanner last received. A refresh that answers with a code it did not
+  // have issued a new one, even when the server also says the refresh was skipped.
+  const lastQrRef = useRef<string | null>(null);
+  // The state the scanner last read, so the retry timer can check it without being
+  // recreated on every render.
+  const statusRef = useRef(status);
+  statusRef.current = status;
   const completionTimer = useRef<number | null>(null);
   // The parent passes a new onComplete on every render; reading it through a ref keeps
   // the poll effect (and the pending completion timer) from restarting on each one.
@@ -88,32 +95,67 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
     setSecondsLeft(QR_LIFETIME_MS / 1000);
   }, []);
 
-  // The server skipped a refresh because another operation holds the number, so the code
-  // it answered with is the dead one. Nothing is shown to the owner and the countdown is
-  // left alone; the refresh is retried a few seconds later instead, because the claim is
-  // short-lived and a later attempt usually lands.
-  const scheduleSkippedRefreshRetry = useCallback(() => {
-    if (skippedRetryTimer.current !== null) return;
-    skippedRetryTimer.current = window.setTimeout(() => {
+  // The pending retry of a skipped refresh is dropped: the refresh worked, the owner
+  // rescanned, or the number was claimed by something else.
+  const clearSkippedRefreshRetry = useCallback(() => {
+    if (skippedRetryTimer.current !== null) {
+      window.clearTimeout(skippedRetryTimer.current);
       skippedRetryTimer.current = null;
-      void refreshQrRef.current?.();
-    }, SKIPPED_REFRESH_RETRY_MS);
+    }
+    skippedRetryCount.current = 0;
   }, []);
 
-  const pollStatus = useCallback(async (refreshQr = false): Promise<QrStatusAnswer | null> => {
+  // The server skipped a refresh because another operation holds the number, so the code
+  // it answered with is the dead one. Nothing is shown to the owner and the countdown is
+  // left alone; the refresh is retried on a backoff, because the claim is short-lived
+  // and a later attempt usually lands.
+  const scheduleSkippedRefreshRetry = useCallback(() => {
+    if (skippedRetryTimer.current !== null) return;
+    const attempt = skippedRetryCount.current;
+    if (attempt >= SKIPPED_REFRESH_BACKOFF_MS.length) {
+      // The claim outlived the retries. Say why, and leave the next attempt to the
+      // owner: the Refresh button stays on screen.
+      const message = t(
+        "qr.busy",
+        "This number is busy with another action right now. Wait a minute and try again.",
+      );
+      setError(message);
+      toast({ platform: "whatsapp", title: t("qr.refreshFailed", "QR refresh failed"), description: message, variant: "destructive" });
+      return;
+    }
+    skippedRetryCount.current = attempt + 1;
+    skippedRetryTimer.current = window.setTimeout(() => {
+      skippedRetryTimer.current = null;
+      // The owner may have scanned, or the phone may have turned out to be the wrong
+      // one, while the timer waited. There is nothing left to renew then.
+      const state = statusRef.current.state;
+      const stillWaiting = state === null || state === "connecting";
+      if (!stillWaiting || reconnectInFlight.current) return;
+      void refreshQrRef.current?.();
+    }, SKIPPED_REFRESH_BACKOFF_MS[attempt]);
+  }, [t]);
+
+  const pollStatus = useCallback(async (refreshQr = false): Promise<PollAnswer | null> => {
     const generation = pollGeneration.current;
     const { data, error: invokeError } = await supabase.functions.invoke("whatsapp-evolution-bridge", {
       body: { action: "get_qr_status", social_account_id: socialAccountId, refresh_qr: refreshQr },
     });
     if (invokeError || data?.error) throw new Error(invokeError?.message || data?.error || t("qr.statusFallback", "Unable to read QR status"));
     if (generation !== pollGeneration.current) return null;
+    const nextQr = data.qr || null;
+    // The bridge can answer a refresh it skipped with a code it issued anyway: connect()
+    // succeeded and only the save lost the claim. A code we did not have is a fresh one
+    // and works, so it is not the dead one a skip would leave on screen.
+    const issuedNewQr = nextQr !== null && nextQr !== lastQrRef.current;
+    lastQrRef.current = nextQr;
+    const skipped = Boolean(data.qr_refresh_skipped) && !issuedNewQr;
     setStatus((prev) => ({
-      qr: data.qr || null,
+      qr: nextQr,
       state: data.state || null,
       // A mismatch's last4 survives later polls so the card keeps saying which phone is the right one.
       expectedLast4: data.expected_last4 || prev.expectedLast4,
     }));
-    setError(null);
+    if (refreshQr) setError(null);
     if (data.state === "number_mismatch") mismatchSeen.current = true;
     if (data.state === "open" && !mismatchSeen.current && !completionReported.current) {
       completionReported.current = true;
@@ -121,8 +163,8 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
     }
     // A skipped refresh answers with the stored code and no new one, so the countdown
     // must not be restarted over a code nobody can scan any more.
-    if (refreshQr && !data.qr_refresh_skipped) restartQrClock();
-    return data as QrStatusAnswer;
+    if (refreshQr && !skipped) restartQrClock();
+    return { skipped };
   }, [restartQrClock, socialAccountId, t]);
 
   useEffect(() => {
@@ -155,7 +197,12 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
     setIsRefreshing(true);
     try {
       const answer = await pollStatus(true);
-      if (answer?.qr_refresh_skipped) scheduleSkippedRefreshRetry();
+      if (answer?.skipped) {
+        scheduleSkippedRefreshRetry();
+      } else {
+        // The refresh worked, or it issued a code of its own: no retry is pending.
+        clearSkippedRefreshRetry();
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : t("qr.refreshFailedFallback", "Unable to refresh QR code");
       setError(message);
@@ -168,7 +215,8 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
 
   // An unscanned code is replaced when it expires, so the popup always shows a code the
   // phone can still accept. It fires once per expiry: a failed refresh leaves the
-  // countdown at zero and waits for the owner's manual retry instead of looping.
+  // countdown at zero, and a refresh the server skipped is retried on a backoff until
+  // those retries run out.
   const awaitingScan = status.state === null || status.state === "connecting";
   const expired = secondsLeft === 0;
   // refreshQr is recreated every render; reading it through a ref keeps the effect keyed on
@@ -178,11 +226,20 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
     if (expired && awaitingScan && !reconnectInFlight.current) void refreshQrRef.current?.();
   }, [expired, awaitingScan]);
 
+  // The retry is only useful while the owner is still waiting for a scan: once the
+  // connection opens or the phone turns out to be the wrong one, there is nothing left
+  // to renew.
+  useEffect(() => {
+    if (!awaitingScan) clearSkippedRefreshRetry();
+  }, [awaitingScan, clearSkippedRefreshRetry]);
+
   // The owner chose to scan the right phone: restart the same connection's QR flow.
   const restartScan = async () => {
     setIsReconnecting(true);
     // Invalidate everything already in flight before the new attempt starts.
     pollGeneration.current += 1;
+    // The retry of a skipped refresh belongs to the abandoned attempt.
+    clearSkippedRefreshRetry();
     try {
       // One last status refresh before the reconnect takes over polling; the interval
       // is paused for the duration, and the generation bump in the finally block
@@ -209,6 +266,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
       }
       mismatchSeen.current = false;
       setStatus({ qr: data.qr || null, state: data.state || null, expectedLast4: null });
+      setError(null);
       restartQrClock();
       // The reconnect response is authoritative: a status answer issued before it
       // completed belongs to the abandoned attempt and must not overwrite the fresh

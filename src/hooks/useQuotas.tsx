@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
@@ -604,8 +605,13 @@ export function useQuotas() {
   };
 }
 
+// The tables a browser-side delete reaches a WhatsApp row through: the accounts
+// themselves, and the profiles that cascade onto them.
+const WHATSAPP_REACHABLE_TABLES = new Set(["social_accounts", "social_profiles"]);
+
 // Hook for admin to manage user quotas
 export function useAdminQuotas() {
+  const { t } = useTranslation("accounts");
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
@@ -726,26 +732,31 @@ export function useAdminQuotas() {
       // toast still reported the users as deleted.
       const { data: posts, error: postsError } = await supabase.from("posts").select("id").in("user_id", userIds);
       if (postsError) throw postsError;
-      const steps = [
-        () => supabase.from("platform_posts").delete().in("post_id", (posts ?? []).map((post) => post.id)),
-        () => supabase.from("posts").delete().in("user_id", userIds),
-        () => supabase.from("social_accounts").delete().in("user_id", userIds),
-        () => supabase.from("social_profiles").delete().in("user_id", userIds),
-        () => supabase.from("user_quotas").delete().in("user_id", userIds),
-        () => supabase.from("user_roles").delete().in("user_id", userIds),
-        () => supabase.from("profiles").delete().in("id", userIds),
+      const steps: Array<[string, () => PromiseLike<{ error: unknown } | null>]> = [
+        ["platform_posts", () => supabase.from("platform_posts").delete().in("post_id", (posts ?? []).map((post) => post.id))],
+        ["posts", () => supabase.from("posts").delete().in("user_id", userIds)],
+        ["social_accounts", () => supabase.from("social_accounts").delete().in("user_id", userIds)],
+        ["social_profiles", () => supabase.from("social_profiles").delete().in("user_id", userIds)],
+        ["user_quotas", () => supabase.from("user_quotas").delete().in("user_id", userIds)],
+        ["user_roles", () => supabase.from("user_roles").delete().in("user_id", userIds)],
+        ["profiles", () => supabase.from("profiles").delete().in("id", userIds)],
       ];
-      for (const step of steps) {
+      for (const [table, step] of steps) {
         const { error } = await step();
         // Only a reported error stops the run. A step that RLS quietly empties returns no
         // error and no rows, and that zero-row result is not detected here.
         if (!error) continue;
-        // A delete the browser sends itself can reach a WhatsApp row another operation
-        // holds claimed. The database refuses that with SQLSTATE 55P03, which PostgREST
-        // reports as a 500: only the code in the body says the row was claimed.
-        if (whatsappBrowserDeleteFailure(error)) {
+        // A delete the browser sends itself can reach a WhatsApp row: the accounts
+        // themselves, and the profiles that cascade onto them. While another operation
+        // holds one of those numbers the database refuses the delete with SQLSTATE
+        // 55P03, which PostgREST reports as a 500, so only the code in the body says the
+        // row was claimed.
+        if (WHATSAPP_REACHABLE_TABLES.has(table) && whatsappBrowserDeleteFailure(error)) {
           throw new Error(
-            "A WhatsApp number in this batch is busy with another action right now. Wait a minute and try again.",
+            t(
+              "errors.bulkDeleteWhatsappBusy",
+              "A WhatsApp number in this batch is busy with another action right now. Wait a minute and try again.",
+            ),
           );
         }
         throw error;

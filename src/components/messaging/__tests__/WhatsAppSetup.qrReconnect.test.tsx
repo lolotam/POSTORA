@@ -146,6 +146,14 @@ vi.mock("../WhatsAppQrScanner", async () => {
 
 let currentQueryClient: QueryClient;
 
+/**
+ * A refused delete. The page reads the stable code off the error, not its message, so
+ * the mock carries the code the way a WhatsAppDeleteError does.
+ */
+function refusal(code: string) {
+  return Object.assign(new Error(code), { code });
+}
+
 function renderSetup() {
   currentQueryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -548,7 +556,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
 
   it("tells the owner a number with retained records cannot be deleted, instead of offering a retry", () => {
     deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
-      options?.onError?.(new Error("blocked_by_records")));
+      options?.onError?.(refusal("blocked_by_records")));
     renderSetup();
 
     fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
@@ -573,7 +581,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     "tells the owner who can delete the number after a %s refusal, instead of offering a retry",
     (code, description) => {
       deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
-        options?.onError?.(new Error(code)));
+        options?.onError?.(refusal(code)));
       renderSetup();
 
       fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
@@ -592,7 +600,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     // The server kept the number because it could not confirm the phone session is
     // closed, so the owner has to end that session on the phone.
     deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
-      options?.onError?.(new Error("remote_logout_unconfirmed")));
+      options?.onError?.(refusal("remote_logout_unconfirmed")));
     renderSetup();
 
     fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
@@ -621,7 +629,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     "tells the owner what the %s refusal means, instead of a generic failure",
     (code, title, description) => {
       deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
-        options?.onError?.(new Error(code)));
+        options?.onError?.(refusal(code)));
       renderSetup();
 
       fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
@@ -636,7 +644,8 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     },
   );
 
-  it("says in the success toast that a send already in progress is not canceled", () => {    deleteMutate.mockImplementation((_id: string, options?: { onSuccess?: () => void }) => options?.onSuccess?.());
+  it("says in the success toast that a send already in progress is not canceled", () => {
+    deleteMutate.mockImplementation((_id: string, options?: { onSuccess?: () => void }) => options?.onSuccess?.());
     renderSetup();
 
     fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);

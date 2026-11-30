@@ -40,10 +40,15 @@ const FAILURE_BY_SERVER_CODE: Record<string, WhatsAppDeleteFailure> = {
   [WHATSAPP_INSTANCE_REMOVAL_FAILED]: DELETE_INSTANCE_REMOVAL_FAILED,
 };
 
-/** A refused or failed delete. `message` and `code` are the same stable value. */
+/**
+ * A refused or failed delete.
+ *
+ * `code` is the stable value the app branches on. `message` is what a caller that shows
+ * the error directly reads, so it is the copy the caller passed in and not the code.
+ */
 export class WhatsAppDeleteError extends Error {
-  constructor(public readonly code: WhatsAppDeleteFailure) {
-    super(code);
+  constructor(public readonly code: WhatsAppDeleteFailure, message?: string) {
+    super(message ?? code);
     this.name = "WhatsAppDeleteError";
   }
 }
@@ -75,11 +80,12 @@ export function whatsappBrowserDeleteFailure(error: unknown): WhatsAppDeleteFail
  * The error a browser-side delete should report for a claimed WhatsApp row.
  *
  * The same race refuses the edge function's delete with `account_operation_in_progress`,
- * so a direct delete answers with the same stable failure and the same message.
+ * so a direct delete answers with the same stable failure. `message` is the copy the
+ * caller shows, so the raw code never reaches the reader.
  */
-export function whatsappBrowserDeleteError(error: unknown): unknown {
+export function whatsappBrowserDeleteError(error: unknown, message: string): unknown {
   const failure = whatsappBrowserDeleteFailure(error);
-  return failure ? new WhatsAppDeleteError(failure) : error;
+  return failure ? new WhatsAppDeleteError(failure, message) : error;
 }
 
 /**

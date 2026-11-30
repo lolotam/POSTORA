@@ -263,18 +263,21 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
         });
       },
       onError: (error) => {
-        const blocked = error.message === DELETE_BLOCKED_BY_RECORDS;
-        const requiresAdmin = error.message === DELETE_REQUIRES_ADMIN;
-        const requiresConnector = error.message === DELETE_REQUIRES_CONNECTOR;
+        // The stable code is what the refusal means; the message on the error is the copy
+        // a caller shows, so it is not read here.
+        const code = (error as { code?: unknown }).code;
+        const blocked = code === DELETE_BLOCKED_BY_RECORDS;
+        const requiresAdmin = code === DELETE_REQUIRES_ADMIN;
+        const requiresConnector = code === DELETE_REQUIRES_CONNECTOR;
         // The phone session is still linked, so the server kept the number. The user
         // has to end that session on the phone before the number can go.
-        const remoteLogoutUnconfirmed = error.message === DELETE_REMOTE_LOGOUT_UNCONFIRMED;
+        const remoteLogoutUnconfirmed = code === DELETE_REMOTE_LOGOUT_UNCONFIRMED;
         // Another change to this number is still running. Nothing is wrong with the
         // number, so the same delete works once that change is done.
-        const busy = error.message === DELETE_ACCOUNT_BUSY;
+        const busy = code === DELETE_ACCOUNT_BUSY;
         // The session was closed but the provider still holds the instance, so the
         // number stays and the server has to remove it first.
-        const instanceRemovalFailed = error.message === DELETE_INSTANCE_REMOVAL_FAILED;
+        const instanceRemovalFailed = code === DELETE_INSTANCE_REMOVAL_FAILED;
         let description = t("setup.tryAgain", "Please try again.");
         if (blocked) {
           description = t("setup.deleteForeverBlockedDesc", "A record Postora has to keep still points at this number. Contact support to remove it.");

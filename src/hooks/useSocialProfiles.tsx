@@ -1,4 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "./useAuth";
 import { Platform } from "@/lib/types";
@@ -297,10 +298,9 @@ export function useDisconnectAccountFromProfile() {
         .delete()
         .eq("id", accountId);
 
-      // A delete the browser sends itself can reach a WhatsApp row another operation
-      // holds claimed; the database refuses that with 55P03 and the refusal becomes the
-      // same busy answer the edge function gives for the same race.
-      if (error) throw whatsappBrowserDeleteError(error);
+      // A WhatsApp row never reaches this delete: the branch above sends those to
+      // whatsapp-oauth, which enforces the rule and takes the claim.
+      if (error) throw error;
     },
     // A Direct QR account is disconnected before it is deleted, so a failed delete can
     // leave the row deactivated. Refetching on every outcome keeps the list from showing
@@ -315,6 +315,7 @@ export function useDisconnectAccountFromProfile() {
 }
 
 export function useDeleteProfile() {
+  const { t } = useTranslation("accounts");
   const queryClient = useQueryClient();
 
   return useMutation({
@@ -327,7 +328,15 @@ export function useDeleteProfile() {
       // Deleting a profile cascades onto its accounts, and one of them can be a WhatsApp
       // number another operation holds claimed. The database refuses that cascade with
       // 55P03, so the refusal is reported as the busy number it is.
-      if (error) throw whatsappBrowserDeleteError(error);
+      if (error) {
+        throw whatsappBrowserDeleteError(
+          error,
+          t(
+            "deleteWhatsApp.busy",
+            "This number is busy with another action right now. Wait a minute and try again.",
+          ),
+        );
+      }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["social_profiles"] });

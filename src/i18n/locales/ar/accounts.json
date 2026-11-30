@@ -86,7 +86,8 @@
     }
   },
   "errors": {
-    "unknownError": "خطأ غير معروف"
+    "unknownError": "خطأ غير معروف",
+    "bulkDeleteWhatsappBusy": "فيه رقم واتساب في القائمة دي مشغول دلوقتي بإجراء تاني. استنى دقيقة وحاول تاني."
   },
   "health": {
     "actions": {
