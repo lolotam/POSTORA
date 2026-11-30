@@ -206,22 +206,21 @@ async function removeProvisionedAccount(
   admin: SupabaseClient,
   claim: WhatsAppAccountOperationClaim,
   handle: WhatsAppClaimHandle,
-  scope: { userId: string; workspaceId: string },
-  socialAccountId: string,
+  account: { socialAccountId: string; userId: string; workspaceId: string },
 ): Promise<void> {
   // The instance row goes first: it names the remote instance, and the cascade
   // would take it with the account anyway.
-  await admin.from("whatsapp_evolution_instances").delete().eq("social_account_id", socialAccountId);
+  await admin.from("whatsapp_evolution_instances").delete().eq("social_account_id", account.socialAccountId);
   const deleted = await claim.deleteAccount(handle, {
-    userId: scope.userId,
-    workspaceId: scope.workspaceId,
+    userId: account.userId,
+    workspaceId: account.workspaceId,
     connectionMode: "evolution_qr",
     requireInactive: true,
   });
   if (!deleted.ok) {
     // The row is gone or its scope changed. The pending attempt is left for the
     // sweep rather than removed with an unfenced delete.
-    console.error(`[whatsapp-evolution-bridge] account ${socialAccountId}: the provisioned account was not removed (${deleted.reason})`);
+    console.error(`[whatsapp-evolution-bridge] account ${account.socialAccountId}: the provisioned account was not removed (${deleted.reason})`);
   }
 }
 
@@ -294,7 +293,7 @@ async function createAndGetQr(context: Awaited<ReturnType<typeof authenticateReq
     throw new BridgeError("Direct QR connection failed", 500);
   }
   const handle = acquired.handle;
-  const scope = { userId: context.user.id, workspaceId };
+  const account = { socialAccountId, userId: context.user.id, workspaceId };
 
   try {
     const { error: instanceError } = await context.admin.from("whatsapp_evolution_instances").insert({
@@ -303,7 +302,7 @@ async function createAndGetQr(context: Awaited<ReturnType<typeof authenticateReq
       jwt_key: jwtKey,
     });
     if (instanceError) {
-      await removeProvisionedAccount(context.admin, claim, handle, scope, socialAccountId);
+      await removeProvisionedAccount(context.admin, claim, handle, account);
       throw instanceError;
     }
 
@@ -333,7 +332,7 @@ async function createAndGetQr(context: Awaited<ReturnType<typeof authenticateReq
       if (evolutionCreated) {
         await api.deleteInstance(instanceName).catch(() => undefined);
       }
-      await removeProvisionedAccount(context.admin, claim, handle, scope, socialAccountId);
+      await removeProvisionedAccount(context.admin, claim, handle, account);
       throw error;
     }
   } finally {

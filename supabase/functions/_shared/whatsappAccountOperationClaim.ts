@@ -28,10 +28,10 @@
 // The RPC names are the contract of migration 20261130120000. They are written
 // out here rather than derived, so a rename of an RPC cannot be a silent
 // behaviour change on one path.
-export const WHATSAPP_CLAIM_ACQUIRE_RPC = "acquire_whatsapp_account_operation_claim";
-export const WHATSAPP_CLAIM_RELEASE_RPC = "release_whatsapp_account_operation_claim";
-export const WHATSAPP_CLAIM_SAVE_PAIRING_RPC = "save_whatsapp_pairing_with_claim";
-export const WHATSAPP_CLAIM_DELETE_ACCOUNT_RPC = "delete_whatsapp_account_with_claim";
+const WHATSAPP_CLAIM_ACQUIRE_RPC = "acquire_whatsapp_account_operation_claim";
+const WHATSAPP_CLAIM_RELEASE_RPC = "release_whatsapp_account_operation_claim";
+const WHATSAPP_CLAIM_SAVE_PAIRING_RPC = "save_whatsapp_pairing_with_claim";
+const WHATSAPP_CLAIM_DELETE_ACCOUNT_RPC = "delete_whatsapp_account_with_claim";
 
 /** The operations the claim table accepts. */
 export type WhatsAppClaimOperation = "pairing" | "delete" | "meta_reconnect";
@@ -59,7 +59,7 @@ export const WHATSAPP_CLAIM_TTL_SECONDS = {
  * running when the claim expires, so no provider call of a lapsed holder can
  * still be changing remote state when the next holder starts.
  */
-export const WHATSAPP_CLAIM_PROVIDER_GUARD_SECONDS = 30;
+const WHATSAPP_CLAIM_PROVIDER_GUARD_SECONDS = 30;
 
 /** The client surface the claim RPCs need. Structural, like every other seam. */
 export interface WhatsAppClaimClient {

@@ -88,6 +88,31 @@ function refusal(
 const OPERATION_IN_PROGRESS_MESSAGE =
   "This WhatsApp number is busy with another action right now. Wait a minute and try again";
 
+// The session behind a Direct QR row could not be confirmed closed.
+const SESSION_STILL_LINKED_MESSAGE =
+  "The WhatsApp session on the phone is still linked; remove the linked device from WhatsApp on your phone and try again";
+
+// The session could not be confirmed closed, and the instance could not be removed.
+const SESSION_NOT_CONFIRMED_MESSAGE =
+  "The WhatsApp session on the phone could not be confirmed closed; remove the linked device from WhatsApp on your phone and try again";
+
+/** The account as the authorisation read it. The delete pins this scope. */
+interface WhatsAppDeleteRow {
+  socialAccountId: string;
+  userId: string;
+  workspaceId: string;
+  connectionMode: "cloud_api" | "coexistence" | "evolution_qr" | null;
+  /** Whether the row must be inactive for the delete to match. */
+  requireInactive: boolean;
+}
+
+/** The request, once the ids are known to be well formed. */
+interface DeleteRequest {
+  userId: string;
+  socialAccountId: string;
+  allowActive: unknown;
+}
+
 /** What the pairing table says about the remote session behind an account. */
 type EvolutionInstanceLookup =
   | { kind: "found"; instanceName: string }
@@ -223,6 +248,201 @@ async function removeEvolutionInstance(
   }
 }
 
+/** Whether the row is still the inactive Direct QR row the access read proved.
+ *
+ * The mode is checked as well: the row must still be the row the caller proved
+ * they may delete, or the delete matches nothing. */
+async function theRowIsStillInactive(
+  row: WhatsAppDeleteRow,
+  deps: WhatsAppDeleteDeps,
+): Promise<boolean> {
+  const { data: statusRow, error: statusError } = await deps.admin
+    .from("social_accounts")
+    .select("is_active, connection_mode")
+    .eq("id", row.socialAccountId)
+    .eq("user_id", row.userId)
+    .eq("workspace_id", row.workspaceId)
+    .maybeSingle();
+  if (statusError) throw statusError;
+  const status = statusRow as { is_active?: unknown; connection_mode?: unknown } | null;
+  return status !== null && status.is_active === false && status.connection_mode === row.connectionMode;
+}
+
+/** Confirms the remote session of a Direct QR row and removes its instance.
+ *
+ * The instance goes between the confirmation and the delete: an on-screen QR must
+ * not be able to link a session nobody can manage any more. */
+async function confirmTheRemoteSessionIsClosed(
+  row: WhatsAppDeleteRow,
+  deps: WhatsAppDeleteDeps,
+  beforeProviderCall: () => void,
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const instance = await readEvolutionInstanceName(row.socialAccountId, deps);
+  // A pairing row that cannot be read proves nothing about the session, so the
+  // delete waits for a confirmation that never came.
+  if (instance.kind === "unreadable") {
+    return { ok: false, message: SESSION_STILL_LINKED_MESSAGE };
+  }
+  // No pairing row means there is no remote session tracked for this account.
+  if (instance.kind === "absent") return { ok: true };
+  const closed = await confirmEvolutionSessionLoggedOut(
+    row.socialAccountId,
+    instance.instanceName,
+    deps,
+    beforeProviderCall,
+  );
+  if (!closed) return { ok: false, message: SESSION_STILL_LINKED_MESSAGE };
+  if (!deps.evolution) return { ok: false, message: SESSION_NOT_CONFIRMED_MESSAGE };
+  const removed = await removeEvolutionInstance(
+    row.socialAccountId,
+    instance.instanceName,
+    deps.evolution,
+    beforeProviderCall,
+  );
+  if (removed === "failed") return { ok: false, message: SESSION_NOT_CONFIRMED_MESSAGE };
+  return { ok: true };
+}
+
+/** Removes the instance of a row that has no phone session behind it.
+ *
+ * Best effort by design: the removal failing is logged, never a refusal, because
+ * there is no phone session here that a refusal would protect. */
+async function removeTheLeftoverInstance(
+  row: WhatsAppDeleteRow,
+  deps: WhatsAppDeleteDeps,
+  beforeProviderCall: () => void,
+): Promise<void> {
+  const instance = await readEvolutionInstanceName(row.socialAccountId, deps);
+  if (instance.kind === "unreadable") {
+    console.warn(`[whatsapp-delete] account ${row.socialAccountId}: the Evolution instance row could not be read`);
+    return;
+  }
+  if (instance.kind !== "found" || !deps.evolution) return;
+  try {
+    await removeEvolutionInstance(row.socialAccountId, instance.instanceName, deps.evolution, beforeProviderCall);
+  } catch (error) {
+    // The removal is best effort here, so a lapsed deadline is logged with it
+    // instead of refusing a delete that has no session to protect.
+    if (!(error instanceof WhatsAppClaimDeadlineError)) throw error;
+    console.warn(`[whatsapp-delete] account ${row.socialAccountId}: the Evolution instance was not removed in time`);
+  }
+}
+
+/** The fenced delete: the whole delete rule repeated in SQL, on the claim.
+ *
+ * A refusal, or null when the row is gone. */
+async function runTheFencedDelete(
+  claim: WhatsAppAccountOperationClaim,
+  handle: WhatsAppClaimHandle,
+  row: WhatsAppDeleteRow,
+): Promise<WhatsAppDeleteResult | null> {
+  let deleted;
+  try {
+    deleted = await claim.deleteAccount(handle, {
+      userId: row.userId,
+      workspaceId: row.workspaceId,
+      connectionMode: row.connectionMode,
+      requireInactive: row.requireInactive,
+    });
+  } catch (error) {
+    // A record Postora has to keep still points at the account. Retrying cannot
+    // clear it.
+    if ((error as { code?: unknown })?.code === FOREIGN_KEY_VIOLATION) {
+      return refusal(409, "blocked_by_records", "Records that must be kept or removed first still reference this WhatsApp account");
+    }
+    throw error;
+  }
+  if (deleted.ok) return null;
+  if (deleted.reason === "not_deleted") {
+    return refusal(404, "not_deleted", "WhatsApp account is not disconnected or no longer exists");
+  }
+  if (deleted.reason === "not_authorised") {
+    return refusal(403, "requires_admin", "WhatsApp workspace role 'admin' or above required");
+  }
+  if (deleted.reason === "claim_lost") {
+    return refusal(409, "account_operation_in_progress", OPERATION_IN_PROGRESS_MESSAGE);
+  }
+  console.error("[whatsapp-delete] the fenced delete was refused as invalid");
+  throw new Error("The WhatsApp account operation claim delete request was invalid");
+}
+
+/** The authorisation and the claim, or the refusal the caller gets.
+ *
+ * The claim is taken before the first provider call and released after the last
+ * database write. A claim held by another operation is a refusal, not a wait. */
+async function authoriseAndClaim(
+  request: DeleteRequest,
+  deps: WhatsAppDeleteDeps,
+): Promise<
+  | { ok: true; row: WhatsAppDeleteRow; claim: WhatsAppAccountOperationClaim; handle: WhatsAppClaimHandle }
+  | { ok: false; result: WhatsAppDeleteResult }
+> {
+  const { userId, socialAccountId } = request;
+  let access: Awaited<ReturnType<typeof requireWhatsAppWorkspaceAccess>>;
+  try {
+    access = await requireWhatsAppWorkspaceAccess(
+      deps.accessClient, userId, socialAccountId, "admin",
+    );
+  } catch (err) {
+    if (!(err instanceof WhatsAppAccessError)) throw err;
+    return {
+      ok: false,
+      result: err.status === 403
+        ? refusal(403, "requires_admin", "WhatsApp workspace role 'admin' or above required")
+        : refusal(404, "not_found", "WhatsApp account not found"),
+    };
+  }
+  if (access.ownerId !== userId) {
+    return {
+      ok: false,
+      result: refusal(403, "requires_connector", "Only the user who connected this WhatsApp account can delete it"),
+    };
+  }
+  const connectionMode = access.connectionMode;
+  // The unlocked mode is the one the Profiles page may delete while it is still
+  // live: only cloud_api and coexistence. Every other mode, and every other
+  // allowActive value, keeps the inactive rule.
+  const unlockedMode =
+    request.allowActive === true && (connectionMode === "cloud_api" || connectionMode === "coexistence")
+      ? connectionMode
+      : null;
+  const row: WhatsAppDeleteRow = {
+    socialAccountId,
+    userId,
+    workspaceId: access.workspaceId,
+    connectionMode,
+    requireInactive: unlockedMode === null,
+  };
+  const claim = createWhatsAppAccountOperationClaim(
+    { rpc: (name, args) => deps.admin.rpc(name, args) },
+    {
+      now: deps.now,
+      scope: {
+        userId: row.userId,
+        workspaceId: row.workspaceId,
+        holderUserId: row.userId,
+        holderSource: "whatsapp-oauth",
+      },
+    },
+  );
+  const acquired = await claim.acquire({
+    accountId: socialAccountId,
+    operation: "delete",
+    ttlSeconds: WHATSAPP_CLAIM_TTL_SECONDS.long,
+  });
+  if (acquired.ok) return { ok: true, row, claim, handle: acquired.handle };
+  if (acquired.reason === "claim_held") {
+    return { ok: false, result: refusal(409, "account_operation_in_progress", OPERATION_IN_PROGRESS_MESSAGE) };
+  }
+  if (acquired.reason === "account_not_found") {
+    return { ok: false, result: refusal(404, "not_deleted", "WhatsApp account is not disconnected or no longer exists") };
+  }
+  // invalid_request means the arguments were refused, which is a defect here and
+  // not a fact about the account. It is logged and thrown.
+  console.error("[whatsapp-delete] the operation claim request was refused as invalid");
+  throw new Error("The WhatsApp account operation claim request was invalid");
+}
+
 /**
  * Permanently deletes a WhatsApp account.
  *
@@ -263,207 +483,38 @@ export async function deleteDisconnectedWhatsAppAccount(
   input: WhatsAppDeleteInput,
   deps: WhatsAppDeleteDeps,
 ): Promise<WhatsAppDeleteResult> {
-  const { socialAccountId, allowActive } = input;
+  const socialAccountId = input.socialAccountId;
   if (typeof socialAccountId !== "string" || !UUID_PATTERN.test(socialAccountId)) {
     return refusal(400, "invalid_request", "Invalid social_account_id");
   }
-  if (allowActive !== undefined && typeof allowActive !== "boolean") {
+  if (input.allowActive !== undefined && typeof input.allowActive !== "boolean") {
     return refusal(400, "invalid_request", "Invalid allow_active");
   }
-
-  let workspaceId: string;
-  let connectionMode: "cloud_api" | "coexistence" | "evolution_qr" | null;
-  try {
-    const access = await requireWhatsAppWorkspaceAccess(
-      deps.accessClient, input.userId, socialAccountId, "admin",
-    );
-    if (access.ownerId !== input.userId) {
-      return refusal(403, "requires_connector", "Only the user who connected this WhatsApp account can delete it");
-    }
-    workspaceId = access.workspaceId;
-    connectionMode = access.connectionMode;
-  } catch (err) {
-    if (!(err instanceof WhatsAppAccessError)) throw err;
-    return err.status === 403
-      ? refusal(403, "requires_admin", "WhatsApp workspace role 'admin' or above required")
-      : refusal(404, "not_found", "WhatsApp account not found");
-  }
-
-  // The unlocked mode is the one the Profiles page may delete while it is still
-  // live: only cloud_api and coexistence. Every other mode, and every other
-  // allowActive value, keeps the inactive rule.
-  const unlockedMode =
-    allowActive === true && (connectionMode === "cloud_api" || connectionMode === "coexistence")
-      ? connectionMode
-      : null;
-  const requireInactive = unlockedMode === null;
-
-  // The claim: one exclusive, expiring hold on this account, taken before the
-  // first provider call and released after the last database write. A claim held
-  // by another operation is a refusal, not a wait.
-  const claim = createWhatsAppAccountOperationClaim(
-    { rpc: (name, args) => deps.admin.rpc(name, args) },
-    {
-      now: deps.now,
-      scope: {
-        userId: input.userId,
-        workspaceId,
-        holderUserId: input.userId,
-        holderSource: "whatsapp-oauth",
-      },
-    },
+  const authorised = await authoriseAndClaim(
+    { userId: input.userId, socialAccountId, allowActive: input.allowActive },
+    deps,
   );
-  const acquired = await claim.acquire({
-    accountId: socialAccountId,
-    operation: "delete",
-    ttlSeconds: WHATSAPP_CLAIM_TTL_SECONDS.long,
-  });
-  if (!acquired.ok) {
-    if (acquired.reason === "claim_held") {
-      return refusal(409, "account_operation_in_progress", OPERATION_IN_PROGRESS_MESSAGE);
-    }
-    if (acquired.reason === "account_not_found") {
-      return refusal(404, "not_deleted", "WhatsApp account is not disconnected or no longer exists");
-    }
-    // invalid_request means the arguments were refused, which is a defect here
-    // and not a fact about the account. It is logged and thrown.
-    console.error("[whatsapp-delete] the operation claim request was refused as invalid");
-    throw new Error("The WhatsApp account operation claim request was invalid");
-  }
-  const handle = acquired.handle;
+  if (!authorised.ok) return authorised.result;
+  const { row, claim, handle } = authorised;
   const beforeProviderCall = () => claim.beforeProviderCall(handle);
 
   try {
-    // A Direct QR number is deleted only after it is disconnected: its session is
-    // logged out first, which deactivates the row. A number reconnected in another
-    // tab since this request was prepared is live, and a refused delete must not
-    // end its working session, so the row is checked first.
-    if (requireInactive && (connectionMode === "evolution_qr" || connectionMode === null)) {
-      const { data: statusRow, error: statusError } = await deps.admin
-        .from("social_accounts")
-        .select("is_active, connection_mode")
-        .eq("id", socialAccountId)
-        .eq("user_id", input.userId)
-        .eq("workspace_id", workspaceId)
-        .maybeSingle();
-      if (statusError) throw statusError;
-      const status = statusRow as { is_active?: unknown; connection_mode?: unknown } | null;
-      // The mode is checked as well: the row must still be the row the access
-      // read proved, or the delete matches nothing.
-      if (!status || status.is_active !== false || status.connection_mode !== connectionMode) {
-        return refusal(404, "not_deleted", "WhatsApp account is not disconnected or no longer exists");
-      }
-    }
-
-    if (connectionMode === "evolution_qr") {
-      const instance = await readEvolutionInstanceName(socialAccountId, deps);
-      // A pairing row that cannot be read proves nothing about the session, so
-      // the delete waits for a confirmation that never came.
-      if (instance.kind === "unreadable") {
-        return refusal(
-          409,
-          "remote_logout_unconfirmed",
-          "The WhatsApp session on the phone is still linked; remove the linked device from WhatsApp on your phone and try again",
-        );
-      }
-      // No pairing row means there is no remote session tracked for this account.
-      if (instance.kind === "found") {
-        const sessionClosed = await confirmEvolutionSessionLoggedOut(
-          socialAccountId,
-          instance.instanceName,
-          deps,
-          beforeProviderCall,
-        );
-        if (!sessionClosed) {
-          return refusal(
-            409,
-            "remote_logout_unconfirmed",
-            "The WhatsApp session on the phone is still linked; remove the linked device from WhatsApp on your phone and try again",
-          );
-        }
-        // The instance goes with the row: an on-screen QR must not be able to
-        // link a session nobody can manage any more.
-        if (!deps.evolution) {
-          return refusal(
-            409,
-            "remote_logout_unconfirmed",
-            "The WhatsApp session on the phone could not be confirmed closed; remove the linked device from WhatsApp on your phone and try again",
-          );
-        }
-        const removed = await removeEvolutionInstance(
-          socialAccountId,
-          instance.instanceName,
-          deps.evolution,
-          beforeProviderCall,
-        );
-        if (removed === "failed") {
-          return refusal(
-            409,
-            "remote_logout_unconfirmed",
-            "The WhatsApp session on the phone could not be confirmed closed; remove the linked device from WhatsApp on your phone and try again",
-          );
-        }
-      }
-    } else {
-      // Any other mode has no Evolution session to confirm. A leftover pairing
-      // row is cleaned up on a best-effort basis: the instance removal failing
-      // is logged, never a refusal, because there is no phone session here that
-      // the refusal would protect.
-      const instance = await readEvolutionInstanceName(socialAccountId, deps);
-      if (instance.kind === "unreadable") {
-        console.warn(`[whatsapp-delete] account ${socialAccountId}: the Evolution instance row could not be read`);
-      } else if (instance.kind === "found" && deps.evolution) {
-        try {
-          await removeEvolutionInstance(
-            socialAccountId,
-            instance.instanceName,
-            deps.evolution,
-            beforeProviderCall,
-          );
-        } catch (error) {
-          // The removal is best effort here, so a lapsed deadline is logged
-          // with it instead of refusing a delete that has no session to protect.
-          if (!(error instanceof WhatsAppClaimDeadlineError)) throw error;
-          console.warn(`[whatsapp-delete] account ${socialAccountId}: the Evolution instance was not removed in time`);
-        }
-      }
-    }
-
-    // The delete itself: the whole rule repeated in SQL, fenced on the claim.
-    let deleted;
-    try {
-      deleted = await claim.deleteAccount(handle, {
-        userId: input.userId,
-        workspaceId,
-        connectionMode,
-        requireInactive,
-      });
-    } catch (error) {
-      // A record Postora has to keep still points at the account. Retrying
-      // cannot clear it.
-      if ((error as { code?: unknown })?.code === FOREIGN_KEY_VIOLATION) {
-        return refusal(409, "blocked_by_records", "Records that must be kept or removed first still reference this WhatsApp account");
-      }
-      throw error;
-    }
-    if (deleted.ok) {
-      return { status: 200, body: { success: true }, deleted: { accountId: socialAccountId, workspaceId } };
-    }
-    if (deleted.reason === "not_deleted") {
-      return refusal(404, "not_deleted", "WhatsApp account is not disconnected or no longer exists");
-    }
-    if (deleted.reason === "not_authorised") {
-      return refusal(403, "requires_admin", "WhatsApp workspace role 'admin' or above required");
-    }
-    if (deleted.reason === "claim_lost") {
-      return refusal(409, "account_operation_in_progress", OPERATION_IN_PROGRESS_MESSAGE);
-    }
-    console.error("[whatsapp-delete] the fenced delete was refused as invalid");
-    throw new Error("The WhatsApp account operation claim delete request was invalid");
+    const refused = await runTheDeleteUnderTheClaim({
+      row,
+      claim,
+      handle,
+      deps,
+      beforeProviderCall,
+    });
+    if (refused) return refused;
+    return {
+      status: 200,
+      body: { success: true },
+      deleted: { accountId: row.socialAccountId, workspaceId: row.workspaceId },
+    };
   } catch (error) {
     // The deadline is the one provider-side refusal with its own code: the
-    // holder's own window closed, so the next step is the same as for a lost
-    // race.
+    // holder's own window closed, so the next step is the same as for a lost race.
     if (error instanceof WhatsAppClaimDeadlineError) {
       return refusal(409, "account_operation_in_progress", OPERATION_IN_PROGRESS_MESSAGE);
     }
@@ -473,5 +524,41 @@ export async function deleteDisconnectedWhatsAppAccount(
   }
 }
 
-/** The claim type is exported so a caller can build one and hand it to this module. */
-export type { WhatsAppAccountOperationClaim, WhatsAppClaimHandle };
+/** Everything the delete under the claim needs, gathered once. */
+interface DeleteUnderClaim {
+  row: WhatsAppDeleteRow;
+  claim: WhatsAppAccountOperationClaim;
+  handle: WhatsAppClaimHandle;
+  deps: WhatsAppDeleteDeps;
+  beforeProviderCall: () => void;
+}
+
+/** The delete under the claim: the checks, the remote teardown and the write.
+ *
+ * A refusal, or null when the row is gone. */
+async function runTheDeleteUnderTheClaim(
+  context: DeleteUnderClaim,
+): Promise<WhatsAppDeleteResult | null> {
+  const { row, claim, handle, deps, beforeProviderCall } = context;
+  // A Direct QR number is deleted only after it is disconnected: its session is
+  // logged out first, which deactivates the row. A number reconnected in another
+  // tab since this request was prepared is live, and a refused delete must not end
+  // its working session, so the row is checked first.
+  const isDirectQr = row.connectionMode === "evolution_qr";
+  const isUnknownMode = row.connectionMode === null;
+  if (row.requireInactive && (isDirectQr || isUnknownMode)) {
+    if (!(await theRowIsStillInactive(row, deps))) {
+      return refusal(404, "not_deleted", "WhatsApp account is not disconnected or no longer exists");
+    }
+  }
+  if (isDirectQr) {
+    const confirmed = await confirmTheRemoteSessionIsClosed(row, deps, beforeProviderCall);
+    if (!confirmed.ok) {
+      return refusal(409, "remote_logout_unconfirmed", confirmed.message);
+    }
+  } else {
+    // Any other mode has no Evolution session to confirm.
+    await removeTheLeftoverInstance(row, deps, beforeProviderCall);
+  }
+  return await runTheFencedDelete(claim, handle, row);
+}

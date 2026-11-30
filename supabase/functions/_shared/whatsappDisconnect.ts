@@ -198,6 +198,57 @@ async function unsubscribeWabaWebhook(
   }
 }
 
+/** Resubscribes this app to the WABA.
+ *
+ * Unlike the teardown, this step is NOT best effort: an account whose webhook
+ * subscription is missing looks connected and silently receives nothing. */
+async function resubscribeTheWaba(
+  input: WhatsAppDisconnectInput,
+  deps: WhatsAppDisconnectDeps,
+  beforeProviderCall: () => void,
+): Promise<{ ok: true } | { ok: false; warnings: string[] }> {
+  const warnings: string[] = [];
+  try {
+    beforeProviderCall();
+    const fetcher = deps.fetcher ?? fetch;
+    const res = await graphCall(fetcher, `${GRAPH_API}/${input.wabaId}/subscribed_apps`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${input.accessToken}` },
+    });
+    if (res.ok) return { ok: true };
+    warnings.push(`Graph resubscribe returned status ${res.status}`);
+  } catch (e) {
+    if (e instanceof WhatsAppClaimDeadlineError) throw e;
+    warnings.push(`Graph resubscribe failed: ${warningText(e)}`);
+  }
+  return { ok: false, warnings };
+}
+
+/** Reactivates the row, and proves that a row was actually written.
+ *
+ * The rows it wrote are read back: a reactivation that matched no row would
+ * otherwise be reported as a success for an account that is still
+ * disconnected. */
+async function reactivateTheAccount(
+  input: WhatsAppDisconnectInput,
+  deps: WhatsAppDisconnectDeps,
+): Promise<void> {
+  const reactivation = input.workspaceId !== null
+    ? deps.admin.from("social_accounts").update({ is_active: true })
+      .eq("id", input.accountId)
+      .eq("workspace_id", input.workspaceId)
+    : deps.admin.from("social_accounts").update({ is_active: true })
+      .eq("id", input.accountId);
+  const { data: reactivated, error: reactivateError } = await reactivation.select("id");
+  if (reactivateError) throw reactivateError;
+  if (!Array.isArray(reactivated) || reactivated.length === 0) {
+    // The row is gone, or its scope no longer matches. The WABA is still
+    // subscribed, so the remote side is undone before the error leaves.
+    await unsubscribeWabaWebhook(input, deps);
+    throw new Error("The WhatsApp account could not be reactivated; it no longer exists");
+  }
+}
+
 /**
  * Puts a Meta-hosted account back the way `disconnectWhatsAppAccount` found it:
  * re-subscribe this app to the WABA, then reactivate the row.
@@ -229,7 +280,6 @@ export async function reconnectWhatsAppAccount(
   if (!adminRpc) {
     throw new Error("The admin client cannot reach the WhatsApp account operation claim RPCs");
   }
-
   const claim = createWhatsAppAccountOperationClaim(
     { rpc: (name, args) => adminRpc.call(deps.admin, name, args) },
     {
@@ -268,53 +318,17 @@ export async function reconnectWhatsAppAccount(
   const handle = acquired.handle;
 
   try {
-    const warnings: string[] = [];
-    let graph: WhatsAppDisconnectStep = "failed";
-    try {
-      claim.beforeProviderCall(handle);
-      const fetcher = deps.fetcher ?? fetch;
-      const res = await graphCall(fetcher, `${GRAPH_API}/${input.wabaId}/subscribed_apps`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${input.accessToken}` },
-      });
-      if (res.ok) {
-        graph = "ok";
-      } else {
-        warnings.push(`Graph resubscribe returned status ${res.status}`);
-      }
-    } catch (e) {
-      if (e instanceof WhatsAppClaimDeadlineError) throw e;
-      warnings.push(`Graph resubscribe failed: ${warningText(e)}`);
-    }
-
-    // Unlike disconnect, the remote step is NOT best effort. Reactivating a row
-    // whose webhook subscription is still missing produces an account that looks
-    // connected and silently receives nothing -- the exact state this function
-    // exists to get out of.
-    if (graph !== "ok") {
+    const subscribed = await resubscribeTheWaba(
+      input,
+      deps,
+      () => claim.beforeProviderCall(handle),
+    );
+    if (!subscribed.ok) {
       throw new Error(
-        `Could not resubscribe to WhatsApp webhooks; account left disconnected. ${warnings.join(" ")}`,
+        `Could not resubscribe to WhatsApp webhooks; account left disconnected. ${subscribed.warnings.join(" ")}`,
       );
     }
-
-    const reactivation = input.workspaceId !== null
-      ? deps.admin.from("social_accounts").update({ is_active: true })
-        .eq("id", input.accountId)
-        .eq("workspace_id", input.workspaceId)
-      : deps.admin.from("social_accounts").update({ is_active: true })
-        .eq("id", input.accountId);
-    // The rows it wrote are read back: a reactivation that matched no row would
-    // otherwise be reported as a success for an account that is still
-    // disconnected.
-    const { data: reactivated, error: reactivateError } = await reactivation.select("id");
-    if (reactivateError) throw reactivateError;
-    if (!Array.isArray(reactivated) || reactivated.length === 0) {
-      // The row is gone, or its scope no longer matches. The WABA is still
-      // subscribed, so the remote side is undone before the error leaves.
-      await unsubscribeWabaWebhook(input, deps);
-      throw new Error("The WhatsApp account could not be reactivated; it no longer exists");
-    }
-
+    await reactivateTheAccount(input, deps);
     // The reconnect already succeeded, so a held store-order flag can now be released.
     // Best effort: this module's admin contract predates rpc, and a failed clear must
     // never turn a completed reconnect into an error for the user.
@@ -323,8 +337,7 @@ export async function reconnectWhatsAppAccount(
     } catch {
       console.error(`[whatsapp-disconnect] account ${input.accountId}: undelivered flag clear failed`);
     }
-
-    return { deactivated: false, evolution: "skipped", graph, warnings };
+    return { deactivated: false, evolution: "skipped", graph: "ok", warnings: [] };
   } catch (error) {
     // The holder's own window closed: the same answer as losing the race.
     if (error instanceof WhatsAppClaimDeadlineError) {

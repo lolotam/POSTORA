@@ -145,6 +145,58 @@ export function buildQrStatusDeps(
   };
 }
 
+/** The refresh: a fresh QR from the provider, written through the fenced save.
+ *
+ * The stored QR is returned when the refresh could not take the claim, and the
+ * caller learns it through `skipped`: the scanner polls every two seconds and
+ * must never see an error for losing a race it did not start. */
+async function refreshTheStoredQr(
+  deps: QrStatusDeps,
+  account: QrStatusAccount,
+  instance: QrStatusInstance,
+): Promise<{ qr: string | null; skipped: boolean }> {
+  const acquired = await deps.claim.acquire({
+    accountId: account.id,
+    operation: "pairing",
+    ttlSeconds: WHATSAPP_CLAIM_TTL_SECONDS.short,
+  });
+  if (!acquired.ok) {
+    if (acquired.reason === "claim_held") {
+      console.log(
+        `[whatsapp-evolution-bridge] account ${account.id}: the QR refresh was skipped, another operation holds the claim`,
+      );
+      return { qr: instance.last_qr, skipped: true };
+    }
+    if (acquired.reason === "account_not_found") {
+      throw new QrStatusError("WhatsApp Direct QR account not found", 404);
+    }
+    console.error("[whatsapp-evolution-bridge] the QR refresh claim request was refused as invalid");
+    throw new QrStatusError("The QR refresh could not be started", 500);
+  }
+  const handle = acquired.handle;
+  try {
+    deps.claim.beforeProviderCall(handle);
+    const qr = extractQr(await deps.api.connect(instance.instance_name));
+    // The fenced save: it writes the QR only while this request still holds
+    // the claim, and it releases the claim in the same transaction.
+    const saved = await deps.claim.savePairing(handle, qr, null);
+    if (saved.ok) return { qr, skipped: false };
+    if (saved.reason === "account_not_found") {
+      // The row was deleted during this request, so the instance is orphaned.
+      await deleteInstanceBestEffort(deps, account.id, instance.instance_name);
+      throw new QrStatusError("WhatsApp Direct QR account not found", 404);
+    }
+    // Another operation owns the account, or the pairing row is gone: the
+    // refresh did not store a QR, and the next poll tries again.
+    console.error(
+      `[whatsapp-evolution-bridge] account ${account.id}: the QR refresh was not stored (${saved.reason})`,
+    );
+    return { qr: instance.last_qr, skipped: true };
+  } finally {
+    await deps.claim.release(handle);
+  }
+}
+
 export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput) {
   const { account, instance } = input;
   // A durable mismatch from an earlier refusal is answered before any provider call:
@@ -153,56 +205,12 @@ export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput
   const durable = mismatchStatus(account);
   if (durable) return durable;
 
-  let qr = instance.last_qr;
-  // Set when a refresh could not take the claim: the stored QR is returned and
-  // the scanner keeps its own countdown.
-  let qrRefreshSkipped = false;
-  if (input.refreshQr) {
-    const acquired = await deps.claim.acquire({
-      accountId: account.id,
-      operation: "pairing",
-      ttlSeconds: WHATSAPP_CLAIM_TTL_SECONDS.short,
-    });
-    if (!acquired.ok) {
-      if (acquired.reason === "claim_held") {
-        // The refresh is skipped silently: the scanner polls every two seconds
-        // and must never see an error for losing a race it did not start.
-        console.log(
-          `[whatsapp-evolution-bridge] account ${account.id}: the QR refresh was skipped, another operation holds the claim`,
-        );
-        qrRefreshSkipped = true;
-      } else if (acquired.reason === "account_not_found") {
-        throw new QrStatusError("WhatsApp Direct QR account not found", 404);
-      } else {
-        console.error("[whatsapp-evolution-bridge] the QR refresh claim request was refused as invalid");
-        throw new QrStatusError("The QR refresh could not be started", 500);
-      }
-    } else {
-      const handle = acquired.handle;
-      try {
-        deps.claim.beforeProviderCall(handle);
-        qr = extractQr(await deps.api.connect(instance.instance_name));
-        // The fenced save: it writes the QR only while this request still holds
-        // the claim, and it releases the claim in the same transaction.
-        const saved = await deps.claim.savePairing(handle, qr, null);
-        if (!saved.ok) {
-          if (saved.reason === "account_not_found") {
-            // The row was deleted during this request, so the instance is orphaned.
-            await deleteInstanceBestEffort(deps, account.id, instance.instance_name);
-            throw new QrStatusError("WhatsApp Direct QR account not found", 404);
-          }
-          // Another operation owns the account, or the pairing row is gone: the
-          // refresh did not store a QR, and the next poll tries again.
-          console.error(
-            `[whatsapp-evolution-bridge] account ${account.id}: the QR refresh was not stored (${saved.reason})`,
-          );
-          qrRefreshSkipped = true;
-        }
-      } finally {
-        await deps.claim.release(handle);
-      }
-    }
-  }
+  const refreshed = input.refreshQr
+    ? await refreshTheStoredQr(deps, account, instance)
+    : null;
+  const qr = refreshed ? refreshed.qr : instance.last_qr;
+  // The flag travels with the answer: the scanner keeps its own countdown.
+  const skipped = refreshed?.skipped === true ? { qr_refresh_skipped: true } : {};
   const state = extractState(await deps.api.connectionState(instance.instance_name));
   if (state) {
     // The reconciler deactivates the account when the remote session closed; it must
@@ -220,7 +228,7 @@ export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput
         social_account_id: account.id,
         qr,
         state: "connecting",
-        ...(qrRefreshSkipped ? { qr_refresh_skipped: true } : {}),
+        ...skipped,
       };
     }
     if (result.mismatch) {
@@ -243,6 +251,6 @@ export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput
     social_account_id: account.id,
     qr,
     state,
-    ...(qrRefreshSkipped ? { qr_refresh_skipped: true } : {}),
+    ...skipped,
   };
 }
