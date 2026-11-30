@@ -23,9 +23,9 @@ Required reading for the implementer: `ARCHITECTURE.md` (sections 12 to 17, 23, 
 | # | Operation | Entry | Provider calls | Final database write |
 |---|---|---|---|---|
 | R | QR reconnect start | bridge action `reconnect_qr` (`whatsapp-evolution-bridge/index.ts:415`) -> `reconnectQr` (`reconnect.ts:39`) | `fetchInstance`, `createInstance` or `connectionState` + `logout`, `setWebhook`, `connect` (`reconnect.ts:71-89`) | `clearMismatch`, then `saveQr` -> RPC `save_owned_evolution_qr` (`reconnect.ts:92-93`, `reconnectDeps.ts:36-45`) |
-| Q | QR refresh | bridge `get_qr_status` with `refresh_qr: true` (`qrStatus.ts:103-106`); the scanner sends it on expiry and on the manual button (`src/components/messaging/WhatsAppQrScanner.tsx:113-144`) | `connect` | `saveQr` |
-| P | Pairing poll | bridge `get_qr_status` every 2 s (`WhatsAppQrScanner.tsx:93-97`); partner `pairingStatus` (`_shared/whatsappPairingOps.ts:252`) | `connectionState`, `fetchInstance`; `logout` on a number mismatch | activation: `syncEvolutionAccountConnection` sets `is_active = true` (`_shared/evolutionQrAccount.ts:268,329-334`) or calls `activate_evolution_qr_account` (`:351`) |
-| S | Partner pairing start | `startPairing` (`whatsappPairingOps.ts:159`), route `partner-api/v1/whatsappNumbers.ts:201-211` | `createInstance`, `connect`, recreate + `connect` on 404 (`:178,190-199`) | insert of the pairing row (`:171`), `savePairing` (`:204`) |
+| Q | QR refresh | bridge `get_qr_status` with `refresh_qr: true` (`qrStatus.ts:103-106`); the scanner sends it on expiry and on the manual button (`src/components/messaging/WhatsAppQrScanner.tsx:111,140`) | `connect` | `saveQr` |
+| P | Pairing poll | bridge `get_qr_status` every 2 s (`WhatsAppQrScanner.tsx:93-96`); partner `pairingStatus` (`_shared/whatsappPairingOps.ts:252`) | `connectionState`, `fetchInstance`; `logout` on a number mismatch | activation: `syncEvolutionAccountConnection` sets `is_active = true` (`_shared/evolutionQrAccount.ts:268,329-334`) or calls `activate_evolution_qr_account` (`:351`) |
+| S | Partner pairing start | `startPairing` (`whatsappPairingOps.ts:159`), route `startPairingRoute`, `partner-api/v1/whatsappNumbers.ts:201` | `createInstance`, `connect`, recreate + `connect` on 404 (`:178,190-199`) | insert of the pairing row (`:171`), `savePairing` (`:204`) |
 | N | New QR connection | bridge `create_and_get_qr` (`index.ts:195-279`) | `createInstance`, `connect` | inserts of the account and pairing rows (`:227,241`), QR update (`:266`) |
 | D | Permanent delete | `whatsapp-oauth` action `delete_disconnected` (`whatsapp-oauth/index.ts:202-256`) -> `deleteDisconnectedWhatsAppAccount` (`_shared/whatsappDeleteDisconnected.ts:219`) | `logout`, `connectionState`, up to 2 attempts (`:138-184`) | PostgREST `DELETE` under the service role with filters (`:292-306`) |
 | X | Disconnect | `whatsapp-oauth` action `disconnect` (`index.ts:157`), bridge `logout_instance` (`index.ts:377`), partner `endSession` (`whatsappPairingOps.ts:361`) -> `disconnectWhatsAppAccount` (`_shared/whatsappDisconnect.ts:255`) | QR: `logout`, `deleteInstance` (`:108-117`). Meta: Graph `DELETE subscribed_apps` (`:145`) | QR: RPC `deactivate_whatsapp_deliberately` first (`:262`). Meta: `is_active = false` (`:279-284`) |
@@ -48,7 +48,7 @@ Other writers on the same row, and what they do:
 - **G5.** Meta reconnect can resubscribe the WABA and then update zero rows without noticing (`whatsappDisconnect.ts:207-214`), and answers `success: true` for a deleted row.
 - **G6.** `exchange_signup` can convert a Direct QR row to a Meta mode in place. A QR row stores the phone's digits (`ownerNumberFromJid`, `evolutionQrAccount.ts:61-64`) and `phone_number_id` is a caller-supplied digit string, so the match at `whatsapp-oauth/index.ts:325` is possible for an admin who sends their own number. Nothing removes the Evolution pairing row. A later delete of that row skips the logout confirmation, because the confirmation runs only when the mode is `evolution_qr` (`whatsappDeleteDisconnected.ts:266`).
 - **G7.** A signed-in connector with workspace role admin can still `DELETE` the row directly through PostgREST. The live trigger allows exactly that caller (`20261129120000_whatsapp_delete_requires_connector_admin.sql:79-82`). Bundles older than PR #530 do this. The same migration states that `is_active` stays client-writable (`:22-27`).
-- **G8.** PR #526 only stops the two icons of one row in one tab: `reconnectPending` and `reconnectLocked` in `src/components/messaging/WhatsAppSetup.tsx:485-486`, and the `disabled` props the review cites at `DisconnectedAccountActions.tsx:36,52`.
+- **G8.** PR #526 only stops the two icons of one row in one tab: `reconnectPending` and `reconnectLocked` in `src/components/messaging/WhatsAppSetup.tsx:485-486`, and the `disabled` props in `src/components/messaging/DisconnectedAccountActions.tsx:49,65`.
 
 ### 1.3 Timing
 
@@ -60,9 +60,8 @@ Other writers on the same row, and what they do:
 
 - The wall-clock limit of the self-hosted edge runtime. No value was found in the repo.
 - Whether Evolution invalidates a QR code that is already on screen when `logout` is called, and what `deleteInstance` does to a linked session. The repo holds no evidence either way.
+- **Which state Evolution reports after `logout` on an instance that is waiting for a scan.** The delete accepts `close`, `timeout`, `unpaired`, `logged_out`, `qr`, `qrcode` and a 404 as logged out; `connecting` and anything else refuse it (`whatsappDeleteDisconnected.ts:20,123-126`). If the answer is still `connecting`, the delete of matrix row 4 is refused with `remote_logout_unconfirmed` instead of completing. A spare-number check of this is a gate for PR-B (section 7).
 - Which HTTP status PostgREST returns for SQLSTATE `55P03`.
-- Whether `numberWrite` stores a non-indeterminate error response under the idempotency key (`partner-api/v1/whatsappNumbers.ts:157-165`; the code after line 165 was not read).
-- Whether the "Previously connected" lists show `pending_` rows.
 - Any production state. No SQL was run and no server was touched for this plan.
 
 ## 2. The claim primitive
@@ -118,7 +117,9 @@ All `SECURITY DEFINER`, `SET search_path = public, pg_temp`, `EXECUTE` for `serv
 
 ## 3. Where each operation takes and releases the claim
 
-A shared module `supabase/functions/_shared/whatsappAccountOperationClaim.ts` wraps the four RPCs: `acquire` returns a handle (token plus local deadline) or a typed refusal, `release` is best effort and logs a failure, `beforeProviderCall(handle)` throws once the deadline has passed. An RPC that errors is thrown, never read as "free" or as "held" (`AGENTS.md` rule 3).
+A shared module `supabase/functions/_shared/whatsappAccountOperationClaim.ts` wraps the four RPCs: `acquire` returns a handle (token plus local deadline) or a typed refusal, `release` is best effort and logs a failure, `beforeProviderCall(handle)` throws once the deadline has passed. An RPC that errors is thrown, never read as "free" or as "held" (`AGENTS.md` rule 3). The handle records that a fenced save or a fenced delete consumed the claim, and `release` is then skipped; otherwise every success would log a failed release.
+
+Refusal logging (`AGENTS.md` rule 4). Every refusal that returns an error to its caller writes one `system_logs` row with the account id, the operation, the reason and the held operation, and no token: the delete (3.1), QR reconnect (through the existing `logRefusal`, 3.2), partner pairing start and the new QR connection (3.4) and Meta reconnect (3.5). The two silent skips, QR refresh and poll activation (3.3), write no row on purpose: a scanner polls every 2 s and a second tab would write a row per poll. They log one `console.log` line with the account id and the reason.
 
 One new stable code for every loser: **`account_operation_in_progress`**, HTTP 409. It also covers a holder that lost its claim or passed its own deadline, because the user's next step is the same: wait a minute and retry. The log row carries the precise reason: `claim_held`, `claim_lost` or `claim_deadline`.
 
@@ -147,6 +148,8 @@ If step 7 succeeded and step 8 refused, the row stays with a pairing row and no 
 4. `clearMismatch`, then `save_whatsapp_pairing_with_claim` in place of `save_owned_evolution_qr`. It saves and releases together.
 5. If the save answers `account_not_found`, the row was deleted during the request: best-effort `deleteInstance` for the instance name (nothing else manages it any more), then 404. If it answers `claim_lost`, another operation owns the account: no provider call, 409.
 
+The compensating `deleteInstance` needs the provider types widened: `ReconnectDeps.api` (`reconnect.ts:20`), `QrStatusDeps.api` (`qrStatus.ts:21-24`) and `PairingApi` (`whatsappPairingOps.ts:106`) each gain `deleteInstance`.
+
 The bridge maps `ReconnectError` to `BridgeError` as today (`index.ts:428`), so the client sees `{ error: "account_operation_in_progress" }` with 409, the same convention as `reconnect_unavailable` and `reconnect_failed`.
 
 ### 3.3 QR refresh (Q) and pairing poll (P): `getQrStatusResult`
@@ -160,8 +163,8 @@ Partner `pairingStatus` gets the same activation gate in its own `reconcileAccou
 
 ### 3.4 Partner pairing start (S) and new QR connection (N)
 
-- `startPairing`: acquire `pairing`, scope workspace, 180 s, after `pairingAccount` and before `pairingInstance`. `claim_held` -> `WhatsAppOpError("Another operation is in progress on this number", "account_operation_in_progress", 409)`, not indeterminate. `account_not_found` -> the existing 404 `resource_not_found`. The pairing row insert, `createProviderInstance`, `connect` and the save run inside `try { } finally { release }`; `savePairing` (`:204`) becomes `save_whatsapp_pairing_with_claim`. Add `account_operation_in_progress` to `partner-api/v1/errors.ts` as `{ status: 409, retryable: true }`, next to `sync_already_running` (`errors.ts:214`), which is the existing retryable domain lease.
-- `createAndGetQr`: acquire `pairing`, scope user, 180 s, right after the account row insert (`index.ts:227`); the QR update (`:266`) becomes `save_whatsapp_pairing_with_claim`. The existing `catch` (`:272-278`) deletes the row, and the cascade removes the claim.
+- `startPairing`: acquire `pairing`, scope workspace, 180 s, after `pairingAccount` and before `pairingInstance`. `claim_held` -> `WhatsAppOpError("Another operation is in progress on this number", "account_operation_in_progress", 409)`, not indeterminate. `account_not_found` -> the existing 404 `resource_not_found`. The pairing row insert, `createProviderInstance`, `connect` and the save run inside `try { } finally { release }`; `savePairing` (`:204`) becomes `save_whatsapp_pairing_with_claim`. Add `account_operation_in_progress` to `partner-api/v1/errors.ts` as `{ status: 409, retryable: true }`, next to `sync_already_running` (`errors.ts:214`), which is the existing retryable domain lease. `numberWrite` stores every non-indeterminate response under the idempotency key (`whatsappNumbers.ts:162-166`), and `sync_already_running` is stored the same way (`startHistorySyncRoute`, `:252-262`). A partner therefore retries with a new `Idempotency-Key`; the same key replays the 409.
+- `createAndGetQr`: acquire `pairing`, scope user, 180 s, right after the account row insert (`index.ts:227`); the QR update (`:266`) becomes `save_whatsapp_pairing_with_claim`. The existing `catch` (`:272-278`) deletes the row, and the cascade removes the claim. The "Previously connected" lists hide `pending_` and `retired_` rows (`src/hooks/useReconnectableWhatsApp.ts:39-40`, `src/hooks/useReconnectableQrAccounts.ts:28-29`), so no UI offers a delete of a row this young. The claim here covers direct API callers and costs one RPC.
 
 ### 3.5 Meta reconnect (M): `reconnectWhatsAppAccount`
 
@@ -206,7 +209,7 @@ D = permanent delete, R = QR reconnect start, Q = QR refresh, P = pairing poll a
 | 1 | R first, D second | D gets 409 before any provider call. R finishes and shows its QR. A retry of D follows row 4. |
 | 2 | D first, R second | R gets 409 before any provider call. D finishes. A later R gets 404. |
 | 3 | R and D, R's claim expired (holder crashed) | D takes over after the TTL. A surviving R cannot start a provider call past its deadline, and its fenced save answers `account_not_found`, so it deletes the instance it may have created. |
-| 4 | R finished and its QR is on screen, then D | D wins by design: it logs out, removes the instance, deletes the row. The scanner's next poll gets 404. The instance removal is what stops the on-screen QR from linking a session nobody can manage. See U1. |
+| 4 | R finished and its QR is on screen, then D | Intended: D logs out, removes the instance and deletes the row; the scanner's next poll gets 404. The instance removal is what stops the on-screen QR from linking a session nobody can manage. **Conditional on 1.4:** if Evolution still reports `connecting` after the logout, D is refused with `remote_logout_unconfirmed` and nothing is deleted. That is safe, but the user must close the QR popup and wait for the code to expire. See U1. |
 | 5 | Q first, D second | D gets 409. Q finishes in at most 20 s. D retried: row 4. |
 | 6 | D first, Q second | Q is skipped silently and returns the stored QR. No `connect` runs after D's logout confirmation. The next poll gets 404. |
 | 7 | P first, D second | P activates the row. D gets 409; retried, it finds an active Direct QR row and refuses with `not_deleted` before any provider call. A working session is not logged out. |
@@ -229,7 +232,7 @@ D = permanent delete, R = QR reconnect start, Q = QR refresh, P = pairing poll a
 
 | # | Race | Why it is acceptable |
 |---|---|---|
-| U1 | A QR is on screen (no request in flight) and another tab deletes the number | The delete is a confirmed, deliberate action by the connector, and the outcome is consistent: no instance, no row. Holding a claim for the life of a QR would block deletes for minutes after any abandoned popup and would need a heartbeat. Open question 1. |
+| U1 | A QR is on screen (no request in flight) and another tab deletes the number | The delete is a confirmed, deliberate action by the connector, and both possible outcomes are consistent: no instance and no row, or a refused delete with everything left in place (row 4, 1.4). Holding a claim for the life of a QR would block deletes for minutes after any abandoned popup and would need a heartbeat. Open question 1. |
 | U2 | Disconnect against everything | Section 3.6. Disconnect only moves toward "logged out", it must never be refused, and every interleaving ends in a state the user can repair by reconnecting. |
 | U3 | The watcher restores a flagged row (`is_active = true`) between the delete's inactive check and its fenced delete | Needs a 5 minute cron tick to land inside one request. The delete then refuses with `not_deleted` after logging out; the `close` webhook deactivates the row again because it is active now; a retry deletes it. No session is left without a row. Closing it means rewriting a live SQL function for a narrow window. |
 | U4 | `exchange_signup` on an existing Meta row against a delete | Converges without a claim. Delete first: the update finds no row and the signup fails with 500 after Meta-side work, which leaves the number onboarded at Meta, the same state as any deleted Meta number (#527 item 4). Signup first: the row is active and the delete answers `not_deleted`. |
@@ -733,11 +736,13 @@ Rollout against live traffic:
 - **Rollback order.** Revert PR-C if needed, revert PR-B and wait for the sync, then run the SQL rollback. Never the SQL first.
 - `src/integrations/supabase/types.ts` has no entry for the YouTube lease table or its functions, so service-only objects are not in the generated types today. PR-A follows that precedent and does not hand-edit the file.
 
+Gate for PR-B, before it merges: on a spare number, start a QR reconnect, leave the code unscanned, call `logout` and read the connection state. Record the state Evolution reports (1.4). If it is not one the delete accepts, matrix row 4 ends in a refusal, and the owner decides whether the list of accepted states may grow (open question 1).
+
 After PR-B is live: verify one delete and one QR reconnect on a spare number, and check `system_logs` for unexpected `account_operation_in_progress` rows during the first day.
 
 ## 8. Open questions for the owner
 
-1. **Should a QR code that is on screen block a permanent delete from another tab?** The plan says no (U1): the delete wins and removes the instance. Blocking needs a claim that lives for minutes with a heartbeat, and makes "delete refused" a normal answer after any abandoned popup.
+1. **Should a QR code that is on screen block a permanent delete from another tab?** The plan says no (U1): the delete is meant to win and remove the instance, provided Evolution reports the unscanned instance as logged out after the logout (unverified, 1.4; checked on a spare number before PR-B merges). Blocking needs a claim that lives for minutes with a heartbeat, and makes "delete refused" a normal answer after any abandoned popup.
 2. **The delete will also remove the Evolution instance and refuse when the removal fails** (409 `remote_logout_unconfirmed`, the same code as today). This changes PR #534's behaviour: a delete that passes today with a logged-out but still existing instance would wait until Evolution can remove it. Accept?
 3. **`exchange_signup` will refuse to convert a Direct QR row into a Meta number in place** (409) (G6). No UI offers this path. Confirm that it is not a wanted product path.
 4. **Should the database refuse every browser-JWT `DELETE` of a WhatsApp row**, so that `whatsapp-oauth` is the only delete path (U6)? It is a permission change and a separate migration. It is safe only once no bundle older than PR #530 is in use.
