@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach, type Mock } from "vitest";
 import { renderHook, waitFor } from "@testing-library/react";
-import { useSocialProfiles, useCreateProfile, useDisconnectAccountFromProfile } from "../useSocialProfiles";
+import { useSocialProfiles, useCreateProfile, useDeleteProfile, useDisconnectAccountFromProfile } from "../useSocialProfiles";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ReactNode } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { DELETE_ACCOUNT_BUSY, WhatsAppDeleteError } from "@/lib/whatsappAccountDelete";
 
 const { mockToast } = vi.hoisted(() => ({ mockToast: vi.fn() }));
 
@@ -255,5 +256,58 @@ describe("useDisconnectAccountFromProfile", () => {
 
         expect(invoke).not.toHaveBeenCalled();
         expect(deleteEq).toHaveBeenCalledWith("id", "acc-yt-composio");
+    });
+
+    it("does not read a 55P03 on a direct account delete as a busy WhatsApp number", async () => {
+        // The delete above only ever runs for a row that is not a WhatsApp account, so
+        // a claim refusal there is not the WhatsApp one and keeps its own message.
+        const claimRefusal = { code: "55P03", message: "lock not available" };
+        from.mockImplementation(() => ({
+            select: vi.fn(() => ({
+                eq: vi.fn(() => ({
+                    maybeSingle: vi.fn(async () => ({ data: { platform: "instagram" }, error: null })),
+                })),
+            })),
+            delete: vi.fn(() => ({ eq: vi.fn(async () => ({ error: claimRefusal })) })),
+        }));
+
+        const { result } = renderHook(() => useDisconnectAccountFromProfile(), { wrapper: createWrapper() });
+        await expect(result.current.mutateAsync("acc-1")).rejects.toBe(claimRefusal);
+    });
+});
+
+describe("useDeleteProfile", () => {
+    const from = supabase.from as unknown as Mock;
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+    });
+
+    it("reports a locked account as busy when the cascade is refused with 55P03", async () => {
+        // Deleting a profile cascades onto its accounts, and one of them can be held by
+        // another change.
+        from.mockImplementation(() => ({
+            delete: vi.fn(() => ({ eq: vi.fn(async () => ({ error: { code: "55P03" } })) })),
+        }));
+
+        const { result } = renderHook(() => useDeleteProfile(), { wrapper: createWrapper() });
+        const error = await result.current.mutateAsync("profile-1").catch((caught: unknown) => caught);
+
+        expect(error).toBeInstanceOf(WhatsAppDeleteError);
+        expect((error as WhatsAppDeleteError).code).toBe(DELETE_ACCOUNT_BUSY);
+        // The message the reader sees is the copy, not the raw code.
+        expect((error as Error).message).toBe(
+            "Deleting this profile is blocked by another change. Try again in a moment.",
+        );
+    });
+
+    it("passes any other delete failure through unchanged", async () => {
+        const refusal = { code: "42501", message: "permission denied" };
+        from.mockImplementation(() => ({
+            delete: vi.fn(() => ({ eq: vi.fn(async () => ({ error: refusal })) })),
+        }));
+
+        const { result } = renderHook(() => useDeleteProfile(), { wrapper: createWrapper() });
+        await expect(result.current.mutateAsync("profile-1")).rejects.toBe(refusal);
     });
 });

@@ -1,9 +1,17 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "@/hooks/use-toast";
 import { launchWhatsAppSignup, type WhatsAppConnectionMode } from "@/lib/whatsappEmbeddedSignup";
+import {
+  WHATSAPP_DIRECT_QR_CONNECTION_CONFLICT,
+  WHATSAPP_OPERATION_IN_PROGRESS,
+  WHATSAPP_WORKSPACE_MISSING,
+  readEdgeRefusalCode,
+} from "@/lib/whatsappOperationCodes";
 
 export function useWhatsAppConnect() {
+  const { t } = useTranslation("whatsapp");
   const queryClient = useQueryClient();
 
   return useMutation({
@@ -19,7 +27,21 @@ export function useWhatsAppConnect() {
           mode: signup.mode,
         },
       });
-      if (error) throw new Error(error.message || "Failed to complete WhatsApp connection.");
+      if (error) {
+        // The server refuses with a stable code, not a sentence to show. A number that
+        // is already connected in Direct QR mode has to be removed before it can be
+        // connected here, and that is the one refusal the owner can act on.
+        const code = await readEdgeRefusalCode(error);
+        if (code === WHATSAPP_DIRECT_QR_CONNECTION_CONFLICT) {
+          throw new Error(
+            t(
+              "setup.connectDirectQrConflict",
+              "This number is already connected in Direct QR mode. Remove that connection first, then connect it again.",
+            ),
+          );
+        }
+        throw new Error(error.message || "Failed to complete WhatsApp connection.");
+      }
       if (data?.error) throw new Error(data.error);
       return data;
     },
@@ -87,6 +109,7 @@ export function useWhatsAppRequestSync() {
  * with a live, healthy number, an empty picker, and no messages arriving.
  */
 export function useWhatsAppReconnect() {
+  const { t } = useTranslation("whatsapp");
   const queryClient = useQueryClient();
 
   return useMutation({
@@ -94,7 +117,34 @@ export function useWhatsAppReconnect() {
       const { data, error } = await supabase.functions.invoke("whatsapp-oauth", {
         body: { action: "reconnect", social_account_id: socialAccountId },
       });
-      if (error) throw new Error(error.message || "Failed to reconnect.");
+      if (error) {
+        // The server refuses with a stable code, not a sentence to show. Another
+        // operation holding the number is a case the owner retries, and an account
+        // without a workspace is one the owner has to reconnect from the workspace.
+        const code = await readEdgeRefusalCode(error);
+        if (code === WHATSAPP_OPERATION_IN_PROGRESS) {
+          throw new Error(
+            t(
+              "setup.reconnectBusy",
+              "This number is busy with another action right now. Wait a minute and try again.",
+            ),
+          );
+        }
+        if (code === WHATSAPP_WORKSPACE_MISSING) {
+          // The account has no workspace, and the server reads the workspace from the
+          // account row, so this reconnect cannot be made to work by repeating it. The
+          // connection flow cannot either: Embedded Signup offers the numbers that are
+          // still to be onboarded, and this one is owned by a WABA already. Only an
+          // operator can put the workspace back.
+          throw new Error(
+            t(
+              "setup.reconnectWorkspaceMissing",
+              "This WhatsApp number has no workspace, so it cannot be reconnected. Contact support to restore it.",
+            ),
+          );
+        }
+        throw new Error(error.message || "Failed to reconnect.");
+      }
       if (data?.error) throw new Error(data.error);
       return data;
     },

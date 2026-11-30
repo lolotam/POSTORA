@@ -9,6 +9,21 @@ vi.mock("@/lib/whatsappEmbeddedSignup", () => ({ launchWhatsAppSignup: mocks.sig
 vi.mock("@/integrations/supabase/client", () => ({ supabase: { functions: { invoke: mocks.invoke } } }));
 vi.mock("@/hooks/use-toast", () => ({ toast: mocks.toast }));
 
+// The hook reads its refusal copy through the translator, so the mock hands out the
+// English default the call site ships.
+const translate = vi.hoisted(() => (key: string, fallback?: string) => fallback ?? key);
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: translate }),
+  initReactI18next: { type: "3rdParty", init: () => {} },
+}));
+
+/** A refused edge call: supabase-js keeps the body in the error's Response. */
+function refusal(status: number, body: unknown) {
+  return Object.assign(new Error("Edge Function returned a non-2xx status code"), {
+    context: new Response(JSON.stringify(body), { status }),
+  });
+}
+
 function wrapperFor(client: QueryClient) {
   return function Wrapper({ children }: { children: ReactNode }) {
     return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
@@ -62,4 +77,55 @@ it.each([
   await act(() => result.current.mutateAsync("acc-1"));
 
   expect(client.getQueryState(bannerKey)?.isInvalidated).toBe(true);
+});
+
+it.each([
+  [
+    "account_operation_in_progress",
+    "This number is busy with another action right now. Wait a minute and try again.",
+  ],
+  [
+    "workspace_missing",
+    "This WhatsApp number has no workspace, so it cannot be reconnected. Contact support to restore it.",
+  ],
+])("a Meta reconnect refused with %s says what to do", async (code, description) => {
+  // Another change to this number is still running, or the account has no workspace. Both
+  // are cases the owner can act on, so the toast says which one it is.
+  mocks.invoke.mockResolvedValue({
+    data: null,
+    error: refusal(409, { error: "refused", code }),
+  });
+  const { result } = renderHook(() => useWhatsAppReconnect(), { wrapper: wrapperFor(new QueryClient()) });
+
+  await act(async () => {
+    await result.current.mutateAsync("acc-1").catch(() => undefined);
+  });
+
+  expect(mocks.toast).toHaveBeenCalledWith(
+    expect.objectContaining({ title: "Reconnect failed", description }),
+  );
+});
+
+it("a connection refused because the number is already connected in Direct QR says to remove that connection", async () => {
+  mocks.signup.mockResolvedValue({ code: "test-code" });
+  mocks.invoke.mockResolvedValue({
+    data: null,
+    error: refusal(409, {
+      error: "This WhatsApp number is connected in Direct QR mode",
+      code: "direct_qr_connection_conflict",
+    }),
+  });
+  const { result } = renderHook(() => useWhatsAppConnect(), { wrapper: wrapperFor(new QueryClient()) });
+
+  await act(async () => {
+    await result.current.mutateAsync("cloud_api").catch(() => undefined);
+  });
+
+  expect(mocks.toast).toHaveBeenCalledWith(
+    expect.objectContaining({
+      title: "WhatsApp connection failed",
+      description:
+        "This number is already connected in Direct QR mode. Remove that connection first, then connect it again.",
+    }),
+  );
 });

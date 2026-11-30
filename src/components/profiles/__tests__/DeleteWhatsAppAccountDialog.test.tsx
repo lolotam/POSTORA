@@ -65,6 +65,10 @@ const NOT_CONNECTOR_TEXT =
   "Only the person who connected this account can delete it.";
 const REMOTE_LOGOUT_TEXT =
   "This number is still linked on your phone. Remove the linked device in WhatsApp on your phone, then delete the account again.";
+const BUSY_TEXT =
+  "This number is busy with another action right now. Wait a minute and try again.";
+const INSTANCE_REMOVAL_TEXT =
+  "This WhatsApp number's connection could not be removed. Try again in a minute.";
 const CONNECTORS_DELETED_TEXT =
   "The connectors attached to this account (2) are deleted with it.";
 
@@ -230,6 +234,32 @@ describe("DeleteWhatsAppAccountDialog", () => {
       screen.getByText(/This permanently deletes the account and its AI agent setup/i),
     ).toBeInTheDocument();
   });
+
+  it.each([
+    ["account_busy", BUSY_TEXT],
+    ["instance_removal_failed", INSTANCE_REMOVAL_TEXT],
+  ])(
+    "tells the owner why the delete was refused with %s and stays open, so the same delete can be retried",
+    async (code, expectedText) => {
+      // Nothing is wrong with the account in either case: another change to it is still
+      // running, or the provider still holds its instance. The dialog stays open and the
+      // same delete works a minute later.
+      const onConfirm = vi.fn().mockRejectedValue({ code });
+
+      renderDialog({
+        account: sampleAccount,
+        onCancel: vi.fn(),
+        onConfirm,
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: /delete account/i }));
+
+      expect(await screen.findByText(expectedText)).toBeInTheDocument();
+      expect(
+        screen.getByText(/This permanently deletes the account and its AI agent setup/i),
+      ).toBeInTheDocument();
+    },
+  );
 
   it("does not treat a raw 23503 as the in-use answer any more: only the server code counts", async () => {
     const onConfirm = vi.fn().mockRejectedValue({ code: "23503" });

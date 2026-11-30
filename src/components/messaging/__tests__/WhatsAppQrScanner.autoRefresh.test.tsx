@@ -5,7 +5,16 @@ import { WhatsAppQrScanner } from "../WhatsAppQrScanner";
 vi.mock("@/i18n", () => ({}));
 
 // react-i18next hands out a stable t; a fresh one per render would re-run the poll effect.
-const translate = vi.hoisted(() => (key: string, fallback?: string) => fallback ?? key);
+const translate = vi.hoisted(() => (
+  key: string,
+  fallback?: string | Record<string, unknown>,
+  options?: Record<string, unknown>,
+) => {
+  const template = typeof fallback === "string" ? fallback : key;
+  const vars = typeof fallback === "string" ? options : fallback;
+  if (!vars || typeof vars !== "object") return template;
+  return template.replace(/\{\{(\w+)\}\}/g, (_, name: string) => String(vars[name] ?? ""));
+});
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: translate }),
   initReactI18next: { type: "3rdParty", init: () => {} },
@@ -15,6 +24,9 @@ const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: { functions: { invoke } },
 }));
+
+const toastSpy = vi.hoisted(() => vi.fn());
+vi.mock("@/hooks/use-toast", () => ({ toast: toastSpy }));
 
 const QR_LIFETIME_MS = 45_000;
 
@@ -76,4 +88,358 @@ describe("WhatsAppQrScanner expiry", () => {
     });
     expect(refreshCalls()).toBe(0);
   });
+
+  it("keeps the expired code and retries the refresh when the server skipped it", async () => {
+    // The server skipped the refresh because another operation holds the number: it
+    // answered 200 with the stored QR and no new code. Restarting the countdown over
+    // that dead code would leave the owner with a code nobody can scan, so the
+    // countdown stays at zero, nothing is shown, and the refresh is retried.
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => (
+      options.body.refresh_qr
+        ? { data: { qr: "stored-qr", state: "connecting", qr_refresh_skipped: true }, error: null }
+        : { data: { qr: "stored-qr", state: "connecting" }, error: null }
+    ));
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_LIFETIME_MS - 1000);
+    });
+    expect(refreshCalls()).toBe(0);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(refreshCalls()).toBe(1);
+
+    // The countdown was not restarted over the dead code.
+    expect(screen.getByText("0s remaining")).toBeInTheDocument();
+    expect(screen.getByText("QR code expired")).toBeInTheDocument();
+    // And nothing was reported to the owner.
+    expect(document.querySelector("p.text-destructive")).toBeNull();
+
+    // The refresh is retried a few seconds later.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(refreshCalls()).toBe(2);
+  });
+
+  it("shows a fresh code the bridge issued even when it says the refresh was skipped", async () => {
+    // connect() issued a code and only the save lost the claim, so the answer carries a
+    // code the scanner did not have. It works, so it is shown, the clock starts again
+    // and nothing is retried.
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => (
+      options.body.refresh_qr
+        ? { data: { qr: "fresh-qr", state: "connecting", qr_refresh_skipped: true }, error: null }
+        : { data: { qr: "stored-qr", state: "connecting" }, error: null }
+    ));
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_LIFETIME_MS + 1500);
+    });
+    expect(refreshCalls()).toBe(1);
+
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,fresh-qr",
+    );
+    expect(screen.getByText("45s remaining")).toBeInTheDocument();
+
+    // No retry is scheduled for a code that works. The clock runs again, so the next
+    // expiry is still a full lifetime away.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(refreshCalls()).toBe(1);
+  });
+
+  it("keeps a fresh code the server could not store when the ordinary polls answer with the stored one", async () => {
+    // The bridge issued a code and could not store it, so the stored code is the older
+    // one. An ordinary poll answers with that stored code and must not replace the only
+    // code the owner can scan.
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => (
+      options.body.refresh_qr
+        ? { data: { qr: "fresh-qr", state: "connecting", qr_refresh_skipped: true }, error: null }
+        : { data: { qr: "stored-qr", state: "connecting" }, error: null }
+    ));
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_LIFETIME_MS + 1500);
+    });
+    expect(refreshCalls()).toBe(1);
+
+    // Several ordinary polls answer with the stored code in between.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,fresh-qr",
+    );
+  });
+
+  it("drops the pinned code when another tab saved a newer one", async () => {
+    // The bridge issued a code and could not store it, so it is pinned. Another tab then
+    // renews the session and the stored code changes: that code is the newer one and it
+    // replaces the pin.
+    let storedQr = "stored-qr";
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => (
+      options.body.refresh_qr
+        ? { data: { qr: "fresh-qr", state: "connecting", qr_refresh_skipped: true }, error: null }
+        : { data: { qr: storedQr, state: "connecting" }, error: null }
+    ));
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_LIFETIME_MS + 1500);
+    });
+    expect(refreshCalls()).toBe(1);
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,fresh-qr",
+    );
+
+    storedQr = "newer-qr";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,newer-qr",
+    );
+  });
+
+  it("does not treat a skipped renewal without a code as a fresh one", async () => {
+    // The bridge could not issue a code, so there is nothing to scan: the countdown is
+    // not restarted over it and the renewal is retried.
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => (
+      options.body.refresh_qr
+        ? { data: { qr: null, state: "connecting", qr_refresh_skipped: true }, error: null }
+        : { data: { qr: "stored-qr", state: "connecting" }, error: null }
+    ));
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_LIFETIME_MS + 1500);
+    });
+    expect(refreshCalls()).toBe(1);
+    expect(screen.getByText("0s remaining")).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(refreshCalls()).toBe(2);
+  });
+
+  it("keeps the busy notice on the mismatch card after a refused rescan", async () => {
+    // The mismatch card replaces the scanner card, so the notice has to be repeated
+    // there: a refused rescan must stay visible after the toast is gone.
+    invoke.mockImplementation(async (_name: string, options: { body: { action?: string } }) => (
+      options.body.action === "reconnect_qr"
+        ? { data: { error: "account_operation_in_progress" }, error: null }
+        : { data: { qr: null, state: "number_mismatch", expected_last4: "0350" }, error: null }
+    ));
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(
+      screen.getByText("You scanned a different phone. This connection belongs to the number ending 0350."),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(
+      screen.getByText("This number is busy with another action right now. Wait a minute and try again."),
+    ).toBeInTheDocument();
+  });
+
+  it("clears a polling failure on the next successful poll", async () => {
+    // A poll that could not be read is a transient failure: the next poll that answers
+    // clears it.
+    let polls = 0;
+    invoke.mockImplementation(async () => {
+      polls += 1;
+      if (polls === 1) throw new Error("network down");
+      return { data: { qr: "stored-qr", state: "connecting" }, error: null };
+    });
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("network down")).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(screen.queryByText("network down")).not.toBeInTheDocument();
+  });
+
+  it("drops the pending retry when the connection opens instead of being scanned", async () => {
+    // The phone pairs while the retry is waiting: there is nothing left to renew, so
+    // the retry must not fire.
+    let paired = false;
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => {
+      if (options.body.refresh_qr) {
+        return { data: { qr: "stored-qr", state: "connecting", qr_refresh_skipped: true }, error: null };
+      }
+      return {
+        data: { qr: paired ? null : "stored-qr", state: paired ? "open" : "connecting" },
+        error: null,
+      };
+    });
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_LIFETIME_MS + 1500);
+    });
+    expect(refreshCalls()).toBe(1);
+
+    // The next poll reads the pairing, which takes the retry off the table.
+    paired = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+
+    expect(refreshCalls()).toBe(1);
+  });
+
+  it("drops the pending retry when a later refresh works", async () => {
+    let skipped = true;
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => (
+      options.body.refresh_qr
+        ? skipped
+          ? { data: { qr: "stored-qr", state: "connecting", qr_refresh_skipped: true }, error: null }
+          : { data: { qr: "fresh-qr", state: "connecting" }, error: null }
+        : { data: { qr: "stored-qr", state: "connecting" }, error: null }
+    ));
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_LIFETIME_MS + 1500);
+    });
+    expect(refreshCalls()).toBe(1);
+
+    skipped = false;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Refresh QR code" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(refreshCalls()).toBe(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(refreshCalls()).toBe(2);
+  });
+
+  it("gives up after the skipped retries run out and says the number is busy", async () => {
+    // The claim outlives the retries. The scanner stops asking, says why, and leaves the
+    // next attempt to the owner: the Refresh button stays on screen.
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => (
+      options.body.refresh_qr
+        ? { data: { qr: "stored-qr", state: "connecting", qr_refresh_skipped: true }, error: null }
+        : { data: { qr: "stored-qr", state: "connecting" }, error: null }
+    ));
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_LIFETIME_MS + 1500);
+    });
+
+    // The expiry refresh plus the four retries on the backoff.
+    expect(refreshCalls()).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(refreshCalls()).toBe(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(refreshCalls()).toBe(3);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(refreshCalls()).toBe(4);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(24_000);
+    });
+    expect(refreshCalls()).toBe(5);
+
+    expect(
+      screen.getByText("This number is busy with another action right now. Wait a minute and try again."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh QR code" })).toBeInTheDocument();
+
+    // Nothing more is asked of the server, and the busy message survives the polls that
+    // keep answering while the claim is held.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(refreshCalls()).toBe(5);
+    expect(
+      screen.getByText("This number is busy with another action right now. Wait a minute and try again."),
+    ).toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      "a 200 carrying the error",
+      { data: { error: "account_operation_in_progress" }, error: null },
+    ],
+    [
+      "a 409 carrying the code",
+      {
+        data: null,
+        error: Object.assign(new Error("Edge Function returned a non-2xx status code"), {
+          context: new Response(JSON.stringify({ error: "account_operation_in_progress" }), { status: 409 }),
+        }),
+      },
+    ],
+  ])(
+    "shows the busy message, not the raw code, when 'scan the right phone' is refused with %s",
+    async (_label, refusal) => {
+      // The bridge answers the refusal with the code as its message. Showing it raw would
+      // put "account_operation_in_progress" in front of the owner.
+      invoke.mockImplementation(async (_name: string, options: { body: { action?: string } }) =>
+        options.body.action === "reconnect_qr"
+          ? refusal
+          : { data: { qr: null, state: "number_mismatch", expected_last4: "0350" }, error: null },
+      );
+
+      render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(
+        screen.getByText("You scanned a different phone. This connection belongs to the number ending 0350."),
+      ).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          description: "This number is busy with another action right now. Wait a minute and try again.",
+        }),
+      );
+      expect(toastSpy).not.toHaveBeenCalledWith(
+        expect.objectContaining({ description: "account_operation_in_progress" }),
+      );
+    },
+  );
 });

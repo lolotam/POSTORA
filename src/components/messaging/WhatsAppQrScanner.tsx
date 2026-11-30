@@ -6,6 +6,10 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "@/hooks/use-toast";
+import {
+  WHATSAPP_OPERATION_IN_PROGRESS,
+  readBridgeRefusalCode,
+} from "@/lib/whatsappOperationCodes";
 
 interface WhatsAppQrScannerProps {
   socialAccountId: string;
@@ -20,7 +24,108 @@ interface QrStatus {
   expectedLast4: string | null;
 }
 
+/** What a status poll made of the answer. */
+interface PollAnswer {
+  /** The refresh was skipped and the code on screen is the one nobody can scan. */
+  skipped: boolean;
+}
+
+/** The codes the scanner knows about, and what an answer means for them. */
+interface KnownCodes {
+  /** The code the server last reported as the stored one. */
+  storedQr: string | null;
+  /** The code the server issued but could not store, and the stored code it replaced. */
+  pinned: PinnedCode | null;
+}
+
+/**
+ * A code the server issued but could not store.
+ *
+ * It is the only code the owner can scan and the stored one is older, so it stays on
+ * screen until it expires or until the stored code changes: a newer stored code means
+ * another tab renewed the session, and that code is the newer one.
+ */
+interface PinnedCode {
+  /** The code the server issued. */
+  qr: string;
+  /** The stored code this one replaced. */
+  storedQr: string;
+}
+
+/** What an answer means for the code on screen. */
+interface AnswerMeaning {
+  /** The code to show. */
+  shownQr: string | null;
+  /** The code is a fresh one the owner can scan. */
+  fresh: boolean;
+  /** The code the server last reported as the stored one. */
+  storedQr: string | null;
+  /** The code the server issued but could not store. */
+  pinned: PinnedCode | null;
+}
+
+/**
+ * Reads a status answer.
+ *
+ * A renewal that stored its code answers with a fresh one. A renewal that did not store
+ * it answers either with the stored code (the claim was held, so the code on screen is
+ * the dead one) or with a fresh code the save lost, which is the only code the owner can
+ * scan. An ordinary poll always answers with the stored code.
+ *
+ * The limit: the two renewal answers are told apart by comparing them with the stored
+ * code. Without a stored code — no poll has answered yet — the renewal counts as
+ * skipped, which is the safe side: the code is shown, but the clock is not restarted
+ * and the renewal is retried until one succeeds. The retry cap is the backstop.
+ */
+function readAnswer(
+  answer: { qr?: string | null; qr_refresh_skipped?: boolean },
+  renewal: boolean,
+  known: KnownCodes,
+): AnswerMeaning {
+  const nextQr = answer.qr || null;
+  if (!renewal) {
+    // An ordinary poll answers with the stored code. A pinned code is newer than the
+    // stored one, so the poll must not replace it — unless the stored code itself
+    // changed, which means another tab renewed the session with a newer one.
+    if (known.pinned && nextQr !== known.pinned.storedQr) {
+      return { shownQr: nextQr, fresh: false, storedQr: nextQr, pinned: null };
+    }
+    return {
+      shownQr: known.pinned ? known.pinned.qr : nextQr,
+      fresh: false,
+      storedQr: nextQr,
+      pinned: known.pinned,
+    };
+  }
+  if (!answer.qr_refresh_skipped) {
+    // The server stored the code it issued: it is fresh, and it is the stored one now.
+    return { shownQr: nextQr, fresh: true, storedQr: nextQr, pinned: null };
+  }
+  if (nextQr !== null && known.storedQr !== null && nextQr !== known.storedQr) {
+    // The server issued a code and could not store it: it is the only one the owner can
+    // scan, so it is pinned and the ordinary polls must not downgrade it.
+    return {
+      shownQr: nextQr,
+      fresh: true,
+      storedQr: known.storedQr,
+      pinned: { qr: nextQr, storedQr: known.storedQr },
+    };
+  }
+  // The stored code, or no code at all: nobody can scan it. A pinned code stays.
+  return {
+    shownQr: known.pinned ? known.pinned.qr : nextQr,
+    fresh: false,
+    storedQr: known.storedQr,
+    pinned: known.pinned,
+  };
+}
+
 const QR_LIFETIME_MS = 45_000;
+// How long to wait before each retry of a refresh the server skipped. The claim that
+// caused it is short-lived, so the first retry usually lands; the later ones back off,
+// so a long claim does not turn into a tight loop. After the last one the owner is told
+// why the code is not renewing and the manual refresh is theirs.
+const SKIPPED_REFRESH_BACKOFF_MS = [3_000, 6_000, 12_000, 24_000];
 
 function secondsUntil(deadline: number): number {
   return Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
@@ -40,7 +145,13 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
   const [secondsLeft, setSecondsLeft] = useState(QR_LIFETIME_MS / 1000);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isReconnecting, setIsReconnecting] = useState(false);
+  // The last failure: a poll that could not be read, a renewal or a rescan that did not
+  // work. The next successful poll clears it.
   const [error, setError] = useState<string | null>(null);
+  // The busy message outlives the status poll: the poll keeps answering while the claim
+  // is held, and the owner has to see why the code is not renewing. Only a renewal that
+  // works clears it.
+  const [busyNotice, setBusyNotice] = useState<string | null>(null);
   const completionReported = useRef(false);
   // Once a mismatch is seen, a later "open" (a settling session, a stray webhook) must
   // not report completion or show the success card while the owner is being asked
@@ -55,37 +166,106 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
   // True while a refresh_qr request is in flight, manual or automatic: a second renewal
   // waits for it, and the poll interval pauses so an older stored code cannot land last.
   const renewalInFlight = useRef(false);
+  // The pending retry of a refresh the server skipped. Null when no retry is scheduled.
+  const skippedRetryTimer = useRef<number | null>(null);
+  // How many skipped refreshes have already been retried, for the backoff.
+  const skippedRetryCount = useRef(0);
+  // The code the server last reported as the stored one. An ordinary poll always answers
+  // with it, and a renewal that stored its code answers with the new stored one.
+  const storedQrRef = useRef<string | null>(null);
+  // A code the server issued but could not store. It is newer than the stored one and it
+  // is the only one the owner can scan, so nothing may replace it until it expires or the
+  // stored code changes.
+  const pinnedQrRef = useRef<PinnedCode | null>(null);
+  // The state the scanner last read, so the retry timer can check it without being
+  // recreated on every render.
+  const statusRef = useRef(status);
+  statusRef.current = status;
   const completionTimer = useRef<number | null>(null);
   // The parent passes a new onComplete on every render; reading it through a ref keeps
   // the poll effect (and the pending completion timer) from restarting on each one.
   const onCompleteRef = useRef(onComplete);
   onCompleteRef.current = onComplete;
+  // The renewal is recreated every render, so the retry of a skipped refresh calls it
+  // through a ref instead of holding on to a stale copy.
+  const refreshQrRef = useRef<(() => Promise<void>) | null>(null);
 
   const restartQrClock = useCallback(() => {
     qrDeadline.current = Date.now() + QR_LIFETIME_MS;
     setSecondsLeft(QR_LIFETIME_MS / 1000);
   }, []);
 
-  const pollStatus = useCallback(async (refreshQr = false) => {
+  // The pending retry of a skipped refresh is dropped: the refresh worked, the owner
+  // rescanned, or the number was claimed by something else.
+  const clearSkippedRefreshRetry = useCallback(() => {
+    if (skippedRetryTimer.current !== null) {
+      window.clearTimeout(skippedRetryTimer.current);
+      skippedRetryTimer.current = null;
+    }
+    skippedRetryCount.current = 0;
+  }, []);
+
+  // The server skipped a refresh because another operation holds the number, so the code
+  // it answered with is the dead one. Nothing is shown to the owner and the countdown is
+  // left alone; the refresh is retried on a backoff, because the claim is short-lived
+  // and a later attempt usually lands.
+  const scheduleSkippedRefreshRetry = useCallback(() => {
+    if (skippedRetryTimer.current !== null) return;
+    const attempt = skippedRetryCount.current;
+    if (attempt >= SKIPPED_REFRESH_BACKOFF_MS.length) {
+      // The claim outlived the retries. Say why, and leave the next attempt to the
+      // owner: the Refresh button stays on screen.
+      const message = t(
+        "qr.busy",
+        "This number is busy with another action right now. Wait a minute and try again.",
+      );
+      setBusyNotice(message);
+      toast({ platform: "whatsapp", title: t("qr.refreshFailed", "QR refresh failed"), description: message, variant: "destructive" });
+      return;
+    }
+    skippedRetryCount.current = attempt + 1;
+    skippedRetryTimer.current = window.setTimeout(() => {
+      skippedRetryTimer.current = null;
+      // The owner may have scanned, or the phone may have turned out to be the wrong
+      // one, while the timer waited. There is nothing left to renew then.
+      const state = statusRef.current.state;
+      const stillWaiting = state === null || state === "connecting";
+      if (!stillWaiting || reconnectInFlight.current) return;
+      void refreshQrRef.current?.();
+    }, SKIPPED_REFRESH_BACKOFF_MS[attempt]);
+  }, [t]);
+
+  const pollStatus = useCallback(async (refreshQr = false): Promise<PollAnswer | null> => {
     const generation = pollGeneration.current;
     const { data, error: invokeError } = await supabase.functions.invoke("whatsapp-evolution-bridge", {
       body: { action: "get_qr_status", social_account_id: socialAccountId, refresh_qr: refreshQr },
     });
     if (invokeError || data?.error) throw new Error(invokeError?.message || data?.error || t("qr.statusFallback", "Unable to read QR status"));
-    if (generation !== pollGeneration.current) return;
+    if (generation !== pollGeneration.current) return null;
+    const meaning = readAnswer(data, refreshQr, {
+      storedQr: storedQrRef.current,
+      pinned: pinnedQrRef.current,
+    });
+    storedQrRef.current = meaning.storedQr;
+    pinnedQrRef.current = meaning.pinned;
     setStatus((prev) => ({
-      qr: data.qr || null,
+      qr: meaning.shownQr,
       state: data.state || null,
       // A mismatch's last4 survives later polls so the card keeps saying which phone is the right one.
       expectedLast4: data.expected_last4 || prev.expectedLast4,
     }));
+    // A successful read clears a transient failure. The busy notice is not transient:
+    // it says why the code is not renewing, and only a renewal that works clears it.
     setError(null);
     if (data.state === "number_mismatch") mismatchSeen.current = true;
     if (data.state === "open" && !mismatchSeen.current && !completionReported.current) {
       completionReported.current = true;
       completionTimer.current = window.setTimeout(() => onCompleteRef.current(), 1500);
     }
-    if (refreshQr) restartQrClock();
+    // A renewal over the dead code must not restart the countdown: the code on screen is
+    // the one nobody can scan any more.
+    if (refreshQr && meaning.fresh) restartQrClock();
+    return { skipped: refreshQr && !meaning.fresh };
   }, [restartQrClock, socialAccountId, t]);
 
   useEffect(() => {
@@ -105,6 +285,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
   // still in flight, belongs to that closed popup and must not close a newer one.
   useEffect(() => () => {
     if (completionTimer.current !== null) window.clearTimeout(completionTimer.current);
+    if (skippedRetryTimer.current !== null) window.clearTimeout(skippedRetryTimer.current);
     pollGeneration.current += 1;
   }, []);
 
@@ -116,7 +297,15 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
     pollGeneration.current += 1;
     setIsRefreshing(true);
     try {
-      await pollStatus(true);
+      const answer = await pollStatus(true);
+      if (answer?.skipped) {
+        scheduleSkippedRefreshRetry();
+      } else {
+        // The renewal worked, or it issued a code of its own: no retry is pending, and
+        // the busy notice has nothing left to say.
+        clearSkippedRefreshRetry();
+        setBusyNotice(null);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : t("qr.refreshFailedFallback", "Unable to refresh QR code");
       setError(message);
@@ -129,22 +318,33 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
 
   // An unscanned code is replaced when it expires, so the popup always shows a code the
   // phone can still accept. It fires once per expiry: a failed refresh leaves the
-  // countdown at zero and waits for the owner's manual retry instead of looping.
+  // countdown at zero, and a refresh the server skipped is retried on a backoff until
+  // those retries run out.
   const awaitingScan = status.state === null || status.state === "connecting";
   const expired = secondsLeft === 0;
   // refreshQr is recreated every render; reading it through a ref keeps the effect keyed on
   // the expiry edge alone. refreshQr guards itself against overlapping a manual renewal.
-  const refreshQrRef = useRef(refreshQr);
   refreshQrRef.current = refreshQr;
   useEffect(() => {
-    if (expired && awaitingScan && !reconnectInFlight.current) void refreshQrRef.current();
+    if (expired && awaitingScan && !reconnectInFlight.current) void refreshQrRef.current?.();
   }, [expired, awaitingScan]);
+
+  // The retry is only useful while the owner is still waiting for a scan: once the
+  // connection opens or the phone turns out to be the wrong one, there is nothing left
+  // to renew. The pinned code goes with it: the session is not waiting for a scan.
+  useEffect(() => {
+    if (awaitingScan) return;
+    clearSkippedRefreshRetry();
+    pinnedQrRef.current = null;
+  }, [awaitingScan, clearSkippedRefreshRetry]);
 
   // The owner chose to scan the right phone: restart the same connection's QR flow.
   const restartScan = async () => {
     setIsReconnecting(true);
     // Invalidate everything already in flight before the new attempt starts.
     pollGeneration.current += 1;
+    // The retry of a skipped refresh belongs to the abandoned attempt.
+    clearSkippedRefreshRetry();
     try {
       // One last status refresh before the reconnect takes over polling; the interval
       // is paused for the duration, and the generation bump in the finally block
@@ -155,10 +355,26 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
         body: { action: "reconnect_qr", social_account_id: socialAccountId },
       });
       if (invokeError || data?.error) {
+        // The bridge answers a refusal with the code as its message, so the code is read
+        // from the refused call: another operation holding the number is a case the owner
+        // can retry, not a broken connection.
+        const code = await readBridgeRefusalCode({ data, error: invokeError });
+        if (code === WHATSAPP_OPERATION_IN_PROGRESS) {
+          const message = t(
+            "qr.busy",
+            "This number is busy with another action right now. Wait a minute and try again.",
+          );
+          // The number is busy with another change. The notice stays until a rescan
+          // works, because the status poll keeps answering while the claim is held.
+          setBusyNotice(message);
+          throw new Error(message);
+        }
         throw new Error(invokeError?.message || data?.error || t("qr.refreshFailedFallback", "Unable to refresh QR code"));
       }
       mismatchSeen.current = false;
       setStatus({ qr: data.qr || null, state: data.state || null, expectedLast4: null });
+      setError(null);
+      setBusyNotice(null);
       restartQrClock();
       // The reconnect response is authoritative: a status answer issued before it
       // completed belongs to the abandoned attempt and must not overwrite the fresh
@@ -186,6 +402,9 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
           <p className="text-sm font-medium text-destructive">
             {t("qr.mismatch", "You scanned a different phone. This connection belongs to the number ending {{last4}}.", { last4: status.expectedLast4 ?? "" })}
           </p>
+          {/* The mismatch card replaces the scanner card, so the notice is repeated here:
+              a refused rescan has to stay visible after the toast is gone. */}
+          {busyNotice && <p className="text-sm text-destructive">{busyNotice}</p>}
           <div className="flex flex-col gap-2 sm:flex-row">
             <Button variant="outline" className="gap-2" onClick={() => void restartScan()} disabled={isReconnecting}>
               {isReconnecting ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
@@ -234,7 +453,9 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
           <span>{status.state === "connecting" || !status.state ? t("qr.waitingScan", "Waiting for phone scan") : status.state}</span>
           <span>{t("qr.remaining", "{{count}}s remaining", { count: secondsLeft })}</span>
         </div>
-        {error && <p className="text-sm text-destructive">{error}</p>}
+        {(busyNotice || error) && (
+          <p className="text-sm text-destructive">{busyNotice || error}</p>
+        )}
         <Button variant="outline" className="w-full gap-2" onClick={() => void refreshQr()} disabled={isRefreshing}>
           <RefreshCw className={`h-4 w-4 ${isRefreshing ? "animate-spin" : ""}`} />
           {t("qr.refresh", "Refresh QR code")}
