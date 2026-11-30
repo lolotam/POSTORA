@@ -58,7 +58,12 @@ async function accept(deps: EnqueueDependencies, postId: string, requestedAt: st
   try {
     await deps.kick({ post_id: postId, expected_publish_requested_at: requestedAt });
   } catch (error) {
-    // The durable request is already committed. The scheduler recovers a failed kick.
+    // The durable request is already committed, so the request is not lost.
+    // The scheduler re-selects the post while it is still `pending` or
+    // `scheduled` — a kick that never reached process-post. A kick that failed
+    // AFTER process-post claimed the post leaves it in `processing`, which the
+    // scheduler no longer selects: that post waits for the stale-post sweeper.
+    // This line says the kick failed; the post's own row says which case it was.
     await deps.logRefusal(refusalRow("publish_kick_failed", null, {
       post_id: postId, status: null, error: sanitizeErrorMessage(error),
     }));

@@ -88,6 +88,13 @@ export function createDependencies(): HttpDependencies {
           });
           status = response.status;
           await response.text();
+          // 409 means the post was rescheduled or another run owns it, and 503
+          // means the worker is stopping and the post stays claimable: neither
+          // is a failure of this post. Every other answer is, including the
+          // 500 process-post returns when it fails after it claimed the post.
+          // Nothing retries the kick itself: a post the scheduler still sees as
+          // pending is picked up again, and an already claimed post waits for
+          // the stale-post sweeper.
           if (response.ok || status === 409 || status === 503) return;
         } catch {
           // No raw network error or response body enters logs: it can carry credentials.
