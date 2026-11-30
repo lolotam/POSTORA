@@ -271,6 +271,9 @@ export async function deleteDisconnectedWhatsAppAccount(
       .from("social_accounts")
       .select("is_active")
       .eq("id", socialAccountId)
+      .eq("user_id", input.userId)
+      .eq("workspace_id", workspaceId)
+      .eq("connection_mode", "evolution_qr")
       .maybeSingle();
     if (statusError) throw statusError;
     if ((statusRow as { is_active?: unknown } | null)?.is_active !== false) {

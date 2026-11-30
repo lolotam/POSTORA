@@ -233,16 +233,24 @@ Deno.serve(async (req) => {
           account_id: body.social_account_id,
           code: result.body.code,
         });
-        // The console line is not where operators look: AdminLogs reads system_logs.
-        // Only the ids and the stable code are stored, never a token or account metadata.
-        await logToDatabase(admin, {
-          level: "warn",
-          category: "edge",
-          source: "whatsapp-oauth",
-          message: "WhatsApp account delete refused",
-          user_id: userId,
-          metadata: { event: "whatsapp_account_delete_refused", account_id: body.social_account_id, code: result.body.code },
-        });
+        // The console line is not where operators look: AdminLogs reads system_logs. Only
+        // the refusal that needs an operator is persisted, so a stream of unknown ids
+        // cannot fill the table. user_id stays out of the entry on purpose: logToDatabase
+        // would enrich it with the caller's email, name and plan, and the ids are enough.
+        if (result.body.code === "remote_logout_unconfirmed") {
+          await logToDatabase(admin, {
+            level: "warn",
+            category: "edge",
+            source: "whatsapp-oauth",
+            message: "WhatsApp account delete refused: remote logout not confirmed",
+            metadata: {
+              event: "whatsapp_account_delete_refused",
+              actor_id: userId,
+              account_id: body.social_account_id,
+              code: result.body.code,
+            },
+          });
+        }
       }
       return restrictedJsonResponse(req, result.body, result.status);
     }
