@@ -76,19 +76,32 @@ for (const loginKind of ["direct", "page_linked"]) {
 /**
  * Runs one Story step against a fake provider and a fake database.
  *
- * `capability` is what the capability read answers with, and `accountType` is
- * what the provider answers for the account. The settled error is returned so
- * a test can read which refusal the owner is told about.
+ * `capability` is what the capability read answers with, `accountType` is
+ * what the provider answers for the account, and `loginKind` picks the host
+ * the Story path talks to. The settled error is returned so a test can read
+ * which refusal the owner is told about. The number of `account_type`
+ * requests is returned too: a refusal that never reached the provider proves
+ * nothing about the provider's answer, and the Page-linked host and the
+ * missing field produce the same refusal code as an unreadable capability.
  */
-async function runStoryAgainst(capability: Record<string, unknown>, accountType: string | undefined): Promise<string | null> {
+async function runStoryAgainst(
+  capability: Record<string, unknown>,
+  accountType: string | undefined,
+  loginKind: "direct" | "page_linked" = "direct",
+): Promise<{ settled: string | null; accountTypeRequests: number }> {
   const state: Record<string, unknown> = { id: uid(7), postId: uid(2), accountId: uid(3), resultId: uid(4), generation: 1,
     consentVersion: "version", giveUpAt: 100_000, phase: "queued", containerId: null, mediaId: null,
     mediaFileId: uid(5), authorized: true, primarySucceeded: true };
   const settled: Array<string | null> = [];
+  const host = loginKind === "direct" ? "graph.instagram.com" : "graph.facebook.com";
+  let accountTypeRequests = 0;
   const fetcher: typeof fetch = async (input, init) => {
     const req = new Request(input, init); const url = new URL(req.url);
-    if (url.hostname === "graph.instagram.com") {
-      if (req.method === "GET" && url.searchParams.get("fields") === "account_type") return Response.json({ account_type: accountType });
+    if (url.hostname === host) {
+      if (req.method === "GET" && url.searchParams.get("fields") === "account_type") {
+        accountTypeRequests += 1;
+        return Response.json({ account_type: accountType });
+      }
       throw new Error("unexpected provider operation");
     }
     const path = url.pathname.replace("/rest/v1/", "");
@@ -96,8 +109,8 @@ async function runStoryAgainst(capability: Record<string, unknown>, accountType:
       const args = await req.json();
       if (path === "rpc/read_instagram_story_job") return Response.json(state);
       if (path === "rpc/read_instagram_account_capability") return Response.json({
-        social_account_id: uid(3), capability_present: true, login_kind: "direct", permission_read_state: "ok",
-        scopes_authoritative: true, granted_scopes: ["instagram_business_content_publish"],
+        social_account_id: uid(3), capability_present: true, login_kind: loginKind, permission_read_state: "ok",
+        scopes_authoritative: true, granted_scopes: [loginKind === "direct" ? "instagram_business_content_publish" : "instagram_content_publish"],
         scopes_read_at: "2026-11-08T00:00:00Z", credential_generation: 0, has_protected_credential: false, ...capability,
       });
       if (path === "rpc/settle_instagram_story") { settled.push(args.p_error ?? null); return Response.json(true); }
@@ -112,7 +125,7 @@ async function runStoryAgainst(capability: Record<string, unknown>, accountType:
   const job = { id: uid(6), user_id: uid(1), kind: "instagram_story", claim_token: uid(8), attempts: 1, payload: { storyJobId: uid(7) } };
   const outcome = await runInstagramStory(job, createInstagramStoryPorts(admin, fetcher, () => 1000), 40_000);
   assertEquals(outcome.kind, "failed");
-  return settled[0] ?? null;
+  return { settled: settled[0] ?? null, accountTypeRequests };
 }
 
 for (const unreadable of [
@@ -122,18 +135,33 @@ for (const unreadable of [
   { what: "a publish scope that was not granted", capability: { granted_scopes: [] } },
 ]) {
   Deno.test(`${unreadable.what} is reported as an unverified permission, not as an ineligible account`, async () => {
-    assertEquals(await runStoryAgainst(unreadable.capability, "BUSINESS"), "story_account_capability_unverified");
+    assertEquals((await runStoryAgainst(unreadable.capability, "BUSINESS")).settled, "story_account_capability_unverified");
   });
 }
 
 for (const accountType of ["MEDIA_CREATOR", "creator", "PERSONAL"]) {
   Deno.test(`a verified ${accountType} account is reported as not a Business account`, async () => {
-    assertEquals(await runStoryAgainst({ capability_present: true }, accountType), "story_account_not_business");
+    assertEquals((await runStoryAgainst({ capability_present: true }, accountType)).settled, "story_account_not_business");
   });
 }
 
 for (const accountType of [undefined, "SOMETHING_NEW", "business", "BUSıNESS", "PERSONAıL", "medıa_creator"]) {
   Deno.test(`an account type of ${accountType ?? "missing"} is unknown, never a confirmed refusal`, async () => {
-    assertEquals(await runStoryAgainst({ capability_present: true }, accountType), "story_account_capability_unverified");
+    assertEquals((await runStoryAgainst({ capability_present: true }, accountType)).settled, "story_account_capability_unverified");
   });
 }
+
+// The Page-linked host is the one the backfill touches. Meta does not promise
+// it answers `account_type` there, and a missing field must stay an unknown
+// permission, never a confirmed "not a Business account".
+Deno.test("a Page-linked host that answers without account_type is an unverified permission, not a confirmed refusal", async () => {
+  const outcome = await runStoryAgainst({ capability_present: true }, undefined, "page_linked");
+  assertEquals(outcome.accountTypeRequests, 1);
+  assertEquals(outcome.settled, "story_account_capability_unverified");
+});
+
+Deno.test("a Page-linked host that names a type Meta calls not Business is a confirmed refusal", async () => {
+  const outcome = await runStoryAgainst({ capability_present: true }, "MEDIA_CREATOR", "page_linked");
+  assertEquals(outcome.accountTypeRequests, 1);
+  assertEquals(outcome.settled, "story_account_not_business");
+});

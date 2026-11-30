@@ -546,6 +546,116 @@ BEGIN
 END;
 $all_authority_readers$;
 
+-- The Story path and the owner-analytics path read DIFFERENT scopes. An
+-- account whose permission read returned the publish scope but not the
+-- insights scope ends `permissions_missing` for analytics, and its Story
+-- checkpoint still passes: the backfill must not be judged by the insights
+-- scope, and a Story must not be judged by the analytics scope.
+DO $publish_scope_without_insights$
+DECLARE
+  owner_id uuid:='ab030000-0000-4000-8000-000000000090';
+  page_id uuid:='ab030000-0000-4000-8000-000000000091';
+  media_id uuid:='ab030000-0000-4000-8000-000000000093';
+  target uuid;post uuid;capture jsonb;installed jsonb;completed jsonb;
+  job uuid;token uuid:=gen_random_uuid();story_generation integer;scenario text;
+  scopes jsonb;read_state text;
+BEGIN
+  INSERT INTO auth.users(id,email) VALUES(owner_id,'bootstrap-story@example.invalid');
+  -- Three scenarios need three posts.
+  INSERT INTO public.user_quotas(user_id,max_posts_per_day) VALUES(owner_id,4)
+    ON CONFLICT (user_id) DO UPDATE SET max_posts_per_day=EXCLUDED.max_posts_per_day;
+  INSERT INTO public.social_accounts(id,user_id,platform,platform_user_id,platform_username,access_token,account_metadata,ig_auth_type)
+   VALUES(page_id,owner_id,'facebook','100090','story_page',gen_random_uuid()::text,'{"user_token":"synthetic-user-token"}',NULL);
+  INSERT INTO public.media_files(id,user_id,file_path,file_type,file_size,mime_type,storage_bucket)
+   VALUES(media_id,owner_id,'synthetic.jpg','image',100,'image/jpeg','media');
+  FOREACH scenario IN ARRAY ARRAY['publish_only','insights_only','failed_read'] LOOP
+   target:=gen_random_uuid();post:=gen_random_uuid();
+   INSERT INTO public.social_accounts(id,user_id,platform,platform_user_id,platform_username,access_token,account_metadata,ig_auth_type)
+    VALUES(target,owner_id,'instagram','1780'||substr(replace(target::text,'-',''),1,4),'story_scope',gen_random_uuid()::text,
+     '{"facebook_page_id":"100090"}','facebook_page');
+   capture:=pg_temp.bootstrap_begin(target);
+   ASSERT capture->>'state'='verifying';
+   installed:=pg_temp.bootstrap_commit(capture);
+   ASSERT installed->>'state'='permission_pending';
+   CASE scenario
+    WHEN 'publish_only' THEN scopes:='["instagram_content_publish"]'::jsonb;read_state:='ok';
+    WHEN 'insights_only' THEN scopes:='["instagram_manage_insights"]'::jsonb;read_state:='ok';
+    ELSE scopes:='[]'::jsonb;read_state:='failed';
+   END CASE;
+   completed:=public.complete_analytics_legacy_bootstrap((capture->>'job_id')::uuid,(capture->>'lease_id')::uuid,(installed->>'revision')::bigint,
+    jsonb_build_object('state',read_state,'scopes',scopes,'observed_at',clock_timestamp()));
+   -- The insights scope decides the analytics state. The publish scope decides
+   -- the Story state. Neither decides the other.
+   ASSERT completed->>'state'=CASE scenario
+    WHEN 'publish_only' THEN 'permissions_missing'
+    WHEN 'insights_only' THEN 'ready'
+    ELSE 'permission_pending' END,scenario||': the job state must follow the insights scope';
+   IF read_state='failed' THEN
+    ASSERT (SELECT permission_read_state='failed' AND scopes_read_at IS NULL
+      FROM public.instagram_account_capabilities WHERE social_account_id=target);
+   ELSE
+    ASSERT (SELECT permission_read_state='ok' AND scopes_read_at IS NOT NULL
+      FROM public.instagram_account_capabilities WHERE social_account_id=target);
+   END IF;
+   INSERT INTO public.posts(id,user_id,caption,platforms,media_file_ids,status,metadata)
+    VALUES(post,owner_id,'Story scope fixture',ARRAY['instagram'],ARRAY[media_id],'processing',
+     jsonb_build_object('instagram_post_type',jsonb_build_array('reel','story'),'selected_account_ids',jsonb_build_array(target)));
+   ASSERT public.prepare_instagram_story(post,target,owner_id) IS TRUE;
+   INSERT INTO public.platform_posts(post_id,social_account_id,platform,status,platform_post_id,response_data)
+    VALUES(post,target,'instagram','success','3900'||substr(replace(post::text,'-',''),1,4),jsonb_build_object('ig_post_subtype','reel'));
+   SELECT background_job_id INTO STRICT job FROM public.instagram_story_jobs WHERE post_id=post;
+   SELECT generation INTO STRICT story_generation FROM public.instagram_story_jobs WHERE post_id=post;
+   UPDATE public.background_jobs SET status='running',claim_token=token,claimed_at=clock_timestamp(),attempts=1 WHERE id=job;
+   IF scenario='publish_only' THEN
+    ASSERT (SELECT permission_read_state='ok' AND granted_scopes @> ARRAY['instagram_content_publish']
+     FROM public.instagram_account_capabilities WHERE social_account_id=target);
+    ASSERT public.checkpoint_instagram_story(job,token,story_generation,'creating') IS TRUE,
+     'the publish scope alone authorises the Story checkpoint';
+   ELSE
+    ASSERT public.checkpoint_instagram_story(job,token,story_generation,'creating') IS FALSE,
+     scenario||' must refuse the Story checkpoint';
+   END IF;
+  END LOOP;
+END;
+$publish_scope_without_insights$;
+
+-- The allowlist is the whole selection: one id on it, and the dispatcher
+-- returns that id even when other accounts, a Facebook Page included, have
+-- dispatchable jobs of their own.
+DO $exact_allowlist_dispatch$
+DECLARE
+  owner_id uuid:='ab030000-0000-4000-8000-000000000090';
+  target uuid;other uuid;page uuid;result jsonb;run_id uuid:=gen_random_uuid();account text;counter integer:=0;
+BEGIN
+  FOREACH account IN ARRAY ARRAY['instagram','instagram','facebook'] LOOP
+   counter:=counter+1;
+   IF account='facebook' THEN
+    page:=gen_random_uuid();
+    INSERT INTO public.social_accounts(id,user_id,platform,platform_user_id,platform_username,access_token,account_metadata,ig_auth_type)
+     VALUES(page,owner_id,'facebook','10009'||counter,'other_page',gen_random_uuid()::text,'{}',NULL);
+    INSERT INTO public.analytics_legacy_bootstrap_jobs(social_account_id,user_id,platform,login_kind,idempotency_key,state)
+     VALUES(page,owner_id,'facebook','page_linked',gen_random_uuid(),'pending');
+   ELSE
+    other:=gen_random_uuid();
+    INSERT INTO public.social_accounts(id,user_id,platform,platform_user_id,platform_username,access_token,account_metadata,ig_auth_type)
+     VALUES(other,owner_id,'instagram','17809'||counter,'other_ig',gen_random_uuid()::text,'{}','facebook_page');
+    INSERT INTO public.analytics_legacy_bootstrap_jobs(social_account_id,user_id,platform,login_kind,idempotency_key,state)
+     VALUES(other,owner_id,'instagram','page_linked',gen_random_uuid(),'pending');
+   END IF;
+  END LOOP;
+  target:=gen_random_uuid();
+  INSERT INTO public.social_accounts(id,user_id,platform,platform_user_id,platform_username,access_token,account_metadata,ig_auth_type)
+   VALUES(target,owner_id,'instagram','178099','listed_ig',gen_random_uuid()::text,'{}','facebook_page');
+  INSERT INTO public.analytics_legacy_bootstrap_jobs(social_account_id,user_id,platform,login_kind,idempotency_key,state)
+   VALUES(target,owner_id,'instagram','page_linked',gen_random_uuid(),'pending');
+  PERFORM pg_temp.bootstrap_policy(ARRAY[target]);
+  result:=public.dispatch_analytics_legacy_bootstrap(run_id);
+  ASSERT result->>'status'='dispatched';
+  ASSERT result->'account_ids'=jsonb_build_array(target),
+   'the allowlist of exactly one id returns exactly that id';
+END;
+$exact_allowlist_dispatch$;
+
 SET LOCAL ROLE authenticated;
 SET LOCAL request.jwt.claim.role='service_role';
 DO $impersonation$
