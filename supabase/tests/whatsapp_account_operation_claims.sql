@@ -1119,6 +1119,33 @@ BEGIN
     'T5 the profile is still there';
 END $$;
 
+-- W1: a WhatsApp account always has a workspace. The CHECK of
+-- social_accounts says so, and the delete rule of 20261129120000 and the
+-- acquire scope both key on it.
+DO $$
+BEGIN
+  ASSERT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'social_accounts_whatsapp_needs_workspace'
+       AND contype = 'c'
+  ), 'W1 the CHECK that a WhatsApp account has a workspace exists';
+
+  BEGIN
+    INSERT INTO public.social_accounts
+      (id, user_id, platform, platform_user_id, access_token, workspace_id, is_active, connection_mode)
+    VALUES ('a0c00004-0000-4000-8000-0000000000d1',
+            'a0c00001-0000-4000-8000-000000000001',
+            'whatsapp', '965100000d1', '', NULL, false, 'cloud_api');
+    RAISE EXCEPTION 'W1 failed: a WhatsApp account without a workspace was inserted' USING ERRCODE = 'assert_failure';
+  EXCEPTION WHEN check_violation THEN
+    ASSERT SQLSTATE = '23514', 'W1 refused with 23514';
+  END;
+
+  ASSERT NOT EXISTS (SELECT 1 FROM public.social_accounts
+                    WHERE id = 'a0c00004-0000-4000-8000-0000000000d1'),
+    'W1 the refused account was not created';
+END $$;
+
 -- T6: the two live triggers of 20261129120000 are untouched. Their bodies
 -- still carry the exemption and the refusal of that migration, and the
 -- harness runs whatsapp_delete_requires_connector_admin.sql in the same run.
