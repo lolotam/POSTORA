@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, existsSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -87,4 +87,36 @@ test("the immutable database archive includes the SQL files referenced by its su
   assert.ok(dependency, "the retirement suite must exercise the production contract script");
   const contract = readFileSync(resolve(dirname(suite), dependency.trim()), "utf8");
   assert.match(contract, /old_edge_workers_drained/);
+});
+
+test("every file an archived suite includes with \\ir is inside the same archive", (context) => {
+  const directory = mkdtempSync(join(tmpdir(), "postora-owner-database-includes-"));
+  context.after(() => {
+    const withinTemp = relative(realpathSync(tmpdir()), realpathSync(directory));
+    assert.ok(withinTemp && !withinTemp.startsWith(".."));
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const candidate = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  const archive = join(directory, "database-inputs.tar");
+  archiveOwnerDatabaseInputs({ root, candidate, archive });
+  const extracted = join(directory, "checkout");
+  mkdirSync(extracted);
+  execFileSync("tar", ["-xf", archive, "-C", extracted]);
+  const suites = join(extracted, "supabase/tests");
+  const included = [];
+  for (const entry of readdirSync(suites)) {
+    if (!entry.endsWith(".sql")) continue;
+    const suite = join(suites, entry);
+    for (const match of readFileSync(suite, "utf8").matchAll(/^\\ir\s+(.+)$/gm)) {
+      included.push(resolve(dirname(suite), match[1].trim()));
+    }
+  }
+  assert.ok(included.length > 0, "the archived suites must include at least one file");
+  for (const target of included) {
+    // The harness runs from this archive, so a file a suite includes and the
+    // archive does not carry is a suite that fails only in the isolated
+    // fixture.
+    assert.ok(existsSync(target), `${relative(extracted, target)} is included by a suite but is not in the archive`);
+  }
 });
