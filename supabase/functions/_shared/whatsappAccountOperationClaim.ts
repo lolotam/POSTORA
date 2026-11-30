@@ -196,11 +196,24 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/**
+ * Adapts a Supabase client to the claim client.
+ *
+ * The generated rpc builder is typed to its own response union, which no
+ * structural interface can match, so the narrowing happens once here instead of
+ * at every call site that holds a service-role client.
+ */
+export function claimClientFrom(admin: unknown): WhatsAppClaimClient {
+  const client = admin as {
+    rpc(name: string, args: Record<string, unknown>): PromiseLike<{ data?: unknown; error: unknown }>;
+  };
+  return { rpc: (name, args) => client.rpc(name, args) };
+}
+
 export function createWhatsAppAccountOperationClaim(
   client: WhatsAppClaimClient,
   options: WhatsAppClaimOptions,
-): WhatsAppAccountOperationClaim {
-  const now = options.now ?? (() => Date.now());
+): WhatsAppAccountOperationClaim {  const now = options.now ?? (() => Date.now());
   const scope = options.scope;
 
   async function acquire(input: WhatsAppClaimAcquireInput): Promise<WhatsAppClaimAcquisition> {
