@@ -72,3 +72,68 @@ for (const loginKind of ["direct", "page_linked"]) {
     assertEquals(state.mediaId, "3912");
   });
 }
+
+/**
+ * Runs one Story step against a fake provider and a fake database.
+ *
+ * `capability` is what the capability read answers with, and `accountType` is
+ * what the provider answers for the account. The settled error is returned so
+ * a test can read which refusal the owner is told about.
+ */
+async function runStoryAgainst(capability: Record<string, unknown>, accountType: string | undefined): Promise<string | null> {
+  const state: Record<string, unknown> = { id: uid(7), postId: uid(2), accountId: uid(3), resultId: uid(4), generation: 1,
+    consentVersion: "version", giveUpAt: 100_000, phase: "queued", containerId: null, mediaId: null,
+    mediaFileId: uid(5), authorized: true, primarySucceeded: true };
+  const settled: Array<string | null> = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    const req = new Request(input, init); const url = new URL(req.url);
+    if (url.hostname === "graph.instagram.com") {
+      if (req.method === "GET" && url.searchParams.get("fields") === "account_type") return Response.json({ account_type: accountType });
+      throw new Error("unexpected provider operation");
+    }
+    const path = url.pathname.replace("/rest/v1/", "");
+    if (path.startsWith("rpc/")) {
+      const args = await req.json();
+      if (path === "rpc/read_instagram_story_job") return Response.json(state);
+      if (path === "rpc/read_instagram_account_capability") return Response.json({
+        social_account_id: uid(3), capability_present: true, login_kind: "direct", permission_read_state: "ok",
+        scopes_authoritative: true, granted_scopes: ["instagram_business_content_publish"],
+        scopes_read_at: "2026-11-08T00:00:00Z", credential_generation: 0, has_protected_credential: false, ...capability,
+      });
+      if (path === "rpc/settle_instagram_story") { settled.push(args.p_error ?? null); return Response.json(true); }
+      throw new Error(`unexpected RPC ${path}`);
+    }
+    if (path === "social_accounts") return Response.json({ id: uid(3), platform_user_id: "3910", access_token: "synthetic-never-used" });
+    if (path === "media_files") return Response.json(media);
+    if (path === "media_file_providers") return Response.json([]);
+    throw new Error(`unexpected storage boundary ${path}`);
+  };
+  const admin = createClient("https://storage.invalid", "synthetic-fixture", { global: { fetch: fetcher }, auth: { persistSession: false } });
+  const job = { id: uid(6), user_id: uid(1), kind: "instagram_story", claim_token: uid(8), attempts: 1, payload: { storyJobId: uid(7) } };
+  const outcome = await runInstagramStory(job, createInstagramStoryPorts(admin, fetcher, () => 1000), 40_000);
+  assertEquals(outcome.kind, "failed");
+  return settled[0] ?? null;
+}
+
+for (const unreadable of [
+  { what: "a missing capability row", capability: { capability_present: false, granted_scopes: [] } },
+  { what: "a capability read that is not authoritative", capability: { scopes_authoritative: false } },
+  { what: "a permission read that did not finish", capability: { permission_read_state: "unknown", scopes_authoritative: false } },
+  { what: "a publish scope that was not granted", capability: { granted_scopes: [] } },
+]) {
+  Deno.test(`${unreadable.what} is reported as an unverified permission, not as an ineligible account`, async () => {
+    assertEquals(await runStoryAgainst(unreadable.capability, "BUSINESS"), "story_account_capability_unverified");
+  });
+}
+
+for (const accountType of ["MEDIA_CREATOR", "creator", "PERSONAL"]) {
+  Deno.test(`a verified ${accountType} account is reported as not a Business account`, async () => {
+    assertEquals(await runStoryAgainst({ capability_present: true }, accountType), "story_account_not_business");
+  });
+}
+
+for (const accountType of [undefined, "SOMETHING_NEW", "business", "BUSıNESS", "PERSONAıL", "medıa_creator"]) {
+  Deno.test(`an account type of ${accountType ?? "missing"} is unknown, never a confirmed refusal`, async () => {
+    assertEquals(await runStoryAgainst({ capability_present: true }, accountType), "story_account_capability_unverified");
+  });
+}

@@ -33,12 +33,34 @@ const errorPatterns: ErrorPattern[] = [
     },
   },
   {
+    pattern: /^story_account_capability_unverified$/,
+    platform: "instagram",
+    result: {
+      title: "Story permission not confirmed",
+      explanation: "Postora could not confirm that this Instagram connection is allowed to publish Stories. The published Reel is unchanged.",
+      recommendation: "First check the Instagram account: if the Story is already there, do nothing. Otherwise reconnect the Instagram account in the Profiles page so its Story permission can be read, then retry the Story.",
+      icon: "permission",
+    },
+  },
+  {
+    pattern: /^story_account_not_business$/,
+    platform: "instagram",
+    result: {
+      title: "Story publishing unavailable",
+      explanation: "This Instagram account is not a Business account, and only a Business account can publish Stories. The published Reel is unchanged.",
+      recommendation: "Share the Story from a Business account instead. Reconnecting the same account does not change this.",
+      icon: "permission",
+    },
+  },
+  {
+    // Written before the two reasons were told apart, mostly for a permission
+    // that could not be read, so its advice stays neutral.
     pattern: /^story_account_not_eligible$/,
     platform: "instagram",
     result: {
       title: "Story publishing unavailable",
-      explanation: "Postora could not verify a Business account with Story publishing permission for this connection.",
-      recommendation: "Check the account's connection and publishing permissions. The published Reel is unchanged.",
+      explanation: "Postora could not confirm Story publishing for this Instagram connection. The published Reel is unchanged.",
+      recommendation: "First check the Instagram account: if the Story is already there, do nothing. Otherwise reconnect the Instagram account in the Profiles page, then retry the Story. Stories also need a Business account.",
       icon: "permission",
     },
   },

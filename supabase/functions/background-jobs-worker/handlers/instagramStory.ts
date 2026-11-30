@@ -13,11 +13,34 @@ export interface StoryWork {
   mediaId?: string;
 }
 
+/**
+ * WHY A STORY REFUSAL HAS TWO REASONS
+ *
+ * "This account may not publish Stories" is two different facts:
+ *
+ *   * `capability_unverified` - Postora could not read back an authoritative
+ *     Story permission for the connection. The account may well be able to
+ *     publish; the answer is unknown, not negative. The owner reconnects the
+ *     account (or waits for the connection to heal) and tries again.
+ *   * `account_not_business` - the account was verified and it is not a
+ *     Business account. No retry and no reconnect changes that.
+ *
+ * Reporting one code for both tells a Business account that it is not
+ * eligible, which is what the owner sees when the capability row is simply
+ * missing.
+ */
+export type StoryIneligibility = "capability_unverified" | "account_not_business";
+
 export interface StoryContext {
   /** Derived from stored post/account ownership and persisted consent, never caller assertions. */
   authorized: boolean;
   primarySucceeded: boolean;
   eligible: boolean;
+  /**
+   * Why the account could not publish a Story. Null while the account is
+   * eligible; set whenever it is not, so the refusal always names its reason.
+   */
+  ineligibleReason: StoryIneligibility | null;
   mediaValid: boolean;
 }
 
@@ -72,7 +95,18 @@ export async function runInstagramStory(job: ClaimedJob, ports: InstagramStoryPo
   if (!context.authorized) return fail("story_consent_or_owner_changed", work.phase === "publishing");
   if (ports.now() >= work.giveUpAt) return fail(work.phase === "publishing" ? "story_publish_unconfirmed" : "story_processing_timeout", work.phase === "publishing");
   if (!context.primarySucceeded) return again();
-  if (!context.eligible) return fail("story_account_not_eligible", work.phase === "publishing");
+  // Two different refusals, two different codes. An account whose Story
+  // permission could not be read is unknown, not ineligible, and the owner has
+  // to reconnect it. Both refusals stay terminal with the same retry
+  // semantics; only the reason changes.
+  if (!context.eligible) {
+    const failureCode = context.ineligibleReason === "capability_unverified"
+      ? "story_account_capability_unverified"
+      : context.ineligibleReason === "account_not_business"
+      ? "story_account_not_business"
+      : "story_account_not_eligible";
+    return fail(failureCode, work.phase === "publishing");
+  }
   if (!context.mediaValid) return fail("story_media_not_eligible", work.phase === "publishing");
   if (remaining() < 1000) return again();
   if (work.phase === "creating") return fail("story_creation_unconfirmed");

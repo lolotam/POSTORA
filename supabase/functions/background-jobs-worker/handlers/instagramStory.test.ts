@@ -11,7 +11,7 @@ function fixture(phase: StoryWork["phase"] = "processing") {
   const calls: string[] = [];
   const ports: InstagramStoryPorts = {
     now: () => 1000,
-    load: async () => ({ work, context: { authorized: true, primarySucceeded: true, eligible: true, mediaValid: true } }),
+    load: async () => ({ work, context: { authorized: true, primarySucceeded: true, eligible: true, ineligibleReason: null, mediaValid: true } }),
     checkpoint: async (_job, next) => { work = next; calls.push(`checkpoint:${next.phase}`); return true; },
     create: async () => { calls.push("create"); return { id: "created-container" }; },
     status: async () => "finished",
@@ -57,8 +57,27 @@ Deno.test("lost claim prevents Story dispatch", async () => {
 for (const refusal of ["authorized", "eligible", "mediaValid"] as const) {
   Deno.test(`Story refuses ${refusal}=false without provider mutations`, async () => {
     const f = fixture("queued");
-    f.ports.load = async () => ({ work: f.work(), context: { authorized: true, primarySucceeded: true, eligible: true, mediaValid: true, [refusal]: false } });
+    f.ports.load = async () => ({ work: f.work(), context: { authorized: true, primarySucceeded: true, eligible: true, ineligibleReason: null, mediaValid: true, [refusal]: false } });
     assertEquals((await runInstagramStory(f.job(), f.ports, 40_000)).kind, "failed");
+    assertEquals(f.calls.some((call) => call === "create" || call === "publish"), false);
+  });
+}
+
+for (const refusal of [
+  { reason: "capability_unverified", error: "story_account_capability_unverified" },
+  { reason: "account_not_business", error: "story_account_not_business" },
+] as const) {
+  Deno.test(`an ineligible Story account reports ${refusal.reason} as ${refusal.error}`, async () => {
+    const f = fixture("queued");
+    const settled: unknown[] = [];
+    f.ports.settle = async (_job, _work, result) => { settled.push(result); return true; };
+    f.ports.load = async () => ({ work: f.work(), context: { authorized: true, primarySucceeded: true, eligible: false, ineligibleReason: refusal.reason, mediaValid: false } });
+    const outcome = await runInstagramStory(f.job(), f.ports, 40_000);
+    assertEquals(outcome.kind, "failed");
+    assertEquals(outcome.kind === "failed" ? outcome.error : null, refusal.error);
+    // The refusal stays terminal: the owner acts on it, the job does not retry.
+    assertEquals(outcome.kind === "failed" ? outcome.retryable : null, false);
+    assertEquals(settled, [{ published: false, error: refusal.error, uncertain: false }]);
     assertEquals(f.calls.some((call) => call === "create" || call === "publish"), false);
   });
 }
@@ -71,7 +90,7 @@ Deno.test("a persisted Story success retries only its database settlement", asyn
 
 Deno.test("confirmed publication is recorded even after consent withdrawal, without provider access", async () => {
   const f = fixture("published");
-  f.ports.load = async () => ({ work: f.work(), context: { authorized: false, primarySucceeded: true, eligible: false, mediaValid: false } });
+  f.ports.load = async () => ({ work: f.work(), context: { authorized: false, primarySucceeded: true, eligible: false, ineligibleReason: null, mediaValid: false } });
   assertEquals((await runInstagramStory(f.job(), f.ports, 40_000)).kind, "done");
   assertEquals(f.calls, ["success"]);
 });

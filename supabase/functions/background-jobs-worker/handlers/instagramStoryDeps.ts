@@ -1,6 +1,10 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
-import { createInstagramAccountCapabilityStore, createServiceRpcCaller } from "../../_shared/facebookUserCredentialStore.ts";
-import { readStoryWork, type InstagramStoryPorts } from "./instagramStory.ts";
+import {
+  createInstagramAccountCapabilityStore,
+  createServiceRpcCaller,
+  type InstagramAccountCapability,
+} from "../../_shared/facebookUserCredentialStore.ts";
+import { readStoryWork, type InstagramStoryPorts, type StoryContext, type StoryIneligibility } from "./instagramStory.ts";
 
 /** Fetch and body decoding share one deadline. Neither raw provider errors nor tokens escape. */
 export async function storyJson(url: string, init: RequestInit, timeoutMs: number, fetcher: typeof fetch): Promise<Record<string, unknown>> {
@@ -35,6 +39,33 @@ export function validStoryMedia(file: Record<string, unknown>): boolean {
     positive(meta.duration) && meta.duration >= 3 && meta.duration <= 60;
 }
 
+/** Account types Meta reports for an Instagram account that is definitely not a Business account. */
+const NON_BUSINESS_ACCOUNT_TYPES = new Set(["MEDIA_CREATOR", "CREATOR", "PERSONAL"]);
+
+/**
+ * The Story permission Postora may act on, or the reason it may not.
+ *
+ * A Story is only dispatched to an account whose Story permission was read
+ * back authoritatively. Every other state — a missing capability row, scopes
+ * that are not authoritative, a permission read that did not finish, a publish
+ * scope that was not granted, a login kind that was not recorded, a
+ * credential that is not usable — leaves the account's eligibility UNKNOWN
+ * rather than refused, so the owner is told to reconnect the connection
+ * instead of being told the account cannot publish Stories.
+ *
+ * Null means the permission is confirmed. The account type decides the rest.
+ */
+function storyCapabilityRefusal(
+  capability: InstagramAccountCapability,
+  account: { access_token: string | null; platform_user_id: string | null },
+): StoryIneligibility | null {
+  const scope = capability.loginKind === "direct" ? "instagram_business_content_publish" : "instagram_content_publish";
+  if (!capability.capabilityPresent || !capability.scopesAuthoritative || capability.permissionReadState !== "ok") return "capability_unverified";
+  if (!capability.loginKind || !capability.grantedScopes.includes(scope)) return "capability_unverified";
+  if (!account.access_token || !/^\d+$/.test(account.platform_user_id ?? "")) return "capability_unverified";
+  return null;
+}
+
 export function createInstagramStoryPorts(admin: SupabaseClient, fetcher: typeof fetch = fetch, now = Date.now): InstagramStoryPorts {
   let endpoint = "";
   let token = "";
@@ -59,7 +90,13 @@ export function createInstagramStoryPorts(admin: SupabaseClient, fetcher: typeof
       const row = await rpc("read_instagram_story_job", { p_job_id: job.id, p_token: job.claim_token });
       const work = row && readStoryWork(row);
       if (!work) throw new Error("story_claim_or_state_unavailable");
-      const context = { authorized: row.authorized === true, primarySucceeded: row.primarySucceeded === true, eligible: false, mediaValid: false };
+      const context: StoryContext = {
+        authorized: row.authorized === true,
+        primarySucceeded: row.primarySucceeded === true,
+        eligible: false,
+        ineligibleReason: null,
+        mediaValid: false,
+      };
       if (["published", "failed", "uncertain"].includes(work.phase) || !context.authorized) return { work, context };
       const { data: a, error: ae } = await admin.from("social_accounts")
         .select("id,platform_user_id,access_token").eq("id", work.accountId).eq("user_id", job.user_id).eq("platform", "instagram").eq("is_active", true).abortSignal(signal()).maybeSingle();
@@ -68,9 +105,11 @@ export function createInstagramStoryPorts(admin: SupabaseClient, fetcher: typeof
       const capability = await createInstagramAccountCapabilityStore(createServiceRpcCaller({
         rpc: (name, args) => admin.rpc(name, args).abortSignal(signal()),
       })).readCapability({ userId: job.user_id, socialAccountId: work.accountId });
-      const scope = capability.loginKind === "direct" ? "instagram_business_content_publish" : "instagram_content_publish";
-      if (!capability.capabilityPresent || !capability.scopesAuthoritative || capability.permissionReadState !== "ok" ||
-        !capability.grantedScopes.includes(scope) || !capability.loginKind || !a.access_token || !/^\d+$/.test(a.platform_user_id)) return { work, context };
+      const refusal = storyCapabilityRefusal(capability, a);
+      if (refusal) {
+        context.ineligibleReason = refusal;
+        return { work, context };
+      }
       endpoint = capability.loginKind === "direct" ? "https://graph.instagram.com/v21.0" : "https://graph.facebook.com/v21.0";
       token = a.access_token; account = a.platform_user_id;
       context.eligible = true;
@@ -93,7 +132,19 @@ export function createInstagramStoryPorts(admin: SupabaseClient, fetcher: typeof
       video = file.mime_type.startsWith("video/");
       if (deadline - now() < 6000) throw new Error("story_deadline");
       const identity = await request(`${account}?fields=account_type`, Math.min(10_000, deadline - now() - 5000));
+      // The permission is confirmed now, so the account type decides. Only a
+      // type Meta names as not Business is a definite refusal; a missing or
+      // unrecognised answer stays unknown, never a confirmed "no".
+      // Eligibility needs Meta's exact value; case folding is used only to
+      // recognise a refusal, never to admit an account.
       context.eligible = identity.account_type === "BUSINESS";
+      if (!context.eligible) {
+        // ASCII only: Unicode case folding (a dotless i) must not turn an
+        // unknown value into a recognised refusal.
+        const raw = identity.account_type;
+        const accountType = typeof raw === "string" && /^[A-Za-z_]+$/.test(raw) ? raw.toUpperCase() : "";
+        context.ineligibleReason = NON_BUSINESS_ACCOUNT_TYPES.has(accountType) ? "account_not_business" : "capability_unverified";
+      }
       return { work, context };
     },
     async checkpoint(job, work) {
