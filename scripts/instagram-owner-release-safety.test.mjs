@@ -103,6 +103,11 @@ test("every file an archived suite includes with \\ir is inside the same archive
   const extracted = join(directory, "checkout");
   mkdirSync(extracted);
   execFileSync("tar", ["-xf", archive, "-C", extracted]);
+  // The archive's own member list, not the host filesystem: a host file that
+  // happens to exist is not in the archive, and the isolated fixture runs
+  // from the archive alone.
+  const members = new Set(execFileSync("tar", ["-tf", archive], { encoding: "utf8" })
+    .split("\n").map((line) => line.trim()).filter((line) => line && !line.endsWith("/")));
   const suites = join(extracted, "supabase/tests");
   const included = [];
   for (const entry of readdirSync(suites)) {
@@ -114,9 +119,16 @@ test("every file an archived suite includes with \\ir is inside the same archive
   }
   assert.ok(included.length > 0, "the archived suites must include at least one file");
   for (const target of included) {
+    const member = relative(extracted, target).split("\\").join("/");
     // The harness runs from this archive, so a file a suite includes and the
     // archive does not carry is a suite that fails only in the isolated
-    // fixture.
-    assert.ok(existsSync(target), `${relative(extracted, target)} is included by a suite but is not in the archive`);
+    // fixture. The real path must also stay inside the extraction, so an
+    // include cannot reach the host.
+    assert.ok(member && !member.startsWith("../") && !member.includes("/../"),
+      `${member} is included by a suite but leaves the archive`);
+    assert.ok(members.has(member), `${member} is included by a suite but is not in the archive`);
+    assert.ok(existsSync(target), `${member} is included by a suite but is not in the archive`);
+    assert.ok(realpathSync(target).startsWith(realpathSync(extracted)),
+      `${member} is included by a suite but resolves outside the archive`);
   }
 });

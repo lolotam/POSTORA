@@ -163,7 +163,9 @@ Reading the result:
   differs from the current one, or when its Page row is no longer the one
   that is found now. So an account in this class is **re-evaluated by the
   dispatch preflight of §7.2**, which runs over these accounts as well; one
-  that the preflight still refuses goes to the reconnect report.
+  whose refusal is still settled goes to the reconnect report, and one the
+  preflight refuses only temporarily (a live lease, a future `retry_at`, an
+  exhausted attempt budget) waits for the next run.
 - **Eligibility is not dispatchability.** This query says whether an account is
   a sensible candidate. Whether the worker picks it in a given run is answered
   by the dispatch preflight of §7.2, immediately before that run.
@@ -379,9 +381,13 @@ before anything is written.
       CASE WHEN (v_body -> 'error' ->> 'code') ~ '^[0-9]+$'
            THEN (v_body -> 'error' ->> 'code')::integer END,
       (v_message ILIKE '%account_type%'),
-      (v_message ILIKE '%account_type%'
-       AND (v_message ILIKE '%not valid%' OR v_message ILIKE '%does not exist%'
-            OR v_message ILIKE '%unknown field%' OR v_message ILIKE '%unsupported field%'));
+      -- The provider's own diagnostic that names the field as the rejected
+      -- one. The field name has to sit next to the invalidity phrase: an
+      -- error about an invalid object or token that mentions the field is
+      -- not a statement about the field. The regex also keeps the
+      -- underscore literal, which ILIKE would treat as a wildcard.
+      (v_message ~* '(field|parameter|argument)[[:space:]]+"?account_type"?[[:space:]]+(is[[:space:]]+)?(not[[:space:]]+valid|does[[:space:]]+not[[:space:]]+exist|unknown|unsupported)'
+       OR v_message ~* 'unknown[[:space:]]+field[[:space:]]+"?account_type"?');
   END;
   $probe_result$;
   ```
@@ -398,8 +404,8 @@ before anything is written.
   | HTTP 200 with `account_type` exactly `BUSINESS` | the Story path can work for Page-linked accounts | continue |
   | HTTP 200 with a type Meta names as not Business | that account is not a Business account; nothing is learned about the field | repeat once on another owner-controlled eligible account, with Waleed's agreement |
   | HTTP 200 with **no** `account_type` at all | the host did not answer the field **for this request**. The Story path would refuse this account as an unverified permission, whatever the reason. Nothing here proves the host cannot serve the field | **Stop. No backfill.** Fix the Story path first (separate plan), then return to this one |
-  | an error that **says the field is not valid** (the provider's own diagnostic) | the provider rejected the field | **Stop. No backfill.** Fix the Story path first, then return to this one |
-  | an error that **only mentions** the field, or error code 100 without that diagnostic | inconclusive: code 100 also covers a bad object id or a malformed request | stop writes; check the request and the account, then repeat with Waleed's agreement |
+  | an error that **says the field is not valid** (the provider's own diagnostic, with the field name next to the invalidity phrase) | the provider rejected the field | **Stop. No backfill.** Fix the Story path first, then return to this one |
+  | an error that **only mentions** the field, or error code 100 without that diagnostic | inconclusive: code 100 also covers a bad object id or a malformed request, and an error about an invalid object or token that mentions the field says nothing about the field | stop writes; check the request and the account, then repeat with Waleed's agreement |
   | HTTP 200 with a value the runtime does not recognise | inconclusive: the runtime treats it as unknown, not as a refusal | stop writes; report the value on the card; the owner decides |
   | Token invalid (190), rate limit (HTTP 429 or codes 4, 17, 32, 613), a transport failure or any other error | inconclusive | stop writes; repeat later, or on another eligible account, with Waleed's agreement |
 
@@ -527,9 +533,15 @@ deadline and the path that starts it, which is the protected reconnect of
 The shorter card for the last run. It shows the fleet's results (how many
 installed and Story-ready, how many reverted, how many went to the reconnect
 report), the `curemedkw` accounts' pre-write health check (§7.4 item 1), the
-recovery path if a refresh ends `needs_reauth` (the protected reconnect, with
-the `credential_facebook_user_protected_pilot_user_ids` write pre-approved),
-and the third publication each of their Stories needs.
+third publication each of their Stories needs (the retry of one previously
+refused Story is the proof for the account the issue was opened for), and the
+recovery path of §7.4 item 5.
+
+**The card approves the recovery path for both of its triggers**: a refresh
+that ends `needs_reauth`, and a refresh that ends `failed` twice. That
+approval covers the `credential_facebook_user_protected_pilot_user_ids`
+write the recovery makes. A recovery that is not one of those two triggers
+is escalated to the owner on its own card.
 
 ### 5.4 What a card is not
 
@@ -739,15 +751,14 @@ not prove that the gateway discarded the request or that the Edge handler
 finished, and a request that has not reached dispatch yet holds no lease at
 all. The request has finished only when the **server side** says so:
 
-- **the response row carries the function's own answer**: a JSON body with
-  a `status` key (the drain report) or an `error` key, which is what the
-  handler returns — 200 with the report, or 503 with
+- **the response row for the recorded request id carries the function's own
+  answer**: a JSON body with a `status` key (the drain report) or an `error`
+  key, which is what the handler returns — 200 with the report, or 503 with
   `audit_or_store_unavailable` after a commit. The handler answered, so the
   drain is over;
-- **or the functions log shows the drain for that request id finishing**;
-- **or the database shows the run finished**: every id of the run has a
-  terminal job (`ready`, `needs_reconnect`, `permissions_missing` or
-  `blocked`), which the drain does not advance.
+- **or the functions log shows the drain for that request id finishing**.
+
+Both are tied to the recorded request id. **Nothing else releases the gate.**
 
 Everything else is **unknown delivery**, not completion:
 
@@ -756,10 +767,12 @@ Everything else is **unknown delivery**, not completion:
   and the handler may still be running;
 - a response row that carries only an error or a timeout;
 - a transport error or a timeout with no response row at all;
-- **a job that merely moved, or an audit row that appeared**. Those prove the
-  drain **started**, not that it finished: the worker commits `begin` and
-  install writes before its permission reads and processes the accounts one
-  after another.
+- **a job that merely moved, an audit row that appeared, or a terminal job**.
+  A terminal job proves nothing about the request either: the dispatcher
+  admits terminal jobs whose inputs or generations moved, and a terminal job
+  can pre-date the request entirely. A request that has not reached dispatch
+  yet leaves every job exactly as it was. The terminal job states are used to
+  **reconcile the outcome** below, never to release this gate.
 
 In the unknown-delivery case the worker stays disabled, no new request is
 issued, and nothing is re-enabled until server-side completion or
@@ -1031,13 +1044,23 @@ job is terminal but whose inputs have moved — the reason is
 `linked_page_unavailable` and its fence or its Page row differs from the
 current one — is dispatchable again, so the preflight is run over the
 accounts the inventory classified as `reconnect_bootstrap_already_refused` as
-well. An account the preflight still refuses goes to the reconnect report; an
-account it admits becomes a candidate. The inventory's class is a forecast
-(§3.2.1), not the decision.
+well. The inventory's class is a forecast (§3.2.1), not the decision.
 
-Only ids that pass both go on the run's allowlist. An id that fails is not a
-failed run: it waits for its `retry_at` or its attempt budget, or, if its job
-is terminal and nothing has moved, it goes to the reconnect report.
+**A refusal is not always a refusal.** The preflight also refuses an account
+for reasons that pass: a live lease, a `retry_at` in the future, an
+exhausted rolling attempt budget, a paused worker. Those are **temporary
+deferrals**, and such an account waits for the next run — it is not a
+reconnect and it is not reported as one. Only an account whose job carries a
+settled refusal **and** whose inputs have not moved is a reconnect. So:
+
+| Why the preflight refused the account | What happens |
+|---|---|
+| a live lease, a future `retry_at`, an exhausted attempt budget, a paused worker | wait for the next run; nothing is reported |
+| a settled refusal whose inputs have not moved | the reconnect report |
+| a settled refusal whose inputs have moved | the preflight admits it; it becomes a candidate |
+
+Only ids that pass the preflight and are not on the attempt-budget exclusion
+list go on the run's allowlist. An id that fails is not a failed run.
 
 ### 7.3 Per run
 
@@ -1223,9 +1246,9 @@ and after owner card 3.
    branch would not repair it. The recovery is a reconnect on the protected
    branch: add the customer's user id to
    `credential_facebook_user_protected_pilot_user_ids` (a settings write,
-   pre-approved on card 2), then the customer reconnects the Facebook Page and
-   the Instagram accounts from `/profiles`. Ordinary publishing uses the
-   account's operational token, so it keeps working while that token is
+   pre-approved on **card 3**), then the customer reconnects the Facebook
+   Page and the Instagram accounts from `/profiles`. Ordinary publishing uses
+   the account's operational token, so it keeps working while that token is
    valid; the recovery is urgent but not immediate.
 6. One previously refused Story of theirs is retried with their agreement, as
    the proof for the account the issue was opened for.

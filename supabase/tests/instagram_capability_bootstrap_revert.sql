@@ -67,28 +67,34 @@ CREATE EXTENSION IF NOT EXISTS dblink WITH SCHEMA extensions;
 -- the credential table fires at commit, so the fixtures commit together.
 -- The suite is re-runnable: a previous run that failed half-way leaves its
 -- fixtures and its settings behind, and they are restored first.
-DROP TABLE IF EXISTS public.revert_test_saved_settings;
 DROP FUNCTION IF EXISTS public.revert_test_policy(uuid[]), public.revert_test_install(uuid, jsonb, timestamptz),
   public.revert_test_state(uuid), public.revert_test_refuse(uuid, uuid, timestamptz, text, text),
   public.revert_test_hold_guard(uuid), public.revert_test_wait_writer();
 DO $precleanup$
 BEGIN
+  -- The suite's own rows, by construction. Another writer never uses this
+  -- prefix, so these are safe to remove whatever else the database holds.
   DELETE FROM public.analytics_legacy_bootstrap_audit WHERE social_account_id::text LIKE 'ac040000-%';
   DELETE FROM public.analytics_legacy_bootstrap_epochs WHERE subject_id::text LIKE 'ac040000-%';
   DELETE FROM auth.users WHERE id = 'ac040000-0000-4000-8000-000000000001';
-  -- The migration defaults (20261114160000). The suite is the only writer of
-  -- these two rows in this database, so a run that failed half-way left them
-  -- enabled with a temporary allowlist.
-  UPDATE public.app_settings SET value = 'false'::jsonb
-   WHERE key = 'analytics_legacy_bootstrap_enabled';
-  UPDATE public.app_settings SET value = jsonb_build_object(
-    'version', 1, 'account_ids', jsonb_build_array(), 'max_accounts_per_run', 5,
-    'max_attempts_per_account_per_day', 3)
-   WHERE key = 'analytics_legacy_bootstrap_policy';
-  UPDATE public.analytics_legacy_bootstrap_run
-     SET holder = NULL, lease_until = NULL, calls = 0, pause_until = NULL;
+  -- The settings are restored ONLY when a previous rehearsal of THIS suite
+  -- left its own marker. Without that marker the database is somebody else's
+  -- state, and the baseline assertion below refuses it instead of silently
+  -- replacing it.
+  IF to_regclass('public.revert_test_saved_settings') IS NOT NULL THEN
+    UPDATE public.app_settings SET value = 'false'::jsonb
+     WHERE key = 'analytics_legacy_bootstrap_enabled';
+    UPDATE public.app_settings SET value = jsonb_build_object(
+      'version', 1, 'account_ids', jsonb_build_array(), 'max_accounts_per_run', 5,
+      'max_attempts_per_account_per_day', 3)
+     WHERE key = 'analytics_legacy_bootstrap_policy';
+    UPDATE public.analytics_legacy_bootstrap_run
+       SET holder = NULL, lease_until = NULL, calls = 0, pause_until = NULL;
+  END IF;
 END;
 $precleanup$;
+
+DROP TABLE IF EXISTS public.revert_test_saved_settings;
 
 -- The baseline the operator starts from: the master switch off and an empty
 -- allowlist. The precleanup above restores it, so a re-run starts from the
@@ -152,6 +158,9 @@ VALUES
    true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page'),
   ('ac040000-0000-4000-8000-000000000023', 'ac040000-0000-4000-8000-000000000001',
    'instagram', '400023', 'revert_a12', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
+   true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page'),
+  ('ac040000-0000-4000-8000-000000000024', 'ac040000-0000-4000-8000-000000000001',
+   'instagram', '400024', 'revert_a13', gen_random_uuid()::text, '2099-01-01T00:00:00Z',
    true, '{"facebook_page_id":"400010"}'::jsonb, 'facebook_page');
 
 -- A2: a capability row that existed before the run. It is not authoritative,
@@ -368,6 +377,7 @@ DECLARE
   v_a10 uuid := 'ac040000-0000-4000-8000-000000000021';
   v_a11 uuid := 'ac040000-0000-4000-8000-000000000022';
   v_a12 uuid := 'ac040000-0000-4000-8000-000000000023';
+  v_a13 uuid := 'ac040000-0000-4000-8000-000000000024';
   v_scopes jsonb := '["instagram_content_publish","instagram_manage_insights"]'::jsonb;
   v_run timestamptz;
   v_before jsonb;
@@ -615,11 +625,14 @@ BEGIN
   --      install updates it in place, so its created_at is not the install's
   --      and the revert refuses instead of deleting a row this install did
   --      not create.
-  v_run := clock_timestamp();
+  --      The anchors are transaction-relative on purpose: the install stamps
+  --      its rows with the transaction start, so a wall-clock anchor would
+  --      make the install's own rows pre-date the run on a slow runner.
+  v_run := transaction_timestamp() - interval '1 second';
   INSERT INTO public.instagram_account_capabilities
     (social_account_id, user_id, login_kind, permission_read_state, credential_generation, created_at)
-    VALUES (v_a12, v_owner, 'page_linked', 'unknown', 0, v_run);
-  v_result := public.revert_test_install(v_a12, v_scopes, v_run - interval '1 second');
+    VALUES (v_a12, v_owner, 'page_linked', 'unknown', 0, transaction_timestamp() + interval '1 second');
+  v_result := public.revert_test_install(v_a12, v_scopes, v_run);
   v_receipt := (v_result ->> 'receipt_id')::uuid;
   SELECT run_started_at INTO v_run FROM pg_temp.revert_test_runs WHERE account_id = v_a12;
   ASSERT (SELECT created_at > v_run FROM public.instagram_account_capabilities WHERE social_account_id = v_a12),
@@ -628,6 +641,22 @@ BEGIN
   ASSERT v_reason LIKE 'REVERT_NOT_BOOTSTRAP_ROWS%', 'S12 a row this install did not create refuses the revert';
   ASSERT (SELECT count(*) = 1 FROM public.instagram_account_capabilities WHERE social_account_id = v_a12),
     'S12 the refused revert kept the other writer''s row';
+
+  -- S13. A connection fence another writer created after the run started.
+  --      The install bumps it instead of creating it, so the revert keeps it:
+  --      the high-water mark is not this install's to delete.
+  INSERT INTO public.facebook_user_credential_connection_fences
+    (social_account_id, user_id, platform, connection_version, created_at)
+    VALUES (v_a13, v_owner, 'instagram', 1, transaction_timestamp() + interval '1 second');
+  v_result := public.revert_test_install(v_a13, v_scopes, transaction_timestamp() - interval '1 second');
+  v_receipt := (v_result ->> 'receipt_id')::uuid;
+  SELECT run_started_at INTO v_run FROM pg_temp.revert_test_runs WHERE account_id = v_a13;
+  ASSERT (SELECT created_at > v_run FROM public.facebook_user_credential_connection_fences WHERE social_account_id = v_a13),
+    'S13 the other writer''s fence did not pre-date the run';
+  v_result := pg_temp.revert_instagram_capability_bootstrap(v_a13, v_receipt, v_run);
+  ASSERT v_result ->> 'status' = 'reverted', 'S13 the revert went ahead';
+  ASSERT (SELECT count(*) = 1 FROM public.facebook_user_credential_connection_fences WHERE social_account_id = v_a13),
+    'S13 a fence this install did not create survives the revert';
 END;
 $revert_controls$;
 

@@ -83,10 +83,12 @@
 --      existed before the run; leaving it would keep a terminal
 --      `installed = true` job that the dispatcher skips, so the account could
 --      never be bootstrapped again. The connection fence is deleted only when
---      this run created it; a fence that existed before survives (the unbind
---      trigger advances its version, which is safe: it is a monotonic
---      high-water mark, never a secret). The receipt and the install's own
---      audit rows are kept as the record of what happened.
+--      THIS install created it: the install creates it in the same
+--      transaction as the other three rows, so its created_at is theirs, and
+--      a fence another writer created keeps its own created_at and survives
+--      (the unbind trigger advances its version, which is safe: it is a
+--      monotonic high-water mark, never a secret). The receipt and the
+--      install's own audit rows are kept as the record of what happened.
 --
 -- REFUSALS (the script changes nothing and raises)
 --   REVERT_INPUT_INVALID            a missing or non-finite input
@@ -325,7 +327,13 @@ BEGIN
   DELETE FROM public.analytics_legacy_bootstrap_jobs
    WHERE id = v_job.id AND user_id = v_user_id;
   GET DIAGNOSTICS v_deleted_job = ROW_COUNT;
-  IF v_fence_created_at IS NOT NULL AND v_fence_created_at >= p_run_started_at THEN
+  -- The fence is deleted only when THIS install created it. The install
+  -- creates it in the same transaction as the other three rows, so its
+  -- created_at is theirs. A fence another writer created, before or after
+  -- the run started, keeps its own created_at and survives: it is a
+  -- high-water mark this install did not write, and losing it would let a
+  -- later bind recycle a connection version a caller already captured.
+  IF v_fence_created_at IS NOT NULL AND v_fence_created_at = v_binding.created_at THEN
     DELETE FROM public.facebook_user_credential_connection_fences
      WHERE social_account_id = p_social_account_id AND user_id = v_user_id;
     GET DIAGNOSTICS v_deleted_fence = ROW_COUNT;

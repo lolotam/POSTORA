@@ -30,7 +30,9 @@
 --   NOT final: the dispatcher takes an account again whose inputs moved
 --   since its refusal, so an account in that class is re-evaluated by the
 --   dispatch preflight (the runbook's section 7.2) before it is reported as
---   a reconnect. The preflight decides; this plan does not edit job rows by
+--   a reconnect. An account the preflight refuses only temporarily (a live
+--   lease, a future retry_at, an exhausted attempt budget) waits for the
+--   next run. The preflight decides; this plan does not edit job rows by
 --   hand.
 --
 --   Eligibility is not dispatchability. Whether the worker picks an account
