@@ -261,6 +261,10 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
           title: t("setup.deleteForeverDone", "WhatsApp number deleted"),
           description: t("setup.deleteForeverDoneDesc", "The number was removed from Postora. A message that is already being sent is not canceled."),
         });
+        // The row is about to leave the list, so focus goes to the card title, not to a
+        // button that will disappear. Cancelling keeps the opener (see onCloseAutoFocus).
+        deleteOpenerRef.current = null;
+        setDeleteTarget(null);
       },
       onError: (error) => {
         // The stable code is what the refusal means; the message on the error is the copy
@@ -299,12 +303,14 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
           description,
           variant: "destructive",
         });
+        if (!busy) {
+          // Every other refusal is answered by the toast, not by another try from here.
+          // A busy refusal keeps the confirmation open: the same delete works a minute
+          // later, and the owner should not have to find the number again.
+          setDeleteTarget(null);
+        }
       },
     });
-    // The row is about to leave the list, so focus goes to the card title, not to a button
-    // that will disappear. Cancelling keeps the opener (see onCloseAutoFocus).
-    deleteOpenerRef.current = null;
-    setDeleteTarget(null);
   };
 
   const openDeleteDialog = (account: ReconnectableWhatsAppAccount) => {
@@ -991,7 +997,14 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
           <AlertDialogFooter>
             <AlertDialogCancel>{t("common:cancel", "Cancel")}</AlertDialogCancel>
             <AlertDialogAction
-              onClick={handleConfirmDelete}
+              onClick={(event) => {
+                // Radix closes an AlertDialog on Action unless preventDefault is called.
+                // The parent owns closing by clearing the target, and a refused delete
+                // must leave the confirmation on screen.
+                event.preventDefault();
+                handleConfirmDelete();
+              }}
+              disabled={deleteDisconnected.isPending}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
               {t("setup.deleteForever", "Delete permanently")}

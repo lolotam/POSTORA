@@ -325,15 +325,15 @@ export function useDeleteProfile() {
         .delete()
         .eq("id", id);
 
-      // Deleting a profile cascades onto its accounts, and one of them can be a WhatsApp
-      // number another operation holds claimed. The database refuses that cascade with
-      // 55P03, so the refusal is reported as the busy number it is.
+      // Deleting a profile cascades onto its accounts, and one of them can be locked by
+      // another change. The database refuses that cascade with 55P03. The lock is not a
+      // WhatsApp claim of its own, so the message stays true for any lock wait.
       if (error) {
         throw whatsappBrowserDeleteError(
           error,
           t(
-            "deleteWhatsApp.busy",
-            "This number is busy with another action right now. Wait a minute and try again.",
+            "errors.profileDeleteBusy",
+            "One of this profile's accounts is busy with another change. Try again in a moment.",
           ),
         );
       }

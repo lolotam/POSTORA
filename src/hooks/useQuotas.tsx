@@ -605,7 +605,7 @@ export function useQuotas() {
   };
 }
 
-// The tables a browser-side delete reaches a WhatsApp row through: the accounts
+// The tables a browser-side delete reaches an account row through: the accounts
 // themselves, and the profiles that cascade onto them.
 const WHATSAPP_REACHABLE_TABLES = new Set(["social_accounts", "social_profiles"]);
 
@@ -746,16 +746,17 @@ export function useAdminQuotas() {
         // Only a reported error stops the run. A step that RLS quietly empties returns no
         // error and no rows, and that zero-row result is not detected here.
         if (!error) continue;
-        // A delete the browser sends itself can reach a WhatsApp row: the accounts
-        // themselves, and the profiles that cascade onto them. While another operation
-        // holds one of those numbers the database refuses the delete with SQLSTATE
-        // 55P03, which PostgREST reports as a 500, so only the code in the body says the
-        // row was claimed.
+        // A delete the browser sends itself can reach an account row: the accounts
+        // themselves, and the profiles that cascade onto them. While another change
+        // holds one of those rows the database refuses the delete with SQLSTATE 55P03,
+        // which PostgREST reports as a 500, so only the code in the body says the row
+        // was locked. The lock is not a WhatsApp claim of its own, so the message stays
+        // true for any lock wait.
         if (WHATSAPP_REACHABLE_TABLES.has(table) && whatsappBrowserDeleteFailure(error)) {
           throw new Error(
             t(
-              "errors.bulkDeleteWhatsappBusy",
-              "A WhatsApp number in this batch is busy with another action right now. Wait a minute and try again.",
+              "errors.bulkDeleteBusy",
+              "Some of these users' accounts are busy with another change. Try again in a moment.",
             ),
           );
         }

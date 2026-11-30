@@ -283,9 +283,9 @@ describe("useDeleteProfile", () => {
         vi.clearAllMocks();
     });
 
-    it("reports a claimed WhatsApp number as busy when the cascade is refused with 55P03", async () => {
-        // Deleting a profile cascades onto its accounts, and one of them can be a
-        // WhatsApp number another operation holds claimed.
+    it("reports a locked account as busy when the cascade is refused with 55P03", async () => {
+        // Deleting a profile cascades onto its accounts, and one of them can be held by
+        // another change.
         from.mockImplementation(() => ({
             delete: vi.fn(() => ({ eq: vi.fn(async () => ({ error: { code: "55P03" } })) })),
         }));
@@ -297,7 +297,7 @@ describe("useDeleteProfile", () => {
         expect((error as WhatsAppDeleteError).code).toBe(DELETE_ACCOUNT_BUSY);
         // The message the reader sees is the copy, not the raw code.
         expect((error as Error).message).toBe(
-            "This number is busy with another action right now. Wait a minute and try again.",
+            "One of this profile's accounts is busy with another change. Try again in a moment.",
         );
     });
 

@@ -479,6 +479,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     ["a Direct QR row", "Direct QR Support", "qr-acc-1"],
     ["a Meta row", "Meta Support", "meta-acc-1"],
   ])("asks before deleting %s and deletes it only after the owner confirms", (_label, name, accountId) => {
+    deleteMutate.mockImplementation((_id: string, options?: { onSuccess?: () => void }) => options?.onSuccess?.());
     renderSetup();
 
     const row = screen.getByText(name).closest("[data-testid='reconnectable-account']") as HTMLElement;
@@ -492,6 +493,41 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
 
     expect(deleteMutate).toHaveBeenCalledTimes(1);
     expect(deleteMutate.mock.calls[0][0]).toBe(accountId);
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  });
+
+  it("keeps the delete confirmation open when the number is busy, so the owner can retry from it", () => {
+    // Another change to this number is still running. The number is still there, and the
+    // same delete works a minute later, so the confirmation stays open.
+    deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
+      options?.onError?.(refusal("account_busy")));
+    renderSetup();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+
+    expect(toastSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        description: "This number is busy with another action right now. Wait a minute and try again.",
+      }),
+    );
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+
+    // The owner can try again from the same dialog.
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+    expect(deleteMutate).toHaveBeenCalledTimes(2);
+  });
+
+  it("closes the delete confirmation when the refusal is not one the owner can retry", () => {
+    // Only the person who connected the number can delete it: there is nothing to try
+    // again from here, so the toast is the answer and the dialog goes away.
+    deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
+      options?.onError?.(refusal("requires_connector")));
+    renderSetup();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
   });
 
@@ -695,6 +731,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
   });
 
   it("puts focus on the always-present card title when the deleted row was the last one", async () => {
+    deleteMutate.mockImplementation((_id: string, options?: { onSuccess?: () => void }) => options?.onSuccess?.());
     mockMetaAccounts.current = [];
     const view = renderSetup();
 
@@ -717,6 +754,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
   });
 
   it("returns keyboard focus to the delete icon when the owner cancels, and to the card title after a confirmed delete", async () => {
+    deleteMutate.mockImplementation((_id: string, options?: { onSuccess?: () => void }) => options?.onSuccess?.());
     renderSetup();
 
     const deleteIcon = screen.getAllByRole("button", { name: "Delete permanently" })[0];

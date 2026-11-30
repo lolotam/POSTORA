@@ -131,10 +131,14 @@ export function useWhatsAppReconnect() {
           );
         }
         if (code === WHATSAPP_WORKSPACE_MISSING) {
+          // The account has no workspace, and the server reads the workspace from the
+          // account row, so this reconnect cannot be made to work by repeating it. The
+          // connection flow writes the workspace onto the row, so that is the step the
+          // owner can take.
           throw new Error(
             t(
               "setup.reconnectWorkspaceMissing",
-              "This WhatsApp account has no workspace, so it cannot be reconnected here. Reconnect it from the workspace.",
+              "This WhatsApp number has no workspace, so it cannot be reconnected. Connect the number again from the WhatsApp page to restore it.",
             ),
           );
         }

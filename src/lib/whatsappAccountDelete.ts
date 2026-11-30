@@ -1,6 +1,6 @@
 import { supabase } from "@/integrations/supabase/client";
 import {
-  POSTGREST_CLAIM_REFUSAL,
+  POSTGREST_LOCK_NOT_AVAILABLE,
   WHATSAPP_INSTANCE_REMOVAL_FAILED,
   WHATSAPP_OPERATION_IN_PROGRESS,
   readEdgeRefusalCode,
@@ -64,20 +64,21 @@ async function readFailure(error: unknown): Promise<WhatsAppDeleteFailure> {
 }
 
 /**
- * The failure a browser-side delete of a WhatsApp row was refused with, or null when the
- * delete failed for another reason.
+ * The busy failure a browser-side delete was refused with, or null when the delete
+ * failed for another reason.
  *
- * A delete the browser sends itself can reach a row another operation holds claimed. The
- * database refuses it with SQLSTATE 55P03, which PostgREST reports as a 500: only the
- * code in the body says what happened, so the status is never read.
+ * The database refuses a delete of a locked row with SQLSTATE 55P03, which PostgREST
+ * reports as a 500: only the code in the body says the row was locked, so the status is
+ * never read. The lock is not a WhatsApp claim of its own, so the message a caller shows
+ * for it has to stay true for any lock wait.
  */
 export function whatsappBrowserDeleteFailure(error: unknown): WhatsAppDeleteFailure | null {
   const code = (error as { code?: unknown } | null)?.code;
-  return code === POSTGREST_CLAIM_REFUSAL ? DELETE_ACCOUNT_BUSY : null;
+  return code === POSTGREST_LOCK_NOT_AVAILABLE ? DELETE_ACCOUNT_BUSY : null;
 }
 
 /**
- * The error a browser-side delete should report for a claimed WhatsApp row.
+ * The error a browser-side delete should report for a locked WhatsApp row.
  *
  * The same race refuses the edge function's delete with `account_operation_in_progress`,
  * so a direct delete answers with the same stable failure. `message` is the copy the

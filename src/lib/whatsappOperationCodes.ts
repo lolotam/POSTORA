@@ -21,10 +21,14 @@ export const WHATSAPP_DIRECT_QR_CONNECTION_CONFLICT = "direct_qr_connection_conf
 export const WHATSAPP_WORKSPACE_MISSING = "workspace_missing";
 
 /**
- * PostgREST's SQLSTATE for a row another transaction holds locked. The browser sees it as
- * a 500, so only the code in the body says that the row was claimed.
+ * Postgres' SQLSTATE for a row it could not lock: another transaction holds it. The
+ * browser sees it as a 500, so only the code in the body says the row was locked.
+ *
+ * It is not a WhatsApp marker of its own. The account operation claim raises it, and so
+ * does a lock timeout on any row, so a caller that shows a message for it must stay true
+ * for any lock wait.
  */
-export const POSTGREST_CLAIM_REFUSAL = "55P03";
+export const POSTGREST_LOCK_NOT_AVAILABLE = "55P03";
 
 /** The JSON body of a refused edge function call, or null when there is none. */
 async function refusalBody(error: unknown): Promise<Record<string, unknown> | null> {

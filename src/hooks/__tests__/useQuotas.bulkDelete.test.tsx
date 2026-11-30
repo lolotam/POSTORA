@@ -116,10 +116,10 @@ describe("useAdminQuotas bulkDeleteUsers", () => {
   });
 
   it.each(["social_accounts", "social_profiles"])(
-    "reports a claimed WhatsApp number as busy when the %s delete is refused with 55P03",
+    "reports a locked account as busy when the %s delete is refused with 55P03",
     async (table) => {
-      // A WhatsApp row another operation holds claimed refuses the delete with SQLSTATE
-      // 55P03, which PostgREST reports as a 500: only the code in the body says so.
+      // A row another change holds refuses the delete with SQLSTATE 55P03, which
+      // PostgREST reports as a 500: only the code in the body says the row was locked.
       const refusal = Object.assign(new Error("lock not available"), { code: "55P03" });
       fakeTables({ failing: { [table]: { error: refusal } } });
       const { result } = renderHook(() => useAdminQuotas(), { wrapper: createWrapper().wrapper });
@@ -131,7 +131,7 @@ describe("useAdminQuotas bulkDeleteUsers", () => {
         expect.objectContaining({
           title: "Error",
           description:
-            "A WhatsApp number in this batch is busy with another action right now. Wait a minute and try again.",
+            "Some of these users' accounts are busy with another change. Try again in a moment.",
           variant: "destructive",
         }),
       );
