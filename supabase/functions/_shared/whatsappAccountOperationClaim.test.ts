@@ -179,43 +179,32 @@ Deno.test("acquire calls the RPC with the scope, the operation, the source and t
   }]);
 });
 
-Deno.test("the deadline helper throws once ttl minus the provider guard has passed", async () => {
-  let clock = 1_000_000;
-  const { client } = fakeClient({ acquire_whatsapp_account_operation_claim: ACQUIRED });
-  const claim = claimFor(client, { now: () => clock });
-  const acquired = await claim.acquire({
-    accountId: ACCOUNT_ID,
-    operation: "delete",
-    ttlSeconds: WHATSAPP_CLAIM_TTL_SECONDS.long,
+for (const [label, ttl] of [
+  ["a 180 s claim", WHATSAPP_CLAIM_TTL_SECONDS.long],
+  ["a 60 s claim", WHATSAPP_CLAIM_TTL_SECONDS.short],
+] as const) {
+  Deno.test(`${label} refuses a provider call once ttl minus the 30 s provider guard has passed`, async () => {
+    let clock = 1_000_000;
+    const { client } = fakeClient({ acquire_whatsapp_account_operation_claim: ACQUIRED });
+    const claim = claimFor(client, { now: () => clock });
+    const acquired = await claim.acquire({
+      accountId: ACCOUNT_ID,
+      operation: "delete",
+      ttlSeconds: ttl,
+    });
+    assertEquals(acquired.ok, true);
+    if (!acquired.ok) return;
+    const handle = acquired.handle;
+
+    // The window is the whole TTL minus the 30 s provider guard.
+    clock += (ttl - 30) * 1000 - 1;
+    claim.beforeProviderCall(handle);
+
+    clock += 1;
+    const thrown = assertThrows(() => claim.beforeProviderCall(handle), WhatsAppClaimDeadlineError);
+    assertEquals(thrown.accountId, ACCOUNT_ID);
   });
-  assertEquals(acquired.ok, true);
-  if (!acquired.ok) return;
-  const handle = acquired.handle;
-
-  // The window is the whole TTL minus the 30 s provider guard.
-  clock += (WHATSAPP_CLAIM_TTL_SECONDS.long - 30) * 1000 - 1;
-  claim.beforeProviderCall(handle);
-
-  clock += 1;
-  const thrown = assertThrows(() => claim.beforeProviderCall(handle), WhatsAppClaimDeadlineError);
-  assertEquals(thrown.accountId, ACCOUNT_ID);
-});
-
-Deno.test("a 60 s claim refuses a provider call after 30 s, not after 60", async () => {
-  let clock = 0;
-  const { client } = fakeClient({ acquire_whatsapp_account_operation_claim: ACQUIRED });
-  const claim = claimFor(client, { now: () => clock });
-  const acquired = await claim.acquire({
-    accountId: ACCOUNT_ID,
-    operation: "pairing",
-    ttlSeconds: WHATSAPP_CLAIM_TTL_SECONDS.short,
-  });
-  if (!acquired.ok) throw new Error("expected the claim to be acquired");
-  clock += 29_999;
-  claim.beforeProviderCall(acquired.handle);
-  clock += 1;
-  assertThrows(() => claim.beforeProviderCall(acquired.handle), WhatsAppClaimDeadlineError);
-});
+}
 
 Deno.test("release swallows and logs a failed release", async () => {
   const logs: unknown[][] = [];

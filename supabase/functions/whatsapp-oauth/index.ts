@@ -265,6 +265,12 @@ Deno.serve(async (req) => {
               actor_id: userId,
               account_id: body.social_account_id,
               code: result.body.code,
+              operation: "delete",
+              // The reason and the operation the other holder owns, so an
+              // operator can tell a live claim from a lost one. Never a token.
+              ...(result.refusal
+                ? { refusal_reason: result.refusal.reason, held_operation: result.refusal.heldOperation }
+                : {}),
             },
           });
         }

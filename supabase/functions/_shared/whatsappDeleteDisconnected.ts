@@ -73,7 +73,15 @@ export interface WhatsAppDeleteInput {
 
 export type WhatsAppDeleteResult =
   | { status: 200; body: { success: true }; deleted: { accountId: string; workspaceId: string } }
-  | { status: 400 | 403 | 404 | 409; body: { error: string; code: WhatsAppDeleteCode } };
+  | {
+      status: 400 | 403 | 404 | 409;
+      body: { error: string; code: WhatsAppDeleteCode };
+      /**
+       * What the refusal was about, for the operator's log. Never part of the
+       * client answer, and never a claim token.
+       */
+      refusal?: { reason: string; heldOperation: string | null };
+    };
 
 function refusal(
   status: 400 | 403 | 404 | 409,
@@ -81,6 +89,15 @@ function refusal(
   error: string,
 ): WhatsAppDeleteResult {
   return { status, body: { error, code } };
+}
+
+/** A refusal another operation's claim caused, with what that operation holds. */
+function claimRefused(reason: string, heldOperation: string | null): WhatsAppDeleteResult {
+  return {
+    status: 409,
+    body: { error: OPERATION_IN_PROGRESS_MESSAGE, code: "account_operation_in_progress" },
+    refusal: { reason, heldOperation },
+  };
 }
 
 // One message for the two answers the caller acts on the same way: the number is
@@ -360,7 +377,7 @@ async function runTheFencedDelete(
     return refusal(403, "requires_admin", "WhatsApp workspace role 'admin' or above required");
   }
   if (deleted.reason === "claim_lost") {
-    return refusal(409, "account_operation_in_progress", OPERATION_IN_PROGRESS_MESSAGE);
+    return claimRefused("claim_lost", null);
   }
   console.error("[whatsapp-delete] the fenced delete was refused as invalid");
   throw new Error("The WhatsApp account operation claim delete request was invalid");
@@ -432,7 +449,7 @@ async function authoriseAndClaim(
   });
   if (acquired.ok) return { ok: true, row, claim, handle: acquired.handle };
   if (acquired.reason === "claim_held") {
-    return { ok: false, result: refusal(409, "account_operation_in_progress", OPERATION_IN_PROGRESS_MESSAGE) };
+    return { ok: false, result: claimRefused("claim_held", acquired.heldOperation) };
   }
   if (acquired.reason === "account_not_found") {
     return { ok: false, result: refusal(404, "not_deleted", "WhatsApp account is not disconnected or no longer exists") };
