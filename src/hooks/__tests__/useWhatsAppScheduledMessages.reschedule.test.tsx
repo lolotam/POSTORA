@@ -12,6 +12,9 @@ import {
 vi.mock("@/integrations/supabase/client", () => ({ supabase: { from: vi.fn() } }));
 vi.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ session: { user: { id: "user-1" } } }) }));
 
+// A fixed date stops passing once it is in the past, because reschedule refuses times under a minute ahead.
+const FUTURE = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+
 const writes: { patch: Record<string, unknown>; eqs: [string, unknown][] }[] = [];
 let rows: { id: string }[] = [];
 
@@ -57,11 +60,11 @@ describe("useWhatsAppScheduledMessages reschedule", () => {
     await waitFor(() => expect(result.current.isLoading).toBe(false));
     const succeeded = vi.fn();
     await result.current.reschedule.mutateAsync(
-      { id: "msg-1", scheduledAt: "2026-12-01T12:30:00.000Z" },
+      { id: "msg-1", scheduledAt: FUTURE },
       { onSuccess: succeeded },
     );
     expect(writes).toEqual([{
-      patch: { scheduled_at: "2026-12-01T12:30:00.000Z" },
+      patch: { scheduled_at: FUTURE },
       eqs: [["id", "msg-1"], ["status", "pending"]],
     }]);
     expect(succeeded).toHaveBeenCalled();
@@ -74,7 +77,7 @@ describe("useWhatsAppScheduledMessages reschedule", () => {
     await waitFor(() => expect(result.current.isLoading).toBe(false));
     const succeeded = vi.fn();
     await expect(result.current.reschedule.mutateAsync(
-      { id: "msg-1", scheduledAt: "2026-12-01T12:30:00.000Z" },
+      { id: "msg-1", scheduledAt: FUTURE },
       { onSuccess: succeeded },
     )).rejects.toThrow(SCHEDULED_CHANGE_BLOCKED);
     expect(succeeded).not.toHaveBeenCalled();

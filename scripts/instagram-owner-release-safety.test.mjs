@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, existsSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { archiveOwnerDatabaseInputs } from "./instagram-owner-execution-source.mjs";
 import { test } from "node:test";
@@ -87,4 +87,50 @@ test("the immutable database archive includes the SQL files referenced by its su
   assert.ok(dependency, "the retirement suite must exercise the production contract script");
   const contract = readFileSync(resolve(dirname(suite), dependency.trim()), "utf8");
   assert.match(contract, /old_edge_workers_drained/);
+});
+
+test("every file an archived suite includes with \\ir is inside the same archive", (context) => {
+  const directory = mkdtempSync(join(tmpdir(), "postora-owner-database-includes-"));
+  context.after(() => {
+    const withinTemp = relative(realpathSync(tmpdir()), realpathSync(directory));
+    assert.ok(withinTemp && !withinTemp.startsWith(".."));
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const candidate = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  const archive = join(directory, "database-inputs.tar");
+  archiveOwnerDatabaseInputs({ root, candidate, archive });
+  const extracted = join(directory, "checkout");
+  mkdirSync(extracted);
+  execFileSync("tar", ["-xf", archive, "-C", extracted]);
+  // The archive's own member list, not the host filesystem: a host file that
+  // happens to exist is not in the archive, and the isolated fixture runs
+  // from the archive alone.
+  const members = new Set(execFileSync("tar", ["-tf", archive], { encoding: "utf8" })
+    .split("\n").map((line) => line.trim()).filter((line) => line && !line.endsWith("/")));
+  const suites = join(extracted, "supabase/tests");
+  const included = [];
+  for (const entry of readdirSync(suites)) {
+    if (!entry.endsWith(".sql")) continue;
+    const suite = join(suites, entry);
+    for (const match of readFileSync(suite, "utf8").matchAll(/^\\ir\s+(.+)$/gm)) {
+      included.push(resolve(dirname(suite), match[1].trim()));
+    }
+  }
+  assert.ok(included.length > 0, "the archived suites must include at least one file");
+  for (const target of included) {
+    const member = relative(extracted, target).split("\\").join("/");
+    // The harness runs from this archive, so a file a suite includes and the
+    // archive does not carry is a suite that fails only in the isolated
+    // fixture. The real path must also stay inside the extraction, so an
+    // include cannot reach the host: a prefix comparison would accept a
+    // sibling directory whose name starts with the extraction's name.
+    assert.ok(member && !member.startsWith("../") && !member.includes("/../"),
+      `${member} is included by a suite but leaves the archive`);
+    assert.ok(members.has(member), `${member} is included by a suite but is not in the archive`);
+    assert.ok(existsSync(target), `${member} is included by a suite but is not in the archive`);
+    const inside = relative(realpathSync(extracted), realpathSync(target));
+    assert.ok(inside && !inside.startsWith("..") && !isAbsolute(inside),
+      `${member} is included by a suite but resolves outside the archive`);
+  }
 });

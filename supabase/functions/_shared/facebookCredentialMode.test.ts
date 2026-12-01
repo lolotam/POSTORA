@@ -4,7 +4,11 @@ import {
   CredentialModeError,
   FACEBOOK_CREDENTIAL_MODE_SETTING_KEY,
   INSTAGRAM_COLLECTION_ENABLED_SETTING_KEY,
+  LIFECYCLE_PREREQUISITE_CODE,
+  PROTECTED_AUTHORITY_UNAVAILABLE_CODE,
   createAppSettingLookup,
+  isLifecycleRefusal,
+  isMetaOAuthRefusal,
   loadFacebookCredentialSettings,
   resolveFacebookCredentialMode,
   resolveInstagramCollectionEnabled,
@@ -418,4 +422,38 @@ Deno.test("production oauth tripwires reject if a protected route calls them", a
   await assertRejects(() => ports.provider(), Error, "protected oauth provider invoked");
   await assertRejects(() => ports.stash(), Error, "protected oauth stash invoked");
   await assertRejects(() => ports.mutateAccount(), Error, "protected oauth mutate invoked");
+});
+
+Deno.test("the OAuth gate refusals are recognised by exactly one matcher", () => {
+  const lifecycle = {
+    refused: true,
+    status: 503,
+    errorCode: LIFECYCLE_PREREQUISITE_CODE,
+    error: "lifecycle",
+    flow: "facebook_oauth",
+    action: "authorize",
+  };
+  assertEquals(isLifecycleRefusal(lifecycle), true);
+  assertEquals(isMetaOAuthRefusal(lifecycle), true);
+
+  const unreadableAuthority = {
+    refused: true,
+    status: 503,
+    errorCode: PROTECTED_AUTHORITY_UNAVAILABLE_CODE,
+    error: "authority",
+    flow: "facebook_oauth",
+    action: "authorize",
+  };
+  // A route that only checked the lifecycle matcher would treat this refusal
+  // as a normal result and continue on the legacy branch.
+  assertEquals(isLifecycleRefusal(unreadableAuthority), false);
+  assertEquals(isMetaOAuthRefusal(unreadableAuthority), true);
+
+  assertEquals(isMetaOAuthRefusal({ refused: true, errorCode: "OTHER" }), false);
+  assertEquals(
+    isMetaOAuthRefusal({ refused: false, errorCode: PROTECTED_AUTHORITY_UNAVAILABLE_CODE }),
+    false,
+  );
+  assertEquals(isMetaOAuthRefusal(null), false);
+  assertEquals(isMetaOAuthRefusal("refused"), false);
 });

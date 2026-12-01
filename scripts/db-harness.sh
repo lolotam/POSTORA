@@ -160,6 +160,7 @@ SUITES=(
   instagram_capabilities.sql
   analytics_legacy_bootstrap.sql
   analytics_legacy_bootstrap_races.sql
+  instagram_capability_bootstrap_revert.sql
   analytics_direct_identity_recovery.sql
   analytics_direct_identity_races.sql
   facebook_user_credential_bindings.sql
@@ -174,6 +175,7 @@ SUITES=(
   meta_account_refresh_lifecycle.sql
   meta_oauth_identity_alias.sql
   meta_page_token_reconciliation.sql
+  meta_protected_refresh_cadence.sql
   competitor_collection_results.sql
   competitor_capture_coverage.sql
   competitor_tracking_report.sql

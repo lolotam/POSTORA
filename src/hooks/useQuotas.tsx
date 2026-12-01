@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { useUserRole } from "@/hooks/useUserRole";
 import { useSubscription } from "@/hooks/useSubscription";
+import { whatsappBrowserDeleteFailure } from "@/lib/whatsappAccountDelete";
 
 // Round-2 fix (final review I2): the five max_* columns are NULL-means-inherit
 // (see resolvePlanLimits below and supabase/migrations/20260823140100). This
@@ -603,8 +605,13 @@ export function useQuotas() {
   };
 }
 
+// The tables a browser-side delete reaches an account row through: the accounts
+// themselves, and the profiles that cascade onto them.
+const WHATSAPP_REACHABLE_TABLES = new Set(["social_accounts", "social_profiles"]);
+
 // Hook for admin to manage user quotas
 export function useAdminQuotas() {
+  const { t } = useTranslation("accounts");
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
@@ -725,20 +732,35 @@ export function useAdminQuotas() {
       // toast still reported the users as deleted.
       const { data: posts, error: postsError } = await supabase.from("posts").select("id").in("user_id", userIds);
       if (postsError) throw postsError;
-      const steps = [
-        () => supabase.from("platform_posts").delete().in("post_id", (posts ?? []).map((post) => post.id)),
-        () => supabase.from("posts").delete().in("user_id", userIds),
-        () => supabase.from("social_accounts").delete().in("user_id", userIds),
-        () => supabase.from("social_profiles").delete().in("user_id", userIds),
-        () => supabase.from("user_quotas").delete().in("user_id", userIds),
-        () => supabase.from("user_roles").delete().in("user_id", userIds),
-        () => supabase.from("profiles").delete().in("id", userIds),
+      const steps: Array<[string, () => PromiseLike<{ error: unknown } | null>]> = [
+        ["platform_posts", () => supabase.from("platform_posts").delete().in("post_id", (posts ?? []).map((post) => post.id))],
+        ["posts", () => supabase.from("posts").delete().in("user_id", userIds)],
+        ["social_accounts", () => supabase.from("social_accounts").delete().in("user_id", userIds)],
+        ["social_profiles", () => supabase.from("social_profiles").delete().in("user_id", userIds)],
+        ["user_quotas", () => supabase.from("user_quotas").delete().in("user_id", userIds)],
+        ["user_roles", () => supabase.from("user_roles").delete().in("user_id", userIds)],
+        ["profiles", () => supabase.from("profiles").delete().in("id", userIds)],
       ];
-      for (const step of steps) {
+      for (const [table, step] of steps) {
         const { error } = await step();
         // Only a reported error stops the run. A step that RLS quietly empties returns no
         // error and no rows, and that zero-row result is not detected here.
-        if (error) throw error;
+        if (!error) continue;
+        // A delete the browser sends itself can reach an account row: the accounts
+        // themselves, and the profiles that cascade onto them. While another change
+        // holds one of those rows the database refuses the delete with SQLSTATE 55P03,
+        // which PostgREST reports as a 500, so only the code in the body says the row
+        // was locked. The lock is not a WhatsApp claim of its own, and it does not say
+        // which record was locked, so the message names neither.
+        if (WHATSAPP_REACHABLE_TABLES.has(table) && whatsappBrowserDeleteFailure(error)) {
+          throw new Error(
+            t(
+              "errors.bulkDeleteBusy",
+              "Deleting these users is blocked by another change. Try again in a moment.",
+            ),
+          );
+        }
+        throw error;
       }
 
       // Note: The actual auth.users deletion requires Supabase Admin API

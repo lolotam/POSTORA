@@ -231,6 +231,8 @@
   },
   "toast": {
     "checkHistory": "راجع صفحة السجل عشان تشوف تحديثات الحالة أول بأول.",
+    "coverUploadPendingDesc": "استنى صورة الغلاف تخلص ترفع، وبعدين انشر.",
+    "coverUploadPendingTitle": "صورة الغلاف لسه بترفع",
     "pinterestValidationFailed": "فشل التحقق من Pinterest",
     "postFailed": "فشل النشر",
     "postLimitReached": "تم الوصول للحد الأقصى للمنشورات",

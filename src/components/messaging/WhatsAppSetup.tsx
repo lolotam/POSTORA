@@ -53,12 +53,18 @@ import {
 import { useReconnectableWhatsApp, type ReconnectableWhatsAppAccount } from "@/hooks/useReconnectableWhatsApp";
 import { useReconnectableQrAccounts } from "@/hooks/useReconnectableQrAccounts";
 import {
+  DELETE_ACCOUNT_BUSY,
   DELETE_BLOCKED_BY_RECORDS,
+  DELETE_INSTANCE_REMOVAL_FAILED,
   DELETE_REQUIRES_ADMIN,
   DELETE_REQUIRES_CONNECTOR,
   DELETE_REMOTE_LOGOUT_UNCONFIRMED,
   useDeleteDisconnectedWhatsApp,
 } from "@/hooks/useDeleteDisconnectedWhatsApp";
+import {
+  WHATSAPP_OPERATION_IN_PROGRESS,
+  readBridgeRefusalCode,
+} from "@/lib/whatsappOperationCodes";
 import { whatsappAccountLabel } from "@/lib/whatsappAccountLabel";
 import { WhatsAppAccountName } from "./WhatsAppAccountName";
 import { DisconnectedAccountActions } from "./DisconnectedAccountActions";
@@ -112,6 +118,10 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
   const [qrReconnectingId, setQrReconnectingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ReconnectableWhatsAppAccount | null>(null);
   const deleteOpenerRef = useRef<HTMLElement | null>(null);
+  // The confirmation the delete belongs to. A request that settles after the owner closed
+  // and reopened the confirmation must not close the newer one.
+  const deleteTargetRef = useRef<ReconnectableWhatsAppAccount | null>(null);
+  deleteTargetRef.current = deleteTarget;
   // Always mounted, unlike the Previously connected list, which disappears with its last row.
   const cardTitleRef = useRef<HTMLParagraphElement | null>(null);
   // Loaded while the dialog is open so the user sees what stays attached before
@@ -187,6 +197,22 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
         body: { action: "reconnect_qr", social_account_id: accountId },
       });
       if (error || data?.error) {
+        // The bridge answers a refusal with the code as its message, so the code is read
+        // from the refused call: another operation holding the number is a case the owner
+        // can retry, not a broken connection.
+        const code = await readBridgeRefusalCode({ data, error });
+        if (code === WHATSAPP_OPERATION_IN_PROGRESS) {
+          toast({
+            platform: "whatsapp",
+            title: t("setup.qrReconnectBusyTitle", "Couldn't start the reconnect"),
+            description: t(
+              "setup.qrReconnectBusyDesc",
+              "This number is busy with another action right now. Wait a minute and try again.",
+            ),
+            variant: "destructive",
+          });
+          return;
+        }
         toast({ platform: "whatsapp", title: t("setup.qrReconnectFailed", "Couldn't start the reconnect. Try again in a minute."), variant: "destructive" });
         return;
       }
@@ -233,20 +259,37 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
   // agent setup. The dialog is the only way in, and the list refreshes whatever the outcome.
   const handleConfirmDelete = () => {
     if (!deleteTarget) return;
-    deleteDisconnected.mutate(deleteTarget.id, {
+    const accountId = deleteTarget.id;
+    deleteDisconnected.mutate(accountId, {
       onSuccess: () => {
         toast({ platform: "whatsapp",
           title: t("setup.deleteForeverDone", "WhatsApp number deleted"),
           description: t("setup.deleteForeverDoneDesc", "The number was removed from Postora. A message that is already being sent is not canceled."),
         });
+        // The owner may have closed and reopened the confirmation while the request was
+        // running, so only the confirmation this request belongs to is closed.
+        if (deleteTargetRef.current?.id !== accountId) return;
+        // The row is about to leave the list, so focus goes to the card title, not to a
+        // button that will disappear. Cancelling keeps the opener (see onCloseAutoFocus).
+        deleteOpenerRef.current = null;
+        setDeleteTarget(null);
       },
       onError: (error) => {
-        const blocked = error.message === DELETE_BLOCKED_BY_RECORDS;
-        const requiresAdmin = error.message === DELETE_REQUIRES_ADMIN;
-        const requiresConnector = error.message === DELETE_REQUIRES_CONNECTOR;
+        // The stable code is what the refusal means; the message on the error is the copy
+        // a caller shows, so it is not read here.
+        const code = (error as { code?: unknown }).code;
+        const blocked = code === DELETE_BLOCKED_BY_RECORDS;
+        const requiresAdmin = code === DELETE_REQUIRES_ADMIN;
+        const requiresConnector = code === DELETE_REQUIRES_CONNECTOR;
         // The phone session is still linked, so the server kept the number. The user
         // has to end that session on the phone before the number can go.
-        const remoteLogoutUnconfirmed = error.message === DELETE_REMOTE_LOGOUT_UNCONFIRMED;
+        const remoteLogoutUnconfirmed = code === DELETE_REMOTE_LOGOUT_UNCONFIRMED;
+        // Another change to this number is still running. Nothing is wrong with the
+        // number, so the same delete works once that change is done.
+        const busy = code === DELETE_ACCOUNT_BUSY;
+        // The session was closed but the provider still holds the instance, so the
+        // number stays and the server has to remove it first.
+        const instanceRemovalFailed = code === DELETE_INSTANCE_REMOVAL_FAILED;
         let description = t("setup.tryAgain", "Please try again.");
         if (blocked) {
           description = t("setup.deleteForeverBlockedDesc", "A record Postora has to keep still points at this number. Contact support to remove it.");
@@ -256,20 +299,26 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
           description = t("setup.deleteForeverNotConnector", "Only the person who connected this number can delete it.");
         } else if (remoteLogoutUnconfirmed) {
           description = t("setup.deleteForeverRemoteLogoutUnconfirmed", "This number is still linked on your phone. Remove the linked device in WhatsApp on your phone, then delete the number again.");
+        } else if (busy) {
+          description = t("setup.deleteForeverBusyDesc", "This number is busy with another action right now. Wait a minute and try again.");
+        } else if (instanceRemovalFailed) {
+          description = t("setup.deleteForeverInstanceRemovalFailed", "This WhatsApp number's connection could not be removed. Try again in a minute.");
         }
         toast({ platform: "whatsapp",
-          title: blocked || requiresAdmin || requiresConnector || remoteLogoutUnconfirmed
+          title: blocked || requiresAdmin || requiresConnector || remoteLogoutUnconfirmed || instanceRemovalFailed
             ? t("setup.deleteForeverBlocked", "This number can't be deleted")
             : t("setup.deleteForeverFailed", "Couldn't delete the number"),
           description,
           variant: "destructive",
         });
+        if (!busy) {
+          // Every other refusal is answered by the toast, not by another try from here.
+          // A busy refusal keeps the confirmation open: the same delete works a minute
+          // later, and the owner should not have to find the number again.
+          if (deleteTargetRef.current?.id === accountId) setDeleteTarget(null);
+        }
       },
     });
-    // The row is about to leave the list, so focus goes to the card title, not to a button
-    // that will disappear. Cancelling keeps the opener (see onCloseAutoFocus).
-    deleteOpenerRef.current = null;
-    setDeleteTarget(null);
   };
 
   const openDeleteDialog = (account: ReconnectableWhatsAppAccount) => {
@@ -956,7 +1005,14 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
           <AlertDialogFooter>
             <AlertDialogCancel>{t("common:cancel", "Cancel")}</AlertDialogCancel>
             <AlertDialogAction
-              onClick={handleConfirmDelete}
+              onClick={(event) => {
+                // Radix closes an AlertDialog on Action unless preventDefault is called.
+                // The parent owns closing by clearing the target, and a refused delete
+                // must leave the confirmation on screen.
+                event.preventDefault();
+                handleConfirmDelete();
+              }}
+              disabled={deleteDisconnected.isPending}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
               {t("setup.deleteForever", "Delete permanently")}

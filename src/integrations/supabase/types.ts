@@ -6336,6 +6336,47 @@ export type Database = {
           },
         ]
       }
+      meta_protected_refresh_cadence: {
+        Row: {
+          created_at: string
+          last_outcome: string
+          last_outcome_at: string
+          last_reason: string | null
+          last_success_at: string | null
+          platform: string
+          social_account_id: string
+          user_id: string
+        }
+        Insert: {
+          created_at?: string
+          last_outcome: string
+          last_outcome_at?: string
+          last_reason?: string | null
+          last_success_at?: string | null
+          platform: string
+          social_account_id: string
+          user_id: string
+        }
+        Update: {
+          created_at?: string
+          last_outcome?: string
+          last_outcome_at?: string
+          last_reason?: string | null
+          last_success_at?: string | null
+          platform?: string
+          social_account_id?: string
+          user_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "meta_protected_refresh_cadence_social_account_id_user_id_platform_fkey"
+            columns: ["social_account_id", "user_id", "platform"]
+            isOneToOne: true
+            referencedRelation: "social_accounts"
+            referencedColumns: ["id", "user_id", "platform"]
+          },
+        ]
+      }
       node_execution_logs: {
         Row: {
           completed_at: string | null
@@ -13658,6 +13699,16 @@ export type Database = {
       record_meta_refresh_failure: {
         Args: { p_user_id: string; p_payload: Json }
         Returns: Json
+      }
+      record_meta_protected_refresh_outcome: {
+        Args: {
+          p_user_id: string
+          p_social_account_id: string
+          p_outcome: string
+          p_reason: string | null
+          p_is_guard_deferral?: boolean
+        }
+        Returns: undefined
       }
       redeem_coupon: {
         Args: { p_subscription_id?: string; p_user_id: string; p_code: string }

@@ -3,8 +3,10 @@ import {
   FACEBOOK_CREDENTIAL_MODE_SETTING_KEY,
   LIFECYCLE_PREREQUISITE_CODE,
   LIFECYCLE_PREREQUISITE_STATUS,
+  PROTECTED_AUTHORITY_UNAVAILABLE_CODE,
   createAppSettingLookup,
   isLifecycleRefusal,
+  isMetaOAuthRefusal,
 } from "../_shared/facebookCredentialMode.ts";
 import {
   MAX_PICKER_CANDIDATES,
@@ -15,7 +17,7 @@ import {
   projectFacebookPicker,
   type OAuthLifecyclePorts,
 } from "./protectedPageConnect.ts";
-import { PROTECTED_PILOT_USERS_SETTING_KEY } from "../_shared/protectedAccountCutover.ts";
+import { PROTECTED_PILOT_USERS_SETTING_KEY, type AuthorityReaderClient } from "../_shared/protectedAccountCutover.ts";
 
 const ACTIONS = [
   "authorize",
@@ -221,6 +223,154 @@ Deno.test("an authorize without a caller identity is never a pilot", async () =>
     await decide({ lookup: legacyLookup(), flow: "facebook_oauth", action: "authorize" }),
     "legacy",
   );
+});
+
+// ---------------------------------------------------------------------------
+// The owner gate: a user who already owns a protected authority reconnects on
+// the protected branch. Without it a reconnect would run the legacy writer,
+// which does not renew the protected User grant.
+// ---------------------------------------------------------------------------
+
+const OWNER_USER = "0f210001-0000-4000-8000-000000000001";
+const OWNED_ACCOUNT = "0f21a001-0000-4000-8000-000000000011";
+
+/**
+ * The existence-only authority reader.
+ *
+ * It answers the two authority tables the way the database does: the filter
+ * is applied to the rows, and a failed read is an error envelope.
+ */
+function authorityReader(
+  owned: boolean,
+  mode: "ok" | "error" = "ok",
+): AuthorityReaderClient {
+  return {
+    from(table: string) {
+      const query = {
+        select(_columns: string) {
+          return query;
+        },
+        eq(_column: string, _value: string) {
+          return query;
+        },
+        then(
+          ok: (value: unknown) => unknown,
+          bad?: (reason: unknown) => unknown,
+        ) {
+          if (mode === "error") {
+            return Promise.resolve({ data: null, error: { message: "denied" } }).then(ok, bad);
+          }
+          const data = owned && table === "facebook_user_credential_bindings"
+            ? [{ social_account_id: OWNED_ACCOUNT, user_id: OWNER_USER }]
+            : [];
+          return Promise.resolve({ data, error: null }).then(ok, bad);
+        },
+      };
+      return query;
+    },
+  };
+}
+
+async function decideWithAuthority(input: {
+  lookup: ReturnType<typeof legacyLookup>;
+  flow: (typeof FLOWS)[number];
+  action: string;
+  userId?: string;
+  authorityReader?: AuthorityReaderClient;
+}): Promise<unknown> {
+  return await beginOAuthRequest({
+    lookup: input.lookup,
+    flow: input.flow,
+    action: input.action,
+    ports: oauthTripwirePorts(),
+    legacy: async () => "legacy",
+    protected: async () => "protected",
+    userId: input.userId,
+    authorityReader: input.authorityReader,
+  });
+}
+
+Deno.test("a user who owns a protected authority starts authorize on the protected branch", async () => {
+  for (const flow of FLOWS) {
+    assertEquals(
+      await decideWithAuthority({
+        lookup: legacyLookup({ absent: true }),
+        flow,
+        action: "authorize",
+        userId: OWNER_USER,
+        authorityReader: authorityReader(true),
+      }),
+      "protected",
+    );
+  }
+});
+
+Deno.test("a user who owns no protected authority keeps the legacy authorize", async () => {
+  for (const flow of FLOWS) {
+    assertEquals(
+      await decideWithAuthority({
+        lookup: legacyLookup({ absent: true }),
+        flow,
+        action: "authorize",
+        userId: OTHER_USER,
+        authorityReader: authorityReader(false),
+      }),
+      "legacy",
+    );
+  }
+});
+
+Deno.test("the owner gate never moves an action other than authorize", async () => {
+  for (const flow of FLOWS) {
+    for (const action of ACTIONS.filter((name) => name !== "authorize")) {
+      assertEquals(
+        await decideWithAuthority({
+          lookup: legacyLookup({ absent: true }),
+          flow,
+          action,
+          userId: OWNER_USER,
+          authorityReader: authorityReader(true),
+        }),
+        "legacy",
+      );
+    }
+  }
+});
+
+Deno.test("a failed authority read refuses the authorize instead of downgrading it", async () => {
+  const original = console.error;
+  const logs: string[] = [];
+  console.error = (...args: unknown[]) => {
+    logs.push(
+      args
+        .map((entry) => (typeof entry === "string" ? entry : JSON.stringify(entry)))
+        .join(" "),
+    );
+  };
+  try {
+    for (const flow of FLOWS) {
+      const decision = await decideWithAuthority({
+        lookup: legacyLookup({ absent: true }),
+        flow,
+        action: "authorize",
+        userId: OWNER_USER,
+        authorityReader: authorityReader(true, "error"),
+      });
+      assertEquals(isLifecycleRefusal(decision), false);
+      assertEquals(isMetaOAuthRefusal(decision), true);
+      if (!isMetaOAuthRefusal(decision)) continue;
+      assertEquals(decision.refused, true);
+      assertEquals(decision.errorCode, PROTECTED_AUTHORITY_UNAVAILABLE_CODE);
+      // The refusal is an HTTP-level refusal: it carries identifiers only.
+      assertEquals(JSON.stringify(decision).includes("token"), false);
+    }
+  } finally {
+    console.error = original;
+  }
+  assertEquals(logs.some((line) => line.includes("PROTECTED_AUTHORITY_UNAVAILABLE")), true);
+  // The refusal is logged as the authority-unavailable event, not as a
+  // lifecycle prerequisite.
+  assertEquals(logs.some((line) => line.includes("LIFECYCLE_PREREQUISITE")), false);
 });
 
 Deno.test("a global protected mode is unchanged by the pilot list", async () => {

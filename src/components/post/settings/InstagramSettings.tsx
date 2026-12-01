@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { getPlatformProfileUrl } from "@/lib/platformProfileUrls";
+import { InstagramReelCoverField, isStoryOnlyInstagramPost, type CoverUploadCoordinator } from "@/features/instagram-reel-cover";
 import { useState } from "react";
 import { LocationAutocomplete } from "./LocationAutocomplete";
 import { SavedSuggestionsInput } from "./SavedSuggestionsInput";
@@ -45,6 +46,10 @@ interface InstagramSettingsProps {
   collaborator: string;
   setCollaborator: (v: string) => void;
   hasVideo: boolean;
+  /** The worker will publish this post as a Reel: the first media file is a video. */
+  publishesAsReel?: boolean;
+  /** The post is a single video, so it has one picture that can be its cover. */
+  canHaveCover?: boolean;
   shareToFeed?: boolean;
   setShareToFeed?: (v: boolean) => void;
   coverThumbnailOffset?: number;
@@ -65,6 +70,13 @@ interface InstagramSettingsProps {
   selectedAccountId?: string;
   shareToStory?: boolean;
   setShareToStory?: (v: boolean) => void;
+  /** The same post also goes to Threads, which never carries the Reel's cover. */
+  shareToThreads?: boolean;
+  /** The public URL of the chosen Reel cover, empty when there is none. */
+  coverUrl?: string;
+  setCoverUrl?: (v: string) => void;
+  /** The composer refuses the submission while a cover is uploading. */
+  coverUploadCoordinator?: CoverUploadCoordinator;
   onSelectPlace?: (place: any) => void;
 }
 
@@ -78,6 +90,8 @@ export function InstagramSettings({
   collaborator,
   setCollaborator,
   hasVideo,
+  publishesAsReel = false,
+  canHaveCover = false,
   shareToFeed = true,
   setShareToFeed,
   coverThumbnailOffset = 0,
@@ -98,12 +112,23 @@ export function InstagramSettings({
   selectedAccountId,
   shareToStory = false,
   setShareToStory,
+  shareToThreads = false,
+  coverUrl = "",
+  setCoverUrl,
+  coverUploadCoordinator,
   onSelectPlace,
 }: InstagramSettingsProps) {
-  const hasStoryOnly = postTypes.length === 1 && postTypes.includes("story");
+  const hasStoryOnly = isStoryOnlyInstagramPost(postTypes);
   const hasFeedOrReel = postTypes.includes("feed") || postTypes.includes("reel");
   const hasStory = postTypes.includes("story");
   const hasReel = postTypes.includes("reel");
+  // A cover the post may no longer carry is not a cover: the media changed under
+  // it, so the frame selector stays usable and the note stays quiet.
+  const activeCover = canHaveCover ? coverUrl : "";
+  // The worker publishes a Reel only when the first media file is a video, and a
+  // Story-only post never reaches the Reel path. The Reel settings and the cover
+  // are offered exactly where a Reel will really be published.
+  const isReelPost = publishesAsReel && !hasStoryOnly;
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const { flags } = useFeatureFlags();
   const { t } = useTranslation("postsettings");
@@ -233,69 +258,98 @@ export function InstagramSettings({
         </Alert>
       )}
 
-      {/* Reels-specific settings */}
-      {hasReel && (
+      {/* Reels-specific settings.
+          Meta publishes every Instagram video as a Reel, so this card follows the media
+          and not the chosen post type: the cover belongs to the video. The options that
+          only make sense for a chosen Reel stay behind the Reel post type. */}
+      {isReelPost && (
         <div className="space-y-4 p-4 rounded-lg border bg-card/50">
           <h4 className="text-sm font-medium flex items-center gap-2">
             <Film className="w-4 h-4" />
             {t("instagram.reelSettings", "Reel Settings")}
           </h4>
 
-          <div className="flex items-center justify-between">
-            <TooltipProvider>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <div className="flex items-center gap-2 cursor-help">
-                    <Eye className="w-4 h-4 text-muted-foreground" />
-                    <div>
-                      <p className="text-sm">{t("instagram.shareToFeed", "Share to Feed")}</p>
-                      <p className="text-xs text-muted-foreground">{t("instagram.shareToFeedSubtitle", "Also show this Reel in your main feed")}</p>
+          {hasReel && (
+            <div className="flex items-center justify-between">
+              <TooltipProvider>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <div className="flex items-center gap-2 cursor-help">
+                      <Eye className="w-4 h-4 text-muted-foreground" />
+                      <div>
+                        <p className="text-sm">{t("instagram.shareToFeed", "Share to Feed")}</p>
+                        <p className="text-xs text-muted-foreground">{t("instagram.shareToFeedSubtitle", "Also show this Reel in your main feed")}</p>
+                      </div>
                     </div>
-                  </div>
-                </TooltipTrigger>
-                <TooltipContent>
-                  <p>{t("instagram.shareToFeedTooltip", "When enabled, your Reel will also appear in your profile grid")}</p>
-                </TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
-            <Switch checked={shareToFeed} onCheckedChange={setShareToFeed} />
-          </div>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    <p>{t("instagram.shareToFeedTooltip", "When enabled, your Reel will also appear in your profile grid")}</p>
+                  </TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
+              <Switch checked={shareToFeed} onCheckedChange={setShareToFeed} />
+            </div>
+          )}
 
-          <div className="space-y-2">
-            <Label className="text-sm font-medium flex items-center gap-2">
-              <Image className="w-4 h-4" />
-              {t("instagram.coverThumbnail", "Cover Thumbnail")}
-            </Label>
-            <Select value={coverThumbnailOffset?.toString() || "0"} onValueChange={(v) => setCoverThumbnailOffset?.(parseInt(v))}>
-              <SelectTrigger className="w-full">
-                <SelectValue placeholder={t("instagram.selectCoverFrame", "Select cover frame")} />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="0">{t("instagram.coverFrameAuto", "Auto (first frame)")}</SelectItem>
-                <SelectItem value="1000">{t("instagram.coverFrame1s", "1 second in")}</SelectItem>
-                <SelectItem value="2000">{t("instagram.coverFrame2s", "2 seconds in")}</SelectItem>
-                <SelectItem value="3000">{t("instagram.coverFrame3s", "3 seconds in")}</SelectItem>
-                <SelectItem value="5000">{t("instagram.coverFrame5s", "5 seconds in")}</SelectItem>
-                <SelectItem value="10000">{t("instagram.coverFrame10s", "10 seconds in")}</SelectItem>
-              </SelectContent>
-            </Select>
-            <p className="text-xs text-muted-foreground">{t("instagram.coverThumbnailHelp", "Choose which frame appears as the cover image")}</p>
-          </div>
-
-          <div className="space-y-2">
-            <Label className="text-sm font-medium flex items-center gap-2">
-              <Music2 className="w-4 h-4" />
-              {t("instagram.audioName", "Audio Name (optional)")}
-            </Label>
-            <Input
-              placeholder={t("instagram.audioNamePlaceholder", "Original audio name...")}
-              value={audioName}
-              onChange={(e) => setAudioName?.(e.target.value)}
+          {/* Cover image — the Reel's own cover, sent with the Reel container only. */}
+          {canHaveCover && (
+            <InstagramReelCoverField
+              coverUrl={coverUrl}
+              onCoverUrlChange={(url) => setCoverUrl?.(url)}
+              coordinator={coverUploadCoordinator}
             />
-            <p className="text-xs text-muted-foreground">
-              {t("instagram.audioNameHelp", "Name for the original audio. Leave blank to use default naming.")}
+          )}
+
+          {activeCover && (shareToStory || shareToThreads || hasStory) && (
+            <p className="text-xs text-muted-foreground flex items-start gap-1">
+              <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" />
+              {t("instagram.coverImageNote", "The cover applies to the Reel only. The Story and Threads post use the video as is.")}
             </p>
-          </div>
+          )}
+
+          {hasReel && (
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <Label className="text-sm font-medium flex items-center gap-2">
+                  <Image className="w-4 h-4" />
+                  {t("instagram.coverThumbnail", "Cover Thumbnail")}
+                </Label>
+                <Select value={coverThumbnailOffset?.toString() || "0"} onValueChange={(v) => setCoverThumbnailOffset?.(parseInt(v))} disabled={!!activeCover}>
+                  <SelectTrigger className="w-full">
+                    <SelectValue placeholder={t("instagram.selectCoverFrame", "Select cover frame")} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="0">{t("instagram.coverFrameAuto", "Auto (first frame)")}</SelectItem>
+                    <SelectItem value="1000">{t("instagram.coverFrame1s", "1 second in")}</SelectItem>
+                    <SelectItem value="2000">{t("instagram.coverFrame2s", "2 seconds in")}</SelectItem>
+                    <SelectItem value="3000">{t("instagram.coverFrame3s", "3 seconds in")}</SelectItem>
+                    <SelectItem value="5000">{t("instagram.coverFrame5s", "5 seconds in")}</SelectItem>
+                    <SelectItem value="10000">{t("instagram.coverFrame10s", "10 seconds in")}</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  {activeCover
+                    ? t("instagram.coverImageTakesPrecedence", "The cover image replaces the chosen frame.")
+                    : t("instagram.coverThumbnailHelp", "Choose which frame appears as the cover image")}
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <Label className="text-sm font-medium flex items-center gap-2">
+                  <Music2 className="w-4 h-4" />
+                  {t("instagram.audioName", "Audio Name (optional)")}
+                </Label>
+                <Input
+                  placeholder={t("instagram.audioNamePlaceholder", "Original audio name...")}
+                  value={audioName}
+                  onChange={(e) => setAudioName?.(e.target.value)}
+                />
+                <p className="text-xs text-muted-foreground">
+                  {t("instagram.audioNameHelp", "Name for the original audio. Leave blank to use default naming.")}
+                </p>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

@@ -6,6 +6,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { buildYoutubeDeclarationProof } from "@/lib/youtubePublishSafety";
 import { resolveYoutubePublishAt } from "../../supabase/functions/_shared/youtubePublishOptions";
 import { validateCaptionUploadInput } from "../../supabase/functions/_shared/captionFile";
+import { isStoryOnlyInstagramPost } from "../../supabase/functions/_shared/instagramReelCover";
 
 export interface YouTubeUploadCaptionState {
   language: string;
@@ -64,7 +65,18 @@ export interface PinterestBoard {
   pin_count?: number;
 }
 
-export function usePlatformSettings(userId: string | undefined, selectedAccountIds: string[], selectedPlatforms: Platform[]) {
+/**
+ * The settings of every platform, and the metadata a post is saved with.
+ *
+ * `canHaveReelCover` says whether the post is a single video, the one shape
+ * that has a picture to use as an Instagram Reel cover.
+ */
+export function usePlatformSettings(
+  userId: string | undefined,
+  selectedAccountIds: string[],
+  selectedPlatforms: Platform[],
+  canHaveReelCover: boolean,
+) {
   const { toast } = useToast();
   const { t } = useTranslation("postsettings");
 
@@ -127,6 +139,8 @@ export function usePlatformSettings(userId: string | undefined, selectedAccountI
   const [instagramLocationId, setInstagramLocationId] = useState("");
   const [instagramLocationName, setInstagramLocationName] = useState("");
   const [instagramShareToStory, setInstagramShareToStory] = useState(false);
+  // The public URL of the chosen Reel cover image.
+  const [instagramCoverUrl, setInstagramCoverUrl] = useState("");
 
   // Structured location objects (full place details for each platform)
   const [facebookLocationObject, setFacebookLocationObject] = useState<LocationObject | null>(null);
@@ -419,6 +433,10 @@ export function usePlatformSettings(userId: string | undefined, selectedAccountI
 
   // Build post metadata
   const buildPostMetadata = () => {
+    // A Story-only Instagram post never reaches the Reel path, so it carries no
+    // Reel cover.
+    const isStoryOnly = isStoryOnlyInstagramPost(instagramPostTypes);
+
     // Pre-publish safety net: strip Instagram/Threads location if the stored
     // selected place is not actually taggable. Mirrors LocationAutocomplete's
     // strict selection rules so a stale or programmatic selection can never
@@ -526,6 +544,12 @@ export function usePlatformSettings(userId: string | undefined, selectedAccountI
           ? (instagramLocationId.startsWith("osm_") ? "osm_reference" : "not_taggable")
           : null,
       instagram_share_to_story: selectedPlatforms.includes("instagram") ? instagramShareToStory : null,
+      // The cover belongs to the Reel, and only a single video is one. A
+      // Story-only post never reaches the Reel path, so it carries no cover.
+      instagram_cover_url:
+        selectedPlatforms.includes("instagram") && canHaveReelCover && !isStoryOnly
+          ? instagramCoverUrl || null
+          : null,
       // Twitter settings
       twitter_thread_mode: selectedPlatforms.includes("twitter") ? twitterThreadMode : null,
       twitter_post_as_long_tweet: selectedPlatforms.includes("twitter") ? twitterPostAsLongTweet : null,
@@ -861,6 +885,7 @@ export function usePlatformSettings(userId: string | undefined, selectedAccountI
     instagramLocationName, setInstagramLocationName,
     instagramLocationObject, setInstagramLocationObject,
     instagramShareToStory, setInstagramShareToStory,
+    instagramCoverUrl, setInstagramCoverUrl,
 
     // Twitter
     twitterThreadMode, setTwitterThreadMode,
