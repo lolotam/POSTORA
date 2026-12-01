@@ -11,10 +11,10 @@ Prototypes (private, same 43 pages in each):
 
 The evidence was read from `origin/main` on 2026-12-01. `DL` means `src/components/layout/DashboardLayout.tsx`.
 
-1. The sidebar has up to 28 links in 4 groups (DL:177-260). That is the admin view. A customer with no flags sees 13, because every flag defaults to false (`src/hooks/useFeatureFlags.tsx:102-176`).
+1. The sidebar has up to 28 links in 4 groups (DL:177-260). That is the admin view. A customer with the optional navigation flags off (most flags default to false, `src/hooks/useFeatureFlags.tsx:102-176`) sees about ten destination links, plus the group toggles.
 2. Nine customer pages are reachable only from the avatar menu (DL:165-174): Templates, Media Library, Post Analytics, MCP & API, Health, AI Credits, Contact and Settings.
 3. There are two separate "Analytics" entries. "Post Analytics" in the avatar menu opens `/analytics`; the sidebar Analytics group opens `/analytics/*`.
-4. Inbox, Comments and Human Agent sit under "Automation", but their routes are outside `/automation`. The group's `startsWith` check (DL:280-282) therefore does not open the group on those pages, and no entry is highlighted.
+4. Inbox, Comments and Human Agent sit under "Automation", although their routes are outside `/automation`, so the grouping does not match the URLs. Highlighting works on those exact paths (DL:281), but nested routes that equal no entry, such as `/analytics/instagram/performance`, open no group and highlight no entry.
 5. Icons are reused: `Video` ×4, `BarChart3` ×4, `Users` ×3, `Sparkles` ×3, `CalendarDays` ×2.
 6. One entry has three different names: "Users" in English, «الحسابات» in Arabic, and the page title "Connected Accounts".
 7. Group open/closed state resets on every navigation. Each page mounts its own `DashboardLayout`, and that state is local (DL:149).
@@ -127,7 +127,7 @@ These are taken from the app, not new values.
 | Page width | `max-w-7xl` (80rem) and the current padding (DL:520) | same | same |
 | Radius | `--radius` 0.5rem | same | same |
 
-The phone bottom bar takes 64px plus the safe-area inset from the usable height. Pages that size themselves to the viewport must subtract it. Today that is the WhatsApp sub-app: it opts out of the page padding and the footer and sets its height with a viewport calculation, so its composer must stay fully visible above the bar at 390×844.
+The phone bottom bar takes 64px plus the safe-area inset from the usable height. Pages that size themselves to the viewport must subtract it. Today that is the WhatsApp sub-app: it opts out of the page padding and the footer and sets its height with a viewport calculation, so its composer must stay fully visible above the bar at 390×844. Canvas (`src/pages/CanvasPage.tsx:5`) does not mount `DashboardLayout` today and fills the whole screen (`h-screen w-screen`). The shared layout therefore needs a full-bleed outlet sized to the space the shell leaves, or Canvas stays outside the shell; either way its controls are checked at phone and desktop sizes.
 
 ## 6. Route map
 
