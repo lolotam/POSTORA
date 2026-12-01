@@ -1,12 +1,20 @@
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { supabase } from "@/integrations/supabase/client";
+import { DEFAULT_FLAGS, type FeatureFlags } from "@/hooks/useFeatureFlags";
+import { buildNavTree } from "@/components/layout/navTree";
 import { DashboardLayout } from "@/components/layout/DashboardLayout";
 
 const queryMode = vi.hoisted(() => ({ error: false, count: 0 }));
+const viewerState = vi.hoisted(() => ({
+  flags: null as FeatureFlags | null,
+  flagsLoading: false,
+  isAdmin: false,
+}));
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -23,7 +31,7 @@ vi.mock("@/hooks/useAuth", () => ({
 }));
 
 vi.mock("@/hooks/useUserRole", () => ({
-  useUserRole: () => ({ isAdmin: false }),
+  useUserRole: () => ({ isAdmin: viewerState.isAdmin }),
 }));
 
 vi.mock("@/hooks/useSubscription", () => ({
@@ -34,9 +42,17 @@ vi.mock("@/contexts/PublishingContext", () => ({
   usePublishing: () => ({ publishingPosts: [], isPublishing: false }),
 }));
 
-vi.mock("@/hooks/useFeatureFlags", () => ({
-  useFeatureFlags: () => ({ flags: new Proxy({}, { get: () => false }), isLoading: false }),
-}));
+vi.mock("@/hooks/useFeatureFlags", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useFeatureFlags")>();
+  return {
+    ...actual,
+    useFeatureFlags: () => ({
+      flags: viewerState.flags ?? actual.DEFAULT_FLAGS,
+      isLoading: viewerState.flagsLoading,
+      broadcastRefresh: vi.fn(),
+    }),
+  };
+});
 
 vi.mock("@/components/PublishingStatusWidget", () => ({ PublishingStatusWidget: () => null }));
 vi.mock("@/components/CreditBalanceIndicator", () => ({ CreditBalanceIndicator: () => null }));
@@ -48,6 +64,14 @@ vi.mock("@/components/Logo", () => ({ Logo: () => null }));
 vi.mock("@/integrations/supabase/client", () => ({ supabase: { from: vi.fn() } }));
 
 const WARNING = "Couldn't load the scheduled count";
+
+function allFlagsEnabled(): FeatureFlags {
+  const enabled = { ...DEFAULT_FLAGS };
+  for (const key of Object.keys(DEFAULT_FLAGS) as Array<keyof FeatureFlags>) {
+    enabled[key] = true;
+  }
+  return enabled;
+}
 
 function countBuilder() {
   const builder = {
@@ -75,12 +99,17 @@ function renderLayout() {
   return { client, ...render(<DashboardLayout><div>page</div></DashboardLayout>, { wrapper }) };
 }
 
+function resetViewerDefaults() {
+  queryMode.error = false;
+  queryMode.count = 0;
+  viewerState.flags = { ...DEFAULT_FLAGS };
+  viewerState.flagsLoading = false;
+  viewerState.isAdmin = false;
+  vi.mocked(supabase.from).mockImplementation(() => countBuilder() as never);
+}
+
 describe("scheduled nav count", () => {
-  beforeEach(() => {
-    queryMode.error = false;
-    queryMode.count = 0;
-    vi.mocked(supabase.from).mockImplementation(() => countBuilder() as never);
-  });
+  beforeEach(resetViewerDefaults);
 
   it("shows a warning when the first count load fails, then keeps the last number", async () => {
     queryMode.error = true;
@@ -102,9 +131,8 @@ describe("scheduled nav count", () => {
 
 describe("sidebar navigation", () => {
   beforeEach(() => {
-    queryMode.error = false;
+    resetViewerDefaults();
     queryMode.count = 2;
-    vi.mocked(supabase.from).mockImplementation(() => countBuilder() as never);
   });
 
   it("lists the publishing pages directly, with the count beside Scheduled", async () => {
@@ -127,11 +155,10 @@ describe("sidebar navigation", () => {
   });
 });
 
-describe("sidebar tree", () => {
+describe("sidebar and account tree rendering", () => {
   beforeEach(() => {
-    queryMode.error = false;
+    resetViewerDefaults();
     queryMode.count = 2;
-    vi.mocked(supabase.from).mockImplementation(() => countBuilder() as never);
   });
 
   it("shows the entries a non-admin sees with the default flags", () => {
@@ -142,7 +169,6 @@ describe("sidebar tree", () => {
     expect(within(nav).getByRole("link", { name: "Users" })).toHaveAttribute("href", "/profiles");
     expect(within(nav).getByRole("link", { name: "Pricing" })).toHaveAttribute("href", "/pricing");
 
-    // The Publishing group opens on its own.
     expect(within(nav).getByRole("link", { name: "Create Post" })).toHaveAttribute("href", "/post");
     expect(within(nav).getByRole("link", { name: "History" })).toHaveAttribute("href", "/history");
     expect(within(nav).getByRole("link", { name: /Scheduled/ })).toHaveAttribute("href", "/scheduled");
@@ -152,23 +178,143 @@ describe("sidebar tree", () => {
     expect(docs).toHaveAttribute("href", "https://postora.cloud/docs");
     expect(docs).toHaveAttribute("target", "_blank");
 
-    // Entries behind a flag stay away while that flag is off.
     expect(within(nav).queryByRole("link", { name: "Canvas" })).not.toBeInTheDocument();
     expect(within(nav).queryByRole("link", { name: "Unified Inboxes" })).not.toBeInTheDocument();
     expect(within(nav).queryByRole("button", { name: /Analytics/ })).not.toBeInTheDocument();
     expect(within(nav).queryByRole("button", { name: /Ad Manager/ })).not.toBeInTheDocument();
   });
 
-  it("opens the Automation group to show the pages inside it", () => {
+  it("renders every sidebar tree entry once when all flags are enabled", () => {
+    viewerState.flags = allFlagsEnabled();
     renderLayout();
     const nav = screen.getByRole("navigation", { name: "Main" });
-    const group = within(nav).getByRole("button", { name: /Automation/ });
-    expect(group).toHaveAttribute("aria-expanded", "false");
 
-    fireEvent.click(group);
+    for (const groupName of ["Analytics", "Automation", "Ad Manager"]) {
+      fireEvent.click(within(nav).getByRole("button", { name: new RegExp(groupName) }));
+    }
 
-    expect(group).toHaveAttribute("aria-expanded", "true");
-    expect(within(nav).getByRole("link", { name: "Overview" })).toHaveAttribute("href", "/automation");
-    expect(within(nav).getByRole("link", { name: "Agent Setup" })).toHaveAttribute("href", "/automation/agents");
+    const mainWorkspace = buildNavTree((_key, fallback) => fallback).find((ws) => ws.id === "main");
+    const entries = mainWorkspace?.sections.flatMap((section) => section.entries) ?? [];
+
+    for (const entry of entries) {
+      const matcher = entry.path === "/scheduled" ? /Scheduled/ : entry.label;
+      const matches = within(nav).getAllByRole("link", { name: matcher });
+      expect(matches).toHaveLength(1);
+      expect(matches[0]).toHaveAttribute("href", entry.path);
+    }
+  });
+
+  it.each<{
+    flag: keyof FeatureFlags;
+    label: string;
+    path: string;
+    group?: string;
+  }>([
+    { flag: "smartScheduling", label: "Smart Schedule", path: "/smart-scheduling" },
+    { flag: "youtubeManagement", label: "YouTube Channel", path: "/youtube" },
+    { flag: "youtubeBenchmark", label: "YouTube Benchmark", path: "/youtube/benchmark" },
+    { flag: "analyticsFacebook", label: "Facebook", path: "/analytics/facebook", group: "Analytics" },
+    { flag: "analyticsInstagram", label: "Instagram", path: "/analytics/instagram", group: "Analytics" },
+    { flag: "analyticsThreads", label: "Threads", path: "/analytics/threads", group: "Analytics" },
+    { flag: "analyticsTiktok", label: "TikTok", path: "/analytics/tiktok", group: "Analytics" },
+    { flag: "analyticsYoutube", label: "YouTube", path: "/analytics/youtube", group: "Analytics" },
+    { flag: "humanAgent", label: "Human Agent", path: "/human-agent", group: "Automation" },
+    { flag: "msgWhatsapp", label: "Unified Inboxes", path: "/messaging", group: "Automation" },
+    { flag: "msgFacebook", label: "Unified Inboxes", path: "/messaging", group: "Automation" },
+    { flag: "msgInstagram", label: "Unified Inboxes", path: "/messaging", group: "Automation" },
+    { flag: "msgThreads", label: "Unified Inboxes", path: "/messaging", group: "Automation" },
+    { flag: "commentManager", label: "Comment Manager", path: "/comments", group: "Automation" },
+    { flag: "audienceHub", label: "Audience & Contacts", path: "/automation/audience", group: "Automation" },
+    { flag: "commentWorkflow", label: "Comment Workflow", path: "/automation/comment-workflow", group: "Automation" },
+    { flag: "adManager", label: "Ad Manager", path: "/ad-manager", group: "Ad Manager" },
+    { flag: "adAnalytics", label: "Ad Analytics", path: "/ad-analytics", group: "Ad Manager" },
+    { flag: "leadsCrm", label: "Leads CRM", path: "/leads-crm", group: "Ad Manager" },
+    { flag: "whatsappShop", label: "WhatsApp Shop", path: "/whatsapp-shop", group: "Ad Manager" },
+  ])("shows $label ($path) only when $flag is on", ({ flag, label, path, group }) => {
+    viewerState.flags = { ...DEFAULT_FLAGS, [flag]: false };
+    const { unmount } = renderLayout();
+    const navOff = screen.getByRole("navigation", { name: "Main" });
+    if (group === "Automation") {
+      fireEvent.click(within(navOff).getByRole("button", { name: /Automation/ }));
+    }
+    expect(within(navOff).queryByRole("link", { name: label })).not.toBeInTheDocument();
+    unmount();
+
+    viewerState.flags = { ...DEFAULT_FLAGS, [flag]: true };
+    renderLayout();
+    const navOn = screen.getByRole("navigation", { name: "Main" });
+    if (group) {
+      fireEvent.click(within(navOn).getByRole("button", { name: new RegExp(group) }));
+    }
+    expect(within(navOn).getByRole("link", { name: label })).toHaveAttribute("href", path);
+  });
+
+  it("handles Canvas loading, flag state, and admin hidden badge", () => {
+    viewerState.flags = { ...DEFAULT_FLAGS, canvas: true };
+    viewerState.flagsLoading = true;
+    const { unmount } = renderLayout();
+    const loadingNav = screen.getByRole("navigation", { name: "Main" });
+    expect(within(loadingNav).queryByRole("link", { name: /Canvas/ })).not.toBeInTheDocument();
+    unmount();
+
+    viewerState.flagsLoading = false;
+    const { unmount: unmountEnabled } = renderLayout();
+    const userCanvas = within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: "Canvas" });
+    expect(userCanvas).toHaveAttribute("href", "/canvas");
+    expect(userCanvas).not.toHaveTextContent("Hidden");
+    unmountEnabled();
+
+    viewerState.isAdmin = true;
+    viewerState.flags = { ...DEFAULT_FLAGS, canvas: false };
+    renderLayout();
+    const adminCanvas = within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: /Canvas/ });
+    expect(adminCanvas).toHaveAttribute("href", "/canvas");
+    expect(adminCanvas).toHaveTextContent("Hidden");
+  });
+
+  it("keeps VISIBILITY_FLAG_KEYS hidden for admins when effective flags are off", () => {
+    viewerState.isAdmin = true;
+    viewerState.flags = {
+      ...allFlagsEnabled(),
+      youtubeBenchmark: false,
+      analyticsYoutube: false,
+      commentWorkflow: false,
+    };
+    renderLayout();
+    const nav = screen.getByRole("navigation", { name: "Main" });
+    fireEvent.click(within(nav).getByRole("button", { name: /Analytics/ }));
+    fireEvent.click(within(nav).getByRole("button", { name: /Automation/ }));
+
+    expect(within(nav).queryByRole("link", { name: "YouTube Benchmark" })).not.toBeInTheDocument();
+    expect(within(nav).queryByRole("link", { name: "YouTube" })).not.toBeInTheDocument();
+    expect(within(nav).queryByRole("link", { name: "Comment Workflow" })).not.toBeInTheDocument();
+  });
+
+  it("shows each account menu entry once for the viewer role", async () => {
+    viewerState.isAdmin = false;
+    const { unmount } = renderLayout();
+    await userEvent.click(screen.getByRole("button", { name: "A" }));
+
+    const menu = await screen.findByRole("menu");
+    expect(within(menu).getAllByRole("menuitem", { name: "AI Credits" })).toHaveLength(1);
+    expect(within(menu).getAllByRole("menuitem", { name: "Post Analytics" })).toHaveLength(1);
+    expect(within(menu).getAllByRole("menuitem", { name: "Templates" })).toHaveLength(1);
+    expect(within(menu).getAllByRole("menuitem", { name: "Media Library" })).toHaveLength(1);
+    expect(within(menu).getAllByRole("menuitem", { name: "MCP & API" })).toHaveLength(1);
+    expect(within(menu).getAllByRole("menuitem", { name: "Health" })).toHaveLength(1);
+    expect(within(menu).getAllByRole("menuitem", { name: "Contact Us" })).toHaveLength(1);
+    expect(within(menu).getAllByRole("menuitem", { name: "Settings" })).toHaveLength(1);
+    expect(within(menu).queryByRole("menuitem", { name: "System Logs" })).not.toBeInTheDocument();
+    expect(within(menu).queryByRole("menuitem", { name: "Admin Dashboard" })).not.toBeInTheDocument();
+    unmount();
+
+    viewerState.isAdmin = true;
+    renderLayout();
+    await userEvent.click(screen.getByRole("button", { name: "A" }));
+
+    const adminMenu = await screen.findByRole("menu");
+    expect(within(adminMenu).queryByRole("menuitem", { name: "AI Credits" })).not.toBeInTheDocument();
+    expect(within(adminMenu).getAllByRole("menuitem", { name: "System Logs" })).toHaveLength(1);
+    expect(within(adminMenu).getAllByRole("menuitem", { name: "Admin Dashboard" })).toHaveLength(1);
   });
 });

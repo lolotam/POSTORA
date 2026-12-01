@@ -43,8 +43,7 @@ import {
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import {
-  useAccountMenuTree,
-  useSidebarTree,
+  useNavTree,
   visibleNav,
   type NavEntry,
   type NavGroup,
@@ -114,17 +113,20 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
   const { isAdmin } = useUserRole();
   const { planName, isPro, isBusiness, isFree } = useSubscription();
   const { publishingPosts, isPublishing } = usePublishing();
-  const { flags } = useFeatureFlags();
+  const { flags, isLoading: flagsLoading } = useFeatureFlags();
   const scheduledQuery = useScheduledPostCount();
   const scheduledCount = scheduledQuery.data;
   const scheduledCountUnavailable = scheduledQuery.isError && scheduledCount === undefined;
   const scheduledCountLabel = t("badge.scheduledCountUnavailable", "Couldn't load the scheduled count");
 
-  const sidebarTree = useSidebarTree();
-  const accountMenuTree = useAccountMenuTree();
+  const navTree = useNavTree();
+  const visibleTree = useMemo(
+    () => visibleNav(navTree, flags, { isAdmin, flagsLoading }),
+    [navTree, flags, isAdmin, flagsLoading],
+  );
 
   const navSections = useMemo(() => {
-    const sections = visibleNav(sidebarTree, flags, { isAdmin }).sections;
+    const sections = visibleTree.find((workspace) => workspace.id === "main")?.sections ?? [];
 
     if (import.meta.env.DEV) {
       const childLabels = (id: string) =>
@@ -136,11 +138,14 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
     }
 
     return sections;
-  }, [sidebarTree, flags, isAdmin]);
+  }, [visibleTree]);
 
   const accountItems = useMemo(
-    () => visibleNav(accountMenuTree, flags, { isAdmin }).sections.flatMap((section) => section.entries),
-    [accountMenuTree, flags, isAdmin],
+    () =>
+      visibleTree
+        .find((workspace) => workspace.id === "account")
+        ?.sections.flatMap((section) => section.entries) ?? [],
+    [visibleTree],
   );
 
   const handleLogout = async () => {
@@ -153,8 +158,11 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
     ? profile.full_name.split(" ").map((n) => n[0]).join("").toUpperCase().slice(0, 2)
     : profile?.email?.slice(0, 2).toUpperCase() || "U";
 
+  const isEntryActive = (path: string) =>
+    location.pathname === path || (path.includes("?") && (location.pathname + location.search) === path);
+
   const isDropdownActive = (section: NavGroup) =>
-    section.entries.some((entry) => location.pathname === entry.path || (entry.path.includes("?") && (location.pathname + location.search) === entry.path)) ||
+    section.entries.some((entry) => isEntryActive(entry.path)) ||
     location.pathname.startsWith(section.basePath);
 
   const isCanvasHiddenFromUsers = (path: string) => path === "/canvas" && isAdmin && !flags.canvas;
@@ -164,9 +172,6 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
 
   const toggleGroup = (section: NavGroup) =>
     setGroupToggles((prev) => ({ ...prev, [section.basePath]: !isGroupOpen(section) }));
-
-  const isChildActive = (path: string) =>
-    location.pathname === path || (path.includes("?") && (location.pathname + location.search) === path);
 
   const itemClass = (active: boolean) =>
     cn(
@@ -192,7 +197,7 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
     </TooltipProvider>
   );
 
-  const navLink = (entry: NavEntry, onNavigate?: () => void) => {
+  const renderNavEntry = (entry: NavEntry, onNavigate?: () => void) => {
     if (entry.external) {
       return (
         <a
@@ -209,25 +214,7 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
       );
     }
 
-    const active = location.pathname === entry.path;
-    const hidden = isCanvasHiddenFromUsers(entry.path);
-    return (
-      <Link
-        key={entry.path}
-        to={entry.path}
-        onClick={onNavigate}
-        aria-current={active ? "page" : undefined}
-        className={cn(itemClass(active), hidden && "border border-dashed border-amber-500/50")}
-      >
-        <entry.icon className="h-4 w-4 shrink-0" />
-        <span className="flex-1">{entry.label}</span>
-        {hidden && hiddenBadge}
-      </Link>
-    );
-  };
-
-  const navGroupEntry = (entry: NavEntry, onNavigate?: () => void) => {
-    const active = isChildActive(entry.path);
+    const active = isEntryActive(entry.path);
     const hidden = isCanvasHiddenFromUsers(entry.path);
     return (
       <Link
@@ -263,7 +250,7 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
           )}
           <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", !open && "-rotate-90 rtl:rotate-90")} />
         </button>
-        {open && section.entries.map((entry) => navGroupEntry(entry, onNavigate))}
+        {open && section.entries.map((entry) => renderNavEntry(entry, onNavigate))}
       </div>
     );
   };
@@ -273,7 +260,7 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
     <div className="flex flex-col gap-1">
       {navSections.flatMap((section) =>
         section.kind === "links"
-          ? section.entries.map((entry) => navLink(entry, onNavigate))
+          ? section.entries.map((entry) => renderNavEntry(entry, onNavigate))
           : [navGroup(section, onNavigate)],
       )}
     </div>
