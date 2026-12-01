@@ -67,6 +67,21 @@ export function isTerminalContainerFailure(error: unknown): boolean {
 }
 
 /**
+ * Meta's sanitized processing reason from a confirmed terminal failure, or
+ * null when the error is not one. The reason keeps its ERROR/EXPIRED marker
+ * (or the non-retryable API-error shape the wait folded in), so a failure can
+ * be reported as Meta said it instead of a guess about the cause.
+ */
+export function terminalContainerFailureReason(error: unknown): string | null {
+  if (!isTerminalContainerFailure(error) || !(error instanceof Error)) return null;
+  const failurePrefix = containerFailureMessage("instagram", "").slice(0, -"()".length);
+  const reason = error.message.slice(failurePrefix.length);
+  // The wait folds the reason into "(reason)": the wrapping parens belong to
+  // the shape, the reason may itself carry parens and stays as it is.
+  return reason.startsWith("(") && reason.endsWith(")") ? reason.slice(1, -1) : reason;
+}
+
+/**
  * A deadline of 0 is the resumed run's: it has a fresh worker of its own, so it checks the
  * container exactly once, with the full timeout and no sleep, and leaves the rest to the
  * next scheduled check.

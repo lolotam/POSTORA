@@ -467,23 +467,21 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
 });
 
 
-Deno.test("a deferred Reel whose container Meta refused fails with the retry-without-cover message", async () => {
+Deno.test("a deferred Reel's terminal failure keeps Meta's reason, with the cover hint only when a cover was carried", async (test) => {
   const previousFetch = globalThis.fetch;
   const containers: Record<string, unknown>[] = [];
-  let createCalls = 0;
+  let statusAnswer: Record<string, unknown> = { status_code: "ERROR", status: "The cover image could not be fetched" };
 
   globalThis.fetch = async (input, init) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
     if (url.hostname === "graph.facebook.com") {
       if (url.pathname.endsWith("/media") && request.method === "POST") {
-        createCalls += 1;
         containers.push(await request.json() as Record<string, unknown>);
         return Response.json({ id: `container-${containers.length}` });
       }
       if (url.searchParams.get("fields")?.includes("status_code")) {
-        // The deferred container was refused while Meta processed it.
-        return Response.json({ status_code: "ERROR", status: "The cover image could not be fetched" });
+        return Response.json(statusAnswer);
       }
       throw new Error(`Unexpected Graph call ${request.method} ${url.pathname}`);
     }
@@ -493,47 +491,79 @@ Deno.test("a deferred Reel whose container Meta refused fails with the retry-wit
   try {
     const { postToInstagram } = await loadProcessPost();
 
-    let threw: unknown = null;
-    try {
-      await postToInstagram(
-        instagramAccount() as never,
-        reelPost({
-          instagram_post_type: ["reel"],
-          instagram_cover_url: COVER,
-          selected_account_ids: [ACCOUNT],
-        }) as never,
-        [REEL_VIDEO],
-        REEL_MEDIA_FILES as never,
-        serviceClient(),
-        {
-          resume: {
-            platformPostId: "row-1",
-            deferral: {
-              kind: "ig_reel",
-              container_id: "container-1",
-              attempts: 1,
-              first_deferred_at: new Date(Date.now() - 60_000).toISOString(),
-              give_up_at: new Date(Date.now() + 30 * 60_000).toISOString(),
-              next_check_at: new Date(Date.now()).toISOString(),
-              // The follow-ups are already owned by an earlier run: this run only settles the reel.
-              followups_started_at: new Date(Date.now() - 30_000).toISOString(),
-            },
-            unrecordedStory: null,
-          },
-          deadlineMs: Number.POSITIVE_INFINITY,
-        } as never,
-      );
-    } catch (error) {
-      threw = error;
-    }
+    const deferredTiming = {
+      resume: {
+        platformPostId: "row-1",
+        deferral: {
+          kind: "ig_reel",
+          container_id: "container-1",
+          attempts: 1,
+          first_deferred_at: new Date(Date.now() - 60_000).toISOString(),
+          give_up_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+          next_check_at: new Date(Date.now()).toISOString(),
+          // The follow-ups are already owned by an earlier run: this run only settles the reel.
+          followups_started_at: new Date(Date.now() - 30_000).toISOString(),
+        },
+        unrecordedStory: null,
+      },
+      deadlineMs: Number.POSITIVE_INFINITY,
+    };
 
-    assert(threw instanceof Error, "A cover refusal after deferral fails the post");
-    assertEquals(
-      (threw as Error).message,
-      "انستجرام رفض صورة الغلاف — أعد المحاولة بدون غلاف",
-      "The failure tells the creator to retry without a cover",
-    );
-    assertEquals(createCalls, 0, "No coverless container is created on a resumed run");
+    const reelOutcome = async (metadata: Record<string, unknown>): Promise<unknown> => {
+      let threw: unknown = null;
+      try {
+        await postToInstagram(
+          instagramAccount() as never,
+          reelPost({ instagram_post_type: ["reel"], selected_account_ids: [ACCOUNT], ...metadata }) as never,
+          [REEL_VIDEO],
+          REEL_MEDIA_FILES as never,
+          serviceClient(),
+          deferredTiming as never,
+        );
+      } catch (error) {
+        threw = error;
+      }
+      return threw;
+    };
+
+    await test.step("an ERROR keeps Meta's sanitized reason and hints at the cover only when one was carried", async () => {
+      containers.length = 0;
+      statusAnswer = { status_code: "ERROR", status: "The cover image could not be fetched" };
+      const threw = await reelOutcome({ instagram_cover_url: COVER }) as Error;
+      assert(threw instanceof Error, "A terminal failure after deferral fails the post");
+      assertEquals(
+        threw.message,
+        "انستجرام رفض الـ Reel بعد المعالجة (ERROR: The cover image could not be fetched). لو المنشور فيه صورة غلاف، أعد المحاولة بدون غلاف",
+        "The reason is kept and the cover is only a hint",
+      );
+      assertEquals(containers.length, 0, "No coverless container is created on a resumed run");
+    });
+
+    await test.step("an EXPIRED container keeps its marker", async () => {
+      containers.length = 0;
+      statusAnswer = { status_code: "EXPIRED" };
+      const threw = await reelOutcome({ instagram_cover_url: COVER }) as Error;
+      assert(threw instanceof Error, "An expired deferred container fails the post");
+      assertEquals(
+        threw.message,
+        "انستجرام رفض الـ Reel بعد المعالجة (EXPIRED). لو المنشور فيه صورة غلاف، أعد المحاولة بدون غلاف",
+        "The EXPIRED marker is kept",
+      );
+      assertEquals(containers.length, 0);
+    });
+
+    await test.step("a terminal failure without a cover is reported as Meta said it", async () => {
+      containers.length = 0;
+      statusAnswer = { status_code: "ERROR", status: "The video could not be processed" };
+      const threw = await reelOutcome({}) as Error;
+      assert(threw instanceof Error, "A terminal failure after deferral fails the post");
+      assertEquals(
+        threw.message,
+        "Instagram could not process the media (ERROR: The video could not be processed)",
+        "Without a cover the failure is not reattributed",
+      );
+      assertEquals(containers.length, 0);
+    });
   } finally {
     globalThis.fetch = previousFetch;
   }

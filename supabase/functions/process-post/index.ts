@@ -151,7 +151,7 @@ import { resolveYouTubeVideoTitle } from "../_shared/youtubeVideoTitle.ts";
 import { resolveYoutubeThumbnail } from "./youtubeThumbnailIntake.ts";
 import { prepareTikTokReviewPublish, recordReviewPublishId, requiredReviewSubmissionId } from "./tiktokReview.ts";
 import { firstPublicPostId } from "../_shared/tiktokPublishOutcome.ts";
-import { CHECK_ONCE_DEADLINE, classifyContainerStatus, CONTAINER_STATUS_FIELDS, type ContainerState, containerFailureMessage, isTerminalContainerFailure, pollContainer } from "../_shared/metaContainerStatus.ts";
+import { CHECK_ONCE_DEADLINE, classifyContainerStatus, CONTAINER_STATUS_FIELDS, type ContainerState, containerFailureMessage, isTerminalContainerFailure, pollContainer, terminalContainerFailureReason } from "../_shared/metaContainerStatus.ts";
 import {
   abandonReason,
   accountTiming,
@@ -5730,14 +5730,18 @@ async function approvedReelCoverUrl(supabase: SupabaseClient, metadata: unknown)
 }
 
 /**
- * The failure a deferred Reel is settled with when Meta refuses its cover.
+ * The failure a deferred Reel is settled with when its container ends
+ * terminally while the post carried a cover.
  *
- * Per owner decision a resumed run never replaces the container: the post
- * fails with this message so the creator knows the Reel can be retried
- * without a cover, instead of the cover silently disappearing or the raw
- * Meta error reaching the row.
+ * Per owner decision a resumed run never replaces the container. The message
+ * keeps Meta's sanitized processing reason (an ERROR/EXPIRED marker with its
+ * detail) and only hints at the cover, because a terminal status does not
+ * prove the cover was the cause — without the hint, the post would read as a
+ * cover problem even when the video itself was refused.
  */
-const RESUMED_REEL_COVER_REFUSAL_MESSAGE = "انستجرام رفض صورة الغلاف — أعد المحاولة بدون غلاف";
+function resumedReelTerminalFailureMessage(reason: string): string {
+  return `انستجرام رفض الـ Reel بعد المعالجة (${reason}). لو المنشور فيه صورة غلاف، أعد المحاولة بدون غلاف`;
+}
 
 /**
  * The container Meta refused, with the reason this post can drop removed.
@@ -6472,10 +6476,12 @@ export async function postToInstagram(
         deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
       }, 60, 2000, observeReply);
     } catch (waitError) {
-      // On a resumed run a confirmed cover refusal is terminal: the post fails
-      // with the retry-without-cover message instead of a second container.
-      if (timing.resume && reelsBody.cover_url && isTerminalContainerFailure(waitError)) {
-        throw new Error(RESUMED_REEL_COVER_REFUSAL_MESSAGE);
+      // On a resumed run a confirmed terminal container failure is settled
+      // failed here. Meta's sanitized reason is kept, and the cover hint is
+      // added only when a cover was carried: the status itself does not prove
+      // the cover was the cause.
+      if (timing.resume && isTerminalContainerFailure(waitError) && reelsBody.cover_url) {
+        throw new Error(resumedReelTerminalFailureMessage(terminalContainerFailureReason(waitError) ?? "ERROR"));
       }
       // Meta can refuse the container while it processes it, and the cover is a
       // usual reason. The container was never published, so one coverless
@@ -7430,11 +7436,11 @@ export async function postToInstagramBusinessLogin(
             deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
           }, 30, 2000, observeReply);
         } catch (waitError) {
-          // On a resumed run a confirmed cover refusal is terminal: the row is
-          // settled failed with the retry-without-cover message instead of a
-          // second container.
-          if (timing.resume && reelsBody.cover_url && isTerminalContainerFailure(waitError)) {
-            throw new Error(RESUMED_REEL_COVER_REFUSAL_MESSAGE);
+          // On a resumed run a confirmed terminal container failure is settled
+          // failed here, with Meta's reason kept and the cover hint only when
+          // a cover was carried.
+          if (timing.resume && isTerminalContainerFailure(waitError) && reelsBody.cover_url) {
+            throw new Error(resumedReelTerminalFailureMessage(terminalContainerFailureReason(waitError) ?? "ERROR"));
           }
           // Meta can refuse the container while it processes it, and the cover is
           // a usual reason. The container was never published, so one coverless
