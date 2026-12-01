@@ -9,9 +9,18 @@ Line numbers were read on `origin/main` at `5d8abb6d`. They drift; the function 
 
 ## 0. Summary
 
+> **Decision of 2026-12-01, after this plan was reviewed (PR #551): the latch was NOT built.**
+> The owner chose **option 2, alert only**, for Decision 1. An expired Facebook User grant on a
+> protected account is **reported** to the admin and never latches `needs_reauth`. There is **no
+> `latch_expired_grant` key** in the rollout setting, and no latch path in the code. Wherever the
+> sections below describe the latch or the `latch_expired_grant` flag, they describe a design that
+> was considered and rejected — the shipped behaviour is the "with the flag off" behaviour, plus a
+> standalone admin alert that does not wait for the overall health percentage. Section 4.1 (the
+> latch) is dead text.
+
 A protected Facebook Page or Page-linked Instagram account is refreshed by the Page reconciliation. On success that writer stores a NULL `token_expires_at`. The scheduled sweep selects only accounts with a non-null expiry, so the account is never selected again, and protected Meta accounts are also left out of the health population. An expired Facebook User grant ends a refresh as a silent deferral.
 
-The plan adds a second, small selection to the existing sweep: protected accounts with an unknown expiry are reconciled on a fixed interval measured from their last successful reconciliation. It brings those accounts into the health population with their own definition of "healthy", and it turns an expired User grant into the existing committed-failure path, which latches `needs_reauth` and sends the normal alert. Everything is behind one setting that is off by default and has a report-only mode.
+The plan adds a second, small selection to the existing sweep: protected accounts with an unknown expiry are reconciled on a fixed interval measured from their last successful reconciliation, and it brings those accounts into the health population with their own definition of "healthy". An expired User grant is reported, never latched. Everything is behind one setting that is off by default and has a report-only mode.
 
 Two findings need an owner decision before the plan is accepted. They do not block writing or reviewing it.
 
@@ -30,13 +39,13 @@ The options:
 2. **Alert only.** The expired grant is reported to the admin and shown as a warning, the account is not latched, and publishing and its status stay as they are. The Page token is then no longer re-derivable, which is the state every protected account is in today after its grant expires.
 3. **Renew the User grant** on the schedule, as a separate follow-up. The database already has a writer that rotates the shared User secret; no service code calls it for renewal. This removes the cycle instead of reporting it. It is a larger change and is not in this plan.
 
-The plan ships option 1 behind its own flag, `latch_expired_grant`, default `false`. With the flag off the behaviour is option 2. The owner chooses after seeing the expiry distribution of section 8.1. Option 3 gets an issue either way (section 9).
+The plan proposed option 1 behind its own flag, `latch_expired_grant`, default `false`. The owner chose option 2, and the flag was not built: the setting carries no latch key at all, and the expired grant is reported to the admin on its own alert. Option 3 gets an issue either way (section 9).
 
 ### Decision 2: a reconnect must be able to reach the protected branch
 
 A needs-reconnect state is only useful if reconnecting fixes it. Today it does not for most users: under a global `legacy` mode, OAuth `authorize` takes the protected branch only for a user on the pilot list (`facebook-oauth/protectedPageConnect.ts:153-157, 196-201`). A non-pilot user who owns a protected account reconnects on the legacy branch, which does not renew the protected User grant, and the account latches again on the next sweep.
 
-The plan therefore changes the gate: a user who already owns a protected Meta authority starts `authorize` on the protected branch (section 4). **`latch_expired_grant` must stay `false` until that change is deployed and verified.** The owner confirms that this gate change is wanted; the alternative is to add each affected user to the pilot list by hand.
+The plan therefore changes the gate: a user who already owns a protected Meta authority starts `authorize` on the protected branch (section 4). The owner confirms that this gate change is wanted; the alternative is to add each affected user to the pilot list by hand. The gate is live as soon as the function deploys — it is NOT behind the rollout setting — so it is verified on its own right after the merge.
 
 ## 1. How it works today
 
@@ -250,7 +259,7 @@ GRANT EXECUTE ON FUNCTION public.record_meta_protected_refresh_outcome(uuid, uui
 
 INSERT INTO public.app_settings (key, value, description) VALUES
   ('protected_page_refresh_cadence',
-   '{"version":1,"mode":"off","interval_days":7,"max_per_run":1,"latch_expired_grant":false}',
+   '{"version":1,"mode":"off","interval_days":7,"max_per_run":1}',
    'Scheduled reconciliation of protected Page-linked Meta accounts with an unknown token expiry. mode: off | report | on')
 ON CONFLICT (key) DO NOTHING;
 
@@ -272,12 +281,12 @@ Notes on it:
 |---|---|
 | `supabase/migrations/<timestamp>_meta_protected_refresh_cadence.sql` (new) | Section 6. |
 | `supabase/tests/meta_protected_refresh_cadence.sql` (new), registered in `scripts/db-harness.sh` | RLS: anon and authenticated cannot read or call. The RPC refuses a non-service caller, a foreign owner, a non-Meta account, an unknown outcome and a malformed reason. `refreshed` sets `last_success_at`; any other outcome keeps it. Deleting the account removes the row. |
-| `supabase/tests/meta_page_token_reconciliation.sql` | Add: an account whose bound grant expiry has passed can still be captured with `begin_meta_account_refresh`, and `record_meta_refresh_failure` with `local_no_refresh_material` on that capture latches `needs_reauth`, counts once and advances the fence once. This is the proof section 4.1 needs. |
+| `supabase/tests/meta_page_token_reconciliation.sql` | (Was planned for section 4.1, the latch; the latch was not built, so no change was needed here.) |
 | `supabase/functions/refresh-tokens/protectedRefreshCadence.ts` (new) | Pure: settings parser, candidate filter, due ordering, per-run cap, health classification. No Supabase or `fetch` import. |
 | `supabase/functions/refresh-tokens/protectedRefreshCadence.test.ts` (new) | Settings: absent, `off`, `report`, `on`, each invalid shape reads as `off`. Candidates: protected with NULL expiry is one; protected with a known expiry, legacy with NULL expiry, `needs_reauth`, inactive and a non-Meta platform are not. Due: no row, old success, recent success, exactly at the interval. Order and cap. Health: each row of the table in section 3. |
 | `supabase/functions/refresh-tokens/index.ts` | Read the setting once. Append capped cadence accounts after the expiry-driven list. Record every protected Page outcome through the RPC. Replace the wholesale health exclusion with the classification. Add the `cadence` object to the response. |
 | `supabase/functions/refresh-tokens/refreshTokensHandlers.test.ts` | Mode `off`: the selection and the response are byte-for-byte today's. Mode `report`: due accounts are listed, no capture is begun, the old health population drives the alert. Mode `on`: one cadence account is started after the expiry-driven ones; a second waits; a spent budget starts none. The bootstrap switch and an in-flight Story job skip the account. A force request never runs the cadence. |
-| `supabase/functions/refresh-tokens/protectedPageReconciliation.ts` | With `latch_expired_grant`, an expired User grant commits `local_no_refresh_material` at both admission points; without it, the deferral is unchanged. |
+| `supabase/functions/refresh-tokens/protectedPageReconciliation.ts` | Unchanged. An expired User grant stays a deferral with reason `page_user_grant_expired` at both admission points; the owner decision removed the latch, so no `local_no_refresh_material` commit exists. |
 | `supabase/functions/refresh-tokens/protectedPageReconciliation.test.ts` | Flag off: deferral, no failure write, no alert. Flag on: one failure write with that category, `needs_reauth` in the outcome, one alert when the marker is written, none when it is not. Capture expiry still defers in both. |
 | `supabase/functions/facebook-oauth/protectedPageConnect.ts` and its tests | `authorize` under global `legacy` takes the protected branch for a user who owns a protected authority; a user who owns none and is not a pilot still takes the legacy branch; every non-`authorize` action is unchanged; a failed authority read falls back to the legacy branch and logs, it does not open the protected branch. |
 | `supabase/functions/send-token-failure-alert/` | Accept and render the two optional counts, if it does not already ignore unknown fields. |
@@ -306,14 +315,15 @@ The counts go on the owner card with decisions 1 and 2.
 | Stage | Setting | What happens | Verified by |
 |---|---|---|---|
 | 0 | Migration applied; setting `off` | Nothing changes | The SQL suite on the harness; the table exists and is empty; a scheduled run's response is unchanged |
-| 1 | Merge. Setting still `off` | New code deployed and inert | Deployed hashes match the merge commit (`docs/runbooks/deploy-edge-function.md`); one scheduled run with an unchanged result |
-| 2 | `mode: "report"` | Cadence and health are computed and reported; no capture, no latch, the old health population still drives the alert | The `cadence` object lists the due accounts and the would-latch count; both agree with the queries of 8.1 |
-| 3 | `mode: "on"`, `latch_expired_grant: false` | Scheduled reconciliations run, one per run. An expired grant is reported, not latched | For each reconciled account: a `refreshed` row with a fresh `last_success_at`, `needs_reauth` false, the fence advanced once. Backlog falls run by run. A post still publishes on a reconciled account |
-| 4 | Gate change verified, then `latch_expired_grant: true`, only if the owner chose option 1 | An expired grant latches and alerts | One owner-controlled account with an expired grant: it shows needs-reconnect, one alert arrives, and reconnecting it from `/profiles` takes the protected branch and clears the state |
+| 1 | Merge. Setting still `off` | The sweep and the health block deploy inert. The OAuth gate is NOT inert: it is live for every user who already owns a protected authority | Deployed hashes match the merge commit (`docs/runbooks/deploy-edge-function.md`); one scheduled run with an unchanged result; the post-merge gate check of the runbook |
+| 2 | `mode: "report"` | Cadence and health are computed and reported; no capture, no latch, the old health population still drives the alert | The `cadence` object lists the due accounts; it agrees with the queries of 8.1 |
+| 3 | `mode: "on"` | Scheduled reconciliations run, one batch per run. An expired grant is reported, not latched | For each reconciled account: a `refreshed` row with a fresh `last_success_at`, `needs_reauth` false, the fence advanced once. Backlog falls run by run. A post still publishes on a reconciled account |
+
+There is no stage 4. The latch was never built (owner decision of 2026-12-01), so there is no flag to switch and no stage after `on`.
 
 Each settings change is a production write under its own approval, made with a guarded update against the value read just before. Stage 2 lasts at least one full day of scheduled runs. Turning it off is one settings write to `mode: "off"`; the table can stay.
 
-The backfill's fleet is unblocked when stage 3 has run for one full interval without an unexpected latch or failure, which is the evidence that reconciled accounts are being refreshed and watched.
+The backfill's fleet is unblocked when stage 3 has run for one full interval without an unexpected failure, which is the evidence that reconciled accounts are being refreshed and watched.
 
 ### 8.3 Negative checks
 
