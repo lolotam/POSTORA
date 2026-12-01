@@ -160,6 +160,7 @@ SUITES=(
   instagram_capabilities.sql
   analytics_legacy_bootstrap.sql
   analytics_legacy_bootstrap_races.sql
+  instagram_capability_bootstrap_revert.sql
   analytics_direct_identity_recovery.sql
   analytics_direct_identity_races.sql
   facebook_user_credential_bindings.sql
