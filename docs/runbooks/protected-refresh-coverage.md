@@ -6,13 +6,14 @@ Runbook for the protected Page reconciliation cadence (issue #547, plan
 run: the migration has not been applied to production and no Edge Function has
 been redeployed.
 
-> **The OAuth gate is live at merge.** It is NOT behind the rollout setting.
-> As soon as the functions deploy, a user who already owns a protected Meta
-> authority starts `authorize` on the protected branch — across
-> `facebook-oauth`, `instagram-business-oauth` and `instagram-oauth` — whatever
-> `protected_page_refresh_cadence` says. The sweep and the health block are the
-> parts that stay inert at `mode: "off"`. Verify the gate right after the merge
-> ("The post-merge gate check" below), before anything else in this runbook.
+> **The OAuth gate is live at Stage 1, not at the migration.** It is NOT
+> behind the rollout setting: as soon as the three functions deploy
+> (`facebook-oauth`, `instagram-business-oauth`, `instagram-oauth`), a user who
+> already owns a protected Meta authority starts `authorize` on the protected
+> branch, whatever `protected_page_refresh_cadence` says. The sweep and the
+> health block are the parts that stay inert at `mode: "off"`. Verify the gate
+> right after the deploy ("The post-merge gate check" below), before anything
+> else in this runbook.
 
 ## What this changes and what it does not
 
@@ -49,9 +50,9 @@ One setting drives everything: `protected_page_refresh_cadence` in
 
 | Stage | Setting | What happens |
 |---|---|---|
-| 0 | migration applied, `mode: "off"` | Nothing changes in the sweep or the health block. The table is empty, the response is unchanged, no capture is begun. **The OAuth gate is already live** — see the warning above. |
-| 1 | merged and deployed, still `mode: "off"` | The sweep and the health block are deployed and inert. The gate is live; its check belongs to this stage, not a later one. |
-| 2 | `mode: "report"` | The cadence and the health classification are computed and reported. No capture is begun, nothing is latched, the old health population still drives the health alert. |
+| 0 | migration applied, `mode: "off"` | Nothing changes anywhere: the old handlers are still deployed, so the OAuth gate too runs exactly as before. The table is empty, the response is unchanged, no capture is begun. |
+| 1 | merged and deployed, still `mode: "off"` | The sweep and the health block deploy inert. **The OAuth gate goes live here** — the moment the functions deploy. Run the post-merge gate check in this stage, not a later one. |
+| 2 | `mode: "report"` | The cadence and the health classification are computed and reported. No capture is begun, nothing is latched, the old health population still drives the health alert. The standalone grant alert may leave (see "The health alert"). |
 | 3 | `mode: "on"` | Due accounts are reconciled, one batch per run. The protected accounts join the health population. |
 
 The setting document is parsed strictly. An unknown key, a wrong type, an
@@ -104,29 +105,76 @@ A document without a stamp keeps the unconditional pass for its no-row
 accounts (the migration's default shape). A stamp that is not a parseable
 timestamp makes the whole document read as `off`.
 
-Turning it off is the same write with `"mode":"off"`. The table can stay: it is
-bookkeeping, and a stale row only makes an account due sooner.
+### Turning it off (rollback)
+
+Roll back by comparing against the document that is ACTUALLY there, then
+verify that exactly one row moved. The predicate differs per stage — an `on`
+document carries the `activated_at` stamp, and matching only a mode-free
+document after activation updates zero rows and leaves reconciliation
+running.
+
+Read the current document first:
+
+```sql
+SELECT value FROM public.app_settings WHERE key = 'protected_page_refresh_cadence';
+```
+
+Then write the off document guarded by exactly that value, one statement per
+stage:
+
+```sql
+-- Roll back from report (the document has no stamp):
+UPDATE public.app_settings
+   SET value = '{"version":1,"mode":"off","interval_days":7,"max_per_run":1}'::jsonb,
+       updated_at = clock_timestamp()
+ WHERE key = 'protected_page_refresh_cadence'
+   AND value = '{"version":1,"mode":"report","interval_days":7,"max_per_run":1}'::jsonb;
+
+-- Roll back from on (match the stored stamp literally, copied from the read):
+UPDATE public.app_settings
+   SET value = '{"version":1,"mode":"off","interval_days":7,"max_per_run":1}'::jsonb,
+       updated_at = clock_timestamp()
+ WHERE key = 'protected_page_refresh_cadence'
+   AND value = '{"version":1,"mode":"on","interval_days":7,"max_per_run":1,"activated_at":"<the stored stamp>"}'::jsonb;
+```
+
+Either statement must report `UPDATE 1`. If it reports `UPDATE 0`, the
+predicate did not match the stored document — re-read the value and correct
+the statement before walking away. The table can stay: it is bookkeeping, and
+a stale row only makes an account due sooner.
 
 ## The post-merge gate check
 
-Run this as soon as the functions are deployed, before any settings write. The
-gate is not behind the setting, so it needs its own evidence that it works and
-that it does not widen access.
+Run this as soon as the three functions are deployed, before any settings
+write. The gate is not behind the setting, so it needs its own evidence that
+it works and that it does not widen access. The gate reads TWO authority
+tables, so the positive check must cover both kinds of owner: a Facebook
+Page linkage (`facebook_user_credential_bindings`) and a direct Instagram
+credential (`instagram_account_credentials`).
 
-1. **A user who owns a protected account starts `authorize` on the protected
-   branch.** Take one test owner that the read-only queries above show holding
-   a `facebook_user_credential_bindings` row. Start a Facebook connect as that
-   user and confirm in the function logs that the flow took the protected
-   branch (the protected authorize path, no legacy `facebook_login` attempt).
-2. **A user who owns nothing keeps the legacy branch.** Repeat with an owner
-   that holds no row in either authority table. The legacy connect must behave
-   exactly as before.
-3. **An unreadable authority refuses instead of downgrading.** If the authority
-   read fails (`PROTECTED_AUTHORITY_UNAVAILABLE` in the logs), the connect is
-   refused with a retryable error — it is never silently sent to the legacy
-   writer, which would not renew the protected User grant. Reconnect after the
-   read recovers.
-4. **The refusal is per-request and temporary.** Nothing is stored, nothing is
+1. **A user who owns a Facebook Page linkage starts `authorize` on the
+   protected branch.** Take one test owner that the read-only queries above
+   show holding a `facebook_user_credential_bindings` row and who is NOT on
+   the protected pilot list. Start a Facebook connect as that user and confirm
+   in the function logs that the flow took the protected branch (the protected
+   authorize path, no legacy `facebook_login` attempt).
+2. **A user whose only authority is a direct Instagram credential starts on
+   the protected branch too.** Pick an owner whose rows live only in
+   `instagram_account_credentials`, not on the pilot list, and drive BOTH the
+   `instagram-oauth` and `instagram-business-oauth` entry points if the
+   account kinds allow; at minimum one Instagram connect per entry point in
+   use.
+3. **A user who owns nothing keeps the legacy branch.** Repeat with an owner
+   that holds no row in either authority table, on every entry point you
+   exercised above. The legacy connect must behave exactly as before.
+4. **An unreadable authority refuses instead of downgrading.** If the
+   authority read fails (`PROTECTED_AUTHORITY_UNAVAILABLE` in the logs), the
+   connect is refused with a retryable error — it is never silently sent to
+   the legacy writer, which would not renew the protected User grant.
+   Reconnect after the read recovers. The behaviour is pinned by
+   `protectedPageConnect.test.ts` for all three flows ("a failed authority
+   read refuses the authorize instead of downgrading it").
+5. **The refusal is per-request and temporary.** Nothing is stored, nothing is
    latched: the next request reads the authority again.
 
 ## Before anything is applied (read-only)
@@ -231,23 +279,34 @@ The fragment carries identifiers and counts only. It never carries a token.
 
 The health alert payload carries three new optional counts:
 
-- `protectedStaleCount`: the protected accounts with an unknown expiry that
-  have **no recent evidence** of a successful reconciliation. A protected
-  account with no cadence row at all stays out of this count only until the
-  switch-on grace is over: once the `activated_at` stamp is more than twice the
-  interval in the past, an account the cadence still has not reconciled is
-  counted as stale.
-- `protectedUnreconciledCount`: the protected accounts the cadence has never
-  reached — no bookkeeping row. It is the queue the grace period measures.
+- `protectedStaleCount`: the cadence-ELIGIBLE protected accounts (unknown
+  expiry and an owner-matched Page binding) with **no recent evidence** of a
+  successful reconciliation. A protected account with no cadence row at all
+  stays out of this count only until its grace is over: the grace is anchored
+  on the LATER of the `activated_at` stamp and the moment the account became
+  Page-linked, and twice the interval past that anchor an account the cadence
+  still has not reconciled is counted as stale. An account outside the cadence
+  population (a direct Instagram login or a known-expiry account) is never
+  counted.
+- `protectedUnreconciledCount`: the cadence-eligible protected accounts the
+  cadence has never reached — no bookkeeping row. It is the queue the grace
+  measures.
 - `grantExpiringCount`: the protected accounts whose bound Facebook User grant
   expires within 14 days, **or that has already expired**. A grant is
   reported; it is never latched. Only the owner can renew it, by reconnecting.
 
-**The expired-grant alert is its own alert.** It is sent whenever the count is
-above zero, on its own 24-hour cooldown, independent of the overall health
-percentage: with the latch removed, this count is the only signal an owner has
-that a reconnect is needed. It lists the affected accounts, their owners and
-the grant expiry, and carries no token.
+**The expired-grant alert is its own alert.** While the rollout is `report` or
+`on`, it is sent whenever the count is above zero, independent of the overall
+health percentage and independent of the health email's delivery: with the
+latch removed, this count is the only signal an owner has that a reconnect is
+needed. While the rollout is `off`, it stays silent. It lists the affected
+accounts, their owners and the grant expiry, and carries no token.
+
+Its 24-hour cooldown is PERSISTED in `app_settings`
+(`protected_grant_alert_last_sent_at`), written only after a confirmed
+delivery, so a cold start or a different worker honours it. If the cooldown
+write itself fails, the next sweep may re-send; treat a duplicate email as a
+delivery retry, not a new alert.
 
 ### The log lines
 
@@ -257,14 +316,16 @@ the grant expiry, and carries no token.
 | `protected_cadence_settings_unavailable` | The setting could not be read. It read as `off`. |
 | `protected_cadence_selection` | The per-run selection: mode, due count, population count. |
 | `protected_cadence_account_read_failed` | The protected population could not be read. No cadence account is selected. |
-| `protected_cadence_binding_read_failed` | The Page-linkage read failed. The population is treated as empty: no cadence account is selected, and the grant counts read 0. |
-| `protected_cadence_row_read_failed` | The cadence rows could not be read. The health block re-reads them after the sweep; an incomplete read is an unknown answer, never an empty one. |
-| `protected_cadence_grant_read_failed` | The bound grant expiry could not be read. `grantExpiringCount` is 0 for that run. |
+| `protected_cadence_binding_read_failed` | The Page-linkage read failed or came back incomplete. The population is an unknown answer: no cadence account is selected, and the protected health data is marked unavailable for that run. |
+| `protected_cadence_row_read_failed` | The cadence rows could not be read or came back incomplete. The selection starts nothing, and the health block skips the protected classification instead of judging from missing rows. |
+| `protected_cadence_grant_read_failed` | The bound grant expiry could not be read or came back incomplete. No grant alert leaves on partial data. |
+| `protected_cadence_population_incomplete` | A population read behind the selection was incomplete. The run starts no cadence account. |
+| `protected_health_data_unavailable` | The health block's protected reads were incomplete. The protected accounts stay out of the classification for that run; no grant alert leaves. |
 | `protected_cadence_story_guard_unreadable` | The Instagram Story job guard could not be read. **No cadence account is started**: the guard protects a live job, and an unknown answer is not a safe one. |
-| `protected_cadence_bootstrap_switch_unreadable` | The legacy analytics bootstrap switch could not be read. **No cadence account is started**: the reconciliation would advance a fence a live bootstrap job reads. |
+| `protected_cadence_bootstrap_switch_unreadable` | The legacy analytics bootstrap switch could not be read or carries no readable true/false. **No cadence account is started**: the reconciliation would advance a fence a live bootstrap job reads. |
 | `protected_cadence_write_failed` | The cadence outcome could not be written. The account only becomes due sooner. |
 | `PROTECTED_AUTHORITY_UNAVAILABLE` | The OAuth gate could not read whether the user owns a protected authority. The authorize is refused with a retryable error instead of falling back to the legacy branch. |
-| `protected_health_report` | The protected population: count, stale, unreconciled, grant expiring. |
+| `protected_health_report` | The protected population: count, stale, unreconciled, grant expiring, data completeness. |
 | `protected-grant-alert` | The standalone expired-grant alert left for the admin. |
 
 ### The negative checks
@@ -275,13 +336,15 @@ After stage 3's first run:
 - A protected account with a **known** expiry is not selected by the cadence,
   so the backfill's revert window is not shortened.
 - A protected direct Instagram account (no Facebook User binding) and an
-  unbound Meta account are not selected: the cadence reconciles Pages.
+  unbound Meta account are not selected and never counted unreconciled: the
+  cadence reconciles Pages.
 - A single-platform sweep (`platforms: ["facebook"]`) never reconciles an
   Instagram account, and the reverse.
 - An admin or manual request does not start the cadence, whatever it asks for;
   only a cron-authenticated sweep does.
 - An expired-grant alert leaves even on a sweep that selected nothing, on its
-  own cooldown.
+  own persisted cooldown — while the rollout is `report` or `on`, and never
+  while it is `off`.
 - A manual or force refresh does not run the cadence and still records its own
   outcome — in `on` mode only. `report` mode records nothing.
 - No log line, response or history row contains a token. Search the functions
@@ -296,9 +359,13 @@ A reconciliation is not free, and this is what it costs per account:
   `credential_generation`, `credential_updated_at` and `generation_reason`. An
   Instagram Story job that is in flight fails its next checkpoint and needs a
   retry, which is why the cadence skips an account with a Story job that can
-  still reach a checkpoint: `queued`, `creating`, `processing`, `publishing`,
-  or an `awaiting_reel` job that is still within its `give_up_at`. A settled
-  `published`, `failed` or `uncertain` job never blocks the account.
+  still reach a checkpoint: `queued`, `creating`, `processing` or `publishing`
+  within its `give_up_at`, and an `awaiting_reel` job whatever its
+  `give_up_at` — the enqueue trigger resets the bound and keeps the captured
+  generation, so an awaiting job is not abandoned past it. A settled
+  `published`, `failed` or `uncertain` job, and a live-phase job past its
+  deadline (its checkpoint RPC refuses every call past `give_up_at`), never
+  block the account.
 - **Facebook (a Page).** The connection version advances once, and the binding
   and the connection fence advance **together in the same transaction**, so the
   Facebook analytics authority still resolves: `meta_analytics_current_authority`
