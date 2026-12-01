@@ -69,10 +69,23 @@ Every page sits two levels deep: workspace, then page. In-page tabs, where they 
 
 Each platform section opens on a new overview page. It holds:
 - the platform's stats;
-- links into the shared pages with that platform pre-selected: inbox `?platform=`, comments `?platform=`, agent setup `?platform=`, and analytics;
+- links into the shared pages with that platform pre-selected, but only to pages that support the platform (see the matrix below);
 - the connection and settings panel, with reconnect, token state, the automation handler and per-platform defaults.
 
 The page reads data the app already loads. It adds no new data source.
+
+A platform page links only to the shared pages that already support that platform. Each link is also behind that page's existing flag. Some pages fall back to another platform when given one they don't support: `UnifiedInboxesPage` falls back to WhatsApp, `UnifiedAgentSetupPage` falls back to WhatsApp, and `CommentManagerPage` falls back to Facebook. A link that isn't in the matrix below would therefore open the wrong platform.
+
+| Platform | Inbox `/messaging?platform=` | Comments `/comments?platform=` | Agent `/automation/agents?platform=` | Analytics |
+|---|---|---|---|---|
+| Facebook | yes | yes | yes | `/analytics/facebook` |
+| Instagram | yes | yes | yes | `/analytics/instagram` |
+| Threads | no; link `/messaging/thread` | no; link `/messaging/thread` | yes | `/analytics/threads` |
+| TikTok | no | no | no | `/analytics/tiktok` |
+| YouTube | no | yes (`youtubeComments` flag) | yes, comments surface only | `/analytics/youtube` |
+| WhatsApp | yes | no | yes | no; WhatsApp reports are inside the sub-app |
+
+Pages that don't support a platform are left off that platform's page. They are not shown disabled.
 
 ## 4. The chosen option
 
