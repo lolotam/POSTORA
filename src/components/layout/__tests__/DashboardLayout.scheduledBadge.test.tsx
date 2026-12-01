@@ -8,6 +8,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { DEFAULT_FLAGS, type FeatureFlags } from "@/hooks/useFeatureFlags";
 import { buildNavTree } from "@/components/layout/navTree";
 import { DashboardLayout } from "@/components/layout/DashboardLayout";
+import { allFlagsEnabled } from "@/components/layout/__tests__/featureFlagFixtures";
 
 const queryMode = vi.hoisted(() => ({ error: false, count: 0 }));
 const viewerState = vi.hoisted(() => ({
@@ -64,14 +65,6 @@ vi.mock("@/components/Logo", () => ({ Logo: () => null }));
 vi.mock("@/integrations/supabase/client", () => ({ supabase: { from: vi.fn() } }));
 
 const WARNING = "Couldn't load the scheduled count";
-
-function allFlagsEnabled(): FeatureFlags {
-  const enabled = { ...DEFAULT_FLAGS };
-  for (const key of Object.keys(DEFAULT_FLAGS) as Array<keyof FeatureFlags>) {
-    enabled[key] = true;
-  }
-  return enabled;
-}
 
 function countBuilder() {
   const builder = {
@@ -234,8 +227,13 @@ describe("sidebar and account tree rendering", () => {
     viewerState.flags = { ...DEFAULT_FLAGS, [flag]: false };
     const { unmount } = renderLayout();
     const navOff = screen.getByRole("navigation", { name: "Main" });
-    if (group === "Automation") {
-      fireEvent.click(within(navOff).getByRole("button", { name: /Automation/ }));
+    if (group) {
+      const groupButton = within(navOff).queryByRole("button", { name: new RegExp(group) });
+      if (groupButton) {
+        fireEvent.click(groupButton);
+      } else {
+        expect(groupButton).not.toBeInTheDocument();
+      }
     }
     expect(within(navOff).queryByRole("link", { name: label })).not.toBeInTheDocument();
     unmount();

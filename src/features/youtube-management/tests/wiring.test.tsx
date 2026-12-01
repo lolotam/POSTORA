@@ -3,13 +3,19 @@ import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { buildNavTree, visibleNav } from "@/components/layout/navTree";
+import { DEFAULT_FLAGS } from "@/hooks/useFeatureFlags";
 import YouTubeManagementPage from "@/pages/youtube/YouTubeManagementPage";
 
 const flags = vi.hoisted(() => ({ youtubeManagement: true }));
 
-vi.mock("@/hooks/useFeatureFlags", () => ({
-  useFeatureFlags: () => ({ flags, isLoading: false }),
-}));
+vi.mock("@/hooks/useFeatureFlags", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useFeatureFlags")>();
+  return {
+    ...actual,
+    useFeatureFlags: () => ({ flags, isLoading: false }),
+  };
+});
 vi.mock("@/hooks/useSocialAccounts", () => ({
   useSocialAccounts: () => ({
     data: [
@@ -59,7 +65,15 @@ describe("YouTube management wiring", () => {
     const routes = readFileSync("src/components/AnimatedRoutes.tsx", "utf8");
     expect(routes).toContain('import("@/pages/youtube/YouTubeManagementPage")');
     expect(routes).toContain('path="/youtube"');
-    const navTree = readFileSync("src/components/layout/navTree.ts", "utf8");
-    expect(navTree).toMatch(/label: t\("sidebar\.youtubeManagement", "YouTube Channel"\)[^\n]*path: "\/youtube"[^\n]*visibleWhen: flagOn\("youtubeManagement"\)/);
+
+    const tree = buildNavTree((_key, fallback) => fallback);
+    const visiblePaths = (youtubeManagement: boolean) =>
+      visibleNav(tree, { ...DEFAULT_FLAGS, youtubeManagement }, { isAdmin: false, flagsLoading: false })
+        .flatMap((ws) => ws.sections)
+        .flatMap((section) => section.entries)
+        .map((entry) => entry.path);
+
+    expect(visiblePaths(false)).not.toContain("/youtube");
+    expect(visiblePaths(true)).toContain("/youtube");
   });
 });

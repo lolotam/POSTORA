@@ -47,8 +47,6 @@ export type NavVisibilityRule = (flags: FeatureFlags, ctx: NavContext) => boolea
 export type NavTranslator = (key: string, fallback: string) => string;
 
 export interface NavEntry {
-  /** The i18n key of the label, in the "nav" namespace. */
-  labelKey: string;
   /** The label in the current language. */
   label: string;
   /** Internal route, or an absolute URL for an external link. */
@@ -64,9 +62,7 @@ export interface NavEntry {
 export interface NavGroup {
   kind: "group";
   id: string;
-  labelKey: string;
   label: string;
-  icon: LucideIcon;
   /** Route prefix that marks the whole group as the current one. */
   basePath: string;
   entries: NavEntry[];
@@ -120,89 +116,81 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           kind: "links",
           id: "dashboard",
           entries: [
-            { labelKey: "sidebar.dashboard", label: t("sidebar.dashboard", "Dashboard"), path: "/dashboard", icon: LayoutDashboard },
+            { label: t("sidebar.dashboard", "Dashboard"), path: "/dashboard", icon: LayoutDashboard },
           ],
         },
         {
           kind: "group",
           id: "publishing",
-          labelKey: "sidebar.publishing",
           label: t("sidebar.publishing", "Publishing"),
-          icon: Send,
           basePath: "/post",
           entries: [
-            { labelKey: "sidebar.createPost", label: t("sidebar.createPost", "Create Post"), path: "/post", icon: Send },
-            { labelKey: "sidebar.history", label: t("sidebar.history", "History"), path: "/history", icon: Clock },
-            { labelKey: "sidebar.scheduled", label: t("sidebar.scheduled", "Scheduled"), path: "/scheduled", icon: CalendarDays },
-            { labelKey: "sidebar.calendar", label: t("sidebar.calendar", "Calendar"), path: "/calendar", icon: CalendarDays },
-            { labelKey: "sidebar.smartSchedule", label: t("sidebar.smartSchedule", "Smart Schedule"), path: "/smart-scheduling", icon: Sparkles, visibleWhen: flagOn("smartScheduling") },
-            { labelKey: "sidebar.canvas", label: t("sidebar.canvas", "Canvas"), path: "/canvas", icon: PenTool, visibleWhen: canvasVisible },
+            { label: t("sidebar.createPost", "Create Post"), path: "/post", icon: Send },
+            { label: t("sidebar.history", "History"), path: "/history", icon: Clock },
+            { label: t("sidebar.scheduled", "Scheduled"), path: "/scheduled", icon: CalendarDays },
+            { label: t("sidebar.calendar", "Calendar"), path: "/calendar", icon: CalendarDays },
+            { label: t("sidebar.smartSchedule", "Smart Schedule"), path: "/smart-scheduling", icon: Sparkles, visibleWhen: flagOn("smartScheduling") },
+            { label: t("sidebar.canvas", "Canvas"), path: "/canvas", icon: PenTool, visibleWhen: canvasVisible },
           ],
         },
         {
           kind: "links",
           id: "accounts",
           entries: [
-            { labelKey: "sidebar.users", label: t("sidebar.users", "Users"), path: "/profiles", icon: Users },
-            { labelKey: "sidebar.youtubeManagement", label: t("sidebar.youtubeManagement", "YouTube Channel"), path: "/youtube", icon: Video, visibleWhen: flagOn("youtubeManagement") },
-            { labelKey: "sidebar.youtubeBenchmark", label: t("sidebar.youtubeBenchmark", "YouTube Benchmark"), path: "/youtube/benchmark", icon: Video, visibleWhen: flagOn("youtubeBenchmark") },
+            { label: t("sidebar.users", "Users"), path: "/profiles", icon: Users },
+            { label: t("sidebar.youtubeManagement", "YouTube Channel"), path: "/youtube", icon: Video, visibleWhen: flagOn("youtubeManagement") },
+            { label: t("sidebar.youtubeBenchmark", "YouTube Benchmark"), path: "/youtube/benchmark", icon: Video, visibleWhen: flagOn("youtubeBenchmark") },
           ],
         },
         {
           kind: "group",
           id: "analytics",
-          labelKey: "sidebar.analytics",
           label: t("sidebar.analytics", "Analytics"),
-          icon: BarChart3,
           basePath: "/analytics/",
           entries: [
-            { labelKey: "sidebar.facebook", label: t("sidebar.facebook", "Facebook"), path: "/analytics/facebook", icon: Facebook, visibleWhen: flagOn("analyticsFacebook") },
-            { labelKey: "sidebar.instagram", label: t("sidebar.instagram", "Instagram"), path: "/analytics/instagram", icon: Camera, visibleWhen: flagOn("analyticsInstagram") },
-            { labelKey: "sidebar.threads", label: t("sidebar.threads", "Threads"), path: "/analytics/threads", icon: AtSign, visibleWhen: flagOn("analyticsThreads") },
-            { labelKey: "sidebar.tiktok", label: t("sidebar.tiktok", "TikTok"), path: "/analytics/tiktok", icon: Video, visibleWhen: flagOn("analyticsTiktok") },
-            { labelKey: "sidebar.youtube", label: t("sidebar.youtube", "YouTube"), path: "/analytics/youtube", icon: Video, visibleWhen: flagOn("analyticsYoutube") },
+            { label: t("sidebar.facebook", "Facebook"), path: "/analytics/facebook", icon: Facebook, visibleWhen: flagOn("analyticsFacebook") },
+            { label: t("sidebar.instagram", "Instagram"), path: "/analytics/instagram", icon: Camera, visibleWhen: flagOn("analyticsInstagram") },
+            { label: t("sidebar.threads", "Threads"), path: "/analytics/threads", icon: AtSign, visibleWhen: flagOn("analyticsThreads") },
+            { label: t("sidebar.tiktok", "TikTok"), path: "/analytics/tiktok", icon: Video, visibleWhen: flagOn("analyticsTiktok") },
+            { label: t("sidebar.youtube", "YouTube"), path: "/analytics/youtube", icon: Video, visibleWhen: flagOn("analyticsYoutube") },
           ],
         },
         {
           kind: "group",
           id: "automation",
-          labelKey: "sidebar.automation",
           label: t("sidebar.automation", "Automation"),
-          icon: Sparkles,
           basePath: "/automation",
           entries: [
-            { labelKey: "sidebar.overview", label: t("sidebar.overview", "Overview"), path: "/automation", icon: Sparkles },
-            { labelKey: "sidebar.agentSetup", label: t("sidebar.agentSetup", "Agent Setup"), path: "/automation/agents", icon: Bot },
+            { label: t("sidebar.overview", "Overview"), path: "/automation", icon: Sparkles },
+            { label: t("sidebar.agentSetup", "Agent Setup"), path: "/automation/agents", icon: Bot },
             // Sits beside Agent Setup deliberately: this is the human half of the same
             // conversation pipeline the AI agent handles. It lived under Ad Manager until
             // 2026-09-08, which put a live support queue next to advertising tools.
-            { labelKey: "sidebar.humanAgent", label: t("sidebar.humanAgent", "Human Agent"), path: "/human-agent", icon: Headphones, visibleWhen: flagOn("humanAgent") },
-            { labelKey: "sidebar.unifiedInboxes", label: t("sidebar.unifiedInboxes", "Unified Inboxes"), path: "/messaging", icon: Inbox, visibleWhen: anyMessagingFlagOn },
-            { labelKey: "sidebar.commentManager", label: t("sidebar.commentManager", "Comment Manager"), path: "/comments", icon: MessageCircle, visibleWhen: flagOn("commentManager") },
-            { labelKey: "sidebar.audienceContacts", label: t("sidebar.audienceContacts", "Audience & Contacts"), path: "/automation/audience", icon: Users, visibleWhen: flagOn("audienceHub") },
-            { labelKey: "sidebar.commentWorkflow", label: t("sidebar.commentWorkflow", "Comment Workflow"), path: "/automation/comment-workflow", icon: Workflow, visibleWhen: flagOn("commentWorkflow") },
+            { label: t("sidebar.humanAgent", "Human Agent"), path: "/human-agent", icon: Headphones, visibleWhen: flagOn("humanAgent") },
+            { label: t("sidebar.unifiedInboxes", "Unified Inboxes"), path: "/messaging", icon: Inbox, visibleWhen: anyMessagingFlagOn },
+            { label: t("sidebar.commentManager", "Comment Manager"), path: "/comments", icon: MessageCircle, visibleWhen: flagOn("commentManager") },
+            { label: t("sidebar.audienceContacts", "Audience & Contacts"), path: "/automation/audience", icon: Users, visibleWhen: flagOn("audienceHub") },
+            { label: t("sidebar.commentWorkflow", "Comment Workflow"), path: "/automation/comment-workflow", icon: Workflow, visibleWhen: flagOn("commentWorkflow") },
           ],
         },
         {
           kind: "group",
           id: "ad",
-          labelKey: "sidebar.adManager",
           label: t("sidebar.adManager", "Ad Manager"),
-          icon: Megaphone,
           basePath: "/ad-",
           entries: [
-            { labelKey: "sidebar.adManager", label: t("sidebar.adManager", "Ad Manager"), path: "/ad-manager", icon: Megaphone, visibleWhen: flagOn("adManager") },
-            { labelKey: "sidebar.adAnalytics", label: t("sidebar.adAnalytics", "Ad Analytics"), path: "/ad-analytics", icon: BarChart3, visibleWhen: flagOn("adAnalytics") },
-            { labelKey: "sidebar.leadsCrm", label: t("sidebar.leadsCrm", "Leads CRM"), path: "/leads-crm", icon: Users, visibleWhen: flagOn("leadsCrm") },
-            { labelKey: "sidebar.whatsappShop", label: t("sidebar.whatsappShop", "WhatsApp Shop"), path: "/whatsapp-shop", icon: ShoppingBag, visibleWhen: flagOn("whatsappShop") },
+            { label: t("sidebar.adManager", "Ad Manager"), path: "/ad-manager", icon: Megaphone, visibleWhen: flagOn("adManager") },
+            { label: t("sidebar.adAnalytics", "Ad Analytics"), path: "/ad-analytics", icon: BarChart3, visibleWhen: flagOn("adAnalytics") },
+            { label: t("sidebar.leadsCrm", "Leads CRM"), path: "/leads-crm", icon: Users, visibleWhen: flagOn("leadsCrm") },
+            { label: t("sidebar.whatsappShop", "WhatsApp Shop"), path: "/whatsapp-shop", icon: ShoppingBag, visibleWhen: flagOn("whatsappShop") },
           ],
         },
         {
           kind: "links",
           id: "resources",
           entries: [
-            { labelKey: "sidebar.docs", label: t("sidebar.docs", "Docs"), path: "https://postora.cloud/docs", icon: BookOpen, external: true },
-            { labelKey: "sidebar.pricing", label: t("sidebar.pricing", "Pricing"), path: "/pricing", icon: BarChart3 },
+            { label: t("sidebar.docs", "Docs"), path: "https://postora.cloud/docs", icon: BookOpen, external: true },
+            { label: t("sidebar.pricing", "Pricing"), path: "/pricing", icon: BarChart3 },
           ],
         },
       ],
@@ -214,14 +202,14 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           kind: "links",
           id: "account-menu",
           entries: [
-            { labelKey: "userMenu.aiCredits", label: t("userMenu.aiCredits", "AI Credits"), path: "/credits", icon: Zap, visibleWhen: nonAdminOnly },
-            { labelKey: "userMenu.postAnalytics", label: t("userMenu.postAnalytics", "Post Analytics"), path: "/analytics", icon: BarChart3 },
-            { labelKey: "userMenu.templates", label: t("userMenu.templates", "Templates"), path: "/templates", icon: FileText },
-            { labelKey: "userMenu.mediaLibrary", label: t("userMenu.mediaLibrary", "Media Library"), path: "/media", icon: FolderOpen },
-            { labelKey: "userMenu.mcpApi", label: t("userMenu.mcpApi", "MCP & API"), path: "/api-keys", icon: Key },
-            { labelKey: "userMenu.health", label: t("userMenu.health", "Health"), path: "/connection-health", icon: Activity },
-            { labelKey: "userMenu.systemLogs", label: t("userMenu.systemLogs", "System Logs"), path: "/admin/logs", icon: BookOpen, visibleWhen: adminOnly },
-            { labelKey: "userMenu.contactUs", label: t("userMenu.contactUs", "Contact Us"), path: "/contact", icon: Mail },
+            { label: t("userMenu.aiCredits", "AI Credits"), path: "/credits", icon: Zap, visibleWhen: nonAdminOnly },
+            { label: t("userMenu.postAnalytics", "Post Analytics"), path: "/analytics", icon: BarChart3 },
+            { label: t("userMenu.templates", "Templates"), path: "/templates", icon: FileText },
+            { label: t("userMenu.mediaLibrary", "Media Library"), path: "/media", icon: FolderOpen },
+            { label: t("userMenu.mcpApi", "MCP & API"), path: "/api-keys", icon: Key },
+            { label: t("userMenu.health", "Health"), path: "/connection-health", icon: Activity },
+            { label: t("userMenu.systemLogs", "System Logs"), path: "/admin/logs", icon: BookOpen, visibleWhen: adminOnly },
+            { label: t("userMenu.contactUs", "Contact Us"), path: "/contact", icon: Mail },
           ],
         },
       ],

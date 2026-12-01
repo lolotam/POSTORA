@@ -7,6 +7,7 @@ import {
   type NavTranslator,
   type NavWorkspace,
 } from "@/components/layout/navTree";
+import { allFlagsEnabled } from "@/components/layout/__tests__/featureFlagFixtures";
 
 const nonAdmin: NavContext = { isAdmin: false, flagsLoading: false };
 const admin: NavContext = { isAdmin: true, flagsLoading: false };
@@ -14,14 +15,6 @@ const admin: NavContext = { isAdmin: true, flagsLoading: false };
 const english: NavTranslator = (_key, fallback) => fallback;
 const keyEcho: NavTranslator = (key) => key;
 const navTree = buildNavTree(english);
-
-function allFlagsEnabled(): FeatureFlags {
-  const enabled = { ...DEFAULT_FLAGS };
-  for (const key of Object.keys(DEFAULT_FLAGS) as Array<keyof FeatureFlags>) {
-    enabled[key] = true;
-  }
-  return enabled;
-}
 
 function workspace(tree: NavWorkspace[], id: string): NavWorkspace {
   const match = tree.find((entry) => entry.id === id);
@@ -41,7 +34,7 @@ function sectionIdsOf(ws: NavWorkspace): string[] {
 }
 
 describe("the navigation tree", () => {
-  it("gives every entry in the tree a unique route and matching label key", () => {
+  it("gives every entry in the tree a unique route and translates every label", () => {
     const keyedTree = buildNavTree(keyEcho);
     const paths = pathsOf(navTree);
     const repeated = paths.filter((path, index) => paths.indexOf(path) !== index);
@@ -52,10 +45,10 @@ describe("the navigation tree", () => {
     for (const ws of keyedTree) {
       for (const section of ws.sections) {
         if (section.kind === "group") {
-          expect(section.label).toBe(section.labelKey);
+          expect(section.label).toMatch(/^(sidebar|userMenu)\./);
         }
         for (const entry of section.entries) {
-          expect(entry.label).toBe(entry.labelKey);
+          expect(entry.label).toMatch(/^(sidebar|userMenu)\./);
         }
       }
     }
