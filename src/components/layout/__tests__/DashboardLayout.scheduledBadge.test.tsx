@@ -281,20 +281,38 @@ describe("sidebar and account tree rendering", () => {
     expect(within(nav).getByRole("link", { name: "Docs" })).toHaveAttribute("target", "_blank");
   });
 
+  it("shows optional groups when a child flag is on and hides them when all child flags are off", () => {
+    viewerState.flags = { ...DEFAULT_FLAGS, analyticsFacebook: true, adManager: true };
+    const { unmount } = renderLayout();
+    const navWithOptionalGroups = screen.getByRole("navigation", { name: "Main" });
+    expect(within(navWithOptionalGroups).getByRole("button", { name: /Analytics/ })).toBeInTheDocument();
+    expect(within(navWithOptionalGroups).getByRole("button", { name: /Ad Manager/ })).toBeInTheDocument();
+    expect(within(navWithOptionalGroups).getByRole("button", { name: /Automation/ })).toBeInTheDocument();
+    unmount();
+
+    viewerState.flags = { ...DEFAULT_FLAGS };
+    renderLayout();
+    const navWithoutOptionalGroups = screen.getByRole("navigation", { name: "Main" });
+    expect(within(navWithoutOptionalGroups).queryByRole("button", { name: /Analytics/ })).not.toBeInTheDocument();
+    expect(within(navWithoutOptionalGroups).queryByRole("button", { name: /Ad Manager/ })).not.toBeInTheDocument();
+    expect(within(navWithoutOptionalGroups).getByRole("button", { name: /Automation/ })).toBeInTheDocument();
+  });
+
   it.each<{
     flag: keyof FeatureFlags;
     label: string;
     path: string;
     group?: string;
+    siblingFlag?: keyof FeatureFlags;
   }>([
     { flag: "smartScheduling", label: "Smart Schedule", path: "/smart-scheduling" },
     { flag: "youtubeManagement", label: "YouTube Channel", path: "/youtube" },
     { flag: "youtubeBenchmark", label: "YouTube Benchmark", path: "/youtube/benchmark" },
-    { flag: "analyticsFacebook", label: "Facebook", path: "/analytics/facebook", group: "Analytics" },
-    { flag: "analyticsInstagram", label: "Instagram", path: "/analytics/instagram", group: "Analytics" },
-    { flag: "analyticsThreads", label: "Threads", path: "/analytics/threads", group: "Analytics" },
-    { flag: "analyticsTiktok", label: "TikTok", path: "/analytics/tiktok", group: "Analytics" },
-    { flag: "analyticsYoutube", label: "YouTube", path: "/analytics/youtube", group: "Analytics" },
+    { flag: "analyticsFacebook", label: "Facebook", path: "/analytics/facebook", group: "Analytics", siblingFlag: "analyticsInstagram" },
+    { flag: "analyticsInstagram", label: "Instagram", path: "/analytics/instagram", group: "Analytics", siblingFlag: "analyticsFacebook" },
+    { flag: "analyticsThreads", label: "Threads", path: "/analytics/threads", group: "Analytics", siblingFlag: "analyticsFacebook" },
+    { flag: "analyticsTiktok", label: "TikTok", path: "/analytics/tiktok", group: "Analytics", siblingFlag: "analyticsFacebook" },
+    { flag: "analyticsYoutube", label: "YouTube", path: "/analytics/youtube", group: "Analytics", siblingFlag: "analyticsFacebook" },
     { flag: "humanAgent", label: "Human Agent", path: "/human-agent", group: "Automation" },
     { flag: "msgWhatsapp", label: "Unified Inboxes", path: "/messaging", group: "Automation" },
     { flag: "msgFacebook", label: "Unified Inboxes", path: "/messaging", group: "Automation" },
@@ -303,26 +321,25 @@ describe("sidebar and account tree rendering", () => {
     { flag: "commentManager", label: "Comment Manager", path: "/comments", group: "Automation" },
     { flag: "audienceHub", label: "Audience & Contacts", path: "/automation/audience", group: "Automation" },
     { flag: "commentWorkflow", label: "Comment Workflow", path: "/automation/comment-workflow", group: "Automation" },
-    { flag: "adManager", label: "Ad Manager", path: "/ad-manager", group: "Ad Manager" },
-    { flag: "adAnalytics", label: "Ad Analytics", path: "/ad-analytics", group: "Ad Manager" },
-    { flag: "leadsCrm", label: "Leads CRM", path: "/leads-crm", group: "Ad Manager" },
-    { flag: "whatsappShop", label: "WhatsApp Shop", path: "/whatsapp-shop", group: "Ad Manager" },
-  ])("shows $label ($path) only when $flag is on", ({ flag, label, path, group }) => {
-    viewerState.flags = { ...DEFAULT_FLAGS, [flag]: false };
+    { flag: "adManager", label: "Ad Manager", path: "/ad-manager", group: "Ad Manager", siblingFlag: "adAnalytics" },
+    { flag: "adAnalytics", label: "Ad Analytics", path: "/ad-analytics", group: "Ad Manager", siblingFlag: "adManager" },
+    { flag: "leadsCrm", label: "Leads CRM", path: "/leads-crm", group: "Ad Manager", siblingFlag: "adManager" },
+    { flag: "whatsappShop", label: "WhatsApp Shop", path: "/whatsapp-shop", group: "Ad Manager", siblingFlag: "adManager" },
+  ])("shows $label ($path) only when $flag is on", ({ flag, label, path, group, siblingFlag }) => {
+    const baseFlags = siblingFlag ? { ...DEFAULT_FLAGS, [siblingFlag]: true } : DEFAULT_FLAGS;
+    viewerState.flags = { ...baseFlags, [flag]: false };
     const { unmount } = renderLayout();
     const navOff = screen.getByRole("navigation", { name: "Main" });
     if (group) {
-      const groupButton = within(navOff).queryByRole("button", { name: new RegExp(group) });
-      if (groupButton) {
-        fireEvent.click(groupButton);
-      } else {
-        expect(groupButton).not.toBeInTheDocument();
-      }
+      fireEvent.click(within(navOff).getByRole("button", { name: new RegExp(group) }));
     }
     expect(within(navOff).queryByRole("link", { name: label })).not.toBeInTheDocument();
+    if (group === "Automation") {
+      expect(within(navOff).getByRole("link", { name: "Overview" })).toHaveAttribute("href", "/automation");
+    }
     unmount();
 
-    viewerState.flags = { ...DEFAULT_FLAGS, [flag]: true };
+    viewerState.flags = { ...baseFlags, [flag]: true };
     renderLayout();
     const navOn = screen.getByRole("navigation", { name: "Main" });
     if (group) {

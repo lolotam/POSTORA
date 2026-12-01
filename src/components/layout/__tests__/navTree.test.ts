@@ -54,6 +54,28 @@ describe("the navigation tree", () => {
     }
   });
 
+  it("carries a non-empty labelKey on every entry and group matching its t() call", () => {
+    const fallbacks = new Map<string, string>();
+    const mapTranslator: NavTranslator = (key, fallback) => {
+      fallbacks.set(key, fallback);
+      return `${key} => ${fallback}`;
+    };
+    const mappedTree = buildNavTree(mapTranslator);
+
+    for (const ws of mappedTree) {
+      for (const section of ws.sections) {
+        if (section.kind === "group") {
+          expect(section.labelKey.trim().length).toBeGreaterThan(0);
+          expect(section.label).toBe(mapTranslator(section.labelKey, fallbacks.get(section.labelKey)!));
+        }
+        for (const entry of section.entries) {
+          expect(entry.labelKey.trim().length).toBeGreaterThan(0);
+          expect(entry.label).toBe(mapTranslator(entry.labelKey, fallbacks.get(entry.labelKey)!));
+        }
+      }
+    }
+  });
+
   it("keeps the main sidebar sections in today's order", () => {
     const visible = visibleNav(navTree, DEFAULT_FLAGS, nonAdmin);
 
