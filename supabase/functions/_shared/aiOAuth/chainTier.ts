@@ -4,7 +4,7 @@ import { oauthProviderForCode } from "./clients.ts";
 import { AiOAuthError } from "./errors.ts";
 import { defaultCredentialDeps, getFreshOAuthCredential, type CredentialDeps } from "./credentials.ts";
 import { isAiProviderOAuthEnabled } from "./flag.ts";
-import { fallbackOAuthModels } from "./models.ts";
+import { fallbackOAuthModels, readSyncedOAuthModels } from "./models.ts";
 import { callPiOAuth, defaultPiCallDeps, preflightPiRequest, raceSignal, type PiCallDeps } from "./piCall.ts";
 import { needsToolTransport, type OAuthContinuation } from "./toolTranscript.ts";
 import { readAiTextFlags } from "./textFlags.ts";
@@ -160,7 +160,23 @@ export async function callOAuthTier(
   // Cap/schema/history checks require no credentials or refresh.
   const preflight = preflightPiRequest(oauthProvider, requestBody, true, injected?.requireTools);
   if (preflight) return { error: UNSUPPORTED_CODES[preflight] ?? "oauth_request_unsupported" };
-  const pi = injected?.pi ?? defaultPiCallDeps();
+  let pi = injected?.pi;
+  if (!pi) {
+    const basePi = defaultPiCallDeps();
+    if (basePi.getModel(oauthProvider, tier.model)) {
+      pi = basePi;
+    } else if (admin) {
+      try {
+        const synced = await raceSignal(readSyncedOAuthModels(admin, oauthProvider, signal), signal);
+        if (synced.models.some((m) => m.id === tier.model)) {
+          pi = defaultPiCallDeps({ allowedModels: { [oauthProvider]: synced.models } });
+        }
+      } catch {
+        return { error: "oauth_configuration_read_failed" };
+      }
+    }
+    pi ??= basePi;
+  }
   if (!pi.getModel(oauthProvider, tier.model)) return { error: "oauth_model_unsupported" };
   let toolsEnabled = false;
   if (needsToolTransport(requestBody) || injected?.requireTools) {

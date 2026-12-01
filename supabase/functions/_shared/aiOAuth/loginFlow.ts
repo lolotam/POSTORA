@@ -100,6 +100,7 @@ export async function startLogin(
   if (!isPkceOAuthProvider(provider)) {
     throw new AiOAuthError("oauth_unsupported_provider", `${provider} does not use browser PKCE login`);
   }
+  await deleteExpiredStateRows(deps);
   const client: OAuthClient = OAUTH_CLIENTS[provider];
   const { verifier, challenge } = await generatePkce();
   const state = client.createState(verifier);
@@ -199,6 +200,17 @@ function parseStoredDeviceState(raw: unknown, provider: OAuthProviderId): Device
   }
 }
 
+async function deleteExpiredStateRows(deps: LoginDeps): Promise<void> {
+  try {
+    await deps.admin
+      .from("oauth_states")
+      .delete()
+      .lte("expires_at", new Date(deps.now()).toISOString());
+  } catch {
+    // Best-effort opportunistic cleanup; never block an active login.
+  }
+}
+
 async function deleteDeviceStateRow(deps: LoginDeps, attemptId: string, userId: string): Promise<void> {
   await deps.admin
     .from("oauth_states")
@@ -226,12 +238,15 @@ export async function startDeviceLogin(
   if (!isDeviceAuthProvider(provider)) {
     throw new AiOAuthError("oauth_unsupported_provider", `${provider} does not use device-code login`);
   }
+  await deleteExpiredStateRows(deps);
   const started = await startDeviceAuthorization(provider, deps.fetch, deps.now());
   const attemptId = crypto.randomUUID();
+  const casVersion = crypto.randomUUID();
   const { error } = await deps.admin.from("oauth_states").insert({
     state: attemptId,
     provider_code: provider,
-    code_verifier: started.attempt.codeVerifier ?? "device",
+    // Store an opaque non-secret CAS version here so polling never passes secret JSON in query filters.
+    code_verifier: casVersion,
     redirect_uri: started.verificationUri,
     scope_kind: "platform",
     user_id: userId,
@@ -277,32 +292,36 @@ export async function pollDeviceLogin(
   if (!read.data) {
     throw new AiOAuthError("invalid_state", "device login session is unknown or already completed");
   }
-  const row = read.data as { return_to: unknown; expires_at: string };
+  const row = read.data as { code_verifier: string; return_to: unknown; expires_at: string };
   const now = deps.now();
   if (new Date(row.expires_at).getTime() <= now) {
     await deleteDeviceStateRow(deps, attemptId, userId);
+    await deleteExpiredStateRows(deps);
     return { status: "expired", message: "Device login expired. Start sign-in again." };
   }
+  await deleteExpiredStateRows(deps);
 
   const attempt = parseStoredDeviceState(row.return_to, provider);
   if (now < attempt.nextPollAt) {
     throw new AiOAuthError("poll_too_fast", `Wait ${Math.ceil((attempt.nextPollAt - now) / 1000)}s before polling again.`);
   }
 
-  // Advance `nextPollAt` with compare-and-set before touching upstream so parallel
-  // browser tabs cannot fire duplicate upstream polls against one session.
+  // Advance `nextPollAt` with compare-and-set on the non-secret `code_verifier`
+  // nonce before touching upstream so parallel tabs cannot duplicate polls and
+  // secrets never appear in PostgREST query strings.
   const leasedState: DeviceAttemptState = {
     ...attempt,
     nextPollAt: now + attempt.intervalSec * 1000,
   };
+  const nextCasVersion = crypto.randomUUID();
   const cas = await deps.admin
     .from("oauth_states")
-    .update({ return_to: JSON.stringify(leasedState) })
+    .update({ return_to: JSON.stringify(leasedState), code_verifier: nextCasVersion })
     .eq("state", attemptId)
     .eq("provider_code", provider)
     .eq("scope_kind", "platform")
     .eq("user_id", userId)
-    .eq("return_to", row.return_to)
+    .eq("code_verifier", row.code_verifier)
     .select("state")
     .maybeSingle();
   if (cas.error || !cas.data) {
@@ -321,22 +340,15 @@ export async function pollDeviceLogin(
     };
     await deps.admin
       .from("oauth_states")
-      .update({ return_to: JSON.stringify(slowed) })
+      .update({ return_to: JSON.stringify(slowed), code_verifier: crypto.randomUUID() })
       .eq("state", attemptId)
-      .eq("user_id", userId);
+      .eq("user_id", userId)
+      .eq("code_verifier", nextCasVersion);
     return { status: "slow_down", intervalSec: outcome.intervalSec };
   }
-  if (outcome.status === "finalize_retry") {
-    const retryState: DeviceAttemptState = {
-      ...leasedState,
-      finalizedZaiOAuth: outcome.finalizedZaiOAuth,
-    };
-    await deps.admin
-      .from("oauth_states")
-      .update({ return_to: JSON.stringify(retryState) })
-      .eq("state", attemptId)
-      .eq("user_id", userId);
-    return { status: "pending", intervalSec: attempt.intervalSec };
+  if (outcome.status === "mint_failed") {
+    await deleteDeviceStateRow(deps, attemptId, userId);
+    throw new AiOAuthError("exchange_failed", outcome.message);
   }
   if (outcome.status === "expired" || outcome.status === "denied") {
     await deleteDeviceStateRow(deps, attemptId, userId);

@@ -15,10 +15,17 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
   const inserts: Array<Record<string, unknown>> = [];
   const consumed: Array<Record<string, unknown>> = [];
   const rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const queryFilters: Array<{ op: string; filters: Array<{ op: string; column: string; value: unknown }> }> = [];
   const rows = stateRows;
 
-  function matches(row: Record<string, unknown>, filters: Array<[string, unknown]>) {
-    return filters.every(([c, v]) => row[c] === v);
+  type Filter = { op: "eq" | "gt" | "lte"; column: string; value: unknown };
+
+  function matches(row: Record<string, unknown>, filters: Filter[]) {
+    return filters.every((f) => {
+      if (f.op === "eq") return row[f.column] === f.value;
+      if (f.op === "gt") return String(row[f.column] ?? "") > String(f.value);
+      return String(row[f.column] ?? "") <= String(f.value);
+    });
   }
 
   const admin = {
@@ -31,13 +38,14 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
           return { error: null };
         },
         select(_cols: string) {
-          const filters: Array<[string, unknown]> = [];
+          const filters: Filter[] = [];
           const builder = {
             eq(column: string, value: unknown) {
-              filters.push([column, value]);
+              filters.push({ op: "eq", column, value });
               return builder;
             },
             maybeSingle: async () => {
+              queryFilters.push({ op: "select", filters: [...filters] });
               const found = rows.find((r) => matches(r, filters)) ?? null;
               return { data: found ? { ...found } : null, error: null };
             },
@@ -45,8 +53,9 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
           return builder;
         },
         update(patch: Record<string, unknown>) {
-          const filters: Array<[string, unknown]> = [];
+          const filters: Filter[] = [];
           const apply = () => {
+            queryFilters.push({ op: "update", filters: [...filters] });
             const index = rows.findIndex((r) => matches(r, filters));
             if (index < 0) return null;
             rows[index] = { ...rows[index], ...patch };
@@ -54,7 +63,7 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
           };
           const builder = {
             eq(column: string, value: unknown) {
-              filters.push([column, value]);
+              filters.push({ op: "eq", column, value });
               return builder;
             },
             select(_cols: string) {
@@ -70,28 +79,42 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
           return builder;
         },
         delete() {
-          const filters: Array<[string, unknown]> = [];
-          const remove = () => {
+          const filters: Filter[] = [];
+          const removeOne = () => {
+            queryFilters.push({ op: "delete", filters: [...filters] });
             const index = rows.findIndex((r) => matches(r, filters));
             const row = index < 0 ? null : rows.splice(index, 1)[0];
             if (row) consumed.push(row);
             return row;
           };
+          const removeAll = () => {
+            queryFilters.push({ op: "delete", filters: [...filters] });
+            for (let i = rows.length - 1; i >= 0; i--) {
+              if (matches(rows[i], filters)) {
+                consumed.push(rows.splice(i, 1)[0]);
+              }
+            }
+          };
           const builder = {
             eq(column: string, value: unknown) {
-              filters.push([column, value]);
+              filters.push({ op: "eq", column, value });
               return builder;
             },
-            gt() {
+            gt(column: string, value: unknown) {
+              filters.push({ op: "gt", column, value });
+              return builder;
+            },
+            lte(column: string, value: unknown) {
+              filters.push({ op: "lte", column, value });
               return builder;
             },
             select(_cols: string) {
               return {
-                maybeSingle: async () => ({ data: remove(), error: null }),
+                maybeSingle: async () => ({ data: removeOne(), error: null }),
               };
             },
             then(resolve: (value: { error: null }) => void) {
-              remove();
+              removeAll();
               resolve({ error: null });
             },
           };
@@ -104,7 +127,7 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
       return { error: null };
     },
   };
-  return { admin, inserts, consumed, rpcCalls, rows };
+  return { admin, inserts, consumed, rpcCalls, rows, queryFilters };
 }
 
 function neverFetch(): typeof fetch {
@@ -221,8 +244,16 @@ Deno.test("finishLogin rejects unknown or expired state without calling fetch", 
 
 Deno.test("finishLogin anthropic posts JSON body and saves credentials through rpc", async () => {
   const storedState = "platform-state-1";
+  const nowMs = 1_700_000_000_000;
   const { admin, consumed, rpcCalls } = fakeAdmin([
-    { state: storedState, provider_code: "anthropic", scope_kind: "platform", user_id: "user-1", code_verifier: "verifier-1" },
+    {
+      state: storedState,
+      provider_code: "anthropic",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "verifier-1",
+      expires_at: new Date(nowMs + 60_000).toISOString(),
+    },
   ]);
   const fetchCalls: Array<{ url: string; init: RequestInit }> = [];
   const deps: LoginDeps = {
@@ -263,8 +294,16 @@ Deno.test("finishLogin anthropic posts JSON body and saves credentials through r
 
 Deno.test("finishLogin openai-codex posts form body and stores accountId from JWT claim", async () => {
   const storedState = "codex-state-1";
+  const nowMs = 1_700_000_000_000;
   const { admin, rpcCalls } = fakeAdmin([
-    { state: storedState, provider_code: "openai-codex", scope_kind: "platform", user_id: "user-1", code_verifier: "verifier-2" },
+    {
+      state: storedState,
+      provider_code: "openai-codex",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "verifier-2",
+      expires_at: new Date(nowMs + 60_000).toISOString(),
+    },
   ]);
   const access = jwtWithPayload({
     email: "dev@example.com",
@@ -305,8 +344,16 @@ Deno.test("finishLogin openai-codex posts form body and stores accountId from JW
 
 Deno.test("finishLogin reports a timed-out exchange as exchange_failed and saves nothing", async () => {
   const storedState = "timeout-state-1";
+  const nowMs = 1_700_000_000_000;
   const { admin, rpcCalls } = fakeAdmin([
-    { state: storedState, provider_code: "anthropic", scope_kind: "platform", user_id: "user-1", code_verifier: "verifier-3" },
+    {
+      state: storedState,
+      provider_code: "anthropic",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "verifier-3",
+      expires_at: new Date(nowMs + 60_000).toISOString(),
+    },
   ]);
   const deps: LoginDeps = {
     admin: admin as never,
@@ -496,11 +543,9 @@ Deno.test("MiniMax device flow verifies state, converts ms interval, and stores 
   assertEquals(saved?.args.p_provider_code, "minimax");
 });
 
-Deno.test("Z.ai browser flow caches zai OAuth token across project-token retries and saves location", async () => {
+Deno.test("Z.ai browser flow does not persist zai OAuth token in oauth_states on mint failure and requires restart", async () => {
   let clock = 1_700_000_000_000;
-  const { admin, rpcCalls } = fakeAdmin();
-  let pollCalls = 0;
-  let tokenFailOnce = true;
+  const { admin, rows, rpcCalls } = fakeAdmin();
 
   const deps: LoginDeps = {
     admin: admin as never,
@@ -519,46 +564,16 @@ Deno.test("Z.ai browser flow caches zai OAuth token across project-token retries
         });
       }
       if (url.includes("/oauth/cli/poll/")) {
-        pollCalls++;
         return Response.json({
           data: {
             status: "ready",
-            zai: { access_token: "z-oauth-refresh-1" },
+            zai: { access_token: "z-oauth-secret-never-in-db" },
             user: { email: "z@example.com", user_id: "u_z" },
           },
         });
       }
       if (url.endsWith("/api/auth/z/login")) {
-        if (tokenFailOnce) {
-          tokenFailOnce = false;
-          return new Response("busy", { status: 503 });
-        }
-        return Response.json({ data: { access_token: "z-business-1" } });
-      }
-      if (url.endsWith("/getCustomerInfo")) {
-        return Response.json({
-          data: {
-            organizations: [{
-              organizationId: "org_1",
-              organizationName: "默认机构",
-              projects: [{ projectId: "proj_1", projectName: "默认项目" }],
-            }],
-          },
-        });
-      }
-      if (url.endsWith("/api_keys")) {
-        return Response.json({ data: [{ name: "postora-coding-plan", apiKey: "ak_1" }] });
-      }
-      if (url.endsWith("/access_tokens")) {
-        return Response.json({
-          data: {
-            enable: true,
-            tokenType: "Bearer",
-            accessToken: "z-project-access-1",
-            expiresAt: Math.floor((clock + 3_600_000) / 1000),
-            expiresIn: 3600,
-          },
-        });
+        return new Response("busy", { status: 503 });
       }
       throw new Error(`unexpected ${url}`);
     },
@@ -568,22 +583,71 @@ Deno.test("Z.ai browser flow caches zai OAuth token across project-token retries
   assertEquals(started.userCode, null);
 
   clock += 2_000;
-  // First poll sees ready, caches finalizedZaiOAuth when /login returns 503.
-  assertEquals(await pollDeviceLogin(deps, "zai-coding", started.attemptId, "user-1"), {
-    status: "pending",
-    intervalSec: 2,
-  });
+  const failed = await assertRejects(
+    () => pollDeviceLogin(deps, "zai-coding", started.attemptId, "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(failed.code, "exchange_failed");
+  assertEquals(rows.length, 0, "failed Z.ai mint must delete session row rather than caching oauthToken");
+  assertEquals(JSON.stringify(rows).includes("z-oauth-secret-never-in-db"), false);
+  assertEquals(rpcCalls.length, 0);
 
   clock += 2_000;
-  // Second poll skips /poll/ and completes project token exchange cleanly.
-  const connected = await pollDeviceLogin(deps, "zai-coding", started.attemptId, "user-1");
-  assertEquals(connected, { status: "connected", accountLabel: "z@example.com" });
-  assertEquals(pollCalls, 1);
-  const saved = rpcCalls.find((c) => c.name === "save_ai_oauth_credentials");
-  assertEquals(saved?.args.p_provider_code, "zai");
-  assertEquals((saved?.args.p_credentials as { location?: unknown }).location, {
-    organizationId: "org_1",
-    projectId: "proj_1",
-    apiKeyId: "ak_1",
-  });
+  const restart = await assertRejects(
+    () => pollDeviceLogin(deps, "zai-coding", started.attemptId, "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(restart.code, "invalid_state");
+});
+
+Deno.test("device poll CAS never puts return_to or provider secrets in PostgREST query filters", async () => {
+  let clock = 1_700_000_000_000;
+  const { admin, rows, queryFilters } = fakeAdmin();
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => clock,
+    fetch: async (input, init) => {
+      const url = String(input);
+      const form = new URLSearchParams(String(init?.body));
+      if (url.endsWith("/oauth2/device/code")) {
+        return Response.json({
+          state: form.get("state"),
+          user_code: "MM-SEC",
+          verification_uri: "https://account.minimax.io/login",
+          expired_in: clock + 600_000,
+          interval: 2000,
+        });
+      }
+      return Response.json({ status: "pending" });
+    },
+  };
+
+  const started = await startDeviceLogin(deps, "minimax-code", "user-1");
+  const stored = rows[0];
+  const parsed = JSON.parse(String(stored.return_to)) as { codeVerifier: string };
+  assert(parsed.codeVerifier.length > 10);
+  assert(stored.code_verifier !== parsed.codeVerifier, "code_verifier column must hold only the CAS nonce");
+
+  clock += 2_000;
+  const res = await pollDeviceLogin(deps, "minimax-code", started.attemptId, "user-1");
+  assertEquals(res, { status: "pending", intervalSec: 2 });
+
+  const filterColumns = queryFilters.flatMap((q) => q.filters.map((f) => f.column));
+  assertEquals(filterColumns.includes("return_to"), false);
+  assertEquals(JSON.stringify(queryFilters).includes(parsed.codeVerifier), false);
+});
+
+Deno.test("startLogin, startDeviceLogin, and pollDeviceLogin clean up expired oauth_states rows", async () => {
+  const nowMs = 1_700_000_000_000;
+  const expiredIso = new Date(nowMs - 1_000).toISOString();
+  const activeIso = new Date(nowMs + 60_000).toISOString();
+  const { admin, rows } = fakeAdmin([
+    { state: "expired-1", provider_code: "anthropic", scope_kind: "platform", user_id: "u1", code_verifier: "v1", expires_at: expiredIso },
+    { state: "active-1", provider_code: "anthropic", scope_kind: "platform", user_id: "u1", code_verifier: "v2", expires_at: activeIso },
+  ]);
+  const deps: LoginDeps = { admin: admin as never, fetch: neverFetch(), now: () => nowMs };
+
+  await startLogin(deps, "anthropic", "user-1");
+  assertEquals(rows.some((r) => r.state === "expired-1"), false);
+  assertEquals(rows.some((r) => r.state === "active-1"), true);
 });

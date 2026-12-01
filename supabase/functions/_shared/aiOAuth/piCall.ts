@@ -235,16 +235,44 @@ export interface PiCallDeps {
   ) => Promise<PiAssistant>;
 }
 
-export function defaultPiCallDeps(): PiCallDeps {
+export type AllowedOAuthModelEntry = string | { id: string; contextWindow?: number | null };
+
+export interface DefaultPiCallOptions {
+  /**
+   * Model ids (from synced `ai_models` oauth rows or a live `/models` fetch)
+   * permitted to synthesize a provider template when absent from pi-ai's
+   * bundled snapshot.
+   */
+  allowedModels?: Partial<Record<OAuthProviderId, ReadonlyArray<AllowedOAuthModelEntry>>>;
+}
+
+function findAllowedModel(
+  allowed: ReadonlyArray<AllowedOAuthModelEntry> | undefined,
+  modelId: string,
+): { contextWindow?: number | null } | null {
+  if (!allowed) return null;
+  for (const entry of allowed) {
+    if (typeof entry === "string") {
+      if (entry === modelId) return {};
+    } else if (entry.id === modelId) {
+      return { contextWindow: entry.contextWindow };
+    }
+  }
+  return null;
+}
+
+export function defaultPiCallDeps(options?: DefaultPiCallOptions): PiCallDeps {
   return {
     getModel: (provider, modelId) => {
       try {
         const direct = getModel(provider as never, modelId as never);
         if (direct) return direct;
       } catch {
-        // Fall through to OAuth template resolution for newly listed live models.
+        // Fall through to allowed OAuth live/synced models.
       }
-      return isOAuthProviderId(provider) ? resolveOAuthModelTemplate(provider, modelId) : undefined;
+      if (!isOAuthProviderId(provider)) return undefined;
+      const allowed = findAllowedModel(options?.allowedModels?.[provider], modelId);
+      return allowed ? resolveOAuthModelTemplate(provider, modelId, allowed) : undefined;
     },
     complete: async (model, context, options) => {
       const m = model as { provider?: string; id?: string };

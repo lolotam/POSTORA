@@ -3,6 +3,7 @@ import {
   CODEX_CLIENT_VERSION,
   fallbackOAuthModels,
   listLiveOAuthModels,
+  listOAuthModelsWithStatus,
   MINIMAX_FALLBACK_MODELS,
   resolveOAuthModelTemplate,
   ZAI_FALLBACK_MODELS,
@@ -110,17 +111,153 @@ Deno.test("live listing failure redacts token and does not throw", async () => {
   assert(!res.error?.includes(token));
 });
 
-Deno.test("resolveOAuthModelTemplate builds valid templates for unseen live models across all providers", () => {
+Deno.test("resolveOAuthModelTemplate builds clean provider defaults without copying list[0] caps", () => {
   const codex = resolveOAuthModelTemplate("openai-codex", "gpt-5.4-codex-live");
   assertEquals(codex.id, "gpt-5.4-codex-live");
   assertEquals(codex.api, "openai-codex-responses");
 
-  const claude = resolveOAuthModelTemplate("anthropic", "claude-future-9");
+  const claude = resolveOAuthModelTemplate("anthropic", "claude-future-9", { contextWindow: 300_000 });
   assertEquals(claude.id, "claude-future-9");
   assertEquals(claude.api, "anthropic-messages");
+  assertEquals(claude.maxTokens, 16_384);
+  assertEquals(claude.contextWindow, 300_000);
+  assertEquals(claude.reasoning, false);
+
+  const openrouter = resolveOAuthModelTemplate("openrouter", "custom/unseen-model");
+  assertEquals(openrouter.maxTokens, 16_384);
+  assertEquals(openrouter.input, ["text", "image"]);
 
   const kimi = resolveOAuthModelTemplate("kimi-coding", "kimi-for-coding");
   assertEquals(kimi.baseUrl, "https://api.kimi.ai/coding/v1");
 
   assertEquals(fallbackOAuthModels("zai-coding").length, ZAI_FALLBACK_MODELS.length);
+});
+
+function fakeCatalogAdmin(initial: {
+  providerId?: string;
+  models?: Array<{ model_id: string; name?: string; context_limit?: number | null; is_active?: boolean; auth_method?: string }>;
+  syncedAt?: string | null;
+} = {}) {
+  const providerId = initial.providerId ?? "prov-1";
+  const syncedModels = [...(initial.models ?? [])];
+  let syncedAt = initial.syncedAt ?? null;
+  let syncWrites = 0;
+
+  function queryChain<T>(resolveValue: () => T) {
+    const chain = {
+      eq: () => chain,
+      like: () => chain,
+      abortSignal: () => chain,
+      maybeSingle: async () => resolveValue(),
+      then: (resolve: (v: T) => void) => resolve(resolveValue()),
+    };
+    return chain;
+  }
+
+  const admin = {
+    from(table: string) {
+      if (table === "ai_providers") {
+        return {
+          select: () => queryChain(() => ({ data: { id: providerId, provider_code: "minimax", api_key_env_var: "MINIMAX_API_KEY" }, error: null })),
+        };
+      }
+      if (table === "ai_models") {
+        return {
+          select: () => queryChain(() => ({ data: [...syncedModels], error: null })),
+          upsert: (rows: Array<{ model_id: string; name?: string; is_active?: boolean }>) => {
+            syncWrites++;
+            for (const row of rows) {
+              const idx = syncedModels.findIndex((m) => m.model_id === row.model_id);
+              if (idx >= 0) syncedModels[idx] = { ...syncedModels[idx], ...row };
+              else syncedModels.push(row);
+            }
+            return Promise.resolve({ error: null });
+          },
+        };
+      }
+      if (table === "system_settings") {
+        return {
+          select: (cols: string) =>
+            queryChain(() =>
+              cols.includes("key")
+                ? { data: syncedAt ? [{ key: "model_catalog_synced_at_zai_oauth", value: { at: syncedAt } }] : [], error: null }
+                : { data: syncedAt ? { value: { at: syncedAt } } : null, error: null },
+            ),
+          upsert: (row: { value?: { at?: string } }) => {
+            if (row?.value?.at) syncedAt = row.value.at;
+            return Promise.resolve({ error: null });
+          },
+        };
+      }
+      throw new Error(`unexpected table ${table}`);
+    },
+  };
+
+  return { admin, getSyncWrites: () => syncWrites };
+}
+
+Deno.test("listOAuthModelsWithStatus returns cached/fallback when disconnected without refreshing tokens or writing catalogue", async () => {
+  const { admin, getSyncWrites } = fakeCatalogAdmin({
+    models: [{ model_id: "glm-4.7-live" }],
+    syncedAt: "2026-11-01T00:00:00.000Z",
+  });
+  let tokenCalls = 0;
+  let fetchCalls = 0;
+  const snap = await listOAuthModelsWithStatus(
+    {
+      admin: admin as never,
+      getAccessToken: async () => {
+        tokenCalls++;
+        return "tok";
+      },
+      fetchImpl: async () => {
+        fetchCalls++;
+        return Response.json({});
+      },
+    },
+    "zai-coding",
+    false,
+    true,
+  );
+  assertEquals(snap.models, ["glm-4.7-live"]);
+  assertEquals(tokenCalls, 0);
+  assertEquals(fetchCalls, 0);
+  assertEquals(getSyncWrites(), 0);
+});
+
+Deno.test("listOAuthModelsWithStatus never overwrites existing synced catalogue when MiniMax/Z.ai falls back", async () => {
+  const { admin, getSyncWrites } = fakeCatalogAdmin({
+    models: [{ model_id: "MiniMax-Live-Real" }],
+    syncedAt: "2026-11-01T00:00:00.000Z", // stale
+  });
+  const snap = await listOAuthModelsWithStatus(
+    {
+      admin: admin as never,
+      getAccessToken: async () => "mm-tok",
+      fetchImpl: async () => new Response("no", { status: 404 }),
+      nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+    },
+    "minimax-code",
+    true,
+    true,
+  );
+  assertEquals(snap.models, ["MiniMax-Live-Real"]);
+  assertEquals(getSyncWrites(), 0, "fallback list must never overwrite an existing synced catalogue");
+});
+
+Deno.test("listOAuthModelsWithStatus seeds fallback when nothing was ever synced", async () => {
+  const { admin, getSyncWrites } = fakeCatalogAdmin({ models: [], syncedAt: null });
+  const snap = await listOAuthModelsWithStatus(
+    {
+      admin: admin as never,
+      getAccessToken: async () => "zai-tok",
+      fetchImpl: async () => new Response("no", { status: 404 }),
+      nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+    },
+    "zai-coding",
+    true,
+    false,
+  );
+  assertEquals(snap.models, ZAI_FALLBACK_MODELS.map((m) => m.id));
+  assertEquals(getSyncWrites(), 1, "initial empty catalogue should be seeded with fallback once");
 });

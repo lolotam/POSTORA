@@ -333,8 +333,14 @@ describe('SubscriptionLoginSection', () => {
     expect(screen.queryByRole('button', { name: /Sign in with OpenRouter/i })).not.toBeInTheDocument();
   });
 
-  it('runs the device-code flow for Codex, opens verification URI, shows copyable code, and polls until connected', async () => {
-    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+  it('runs the device-code flow for Codex, opens verification tab synchronously, shows copyable code, and polls until connected', async () => {
+    const popup = {
+      opener: window as unknown,
+      closed: false,
+      location: { href: '' },
+      close: vi.fn(),
+    };
+    const open = vi.spyOn(window, 'open').mockImplementation(() => popup as unknown as Window);
     const writeText = navigator.clipboard
       ? vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined)
       : vi.fn().mockResolvedValue(undefined);
@@ -358,13 +364,13 @@ describe('SubscriptionLoginSection', () => {
         },
       ],
     };
-    h.startDevice.mockResolvedValue({
-      attempt_id: 'dev-1',
-      verification_uri: 'https://auth.openai.com/codex/device',
-      user_code: 'ABCD-5678',
-      interval_sec: 0.01,
-      expires_at: '2026-12-01T00:15:00.000Z',
-    });
+    let resolveStart!: (value: unknown) => void;
+    h.startDevice.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
     h.pollDevice
       .mockResolvedValueOnce({ status: 'pending', interval_sec: 0.01 })
       .mockResolvedValueOnce({ status: 'connected', account_label: 'dev@example.com' });
@@ -372,13 +378,122 @@ describe('SubscriptionLoginSection', () => {
     render(<SubscriptionLoginSection providerCode="openai" />);
     fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
 
+    // Blank tab must open synchronously inside the click gesture before startDevice resolves.
+    expect(open).toHaveBeenCalledWith('about:blank', '_blank');
+    expect(popup.opener).toBeNull();
+    expect(popup.location.href).toBe('');
+
+    resolveStart({
+      attempt_id: 'dev-1',
+      verification_uri: 'https://auth.openai.com/codex/device',
+      user_code: 'ABCD-5678',
+      interval_sec: 0.01,
+      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+    });
+
     expect(await screen.findByTestId('device-user-code')).toHaveTextContent('ABCD-5678');
-    expect(open).toHaveBeenCalledWith('https://auth.openai.com/codex/device', '_blank', 'noopener,noreferrer');
+    expect(popup.location.href).toBe('https://auth.openai.com/codex/device');
 
     fireEvent.click(screen.getByRole('button', { name: /Copy code/i }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('ABCD-5678'));
 
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Subscription connected'));
+    open.mockRestore();
+  });
+
+  it('closes the pre-opened blank tab when start_device fails and keeps verification link for Z.ai when blocked', async () => {
+    const popup = { opener: window as unknown, closed: false, location: { href: '' }, close: vi.fn() };
+    const open = vi.spyOn(window, 'open').mockImplementation(() => popup as unknown as Window);
+    h.caps = {
+      enabled: true,
+      providers: [
+        {
+          provider_code: 'zai',
+          oauth_provider: 'zai-coding',
+          name: 'Z.ai',
+          active: true,
+          status: 'not_connected',
+          account_label: null,
+          expires_at: null,
+          models: ['glm-4.7'],
+          flow: 'device_code',
+          supports_paste_fallback: false,
+        },
+      ],
+    };
+    h.startDevice.mockRejectedValueOnce(new Error('device_start_failed'));
+
+    render(<SubscriptionLoginSection providerCode="zai" />);
+    fireEvent.click(screen.getByRole('button', { name: /Sign in with Z\.ai/i }));
+
+    await waitFor(() => expect(popup.close).toHaveBeenCalled());
+
+    open.mockImplementation(() => null);
+    h.startDevice.mockResolvedValueOnce({
+      attempt_id: 'zai-1',
+      verification_uri: 'https://zcode.z.ai/auth?flow=1',
+      user_code: null,
+      interval_sec: 5,
+      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Sign in with Z\.ai/i }));
+
+    expect(await screen.findByText(/use the verification link below if it did not open/i)).toBeInTheDocument();
+    const link = screen.getByRole('link', { name: /Open verification page/i });
+    expect(link).toHaveAttribute('href', 'https://zcode.z.ai/auth?flow=1');
+    open.mockRestore();
+  });
+
+  it('retries transient poll errors with backoff and stops on terminal codes', async () => {
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    h.caps = {
+      enabled: true,
+      providers: [
+        {
+          provider_code: 'moonshot',
+          oauth_provider: 'kimi-coding',
+          name: 'Kimi Code',
+          active: true,
+          status: 'not_connected',
+          account_label: null,
+          expires_at: null,
+          models: ['kimi-for-coding'],
+          flow: 'device_code',
+          supports_paste_fallback: false,
+        },
+      ],
+    };
+    h.startDevice.mockResolvedValue({
+      attempt_id: 'kimi-1',
+      verification_uri: 'https://auth.kimi.ai/device',
+      user_code: 'KIMI-11',
+      interval_sec: 0.01,
+      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+    });
+    h.pollDevice
+      .mockRejectedValueOnce(new Error('AI_PROVIDER_AUTH_REQUEST_FAILED'))
+      .mockRejectedValueOnce(new Error('exchange_failed'))
+      .mockResolvedValueOnce({ status: 'connected', account_label: 'kimi-user' });
+
+    render(<SubscriptionLoginSection providerCode="moonshot" />);
+    fireEvent.click(screen.getByRole('button', { name: /Sign in with Kimi Code/i }));
+
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Subscription connected'));
+    expect(h.pollDevice).toHaveBeenCalledTimes(3);
+
+    // Terminal code stops polling immediately without further retries.
+    h.pollDevice.mockReset();
+    h.pollDevice.mockRejectedValueOnce(new Error('invalid_state'));
+    h.startDevice.mockResolvedValue({
+      attempt_id: 'kimi-2',
+      verification_uri: 'https://auth.kimi.ai/device',
+      user_code: 'KIMI-22',
+      interval_sec: 0.01,
+      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Sign in with Kimi Code/i }));
+    expect(await screen.findByText(/expired or was already used/i)).toBeInTheDocument();
+    expect(h.pollDevice).toHaveBeenCalledTimes(1);
     open.mockRestore();
   });
 

@@ -141,3 +141,68 @@ Deno.test("callOAuthTier preserves sanitized error detail on 422 response_invali
     assert(!outcome.detail?.includes(secret));
   }
 });
+
+Deno.test("callOAuthTier returns oauth_model_unsupported for unlisted models and allows synced ai_models oauth rows", async () => {
+  const adminWithModel = (models: Array<{ model_id: string; name?: string; context_limit?: number }>) => ({
+    from(table: string) {
+      if (table === "ai_providers") {
+        return {
+          select: () => ({
+            eq: () => {
+              const q = {
+                abortSignal: () => q,
+                maybeSingle: async () => ({ data: { id: "prov-zai" }, error: null }),
+              };
+              return q;
+            },
+          }),
+        };
+      }
+      if (table === "ai_models") {
+        return {
+          select: () => {
+            const q = {
+              eq: () => q,
+              abortSignal: () => q,
+              then: (resolve: (v: { data: unknown[]; error: null }) => void) => resolve({ data: models, error: null }),
+            };
+            return q;
+          },
+        };
+      }
+      if (table === "system_settings") {
+        return {
+          select: () => ({
+            eq: () => {
+              const q = {
+                abortSignal: () => q,
+                maybeSingle: async () => ({ data: { value: { at: "2026-12-01T00:00:00.000Z" } }, error: null }),
+              };
+              return q;
+            },
+          }),
+        };
+      }
+      throw new Error(`unexpected table ${table}`);
+    },
+  });
+
+  const unsupported = await callOAuthTier(
+    adminWithModel([{ model_id: "glm-4.7" }]) as never,
+    { provider: "zai", model: "nonexistent-zai-model" },
+    { messages: [{ role: "user", content: "hi" }] },
+    5_000,
+    { enabled: async () => true, providerActive: async () => true },
+  );
+  assertEquals(unsupported, { error: "oauth_model_unsupported" });
+
+  // Synced model reaches credential gate (does not fail with oauth_model_unsupported).
+  const allowed = await callOAuthTier(
+    adminWithModel([{ model_id: "glm-4.7", context_limit: 128_000 }]) as never,
+    { provider: "zai", model: "glm-4.7" },
+    { messages: [{ role: "user", content: "hi" }] },
+    5_000,
+    { enabled: async () => false, providerActive: async () => true },
+  );
+  assertEquals(allowed, { error: "oauth_disabled" });
+});

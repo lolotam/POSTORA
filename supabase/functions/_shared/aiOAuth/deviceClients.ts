@@ -43,11 +43,6 @@ export interface DeviceAttemptState {
   state?: string;
   flowId?: string;
   pollToken?: string;
-  finalizedZaiOAuth?: {
-    oauthToken: string;
-    email?: string;
-    accountId?: string;
-  };
 }
 
 export interface DeviceStartResult {
@@ -70,8 +65,7 @@ export type DevicePollResult =
     accountLabel: string | null;
   }
   | {
-    status: "finalize_retry";
-    finalizedZaiOAuth: NonNullable<DeviceAttemptState["finalizedZaiOAuth"]>;
+    status: "mint_failed";
     message: string;
   };
 
@@ -110,9 +104,13 @@ function requireText(value: unknown, code: "device_start_failed" | "exchange_fai
   return value.trim();
 }
 
-function computeAdjustedExpiry(rawExpiresMs: number, now: number): { expires: number; expiresAt: string } {
+function computeAdjustedExpiry(
+  rawExpiresMs: number,
+  now: number,
+  errorCode: "exchange_failed" | "refresh_failed" = "exchange_failed",
+): { expires: number; expiresAt: string } {
   if (!Number.isFinite(rawExpiresMs) || rawExpiresMs <= now) {
-    throw new AiOAuthError("exchange_failed", "provider token expiry is invalid or already expired");
+    throw new AiOAuthError(errorCode, "provider token expiry is invalid or already expired");
   }
   const adjusted = rawExpiresMs - EXPIRY_SAFETY_MS;
   const expires = adjusted > now ? adjusted : rawExpiresMs;
@@ -384,22 +382,23 @@ function parseKimiTokenCredentials(
   json: unknown,
   now: number,
   previousRefresh?: string,
+  errorCode: "exchange_failed" | "refresh_failed" = "exchange_failed",
 ): { credentials: OAuthCredentials; expiresAt: string; accountLabel: string | null } {
   const record = (json ?? {}) as Record<string, unknown>;
-  const access = requireText(record.access_token, "exchange_failed", "access_token");
+  const access = requireText(record.access_token, errorCode, "access_token");
   const refresh = typeof record.refresh_token === "string" && record.refresh_token
     ? record.refresh_token
     : previousRefresh ?? "";
   if (!refresh) {
-    throw new AiOAuthError("exchange_failed", "Kimi token response is missing refresh_token");
+    throw new AiOAuthError(errorCode, "Kimi token response is missing refresh_token");
   }
   const expiresIn = typeof record.expires_in === "number" && Number.isFinite(record.expires_in) && record.expires_in > 0
     ? record.expires_in
     : 0;
   if (!expiresIn) {
-    throw new AiOAuthError("exchange_failed", "Kimi token response is missing expires_in");
+    throw new AiOAuthError(errorCode, "Kimi token response is missing expires_in");
   }
-  const { expires, expiresAt } = computeAdjustedExpiry(now + expiresIn * 1000, now);
+  const { expires, expiresAt } = computeAdjustedExpiry(now + expiresIn * 1000, now, errorCode);
   return {
     credentials: { access, refresh, expires },
     expiresAt,
@@ -475,7 +474,7 @@ export async function refreshKimiCredentials(
   });
   const json = await safeReadJson(response);
   if (response.ok) {
-    const parsed = parseKimiTokenCredentials(json, now, refreshToken);
+    const parsed = parseKimiTokenCredentials(json, now, refreshToken, "refresh_failed");
     return { credentials: parsed.credentials, expiresAt: parsed.expiresAt };
   }
   const code = extractOAuthErrorCode(json);
@@ -547,16 +546,17 @@ function parseMiniMaxTokenCredentials(
   body: Record<string, unknown>,
   now: number,
   previousRefresh?: string,
+  errorCode: "exchange_failed" | "refresh_failed" = "exchange_failed",
 ): { credentials: OAuthCredentials; expiresAt: string; accountLabel: string | null } {
-  const access = requireText(body.access_token, "exchange_failed", "access_token");
+  const access = requireText(body.access_token, errorCode, "access_token");
   const refresh = typeof body.refresh_token === "string" && body.refresh_token
     ? body.refresh_token
     : previousRefresh ?? "";
   if (!refresh) {
-    throw new AiOAuthError("exchange_failed", "MiniMax token response missing refresh_token");
+    throw new AiOAuthError(errorCode, "MiniMax token response missing refresh_token");
   }
   const rawExpiresMs = Number(body.expired_in);
-  const { expires, expiresAt } = computeAdjustedExpiry(rawExpiresMs, now);
+  const { expires, expiresAt } = computeAdjustedExpiry(rawExpiresMs, now, errorCode);
   return {
     credentials: { access, refresh, expires },
     expiresAt,
@@ -629,7 +629,7 @@ export async function refreshMiniMaxCredentials(
   if (body.status !== "success") {
     throw new AiOAuthError("reauth_required", "MiniMax refresh token is no longer active");
   }
-  const parsed = parseMiniMaxTokenCredentials(body, now, refreshToken);
+  const parsed = parseMiniMaxTokenCredentials(body, now, refreshToken, "refresh_failed");
   return { credentials: parsed.credentials, expiresAt: parsed.expiresAt };
 }
 
@@ -667,7 +667,7 @@ export async function mintZaiProjectToken(
   } = {},
 ): Promise<{ credentials: OAuthCredentials; expiresAt: string; accountLabel: string | null }> {
   const errCode = options.errorCode ?? "exchange_failed";
-  const postJson = (url: string, body: unknown, authHeader?: string) =>
+  const postJson = (url: string, body: unknown, bearerToken?: string) =>
     zaiJsonRequest(
       fetchImpl,
       url,
@@ -675,7 +675,7 @@ export async function mintZaiProjectToken(
         method: "POST",
         headers: {
           "content-type": "application/json",
-          ...(authHeader ? { Authorization: authHeader } : {}),
+          ...(bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {}),
         },
         body: JSON.stringify(body),
       },
@@ -738,8 +738,17 @@ export async function mintZaiProjectToken(
   if (token.tokenType !== "Bearer") {
     throw new AiOAuthError(errCode, "Invalid Z.ai project token type");
   }
-  const rawExpiresMs = Math.min(Number(token.expiresAt) * 1000, startedAt + Number(token.expiresIn) * 1000);
-  const { expires, expiresAt } = computeAdjustedExpiry(rawExpiresMs, now);
+  const expiryCandidates: number[] = [];
+  if (token.expiresAt !== undefined && token.expiresAt !== null && token.expiresAt !== "") {
+    const ts = toMsTimestamp(token.expiresAt);
+    if (Number.isFinite(ts) && ts > 0) expiryCandidates.push(ts);
+  }
+  if (token.expiresIn !== undefined && token.expiresIn !== null && token.expiresIn !== "") {
+    const sec = Number(token.expiresIn);
+    if (Number.isFinite(sec) && sec > 0) expiryCandidates.push(startedAt + sec * 1000);
+  }
+  const rawExpiresMs = expiryCandidates.length > 0 ? Math.min(...expiryCandidates) : NaN;
+  const { expires, expiresAt } = computeAdjustedExpiry(rawExpiresMs, now, errCode);
   const access = requireText(token.accessToken, errCode, "Z.ai accessToken");
   return {
     credentials: {
@@ -815,56 +824,46 @@ async function pollZaiDevice(
   attempt: DeviceAttemptState,
   now: number,
 ): Promise<DevicePollResult> {
-  let finalized = attempt.finalizedZaiOAuth;
-  if (!finalized) {
-    if (!attempt.flowId || !attempt.pollToken) {
-      throw new AiOAuthError("invalid_state", "Z.ai login state is incomplete");
-    }
-    const res = await zaiJsonRequest(
-      fetchImpl,
-      `${ZCODE_HOST}/oauth/cli/poll/${encodeURIComponent(attempt.flowId)}`,
-      {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${attempt.pollToken}`,
-          "content-type": "application/json",
-        },
-      },
-      "exchange_failed",
-    );
-    const data = (res.data ?? {}) as Record<string, unknown>;
-    if (data.status === "pending") {
-      return { status: "pending", intervalSec: attempt.intervalSec };
-    }
-    if (data.status !== "ready") {
-      return { status: "denied", message: "Z.ai sign-in was denied or cancelled." };
-    }
-    const zaiPayload = (data.zai ?? {}) as Record<string, unknown>;
-    const userPayload = (data.user ?? {}) as Record<string, unknown>;
-    const oauthToken = requireText(zaiPayload.access_token ?? zaiPayload.accessToken, "exchange_failed", "Z.ai oauth token");
-    finalized = {
-      oauthToken,
-      email: typeof userPayload.email === "string" ? userPayload.email : undefined,
-      accountId: typeof userPayload.user_id === "string" ? userPayload.user_id : undefined,
-    };
+  if (!attempt.flowId || !attempt.pollToken) {
+    throw new AiOAuthError("invalid_state", "Z.ai login state is incomplete");
   }
+  const res = await zaiJsonRequest(
+    fetchImpl,
+    `${ZCODE_HOST}/oauth/cli/poll/${encodeURIComponent(attempt.flowId)}`,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${attempt.pollToken}`,
+        "content-type": "application/json",
+      },
+    },
+    "exchange_failed",
+  );
+  const data = (res.data ?? {}) as Record<string, unknown>;
+  if (data.status === "pending") {
+    return { status: "pending", intervalSec: attempt.intervalSec };
+  }
+  if (data.status !== "ready") {
+    return { status: "denied", message: "Z.ai sign-in was denied or cancelled." };
+  }
+  const zaiPayload = (data.zai ?? {}) as Record<string, unknown>;
+  const userPayload = (data.user ?? {}) as Record<string, unknown>;
+  const oauthToken = requireText(zaiPayload.access_token ?? zaiPayload.accessToken, "exchange_failed", "Z.ai oauth token");
+  const email = typeof userPayload.email === "string" ? userPayload.email : undefined;
+  const accountId = typeof userPayload.user_id === "string" ? userPayload.user_id : undefined;
 
   try {
-    const minted = await mintZaiProjectToken(fetchImpl, finalized.oauthToken, now, {
-      email: finalized.email,
-      accountId: finalized.accountId,
+    const minted = await mintZaiProjectToken(fetchImpl, oauthToken, now, {
+      email,
+      accountId,
       errorCode: "exchange_failed",
     });
     return { status: "complete", ...minted };
   } catch (err) {
-    if (!attempt.finalizedZaiOAuth) {
-      return {
-        status: "finalize_retry",
-        finalizedZaiOAuth: finalized,
-        message: err instanceof Error ? err.message : "Z.ai project token minting failed",
-      };
-    }
-    throw err;
+    return {
+      status: "mint_failed",
+      message: err instanceof Error ? err.message : "Z.ai project token minting failed",
+    };
   }
 }
 

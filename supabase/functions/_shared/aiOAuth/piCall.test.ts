@@ -239,10 +239,25 @@ Deno.test("prompt_tokens includes cached prompt tokens", async () => {
   assertEquals(json.usage.total_tokens, 1060);
 });
 
-Deno.test("defaultPiCallDeps resolves a real pi model", () => {
+Deno.test("defaultPiCallDeps resolves a real pi model and rejects unlisted ids with 424", async () => {
   const deps = defaultPiCallDeps();
   const model = deps.getModel("openai", "gpt-4o-mini") as Record<string, unknown> | undefined;
   assert(model !== undefined, "pi-ai getModel must resolve gpt-4o-mini");
   assertEquals(model.id, "gpt-4o-mini");
   assertEquals(deps.getModel("openai", "not-a-real-model"), undefined);
+  assertEquals(deps.getModel("anthropic", "not-a-real-claude-model"), undefined);
+  assertEquals(deps.getModel("zai-coding", "not-a-real-zai-model"), undefined);
+
+  const refused = await callPiOAuth(deps, "anthropic", "not-a-real-claude-model", BODY, "key-1", 1000);
+  assertEquals(refused.status, 424);
+
+  const allowedDeps = defaultPiCallDeps({
+    allowedModels: {
+      "zai-coding": [{ id: "glm-future-9", contextWindow: 200_000 }],
+    },
+  });
+  const allowedModel = allowedDeps.getModel("zai-coding", "glm-future-9") as Record<string, unknown> | undefined;
+  assert(allowedModel !== undefined);
+  assertEquals(allowedModel.contextWindow, 200_000);
+  assertEquals(allowedDeps.getModel("zai-coding", "other-model"), undefined);
 });

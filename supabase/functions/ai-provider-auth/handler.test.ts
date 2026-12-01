@@ -329,3 +329,32 @@ Deno.test("capabilities keeps cached models and surfaces models_error when live 
   assertEquals(anthropic.models_error, "HTTP 401");
   assertEquals(anthropic.models_synced_at, "2026-12-01T00:00:00.000Z");
 });
+
+Deno.test("capabilities with flag off disables live refresh and forces connected=false to listModelsWithStatus", async () => {
+  const seenCalls: Array<{ provider: string; connected: boolean; forceRefresh: boolean }> = [];
+  const response = await callHandler(
+    { action: "capabilities", refresh_models: true },
+    baseDeps({
+      oauthEnabled: async () => false,
+      listModelsWithStatus: async (oauthProvider, connected, forceRefresh) => {
+        seenCalls.push({ provider: oauthProvider, connected, forceRefresh: forceRefresh === true });
+        return {
+          models: oauthProvider === "anthropic" ? ["claude-cached-1"] : [],
+          syncedAt: "2026-12-01T00:00:00.000Z",
+          error: null,
+        };
+      },
+    }),
+  );
+  assertEquals(response.status, 200);
+  const body = await response.json();
+  assertEquals(body.enabled, false);
+  assertEquals(seenCalls.length, 6);
+  for (const call of seenCalls) {
+    assertEquals(call.connected, false, `${call.provider} must not run live listing when flag is off`);
+    assertEquals(call.forceRefresh, false, `${call.provider} must not force refresh when flag is off`);
+  }
+  const anthropic = body.providers.find((p: { oauth_provider: string }) => p.oauth_provider === "anthropic");
+  assertEquals(anthropic.status, "connected");
+  assertEquals(anthropic.models, ["claude-cached-1"]);
+});

@@ -25,7 +25,7 @@ import { ALL_OAUTH_PROVIDERS, type OAuthProviderId } from "../_shared/aiOAuth/cl
 import {
   fallbackOAuthModels,
   listLiveOAuthModels,
-  readCachedOAuthModels,
+  readSyncedOAuthModels,
   toMappedOAuthCatalog,
   type ListedOAuthModel,
 } from "../_shared/aiOAuth/models.ts";
@@ -236,6 +236,7 @@ export function createHealthRunPorts(admin: Admin, leaseHolder?: string, registr
       apiKeyByProvider.set(oauthProvider, apiKey);
 
       let modelId: string;
+      let allowedForProbe: ListedOAuthModel[] = [];
       if (customRegistry) {
         modelId = firstOAuthModel(oauthProvider, registry);
       } else {
@@ -243,13 +244,23 @@ export function createHealthRunPorts(admin: Admin, leaseHolder?: string, registr
           listLiveOAuthModels(oauthProvider, apiKey, boundedFetch(signal), { signal }),
           signal,
         );
-        if (live.models.length > 0) {
+        if (live.source === "live" && live.models.length > 0) {
           liveModelsByProvider.set(oauthProvider, live.models);
+          allowedForProbe = live.models;
           modelId = live.models[0].id;
         } else {
-          const cached = await readCachedOAuthModels(admin as never, oauthProvider).catch(() => ({ models: [], syncedAt: null }));
+          let cached: { models: ListedOAuthModel[]; syncedAt: string | null };
+          try {
+            cached = await readSyncedOAuthModels(admin as never, oauthProvider, signal);
+          } catch {
+            throw new ProviderReadError("OAuth model catalog read failed");
+          }
           if (cached.models.length > 0) {
-            modelId = cached.models[0];
+            allowedForProbe = cached.models;
+            modelId = cached.models[0].id;
+          } else if (live.models.length > 0) {
+            allowedForProbe = live.models;
+            modelId = live.models[0].id;
           } else {
             modelId = firstOAuthModel(oauthProvider, registry);
           }
@@ -267,7 +278,7 @@ export function createHealthRunPorts(admin: Admin, leaseHolder?: string, registr
             }
           },
         }
-        : defaultPiCallDeps();
+        : defaultPiCallDeps({ allowedModels: { [oauthProvider]: allowedForProbe } });
       const response = await withSignal(
         callPiOAuth(
           piDeps,
@@ -330,15 +341,21 @@ export function createHealthRunPorts(admin: Admin, leaseHolder?: string, registr
             listLiveOAuthModels(oauthProvider, apiKey, boundedFetch(signal), { signal }),
             signal,
           );
-          models = live.models;
-        }
-        if (models.length === 0) {
-          const cached = await readCachedOAuthModels(admin as never, oauthProvider).catch(() => ({ models: [], syncedAt: null }));
-          if (cached.models.length > 0) {
-            // Preserve last synced catalogue if live listing failed transiently.
-            return { added: 0, updated: 0, deactivated: 0 };
+          if (live.source === "live" && live.models.length > 0) {
+            models = live.models;
+          } else {
+            let cached: { models: ListedOAuthModel[]; syncedAt: string | null };
+            try {
+              cached = await readSyncedOAuthModels(admin as never, oauthProvider, signal);
+            } catch {
+              throw new ProviderReadError("OAuth model catalog read failed");
+            }
+            if (cached.models.length > 0 || cached.syncedAt !== null) {
+              // Never overwrite an existing synced catalogue with a fallback list.
+              return { added: 0, updated: 0, deactivated: 0 };
+            }
+            models = live.models.length > 0 ? live.models : fallbackOAuthModels(oauthProvider);
           }
-          models = fallbackOAuthModels(oauthProvider);
         }
         if (models.length === 0) {
           throw new ProviderConfigurationError("No subscription models could be listed");

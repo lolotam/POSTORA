@@ -28,6 +28,7 @@ export interface AiTierResult {
   provider: string;
   model: string;
   status: number;
+  upstreamStatus?: number;
   error?: string;
   credentialSource?: 'user' | 'platform';
   authMethod?: AiAuthMethod;
@@ -503,7 +504,7 @@ export async function callAiChain(admin: AiRoutingAdmin | undefined, requestBody
           credentialSource: tier.credentialSource, fallbackReason, tiers: [...tiers, ...skipped] };
         attempt.error = redactProviderError(await outcome.response.text(), '');
       } else {
-        if (outcome.upstreamStatus !== undefined) attempt.status = outcome.upstreamStatus;
+        if (outcome.upstreamStatus !== undefined) attempt.upstreamStatus = outcome.upstreamStatus;
         attempt.error = outcome.detail ? `${outcome.error}: ${outcome.detail}` : outcome.error;
       }
       continue;
@@ -595,6 +596,7 @@ export async function logAiCall(
         provider: t.provider,
         model: t.model,
         status: t.status,
+        ...(t.upstreamStatus !== undefined ? { upstream_status: t.upstreamStatus } : {}),
         error: t.error || undefined,
         credential_source: t.credentialSource,
         reason: t.reason,

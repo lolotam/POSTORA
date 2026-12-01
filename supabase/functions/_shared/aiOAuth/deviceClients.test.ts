@@ -74,6 +74,85 @@ Deno.test("Z.ai refresh reuses saved location to mint a fresh project access tok
   assertEquals(minted.credentials.refresh, "z-oauth-refresh");
 });
 
+Deno.test("Z.ai first login matches plan-oauth.js Authorization scheme per call and handles partial expiry fields", async () => {
+  const now = 1_700_000_000_000;
+  const authHeaders: Array<{ method: string; path: string; auth: string | null }> = [];
+  const minted = await mintZaiProjectToken(
+    async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      authHeaders.push({ method, path, auth: new Headers(init?.headers).get("authorization") });
+      if (path === "/api/auth/z/login") return Response.json({ data: { access_token: "biz-first" } });
+      if (path === "/api/biz/customer/getCustomerInfo") {
+        return Response.json({
+          data: {
+            organizations: [{
+              organizationId: "org_1",
+              organizationName: "默认机构",
+              projects: [{ projectId: "proj_1", projectName: "默认项目" }],
+            }],
+          },
+        });
+      }
+      if (path.endsWith("/api_keys") && method === "GET") {
+        return Response.json({ data: [] });
+      }
+      if (path.endsWith("/api_keys") && method === "POST") {
+        return Response.json({ data: { apiKey: "created-key-1" } });
+      }
+      if (path.endsWith("/access_tokens") && method === "POST") {
+        return Response.json({
+          data: {
+            enable: true,
+            tokenType: "Bearer",
+            accessToken: "proj-tok-1",
+            // expiresAt intentionally omitted: finite expiresIn alone must succeed.
+            expiresIn: 3600,
+          },
+        });
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+    "z-oauth-1",
+    now,
+  );
+
+  assertEquals(authHeaders, [
+    { method: "POST", path: "/api/auth/z/login", auth: null },
+    { method: "GET", path: "/api/biz/customer/getCustomerInfo", auth: "biz-first" },
+    { method: "GET", path: "/api/biz/v1/organization/org_1/projects/proj_1/api_keys", auth: "Bearer biz-first" },
+    { method: "POST", path: "/api/biz/v1/organization/org_1/projects/proj_1/api_keys", auth: "Bearer biz-first" },
+    {
+      method: "POST",
+      path: "/api/biz/v1/organization/org_1/projects/proj_1/api_keys/created-key-1/access_tokens",
+      auth: "Bearer biz-first",
+    },
+  ]);
+  assertEquals(minted.credentials.location, {
+    organizationId: "org_1",
+    projectId: "proj_1",
+    apiKeyId: "created-key-1",
+  });
+  assertEquals(minted.credentials.expires, now + 3_600_000 - 300_000);
+
+  // Missing both expiry fields surfaces the caller's errorCode (refresh_failed vs exchange_failed).
+  const refreshErr = await assertRejects(
+    () =>
+      mintZaiProjectToken(
+        async (input) => {
+          const path = new URL(String(input)).pathname;
+          if (path === "/api/auth/z/login") return Response.json({ data: { accessToken: "biz-2" } });
+          return Response.json({ data: { enable: true, tokenType: "Bearer", accessToken: "proj-2" } });
+        },
+        "z-oauth-1",
+        now,
+        { location: { organizationId: "o1", projectId: "p1", apiKeyId: "k1" }, errorCode: "refresh_failed" },
+      ),
+    AiOAuthError,
+  );
+  assertEquals(refreshErr.code, "refresh_failed");
+});
+
 Deno.test("callPiOAuth routes Kimi, MiniMax, and Z.ai through coding endpoints and strips think blocks", async () => {
   const original = globalThis.fetch;
   const requests: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
@@ -98,7 +177,13 @@ Deno.test("callPiOAuth routes Kimi, MiniMax, and Z.ai through coding endpoints a
   };
 
   try {
-    const deps = defaultPiCallDeps();
+    const deps = defaultPiCallDeps({
+      allowedModels: {
+        "minimax-code": ["MiniMax-M3.1-Flash"],
+        "kimi-coding": ["kimi-for-coding"],
+        "zai-coding": ["glm-4.7"],
+      },
+    });
     const mmRes = await callPiOAuth(deps, "minimax-code", "MiniMax-M3.1-Flash", { messages: [{ role: "user", content: "hi" }] }, "mm-tok", 2000);
     assertEquals(mmRes.status, 200);
     assertEquals((await mmRes.json()).choices[0].message.content, "Final answer");
@@ -128,7 +213,7 @@ Deno.test("callPiOAuth preserves sanitized upstream status and code on OpenAI-co
     );
   try {
     const res = await callPiOAuth(
-      defaultPiCallDeps(),
+      defaultPiCallDeps({ allowedModels: { "kimi-coding": ["kimi-for-coding"] } }),
       "kimi-coding",
       "kimi-for-coding",
       { messages: [{ role: "user", content: "hi" }] },
@@ -180,7 +265,7 @@ Deno.test("Codex inference rewrites originator header to codex_cli_rs while pres
 
   try {
     const res = await callPiOAuth(
-      defaultPiCallDeps(),
+      defaultPiCallDeps({ allowedModels: { "openai-codex": ["gpt-5.4-codex"] } }),
       "openai-codex",
       "gpt-5.4-codex",
       { messages: [{ role: "user", content: "hi" }] },

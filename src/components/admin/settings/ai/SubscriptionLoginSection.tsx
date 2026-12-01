@@ -73,13 +73,52 @@ function describeError(error: unknown, fallback: string): string {
   return ERROR_MESSAGES[code] ?? fallback;
 }
 
+const TERMINAL_POLL_ERRORS = new Set([
+  'invalid_state',
+  'denied',
+  'device_denied',
+  'expired',
+  'device_expired',
+  'device_not_enabled',
+  'oauth_disabled',
+  'oauth_unsupported_provider',
+  'not_admin',
+]);
+
 interface DeviceSessionState {
   attemptId: string;
   verificationUri: string;
   userCode: string | null;
   intervalSec: number;
+  expiresAtMs: number;
+  consecutiveErrors: number;
   status: 'polling' | 'expired' | 'denied' | 'error';
   message?: string;
+}
+
+function nextPollStateAfterError(
+  prev: DeviceSessionState,
+  err: unknown,
+  nowMs: number,
+): DeviceSessionState {
+  const code = err instanceof Error ? err.message : '';
+  if (TERMINAL_POLL_ERRORS.has(code)) {
+    const status =
+      code === 'denied' || code === 'device_denied'
+        ? 'denied'
+        : code === 'expired' || code === 'device_expired'
+          ? 'expired'
+          : 'error';
+    return { ...prev, status, message: describeError(err, 'Device sign-in could not be completed.') };
+  }
+  if (nowMs >= prev.expiresAtMs) {
+    return { ...prev, status: 'expired', message: ERROR_MESSAGES.device_expired };
+  }
+  if (code === 'poll_too_fast') {
+    return { ...prev, intervalSec: prev.intervalSec + 1, consecutiveErrors: 0 };
+  }
+  // Transient network / 5xx / exchange_failed errors retry with backoff until expiry.
+  return { ...prev, consecutiveErrors: prev.consecutiveErrors + 1 };
 }
 
 /**
@@ -87,6 +126,11 @@ interface DeviceSessionState {
  *
  * The credentials never reach the browser: the edge function keeps them in
  * Vault and answers with a status, an account label and a live model list.
+ *
+ * `models` is the provider's catalogue (the ai_models rows the provider dialog
+ * lists right next to this section). The picker offers the catalogue rows the
+ * subscription can call, in catalogue order, and falls back to the
+ * subscription's own model list when none of them is callable.
  */
 export function SubscriptionLoginSection({
   providerCode,
@@ -127,6 +171,10 @@ export function SubscriptionLoginSection({
   useEffect(() => {
     if (!deviceSession || deviceSession.status !== 'polling') return;
     let cancelled = false;
+    const delaySec =
+      deviceSession.consecutiveErrors > 0
+        ? Math.min(30, deviceSession.intervalSec * 2 ** Math.min(deviceSession.consecutiveErrors, 4))
+        : deviceSession.intervalSec;
     const timer = window.setTimeout(async () => {
       try {
         const result = await pollMutateRef.current({
@@ -143,29 +191,15 @@ export function SubscriptionLoginSection({
           );
         } else {
           setDeviceSession((prev) =>
-            prev ? { ...prev, intervalSec: result.interval_sec } : null,
+            prev ? { ...prev, intervalSec: result.interval_sec, consecutiveErrors: 0 } : null,
           );
         }
       } catch (err) {
         if (cancelled) return;
-        const code = err instanceof Error ? err.message : '';
-        if (code === 'poll_too_fast') {
-          setDeviceSession((prev) =>
-            prev ? { ...prev, intervalSec: prev.intervalSec + 1 } : null,
-          );
-          return;
-        }
-        setDeviceSession((prev) =>
-          prev
-            ? {
-                ...prev,
-                status: 'error',
-                message: describeError(err, 'Device sign-in could not be completed.'),
-              }
-            : null,
-        );
+        const nowMs = Date.now();
+        setDeviceSession((prev) => (prev ? nextPollStateAfterError(prev, err, nowMs) : null));
       }
-    }, deviceSession.intervalSec * 1000);
+    }, delaySec * 1000);
 
     return () => {
       cancelled = true;
@@ -173,6 +207,12 @@ export function SubscriptionLoginSection({
     };
   }, [deviceSession, oauthProvider]);
 
+  // With the flag off the subscription pathway is closed, but a stored login
+  // must stay visible so the admin can still delete it. A provider the edge
+  // function does not offer yet (an older deploy) has no sign-in to show.
+  // A failed first read is shown, not hidden: an empty section would look like
+  // the login is simply unavailable. A failed background refetch keeps the
+  // cached capabilities, so a stored login stays visible and removable.
   if (capabilitiesError && !capabilities) {
     return (
       <Alert variant="destructive">
@@ -183,11 +223,18 @@ export function SubscriptionLoginSection({
   }
   if (!capabilities || !capability || (!enabled && !hasStoredLogin)) return null;
 
+  // The subscription can only call the models its own registry names; any
+  // other id is refused before the provider is asked. The catalogue keeps its
+  // order, but a row the subscription cannot call is left out, and the
+  // subscription's list stands in when no catalogue row is callable.
   const subscriptionModels = capability.models ?? [];
   const callableCatalogue = (models ?? []).filter((id) => subscriptionModels.includes(id));
   const testModels = callableCatalogue.length > 0 ? callableCatalogue : subscriptionModels;
+  // A remembered pick that the list no longer offers falls back to the first.
   const effectiveTestModel = testModels.includes(testModel) ? testModel : testModels[0] ?? '';
 
+  // The URL is shown as a link the admin clicks: a window.open after an await
+  // runs outside the click gesture and popup blockers drop it silently.
   const handleStartLogin = async () => {
     try {
       const { authorize_url } = await startLogin.mutateAsync(oauthProvider);
@@ -197,6 +244,8 @@ export function SubscriptionLoginSection({
     }
   };
 
+  // A callback flow leaves this page: the provider sends the browser to our
+  // own route, which finishes the login on its own.
   const handleStartCallbackLogin = async () => {
     try {
       const { authorize_url } = await startLogin.mutateAsync(oauthProvider);
@@ -209,17 +258,43 @@ export function SubscriptionLoginSection({
   const handleStartDeviceLogin = async () => {
     setDeviceStartHint(null);
     setCopiedCode(false);
+    // Open a blank window synchronously inside the click gesture so popup
+    // blockers do not drop it after the async start call; keep the visible link
+    // as fallback when blocked.
+    let popup: Window | null = null;
+    try {
+      popup = window.open('about:blank', '_blank');
+      if (popup) popup.opener = null;
+    } catch {
+      popup = null;
+    }
     try {
       const started = await startDevice.mutateAsync(oauthProvider);
+      const parsedExpiresAt = Date.parse(started.expires_at);
       setDeviceSession({
         attemptId: started.attempt_id,
         verificationUri: started.verification_uri,
         userCode: started.user_code,
         intervalSec: started.interval_sec,
+        expiresAtMs: Number.isFinite(parsedExpiresAt) ? parsedExpiresAt : Date.now() + 15 * 60 * 1000,
+        consecutiveErrors: 0,
         status: 'polling',
       });
-      window.open(started.verification_uri, '_blank', 'noopener,noreferrer');
+      if (popup && !popup.closed) {
+        try {
+          popup.location.href = started.verification_uri;
+        } catch {
+          // The visible verification link below remains as fallback.
+        }
+      }
     } catch (error) {
+      if (popup && !popup.closed) {
+        try {
+          popup.close();
+        } catch {
+          // Ignore already-closed window errors.
+        }
+      }
       const code = error instanceof Error ? error.message : '';
       if (code === 'device_not_enabled') {
         setDeviceStartHint(ERROR_MESSAGES.device_not_enabled);
@@ -249,6 +324,8 @@ export function SubscriptionLoginSection({
       setUsePasteFallback(false);
       toast.success('Subscription connected');
     } catch (error) {
+      // The login state is single use: a failed finish has spent it, so the
+      // link is dropped and the admin starts a new login.
       setAuthorizeUrl(null);
       toast.error(describeError(error, 'Could not connect the subscription'));
     }
@@ -385,7 +462,7 @@ export function SubscriptionLoginSection({
                 </div>
               ) : (
                 <p className="text-xs text-muted-foreground">
-                  Approve the sign-in request in the opened browser tab.
+                  Approve the sign-in request in the opened browser tab, or use the verification link below if it did not open.
                 </p>
               )}
 

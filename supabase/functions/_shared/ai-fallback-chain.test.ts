@@ -8,6 +8,7 @@ import {
   callChatCompletion,
   callAiWithFallback,
   fetchWithTimeout,
+  logAiCall,
   resolvePlatformApiKey,
 } from "./ai-fallback.ts";
 import type { AiRoutingAdmin } from "./ai-user-routing.ts";
@@ -735,4 +736,38 @@ Deno.test("callChatCompletion refuses Claude and a missing key without calling o
   } finally {
     globalThis.fetch = original;
   }
+});
+
+Deno.test("failed OAuth tier keeps attempt.status as 0 and records upstreamStatus separately", async () => {
+  const result = await callAiChain(platformAdmin().admin, { max_tokens: 10 }, [claudeOauthTier], {
+    enabled: async () => true,
+    providerActive: async () => true,
+    credentials: oauthCredentialDeps({ access: "a", refresh: "r", expires: 1_000_000 }),
+    pi: {
+      getModel: (provider, modelId) => ({ provider, id: modelId }),
+      complete: async () => ({
+        content: [{ type: "text", text: "" }],
+        stopReason: "stop",
+        usage: { input: 1, output: 0, totalTokens: 1 },
+      }),
+    },
+  });
+
+  assertEquals(result.tiers[0].status, 0);
+  assertEquals(result.tiers[0].upstreamStatus, 200);
+  assertEquals(result.tiers[0].error, "oauth_response_invalid: upstream returned empty text output (stopReason=stop)");
+
+  const loggedRows: Array<Record<string, unknown>> = [];
+  const logClient = {
+    from: () => ({
+      insert: (row: Record<string, unknown>) => {
+        loggedRows.push(row);
+        return Promise.resolve({ error: null });
+      },
+    }),
+  };
+  await logAiCall(logClient as never, "chat", "test", "u1", false, result);
+  const tierMeta = (loggedRows[0].metadata as { tiers: { primary: { status: number; upstream_status: number } } }).tiers.primary;
+  assertEquals(tierMeta.status, 0);
+  assertEquals(tierMeta.upstream_status, 200);
 });

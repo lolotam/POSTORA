@@ -161,11 +161,16 @@ export async function handle(body: unknown, caller: Caller, deps: HandlerDeps): 
         const flowMeta = OAUTH_PROVIDER_FLOW[oauthProvider];
         const row = statuses.find((s) => s.oauth_provider === oauthProvider);
         const status = row?.status ?? "not_connected";
+        // When the feature flag is off, never trigger token refresh, provider
+        // `/models` calls, or catalogue writes: pass connected=false so only
+        // cached/fallback models are returned.
+        const allowLiveModels = enabled && status === "connected";
+        const forceRefreshModels = enabled && request.refresh_models === true;
         const [info, hasApiKey, modelSnapshot] = await Promise.all([
           deps.providerInfo(providerCode),
           apiKeyStatus(deps, providerCode),
           deps.listModelsWithStatus
-            ? deps.listModelsWithStatus(oauthProvider, status === "connected", request.refresh_models === true).catch(
+            ? deps.listModelsWithStatus(oauthProvider, allowLiveModels, forceRefreshModels).catch(
               (err): ModelListSnapshot => ({
                 models: deps.listModels(oauthProvider),
                 syncedAt: null,

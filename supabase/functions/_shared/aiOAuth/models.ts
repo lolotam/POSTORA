@@ -320,41 +320,159 @@ export async function syncOAuthModelsCatalog(
   });
 }
 
-export async function readCachedOAuthModels(
+export interface ModelListSnapshot {
+  models: string[];
+  syncedAt: string | null;
+  error: string | null;
+}
+
+export interface OAuthModelStatusDeps {
+  admin: SupabaseClient;
+  getAccessToken: (provider: OAuthProviderId) => Promise<string>;
+  fetchImpl?: typeof fetch;
+  nowMs?: () => number;
+  errorCodeFrom?: (cause: unknown) => string;
+}
+
+export async function readSyncedOAuthModels(
   admin: SupabaseClient,
   provider: OAuthProviderId,
-): Promise<{ models: string[]; syncedAt: string | null }> {
+  signal?: AbortSignal,
+): Promise<{ models: ListedOAuthModel[]; syncedAt: string | null }> {
   const providerCode = OAUTH_PROVIDER_CODE[provider];
-  const { data: providerRow, error: providerErr } = await admin
+  const providerQuery = admin
     .from("ai_providers")
     .select("id")
-    .eq("provider_code", providerCode)
-    .maybeSingle();
-  if (providerErr || !providerRow) return { models: [], syncedAt: null };
+    .eq("provider_code", providerCode);
+  const { data: providerRow, error: providerErr } = await (
+    signal && "abortSignal" in providerQuery ? providerQuery.abortSignal(signal) : providerQuery
+  ).maybeSingle();
+  if (providerErr) throw new Error(`AI provider read failed: ${providerErr.message}`);
+  if (!providerRow) return { models: [], syncedAt: null };
 
   const providerId = (providerRow as { id: string }).id;
-  const [{ data: rows, error: rowsErr }, { data: stamp }] = await Promise.all([
-    admin
-      .from("ai_models")
-      .select("model_id")
-      .eq("provider_id", providerId)
-      .eq("auth_method", "oauth")
-      .eq("is_active", true),
-    admin
-      .from("system_settings")
-      .select("value")
-      .eq("key", `model_catalog_synced_at_${providerCode}_oauth`)
-      .maybeSingle(),
+  const rowsQuery = admin
+    .from("ai_models")
+    .select("model_id, name, context_limit")
+    .eq("provider_id", providerId)
+    .eq("auth_method", "oauth")
+    .eq("is_active", true);
+  const stampQuery = admin
+    .from("system_settings")
+    .select("value")
+    .eq("key", `model_catalog_synced_at_${providerCode}_oauth`);
+
+  const [{ data: rows, error: rowsErr }, { data: stamp, error: stampErr }] = await Promise.all([
+    signal && "abortSignal" in rowsQuery ? rowsQuery.abortSignal(signal) : rowsQuery,
+    (signal && "abortSignal" in stampQuery ? stampQuery.abortSignal(signal) : stampQuery).maybeSingle(),
   ]);
+  if (rowsErr) throw new Error(`OAuth model catalog read failed: ${rowsErr.message}`);
+  if (stampErr) throw new Error(`OAuth model sync stamp read failed: ${stampErr.message}`);
 
   const syncedAt = typeof (stamp?.value as { at?: unknown } | undefined)?.at === "string"
     ? ((stamp?.value as { at: string }).at)
     : null;
-  if (rowsErr || !Array.isArray(rows)) return { models: [], syncedAt };
+  if (!Array.isArray(rows)) return { models: [], syncedAt };
   return {
-    models: (rows as Array<{ model_id: string }>).map((r) => r.model_id).filter(Boolean),
+    models: (rows as Array<{ model_id?: unknown; name?: unknown; context_limit?: unknown }>)
+      .map((r) => {
+        const id = typeof r.model_id === "string" ? r.model_id.trim() : "";
+        return {
+          id,
+          name: typeof r.name === "string" && r.name.trim() ? r.name.trim() : id,
+          description: null,
+          contextWindow: typeof r.context_limit === "number" && r.context_limit > 0 ? r.context_limit : null,
+        };
+      })
+      .filter((m) => m.id.length > 0),
     syncedAt,
   };
+}
+
+export async function readCachedOAuthModels(
+  admin: SupabaseClient,
+  provider: OAuthProviderId,
+): Promise<{ models: string[]; syncedAt: string | null }> {
+  try {
+    const synced = await readSyncedOAuthModels(admin, provider);
+    return {
+      models: synced.models.map((m) => m.id),
+      syncedAt: synced.syncedAt,
+    };
+  } catch {
+    return { models: [], syncedAt: null };
+  }
+}
+
+/**
+ * Resolves the model list snapshot for `capabilities` / post-login sync.
+ * When `connected` is false (including when the OAuth feature flag is off),
+ * returns cached/fallback models only without refreshing tokens, calling the
+ * provider, or writing to the catalogue. Never overwrites an existing synced
+ * catalogue with a curated fallback list.
+ */
+export async function listOAuthModelsWithStatus(
+  deps: OAuthModelStatusDeps,
+  oauthProvider: OAuthProviderId,
+  connected: boolean,
+  forceRefresh = false,
+): Promise<ModelListSnapshot> {
+  const now = deps.nowMs?.() ?? Date.now();
+  let cached: { models: string[]; syncedAt: string | null } = { models: [], syncedAt: null };
+  let cacheReadFailed = false;
+  try {
+    const synced = await readSyncedOAuthModels(deps.admin, oauthProvider);
+    cached = { models: synced.models.map((m) => m.id), syncedAt: synced.syncedAt };
+  } catch {
+    cacheReadFailed = true;
+  }
+  const fallback = fallbackOAuthModels(oauthProvider).map((m) => m.id);
+  if (!connected) {
+    return {
+      models: cached.models.length > 0 ? cached.models : fallback,
+      syncedAt: cached.syncedAt,
+      error: null,
+    };
+  }
+  const stale = forceRefresh || isModelCacheStale(cached.syncedAt, now) || cached.models.length === 0;
+  if (!stale) {
+    return { models: cached.models, syncedAt: cached.syncedAt, error: null };
+  }
+  try {
+    const apiKey = await deps.getAccessToken(oauthProvider);
+    const live = await listLiveOAuthModels(oauthProvider, apiKey, deps.fetchImpl ?? globalThis.fetch);
+    const hasSyncedCatalogue = cacheReadFailed || cached.models.length > 0 || cached.syncedAt !== null;
+    const syncAndReturn = async (models: ListedOAuthModel[]): Promise<ModelListSnapshot> => {
+      const syncedAt = new Date(now).toISOString();
+      await syncOAuthModelsCatalog(deps.admin, oauthProvider, models, {
+        fetchImpl: deps.fetchImpl,
+      }).catch(() => null);
+      return { models: models.map((m) => m.id), syncedAt, error: live.error };
+    };
+    if (live.source === "live" && live.models.length > 0) {
+      return await syncAndReturn(live.models);
+    }
+    if (live.source === "fallback" && live.models.length > 0) {
+      if (!hasSyncedCatalogue) return await syncAndReturn(live.models);
+      return {
+        models: cached.models.length > 0 ? cached.models : fallback,
+        syncedAt: cached.syncedAt,
+        error: live.error,
+      };
+    }
+    return {
+      models: cached.models.length > 0 ? cached.models : fallback,
+      syncedAt: cached.syncedAt,
+      error: live.error ?? "No models returned by provider",
+    };
+  } catch (cause) {
+    const errCode = deps.errorCodeFrom ? deps.errorCodeFrom(cause) : "model_list_failed";
+    return {
+      models: cached.models.length > 0 ? cached.models : fallback,
+      syncedAt: cached.syncedAt,
+      error: errCode,
+    };
+  }
 }
 
 export function isModelCacheStale(syncedAt: string | null, nowMs: number): boolean {
@@ -365,26 +483,26 @@ export function isModelCacheStale(syncedAt: string | null, nowMs: number): boole
 }
 
 /**
- * Resolves a pi-ai `Model` descriptor for any live-listed or fallback OAuth model
- * without rejecting newly released models absent from pi-ai's bundled snapshot.
+ * Resolves a pi-ai `Model` descriptor for an OAuth model present in the
+ * bundled pi-ai registry, synced `ai_models` OAuth rows, or live `/models` list.
+ * Uses clean provider-level defaults instead of copying another model's caps.
  */
-export function resolveOAuthModelTemplate(provider: OAuthProviderId, modelId: string): Record<string, unknown> {
+export function resolveOAuthModelTemplate(
+  provider: OAuthProviderId,
+  modelId: string,
+  meta?: { contextWindow?: number | null },
+): Record<string, unknown> {
   if (provider === "anthropic" || provider === "openai-codex" || provider === "openrouter") {
     try {
       const exact = getModel(provider as never, modelId as never);
       if (exact) return exact as unknown as Record<string, unknown>;
     } catch {
-      // Fall through to template resolution.
-    }
-    try {
-      const list = getModels(provider as never);
-      if (list.length > 0) {
-        return { ...(list[0] as unknown as Record<string, unknown>), id: modelId, name: modelId };
-      }
-    } catch {
-      // Fall through to hardcoded templates.
+      // Fall through to provider template when modelId is absent from pi-ai's snapshot.
     }
   }
+  const contextWindow = typeof meta?.contextWindow === "number" && meta.contextWindow > 0
+    ? meta.contextWindow
+    : undefined;
 
   switch (provider) {
     case "anthropic":
@@ -394,10 +512,10 @@ export function resolveOAuthModelTemplate(provider: OAuthProviderId, modelId: st
         api: "anthropic-messages",
         provider: "anthropic",
         baseUrl: "https://api.anthropic.com",
-        reasoning: true,
+        reasoning: false,
         input: ["text", "image"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 200_000,
+        contextWindow: contextWindow ?? 200_000,
         maxTokens: 16_384,
       };
     case "openai-codex":
@@ -407,10 +525,10 @@ export function resolveOAuthModelTemplate(provider: OAuthProviderId, modelId: st
         api: "openai-codex-responses",
         provider: "openai-codex",
         baseUrl: "https://chatgpt.com/backend-api",
-        reasoning: true,
+        reasoning: false,
         input: ["text", "image"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 272_000,
+        contextWindow: contextWindow ?? 272_000,
         maxTokens: 128_000,
       };
     case "openrouter":
@@ -423,7 +541,7 @@ export function resolveOAuthModelTemplate(provider: OAuthProviderId, modelId: st
         reasoning: false,
         input: ["text", "image"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 128_000,
+        contextWindow: contextWindow ?? 128_000,
         maxTokens: 16_384,
       };
     case "kimi-coding":
@@ -436,7 +554,7 @@ export function resolveOAuthModelTemplate(provider: OAuthProviderId, modelId: st
         reasoning: false,
         input: ["text"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 256_000,
+        contextWindow: contextWindow ?? 256_000,
         maxTokens: 16_384,
       };
     case "minimax-code":
@@ -449,7 +567,7 @@ export function resolveOAuthModelTemplate(provider: OAuthProviderId, modelId: st
         reasoning: false,
         input: ["text"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 204_800,
+        contextWindow: contextWindow ?? 204_800,
         maxTokens: 16_384,
       };
     case "zai-coding":
@@ -462,7 +580,7 @@ export function resolveOAuthModelTemplate(provider: OAuthProviderId, modelId: st
         reasoning: false,
         input: ["text"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 128_000,
+        contextWindow: contextWindow ?? 128_000,
         maxTokens: 16_384,
       };
   }

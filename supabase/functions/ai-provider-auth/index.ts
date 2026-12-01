@@ -11,10 +11,9 @@ import { defaultCredentialDeps, getFreshOAuthCredential } from "../_shared/aiOAu
 import { finishLogin, pollDeviceLogin, startDeviceLogin, startLogin } from "../_shared/aiOAuth/loginFlow.ts";
 import {
   fallbackOAuthModels,
-  isModelCacheStale,
   listLiveOAuthModels,
-  readCachedOAuthModels,
-  syncOAuthModelsCatalog,
+  listOAuthModelsWithStatus,
+  readSyncedOAuthModels,
 } from "../_shared/aiOAuth/models.ts";
 import { isAiProviderOAuthEnabled } from "../_shared/aiOAuth/flag.ts";
 import { AiOAuthError } from "../_shared/aiOAuth/errors.ts";
@@ -48,51 +47,25 @@ Deno.serve(async (req) => {
 
   const loginDeps = { admin: admin as never, fetch: globalThis.fetch, now: () => Date.now() };
 
-  const listModelsWithStatus = async (
+  const listModelsWithStatus = (
     oauthProvider: OAuthProviderId,
     connected: boolean,
     forceRefresh = false,
-  ): Promise<ModelListSnapshot> => {
-    const cached = await readCachedOAuthModels(admin as never, oauthProvider).catch(() => ({ models: [], syncedAt: null }));
-    const fallback = fallbackOAuthModels(oauthProvider).map((m) => m.id);
-    if (!connected) {
-      return {
-        models: cached.models.length > 0 ? cached.models : fallback,
-        syncedAt: cached.syncedAt,
-        error: null,
-      };
-    }
-    const stale = forceRefresh || isModelCacheStale(cached.syncedAt, Date.now()) || cached.models.length === 0;
-    if (!stale) {
-      return { models: cached.models, syncedAt: cached.syncedAt, error: null };
-    }
-    try {
-      const credentials = defaultCredentialDeps(admin as never);
-      const { apiKey } = await getFreshOAuthCredential(credentials, oauthProvider);
-      const live = await listLiveOAuthModels(oauthProvider, apiKey, globalThis.fetch);
-      if (live.models.length > 0) {
-        const syncedAt = new Date().toISOString();
-        await syncOAuthModelsCatalog(admin as never, oauthProvider, live.models).catch(() => null);
-        return {
-          models: live.models.map((m) => m.id),
-          syncedAt,
-          error: live.error,
-        };
-      }
-      return {
-        models: cached.models.length > 0 ? cached.models : fallback,
-        syncedAt: cached.syncedAt,
-        error: live.error ?? "No models returned by provider",
-      };
-    } catch (cause) {
-      const errCode = cause instanceof AiOAuthError ? cause.code : "model_list_failed";
-      return {
-        models: cached.models.length > 0 ? cached.models : fallback,
-        syncedAt: cached.syncedAt,
-        error: errCode,
-      };
-    }
-  };
+  ): Promise<ModelListSnapshot> =>
+    listOAuthModelsWithStatus(
+      {
+        admin: admin as never,
+        getAccessToken: async (provider) => {
+          const credentials = defaultCredentialDeps(admin as never);
+          return (await getFreshOAuthCredential(credentials, provider)).apiKey;
+        },
+        fetchImpl: globalThis.fetch,
+        errorCodeFrom: (cause) => (cause instanceof AiOAuthError ? cause.code : "model_list_failed"),
+      },
+      oauthProvider,
+      connected,
+      forceRefresh,
+    );
 
   const deps: HandlerDeps = {
     isAdmin: async (userId) => {
@@ -145,8 +118,16 @@ Deno.serve(async (req) => {
       try {
         const credentials = defaultCredentialDeps(admin as never);
         const { apiKey } = await getFreshOAuthCredential(credentials, provider);
+        const synced = await readSyncedOAuthModels(admin as never, provider).catch(() => ({ models: [], syncedAt: null }));
+        let allowedModels = synced.models;
+        if (!allowedModels.some((m) => m.id === modelId)) {
+          const live = await listLiveOAuthModels(provider, apiKey, globalThis.fetch).catch(() => null);
+          if (live && live.source === "live") {
+            allowedModels = live.models;
+          }
+        }
         const response = await callPiOAuth(
-          defaultPiCallDeps(),
+          defaultPiCallDeps({ allowedModels: { [provider]: allowedModels } }),
           provider,
           modelId,
           { messages: [{ role: "user", content: "Reply with OK" }] },
