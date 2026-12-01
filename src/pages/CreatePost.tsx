@@ -21,7 +21,8 @@ import {
   fingerprintYoutubeSettings,
   normalizeStoredFingerprintCaptionSummary,
 } from "@/features/publishing/domain/submissionFingerprint";
-import { allowsReelCover, publishesAsInstagramReel } from "@/features/instagram-reel-cover";
+import * as mediaIntake from "@/features/publishing/domain/mediaIntake";
+import { allowsReelCover, publishesAsInstagramReel, type CoverUploadCoordinator } from "@/features/instagram-reel-cover";
 import { TikTokSettingsState } from "@/components/post/settings/TikTokSettings";
 import { YouTubeSettingsState } from "@/components/post/settings/YouTubeSettings";
 import { missingYoutubeDeclarations, youtubeDeclarationProofOf } from "@/lib/youtubePublishSafety";
@@ -201,17 +202,11 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   const [urlMediaType, setUrlMediaType] = useState<"images" | "video">("images");
   const [imageUrls, setImageUrls] = useState("");
   const [videoUrl, setVideoUrl] = useState("");
-  const effectiveMediaKinds = useMemo<string[]>(() => {
-    const kinds: string[] = files.map((file) => file.fileType);
-    if (uploadMethod === "url") {
-      if (urlMediaType === "video" && videoUrl.trim()) {
-        kinds.push("video");
-      } else {
-        kinds.push(...imageUrls.split("\n").map((url) => url.trim()).filter(Boolean).map(() => "image"));
-      }
-    }
-    return kinds;
-  }, [files, uploadMethod, urlMediaType, videoUrl, imageUrls]);
+  const effectiveMediaKinds = useMemo<string[]>(() => mediaIntake.effectiveMediaKinds({
+    fileTypes: files.map((file) => file.fileType),
+    uploadMethod,
+    urlMedia: { urlMediaType, imageUrls, videoUrl },
+  }), [files, uploadMethod, urlMediaType, videoUrl, imageUrls]);
 
   // The worker publishes a Reel only when the first media file is a video, and a
   // cover is the picture of a single video.
@@ -279,8 +274,25 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   const [currentStep, setCurrentStep] = useState<PostStep>(1);
   const submittingRef = useRef(false);
   // A cover that is still uploading is not part of the post yet: the
-  // submission waits for it rather than publishing without it.
+  // submission waits for it rather than publishing without it. The composer
+  // owns the upload, so a cover that finishes after the field was replaced can
+  // no longer overwrite a newer one.
   const [coverUploading, setCoverUploading] = useState(false);
+  const coverOperationRef = useRef(0);
+  const coverUploadCoordinator = useMemo<CoverUploadCoordinator>(() => ({
+    start: () => {
+      coverOperationRef.current += 1;
+      setCoverUploading(true);
+      return coverOperationRef.current;
+    },
+    end: (operation: number) => {
+      // A newer upload owns the cover now: this one may not commit it, and the
+      // pending flag is not its to clear.
+      if (operation !== coverOperationRef.current) return false;
+      setCoverUploading(false);
+      return true;
+    },
+  }), []);
 
   // A deliberate submission owns one stable id. A lost acknowledgement or a
   // reload reuses it, so the posts primary key rejects the second insert
@@ -790,14 +802,14 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       const submitFingerprint = buildIntentEnvelope(fingerprintYoutubeSettings(youtubeSettings));
       const settledCaptionSummaryFingerprint =
         platformSettings.youtubeCaption?.alreadySubmitted
-          ? buildIntentEnvelope({
-              ...youtubeSettings,
-              youtube_caption: {
-                language: platformSettings.youtubeCaption.language.trim(),
-                name: platformSettings.youtubeCaption.name.trim(),
-                format: platformSettings.youtubeCaption.format,
-              },
-            })
+          ? buildIntentEnvelope(fingerprintYoutubeSettings({
+            ...youtubeSettings,
+            youtube_caption: {
+              language: platformSettings.youtubeCaption.language.trim(),
+              name: platformSettings.youtubeCaption.name.trim(),
+              format: platformSettings.youtubeCaption.format,
+            },
+          }))
           : null;
 
       type RecoveredPost = {
@@ -963,12 +975,17 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
         mediaFileIds = files.map((file) => file.storagePath!);
 
         if (uploadMethod === "url") {
-          if (urlMediaType === "images" && imageUrls.trim()) {
-            const urls = imageUrls.split("\n").map((url) => url.trim()).filter(Boolean);
-            const uploaded = await Promise.all(urls.map((url) => uploadUrlToStorage(url, "image")));
+          // The same parser the Reel eligibility uses, so the media the post
+          // carries and the media the cover was offered for are the same.
+          const entries = mediaIntake.urlMediaEntries({ urlMediaType, imageUrls, videoUrl });
+          const imageEntries = entries.filter((entry) => entry.kind === "image");
+          const videoEntries = entries.filter((entry) => entry.kind === "video");
+          if (imageEntries.length > 0) {
+            const uploaded = await Promise.all(imageEntries.map((entry) => uploadUrlToStorage(entry.url, "image")));
             mediaFileIds = [...mediaFileIds, ...uploaded.map((upload) => upload.id)];
-          } else if (urlMediaType === "video" && videoUrl.trim()) {
-            const uploaded = await uploadUrlToStorage(videoUrl.trim(), "video");
+          }
+          if (videoEntries.length > 0) {
+            const uploaded = await uploadUrlToStorage(videoEntries[0].url, "video");
             mediaFileIds = [...mediaFileIds, uploaded.id];
           }
         }
@@ -1357,7 +1374,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
                   files={files}
                   publishesAsReel={publishesAsReel}
                   canHaveCover={canHaveCover}
-                  onCoverUploadingChange={setCoverUploading}
+                  coverUploadCoordinator={coverUploadCoordinator}
                   caption={caption}
                   setCaption={setCaption}
                   hasVideo={hasVideo}

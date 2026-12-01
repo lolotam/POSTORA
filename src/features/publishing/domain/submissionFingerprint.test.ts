@@ -39,4 +39,39 @@ describe("the submission fingerprint", () => {
     expect(String(summary)).toContain('"format":"srt"');
     expect(String(summary)).not.toContain("content_digest");
   });
+
+  it("matches a scrubbed caption with no cover, however the cover is recorded", () => {
+    // A submission made before the cover existed stores no cover key at all; one
+    // made now stores a null. Both mean "no cover was chosen", so the settled
+    // recovery comparison must not read them as different.
+    const captionSummary = { language: "en", name: "Captions", format: "srt" };
+
+    // The stored fingerprint: the caption carries its digest, never its content.
+    const storedWith = (settings: Record<string, unknown>) =>
+      canonicalIntentJson({
+        platforms: ["youtube"],
+        youtube: fingerprintYoutubeSettings({
+          youtube_caption: { ...captionSummary, content_digest: "fnv1a64:abc:12", byte_length: 12 },
+          ...settings,
+        }),
+      });
+
+    // The settled envelope the composer compares against: the scrubbed caption's
+    // summary, and the raw settings through the same normalization.
+    const settledWith = (settings: Record<string, unknown>) =>
+      canonicalIntentJson({
+        platforms: ["youtube"],
+        youtube: fingerprintYoutubeSettings({ youtube_caption: { ...captionSummary }, ...settings }),
+      });
+
+    // The retry's raw settings always carry the key; a null cover must match both
+    // a stored null and a stored absence.
+    const retry = { instagram_cover_url: null };
+    expect(normalizeStoredFingerprintCaptionSummary(storedWith({}))).toBe(settledWith(retry));
+    expect(normalizeStoredFingerprintCaptionSummary(storedWith(retry))).toBe(settledWith(retry));
+
+    // A cover that WAS chosen stays part of the intent on both sides.
+    const chosen = { instagram_cover_url: "https://cdn.example.com/cover.jpg" };
+    expect(normalizeStoredFingerprintCaptionSummary(storedWith(chosen))).toBe(settledWith(chosen));
+  });
 });

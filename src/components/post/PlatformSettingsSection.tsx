@@ -25,6 +25,7 @@ import { YouTubeShortsPreview } from "./YouTubeShortsPreview";
 import { FacebookReelsPreview } from "./FacebookReelsPreview";
 import { InstagramCarouselPreview } from "./InstagramCarouselPreview";
 import { InstagramReelsPreview } from "./InstagramReelsPreview";
+import type { CoverUploadCoordinator } from "@/features/instagram-reel-cover";
 import { TwitterPostPreview } from "./TwitterPostPreview";
 import { TikTokVideoPreview } from "./TikTokVideoPreview";
 import { LinkedInPostPreview } from "./LinkedInPostPreview";
@@ -64,7 +65,7 @@ interface PlatformSettingsSectionProps {
   /** The post is a single video, so it has one picture that can be its cover. */
   canHaveCover: boolean;
   /** The composer refuses the submission while a cover is uploading. */
-  onCoverUploadingChange?: (uploading: boolean) => void;
+  coverUploadCoordinator?: CoverUploadCoordinator;
   caption: string;
   setCaption: (caption: string) => void;
   hasVideo: boolean;
@@ -107,7 +108,7 @@ export function PlatformSettingsSection({
   files,
   publishesAsReel,
   canHaveCover,
-  onCoverUploadingChange,
+  coverUploadCoordinator,
   caption,
   setCaption,
   hasVideo,
@@ -265,7 +266,7 @@ export function PlatformSettingsSection({
                    shareToThreads={selectedPlatforms.includes("threads")}
                    coverUrl={platformSettings.instagramCoverUrl}
                    setCoverUrl={platformSettings.setInstagramCoverUrl}
-                   onCoverUploadingChange={onCoverUploadingChange}
+                   coverUploadCoordinator={coverUploadCoordinator}
                    onSelectPlace={(place) => {
                      if (!place || !place.id) {
                        platformSettings.setInstagramLocationObject(null);

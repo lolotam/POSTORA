@@ -9,6 +9,9 @@
  * The file is judged by its own bytes, so the picker and the upload endpoint
  * always agree on what is being uploaded.
  *
+ * The composer owns the pending upload, so a cover that finishes after the
+ * field was replaced can no longer overwrite a newer one.
+ *
  * This file is the feature's composition point: it is the only one that knows
  * how the cover is uploaded.
  */
@@ -25,20 +28,48 @@ import {
 } from "../domain/coverPolicy";
 import { readFileHeader, uploadReelCoverImage } from "../infrastructure/uploadReelCover";
 
+/** The owner of the pending cover upload. */
+export interface CoverUploadCoordinator {
+  /** Starts an upload and returns its identity. */
+  start: () => number;
+  /** Ends an upload; false when a newer one already owns the cover. */
+  end: (operation: number) => boolean;
+}
+
 export interface InstagramReelCoverFieldProps {
   /** The public URL of the chosen cover, empty when there is none. */
   coverUrl: string;
   onCoverUrlChange: (url: string) => void;
-  /** The composer refuses the submission while an upload is in flight. */
-  onUploadingChange?: (uploading: boolean) => void;
+  /** Without one the field owns its own pending state. */
+  coordinator?: CoverUploadCoordinator;
 }
 
 const INPUT_ID = "instagram-reel-cover-input";
 
+/** How long an upload may take before the creator is told it did not finish. */
+const UPLOAD_TIMEOUT_MS = 60_000;
+
+/** The upload is abandoned after the timeout; the late answer is dropped. */
+function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("cover_upload_timeout")), ms);
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 export function InstagramReelCoverField({
   coverUrl,
   onCoverUrlChange,
-  onUploadingChange,
+  coordinator,
 }: InstagramReelCoverFieldProps) {
   const { t } = useTranslation("postsettings");
   const inputRef = useRef<HTMLInputElement>(null);
@@ -50,12 +81,25 @@ export function InstagramReelCoverField({
       ? t("instagram.coverImageErrorType", "The cover must be a JPEG or PNG image.")
       : t("instagram.coverImageErrorSize", "The cover must be 8 MB or smaller.");
 
-  const uploadChosenCover = async (file: File, kind: "jpeg" | "png") => {
-    setError(null);
+  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    // The same file may be chosen again after a refusal, so the input is reset.
+    event.target.value = "";
+    if (!file) return;
+
+    const operation = coordinator?.start() ?? 0;
     setUploading(true);
-    onUploadingChange?.(true);
+    let url: string | null = null;
     try {
-      onCoverUrlChange(await uploadReelCoverImage(file, kind));
+      // Reading the header can fail too (the file was removed, the drive went
+      // away), so it belongs inside the same guarded operation as the upload.
+      const kind = sniffCoverImageKind(await readFileHeader(file));
+      const rejection = reelCoverRejection({ name: file.name, type: file.type, size: file.size }, kind);
+      if (!kind || rejection) {
+        setError(rejectionMessage(rejection ?? "type"));
+      } else {
+        url = await withTimeout(uploadReelCoverImage(file, kind), UPLOAD_TIMEOUT_MS);
+      }
     } catch (uploadError) {
       // The reason belongs in the log as a code; the provider's own text and
       // the error object stay out of it, and the creator reads a sentence.
@@ -66,23 +110,10 @@ export function InstagramReelCoverField({
       setError(t("instagram.coverImageErrorUpload", "The cover image could not be uploaded."));
     } finally {
       setUploading(false);
-      onUploadingChange?.(false);
     }
-  };
-
-  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    // The same file may be chosen again after a refusal, so the input is reset.
-    event.target.value = "";
-    if (!file) return;
-
-    const kind = sniffCoverImageKind(await readFileHeader(file));
-    const rejection = reelCoverRejection({ name: file.name, type: file.type, size: file.size }, kind);
-    if (rejection || !kind) {
-      setError(rejectionMessage(rejection ?? "type"));
-      return;
-    }
-    await uploadChosenCover(file, kind);
+    // Only the operation that still owns the cover may commit it.
+    const isCurrent = coordinator ? coordinator.end(operation) : true;
+    if (url && isCurrent) onCoverUrlChange(url);
   };
 
   const removeCover = () => {

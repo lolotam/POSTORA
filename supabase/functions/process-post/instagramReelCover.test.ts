@@ -132,8 +132,11 @@ Deno.test("the worker and the browser agree on what is a Reel", () => {
 Deno.test("the cover travels with the Reel container only", async (test) => {
   const previousFetch = globalThis.fetch;
   const containers: Record<string, unknown>[] = [];
+  const containersById = new Map<string, Record<string, unknown>>();
   const threadsContainers: Record<string, string>[] = [];
   let refuseCoverOnce = false;
+  // Meta can accept a container and refuse it while it processes it.
+  let failProcessingWithCover = false;
 
   globalThis.fetch = async (input, init) => {
     const request = new Request(input, init);
@@ -142,16 +145,25 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
     if (url.hostname === "graph.facebook.com" || url.hostname === "graph.instagram.com") {
       if (url.pathname.endsWith("/media") && request.method === "POST") {
         const body = await request.json() as Record<string, unknown>;
+        const id = `container-${containers.length + 1}`;
         containers.push(body);
+        containersById.set(id, body);
         // Meta refuses the whole container when it cannot use the cover.
         if (body.cover_url && refuseCoverOnce) {
           refuseCoverOnce = false;
           return Response.json({ error: { code: 9007, message: "The cover image could not be fetched" } });
         }
-        return Response.json({ id: `container-${containers.length}` });
+        return Response.json({ id });
       }
       if (url.pathname.endsWith("/media_publish")) return Response.json({ id: "published-media" });
-      if (url.searchParams.get("fields")?.includes("status_code")) return Response.json({ status_code: "FINISHED" });
+      if (url.searchParams.get("fields")?.includes("status_code")) {
+        const containerId = url.pathname.split("/").pop() ?? "";
+        const created = containersById.get(containerId);
+        if (failProcessingWithCover && created?.cover_url) {
+          return Response.json({ status_code: "ERROR", status: "The cover image could not be fetched" });
+        }
+        return Response.json({ status_code: "FINISHED" });
+      }
       if (url.searchParams.get("fields")?.includes("permalink")) {
         return Response.json({ permalink: "https://www.instagram.com/reel/fixture/", shortcode: "fixture" });
       }
@@ -320,6 +332,109 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
       assertEquals(reels.length, 2, "The container is asked once more without the cover");
       assertEquals(reels[0].cover_url, COVER);
       assertEquals("cover_url" in reels[1], false, "The second attempt carries no cover");
+    });
+
+    await test.step("a rejected cover and a rejected collaborator are both recovered from", async () => {
+      containers.length = 0;
+      // The cover is refused first, the collaborator on the retry.
+      let attempt = 0;
+      const previousFetch = globalThis.fetch;
+      globalThis.fetch = async (input, init) => {
+        const request = new Request(input, init);
+        const url = new URL(request.url);
+        if (url.hostname === "graph.facebook.com" && url.pathname.endsWith("/media") && request.method === "POST") {
+          const body = await request.json() as Record<string, unknown>;
+          containers.push(body);
+          attempt += 1;
+          if (attempt === 1) {
+            return Response.json({ error: { code: 9007, message: "The cover image could not be fetched" } });
+          }
+          if (body.collaborators) {
+            return Response.json({ error: { code: 210, message: "The collaborator is not visible" } });
+          }
+          return Response.json({ id: `container-${containers.length}` });
+        }
+        return previousFetch(input, init);
+      };
+      try {
+        await postToInstagram(
+          instagramAccount() as never,
+          reelPost({
+            instagram_post_type: ["reel"],
+            instagram_collaborator: "doctor_one",
+            instagram_cover_thumbnail_offset: 2000,
+            instagram_cover_url: COVER,
+            selected_account_ids: [ACCOUNT],
+          }) as never,
+          [REEL_VIDEO],
+          REEL_MEDIA_FILES as never,
+          serviceClient(),
+        );
+      } finally {
+        globalThis.fetch = previousFetch;
+      }
+
+      const reels = containers.filter((body) => body.media_type === "REELS");
+      assertEquals(reels.length, 3, "The cover and the collaborator are each dropped once");
+      assertEquals(reels[0].cover_url, COVER);
+      assertEquals("cover_url" in reels[1], false, "The cover is dropped first");
+      assertEquals("collaborators" in reels[2], false, "The collaborator is dropped on the retry");
+      assertEquals(reels[2].thumb_offset, 2000, "The chosen frame is not lost with the cover");
+    });
+
+    await test.step("a cover Meta refuses while processing the container does not fail the Reel (Page Login)", async () => {
+      containers.length = 0;
+      failProcessingWithCover = true;
+      try {
+        await postToInstagram(
+          instagramAccount() as never,
+          reelPost({
+            instagram_post_type: ["reel"],
+            instagram_cover_thumbnail_offset: 2000,
+            instagram_cover_url: COVER,
+            selected_account_ids: [ACCOUNT],
+          }) as never,
+          [REEL_VIDEO],
+          REEL_MEDIA_FILES as never,
+          serviceClient(),
+        );
+      } finally {
+        failProcessingWithCover = false;
+      }
+
+      const reels = containers.filter((body) => body.media_type === "REELS");
+      assertEquals(reels.length, 2, "The container is asked once more without the cover");
+      assertEquals(reels[0].cover_url, COVER);
+      assertEquals("cover_url" in reels[1], false, "The second attempt carries no cover");
+      assertEquals(reels[1].thumb_offset, 2000, "The chosen frame is not lost with the cover");
+    });
+
+    await test.step("a cover Meta refuses while processing the container does not fail the Reel (Business Login)", async () => {
+      containers.length = 0;
+      failProcessingWithCover = true;
+      try {
+        await postToInstagramBusinessLogin(
+          instagramAccount() as never,
+          reelPost({
+            instagram_post_type: ["reel"],
+            instagram_cover_thumbnail_offset: 2000,
+            instagram_cover_url: COVER,
+            selected_account_ids: [ACCOUNT],
+          }) as never,
+          [REEL_VIDEO],
+          REEL_MEDIA_FILES as never,
+          serviceClient(),
+          POST,
+        );
+      } finally {
+        failProcessingWithCover = false;
+      }
+
+      const reels = containers.filter((body) => body.media_type === "REELS");
+      assertEquals(reels.length, 2, "The container is asked once more without the cover");
+      assertEquals(reels[0].cover_url, COVER);
+      assertEquals("cover_url" in reels[1], false, "The second attempt carries no cover");
+      assertEquals(reels[1].thumb_offset, 2000, "The chosen frame is not lost with the cover");
     });
 
     await test.step("the Threads post never carries the cover", async () => {

@@ -26,12 +26,21 @@ export class ReelCoverUploadError extends Error {
   }
 }
 
-async function readAsBase64(file: File): Promise<string> {
+async function readAsBase64(file: File, mimeType: string): Promise<string> {
+  // The data URL carries the sniffed type, so the endpoint reads the same type
+  // the picker judged the file by.
+  const bytes = await new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () => reject(new ReelCoverUploadError("provider_error"));
+    reader.readAsArrayBuffer(file);
+  });
+  const blob = new Blob([bytes], { type: mimeType });
   return await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result as string);
     reader.onerror = () => reject(new ReelCoverUploadError("provider_error"));
-    reader.readAsDataURL(file);
+    reader.readAsDataURL(blob);
   });
 }
 
@@ -78,7 +87,7 @@ async function approvedCoverHosts(): Promise<Set<string>> {
  * the creator a translated sentence and keeps the post without a cover.
  */
 export async function uploadReelCoverImage(file: File, kind: CoverImageKind): Promise<string> {
-  const base64 = await readAsBase64(file);
+  const base64 = await readAsBase64(file, coverImageMimeType(kind));
   const { data, error } = await supabase.functions.invoke("cloudinary-upload", {
     body: {
       fileData: base64,

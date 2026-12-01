@@ -21,7 +21,7 @@ import {
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { getPlatformProfileUrl } from "@/lib/platformProfileUrls";
-import { InstagramReelCoverField, isStoryOnlyInstagramPost } from "@/features/instagram-reel-cover";
+import { InstagramReelCoverField, isStoryOnlyInstagramPost, type CoverUploadCoordinator } from "@/features/instagram-reel-cover";
 import { useState } from "react";
 import { LocationAutocomplete } from "./LocationAutocomplete";
 import { SavedSuggestionsInput } from "./SavedSuggestionsInput";
@@ -76,7 +76,7 @@ interface InstagramSettingsProps {
   coverUrl?: string;
   setCoverUrl?: (v: string) => void;
   /** The composer refuses the submission while a cover is uploading. */
-  onCoverUploadingChange?: (uploading: boolean) => void;
+  coverUploadCoordinator?: CoverUploadCoordinator;
   onSelectPlace?: (place: any) => void;
 }
 
@@ -115,13 +115,16 @@ export function InstagramSettings({
   shareToThreads = false,
   coverUrl = "",
   setCoverUrl,
-  onCoverUploadingChange,
+  coverUploadCoordinator,
   onSelectPlace,
 }: InstagramSettingsProps) {
   const hasStoryOnly = isStoryOnlyInstagramPost(postTypes);
   const hasFeedOrReel = postTypes.includes("feed") || postTypes.includes("reel");
   const hasStory = postTypes.includes("story");
   const hasReel = postTypes.includes("reel");
+  // A cover the post may no longer carry is not a cover: the media changed under
+  // it, so the frame selector stays usable and the note stays quiet.
+  const activeCover = canHaveCover ? coverUrl : "";
   // The worker publishes a Reel only when the first media file is a video, and a
   // Story-only post never reaches the Reel path. The Reel settings and the cover
   // are offered exactly where a Reel will really be published.
@@ -293,11 +296,11 @@ export function InstagramSettings({
             <InstagramReelCoverField
               coverUrl={coverUrl}
               onCoverUrlChange={(url) => setCoverUrl?.(url)}
-              onUploadingChange={onCoverUploadingChange}
+              coordinator={coverUploadCoordinator}
             />
           )}
 
-          {coverUrl && (shareToStory || shareToThreads || hasStory) && (
+          {activeCover && (shareToStory || shareToThreads || hasStory) && (
             <p className="text-xs text-muted-foreground flex items-start gap-1">
               <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" />
               {t("instagram.coverImageNote", "The cover applies to the Reel only. The Story and Threads post use the video as is.")}
@@ -311,7 +314,7 @@ export function InstagramSettings({
                   <Image className="w-4 h-4" />
                   {t("instagram.coverThumbnail", "Cover Thumbnail")}
                 </Label>
-                <Select value={coverThumbnailOffset?.toString() || "0"} onValueChange={(v) => setCoverThumbnailOffset?.(parseInt(v))} disabled={!!coverUrl}>
+                <Select value={coverThumbnailOffset?.toString() || "0"} onValueChange={(v) => setCoverThumbnailOffset?.(parseInt(v))} disabled={!!activeCover}>
                   <SelectTrigger className="w-full">
                     <SelectValue placeholder={t("instagram.selectCoverFrame", "Select cover frame")} />
                   </SelectTrigger>
@@ -325,7 +328,7 @@ export function InstagramSettings({
                   </SelectContent>
                 </Select>
                 <p className="text-xs text-muted-foreground">
-                  {coverUrl
+                  {activeCover
                     ? t("instagram.coverImageTakesPrecedence", "The cover image replaces the chosen frame.")
                     : t("instagram.coverThumbnailHelp", "Choose which frame appears as the cover image")}
                 </p>

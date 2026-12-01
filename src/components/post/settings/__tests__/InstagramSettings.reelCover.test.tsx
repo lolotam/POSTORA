@@ -35,13 +35,13 @@ vi.mock("@/hooks/useFeatureFlags", () => ({
 // test has no reason to load.
 vi.mock("../SavedSuggestionsInput", () => ({ SavedSuggestionsInput: () => null }));
 
-const uploadReelCoverImage = vi.hoisted(() => vi.fn());
+const { uploadReelCoverImage, readFileHeader } = vi.hoisted(() => ({
+  uploadReelCoverImage: vi.fn(),
+  readFileHeader: vi.fn(),
+}));
 vi.mock("@/features/instagram-reel-cover/infrastructure/uploadReelCover", () => ({
   uploadReelCoverImage: (file: File, kind: string) => uploadReelCoverImage(file, kind),
-  readFileHeader: async (file: File) => {
-    const buffer = await file.slice(0, 16).arrayBuffer();
-    return new Uint8Array(buffer);
-  },
+  readFileHeader: (file: File) => readFileHeader(file),
 }));
 
 const COVER = "https://cdn.example.com/cover.jpg";
@@ -94,6 +94,11 @@ const GIF_BYTES = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61];
 beforeEach(() => {
   uploadReelCoverImage.mockReset();
   uploadReelCoverImage.mockResolvedValue(COVER);
+  readFileHeader.mockReset();
+  // The real reader hands the picker the file's own bytes, so the mock reads them too:
+  // a JPEG that calls itself a PNG must still be refused.
+  readFileHeader.mockImplementation(async (file: File) =>
+    new Uint8Array(await file.slice(0, 16).arrayBuffer()));
 });
 
 afterEach(cleanup);

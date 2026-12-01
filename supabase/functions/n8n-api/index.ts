@@ -46,6 +46,7 @@ import {
 } from "./youtubeEvidenceView.ts";
 
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
+import type { PlatformMetadata as SharedPlatformMetadata } from "../_shared/platforms/types.ts";
 import { sha256Hex } from "../_shared/crypto.ts";
 import {
   type AccountQueryClient,
@@ -279,7 +280,7 @@ interface PlatformMetadata {
   instagram_audio_name?: string;
   instagram_share_to_feed?: boolean;
   /** The public URL of the Reel's cover image. The Reel container only. */
-  instagram_cover_url?: string;
+  instagram_cover_url?: SharedPlatformMetadata["instagram_cover_url"];
 
   // Facebook
   facebook_page_id?: string;

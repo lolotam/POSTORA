@@ -60,14 +60,14 @@ vi.mock("@/components/post/TikTokForYouPreview", () => ({ TikTokForYouPreview: (
 vi.mock("@/components/post/PlatformSettingsSection", () => ({
   PlatformSettingsSection: ({
     platformSettings,
-    onCoverUploadingChange,
+    coverUploadCoordinator,
   }: {
     platformSettings: { instagramCoverUrl?: string };
-    onCoverUploadingChange?: (uploading: boolean) => void;
+    coverUploadCoordinator?: { start: () => number; end: (operation: number) => boolean };
   }) => (
     <>
       <div data-testid="cover-url">{platformSettings.instagramCoverUrl}</div>
-      <button type="button" onClick={() => onCoverUploadingChange?.(true)}>Start cover upload</button>
+      <button type="button" onClick={() => coverUploadCoordinator?.start()}>Start cover upload</button>
     </>
   ),
 }));

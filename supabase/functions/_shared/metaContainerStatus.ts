@@ -48,6 +48,25 @@ export function containerFailureMessage(api: MetaContainerApi, reason: string): 
 }
 
 /**
+ * Whether an error is the confirmed terminal failure of a container.
+ *
+ * Meta refusing a container (ERROR, EXPIRED) is a fact; a wait that ran out of
+ * time is not, and must never be read as one. Only the first may be answered
+ * by trying again.
+ *
+ * The Instagram wait throws this exact message shape for the first case, and
+ * its own messages for the second; Threads' failures never answer an
+ * Instagram retry, so only the Instagram shape is recognised here.
+ */
+export function isTerminalContainerFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  // The reason of a real failure is never empty, so the "()" suffix belongs to
+  // the shape, not to a reason: strip it to get the failure's stable prefix.
+  const failurePrefix = containerFailureMessage("instagram", "").slice(0, -"()".length);
+  return error.message.startsWith(failurePrefix);
+}
+
+/**
  * A deadline of 0 is the resumed run's: it has a fresh worker of its own, so it checks the
  * container exactly once, with the full timeout and no sleep, and leaves the rest to the
  * next scheduled check.

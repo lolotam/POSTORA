@@ -1,5 +1,5 @@
 export { InstagramReelCoverField } from "./ui/InstagramReelCoverField";
-export type { InstagramReelCoverFieldProps } from "./ui/InstagramReelCoverField";
+export type { CoverUploadCoordinator, InstagramReelCoverFieldProps } from "./ui/InstagramReelCoverField";
 export {
   allowsReelCover,
   publishesAsInstagramReel,
