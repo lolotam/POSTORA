@@ -90,11 +90,54 @@ Deno.test("pi-ai knows the openrouter models a tier may name", () => {
 Deno.test("a provider without a client is refused before anything else happens", async () => {
   const outcome = await callOAuthTier(
     undefined,
-    { provider: "zai", model: "glm-4.6" },
+    { provider: "bedrock", model: "claude-4" },
     { messages: [{ role: "user", content: "hi" }] },
     5_000,
     { enabled: async () => true, providerActive: async () => true },
   );
 
   assertEquals(outcome, { error: "oauth_unsupported_provider" });
+});
+
+Deno.test("curated MiniMax and Z.ai models are accepted as OAuth tier models", () => {
+  assertEquals(isOAuthTierModel("zai", "glm-4.6"), true);
+  assertEquals(isOAuthTierModel("minimax", "MiniMax-M3.1-Flash"), true);
+  assertEquals(isOAuthTierModel("zai", "not-a-model"), false);
+});
+
+Deno.test("callOAuthTier preserves sanitized error detail on 422 response_invalid", async () => {
+  const secret = "secret-kimi-token";
+  const outcome = await callOAuthTier(
+    undefined,
+    { provider: "openrouter", model: MODEL_ID },
+    { messages: [{ role: "user", content: "hi" }] },
+    5_000,
+    {
+      credentials: {
+        ...defaultCredentialDeps(
+          fakeAdmin({ access: secret, refresh: "", expires: 8_640_000_000_000_000 }) as never,
+        ),
+        now: () => 5_000,
+        sleep: async () => {},
+      },
+      pi: {
+        getModel: (provider, modelId) => ({ provider, id: modelId }),
+        complete: async () => ({
+          content: [{ type: "text", text: "" }],
+          stopReason: "stop",
+          usage: { input: 1, output: 0, totalTokens: 1 },
+        }),
+      },
+      enabled: async () => true,
+      providerActive: async () => true,
+    },
+  );
+
+  assertEquals("error" in outcome, true);
+  if ("error" in outcome) {
+    assertEquals(outcome.error, "oauth_response_invalid");
+    assert(outcome.detail?.includes("empty text output"));
+    assertEquals(outcome.upstreamStatus, 200);
+    assert(!outcome.detail?.includes(secret));
+  }
 });

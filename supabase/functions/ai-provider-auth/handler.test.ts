@@ -110,7 +110,7 @@ Deno.test("capabilities lists every provider with a client and never includes to
   const body = await response.json();
   assertEquals(body.enabled, true);
   const ids = body.providers.map((p: { oauth_provider: string }) => p.oauth_provider);
-  assertEquals(ids, ["anthropic", "openai-codex", "openrouter"]);
+  assertEquals(ids, ["anthropic", "openai-codex", "openrouter", "kimi-coding", "minimax-code", "zai-coding"]);
   assert(!ids.includes("github-copilot"), "a provider without a client has no sign-in we could drive");
   const text = JSON.stringify(body);
   assert(!/refresh|access|sk-ant/.test(text), "no token-shaped field may appear");
@@ -121,7 +121,8 @@ Deno.test("capabilities lists every provider with a client and never includes to
   assertEquals(anthropic.flow, "pkce_paste");
   const codex = body.providers.find((p: { oauth_provider: string }) => p.oauth_provider === "openai-codex");
   assertEquals(codex.active, false, "a provider the admin switched off is reported inactive");
-  assertEquals(codex.flow, "pkce_paste");
+  assertEquals(codex.flow, "device_code");
+  assertEquals(codex.supports_paste_fallback, true);
   assertEquals(anthropic.status, "connected");
   assertEquals(anthropic.account_label, "me@example.com");
   assertEquals(anthropic.models, ["claude-sonnet-4-5", "claude-opus-5"]);
@@ -133,6 +134,15 @@ Deno.test("capabilities lists every provider with a client and never includes to
   assertEquals(openrouter.name, "OpenRouter");
   assertEquals(openrouter.flow, "pkce_callback");
   assertEquals(openrouter.models, ["anthropic/claude-sonnet-4.5"]);
+  const kimi = body.providers.find((p: { oauth_provider: string }) => p.oauth_provider === "kimi-coding");
+  assertEquals(kimi.provider_code, "moonshot");
+  assertEquals(kimi.flow, "device_code");
+  const minimax = body.providers.find((p: { oauth_provider: string }) => p.oauth_provider === "minimax-code");
+  assertEquals(minimax.provider_code, "minimax");
+  assertEquals(minimax.flow, "device_code");
+  const zai = body.providers.find((p: { oauth_provider: string }) => p.oauth_provider === "zai-coding");
+  assertEquals(zai.provider_code, "zai");
+  assertEquals(zai.flow, "device_code");
 });
 
 Deno.test("capabilities works while the flag is off", async () => {
@@ -143,7 +153,7 @@ Deno.test("capabilities works while the flag is off", async () => {
   assertEquals(response.status, 200);
   const body = await response.json();
   assertEquals(body.enabled, false);
-  assertEquals(body.providers.length, 3);
+  assertEquals(body.providers.length, 6);
 });
 
 Deno.test("capabilities report whether the provider also carries an API key", async () => {
@@ -234,4 +244,88 @@ Deno.test("test returns ok and latency when the provider answers", async () => {
   const body = await response.json();
   assertEquals(body.ok, true);
   assertEquals(body.latency_ms, 456);
+});
+
+Deno.test("start_device returns attempt_id, verification_uri, user_code, and interval", async () => {
+  const response = await callHandler(
+    { action: "start_device", oauth_provider: "openai-codex" },
+    baseDeps({
+      startDevice: async () => ({
+        attemptId: "attempt-1",
+        verificationUri: "https://auth.openai.com/codex/device",
+        userCode: "ABCD-1234",
+        intervalSec: 5,
+        expiresAt: "2026-12-01T00:15:00.000Z",
+      }),
+    }),
+  );
+  assertEquals(response.status, 200);
+  const body = await response.json();
+  assertEquals(body, {
+    attempt_id: "attempt-1",
+    verification_uri: "https://auth.openai.com/codex/device",
+    user_code: "ABCD-1234",
+    interval_sec: 5,
+    expires_at: "2026-12-01T00:15:00.000Z",
+  });
+});
+
+Deno.test("start_device maps device_not_enabled to 400 and poll maps poll_too_fast to 429", async () => {
+  const notEnabled = await callHandler(
+    { action: "start_device", oauth_provider: "openai-codex" },
+    baseDeps({
+      startDevice: async () => {
+        throw new AiOAuthError("device_not_enabled", "disabled in ChatGPT settings");
+      },
+    }),
+  );
+  assertEquals(notEnabled.status, 400);
+  assertEquals((await notEnabled.json()).error, "device_not_enabled");
+
+  const tooFast = await callHandler(
+    { action: "poll", oauth_provider: "kimi-coding", attempt_id: "attempt-1" },
+    baseDeps({
+      pollDevice: async () => {
+        throw new AiOAuthError("poll_too_fast", "slow down");
+      },
+    }),
+  );
+  assertEquals(tooFast.status, 429);
+  assertEquals((await tooFast.json()).error, "poll_too_fast");
+});
+
+Deno.test("poll returns connected and triggers onConnected model sync without failing on sync error", async () => {
+  let synced = "";
+  const response = await callHandler(
+    { action: "poll", oauth_provider: "kimi-coding", attempt_id: "attempt-1" },
+    baseDeps({
+      pollDevice: async () => ({ status: "connected", accountLabel: null }),
+      onConnected: async (p) => {
+        synced = p;
+        throw new Error("listing unavailable");
+      },
+    }),
+  );
+  assertEquals(response.status, 200);
+  assertEquals(synced, "kimi-coding");
+  assertEquals(await response.json(), { status: "connected", account_label: null });
+});
+
+Deno.test("capabilities keeps cached models and surfaces models_error when live listing fails", async () => {
+  const response = await callHandler(
+    { action: "capabilities" },
+    baseDeps({
+      listModelsWithStatus: async (oauthProvider) => ({
+        models: oauthProvider === "anthropic" ? ["claude-sonnet-4-5"] : [],
+        syncedAt: "2026-12-01T00:00:00.000Z",
+        error: oauthProvider === "anthropic" ? "HTTP 401" : null,
+      }),
+    }),
+  );
+  assertEquals(response.status, 200);
+  const body = await response.json();
+  const anthropic = body.providers.find((p: { oauth_provider: string }) => p.oauth_provider === "anthropic");
+  assertEquals(anthropic.models, ["claude-sonnet-4-5"]);
+  assertEquals(anthropic.models_error, "HTTP 401");
+  assertEquals(anthropic.models_synced_at, "2026-12-01T00:00:00.000Z");
 });

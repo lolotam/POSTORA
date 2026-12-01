@@ -5,6 +5,7 @@ import { raceSignal } from "../_shared/aiOAuth/piCall.ts";
 export async function logAgentAuthEvent(admin: SupabaseClient, userId: string, metadata: {
   code: string; provider?: string; model?: string; level?: number; attempt?: number; duration_ms?: number;
   auth_method?: "api_key" | "oauth"; prompt_tokens?: number; completion_tokens?: number;
+  detail?: string; upstream_status?: number; upstream_code?: string;
 }, remainingMs: number): Promise<void> {
   if (remainingMs <= 0) { console.warn({ event: "ai_agent_auth_log_deadline", code: metadata.code }); return; }
   const signal = AbortSignal.timeout(Math.max(1, Math.min(250, remainingMs)));

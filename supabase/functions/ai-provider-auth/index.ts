@@ -1,5 +1,4 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { getModels } from "npm:@mariozechner/pi-ai@0.73.1";
 import { authenticateCaller } from "../_shared/auth-helper.ts";
 import {
   handleRestrictedCorsOptions,
@@ -9,11 +8,18 @@ import {
 } from "../_shared/cors.ts";
 import { callPiOAuth, defaultPiCallDeps } from "../_shared/aiOAuth/piCall.ts";
 import { defaultCredentialDeps, getFreshOAuthCredential } from "../_shared/aiOAuth/credentials.ts";
-import { finishLogin, startLogin } from "../_shared/aiOAuth/loginFlow.ts";
+import { finishLogin, pollDeviceLogin, startDeviceLogin, startLogin } from "../_shared/aiOAuth/loginFlow.ts";
+import {
+  fallbackOAuthModels,
+  isModelCacheStale,
+  listLiveOAuthModels,
+  readCachedOAuthModels,
+  syncOAuthModelsCatalog,
+} from "../_shared/aiOAuth/models.ts";
 import { isAiProviderOAuthEnabled } from "../_shared/aiOAuth/flag.ts";
 import { AiOAuthError } from "../_shared/aiOAuth/errors.ts";
 import { type OAuthProviderId } from "../_shared/aiOAuth/clients.ts";
-import { handle, type HandlerDeps, type OAuthStatusRow } from "./handler.ts";
+import { handle, type HandlerDeps, type ModelListSnapshot, type OAuthStatusRow } from "./handler.ts";
 import { resolveProviderKey } from "../_shared/providerKeys.ts";
 import type { RowReader } from "../_shared/providerEndpoint.ts";
 
@@ -42,6 +48,52 @@ Deno.serve(async (req) => {
 
   const loginDeps = { admin: admin as never, fetch: globalThis.fetch, now: () => Date.now() };
 
+  const listModelsWithStatus = async (
+    oauthProvider: OAuthProviderId,
+    connected: boolean,
+    forceRefresh = false,
+  ): Promise<ModelListSnapshot> => {
+    const cached = await readCachedOAuthModels(admin as never, oauthProvider).catch(() => ({ models: [], syncedAt: null }));
+    const fallback = fallbackOAuthModels(oauthProvider).map((m) => m.id);
+    if (!connected) {
+      return {
+        models: cached.models.length > 0 ? cached.models : fallback,
+        syncedAt: cached.syncedAt,
+        error: null,
+      };
+    }
+    const stale = forceRefresh || isModelCacheStale(cached.syncedAt, Date.now()) || cached.models.length === 0;
+    if (!stale) {
+      return { models: cached.models, syncedAt: cached.syncedAt, error: null };
+    }
+    try {
+      const credentials = defaultCredentialDeps(admin as never);
+      const { apiKey } = await getFreshOAuthCredential(credentials, oauthProvider);
+      const live = await listLiveOAuthModels(oauthProvider, apiKey, globalThis.fetch);
+      if (live.models.length > 0) {
+        const syncedAt = new Date().toISOString();
+        await syncOAuthModelsCatalog(admin as never, oauthProvider, live.models).catch(() => null);
+        return {
+          models: live.models.map((m) => m.id),
+          syncedAt,
+          error: live.error,
+        };
+      }
+      return {
+        models: cached.models.length > 0 ? cached.models : fallback,
+        syncedAt: cached.syncedAt,
+        error: live.error ?? "No models returned by provider",
+      };
+    } catch (cause) {
+      const errCode = cause instanceof AiOAuthError ? cause.code : "model_list_failed";
+      return {
+        models: cached.models.length > 0 ? cached.models : fallback,
+        syncedAt: cached.syncedAt,
+        error: errCode,
+      };
+    }
+  };
+
   const deps: HandlerDeps = {
     isAdmin: async (userId) => {
       const { data, error } = await admin.from("user_roles")
@@ -49,15 +101,8 @@ Deno.serve(async (req) => {
       return !error && !!data;
     },
     oauthEnabled: async () => isAiProviderOAuthEnabled(admin as never),
-    listModels: (oauthProvider) => {
-      try {
-        // Infrastructure seam (ARCHITECTURE §31): pi-ai types the provider key
-        // as a narrow KnownProvider union; the registry seam keeps it a string.
-        return getModels(oauthProvider as never).map((m) => m.id);
-      } catch {
-        return [];
-      }
-    },
+    listModels: (oauthProvider) => fallbackOAuthModels(oauthProvider as OAuthProviderId).map((m) => m.id),
+    listModelsWithStatus,
     providerInfo: async (providerCode) => {
       const { data, error } = await admin.from("ai_providers")
         .select("name, is_active").eq("provider_code", providerCode).maybeSingle();
@@ -83,6 +128,12 @@ Deno.serve(async (req) => {
     start: (provider: OAuthProviderId, userId) => startLogin(loginDeps, provider, userId),
     finish: (provider: OAuthProviderId, pasted: string, userId) =>
       finishLogin(loginDeps, provider, pasted, userId),
+    startDevice: (provider: OAuthProviderId, userId) => startDeviceLogin(loginDeps, provider, userId),
+    pollDevice: (provider: OAuthProviderId, attemptId: string, userId) =>
+      pollDeviceLogin(loginDeps, provider, attemptId, userId),
+    onConnected: async (provider: OAuthProviderId) => {
+      await listModelsWithStatus(provider, true, true);
+    },
     disconnect: async (provider) => {
       // Reporting not_connected after a failed delete would leave a live
       // credential the admin believes is gone.
@@ -106,11 +157,14 @@ Deno.serve(async (req) => {
         if (!response.ok) {
           // callPiOAuth already redacted the provider text against the api key.
           // Surface the message only, never the raw envelope.
+          const headerDetail = response.headers.get("x-oauth-error-detail");
           const raw = await response.text().catch(() => "");
-          let message = raw.slice(0, 300);
+          let message = headerDetail ?? raw.slice(0, 300);
           try {
-            const parsed = JSON.parse(raw) as { error?: { message?: string } };
+            const parsed = JSON.parse(raw) as { error?: { message?: string; code?: string } };
             if (typeof parsed.error?.message === "string") message = parsed.error.message.slice(0, 300);
+            else if (headerDetail) message = headerDetail.slice(0, 300);
+            else if (typeof parsed.error?.code === "string") message = parsed.error.code;
           } catch {
             // Not JSON: the truncated text is already redacted.
           }

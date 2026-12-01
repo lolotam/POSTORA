@@ -8,6 +8,8 @@ const h = vi.hoisted(() => ({
   capsError: null as Error | null,
   start: vi.fn(),
   finish: vi.fn(),
+  startDevice: vi.fn(),
+  pollDevice: vi.fn(),
   disconnect: vi.fn(),
   test: vi.fn(),
 }));
@@ -16,6 +18,8 @@ vi.mock('@/hooks/ai-config/useAiProviderAuth', () => ({
   useAiProviderAuthCapabilities: () => ({ data: h.caps, error: h.capsError }),
   useStartAiOAuth: () => ({ mutateAsync: h.start, isPending: false }),
   useFinishAiOAuth: () => ({ mutateAsync: h.finish, isPending: false }),
+  useStartDeviceAiOAuth: () => ({ mutateAsync: h.startDevice, isPending: false }),
+  usePollAiOAuth: () => ({ mutateAsync: h.pollDevice, isPending: false }),
   useDisconnectAiOAuth: () => ({ mutateAsync: h.disconnect, isPending: false }),
   useTestAiOAuth: () => ({ mutateAsync: h.test, isPending: false }),
 }));
@@ -63,6 +67,8 @@ describe('SubscriptionLoginSection', () => {
     h.capsError = null;
     h.start.mockReset();
     h.finish.mockReset();
+    h.startDevice.mockReset();
+    h.pollDevice.mockReset();
     h.disconnect.mockReset();
     h.test.mockReset();
     vi.mocked(toast.error).mockClear();
@@ -323,6 +329,100 @@ describe('SubscriptionLoginSection', () => {
     h.caps = { enabled: true, providers: [claudeNotConnected] };
     render(<SubscriptionLoginSection providerCode="claude" />);
     expect(screen.getByRole('textbox')).toBeInTheDocument();
+    expect(screen.getByText(/paste the code shown by Anthropic/i)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Sign in with OpenRouter/i })).not.toBeInTheDocument();
+  });
+
+  it('runs the device-code flow for Codex, opens verification URI, shows copyable code, and polls until connected', async () => {
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    const writeText = navigator.clipboard
+      ? vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined)
+      : vi.fn().mockResolvedValue(undefined);
+    if (!navigator.clipboard) {
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    }
+    h.caps = {
+      enabled: true,
+      providers: [
+        {
+          provider_code: 'openai',
+          oauth_provider: 'openai-codex',
+          name: 'OpenAI',
+          active: true,
+          status: 'not_connected',
+          account_label: null,
+          expires_at: null,
+          models: ['gpt-5.4-codex'],
+          flow: 'device_code',
+          supports_paste_fallback: true,
+        },
+      ],
+    };
+    h.startDevice.mockResolvedValue({
+      attempt_id: 'dev-1',
+      verification_uri: 'https://auth.openai.com/codex/device',
+      user_code: 'ABCD-5678',
+      interval_sec: 0.01,
+      expires_at: '2026-12-01T00:15:00.000Z',
+    });
+    h.pollDevice
+      .mockResolvedValueOnce({ status: 'pending', interval_sec: 0.01 })
+      .mockResolvedValueOnce({ status: 'connected', account_label: 'dev@example.com' });
+
+    render(<SubscriptionLoginSection providerCode="openai" />);
+    fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+
+    expect(await screen.findByTestId('device-user-code')).toHaveTextContent('ABCD-5678');
+    expect(open).toHaveBeenCalledWith('https://auth.openai.com/codex/device', '_blank', 'noopener,noreferrer');
+
+    fireEvent.click(screen.getByRole('button', { name: /Copy code/i }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('ABCD-5678'));
+
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Subscription connected'));
+    open.mockRestore();
+  });
+
+  it('shows the ChatGPT settings hint on device_not_enabled and keeps paste fallback reachable', async () => {
+    h.caps = {
+      enabled: true,
+      providers: [
+        {
+          provider_code: 'openai',
+          oauth_provider: 'openai-codex',
+          name: 'OpenAI',
+          active: true,
+          status: 'not_connected',
+          account_label: null,
+          expires_at: null,
+          models: ['gpt-5.4-codex'],
+          flow: 'device_code',
+          supports_paste_fallback: true,
+        },
+      ],
+    };
+    h.startDevice.mockRejectedValue(new Error('device_not_enabled'));
+
+    render(<SubscriptionLoginSection providerCode="openai" />);
+    fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+
+    expect(await screen.findByText(/Enable device code sign-in in ChatGPT security settings/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Having trouble\? Paste redirect URL/i }));
+    expect(screen.getByRole('button', { name: /Open login/i })).toBeInTheDocument();
+    expect(screen.getByRole('textbox')).toBeInTheDocument();
+  });
+
+  it('surfaces a non-blocking warning banner when live model listing failed', () => {
+    h.caps = {
+      enabled: true,
+      providers: [
+        {
+          ...claudeConnected,
+          models_error: 'HTTP 503',
+        },
+      ],
+    };
+    render(<SubscriptionLoginSection providerCode="claude" />);
+    expect(screen.getByText(/Could not refresh live models.*HTTP 503/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Disconnect/i })).toBeInTheDocument();
   });
 });

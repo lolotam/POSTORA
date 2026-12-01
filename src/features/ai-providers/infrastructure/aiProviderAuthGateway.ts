@@ -2,23 +2,34 @@ import { z } from "zod";
 import { supabase } from "@/integrations/supabase/client";
 
 /**
- * The OAuth provider ids that own a subscription login. `anthropic` and
- * `openai-codex` are pi-ai's; `openrouter` is ours, because pi-ai 0.73.1 ships
- * an API-key provider for OpenRouter but no OAuth one.
+ * The OAuth provider ids that own a subscription login.
  */
-export type OAuthProviderId = "anthropic" | "openai-codex" | "openrouter";
+export type OAuthProviderId =
+  | "anthropic"
+  | "openai-codex"
+  | "openrouter"
+  | "kimi-coding"
+  | "minimax-code"
+  | "zai-coding";
 
 /**
- * How the authorization result comes back: a paste box, or a redirect to our
- * own callback route.
+ * How the authorization result comes back: a paste box, a redirect to our
+ * own callback route, or a server-polled device/browser-approval session.
  */
-export type OAuthFlow = "pkce_paste" | "pkce_callback";
+export type OAuthFlow = "pkce_paste" | "pkce_callback" | "device_code";
 
 // The edge function's responses are validated at this boundary, so a contract
 // drift fails here with one stable code instead of deep inside a component.
 const capabilityFields = z.object({
-  provider_code: z.enum(["claude", "openai", "openrouter"]),
-  oauth_provider: z.enum(["anthropic", "openai-codex", "openrouter"]),
+  provider_code: z.enum(["claude", "openai", "openrouter", "moonshot", "minimax", "zai"]),
+  oauth_provider: z.enum([
+    "anthropic",
+    "openai-codex",
+    "openrouter",
+    "kimi-coding",
+    "minimax-code",
+    "zai-coding",
+  ]),
   /** Null when the ai_providers row has no name. */
   name: z.string().nullable(),
   /** The admin's ai_providers.is_active switch for this provider. */
@@ -27,9 +38,12 @@ const capabilityFields = z.object({
   account_label: z.string().nullable(),
   expires_at: z.string().nullable(),
   models: z.array(z.string()),
+  models_synced_at: z.string().nullable().optional(),
+  models_error: z.string().nullable().optional(),
   // An edge function deployed before this field existed sends none; every
   // provider it knew then was a paste flow.
-  flow: z.enum(["pkce_paste", "pkce_callback"]).default("pkce_paste"),
+  flow: z.enum(["pkce_paste", "pkce_callback", "device_code"]).default("pkce_paste"),
+  supports_paste_fallback: z.boolean().optional(),
   /**
    * Whether the provider also carries an API key. Null when the status could
    * not be read, and optional so a function that predates the field still
@@ -43,6 +57,9 @@ const OAUTH_PROVIDER_OF: Record<z.infer<typeof capabilityFields>["provider_code"
   claude: "anthropic",
   openai: "openai-codex",
   openrouter: "openrouter",
+  moonshot: "kimi-coding",
+  minimax: "minimax-code",
+  zai: "zai-coding",
 };
 const capabilitySchema = capabilityFields.refine(
   (row) => OAUTH_PROVIDER_OF[row.provider_code] === row.oauth_provider,
@@ -71,8 +88,22 @@ const capabilitiesSchema = z.object({
 const startSchema = z.object({
   authorize_url: z.string().url(),
   // Same rolling-deploy default as the capability's flow.
-  flow: z.enum(["pkce_paste", "pkce_callback"]).default("pkce_paste"),
+  flow: z.enum(["pkce_paste", "pkce_callback", "device_code"]).default("pkce_paste"),
 });
+const startDeviceSchema = z.object({
+  attempt_id: z.string().min(1),
+  verification_uri: z.string().url(),
+  user_code: z.string().nullable(),
+  interval_sec: z.number().positive(),
+  expires_at: z.string(),
+});
+const pollDeviceSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("pending"), interval_sec: z.number().positive() }),
+  z.object({ status: z.literal("slow_down"), interval_sec: z.number().positive() }),
+  z.object({ status: z.literal("expired"), message: z.string() }),
+  z.object({ status: z.literal("denied"), message: z.string() }),
+  z.object({ status: z.literal("connected"), account_label: z.string().nullable() }),
+]);
 const finishSchema = z.object({ status: z.literal("connected"), account_label: z.string().nullable() });
 const disconnectSchema = z.object({ status: z.literal("not_connected") });
 const testSchema = z.object({ ok: z.boolean(), latency_ms: z.number(), error: z.string().optional() });
@@ -81,6 +112,8 @@ const testSchema = z.object({ ok: z.boolean(), latency_ms: z.number(), error: z.
 export type AiOAuthCapability = z.infer<typeof capabilitySchema>;
 export type AiOAuthCapabilities = z.infer<typeof capabilitiesSchema>;
 export type AiOAuthStartResult = z.infer<typeof startSchema>;
+export type AiOAuthStartDeviceResult = z.infer<typeof startDeviceSchema>;
+export type AiOAuthPollDeviceResult = z.infer<typeof pollDeviceSchema>;
 export type AiOAuthFinishResult = z.infer<typeof finishSchema>;
 export type AiOAuthTestResult = z.infer<typeof testSchema>;
 
@@ -117,20 +150,31 @@ async function invoke<T>(body: Record<string, unknown>, schema: z.ZodType<T>): P
  * ids (spec §8).
  */
 export const aiProviderAuthGateway: {
-  capabilities(): Promise<AiOAuthCapabilities>;
+  capabilities(options?: { refreshModels?: boolean }): Promise<AiOAuthCapabilities>;
   start(provider: OAuthProviderId): Promise<AiOAuthStartResult>;
   finish(provider: OAuthProviderId, pasted: string): Promise<AiOAuthFinishResult>;
+  startDevice(provider: OAuthProviderId): Promise<AiOAuthStartDeviceResult>;
+  poll(provider: OAuthProviderId, attemptId: string): Promise<AiOAuthPollDeviceResult>;
   disconnect(provider: OAuthProviderId): Promise<void>;
   test(provider: OAuthProviderId, modelId: string): Promise<AiOAuthTestResult>;
 } = {
-  capabilities() {
-    return invoke({ action: "capabilities" }, capabilitiesSchema);
+  capabilities(options) {
+    return invoke(
+      options?.refreshModels ? { action: "capabilities", refresh_models: true } : { action: "capabilities" },
+      capabilitiesSchema,
+    );
   },
   start(provider) {
     return invoke({ action: "start", oauth_provider: provider }, startSchema);
   },
   finish(provider, pasted) {
     return invoke({ action: "finish", oauth_provider: provider, pasted }, finishSchema);
+  },
+  startDevice(provider) {
+    return invoke({ action: "start_device", oauth_provider: provider }, startDeviceSchema);
+  },
+  poll(provider, attemptId) {
+    return invoke({ action: "poll", oauth_provider: provider, attempt_id: attemptId }, pollDeviceSchema);
   },
   async disconnect(provider) {
     await invoke({ action: "disconnect", oauth_provider: provider }, disconnectSchema);

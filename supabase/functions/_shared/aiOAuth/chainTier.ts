@@ -1,10 +1,10 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { getModels } from "npm:@mariozechner/pi-ai@0.73.1";
 import { serviceClient } from "../providerEndpoint.ts";
 import { oauthProviderForCode } from "./clients.ts";
 import { AiOAuthError } from "./errors.ts";
 import { defaultCredentialDeps, getFreshOAuthCredential, type CredentialDeps } from "./credentials.ts";
 import { isAiProviderOAuthEnabled } from "./flag.ts";
+import { fallbackOAuthModels } from "./models.ts";
 import { callPiOAuth, defaultPiCallDeps, preflightPiRequest, raceSignal, type PiCallDeps } from "./piCall.ts";
 import { needsToolTransport, type OAuthContinuation } from "./toolTranscript.ts";
 import { readAiTextFlags } from "./textFlags.ts";
@@ -20,19 +20,42 @@ export interface OAuthChainDeps {
   requireTools?: boolean;
 }
 
-/** Either the OpenAI-shaped Response, or the stable error code to record. */
-export type OAuthTierOutcome = { response: Response } | { error: string };
+/** Either the OpenAI-shaped Response, or the stable error code and sanitized detail to record. */
+export type OAuthTierOutcome =
+  | { response: Response }
+  | { error: string; detail?: string; upstreamStatus?: number; upstreamCode?: string };
 
 /**
- * True when a saved subscription tier names a model the subscription can
- * serve. Subscription-only models have no ai_models row, so the API-key
- * catalogue cannot validate them; pi-ai's model registry can.
+ * True when a saved subscription tier names a known fallback/bundled model for the
+ * subscription provider. For live-synced models stored in `ai_models`, prefer
+ * `isActiveOAuthTierModel`.
  */
 export function isOAuthTierModel(providerCode: string, modelId: string): boolean {
   const oauthProvider = oauthProviderForCode(providerCode);
   if (!oauthProvider) return false;
-  // Infrastructure seam (ARCHITECTURE §31): pi-ai types the key as a narrow union.
-  return getModels(oauthProvider as never).some((model) => model.id === modelId);
+  return fallbackOAuthModels(oauthProvider).some((model) => model.id === modelId);
+}
+
+/** Checks known/bundled models first, then active `ai_models` rows with `auth_method='oauth'`. */
+export async function isActiveOAuthTierModel(
+  admin: SupabaseClient | undefined,
+  providerCode: string,
+  modelId: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (isOAuthTierModel(providerCode, modelId)) return true;
+  const oauthProvider = oauthProviderForCode(providerCode);
+  if (!oauthProvider || !admin) return false;
+  const query = admin
+    .from("ai_models")
+    .select("id, auth_method, ai_providers!inner(provider_code)")
+    .eq("auth_method", "oauth")
+    .eq("model_id", modelId)
+    .eq("is_active", true)
+    .eq("ai_providers.provider_code", providerCode);
+  const { data, error } = await (signal && "abortSignal" in query ? query.abortSignal(signal) : query).maybeSingle();
+  if (error) return false;
+  return (data as { auth_method?: unknown } | null)?.auth_method === "oauth";
 }
 
 /** The same switch that gates API-key tiers (loadOpenAiCompatibleBase). */
@@ -52,10 +75,24 @@ const UNSUPPORTED_CODES: Record<string, string> = {
   response_invalid: "oauth_response_invalid",
 };
 
-async function unsupportedCode(response: Response): Promise<string> {
+async function unsupportedOutcome(response: Response): Promise<{
+  error: string;
+  detail?: string;
+  upstreamStatus?: number;
+  upstreamCode?: string;
+}> {
   const body = await response.json().catch(() => null) as { error?: { code?: unknown } } | null;
   const code = typeof body?.error?.code === "string" ? body.error.code : "";
-  return UNSUPPORTED_CODES[code] ?? "oauth_request_unsupported";
+  const detail = response.headers.get("x-oauth-error-detail") ?? undefined;
+  const rawStatus = response.headers.get("x-oauth-upstream-status");
+  const upstreamStatus = rawStatus && /^\d{3}$/.test(rawStatus) ? Number(rawStatus) : undefined;
+  const upstreamCode = response.headers.get("x-oauth-upstream-code") ?? undefined;
+  return {
+    error: UNSUPPORTED_CODES[code] ?? "oauth_request_unsupported",
+    ...(detail ? { detail } : {}),
+    ...(upstreamStatus !== undefined ? { upstreamStatus } : {}),
+    ...(upstreamCode ? { upstreamCode } : {}),
+  };
 }
 
 type CredentialOutcome = { apiKey: string } | { error: string };
@@ -152,9 +189,12 @@ export async function callOAuthTier(
     if (remainingMs <= 0) return { error: "refresh_timeout" };
     signal?.throwIfAborted();
     const response = await callPiOAuth(pi, oauthProvider, tier.model, requestBody, resolved.apiKey, remainingMs, signal, { toolsEnabled, continuation: injected?.continuation });
-    if (response.status === 422) return { error: await unsupportedCode(response) };
+    if (response.status === 422) return await unsupportedOutcome(response);
     return { response };
   } catch (cause) {
-    return { error: cause instanceof AiOAuthError ? cause.code : "refresh_failed" };
+    if (cause instanceof AiOAuthError) {
+      return { error: cause.code, detail: cause.message };
+    }
+    return { error: "refresh_failed", detail: cause instanceof Error ? cause.message : undefined };
   }
 }

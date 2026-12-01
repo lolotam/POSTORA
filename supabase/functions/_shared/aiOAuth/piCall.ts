@@ -1,9 +1,217 @@
 import { complete, stream, getModel } from "npm:@mariozechner/pi-ai@0.73.1";
 import { redactProviderError } from "../ai-routing-errors.ts";
-import { supportsOAuthToolTransport, type OAuthProviderId } from "./clients.ts";
+import { OAUTH_PROVIDER_CODE, supportsOAuthToolTransport, type OAuthProviderId } from "./clients.ts";
+import { CODEX_CLIENT_VERSION, resolveOAuthModelTemplate } from "./models.ts";
 import { needsToolTransport, OAuthContinuation, parseArguments, ToolContractError, toolDefinitions, toToolContext, validatedTranscript, type TranscriptMessage } from "./toolTranscript.ts";
 import { raceSignal } from "../deadline.ts";
 export { raceSignal } from "../deadline.ts";
+
+/** Upstream HTTP failure preserved cleanly across the OAuth tier boundary. */
+export class UpstreamHttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly upstreamCode: string | undefined,
+    message: string,
+  ) {
+    super(message);
+    this.name = "UpstreamHttpError";
+  }
+}
+
+const OPENAI_COMPAT_ENDPOINTS: Partial<Record<OAuthProviderId, string>> = {
+  "kimi-coding": "https://api.kimi.ai/coding/v1/chat/completions",
+  "minimax-code": "https://api.minimax.io/v1/chat/completions",
+  "zai-coding": "https://api.z.ai/api/coding/paas/v4/chat/completions",
+};
+
+function isOAuthProviderId(value: string): value is OAuthProviderId {
+  return value in OAUTH_PROVIDER_CODE;
+}
+
+function stripLeadingThinkBlock(content: string): string {
+  return content.replace(/^\s*<think>[\s\S]*?<\/think>\s*/i, "");
+}
+
+function extractHttpStatus(message: string): number | undefined {
+  const match = /\b(?:HTTP|status)\s*[=:]?\s*(\d{3})\b/i.exec(message);
+  if (!match) return undefined;
+  const code = Number(match[1]);
+  return code >= 400 && code <= 599 ? code : undefined;
+}
+
+function extractStreamErrorInfo(event: unknown, apiKey: string): {
+  detail: string;
+  upstreamStatus?: number;
+  upstreamCode?: string;
+} {
+  const ev = (event ?? {}) as {
+    error?: { errorMessage?: unknown; message?: unknown; type?: unknown; code?: unknown; status?: unknown };
+    message?: unknown;
+  };
+  const errObj = ev.error;
+  const rawMessage = typeof errObj?.errorMessage === "string"
+    ? errObj.errorMessage
+    : typeof errObj?.message === "string"
+      ? errObj.message
+      : typeof ev.message === "string"
+        ? ev.message
+        : "upstream stream error";
+  const upstreamStatus = typeof errObj?.status === "number"
+    ? errObj.status
+    : extractHttpStatus(rawMessage);
+  const upstreamCode = typeof errObj?.code === "string"
+    ? errObj.code
+    : typeof errObj?.type === "string"
+      ? errObj.type
+      : undefined;
+  return {
+    detail: redactProviderError(rawMessage, apiKey).slice(0, 300),
+    upstreamStatus,
+    upstreamCode,
+  };
+}
+
+let codexWrapDepth = 0;
+let underlyingFetchBeforeCodex: typeof fetch | null = null;
+const CODEX_FETCH_PATCHED = Symbol.for("postora.codexOriginatorFetch");
+
+async function runWithCodexOriginator<T>(fn: () => Promise<T>): Promise<T> {
+  if (codexWrapDepth === 0) {
+    const currentFetch = globalThis.fetch;
+    if (!(currentFetch as unknown as Record<symbol, unknown>)[CODEX_FETCH_PATCHED]) {
+      underlyingFetchBeforeCodex = currentFetch;
+      const wrapped: typeof fetch = (input, init) => {
+        const targetUrl = typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+        if (codexWrapDepth > 0 && targetUrl.startsWith("https://chatgpt.com/backend-api/codex")) {
+          const headers = new Headers(
+            init?.headers ?? (input instanceof Request ? input.headers : undefined),
+          );
+          headers.set("originator", "codex_cli_rs");
+          headers.set("user-agent", `codex_cli_rs/${CODEX_CLIENT_VERSION}`);
+          return (underlyingFetchBeforeCodex ?? currentFetch)(input, { ...init, headers });
+        }
+        return (underlyingFetchBeforeCodex ?? currentFetch)(input, init);
+      };
+      (wrapped as unknown as Record<symbol, unknown>)[CODEX_FETCH_PATCHED] = true;
+      globalThis.fetch = wrapped;
+    }
+  }
+  codexWrapDepth++;
+  try {
+    return await fn();
+  } finally {
+    codexWrapDepth--;
+    if (codexWrapDepth === 0 && underlyingFetchBeforeCodex) {
+      globalThis.fetch = underlyingFetchBeforeCodex;
+      underlyingFetchBeforeCodex = null;
+    }
+  }
+}
+
+async function completeOpenAICompatible(
+  provider: OAuthProviderId,
+  endpoint: string,
+  modelId: string,
+  context: unknown,
+  options: { apiKey: string; signal: AbortSignal; temperature?: number; maxTokens?: number },
+): Promise<PiAssistant> {
+  const ctx = (context ?? {}) as { systemPrompt?: string; messages?: Array<{ role: string; content: unknown }> };
+  const messages: Array<{ role: string; content: string }> = [];
+  if (typeof ctx.systemPrompt === "string" && ctx.systemPrompt.length > 0) {
+    messages.push({ role: "system", content: ctx.systemPrompt });
+  }
+  for (const msg of ctx.messages ?? []) {
+    let text = "";
+    if (typeof msg.content === "string") text = msg.content;
+    else if (Array.isArray(msg.content)) {
+      text = (msg.content as Array<{ type?: string; text?: string }>)
+        .filter((p) => p.type === "text")
+        .map((p) => p.text ?? "")
+        .join("");
+    }
+    messages.push({ role: msg.role, content: text });
+  }
+
+  const body: Record<string, unknown> = {
+    model: modelId,
+    messages,
+    ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+    ...(options.maxTokens !== undefined ? { max_tokens: options.maxTokens } : {}),
+    ...(provider === "minimax-code" ? { reasoning_split: true } : {}),
+  };
+
+  const response = await globalThis.fetch(endpoint, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${options.apiKey}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(body),
+    redirect: "error",
+    signal: options.signal,
+  });
+
+  if (!response.ok) {
+    const rawText = await response.text().catch(() => "");
+    let upstreamCode: string | undefined;
+    let upstreamMessage = `Upstream HTTP ${response.status}`;
+    try {
+      const parsed = JSON.parse(rawText) as { error?: { code?: unknown; type?: unknown; message?: unknown }; msg?: unknown };
+      if (typeof parsed.error?.code === "string") upstreamCode = parsed.error.code;
+      else if (typeof parsed.error?.type === "string") upstreamCode = parsed.error.type;
+      if (typeof parsed.error?.message === "string" && parsed.error.message.trim()) {
+        upstreamMessage = parsed.error.message.trim();
+      } else if (typeof parsed.msg === "string" && parsed.msg.trim()) {
+        upstreamMessage = parsed.msg.trim();
+      } else if (rawText.trim()) {
+        upstreamMessage = rawText.trim();
+      }
+    } catch {
+      if (rawText.trim()) upstreamMessage = rawText.trim();
+    }
+    throw new UpstreamHttpError(
+      response.status,
+      upstreamCode,
+      redactProviderError(upstreamMessage, options.apiKey).slice(0, 300),
+    );
+  }
+
+  const payload = (await response.json().catch(() => null)) as {
+    choices?: Array<{ message?: { content?: unknown }; finish_reason?: unknown }>;
+    usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+    base_resp?: { status_code?: number; status_msg?: string };
+  } | null;
+
+  if (payload?.base_resp?.status_code && payload.base_resp.status_code !== 0) {
+    throw new UpstreamHttpError(
+      502,
+      String(payload.base_resp.status_code),
+      redactProviderError(payload.base_resp.status_msg ?? "MiniMax error response", options.apiKey).slice(0, 300),
+    );
+  }
+
+  const choice = payload?.choices?.[0];
+  let content = typeof choice?.message?.content === "string" ? choice.message.content : "";
+  if (provider === "minimax-code") content = stripLeadingThinkBlock(content);
+  const finishReason = typeof choice?.finish_reason === "string" ? choice.finish_reason : "stop";
+  const input = Number(payload?.usage?.prompt_tokens ?? 0) || 0;
+  const output = Number(payload?.usage?.completion_tokens ?? 0) || 0;
+  const totalTokens = Number(payload?.usage?.total_tokens ?? input + output) || input + output;
+
+  if (!content.trim()) {
+    throw new ToolContractError("response_invalid", `upstream returned empty output (finish_reason=${finishReason})`, 200);
+  }
+
+  return {
+    content: [{ type: "text", text: content }],
+    stopReason: finishReason === "length" ? "length" : "stop",
+    usage: { input, output, totalTokens },
+  };
+}
 
 /**
  * The slice of pi-ai's AssistantMessage callPiOAuth depends on. The full type
@@ -29,59 +237,106 @@ export interface PiCallDeps {
 
 export function defaultPiCallDeps(): PiCallDeps {
   return {
-    // Infrastructure seam (ARCHITECTURE §31): pi-ai types the provider key as a
-    // narrow KnownProvider union; the deps seam keeps it a string so tests can
-    // inject any registry. The mapped shapes are pinned by piCall.test.ts.
-    getModel: (provider, modelId) => getModel(provider as never, modelId),
-    complete: async (model, context, options) => {
-      const provider = (model as { provider?: string }).provider;
-      const codex = provider === "openai-codex";
-      if (provider !== "anthropic" && !codex) return await complete(model as never, context as never, options) as unknown as PiAssistant;
-      // Read native events, not repaired final arguments. pi-ai deliberately
-      // repairs partial JSON; an executor must never act on that repair.
-      const controller = new AbortController();
-      const signal = AbortSignal.any([options.signal, controller.signal]);
-      const events = stream(model as never, context as never, { ...options, signal, maxRetries: 0, ...(codex ? { transport: "sse" as const } : {}) });
+    getModel: (provider, modelId) => {
       try {
-      const argumentsByIndex = new Map<number, string>();
-      const pendingTools = new Set<number>();
-      let bytes = 0;
-      let started = false;
-      let final: PiAssistant | undefined;
-      for await (const event of events) {
-        options.signal.throwIfAborted();
-        if (event.type === "start") {
-          started = true;
-          // Pinned Codex emits `done` on EOF even without response.completed.
-          // Only its terminal Responses event overwrites this request-local
-          // sentinel. Never accept a default `stop` after a partial stream.
-          if (codex) event.partial.stopReason = "error";
-        }
-        if ("delta" in event) {
-          bytes += new TextEncoder().encode(event.delta).length;
-          if (bytes > 1_048_576) throw new ToolContractError("response_invalid");
-        }
-        if (event.type === "toolcall_start") pendingTools.add(event.contentIndex);
-        if (event.type === "toolcall_delta") {
-          pendingTools.add(event.contentIndex);
-          argumentsByIndex.set(event.contentIndex, (argumentsByIndex.get(event.contentIndex) ?? "") + event.delta);
-        }
-        if (event.type === "toolcall_end") {
-          if (!pendingTools.delete(event.contentIndex)) throw new ToolContractError("response_invalid");
-          const raw = argumentsByIndex.get(event.contentIndex);
-          if (codex && raw === undefined) throw new ToolContractError("response_invalid");
-          if (raw !== undefined) {
-            let parsed: unknown;
-            try { parsed = JSON.parse(raw); } catch { throw new ToolContractError("response_invalid"); }
-            if (JSON.stringify(parsed) !== JSON.stringify(event.toolCall.arguments)) throw new ToolContractError("response_invalid");
-          }
-        }
-        if (event.type === "error") throw new ToolContractError("response_invalid");
-        if (event.type === "done") final = event.message as unknown as PiAssistant;
+        const direct = getModel(provider as never, modelId as never);
+        if (direct) return direct;
+      } catch {
+        // Fall through to OAuth template resolution for newly listed live models.
       }
-      if (!started || !final || pendingTools.size || new TextEncoder().encode(JSON.stringify(final)).byteLength > 1_048_576) throw new ToolContractError("response_invalid");
-      return final;
-      } finally { controller.abort(); }
+      return isOAuthProviderId(provider) ? resolveOAuthModelTemplate(provider, modelId) : undefined;
+    },
+    complete: async (model, context, options) => {
+      const m = model as { provider?: string; id?: string };
+      const provider = m.provider ?? "";
+      const compatEndpoint = isOAuthProviderId(provider) ? OPENAI_COMPAT_ENDPOINTS[provider] : undefined;
+      if (compatEndpoint && isOAuthProviderId(provider)) {
+        return await completeOpenAICompatible(provider, compatEndpoint, m.id ?? "", context, options);
+      }
+
+      const codex = provider === "openai-codex";
+      if (provider !== "anthropic" && !codex) {
+        return await complete(model as never, context as never, options) as unknown as PiAssistant;
+      }
+
+      const work = async () => {
+        // Read native events, not repaired final arguments. pi-ai deliberately
+        // repairs partial JSON; an executor must never act on that repair.
+        const controller = new AbortController();
+        const signal = AbortSignal.any([options.signal, controller.signal]);
+        const events = stream(model as never, context as never, {
+          ...options,
+          signal,
+          maxRetries: 0,
+          ...(codex ? { transport: "sse" as const } : {}),
+        });
+        try {
+          const argumentsByIndex = new Map<number, string>();
+          const pendingTools = new Set<number>();
+          let bytes = 0;
+          let started = false;
+          let final: PiAssistant | undefined;
+          for await (const event of events) {
+            options.signal.throwIfAborted();
+            if (event.type === "start") {
+              started = true;
+              // Pinned Codex emits `done` on EOF even without response.completed.
+              // Only its terminal Responses event overwrites this request-local
+              // sentinel. Never accept a default `stop` after a partial stream.
+              if (codex) event.partial.stopReason = "error";
+            }
+            if ("delta" in event) {
+              bytes += new TextEncoder().encode(event.delta).length;
+              if (bytes > 1_048_576) {
+                throw new ToolContractError("response_invalid", "upstream stream exceeded 1 MiB limit");
+              }
+            }
+            if (event.type === "toolcall_start") pendingTools.add(event.contentIndex);
+            if (event.type === "toolcall_delta") {
+              pendingTools.add(event.contentIndex);
+              argumentsByIndex.set(event.contentIndex, (argumentsByIndex.get(event.contentIndex) ?? "") + event.delta);
+            }
+            if (event.type === "toolcall_end") {
+              if (!pendingTools.delete(event.contentIndex)) {
+                throw new ToolContractError("response_invalid", "unexpected toolcall_end without start");
+              }
+              const raw = argumentsByIndex.get(event.contentIndex);
+              if (codex && raw === undefined) {
+                throw new ToolContractError("response_invalid", "codex tool call missing raw arguments");
+              }
+              if (raw !== undefined) {
+                let parsed: unknown;
+                try {
+                  parsed = JSON.parse(raw);
+                } catch {
+                  throw new ToolContractError("response_invalid", "tool call arguments are invalid JSON");
+                }
+                if (JSON.stringify(parsed) !== JSON.stringify(event.toolCall.arguments)) {
+                  throw new ToolContractError("response_invalid", "tool call arguments did not match repaired value");
+                }
+              }
+            }
+            if (event.type === "error") {
+              const info = extractStreamErrorInfo(event, options.apiKey);
+              throw new ToolContractError("response_invalid", info.detail, info.upstreamStatus, info.upstreamCode);
+            }
+            if (event.type === "done") final = event.message as unknown as PiAssistant;
+          }
+          if (!started) throw new ToolContractError("response_invalid", "upstream stream ended before start event");
+          if (!final) throw new ToolContractError("response_invalid", "upstream stream ended without done message");
+          if (pendingTools.size > 0) {
+            throw new ToolContractError("response_invalid", "upstream stream ended with unclosed tool call");
+          }
+          if (new TextEncoder().encode(JSON.stringify(final)).byteLength > 1_048_576) {
+            throw new ToolContractError("response_invalid", "final assistant message exceeded 1 MiB");
+          }
+          return final;
+        } finally {
+          controller.abort();
+        }
+      };
+
+      return codex ? await runWithCodexOriginator(work) : await work();
     },
   };
 }
@@ -155,10 +410,24 @@ function openAiShape(text: string, usage: PiAssistant["usage"]): string {
 /** The request needs something this subscription tier cannot honour; the chain skips the tier. */
 type UnsupportedReason = "tools_unsupported" | "max_tokens_unsupported" | "tool_history_unsupported" | "schema_unsupported" | "response_invalid";
 
-function unsupported(reason: UnsupportedReason): Response {
+function unsupported(
+  reason: UnsupportedReason,
+  apiKey: string,
+  diag?: { detail?: string; upstreamStatus?: number; upstreamCode?: string },
+): Response {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (diag?.detail) {
+    headers["x-oauth-error-detail"] = redactProviderError(diag.detail, apiKey).replace(/[\r\n]+/g, " ").slice(0, 300);
+  }
+  if (diag?.upstreamStatus !== undefined) {
+    headers["x-oauth-upstream-status"] = String(diag.upstreamStatus);
+  }
+  if (diag?.upstreamCode) {
+    headers["x-oauth-upstream-code"] = diag.upstreamCode.replace(/[\r\n]+/g, " ").slice(0, 80);
+  }
   return new Response(JSON.stringify({ error: { code: reason } }), {
     status: 422,
-    headers: { "content-type": "application/json" },
+    headers,
   });
 }
 
@@ -168,11 +437,20 @@ function outputTokenLimit(openAiBody: Record<string, unknown>): number | undefin
   return typeof limit === "number" ? limit : undefined;
 }
 
-function errorShape(message: string, status: number): Response {
-  return new Response(JSON.stringify({ error: { message } }), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
+function errorShape(message: string, status: number, upstreamCode?: string): Response {
+  return new Response(
+    JSON.stringify({
+      error: {
+        message,
+        ...(upstreamCode ? { code: upstreamCode } : {}),
+        status,
+      },
+    }),
+    {
+      status,
+      headers: { "content-type": "application/json" },
+    },
+  );
 }
 
 /**
@@ -195,7 +473,7 @@ export async function callPiOAuth(
   // runs before model/provider I/O; callers cannot enable it through the body.
   const toolMode = needsToolTransport(openAiBody) || options.toolsEnabled === true;
   const refusal = preflightPiRequest(provider, openAiBody, options.toolsEnabled === true, toolMode);
-  if (refusal) return unsupported(refusal);
+  if (refusal) return unsupported(refusal, apiKey);
   const maxTokens = outputTokenLimit(openAiBody);
 
   const model = deps.getModel(provider, modelId);
@@ -216,7 +494,7 @@ export async function callPiOAuth(
     signal.throwIfAborted();
 
     if (toolMode) {
-      const message = validatedAssistant(assistant, openAiBody, { provider, modelId, continuation: options.continuation });
+      const message = validatedAssistant(assistant, openAiBody, { provider, modelId, continuation: options.continuation }, apiKey);
       options.continuation?.remember(provider, modelId, message, assistant as unknown as Record<string, unknown>);
       const shaped = JSON.parse(openAiShape("", assistant.usage));
       shaped.choices = [{ message, finish_reason: assistant.stopReason === "toolUse" ? "tool_calls" : "stop" }];
@@ -225,23 +503,43 @@ export async function callPiOAuth(
 
     if (assistant.stopReason === "error" || assistant.errorMessage) {
       const message = assistant.errorMessage ?? `pi-ai completed with stopReason ${assistant.stopReason}`;
-      return errorShape(redactProviderError(message, apiKey), 502);
+      const inferredStatus = extractHttpStatus(message) ?? 502;
+      return errorShape(redactProviderError(message, apiKey), inferredStatus);
     }
 
     const text = assistant.content
       .filter((part) => part.type === "text")
       .map((part) => part.text ?? "")
       .join("");
+    if (!text.trim()) {
+      return unsupported("response_invalid", apiKey, {
+        detail: `upstream returned empty text output (stopReason=${assistant.stopReason})`,
+        upstreamStatus: 200,
+      });
+    }
     return new Response(openAiShape(text, assistant.usage), {
       status: 200,
       headers: { "content-type": "application/json" },
     });
   } catch (cause) {
-    if (cause instanceof ToolContractError) return unsupported(cause.code);
+    if (cause instanceof ToolContractError) {
+      return unsupported(cause.code, apiKey, {
+        detail: cause.detail,
+        upstreamStatus: cause.upstreamStatus,
+        upstreamCode: cause.upstreamCode,
+      });
+    }
+    if (cause instanceof UpstreamHttpError) {
+      return errorShape(
+        redactProviderError(`${cause.message} (status ${cause.status})`, apiKey),
+        cause.status,
+        cause.upstreamCode,
+      );
+    }
     const name = cause instanceof Error ? cause.name : "";
-    const status = name === "TimeoutError" ? 504 : 502;
-    const message = cause instanceof Error ? cause.message : "pi-ai request failed";
-    return errorShape(redactProviderError(`${message} (status ${status})`, apiKey), status);
+    const rawMsg = cause instanceof Error ? cause.message : "pi-ai request failed";
+    const status = name === "TimeoutError" ? 504 : (extractHttpStatus(rawMsg) ?? 502);
+    return errorShape(redactProviderError(`${rawMsg} (status ${status})`, apiKey), status);
   }
 }
 
@@ -259,10 +557,29 @@ export function preflightPiRequest(provider: OAuthProviderId, body: Record<strin
   return null;
 }
 
-function validatedAssistant(assistant: PiAssistant, body: Record<string, unknown>, options: { provider: OAuthProviderId; modelId: string; continuation?: OAuthContinuation }): TranscriptMessage {
+function validatedAssistant(
+  assistant: PiAssistant,
+  body: Record<string, unknown>,
+  options: { provider: OAuthProviderId; modelId: string; continuation?: OAuthContinuation },
+  apiKey: string,
+): TranscriptMessage {
   const { provider, modelId, continuation } = options;
-  if (!["stop", "toolUse"].includes(assistant.stopReason) || assistant.errorMessage || !Array.isArray(assistant.content)) throw new ToolContractError("response_invalid");
-  if (assistant.usage && [assistant.usage.input, assistant.usage.output, assistant.usage.cacheRead, assistant.usage.cacheWrite, assistant.usage.totalTokens].filter(value => value !== undefined).some(value => typeof value !== "number" || !Number.isFinite(value) || value < 0)) throw new ToolContractError("response_invalid");
+  if (assistant.errorMessage) {
+    throw new ToolContractError(
+      "response_invalid",
+      redactProviderError(assistant.errorMessage, apiKey).slice(0, 300),
+      extractHttpStatus(assistant.errorMessage),
+    );
+  }
+  if (!["stop", "toolUse"].includes(assistant.stopReason)) {
+    throw new ToolContractError("response_invalid", `unexpected stopReason: ${assistant.stopReason}`);
+  }
+  if (!Array.isArray(assistant.content)) {
+    throw new ToolContractError("response_invalid", "assistant content is missing");
+  }
+  if (assistant.usage && [assistant.usage.input, assistant.usage.output, assistant.usage.cacheRead, assistant.usage.cacheWrite, assistant.usage.totalTokens].filter(value => value !== undefined).some(value => typeof value !== "number" || !Number.isFinite(value) || value < 0)) {
+    throw new ToolContractError("response_invalid", "assistant usage metadata is invalid");
+  }
   const ids = new Set<string>();
   const history = validatedTranscript(body);
   const oldIds = new Set(history.flatMap(m => m.tool_calls?.map(c => c.id) ?? []));
@@ -275,17 +592,31 @@ function validatedAssistant(assistant: PiAssistant, body: Record<string, unknown
     else if (part.type === "toolCall" && typeof part.id === "string" && (provider === "openai-codex" ? /^[a-zA-Z0-9_-]{1,200}\|[a-zA-Z0-9_-]{1,200}$/ : /^[a-zA-Z0-9_-]{1,200}$/).test(part.id) && typeof part.name === "string" && allowed.has(part.name) && !oldIds.has(part.id)) {
       try {
         const identity = provider === "openai-codex" ? part.id.split("|")[0] : part.id;
-        if (ids.has(identity) || (provider === "openai-codex" && continuation?.hasCodexCall(modelId, identity))) throw new Error();
+        if (ids.has(identity) || (provider === "openai-codex" && continuation?.hasCodexCall(modelId, identity))) {
+          throw new ToolContractError("response_invalid", "duplicate tool call id");
+        }
         const args = JSON.stringify(part.arguments);
-        if (!args || args.length > 32_768) throw new Error();
+        if (!args || args.length > 32_768) {
+          throw new ToolContractError("response_invalid", "tool call arguments empty or exceeded 32 KiB");
+        }
         parseArguments(args);
         // Responses' call|item identity is private continuation state. Only a
         // neutral, invocation-local pairing ID reaches existing consumers.
         calls.push({ id: provider === "openai-codex" ? `oauth_${crypto.randomUUID()}` : part.id, type: "function" as const, function: { name: part.name, arguments: args } });
         ids.add(identity);
-      } catch { throw new ToolContractError("response_invalid"); }
-    } else throw new ToolContractError("response_invalid");
+      } catch (err) {
+        if (err instanceof ToolContractError) throw err;
+        throw new ToolContractError("response_invalid", "tool call failed validation");
+      }
+    } else {
+      throw new ToolContractError("response_invalid", `disallowed or malformed content part (${part.type})`);
+    }
   }
-  if (calls.length > 16 || (assistant.stopReason === "toolUse") !== (calls.length > 0) || (!calls.length && !text.trim()) || text.length > 262_144) throw new ToolContractError("response_invalid");
+  if (calls.length > 16) throw new ToolContractError("response_invalid", "exceeded maximum tool calls per turn");
+  if ((assistant.stopReason === "toolUse") !== (calls.length > 0)) {
+    throw new ToolContractError("response_invalid", `stopReason=${assistant.stopReason} inconsistent with tool_calls=${calls.length}`);
+  }
+  if (!calls.length && !text.trim()) throw new ToolContractError("response_invalid", "assistant returned empty output");
+  if (text.length > 262_144) throw new ToolContractError("response_invalid", "assistant output exceeded 256 KiB");
   return { role: "assistant", content: text || null, ...(calls.length ? { tool_calls: calls } : {}) };
 }

@@ -14,7 +14,9 @@ import {
   useAiProviderAuthCapabilities,
   useDisconnectAiOAuth,
   useFinishAiOAuth,
+  usePollAiOAuth,
   useStartAiOAuth,
+  useStartDeviceAiOAuth,
 } from "./useAiProviderAuth";
 
 function queryWrapper() {
@@ -156,6 +158,40 @@ describe("useAiProviderAuth", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-provider-auth"] });
     // The model list the provider dialog shows comes from the catalogue, so a
     // finished login has to read it again.
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+  });
+
+  it("calls start_device and invalidates caches only once poll returns connected", async () => {
+    invoke
+      .mockResolvedValueOnce({
+        data: {
+          attempt_id: "att-1",
+          verification_uri: "https://auth.openai.com/codex/device",
+          user_code: "ABCD-1234",
+          interval_sec: 5,
+          expires_at: "2026-12-01T00:15:00.000Z",
+        },
+        error: null,
+      })
+      .mockResolvedValueOnce({ data: { status: "pending", interval_sec: 5 }, error: null })
+      .mockResolvedValueOnce({ data: { status: "connected", account_label: "dev@example.com" }, error: null });
+
+    const { client, wrapper } = queryWrapper();
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+
+    const { result: startHook } = renderHook(() => useStartDeviceAiOAuth(), { wrapper });
+    const started = await startHook.current.mutateAsync("openai-codex");
+    expect(started.user_code).toBe("ABCD-1234");
+    expect(invoke).toHaveBeenCalledWith("ai-provider-auth", {
+      body: { action: "start_device", oauth_provider: "openai-codex" },
+    });
+
+    const { result: pollHook } = renderHook(() => usePollAiOAuth(), { wrapper });
+    await pollHook.current.mutateAsync({ provider: "openai-codex", attemptId: "att-1" });
+    expect(invalidate).not.toHaveBeenCalled();
+
+    await pollHook.current.mutateAsync({ provider: "openai-codex", attemptId: "att-1" });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-provider-auth"] });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
   });
 });

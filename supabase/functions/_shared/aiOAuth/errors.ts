@@ -8,6 +8,11 @@ export type AiOAuthErrorCode =
   | 'invalid_state'
   | 'invalid_code'
   | 'exchange_failed'
+  | 'device_not_enabled'
+  | 'device_start_failed'
+  | 'poll_too_fast'
+  | 'device_denied'
+  | 'device_expired'
   | 'oauth_unsupported_provider';
 
 /**

@@ -2,7 +2,14 @@ import { z } from "npm:zod@3.23.8";
 
 export type ToolRefusal = "tools_unsupported" | "tool_history_unsupported" | "schema_unsupported" | "response_invalid";
 export class ToolContractError extends Error {
-  constructor(readonly code: ToolRefusal) { super(code); }
+  constructor(
+    readonly code: ToolRefusal,
+    readonly detail?: string,
+    readonly upstreamStatus?: number,
+    readonly upstreamCode?: string,
+  ) {
+    super(detail ?? code);
+  }
 }
 const jsonObject = z.record(z.unknown());
 const callSchema = z.object({ id: z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/), type: z.literal("function"),

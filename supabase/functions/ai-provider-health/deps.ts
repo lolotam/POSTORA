@@ -12,7 +12,7 @@ import { AiOAuthError } from "../_shared/aiOAuth/errors.ts";
 // knows both.
 
 import { type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { getModels } from "npm:@mariozechner/pi-ai@0.73.1";
+import { getModel, getModels } from "npm:@mariozechner/pi-ai@0.73.1";
 import { loadProbeTarget, probeProvider } from "../_shared/aiProviderTest.ts";
 import { OAuthProbeError } from "../_shared/providerErrors.ts";
 import { resolveProviderKey, STANDALONE_SERVICE_ENV } from "../_shared/providerKeys.ts";
@@ -21,7 +21,14 @@ import { AiOAuthStorageError } from "../_shared/aiOAuth/errors.ts";
 import { mapIdOnlyChatCatalog, type MappedCatalog } from "../_shared/modelCatalogSync.ts";
 import { runCatalogSync, SYNCABLE_PROVIDERS } from "../_shared/modelCatalogSyncRun.ts";
 import { defaultCredentialDeps, getFreshOAuthCredential } from "../_shared/aiOAuth/credentials.ts";
-import type { OAuthProviderId } from "../_shared/aiOAuth/clients.ts";
+import { ALL_OAUTH_PROVIDERS, type OAuthProviderId } from "../_shared/aiOAuth/clients.ts";
+import {
+  fallbackOAuthModels,
+  listLiveOAuthModels,
+  readCachedOAuthModels,
+  toMappedOAuthCatalog,
+  type ListedOAuthModel,
+} from "../_shared/aiOAuth/models.ts";
 import { callPiOAuth, defaultPiCallDeps } from "../_shared/aiOAuth/piCall.ts";
 import { alertRowsToDegraded, sendDegradedProviderAlert } from "../_shared/aiProviderAlert.ts";
 import { verifyCronOrAdmin } from "../_shared/cron-auth.ts";
@@ -40,8 +47,8 @@ import { createAdminMailer } from "./mailer.ts";
 
 type Admin = SupabaseClient;
 
-/** Postora sign-ins; OpenRouter reuses pi-ai's ordinary provider with its Vault key. */
-const OAUTH_PROVIDERS: readonly OAuthProviderId[] = ["anthropic", "openai-codex", "openrouter"];
+/** Postora subscription logins. */
+const OAUTH_PROVIDERS: readonly OAuthProviderId[] = ALL_OAUTH_PROVIDERS;
 
 function isOAuthProviderId(value: string): value is OAuthProviderId {
   return (OAUTH_PROVIDERS as readonly string[]).includes(value);
@@ -82,10 +89,12 @@ function signalReader(admin: Admin, signal: AbortSignal): RowReader {
  * claim: the browser never writes them.
  */
 type OAuthModelRegistry = (provider: OAuthProviderId) => unknown[];
-const oauthModelRegistry: OAuthModelRegistry = provider => getModels(provider as never) as unknown[];
+const oauthModelRegistry: OAuthModelRegistry = provider => fallbackOAuthModels(provider);
 
 export function createHealthRunPorts(admin: Admin, leaseHolder?: string, registry: OAuthModelRegistry = oauthModelRegistry): HealthRunPorts {
   let higgsfieldClient: HiggsfieldMcpClient | undefined;
+  const liveModelsByProvider = new Map<OAuthProviderId, ListedOAuthModel[]>();
+  const apiKeyByProvider = new Map<OAuthProviderId, string>();
 
   const mailer = createAdminMailer(admin);
 
@@ -215,9 +224,8 @@ export function createHealthRunPorts(admin: Admin, leaseHolder?: string, registr
       if (!oauthProvider || !isOAuthProviderId(oauthProvider)) {
         throw new ProviderConfigurationError("The subscription provider is not configured");
       }
+      const customRegistry = registry !== oauthModelRegistry;
       const credentials = defaultCredentialDeps(admin as never);
-      // The token refresh lives inside pi-ai and cannot be cancelled, so the wait
-      // for it ends with the target's budget.
       const { apiKey } = await withSignal(
         getFreshOAuthCredential(credentials, oauthProvider, signal).catch((error: unknown) => {
           if (error instanceof AiOAuthStorageError) throw new ProviderReadError("OAuth credential storage failed");
@@ -225,10 +233,44 @@ export function createHealthRunPorts(admin: Admin, leaseHolder?: string, registr
         }),
         signal,
       );
-      const modelId = firstOAuthModel(oauthProvider, registry);
+      apiKeyByProvider.set(oauthProvider, apiKey);
+
+      let modelId: string;
+      if (customRegistry) {
+        modelId = firstOAuthModel(oauthProvider, registry);
+      } else {
+        const live = await withSignal(
+          listLiveOAuthModels(oauthProvider, apiKey, boundedFetch(signal), { signal }),
+          signal,
+        );
+        if (live.models.length > 0) {
+          liveModelsByProvider.set(oauthProvider, live.models);
+          modelId = live.models[0].id;
+        } else {
+          const cached = await readCachedOAuthModels(admin as never, oauthProvider).catch(() => ({ models: [], syncedAt: null }));
+          if (cached.models.length > 0) {
+            modelId = cached.models[0];
+          } else {
+            modelId = firstOAuthModel(oauthProvider, registry);
+          }
+        }
+      }
+
+      const piDeps = customRegistry
+        ? {
+          ...defaultPiCallDeps(),
+          getModel: (p: string, m: string) => {
+            try {
+              return getModel(p as never, m as never);
+            } catch {
+              return undefined;
+            }
+          },
+        }
+        : defaultPiCallDeps();
       const response = await withSignal(
         callPiOAuth(
-          defaultPiCallDeps(),
+          piDeps,
           oauthProvider,
           modelId,
           { messages: [{ role: "user", content: "Reply with OK" }] },
@@ -270,11 +312,40 @@ export function createHealthRunPorts(admin: Admin, leaseHolder?: string, registr
       if (!oauthProvider || !isOAuthProviderId(oauthProvider)) {
         throw new ProviderConfigurationError("The subscription provider is not configured");
       }
-      // The OAuth catalogue is pi-ai's registry, not the provider's own /models.
-      const catalogue: MappedCatalog = {
-        ...mapIdOnlyChatCatalog(piModels(oauthProvider, registry)),
-        managedCapabilities: ["chat"],
-      };
+
+      let catalogue: MappedCatalog;
+      if (registry !== oauthModelRegistry) {
+        catalogue = {
+          ...mapIdOnlyChatCatalog(piModels(oauthProvider, registry)),
+          managedCapabilities: ["chat"],
+        };
+      } else {
+        let models = liveModelsByProvider.get(oauthProvider) ?? [];
+        if (models.length === 0) {
+          let apiKey = apiKeyByProvider.get(oauthProvider);
+          if (!apiKey) {
+            apiKey = (await withSignal(getFreshOAuthCredential(defaultCredentialDeps(admin as never), oauthProvider, signal), signal)).apiKey;
+          }
+          const live = await withSignal(
+            listLiveOAuthModels(oauthProvider, apiKey, boundedFetch(signal), { signal }),
+            signal,
+          );
+          models = live.models;
+        }
+        if (models.length === 0) {
+          const cached = await readCachedOAuthModels(admin as never, oauthProvider).catch(() => ({ models: [], syncedAt: null }));
+          if (cached.models.length > 0) {
+            // Preserve last synced catalogue if live listing failed transiently.
+            return { added: 0, updated: 0, deactivated: 0 };
+          }
+          models = fallbackOAuthModels(oauthProvider);
+        }
+        if (models.length === 0) {
+          throw new ProviderConfigurationError("No subscription models could be listed");
+        }
+        catalogue = toMappedOAuthCatalog(models);
+      }
+
       const report = await runCatalogSync(admin as never, target.provider_code, boundedFetch(signal), {
         authMethod: "oauth", signal, leaseHolder,
         catalogue,

@@ -4,6 +4,8 @@ import { OAUTH_PROVIDER_CODE, type OAuthProviderId } from "./clients.ts";
 import {
   finishLogin,
   parseAuthorizationInput,
+  pollDeviceLogin,
+  startDeviceLogin,
   startLogin,
   type LoginDeps,
 } from "./loginFlow.ts";
@@ -14,17 +16,67 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
   const consumed: Array<Record<string, unknown>> = [];
   const rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
   const rows = stateRows;
+
+  function matches(row: Record<string, unknown>, filters: Array<[string, unknown]>) {
+    return filters.every(([c, v]) => row[c] === v);
+  }
+
   const admin = {
     from(table: string) {
       assertEquals(table, "oauth_states");
       return {
         insert(values: Record<string, unknown>) {
           inserts.push(values);
+          rows.push({ ...values });
           return { error: null };
         },
-        delete() {
-          // Only the equality filters decide which row is consumed, as in SQL.
+        select(_cols: string) {
           const filters: Array<[string, unknown]> = [];
+          const builder = {
+            eq(column: string, value: unknown) {
+              filters.push([column, value]);
+              return builder;
+            },
+            maybeSingle: async () => {
+              const found = rows.find((r) => matches(r, filters)) ?? null;
+              return { data: found ? { ...found } : null, error: null };
+            },
+          };
+          return builder;
+        },
+        update(patch: Record<string, unknown>) {
+          const filters: Array<[string, unknown]> = [];
+          const apply = () => {
+            const index = rows.findIndex((r) => matches(r, filters));
+            if (index < 0) return null;
+            rows[index] = { ...rows[index], ...patch };
+            return { ...rows[index] };
+          };
+          const builder = {
+            eq(column: string, value: unknown) {
+              filters.push([column, value]);
+              return builder;
+            },
+            select(_cols: string) {
+              return {
+                maybeSingle: async () => ({ data: apply(), error: null }),
+              };
+            },
+            then(resolve: (value: { error: null }) => void) {
+              apply();
+              resolve({ error: null });
+            },
+          };
+          return builder;
+        },
+        delete() {
+          const filters: Array<[string, unknown]> = [];
+          const remove = () => {
+            const index = rows.findIndex((r) => matches(r, filters));
+            const row = index < 0 ? null : rows.splice(index, 1)[0];
+            if (row) consumed.push(row);
+            return row;
+          };
           const builder = {
             eq(column: string, value: unknown) {
               filters.push([column, value]);
@@ -35,13 +87,12 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
             },
             select(_cols: string) {
               return {
-                maybeSingle: async () => {
-                  const index = rows.findIndex((r) => filters.every(([c, v]) => r[c] === v));
-                  const row = index < 0 ? null : rows.splice(index, 1)[0];
-                  if (row) consumed.push(row);
-                  return { data: row, error: null };
-                },
+                maybeSingle: async () => ({ data: remove(), error: null }),
               };
+            },
+            then(resolve: (value: { error: null }) => void) {
+              remove();
+              resolve({ error: null });
             },
           };
           return builder;
@@ -53,7 +104,7 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
       return { error: null };
     },
   };
-  return { admin, inserts, consumed, rpcCalls };
+  return { admin, inserts, consumed, rpcCalls, rows };
 }
 
 function neverFetch(): typeof fetch {
@@ -98,14 +149,14 @@ Deno.test("startLogin anthropic builds claude.ai authorize URL with S256 challen
   assertEquals(url.searchParams.get("code"), "true");
   assertEquals(url.searchParams.get("client_id"), atob("OWQxYzI1MGEtZTYxYi00NGQ5LTg4ZWQtNTk0NGQxOTYyZjVl"));
   assertEquals(url.searchParams.get("response_type"), "code");
-  assertEquals(url.searchParams.get("redirect_uri"), "http://localhost:53692/callback");
+  assertEquals(url.searchParams.get("redirect_uri"), "https://platform.claude.com/oauth/code/callback");
   assertEquals(url.searchParams.get("code_challenge_method"), "S256");
 
   assertEquals(inserts.length, 1);
   const row = inserts[0];
   assertEquals(row.scope_kind, "platform");
   assertEquals(row.provider_code, "anthropic");
-  assertEquals(row.redirect_uri, "http://localhost:53692/callback");
+  assertEquals(row.redirect_uri, "https://platform.claude.com/oauth/code/callback");
   // The state is the PKCE verifier for anthropic, and the challenge is its SHA-256.
   assertEquals(url.searchParams.get("state"), row.code_verifier);
   assertEquals(
@@ -125,7 +176,7 @@ Deno.test("startLogin openai-codex adds originator and codex flags", async () =>
   assertEquals(url.host, "auth.openai.com");
   assertEquals(url.pathname, "/oauth/authorize");
   assertEquals(url.searchParams.get("redirect_uri"), "http://localhost:1455/auth/callback");
-  assertEquals(url.searchParams.get("originator"), "pi");
+  assertEquals(url.searchParams.get("originator"), "codex_cli_rs");
   assertEquals(url.searchParams.get("codex_cli_simplified_flow"), "true");
   assertEquals(url.searchParams.get("id_token_add_organizations"), "true");
   assertEquals(url.searchParams.get("scope"), "openid profile email offline_access");
@@ -288,4 +339,251 @@ Deno.test("finishLogin refuses a state minted by another admin and leaves it unc
   assertEquals(error.code, "invalid_state");
   assertEquals(consumed.length, 0);
   assertEquals(rpcCalls.length, 0);
+});
+
+Deno.test("startDeviceLogin for openai-codex surfaces device_not_enabled on 404", async () => {
+  const { admin } = fakeAdmin();
+  const deps: LoginDeps = {
+    admin: admin as never,
+    fetch: async () => new Response("not enabled", { status: 404 }),
+    now: () => 1_700_000_000_000,
+  };
+  const err = await assertRejects(
+    () => startDeviceLogin(deps, "openai-codex", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "device_not_enabled");
+});
+
+Deno.test("Codex device flow enforces interval, handles 404 pending, exchanges token and cleans up row", async () => {
+  let clock = 1_700_000_000_000;
+  const { admin, rows, rpcCalls } = fakeAdmin();
+  const calls: string[] = [];
+  const access = jwtWithPayload({
+    email: "dev@example.com",
+    "https://api.openai.com/auth": { chatgpt_account_id: "acc_codex" },
+  });
+  let pollAttempt = 0;
+
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => clock,
+    fetch: async (input, init) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith("/deviceauth/usercode")) {
+        return Response.json({ device_auth_id: "da_1", user_code: "WXYZ-1234", interval: "5" });
+      }
+      if (url.endsWith("/deviceauth/token")) {
+        pollAttempt++;
+        if (pollAttempt === 1) return new Response("", { status: 404 });
+        if (pollAttempt === 2) return Response.json({ error: { code: "slow_down" } }, { status: 400 });
+        return Response.json({ authorization_code: "auth_c", code_verifier: "ver_1" });
+      }
+      if (url.endsWith("/oauth/token")) {
+        const form = new URLSearchParams(String(init?.body));
+        assertEquals(form.get("redirect_uri"), "https://auth.openai.com/deviceauth/callback");
+        assertEquals(form.get("code_verifier"), "ver_1");
+        return Response.json({ access_token: access, refresh_token: "ref_1", expires_in: 3600 });
+      }
+      throw new Error(`unexpected URL ${url}`);
+    },
+  };
+
+  const started = await startDeviceLogin(deps, "openai-codex", "user-1");
+  assertEquals(started.verificationUri, "https://auth.openai.com/codex/device");
+  assertEquals(started.userCode, "WXYZ-1234");
+  assertEquals(started.intervalSec, 5);
+  assert(!JSON.stringify(started).includes("da_1"), "server-side handle must never reach browser");
+
+  const tooEarly = await assertRejects(
+    () => pollDeviceLogin(deps, "openai-codex", started.attemptId, "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(tooEarly.code, "poll_too_fast");
+
+  clock += 5_000;
+  assertEquals(await pollDeviceLogin(deps, "openai-codex", started.attemptId, "user-1"), {
+    status: "pending",
+    intervalSec: 5,
+  });
+
+  clock += 5_000;
+  assertEquals(await pollDeviceLogin(deps, "openai-codex", started.attemptId, "user-1"), {
+    status: "slow_down",
+    intervalSec: 10,
+  });
+
+  clock += 10_000;
+  const done = await pollDeviceLogin(deps, "openai-codex", started.attemptId, "user-1");
+  assertEquals(done, { status: "connected", accountLabel: "dev@example.com" });
+  assertEquals(rows.length, 0, "completed device session must be deleted");
+  const saved = rpcCalls.find((c) => c.name === "save_ai_oauth_credentials");
+  assertEquals(saved?.args.p_provider_code, "openai");
+});
+
+Deno.test("Kimi device flow handles HTTP 200 authorization_pending and denial cleanup", async () => {
+  let clock = 1_700_000_000_000;
+  const { admin, rows } = fakeAdmin();
+  let pollTurn = 0;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => clock,
+    fetch: async (input) => {
+      const url = String(input);
+      if (url.endsWith("/device_authorization")) {
+        return Response.json({
+          device_code: "dc_kimi",
+          user_code: "KIMI-99",
+          verification_uri: "https://auth.kimi.ai/device",
+          verification_uri_complete: "https://auth.kimi.ai/device?code=KIMI-99",
+          interval: 4,
+          expires_in: 600,
+        });
+      }
+      pollTurn++;
+      if (pollTurn === 1) return Response.json({ error: "authorization_pending" });
+      return Response.json({ error: "access_denied" }, { status: 400 });
+    },
+  };
+
+  const started = await startDeviceLogin(deps, "kimi-coding", "user-1");
+  assertEquals(started.verificationUri, "https://auth.kimi.ai/device?code=KIMI-99");
+  clock += 4_000;
+  assertEquals(await pollDeviceLogin(deps, "kimi-coding", started.attemptId, "user-1"), {
+    status: "pending",
+    intervalSec: 4,
+  });
+  clock += 4_000;
+  const denied = await pollDeviceLogin(deps, "kimi-coding", started.attemptId, "user-1");
+  assertEquals(denied.status, "denied");
+  assertEquals(rows.length, 0);
+});
+
+Deno.test("MiniMax device flow verifies state, converts ms interval, and stores credentials", async () => {
+  let clock = 1_700_000_000_000;
+  const { admin, rpcCalls } = fakeAdmin();
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => clock,
+    fetch: async (input, init) => {
+      const url = String(input);
+      const form = new URLSearchParams(String(init?.body));
+      if (url.endsWith("/oauth2/device/code")) {
+        return Response.json({
+          state: form.get("state"),
+          user_code: "MM-42",
+          verification_uri: "https://account.minimax.io/login",
+          expired_in: clock + 600_000,
+          interval: 2500,
+        });
+      }
+      return Response.json({
+        status: "success",
+        access_token: "mm-access-1",
+        refresh_token: "mm-refresh-1",
+        expired_in: clock + 3_600_000,
+      });
+    },
+  };
+
+  const started = await startDeviceLogin(deps, "minimax-code", "user-1");
+  assertEquals(started.intervalSec, 3);
+  clock += 3_000;
+  const res = await pollDeviceLogin(deps, "minimax-code", started.attemptId, "user-1");
+  assertEquals(res, { status: "connected", accountLabel: null });
+  const saved = rpcCalls.find((c) => c.name === "save_ai_oauth_credentials");
+  assertEquals(saved?.args.p_provider_code, "minimax");
+});
+
+Deno.test("Z.ai browser flow caches zai OAuth token across project-token retries and saves location", async () => {
+  let clock = 1_700_000_000_000;
+  const { admin, rpcCalls } = fakeAdmin();
+  let pollCalls = 0;
+  let tokenFailOnce = true;
+
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => clock,
+    fetch: async (input) => {
+      const url = String(input);
+      if (url.endsWith("/oauth/cli/init")) {
+        return Response.json({
+          data: {
+            flow_id: "flow_z",
+            authorize_url: "https://zcode.z.ai/auth?flow=flow_z",
+            expires_at: clock + 600_000,
+            server_time: clock,
+            poll_interval_sec: 2,
+          },
+        });
+      }
+      if (url.includes("/oauth/cli/poll/")) {
+        pollCalls++;
+        return Response.json({
+          data: {
+            status: "ready",
+            zai: { access_token: "z-oauth-refresh-1" },
+            user: { email: "z@example.com", user_id: "u_z" },
+          },
+        });
+      }
+      if (url.endsWith("/api/auth/z/login")) {
+        if (tokenFailOnce) {
+          tokenFailOnce = false;
+          return new Response("busy", { status: 503 });
+        }
+        return Response.json({ data: { access_token: "z-business-1" } });
+      }
+      if (url.endsWith("/getCustomerInfo")) {
+        return Response.json({
+          data: {
+            organizations: [{
+              organizationId: "org_1",
+              organizationName: "默认机构",
+              projects: [{ projectId: "proj_1", projectName: "默认项目" }],
+            }],
+          },
+        });
+      }
+      if (url.endsWith("/api_keys")) {
+        return Response.json({ data: [{ name: "postora-coding-plan", apiKey: "ak_1" }] });
+      }
+      if (url.endsWith("/access_tokens")) {
+        return Response.json({
+          data: {
+            enable: true,
+            tokenType: "Bearer",
+            accessToken: "z-project-access-1",
+            expiresAt: Math.floor((clock + 3_600_000) / 1000),
+            expiresIn: 3600,
+          },
+        });
+      }
+      throw new Error(`unexpected ${url}`);
+    },
+  };
+
+  const started = await startDeviceLogin(deps, "zai-coding", "user-1");
+  assertEquals(started.userCode, null);
+
+  clock += 2_000;
+  // First poll sees ready, caches finalizedZaiOAuth when /login returns 503.
+  assertEquals(await pollDeviceLogin(deps, "zai-coding", started.attemptId, "user-1"), {
+    status: "pending",
+    intervalSec: 2,
+  });
+
+  clock += 2_000;
+  // Second poll skips /poll/ and completes project token exchange cleanly.
+  const connected = await pollDeviceLogin(deps, "zai-coding", started.attemptId, "user-1");
+  assertEquals(connected, { status: "connected", accountLabel: "z@example.com" });
+  assertEquals(pollCalls, 1);
+  const saved = rpcCalls.find((c) => c.name === "save_ai_oauth_credentials");
+  assertEquals(saved?.args.p_provider_code, "zai");
+  assertEquals((saved?.args.p_credentials as { location?: unknown }).location, {
+    organizationId: "org_1",
+    projectId: "proj_1",
+    apiKeyId: "ak_1",
+  });
 });

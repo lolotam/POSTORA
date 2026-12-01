@@ -1,6 +1,13 @@
 import { assert, assertEquals, assertThrows } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { AiOAuthError } from "./errors.ts";
-import { OAUTH_CLIENTS, OAUTH_PROVIDER_CODE, appOrigin, oauthProviderForCode } from "./clients.ts";
+import {
+  ALL_OAUTH_PROVIDERS,
+  OAUTH_CLIENTS,
+  OAUTH_PROVIDER_CODE,
+  OAUTH_PROVIDER_FLOW,
+  appOrigin,
+  oauthProviderForCode,
+} from "./clients.ts";
 
 const DEFAULT_APP_ORIGIN = "https://postora.cloud";
 
@@ -23,18 +30,29 @@ function withAppOrigin(value: string | undefined, run: () => void): void {
   }
 }
 
-Deno.test("openrouter is a provider of its own, mapped to the openrouter provider row", () => {
+Deno.test("subscription provider mappings cover all 6 providers and device/paste flows", () => {
   assertEquals(OAUTH_PROVIDER_CODE.openrouter, "openrouter");
   assertEquals(oauthProviderForCode("openrouter"), "openrouter");
   assertEquals(oauthProviderForCode("claude"), "anthropic");
   assertEquals(oauthProviderForCode("openai"), "openai-codex");
+  assertEquals(oauthProviderForCode("moonshot"), "kimi-coding");
+  assertEquals(oauthProviderForCode("minimax"), "minimax-code");
+  assertEquals(oauthProviderForCode("zai"), "zai-coding");
   assertEquals(oauthProviderForCode("nope"), null);
+  assertEquals(ALL_OAUTH_PROVIDERS.length, 6);
 });
 
-Deno.test("the openrouter client is a callback flow and the other two stay paste flows", () => {
-  assertEquals(OAUTH_CLIENTS.openrouter.flow, "pkce_callback");
-  assertEquals(OAUTH_CLIENTS.anthropic.flow, "pkce_paste");
-  assertEquals(OAUTH_CLIENTS["openai-codex"].flow, "pkce_paste");
+Deno.test("primary flows and Anthropic copy-code redirect URI match the protocol", () => {
+  assertEquals(OAUTH_PROVIDER_FLOW.openrouter.flow, "pkce_callback");
+  assertEquals(OAUTH_PROVIDER_FLOW.anthropic.flow, "pkce_paste");
+  assertEquals(OAUTH_PROVIDER_FLOW["openai-codex"].flow, "device_code");
+  assertEquals(OAUTH_PROVIDER_FLOW["openai-codex"].supportsPasteFallback, true);
+  assertEquals(OAUTH_PROVIDER_FLOW["kimi-coding"].flow, "device_code");
+  assertEquals(OAUTH_PROVIDER_FLOW["minimax-code"].flow, "device_code");
+  assertEquals(OAUTH_PROVIDER_FLOW["zai-coding"].flow, "device_code");
+  assertEquals(OAUTH_CLIENTS.anthropic.redirectUri(), "https://platform.claude.com/oauth/code/callback");
+  const codexUrl = new URL(OAUTH_CLIENTS["openai-codex"].authorizeUrl("chal", "st123456"));
+  assertEquals(codexUrl.searchParams.get("originator"), "codex_cli_rs");
 });
 
 Deno.test("the openrouter authorize URL carries the S256 challenge, the state and a bare callback", () => {
