@@ -198,11 +198,14 @@ Aliases and child routes have no entry of their own. They mark their parent's en
 | `/profile` | Settings |
 | `/whats-new/:id` | What's new |
 | `/analytics/instagram/*` | Instagram analytics |
-| `/brand-intelligence/post/:id` | Instagram analytics |
+| `/brand-intelligence/post/:id` | Instagram analytics. The page needs a post in router state; a cold URL without it redirects to Instagram analytics. The router test therefore opens it twice: once with state, asserting the detail page itself renders inside the shell, and once cold, asserting the redirect. |
 | `/messaging/whatsapp/*` | WhatsApp Business, or its inner entry under 3(a), except the redirecting children below |
 | `/messaging/whatsapp/auto-replies`, `/messaging/whatsapp/automation`, `/messaging/whatsapp/ai-agent`, `/messaging/whatsapp/ai-agent/:tab` | AI agent setup (they redirect there; `ai-agent/:tab` keeps a valid tab) |
 | `/messaging/whatsapp/webhooks` | The WhatsApp Setup entry its retired-route redirect lands on, with the Webhooks tab selected |
-| Legacy `?tab=` bookmarks on WhatsApp and inbox pages | The entry of the page the query-string redirect lands on |
+| `/messaging?platform=threads` | Threads mentions (the inbox sends Threads to `/messaging/thread`) |
+| Legacy `?tab=` bookmarks on WhatsApp and inbox pages | The entry of the page the query-string redirect lands on; the router test names at least one concrete `?tab=` URL per page with its expected landing URL |
+
+Every `/messaging/whatsapp/*` row above applies only when `msgWhatsapp` is on. With it off, `WhatsAppLayout` sends the user to `/dashboard`. While flags are loading, the child redirects (`ai-agent`, `webhooks` and the rest) must not navigate before the layout's gate settles; the router test covers on, off and loading for them.
 | `/messaging/facebook`, `/messaging/instagram` | Unified inbox (after the redirect) |
 | `/automation`, `/automation-hub`, `/automation/messaging`, `/automation/comments` | AI agent setup (after the redirect). All four use the first-enabled-platform rule in §3. With no agent platform enabled they keep today's hub page, which shows the All workspace with no entry current. |
 | `/inbox`, `/inboxes` | Unified inbox |

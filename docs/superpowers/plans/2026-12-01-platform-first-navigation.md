@@ -2,7 +2,7 @@
 
 Spec: `docs/superpowers/specs/2026-12-01-platform-first-navigation-design.md`. Waleed answered the open questions in spec §11 (all (a)) and set the tier to Medium on 2026-12-01.
 
-Steps 4 to 7 ship in one PR: the shell needs the platform routes, Other channels and the brand selector to exist when it mounts. Each PR's tests cover only the behaviour that PR ships. Step 1 tests the tree as the old sidebar uses it. Steps 4 to 7 add the router tests for the routes they ship. Step 8 extends them to the redirects, and step 9 to the WhatsApp entries. The shared layout wraps only the routes in spec §6 and their aliases, not every protected route.
+Steps 4 to 7 ship in one PR: the shell needs the platform routes, Other channels and the brand selector to exist when it mounts. Each PR's tests cover only the behaviour that PR ships. Step 1 tests the tree as the old sidebar uses it. Steps 4 to 7 add the router tests for the routes they ship and for every redirect that already exists on `main` (for example `/brand-intelligence`, `/inbox`, `/messaging/whatsapp/webhooks`), because that PR changes how current entries are marked. Step 8 adds tests for the redirects it creates, and step 9 for the WhatsApp entries it folds into the panel. The shared layout wraps only the routes in spec §6 and their aliases, not every protected route.
 
 | # | Step | Touches | Done when |
 |---|---|---|---|
