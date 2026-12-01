@@ -1,0 +1,210 @@
+# Platform-first navigation
+
+Status: design approved by Waleed on 2026-12-01 (option C). No code has changed. Tier: Light (documents only). Implementation needs its own tier card.
+
+Prototypes (private, same 43 pages in each):
+- Option A, sidebar plus tabs: https://claude.ai/artifact/G6fHHgpKYE7P7QUCA8phbg
+- Option B, task modules plus a Channels hub: https://claude.ai/artifact/7jWvdYPRUGjX9S8Da2UuSv
+- Option C, chosen: https://claude.ai/artifact/UXJyQD9SXxkkT7u4yQETA7
+
+## 1. Problem
+
+The evidence was read from `origin/main` on 2026-12-01. `DL` means `src/components/layout/DashboardLayout.tsx`.
+
+1. The sidebar has up to 28 links in 4 groups (DL:177-260). That is the admin view. A customer with no flags sees 13, because every flag defaults to false (`src/hooks/useFeatureFlags.tsx:102-176`).
+2. Nine customer pages are reachable only from the avatar menu (DL:165-174): Templates, Media Library, Post Analytics, MCP & API, Health, AI Credits, Contact and Settings.
+3. There are two separate "Analytics" entries. "Post Analytics" in the avatar menu opens `/analytics`; the sidebar Analytics group opens `/analytics/*`.
+4. Inbox, Comments and Human Agent sit under "Automation", but their routes are outside `/automation`. The group's `startsWith` check (DL:280-282) therefore does not open the group on those pages, and no entry is highlighted.
+5. Icons are reused: `Video` ×4, `BarChart3` ×4, `Users` ×3, `Sparkles` ×3, `CalendarDays` ×2.
+6. One entry has three different names: "Users" in English, «الحسابات» in Arabic, and the page title "Connected Accounts".
+7. Group open/closed state resets on every navigation. Each page mounts its own `DashboardLayout`, and that state is local (DL:149).
+8. WhatsApp is a sub-app with its own 15-item menu (`src/components/whatsapp/waNav.ts:53-69`). It is reachable only from the inbox's "open" link. It does not mirror in Arabic (`WhatsAppLayout.tsx:88` uses `side="left"`, `:135` uses `border-r`). `/whatsapp-shop` is a separate page from the WhatsApp catalog.
+9. Some pages are linked from no menu: `/messaging/facebook`, `/messaging/instagram`, `/upload-limits`, `/messaging/thread` (reached only through cross-links) and `/whats-new` (reached only from the bell).
+10. One platform's features are scattered. Facebook alone lives in nine places: analytics, inbox, comments, agent, human agent, ads, ad analytics, leads, and the post settings in `/post`.
+
+## 2. Fixed by the owner
+
+- Track: rearrange only. No colour, font, radius or button style changes. Tokens stay as in `src/index.css` and `tailwind.config.ts`.
+- Devices: desktop, tablet and phone.
+- Languages: Arabic (RTL) and English.
+- Depth: every customer page. Admin (`/admin/*`), docs, public, legal and billing-callback pages are out of scope.
+- Waleed's idea, adopted: one section per platform that holds that platform's features and settings.
+
+## 3. Target grouping
+
+A rail of workspaces. Each workspace has a panel that lists its pages under section headings.
+
+| Rail workspace | Section | Pages |
+|---|---|---|
+| All platforms («الكل») | Today | Dashboard |
+| | Publish | Create post, Calendar, Scheduled, History, Smart scheduling* |
+| | Library | Media library, Templates, Canvas* |
+| | Engage | Unified inbox, Comments*, Human agent*, Audience* |
+| | Automation | AI agent setup, Comment workflow* |
+| | Reports | Analytics overview |
+| Facebook | Overview | **Facebook page (new)** |
+| | Insights | Facebook analytics* |
+| | Ads & leads | Ad campaigns*, Ad analytics*, Lead forms* |
+| Instagram | Overview | **Instagram page (new)** |
+| | Insights | Instagram analytics* |
+| Threads | Overview | **Threads page (new)** |
+| | Engage | Threads mentions |
+| | Insights | Threads analytics* |
+| TikTok | Overview | **TikTok page (new)** |
+| | Insights | TikTok analytics* |
+| YouTube | Overview | **YouTube page (new)** |
+| | Channel | YouTube channel* |
+| | Insights | YouTube analytics*, YouTube benchmark* |
+| WhatsApp | Overview | **WhatsApp page (new)** |
+| | Workspace | WhatsApp Business (sub-app), WhatsApp shop* |
+| Setup («الإعداد») | Accounts | Connected accounts, Connection health, **Other channels (new)** |
+| | Account | Settings, AI credits, What's new |
+| | Developers | MCP & API, Upload limits |
+
+\* Shown only when its existing flag is on. The flag rules do not change.
+
+Every page sits two levels deep: workspace, then page. In-page tabs, where they already exist, stay the third level.
+
+### The platform page
+
+Each platform section opens on a new overview page. It holds:
+- the platform's stats;
+- links into the shared pages with that platform pre-selected: inbox `?platform=`, comments `?platform=`, agent setup `?platform=`, and analytics;
+- the connection and settings panel, with reconnect, token state, the automation handler and per-platform defaults.
+
+The page reads data the app already loads. It adds no new data source.
+
+## 4. The chosen option
+
+A narrow rail on the inline-start side with one icon per platform. A panel beside it lists the current workspace's pages. A Ctrl+K page finder reaches every page.
+
+Why C: Waleed's customers think per platform. Each platform's settings and tools end up in one place, which fixes problems 8 and 10 directly.
+
+Known cost, recorded so the reasoning is not lost:
+- None of the 10 competitors surveyed uses platform-first top-level navigation.
+- Cross-posting, the unified inbox and the agent serve several platforms, so they live in "All platforms". A platform section links to them pre-filtered and does not duplicate them.
+
+Rejected:
+- **A** (cleaned-up sidebar): cheapest, but leaves the platform features scattered.
+- **B** (task modules plus a Channels hub): matches the market, but Waleed preferred platform sections as the primary structure.
+
+## 5. Sizes
+
+These are taken from the app, not new values.
+
+| Part | Desktop ≥1024px | Tablet 600–1023px | Phone <600px |
+|---|---|---|---|
+| Rail | 84px, always visible | 84px | replaced by a bottom bar, 64px |
+| Panel | 272px, can be hidden | floating over the content, opened from the rail | a drawer from the inline-start side, about 300px |
+| Top bar | 56px (`h-14`, DL:411) | 56px | 56px |
+| Buttons / inputs | 40px (`h-10`, `button.tsx:24`, `input.tsx:11`) | same | same |
+| Nav items | at least 44px tall | same | same |
+| Page width | `max-w-7xl` (80rem) and the current padding (DL:520) | same | same |
+| Radius | `--radius` 0.5rem | same | same |
+
+## 6. Route map
+
+No existing URL changes. New routes are marked **new**. Merged duplicates redirect.
+
+| Page | Current route | New place |
+|---|---|---|
+| Dashboard | `/dashboard` | All › Today |
+| Create post | `/post` | All › Publish |
+| Calendar | `/calendar` | All › Publish |
+| Scheduled | `/scheduled` | All › Publish |
+| History | `/history` | All › Publish |
+| Smart scheduling | `/smart-scheduling` | All › Publish |
+| Media library | `/media` | All › Library |
+| Templates | `/templates` | All › Library |
+| Canvas | `/canvas` | All › Library |
+| Unified inbox | `/messaging` | All › Engage |
+| Comments | `/comments` | All › Engage |
+| Human agent | `/human-agent` | All › Engage |
+| Audience | `/automation/audience` | All › Engage |
+| AI agent setup | `/automation/agents` | All › Automation |
+| Comment workflow | `/automation/comment-workflow` | All › Automation |
+| Automation hub | `/automation` | merged: redirects to `/automation/agents` (its 3 cards only link there) |
+| Analytics overview | `/analytics` | All › Reports |
+| Facebook page | **new** `/platforms/facebook` | Facebook › Overview |
+| Facebook analytics | `/analytics/facebook` | Facebook › Insights |
+| Messenger inbox | `/messaging/facebook` | merged: redirects to `/messaging?platform=facebook` |
+| Ad campaigns | `/ad-manager` | Facebook › Ads & leads |
+| Ad analytics | `/ad-analytics` | Facebook › Ads & leads |
+| Lead forms | `/leads-crm` | Facebook › Ads & leads |
+| Instagram page | **new** `/platforms/instagram` | Instagram › Overview |
+| Instagram analytics | `/analytics/instagram` | Instagram › Insights |
+| Instagram DMs | `/messaging/instagram` | merged: redirects to `/messaging?platform=instagram` |
+| Threads page | **new** `/platforms/threads` | Threads › Overview |
+| Threads mentions | `/messaging/thread` | Threads › Engage |
+| Threads analytics | `/analytics/threads` | Threads › Insights |
+| TikTok page | **new** `/platforms/tiktok` | TikTok › Overview |
+| TikTok analytics | `/analytics/tiktok` | TikTok › Insights |
+| YouTube page | **new** `/platforms/youtube` | YouTube › Overview |
+| YouTube channel | `/youtube` | YouTube › Channel |
+| YouTube analytics | `/analytics/youtube` | YouTube › Insights |
+| YouTube benchmark | `/youtube/benchmark` | YouTube › Insights |
+| WhatsApp page | **new** `/platforms/whatsapp` | WhatsApp › Overview |
+| WhatsApp Business | `/messaging/whatsapp/*` | WhatsApp › Workspace |
+| WhatsApp shop | `/whatsapp-shop` | WhatsApp › Workspace |
+| Connected accounts | `/profiles` | Setup › Accounts |
+| Connection health | `/connection-health` | Setup › Accounts |
+| Other channels | **new** `/platforms/other` | Setup › Accounts |
+| Settings | `/settings` | Setup › Account |
+| AI credits | `/credits` | Setup › Account |
+| What's new | `/whats-new` | Setup › Account |
+| MCP & API | `/api-keys` | Setup › Developers |
+| Upload limits | `/upload-limits` | Setup › Developers |
+
+Pages outside this map are reached the way they are today: admin, docs, legal, billing callbacks, `/brand-intelligence/post/:id` (a child of Instagram analytics), and the TikTok review pages.
+
+## 7. Page layout rules
+
+These follow the templates the app already uses:
+- **Dashboard:** Dashboard, the analytics pages, Connection health and the new platform pages.
+- **List:** History, Scheduled, Templates, Media, Accounts, Audience, Leads, Ads.
+- **Wizard:** Create post.
+- **Detail with tabs:** Settings, Agent setup, Inbox, Comments.
+
+The WhatsApp sub-app keeps its routes. Its 15-item inner menu becomes the WhatsApp workspace panel, grouped under section headings (open question 3).
+
+## 8. Languages and RTL
+
+- The rail and panel sit at the inline start, so they are on the right in Arabic.
+- Use logical properties only. This fixes the `side="left"` and `border-r` in `WhatsAppLayout.tsx`.
+- Platform names stay in Latin script in both languages, as they do today.
+- Section headings are new i18n keys in `src/i18n/locales/ar/nav.json`.
+
+## 9. Acceptance criteria
+
+1. Every in-scope route above is reachable from the rail and panel in at most three clicks from any page.
+2. Exactly one rail workspace and one panel entry are marked current on every in-scope route, including child routes (`/messaging/whatsapp/*`, `/analytics/instagram/performance`).
+3. No page scrolls sideways at 390px, 820px or 1440px, in Arabic or English.
+4. Every navigation target is at least 44px.
+5. A user without a flag never sees a section that holds only hidden pages, and never sees an empty workspace.
+6. No colour, font, radius or button style differs from `origin/main`.
+7. A test asserts that every in-scope route appears exactly once in the navigation tree.
+8. Old URLs still open, or redirect as listed in §6.
+
+## 10. What does not change
+
+- Data model, migrations, edge functions, API and permissions: none change.
+- Feature flags: same keys and the same rules. Nav-only gating (`/canvas`, `/analytics/*`) is a separate issue and is not part of this work.
+- Admin layout: unchanged.
+
+## 11. Open questions (unanswered)
+
+1. **Which platforms appear in the rail?**
+   - (a) Only platforms the current brand has connected, plus Setup. *Recommended:* the rail stays short and fits the phone bar.
+   - (b) Always all six.
+2. **Phone bottom bar.**
+   - (a) All, then up to three connected platforms, then More. *Recommended.*
+   - (b) A sideways-scrolling bar, as in the prototype.
+3. **WhatsApp's inner menu.**
+   - (a) Fold the 15 items into the WhatsApp panel under 4 headings: Chats, Contacts, Messaging, Setup. *Recommended.*
+   - (b) Keep the sub-app's own sidebar inside the section.
+4. **Shared pages from a platform section.**
+   - (a) Link to the shared page pre-filtered, and switch the rail to "All". *Recommended:* one place per page.
+   - (b) Show the shared page inside the platform section with the filter fixed. This duplicates the navigation state.
+5. **Pinterest, LinkedIn, X, Bluesky and Reddit.**
+   - (a) One "Other channels" page under Setup. *Recommended:* they have no pages of their own today.
+   - (b) A rail icon each.
