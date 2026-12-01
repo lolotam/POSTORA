@@ -135,8 +135,9 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
   const containersById = new Map<string, Record<string, unknown>>();
   const threadsContainers: Record<string, string>[] = [];
   let refuseCoverOnce = false;
-  // Meta answers every container creation with this error, whatever it carries.
-  let failEveryCreateWith: Record<string, unknown> | null = null;
+  type CreateFailure = { error: Record<string, unknown>; status?: number };
+  // Meta answers the next container creations with these errors, in order, then recovers.
+  let failNextCreates: CreateFailure[] = [];
   // Meta can accept a container and refuse it while it processes it.
   let failProcessingWithCover = false;
 
@@ -150,7 +151,8 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
         const id = `container-${containers.length + 1}`;
         containers.push(body);
         containersById.set(id, body);
-        if (failEveryCreateWith) return Response.json({ error: failEveryCreateWith });
+        const scripted = failNextCreates.shift();
+        if (scripted) return Response.json({ error: scripted.error }, { status: scripted.status ?? 200 });
         // Meta refuses the whole container when it cannot use the cover.
         if (body.cover_url && refuseCoverOnce) {
           refuseCoverOnce = false;
@@ -337,17 +339,27 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
       assertEquals("cover_url" in reels[1], false, "The second attempt carries no cover");
     });
 
-    // A rate limit or an auth error fails the request whatever it carries, so it is no
-    // evidence that the cover was refused: the cover stays and no coverless container is made.
-    const failuresThatAreNotACoverRefusal = [
-      { label: "a rate limit (code 4)", error: { code: 4, message: "Application request limit reached" } },
-      { label: "an auth error (code 190)", error: { type: "OAuthException", code: 190, message: "The session is invalid" } },
+    // A failure that says nothing about the request's fields is no evidence that the cover was
+    // refused: the cover stays on every attempt and no coverless container is ever made. A rate
+    // limit and an auth error are rethrown at once; a transient failure is asked again once.
+    const failuresThatKeepTheCover: Array<{
+      label: string;
+      replies: CreateFailure[];
+      recovers: boolean;
+      containersCreated: number;
+    }> = [
+      { label: "a rate limit (code 4)", replies: [{ error: { code: 4, message: "Application request limit reached" } }], recovers: false, containersCreated: 1 },
+      { label: "an auth error (code 190)", replies: [{ error: { type: "OAuthException", code: 190, message: "The session is invalid" } }], recovers: false, containersCreated: 1 },
+      { label: "a transient error (code 2) that clears on the retry", replies: [{ error: { code: 2, message: "Service temporarily unavailable" } }], recovers: true, containersCreated: 2 },
+      { label: "a transient error (code 1) that does not clear", replies: [{ error: { code: 1, message: "Unknown error" } }, { error: { code: 1, message: "Unknown error" } }], recovers: false, containersCreated: 2 },
+      // Meta answers a 5xx with whatever code it likes: the status, not the code, decides.
+      { label: "a server error (HTTP 500 with code 100)", replies: [{ status: 500, error: { code: 100, message: "Invalid parameter" } }, { status: 500, error: { code: 100, message: "Invalid parameter" } }], recovers: false, containersCreated: 2 },
     ];
-    for (const { label, error } of failuresThatAreNotACoverRefusal) {
+    for (const { label, replies, recovers, containersCreated } of failuresThatKeepTheCover) {
       for (const login of ["Page Login", "Business Login"] as const) {
-        await test.step(`${label} keeps the cover and creates no second container (${login})`, async () => {
+        await test.step(`${label} keeps the cover on every attempt (${login})`, async () => {
           containers.length = 0;
-          failEveryCreateWith = error;
+          failNextCreates = [...replies];
           try {
             const args = [
               instagramAccount() as never,
@@ -360,17 +372,18 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
               REEL_MEDIA_FILES as never,
               serviceClient(),
             ] as [never, never, string[], never, ReturnType<typeof serviceClient>];
+            const publish = () =>
+              login === "Page Login" ? postToInstagram(...args) : postToInstagramBusinessLogin(...args, POST);
             // The create error is the Reel's own failure, reported as it came.
-            await assertRejects(() =>
-              login === "Page Login" ? postToInstagram(...args) : postToInstagramBusinessLogin(...args, POST)
-            );
+            if (recovers) await publish();
+            else await assertRejects(publish);
           } finally {
-            failEveryCreateWith = null;
+            failNextCreates = [];
           }
 
           const reels = containers.filter((body) => body.media_type === "REELS");
-          assertEquals(reels.length, 1, "No container is created without the cover");
-          assertEquals(reels[0].cover_url, COVER);
+          assertEquals(reels.length, containersCreated);
+          for (const reel of reels) assertEquals(reel.cover_url, COVER, "Every attempt carries the cover");
         });
       }
     }

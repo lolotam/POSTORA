@@ -88,7 +88,7 @@ import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-
 // NOTE: These modules are now extracted to reduce file size and improve maintainability
 // See: supabase/functions/_shared/platforms/ for reusable platform utilities
 import type { PlatformMetadata as SharedPlatformMetadata } from "../_shared/platforms/types.ts";
-import { isTransientOrAuthMetaError } from "../_shared/metaErrors.ts";
+import { classifyMetaFailure } from "../_shared/metaErrors.ts";
 import { graphId, type GraphResponse } from "./graphResponse.ts";
 import {
   ALREADY_LIVE_MESSAGE,
@@ -5744,6 +5744,9 @@ function resumedReelTerminalFailureMessage(reason: string): string {
   return `انستجرام رفض الـ Reel بعد المعالجة (${reason}). لو المنشور فيه صورة غلاف، أعد المحاولة بدون غلاف`;
 }
 
+/** How long a transient create failure is left alone before the one retry. */
+const TRANSIENT_CREATE_RETRY_DELAY_MS = 1000;
+
 /**
  * The container Meta refused, with the reason this post can drop removed.
  *
@@ -5751,6 +5754,13 @@ function resumedReelTerminalFailureMessage(reason: string): string {
  * Meta refuse the whole container. Each is dropped once, in either order, and
  * the container is asked again for each drop: at most two retries, and the Reel
  * still goes out.
+ *
+ * A failure that says nothing about the request's fields is never read as a
+ * refused cover. A transient one (a timeout, a 5xx, Meta's code 1 or 2) is asked
+ * again once with the cover kept, after a short pause, and is rethrown as it
+ * came if it fails again. A rate limit or an auth failure is rethrown as it came
+ * at once: asking again would only spend more of the limit or hit the same
+ * credential. None of them drops the cover or warns about it.
  */
 async function createReelContainer(args: {
   create: () => Promise<GraphResponse>;
@@ -5763,6 +5773,7 @@ async function createReelContainer(args: {
   let data = await args.create();
   let droppedCollaborators = false;
   let droppedCover = false;
+  let retriedTransient = false;
   while (data.error) {
     if (!droppedCollaborators && args.body.collaborators && args.isCollaboratorError(data.error)) {
       droppedCollaborators = true;
@@ -5772,9 +5783,14 @@ async function createReelContainer(args: {
       data = await args.create();
       continue;
     }
-    // A rate limit, a transient failure or an auth error fails the request whatever it
-    // carries: dropping the cover would only lose it, and falsely blame it.
-    if (!droppedCover && args.body.cover_url && !isTransientOrAuthMetaError(data.error)) {
+    const failure = classifyMetaFailure(data.error, data.httpStatus);
+    if (failure === "transient" && args.body.cover_url && !retriedTransient) {
+      retriedTransient = true;
+      await new Promise((resolve) => setTimeout(resolve, TRANSIENT_CREATE_RETRY_DELAY_MS));
+      data = await args.create();
+      continue;
+    }
+    if (failure === "request" && !droppedCover && args.body.cover_url) {
       droppedCover = true;
       delete args.body.cover_url;
       // The frame the creator chose is still theirs: the cover only displaced it.
@@ -6022,6 +6038,7 @@ export async function postToInstagram(
       }, 20000);
       const reply = await r.json();
       await observeReply?.(r.status, reply);
+      if (reply && typeof reply === "object") reply.httpStatus = r.status;
       return reply;
     };
     let data = await doFetch(body);
@@ -7100,6 +7117,7 @@ export async function postToInstagramBusinessLogin(
       });
       const reply = await r.json();
       await observeReply?.(r.status, reply);
+      if (reply && typeof reply === "object") reply.httpStatus = r.status;
       return reply;
     };
     let data = await doFetch(body);

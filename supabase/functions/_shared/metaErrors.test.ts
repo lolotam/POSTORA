@@ -1,5 +1,5 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { isPermanentMetaError, isTransientOrAuthMetaError, parseMetaError } from "./metaErrors.ts";
+import { isPermanentMetaError, classifyMetaFailure, parseMetaError } from "./metaErrors.ts";
 
 Deno.test("OAuthException code 190 is a permanent auth failure", () => {
   assertEquals(
@@ -77,18 +77,32 @@ Deno.test("parseMetaError survives a body with no error object", () => {
   assertEquals(e.code, undefined);
 });
 
-Deno.test("a rate limit, a transient code and an auth code say nothing about the request's fields", () => {
-  for (const code of [4, 17, 32, 613, 1, 2, 10, 102, 190]) {
-    assertEquals(isTransientOrAuthMetaError({ code }), true, `code ${code} is not a field refusal`);
+Deno.test("each failure code is classified by what retrying it can achieve", () => {
+  const expected: Array<[number, string]> = [
+    [4, "rate_limit"], [17, "rate_limit"], [32, "rate_limit"], [613, "rate_limit"],
+    [1, "transient"], [2, "transient"],
+    [10, "auth"], [102, "auth"], [190, "auth"],
+    [100, "request"], [9007, "request"],
+  ];
+  for (const [code, kind] of expected) {
+    assertEquals(classifyMetaFailure({ code }), kind, `code ${code}`);
   }
-  assertEquals(isTransientOrAuthMetaError({ code: 9007, is_transient: true }), true);
-  assertEquals(isTransientOrAuthMetaError({ type: "OAuthException", code: 100, error_subcode: 463 }), true);
+  assertEquals(classifyMetaFailure({ code: 9007, is_transient: true }), "transient");
+  assertEquals(classifyMetaFailure({ type: "OAuthException", code: 100, error_subcode: 463 }), "auth");
 });
 
-Deno.test("an ordinary field refusal is not transient or auth, even when Meta types it OAuthException", () => {
+Deno.test("an ordinary refusal is a request failure even when Meta types it OAuthException", () => {
   // Meta labels "Invalid parameter" (code 100) an OAuthException as well, so the type alone
   // must never read as an auth failure: that is what a refused cover looks like.
-  assertEquals(isTransientOrAuthMetaError({ type: "OAuthException", code: 100 }), false);
-  assertEquals(isTransientOrAuthMetaError({ code: 9007 }), false);
-  assertEquals(isTransientOrAuthMetaError({}), false);
+  assertEquals(classifyMetaFailure({ type: "OAuthException", code: 100 }), "request");
+  assertEquals(classifyMetaFailure({}), "request");
+});
+
+Deno.test("the HTTP status turns an ordinary code into a transient failure, but never outranks structured evidence", () => {
+  for (const status of [408, 425, 429, 500, 503]) {
+    assertEquals(classifyMetaFailure({ code: 100 }, status), "transient", `status ${status}`);
+  }
+  assertEquals(classifyMetaFailure({ code: 100 }, 400), "request");
+  assertEquals(classifyMetaFailure({ type: "OAuthException", code: 190 }, 500), "auth");
+  assertEquals(classifyMetaFailure({ code: 4 }, 429), "rate_limit");
 });
