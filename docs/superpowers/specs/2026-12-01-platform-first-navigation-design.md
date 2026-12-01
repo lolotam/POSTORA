@@ -200,12 +200,10 @@ Aliases and child routes have no entry of their own. They mark their parent's en
 | `/analytics/instagram/*` | Instagram analytics |
 | `/brand-intelligence/post/:id` | Instagram analytics. The page needs a post in router state; a cold URL without it redirects to Instagram analytics. The router test therefore opens it twice: once with state, asserting the detail page itself renders inside the shell, and once cold, asserting the redirect. |
 | `/messaging/whatsapp/*` | WhatsApp Business, or its inner entry under 3(a), except the redirecting children below |
-| `/messaging/whatsapp/auto-replies`, `/messaging/whatsapp/automation`, `/messaging/whatsapp/ai-agent`, `/messaging/whatsapp/ai-agent/:tab` | AI agent setup (they redirect there; `ai-agent/:tab` keeps a valid tab) |
-| `/messaging/whatsapp/webhooks` | The WhatsApp Setup entry its retired-route redirect lands on, with the Webhooks tab selected |
-| `/messaging?platform=threads` | Threads mentions (the inbox sends Threads to `/messaging/thread`) |
-| Legacy `?tab=` bookmarks on WhatsApp and inbox pages | The entry of the page the query-string redirect lands on; the router test names at least one concrete `?tab=` URL per page with its expected landing URL |
-
-Every `/messaging/whatsapp/*` row above applies only when `msgWhatsapp` is on. With it off, `WhatsAppLayout` sends the user to `/dashboard`. While flags are loading, the child redirects (`ai-agent`, `webhooks` and the rest) must not navigate before the layout's gate settles; the router test covers on, off and loading for them.
+| `/messaging/whatsapp/auto-replies`, `/messaging/whatsapp/automation`, `/messaging/whatsapp/ai-agent` | Land on `/automation/agents?platform=whatsapp&surface=dms`, marking AI agent setup. `ai-agent/:tab` lands on the same URL plus `&tab=<tab>` when the tab is valid. |
+| `/messaging/whatsapp/webhooks` | Lands on `/messaging/whatsapp/setup?tab=webhooks`. Before step 9 it marks WhatsApp Business; from step 9 it marks the WhatsApp Setup entry. |
+| `/messaging?platform=threads` | Lands on `/messaging/thread`. Marks Threads mentions when `msgThreads` is on; with it off, §9.2's rule applies (All workspace, no current entry). |
+| Legacy `/messaging/whatsapp?tab=<slug>` | Lands on the route `waNav.ts` resolves for that slug (for example `?tab=webhooks` → `/messaging/whatsapp/setup?tab=webhooks`) and marks its entry. The unified inbox reads `platform`, not `tab`, so it has no `?tab=` redirect to test. |
 | `/messaging/facebook`, `/messaging/instagram` | Unified inbox (after the redirect) |
 | `/automation`, `/automation-hub`, `/automation/messaging`, `/automation/comments` | AI agent setup (after the redirect). All four use the first-enabled-platform rule in §3. With no agent platform enabled they keep today's hub page, which shows the All workspace with no entry current. |
 | `/inbox`, `/inboxes` | Unified inbox |
@@ -214,6 +212,8 @@ Every `/messaging/whatsapp/*` row above applies only when `msgWhatsapp` is on. W
 | `/threads` | Threads analytics |
 | `/leads` | Lead forms |
 | `/brand-intelligence` | Instagram analytics |
+
+The `/messaging/whatsapp/*` rows apply only when `msgWhatsapp` is on. With it off, `WhatsAppLayout` sends the user to `/dashboard`. While flags are loading, the child redirects (`ai-agent`, `webhooks` and the rest) must not navigate before the layout's gate settles; the router test covers on, off and loading for them. Because `msgWhatsapp` is itself an agent platform flag, the agent redirects never run with every agent platform off: in that case the WhatsApp gate has already sent the user to `/dashboard`.
 
 Every redirect in `AnimatedRoutes.tsx` marks the entry of the route it lands on. Flag-dependent redirects wait until the flags have loaded (`useFeatureFlags` returns defaults with messaging off while pending) and only then choose; until then they render the loading state.
 
