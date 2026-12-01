@@ -67,6 +67,9 @@ Entries without a star still carry today's visibility rules, which the new tree 
 - Unified inbox shows only when at least one of `msgWhatsapp`, `msgFacebook`, `msgInstagram` or `msgThreads` is on (DL:217).
 - WhatsApp Business needs `msgWhatsapp`; `WhatsAppLayout.tsx:52` sends anyone else to `/dashboard`. Threads mentions needs `msgThreads`.
 - Smart scheduling, Canvas and the other starred pages keep their admin override (admins see every flag).
+- AI credits shows to non-admins only (DL:166).
+- AI agent setup links to `/automation/agents?platform=` the first enabled agent platform, in the order Facebook (`msgFacebook`), Instagram (`msgInstagram`), WhatsApp (`msgWhatsapp`), Threads (`msgThreads`), YouTube (`youtubeComments`). With none enabled the entry is hidden. The bare route defaults to WhatsApp (`UnifiedAgentSetupPage.tsx:67`), so the entry never links to it.
+- Docs (`/docs`) and Pricing (`/pricing`), which the current sidebar links to, move to Setup › Account.
 - A platform overview page has no flag of its own. Its workspace is hidden when, after these rules, it would show nothing but the overview and the platform is not connected (see "Account scope" below).
 
 ### Account scope
@@ -127,7 +130,11 @@ These are taken from the app, not new values.
 | Page width | `max-w-7xl` (80rem) and the current padding (DL:520) | same | same |
 | Radius | `--radius` 0.5rem | same | same |
 
-The phone bottom bar takes 64px plus the safe-area inset from the usable height. Pages that size themselves to the viewport must subtract it. Today that is the WhatsApp sub-app: it opts out of the page padding and the footer and sets its height with a viewport calculation, so its composer must stay fully visible above the bar at 390×844. Canvas (`src/pages/CanvasPage.tsx:5`) does not mount `DashboardLayout` today and fills the whole screen (`h-screen w-screen`). The shared layout therefore needs a full-bleed outlet sized to the space the shell leaves, or Canvas stays outside the shell; either way its controls are checked at phone and desktop sizes.
+The pixel values above assume a 16px root; the app's root is 14px, so the implementation keeps today's Tailwind classes (`h-14`, `h-10`) rather than the pixel numbers. Shell heights are exposed as CSS variables, and pages with viewport calculations (WhatsApp reserves 3.5rem below `md` and 4rem above it, `WhatsAppLayout.tsx:68`) derive their height from those variables, checked at all three widths.
+
+The phone bottom bar takes 64px plus the safe-area inset from the usable height. Pages that size themselves to the viewport must subtract it. Today that is the WhatsApp sub-app: it opts out of the page padding and the footer and sets its height with a viewport calculation, so its composer must stay fully visible above the bar at 390×844. Canvas (`src/pages/CanvasPage.tsx:5`) does not mount `DashboardLayout` today and fills the whole screen (`h-screen w-screen`). The shared layout therefore gives Canvas a full-bleed outlet sized to the space the shell leaves, so the rail and panel stay available there; its controls are checked at phone and desktop sizes.
+
+Only the routes in §6 and their aliases mount the shell. Other protected routes (OAuth and billing callbacks, TikTok review pages) keep today's layout, whatever their auth status.
 
 ## 6. Route map
 
@@ -150,7 +157,7 @@ No existing URL changes. New routes are marked **new**. Merged duplicates redire
 | Audience | `/automation/audience` | All › Engage |
 | AI agent setup | `/automation/agents` | All › Automation |
 | Comment workflow | `/automation/comment-workflow` | All › Automation |
-| Automation hub | `/automation` | merged: redirects to `/automation/agents?platform=` the first platform whose messaging flag is on, in the order Facebook, Instagram, WhatsApp, Threads. With none on, `/automation` keeps today's behaviour. |
+| Automation hub | `/automation` | merged: redirects to the same target as the AI agent setup entry (§3). With no agent platform enabled, `/automation` keeps today's behaviour. |
 | Analytics overview | `/analytics` | All › Reports |
 | Facebook page | **new** `/platforms/facebook` | Facebook › Overview |
 | Facebook analytics | `/analytics/facebook` | Facebook › Insights |
@@ -192,9 +199,18 @@ Aliases and child routes have no entry of their own. They mark their parent's en
 | `/whats-new/:id` | What's new |
 | `/analytics/instagram/*` | Instagram analytics |
 | `/brand-intelligence/post/:id` | Instagram analytics |
-| `/messaging/whatsapp/*` | WhatsApp Business, or its inner entry under 3(a) |
+| `/messaging/whatsapp/*` | WhatsApp Business, or its inner entry under 3(a), except the redirecting children below |
+| `/messaging/whatsapp/auto-replies`, `/messaging/whatsapp/automation` | AI agent setup (they redirect there) |
 | `/messaging/facebook`, `/messaging/instagram` | Unified inbox (after the redirect) |
-| `/automation` | AI agent setup (after the redirect) |
+| `/automation`, `/automation-hub`, `/automation/messaging`, `/automation/comments` | AI agent setup (after the redirect) |
+| `/inbox`, `/inboxes` | Unified inbox |
+| `/messaging/threads` | Threads mentions |
+| `/messaging/comments` | Comments |
+| `/threads` | Threads analytics |
+| `/leads` | Lead forms |
+| `/brand-intelligence` | Instagram analytics |
+
+Every redirect in `AnimatedRoutes.tsx` marks the entry of the route it lands on. Flag-dependent redirects wait until the flags have loaded (`useFeatureFlags` returns defaults with messaging off while pending) and only then choose; until then they render the loading state.
 
 The avatar menu keeps account items (profile, theme, language, sign out) plus three items that have no rail home: Contact us, and for admins Admin dashboard and System logs (DL:172-173, DL:481-485).
 
@@ -225,7 +241,7 @@ The WhatsApp sub-app keeps its routes. Its 15-item inner menu becomes the WhatsA
 4. Every navigation target is at least 44px.
 5. A user without a flag never sees a section that holds only hidden pages, and never sees an empty workspace.
 6. No colour, font, radius or button style differs from `origin/main`.
-7. Two tests. One asserts that every navigation entry in the tree appears exactly once, and that every route in §6 is either an entry or a listed redirect. The other maps each route and alias in §6, child routes included, to exactly one current entry.
+7. Two tests. One asserts that every navigation entry in the tree appears exactly once, and that every in-scope route in `AnimatedRoutes.tsx` is an entry, a redirect or an alias. The other drives the real router over every in-scope route, redirect and alias (child routes included, the legacy redirects in §6 too) and asserts exactly one current entry where it lands.
 8. Old URLs still open, or redirect as listed in §6.
 
 ## 10. What does not change
@@ -239,7 +255,7 @@ The WhatsApp sub-app keeps its routes. Its 15-item inner menu becomes the WhatsA
 Wherever this spec or the plan describes a recommended answer below (the rail of connected platforms, the bar of three, the folded WhatsApp menu, pre-filtered links, the Other channels page), that text holds only if Waleed picks the recommendation. If he picks the alternative, the affected sections and plan steps are rewritten to match before step 1 starts.
 
 1. **Which platforms appear in the rail?**
-   - (a) Only platforms the current brand has connected, plus Setup. *Recommended:* the rail stays short and fits the phone bar.
+   - (a) Platforms the current brand has connected, plus any platform with a visible page beyond its overview (for example YouTube benchmark with `youtubeBenchmark` on), plus Setup. *Recommended:* the rail stays short and no enabled tool is lost. On the phone bar the same set is used; what does not fit goes under More.
    - (b) Always all six.
 2. **Phone bottom bar.**
    - (a) All, then up to three connected platforms, then More. *Recommended.*
