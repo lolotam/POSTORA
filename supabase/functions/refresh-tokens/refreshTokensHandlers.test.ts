@@ -552,7 +552,7 @@ function installClient(current: Probe) {
      * The filters every read shares: the `not ... in (...)` exclusion and the
      * bounded page of a paged read.
      */
-    applyCommon(rows: any[]): any[] {
+    applyCommon<T>(rows: T[]): T[] {
       let filtered = rows;
       for (const filter of this.notFilters) {
         if (filter.operator !== "in") continue;
@@ -561,7 +561,9 @@ function installClient(current: Probe) {
           .split(",")
           .map((entry) => entry.trim())
           .filter((entry) => entry.length > 0);
-        filtered = filtered.filter((row) => !values.includes(String(row?.[filter.column])));
+        filtered = filtered.filter((row) =>
+          !values.includes(String((row as Record<string, unknown>)?.[filter.column]))
+        );
       }
       if (this.rangeFilter) filtered = filtered.slice(this.rangeFilter.from, this.rangeFilter.to + 1);
       return filtered;

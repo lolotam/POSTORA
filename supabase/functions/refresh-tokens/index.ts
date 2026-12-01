@@ -1050,6 +1050,28 @@ const READ_PAGE_SIZE = 500;
 const READ_MAX_PAGES = 40;
 
 /**
+ * One query of a bounded page read, the way the clients build it.
+ *
+ * The structural shape is what the read needs: the chainable filters of the
+ * candidate read and the page bound. The concrete builder of the driver is
+ * cast at the call site, the same way `AuthorityTable` is in
+ * `protectedAccountCutover.ts`.
+ */
+interface CadencePageResult extends PromiseLike<{ data?: unknown; error?: unknown }> {}
+
+interface CadencePageQuery {
+  eq(column: string, value: unknown): CadencePageQuery;
+  in(column: string, values: unknown[]): CadencePageQuery;
+  is(column: string, value: unknown): CadencePageQuery;
+  not(column: string, operator: string, value: string): CadencePageQuery;
+  range(from: number, to: number): CadencePageResult;
+}
+
+interface CadencePageTable {
+  select(columns: string): CadencePageQuery;
+}
+
+/**
  * Reads every row of one table, in bounded pages.
  *
  * The walk ends when a page comes back short, which is the only complete
@@ -1061,12 +1083,13 @@ async function readRowsInPages(input: {
   supabaseAdmin: AnySupabase;
   table: string;
   columns: string;
-  filter: (query: any) => any;
+  filter: (query: CadencePageQuery) => CadencePageQuery;
   event: string;
-}): Promise<{ rows: any[]; complete: boolean }> {
-  const rows: any[] = [];
+}): Promise<{ rows: unknown[]; complete: boolean }> {
+  const rows: unknown[] = [];
   for (let page = 0; page < READ_MAX_PAGES; page += 1) {
-    let query = input.supabaseAdmin.from(input.table).select(input.columns);
+    let query = (input.supabaseAdmin.from(input.table) as CadencePageTable)
+      .select(input.columns);
     query = input.filter(query);
     const { data, error } = await query.range(
       page * READ_PAGE_SIZE,
@@ -1108,7 +1131,7 @@ async function readProtectedBindings(
     supabaseAdmin,
     table: 'facebook_user_credential_bindings',
     columns: 'social_account_id, user_id, credential_id',
-    filter: (query: any) => query,
+    filter: (query: CadencePageQuery) => query,
     event: 'protected_cadence_binding_read_failed',
   });
   for (const row of read.rows as Array<Record<string, unknown>>) {
@@ -1138,7 +1161,7 @@ async function readGrantExpiries(
     supabaseAdmin,
     table: 'facebook_user_credentials',
     columns: 'id, token_expires_at',
-    filter: (query: any) => query,
+    filter: (query: CadencePageQuery) => query,
     event: 'protected_cadence_grant_read_failed',
   });
   for (const row of read.rows as Array<Record<string, unknown>>) {
@@ -1200,7 +1223,7 @@ async function readCadencePopulation(input: {
     supabaseAdmin: input.supabaseAdmin,
     table: 'social_accounts',
     columns: '*',
-    filter: (query: any) =>
+    filter: (query: CadencePageQuery) =>
       query
         .eq('is_active', true)
         .in('platform', ['facebook', 'instagram'])
@@ -1247,7 +1270,7 @@ async function readCadenceRows(
     supabaseAdmin,
     table: 'meta_protected_refresh_cadence',
     columns: 'social_account_id, last_success_at, last_outcome_at, created_at',
-    filter: (query: any) => query,
+    filter: (query: CadencePageQuery) => query,
     event: 'protected_cadence_row_read_failed',
   });
   for (const row of read.rows as Array<Record<string, unknown>>) {
@@ -1347,7 +1370,7 @@ async function accountsWithStoryJobsInFlight(
     supabaseAdmin,
     table: 'instagram_story_jobs',
     columns: 'social_account_id, phase, give_up_at',
-    filter: (query: any) =>
+    filter: (query: CadencePageQuery) =>
       query
         .in('social_account_id', accountIds)
         .not('phase', 'in', '("published","failed","uncertain")'),
