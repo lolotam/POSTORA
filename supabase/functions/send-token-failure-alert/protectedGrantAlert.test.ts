@@ -7,6 +7,7 @@ import {
   escapeHtml,
   generateProtectedGrantEmail,
   isServiceRoleAuthorization,
+  parseHealthAlert,
   parseProtectedGrantAlert,
   type ProtectedGrantAlert,
 } from "./protectedGrantAlert.ts";
@@ -109,12 +110,75 @@ Deno.test("an unparseable grant expiry is shown as given, not as a crash", () =>
   assertEquals(html.includes("not-a-date"), true);
 });
 
+Deno.test("an unrecognised platform is shown verbatim and escaped", () => {
+  const alert = parseProtectedGrantAlert({
+    accounts: [account({ platform: "beeper" })],
+  })!;
+  const html = generateProtectedGrantEmail(alert);
+  assertEquals(html.includes(">beeper<"), true);
+});
+
+Deno.test("an inherited object key as platform never crashes the render", () => {
+  // `constructor` resolves to an inherited property of the display-name
+  // object: the own-property check must show the raw platform instead.
+  const alert = parseProtectedGrantAlert({
+    accounts: [account({ platform: "constructor" })],
+  })!;
+  const html = generateProtectedGrantEmail(alert);
+  assertEquals(html.includes(">constructor<"), true);
+});
+
 Deno.test("an alert with a known expiry shows its timestamp", () => {
-  const alert: ProtectedGrantAlert = parseProtectedGrantAlert({
+  const alert = parseProtectedGrantAlert({
     accounts: [account()],
   })!;
   const html = generateProtectedGrantEmail(alert);
   assertEquals(html.includes("2027-01-01T00:00:00.000Z"), true);
+});
+
+Deno.test("parseHealthAlert accepts the well-formed numbers", () => {
+  const parsed = parseHealthAlert({
+    healthPercentage: 42,
+    threshold: 70,
+    totalAccounts: 12,
+    healthyCount: 5,
+    expiredCount: 6,
+    needsReauthCount: 1,
+    protectedStaleCount: 2,
+    protectedUnreconciledCount: 3,
+    grantExpiringCount: 4,
+    timestamp: "2026-12-01T12:00:00.000Z",
+  });
+  assertEquals(parsed !== null, true);
+  assertEquals(parsed!.healthPercentage, 42);
+  assertEquals(parsed!.grantExpiringCount, 4);
+});
+
+Deno.test("parseHealthAlert refuses non-numeric or negative fields", () => {
+  const base = {
+    healthPercentage: 42,
+    threshold: 70,
+    totalAccounts: 12,
+    healthyCount: 5,
+    expiredCount: 6,
+    needsReauthCount: 1,
+    timestamp: "2026-12-01T12:00:00.000Z",
+  };
+  for (const override of [
+    { healthPercentage: "42" },
+    { threshold: -1 },
+    { totalAccounts: 12.5 },
+    { healthyCount: null },
+    { expiredCount: true },
+    { needsReauthCount: Number.MAX_SAFE_INTEGER + 1 },
+    { protectedStaleCount: "2" },
+    { protectedUnreconciledCount: -3 },
+    { grantExpiringCount: null },
+  ]) {
+    assertEquals(parseHealthAlert({ ...base, ...override }), null, JSON.stringify(override));
+  }
+  assertEquals(parseHealthAlert(null), null);
+  assertEquals(parseHealthAlert("alert"), null);
 });
 
 Deno.test("escapeHtml covers the markup-significant characters", () => {

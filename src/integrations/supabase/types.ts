@@ -13706,6 +13706,7 @@ export type Database = {
           p_social_account_id: string
           p_outcome: string
           p_reason: string | null
+          p_is_guard_deferral?: boolean
         }
         Returns: undefined
       }

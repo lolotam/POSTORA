@@ -647,6 +647,7 @@ jobs:
             supabase/functions/_shared/protectedOAuthHandlers.test.ts
             supabase/functions/refresh-tokens/refreshTokensHandlers.test.ts
             supabase/functions/refresh-tokens/pageReconciliationHandlers.test.ts
+            supabase/functions/send-token-failure-alert/index.test.ts
           )
           for file in "${tests[@]}"; do
             if [ ! -f "${file}" ]; then

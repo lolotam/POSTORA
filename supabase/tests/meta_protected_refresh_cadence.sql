@@ -40,7 +40,7 @@ BEGIN
   ASSERT has_table_privilege('service_role', 'public.meta_protected_refresh_cadence', 'SELECT'),
     'S1 service_role can read the cadence table';
 
-  f := 'public.record_meta_protected_refresh_outcome(uuid,uuid,text,text)'::regprocedure;
+  f := 'public.record_meta_protected_refresh_outcome(uuid,uuid,text,text,boolean)'::regprocedure;
   ASSERT NOT has_function_privilege('anon', f, 'EXECUTE'),
     'S1 anon cannot execute the cadence writer';
   ASSERT NOT has_function_privilege('authenticated', f, 'EXECUTE'),
@@ -113,7 +113,7 @@ RESET ROLE;
 -- also reads the PostgreSQL role. The extra EXECUTE grant exists only for
 -- this section and is undone by the ROLLBACK at the end of the file.
 -- ---------------------------------------------------------------------------
-GRANT EXECUTE ON FUNCTION public.record_meta_protected_refresh_outcome(uuid, uuid, text, text)
+GRANT EXECUTE ON FUNCTION public.record_meta_protected_refresh_outcome(uuid, uuid, text, text, boolean)
   TO authenticated;
 SET LOCAL ROLE authenticated;
 
@@ -271,6 +271,53 @@ BEGIN
     'S6 one account owns one row';
 END;
 $clock$;
+
+-- ---------------------------------------------------------------------------
+-- S6b. A guard deferral rotates the queue and never erases attempt evidence.
+--
+-- A failed reconciliation followed by a Story skip must still read as a
+-- failed attempt: the health classifier trusts last_outcome/last_reason as
+-- attempt evidence, so the guard path must not overwrite them.
+-- ---------------------------------------------------------------------------
+DO $guard$
+DECLARE
+  u_a uuid := 'c0de0001-0000-4000-8000-000000000001';
+  fb uuid := 'c0de0011-0000-4000-8000-000000000011';
+BEGIN
+  DELETE FROM public.meta_protected_refresh_cadence WHERE social_account_id = fb;
+
+  PERFORM public.record_meta_protected_refresh_outcome(u_a, fb, 'committed_failure', 'provider_invalid_grant');
+  ASSERT (SELECT last_outcome FROM public.meta_protected_refresh_cadence
+           WHERE social_account_id = fb) = 'committed_failure',
+    'S6b the failed attempt is recorded';
+
+  PERFORM public.record_meta_protected_refresh_outcome(
+    u_a, fb, 'deferred', 'story_job_in_flight', p_is_guard_deferral => true);
+  ASSERT (SELECT last_outcome FROM public.meta_protected_refresh_cadence
+           WHERE social_account_id = fb) = 'committed_failure',
+    'S6b a guard deferral keeps the attempt evidence';
+  ASSERT (SELECT last_reason FROM public.meta_protected_refresh_cadence
+           WHERE social_account_id = fb) = 'provider_invalid_grant',
+    'S6b a guard deferral keeps the attempt reason';
+  ASSERT (SELECT last_success_at FROM public.meta_protected_refresh_cadence
+           WHERE social_account_id = fb) IS NULL,
+    'S6b a guard deferral creates no success';
+
+  -- A fresh row created by a guard deferral alone carries the truthful
+  -- deferred outcome: no attempt ever happened.
+  DELETE FROM public.meta_protected_refresh_cadence WHERE social_account_id = fb;
+  PERFORM public.record_meta_protected_refresh_outcome(
+    u_a, fb, 'deferred', 'story_job_in_flight', p_is_guard_deferral => true);
+  ASSERT (SELECT last_outcome FROM public.meta_protected_refresh_cadence
+           WHERE social_account_id = fb) = 'deferred',
+    'S6b a first guard deferral records a deferred outcome';
+  ASSERT (SELECT last_reason FROM public.meta_protected_refresh_cadence
+           WHERE social_account_id = fb) = 'story_job_in_flight',
+    'S6b a first guard deferral records its reason';
+
+  DELETE FROM public.meta_protected_refresh_cadence WHERE social_account_id = fb;
+END;
+$guard$;
 
 -- ---------------------------------------------------------------------------
 -- S7. The row disappears with its account.

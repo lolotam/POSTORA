@@ -81,7 +81,8 @@ GRANT SELECT ON public.meta_protected_refresh_cadence TO service_role;
 -- belong to the owner that is passed in.
 -- ---------------------------------------------------------------------------
 CREATE FUNCTION public.record_meta_protected_refresh_outcome(
-  p_user_id uuid, p_social_account_id uuid, p_outcome text, p_reason text
+  p_user_id uuid, p_social_account_id uuid, p_outcome text, p_reason text,
+  p_is_guard_deferral boolean DEFAULT false
 ) RETURNS void
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = public, pg_temp SET lock_timeout = '2s' SET statement_timeout = '4s' AS $fn$
@@ -105,18 +106,28 @@ BEGIN
   INSERT INTO public.meta_protected_refresh_cadence AS c
     (social_account_id, user_id, platform, last_success_at, last_outcome, last_reason)
   VALUES (p_social_account_id, p_user_id, v_platform,
-          CASE WHEN p_outcome = 'refreshed' THEN clock_timestamp() END, p_outcome, p_reason)
+          CASE WHEN p_outcome = 'refreshed' THEN clock_timestamp() END,
+          -- A guard deferral creates the row with a truthful deferred
+          -- outcome; it never carries an attempt.
+          p_outcome, p_reason)
   ON CONFLICT (social_account_id) DO UPDATE SET
     last_success_at = CASE WHEN EXCLUDED.last_outcome = 'refreshed'
                            THEN clock_timestamp() ELSE c.last_success_at END,
-    last_outcome    = EXCLUDED.last_outcome,
-    last_reason     = EXCLUDED.last_reason,
+    -- The attempt evidence (last_outcome, last_reason) is written only by a
+    -- REAL attempt. A guard deferral rotates the queue (last_outcome_at)
+    -- and nothing else: a Story skip must never erase the record of a
+    -- settled reconciliation attempt, and the health classifier may trust
+    -- these two fields as attempt evidence.
+    last_outcome    = CASE WHEN p_is_guard_deferral
+                           THEN c.last_outcome ELSE EXCLUDED.last_outcome END,
+    last_reason     = CASE WHEN p_is_guard_deferral
+                           THEN c.last_reason ELSE EXCLUDED.last_reason END,
     last_outcome_at = clock_timestamp();
 END;
 $fn$;
-REVOKE ALL ON FUNCTION public.record_meta_protected_refresh_outcome(uuid, uuid, text, text)
+REVOKE ALL ON FUNCTION public.record_meta_protected_refresh_outcome(uuid, uuid, text, text, boolean)
   FROM PUBLIC, anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.record_meta_protected_refresh_outcome(uuid, uuid, text, text)
+GRANT EXECUTE ON FUNCTION public.record_meta_protected_refresh_outcome(uuid, uuid, text, text, boolean)
   TO service_role;
 
 -- ---------------------------------------------------------------------------

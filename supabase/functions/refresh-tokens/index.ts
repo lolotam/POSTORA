@@ -153,6 +153,16 @@ let lastHealthAlertSentAt: Date | null = null;
 const GRANT_ALERT_COOLDOWN_KEY = 'protected_grant_alert_last_sent_at';
 const GRANT_ALERT_COOLDOWN_DESCRIPTION =
   'The last CONFIRMED delivery of the protected grant alert (UTC). The 24-hour cooldown of the sweep reads it.';
+// The short-lived send claim. Two overlapping sweeps both read the same
+// expired cooldown; only the one that wins the conditional update on this
+// row sends. The LEASE CLOCK is the row's own `updated_at` (the table's
+// trigger stamps it on every update), so the claim never compares a jsonb
+// value. A lost or crashed sweep lets the lease expire, so the alert is
+// retried instead of suppressed.
+const GRANT_ALERT_CLAIM_KEY = 'protected_grant_alert_claim_until';
+const GRANT_ALERT_CLAIM_DESCRIPTION =
+  'The send claim of the protected grant alert. The value is the lease end (UTC); the lease clock is the updated_at of this row.';
+const GRANT_ALERT_CLAIM_LEASE_MS = 5 * 60 * 1000;
 
 // Max failures before marking as needs_reauth
 const MAX_FAILURES_BEFORE_REAUTH = 3;
@@ -1389,6 +1399,17 @@ async function readLegacyBootstrapSwitch(
 const TERMINAL_STORY_PHASES = new Set(['published', 'failed', 'uncertain']);
 
 /**
+ * The Story job phases the lifecycle binds to a checkpoint deadline.
+ *
+ * Only THESE FOUR may be treated as abandoned past `give_up_at`: their
+ * checkpoint RPC refuses every call past the bound, so the job can never
+ * pass a checkpoint again with or without a reconciliation. A phase this
+ * code does not recognise has no known deadline semantics, so it is guarded
+ * whatever its bound.
+ */
+const LIVE_STORY_PHASES = new Set(['queued', 'creating', 'processing', 'publishing']);
+
+/**
  * The accounts whose Instagram Story job is still in flight.
  *
  * A reconciliation advances the Instagram capability generation, and a Story
@@ -1410,10 +1431,11 @@ const TERMINAL_STORY_PHASES = new Set(['published', 'failed', 'uncertain']);
  *     the job can never pass a checkpoint again — with or without a
  *     reconciliation.
  *
- * Every phase that reaches this function and is neither terminal nor
- * abandoned is guarded — including a phase this code does not recognise. The
- * guard cannot know that a phase it does not know is settled, and an unknown
- * answer is not a safe one to advance a fence on.
+ * Every phase that reaches this function and is neither terminal nor a KNOWN
+ * checkpoint-bound phase past its deadline is guarded — including a phase
+ * this code does not recognise. The guard cannot know that an unknown phase
+ * is settled, or that it cannot be requeued past its deadline, and an
+ * unknown answer is not a safe one to advance a fence on.
  *
  * A failed or incomplete read is NOT read as "no job in flight": the guard
  * cannot be evaluated, and the reconciliation would advance a fence on
@@ -1453,10 +1475,16 @@ async function accountsWithStoryJobsInFlight(
       continue;
     }
     const giveUpMs = parseStoryBound(row?.give_up_at);
-    // A live-phase job past its bound can never pass a checkpoint again: the
-    // checkpoint RPC refuses every call past `give_up_at`. It is abandoned,
-    // with or without a reconciliation.
-    if (giveUpMs !== null && giveUpMs <= nowMs) continue;
+    if (giveUpMs === null || giveUpMs > nowMs) {
+      // Still within its bound, or boundless: guarded.
+      guarded.add(accountId);
+      continue;
+    }
+    // Past the bound the checkpoint RPC refuses every call — but ONLY for
+    // the four phases the lifecycle binds to a checkpoint deadline. A phase
+    // this code does not recognise may still be requeued after its
+    // deadline, so an unknown answer is guarded, never abandoned.
+    if (LIVE_STORY_PHASES.has(phase)) continue;
     guarded.add(accountId);
   }
   return { guarded, readable: true };
@@ -1481,6 +1509,11 @@ async function recordCadenceOutcome(input: {
   userId: string;
   socialAccountId: string;
   outcome: Parameters<typeof cadenceOutcomeRecord>[0];
+  /**
+   * A guard deferral rotates the queue only: the RPC never lets it
+   * overwrite the attempt evidence of a settled reconciliation.
+   */
+  isGuardDeferral?: boolean;
 }): Promise<void> {
   const record = cadenceOutcomeRecord(input.outcome);
   try {
@@ -1491,6 +1524,7 @@ async function recordCadenceOutcome(input: {
         p_social_account_id: input.socialAccountId,
         p_outcome: record.outcome,
         p_reason: record.reason,
+        p_is_guard_deferral: input.isGuardDeferral === true,
       },
     );
     if (error) {
@@ -1716,6 +1750,10 @@ async function runCadenceAccounts(input: {
           kind: 'deferred',
           reason: PROTECTED_CADENCE_STORY_DEFERRAL_REASON,
         },
+        // The rotation only: the RPC keeps the attempt evidence of any
+        // settled reconciliation, so the health classifier can trust
+        // last_outcome/last_reason.
+        isGuardDeferral: true,
       });
       continue;
     }
@@ -1728,6 +1766,7 @@ async function runCadenceAccounts(input: {
       break;
     }
 
+    const dispatchedIds = startedIds.length;
     startedIds.push(account.id);
     const protectedResult = await runProtectedRefresh({
       account,
@@ -1739,6 +1778,11 @@ async function runCadenceAccounts(input: {
     if (protectedResult) {
       if (protectedResult.error_code === LIFECYCLE_PREREQUISITE_CODE) {
         input.refusedAccountIds.add(account.id);
+        // The lifecycle prerequisite refused the dispatch BEFORE any capture
+        // began: it is not a start, so it stays out of `started`, out of
+        // `processed` and out of the per-run cap. It consumed no capture
+        // budget, so the next due account may take its slot.
+        startedIds.splice(dispatchedIds, 1);
       }
       input.results.push(protectedResult);
     }
@@ -1779,15 +1823,29 @@ async function reportAccountHealth(input: {
   now: Date;
 }): Promise<void> {
   const { supabaseAdmin, protectedContext } = input;
-  const { data: allActiveAccounts, error: healthError } = await supabaseAdmin
-    .from('social_accounts')
-    .select('id, user_id, platform, platform_username, token_expires_at, needs_reauth, is_active')
-    .eq('is_active', true);
-
-  if (healthError || !Array.isArray(allActiveAccounts) || allActiveAccounts.length === 0) return;
+  // The health scan walks the whole fleet, so it is PAGED like every other
+  // collection read: an account beyond the PostgREST cap must not silently
+  // disappear from the denominator or from the grant join.
+  const accountRead = await readRowsInPages({
+    supabaseAdmin,
+    table: 'social_accounts',
+    columns: 'id, user_id, platform, platform_username, token_expires_at, needs_reauth, is_active',
+    orderBy: 'id',
+    filter: (query: CadencePageQuery) => query.eq('is_active', true),
+    event: 'protected_health_account_read_failed',
+  });
+  if (!accountRead.complete) {
+    // The denominator itself is an unknown answer: nothing is classified and
+    // no alert leaves from partial fleet data.
+    console.error('[health-check] the active account scan is incomplete', {
+      event: 'protected_health_data_unavailable',
+    });
+    return;
+  }
+  const activeRows = accountRead.rows as HealthAccountRow[];
+  if (activeRows.length === 0) return;
 
   const healthNow = input.now;
-  const activeRows = allActiveAccounts as HealthAccountRow[];
 
   // The protected population and its reads. EVERY protected health account
   // gets its grant expiry and its Page linkage read here — not only the
@@ -1861,12 +1919,17 @@ async function reportAccountHealth(input: {
         tokenExpiresAt: account.token_expires_at ?? null,
         needsReauth: account.needs_reauth === true,
         isProtected,
-        hasCadenceRow: row !== undefined,
-        lastSuccessAt: row?.last_success_at ?? null,
+        // The bookkeeping speaks only for the accounts the cadence is
+        // RESPONSIBLE for. A row that outlived its Page linkage (the binding
+        // was removed, the RPC's foreign key keeps the row) must not drive
+        // the classification of an account the cadence can no longer
+        // reconcile: it is judged by the no-row grace path instead.
+        hasCadenceRow: eligible && row !== undefined,
+        lastSuccessAt: eligible ? row?.last_success_at ?? null : null,
         intervalDays: protectedContext.cadence.intervalDays,
         nowMs: healthNow.getTime(),
         graceAnchorMs,
-        storyGuardOnly: isStoryGuardOnlyRow(row),
+        storyGuardOnly: eligible && isStoryGuardOnlyRow(row),
       }),
     };
   });
@@ -1912,12 +1975,22 @@ async function reportAccountHealth(input: {
   // overall health — neither on the percentage nor on the health email's
   // delivery. With the latch removed, this count is the only signal that a
   // protected account needs its owner to reconnect.
+  //
+  // A short-lived database claim closes the concurrent-sweep window: two
+  // overlapping sweeps both read the same expired cooldown, but only ONE
+  // wins the compare-and-set on the claim key, so only one sends. The claim
+  // is taken ONLY when this sweep actually intends to send.
   const grantCooldown = await readGrantAlertCooldown(supabaseAdmin);
-  const shouldSendGrantAlert = grantExpiring.length > 0 &&
+  const cooldownFree = grantCooldown === null ||
+    (healthNow.getTime() - grantCooldown) > HEALTH_ALERT_COOLDOWN_MS;
+  const wantsToSend = grantExpiring.length > 0 &&
     protectedContext.cadence.mode !== 'off' &&
-    (grantCooldown === null || (healthNow.getTime() - grantCooldown) > HEALTH_ALERT_COOLDOWN_MS);
-
-  if (shouldSendGrantAlert) {
+    cooldownFree;
+  let claimed = false;
+  if (wantsToSend) {
+    claimed = await claimGrantAlertSend(supabaseAdmin, healthNow);
+  }
+  if (wantsToSend && claimed) {
     console.log(`[protected-grant-alert] ${grantExpiring.length} protected grants expire or have expired, sending admin alert`);
     const delivered = await sendProtectedGrantAlert({
       supabaseAdmin,
@@ -1927,9 +2000,11 @@ async function reportAccountHealth(input: {
       })),
       now: healthNow,
     });
-    // Only a CONFIRMED delivery starts the cooldown: a failed email is
-    // retried on the next sweep.
-    if (delivered) await rememberGrantAlertSentAt(supabaseAdmin, healthNow);
+    // Only a CONFIRMED delivery starts the cooldown: a failed email is retried
+    // once the claim lease is over.
+    if (delivered) {
+      await rememberGrantAlertSentAt(supabaseAdmin, healthNow);
+    }
   }
 
   // The population that DRIVES the percentage.
@@ -1942,10 +2017,21 @@ async function reportAccountHealth(input: {
   //
   // While the rollout is `on`, the protected accounts join the population
   // with the classification above.
-  const includeProtected = protectedContext.cadence.mode === 'on' && protectedDataComplete;
+  //
+  // When the protected reads are incomplete, only the accounts whose
+  // classification DEPENDS on those reads (the null-expiry cadence ones)
+  // leave the denominator: a known-expiry or reconnect-required account is
+  // judged by the account row alone, and an outage in bookkeeping must not
+  // make the fleet look healthier than it is.
+  const includeProtected = protectedContext.cadence.mode === 'on';
   const healthAccounts = classified.filter((entry) => {
     if (input.refusedAccountIds.has(entry.account.id)) return false;
     if (!includeProtected && entry.isProtected) return false;
+    if (includeProtected && entry.isProtected && !protectedDataComplete &&
+      (entry.account.token_expires_at ?? null) === null
+    ) {
+      return false;
+    }
     return true;
   });
 
@@ -2007,8 +2093,14 @@ async function reportAccountHealth(input: {
       );
 
       if (healthAlertResponse.ok) {
-        lastHealthAlertSentAt = healthNow;
-        console.log(`[health-alert] Admin health alert sent successfully`);
+        // A skipped alert (delivery disabled by admin) is not a send: only a
+        // confirmed delivery starts the in-memory cooldown.
+        if (await isConfirmedAlertDelivery(healthAlertResponse)) {
+          lastHealthAlertSentAt = healthNow;
+          console.log(`[health-alert] Admin health alert sent successfully`);
+        } else {
+          console.log('[health-alert] The delivery is disabled by admin; nothing was sent');
+        }
       } else {
         console.error('[health-alert] Failed to send health alert:', await healthAlertResponse.text());
       }
@@ -2036,18 +2128,84 @@ async function readGrantAlertCooldown(supabaseAdmin: AnySupabase): Promise<numbe
 /** Records a confirmed grant-alert delivery for every worker to honour. */
 async function rememberGrantAlertSentAt(supabaseAdmin: AnySupabase, at: Date): Promise<void> {
   try {
-    await supabaseAdmin
+    const { error } = await supabaseAdmin
       .from('app_settings')
       .upsert(
         { key: GRANT_ALERT_COOLDOWN_KEY, value: at.toISOString(), description: GRANT_ALERT_COOLDOWN_DESCRIPTION },
         { onConflict: 'key' },
       );
+    if (error) {
+      // A returned error is a lost write, exactly like a thrown one: the
+      // next sweep may re-send. The driver error itself is never logged.
+      console.error('[protected-grant-alert] the cooldown write failed', {
+        event: 'protected_grant_alert_cooldown_write_failed',
+      });
+    }
   } catch {
-    // A lost cooldown write only means the next sweep may re-send. The driver
-    // error itself is never logged.
     console.error('[protected-grant-alert] the cooldown write failed', {
       event: 'protected_grant_alert_cooldown_write_failed',
     });
+  }
+}
+
+/**
+ * Takes the short-lived send claim of the protected grant alert.
+ *
+ * The claim is ONE conditional UPDATE on `app_settings`: it matches only a
+ * row whose lease clock (`updated_at`, stamped by the table's trigger on
+ * every update) is older than the lease, so two overlapping sweeps cannot
+ * both match. When no row matched, the claim row either does not exist yet
+ * or another sweep holds a live lease; an INSERT tells them apart
+ * atomically, because it succeeds only when the unique `key` is free.
+ *
+ * The lease expires by itself, so a sweep that crashes between the claim
+ * and the send retries on a later sweep instead of suppressing the alert,
+ * and a failed delivery is retried once the lease is over.
+ */
+async function claimGrantAlertSend(supabaseAdmin: AnySupabase, now: Date): Promise<boolean> {
+  const claimUntil = new Date(now.getTime() + GRANT_ALERT_CLAIM_LEASE_MS).toISOString();
+  const leaseCutoff = new Date(now.getTime() - GRANT_ALERT_CLAIM_LEASE_MS).toISOString();
+  try {
+    const { data: claimed, error } = await supabaseAdmin
+      .from('app_settings')
+      .update({ value: claimUntil })
+      .eq('key', GRANT_ALERT_CLAIM_KEY)
+      .lt('updated_at', leaseCutoff)
+      .select('key');
+    if (error) return false;
+    if (Array.isArray(claimed) && claimed.length > 0) return true;
+    const { error: insertError } = await supabaseAdmin
+      .from('app_settings')
+      .insert({
+        key: GRANT_ALERT_CLAIM_KEY,
+        value: claimUntil,
+        description: GRANT_ALERT_CLAIM_DESCRIPTION,
+      });
+    // A unique violation means another sweep holds the claim.
+    return !insertError;
+  } catch {
+    // An unreadable claim surface cannot widen anything: this sweep sends
+    // nothing and a later one retries.
+    console.error('[protected-grant-alert] the send claim could not be taken', {
+      event: 'protected_grant_alert_claim_failed',
+    });
+    return false;
+  }
+}
+
+/**
+ * Whether a successful alert response is a CONFIRMED delivery.
+ *
+ * An HTTP 200 can still be a SKIPPED alert (delivery disabled by admin): only
+ * a body that does not say `delivered: false` counts as a send, and a body
+ * that is not JSON is unconfirmed. A cooldown starts only on a confirmed send.
+ */
+async function isConfirmedAlertDelivery(response: Response): Promise<boolean> {
+  try {
+    const result = await response.json() as { delivered?: boolean } | null;
+    return result?.delivered !== false;
+  } catch {
+    return false;
   }
 }
 
@@ -2113,6 +2271,10 @@ async function sendProtectedGrantAlert(input: {
     );
     if (!response.ok) {
       console.error('[protected-grant-alert] Failed to send the alert:', await response.text());
+      return false;
+    }
+    if (!await isConfirmedAlertDelivery(response)) {
+      console.log('[protected-grant-alert] The delivery is disabled by admin; nothing was sent');
       return false;
     }
     console.log(`[protected-grant-alert] Alert sent for ${accounts.length} accounts`);

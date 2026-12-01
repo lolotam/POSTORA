@@ -304,9 +304,20 @@ accounts, their owners and the grant expiry, and carries no token.
 
 Its 24-hour cooldown is PERSISTED in `app_settings`
 (`protected_grant_alert_last_sent_at`), written only after a confirmed
-delivery, so a cold start or a different worker honours it. If the cooldown
-write itself fails, the next sweep may re-send; treat a duplicate email as a
-delivery retry, not a new alert.
+delivery, and a SHORT-LIVED SEND CLAIM
+(`protected_grant_alert_claim_until`, a five-minute lease) closes the
+concurrent-sweep window. The claim is one conditional update on the row's own
+`updated_at` (the lease clock, stamped by the table's trigger), with an
+insert for the very first claim, so two overlapping sweeps cannot both send.
+A sweep that crashes between the claim and the send, or whose delivery
+fails, lets the lease expire and the alert is retried by a later sweep
+rather than suppressed. A receiver that answers 200 with `delivered: false`
+(delivery disabled by the admin) is NOT a delivery: no cooldown starts, for
+the grant alert and for the health alert alike. Both keys are written by the
+service client; if a cooldown write is lost, the next sweep may re-send —
+treat a duplicate email as a delivery retry, not a new alert. The whole
+alert function (the grant alert, the health alert and the failure alert)
+answers only to the service role: a signed-in user is refused before anything renders.
 
 ### The log lines
 

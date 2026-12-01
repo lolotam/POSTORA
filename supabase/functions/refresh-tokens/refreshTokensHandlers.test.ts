@@ -114,7 +114,7 @@ interface Probe {
     | "dirty-token"
     | "refresh-object"
     | "slow-expired";
-  alertMode: "confirmed" | "unconfirmed" | "error";
+  alertMode: "confirmed" | "unconfirmed" | "error" | "disabled";
   isAdmin: boolean;
   roleMode:
     | "admin"
@@ -131,7 +131,7 @@ interface Probe {
   http: Array<{ url: string; body: string | undefined }>;
   rpc: string[];
   rpcArgs: Array<{ name: string; args: Record<string, unknown> }>;
-  mutations: Array<{ table: string; op: string; payload: unknown }>;
+  mutations: Array<{ table: string; op: string; payload: unknown; key?: string }>;
   history: Array<Record<string, unknown>>;
   logs: string[];
   legacyCalls: string[];
@@ -166,6 +166,11 @@ interface Probe {
   grantReadMode: "ok" | "error";
   /** The persisted grant-alert cooldown, when the test plants one. */
   grantAlertLastSentAt?: string | null;
+  /**
+   * The `updated_at` of the persisted grant-alert claim row (its lease
+   * clock), when the test plants one. Absent means no claim row exists.
+   */
+  grantClaimUpdatedAt?: string | null;
   /** The switch-on stamp inside the cadence setting, when the test sets one. */
   cadenceActivatedAt?: string | null;
   /** Every select: the table and the columns it asked for. */
@@ -481,6 +486,7 @@ function installClient(current: Probe) {
     filters: Record<string, unknown> = {};
     inFilter: { column: string; values: unknown[] } | null = null;
     isFilters: Array<{ column: string; value: unknown }> = [];
+    ltFilters: Array<{ column: string; value: unknown }> = [];
     notFilters: Array<{ column: string; operator: string; value: string }> = [];
     rangeFilter: { from: number; to: number } | null = null;
     orFilters: string[] = [];
@@ -499,6 +505,10 @@ function installClient(current: Probe) {
     }
     eq(key: string, value: unknown) {
       this.filters[key] = value;
+      return this;
+    }
+    lt(column: string, value: unknown) {
+      this.ltFilters.push({ column, value });
       return this;
     }
     or(filters: string) {
@@ -592,6 +602,17 @@ function installClient(current: Probe) {
         } else {
           current.mutations.push({ table: this.table, op: this.op, payload });
         }
+        // The claim row has a UNIQUE key: inserting it while it exists is a
+        // unique violation, which is how a lost race is told apart.
+        if (
+          this.table === "app_settings" &&
+          (payload as { key?: string }).key === "protected_grant_alert_claim_until"
+        ) {
+          if (current.grantClaimUpdatedAt) {
+            return { data: null, error: { code: "23505", message: "duplicate key" } };
+          }
+          current.grantClaimUpdatedAt = new Date().toISOString();
+        }
         return { data: null, error: null };
       }
       if (this.op === "update" || this.op === "upsert" || this.op === "delete") {
@@ -599,7 +620,27 @@ function installClient(current: Probe) {
           table: this.table,
           op: this.op,
           payload: this.filters.payload,
+          key: typeof this.filters.key === "string" ? this.filters.key : undefined,
         });
+        // The claim is one conditional update: it matches only a row whose
+        // lease clock is older than the cutoff, and the table's trigger then
+        // stamps updated_at with the current time.
+        if (
+          this.table === "app_settings" &&
+          this.op === "update" &&
+          this.filters.key === "protected_grant_alert_claim_until"
+        ) {
+          const cutoff = this.ltFilters.find((entry) => entry.column === "updated_at")?.value;
+          const stored = current.grantClaimUpdatedAt;
+          if (
+            typeof cutoff === "string" && stored &&
+            Date.parse(stored) < Date.parse(cutoff)
+          ) {
+            current.grantClaimUpdatedAt = new Date().toISOString();
+            return { data: [{ key: this.filters.key }], error: null };
+          }
+          return { data: [], error: null };
+        }
         // PostgREST answers an update that selected columns with the rows it
         // changed.
         return { data: [{ id: String(this.filters.id ?? "") }], error: null };
@@ -782,8 +823,14 @@ function installClient(current: Probe) {
   };
 }
 
-function settingsRow(current: Probe, key: string) {
-  if (current.setting === "throw") throw new Error(`settings read failed ${LEGACY_TOKEN}`);
+/** The key an app_settings mutation addresses: the CAS carries it in the filters. */
+function appSettingsMutationKey(
+  mutation: { payload: unknown; key?: string },
+): string | undefined {
+  return mutation.key ?? (mutation.payload as { key?: string } | null)?.key;
+}
+
+function settingsRow(current: Probe, key: string) {  if (current.setting === "throw") throw new Error(`settings read failed ${LEGACY_TOKEN}`);
   if (current.setting === "driver-error") {
     return { data: null, error: { message: `settings outage ${LEGACY_TOKEN}` } };
   }
@@ -948,15 +995,24 @@ function rpcResult(current: Probe, name: string, args: Record<string, unknown>) 
   if (name === "record_meta_protected_refresh_outcome") {
     // The one cadence writer. It is the ONLY way the bookkeeping table
     // changes, so a call here is the proof that an outcome was recorded.
+    // A guard deferral rotates the queue only: it never overwrites the
+    // attempt evidence of a settled reconciliation, exactly as the RPC does.
     const outcome = String(args.p_outcome ?? "");
     const accountId = String(args.p_social_account_id ?? "");
+    const isGuardDeferral = args.p_is_guard_deferral === true;
     const row = current.cadenceRows.find((candidate) => candidate.social_account_id === accountId);
     if (row) {
       if (outcome === "refreshed") row.last_success_at = new Date().toISOString();
+      if (!isGuardDeferral) {
+        row.last_outcome = outcome;
+        row.last_reason = typeof args.p_reason === "string" ? args.p_reason : null;
+      }
     } else {
       current.cadenceRows.push({
         social_account_id: accountId,
         last_success_at: outcome === "refreshed" ? new Date().toISOString() : null,
+        last_outcome: outcome,
+        last_reason: typeof args.p_reason === "string" ? args.p_reason : null,
       });
     }
     return { data: null, error: null };
@@ -1145,6 +1201,14 @@ async function loadHandler(current: Probe) {
 function providerResponse(current: Probe, url: string): Response {
   if (url.includes("send-token-failure-alert")) {
     if (current.alertMode === "error") return new Response("failed", { status: 500 });
+    if (current.alertMode === "disabled") {
+      // The receiver's explicit skipped result: an HTTP 200 that is NOT a
+      // confirmed delivery.
+      return new Response(
+        JSON.stringify({ success: true, delivered: false, message: "Health alerts disabled by admin" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
     if (current.alertMode === "unconfirmed") {
       return new Response(JSON.stringify({ message: "No admins to notify" }), {
         status: 200,
@@ -2485,6 +2549,253 @@ routeTest("a live-phase Story job past its deadline is abandoned", async () => {
   assertEquals(cadenceOf(result).started, [CADENCE_ACCOUNT_ID]);
 });
 
+routeTest("an unrecognised phase past its deadline still guards the account", async () => {
+  // Only the four checkpoint-bound phases may be abandoned past their
+  // bound: an unknown phase may still be requeued, so the deadline says
+  // nothing about it.
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    storyJobs: [{
+      social_account_id: CADENCE_ACCOUNT_ID,
+      phase: "forged",
+      give_up_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+    }],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(cadenceOf(result).started, []);
+});
+
+const GRANT_EXPIRING_SOON = () => [
+  { id: CREDENTIAL_ID, token_expires_at: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString() },
+];
+
+function grantClaimMutations(current: Probe) {
+  return current.mutations.filter((mutation) =>
+    mutation.table === "app_settings" &&
+    appSettingsMutationKey(mutation) === "protected_grant_alert_claim_until"
+  );
+}
+
+routeTest("a confirmed grant send takes the claim first and starts the cooldown", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    grantExpiries: GRANT_EXPIRING_SOON(),
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(
+    current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert")).length,
+    1,
+  );
+  // No claim row existed: the conditional update matched nothing and the
+  // INSERT created it, which is the claim.
+  assertEquals(grantClaimMutations(current).map((mutation) => mutation.op), ["update", "insert"]);
+  assertEquals(
+    current.mutations.some((mutation) =>
+      mutation.table === "app_settings" &&
+      appSettingsMutationKey(mutation) === "protected_grant_alert_last_sent_at"
+    ),
+    true,
+  );
+});
+
+routeTest("a live claim blocks a second grant send", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    // Another sweep took the claim a minute ago: its lease is live.
+    grantClaimUpdatedAt: new Date(Date.now() - 60 * 1000).toISOString(),
+    grantExpiries: GRANT_EXPIRING_SOON(),
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  // The conditional update matched nothing and the insert hit the unique
+  // key: this sweep sends nothing and starts no cooldown.
+  assertEquals(
+    current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert")).length,
+    0,
+  );
+  assertEquals(
+    current.mutations.some((mutation) =>
+      mutation.table === "app_settings" &&
+      appSettingsMutationKey(mutation) === "protected_grant_alert_last_sent_at"
+    ),
+    false,
+  );
+});
+
+routeTest("an expired claim lease is taken over and the alert is sent", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    // A crashed sweep took the claim twenty minutes ago and never sent.
+    grantClaimUpdatedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+    grantExpiries: GRANT_EXPIRING_SOON(),
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(
+    current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert")).length,
+    1,
+  );
+  // The conditional update itself won: no insert was needed.
+  assertEquals(grantClaimMutations(current).map((mutation) => mutation.op), ["update"]);
+});
+
+routeTest("a skipped delivery does not start the cooldown", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    alertMode: "disabled",
+    grantExpiries: [
+      { id: CREDENTIAL_ID, token_expires_at: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString() },
+    ],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  // The receiver answered 200 with an explicit delivered:false: the alert
+  // was skipped, not sent, so the cooldown stays unwritten.
+  assertEquals(
+    current.mutations.some((mutation) =>
+      mutation.table === "app_settings" &&
+      appSettingsMutationKey(mutation) === "protected_grant_alert_last_sent_at"
+    ),
+    false,
+  );
+});
+
+routeTest("a skipped health alert does not start the health cooldown", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    alertMode: "disabled",
+    accounts: [
+      cadenceAccount(),
+      account({
+        id: TIKTOK_ACCOUNT_ID,
+        platform: "tiktok",
+        platform_user_id: "tt-1",
+        platform_username: "tt_1",
+        access_token: TIKTOK_TOKEN,
+        refresh_token: TIKTOK_REFRESH,
+        ig_auth_type: null,
+        token_expires_at: "2020-01-01T00:00:00.000Z",
+      }),
+    ],
+    grantExpiries: GRANT_EXPIRING_SOON(),
+  });
+  const handler = await loadHandler(current);
+  await callJson(handler, {}, cronHeaders());
+  await callJson(handler, {}, cronHeaders());
+
+  // The receiver answered 200 with delivered:false both times: nothing was
+  // sent, so the second sweep must try again instead of waiting out a
+  // cooldown it never earned.
+  const healthAlerts = current.http.filter((entry) =>
+    entry.url.includes("send-token-failure-alert") && (entry.body ?? "").includes("healthAlert")
+  );
+  assertEquals(healthAlerts.length, 2);
+});
+
+routeTest("a known-expiry protected account stays in the denominator when the reads fail", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    grantReadMode: "error",
+    accounts: [
+      cadenceAccount(),
+      account({
+        id: PAGE_ACCOUNT_ID,
+        platform_user_id: INSTAGRAM_ID,
+        platform_username: "ig_page_1",
+        ig_auth_type: "business_login",
+        loginKind: "page_linked",
+      }),
+    ],
+    bindings: [cadenceBinding(CADENCE_ACCOUNT_ID), cadenceBinding(PAGE_ACCOUNT_ID)],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, { platforms: ["tiktok"] }, cronHeaders());
+
+  assertEquals(result.status, 200);
+  // The bookkeeping outage must not make the fleet look healthier: the
+  // known-expiry account is judged by the account row alone.
+  const alerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+  assertEquals(alerts.length, 1);
+  const body = JSON.parse(alerts[0].body ?? "{}") as {
+    healthAlert: { expiredCount: number; protectedStaleCount: number };
+  };
+  assertEquals(body.healthAlert.expiredCount, 1);
+  // The cadence-dependent counts read 0 on partial data.
+  assertEquals(body.healthAlert.protectedStaleCount, 0);
+});
+
+routeTest("an account that outlived its Page linkage is not scored by the cadence", async () => {
+  // The binding is gone but the row survived: the cadence can no longer
+  // reconcile the account, so its bookkeeping must not drive staleness.
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    cadenceActivatedAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+    cadenceRows: [{
+      social_account_id: CADENCE_ACCOUNT_ID,
+      last_success_at: null,
+      last_outcome: "committed_failure",
+      last_reason: "provider_invalid_grant",
+      created_at: new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString(),
+    }],
+    bindings: [],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, { platforms: ["tiktok"] }, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(
+    current.http.filter((entry) => (entry.body ?? "").includes("healthAlert")).length,
+    0,
+  );
+});
+
+routeTest("a settled failure survives a Story deferral", async () => {
+  // The failed attempt is evidence: the guard deferral rotates the queue
+  // and nothing else, so the row still reads as a settled non-success.
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    cadenceActivatedAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+    cadenceRows: [{
+      social_account_id: CADENCE_ACCOUNT_ID,
+      last_success_at: null,
+      last_outcome: "committed_failure",
+      last_reason: "provider_invalid_grant",
+      created_at: new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString(),
+    }],
+    storyJobs: [{ social_account_id: CADENCE_ACCOUNT_ID, phase: "processing" }],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  // The deferral was recorded for the queue rotation...
+  const records = current.rpcArgs.filter(
+    (entry) => entry.name === "record_meta_protected_refresh_outcome",
+  );
+  assertEquals(records.length, 1);
+  assertEquals((records[0].args as { p_is_guard_deferral: boolean }).p_is_guard_deferral, true);
+  // ...but the harness kept the attempt evidence, so the health block still
+  // reports the settled failure as stale.
+  const alerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+  assertEquals(alerts.length, 1);
+  const body = JSON.parse(alerts[0].body ?? "{}") as {
+    healthAlert: { protectedStaleCount: number };
+  };
+  assertEquals(body.healthAlert.protectedStaleCount, 1);
+});
+
 routeTest("an unreadable bootstrap switch starts no cadence account", async () => {
   const current = cadenceProbe({ cadenceSetting: "on", bootstrapRead: "error" });
   const handler = await loadHandler(current);
@@ -2735,10 +3046,13 @@ routeTest("a failed grant email does not start the cooldown", async () => {
   const result = await callJson(handler, {}, cronHeaders());
 
   assertEquals(result.status, 200);
-  // The sender reported a failure: nothing is persisted, and the next sweep
-  // retries.
+  // The sender reported a failure: no cooldown is persisted, and the next
+  // sweep retries once the claim lease is over.
   assertEquals(
-    current.mutations.some((mutation) => mutation.table === "app_settings"),
+    current.mutations.some((mutation) =>
+      mutation.table === "app_settings" &&
+      appSettingsMutationKey(mutation) === "protected_grant_alert_last_sent_at"
+    ),
     false,
   );
 });
@@ -2754,11 +3068,13 @@ routeTest("a confirmed grant email persists its cooldown", async () => {
   const result = await callJson(handler, {}, cronHeaders());
 
   assertEquals(result.status, 200);
-  const writes = current.mutations.filter((mutation) => mutation.table === "app_settings");
+  const writes = current.mutations.filter((mutation) =>
+    mutation.table === "app_settings" &&
+    appSettingsMutationKey(mutation) === "protected_grant_alert_last_sent_at"
+  );
   assertEquals(writes.length, 1);
   assertEquals(writes[0].op, "upsert");
   const payload = writes[0].payload as { key: string; value: string };
-  assertEquals(payload.key, "protected_grant_alert_last_sent_at");
   // The persisted stamp parses as the sweep ran.
   assertEquals(Number.isFinite(Date.parse(payload.value)), true);
 });
@@ -2794,10 +3110,35 @@ routeTest("the processed count is what the run started", async () => {
   assertEquals(cadenceOf(result).started.length, 1);
 });
 
-routeTest("a Story-guard deferral keeps the activation grace", async () => {
-  // A row that records ONLY the Story guard is not an attempt: the account
-  // stays healthy even past the global grace, because the guard correctly
-  // protected a live job.
+routeTest("a Story-guard deferral inside the grace stays healthy", async () => {
+  // A row that records ONLY the Story guard is not an attempt: it is judged
+  // by the bounded grace, and the switch-on stamp is one day old, so the
+  // account stays healthy — the guard correctly protected a live job.
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    cadenceActivatedAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+    cadenceRows: [{
+      social_account_id: CADENCE_ACCOUNT_ID,
+      last_success_at: null,
+      last_outcome: "deferred",
+      last_reason: "story_job_in_flight",
+      created_at: new Date(Date.now() - 22 * 60 * 60 * 1000).toISOString(),
+    }],
+    storyJobs: [{ social_account_id: CADENCE_ACCOUNT_ID, phase: "processing" }],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, { platforms: ["tiktok"] }, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(
+    current.http.filter((entry) => (entry.body ?? "").includes("healthAlert")).length,
+    0,
+  );
+});
+
+routeTest("a Story-guard deferral past the grace is stale again", async () => {
+  // The deferral can never keep an account healthy forever: twice the
+  // interval after the anchor the account is stale, whatever the guard says.
   const current = cadenceProbe({
     cadenceSetting: "on",
     cadenceActivatedAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
@@ -2814,10 +3155,12 @@ routeTest("a Story-guard deferral keeps the activation grace", async () => {
   const result = await callJson(handler, { platforms: ["tiktok"] }, cronHeaders());
 
   assertEquals(result.status, 200);
-  assertEquals(
-    current.http.filter((entry) => (entry.body ?? "").includes("healthAlert")).length,
-    0,
-  );
+  const alerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+  assertEquals(alerts.length, 1);
+  const body = JSON.parse(alerts[0].body ?? "{}") as {
+    healthAlert: { protectedStaleCount: number };
+  };
+  assertEquals(body.healthAlert.protectedStaleCount, 1);
 });
 
 routeTest("a settled non-success row is stale even past the grace", async () => {

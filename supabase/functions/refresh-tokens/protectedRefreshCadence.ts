@@ -474,8 +474,9 @@ export interface HealthClassification {
  *     keeps the unconditional pass. Once the cadence reconciles the account,
  *     the recorded success takes over: a row without a successful
  *     reconciliation, or one whose success is older than twice the interval,
- *     is stale — unless the row records ONLY a Story-guard deferral, which is
- *     not an attempt and keeps the grace.
+ *     is stale — a row that records ONLY a Story-guard deferral keeps the
+ *     same bounded grace, because a guard deferral is not an attempt and
+ *     the writer never lets it overwrite a settled one.
  *
  *   - every other account: the existing rule, unchanged.
  */
@@ -527,9 +528,16 @@ export function classifyAccountHealth(input: {
   }
 
   if (input.storyGuardOnly) {
-    // The row exists to rotate the queue. It is not an attempt, so it is
-    // neither stale nor a reason to trip the alert.
-    return { healthy: true, expired: false, needsReauth, protectedStale: false };
+    // The row's attempt evidence says the only recorded outcome is the
+    // Story guard. It is still not an attempt, so it is judged by the SAME
+    // bounded grace as a no-row account: healthy inside the grace, stale
+    // once the anchor is twice the interval past. A guard deferral can
+    // never keep an account healthy forever, and it can never overwrite a
+    // settled attempt (the writer guards the evidence fields).
+    const graceAnchorMs = input.graceAnchorMs ?? null;
+    const graceOver = graceAnchorMs !== null &&
+      input.nowMs > graceAnchorMs + input.intervalDays * 2 * DAY_MS;
+    return { healthy: !graceOver, expired: false, needsReauth, protectedStale: graceOver };
   }
 
   const lastSuccessMs = parseTimestamp(input.lastSuccessAt);

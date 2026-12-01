@@ -130,8 +130,91 @@ const PLATFORM_DISPLAY_NAMES: Record<string, string> = {
 
 /** The display label of a platform, escaped: an unknown platform is shown verbatim but escaped. */
 function platformLabel(platform: string): string {
-  const name = PLATFORM_DISPLAY_NAMES[platform.toLowerCase()] || platform;
+  const key = platform.toLowerCase();
+  // An own-property check: an inherited key such as `constructor` must
+  // resolve to "unknown platform", never to an inherited function value.
+  const name = Object.prototype.hasOwnProperty.call(PLATFORM_DISPLAY_NAMES, key)
+    ? PLATFORM_DISPLAY_NAMES[key]
+    : platform;
   return escapeHtml(name);
+}
+
+export interface HealthAlert {
+  healthPercentage: number;
+  threshold: number;
+  totalAccounts: number;
+  healthyCount: number;
+  expiredCount: number;
+  needsReauthCount: number;
+  /**
+   * The protected Meta accounts with an unknown token expiry that have no
+   * recent evidence of a successful reconciliation. Optional: an older
+   * caller does not send it.
+   */
+  protectedStaleCount?: number;
+  /**
+   * The protected Meta accounts the cadence is responsible for that have no
+   * successful reconciliation yet. Optional: an older caller does not send
+   * it.
+   */
+  protectedUnreconciledCount?: number;
+  /**
+   * The protected Meta accounts whose bound Facebook User grant expires
+   * inside the warning window, or that has already expired. Optional: an
+   * older caller does not send it. A grant is REPORTED, never latched.
+   */
+  grantExpiringCount?: number;
+  timestamp: string;
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Validates the caller-supplied health alert.
+ *
+ * Every rendered number must be a non-negative safe integer; anything else
+ * refuses the whole payload, so caller-supplied content can never reach the
+ * admin's mailbox unvalidated.
+ */
+export function parseHealthAlert(raw: unknown): HealthAlert | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const candidate = raw as Record<string, unknown>;
+  for (const key of [
+    'healthPercentage',
+    'threshold',
+    'totalAccounts',
+    'healthyCount',
+    'expiredCount',
+    'needsReauthCount',
+  ] as const) {
+    if (!isNonNegativeInteger(candidate[key])) return null;
+  }
+  const parsed: HealthAlert = {
+    healthPercentage: candidate.healthPercentage as number,
+    threshold: candidate.threshold as number,
+    totalAccounts: candidate.totalAccounts as number,
+    healthyCount: candidate.healthyCount as number,
+    expiredCount: candidate.expiredCount as number,
+    needsReauthCount: candidate.needsReauthCount as number,
+    timestamp: typeof candidate.timestamp === 'string' && candidate.timestamp.trim().length > 0
+      ? candidate.timestamp
+      : new Date().toISOString(),
+  };
+  if (candidate.protectedStaleCount !== undefined) {
+    if (!isNonNegativeInteger(candidate.protectedStaleCount)) return null;
+    parsed.protectedStaleCount = candidate.protectedStaleCount;
+  }
+  if (candidate.protectedUnreconciledCount !== undefined) {
+    if (!isNonNegativeInteger(candidate.protectedUnreconciledCount)) return null;
+    parsed.protectedUnreconciledCount = candidate.protectedUnreconciledCount;
+  }
+  if (candidate.grantExpiringCount !== undefined) {
+    if (!isNonNegativeInteger(candidate.grantExpiringCount)) return null;
+    parsed.grantExpiringCount = candidate.grantExpiringCount;
+  }
+  return parsed;
 }
 
 /**

@@ -618,8 +618,31 @@ Deno.test("a NULL grace anchor keeps the unconditional pass", () => {
 
 Deno.test("a row that records only a Story-guard deferral keeps its grace", () => {
   // The guard deferral is the queue rotating, not an attempt: the account
-  // was skipped because a live job is protected, so it is neither stale nor
-  // a reason to trip the alert.
+  // was skipped because a live job is protected. It is judged by the SAME
+  // bounded grace as a no-row account, so it cannot stay healthy forever.
+  const anchor = NOW - 10 * DAY_MS;
+  const input = {
+    tokenExpiresAt: null,
+    needsReauth: false,
+    isProtected: true,
+    hasCadenceRow: true,
+    lastSuccessAt: null,
+    intervalDays: 7,
+    nowMs: NOW,
+    graceAnchorMs: anchor,
+    storyGuardOnly: true,
+  };
+  const inside = classifyAccountHealth(input);
+  assertEquals(inside.healthy, true);
+  assertEquals(inside.protectedStale, false);
+  const over = classifyAccountHealth({ ...input, nowMs: NOW + 5 * DAY_MS });
+  assertEquals(over.healthy, false);
+  assertEquals(over.expired, false);
+  assertEquals(over.protectedStale, true);
+});
+
+Deno.test("a Story-guard deferral with no grace anchor stays healthy", () => {
+  // A pre-stamp document keeps the unconditional pass, whatever the row says.
   const classification = classifyAccountHealth({
     tokenExpiresAt: null,
     needsReauth: false,
@@ -628,17 +651,16 @@ Deno.test("a row that records only a Story-guard deferral keeps its grace", () =
     lastSuccessAt: null,
     intervalDays: 7,
     nowMs: NOW,
-    graceAnchorMs: NOW - 40 * DAY_MS,
+    graceAnchorMs: null,
     storyGuardOnly: true,
   });
   assertEquals(classification.healthy, true);
-  assertEquals(classification.expired, false);
   assertEquals(classification.protectedStale, false);
 });
 
 Deno.test("a row that is NOT only a Story-guard deferral is judged by its success", () => {
-  // A deferral of a DIFFERENT reason is still a settled non-success: the
-  // row without a success is stale.
+  // A settled attempt is evidence: a row without a success is stale, and no
+  // guard deferral may erase it.
   const classification = classifyAccountHealth({
     tokenExpiresAt: null,
     needsReauth: false,
