@@ -52,9 +52,6 @@ const INSTAGRAM_ID = "ig-page-7001";
 const CREDENTIAL_ID = "9a2c0001-0000-4000-8000-000000000021";
 const BINDING_CONNECTION_VERSION = 4;
 const PAGE_CAPTURE_ID = "726f97c3-305f-4674-a89d-79c4463b506a";
-// The captured user grant must stay valid whenever the suite runs; a fixed date
-// turns into an expired grant once the calendar passes it.
-const USER_GRANT_EXPIRES_AT = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
 
 const ENV: Record<string, string> = {
   CRON_SECRET,
