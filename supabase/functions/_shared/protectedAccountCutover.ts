@@ -216,7 +216,8 @@ export async function userOwnsProtectedAuthority(
  * `protected` keeps today's behaviour for every Meta account. Under a global
  * `legacy`, a Meta account is protected exactly when it holds an authority
  * owned by the same user.
- */export function accountCredentialMode(
+ */
+export function accountCredentialMode(
   globalMode: FacebookCredentialMode,
   authorities: ProtectedAuthoritySet,
   account: CutoverAccount,

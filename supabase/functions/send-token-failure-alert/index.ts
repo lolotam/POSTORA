@@ -108,6 +108,20 @@ Deno.serve(async (req) => {
   }
 
   try {
+    // Every branch of this function mails caller-supplied content (the grant
+    // alert, the health alert and the failure alert alike), and every caller
+    // is an internal one that sends the service role key. The check runs
+    // FIRST, before the body is parsed and before any settings read, so a
+    // refused caller costs no database access.
+    const authHeader = req.headers.get('authorization') ?? req.headers.get('Authorization');
+    if (!isServiceRoleAuthorization(authHeader, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '')) {
+      console.error('Alert refused: the caller is not the service role');
+      return new Response(
+        JSON.stringify({ error: 'Service role authorization required' }),
+        { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
     const resendApiKey = Deno.env.get('RESEND_API_KEY');
     if (!resendApiKey) {
       console.error('RESEND_API_KEY not configured');
@@ -146,30 +160,12 @@ Deno.serve(async (req) => {
     const healthAlertsEnabled = settingsMap["admin_email_token_health_alerts"] !== false;
     const failureAlertsEnabled = settingsMap["admin_email_token_failure_alerts"] !== false;
 
-    // The internal alert variants (the grant alert and the health alert) are
-    // caller-supplied content that becomes an operational admin email, so
-    // EVERY one of them requires the service-role caller, the same way the
-    // other branch does.
-    const authHeader = req.headers.get('authorization') ?? req.headers.get('Authorization');
-    const isServiceCaller = isServiceRoleAuthorization(
-      authHeader,
-      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '',
-    );
-
     // The protected grant alert comes FIRST: it is independent of the overall
     // health, and it is the only signal left after the latch was removed.
     //
     // The payload must validate, and a FAILED Resend delivery is reported as
     // a failure: the caller only starts its cooldown after a confirmed send.
     if (protectedGrantAlert !== undefined) {
-      if (!isServiceCaller) {
-        console.error('Protected grant alert refused: the caller is not the service role');
-        return new Response(
-          JSON.stringify({ error: 'Service role authorization required' }),
-          { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-        );
-      }
-
       const parsedGrantAlert = parseProtectedGrantAlert(protectedGrantAlert);
       if (!parsedGrantAlert) {
         console.error('Protected grant alert refused: the payload is not the accepted shape');
@@ -226,18 +222,10 @@ Deno.serve(async (req) => {
     }
 
     // Handle health threshold alert. The rendered fields are caller-supplied
-    // numbers on an operational admin email, so this branch requires the
-    // service-role caller and a validated payload exactly like the grant
-    // alert branch.
+    // numbers on an operational admin email, so this branch requires a
+    // validated payload exactly like the grant alert branch (the caller was
+    // already proved to be the service role above).
     if (healthAlert) {
-      if (!isServiceCaller) {
-        console.error('Health alert refused: the caller is not the service role');
-        return new Response(
-          JSON.stringify({ error: 'Service role authorization required' }),
-          { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-        );
-      }
-
       const parsedHealthAlert = parseHealthAlert(healthAlert);
       if (!parsedHealthAlert) {
         console.error('Health alert refused: the payload is not the accepted shape');
@@ -383,17 +371,6 @@ Deno.serve(async (req) => {
       return new Response(
         JSON.stringify({ success: true, delivered: true, message: `Health alert sent to ${adminEmail}` }),
         { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      );
-    }
-
-    // The remaining branch mails the caller-supplied account owners and the
-    // admin, so it answers to the service role as well. Every caller of this
-    // function is an internal one that sends the service role key.
-    if (!isServiceCaller) {
-      console.error('Failure alert refused: the caller is not the service role');
-      return new Response(
-        JSON.stringify({ error: 'Service role authorization required' }),
-        { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
 

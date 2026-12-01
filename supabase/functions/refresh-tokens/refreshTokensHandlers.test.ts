@@ -166,6 +166,8 @@ interface Probe {
   grantReadMode: "ok" | "error";
   /** The persisted grant-alert cooldown, when the test plants one. */
   grantAlertLastSentAt?: string | null;
+  /** The read outcome of the persisted grant-alert cooldown. */
+  grantAlertReadMode?: "ok" | "error";
   /**
    * The `updated_at` of the persisted grant-alert claim row (its lease
    * clock), when the test plants one. Absent means no claim row exists.
@@ -869,6 +871,9 @@ function settingsRow(current: Probe, key: string) {  if (current.setting === "th
     return { data: { value: current.bootstrapEnabled }, error: null };
   }
   if (key === "protected_grant_alert_last_sent_at") {
+    if (current.grantAlertReadMode === "error") {
+      return { data: null, error: { message: "cooldown store outage" } };
+    }
     return {
       data: current.grantAlertLastSentAt ? { value: current.grantAlertLastSentAt } : null,
       error: null,
@@ -2223,6 +2228,65 @@ routeTest("the protected cadence is inert while the rollout is off", async () =>
   assertEquals(current.rpc.includes("record_meta_protected_refresh_outcome"), false);
 });
 
+const HEALTH_SCAN_COLUMNS = "id, user_id, platform, platform_username, token_expires_at, needs_reauth, is_active";
+
+function idleTikTokFleet(): AccountRow[] {
+  return [
+    account({
+      id: TIKTOK_ACCOUNT_ID,
+      platform: "tiktok",
+      platform_user_id: "tt-1",
+      platform_username: "tt_1",
+      access_token: TIKTOK_TOKEN,
+      refresh_token: TIKTOK_REFRESH,
+      ig_auth_type: null,
+      // Months from expiry: nothing needs a refresh, so the sweep is idle.
+      token_expires_at: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
+    }),
+  ];
+}
+
+routeTest("an idle sweep with the cadence off does no health or bookkeeping work", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "off",
+    accounts: idleTikTokFleet(),
+    grantExpiries: GRANT_EXPIRING_SOON(),
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(result.json.message, "No tokens need refreshing");
+  assertEquals(
+    current.http.filter((entry) => entry.url.includes("send-token-failure-alert")).length,
+    0,
+  );
+  const tables = new Set(current.selects.map((select) => select.table));
+  assertEquals(tables.has("meta_protected_refresh_cadence"), false);
+  assertEquals(tables.has("facebook_user_credentials"), false);
+  assertEquals(tables.has("facebook_user_credential_bindings"), false);
+  assertEquals(
+    current.selects.some((select) => select.columns === HEALTH_SCAN_COLUMNS),
+    false,
+  );
+});
+
+routeTest("an idle sweep with the cadence on still scores the fleet health", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    accounts: idleTikTokFleet(),
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(result.json.message, "No tokens need refreshing");
+  assertEquals(
+    current.selects.some((select) => select.columns === HEALTH_SCAN_COLUMNS),
+    true,
+  );
+});
+
 routeTest("report mode lists the due accounts and begins no capture", async () => {
   const current = cadenceProbe({ cadenceSetting: "report" });
   const handler = await loadHandler(current);
@@ -3077,6 +3141,30 @@ routeTest("a confirmed grant email persists its cooldown", async () => {
   const payload = writes[0].payload as { key: string; value: string };
   // The persisted stamp parses as the sweep ran.
   assertEquals(Number.isFinite(Date.parse(payload.value)), true);
+});
+
+routeTest("an unreadable grant cooldown counts as active and sends nothing", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    grantAlertReadMode: "error",
+    grantExpiries: GRANT_EXPIRING_SOON(),
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(
+    current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert")).length,
+    0,
+  );
+  // No claim was attempted either: the sweep stopped at the cooldown.
+  assertEquals(grantClaimMutations(current).length, 0);
+  // The fixed code is logged; the driver text is not.
+  assertEquals(
+    current.logs.some((line) => line.includes("protected_grant_alert_cooldown_read_failed")),
+    true,
+  );
+  assertEquals(current.logs.some((line) => line.includes("cooldown store outage")), false);
 });
 
 routeTest("a persisted grant cooldown is honoured by the next sweep", async () => {

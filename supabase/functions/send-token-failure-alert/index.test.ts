@@ -28,6 +28,8 @@ interface Probe {
   healthAlertsEnabled: boolean;
   resendMode: "ok" | "error" | "throw";
   sent: Array<{ to: string[]; subject: string }>;
+  /** Every read of the settings table the handler made. */
+  settingsReads: number;
 }
 
 function probe(overrides: Partial<Probe> = {}): Probe {
@@ -35,6 +37,7 @@ function probe(overrides: Partial<Probe> = {}): Probe {
     healthAlertsEnabled: true,
     resendMode: "ok",
     sent: [],
+    settingsReads: 0,
     ...overrides,
   };
 }
@@ -60,6 +63,7 @@ function installClient(current: Probe) {
         },
         then(ok: (value: unknown) => unknown, bad?: (reason: unknown) => unknown) {
           if (table === "app_settings") {
+            current.settingsReads += 1;
             const rows = current.healthAlertsEnabled
               ? []
               : [{ key: "admin_email_token_health_alerts", value: false }];
@@ -168,12 +172,15 @@ async function loadHandler(current: Probe) {
 async function call(
   handler: (req: Request) => Promise<Response>,
   body: unknown,
-  bearer: string,
+  bearer: string | null,
 ): Promise<{ status: number; json: Record<string, unknown> }> {
   const response = await handler(
     new Request("https://api.postora.invalid/functions/v1/send-token-failure-alert", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
+      headers: {
+        "Content-Type": "application/json",
+        ...(bearer === null ? {} : { Authorization: `Bearer ${bearer}` }),
+      },
       body: JSON.stringify(body),
     }),
   );
@@ -236,9 +243,7 @@ Deno.test("the health alert refuses a non-service caller and a malformed payload
   }
 });
 
-Deno.test("the failure alert branch refuses a non-service caller before any mail", async () => {
-  const current = probe();
-  const handler = await loadHandler(current);
+Deno.test("a non-service caller is refused on every branch before any settings read or mail", async () => {
   const failures = [{
     accountId: "0f100002-0000-4000-8000-000000000002",
     platform: "facebook",
@@ -249,9 +254,17 @@ Deno.test("the failure alert branch refuses a non-service caller before any mail
     failedAt: "2026-12-01T12:00:00.000Z",
     needsReauth: true,
   }];
-  const refused = await call(handler, { failures }, USER_JWT);
-  assertEquals(refused.status, 401);
-  assertEquals(current.sent.length, 0);
+  const bodies = [{ failures }, { healthAlert: HEALTH_ALERT }, { protectedGrantAlert: GRANT_ALERT }];
+  for (const body of bodies) {
+    for (const bearer of [USER_JWT, null]) {
+      const current = probe();
+      const handler = await loadHandler(current);
+      const refused = await call(handler, body, bearer);
+      assertEquals(refused.status, 401);
+      assertEquals(current.settingsReads, 0);
+      assertEquals(current.sent.length, 0);
+    }
+  }
 });
 
 Deno.test("the protected grant branch keeps its own contract", async () => {

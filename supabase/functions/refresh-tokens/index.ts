@@ -1980,12 +1980,19 @@ async function reportAccountHealth(input: {
   // overlapping sweeps both read the same expired cooldown, but only ONE
   // wins the compare-and-set on the claim key, so only one sends. The claim
   // is taken ONLY when this sweep actually intends to send.
-  const grantCooldown = await readGrantAlertCooldown(supabaseAdmin);
-  const cooldownFree = grantCooldown === null ||
-    (healthNow.getTime() - grantCooldown) > HEALTH_ALERT_COOLDOWN_MS;
-  const wantsToSend = grantExpiring.length > 0 &&
-    protectedContext.cadence.mode !== 'off' &&
-    cooldownFree;
+  const mayAlertOnGrants = grantExpiring.length > 0 && protectedContext.cadence.mode !== 'off';
+  // The cooldown is read only when this sweep could send: nothing is read
+  // for a sweep that has no expiring grant or runs with the cadence off.
+  const grantCooldown = mayAlertOnGrants
+    ? await readGrantAlertCooldown(supabaseAdmin)
+    : { readable: true, at: null };
+  // An UNREADABLE cooldown is an active one: the alert is skipped and a later
+  // sweep retries, so a store outage can never turn into repeated email.
+  const cooldownFree = grantCooldown.readable && (
+    grantCooldown.at === null ||
+    (healthNow.getTime() - grantCooldown.at) > HEALTH_ALERT_COOLDOWN_MS
+  );
+  const wantsToSend = mayAlertOnGrants && cooldownFree;
   let claimed = false;
   if (wantsToSend) {
     claimed = await claimGrantAlertSend(supabaseAdmin, healthNow);
@@ -2110,18 +2117,32 @@ async function reportAccountHealth(input: {
   }
 }
 
-/** The persisted 24-hour cooldown of the protected grant alert, or null. */
-async function readGrantAlertCooldown(supabaseAdmin: AnySupabase): Promise<number | null> {
+/**
+ * The persisted 24-hour cooldown of the protected grant alert.
+ *
+ * `at` is null when no delivery was ever recorded. A read that fails, by a
+ * returned error or a throw, is reported as NOT readable: the caller treats
+ * it as an active cooldown. The driver text is never logged.
+ */
+async function readGrantAlertCooldown(
+  supabaseAdmin: AnySupabase,
+): Promise<{ readable: boolean; at: number | null }> {
+  const unreadable = () => {
+    console.error('[protected-grant-alert] the cooldown could not be read', {
+      event: 'protected_grant_alert_cooldown_read_failed',
+    });
+    return { readable: false, at: null };
+  };
   try {
-    const { data } = await supabaseAdmin
+    const { data, error } = await supabaseAdmin
       .from('app_settings')
       .select('value')
       .eq('key', GRANT_ALERT_COOLDOWN_KEY)
       .maybeSingle();
-    return parseIsoTimestamp(typeof data?.value === 'string' ? data.value : null);
+    if (error) return unreadable();
+    return { readable: true, at: parseIsoTimestamp(typeof data?.value === 'string' ? data.value : null) };
   } catch {
-    // An unreadable cooldown cannot widen anything: the alert is retried.
-    return null;
+    return unreadable();
   }
 }
 
@@ -3088,6 +3109,39 @@ Deno.serve(async (req) => {
       })
       : [];
 
+    // The idle responses of the sweep. With the cadence OFF (the default) an
+    // idle sweep answers HERE, before any health, grant or bookkeeping work:
+    // the rollout switch makes no new read and sends no new alert. With the
+    // cadence ON they are answered after the health report below.
+    const idleSweepResponse = (): Response | null => {
+      const cadenceWork = cadence.mode === 'on' ? cadence.due : [];
+      if ((!allAccounts || allAccounts.length === 0) &&
+        expiryDrivenAccounts.length === 0 && cadenceWork.length === 0) {
+        return jsonResponse({
+          message: 'No accounts to check',
+          refreshed: 0,
+          checked: 0,
+          platforms,
+          ...cadenceResponseFragment(cadence, cadenceStartedIds),
+        });
+      }
+      if (expiryDrivenAccounts.length === 0 && cadenceWork.length === 0) {
+        return jsonResponse({
+          message: 'No tokens need refreshing',
+          refreshed: 0,
+          checked: allAccounts.length,
+          platforms_checked: [...new Set(allAccounts.map((a: SocialAccountWithDetails) => a.platform))],
+          platforms_filter: platforms.length > 0 ? platforms : 'all',
+          ...cadenceResponseFragment(cadence, cadenceStartedIds),
+        });
+      }
+      return null;
+    };
+    if (cadence.mode === 'off') {
+      const offIdleResponse = idleSweepResponse();
+      if (offIdleResponse) return offIdleResponse;
+    }
+
     // Log which platforms need refresh
     const platformsNeedingRefresh = [
       ...new Set(
@@ -3218,30 +3272,11 @@ Deno.serve(async (req) => {
       console.error('[health-check] Error checking overall health:', healthCheckError);
     }
 
-    // The early responses come AFTER the health report: an idle sweep is
-    // exactly when a protected account can stop being watched.
-    const cadenceWork = cadence.mode === 'on' ? cadence.due : [];
-    if ((!allAccounts || allAccounts.length === 0) &&
-      expiryDrivenAccounts.length === 0 && cadenceWork.length === 0) {
-      return jsonResponse({
-        message: 'No accounts to check',
-        refreshed: 0,
-        checked: 0,
-        platforms,
-        ...cadenceResponseFragment(cadence, cadenceStartedIds),
-      });
-    }
-
-    if (expiryDrivenAccounts.length === 0 && cadenceWork.length === 0) {
-      return jsonResponse({
-        message: 'No tokens need refreshing',
-        refreshed: 0,
-        checked: allAccounts.length,
-        platforms_checked: [...new Set(allAccounts.map((a: SocialAccountWithDetails) => a.platform))],
-        platforms_filter: platforms.length > 0 ? platforms : 'all',
-        ...cadenceResponseFragment(cadence, cadenceStartedIds),
-      });
-    }
+    // With the cadence ON the early responses come AFTER the health report:
+    // an idle sweep is exactly when a protected account can stop being
+    // watched. (With the cadence OFF they came before it, above.)
+    const idleResponse = idleSweepResponse();
+    if (idleResponse) return idleResponse;
 
     return jsonResponse({
       message: allRefused ? 'Protected Meta refresh refused' : 'Token refresh complete',
