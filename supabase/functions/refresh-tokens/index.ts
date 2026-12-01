@@ -31,6 +31,7 @@ import {
   oldestDueDays,
   parseProtectedCadenceSettings,
   PROTECTED_CADENCE_SETTING_KEY,
+  PROTECTED_CADENCE_STORY_DEFERRAL_REASON,
   type CadenceAccountView,
   type CadenceRowView,
   type ProtectedCadenceSettings,
@@ -1711,7 +1712,10 @@ async function runCadenceAccounts(input: {
         supabaseAdmin: input.supabaseAdmin,
         userId: account.user_id,
         socialAccountId: account.id,
-        outcome: { kind: 'deferred', reason: 'story_job_in_flight' },
+        outcome: {
+          kind: 'deferred',
+          reason: PROTECTED_CADENCE_STORY_DEFERRAL_REASON,
+        },
       });
       continue;
     }
@@ -2038,9 +2042,12 @@ async function rememberGrantAlertSentAt(supabaseAdmin: AnySupabase, at: Date): P
         { key: GRANT_ALERT_COOLDOWN_KEY, value: at.toISOString(), description: GRANT_ALERT_COOLDOWN_DESCRIPTION },
         { onConflict: 'key' },
       );
-  } catch (error) {
-    // A lost cooldown write only means the next sweep may re-send.
-    console.error('[protected-grant-alert] the cooldown write failed', error);
+  } catch {
+    // A lost cooldown write only means the next sweep may re-send. The driver
+    // error itself is never logged.
+    console.error('[protected-grant-alert] the cooldown write failed', {
+      event: 'protected_grant_alert_cooldown_write_failed',
+    });
   }
 }
 

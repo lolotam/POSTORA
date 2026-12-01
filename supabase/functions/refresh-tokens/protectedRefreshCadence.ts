@@ -243,9 +243,17 @@ export interface CadenceRowView {
 }
 
 /**
+ * The reason a Story-guard deferral is recorded with.
+ *
+ * The guard deferral exists to rotate the queue, not to record an attempt:
+ * the same constant is what the writer stamps and what the health block
+ * recognises.
+ */
+export const PROTECTED_CADENCE_STORY_DEFERRAL_REASON = "story_job_in_flight";
+
+/**
  * Whether the row records ONLY a Story-guard deferral.
  *
- * The guard deferral exists to rotate the queue, not to record an attempt.
  * A row that has never held a successful reconciliation and whose last
  * outcome is exactly the Story guard keeps its activation grace: the
  * account was skipped because a live job is protected, not because the
@@ -257,7 +265,7 @@ export function isStoryGuardOnlyRow(
   if (!row) return false;
   return row.last_success_at === null &&
     row.last_outcome === "deferred" &&
-    row.last_reason === "story_job_in_flight";
+    row.last_reason === PROTECTED_CADENCE_STORY_DEFERRAL_REASON;
 }
 
 /**
