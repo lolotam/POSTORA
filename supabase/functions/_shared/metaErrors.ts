@@ -40,6 +40,18 @@ export function isPermanentMetaError(error: MetaProviderError): boolean {
  */
 const META_RATE_LIMIT_CODES = new Set([4, 17, 32, 613]);
 
+/** Meta's documented "unknown error" and "service unavailable" codes: asking again later can succeed. */
+const META_TRANSIENT_CODES = new Set([1, 2]);
+
+/**
+ * Meta's session and permission codes (10 permission denied, 102 API session, 190 token).
+ *
+ * The `type` is deliberately not used here: Meta labels ordinary request refusals, such as
+ * code 100 "Invalid parameter", as `OAuthException` too, so the type alone cannot tell an
+ * auth failure from a refused field.
+ */
+const META_AUTH_CODES = new Set([10, 102, 190]);
+
 /** HTTP statuses that mean "ask again later", not "this grant is dead". */
 export const META_RETRYABLE_STATUSES = new Set([408, 425, 429]);
 
@@ -81,4 +93,27 @@ export function parseMetaError(status: number, body: unknown): MetaProviderError
     message: typeof raw?.message === "string" ? raw.message : undefined,
     transient,
   };
+}
+
+/**
+ * Whether a Meta error says nothing about the request's own fields.
+ *
+ * A rate limit, a transient failure or a dead or under-privileged credential fails the
+ * request whatever it carries, so it is no evidence that an optional field (such as a Reel
+ * cover) was refused. A caller that drops an optional field to retry must not do so for these:
+ * the retry would hit the same limit or credential, and the field would be lost for nothing.
+ *
+ * Takes the error object as Meta sent it, without the HTTP status. The structured codes
+ * decide, and `is_transient` is honoured when Meta sets it.
+ */
+export function isTransientOrAuthMetaError(error: {
+  type?: string;
+  code?: number;
+  error_subcode?: number;
+  is_transient?: boolean;
+}): boolean {
+  const parsed = parseMetaError(200, { error });
+  if (parsed.transient || isPermanentMetaError(parsed)) return true;
+  const code = parsed.code;
+  return code !== undefined && (META_TRANSIENT_CODES.has(code) || META_AUTH_CODES.has(code));
 }

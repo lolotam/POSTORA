@@ -1,5 +1,5 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { isPermanentMetaError, parseMetaError } from "./metaErrors.ts";
+import { isPermanentMetaError, isTransientOrAuthMetaError, parseMetaError } from "./metaErrors.ts";
 
 Deno.test("OAuthException code 190 is a permanent auth failure", () => {
   assertEquals(
@@ -75,4 +75,20 @@ Deno.test("parseMetaError survives a body with no error object", () => {
   const e = parseMetaError(200, { nonsense: true });
   assertEquals(e.transient, false);
   assertEquals(e.code, undefined);
+});
+
+Deno.test("a rate limit, a transient code and an auth code say nothing about the request's fields", () => {
+  for (const code of [4, 17, 32, 613, 1, 2, 10, 102, 190]) {
+    assertEquals(isTransientOrAuthMetaError({ code }), true, `code ${code} is not a field refusal`);
+  }
+  assertEquals(isTransientOrAuthMetaError({ code: 9007, is_transient: true }), true);
+  assertEquals(isTransientOrAuthMetaError({ type: "OAuthException", code: 100, error_subcode: 463 }), true);
+});
+
+Deno.test("an ordinary field refusal is not transient or auth, even when Meta types it OAuthException", () => {
+  // Meta labels "Invalid parameter" (code 100) an OAuthException as well, so the type alone
+  // must never read as an auth failure: that is what a refused cover looks like.
+  assertEquals(isTransientOrAuthMetaError({ type: "OAuthException", code: 100 }), false);
+  assertEquals(isTransientOrAuthMetaError({ code: 9007 }), false);
+  assertEquals(isTransientOrAuthMetaError({}), false);
 });

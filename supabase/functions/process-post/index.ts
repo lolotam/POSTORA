@@ -88,6 +88,7 @@ import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-
 // NOTE: These modules are now extracted to reduce file size and improve maintainability
 // See: supabase/functions/_shared/platforms/ for reusable platform utilities
 import type { PlatformMetadata as SharedPlatformMetadata } from "../_shared/platforms/types.ts";
+import { isTransientOrAuthMetaError } from "../_shared/metaErrors.ts";
 import { graphId, type GraphResponse } from "./graphResponse.ts";
 import {
   ALREADY_LIVE_MESSAGE,
@@ -5771,7 +5772,9 @@ async function createReelContainer(args: {
       data = await args.create();
       continue;
     }
-    if (!droppedCover && args.body.cover_url) {
+    // A rate limit, a transient failure or an auth error fails the request whatever it
+    // carries: dropping the cover would only lose it, and falsely blame it.
+    if (!droppedCover && args.body.cover_url && !isTransientOrAuthMetaError(data.error)) {
       droppedCover = true;
       delete args.body.cover_url;
       // The frame the creator chose is still theirs: the cover only displaced it.

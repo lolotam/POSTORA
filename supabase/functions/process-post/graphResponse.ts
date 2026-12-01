@@ -2,6 +2,7 @@
 
 /** Meta's error object on a failed Graph API call. */
 export interface GraphError {
+  type?: string;
   message?: string;
   code?: number;
   error_subcode?: number;
