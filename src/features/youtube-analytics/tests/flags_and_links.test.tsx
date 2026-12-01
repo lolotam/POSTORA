@@ -70,11 +70,11 @@ describe("feature flag route and sidebar", () => {
 
   it("registers the route and makes the sidebar and admin-dark visibility follow the flag", () => {
     const routes = readFileSync("src/components/AnimatedRoutes.tsx", "utf8");
-    const layout = readFileSync("src/components/layout/DashboardLayout.tsx", "utf8");
+    const navTree = readFileSync("src/components/layout/navTree.ts", "utf8");
     const flags = readFileSync("src/hooks/useFeatureFlags.tsx", "utf8");
     expect(routes).toContain('path="/analytics/youtube"');
     expect(routes).toContain('import("@/pages/analytics/YouTubeAnalytics")');
-    expect(layout).toContain('flags.analyticsYoutube ? [{ icon: Video, label: t("sidebar.youtube", "YouTube"), path: "/analytics/youtube" }]');
+    expect(navTree).toMatch(/label: t\("sidebar\.youtube", "YouTube"\)[^\n]*path: "\/analytics\/youtube"[^\n]*visibleWhen: flagOn\("analyticsYoutube"\)/);
     expect(flags).toContain('"analyticsYoutube"');
     expect(flags).toContain('feature_analytics_youtube: "analyticsYoutube"');
     expect(flags).toContain('analyticsYoutube: globalFlagMap["feature_analytics_youtube"] ?? DEFAULT_FLAGS.analyticsYoutube');

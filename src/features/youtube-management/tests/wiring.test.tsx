@@ -59,7 +59,7 @@ describe("YouTube management wiring", () => {
     const routes = readFileSync("src/components/AnimatedRoutes.tsx", "utf8");
     expect(routes).toContain('import("@/pages/youtube/YouTubeManagementPage")');
     expect(routes).toContain('path="/youtube"');
-    const layout = readFileSync("src/components/layout/DashboardLayout.tsx", "utf8");
-    expect(layout).toMatch(/flags\.youtubeManagement \? \[\{[^\]]*path: "\/youtube"/);
+    const navTree = readFileSync("src/components/layout/navTree.ts", "utf8");
+    expect(navTree).toMatch(/label: t\("sidebar\.youtubeManagement", "YouTube Channel"\)[^\n]*path: "\/youtube"[^\n]*visibleWhen: flagOn\("youtubeManagement"\)/);
   });
 });

@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { supabase } from "@/integrations/supabase/client";
@@ -124,5 +124,51 @@ describe("sidebar navigation", () => {
     expect(group).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByRole("link", { name: "Create Post" })).not.toBeInTheDocument();
     await waitFor(() => expect(group).toHaveTextContent("4"));
+  });
+});
+
+describe("sidebar tree", () => {
+  beforeEach(() => {
+    queryMode.error = false;
+    queryMode.count = 2;
+    vi.mocked(supabase.from).mockImplementation(() => countBuilder() as never);
+  });
+
+  it("shows the entries a non-admin sees with the default flags", () => {
+    renderLayout();
+    const nav = screen.getByRole("navigation", { name: "Main" });
+
+    expect(within(nav).getByRole("link", { name: "Dashboard" })).toHaveAttribute("href", "/dashboard");
+    expect(within(nav).getByRole("link", { name: "Users" })).toHaveAttribute("href", "/profiles");
+    expect(within(nav).getByRole("link", { name: "Pricing" })).toHaveAttribute("href", "/pricing");
+
+    // The Publishing group opens on its own.
+    expect(within(nav).getByRole("link", { name: "Create Post" })).toHaveAttribute("href", "/post");
+    expect(within(nav).getByRole("link", { name: "History" })).toHaveAttribute("href", "/history");
+    expect(within(nav).getByRole("link", { name: /Scheduled/ })).toHaveAttribute("href", "/scheduled");
+    expect(within(nav).getByRole("link", { name: "Calendar" })).toHaveAttribute("href", "/calendar");
+
+    const docs = within(nav).getByRole("link", { name: "Docs" });
+    expect(docs).toHaveAttribute("href", "https://postora.cloud/docs");
+    expect(docs).toHaveAttribute("target", "_blank");
+
+    // Entries behind a flag stay away while that flag is off.
+    expect(within(nav).queryByRole("link", { name: "Canvas" })).not.toBeInTheDocument();
+    expect(within(nav).queryByRole("link", { name: "Unified Inboxes" })).not.toBeInTheDocument();
+    expect(within(nav).queryByRole("button", { name: /Analytics/ })).not.toBeInTheDocument();
+    expect(within(nav).queryByRole("button", { name: /Ad Manager/ })).not.toBeInTheDocument();
+  });
+
+  it("opens the Automation group to show the pages inside it", () => {
+    renderLayout();
+    const nav = screen.getByRole("navigation", { name: "Main" });
+    const group = within(nav).getByRole("button", { name: /Automation/ });
+    expect(group).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(group);
+
+    expect(group).toHaveAttribute("aria-expanded", "true");
+    expect(within(nav).getByRole("link", { name: "Overview" })).toHaveAttribute("href", "/automation");
+    expect(within(nav).getByRole("link", { name: "Agent Setup" })).toHaveAttribute("href", "/automation/agents");
   });
 });
