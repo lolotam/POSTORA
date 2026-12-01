@@ -116,7 +116,7 @@ describe("scheduled pages do not list every WhatsApp message", () => {
     );
     const { result } = renderHook(() => useWhatsAppScheduledMutations(), { wrapper });
     expect(whatsAppCalls()).toEqual([]);
-    await result.current.reschedule.mutateAsync({ id: "msg-1", scheduledAt: "2026-12-01T12:30:00.000Z" });
+    await result.current.reschedule.mutateAsync({ id: "msg-1", scheduledAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() });
     await result.current.cancel.mutateAsync("msg-1");
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["whatsapp-scheduled"] });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["posts"] });
