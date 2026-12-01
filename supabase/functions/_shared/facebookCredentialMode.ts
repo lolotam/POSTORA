@@ -92,6 +92,16 @@ export const LIFECYCLE_PREREQUISITE_STATUS = 503;
 export const LIFECYCLE_PREREQUISITE_MESSAGE =
   "Protected Meta account changes are unavailable until the lifecycle contract is ready.";
 
+/**
+ * The refusal code of an unreadable protected authority.
+ *
+ * It is a DIFFERENT refusal from the lifecycle prerequisite: the lifecycle
+ * contract is ready, but the server could not read whether this user owns a
+ * protected account. That answer must never be read as "the user owns
+ * nothing", because the legacy branch does not renew the protected grant.
+ */
+export const PROTECTED_AUTHORITY_UNAVAILABLE_CODE = "PROTECTED_AUTHORITY_UNAVAILABLE";
+
 export interface LifecycleRefusal {
   refused: true;
   status: typeof LIFECYCLE_PREREQUISITE_STATUS;
@@ -101,10 +111,37 @@ export interface LifecycleRefusal {
   action: string;
 }
 
+export interface ProtectedAuthorityRefusal {
+  refused: true;
+  status: typeof LIFECYCLE_PREREQUISITE_STATUS;
+  errorCode: typeof PROTECTED_AUTHORITY_UNAVAILABLE_CODE;
+  error: string;
+  flow: string;
+  action: string;
+}
+
+/** Every refusal the Meta OAuth gate can return. */
+export type MetaOAuthRefusal = LifecycleRefusal | ProtectedAuthorityRefusal;
+
 export function isLifecycleRefusal(value: unknown): value is LifecycleRefusal {
   if (typeof value !== "object" || value === null) return false;
   const refusal = value as Partial<LifecycleRefusal>;
   return refusal.refused === true && refusal.errorCode === LIFECYCLE_PREREQUISITE_CODE;
+}
+
+/**
+ * Whether the Meta OAuth gate refused the request.
+ *
+ * It recognises BOTH refusals: the lifecycle prerequisite and the unreadable
+ * protected authority. A route that only checked the lifecycle code would
+ * treat the second one as a normal result and continue on the legacy branch.
+ */
+export function isMetaOAuthRefusal(value: unknown): value is MetaOAuthRefusal {
+  if (typeof value !== "object" || value === null) return false;
+  const refusal = value as Partial<MetaOAuthRefusal>;
+  return refusal.refused === true &&
+    (refusal.errorCode === LIFECYCLE_PREREQUISITE_CODE ||
+      refusal.errorCode === PROTECTED_AUTHORITY_UNAVAILABLE_CODE);
 }
 
 function observableLabel(value: string): string {

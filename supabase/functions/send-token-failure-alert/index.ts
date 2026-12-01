@@ -1,5 +1,13 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { Resend } from "https://esm.sh/resend@2.0.0";
+import {
+  generateProtectedGrantEmail,
+  isServiceRoleAuthorization,
+  parseHealthAlert,
+  parseProtectedGrantAlert,
+  type HealthAlert,
+  type ProtectedGrantAlert,
+} from './protectedGrantAlert.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -16,16 +24,6 @@ interface TokenFailureAlert {
   failedAt: string;
   failureCount?: number;
   needsReauth?: boolean;
-}
-
-interface HealthAlert {
-  healthPercentage: number;
-  threshold: number;
-  totalAccounts: number;
-  healthyCount: number;
-  expiredCount: number;
-  needsReauthCount: number;
-  timestamp: string;
 }
 
 const PLATFORM_DISPLAY_NAMES: Record<string, string> = {
@@ -110,6 +108,20 @@ Deno.serve(async (req) => {
   }
 
   try {
+    // Every branch of this function mails caller-supplied content (the grant
+    // alert, the health alert and the failure alert alike), and every caller
+    // is an internal one that sends the service role key. The check runs
+    // FIRST, before the body is parsed and before any settings read, so a
+    // refused caller costs no database access.
+    const authHeader = req.headers.get('authorization') ?? req.headers.get('Authorization');
+    if (!isServiceRoleAuthorization(authHeader, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '')) {
+      console.error('Alert refused: the caller is not the service role');
+      return new Response(
+        JSON.stringify({ error: 'Service role authorization required' }),
+        { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
     const resendApiKey = Deno.env.get('RESEND_API_KEY');
     if (!resendApiKey) {
       console.error('RESEND_API_KEY not configured');
@@ -127,7 +139,11 @@ Deno.serve(async (req) => {
     );
 
     const body = await req.json();
-    const { failures, healthAlert }: { failures?: TokenFailureAlert[]; healthAlert?: HealthAlert } = body;
+    const { failures, healthAlert, protectedGrantAlert }: {
+      failures?: TokenFailureAlert[];
+      healthAlert?: HealthAlert;
+      protectedGrantAlert?: ProtectedGrantAlert;
+    } = body;
 
     // Check admin email settings for health and failure alerts
     const settingKeys = ["admin_email_token_health_alerts", "admin_email_token_failure_alerts"];
@@ -144,16 +160,89 @@ Deno.serve(async (req) => {
     const healthAlertsEnabled = settingsMap["admin_email_token_health_alerts"] !== false;
     const failureAlertsEnabled = settingsMap["admin_email_token_failure_alerts"] !== false;
 
-    // Handle health threshold alert
+    // The protected grant alert comes FIRST: it is independent of the overall
+    // health, and it is the only signal left after the latch was removed.
+    //
+    // The payload must validate, and a FAILED Resend delivery is reported as
+    // a failure: the caller only starts its cooldown after a confirmed send.
+    if (protectedGrantAlert !== undefined) {
+      const parsedGrantAlert = parseProtectedGrantAlert(protectedGrantAlert);
+      if (!parsedGrantAlert) {
+        console.error('Protected grant alert refused: the payload is not the accepted shape');
+        return new Response(
+          JSON.stringify({ error: 'Malformed protected grant alert payload' }),
+          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (!healthAlertsEnabled) {
+        console.log("Token health alerts disabled by admin, skipping the protected grant alert");
+        // An EXPLICIT not-delivered result: the caller must not treat a
+        // skipped alert as a confirmed send and start its cooldown.
+        return new Response(
+          JSON.stringify({ success: true, delivered: false, message: 'Health alerts disabled by admin' }),
+          { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      console.log(`Processing protected grant alert: ${parsedGrantAlert.accounts.length} accounts`);
+      const grantEmailHtml = generateProtectedGrantEmail(parsedGrantAlert);
+      const adminEmail = 'dr.vet.waleedtam@gmail.com';
+      let delivered = false;
+      try {
+        const sent = await resend.emails.send({
+          from: 'Postora Alerts <admin@postora.cloud>',
+          to: [adminEmail],
+          subject: `⏳ ${parsedGrantAlert.count} protected account(s) need a reconnect`,
+          html: grantEmailHtml,
+        });
+        // resend@2 resolves with its own error envelope instead of throwing:
+        // a rejection that is not read would report success.
+        if (sent?.error) {
+          console.error('Resend rejected the protected grant alert:', sent.error);
+        } else {
+          delivered = true;
+          console.log(`Protected grant alert sent to ${adminEmail}`);
+        }
+      } catch (emailError) {
+        console.error('Resend transport failed for the protected grant alert:', emailError);
+      }
+
+      if (!delivered) {
+        return new Response(
+          JSON.stringify({ error: 'The protected grant alert could not be delivered' }),
+          { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(
+        JSON.stringify({ success: true, message: `Protected grant alert sent to ${adminEmail}` }),
+        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    // Handle health threshold alert. The rendered fields are caller-supplied
+    // numbers on an operational admin email, so this branch requires a
+    // validated payload exactly like the grant alert branch (the caller was
+    // already proved to be the service role above).
     if (healthAlert) {
+      const parsedHealthAlert = parseHealthAlert(healthAlert);
+      if (!parsedHealthAlert) {
+        console.error('Health alert refused: the payload is not the accepted shape');
+        return new Response(
+          JSON.stringify({ error: 'Malformed health alert payload' }),
+          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
       if (!healthAlertsEnabled) {
         console.log("Token health alerts disabled by admin, skipping");
         return new Response(
-          JSON.stringify({ success: true, message: "Health alerts disabled by admin" }),
+          JSON.stringify({ success: true, delivered: false, message: "Health alerts disabled by admin" }),
           { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
         );
       }
-      console.log(`Processing health alert: ${healthAlert.healthPercentage}% health`);
+      console.log(`Processing health alert: ${parsedHealthAlert.healthPercentage}% health`);
       
       const healthEmailHtml = `
         <!DOCTYPE html>
@@ -170,16 +259,16 @@ Deno.serve(async (req) => {
                   🚨 Token Health Alert
                 </h1>
                 <p style="margin: 8px 0 0 0; color: rgba(255,255,255,0.9); font-size: 14px;">
-                  Overall health dropped below ${healthAlert.threshold}%
+                  Overall health dropped below ${parsedHealthAlert.threshold}%
                 </p>
               </td>
             </tr>
             <tr>
               <td style="padding: 24px;">
                 <div style="text-align: center; margin-bottom: 24px;">
-                  <div style="display: inline-block; width: 120px; height: 120px; border-radius: 50%; background: conic-gradient(#22c55e ${healthAlert.healthPercentage}%, #ef4444 ${healthAlert.healthPercentage}%); position: relative;">
+                  <div style="display: inline-block; width: 120px; height: 120px; border-radius: 50%; background: conic-gradient(#22c55e ${parsedHealthAlert.healthPercentage}%, #ef4444 ${parsedHealthAlert.healthPercentage}%); position: relative;">
                     <div style="position: absolute; top: 10px; left: 10px; right: 10px; bottom: 10px; background: white; border-radius: 50%; display: flex; align-items: center; justify-content: center;">
-                      <span style="font-size: 28px; font-weight: 700; color: ${healthAlert.healthPercentage < 50 ? '#dc2626' : '#f59e0b'};">${healthAlert.healthPercentage}%</span>
+                      <span style="font-size: 28px; font-weight: 700; color: ${parsedHealthAlert.healthPercentage < 50 ? '#dc2626' : '#f59e0b'};">${parsedHealthAlert.healthPercentage}%</span>
                     </div>
                   </div>
                   <p style="margin: 12px 0 0 0; color: #6b7280; font-size: 14px;">Current Health</p>
@@ -192,25 +281,43 @@ Deno.serve(async (req) => {
                   </tr>
                   <tr>
                     <td style="padding: 12px; border-bottom: 1px solid #e5e7eb;">Total Accounts</td>
-                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600;">${healthAlert.totalAccounts}</td>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600;">${parsedHealthAlert.totalAccounts}</td>
                   </tr>
                   <tr>
                     <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #22c55e;">✅ Healthy</td>
-                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600; color: #22c55e;">${healthAlert.healthyCount}</td>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600; color: #22c55e;">${parsedHealthAlert.healthyCount}</td>
                   </tr>
                   <tr>
                     <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #ef4444;">❌ Expired</td>
-                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600; color: #ef4444;">${healthAlert.expiredCount}</td>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600; color: #ef4444;">${parsedHealthAlert.expiredCount}</td>
                   </tr>
                   <tr>
                     <td style="padding: 12px; color: #dc2626;">🔄 Needs Reconnect</td>
-                    <td style="padding: 12px; text-align: right; font-weight: 600; color: #dc2626;">${healthAlert.needsReauthCount}</td>
+                    <td style="padding: 12px; text-align: right; font-weight: 600; color: #dc2626;">${parsedHealthAlert.needsReauthCount}</td>
                   </tr>
+                  ${typeof parsedHealthAlert.protectedStaleCount === 'number' ? `
+                  <tr>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #f59e0b;">🕓 Protected, Not Reconciled</td>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600; color: #f59e0b;">${parsedHealthAlert.protectedStaleCount}</td>
+                  </tr>` : ''}
+                  ${typeof parsedHealthAlert.grantExpiringCount === 'number' ? `
+                  <tr>
+                    <td style="padding: 12px; color: #f59e0b;">⏳ Protected Grant Expiring</td>
+                    <td style="padding: 12px; text-align: right; font-weight: 600; color: #f59e0b;">${parsedHealthAlert.grantExpiringCount}</td>
+                  </tr>` : ''}
                 </table>
+
+                ${typeof parsedHealthAlert.grantExpiringCount === 'number' && parsedHealthAlert.grantExpiringCount > 0 ? `
+                <div style="margin: 24px 0; padding: 16px; background-color: #fffbeb; border-radius: 8px; border-left: 4px solid #f59e0b;">
+                  <p style="margin: 0; color: #92400e; font-size: 14px;">
+                    <strong>${parsedHealthAlert.grantExpiringCount} protected account(s)</strong> hold a Facebook User grant that expires soon, or that has already expired.
+                    Their Page tokens keep publishing, but the grant can no longer be renewed automatically: the owner has to reconnect the account.
+                  </p>
+                </div>` : ''}
                 
                 <div style="margin: 24px 0; padding: 16px; background-color: #fef2f2; border-radius: 8px; border-left: 4px solid #dc2626;">
                   <p style="margin: 0; color: #991b1b; font-size: 14px;">
-                    <strong>Immediate Action Required:</strong> Token health has dropped to ${healthAlert.healthPercentage}%, which is below the ${healthAlert.threshold}% threshold. This may affect post scheduling for multiple users.
+                    <strong>Immediate Action Required:</strong> Token health has dropped to ${parsedHealthAlert.healthPercentage}%, which is below the ${parsedHealthAlert.threshold}% threshold. This may affect post scheduling for multiple users.
                   </p>
                 </div>
                 
@@ -224,7 +331,7 @@ Deno.serve(async (req) => {
             <tr>
               <td style="padding: 24px; background-color: #f9fafb; border-top: 1px solid #e5e7eb;">
                 <p style="margin: 0; color: #6b7280; font-size: 12px; text-align: center;">
-                  This alert is sent when overall token health drops below ${healthAlert.threshold}%. Next alert in 6 hours.
+                  This alert is sent when overall token health drops below ${parsedHealthAlert.threshold}%. Next alert in 6 hours.
                 </p>
               </td>
             </tr>
@@ -235,18 +342,34 @@ Deno.serve(async (req) => {
 
       // Send to specific admin email
       const adminEmail = 'dr.vet.waleedtam@gmail.com';
-      
-      await resend.emails.send({
-        from: 'Postora Alerts <admin@postora.cloud>',
-        to: [adminEmail],
-        subject: `🚨 Token Health Alert: ${healthAlert.healthPercentage}% (Below ${healthAlert.threshold}% threshold)`,
-        html: healthEmailHtml,
-      });
+      let delivered = false;
+      try {
+        const sent = await resend.emails.send({
+          from: 'Postora Alerts <admin@postora.cloud>',
+          to: [adminEmail],
+          subject: `🚨 Token Health Alert: ${parsedHealthAlert.healthPercentage}% (Below ${parsedHealthAlert.threshold}% threshold)`,
+          html: healthEmailHtml,
+        });
+        // resend@2 resolves with its own error envelope instead of throwing.
+        if (sent?.error) {
+          console.error('Resend rejected the health alert:', sent.error);
+        } else {
+          delivered = true;
+          console.log(`Health alert sent to ${adminEmail}`);
+        }
+      } catch (emailError) {
+        console.error('Resend transport failed for the health alert:', emailError);
+      }
 
-      console.log(`Health alert sent to ${adminEmail}`);
+      if (!delivered) {
+        return new Response(
+          JSON.stringify({ error: 'The health alert could not be delivered' }),
+          { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
 
       return new Response(
-        JSON.stringify({ success: true, message: `Health alert sent to ${adminEmail}` }),
+        JSON.stringify({ success: true, delivered: true, message: `Health alert sent to ${adminEmail}` }),
         { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }

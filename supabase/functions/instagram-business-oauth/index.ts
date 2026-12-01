@@ -30,7 +30,7 @@ import {
   appSettingReadResult,
   configurationClientError,
   createAppSettingLookup,
-  isLifecycleRefusal,
+  isMetaOAuthRefusal,
   loadFacebookCredentialSettings,
   type FacebookCredentialMode,
 } from "../_shared/facebookCredentialMode.ts";
@@ -680,8 +680,12 @@ Deno.serve(async (req) => {
           },
       attemptOwned: classification.kind === "protected",
       userId: user_id,
+      // A user who already owns a protected Meta authority reconnects on the
+      // protected branch. The read is existence only and never selects a
+      // token; an unreadable authority refuses the authorize with a retryable error.
+      authorityReader: supabase,
     });
-    if (isLifecycleRefusal(decision)) {
+    if (isMetaOAuthRefusal(decision)) {
       return jsonResponse(req, {
         error_code: decision.errorCode,
         error: decision.error,

@@ -175,6 +175,7 @@ SUITES=(
   meta_account_refresh_lifecycle.sql
   meta_oauth_identity_alias.sql
   meta_page_token_reconciliation.sql
+  meta_protected_refresh_cadence.sql
   competitor_collection_results.sql
   competitor_capture_coverage.sql
   competitor_tracking_report.sql

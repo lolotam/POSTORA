@@ -1,0 +1,186 @@
+/**
+ * The protected grant alert's contract: service-role authorization, payload
+ * validation and the admin email.
+ */
+import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
+import {
+  escapeHtml,
+  generateProtectedGrantEmail,
+  isServiceRoleAuthorization,
+  parseHealthAlert,
+  parseProtectedGrantAlert,
+  type ProtectedGrantAlert,
+} from "./protectedGrantAlert.ts";
+
+const SERVICE_KEY = "synthetic-service-role-key";
+const USER_JWT = "synthetic-user-jwt-not-the-service-key";
+
+function account(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    accountId: "0f1a0001-0000-4000-8000-000000000011",
+    platform: "instagram",
+    username: "ig_cadence",
+    userId: "0f100001-0000-4000-8000-000000000001",
+    userEmail: "owner@example.invalid",
+    grantExpiresAt: "2027-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+Deno.test("only the service role bearer authorizes the grant alert", () => {
+  assertEquals(isServiceRoleAuthorization(`Bearer ${SERVICE_KEY}`, SERVICE_KEY), true);
+});
+
+Deno.test("an ordinary user JWT is rejected", () => {
+  assertEquals(isServiceRoleAuthorization(`Bearer ${USER_JWT}`, SERVICE_KEY), false);
+});
+
+Deno.test("an absent, malformed or empty authorization is rejected", () => {
+  assertEquals(isServiceRoleAuthorization(null, SERVICE_KEY), false);
+  assertEquals(isServiceRoleAuthorization(USER_JWT, SERVICE_KEY), false);
+  assertEquals(isServiceRoleAuthorization(`bearer ${SERVICE_KEY}`, SERVICE_KEY), false);
+  assertEquals(isServiceRoleAuthorization(`Bearer ${SERVICE_KEY} padding`, SERVICE_KEY), false);
+  assertEquals(isServiceRoleAuthorization(`Bearer ${SERVICE_KEY}`, ""), false);
+});
+
+Deno.test("a well-formed payload validates and derives its count", () => {
+  const parsed = parseProtectedGrantAlert({
+    count: 99,
+    accounts: [account(), account({ accountId: "0f1a0002-0000-4000-8000-000000000012" })],
+    timestamp: "2026-12-01T12:00:00.000Z",
+  });
+  assertEquals(parsed !== null, true);
+  // The count is DERIVED from the validated accounts, never taken from the
+  // caller.
+  assertEquals(parsed!.count, 2);
+  assertEquals(parsed!.accounts.length, 2);
+  assertEquals(parsed!.timestamp, "2026-12-01T12:00:00.000Z");
+});
+
+Deno.test("a malformed payload is refused whole", () => {
+  const malformed: unknown[] = [
+    null,
+    "alert",
+    {},
+    { accounts: [] },
+    { accounts: "two" },
+    { accounts: [account({ accountId: "" })] },
+    { accounts: [account({ accountId: 7 })] },
+    { accounts: [account({ platform: null })] },
+    { accounts: [account({ userId: "  " })] },
+    { accounts: [account(), "not-an-object"] },
+  ];
+  for (const raw of malformed) {
+    assertEquals(parseProtectedGrantAlert(raw), null, JSON.stringify(raw));
+  }
+});
+
+Deno.test("optional fields survive validation", () => {
+  const parsed = parseProtectedGrantAlert({
+    accounts: [account({ username: null, userEmail: null, grantExpiresAt: null })],
+  });
+  assertEquals(parsed !== null, true);
+  assertEquals(parsed!.accounts[0].username, null);
+  assertEquals(parsed!.accounts[0].userEmail, null);
+  assertEquals(parsed!.accounts[0].grantExpiresAt, null);
+});
+
+Deno.test("the email escapes every cell, including the platform label", () => {
+  const alert = parseProtectedGrantAlert({
+    accounts: [
+      account({
+        platform: "<script>alert(1)</script>",
+        username: "ignored</td><script>",
+        userEmail: "owner@example.invalid<script>",
+      }),
+    ],
+  })!;
+  const html = generateProtectedGrantEmail(alert);
+  assertEquals(html.includes("<script>"), false);
+  assertEquals(html.includes("&lt;script&gt;"), true);
+  // The count in the prose comes from the validated accounts.
+  assertEquals(html.includes("1 protected account(s)"), true);
+});
+
+Deno.test("an unparseable grant expiry is shown as given, not as a crash", () => {
+  const alert = parseProtectedGrantAlert({
+    accounts: [account({ grantExpiresAt: "not-a-date" })],
+  })!;
+  const html = generateProtectedGrantEmail(alert);
+  assertEquals(html.includes("not-a-date"), true);
+});
+
+Deno.test("an unrecognised platform is shown verbatim and escaped", () => {
+  const alert = parseProtectedGrantAlert({
+    accounts: [account({ platform: "beeper" })],
+  })!;
+  const html = generateProtectedGrantEmail(alert);
+  assertEquals(html.includes(">beeper<"), true);
+});
+
+Deno.test("an inherited object key as platform never crashes the render", () => {
+  // `constructor` resolves to an inherited property of the display-name
+  // object: the own-property check must show the raw platform instead.
+  const alert = parseProtectedGrantAlert({
+    accounts: [account({ platform: "constructor" })],
+  })!;
+  const html = generateProtectedGrantEmail(alert);
+  assertEquals(html.includes(">constructor<"), true);
+});
+
+Deno.test("an alert with a known expiry shows its timestamp", () => {
+  const alert = parseProtectedGrantAlert({
+    accounts: [account()],
+  })!;
+  const html = generateProtectedGrantEmail(alert);
+  assertEquals(html.includes("2027-01-01T00:00:00.000Z"), true);
+});
+
+Deno.test("parseHealthAlert accepts the well-formed numbers", () => {
+  const parsed = parseHealthAlert({
+    healthPercentage: 42,
+    threshold: 70,
+    totalAccounts: 12,
+    healthyCount: 5,
+    expiredCount: 6,
+    needsReauthCount: 1,
+    protectedStaleCount: 2,
+    protectedUnreconciledCount: 3,
+    grantExpiringCount: 4,
+    timestamp: "2026-12-01T12:00:00.000Z",
+  });
+  assertEquals(parsed !== null, true);
+  assertEquals(parsed!.healthPercentage, 42);
+  assertEquals(parsed!.grantExpiringCount, 4);
+});
+
+Deno.test("parseHealthAlert refuses non-numeric or negative fields", () => {
+  const base = {
+    healthPercentage: 42,
+    threshold: 70,
+    totalAccounts: 12,
+    healthyCount: 5,
+    expiredCount: 6,
+    needsReauthCount: 1,
+    timestamp: "2026-12-01T12:00:00.000Z",
+  };
+  for (const override of [
+    { healthPercentage: "42" },
+    { threshold: -1 },
+    { totalAccounts: 12.5 },
+    { healthyCount: null },
+    { expiredCount: true },
+    { needsReauthCount: Number.MAX_SAFE_INTEGER + 1 },
+    { protectedStaleCount: "2" },
+    { protectedUnreconciledCount: -3 },
+    { grantExpiringCount: null },
+  ]) {
+    assertEquals(parseHealthAlert({ ...base, ...override }), null, JSON.stringify(override));
+  }
+  assertEquals(parseHealthAlert(null), null);
+  assertEquals(parseHealthAlert("alert"), null);
+});
+
+Deno.test("escapeHtml covers the markup-significant characters", () => {
+  assertEquals(escapeHtml(`<a href="x">&'`), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
+});
