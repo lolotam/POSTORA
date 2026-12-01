@@ -278,6 +278,12 @@ interface PlatformMetadata {
   instagram_first_comment?: string;
   instagram_audio_name?: string;
   instagram_share_to_feed?: boolean;
+  /** The public URL of the Reel's cover image. The Reel container only.
+   * Mirrors the shared contract in _shared/platforms/types.ts; deriving it from
+   * that module by type would pull its runtime graph (supabase-js) into this
+   * API's checked dependency tree, so the shape is kept here and must be kept
+   * in step with the shared declaration. */
+  instagram_cover_url?: string | null;
 
   // Facebook
   facebook_page_id?: string;

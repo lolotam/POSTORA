@@ -680,6 +680,14 @@ Deno.test("a resumed container is finished with fresh credentials and an unanswe
   let statusCalls = 0;
   let bodyAborted = false;
 
+  // The publisher reads the configured media origins through the service-role
+  // client. These steps publish without a cover, so the client is never asked.
+  const serviceClient = {
+    from: () => ({
+      select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
+    }),
+  } as never;
+
   globalThis.fetch = async (input, init) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
@@ -783,7 +791,7 @@ Deno.test("a resumed container is finished with fresh credentials and an unanswe
         startedAtMs: Date.now(),
       };
 
-      const failure = await postToInstagram(account, post, mediaUrls, mediaFiles, timing, undefined, undefined, undefined, observeFor())
+      const failure = await postToInstagram(account, post, mediaUrls, mediaFiles, serviceClient, timing, undefined, undefined, undefined, observeFor())
         .then(() => null, (error: unknown) => error);
 
       assert(failure instanceof Error, "The refused publish fails the resumed run");
@@ -802,7 +810,7 @@ Deno.test("a resumed container is finished with fresh credentials and an unanswe
       statusAnswer = "refused";
       const timing: PublishTiming = { resume: null, deadlineMs: Number.POSITIVE_INFINITY, startedAtMs: Date.now() };
 
-      const failure = await postToInstagram(account, post, mediaUrls, mediaFiles, timing, undefined, undefined, undefined, observeFor())
+      const failure = await postToInstagram(account, post, mediaUrls, mediaFiles, serviceClient, timing, undefined, undefined, undefined, observeFor())
         .then(() => null, (error: unknown) => error);
 
       assert(failure instanceof ContainerStillProcessing, "An unanswered publish stays uncertain");
@@ -820,7 +828,7 @@ Deno.test("a resumed container is finished with fresh credentials and an unanswe
       statusAnswer = "stalled";
       const timing: PublishTiming = { resume: null, deadlineMs: Number.POSITIVE_INFINITY, startedAtMs: Date.now() };
 
-      const failure = await postToInstagram(account, post, mediaUrls, mediaFiles, timing, undefined, undefined, undefined, observeFor())
+      const failure = await postToInstagram(account, post, mediaUrls, mediaFiles, serviceClient, timing, undefined, undefined, undefined, observeFor())
         .then(() => null, (error: unknown) => error);
 
       assert(failure instanceof ContainerStillProcessing);

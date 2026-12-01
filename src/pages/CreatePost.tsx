@@ -16,6 +16,13 @@ import { useUnsplashAttribution } from "@/hooks/useUnsplashAttribution";
 import { supabase } from "@/integrations/supabase/client";
 import { TIKTOK_PHOTO_WARNING } from "@/lib/platformConstants";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
+import {
+  canonicalIntentJson,
+  fingerprintYoutubeSettings,
+  normalizeStoredFingerprintCaptionSummary,
+} from "@/features/publishing/domain/submissionFingerprint";
+import * as mediaIntake from "@/features/publishing/domain/mediaIntake";
+import { allowsReelCover, publishesAsInstagramReel, type CoverUploadCoordinator } from "@/features/instagram-reel-cover";
 import { TikTokSettingsState } from "@/components/post/settings/TikTokSettings";
 import { YouTubeSettingsState } from "@/components/post/settings/YouTubeSettings";
 import { missingYoutubeDeclarations, youtubeDeclarationProofOf } from "@/lib/youtubePublishSafety";
@@ -57,80 +64,6 @@ interface CreatePostComposerProps {
 /** Submit ids this tab has already seen accepted; no second enqueue per intent. */
 const acceptedSubmitIds = new Set<string>();
 
-/** Stable JSON for an immutable intent: object keys sorted, array order kept. */
-function canonicalIntentJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalIntentJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalIntentJson(item)}`);
-    return `{${entries.join(",")}}`;
-  }
-  return JSON.stringify(value ?? null);
-}
-
-/** Deterministic non-reversible UTF-8 content digest so submit_fingerprint never stores raw subtitle cues. */
-function captionContentDigest(content: string): { content_digest: string; byte_length: number } {
-  const bytes = new TextEncoder().encode(content);
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < bytes.length; i += 1) {
-    h1 ^= bytes[i];
-    h1 = Math.imul(h1, 0x01000193) >>> 0;
-    h2 ^= bytes[i] ^ (i & 0xff);
-    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
-  }
-  const hex1 = h1.toString(16).padStart(8, "0");
-  const hex2 = h2.toString(16).padStart(8, "0");
-  return {
-    content_digest: `fnv1a64:${hex1}${hex2}:${bytes.byteLength}`,
-    byte_length: bytes.byteLength,
-  };
-}
-
-function fingerprintYoutubeSettings(youtubeSettings: Record<string, unknown>): Record<string, unknown> {
-  const rawCaption = youtubeSettings.youtube_caption;
-  if (!rawCaption || typeof rawCaption !== "object" || Array.isArray(rawCaption)) {
-    return youtubeSettings;
-  }
-  const record = rawCaption as Record<string, unknown>;
-  if (typeof record.content !== "string") {
-    return youtubeSettings;
-  }
-  const { content, ...restCaption } = record;
-  return {
-    ...youtubeSettings,
-    youtube_caption: {
-      ...restCaption,
-      ...captionContentDigest(content),
-    },
-  };
-}
-
-function normalizeStoredFingerprintCaptionSummary(storedFingerprint: unknown): string | null {
-  if (typeof storedFingerprint !== "string") return null;
-  try {
-    const parsed = JSON.parse(storedFingerprint) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const yt = parsed.youtube as Record<string, unknown> | undefined;
-    if (!yt || typeof yt !== "object" || Array.isArray(yt)) return null;
-    const rawCaption = yt.youtube_caption as Record<string, unknown> | undefined;
-    if (!rawCaption || typeof rawCaption !== "object" || Array.isArray(rawCaption)) return null;
-    return canonicalIntentJson({
-      ...parsed,
-      youtube: {
-        ...yt,
-        youtube_caption: {
-          language: typeof rawCaption.language === "string" ? rawCaption.language : "",
-          name: typeof rawCaption.name === "string" ? rawCaption.name : "",
-          format: rawCaption.format === "srt" || rawCaption.format === "vtt" ? rawCaption.format : "vtt",
-        },
-      },
-    });
-  } catch {
-    return null;
-  }
-}
 
 export default function CreatePost() {
   const location = useLocation();
@@ -264,8 +197,33 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     retryEditPost,
   } = postForm;
 
+  // The media the worker will publish, in order: the local files first, then the
+  // URL media. The first item decides whether the post is a Reel.
+  const [urlMediaType, setUrlMediaType] = useState<"images" | "video">("images");
+  const [imageUrls, setImageUrls] = useState("");
+  const [videoUrl, setVideoUrl] = useState("");
+  const effectiveMediaKinds = useMemo<string[]>(() => mediaIntake.effectiveMediaKinds({
+    fileTypes: files.map((file) => file.fileType),
+    uploadMethod,
+    urlMedia: { urlMediaType, imageUrls, videoUrl },
+  }), [files, uploadMethod, urlMediaType, videoUrl, imageUrls]);
+
+  // The worker publishes a Reel only when the first media file is a video, and a
+  // cover is the picture of a single video.
+  const publishesAsReel = publishesAsInstagramReel(effectiveMediaKinds);
+  const canHaveCover = allowsReelCover(effectiveMediaKinds);
+
   // Platform settings hook
-  const platformSettings = usePlatformSettings(user?.id, selectedAccountIds, selectedPlatforms);
+  // The worker decides by the first media file whether the post is an Instagram
+  // Reel, so the settings ask the same question about the same media.
+  const platformSettings = usePlatformSettings(
+    user?.id,
+    selectedAccountIds,
+    selectedPlatforms,
+    canHaveCover,
+  );
+  // A stable setter, so the effects that restore the cover do not re-run.
+  const setInstagramCoverUrl = platformSettings.setInstagramCoverUrl;
 
   // Music copyright hook
   const { checkMusicCopyright, isChecking: isCheckingMusic, result: musicCopyrightResult } = useMusicCopyright();
@@ -315,6 +273,26 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   // UI state
   const [currentStep, setCurrentStep] = useState<PostStep>(1);
   const submittingRef = useRef(false);
+  // A cover that is still uploading is not part of the post yet: the
+  // submission waits for it rather than publishing without it. The composer
+  // owns the upload, so a cover that finishes after the field was replaced can
+  // no longer overwrite a newer one.
+  const [coverUploading, setCoverUploading] = useState(false);
+  const coverOperationRef = useRef(0);
+  const coverUploadCoordinator = useMemo<CoverUploadCoordinator>(() => ({
+    start: () => {
+      coverOperationRef.current += 1;
+      setCoverUploading(true);
+      return coverOperationRef.current;
+    },
+    end: (operation: number) => {
+      // A newer upload owns the cover now: this one may not commit it, and the
+      // pending flag is not its to clear.
+      if (operation !== coverOperationRef.current) return false;
+      setCoverUploading(false);
+      return true;
+    },
+  }), []);
 
   // A deliberate submission owns one stable id. A lost acknowledgement or a
   // reload reuses it, so the posts primary key rejects the second insert
@@ -326,7 +304,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   // reloads blank and its changed fingerprint is rejected as a new intent.
   const intentSnapshotKey = `youtube-stage3-intent:${user?.id ?? "anonymous"}:${editPostId ?? "new"}`;
   const [restoredIntent] = useState<{
-    youtubeSettings?: Partial<YouTubeSettingsState>;
+    youtubeSettings?: Partial<YouTubeSettingsState> & { instagram_cover_url?: unknown };
     scheduleRequested?: boolean;
     intake?: {
       uploadMethod?: "local" | "url" | "text";
@@ -356,9 +334,6 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     sessionStorage.removeItem(intentSnapshotKey);
   };
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [urlMediaType, setUrlMediaType] = useState<"images" | "video">("images");
-  const [imageUrls, setImageUrls] = useState("");
-  const [videoUrl, setVideoUrl] = useState("");
   const [platformSettingsOpen, setPlatformSettingsOpen] = useState(true);
   const [schedulingOpen, setSchedulingOpen] = useState(true);
 
@@ -740,6 +715,10 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     youtubeChangeRef.current(youtubeResetRef.current());
     if (restoredIntent.youtubeSettings) {
       youtubeChangeRef.current(youtubeSettingsFromMetadata(restoredIntent.youtubeSettings));
+      // The cover is part of the submission: it is restored before the retry
+      // fingerprint is computed, or the retry would look like a changed intent.
+      const cover = restoredIntent.youtubeSettings.instagram_cover_url;
+      setInstagramCoverUrl(typeof cover === "string" ? cover : "");
     }
     if (typeof restoredIntent.scheduleRequested === "boolean") {
       youtubeChangeRef.current({ scheduleRequested: restoredIntent.scheduleRequested });
@@ -750,7 +729,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       setImageUrls(restoredIntent.intake.imageUrls ?? "");
       setVideoUrl(restoredIntent.intake.videoUrl ?? "");
     }
-  }, [restoredIntent]);
+  }, [restoredIntent, setInstagramCoverUrl]);
 
   // Switching scheduled posts on one mounted route resets ALL YouTube controls
   // and declarations first. A legacy post with no proof cannot inherit the
@@ -762,11 +741,26 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     hydratedEditMetadataRef.current = editMetadata;
     youtubeChangeRef.current(youtubeResetRef.current());
     youtubeChangeRef.current(youtubeSettingsFromMetadata(editMetadata));
-  }, [editMetadata]);
+    // The cover belongs to the post that carries it: switching posts must not
+    // leave the previous post's cover on this one.
+    setInstagramCoverUrl(
+      typeof editMetadata.instagram_cover_url === "string" ? editMetadata.instagram_cover_url : "",
+    );
+  }, [editMetadata, setInstagramCoverUrl]);
 
   // Validate and post
   const handlePost = async () => {
     if (submittingRef.current) return;
+    // A cover upload in flight would be lost by a submission that reads the
+    // metadata now: the post would publish without the picture the creator
+    // just chose.
+    if (coverUploading) {
+      showErrorToast(
+        t("toast.coverUploadPendingTitle", "The cover image is still uploading"),
+        t("toast.coverUploadPendingDesc", "Wait for the cover image to finish uploading, then publish."),
+      );
+      return;
+    }
     submittingRef.current = true;
     setIsPosting(true);
 
@@ -808,14 +802,14 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       const submitFingerprint = buildIntentEnvelope(fingerprintYoutubeSettings(youtubeSettings));
       const settledCaptionSummaryFingerprint =
         platformSettings.youtubeCaption?.alreadySubmitted
-          ? buildIntentEnvelope({
-              ...youtubeSettings,
-              youtube_caption: {
-                language: platformSettings.youtubeCaption.language.trim(),
-                name: platformSettings.youtubeCaption.name.trim(),
-                format: platformSettings.youtubeCaption.format,
-              },
-            })
+          ? buildIntentEnvelope(fingerprintYoutubeSettings({
+            ...youtubeSettings,
+            youtube_caption: {
+              language: platformSettings.youtubeCaption.language.trim(),
+              name: platformSettings.youtubeCaption.name.trim(),
+              format: platformSettings.youtubeCaption.format,
+            },
+          }))
           : null;
 
       type RecoveredPost = {
@@ -981,12 +975,17 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
         mediaFileIds = files.map((file) => file.storagePath!);
 
         if (uploadMethod === "url") {
-          if (urlMediaType === "images" && imageUrls.trim()) {
-            const urls = imageUrls.split("\n").map((url) => url.trim()).filter(Boolean);
-            const uploaded = await Promise.all(urls.map((url) => uploadUrlToStorage(url, "image")));
+          // The same parser the Reel eligibility uses, so the media the post
+          // carries and the media the cover was offered for are the same.
+          const entries = mediaIntake.urlMediaEntries({ urlMediaType, imageUrls, videoUrl });
+          const imageEntries = entries.filter((entry) => entry.kind === "image");
+          const videoEntries = entries.filter((entry) => entry.kind === "video");
+          if (imageEntries.length > 0) {
+            const uploaded = await Promise.all(imageEntries.map((entry) => uploadUrlToStorage(entry.url, "image")));
             mediaFileIds = [...mediaFileIds, ...uploaded.map((upload) => upload.id)];
-          } else if (urlMediaType === "video" && videoUrl.trim()) {
-            const uploaded = await uploadUrlToStorage(videoUrl.trim(), "video");
+          }
+          if (videoEntries.length > 0) {
+            const uploaded = await uploadUrlToStorage(videoEntries[0].url, "video");
             mediaFileIds = [...mediaFileIds, uploaded.id];
           }
         }
@@ -1373,6 +1372,9 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
                   onOpenChange={setPlatformSettingsOpen}
                   uploadMethod={uploadMethod}
                   files={files}
+                  publishesAsReel={publishesAsReel}
+                  canHaveCover={canHaveCover}
+                  coverUploadCoordinator={coverUploadCoordinator}
                   caption={caption}
                   setCaption={setCaption}
                   hasVideo={hasVideo}

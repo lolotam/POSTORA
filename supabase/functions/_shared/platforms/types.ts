@@ -99,6 +99,8 @@ export interface PlatformMetadata {
   instagram_collaborator?: string | null;
   instagram_share_to_feed?: boolean;
   instagram_cover_thumbnail_offset?: number | null;
+  /** The public URL of the Reel's cover image. The Reel container only. */
+  instagram_cover_url?: string | null;
   instagram_audio_name?: string | null;
   instagram_alt_text?: string | null;
   instagram_location_id?: string | null;

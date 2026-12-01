@@ -436,4 +436,54 @@ describe("CreatePost YouTube customized lost-ACK reload", () => {
     expect("youtube_caption" in (fixture.stored!.metadata as Record<string, unknown>)).toBe(false);
     view.unmount();
   });
+
+  it("accepts the retry of a settled caption when Instagram carries no cover", async () => {
+    // Instagram is not part of this post at all, so its metadata always carries
+    // `instagram_cover_url: null`. The stored fingerprint omits that null; the
+    // settled-caption comparison must omit it the same way, or an unchanged
+    // retry is refused as a changed draft.
+    const user = userEvent.setup();
+    const first = render(<CreatePost />, { wrapper: wrapper() });
+    await user.type(screen.getByLabelText("Caption"), "YouTube settled caption");
+    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
+    await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await customize(user);
+    await user.click(screen.getByRole("button", { name: "Set caption track" }));
+    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(fixture.stored).toBeTruthy());
+    expect((fixture.stored!.metadata as Record<string, unknown>).instagram_cover_url).toBeNull();
+    first.unmount();
+
+    // Settlement scrubs the caption's content from the stored row and from the
+    // source intent; the fingerprint keeps its digest.
+    const metadata = fixture.stored!.metadata as Record<string, unknown>;
+    const caption = metadata.youtube_caption as Record<string, unknown>;
+    delete caption.content;
+    const intent = JSON.parse(sessionStorage.getItem("youtube-stage3-intent:owner:new")!) as {
+      youtubeSettings: Record<string, unknown>;
+    };
+    delete (intent.youtubeSettings.youtube_caption as Record<string, unknown>).content;
+    sessionStorage.setItem("youtube-stage3-intent:owner:new", JSON.stringify(intent));
+
+    sessionStorage.removeItem("postora_post_draft");
+
+    const second = render(<CreatePost />, { wrapper: wrapper() });
+    await user.type(screen.getByLabelText("Caption"), "YouTube settled caption");
+    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
+    await user.click(screen.getByRole("button", { name: "Choose account" }));
+    // The scrubbed caption rehydrates as an already-submitted one.
+    await waitFor(() =>
+      expect(screen.getByTestId("youtube-values")).toHaveTextContent(
+        '"captionTrack":{"language":"en","name":"English","format":"vtt","alreadySubmitted":true}',
+      ),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(fixture.toasts.join(" ")).toMatch(/Already submitted/i));
+    expect(fixture.toasts.join(" ")).not.toMatch(/Submission changed/i);
+    expect(fixture.enqueue).not.toHaveBeenCalled();
+    second.unmount();
+  });
 });
