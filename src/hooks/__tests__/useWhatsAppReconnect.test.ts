@@ -12,6 +12,14 @@ vi.mock("@/integrations/supabase/client", () => ({
 }));
 vi.mock("@/hooks/use-toast", () => ({ toast: toastSpy }));
 
+// The hook reads its refusal copy through the translator, so the mock hands out the
+// English default the call site ships.
+const translate = vi.hoisted(() => (key: string, fallback?: string) => fallback ?? key);
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: translate }),
+  initReactI18next: { type: "3rdParty", init: () => {} },
+}));
+
 function wrapper({ children }: { children: ReactNode }) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   return createElement(QueryClientProvider, { client }, children);

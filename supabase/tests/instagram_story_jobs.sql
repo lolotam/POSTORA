@@ -1,4 +1,4 @@
-\set ON_ERROR_STOP on
+﻿\set ON_ERROR_STOP on
 BEGIN;
 DO $$
 DECLARE
@@ -162,5 +162,83 @@ BEGIN
   ASSERT (SELECT error_message FROM public.platform_posts WHERE id=r) IS NOT DISTINCT FROM 'story_worker_exhausted', 'uncertain exhaustion retains verification guidance';
   ASSERT public.retry_instagram_story(p,r,u) IS FALSE, 'uncertain exhaustion never retries';
 END $$;
+
+-- The Story job's generation fence. A job prepared before the capability row
+-- existed captured no generation, and a refresh that moves the live
+-- generation makes a captured job stale. Neither is recoverable by the job
+-- itself: an explicit retry adopts the current generation.
+DO $story_generation_fences$
+DECLARE
+  u uuid := 'e3910000-0000-4000-8000-000000000001';
+  m uuid := 'e3910000-0000-4000-8000-000000000005';
+  a_late uuid := 'e3910000-0000-4000-8000-000000000020';
+  a_refresh uuid := 'e3910000-0000-4000-8000-000000000021';
+  p uuid; j uuid; r uuid; token uuid := gen_random_uuid(); story_generation integer;
+BEGIN
+  -- Two more scenarios need two more posts.
+  INSERT INTO public.user_quotas(user_id,max_posts_per_day) VALUES(u,8)
+    ON CONFLICT (user_id) DO UPDATE SET max_posts_per_day=EXCLUDED.max_posts_per_day;
+
+  -- A job prepared before the capability row existed.
+  INSERT INTO public.social_accounts(id,user_id,platform,platform_user_id,platform_username,access_token,is_active)
+    VALUES(a_late,u,'instagram','391020','story_late_row','synthetic-unused',true);
+  p := 'e3910000-0000-4000-8000-000000000022';
+  INSERT INTO public.posts(id,user_id,caption,platforms,media_file_ids,status,metadata)
+    VALUES(p,u,'Story before the capability row',ARRAY['instagram'],ARRAY[m],'processing',
+      jsonb_build_object('instagram_post_type',jsonb_build_array('reel','story'),'selected_account_ids',jsonb_build_array(a_late)));
+  ASSERT public.prepare_instagram_story(p,a_late,u) IS TRUE;
+  ASSERT (SELECT credential_generation IS NULL FROM public.instagram_story_jobs WHERE post_id=p),
+    'a job prepared before the row existed captured no generation';
+  -- The row appears after the job was prepared.
+  INSERT INTO public.instagram_account_capabilities(social_account_id,user_id,login_kind,permission_read_state,granted_scopes,scopes_read_at,credential_generation)
+    VALUES(a_late,u,'direct','ok',ARRAY['instagram_business_content_publish'],now(),1);
+  INSERT INTO public.platform_posts(post_id,social_account_id,platform,status,platform_post_id,response_data)
+    VALUES(p,a_late,'instagram','success','391020',jsonb_build_object('ig_post_subtype','reel'));
+  SELECT background_job_id,result_id INTO j,r FROM public.instagram_story_jobs WHERE post_id=p;
+  SELECT generation INTO STRICT story_generation FROM public.instagram_story_jobs WHERE post_id=p;
+  UPDATE public.background_jobs SET status='running',claim_token=token,claimed_at=clock_timestamp(),attempts=1 WHERE id=j;
+  ASSERT public.checkpoint_instagram_story(j,token,story_generation,'creating') IS FALSE,
+    'a job prepared before the row existed stays refused after the row appears';
+  UPDATE public.background_jobs SET status='failed' WHERE id=j;
+  ASSERT public.retry_instagram_story(p,r,u) IS TRUE,
+    'the row that appeared makes an explicit retry possible';
+  ASSERT (SELECT credential_generation=1 FROM public.instagram_story_jobs WHERE post_id=p),
+    'the retry adopts the generation of the row that appeared';
+  SELECT background_job_id,generation INTO j,story_generation FROM public.instagram_story_jobs WHERE post_id=p;
+  UPDATE public.background_jobs SET status='running',claim_token=token,claimed_at=clock_timestamp(),attempts=1 WHERE id=j;
+  ASSERT public.checkpoint_instagram_story(j,token,story_generation,'creating') IS TRUE,
+    'the retried job passes its checkpoint on the adopted generation';
+
+  -- A job whose captured generation is behind the live one: a refresh moved
+  -- the live generation between the prepare and the checkpoint.
+  INSERT INTO public.social_accounts(id,user_id,platform,platform_user_id,platform_username,access_token,is_active)
+    VALUES(a_refresh,u,'instagram','391021','story_refreshed','synthetic-unused',true);
+  INSERT INTO public.instagram_account_capabilities(social_account_id,user_id,login_kind,permission_read_state,granted_scopes,scopes_read_at,credential_generation)
+    VALUES(a_refresh,u,'direct','ok',ARRAY['instagram_business_content_publish'],now(),1);
+  p := 'e3910000-0000-4000-8000-000000000023';
+  INSERT INTO public.posts(id,user_id,caption,platforms,media_file_ids,status,metadata)
+    VALUES(p,u,'Story across a refresh',ARRAY['instagram'],ARRAY[m],'processing',
+      jsonb_build_object('instagram_post_type',jsonb_build_array('reel','story'),'selected_account_ids',jsonb_build_array(a_refresh)));
+  ASSERT public.prepare_instagram_story(p,a_refresh,u) IS TRUE;
+  INSERT INTO public.platform_posts(post_id,social_account_id,platform,status,platform_post_id,response_data)
+    VALUES(p,a_refresh,'instagram','success','391021',jsonb_build_object('ig_post_subtype','reel'));
+  SELECT background_job_id,result_id INTO j,r FROM public.instagram_story_jobs WHERE post_id=p;
+  SELECT generation INTO STRICT story_generation FROM public.instagram_story_jobs WHERE post_id=p;
+  ASSERT (SELECT credential_generation=1 FROM public.instagram_story_jobs WHERE post_id=p),
+    'the job captured the live generation';
+  PERFORM public.bump_instagram_credential_generation(a_refresh,u,'credential_refreshed',1);
+  UPDATE public.background_jobs SET status='running',claim_token=token,claimed_at=clock_timestamp(),attempts=1 WHERE id=j;
+  ASSERT public.checkpoint_instagram_story(j,token,story_generation,'creating') IS FALSE,
+    'a job whose captured generation is behind the live one fails its checkpoint';
+  UPDATE public.background_jobs SET status='failed' WHERE id=j;
+  ASSERT public.retry_instagram_story(p,r,u) IS TRUE,
+    'an explicit retry is the only way past a moved generation';
+  ASSERT (SELECT credential_generation=2 FROM public.instagram_story_jobs WHERE post_id=p),
+    'the retry adopts the generation the refresh advanced';
+  SELECT background_job_id,generation INTO j,story_generation FROM public.instagram_story_jobs WHERE post_id=p;
+  UPDATE public.background_jobs SET status='running',claim_token=token,claimed_at=clock_timestamp(),attempts=1 WHERE id=j;
+  ASSERT public.checkpoint_instagram_story(j,token,story_generation,'creating') IS TRUE,
+    'the retried job passes its checkpoint on the refreshed generation';
+END $story_generation_fences$;
 ROLLBACK;
 \echo '=== instagram_story_jobs: ALL CHECKS PASSED ==='

@@ -1,14 +1,17 @@
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { supabase } from "@/integrations/supabase/client";
 import {
+  DELETE_ACCOUNT_BUSY,
   DELETE_BLOCKED_BY_RECORDS,
   DELETE_FAILED,
+  DELETE_INSTANCE_REMOVAL_FAILED,
   DELETE_NOT_DELETED,
   DELETE_REQUIRES_ADMIN,
   DELETE_REQUIRES_CONNECTOR,
   DELETE_REMOTE_LOGOUT_UNCONFIRMED,
   WhatsAppDeleteError,
   requestWhatsAppAccountDelete,
+  whatsappBrowserDeleteFailure,
 } from "@/lib/whatsappAccountDelete";
 
 vi.mock("@/integrations/supabase/client", () => ({
@@ -69,6 +72,8 @@ describe("requestWhatsAppAccountDelete", () => {
     [404, "not_deleted", DELETE_NOT_DELETED],
     [404, "not_found", DELETE_NOT_DELETED],
     [409, "remote_logout_unconfirmed", DELETE_REMOTE_LOGOUT_UNCONFIRMED],
+    [409, "account_operation_in_progress", DELETE_ACCOUNT_BUSY],
+    [409, "instance_removal_failed", DELETE_INSTANCE_REMOVAL_FAILED],
   ])("maps the %i answer with code %s to %s", async (status, serverCode, expected) => {
     invoke.mockResolvedValue(refusal(status, { error: "refused", code: serverCode }));
 
@@ -100,5 +105,28 @@ describe("requestWhatsAppAccountDelete", () => {
     invoke.mockResolvedValue({ data: {}, error: null });
 
     expect((await failureOf(requestWhatsAppAccountDelete("acc-1"))).code).toBe(DELETE_NOT_DELETED);
+  });
+});
+
+describe("whatsappBrowserDeleteFailure", () => {
+  it("reads the claim refusal from the code, never from the status", () => {
+    // PostgREST reports SQLSTATE 55P03 as a 500, so the status says nothing about the
+    // row being claimed and the code is the only thing left to read.
+    expect(
+      whatsappBrowserDeleteFailure({
+        code: "55P03",
+        message: "canceling statement due to lock timeout",
+      }),
+    ).toBe(DELETE_ACCOUNT_BUSY);
+  });
+
+  it.each([
+    ["a plain 500", { code: "PGRST116", message: "not found" }],
+    ["an error with no code", { message: "boom" }],
+    ["another SQLSTATE", { code: "23503" }],
+    ["a code with trailing space", { code: "55P03 " }],
+    ["no error at all", null],
+  ])("does not read %s as a claim refusal", (_label, error) => {
+    expect(whatsappBrowserDeleteFailure(error)).toBeNull();
   });
 });

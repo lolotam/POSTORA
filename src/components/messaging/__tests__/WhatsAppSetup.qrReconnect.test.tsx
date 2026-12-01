@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { WhatsAppSetup } from "../WhatsAppSetup";
@@ -72,7 +72,9 @@ vi.mock("@/hooks/useWhatsAppConnect", () => ({
 const deleteMutate = vi.hoisted(() => vi.fn());
 const deleteState = vi.hoisted(() => ({ isPending: false, variables: undefined as string | undefined }));
 vi.mock("@/hooks/useDeleteDisconnectedWhatsApp", () => ({
+  DELETE_ACCOUNT_BUSY: "account_busy",
   DELETE_BLOCKED_BY_RECORDS: "blocked_by_records",
+  DELETE_INSTANCE_REMOVAL_FAILED: "instance_removal_failed",
   DELETE_REQUIRES_ADMIN: "requires_admin",
   DELETE_REQUIRES_CONNECTOR: "requires_connector",
   DELETE_REMOTE_LOGOUT_UNCONFIRMED: "remote_logout_unconfirmed",
@@ -143,6 +145,14 @@ vi.mock("../WhatsAppQrScanner", async () => {
 });
 
 let currentQueryClient: QueryClient;
+
+/**
+ * A refused delete. The page reads the stable code off the error, not its message, so
+ * the mock carries the code the way a WhatsAppDeleteError does.
+ */
+function refusal(code: string) {
+  return Object.assign(new Error(code), { code });
+}
 
 function renderSetup() {
   currentQueryClient = new QueryClient({
@@ -299,6 +309,33 @@ describe("WhatsAppSetup QR reconnect", () => {
     expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
   });
 
+  it("tells the owner the number is busy when another operation holds it", async () => {
+    // The bridge answers the refusal with the code as its message, so the page reads the
+    // code out of the refused call and says what to do instead of the raw string.
+    invoke.mockResolvedValue({
+      data: null,
+      error: Object.assign(new Error("Edge Function returned a non-2xx status code"), {
+        context: new Response(JSON.stringify({ error: "account_operation_in_progress" }), { status: 409 }),
+      }),
+    });
+
+    renderSetup();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+
+    await waitFor(() => {
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Couldn't start the reconnect",
+          description: "This number is busy with another action right now. Wait a minute and try again.",
+          variant: "destructive",
+        }),
+      );
+    });
+
+    expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+  });
+
   it("NEW: after scanner calls onComplete, the query key ['whatsapp-reconnectable-qr'] is invalidated", async () => {
     invoke.mockResolvedValue({
       data: { success: true, social_account_id: "qr-acc-1", qr: "qr-code", state: "connecting" },
@@ -442,6 +479,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     ["a Direct QR row", "Direct QR Support", "qr-acc-1"],
     ["a Meta row", "Meta Support", "meta-acc-1"],
   ])("asks before deleting %s and deletes it only after the owner confirms", (_label, name, accountId) => {
+    deleteMutate.mockImplementation((_id: string, options?: { onSuccess?: () => void }) => options?.onSuccess?.());
     renderSetup();
 
     const row = screen.getByText(name).closest("[data-testid='reconnectable-account']") as HTMLElement;
@@ -455,6 +493,63 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
 
     expect(deleteMutate).toHaveBeenCalledTimes(1);
     expect(deleteMutate.mock.calls[0][0]).toBe(accountId);
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  });
+
+  it("keeps the delete confirmation open when the number is busy, so the owner can retry from it", () => {
+    // Another change to this number is still running. The number is still there, and the
+    // same delete works a minute later, so the confirmation stays open.
+    deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
+      options?.onError?.(refusal("account_busy")));
+    renderSetup();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+
+    expect(toastSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        description: "This number is busy with another action right now. Wait a minute and try again.",
+      }),
+    );
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+
+    // The owner can try again from the same dialog.
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+    expect(deleteMutate).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not close another number's confirmation when a pending delete settles", () => {
+    // The owner cancels the first confirmation while the delete is running and opens
+    // the confirmation for the other number. The first request must not close the
+    // confirmation that is on screen now.
+    let settle: ((error: Error) => void) | undefined;
+    deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) => {
+      settle = (error) => options?.onError?.(error);
+    });
+    renderSetup();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[1]);
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+
+    act(() => settle?.(refusal("requires_connector")));
+
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+  });
+
+  it("closes the delete confirmation when the refusal is not one the owner can retry", () => {
+    // Only the person who connected the number can delete it: there is nothing to try
+    // again from here, so the toast is the answer and the dialog goes away.
+    deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
+      options?.onError?.(refusal("requires_connector")));
+    renderSetup();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
   });
 
@@ -519,7 +614,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
 
   it("tells the owner a number with retained records cannot be deleted, instead of offering a retry", () => {
     deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
-      options?.onError?.(new Error("blocked_by_records")));
+      options?.onError?.(refusal("blocked_by_records")));
     renderSetup();
 
     fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
@@ -544,7 +639,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     "tells the owner who can delete the number after a %s refusal, instead of offering a retry",
     (code, description) => {
       deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
-        options?.onError?.(new Error(code)));
+        options?.onError?.(refusal(code)));
       renderSetup();
 
       fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
@@ -563,7 +658,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     // The server kept the number because it could not confirm the phone session is
     // closed, so the owner has to end that session on the phone.
     deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
-      options?.onError?.(new Error("remote_logout_unconfirmed")));
+      options?.onError?.(refusal("remote_logout_unconfirmed")));
     renderSetup();
 
     fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
@@ -576,6 +671,36 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
       variant: "destructive",
     });
   });
+
+  it.each([
+    [
+      "account_busy",
+      "Couldn't delete the number",
+      "This number is busy with another action right now. Wait a minute and try again.",
+    ],
+    [
+      "instance_removal_failed",
+      "This number can't be deleted",
+      "This WhatsApp number's connection could not be removed. Try again in a minute.",
+    ],
+  ])(
+    "tells the owner what the %s refusal means, instead of a generic failure",
+    (code, title, description) => {
+      deleteMutate.mockImplementation((_id: string, options?: { onError?: (error: Error) => void }) =>
+        options?.onError?.(refusal(code)));
+      renderSetup();
+
+      fireEvent.click(screen.getAllByRole("button", { name: "Delete permanently" })[0]);
+      fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete permanently" }));
+
+      expect(toastSpy).toHaveBeenCalledWith({
+        platform: "whatsapp",
+        title,
+        description,
+        variant: "destructive",
+      });
+    },
+  );
 
   it("says in the success toast that a send already in progress is not canceled", () => {
     deleteMutate.mockImplementation((_id: string, options?: { onSuccess?: () => void }) => options?.onSuccess?.());
@@ -628,6 +753,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
   });
 
   it("puts focus on the always-present card title when the deleted row was the last one", async () => {
+    deleteMutate.mockImplementation((_id: string, options?: { onSuccess?: () => void }) => options?.onSuccess?.());
     mockMetaAccounts.current = [];
     const view = renderSetup();
 
@@ -650,6 +776,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
   });
 
   it("returns keyboard focus to the delete icon when the owner cancels, and to the card title after a confirmed delete", async () => {
+    deleteMutate.mockImplementation((_id: string, options?: { onSuccess?: () => void }) => options?.onSuccess?.());
     renderSetup();
 
     const deleteIcon = screen.getAllByRole("button", { name: "Delete permanently" })[0];

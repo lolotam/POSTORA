@@ -14,7 +14,9 @@ import {
 import { AccountSetupSummaryList } from "@/components/messaging/AccountSetupSummaryList";
 import { useWhatsAppSetupSummary } from "@/hooks/useWhatsAppSetupSummary";
 import {
+  DELETE_ACCOUNT_BUSY,
   DELETE_BLOCKED_BY_RECORDS,
+  DELETE_INSTANCE_REMOVAL_FAILED,
   DELETE_REQUIRES_ADMIN,
   DELETE_REQUIRES_CONNECTOR,
   DELETE_REMOTE_LOGOUT_UNCONFIRMED,
@@ -87,6 +89,22 @@ export function DeleteWhatsAppAccountDialog({
       return t(
         "deleteWhatsApp.remoteLogoutUnconfirmed",
         "This number is still linked on your phone. Remove the linked device in WhatsApp on your phone, then delete the account again.",
+      );
+    }
+    if (code === DELETE_ACCOUNT_BUSY) {
+      // Another change to this number is still running. Nothing is wrong with the
+      // account, so the dialog stays open and the same delete works a minute later.
+      return t(
+        "deleteWhatsApp.busy",
+        "This number is busy with another action right now. Wait a minute and try again.",
+      );
+    }
+    if (code === DELETE_INSTANCE_REMOVAL_FAILED) {
+      // The phone session was closed, but the provider still holds the instance, so the
+      // row stays. Removing it is the server's job; the retry is the owner's.
+      return t(
+        "deleteWhatsApp.instanceRemovalFailed",
+        "This WhatsApp number's connection could not be removed. Try again in a minute.",
       );
     }
     return t("deleteWhatsApp.failed", "The account could not be deleted. Try again.");

@@ -3,7 +3,9 @@ import { useAuth } from "@/hooks/useAuth";
 import { requestWhatsAppAccountDelete } from "@/lib/whatsappAccountDelete";
 
 export {
+  DELETE_ACCOUNT_BUSY,
   DELETE_BLOCKED_BY_RECORDS,
+  DELETE_INSTANCE_REMOVAL_FAILED,
   DELETE_REQUIRES_ADMIN,
   DELETE_REQUIRES_CONNECTOR,
   DELETE_REMOTE_LOGOUT_UNCONFIRMED,
@@ -18,7 +20,8 @@ export {
  * or above, and only removes an inactive WhatsApp row.
  *
  * A request that deleted nothing rejects: the list would otherwise report a deletion
- * that never happened. The rejection's message is one of the stable DELETE_* values.
+ * that never happened. The rejection carries one of the stable DELETE_* codes, and the
+ * app turns that code into the sentence the owner reads.
  */
 export function useDeleteDisconnectedWhatsApp() {
   const { user } = useAuth();

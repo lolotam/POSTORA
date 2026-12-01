@@ -1,4 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "./useAuth";
 import { Platform } from "@/lib/types";
@@ -6,6 +7,7 @@ import {
   DELETE_REQUIRES_ADMIN,
   WhatsAppDeleteError,
   requestWhatsAppAccountDelete,
+  whatsappBrowserDeleteError,
 } from "@/lib/whatsappAccountDelete";
 
 export interface SocialProfile {
@@ -296,6 +298,8 @@ export function useDisconnectAccountFromProfile() {
         .delete()
         .eq("id", accountId);
 
+      // A WhatsApp row never reaches this delete: the branch above sends those to
+      // whatsapp-oauth, which enforces the rule and takes the claim.
       if (error) throw error;
     },
     // A Direct QR account is disconnected before it is deleted, so a failed delete can
@@ -311,6 +315,7 @@ export function useDisconnectAccountFromProfile() {
 }
 
 export function useDeleteProfile() {
+  const { t } = useTranslation("accounts");
   const queryClient = useQueryClient();
 
   return useMutation({
@@ -320,7 +325,19 @@ export function useDeleteProfile() {
         .delete()
         .eq("id", id);
 
-      if (error) throw error;
+      // Deleting a profile cascades onto its accounts, and one of them can be locked by
+      // another change. The database refuses that cascade with 55P03. The lock is not a
+      // WhatsApp claim of its own, and it does not say which record was locked, so the
+      // message names neither.
+      if (error) {
+        throw whatsappBrowserDeleteError(
+          error,
+          t(
+            "errors.profileDeleteBusy",
+            "Deleting this profile is blocked by another change. Try again in a moment.",
+          ),
+        );
+      }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["social_profiles"] });
