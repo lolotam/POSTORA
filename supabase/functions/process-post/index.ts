@@ -5744,6 +5744,9 @@ function resumedReelTerminalFailureMessage(reason: string): string {
   return `انستجرام رفض الـ Reel بعد المعالجة (${reason}). لو المنشور فيه صورة غلاف، أعد المحاولة بدون غلاف`;
 }
 
+/** How long one container creation may take before it is given up. */
+const CREATE_REQUEST_TIMEOUT_MS = 20000;
+
 /** How long a transient create failure is left alone before the one retry. */
 const TRANSIENT_CREATE_RETRY_DELAY_MS = 1000;
 
@@ -5761,9 +5764,14 @@ const TRANSIENT_CREATE_RETRY_DELAY_MS = 1000;
  * came if it fails again. A rate limit or an auth failure is rethrown as it came
  * at once: asking again would only spend more of the limit or hit the same
  * credential. None of them drops the cover or warns about it.
+ *
+ * The transient retry only starts when the deadline leaves room for its pause and
+ * one more creation request: a retry the worker would cut off mid-request could
+ * leave a container Meta accepted that nothing ever recorded.
  */
 async function createReelContainer(args: {
   create: () => Promise<GraphResponse>;
+  deadlineMs: number;
   body: Record<string, unknown>;
   thumbnailOffset: number;
   isCollaboratorError: (error: { code?: number; message?: string }) => boolean;
@@ -5784,7 +5792,11 @@ async function createReelContainer(args: {
       continue;
     }
     const failure = classifyMetaFailure(data.error, data.httpStatus);
-    if (failure === "transient" && args.body.cover_url && !retriedTransient) {
+    const timeLeftMs = args.deadlineMs - Date.now();
+    if (
+      failure === "transient" && args.body.cover_url && !retriedTransient &&
+      timeLeftMs >= TRANSIENT_CREATE_RETRY_DELAY_MS + CREATE_REQUEST_TIMEOUT_MS
+    ) {
       retriedTransient = true;
       await new Promise((resolve) => setTimeout(resolve, TRANSIENT_CREATE_RETRY_DELAY_MS));
       data = await args.create();
@@ -6035,7 +6047,7 @@ export async function postToInstagram(
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(b),
-      }, 20000);
+      }, CREATE_REQUEST_TIMEOUT_MS);
       const reply = await r.json();
       await observeReply?.(r.status, reply);
       if (reply && typeof reply === "object") reply.httpStatus = r.status;
@@ -6464,6 +6476,7 @@ export async function postToInstagram(
       // A rejected cover or a rejected collaborator must not fail the Reel: Meta
       // refuses the whole container, and each of them is dropped once.
       const createData = await createReelContainer({
+        deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
         body: reelsBody,
         thumbnailOffset: coverThumbnailOffset,
         isCollaboratorError: (error) => error.code === 210 || error.message?.includes("not visible") === true,
@@ -7421,6 +7434,7 @@ export async function postToInstagramBusinessLogin(
       const createData: Awaited<ReturnType<typeof blMediaCreateWithLocationRetry>> = timing.resume
         ? { id: timing.resume.deferral.container_id }
         : await createReelContainer({
+          deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
           body: reelsBody,
           thumbnailOffset: coverThumbnailOffset,
           isCollaboratorError: (error) => error.code === 210 || error.message?.includes("not visible") === true,

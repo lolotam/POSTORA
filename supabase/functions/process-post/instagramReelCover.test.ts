@@ -388,6 +388,35 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
       }
     }
 
+    // A retry the worker would cut off mid-request could leave a container nothing records, so a
+    // transient failure with too little time left is rethrown without a second container.
+    for (const login of ["Page Login", "Business Login"] as const) {
+      await test.step(`a transient error near the deadline creates no second container (${login})`, async () => {
+        containers.length = 0;
+        failNextCreates = [{ error: { code: 2, message: "Service temporarily unavailable" } }];
+        const nearDeadline = { resume: null, deadlineMs: Date.now() + 5000 };
+        const account = instagramAccount() as never;
+        const post = reelPost({
+          instagram_post_type: ["reel"],
+          instagram_cover_url: COVER,
+          selected_account_ids: [ACCOUNT],
+        }) as never;
+        try {
+          await assertRejects(() =>
+            login === "Page Login"
+              ? postToInstagram(account, post, [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(), nearDeadline)
+              : postToInstagramBusinessLogin(account, post, [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(), POST, nearDeadline)
+          );
+        } finally {
+          failNextCreates = [];
+        }
+
+        const reels = containers.filter((body) => body.media_type === "REELS");
+        assertEquals(reels.length, 1, "The retry is skipped, so no second container is asked for");
+        assertEquals(reels[0].cover_url, COVER);
+      });
+    }
+
     await test.step("a rejected cover and a rejected collaborator are both recovered from", async () => {
       containers.length = 0;
       // The cover is refused first, the collaborator on the retry.
