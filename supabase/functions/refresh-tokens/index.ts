@@ -1057,14 +1057,12 @@ const READ_MAX_PAGES = 40;
  * cast at the call site, the same way `AuthorityTable` is in
  * `protectedAccountCutover.ts`.
  */
-interface CadencePageResult extends PromiseLike<{ data?: unknown; error?: unknown }> {}
-
 interface CadencePageQuery {
   eq(column: string, value: unknown): CadencePageQuery;
   in(column: string, values: unknown[]): CadencePageQuery;
   is(column: string, value: unknown): CadencePageQuery;
   not(column: string, operator: string, value: string): CadencePageQuery;
-  range(from: number, to: number): CadencePageResult;
+  range(from: number, to: number): PromiseLike<{ data?: unknown; error?: unknown }>;
 }
 
 interface CadencePageTable {
