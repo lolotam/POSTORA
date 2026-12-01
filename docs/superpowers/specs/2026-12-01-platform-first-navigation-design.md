@@ -63,6 +63,16 @@ A rail of workspaces. Each workspace has a panel that lists its pages under sect
 
 \* Shown only when its existing flag is on. The flag rules do not change.
 
+Entries without a star still carry today's visibility rules, which the new tree must keep:
+- Unified inbox shows only when at least one of `msgWhatsapp`, `msgFacebook`, `msgInstagram` or `msgThreads` is on (DL:217).
+- WhatsApp Business needs `msgWhatsapp`; `WhatsAppLayout.tsx:52` sends anyone else to `/dashboard`. Threads mentions needs `msgThreads`.
+- Smart scheduling, Canvas and the other starred pages keep their admin override (admins see every flag).
+- A platform overview page has no flag of its own. Its workspace is hidden when, after these rules, it would show nothing but the overview and the platform is not connected (see "Account scope" below).
+
+### Account scope
+
+The rail and the platform pages use the accounts of the currently selected brand (social profile), not every account the user owns. `useSocialAccounts` (`src/hooks/useSocialAccounts.tsx:49`) returns active accounts across all of the user's profiles, so its result must be filtered by `social_profile_id` before it decides which platforms appear or what an overview page counts. Step 6 of the plan names the selector that already holds the current brand; if none exists, adding it is part of that step and is reported before the step is merged.
+
 Every page sits two levels deep: workspace, then page. In-page tabs, where they already exist, stay the third level.
 
 ### The platform page
@@ -86,6 +96,8 @@ A platform page links only to the shared pages that already support that platfor
 | WhatsApp | yes | no | yes | no; WhatsApp reports are inside the sub-app |
 
 Pages that don't support a platform are left off that platform's page. They are not shown disabled.
+
+Each "yes" is also behind the target's own flag: the Facebook inbox link needs `msgFacebook`, the Instagram one `msgInstagram`, the WhatsApp one `msgWhatsapp`, and so on. The analytics column links to the dedicated route; `/analytics` takes no platform query, so no link adds one.
 
 ## 4. The chosen option
 
@@ -115,6 +127,8 @@ These are taken from the app, not new values.
 | Page width | `max-w-7xl` (80rem) and the current padding (DL:520) | same | same |
 | Radius | `--radius` 0.5rem | same | same |
 
+The phone bottom bar takes 64px plus the safe-area inset from the usable height. Pages that size themselves to the viewport must subtract it. Today that is the WhatsApp sub-app: it opts out of the page padding and the footer and sets its height with a viewport calculation, so its composer must stay fully visible above the bar at 390×844.
+
 ## 6. Route map
 
 No existing URL changes. New routes are marked **new**. Merged duplicates redirect.
@@ -136,17 +150,17 @@ No existing URL changes. New routes are marked **new**. Merged duplicates redire
 | Audience | `/automation/audience` | All › Engage |
 | AI agent setup | `/automation/agents` | All › Automation |
 | Comment workflow | `/automation/comment-workflow` | All › Automation |
-| Automation hub | `/automation` | merged: redirects to `/automation/agents` (its 3 cards only link there) |
+| Automation hub | `/automation` | merged: redirects to `/automation/agents?platform=` the first platform whose messaging flag is on, in the order Facebook, Instagram, WhatsApp, Threads. With none on, `/automation` keeps today's behaviour. |
 | Analytics overview | `/analytics` | All › Reports |
 | Facebook page | **new** `/platforms/facebook` | Facebook › Overview |
 | Facebook analytics | `/analytics/facebook` | Facebook › Insights |
-| Messenger inbox | `/messaging/facebook` | merged: redirects to `/messaging?platform=facebook` |
+| Messenger inbox | `/messaging/facebook` | merged: redirects to `/messaging?platform=facebook` only when `msgFacebook` is on; otherwise it goes to `/dashboard`, as today |
 | Ad campaigns | `/ad-manager` | Facebook › Ads & leads |
 | Ad analytics | `/ad-analytics` | Facebook › Ads & leads |
 | Lead forms | `/leads-crm` | Facebook › Ads & leads |
 | Instagram page | **new** `/platforms/instagram` | Instagram › Overview |
 | Instagram analytics | `/analytics/instagram` | Instagram › Insights |
-| Instagram DMs | `/messaging/instagram` | merged: redirects to `/messaging?platform=instagram` |
+| Instagram DMs | `/messaging/instagram` | merged: redirects to `/messaging?platform=instagram` only when `msgInstagram` is on; otherwise it goes to `/dashboard`, as today |
 | Threads page | **new** `/platforms/threads` | Threads › Overview |
 | Threads mentions | `/messaging/thread` | Threads › Engage |
 | Threads analytics | `/analytics/threads` | Threads › Insights |
@@ -157,7 +171,7 @@ No existing URL changes. New routes are marked **new**. Merged duplicates redire
 | YouTube analytics | `/analytics/youtube` | YouTube › Insights |
 | YouTube benchmark | `/youtube/benchmark` | YouTube › Insights |
 | WhatsApp page | **new** `/platforms/whatsapp` | WhatsApp › Overview |
-| WhatsApp Business | `/messaging/whatsapp/*` | WhatsApp › Workspace |
+| WhatsApp Business | `/messaging/whatsapp/*` | WhatsApp › Workspace (one entry per inner page if open question 3 is answered (a)) |
 | WhatsApp shop | `/whatsapp-shop` | WhatsApp › Workspace |
 | Connected accounts | `/profiles` | Setup › Accounts |
 | Connection health | `/connection-health` | Setup › Accounts |
@@ -169,6 +183,20 @@ No existing URL changes. New routes are marked **new**. Merged duplicates redire
 | Upload limits | `/upload-limits` | Setup › Developers |
 
 Pages outside this map are reached the way they are today: admin, docs, legal, billing callbacks, `/brand-intelligence/post/:id` (a child of Instagram analytics), and the TikTok review pages.
+
+Aliases and child routes have no entry of their own. They mark their parent's entry as current:
+
+| Route | Current entry |
+|---|---|
+| `/profile` | Settings |
+| `/whats-new/:id` | What's new |
+| `/analytics/instagram/*` | Instagram analytics |
+| `/brand-intelligence/post/:id` | Instagram analytics |
+| `/messaging/whatsapp/*` | WhatsApp Business, or its inner entry under 3(a) |
+| `/messaging/facebook`, `/messaging/instagram` | Unified inbox (after the redirect) |
+| `/automation` | AI agent setup (after the redirect) |
+
+The avatar menu keeps account items (profile, theme, language, sign out) plus three items that have no rail home: Contact us, and for admins Admin dashboard and System logs (DL:172-173, DL:481-485).
 
 ## 7. Page layout rules
 
@@ -189,13 +217,15 @@ The WhatsApp sub-app keeps its routes. Its 15-item inner menu becomes the WhatsA
 
 ## 9. Acceptance criteria
 
-1. Every in-scope route above is reachable from the rail and panel in at most three clicks from any page.
-2. Exactly one rail workspace and one panel entry are marked current on every in-scope route, including child routes (`/messaging/whatsapp/*`, `/analytics/instagram/performance`).
+1. Every in-scope route above that is visible to the user (after §3's rules) is reachable from the rail and panel in at most three clicks from any page.
+2. On every in-scope route the user can see, exactly one rail workspace and one panel entry are marked current, including the aliases and child routes in the table under §6.
+   - A route the user can open but not see in the navigation (a nav-only-gated page such as `/canvas` or `/analytics/*` with its flag off) shows the "All" workspace with no entry marked current. It does not redirect; that gating is out of scope (§10).
+   - A platform URL for a platform the current brand has not connected (for example a bookmarked `/platforms/tiktok` after a disconnect) still opens its overview page, which offers to connect. The rail shows that platform's icon while the page is open.
 3. No page scrolls sideways at 390px, 820px or 1440px, in Arabic or English.
 4. Every navigation target is at least 44px.
 5. A user without a flag never sees a section that holds only hidden pages, and never sees an empty workspace.
 6. No colour, font, radius or button style differs from `origin/main`.
-7. A test asserts that every in-scope route appears exactly once in the navigation tree.
+7. Two tests. One asserts that every navigation entry in the tree appears exactly once, and that every route in §6 is either an entry or a listed redirect. The other maps each route and alias in §6, child routes included, to exactly one current entry.
 8. Old URLs still open, or redirect as listed in §6.
 
 ## 10. What does not change
@@ -205,6 +235,8 @@ The WhatsApp sub-app keeps its routes. Its 15-item inner menu becomes the WhatsA
 - Admin layout: unchanged.
 
 ## 11. Open questions (unanswered)
+
+Wherever this spec or the plan describes a recommended answer below (the rail of connected platforms, the bar of three, the folded WhatsApp menu, pre-filtered links, the Other channels page), that text holds only if Waleed picks the recommendation. If he picks the alternative, the affected sections and plan steps are rewritten to match before step 1 starts.
 
 1. **Which platforms appear in the rail?**
    - (a) Only platforms the current brand has connected, plus Setup. *Recommended:* the rail stays short and fits the phone bar.
