@@ -4,14 +4,20 @@ import { I18nextProvider } from "react-i18next";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { buildNavTree, visibleNav } from "@/components/layout/navTree";
+import { DEFAULT_FLAGS } from "@/hooks/useFeatureFlags";
 import YouTubeAnalytics from "@/pages/analytics/YouTubeAnalytics";
 import { YouTubeVideoDetail } from "@/features/youtube-management/ui/YouTubeVideoDetail";
 
 const flagState = vi.hoisted(() => ({ analyticsYoutube: false, loading: false }));
 
-vi.mock("@/hooks/useFeatureFlags", () => ({
-  useFeatureFlags: () => ({ flags: { analyticsYoutube: flagState.analyticsYoutube }, isLoading: flagState.loading }),
-}));
+vi.mock("@/hooks/useFeatureFlags", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useFeatureFlags")>();
+  return {
+    ...actual,
+    useFeatureFlags: () => ({ flags: { analyticsYoutube: flagState.analyticsYoutube }, isLoading: flagState.loading }),
+  };
+});
 vi.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ user: { id: "user-fixture" } }) }));
 vi.mock("@/hooks/useSocialAccounts", () => ({
   useSocialAccounts: () => ({ data: [], isLoading: false, error: null, refetch: vi.fn() }),
@@ -70,14 +76,23 @@ describe("feature flag route and sidebar", () => {
 
   it("registers the route and makes the sidebar and admin-dark visibility follow the flag", () => {
     const routes = readFileSync("src/components/AnimatedRoutes.tsx", "utf8");
-    const layout = readFileSync("src/components/layout/DashboardLayout.tsx", "utf8");
     const flags = readFileSync("src/hooks/useFeatureFlags.tsx", "utf8");
     expect(routes).toContain('path="/analytics/youtube"');
     expect(routes).toContain('import("@/pages/analytics/YouTubeAnalytics")');
-    expect(layout).toContain('flags.analyticsYoutube ? [{ icon: Video, label: t("sidebar.youtube", "YouTube"), path: "/analytics/youtube" }]');
     expect(flags).toContain('"analyticsYoutube"');
     expect(flags).toContain('feature_analytics_youtube: "analyticsYoutube"');
     expect(flags).toContain('analyticsYoutube: globalFlagMap["feature_analytics_youtube"] ?? DEFAULT_FLAGS.analyticsYoutube');
+
+    const tree = buildNavTree((_key, fallback) => fallback);
+    const visiblePaths = (analyticsYoutube: boolean, isAdmin = false) =>
+      visibleNav(tree, { ...DEFAULT_FLAGS, analyticsYoutube }, { isAdmin, flagsLoading: false })
+        .flatMap((ws) => ws.sections)
+        .flatMap((section) => section.entries)
+        .map((entry) => entry.path);
+
+    expect(visiblePaths(false, false)).not.toContain("/analytics/youtube");
+    expect(visiblePaths(false, true)).not.toContain("/analytics/youtube");
+    expect(visiblePaths(true, false)).toContain("/analytics/youtube");
   });
 });
 
