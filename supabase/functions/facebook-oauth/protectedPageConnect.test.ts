@@ -3,8 +3,10 @@ import {
   FACEBOOK_CREDENTIAL_MODE_SETTING_KEY,
   LIFECYCLE_PREREQUISITE_CODE,
   LIFECYCLE_PREREQUISITE_STATUS,
+  PROTECTED_AUTHORITY_UNAVAILABLE_CODE,
   createAppSettingLookup,
   isLifecycleRefusal,
+  isMetaOAuthRefusal,
 } from "../_shared/facebookCredentialMode.ts";
 import {
   MAX_PICKER_CANDIDATES,
@@ -335,7 +337,7 @@ Deno.test("the owner gate never moves an action other than authorize", async () 
   }
 });
 
-Deno.test("a failed authority read falls back to the legacy branch and logs", async () => {
+Deno.test("a failed authority read refuses the authorize instead of downgrading it", async () => {
   const original = console.error;
   const logs: string[] = [];
   console.error = (...args: unknown[]) => {
@@ -347,21 +349,28 @@ Deno.test("a failed authority read falls back to the legacy branch and logs", as
   };
   try {
     for (const flow of FLOWS) {
-      assertEquals(
-        await decideWithAuthority({
-          lookup: legacyLookup({ absent: true }),
-          flow,
-          action: "authorize",
-          userId: OWNER_USER,
-          authorityReader: authorityReader(true, "error"),
-        }),
-        "legacy",
-      );
+      const decision = await decideWithAuthority({
+        lookup: legacyLookup({ absent: true }),
+        flow,
+        action: "authorize",
+        userId: OWNER_USER,
+        authorityReader: authorityReader(true, "error"),
+      });
+      assertEquals(isLifecycleRefusal(decision), false);
+      assertEquals(isMetaOAuthRefusal(decision), true);
+      if (!isMetaOAuthRefusal(decision)) continue;
+      assertEquals(decision.refused, true);
+      assertEquals(decision.errorCode, PROTECTED_AUTHORITY_UNAVAILABLE_CODE);
+      // The refusal is an HTTP-level refusal: it carries identifiers only.
+      assertEquals(JSON.stringify(decision).includes("token"), false);
     }
   } finally {
     console.error = original;
   }
-  assertEquals(logs.some((line) => line.includes("protected_authority_read_failed")), true);
+  assertEquals(logs.some((line) => line.includes("PROTECTED_AUTHORITY_UNAVAILABLE")), true);
+  // The refusal is logged as the authority-unavailable event, not as a
+  // lifecycle prerequisite.
+  assertEquals(logs.some((line) => line.includes("LIFECYCLE_PREREQUISITE")), false);
 });
 
 Deno.test("a global protected mode is unchanged by the pilot list", async () => {

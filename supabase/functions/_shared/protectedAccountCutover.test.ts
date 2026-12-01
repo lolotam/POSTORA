@@ -197,17 +197,17 @@ Deno.test("the pilot list parses strictly and reads absent as nobody", () => {
 
 Deno.test("a user who owns a protected authority is recognised", async () => {
   const { client } = fakeClient(ROWS);
-  assertEquals(await userOwnsProtectedAuthority(client, OWNER), true);
+  assertEquals(await userOwnsProtectedAuthority(client, OWNER), { status: "owns" });
 });
 
 Deno.test("a user who owns nothing is not recognised", async () => {
   const { client } = fakeClient(ROWS);
-  assertEquals(await userOwnsProtectedAuthority(client, OTHER), false);
+  assertEquals(await userOwnsProtectedAuthority(client, OTHER), { status: "none" });
 });
 
 Deno.test("the user authority read selects existence columns only", async () => {
   const { client, reads } = fakeClient(ROWS);
-  assertEquals(await userOwnsProtectedAuthority(client, OTHER), false);
+  assertEquals(await userOwnsProtectedAuthority(client, OTHER), { status: "none" });
   assertEquals(reads.map((read) => read.table), [
     "facebook_user_credential_bindings",
     "instagram_account_credentials",
@@ -219,25 +219,27 @@ Deno.test("the user authority read selects existence columns only", async () => 
   }
 });
 
-Deno.test("a failed authority read answers nobody instead of throwing", async () => {
-  // The first table fails: the answer is nobody even for an owner.
+Deno.test("a failed authority read is unreadable, not a confirmed absence", async () => {
+  // The first table fails: even an owner gets the unknown answer, never a
+  // downgrade to "owns nothing".
   {
     const { client } = fakeClient(ROWS, { fail: "facebook_user_credential_bindings" });
-    assertEquals(await userOwnsProtectedAuthority(client, OWNER), false);
+    assertEquals(await userOwnsProtectedAuthority(client, OWNER), { status: "unreadable" });
   }
-  // The second table fails: the first one already answered, so the read
-  // never reaches it. Both tables are read for a user who owns nothing.
+  // The second table fails after the first one answered nothing: a row could
+  // still exist there, so the answer is unknown, not "none".
   for (const options of [
     { fail: "instagram_account_credentials" },
     { reject: "instagram_account_credentials" },
+    { malformed: "instagram_account_credentials" },
   ]) {
     const { client } = fakeClient(ROWS, options);
-    assertEquals(await userOwnsProtectedAuthority(client, OTHER), false);
+    assertEquals(await userOwnsProtectedAuthority(client, OTHER), { status: "unreadable" });
   }
 });
 
 Deno.test("an empty owner never reads the authority tables", async () => {
   const { client, reads } = fakeClient(ROWS);
-  assertEquals(await userOwnsProtectedAuthority(client, "  "), false);
+  assertEquals(await userOwnsProtectedAuthority(client, "  "), { status: "none" });
   assertEquals(reads.length, 0);
 });

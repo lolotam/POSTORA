@@ -15,8 +15,10 @@ import {
   PROTECTED_CADENCE_MAX_INTERVAL_DAYS,
   PROTECTED_CADENCE_MAX_MAX_PER_RUN,
   PROTECTED_CADENCE_OUTCOMES,
+  PROTECTED_CADENCE_RETRY_BACKOFF_DAYS,
   sanitizeCadenceReason,
   type CadenceAccountView,
+  type CadenceRowView,
 } from "./protectedRefreshCadence.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -31,6 +33,25 @@ function account(overrides: Partial<CadenceAccountView> = {}): CadenceAccountVie
     is_active: true,
     needs_reauth: false,
     ...overrides,
+  };
+}
+
+/**
+ * One cadence bookkeeping row.
+ *
+ * The defaults mirror the RPC's own behaviour: a row's last outcome IS its
+ * last success when the only outcome recorded was a successful one.
+ */
+function cadenceRow(
+  socialAccountId: string,
+  overrides: Partial<CadenceRowView> = {},
+): CadenceRowView {
+  const success = overrides.last_success_at ?? null;
+  return {
+    social_account_id: socialAccountId,
+    last_success_at: success,
+    last_outcome_at: overrides.last_outcome_at ?? success,
+    created_at: overrides.created_at ?? success,
   };
 }
 
@@ -105,6 +126,34 @@ Deno.test("the interval and the cap are read inside their accepted range", () =>
   assertEquals(parsed.valid, true);
   assertEquals(parsed.settings.intervalDays, 30);
   assertEquals(parsed.settings.maxPerRun, 3);
+  // A document without the stamp carries no switch-on anchor.
+  assertEquals(parsed.settings.activatedAt, null);
+});
+
+Deno.test("the switch-on stamp is read when it is a parseable timestamp", () => {
+  const parsed = parseProtectedCadenceSettings({
+    version: 1,
+    mode: "on",
+    interval_days: 7,
+    max_per_run: 1,
+    activated_at: "2026-11-20T09:00:00.000Z",
+  });
+  assertEquals(parsed.valid, true);
+  assertEquals(parsed.settings.activatedAt, Date.parse("2026-11-20T09:00:00.000Z"));
+});
+
+Deno.test("an unreadable switch-on stamp makes the whole document invalid", () => {
+  for (const activated_at of [7, true, "not-a-date", "", null]) {
+    const parsed = parseProtectedCadenceSettings({
+      version: 1,
+      mode: "on",
+      interval_days: 7,
+      max_per_run: 1,
+      activated_at,
+    });
+    assertEquals(parsed.settings.mode, "off");
+    assertEquals(parsed.valid, false);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -145,7 +194,13 @@ Deno.test("a non-Meta platform is not a candidate", () => {
 
 Deno.test("an account without a row is due", () => {
   assertEquals(
-    isCadenceAccountDue({ lastSuccessAt: null, hasRow: false, intervalDays: 7, nowMs: NOW }),
+    isCadenceAccountDue({
+      lastSuccessAt: null,
+      hasRow: false,
+      lastOutcomeAt: null,
+      intervalDays: 7,
+      nowMs: NOW,
+    }),
     true,
   );
 });
@@ -155,6 +210,7 @@ Deno.test("an account whose success is older than the interval is due", () => {
     isCadenceAccountDue({
       lastSuccessAt: new Date(NOW - 8 * DAY_MS).toISOString(),
       hasRow: true,
+      lastOutcomeAt: new Date(NOW - 8 * DAY_MS).toISOString(),
       intervalDays: 7,
       nowMs: NOW,
     }),
@@ -167,6 +223,7 @@ Deno.test("an account whose success is inside the interval is not due", () => {
     isCadenceAccountDue({
       lastSuccessAt: new Date(NOW - 3 * DAY_MS).toISOString(),
       hasRow: true,
+      lastOutcomeAt: new Date(NOW - 3 * DAY_MS).toISOString(),
       intervalDays: 7,
       nowMs: NOW,
     }),
@@ -179,6 +236,7 @@ Deno.test("an account whose success is exactly at the interval is not due", () =
     isCadenceAccountDue({
       lastSuccessAt: new Date(NOW - 7 * DAY_MS).toISOString(),
       hasRow: true,
+      lastOutcomeAt: new Date(NOW - 7 * DAY_MS).toISOString(),
       intervalDays: 7,
       nowMs: NOW,
     }),
@@ -188,7 +246,38 @@ Deno.test("an account whose success is exactly at the interval is not due", () =
 
 Deno.test("an account that was attempted and never succeeded stays due", () => {
   assertEquals(
-    isCadenceAccountDue({ lastSuccessAt: null, hasRow: true, intervalDays: 7, nowMs: NOW }),
+    isCadenceAccountDue({
+      lastSuccessAt: null,
+      hasRow: true,
+      lastOutcomeAt: new Date(NOW - 3 * DAY_MS).toISOString(),
+      intervalDays: 7,
+      nowMs: NOW,
+    }),
+    true,
+  );
+});
+
+Deno.test("an account that was attempted recently waits for the retry backoff", () => {
+  // A deferral must not take the single cadence slot again on the next run.
+  assertEquals(
+    isCadenceAccountDue({
+      lastSuccessAt: null,
+      hasRow: true,
+      lastOutcomeAt: new Date(NOW - 60 * 60 * 1000).toISOString(),
+      intervalDays: 7,
+      nowMs: NOW,
+    }),
+    false,
+  );
+  // After the backoff it is due again, so the retry is never lost.
+  assertEquals(
+    isCadenceAccountDue({
+      lastSuccessAt: null,
+      hasRow: true,
+      lastOutcomeAt: new Date(NOW - (PROTECTED_CADENCE_RETRY_BACKOFF_DAYS + 1) * DAY_MS).toISOString(),
+      intervalDays: 7,
+      nowMs: NOW,
+    }),
     true,
   );
 });
@@ -197,19 +286,20 @@ Deno.test("an account that was attempted and never succeeded stays due", () => {
 // The order and the cap
 // ---------------------------------------------------------------------------
 
-Deno.test("never recorded comes first, then the oldest recorded success", () => {
+Deno.test("never recorded comes first, then the oldest recorded outcome", () => {
   const accounts = [
     account({ id: "recent" }),
     account({ id: "never" }),
     account({ id: "oldest" }),
   ];
   const rows = [
-    { social_account_id: "recent", last_success_at: new Date(NOW - 2 * DAY_MS).toISOString() },
-    { social_account_id: "oldest", last_success_at: new Date(NOW - 20 * DAY_MS).toISOString() },
+    cadenceRow("recent", { last_success_at: new Date(NOW - 2 * DAY_MS).toISOString() }),
+    cadenceRow("oldest", { last_success_at: new Date(NOW - 20 * DAY_MS).toISOString() }),
   ];
   const due = dueCadenceAccounts({
     accounts,
     rows,
+    grantExpiries: new Map(),
     intervalDays: 7,
     nowMs: NOW,
     isProtected: () => true,
@@ -218,18 +308,19 @@ Deno.test("never recorded comes first, then the oldest recorded success", () => 
   assertEquals(due.map((entry) => entry.id), ["never", "oldest"]);
 });
 
-Deno.test("two recorded accounts are ordered by their recorded success", () => {
+Deno.test("two recorded accounts are ordered by their recorded outcome", () => {
   const accounts = [
     account({ id: "newer" }),
     account({ id: "older" }),
   ];
   const rows = [
-    { social_account_id: "newer", last_success_at: new Date(NOW - 10 * DAY_MS).toISOString() },
-    { social_account_id: "older", last_success_at: new Date(NOW - 19 * DAY_MS).toISOString() },
+    cadenceRow("newer", { last_success_at: new Date(NOW - 10 * DAY_MS).toISOString() }),
+    cadenceRow("older", { last_success_at: new Date(NOW - 19 * DAY_MS).toISOString() }),
   ];
   const due = dueCadenceAccounts({
     accounts,
     rows,
+    grantExpiries: new Map(),
     intervalDays: 7,
     nowMs: NOW,
     isProtected: () => true,
@@ -237,12 +328,84 @@ Deno.test("two recorded accounts are ordered by their recorded success", () => {
   assertEquals(due.map((entry) => entry.id), ["older", "newer"]);
 });
 
+Deno.test("an account whose last outcome is recent goes to the back of the queue", () => {
+  // The rotation key is the last OUTCOME, not the last success: an account
+  // that keeps deferring or failing has a recent outcome, so the accounts
+  // behind it get their turn instead of it holding the single slot forever.
+  const accounts = [
+    account({ id: "keeps_deferring" }),
+    account({ id: "waiting_longer" }),
+  ];
+  const rows = [
+    cadenceRow("keeps_deferring", {
+      last_success_at: null,
+      last_outcome_at: new Date(NOW - 2 * DAY_MS).toISOString(),
+      created_at: new Date(NOW - 30 * DAY_MS).toISOString(),
+    }),
+    cadenceRow("waiting_longer", {
+      last_success_at: null,
+      last_outcome_at: new Date(NOW - 20 * DAY_MS).toISOString(),
+      created_at: new Date(NOW - 25 * DAY_MS).toISOString(),
+    }),
+  ];
+  const due = dueCadenceAccounts({
+    accounts,
+    rows,
+    grantExpiries: new Map(),
+    intervalDays: 7,
+    nowMs: NOW,
+    isProtected: () => true,
+  });
+  assertEquals(due.map((entry) => entry.id), ["waiting_longer", "keeps_deferring"]);
+});
+
+Deno.test("an account whose bound User grant has already expired is not selected", () => {
+  // Nothing renews that grant, only the owner can, so a reconciliation could
+  // only defer again. Such an account is reported instead of taking a slot.
+  const due = dueCadenceAccounts({
+    accounts: [account({ id: "dead_grant" })],
+    rows: [],
+    grantExpiries: new Map([["dead_grant", new Date(NOW - DAY_MS).toISOString()]]),
+    intervalDays: 7,
+    nowMs: NOW,
+    isProtected: () => true,
+  });
+  assertEquals(due.length, 0);
+});
+
+Deno.test("an account whose grant expires soon is still selected", () => {
+  // The grant inside the warning window can still be renewed by a
+  // reconciliation: the Page token is re-derived while the grant is live.
+  const due = dueCadenceAccounts({
+    accounts: [account({ id: "expiring_grant" })],
+    rows: [],
+    grantExpiries: new Map([["expiring_grant", new Date(NOW + 5 * DAY_MS).toISOString()]]),
+    intervalDays: 7,
+    nowMs: NOW,
+    isProtected: () => true,
+  });
+  assertEquals(due.map((entry) => entry.id), ["expiring_grant"]);
+});
+
+Deno.test("an account with an unknown grant expiry is still selected", () => {
+  const due = dueCadenceAccounts({
+    accounts: [account({ id: "unknown_grant" })],
+    rows: [],
+    grantExpiries: new Map([["unknown_grant", null]]),
+    intervalDays: 7,
+    nowMs: NOW,
+    isProtected: () => true,
+  });
+  assertEquals(due.map((entry) => entry.id), ["unknown_grant"]);
+});
+
 Deno.test("a candidate that is not due is not selected", () => {
   const due = dueCadenceAccounts({
     accounts: [account({ id: "fresh" })],
     rows: [
-      { social_account_id: "fresh", last_success_at: new Date(NOW - 1 * DAY_MS).toISOString() },
+      cadenceRow("fresh", { last_success_at: new Date(NOW - 1 * DAY_MS).toISOString() }),
     ],
+    grantExpiries: new Map(),
     intervalDays: 7,
     nowMs: NOW,
     isProtected: () => true,
@@ -254,6 +417,7 @@ Deno.test("a legacy account is never selected", () => {
   const due = dueCadenceAccounts({
     accounts: [account({ id: "legacy" })],
     rows: [],
+    grantExpiries: new Map(),
     intervalDays: 7,
     nowMs: NOW,
     isProtected: () => false,
@@ -276,9 +440,29 @@ Deno.test("the cap keeps the order and never exceeds the cap", () => {
 Deno.test("the age of the oldest recorded success is reported in whole days", () => {
   const due = [account({ id: "old" }), account({ id: "never" })];
   const rows = [
-    { social_account_id: "old", last_success_at: new Date(NOW - 9.5 * DAY_MS).toISOString() },
+    cadenceRow("old", { last_success_at: new Date(NOW - 9.5 * DAY_MS).toISOString() }),
+    cadenceRow("never", { last_success_at: null }),
   ];
+  // "never" has no recorded success, so only "old" contributes.
   assertEquals(oldestDueDays({ due, rows, nowMs: NOW }), 9);
+});
+
+Deno.test("an account that was never reconciled successfully is measured from its row's creation", () => {
+  // The accounts that have waited longest are exactly the ones the number
+  // must report: a row without a success is measured from its created_at.
+  const due = [account({ id: "never_succeeded" })];
+  const rows = [
+    cadenceRow("never_succeeded", {
+      last_success_at: null,
+      created_at: new Date(NOW - 12 * DAY_MS).toISOString(),
+    }),
+  ];
+  assertEquals(oldestDueDays({ due, rows, nowMs: NOW }), 12);
+});
+
+Deno.test("an account with no row at all contributes nothing to the oldest age", () => {
+  const due = [account({ id: "no_row" })];
+  assertEquals(oldestDueDays({ due, rows: [], nowMs: NOW }), 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -336,6 +520,21 @@ Deno.test("a protected account with a known expiry keeps the existing rule", () 
   });
   assertEquals(healthy.healthy, true);
   assertEquals(healthy.expired, false);
+
+  // A KNOWN expiry that has passed is expired like any other account, so it
+  // lands in the expiry totals instead of lowering the score without a reason.
+  const expired = classifyAccountHealth({
+    tokenExpiresAt: new Date(NOW - DAY_MS).toISOString(),
+    needsReauth: false,
+    isProtected: true,
+    hasCadenceRow: false,
+    lastSuccessAt: null,
+    intervalDays: 7,
+    nowMs: NOW,
+  });
+  assertEquals(expired.healthy, false);
+  assertEquals(expired.expired, true);
+  assertEquals(expired.protectedStale, false);
 });
 
 Deno.test("a protected account with an unknown expiry is never expired", () => {
@@ -367,6 +566,65 @@ Deno.test("a protected account with an unknown expiry and no row is not stale", 
   });
   assertEquals(classification.healthy, true);
   assertEquals(classification.expired, false);
+  assertEquals(classification.protectedStale, false);
+});
+
+Deno.test("the no-row pass holds only until the switch-on grace is over", () => {
+  const activatedAt = NOW - 10 * DAY_MS;
+  const input = {
+    tokenExpiresAt: null,
+    needsReauth: false,
+    isProtected: true,
+    hasCadenceRow: false,
+    lastSuccessAt: null,
+    intervalDays: 7,
+    nowMs: NOW,
+  };
+
+  // Inside the grace the unreconciled account stays healthy.
+  const inside = classifyAccountHealth({ ...input, activatedAtMs: activatedAt });
+  assertEquals(inside.healthy, true);
+  assertEquals(inside.protectedStale, false);
+
+  // Twice the interval after the stamp the account has had its chance: an
+  // account the cadence never reached is reported stale instead of staying
+  // healthy forever.
+  const over = classifyAccountHealth({ ...input, activatedAtMs: activatedAt, nowMs: NOW + 5 * DAY_MS });
+  assertEquals(over.healthy, false);
+  assertEquals(over.expired, false);
+  assertEquals(over.protectedStale, true);
+});
+
+Deno.test("a row recorded within the grace keeps its own rule after it", () => {
+  // The grace is only for the accounts the cadence never reached. A recorded
+  // success is judged by its own age, whatever the stamp says.
+  const classification = classifyAccountHealth({
+    tokenExpiresAt: null,
+    needsReauth: false,
+    isProtected: true,
+    hasCadenceRow: true,
+    lastSuccessAt: new Date(NOW - DAY_MS).toISOString(),
+    intervalDays: 7,
+    nowMs: NOW,
+    activatedAtMs: NOW - 30 * DAY_MS,
+  });
+  assertEquals(classification.healthy, true);
+  assertEquals(classification.protectedStale, false);
+});
+
+Deno.test("a legacy account is never affected by the switch-on stamp", () => {
+  const classification = classifyAccountHealth({
+    tokenExpiresAt: null,
+    needsReauth: false,
+    isProtected: false,
+    hasCadenceRow: false,
+    lastSuccessAt: null,
+    intervalDays: 7,
+    nowMs: NOW,
+    activatedAtMs: NOW - 40 * DAY_MS,
+  });
+  assertEquals(classification.healthy, false);
+  assertEquals(classification.expired, true);
   assertEquals(classification.protectedStale, false);
 });
 

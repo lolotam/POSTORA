@@ -24,7 +24,6 @@ import {
 } from "./protectedMetaRefresh.ts";
 import {
   cadenceOutcomeRecord,
-  capCadenceSelection,
   classifyAccountHealth,
   dueCadenceAccounts,
   isGrantExpiring,
@@ -145,6 +144,11 @@ const HEALTH_ALERT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 // Last health alert sent key (stored in memory, resets on function restart)
 let lastHealthAlertSentAt: Date | null = null;
+
+// Last protected grant alert sent key. It has its own cooldown: the expired
+// grant count is the only signal left after the latch was removed, so it must
+// not wait for the overall health to fall.
+let lastGrantAlertSentAt: Date | null = null;
 
 // Max failures before marking as needs_reauth
 const MAX_FAILURES_BEFORE_REAUTH = 3;
@@ -1035,78 +1039,152 @@ function toCadenceAccountView(account: CadenceAccountRow): CadenceAccountView {
 }
 
 /**
- * Reads the bound User grant expiry of every given account.
+ * The rows one bounded read may return.
  *
- * The read is COLUMN LEVEL and never selects the token: the binding table
- * carries identifiers only, and the credential read asks for the expiry and
- * nothing else. A grant that expires soon, or that has already expired, is
- * reported to the admin. It is never latched: only the owner can renew it.
+ * PostgREST caps a response, so an unbounded read silently truncates: a
+ * missing cadence row makes a reconciled account due again, and a missing
+ * Story row hides a live job. Every collection read below is walked in
+ * bounded pages instead.
  */
-async function readBoundGrantExpiries(
-  supabaseAdmin: AnySupabase,
-  accountIds: string[],
-): Promise<Map<string, string | null>> {
-  const expiries = new Map<string, string | null>();
-  if (accountIds.length === 0) return expiries;
+const READ_PAGE_SIZE = 500;
+const READ_MAX_PAGES = 40;
 
-  const { data: bindings, error: bindingError } = await supabaseAdmin
-    .from('facebook_user_credential_bindings')
-    .select('social_account_id, credential_id')
-    .in('social_account_id', accountIds);
-
-  if (bindingError || !Array.isArray(bindings)) {
-    console.error('[refresh-tokens] protected binding read failed', {
-      event: 'protected_cadence_grant_read_failed',
-    });
-    return expiries;
+/**
+ * Reads every row of one table, in bounded pages.
+ *
+ * The walk ends when a page comes back short, which is the only complete
+ * answer. A failed or exhausted walk reports `complete: false`, and the
+ * caller treats an incomplete read as an unknown answer, never as an empty
+ * one.
+ */
+async function readRowsInPages(input: {
+  supabaseAdmin: AnySupabase;
+  table: string;
+  columns: string;
+  filter: (query: any) => any;
+  event: string;
+}): Promise<{ rows: any[]; complete: boolean }> {
+  const rows: any[] = [];
+  for (let page = 0; page < READ_MAX_PAGES; page += 1) {
+    let query = input.supabaseAdmin.from(input.table).select(input.columns);
+    query = input.filter(query);
+    const { data, error } = await query.range(
+      page * READ_PAGE_SIZE,
+      (page + 1) * READ_PAGE_SIZE - 1,
+    );
+    if (error || !Array.isArray(data)) {
+      console.error('[refresh-tokens] protected cadence read failed', {
+        event: input.event,
+      });
+      return { rows, complete: false };
+    }
+    rows.push(...data);
+    if (data.length < READ_PAGE_SIZE) return { rows, complete: true };
   }
+  console.error('[refresh-tokens] protected cadence read truncated', {
+    event: input.event,
+  });
+  return { rows, complete: false };
+}
 
-  const credentialIds: string[] = [];
-  for (const row of bindings) {
-    const accountId = String((row as { social_account_id?: unknown })?.social_account_id ?? '');
-    const credentialId = String((row as { credential_id?: unknown })?.credential_id ?? '');
-    if (!accountId || !credentialId) continue;
-    if (!credentialIds.includes(credentialId)) credentialIds.push(credentialId);
-  }
-  if (credentialIds.length === 0) return expiries;
-
-  const { data: credentials, error: credentialError } = await supabaseAdmin
-    .from('facebook_user_credentials')
-    .select('id, token_expires_at')
-    .in('id', credentialIds);
-
-  if (credentialError || !Array.isArray(credentials)) {
-    console.error('[refresh-tokens] protected credential read failed', {
-      event: 'protected_cadence_grant_read_failed',
-    });
-    return expiries;
-  }
-
-  const expiryByCredential = new Map<string, string | null>();
-  for (const row of credentials) {
-    const id = String((row as { id?: unknown })?.id ?? '');
-    const expiry = (row as { token_expires_at?: unknown })?.token_expires_at;
-    if (!id) continue;
-    expiryByCredential.set(id, typeof expiry === 'string' ? expiry : null);
-  }
-
-  for (const row of bindings) {
-    const accountId = String((row as { social_account_id?: unknown })?.social_account_id ?? '');
-    const credentialId = String((row as { credential_id?: unknown })?.credential_id ?? '');
-    if (!accountId || !credentialId) continue;
-    if (expiries.has(accountId)) continue;
-    expiries.set(accountId, expiryByCredential.get(credentialId) ?? null);
-  }
-
-  return expiries;
+/** The Page linkage of one account: the Facebook User credential it holds. */
+interface ProtectedBindingView {
+  userId: string;
+  credentialId: string;
 }
 
 /**
- * Reads the protected Meta accounts with an unknown token expiry, together
- * with their cadence rows and their bound grant expiry.
+ * Reads the Page linkage of every protected account.
+ *
+ * The binding table carries identifiers only. It IS the Page linkage: a
+ * Facebook Page and a Page-linked Instagram account hold one, and a direct
+ * Instagram login cannot (the credential writer refuses it).
+ */
+async function readProtectedBindings(
+  supabaseAdmin: AnySupabase,
+): Promise<{ bindings: Map<string, ProtectedBindingView>; complete: boolean }> {
+  const bindings = new Map<string, ProtectedBindingView>();
+  const read = await readRowsInPages({
+    supabaseAdmin,
+    table: 'facebook_user_credential_bindings',
+    columns: 'social_account_id, user_id, credential_id',
+    filter: (query: any) => query,
+    event: 'protected_cadence_binding_read_failed',
+  });
+  for (const row of read.rows as Array<Record<string, unknown>>) {
+    const accountId = String(row?.social_account_id ?? '');
+    const userId = String(row?.user_id ?? '');
+    const credentialId = String(row?.credential_id ?? '');
+    if (!accountId || !userId || !credentialId) continue;
+    if (bindings.has(accountId)) continue;
+    bindings.set(accountId, { userId, credentialId });
+  }
+  return { bindings, complete: read.complete };
+}
+
+/**
+ * Reads the User grant expiry of every credential.
+ *
+ * The read is COLUMN LEVEL and never selects the token: the credential read
+ * asks for the expiry and nothing else. A grant that expires soon, or that
+ * has already expired, is reported to the admin. It is never latched: only
+ * the owner can renew it.
+ */
+async function readGrantExpiries(
+  supabaseAdmin: AnySupabase,
+): Promise<{ expiries: Map<string, string | null>; complete: boolean }> {
+  const expiries = new Map<string, string | null>();
+  const read = await readRowsInPages({
+    supabaseAdmin,
+    table: 'facebook_user_credentials',
+    columns: 'id, token_expires_at',
+    filter: (query: any) => query,
+    event: 'protected_cadence_grant_read_failed',
+  });
+  for (const row of read.rows as Array<Record<string, unknown>>) {
+    const id = String(row?.id ?? '');
+    if (!id) continue;
+    const expiry = row?.token_expires_at;
+    expiries.set(id, typeof expiry === 'string' ? expiry : null);
+  }
+  return { expiries, complete: read.complete };
+}
+
+/**
+ * The grant expiry of every given account, keyed by account id.
+ *
+ * A null value means the expiry is unknown: either there is no Page linkage,
+ * or the grant has no known expiry.
+ */
+function grantExpiriesForAccounts(
+  bindings: Map<string, ProtectedBindingView>,
+  grantExpiries: Map<string, string | null>,
+  accountIds: string[],
+): Map<string, string | null> {
+  const result = new Map<string, string | null>();
+  for (const accountId of accountIds) {
+    const binding = bindings.get(accountId);
+    if (!binding) {
+      result.set(accountId, null);
+      continue;
+    }
+    result.set(accountId, grantExpiries.get(binding.credentialId) ?? null);
+  }
+  return result;
+}
+
+/**
+ * Reads the protected Page-linked accounts with an unknown token expiry,
+ * together with their cadence rows and their bound grant expiry.
  *
  * The accounts with a KNOWN expiry are deliberately not read: they stay on
  * the existing 7-day rule, and the capability backfill depends on that path.
+ *
+ * An account must hold an OWNER-MATCHED Facebook User credential binding.
+ * That binding IS the Page linkage, and the Page reconciliation is the only
+ * thing the cadence can run. A protected direct Instagram account and an
+ * unbound Meta account have no Page to reconcile, so they never take a
+ * cadence slot.
  */
 async function readCadencePopulation(input: {
   supabaseAdmin: AnySupabase;
@@ -1118,52 +1196,71 @@ async function readCadencePopulation(input: {
     grantExpiries: new Map<string, string | null>(),
   };
 
-  const { data, error } = await input.supabaseAdmin
-    .from('social_accounts')
-    .select('*')
-    .eq('is_active', true)
-    .in('platform', ['facebook', 'instagram'])
-    .is('token_expires_at', null);
+  const accountRead = await readRowsInPages({
+    supabaseAdmin: input.supabaseAdmin,
+    table: 'social_accounts',
+    columns: '*',
+    filter: (query: any) =>
+      query
+        .eq('is_active', true)
+        .in('platform', ['facebook', 'instagram'])
+        .is('token_expires_at', null),
+    event: 'protected_cadence_account_read_failed',
+  });
+  if (!accountRead.complete) return empty;
 
-  if (error || !Array.isArray(data)) {
-    console.error('[refresh-tokens] protected cadence account read failed', {
-      event: 'protected_cadence_account_read_failed',
-    });
-    return empty;
-  }
+  const { bindings } = await readProtectedBindings(input.supabaseAdmin);
+  const { expiries: grantExpiries } = await readGrantExpiries(input.supabaseAdmin);
 
-  const protectedAccounts = (data as CadenceAccountRow[]).filter((account) =>
-    input.protectedContext.accountMode(account) === 'protected' &&
-    isProtectedMetaRefreshPlatform(account.platform)
-  );
+  const protectedAccounts = (accountRead.rows as CadenceAccountRow[]).filter((account) => {
+    if (input.protectedContext.accountMode(account) !== 'protected') return false;
+    if (!isProtectedMetaRefreshPlatform(account.platform)) return false;
+    const binding = bindings.get(account.id);
+    // The binding must belong to the same owner: a cross-owner row is not
+    // this account's Page linkage.
+    return binding !== undefined && binding.userId === account.user_id;
+  });
   if (protectedAccounts.length === 0) return empty;
 
-  const accountIds = protectedAccounts.map((account) => account.id);
+  const rows = await readCadenceRows(input.supabaseAdmin);
+  const grantExpiryMap = grantExpiriesForAccounts(
+    bindings,
+    grantExpiries,
+    protectedAccounts.map((account) => account.id),
+  );
 
-  const { data: rowData, error: rowError } = await input.supabaseAdmin
-    .from('meta_protected_refresh_cadence')
-    .select('social_account_id, last_success_at')
-    .in('social_account_id', accountIds);
+  return { accounts: protectedAccounts, rows, grantExpiries: grantExpiryMap };
+}
 
+/**
+ * Reads the cadence bookkeeping rows, keyed by account id.
+ *
+ * The table holds one row per protected account, so the whole table is read
+ * in bounded pages and filtered by the caller. That keeps the read off the
+ * `in (...)` filter, whose argument list grows with the fleet.
+ */
+async function readCadenceRows(
+  supabaseAdmin: AnySupabase,
+): Promise<Map<string, CadenceRowView>> {
   const rows = new Map<string, CadenceRowView>();
-  if (rowError || !Array.isArray(rowData)) {
-    console.error('[refresh-tokens] protected cadence row read failed', {
-      event: 'protected_cadence_row_read_failed',
+  const read = await readRowsInPages({
+    supabaseAdmin,
+    table: 'meta_protected_refresh_cadence',
+    columns: 'social_account_id, last_success_at, last_outcome_at, created_at',
+    filter: (query: any) => query,
+    event: 'protected_cadence_row_read_failed',
+  });
+  for (const row of read.rows as Array<Record<string, unknown>>) {
+    const id = String(row?.social_account_id ?? '');
+    if (!id || rows.has(id)) continue;
+    rows.set(id, {
+      social_account_id: id,
+      last_success_at: typeof row.last_success_at === 'string' ? row.last_success_at : null,
+      last_outcome_at: typeof row.last_outcome_at === 'string' ? row.last_outcome_at : null,
+      created_at: typeof row.created_at === 'string' ? row.created_at : null,
     });
-  } else {
-    for (const row of rowData as CadenceRowView[]) {
-      const id = String(row?.social_account_id ?? '');
-      if (!id || rows.has(id)) continue;
-      rows.set(id, {
-        social_account_id: id,
-        last_success_at: typeof row.last_success_at === 'string' ? row.last_success_at : null,
-      });
-    }
   }
-
-  const grantExpiries = await readBoundGrantExpiries(input.supabaseAdmin, accountIds);
-
-  return { accounts: protectedAccounts, rows, grantExpiries };
+  return rows;
 }
 
 /**
@@ -1173,26 +1270,50 @@ async function readCadencePopulation(input: {
  * rows, so a reconciliation in the middle of a bootstrap run would end that
  * job as `stale_capture`. The bootstrap job tables are not readable by the
  * service role, so the master switch is the signal.
+ *
+ * The switch is stored as a JSON BOOLEAN, not as a JSON string: the
+ * migration inserts `'false'` into a `jsonb` column, which is the boolean
+ * `false`. The string form is accepted too, because an operator may have
+ * written it that way.
+ *
+ * An unreadable switch is NOT read as "the bootstrap is stopped". The guard
+ * fails CLOSED: the caller starts no cadence account for that run.
  */
-async function isLegacyBootstrapRunning(supabaseAdmin: AnySupabase): Promise<boolean> {
+async function readLegacyBootstrapSwitch(
+  supabaseAdmin: AnySupabase,
+): Promise<{ running: boolean; readable: boolean }> {
   try {
     const { data, error } = await supabaseAdmin
       .from('app_settings')
       .select('value')
       .eq('key', 'analytics_legacy_bootstrap_enabled')
       .maybeSingle();
-    if (error || !data || typeof data.value !== 'string') return false;
-    return data.value === 'true';
+    if (error || !data) {
+      console.error('[refresh-tokens] bootstrap switch read failed', {
+        event: 'protected_cadence_bootstrap_switch_unreadable',
+      });
+      return { running: false, readable: false };
+    }
+    const value = data.value;
+    if (value === true) return { running: true, readable: true };
+    if (value === 'true') return { running: true, readable: true };
+    return { running: false, readable: true };
   } catch {
     console.error('[refresh-tokens] bootstrap switch read failed', {
       event: 'protected_cadence_bootstrap_switch_unreadable',
     });
-    return false;
+    return { running: false, readable: false };
   }
 }
 
-/** The Story job phases that will never move again. */
-const TERMINAL_STORY_PHASES = new Set(['published', 'failed']);
+/**
+ * The Story job phases that will never move again.
+ *
+ * `uncertain` is one of them: the Story worker settles an ambiguous
+ * publication as `uncertain` and only a `failed` job can be retried, so an
+ * uncertain job never reaches another checkpoint.
+ */
+const TERMINAL_STORY_PHASES = new Set(['published', 'failed', 'uncertain']);
 
 /**
  * The accounts whose Instagram Story job is still in flight.
@@ -1201,8 +1322,19 @@ const TERMINAL_STORY_PHASES = new Set(['published', 'failed']);
  * job in flight fails its next checkpoint when the generation moves. The
  * account is skipped for that run; it is not failed and not recorded.
  *
- * A failed read is NOT read as "no job in flight": the guard cannot be
- * evaluated, and the reconciliation would advance a fence on unknown data.
+ * Only the NON-TERMINAL phases are fetched, so the historical rows cannot
+ * fill the response and hide a live job. An `awaiting_reel` job counts only
+ * while it is still within its own bound: past the bound, or without one, the
+ * job was abandoned and no checkpoint can reach it.
+ *
+ * Every phase that reaches this function and is not terminal is guarded —
+ * including a phase this code does not recognise. The guard cannot know that
+ * a phase it does not know is settled, and an unknown answer is not a safe
+ * one to advance a fence on.
+ *
+ * A failed or incomplete read is NOT read as "no job in flight": the guard
+ * cannot be evaluated, and the reconciliation would advance a fence on
+ * unknown data.
  */
 async function accountsWithStoryJobsInFlight(
   supabaseAdmin: AnySupabase,
@@ -1211,34 +1343,40 @@ async function accountsWithStoryJobsInFlight(
   const guarded = new Set<string>();
   if (accountIds.length === 0) return { guarded, readable: true };
 
-  let rows: unknown;
-  try {
-    const { data, error } = await supabaseAdmin
-      .from('instagram_story_jobs')
-      .select('social_account_id, phase')
-      .in('social_account_id', accountIds);
-    if (error || !Array.isArray(data)) {
-      console.error('[refresh-tokens] protected story job read failed', {
-        event: 'protected_cadence_story_guard_unreadable',
-      });
-      return { guarded, readable: false };
-    }
-    rows = data;
-  } catch {
-    console.error('[refresh-tokens] protected story job read failed', {
-      event: 'protected_cadence_story_guard_unreadable',
-    });
-    return { guarded, readable: false };
-  }
+  const read = await readRowsInPages({
+    supabaseAdmin,
+    table: 'instagram_story_jobs',
+    columns: 'social_account_id, phase, give_up_at',
+    filter: (query: any) =>
+      query
+        .in('social_account_id', accountIds)
+        .not('phase', 'in', '("published","failed","uncertain")'),
+    event: 'protected_cadence_story_guard_unreadable',
+  });
+  if (!read.complete) return { guarded, readable: false };
 
-  for (const row of rows as Array<Record<string, unknown>>) {
+  const nowMs = Date.now();
+  for (const row of read.rows as Array<Record<string, unknown>>) {
     const accountId = String(row?.social_account_id ?? '');
     const phase = String(row?.phase ?? '');
     if (!accountId || !phase) continue;
     if (TERMINAL_STORY_PHASES.has(phase)) continue;
+    if (phase === 'awaiting_reel') {
+      const giveUpMs = parseStoryBound(row?.give_up_at);
+      // A job that is still within its bound can reach a checkpoint. One that
+      // is past it was abandoned.
+      if (giveUpMs === null || giveUpMs <= nowMs) continue;
+    }
     guarded.add(accountId);
   }
   return { guarded, readable: true };
+}
+
+/** The timestamp of a Story job's own bound, or null when it has none. */
+function parseStoryBound(value: unknown): number | null {
+  if (typeof value !== "string" || value === "") return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 /**
@@ -1287,8 +1425,6 @@ interface CadenceSelection {
   mode: ProtectedCadenceSettings['mode'];
   /** Every due account, in the order they are worked through. */
   due: CadenceAccountRow[];
-  /** The accounts this run starts, after the expiry-driven list. */
-  selected: CadenceAccountRow[];
   /** The age of the oldest recorded success among the due accounts. */
   oldestDueDays: number;
   /** The bookkeeping of the protected population. */
@@ -1319,38 +1455,14 @@ function cadenceResponseFragment(
 }
 
 /**
- * The accounts that may be started in this run.
- *
- * A due account is skipped for this run, WITHOUT being recorded as an
- * outcome, when the legacy bootstrap is running or when the account has an
- * Instagram Story job in flight. The Story guard fails closed: an unreadable
- * guard is an unknown answer, and the reconciliation advances a fence.
- */
-async function cadenceEligibleAccounts(input: {
-  supabaseAdmin: AnySupabase;
-  due: CadenceAccountRow[];
-}): Promise<CadenceAccountRow[]> {
-  if (await isLegacyBootstrapRunning(input.supabaseAdmin)) {
-    console.log('[protected-cadence] the legacy bootstrap is running; no cadence account is started');
-    return [];
-  }
-  const story = await accountsWithStoryJobsInFlight(
-    input.supabaseAdmin,
-    input.due.map((account) => account.id),
-  );
-  if (!story.readable) {
-    console.log('[protected-cadence] the Story job guard is unreadable; no cadence account is started');
-    return [];
-  }
-  return input.due.filter((account) => !story.guarded.has(account.id));
-}
-
-/**
  * Selects the cadence accounts of this run.
  *
- * The selection runs only on a scheduled sweep whose platform filter is
- * empty or includes Facebook or Instagram. A manual or force request never
- * runs it, and it never bypasses the attempt cooldown.
+ * The selection runs only on a SCHEDULED sweep: a cron-authenticated request
+ * that is neither a manual nor a force refresh. An admin request never starts
+ * scheduled cadence work, whatever it asks for.
+ *
+ * A single-platform filter is honoured exactly: a Facebook-only sweep never
+ * picks an Instagram account, and the reverse.
  */
 async function selectCadenceAccounts(input: {
   supabaseAdmin: AnySupabase;
@@ -1358,19 +1470,18 @@ async function selectCadenceAccounts(input: {
   settings: ProtectedCadenceSettings;
   now: Date;
   platforms: string[];
-  adminTriggered: boolean;
+  scheduled: boolean;
 }): Promise<CadenceSelection> {
   const empty: CadenceSelection = {
     mode: input.settings.mode,
     due: [],
-    selected: [],
     oldestDueDays: 0,
     population: { accounts: [], rows: new Map(), grantExpiries: new Map() },
   };
   if (input.settings.mode === 'off') return empty;
 
-  // A manual or force request never runs the cadence.
-  if (input.adminTriggered) return empty;
+  // Only a scheduled sweep runs the cadence.
+  if (!input.scheduled) return empty;
   // A platform filter that excludes both Meta platforms excludes the cadence.
   if (
     input.platforms.length > 0 &&
@@ -1385,46 +1496,37 @@ async function selectCadenceAccounts(input: {
     protectedContext: input.protectedContext,
   });
 
+  // The requested platform filter applies to the cadence candidates, exactly
+  // as it applies to the expiry-driven accounts.
+  const filtered = input.platforms.length > 0
+    ? population.accounts.filter((account) => input.platforms.includes(account.platform))
+    : population.accounts;
+
   const accountsById = new Map(population.accounts.map((account) => [account.id, account]));
   const dueViews = dueCadenceAccounts({
-    accounts: population.accounts.map(toCadenceAccountView),
+    accounts: filtered.map(toCadenceAccountView),
     rows: [...population.rows.values()],
+    grantExpiries: population.grantExpiries,
     intervalDays: input.settings.intervalDays,
     nowMs: input.now.getTime(),
-    // The population is already the protected Meta accounts with an unknown
-    // expiry.
+    // The population is already the protected Page-linked accounts with an
+    // unknown expiry.
     isProtected: () => true,
   });
   const due = dueViews
     .map((view) => accountsById.get(view.id))
     .filter((account): account is CadenceAccountRow => account !== undefined);
 
-  // The guards. A due account is skipped for this run, WITHOUT being
-  // recorded as an outcome, when the legacy bootstrap is running or when the
-  // account has an Instagram Story job in flight.
-  const eligible = await cadenceEligibleAccounts({
-    supabaseAdmin: input.supabaseAdmin,
-    due,
-  });
-
-  // In report mode nothing is started: the selection is computed and
-  // reported, and no capture is begun.
-  const selected = input.settings.mode === 'on'
-    ? capCadenceSelection(eligible, input.settings.maxPerRun)
-    : [];
-
   console.log('[protected-cadence] protected cadence selection', {
     event: 'protected_cadence_selection',
     mode: input.settings.mode,
     due: due.length,
-    selected: selected.length,
-    backlog: Math.max(0, due.length - selected.length),
+    population: population.accounts.length,
   });
 
   return {
     mode: input.settings.mode,
     due,
-    selected,
     oldestDueDays: oldestDueDays({
       due: dueViews,
       rows: [...population.rows.values()],
@@ -1432,6 +1534,385 @@ async function selectCadenceAccounts(input: {
     }),
     population,
   };
+}
+
+/**
+ * Reconciles the due cadence accounts of this run.
+ *
+ * It runs AFTER the expiry-driven accounts, so a cadence account can never
+ * take the budget of an account that is about to expire.
+ *
+ * The guards are evaluated HERE, as late as possible. The Story job read is
+ * the last thing before the capture, because a Story job created after an
+ * earlier read can still capture the current credential generation and would
+ * then fail its next checkpoint.
+ *
+ * A skipped account is not recorded as an ATTEMPT: it was never tried. The
+ * one exception is the Story-job deferral, which IS recorded as a `deferred`
+ * outcome. The queue's rotation key is the last recorded outcome, so an
+ * unrecorded deferral would leave the account at its head on every following
+ * run and starve the accounts behind it for as long as the job stays live.
+ * A recorded deferral puts the account behind the retry backoff instead, and
+ * the next due account takes the slot.
+ */
+async function runCadenceAccounts(input: {
+  supabaseAdmin: AnySupabase;
+  protectedContext: ProtectedRefreshContext;
+  cadence: CadenceSelection;
+  sweepStartedAt: number;
+  results: RefreshResult[];
+  refusedAccountIds: Set<string>;
+}): Promise<string[]> {
+  const startedIds: string[] = [];
+  const { cadence } = input;
+  const maxPerRun = input.protectedContext.cadence.maxPerRun;
+
+  // The bootstrap guard is global, so it is read once. An UNREADABLE switch
+  // fails CLOSED: the guard cannot be evaluated, and a reconciliation would
+  // change the input fence of a live bootstrap job.
+  const bootstrap = await readLegacyBootstrapSwitch(input.supabaseAdmin);
+  if (!bootstrap.readable) {
+    console.log('[protected-cadence] the bootstrap switch is unreadable; no cadence account is started');
+    return startedIds;
+  }
+  if (bootstrap.running) {
+    console.log('[protected-cadence] the legacy bootstrap is running; no cadence account is started');
+    return startedIds;
+  }
+
+  for (const account of cadence.due) {
+    const defer = (reason: string) => {
+      input.results.push({
+        id: account.id,
+        platform: account.platform,
+        status: 'skipped',
+        error: reason,
+      });
+    };
+
+    if (!mayStartAnotherAccount(Date.now() - input.sweepStartedAt)) {
+      defer('Deferred: sweep budget spent');
+      break;
+    }
+    if (startedIds.length >= maxPerRun) {
+      defer('Deferred: the protected cadence cap is reached');
+      continue;
+    }
+
+    // The Story guard, read as late as possible: immediately before the
+    // capture that advances the credential generation.
+    const story = await accountsWithStoryJobsInFlight(input.supabaseAdmin, [account.id]);
+    if (!story.readable) {
+      defer('Deferred: the Instagram Story job guard is unreadable');
+      break;
+    }
+    if (story.guarded.has(account.id)) {
+      defer('Deferred: an Instagram Story job is in flight');
+      // The deferral is recorded, so the rotation clock holds this account
+      // behind the retry backoff and the next due account takes the slot.
+      // A deferral that is not recorded would leave the account at the head
+      // of the queue for as long as the Story job stays live.
+      await recordCadenceOutcome({
+        supabaseAdmin: input.supabaseAdmin,
+        userId: account.user_id,
+        socialAccountId: account.id,
+        outcome: { kind: 'deferred', reason: 'story_job_in_flight' },
+      });
+      continue;
+    }
+
+    startedIds.push(account.id);
+    const protectedResult = await runProtectedRefresh({
+      account,
+      trigger: "scheduled",
+      bypassCooldown: false,
+      protectedContext: input.protectedContext,
+      supabaseAdmin: input.supabaseAdmin,
+    });
+    if (protectedResult) {
+      if (protectedResult.error_code === LIFECYCLE_PREREQUISITE_CODE) {
+        input.refusedAccountIds.add(account.id);
+      }
+      input.results.push(protectedResult);
+    }
+  }
+
+  return startedIds;
+}
+
+/**
+ * Classifies the health population and sends the admin alerts.
+ *
+ * It runs on EVERY sweep, including a sweep that selected nothing: the
+ * health population is the whole fleet, and an idle sweep is exactly when a
+ * protected account can stop being watched.
+ *
+ * The bookkeeping is read HERE, after the sweep, so the classification sees
+ * the state this run produced and not the state it started from.
+ *
+ * Two alerts leave here:
+ *
+ *   - the health alert, when the percentage is below the threshold. It is
+ *     unchanged.
+ *   - the protected grant alert, on its OWN cooldown, whenever a bound
+ *     Facebook User grant has expired or is about to. With the latch removed
+ *     this count is the ONLY signal the owner has, so it must not wait for
+ *     the overall health to fall.
+ */
+async function reportAccountHealth(input: {
+  supabaseAdmin: AnySupabase;
+  protectedContext: ProtectedRefreshContext;
+  cadence: CadenceSelection;
+  refusedAccountIds: Set<string>;
+  now: Date;
+}): Promise<void> {
+  const { supabaseAdmin, protectedContext } = input;
+  const { data: allActiveAccounts, error: healthError } = await supabaseAdmin
+    .from('social_accounts')
+    .select('id, user_id, platform, platform_username, token_expires_at, needs_reauth, is_active')
+    .eq('is_active', true);
+
+  if (healthError || !Array.isArray(allActiveAccounts) || allActiveAccounts.length === 0) return;
+
+  const healthNow = input.now;
+  const activeRows = allActiveAccounts as HealthAccountRow[];
+
+  // The bookkeeping of the protected population, read after the sweep.
+  const rows = await readCadenceRows(supabaseAdmin);
+
+  // The bound grant expiry does not change during a run, so the selection's
+  // read is reused. When the selection did not run, the health block reads
+  // it itself: two runs must not report the same population differently.
+  let grantExpiries = input.cadence.population.grantExpiries;
+  const protectedRows = activeRows.filter((account) =>
+    protectedContext.accountMode(account) === 'protected' &&
+    isProtectedMetaRefreshPlatform(account.platform)
+  );
+  if (protectedRows.length > 0 && grantExpiries.size === 0) {
+    const { bindings } = await readProtectedBindings(supabaseAdmin);
+    const { expiries } = await readGrantExpiries(supabaseAdmin);
+    grantExpiries = grantExpiriesForAccounts(
+      bindings,
+      expiries,
+      protectedRows.map((account) => account.id),
+    );
+  }
+
+  // The classification. Every active account is classified ONCE, and a
+  // protected Meta account with an UNKNOWN expiry has its OWN definition: an
+  // unknown expiry is neither expired nor a reason to trip the alert.
+  //
+  // The no-row grace period is anchored on the switch-on stamp, and only
+  // while the rollout actually reconciles: in `report` nothing is begun, so
+  // an unreconciled account is the expected state, not a stale one.
+  const activatedAtMs = protectedContext.cadence.mode === 'on'
+    ? protectedContext.cadence.activatedAt
+    : null;
+  const classified = activeRows.map((account) => {
+    const isProtected =
+      protectedContext.accountMode(account) === 'protected' &&
+      isProtectedMetaRefreshPlatform(account.platform);
+    const row = rows.get(account.id);
+    return {
+      account,
+      isProtected,
+      classification: classifyAccountHealth({
+        tokenExpiresAt: account.token_expires_at ?? null,
+        needsReauth: account.needs_reauth === true,
+        isProtected,
+        hasCadenceRow: row !== undefined,
+        lastSuccessAt: row?.last_success_at ?? null,
+        intervalDays: protectedContext.cadence.intervalDays,
+        nowMs: healthNow.getTime(),
+        activatedAtMs,
+      }),
+    };
+  });
+
+  // The population that DRIVES the alert.
+  //
+  // While the rollout is `off` or `report`, the protected Meta accounts stay
+  // out of it and the old population drives the alert, exactly as before.
+  // The decision is per account, so a legacy Meta account still counts while
+  // one protected account is left out. Non-Meta accounts still count, and a
+  // mixed sweep can still alert for them.
+  //
+  // While the rollout is `on`, the protected accounts join the population
+  // with the classification above.
+  const includeProtected = protectedContext.cadence.mode === 'on';
+  const healthAccounts = classified.filter((entry) => {
+    if (input.refusedAccountIds.has(entry.account.id)) return false;
+    if (!includeProtected && entry.isProtected) return false;
+    return true;
+  });
+
+  if (healthAccounts.length === 0) return;
+
+  // Calculate health: healthy = not expired and not needs_reauth
+  const healthyCount = healthAccounts.filter((entry) => entry.classification.healthy).length;
+  const totalAccounts = healthAccounts.length;
+  const healthPercentage = Math.round((healthyCount / totalAccounts) * 100);
+
+  console.log(`[health-check] Overall health: ${healthPercentage}% (${healthyCount}/${totalAccounts})`);
+
+  // The protected accounts that are not refused. Their two counts are
+  // reported to the admin in every mode: a protected account with no recent
+  // successful reconciliation is stale, and a bound User grant that expires
+  // soon, or that has already expired, needs a reconnect that only the owner
+  // can perform. Neither count latches anything.
+  const protectedAccounts = classified.filter((entry) =>
+    entry.isProtected && !input.refusedAccountIds.has(entry.account.id)
+  );
+  const protectedStaleCount = protectedAccounts.filter(
+    (entry) => entry.classification.protectedStale,
+  ).length;
+  const protectedUnreconciledCount = protectedAccounts.filter(
+    (entry) => !rows.has(entry.account.id),
+  ).length;
+  const grantExpiring = protectedAccounts.filter((entry) =>
+    isGrantExpiring({
+      grantExpiresAt: grantExpiries.get(entry.account.id) ?? null,
+      nowMs: healthNow.getTime(),
+    })
+  );
+
+  if (protectedAccounts.length > 0) {
+    console.log('[health-check] protected Meta accounts', {
+      event: 'protected_health_report',
+      count: protectedAccounts.length,
+      stale: protectedStaleCount,
+      unreconciled: protectedUnreconciledCount,
+      grant_expiring: grantExpiring.length,
+    });
+  }
+
+  // Check if we should send a health alert
+  const shouldSendHealthAlert = healthPercentage < HEALTH_THRESHOLD_PERCENT &&
+    (!lastHealthAlertSentAt || (healthNow.getTime() - lastHealthAlertSentAt.getTime()) > HEALTH_ALERT_COOLDOWN_MS);
+
+  if (shouldSendHealthAlert) {
+    console.log(`[health-alert] Health ${healthPercentage}% is below threshold ${HEALTH_THRESHOLD_PERCENT}%, sending admin alert`);
+
+    // Group unhealthy accounts by status
+    const expiredCount = healthAccounts.filter(
+      (entry) => entry.classification.expired,
+    ).length;
+
+    const needsReauthCount = healthAccounts.filter(
+      (entry) => entry.classification.needsReauth,
+    ).length;
+
+    // Send health alert
+    const healthAlertResponse = await fetch(
+      `${Deno.env.get('SUPABASE_URL')}/functions/v1/send-token-failure-alert`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')}`,
+        },
+        body: JSON.stringify({
+          healthAlert: {
+            healthPercentage,
+            threshold: HEALTH_THRESHOLD_PERCENT,
+            totalAccounts,
+            healthyCount,
+            expiredCount,
+            needsReauthCount,
+            protectedStaleCount,
+            protectedUnreconciledCount,
+            grantExpiringCount: grantExpiring.length,
+            timestamp: healthNow.toISOString(),
+          }
+        }),
+      }
+    );
+
+    if (healthAlertResponse.ok) {
+      lastHealthAlertSentAt = healthNow;
+      console.log(`[health-alert] Admin health alert sent successfully`);
+    } else {
+      console.error('[health-alert] Failed to send health alert:', await healthAlertResponse.text());
+    }
+  }
+
+  // The protected grant alert. It has its OWN cooldown and does NOT depend on
+  // the overall health: with the latch removed, this count is the only
+  // signal that a protected account needs its owner to reconnect.
+  const shouldSendGrantAlert = grantExpiring.length > 0 &&
+    (!lastGrantAlertSentAt || (healthNow.getTime() - lastGrantAlertSentAt.getTime()) > HEALTH_ALERT_COOLDOWN_MS);
+
+  if (shouldSendGrantAlert) {
+    console.log(`[protected-grant-alert] ${grantExpiring.length} protected grants expire or have expired, sending admin alert`);
+    await sendProtectedGrantAlert({
+      supabaseAdmin,
+      accounts: grantExpiring.map((entry) => ({
+        account: entry.account,
+        grantExpiresAt: grantExpiries.get(entry.account.id) ?? null,
+      })),
+      now: healthNow,
+    });
+    lastGrantAlertSentAt = healthNow;
+  }
+}
+
+/**
+ * Sends the protected grant alert to the admin.
+ *
+ * The payload carries the affected accounts, their owner and the grant
+ * expiry. It never carries a token, and it never carries the User secret
+ * itself: the admin needs to know WHICH account to ask about, not how to
+ * renew it.
+ */
+async function sendProtectedGrantAlert(input: {
+  supabaseAdmin: AnySupabase;
+  accounts: Array<{ account: HealthAccountRow; grantExpiresAt: string | null }>;
+  now: Date;
+}): Promise<void> {
+  const userIds = [...new Set(input.accounts.map((entry) => entry.account.user_id))];
+  const { data: profiles } = await input.supabaseAdmin
+    .from('profiles')
+    .select('id, email')
+    .in('id', userIds);
+  const emailByUser = new Map(
+    (profiles ?? []).map((profile: { id: string; email: string }) => [profile.id, profile.email]),
+  );
+
+  const accounts = input.accounts.map((entry) => ({
+    accountId: entry.account.id,
+    platform: entry.account.platform,
+    username: entry.account.platform_username ?? null,
+    userId: entry.account.user_id,
+    userEmail: emailByUser.get(entry.account.user_id) ?? '',
+    grantExpiresAt: entry.grantExpiresAt,
+  }));
+
+  try {
+    const response = await fetch(
+      `${Deno.env.get('SUPABASE_URL')}/functions/v1/send-token-failure-alert`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')}`,
+        },
+        body: JSON.stringify({
+          protectedGrantAlert: {
+            count: accounts.length,
+            accounts,
+            timestamp: input.now.toISOString(),
+          },
+        }),
+      }
+    );
+    if (!response.ok) {
+      console.error('[protected-grant-alert] Failed to send the alert:', await response.text());
+    } else {
+      console.log(`[protected-grant-alert] Alert sent for ${accounts.length} accounts`);
+    }
+  } catch (error) {
+    console.error('[protected-grant-alert] Failed to send the alert:', error);
+  }
 }
 
 /**
@@ -1558,10 +2039,9 @@ async function runProtectedRefresh(input: {
         });
       }
       // The cadence clock. EVERY protected outcome is recorded, so a
-      // supervised force refresh resets it too. The recording is skipped
-      // entirely while the rollout is `off`: the merged code changes nothing
-      // until the setting is switched on.
-      if (input.protectedContext.cadence.mode !== 'off') {
+      // supervised force refresh resets it too. The recording happens only in
+      // `on` mode: `report` observes without changing what it observes.
+      if (input.protectedContext.cadence.mode === 'on') {
         await recordCadenceOutcome({
           supabaseAdmin: input.supabaseAdmin,
           userId: input.account.user_id,
@@ -1893,70 +2373,25 @@ Deno.serve(async (req) => {
 
     console.log(`${expiryDrivenAccounts.length} accounts need token refresh based on platform-specific windows`);
 
-    // The protected cadence: a SECOND selection, appended AFTER the
-    // expiry-driven list. A protected Meta account with an UNKNOWN expiry is
-    // reconciled on its own interval, measured from its last SUCCESSFUL
-    // reconciliation. `tokenNeedsRefresh` is not involved and is not changed.
-    const cadence = await selectCadenceAccounts({
-      supabaseAdmin,
-      protectedContext,
-      settings: protectedContext.cadence,
-      now,
-      platforms,
-      adminTriggered,
-    });
-
-    const accountsNeedingRefresh = [...expiryDrivenAccounts, ...cadence.selected];
-
-    if ((!allAccounts || allAccounts.length === 0) && accountsNeedingRefresh.length === 0) {
-      return jsonResponse({
-        message: 'No accounts to check',
-        refreshed: 0,
-        checked: 0,
-        platforms,
-        ...cadenceResponseFragment(cadence, []),
-      });
-    }
-
-    if (accountsNeedingRefresh.length === 0) {
-      return jsonResponse({ 
-        message: 'No tokens need refreshing', 
-        refreshed: 0,
-        checked: allAccounts.length,
-        platforms_checked: [...new Set(allAccounts.map((a: SocialAccountWithDetails) => a.platform))],
-        platforms_filter: platforms.length > 0 ? platforms : 'all',
-        ...cadenceResponseFragment(cadence, []),
-      });
-    }
-
-    // Log which platforms need refresh
-    const platformsNeedingRefresh = [...new Set(accountsNeedingRefresh.map((a: SocialAccountWithDetails) => a.platform))];
-    console.log('Platforms needing refresh:', platformsNeedingRefresh);
-
     const results: RefreshResult[] = [];
     const refusedAccountIds = new Set<string>();
     const accountsToAlert: SocialAccountWithDetails[] = [];
-
-    // The cadence accounts this run actually starts. The list is appended
-    // AFTER the expiry-driven accounts, so a cadence account can never take
-    // the budget of an account that is about to expire.
-    const cadenceAccountIds = new Set(cadence.selected.map((account) => account.id));
-    const cadenceStartedIds: string[] = [];
 
     // 57 accounts × 8s worst case is 456s against a 60s worker ceiling — a per-request
     // timeout cannot bound the sweep, only a sweep-wide deadline can.
     const sweepStartedAt = Date.now();
     let processed = 0;
 
-    for (const account of accountsNeedingRefresh as SocialAccountWithDetails[]) {
+    // Phase 1. The expiry-driven accounts, exactly as before.
+    for (const account of expiryDrivenAccounts as SocialAccountWithDetails[]) {
       // The test is whether the WORST CASE for one more account still fits, not whether
       // the budget is already spent. Checking elapsed alone let the sweep start an
       // account at 44.9s that could then spend 8s on the exchange plus 8s fetching and
       // 8s uploading the avatar — 68.9s against a 60s ceiling, killed mid-write. A bound
       // that can be exceeded by 24s is not a bound.
       if (!mayStartAnotherAccount(Date.now() - sweepStartedAt)) {
-        console.log(`[refresh-budget] budget spent; deferring ${accountsNeedingRefresh.length - processed} accounts to the next run`);
-        for (const deferred of accountsNeedingRefresh.slice(processed)) {
+        console.log(`[refresh-budget] budget spent; deferring ${expiryDrivenAccounts.length - processed} accounts to the next run`);
+        for (const deferred of expiryDrivenAccounts.slice(processed)) {
           // Deferred accounts are skipped, NEVER failed: they were never attempted, so
           // handleRefreshFailure must not run for them — otherwise the budget itself
           // would increment failure_count and, three sweeps later, latch healthy accounts.
@@ -1965,7 +2400,6 @@ Deno.serve(async (req) => {
         break;
       }
       processed++;
-      if (cadenceAccountIds.has(account.id)) cadenceStartedIds.push(account.id);
       const platformConfig = PLATFORM_REFRESH_CONFIG[account.platform.toLowerCase()];
       
       // Enhanced logging with more context
@@ -2257,6 +2691,43 @@ Deno.serve(async (req) => {
       }
     }
 
+    // Phase 2. The protected cadence: a SECOND selection, run AFTER the
+    // expiry-driven accounts, so a cadence account can never take the budget
+    // of an account that is about to expire. A protected Meta account with an
+    // UNKNOWN expiry is reconciled on its own interval, measured from its
+    // last SUCCESSFUL reconciliation. `tokenNeedsRefresh` is not involved
+    // and is not changed.
+    const cadence = await selectCadenceAccounts({
+      supabaseAdmin,
+      protectedContext,
+      settings: protectedContext.cadence,
+      now,
+      platforms,
+      // Only a scheduled sweep runs the cadence. An admin request never
+      // starts scheduled cadence work.
+      scheduled: auth.mode === 'cron' && !adminTriggered,
+    });
+    const cadenceStartedIds = cadence.mode === 'on'
+      ? await runCadenceAccounts({
+        supabaseAdmin,
+        protectedContext,
+        cadence,
+        sweepStartedAt,
+        results,
+        refusedAccountIds,
+      })
+      : [];
+
+    // Log which platforms need refresh
+    const platformsNeedingRefresh = [
+      ...new Set(
+        [...expiryDrivenAccounts, ...cadence.due].map(
+          (account: SocialAccountWithDetails) => account.platform,
+        ),
+      ),
+    ];
+    console.log('Platforms needing refresh:', platformsNeedingRefresh);
+
     // Summary stats
     const refreshed = results.filter(r => r.status === 'refreshed').length;
     const alreadyRefreshed = results.filter(r => r.status === 'already_refreshed').length;
@@ -2350,154 +2821,56 @@ Deno.serve(async (req) => {
     }
 
     // Log all results to history
+    const accountsById = new Map(
+      [...expiryDrivenAccounts, ...cadence.due].map((account: SocialAccountWithDetails) => [
+        account.id,
+        account,
+      ]),
+    );
     const resultsWithUsernames = results.map(r => {
-      const account = accountsNeedingRefresh.find((a: SocialAccountWithDetails) => a.id === r.id);
+      const account = accountsById.get(r.id);
       return { ...r, username: account?.platform_username };
     });
     await logRefreshHistory(supabaseAdmin, resultsWithUsernames, triggerType, cronCategory);
 
-    // Check overall health and send admin alert if below threshold
+    // Check overall health and send admin alert if below threshold. The
+    // health population is the whole fleet, so this runs on EVERY sweep,
+    // including a sweep that selected nothing.
     try {
-      // Fetch current health status of all active accounts
-      const { data: allActiveAccounts, error: healthError } = await supabaseAdmin
-        .from('social_accounts')
-        .select('id, user_id, platform, platform_username, token_expires_at, needs_reauth, is_active')
-        .eq('is_active', true);
-
-      if (!healthError && (allActiveAccounts ?? []).length > 0) {
-        const healthNow = new Date();
-
-        // The classification. Every active account is classified ONCE, and a
-        // protected Meta account has its OWN definition: its token expiry is
-        // unknown by design, so an unknown expiry is neither expired nor a
-        // reason to trip the alert.
-        const classified = (allActiveAccounts as HealthAccountRow[]).map((account) => {
-          const isProtected =
-            protectedContext.accountMode(account) === 'protected' &&
-            isProtectedMetaRefreshPlatform(account.platform);
-          const row = cadence.population.rows.get(account.id);
-          return {
-            account,
-            isProtected,
-            classification: classifyAccountHealth({
-              tokenExpiresAt: account.token_expires_at ?? null,
-              needsReauth: account.needs_reauth === true,
-              isProtected,
-              hasCadenceRow: row !== undefined,
-              lastSuccessAt: row?.last_success_at ?? null,
-              intervalDays: protectedContext.cadence.intervalDays,
-              nowMs: healthNow.getTime(),
-            }),
-          };
-        });
-
-        // The population that DRIVES the alert.
-        //
-        // While the rollout is `off` or `report`, the protected Meta accounts
-        // stay out of it and the old population drives the alert, exactly as
-        // before. The decision is per account, so a legacy Meta account still
-        // counts while one protected account is left out. Non-Meta accounts
-        // still count, and a mixed sweep can still alert for them.
-        //
-        // While the rollout is `on`, the protected accounts join the
-        // population with the classification above.
-        const includeProtected = protectedContext.cadence.mode === 'on';
-        const healthAccounts = classified.filter((entry) => {
-          if (refusedAccountIds.has(entry.account.id)) return false;
-          if (!includeProtected && entry.isProtected) return false;
-          return true;
-        });
-
-        // The protected accounts that are not refused. Their two counts are
-        // reported to the admin in every mode: a protected account with no
-        // recent successful reconciliation is stale, and a bound User grant
-        // that expires soon, or that has already expired, needs a reconnect
-        // that only the owner can perform. Neither count latches anything.
-        const protectedAccounts = classified.filter((entry) =>
-          entry.isProtected && !refusedAccountIds.has(entry.account.id)
-        );
-        const protectedStaleCount = protectedAccounts.filter(
-          (entry) => entry.classification.protectedStale,
-        ).length;
-        const grantExpiringCount = protectedAccounts.filter((entry) =>
-          isGrantExpiring({
-            grantExpiresAt: cadence.population.grantExpiries.get(entry.account.id) ?? null,
-            nowMs: healthNow.getTime(),
-          })
-        ).length;
-
-        if (healthAccounts.length > 0) {
-          // Calculate health: healthy = not expired and not needs_reauth
-          const healthyCount = healthAccounts.filter(
-            (entry) => entry.classification.healthy,
-          ).length;
-
-          const totalAccounts = healthAccounts.length;
-          const healthPercentage = Math.round((healthyCount / totalAccounts) * 100);
-
-          console.log(`[health-check] Overall health: ${healthPercentage}% (${healthyCount}/${totalAccounts})`);
-
-          if (protectedAccounts.length > 0) {
-            console.log('[health-check] protected Meta accounts', {
-              event: 'protected_health_report',
-              count: protectedAccounts.length,
-              stale: protectedStaleCount,
-              grant_expiring: grantExpiringCount,
-            });
-          }
-
-          // Check if we should send a health alert
-          const shouldSendHealthAlert = healthPercentage < HEALTH_THRESHOLD_PERCENT && 
-            (!lastHealthAlertSentAt || (healthNow.getTime() - lastHealthAlertSentAt.getTime()) > HEALTH_ALERT_COOLDOWN_MS);
-
-          if (shouldSendHealthAlert) {
-            console.log(`[health-alert] Health ${healthPercentage}% is below threshold ${HEALTH_THRESHOLD_PERCENT}%, sending admin alert`);
-          
-            // Group unhealthy accounts by status
-            const expiredCount = healthAccounts.filter(
-              (entry) => entry.classification.expired,
-            ).length;
-          
-            const needsReauthCount = healthAccounts.filter(
-              (entry) => entry.classification.needsReauth,
-            ).length;
-
-            // Send health alert
-            const healthAlertResponse = await fetch(
-              `${Deno.env.get('SUPABASE_URL')}/functions/v1/send-token-failure-alert`,
-              {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'Authorization': `Bearer ${Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')}`,
-                },
-                body: JSON.stringify({ 
-                  healthAlert: {
-                    healthPercentage,
-                    threshold: HEALTH_THRESHOLD_PERCENT,
-                    totalAccounts,
-                    healthyCount,
-                    expiredCount,
-                    needsReauthCount,
-                    protectedStaleCount,
-                    grantExpiringCount,
-                    timestamp: healthNow.toISOString(),
-                  }
-                }),
-              }
-            );
-
-            if (healthAlertResponse.ok) {
-              lastHealthAlertSentAt = healthNow;
-              console.log(`[health-alert] Admin health alert sent successfully`);
-            } else {
-              console.error('[health-alert] Failed to send health alert:', await healthAlertResponse.text());
-            }
-          }
-        }
-      }
+      await reportAccountHealth({
+        supabaseAdmin,
+        protectedContext,
+        cadence,
+        refusedAccountIds,
+        now,
+      });
     } catch (healthCheckError) {
       console.error('[health-check] Error checking overall health:', healthCheckError);
+    }
+
+    // The early responses come AFTER the health report: an idle sweep is
+    // exactly when a protected account can stop being watched.
+    const cadenceWork = cadence.mode === 'on' ? cadence.due : [];
+    if ((!allAccounts || allAccounts.length === 0) &&
+      expiryDrivenAccounts.length === 0 && cadenceWork.length === 0) {
+      return jsonResponse({
+        message: 'No accounts to check',
+        refreshed: 0,
+        checked: 0,
+        platforms,
+        ...cadenceResponseFragment(cadence, cadenceStartedIds),
+      });
+    }
+
+    if (expiryDrivenAccounts.length === 0 && cadenceWork.length === 0) {
+      return jsonResponse({
+        message: 'No tokens need refreshing',
+        refreshed: 0,
+        checked: allAccounts.length,
+        platforms_checked: [...new Set(allAccounts.map((a: SocialAccountWithDetails) => a.platform))],
+        platforms_filter: platforms.length > 0 ? platforms : 'all',
+        ...cadenceResponseFragment(cadence, cadenceStartedIds),
+      });
     }
 
     return jsonResponse({
@@ -2514,7 +2887,7 @@ Deno.serve(async (req) => {
       ...(refused > 0 ? { refused } : {}),
       alertsSent: accountsToAlert.length,
       checked: allAccounts.length,
-      processed: accountsNeedingRefresh.length,
+      processed: expiryDrivenAccounts.length + cadenceWork.length,
       results,
       ...cadenceResponseFragment(cadence, cadenceStartedIds),
     }, allRefused ? LIFECYCLE_PREREQUISITE_STATUS : 200);

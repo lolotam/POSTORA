@@ -206,6 +206,11 @@ function pageBeginWire(current: Probe, row: AccountRow): Record<string, unknown>
   const expiresIso = expiresAt.toISOString();
   const generation = current.capabilityGeneration;
   const isFacebook = row.platform === "facebook";
+  // The captured User grant must be LIVE at the service clock, whatever day
+  // the suite runs on: a fixed date expired the moment the calendar reached
+  // it, and a dead grant refuses the capture (`page_user_grant_expired`).
+  const userTokenExpiresIso = new Date(capturedAt.getTime() + 60 * 24 * 60 * 60 * 1000)
+    .toISOString();
   return {
     capture_id: CAPTURE_ID,
     capture_version: 1,
@@ -223,7 +228,7 @@ function pageBeginWire(current: Probe, row: AccountRow): Record<string, unknown>
         credential_id: CREDENTIAL_ID,
         revision: 7,
         provider_user_id: PROVIDER_USER_ID,
-        token_expires_at: "2026-12-01T00:00:00+00:00",
+        token_expires_at: userTokenExpiresIso,
       },
       members: [
         {
@@ -265,7 +270,7 @@ function pageBeginWire(current: Probe, row: AccountRow): Record<string, unknown>
         credential_id: CREDENTIAL_ID,
         credential_revision: 7,
         token: CAPTURED_USER_TOKEN,
-        token_expires_at: "2026-12-01T00:00:00+00:00",
+        token_expires_at: userTokenExpiresIso,
         refresh_token: null,
       },
     ],

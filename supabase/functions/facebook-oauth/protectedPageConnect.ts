@@ -30,7 +30,8 @@
 import {
   type AppSettingLookup,
   type FacebookCredentialMode,
-  type LifecycleRefusal,
+  type MetaOAuthRefusal,
+  PROTECTED_AUTHORITY_UNAVAILABLE_CODE,
   loadFacebookCredentialSettings,
   refuseProtectedLifecycle,
 } from "../_shared/facebookCredentialMode.ts";
@@ -154,18 +155,35 @@ export async function beginOAuthRequest<T>(input: {
   userId?: string;
   /**
    * The reader used to ask whether this user already owns a protected Meta
-   * authority. Only used for `authorize` under a global `legacy`. When it is
-   * absent, or when the read fails, the request stays on the legacy branch.
+   * authority. Only used for `authorize` under a global `legacy`.
    */
   authorityReader?: AuthorityReaderClient;
-}): Promise<LifecycleRefusal | T> {
+}): Promise<MetaOAuthRefusal | T> {
   const { credentialMode } = await loadFacebookCredentialSettings(input.lookup);
-  const protectedAuthorize = credentialMode === "legacy" &&
-    input.action === "authorize" &&
-    typeof input.userId === "string" &&
-    (await isProtectedPilotUser(input.lookup, input.userId) ||
-      (input.authorityReader !== undefined &&
-        await userOwnsProtectedAuthority(input.authorityReader, input.userId)));
+
+  let protectedAuthorize = false;
+  if (
+    credentialMode === 'legacy' &&
+    input.action === 'authorize' &&
+    typeof input.userId === 'string'
+  ) {
+    if (await isProtectedPilotUser(input.lookup, input.userId)) {
+      protectedAuthorize = true;
+    } else if (input.authorityReader !== undefined) {
+      const ownership = await userOwnsProtectedAuthority(input.authorityReader, input.userId);
+      if (ownership.status === 'owns') {
+        protectedAuthorize = true;
+      } else if (ownership.status === 'unreadable') {
+        // The authority could not be read. Falling back to the legacy branch
+        // would run the legacy writer, which does not renew the protected
+        // User grant, so the account would latch again on the next sweep.
+        // The request is refused instead: an unknown answer is not a
+        // confirmation that the user owns nothing.
+        return protectedAuthorityUnavailable(input.flow, input.action);
+      }
+    }
+  }
+
   return continueOAuthRequest({
     mode: credentialMode,
     flow: input.flow,
@@ -195,7 +213,7 @@ export async function continueOAuthRequest<T>(input: {
    * needs the pilot list.
    */
   protectedPilot?: boolean;
-}): Promise<LifecycleRefusal | T> {
+}): Promise<MetaOAuthRefusal | T> {
   assertUncalledPorts(input.ports);
   if (input.mode === "protected") {
     if (!input.protected || !isProtectedActionSupported(input.flow, input.action)) {
@@ -418,4 +436,30 @@ export function protectedModeUnavailable(): ProtectedOAuthError {
     "The Meta credential mode could not be read.",
     503,
   );
+}
+
+/**
+ * The refusal a route returns when the protected authority cannot be read.
+ *
+ * It is a typed failure, not a downgrade. The protected branch is the only
+ * one that renews the protected User grant, so an unreadable authority must
+ * not send the request to the legacy writer.
+ */
+export function protectedAuthorityUnavailable(
+  flow: OAuthGateFlow,
+  action: string,
+): MetaOAuthRefusal {
+  console.error("[protected-cutover] the protected authority could not be read", {
+    event: "PROTECTED_AUTHORITY_UNAVAILABLE",
+    flow,
+    action,
+  });
+  return {
+    refused: true,
+    status: 503,
+    errorCode: PROTECTED_AUTHORITY_UNAVAILABLE_CODE,
+    error: "The protected Meta authority could not be read. Please try again.",
+    flow,
+    action,
+  };
 }

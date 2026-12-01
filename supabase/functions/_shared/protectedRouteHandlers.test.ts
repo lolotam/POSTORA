@@ -187,6 +187,7 @@ function installClient(current: Probe) {
     orFilters: string[] = [];
     op = "select";
     one = false;
+    rangeFilter: { from: number; to: number } | null = null;
 
     columns = "*";
 
@@ -214,6 +215,10 @@ function installClient(current: Probe) {
       return this;
     }
     not() {
+      return this;
+    }
+    range(from: number, to: number) {
+      this.rangeFilter = { from, to };
       return this;
     }
     limit() {
@@ -290,7 +295,12 @@ function installClient(current: Probe) {
         }
         return true;
       });
-      return { data: this.one ? rows[0] ?? null : rows, error: null };
+      // The bounded page of a paged read: the health block reads the cadence
+      // bookkeeping through this generic table path.
+      const paged = this.rangeFilter
+        ? rows.slice(this.rangeFilter.from, this.rangeFilter.to + 1)
+        : rows;
+      return { data: this.one ? paged[0] ?? null : paged, error: null };
     }
   }
 

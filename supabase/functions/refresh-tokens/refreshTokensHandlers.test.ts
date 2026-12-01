@@ -135,13 +135,22 @@ interface Probe {
   /** The protected cadence rollout setting. */
   cadenceSetting: "off" | "report" | "on" | "invalid" | "absent";
   /** The protected cadence bookkeeping rows. */
-  cadenceRows: Array<{ social_account_id: string; last_success_at: string | null }>;
+  cadenceRows: Array<{
+    social_account_id: string;
+    last_success_at: string | null;
+    last_outcome_at?: string | null;
+    created_at?: string | null;
+  }>;
   /** The bound User grant expiries, keyed by credential id. */
   grantExpiries: Array<{ id: string; token_expires_at: string | null }>;
   /** The Instagram Story jobs in flight. */
-  storyJobs: Array<{ social_account_id: string; phase: string }>;
+  storyJobs: Array<{ social_account_id: string; phase: string; give_up_at?: string | null }>;
   /** The legacy analytics bootstrap master switch. */
   bootstrapEnabled: boolean;
+  /** The read outcome of the legacy bootstrap switch. */
+  bootstrapRead: "ok" | "error";
+  /** The switch-on stamp inside the cadence setting, when the test sets one. */
+  cadenceActivatedAt?: string | null;
   /** Every select: the table and the columns it asked for. */
   selects: Array<{ table: string; columns: string }>;
   /** The account the last Page capture was taken for. */
@@ -205,6 +214,7 @@ function probe(overrides: Partial<Probe> = {}): Probe {
     grantExpiries: [],
     storyJobs: [],
     bootstrapEnabled: false,
+    bootstrapRead: "ok",
     selects: [],
     pageCaptureAccountId: null,
     ...overrides,
@@ -344,6 +354,11 @@ function pageBeginWire(current: Probe, row: AccountRow): Record<string, unknown>
   const capturedIso = capturedAt.toISOString();
   const expiresIso = expiresAt.toISOString();
   const generation = current.capabilityGeneration;
+  // The captured User grant must be LIVE at the service clock, whatever day
+  // the suite runs on: a fixed date expired the moment the calendar reached
+  // it, and a dead grant refuses the capture (`page_user_grant_expired`).
+  const userTokenExpiresIso = new Date(capturedAt.getTime() + 60 * 24 * 60 * 60 * 1000)
+    .toISOString();
   return {
     capture_id: PAGE_CAPTURE_ID,
     capture_version: 1,
@@ -361,7 +376,7 @@ function pageBeginWire(current: Probe, row: AccountRow): Record<string, unknown>
         credential_id: CREDENTIAL_ID,
         revision: 7,
         provider_user_id: PROVIDER_USER_ID,
-        token_expires_at: "2026-12-01T00:00:00+00:00",
+        token_expires_at: userTokenExpiresIso,
       },
       members: [
         {
@@ -403,7 +418,7 @@ function pageBeginWire(current: Probe, row: AccountRow): Record<string, unknown>
         credential_id: CREDENTIAL_ID,
         credential_revision: 7,
         token: CAPTURED_USER_TOKEN,
-        token_expires_at: "2026-12-01T00:00:00+00:00",
+        token_expires_at: userTokenExpiresIso,
         refresh_token: null,
       },
     ],
@@ -452,6 +467,8 @@ function installClient(current: Probe) {
     filters: Record<string, unknown> = {};
     inFilter: { column: string; values: unknown[] } | null = null;
     isFilters: Array<{ column: string; value: unknown }> = [];
+    notFilters: Array<{ column: string; operator: string; value: string }> = [];
+    rangeFilter: { from: number; to: number } | null = null;
     orFilters: string[] = [];
     op = "select";
     one = false;
@@ -488,7 +505,12 @@ function installClient(current: Probe) {
       this.isFilters.push({ column, value });
       return this;
     }
-    not() {
+    not(column: string, operator: string, value: string) {
+      this.notFilters.push({ column, operator, value });
+      return this;
+    }
+    range(from: number, to: number) {
+      this.rangeFilter = { from, to };
       return this;
     }
     limit() {
@@ -526,6 +548,25 @@ function installClient(current: Probe) {
         .then(() => this.execute())
         .then(ok, bad);
     }
+    /**
+     * The filters every read shares: the `not ... in (...)` exclusion and the
+     * bounded page of a paged read.
+     */
+    applyCommon(rows: any[]): any[] {
+      let filtered = rows;
+      for (const filter of this.notFilters) {
+        if (filter.operator !== "in") continue;
+        const values = filter.value
+          .replace(/[()"]/g, "")
+          .split(",")
+          .map((entry) => entry.trim())
+          .filter((entry) => entry.length > 0);
+        filtered = filtered.filter((row) => !values.includes(String(row?.[filter.column])));
+      }
+      if (this.rangeFilter) filtered = filtered.slice(this.rangeFilter.from, this.rangeFilter.to + 1);
+      return filtered;
+    }
+
     execute(): { data: unknown; error: unknown } {
       if (this.op === "insert") {
         const payload = this.filters.payload;
@@ -577,6 +618,14 @@ function installClient(current: Probe) {
         };
       }
       if (this.table === "profiles") {
+        // The grant-alert owner lookup reads profiles as a LIST.
+        if (this.inFilter?.column === "id") {
+          const rows = (this.inFilter.values as string[]).map((id) => ({
+            id,
+            email: "owner@example.invalid",
+          }));
+          return { data: this.one ? (rows[0] ?? null) : rows, error: null };
+        }
         const id = current.profileMode === "mismatch"
           ? "not-the-owner"
           : String(this.filters.id ?? "");
@@ -602,7 +651,7 @@ function installClient(current: Probe) {
       }
 
       if (this.table === "facebook_user_credential_bindings") {
-        const rows = current.bindings.filter((row) => {
+        const rows = this.applyCommon(current.bindings.filter((row) => {
           if (this.inFilter && !this.inFilter.values.includes(row.social_account_id)) {
             return false;
           }
@@ -622,39 +671,44 @@ function installClient(current: Probe) {
             row.connection_version !== this.filters.connection_version
           ) return false;
           return true;
-        });
+        }));
         return { data: this.one ? (rows[0] ?? null) : rows, error: null };
       }
 
       if (this.table === "meta_protected_refresh_cadence") {
-        const rows = current.cadenceRows.filter((row) => {
+        const rows = this.applyCommon(current.cadenceRows.filter((row) => {
           if (this.inFilter && !this.inFilter.values.includes(row.social_account_id)) {
             return false;
           }
           return true;
-        });
+        }).map((row) => ({
+          social_account_id: row.social_account_id,
+          last_success_at: row.last_success_at,
+          last_outcome_at: row.last_outcome_at ?? row.last_success_at,
+          created_at: row.created_at ?? row.last_success_at,
+        })));
         return { data: this.one ? (rows[0] ?? null) : rows, error: null };
       }
 
       if (this.table === "facebook_user_credentials") {
-        const rows = current.grantExpiries.filter((row) => {
+        const rows = this.applyCommon(current.grantExpiries.filter((row) => {
           if (this.inFilter && !this.inFilter.values.includes(row.id)) return false;
           return true;
-        });
+        }));
         return { data: this.one ? (rows[0] ?? null) : rows, error: null };
       }
 
       if (this.table === "instagram_story_jobs") {
-        const rows = current.storyJobs.filter((row) => {
+        const rows = this.applyCommon(current.storyJobs.filter((row) => {
           if (this.inFilter && !this.inFilter.values.includes(row.social_account_id)) {
             return false;
           }
           return true;
-        });
+        }));
         return { data: rows, error: null };
       }
 
-      let rows = current.accounts.filter((row) => {
+      let rows = this.applyCommon(current.accounts.filter((row) => {
         if (this.filters.id !== undefined && row.id !== this.filters.id) return false;
         if (this.filters.user_id !== undefined && row.user_id !== this.filters.user_id) return false;
         if (this.filters.platform !== undefined && row.platform !== this.filters.platform) return false;
@@ -673,7 +727,7 @@ function installClient(current: Probe) {
           if (!matchesOr(group, row)) return false;
         }
         return true;
-      });
+      }));
 
       if (this.orderColumn === "last_refresh_attempt_at") {
         rows = [...rows].sort((left, right) => {
@@ -720,13 +774,24 @@ function settingsRow(current: Probe, key: string) {
     }
     return {
       data: {
-        value: { version: 1, mode: current.cadenceSetting, interval_days: 7, max_per_run: 1 },
+        value: {
+          version: 1,
+          mode: current.cadenceSetting,
+          interval_days: 7,
+          max_per_run: 1,
+          ...(current.cadenceActivatedAt ? { activated_at: current.cadenceActivatedAt } : {}),
+        },
       },
       error: null,
     };
   }
   if (key === "analytics_legacy_bootstrap_enabled") {
-    return { data: { value: current.bootstrapEnabled ? "true" : "false" }, error: null };
+    // The stored value is a JSON BOOLEAN: the migration inserts `'false'`
+    // into a `jsonb` column.
+    if (current.bootstrapRead === "error") {
+      return { data: null, error: { message: "bootstrap switch outage" } };
+    }
+    return { data: { value: current.bootstrapEnabled }, error: null };
   }
   if (current.setting === "absent" || key !== "credential_facebook_user_mode") {
     return { data: null, error: null };
@@ -1795,8 +1860,8 @@ routeTest("an unrelated platform still refreshes in protected mode", async () =>
         platform: "tiktok",
         platform_user_id: "tt-1",
         platform_username: "tt_1",
-        access_token: "tiktok-token",
-        refresh_token: "tiktok-refresh",
+        access_token: "tiktok-token-must-not-leak",
+        refresh_token: "tiktok-refresh-must-not-leak",
         ig_auth_type: null,
       }),
     ],
@@ -2173,6 +2238,14 @@ routeTest("an Instagram Story job in flight skips the cadence account", async ()
   assertEquals(result.status, 200);
   assertEquals(cadenceOf(result).started, []);
   assertEquals(current.rpc.includes("begin_meta_account_refresh"), false);
+  // The deferral is recorded, so the rotation clock holds this account behind
+  // the retry backoff and the next due account takes the slot on the next run.
+  const records = current.rpcArgs.filter(
+    (entry) => entry.name === "record_meta_protected_refresh_outcome",
+  );
+  assertEquals(records.length, 1);
+  assertEquals((records[0].args as { p_outcome: string }).p_outcome, "deferred");
+  assertEquals((records[0].args as { p_reason: string }).p_reason, "story_job_in_flight");
 });
 
 routeTest("a finished Instagram Story job does not skip the cadence account", async () => {
@@ -2220,8 +2293,8 @@ routeTest("a null expiry is never expired and the protected counts are reported"
         platform: "tiktok",
         platform_user_id: "tt-1",
         platform_username: "tt_1",
-        access_token: "tiktok-token",
-        refresh_token: "tiktok-refresh",
+        access_token: "tiktok-token-must-not-leak",
+        refresh_token: "tiktok-refresh-must-not-leak",
         ig_auth_type: null,
         token_expires_at: "2020-01-01T00:00:00.000Z",
       }),
@@ -2253,4 +2326,275 @@ routeTest("a null expiry is never expired and the protected counts are reported"
   assertEquals(body.healthAlert.protectedStaleCount, 0);
   // The bound grant expires inside the warning window, so it is reported.
   assertEquals(body.healthAlert.grantExpiringCount, 1);
+});
+
+routeTest("an account whose grant has expired takes no cadence slot", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    grantExpiries: [
+      { id: CREDENTIAL_ID, token_expires_at: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString() },
+    ],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  // Nothing renews that grant, only the owner can, so a reconciliation could
+  // only defer again: the account is reported instead of taking a slot.
+  assertEquals(cadenceOf(result).due, []);
+  assertEquals(cadenceOf(result).started, []);
+  assertEquals(current.rpc.includes("begin_meta_account_refresh"), false);
+});
+
+routeTest("the expired-grant alert leaves even on a sweep that selected nothing", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    grantExpiries: [
+      { id: CREDENTIAL_ID, token_expires_at: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString() },
+    ],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, { platforms: ["tiktok"] }, cronHeaders());
+
+  // The platform filter excludes the whole cadence and the whole expiry-driven
+  // selection: the sweep is idle. The grant alert does not care.
+  assertEquals(result.status, 200);
+  const grantAlerts = current.http.filter((entry) =>
+    (entry.body ?? "").includes("protectedGrantAlert")
+  );
+  assertEquals(grantAlerts.length, 1);
+  const payload = JSON.parse(grantAlerts[0].body ?? "{}") as {
+    protectedGrantAlert: {
+      count: number;
+      accounts: Array<{ accountId: string; userEmail: string }>;
+    };
+  };
+  assertEquals(payload.protectedGrantAlert.count, 1);
+  assertEquals(payload.protectedGrantAlert.accounts[0].accountId, CADENCE_ACCOUNT_ID);
+  // The alert carries identifiers and timestamps, never a token.
+  assertEquals(grantAlerts[0].body?.includes("access_token"), false);
+});
+
+routeTest("an unrecognised non-terminal Story phase still guards the account", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    storyJobs: [{ social_account_id: CADENCE_ACCOUNT_ID, phase: "forged" }],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(cadenceOf(result).started, []);
+  // The guard cannot know that a phase it does not know is settled, so the
+  // account is deferred and the deferral is recorded: the next due account
+  // takes the slot on the next run.
+  const records = current.rpcArgs.filter(
+    (entry) => entry.name === "record_meta_protected_refresh_outcome",
+  );
+  assertEquals(records.length, 1);
+  assertEquals((records[0].args as { p_outcome: string }).p_outcome, "deferred");
+  assertEquals((records[0].args as { p_reason: string }).p_reason, "story_job_in_flight");
+});
+
+routeTest("a settled uncertain Story job does not guard the account", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    storyJobs: [{ social_account_id: CADENCE_ACCOUNT_ID, phase: "uncertain" }],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  // `uncertain` never reaches another checkpoint, so one ambiguous historical
+  // publication must not disable the account's maintenance.
+  assertEquals(cadenceOf(result).started, [CADENCE_ACCOUNT_ID]);
+});
+
+routeTest("an awaiting_reel Story job guards only within its own bound", async () => {
+  // Still within its bound: the job can reach a checkpoint, so the account
+  // waits.
+  const within = cadenceProbe({
+    cadenceSetting: "on",
+    storyJobs: [{
+      social_account_id: CADENCE_ACCOUNT_ID,
+      phase: "awaiting_reel",
+      give_up_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    }],
+  });
+  const withinHandler = await loadHandler(within);
+  const withinResult = await callJson(withinHandler, {}, cronHeaders());
+  assertEquals(withinResult.status, 200);
+  assertEquals(cadenceOf(withinResult).started, []);
+
+  // Past its bound the job was abandoned: it can never reach a checkpoint, so
+  // it must not block the account forever.
+  const past = cadenceProbe({
+    cadenceSetting: "on",
+    storyJobs: [{
+      social_account_id: CADENCE_ACCOUNT_ID,
+      phase: "awaiting_reel",
+      give_up_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+    }],
+  });
+  const pastHandler = await loadHandler(past);
+  const pastResult = await callJson(pastHandler, {}, cronHeaders());
+  assertEquals(pastResult.status, 200);
+  assertEquals(cadenceOf(pastResult).started, [CADENCE_ACCOUNT_ID]);
+});
+
+routeTest("an unreadable bootstrap switch starts no cadence account", async () => {
+  const current = cadenceProbe({ cadenceSetting: "on", bootstrapRead: "error" });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  // The guard cannot be evaluated, and a reconciliation would advance a fence
+  // on unknown data: the run starts nothing.
+  assertEquals(cadenceOf(result).due, [CADENCE_ACCOUNT_ID]);
+  assertEquals(cadenceOf(result).started, []);
+  assertEquals(current.rpc.includes("begin_meta_account_refresh"), false);
+});
+
+routeTest("an admin request never starts the scheduled cadence", async () => {
+  const current = cadenceProbe({ cadenceSetting: "on" });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, adminHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(cadenceOf(result).started, []);
+  assertEquals(current.rpc.includes("begin_meta_account_refresh"), false);
+});
+
+routeTest("a single-platform sweep never reconciles an account of another platform", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    accounts: [
+      cadenceAccount(),
+      cadenceAccount({ id: CADENCE_ACCOUNT_ID_2, platform: "facebook" }),
+    ],
+    bindings: [cadenceBinding(CADENCE_ACCOUNT_ID), cadenceBinding(CADENCE_ACCOUNT_ID_2)],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, { platforms: ["facebook"] }, cronHeaders());
+
+  assertEquals(result.status, 200);
+  // The Instagram account is not even due under a Facebook-only sweep.
+  assertEquals(cadenceOf(result).due, [CADENCE_ACCOUNT_ID_2]);
+  assertEquals(cadenceOf(result).started, [CADENCE_ACCOUNT_ID_2]);
+});
+
+routeTest("a protected account without a Page binding never takes a cadence slot", async () => {
+  const current = cadenceProbe({ cadenceSetting: "on", bindings: [] });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  // A direct Instagram login has no Page to reconcile, so it never takes a
+  // slot from the Page-linked accounts.
+  assertEquals(cadenceOf(result).due, []);
+  assertEquals(cadenceOf(result).started, []);
+  assertEquals(current.rpc.includes("begin_meta_account_refresh"), false);
+});
+
+routeTest("report mode records no cadence outcome", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "report",
+    accounts: [
+      account({
+        id: PAGE_ACCOUNT_ID,
+        platform_user_id: INSTAGRAM_ID,
+        platform_username: "ig_page_1",
+        ig_auth_type: "business_login",
+        loginKind: "page_linked",
+      }),
+      cadenceAccount(),
+    ],
+    bindings: [cadenceBinding(PAGE_ACCOUNT_ID), cadenceBinding(CADENCE_ACCOUNT_ID)],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  // The expiry-driven protected account was reconciled...
+  assertEquals(current.rpc.includes("write_meta_page_reconciliation_success"), true);
+  // ...but report mode observes without changing what it observes: it writes
+  // no bookkeeping.
+  assertEquals(current.rpc.includes("record_meta_protected_refresh_outcome"), false);
+});
+
+routeTest("on mode records the outcome of an expiry-driven protected refresh", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    accounts: [
+      account({
+        id: PAGE_ACCOUNT_ID,
+        platform_user_id: INSTAGRAM_ID,
+        platform_username: "ig_page_1",
+        ig_auth_type: "business_login",
+        loginKind: "page_linked",
+      }),
+      cadenceAccount(),
+    ],
+    bindings: [cadenceBinding(PAGE_ACCOUNT_ID), cadenceBinding(CADENCE_ACCOUNT_ID)],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(current.rpc.includes("write_meta_page_reconciliation_success"), true);
+  // Two outcomes are recorded: the expiry-driven Page account and the cadence
+  // account this run reconciled. Each account's own outcome is asserted.
+  const records = current.rpcArgs.filter(
+    (entry) => entry.name === "record_meta_protected_refresh_outcome",
+  );
+  const pageRecord = records.find(
+    (entry) => (entry.args as { p_social_account_id: string }).p_social_account_id ===
+      PAGE_ACCOUNT_ID,
+  );
+  assertEquals(pageRecord !== undefined, true);
+  assertEquals((pageRecord!.args as { p_outcome: string }).p_outcome, "refreshed");
+  const cadenceRecord = records.find(
+    (entry) => (entry.args as { p_social_account_id: string }).p_social_account_id ===
+      CADENCE_ACCOUNT_ID,
+  );
+  assertEquals(cadenceRecord !== undefined, true);
+  assertEquals((cadenceRecord!.args as { p_outcome: string }).p_outcome, "refreshed");
+});
+
+routeTest("an unreconciled protected account goes stale after the switch-on grace", async () => {
+  // The platform filter keeps the cadence from reaching the account, so it
+  // stays unreconciled: exactly the account the grace exists for.
+  const staleProbe = cadenceProbe({
+    cadenceSetting: "on",
+    cadenceActivatedAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+  });
+  const staleHandler = await loadHandler(staleProbe);
+  const staleResult = await callJson(staleHandler, { platforms: ["tiktok"] }, cronHeaders());
+
+  // Twice the interval after the stamp, the account the cadence has not
+  // reached is stale instead of healthy forever.
+  assertEquals(staleResult.status, 200);
+  const staleAlerts = staleProbe.http.filter((entry) =>
+    (entry.body ?? "").includes("healthAlert")
+  );
+  assertEquals(staleAlerts.length, 1);
+  const staleBody = JSON.parse(staleAlerts[0].body ?? "{}") as {
+    healthAlert: { protectedStaleCount: number; protectedUnreconciledCount: number };
+  };
+  assertEquals(staleBody.healthAlert.protectedStaleCount, 1);
+  assertEquals(staleBody.healthAlert.protectedUnreconciledCount, 1);
+
+  // Inside the grace the unreconciled account stays healthy: a healthy fleet
+  // sends no health alert.
+  const freshProbe = cadenceProbe({
+    cadenceSetting: "on",
+    cadenceActivatedAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+  });
+  const freshHandler = await loadHandler(freshProbe);
+  const freshResult = await callJson(freshHandler, { platforms: ["tiktok"] }, cronHeaders());
+  assertEquals(freshResult.status, 200);
+  assertEquals(
+    freshProbe.http.filter((entry) => (entry.body ?? "").includes("healthAlert")).length,
+    0,
+  );
 });

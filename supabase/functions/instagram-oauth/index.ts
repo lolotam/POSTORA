@@ -38,7 +38,7 @@ import {
   appSettingReadResult,
   configurationClientError,
   createAppSettingLookup,
-  isLifecycleRefusal,
+  isMetaOAuthRefusal,
   loadFacebookCredentialSettings,
   type FacebookCredentialMode,
 } from "../_shared/facebookCredentialMode.ts";
@@ -734,7 +734,7 @@ Deno.serve(async (req) => {
       // token; a failed read keeps the legacy branch.
       authorityReader: createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY),
     });
-    if (isLifecycleRefusal(decision)) {
+    if (isMetaOAuthRefusal(decision)) {
       return jsonResponse(req, {
         error_code: decision.errorCode,
         error: decision.error,

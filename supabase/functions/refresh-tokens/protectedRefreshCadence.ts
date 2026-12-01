@@ -65,6 +65,15 @@ export interface ProtectedCadenceSettings {
   intervalDays: number;
   /** How many cadence accounts one run may start. */
   maxPerRun: number;
+  /**
+   * When the rollout was switched `on`, as the operator stamped it into the
+   * setting document. Null when the document carries no stamp.
+   *
+   * The stamp is the anchor of the NO-ROW grace period: a protected account
+   * the cadence has never reached counts as healthy only until the grace is
+   * over, so an account the cadence cannot reach cannot be healthy forever.
+   */
+  activatedAt: number | null;
 }
 
 export const PROTECTED_CADENCE_DEFAULT_INTERVAL_DAYS = 7;
@@ -72,6 +81,20 @@ export const PROTECTED_CADENCE_MIN_INTERVAL_DAYS = 1;
 export const PROTECTED_CADENCE_MAX_INTERVAL_DAYS = 30;
 export const PROTECTED_CADENCE_DEFAULT_MAX_PER_RUN = 1;
 export const PROTECTED_CADENCE_MAX_MAX_PER_RUN = 3;
+
+/**
+ * How long an account waits after its last recorded outcome before it may
+ * take a cadence slot again.
+ *
+ * The success clock decides WHEN an account is due. This is the ROTATION
+ * clock: an account that was attempted recently waits, so an account whose
+ * reconciliation keeps deferring cannot hold the single slot on every run
+ * and starve the accounts behind it.
+ *
+ * It is shorter than the interval, so a successful account is never held
+ * back by it.
+ */
+export const PROTECTED_CADENCE_RETRY_BACKOFF_DAYS = 1;
 
 /**
  * How far ahead a bound User grant expiry is reported to the admin.
@@ -85,7 +108,13 @@ export const PROTECTED_CADENCE_GRANT_WARNING_DAYS = 14;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** The stored setting document. Every key is known; an unknown one is invalid. */
-const SETTING_KEYS = ["version", "mode", "interval_days", "max_per_run"] as const;
+const SETTING_KEYS = [
+  "version",
+  "mode",
+  "interval_days",
+  "max_per_run",
+  "activated_at",
+] as const;
 
 const CADENCE_MODES: readonly ProtectedCadenceMode[] = ["off", "report", "on"];
 
@@ -125,6 +154,7 @@ export function parseProtectedCadenceSettings(raw: unknown): ProtectedCadencePar
     mode: "off",
     intervalDays: PROTECTED_CADENCE_DEFAULT_INTERVAL_DAYS,
     maxPerRun: PROTECTED_CADENCE_DEFAULT_MAX_PER_RUN,
+    activatedAt: null,
   };
 
   if (raw === null || raw === undefined) return { settings: fallback, valid: false };
@@ -163,11 +193,25 @@ export function parseProtectedCadenceSettings(raw: unknown): ProtectedCadencePar
     return { settings: fallback, valid: false };
   }
 
+  // The switch-on stamp. OPTIONAL: a document without one is the migration's
+  // default shape, and its no-row accounts keep the unconditional pass. A
+  // stamp that is present but unreadable makes the whole document invalid —
+  // a mistyped timestamp must never widen what the sweep does.
+  let activatedAt: number | null = null;
+  const rawActivatedAt = raw.activated_at;
+  if (rawActivatedAt !== undefined) {
+    if (typeof rawActivatedAt !== "string") return { settings: fallback, valid: false };
+    const parsedAt = Date.parse(rawActivatedAt);
+    if (!Number.isFinite(parsedAt)) return { settings: fallback, valid: false };
+    activatedAt = parsedAt;
+  }
+
   return {
     settings: {
       mode: mode as ProtectedCadenceMode,
       intervalDays: raw.interval_days,
       maxPerRun: raw.max_per_run,
+      activatedAt,
     },
     valid: true,
   };
@@ -188,6 +232,10 @@ export interface CadenceRowView {
   social_account_id: string;
   /** The last SUCCESSFUL reconciliation. Null when there was never one. */
   last_success_at: string | null;
+  /** When the last outcome was recorded. The rotation key. */
+  last_outcome_at: string | null;
+  /** When the row was created. The first recorded attempt. */
+  created_at: string | null;
 }
 
 /**
@@ -226,14 +274,28 @@ function parseTimestamp(value: string | null | undefined): number | null {
  * An account with no row is due: it has never been reconciled under the
  * cadence. An account whose recorded success is null is due as well: it was
  * attempted and never succeeded, so it has to stay due.
+ *
+ * The retry backoff is a second gate on top: an account that was attempted
+ * recently waits, so a permanently deferring account cannot hold the single
+ * cadence slot on every run.
  */
 export function isCadenceAccountDue(input: {
   lastSuccessAt: string | null;
   hasRow: boolean;
+  lastOutcomeAt: string | null;
   intervalDays: number;
   nowMs: number;
 }): boolean {
   if (!input.hasRow) return true;
+
+  const lastOutcomeMs = parseTimestamp(input.lastOutcomeAt);
+  if (
+    lastOutcomeMs !== null &&
+    input.nowMs - lastOutcomeMs < PROTECTED_CADENCE_RETRY_BACKOFF_DAYS * DAY_MS
+  ) {
+    return false;
+  }
+
   const lastSuccessMs = parseTimestamp(input.lastSuccessAt);
   if (lastSuccessMs === null) return true;
   return input.nowMs - lastSuccessMs > input.intervalDays * DAY_MS;
@@ -242,13 +304,23 @@ export function isCadenceAccountDue(input: {
 /**
  * The due accounts, in the order they are worked through.
  *
- * Never recorded first, then the oldest recorded success. The order matters:
- * the sweep starts at most `maxPerRun` of them per run, so a stable order is
- * what keeps the tail from starving.
+ * Never recorded first, then the OLDEST LAST OUTCOME. The rotation key is
+ * the last outcome, not the last success: an account whose reconciliation
+ * keeps deferring has a recent outcome, so it goes to the back of the queue
+ * and the accounts behind it get their turn.
+ *
+ * The order matters: the sweep starts at most `maxPerRun` of them per run,
+ * so a stable order is what keeps the tail from starving.
+ *
+ * An account whose bound User grant has ALREADY EXPIRED is not in the list
+ * at all. Nothing renews that grant, only the owner can, so a reconciliation
+ * could only defer again. Such an account is reported instead of taking a
+ * slot.
  */
 export function dueCadenceAccounts(input: {
   accounts: readonly CadenceAccountView[];
   rows: readonly CadenceRowView[];
+  grantExpiries: ReadonlyMap<string, string | null>;
   intervalDays: number;
   nowMs: number;
   isProtected: (account: CadenceAccountView) => boolean;
@@ -262,10 +334,15 @@ export function dueCadenceAccounts(input: {
 
   const due = input.accounts.filter((account) => {
     if (!isCadenceCandidate(account, input.isProtected(account))) return false;
+
+    const grantExpiryMs = parseTimestamp(input.grantExpiries.get(account.id) ?? null);
+    if (grantExpiryMs !== null && grantExpiryMs <= input.nowMs) return false;
+
     const row = rowsByAccount.get(account.id);
     return isCadenceAccountDue({
       lastSuccessAt: row?.last_success_at ?? null,
       hasRow: row !== undefined,
+      lastOutcomeAt: row?.last_outcome_at ?? null,
       intervalDays: input.intervalDays,
       nowMs: input.nowMs,
     });
@@ -278,8 +355,8 @@ export function dueCadenceAccounts(input: {
     const rightRecorded = rightRow !== undefined;
     if (leftRecorded !== rightRecorded) return leftRecorded ? 1 : -1;
 
-    const leftMs = parseTimestamp(leftRow?.last_success_at ?? null);
-    const rightMs = parseTimestamp(rightRow?.last_success_at ?? null);
+    const leftMs = parseTimestamp(leftRow?.last_outcome_at ?? null);
+    const rightMs = parseTimestamp(rightRow?.last_outcome_at ?? null);
     if (leftMs === null && rightMs === null) return 0;
     if (leftMs === null) return -1;
     if (rightMs === null) return 1;
@@ -306,8 +383,9 @@ export function capCadenceSelection<T extends CadenceAccountView>(
  * The age of the oldest recorded success among the due accounts, in whole
  * days.
  *
- * An account that has never been reconciled has no recorded success and
- * contributes nothing: it is due, but nothing about it is overdue yet.
+ * An account that has never been reconciled successfully is measured from the
+ * moment its bookkeeping row was created, so the accounts that have waited
+ * longest are the ones the number reports.
  */
 export function oldestDueDays(input: {
   due: readonly CadenceAccountView[];
@@ -319,11 +397,11 @@ export function oldestDueDays(input: {
 
   let oldest = 0;
   for (const account of input.due) {
-    const lastSuccessMs = parseTimestamp(
-      rowsByAccount.get(account.id)?.last_success_at ?? null,
-    );
-    if (lastSuccessMs === null) continue;
-    const ageDays = Math.floor((input.nowMs - lastSuccessMs) / DAY_MS);
+    const row = rowsByAccount.get(account.id);
+    const ageFrom =
+      parseTimestamp(row?.last_success_at ?? null) ?? parseTimestamp(row?.created_at ?? null);
+    if (ageFrom === null) continue;
+    const ageDays = Math.floor((input.nowMs - ageFrom) / DAY_MS);
     if (ageDays > oldest) oldest = ageDays;
   }
   return oldest;
@@ -346,21 +424,26 @@ export interface HealthClassification {
 /**
  * Classifies one account for the health population.
  *
- * A protected account has its OWN definition, because the existing rule
- * counts a null expiry as unhealthy and adding protected accounts under that
- * rule would report every reconciled account as expired.
+ * A KNOWN expiry is the existing rule, protected or not: not `needs_reauth`
+ * and the expiry is in the future. A protected account with a KNOWN expiry
+ * that has passed is expired like any other account, so it lands in the
+ * expiry totals instead of lowering the health score without a reason.
  *
- *   - protected, KNOWN expiry: the existing rule. Not `needs_reauth` and the
- *     expiry is in the future.
+ * An UNKNOWN expiry is the protected exception:
+ *
  *   - protected, NULL expiry: not `needs_reauth`, and the cadence table holds
  *     a successful reconciliation from within twice the interval.
  *
  *     An account with NO cadence row has never been reconciled under the
- *     cadence, so there is no evidence that it is stale. It is not counted as
- *     expired, and a null expiry alone never trips the health alert. Once the
- *     cadence reconciles it, the recorded success takes over: a row without a
- *     successful reconciliation, or one whose success is older than twice the
- *     interval, is stale.
+ *     cadence. It is not counted as expired, and a null expiry alone never
+ *     trips the health alert. It counts as healthy only UNTIL the switch-on
+ *     grace is over: an account the cadence has not reached within twice the
+ *     interval of the `activated_at` stamp is stale, so an account the cadence
+ *     can never reach (guarded, starved, or a failed row write) cannot be
+ *     healthy forever. Without a stamp the pass is unconditional. Once the
+ *     cadence reconciles the account, the recorded success takes over: a row
+ *     without a successful reconciliation, or one whose success is older than
+ *     twice the interval, is stale.
  *
  *   - every other account: the existing rule, unchanged.
  */
@@ -372,26 +455,17 @@ export function classifyAccountHealth(input: {
   lastSuccessAt: string | null;
   intervalDays: number;
   nowMs: number;
+  /** When the rollout was switched `on`. Null when the setting carries no stamp. */
+  activatedAtMs?: number | null;
 }): HealthClassification {
   const needsReauth = input.needsReauth === true;
   const expiryMs = parseTimestamp(input.tokenExpiresAt);
 
-  if (!input.isProtected) {
+  if (expiryMs !== null || !input.isProtected) {
     const hasExpiry = expiryMs !== null;
     return {
-      healthy: !needsReauth && hasExpiry && expiryMs > input.nowMs,
+      healthy: !needsReauth && hasExpiry && (expiryMs as number) > input.nowMs,
       expired: !needsReauth && (!hasExpiry || (expiryMs as number) <= input.nowMs),
-      needsReauth,
-      protectedStale: false,
-    };
-  }
-
-  // A protected account is never "expired": its token expiry is unknown by
-  // design, and an unknown expiry is not a passed one.
-  if (expiryMs !== null) {
-    return {
-      healthy: !needsReauth && expiryMs > input.nowMs,
-      expired: false,
       needsReauth,
       protectedStale: false,
     };
@@ -402,7 +476,15 @@ export function classifyAccountHealth(input: {
   }
 
   if (!input.hasCadenceRow) {
-    return { healthy: true, expired: false, needsReauth, protectedStale: false };
+    // The no-row grace period. The stamp is the moment the operator switched
+    // the rollout on; an account that is still unreconciled twice the
+    // interval later has had its chance and is reported stale. Without a
+    // stamp the pass stays unconditional: the pre-stamp documents keep their
+    // behaviour.
+    const activatedAtMs = input.activatedAtMs ?? null;
+    const graceOver = activatedAtMs !== null &&
+      input.nowMs > activatedAtMs + input.intervalDays * 2 * DAY_MS;
+    return { healthy: !graceOver, expired: false, needsReauth, protectedStale: graceOver };
   }
 
   const lastSuccessMs = parseTimestamp(input.lastSuccessAt);
