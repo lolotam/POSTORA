@@ -40,6 +40,18 @@ export function isPermanentMetaError(error: MetaProviderError): boolean {
  */
 const META_RATE_LIMIT_CODES = new Set([4, 17, 32, 613]);
 
+/** Meta's documented "unknown error" and "service unavailable" codes: asking again later can succeed. */
+const META_TRANSIENT_CODES = new Set([1, 2]);
+
+/**
+ * Meta's session and permission codes (10 permission denied, 102 API session, 190 token).
+ *
+ * The `type` is deliberately not used here: Meta labels ordinary request refusals, such as
+ * code 100 "Invalid parameter", as `OAuthException` too, so the type alone cannot tell an
+ * auth failure from a refused field.
+ */
+const META_AUTH_CODES = new Set([10, 102, 190]);
+
 /** HTTP statuses that mean "ask again later", not "this grant is dead". */
 export const META_RETRYABLE_STATUSES = new Set([408, 425, 429]);
 
@@ -81,4 +93,36 @@ export function parseMetaError(status: number, body: unknown): MetaProviderError
     message: typeof raw?.message === "string" ? raw.message : undefined,
     transient,
   };
+}
+
+/**
+ * What a failed Meta request says about the request itself.
+ *
+ * - `auth`: a dead or under-privileged credential. No retry helps, and the failure says
+ *   nothing about the request's fields.
+ * - `rate_limit`: Meta's documented rate-limit codes. Asking again at once only spends more
+ *   of the limit.
+ * - `transient`: a timeout, a 5xx, a 408/425/429 or Meta's own transient flag or code 1/2.
+ *   Asking again shortly can succeed, and the failure says nothing about the fields.
+ * - `request`: anything else. Only these can mean that a field of the request was refused.
+ */
+export type MetaFailureKind = "auth" | "rate_limit" | "transient" | "request";
+
+/**
+ * Classify a Meta error object as Meta sent it.
+ *
+ * `status` is the HTTP status of the reply. It defaults to 200 only when the caller did not
+ * keep it, so a 5xx or 429 carrying an ordinary-looking code (such as 100) is still seen
+ * as transient. Structured evidence outranks the status, as in `parseMetaError`.
+ */
+export function classifyMetaFailure(
+  error: { type?: string; code?: number; error_subcode?: number; is_transient?: boolean },
+  status = 200,
+): MetaFailureKind {
+  const parsed = parseMetaError(status, { error });
+  const code = parsed.code;
+  if (isPermanentMetaError(parsed) || (code !== undefined && META_AUTH_CODES.has(code))) return "auth";
+  if (code !== undefined && META_RATE_LIMIT_CODES.has(code)) return "rate_limit";
+  if (parsed.transient || (code !== undefined && META_TRANSIENT_CODES.has(code))) return "transient";
+  return "request";
 }

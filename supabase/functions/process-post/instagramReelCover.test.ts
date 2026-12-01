@@ -7,7 +7,7 @@
  * out, and a cover Meta refuses never fails the Reel.
  */
 
-import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
+import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import {
   isStoryOnlyInstagramPost,
   mediaKind,
@@ -135,6 +135,9 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
   const containersById = new Map<string, Record<string, unknown>>();
   const threadsContainers: Record<string, string>[] = [];
   let refuseCoverOnce = false;
+  type CreateFailure = { error: Record<string, unknown>; status?: number };
+  // Meta answers the next container creations with these errors, in order, then recovers.
+  let failNextCreates: CreateFailure[] = [];
   // Meta can accept a container and refuse it while it processes it.
   let failProcessingWithCover = false;
 
@@ -148,6 +151,8 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
         const id = `container-${containers.length + 1}`;
         containers.push(body);
         containersById.set(id, body);
+        const scripted = failNextCreates.shift();
+        if (scripted) return Response.json({ error: scripted.error }, { status: scripted.status ?? 200 });
         // Meta refuses the whole container when it cannot use the cover.
         if (body.cover_url && refuseCoverOnce) {
           refuseCoverOnce = false;
@@ -333,6 +338,84 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
       assertEquals(reels[0].cover_url, COVER);
       assertEquals("cover_url" in reels[1], false, "The second attempt carries no cover");
     });
+
+    // A failure that says nothing about the request's fields is no evidence that the cover was
+    // refused: the cover stays on every attempt and no coverless container is ever made. A rate
+    // limit and an auth error are rethrown at once; a transient failure is asked again once.
+    const failuresThatKeepTheCover: Array<{
+      label: string;
+      replies: CreateFailure[];
+      recovers: boolean;
+      containersCreated: number;
+    }> = [
+      { label: "a rate limit (code 4)", replies: [{ error: { code: 4, message: "Application request limit reached" } }], recovers: false, containersCreated: 1 },
+      { label: "an auth error (code 190)", replies: [{ error: { type: "OAuthException", code: 190, message: "The session is invalid" } }], recovers: false, containersCreated: 1 },
+      { label: "a transient error (code 2) that clears on the retry", replies: [{ error: { code: 2, message: "Service temporarily unavailable" } }], recovers: true, containersCreated: 2 },
+      { label: "a transient error (code 1) that does not clear", replies: [{ error: { code: 1, message: "Unknown error" } }, { error: { code: 1, message: "Unknown error" } }], recovers: false, containersCreated: 2 },
+      // Meta answers a 5xx with whatever code it likes: the status, not the code, decides.
+      { label: "a server error (HTTP 500 with code 100)", replies: [{ status: 500, error: { code: 100, message: "Invalid parameter" } }, { status: 500, error: { code: 100, message: "Invalid parameter" } }], recovers: false, containersCreated: 2 },
+    ];
+    for (const { label, replies, recovers, containersCreated } of failuresThatKeepTheCover) {
+      for (const login of ["Page Login", "Business Login"] as const) {
+        await test.step(`${label} keeps the cover on every attempt (${login})`, async () => {
+          containers.length = 0;
+          failNextCreates = [...replies];
+          try {
+            const args = [
+              instagramAccount() as never,
+              reelPost({
+                instagram_post_type: ["reel"],
+                instagram_cover_url: COVER,
+                selected_account_ids: [ACCOUNT],
+              }) as never,
+              [REEL_VIDEO],
+              REEL_MEDIA_FILES as never,
+              serviceClient(),
+            ] as [never, never, string[], never, ReturnType<typeof serviceClient>];
+            const publish = () =>
+              login === "Page Login" ? postToInstagram(...args) : postToInstagramBusinessLogin(...args, POST);
+            // The create error is the Reel's own failure, reported as it came.
+            if (recovers) await publish();
+            else await assertRejects(publish);
+          } finally {
+            failNextCreates = [];
+          }
+
+          const reels = containers.filter((body) => body.media_type === "REELS");
+          assertEquals(reels.length, containersCreated);
+          for (const reel of reels) assertEquals(reel.cover_url, COVER, "Every attempt carries the cover");
+        });
+      }
+    }
+
+    // A retry the worker would cut off mid-request could leave a container nothing records, so a
+    // transient failure with too little time left is rethrown without a second container.
+    for (const login of ["Page Login", "Business Login"] as const) {
+      await test.step(`a transient error near the deadline creates no second container (${login})`, async () => {
+        containers.length = 0;
+        failNextCreates = [{ error: { code: 2, message: "Service temporarily unavailable" } }];
+        const nearDeadline = { resume: null, deadlineMs: Date.now() + 5000 };
+        const account = instagramAccount() as never;
+        const post = reelPost({
+          instagram_post_type: ["reel"],
+          instagram_cover_url: COVER,
+          selected_account_ids: [ACCOUNT],
+        }) as never;
+        try {
+          await assertRejects(() =>
+            login === "Page Login"
+              ? postToInstagram(account, post, [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(), nearDeadline)
+              : postToInstagramBusinessLogin(account, post, [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(), POST, nearDeadline)
+          );
+        } finally {
+          failNextCreates = [];
+        }
+
+        const reels = containers.filter((body) => body.media_type === "REELS");
+        assertEquals(reels.length, 1, "The retry is skipped, so no second container is asked for");
+        assertEquals(reels[0].cover_url, COVER);
+      });
+    }
 
     await test.step("a rejected cover and a rejected collaborator are both recovered from", async () => {
       containers.length = 0;
