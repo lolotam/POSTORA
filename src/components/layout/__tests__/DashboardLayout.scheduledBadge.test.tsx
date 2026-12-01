@@ -6,7 +6,6 @@ import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { supabase } from "@/integrations/supabase/client";
 import { DEFAULT_FLAGS, type FeatureFlags } from "@/hooks/useFeatureFlags";
-import { buildNavTree } from "@/components/layout/navTree";
 import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { allFlagsEnabled } from "@/components/layout/__tests__/featureFlagFixtures";
 
@@ -148,6 +147,97 @@ describe("sidebar navigation", () => {
   });
 });
 
+// Expected sidebar and account menus captured verbatim from origin/main's DashboardLayout.tsx
+// so parity tests catch omitted, extra, moved, or reordered entries independently of navTree.ts.
+const EXPECTED_SIDEBAR_ENTRIES: Array<{ label: string; path: string; group: string | null }> = [
+  { label: "Dashboard", path: "/dashboard", group: null },
+  { label: "Create Post", path: "/post", group: "Publishing" },
+  { label: "History", path: "/history", group: "Publishing" },
+  { label: "Scheduled", path: "/scheduled", group: "Publishing" },
+  { label: "Calendar", path: "/calendar", group: "Publishing" },
+  { label: "Smart Schedule", path: "/smart-scheduling", group: "Publishing" },
+  { label: "Canvas", path: "/canvas", group: "Publishing" },
+  { label: "Users", path: "/profiles", group: null },
+  { label: "YouTube Channel", path: "/youtube", group: null },
+  { label: "YouTube Benchmark", path: "/youtube/benchmark", group: null },
+  { label: "Facebook", path: "/analytics/facebook", group: "Analytics" },
+  { label: "Instagram", path: "/analytics/instagram", group: "Analytics" },
+  { label: "Threads", path: "/analytics/threads", group: "Analytics" },
+  { label: "TikTok", path: "/analytics/tiktok", group: "Analytics" },
+  { label: "YouTube", path: "/analytics/youtube", group: "Analytics" },
+  { label: "Overview", path: "/automation", group: "Automation" },
+  { label: "Agent Setup", path: "/automation/agents", group: "Automation" },
+  { label: "Human Agent", path: "/human-agent", group: "Automation" },
+  { label: "Unified Inboxes", path: "/messaging", group: "Automation" },
+  { label: "Comment Manager", path: "/comments", group: "Automation" },
+  { label: "Audience & Contacts", path: "/automation/audience", group: "Automation" },
+  { label: "Comment Workflow", path: "/automation/comment-workflow", group: "Automation" },
+  { label: "Ad Manager", path: "/ad-manager", group: "Ad Manager" },
+  { label: "Ad Analytics", path: "/ad-analytics", group: "Ad Manager" },
+  { label: "Leads CRM", path: "/leads-crm", group: "Ad Manager" },
+  { label: "WhatsApp Shop", path: "/whatsapp-shop", group: "Ad Manager" },
+  { label: "Docs", path: "https://postora.cloud/docs", group: null },
+  { label: "Pricing", path: "/pricing", group: null },
+];
+
+const EXPECTED_USER_MENU: Array<{ label: string; path: string | null }> = [
+  { label: "AI Credits", path: "/credits" },
+  { label: "Post Analytics", path: "/analytics" },
+  { label: "Templates", path: "/templates" },
+  { label: "Media Library", path: "/media" },
+  { label: "MCP & API", path: "/api-keys" },
+  { label: "Health", path: "/connection-health" },
+  { label: "Contact Us", path: "/contact" },
+  { label: "Settings", path: "/settings" },
+  { label: "Logout", path: null },
+];
+
+const EXPECTED_ADMIN_MENU: Array<{ label: string; path: string | null }> = [
+  { label: "Post Analytics", path: "/analytics" },
+  { label: "Templates", path: "/templates" },
+  { label: "Media Library", path: "/media" },
+  { label: "MCP & API", path: "/api-keys" },
+  { label: "Health", path: "/connection-health" },
+  { label: "System Logs", path: "/admin/logs" },
+  { label: "Contact Us", path: "/contact" },
+  { label: "Settings", path: "/settings" },
+  { label: "Admin Dashboard", path: "/admin" },
+  { label: "Logout", path: null },
+];
+
+function renderedSidebarEntries(nav: HTMLElement): Array<{ label: string; path: string; group: string | null }> {
+  return within(nav)
+    .getAllByRole("link")
+    .map((link) => {
+      const groupButton = link.parentElement?.querySelector(":scope > button");
+      return {
+        label: link.textContent?.trim() ?? "",
+        path: link.getAttribute("href") ?? "",
+        group: groupButton?.textContent?.trim() ?? null,
+      };
+    });
+}
+
+function renderedAccountMenuItems(menu: HTMLElement): Array<{ label: string; path: string | null }> {
+  return within(menu)
+    .getAllByRole("menuitem")
+    .map((item) => ({
+      label: item.textContent?.trim() ?? "",
+      path: item.getAttribute("href"),
+    }));
+}
+
+function renderedMobileAccountLinks(): Array<{ label: string; path: string | null }> {
+  const mobileNav = screen.getAllByRole("navigation", { name: "Main" })[1];
+  const accountHeading = within(mobileNav).getByText("Account");
+  return within(accountHeading.parentElement!)
+    .getAllByRole("link")
+    .map((link) => ({
+      label: link.textContent?.trim() ?? "",
+      path: link.getAttribute("href"),
+    }));
+}
+
 describe("sidebar and account tree rendering", () => {
   beforeEach(() => {
     resetViewerDefaults();
@@ -177,7 +267,8 @@ describe("sidebar and account tree rendering", () => {
     expect(within(nav).queryByRole("button", { name: /Ad Manager/ })).not.toBeInTheDocument();
   });
 
-  it("renders every sidebar tree entry once when all flags are enabled", () => {
+  it("matches the origin/main sidebar label, route, group, and order when all flags are enabled", () => {
+    queryMode.count = 0;
     viewerState.flags = allFlagsEnabled();
     renderLayout();
     const nav = screen.getByRole("navigation", { name: "Main" });
@@ -186,15 +277,8 @@ describe("sidebar and account tree rendering", () => {
       fireEvent.click(within(nav).getByRole("button", { name: new RegExp(groupName) }));
     }
 
-    const mainWorkspace = buildNavTree((_key, fallback) => fallback).find((ws) => ws.id === "main");
-    const entries = mainWorkspace?.sections.flatMap((section) => section.entries) ?? [];
-
-    for (const entry of entries) {
-      const matcher = entry.path === "/scheduled" ? /Scheduled/ : entry.label;
-      const matches = within(nav).getAllByRole("link", { name: matcher });
-      expect(matches).toHaveLength(1);
-      expect(matches[0]).toHaveAttribute("href", entry.path);
-    }
+    expect(renderedSidebarEntries(nav)).toEqual(EXPECTED_SIDEBAR_ENTRIES);
+    expect(within(nav).getByRole("link", { name: "Docs" })).toHaveAttribute("target", "_blank");
   });
 
   it.each<{
@@ -247,7 +331,7 @@ describe("sidebar and account tree rendering", () => {
     expect(within(navOn).getByRole("link", { name: label })).toHaveAttribute("href", path);
   });
 
-  it("handles Canvas loading, flag state, and admin hidden badge", () => {
+  it("handles Canvas loading, flag state, and admin visibility", () => {
     viewerState.flags = { ...DEFAULT_FLAGS, canvas: true };
     viewerState.flagsLoading = true;
     const { unmount } = renderLayout();
@@ -262,12 +346,19 @@ describe("sidebar and account tree rendering", () => {
     expect(userCanvas).not.toHaveTextContent("Hidden");
     unmountEnabled();
 
+    // useFeatureFlags always gives admins canvas: true because ALL_FLAGS_ENABLED sets it and
+    // VISIBILITY_FLAG_KEYS omits "canvas", so admins see Canvas without the "Hidden" badge.
     viewerState.isAdmin = true;
-    viewerState.flags = { ...DEFAULT_FLAGS, canvas: false };
+    viewerState.flags = {
+      ...allFlagsEnabled(),
+      commentWorkflow: false,
+      analyticsYoutube: false,
+      youtubeBenchmark: false,
+    };
     renderLayout();
     const adminCanvas = within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: /Canvas/ });
     expect(adminCanvas).toHaveAttribute("href", "/canvas");
-    expect(adminCanvas).toHaveTextContent("Hidden");
+    expect(adminCanvas).not.toHaveTextContent("Hidden");
   });
 
   it("keeps VISIBILITY_FLAG_KEYS hidden for admins when effective flags are off", () => {
@@ -288,22 +379,21 @@ describe("sidebar and account tree rendering", () => {
     expect(within(nav).queryByRole("link", { name: "Comment Workflow" })).not.toBeInTheDocument();
   });
 
-  it("shows each account menu entry once for the viewer role", async () => {
+  it("matches the origin/main account menu and mobile account section in exact order for users and admins", async () => {
     viewerState.isAdmin = false;
     const { unmount } = renderLayout();
     await userEvent.click(screen.getByRole("button", { name: "A" }));
 
     const menu = await screen.findByRole("menu");
-    expect(within(menu).getAllByRole("menuitem", { name: "AI Credits" })).toHaveLength(1);
-    expect(within(menu).getAllByRole("menuitem", { name: "Post Analytics" })).toHaveLength(1);
-    expect(within(menu).getAllByRole("menuitem", { name: "Templates" })).toHaveLength(1);
-    expect(within(menu).getAllByRole("menuitem", { name: "Media Library" })).toHaveLength(1);
-    expect(within(menu).getAllByRole("menuitem", { name: "MCP & API" })).toHaveLength(1);
-    expect(within(menu).getAllByRole("menuitem", { name: "Health" })).toHaveLength(1);
-    expect(within(menu).getAllByRole("menuitem", { name: "Contact Us" })).toHaveLength(1);
-    expect(within(menu).getAllByRole("menuitem", { name: "Settings" })).toHaveLength(1);
-    expect(within(menu).queryByRole("menuitem", { name: "System Logs" })).not.toBeInTheDocument();
-    expect(within(menu).queryByRole("menuitem", { name: "Admin Dashboard" })).not.toBeInTheDocument();
+    expect(renderedAccountMenuItems(menu)).toEqual(EXPECTED_USER_MENU);
+    expect(within(menu).getByRole("menuitem", { name: "Settings" }).previousElementSibling).toHaveAttribute(
+      "role",
+      "separator",
+    );
+
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(screen.getByRole("button", { name: "Open menu" }));
+    expect(renderedMobileAccountLinks()).toEqual(EXPECTED_USER_MENU.filter((item) => item.path !== null));
     unmount();
 
     viewerState.isAdmin = true;
@@ -311,8 +401,16 @@ describe("sidebar and account tree rendering", () => {
     await userEvent.click(screen.getByRole("button", { name: "A" }));
 
     const adminMenu = await screen.findByRole("menu");
-    expect(within(adminMenu).queryByRole("menuitem", { name: "AI Credits" })).not.toBeInTheDocument();
-    expect(within(adminMenu).getAllByRole("menuitem", { name: "System Logs" })).toHaveLength(1);
-    expect(within(adminMenu).getAllByRole("menuitem", { name: "Admin Dashboard" })).toHaveLength(1);
+    expect(renderedAccountMenuItems(adminMenu)).toEqual(EXPECTED_ADMIN_MENU);
+    expect(within(adminMenu).getByRole("menuitem", { name: "Settings" }).previousElementSibling).toHaveAttribute(
+      "role",
+      "separator",
+    );
+
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(screen.getByRole("button", { name: "Open menu" }));
+    expect(renderedMobileAccountLinks()).toEqual(
+      EXPECTED_ADMIN_MENU.filter((item) => item.path !== null && item.path !== "/admin"),
+    );
   });
 });

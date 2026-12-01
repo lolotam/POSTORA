@@ -141,15 +141,40 @@ describe("visibleNav", () => {
     expect(visiblePaths).not.toContain("/youtube/benchmark");
   });
 
-  it("keeps AI Credits for non-admins and System Logs for admins", () => {
+  it("keeps AI Credits for non-admins, System Logs for admins, and Settings for both", () => {
     const nonAdminAccount = workspace(visibleNav(navTree, DEFAULT_FLAGS, nonAdmin), "account");
     const adminAccount = workspace(visibleNav(navTree, DEFAULT_FLAGS, admin), "account");
 
     expect(pathsOf([nonAdminAccount])).toContain("/credits");
     expect(pathsOf([nonAdminAccount])).not.toContain("/admin/logs");
+    expect(pathsOf([nonAdminAccount])).toContain("/settings");
 
     expect(pathsOf([adminAccount])).not.toContain("/credits");
     expect(pathsOf([adminAccount])).toContain("/admin/logs");
+    expect(pathsOf([adminAccount])).toContain("/settings");
+  });
+
+  it("keeps gated entries hidden when their flag key is missing from the flags object", () => {
+    const partialAllOn = { ...allFlagsEnabled() } as Partial<FeatureFlags>;
+    delete partialAllOn.smartScheduling;
+    delete partialAllOn.msgWhatsapp;
+    delete partialAllOn.msgFacebook;
+    delete partialAllOn.msgInstagram;
+    delete partialAllOn.msgThreads;
+
+    const partialPaths = pathsOf(visibleNav(navTree, partialAllOn as FeatureFlags, nonAdmin));
+    expect(partialPaths).not.toContain("/smart-scheduling");
+    expect(partialPaths).not.toContain("/messaging");
+    expect(partialPaths).toContain("/dashboard");
+    expect(partialPaths).toContain("/youtube");
+
+    const emptyFlagPaths = pathsOf(visibleNav(navTree, {} as FeatureFlags, nonAdmin));
+    expect(emptyFlagPaths).not.toContain("/smart-scheduling");
+    expect(emptyFlagPaths).not.toContain("/canvas");
+    expect(emptyFlagPaths).not.toContain("/messaging");
+    expect(emptyFlagPaths).not.toContain("/ad-manager");
+    expect(emptyFlagPaths).toContain("/dashboard");
+    expect(emptyFlagPaths).toContain("/settings");
   });
 
   it("keeps Canvas for admins, hides it while flags load for non-admins, and follows the flag once loaded", () => {

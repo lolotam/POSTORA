@@ -21,6 +21,7 @@ import {
   MessageCircle,
   PenTool,
   Send,
+  Settings,
   ShoppingBag,
   Sparkles,
   Users,
@@ -212,6 +213,13 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
             { label: t("userMenu.contactUs", "Contact Us"), path: "/contact", icon: Mail },
           ],
         },
+        {
+          kind: "links",
+          id: "account-settings",
+          entries: [
+            { label: t("userMenu.settings", "Settings"), path: "/settings", icon: Settings },
+          ],
+        },
       ],
     },
   ];
@@ -224,7 +232,7 @@ export function useNavTree(): NavWorkspace[] {
 }
 
 function visibleEntries(entries: NavEntry[], flags: FeatureFlags, ctx: NavContext): NavEntry[] {
-  return entries.filter((entry) => entry.visibleWhen?.(flags, ctx) ?? true);
+  return entries.filter((entry) => !entry.visibleWhen || entry.visibleWhen(flags, ctx) === true);
 }
 
 /**

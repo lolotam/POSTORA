@@ -1,4 +1,4 @@
-import { useState, useMemo } from "react";
+import { Fragment, useState, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useScheduledPostCount } from "@/hooks/usePosts";
 import { Link, useLocation, useNavigate } from "react-router-dom";
@@ -22,7 +22,6 @@ import {
   Loader2,
   LogOut,
   Menu,
-  Settings,
   Shield,
   X,
 } from "lucide-react";
@@ -140,12 +139,14 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
     return sections;
   }, [visibleTree]);
 
-  const accountItems = useMemo(
-    () =>
-      visibleTree
-        .find((workspace) => workspace.id === "account")
-        ?.sections.flatMap((section) => section.entries) ?? [],
+  const accountSections = useMemo(
+    () => visibleTree.find((workspace) => workspace.id === "account")?.sections ?? [],
     [visibleTree],
+  );
+
+  const accountItems = useMemo(
+    () => accountSections.flatMap((section) => section.entries),
+    [accountSections],
   );
 
   const handleLogout = async () => {
@@ -334,22 +335,19 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
                       </div>
                     </div>
                   </DropdownMenuLabel>
-                  <DropdownMenuSeparator />
-                  {accountItems.map((item) => (
-                    <DropdownMenuItem key={item.path} asChild>
-                      <Link to={item.path} className="flex items-center gap-2 cursor-pointer">
-                        <item.icon className="h-4 w-4" />
-                        {item.label}
-                      </Link>
-                    </DropdownMenuItem>
+                  {accountSections.map((section) => (
+                    <Fragment key={section.id}>
+                      <DropdownMenuSeparator />
+                      {section.entries.map((item) => (
+                        <DropdownMenuItem key={item.path} asChild>
+                          <Link to={item.path} className="flex items-center gap-2 cursor-pointer">
+                            <item.icon className="h-4 w-4" />
+                            {item.label}
+                          </Link>
+                        </DropdownMenuItem>
+                      ))}
+                    </Fragment>
                   ))}
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem asChild>
-                    <Link to="/settings" className="flex items-center gap-2 cursor-pointer">
-                      <Settings className="h-4 w-4" />
-                      {t("userMenu.settings", "Settings")}
-                    </Link>
-                  </DropdownMenuItem>
                   {isAdmin && (
                     <>
                       <DropdownMenuSeparator />
@@ -377,7 +375,7 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
               {renderNav(() => setMobileMenuOpen(false))}
               <div className="border-t border-border mt-3 pt-3 flex flex-col gap-1">
                 <p className="px-2.5 pb-1 text-xs font-medium text-muted-foreground">{t("sidebar.account", "Account")}</p>
-                {[...accountItems, { icon: Settings, label: t("userMenu.settings", "Settings"), path: "/settings" }].map((item) => (
+                {accountItems.map((item) => (
                   <Link key={item.path} to={item.path} onClick={() => setMobileMenuOpen(false)} className={itemClass(location.pathname === item.path)}>
                     <item.icon className="h-4 w-4 shrink-0" />
                     <span>{item.label}</span>
