@@ -1,6 +1,6 @@
 # Platform-first navigation
 
-Status: design approved by Waleed on 2026-12-01 (option C). No code has changed. Tier: Light (documents only). Implementation needs its own tier card.
+Status: design approved by Waleed on 2026-12-01 (option C). No code has changed. Tier: Light (documents only). Implementation tier: Medium (Waleed, 2026-12-01).
 
 Prototypes (private, same 43 pages in each):
 - Option A, sidebar plus tabs: https://claude.ai/artifact/G6fHHgpKYE7P7QUCA8phbg
@@ -66,10 +66,10 @@ A rail of workspaces. Each workspace has a panel that lists its pages under sect
 Entries without a star still carry today's visibility rules, which the new tree must keep:
 - Unified inbox shows only when at least one of `msgWhatsapp`, `msgFacebook`, `msgInstagram` or `msgThreads` is on (DL:217).
 - WhatsApp Business needs `msgWhatsapp`; `WhatsAppLayout.tsx:52` sends anyone else to `/dashboard`. Threads mentions needs `msgThreads`.
-- Smart scheduling, Canvas and the other starred pages keep their admin override (admins see every flag).
+- The tree reads the effective flags from `useFeatureFlags`; it never adds its own admin override. Admins get most flags, but the hook keeps some dark for admins too until they are switched on, among them `commentWorkflow`, `youtubeComments`, `analyticsYoutube` and `youtubeBenchmark` (`useFeatureFlags.tsx`, `VISIBILITY_FLAG_KEYS`).
 - AI credits shows to non-admins only (DL:166).
 - AI agent setup links to `/automation/agents?platform=` the first enabled agent platform, in the order Facebook (`msgFacebook`), Instagram (`msgInstagram`), WhatsApp (`msgWhatsapp`), Threads (`msgThreads`), YouTube (`youtubeComments`). With none enabled the entry is hidden. The bare route defaults to WhatsApp (`UnifiedAgentSetupPage.tsx:67`), so the entry never links to it.
-- Docs (`/docs`) and Pricing (`/pricing`), which the current sidebar links to, move to Setup › Account.
+- Docs and Pricing, which the current sidebar links to, move to Setup › Account. Docs stays an external link to `https://postora.cloud/docs` that opens in a new tab (DL:258). Pricing stays an internal link to `/pricing`. Both pages keep their public layout: they do not mount the shell and have no current entry.
 - A platform overview page has no flag of its own. Its workspace is hidden when, after these rules, it would show nothing but the overview and the platform is not connected (see "Account scope" below).
 
 ### Account scope
@@ -189,7 +189,7 @@ No existing URL changes. New routes are marked **new**. Merged duplicates redire
 | MCP & API | `/api-keys` | Setup › Developers |
 | Upload limits | `/upload-limits` | Setup › Developers |
 
-Pages outside this map are reached the way they are today: admin, docs, legal, billing callbacks, `/brand-intelligence/post/:id` (a child of Instagram analytics), and the TikTok review pages.
+Pages outside this map are reached the way they are today and do not mount the shell: admin, docs, pricing, legal, billing callbacks, and the TikTok review pages. `/brand-intelligence/post/:id` is inside the shell, as a child of Instagram analytics (table below).
 
 Aliases and child routes have no entry of their own. They mark their parent's entry as current:
 
@@ -200,9 +200,11 @@ Aliases and child routes have no entry of their own. They mark their parent's en
 | `/analytics/instagram/*` | Instagram analytics |
 | `/brand-intelligence/post/:id` | Instagram analytics |
 | `/messaging/whatsapp/*` | WhatsApp Business, or its inner entry under 3(a), except the redirecting children below |
-| `/messaging/whatsapp/auto-replies`, `/messaging/whatsapp/automation` | AI agent setup (they redirect there) |
+| `/messaging/whatsapp/auto-replies`, `/messaging/whatsapp/automation`, `/messaging/whatsapp/ai-agent`, `/messaging/whatsapp/ai-agent/:tab` | AI agent setup (they redirect there; `ai-agent/:tab` keeps a valid tab) |
+| `/messaging/whatsapp/webhooks` | The WhatsApp Setup entry its retired-route redirect lands on, with the Webhooks tab selected |
+| Legacy `?tab=` bookmarks on WhatsApp and inbox pages | The entry of the page the query-string redirect lands on |
 | `/messaging/facebook`, `/messaging/instagram` | Unified inbox (after the redirect) |
-| `/automation`, `/automation-hub`, `/automation/messaging`, `/automation/comments` | AI agent setup (after the redirect) |
+| `/automation`, `/automation-hub`, `/automation/messaging`, `/automation/comments` | AI agent setup (after the redirect). All four use the first-enabled-platform rule in §3. With no agent platform enabled they keep today's hub page, which shows the All workspace with no entry current. |
 | `/inbox`, `/inboxes` | Unified inbox |
 | `/messaging/threads` | Threads mentions |
 | `/messaging/comments` | Comments |
@@ -241,7 +243,7 @@ The WhatsApp sub-app keeps its routes. Its 15-item inner menu becomes the WhatsA
 4. Every navigation target is at least 44px.
 5. A user without a flag never sees a section that holds only hidden pages, and never sees an empty workspace.
 6. No colour, font, radius or button style differs from `origin/main`.
-7. Two tests. One asserts that every navigation entry in the tree appears exactly once, and that every in-scope route in `AnimatedRoutes.tsx` is an entry, a redirect or an alias. The other drives the real router over every in-scope route, redirect and alias (child routes included, the legacy redirects in §6 too) and asserts exactly one current entry where it lands.
+7. Two tests. One asserts that every navigation entry in the tree appears exactly once, and that every in-scope route in `AnimatedRoutes.tsx` is an entry, a redirect or an alias. The other drives the real router over concrete URLs, not only route patterns: every in-scope route, redirect and alias (child routes, the legacy redirects and the `?tab=` bookmarks in §6 included). For each flag state it asserts the expected landing URL and the expected current entry, which is none in the cases §9.2 and §6 allow (a flag-off nav-only URL, the automation hub with no agent platform).
 8. Old URLs still open, or redirect as listed in §6.
 
 ## 10. What does not change
@@ -250,22 +252,22 @@ The WhatsApp sub-app keeps its routes. Its 15-item inner menu becomes the WhatsA
 - Feature flags: same keys and the same rules. Nav-only gating (`/canvas`, `/analytics/*`) is a separate issue and is not part of this work.
 - Admin layout: unchanged.
 
-## 11. Open questions (unanswered)
+## 11. Decisions (answered by Waleed on 2026-12-01)
 
-Wherever this spec or the plan describes a recommended answer below (the rail of connected platforms, the bar of three, the folded WhatsApp menu, pre-filtered links, the Other channels page), that text holds only if Waleed picks the recommendation. If he picks the alternative, the affected sections and plan steps are rewritten to match before step 1 starts.
+Waleed chose (a), the recommended answer, for all five questions. The spec and plan text describing those answers now holds as written. The (b) options stay below as the record of what was rejected.
 
 1. **Which platforms appear in the rail?**
-   - (a) Platforms the current brand has connected, plus any platform with a visible page beyond its overview (for example YouTube benchmark with `youtubeBenchmark` on), plus Setup. *Recommended:* the rail stays short and no enabled tool is lost. On the phone bar the same set is used; what does not fit goes under More.
+   - **Chosen (a):** Platforms the current brand has connected, plus any platform with a visible page beyond its overview (for example YouTube benchmark with `youtubeBenchmark` on), plus Setup. *Recommended:* the rail stays short and no enabled tool is lost. On the phone bar the same set is used; what does not fit goes under More.
    - (b) Always all six.
 2. **Phone bottom bar.**
-   - (a) All, then up to three connected platforms, then More. *Recommended.*
+   - **Chosen (a):** All, then up to three connected platforms, then More.
    - (b) A sideways-scrolling bar, as in the prototype.
 3. **WhatsApp's inner menu.**
-   - (a) Fold the 15 items into the WhatsApp panel under 4 headings: Chats, Contacts, Messaging, Setup. *Recommended.*
+   - **Chosen (a):** Fold the 15 items into the WhatsApp panel under 4 headings: Chats, Contacts, Messaging, Setup. *Recommended.*
    - (b) Keep the sub-app's own sidebar inside the section.
 4. **Shared pages from a platform section.**
-   - (a) Link to the shared page pre-filtered, and switch the rail to "All". *Recommended:* one place per page.
+   - **Chosen (a):** Link to the shared page pre-filtered, and switch the rail to "All". *Recommended:* one place per page.
    - (b) Show the shared page inside the platform section with the filter fixed. This duplicates the navigation state.
 5. **Pinterest, LinkedIn, X, Bluesky and Reddit.**
-   - (a) One "Other channels" page under Setup. *Recommended:* they have no pages of their own today.
+   - **Chosen (a):** One "Other channels" page under Setup. *Recommended:* they have no pages of their own today.
    - (b) A rail icon each.
