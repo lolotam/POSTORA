@@ -7,6 +7,7 @@ import {
   isCadenceAccountDue,
   isCadenceCandidate,
   isGrantExpiring,
+  isStoryGuardOnlyRow,
   oldestDueDays,
   parseProtectedCadenceSettings,
   PROTECTED_CADENCE_DEFAULT_INTERVAL_DAYS,
@@ -52,6 +53,8 @@ function cadenceRow(
     last_success_at: success,
     last_outcome_at: overrides.last_outcome_at ?? success,
     created_at: overrides.created_at ?? success,
+    last_outcome: overrides.last_outcome ?? null,
+    last_reason: overrides.last_reason ?? null,
   };
 }
 
@@ -569,8 +572,8 @@ Deno.test("a protected account with an unknown expiry and no row is not stale", 
   assertEquals(classification.protectedStale, false);
 });
 
-Deno.test("the no-row pass holds only until the switch-on grace is over", () => {
-  const activatedAt = NOW - 10 * DAY_MS;
+Deno.test("the no-row pass holds only until the grace anchor is over", () => {
+  const anchor = NOW - 10 * DAY_MS;
   const input = {
     tokenExpiresAt: null,
     needsReauth: false,
@@ -582,22 +585,76 @@ Deno.test("the no-row pass holds only until the switch-on grace is over", () => 
   };
 
   // Inside the grace the unreconciled account stays healthy.
-  const inside = classifyAccountHealth({ ...input, activatedAtMs: activatedAt });
+  const inside = classifyAccountHealth({ ...input, graceAnchorMs: anchor });
   assertEquals(inside.healthy, true);
   assertEquals(inside.protectedStale, false);
 
-  // Twice the interval after the stamp the account has had its chance: an
+  // Twice the interval after the anchor the account has had its chance: an
   // account the cadence never reached is reported stale instead of staying
   // healthy forever.
-  const over = classifyAccountHealth({ ...input, activatedAtMs: activatedAt, nowMs: NOW + 5 * DAY_MS });
+  const over = classifyAccountHealth({ ...input, graceAnchorMs: anchor, nowMs: NOW + 5 * DAY_MS });
   assertEquals(over.healthy, false);
   assertEquals(over.expired, false);
   assertEquals(over.protectedStale, true);
 });
 
+Deno.test("a NULL grace anchor keeps the unconditional pass", () => {
+  // No stamp, or an account the cadence is never responsible for: the pass
+  // stays unconditional.
+  const classification = classifyAccountHealth({
+    tokenExpiresAt: null,
+    needsReauth: false,
+    isProtected: true,
+    hasCadenceRow: false,
+    lastSuccessAt: null,
+    intervalDays: 7,
+    nowMs: NOW,
+    graceAnchorMs: null,
+  });
+  assertEquals(classification.healthy, true);
+  assertEquals(classification.protectedStale, false);
+});
+
+Deno.test("a row that records only a Story-guard deferral keeps its grace", () => {
+  // The guard deferral is the queue rotating, not an attempt: the account
+  // was skipped because a live job is protected, so it is neither stale nor
+  // a reason to trip the alert.
+  const classification = classifyAccountHealth({
+    tokenExpiresAt: null,
+    needsReauth: false,
+    isProtected: true,
+    hasCadenceRow: true,
+    lastSuccessAt: null,
+    intervalDays: 7,
+    nowMs: NOW,
+    graceAnchorMs: NOW - 40 * DAY_MS,
+    storyGuardOnly: true,
+  });
+  assertEquals(classification.healthy, true);
+  assertEquals(classification.expired, false);
+  assertEquals(classification.protectedStale, false);
+});
+
+Deno.test("a row that is NOT only a Story-guard deferral is judged by its success", () => {
+  // A deferral of a DIFFERENT reason is still a settled non-success: the
+  // row without a success is stale.
+  const classification = classifyAccountHealth({
+    tokenExpiresAt: null,
+    needsReauth: false,
+    isProtected: true,
+    hasCadenceRow: true,
+    lastSuccessAt: null,
+    intervalDays: 7,
+    nowMs: NOW,
+    storyGuardOnly: false,
+  });
+  assertEquals(classification.healthy, false);
+  assertEquals(classification.protectedStale, true);
+});
+
 Deno.test("a row recorded within the grace keeps its own rule after it", () => {
   // The grace is only for the accounts the cadence never reached. A recorded
-  // success is judged by its own age, whatever the stamp says.
+  // success is judged by its own age, whatever the anchor says.
   const classification = classifyAccountHealth({
     tokenExpiresAt: null,
     needsReauth: false,
@@ -606,13 +663,13 @@ Deno.test("a row recorded within the grace keeps its own rule after it", () => {
     lastSuccessAt: new Date(NOW - DAY_MS).toISOString(),
     intervalDays: 7,
     nowMs: NOW,
-    activatedAtMs: NOW - 30 * DAY_MS,
+    graceAnchorMs: NOW - 30 * DAY_MS,
   });
   assertEquals(classification.healthy, true);
   assertEquals(classification.protectedStale, false);
 });
 
-Deno.test("a legacy account is never affected by the switch-on stamp", () => {
+Deno.test("a legacy account is never affected by the grace anchor", () => {
   const classification = classifyAccountHealth({
     tokenExpiresAt: null,
     needsReauth: false,
@@ -621,7 +678,7 @@ Deno.test("a legacy account is never affected by the switch-on stamp", () => {
     lastSuccessAt: null,
     intervalDays: 7,
     nowMs: NOW,
-    activatedAtMs: NOW - 40 * DAY_MS,
+    graceAnchorMs: NOW - 40 * DAY_MS,
   });
   assertEquals(classification.healthy, false);
   assertEquals(classification.expired, true);
@@ -748,5 +805,47 @@ Deno.test("a reason the table does not accept is dropped, not refused", () => {
   assertEquals(
     cadenceOutcomeRecord({ kind: "deferred", reason: "Not A Reason" }),
     { outcome: "deferred", reason: null },
+  );
+});
+
+Deno.test("a row that records only the Story guard is recognised exactly", () => {
+  assertEquals(
+    isStoryGuardOnlyRow({
+      last_success_at: null,
+      last_outcome: "deferred",
+      last_reason: "story_job_in_flight",
+    }),
+    true,
+  );
+  // A successful row, a settled attempt or any other reason is NOT it.
+  assertEquals(
+    isStoryGuardOnlyRow({
+      last_success_at: new Date(NOW - DAY_MS).toISOString(),
+      last_outcome: "deferred",
+      last_reason: "story_job_in_flight",
+    }),
+    false,
+  );
+  assertEquals(
+    isStoryGuardOnlyRow({
+      last_success_at: null,
+      last_outcome: "deferred",
+      last_reason: "page_user_grant_expired",
+    }),
+    false,
+  );
+  assertEquals(
+    isStoryGuardOnlyRow({
+      last_success_at: null,
+      last_outcome: "refreshed",
+      last_reason: null,
+    }),
+    false,
+  );
+  assertEquals(isStoryGuardOnlyRow(undefined), false);
+  // A row whose read carried no outcome columns is never mistaken for one.
+  assertEquals(
+    isStoryGuardOnlyRow({ last_success_at: null, last_outcome: null, last_reason: null }),
+    false,
   );
 });

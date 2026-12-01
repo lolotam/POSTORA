@@ -1,5 +1,11 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { Resend } from "https://esm.sh/resend@2.0.0";
+import {
+  generateProtectedGrantEmail,
+  isServiceRoleAuthorization,
+  parseProtectedGrantAlert,
+  type ProtectedGrantAlert,
+} from './protectedGrantAlert.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -16,100 +22,6 @@ interface TokenFailureAlert {
   failedAt: string;
   failureCount?: number;
   needsReauth?: boolean;
-}
-
-interface ProtectedGrantAlertAccount {
-  accountId: string;
-  platform: string;
-  username?: string | null;
-  userId: string;
-  userEmail?: string;
-  /** The bound Facebook User grant expiry, when it is known. */
-  grantExpiresAt?: string | null;
-}
-
-/**
- * The protected grant alert.
- *
- * It is its OWN alert: with the latch removed, the count of the protected
- * accounts whose bound Facebook User grant has expired, or is about to, is
- * the only signal the owner has. It must not wait for the overall health to
- * fall below the threshold.
- */
-interface ProtectedGrantAlert {
-  count: number;
-  accounts: ProtectedGrantAlertAccount[];
-  timestamp: string;
-}
-
-/**
- * The admin email of the protected grant alert.
- *
- * It names the accounts, their owners and the grant expiry. It never carries
- * a token: the admin needs to know WHICH account to ask about, not how to
- * renew it.
- */
-function generateProtectedGrantEmail(alert: ProtectedGrantAlert): string {
-  const rows = alert.accounts.map((account) => {
-    const expiry = account.grantExpiresAt
-      ? new Date(account.grantExpiresAt).toISOString()
-      : 'Unknown';
-    return `
-      <tr>
-        <td style="padding: 12px; border-bottom: 1px solid #e5e7eb;">${getPlatformDisplayName(account.platform)}</td>
-        <td style="padding: 12px; border-bottom: 1px solid #e5e7eb;">${escapeHtml(account.username ?? account.accountId)}</td>
-        <td style="padding: 12px; border-bottom: 1px solid #e5e7eb;">${escapeHtml(account.userEmail ?? account.userId)}</td>
-        <td style="padding: 12px; border-bottom: 1px solid #e5e7eb;">${escapeHtml(expiry)}</td>
-        <td style="padding: 12px; border-bottom: 1px solid #e5e7eb;">${escapeHtml(account.accountId)}</td>
-      </tr>`;
-  }).join('');
-
-  return `
-    <!DOCTYPE html>
-    <html>
-    <head>
-      <meta charset="utf-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    </head>
-    <body style="margin: 0; padding: 0; background-color: #f3f4f6; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;">
-      <table cellpadding="0" cellspacing="0" width="100%" style="max-width: 720px; margin: 0 auto; background-color: #ffffff;">
-        <tr>
-          <td style="padding: 24px;">
-            <h1 style="margin: 0 0 16px 0; font-size: 20px; color: #111827;">Protected Meta accounts need a reconnect</h1>
-            <p style="margin: 0 0 16px 0; font-size: 14px; color: #374151;">
-              ${alert.count} protected account(s) hold a Facebook User grant that has expired, or that expires soon.
-              Their Page token keeps publishing, but the grant can no longer be renewed automatically:
-              the owner has to reconnect the account from the profiles page.
-            </p>
-            <table cellpadding="0" cellspacing="0" width="100%" style="border: 1px solid #e5e7eb; border-radius: 8px; overflow: hidden;">
-              <tr style="background-color: #f9fafb;">
-                <th style="padding: 12px; text-align: left; font-size: 12px; text-transform: uppercase; color: #6b7280; font-weight: 600;">Platform</th>
-                <th style="padding: 12px; text-align: left; font-size: 12px; text-transform: uppercase; color: #6b7280; font-weight: 600;">Account</th>
-                <th style="padding: 12px; text-align: left; font-size: 12px; text-transform: uppercase; color: #6b7280; font-weight: 600;">Owner</th>
-                <th style="padding: 12px; text-align: left; font-size: 12px; text-transform: uppercase; color: #6b7280; font-weight: 600;">Grant expiry</th>
-                <th style="padding: 12px; text-align: left; font-size: 12px; text-transform: uppercase; color: #6b7280; font-weight: 600;">Account id</th>
-              </tr>
-              ${rows}
-            </table>
-            <p style="margin: 24px 0 0 0; font-size: 12px; color: #6b7280;">
-              Reported at ${escapeHtml(alert.timestamp)}. This alert is sent on its own schedule and does not
-              depend on the overall token health.
-            </p>
-          </td>
-        </tr>
-      </table>
-    </body>
-    </html>`;
-}
-
-/** Escapes the text of an admin email cell. */
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 
 interface HealthAlert {
@@ -256,25 +168,72 @@ Deno.serve(async (req) => {
 
     // The protected grant alert comes FIRST: it is independent of the overall
     // health, and it is the only signal left after the latch was removed.
-    if (protectedGrantAlert && Array.isArray(protectedGrantAlert.accounts)) {
+    //
+    // The payload is caller-supplied content that becomes an operational
+    // admin email, so the caller must hold the service role, the payload must
+    // validate, and a FAILED Resend delivery is reported as a failure: the
+    // caller only starts its cooldown after a confirmed send.
+    if (protectedGrantAlert !== undefined) {
+      const authHeader = req.headers.get('authorization') ?? req.headers.get('Authorization');
+      if (!isServiceRoleAuthorization(authHeader, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '')) {
+        console.error('Protected grant alert refused: the caller is not the service role');
+        return new Response(
+          JSON.stringify({ error: 'Service role authorization required' }),
+          { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      const parsedGrantAlert = parseProtectedGrantAlert(protectedGrantAlert);
+      if (!parsedGrantAlert) {
+        console.error('Protected grant alert refused: the payload is not the accepted shape');
+        return new Response(
+          JSON.stringify({ error: 'Malformed protected grant alert payload' }),
+          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
       if (!healthAlertsEnabled) {
         console.log("Token health alerts disabled by admin, skipping the protected grant alert");
-      } else {
-        console.log(`Processing protected grant alert: ${protectedGrantAlert.accounts.length} accounts`);
-        const grantEmailHtml = generateProtectedGrantEmail(protectedGrantAlert);
-        const adminEmail = 'dr.vet.waleedtam@gmail.com';
-        await resend.emails.send({
-          from: 'Postora Alerts <admin@postora.cloud>',
-          to: [adminEmail],
-          subject: `⏳ ${protectedGrantAlert.accounts.length} protected account(s) need a reconnect`,
-          html: grantEmailHtml,
-        });
-        console.log(`Protected grant alert sent to ${adminEmail}`);
         return new Response(
-          JSON.stringify({ success: true, message: `Protected grant alert sent to ${adminEmail}` }),
+          JSON.stringify({ success: true, message: 'Health alerts disabled by admin' }),
           { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
         );
       }
+
+      console.log(`Processing protected grant alert: ${parsedGrantAlert.accounts.length} accounts`);
+      const grantEmailHtml = generateProtectedGrantEmail(parsedGrantAlert);
+      const adminEmail = 'dr.vet.waleedtam@gmail.com';
+      let delivered = false;
+      try {
+        const sent = await resend.emails.send({
+          from: 'Postora Alerts <admin@postora.cloud>',
+          to: [adminEmail],
+          subject: `⏳ ${parsedGrantAlert.count} protected account(s) need a reconnect`,
+          html: grantEmailHtml,
+        });
+        // resend@2 resolves with its own error envelope instead of throwing:
+        // a rejection that is not read would report success.
+        if (sent?.error) {
+          console.error('Resend rejected the protected grant alert:', sent.error);
+        } else {
+          delivered = true;
+          console.log(`Protected grant alert sent to ${adminEmail}`);
+        }
+      } catch (emailError) {
+        console.error('Resend transport failed for the protected grant alert:', emailError);
+      }
+
+      if (!delivered) {
+        return new Response(
+          JSON.stringify({ error: 'The protected grant alert could not be delivered' }),
+          { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(
+        JSON.stringify({ success: true, message: `Protected grant alert sent to ${adminEmail}` }),
+        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
     }
 
     // Handle health threshold alert

@@ -54,6 +54,9 @@ const CAPTURED_USER_TOKEN = "captured-user-secret-must-not-leak";
 const DERIVED_PAGE_TOKEN = "derived-page-token-must-not-leak";
 const LEGACY_TOKEN = "legacy-token-must-not-leak";
 const PROVIDER_USER_ID = "fb-user-9001";
+// The captured user grant must stay valid whenever the suite runs; a fixed date
+// turns into an expired grant once the calendar passes it.
+const USER_GRANT_EXPIRES_AT = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
 const PAGE_ID = "page-7001";
 const INSTAGRAM_ID = "ig-page-7001";
 const CREDENTIAL_ID = "9a2c0001-0000-4000-8000-000000000021";
@@ -206,11 +209,6 @@ function pageBeginWire(current: Probe, row: AccountRow): Record<string, unknown>
   const expiresIso = expiresAt.toISOString();
   const generation = current.capabilityGeneration;
   const isFacebook = row.platform === "facebook";
-  // The captured User grant must be LIVE at the service clock, whatever day
-  // the suite runs on: a fixed date expired the moment the calendar reached
-  // it, and a dead grant refuses the capture (`page_user_grant_expired`).
-  const userTokenExpiresIso = new Date(capturedAt.getTime() + 60 * 24 * 60 * 60 * 1000)
-    .toISOString();
   return {
     capture_id: CAPTURE_ID,
     capture_version: 1,
@@ -228,7 +226,7 @@ function pageBeginWire(current: Probe, row: AccountRow): Record<string, unknown>
         credential_id: CREDENTIAL_ID,
         revision: 7,
         provider_user_id: PROVIDER_USER_ID,
-        token_expires_at: userTokenExpiresIso,
+        token_expires_at: USER_GRANT_EXPIRES_AT,
       },
       members: [
         {
@@ -270,7 +268,7 @@ function pageBeginWire(current: Probe, row: AccountRow): Record<string, unknown>
         credential_id: CREDENTIAL_ID,
         credential_revision: 7,
         token: CAPTURED_USER_TOKEN,
-        token_expires_at: userTokenExpiresIso,
+        token_expires_at: USER_GRANT_EXPIRES_AT,
         refresh_token: null,
       },
     ],

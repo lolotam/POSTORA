@@ -682,7 +682,7 @@ Deno.serve(async (req) => {
       userId: user_id,
       // A user who already owns a protected Meta authority reconnects on the
       // protected branch. The read is existence only and never selects a
-      // token; a failed read keeps the legacy branch.
+      // token; an unreadable authority refuses the authorize with a retryable error.
       authorityReader: supabase,
     });
     if (isMetaOAuthRefusal(decision)) {

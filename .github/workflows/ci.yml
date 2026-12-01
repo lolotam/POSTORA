@@ -623,6 +623,7 @@ jobs:
             supabase/functions/instagram-oauth/protectedDirectRefusal.test.ts
             supabase/functions/instagram-oauth/directPermissions.test.ts
             supabase/functions/_shared/pageLinkedInstagramPermissions.test.ts
+            supabase/functions/send-token-failure-alert/protectedGrantAlert.test.ts
           )
           for file in "${tests[@]}"; do
             if [ ! -f "${file}" ]; then

@@ -236,6 +236,28 @@ export interface CadenceRowView {
   last_outcome_at: string | null;
   /** When the row was created. The first recorded attempt. */
   created_at: string | null;
+  /** The last recorded outcome kind, when the read carried it. */
+  last_outcome?: string | null;
+  /** The last recorded outcome reason, when the read carried it. */
+  last_reason?: string | null;
+}
+
+/**
+ * Whether the row records ONLY a Story-guard deferral.
+ *
+ * The guard deferral exists to rotate the queue, not to record an attempt.
+ * A row that has never held a successful reconciliation and whose last
+ * outcome is exactly the Story guard keeps its activation grace: the
+ * account was skipped because a live job is protected, not because the
+ * cadence gave up on it.
+ */
+export function isStoryGuardOnlyRow(
+  row: Pick<CadenceRowView, "last_success_at" | "last_outcome" | "last_reason"> | undefined,
+): boolean {
+  if (!row) return false;
+  return row.last_success_at === null &&
+    row.last_outcome === "deferred" &&
+    row.last_reason === "story_job_in_flight";
 }
 
 /**
@@ -436,14 +458,16 @@ export interface HealthClassification {
  *
  *     An account with NO cadence row has never been reconciled under the
  *     cadence. It is not counted as expired, and a null expiry alone never
- *     trips the health alert. It counts as healthy only UNTIL the switch-on
- *     grace is over: an account the cadence has not reached within twice the
- *     interval of the `activated_at` stamp is stale, so an account the cadence
- *     can never reach (guarded, starved, or a failed row write) cannot be
- *     healthy forever. Without a stamp the pass is unconditional. Once the
- *     cadence reconciles the account, the recorded success takes over: a row
- *     without a successful reconciliation, or one whose success is older than
- *     twice the interval, is stale.
+ *     trips the health alert. It counts as healthy only UNTIL the grace is
+ *     over: the caller anchors the grace on the LATER of the switch-on stamp
+ *     and the moment the account became cadence-eligible, and twice the
+ *     interval after that an account the cadence still has not reconciled is
+ *     stale. A NULL anchor (no stamp, or the account is not cadence-eligible)
+ *     keeps the unconditional pass. Once the cadence reconciles the account,
+ *     the recorded success takes over: a row without a successful
+ *     reconciliation, or one whose success is older than twice the interval,
+ *     is stale — unless the row records ONLY a Story-guard deferral, which is
+ *     not an attempt and keeps the grace.
  *
  *   - every other account: the existing rule, unchanged.
  */
@@ -455,8 +479,14 @@ export function classifyAccountHealth(input: {
   lastSuccessAt: string | null;
   intervalDays: number;
   nowMs: number;
-  /** When the rollout was switched `on`. Null when the setting carries no stamp. */
-  activatedAtMs?: number | null;
+  /**
+   * The per-account anchor of the no-row grace: the later of the switch-on
+   * stamp and the moment the account became cadence-eligible. Null when the
+   * account gets no grace at all.
+   */
+  graceAnchorMs?: number | null;
+  /** The row records only a Story-guard deferral, no attempt. */
+  storyGuardOnly?: boolean;
 }): HealthClassification {
   const needsReauth = input.needsReauth === true;
   const expiryMs = parseTimestamp(input.tokenExpiresAt);
@@ -476,15 +506,22 @@ export function classifyAccountHealth(input: {
   }
 
   if (!input.hasCadenceRow) {
-    // The no-row grace period. The stamp is the moment the operator switched
-    // the rollout on; an account that is still unreconciled twice the
-    // interval later has had its chance and is reported stale. Without a
-    // stamp the pass stays unconditional: the pre-stamp documents keep their
-    // behaviour.
-    const activatedAtMs = input.activatedAtMs ?? null;
-    const graceOver = activatedAtMs !== null &&
-      input.nowMs > activatedAtMs + input.intervalDays * 2 * DAY_MS;
+    // The no-row grace. The anchor is the later of the switch-on stamp and
+    // the moment the account became cadence-eligible; an account that is
+    // still unreconciled twice the interval later has had its chance and is
+    // reported stale. A NULL anchor keeps the unconditional pass: a
+    // pre-stamp document, or an account the cadence is never responsible
+    // for.
+    const graceAnchorMs = input.graceAnchorMs ?? null;
+    const graceOver = graceAnchorMs !== null &&
+      input.nowMs > graceAnchorMs + input.intervalDays * 2 * DAY_MS;
     return { healthy: !graceOver, expired: false, needsReauth, protectedStale: graceOver };
+  }
+
+  if (input.storyGuardOnly) {
+    // The row exists to rotate the queue. It is not an attempt, so it is
+    // neither stale nor a reason to trip the alert.
+    return { healthy: true, expired: false, needsReauth, protectedStale: false };
   }
 
   const lastSuccessMs = parseTimestamp(input.lastSuccessAt);
