@@ -50,6 +50,10 @@ export const DeferralSchema = z.object({
   claimed_until: z.string().nullish(),
   /** Set by a resumed run just before a published reel's first comment, comment setting and story share. */
   followups_started_at: z.string().nullish(),
+  /** Set when the coverless replacement was already asked for once; it is never asked for again. */
+  cover_retried: z.boolean().optional(),
+  /** Set when the container was already handed to media_publish once; a resume then never replaces it. */
+  publish_requested: z.boolean().optional(),
 });
 
 export type Deferral = z.infer<typeof DeferralSchema>;
@@ -62,6 +66,8 @@ export class ContainerStillProcessing extends Error {
    */
   unrecordedStory: StoryRef | null = null;
   carouselChildren?: string[];
+  /** Set when the container was already handed to media_publish once, so a resumed run never replaces it. */
+  publishAttempted?: boolean;
 
   constructor(readonly kind: DeferredKind, readonly containerId: string) {
     super(`Meta is still processing container ${containerId}`);
@@ -412,7 +418,8 @@ export async function recordStillProcessing(
       p_social_account_id: args.account.id,
       p_response_data: {
         deferred: { ...newDeferral(args.signal.kind, args.signal.containerId, now),
-          ...(args.signal.carouselChildren ? { carousel_children: args.signal.carouselChildren } : {}) },
+          ...(args.signal.carouselChildren ? { carousel_children: args.signal.carouselChildren } : {}),
+          ...(args.signal.publishAttempted ? { publish_requested: true } : {}) },
         account_username: args.account.platform_username,
         account_metadata: args.account.account_metadata,
         ...(args.signal.unrecordedStory ? { [UNRECORDED_STORY_KEY]: args.signal.unrecordedStory } : {}),

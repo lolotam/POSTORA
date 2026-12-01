@@ -1,6 +1,5 @@
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { CHECK_ONCE_DEADLINE, classifyContainerStatus, containerFailureMessage, isTerminalContainerFailure, pollContainer } from "./metaContainerStatus.ts";
-import { ContainerStillProcessing } from "../process-post/deferredPublish.ts";
 import { createMetaPublishReauthObserver, type MetaPublishReauthWriteRequest } from "../process-post/metaPublishReauth.ts";
 
 Deno.test("Instagram states come from status_code, the reason from status", () => {
@@ -33,9 +32,12 @@ Deno.test("only Meta's confirmed ERROR is a terminal failure, never a wait that 
   // What waitForInstagramContainer throws when the container itself reports ERROR/EXPIRED.
   assertEquals(isTerminalContainerFailure(new Error(containerFailureMessage("instagram", "ERROR: The cover image could not be fetched"))), true);
   assertEquals(isTerminalContainerFailure(new Error(containerFailureMessage("instagram", "EXPIRED"))), true);
-  // A wait that merely ran out of time says nothing about the container.
+  // A wait that merely ran out of time says nothing about the container. The
+  // second shape is the message process-post's ContainerStillProcessing carries
+  // (this suite imports nothing from a function folder, so it is spelled out);
+  // the class is an Error, so the message is what the classifier sees.
   assertEquals(isTerminalContainerFailure(new Error("Instagram did not finish processing the media in time. Safe to retry.")), false);
-  assertEquals(isTerminalContainerFailure(new ContainerStillProcessing("ig_reel", "container-1")), false);
+  assertEquals(isTerminalContainerFailure(new Error("Meta is still processing container container-1")), false);
   // Threads' failures do not answer an Instagram retry, and nothing but an Error is one.
   assertEquals(isTerminalContainerFailure(new Error(containerFailureMessage("threads", "ERROR"))), false);
   assertEquals(isTerminalContainerFailure("Instagram could not process the media (ERROR)"), false);

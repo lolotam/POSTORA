@@ -165,6 +165,7 @@ import {
   giveUpMessage,
   hasUnresolvedThreadsPublish,
   newDeferral,
+  nextDeferral,
   threadsMediaType,
   withFollowUpsStarted,
   withUnresolvedThreadsPublish,
@@ -5777,17 +5778,27 @@ async function createReelContainer(args: {
  * Meta can reject a container after it accepted it, and the cover is a usual
  * reason. The container was never published, so one coverless container can be
  * asked for and the Reel still goes out. A wait that merely ran out of time is
- * not a refusal and is never answered this way, and a resumed container is
- * never replaced: the reconciler owns that one.
+ * not a refusal and is never answered this way.
+ *
+ * On a resumed run the dead container belongs to a pending row, so the
+ * replacement is allowed only while the deferral says no publish was ever
+ * attempted and the cover was not already dropped once: a container Meta
+ * reports as ERROR was never accepted by media_publish, so replacing it cannot
+ * publish twice. The replacement is checkpointed onto the pending row before
+ * anything can publish it, so a worker that stops here leaves the row pointing
+ * at the coverless container, and `cover_retried` keeps the reconciliation from
+ * ever replacing a container twice.
  */
 async function reelWithoutCoverAfterFailure(args: {
   error: unknown;
   body: Record<string, unknown>;
   thumbnailOffset: number;
+  resume?: ResumeContext | null;
   createContainer: () => Promise<string | null>;
   poll: (containerId: string) => Promise<string>;
 }): Promise<{ containerId: string; status: string } | null> {
   if (!args.body.cover_url || !isTerminalContainerFailure(args.error)) return null;
+  if (args.resume && (args.resume.deferral.cover_retried || args.resume.deferral.publish_requested)) return null;
   console.warn(
     "The Reel cover was refused while the container was processed, retrying without it:",
     args.error instanceof Error ? args.error.message : "unknown error",
@@ -5797,6 +5808,13 @@ async function reelWithoutCoverAfterFailure(args: {
   if (args.thumbnailOffset > 0) args.body.thumb_offset = args.thumbnailOffset;
   const containerId = await args.createContainer();
   if (!containerId) return null;
+  if (args.resume?.checkpointContainer) {
+    await args.resume.checkpointContainer({
+      ...nextDeferral(args.resume.deferral, new Date()),
+      container_id: containerId,
+      cover_retried: true,
+    });
+  }
   return { containerId, status: await args.poll(containerId) };
 }
 
@@ -5852,8 +5870,12 @@ export async function postToInstagram(
   const shareToStory = metadata?.instagram_share_to_story === true;
   // The Reel's own cover. Only the Reel container carries it: the Story container
   // and a Threads post publish the video as it is. A missing or unusable cover is
-  // not a failure — the Reel is published without it.
-  const reelCoverUrl = await approvedReelCoverUrl(supabase, metadata);
+  // not a failure — the Reel is published without it. A cover that the deferred
+  // path already dropped is never sent again: its replacement was asked for
+  // without one.
+  const reelCoverUrl = timing.resume?.deferral.cover_retried
+    ? null
+    : await approvedReelCoverUrl(supabase, metadata);
   const warnings: string[] = [];
 
   // ── Location Debug Mode ────────────────────────────────────────────────
@@ -6445,7 +6467,9 @@ export async function postToInstagram(
       console.log("Instagram REELS creation response:", metaReplyDiagnostic(createData));
 
       if (createData.error) throw new Error(metaFailureSummary(createData.error, accessToken));
-      reelContainerId = String(createData.id);
+      // A reply with neither an error nor an id is an error too: polling
+      // "undefined" would invent a container Meta never created.
+      reelContainerId = graphId(createData, "Instagram reel container");
     }
 
     // Poll for container status before publishing (Required for videos)
@@ -6458,27 +6482,37 @@ export async function postToInstagram(
     } catch (waitError) {
       // Meta can refuse the container while it processes it, and the cover is a
       // usual reason. The container was never published, so one coverless
-      // container can be asked for. A resumed container is never replaced: the
-      // reconciler owns that one.
-      const recovered = timing.resume
-        ? null
-        : await reelWithoutCoverAfterFailure({
+      // container can be asked for — on a resumed run too, where the
+      // replacement is checkpointed onto the pending row first (see
+      // reelWithoutCoverAfterFailure).
+      let recovered: Awaited<ReturnType<typeof reelWithoutCoverAfterFailure>> = null;
+      try {
+        recovered = await reelWithoutCoverAfterFailure({
           error: waitError,
           body: reelsBody,
           thumbnailOffset: coverThumbnailOffset,
+          resume: timing.resume,
           createContainer: async () => {
             const retryData = await igMediaCreateWithLocationRetry(
               `https://graph.facebook.com/v18.0/${igUserId}/media`,
               reelsBody,
             );
             if (retryData.error) throw new Error(metaFailureSummary(retryData.error, accessToken));
-            return String(retryData.id);
+            // A reply with neither an error nor an id is an error too: polling
+            // "undefined" would invent a container Meta never created.
+            return graphId(retryData, "Instagram coverless reel container");
           },
           poll: (containerId) => pollContainerStatus(containerId, accessToken, {
             deferKind: "ig_reel",
             deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
           }, 60, 2000, observeReply),
         });
+      } catch (fallbackError) {
+        // The replacement's own deferral must carry the live story too, or a
+        // later resume could publish the Story a second time.
+        if (fallbackError instanceof ContainerStillProcessing && unrecordedStory) fallbackError.unrecordedStory = unrecordedStory;
+        throw fallbackError;
+      }
       if (!recovered) {
         // The pending row carries a story that could not be recorded, or it would be lost here.
         if (waitError instanceof ContainerStillProcessing && unrecordedStory) waitError.unrecordedStory = unrecordedStory;
@@ -7403,27 +7437,29 @@ export async function postToInstagramBusinessLogin(
         } catch (waitError) {
           // Meta can refuse the container while it processes it, and the cover is
           // a usual reason. The container was never published, so one coverless
-          // container can be asked for. A resumed container is never replaced:
-          // the reconciler owns that one.
-          const recovered = timing.resume
-            ? null
-            : await reelWithoutCoverAfterFailure({
-              error: waitError,
-              body: reelsBody,
-              thumbnailOffset: coverThumbnailOffset,
-              createContainer: async () => {
-                const retryData = await blMediaCreateWithLocationRetry(
-                  `https://graph.instagram.com/v22.0/${igUserId}/media`,
-                  reelsBody,
-                );
-                if (retryData.error) throw new Error(metaFailureSummary(retryData.error, accessToken));
-                return String(retryData.id);
-              },
-              poll: (id) => pollBusinessLoginContainerStatus(id, accessToken, {
-                deferKind: "ig_business_reel",
-                deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
-              }, 30, 2000, observeReply),
-            });
+          // container can be asked for — on a resumed run too, where the
+          // replacement is checkpointed onto the pending row first (see
+          // reelWithoutCoverAfterFailure).
+          const recovered = await reelWithoutCoverAfterFailure({
+            error: waitError,
+            body: reelsBody,
+            thumbnailOffset: coverThumbnailOffset,
+            resume: timing.resume,
+            createContainer: async () => {
+              const retryData = await blMediaCreateWithLocationRetry(
+                `https://graph.instagram.com/v22.0/${igUserId}/media`,
+                reelsBody,
+              );
+              if (retryData.error) throw new Error(metaFailureSummary(retryData.error, accessToken));
+              // A reply with neither an error nor an id is an error too: polling
+              // "undefined" would invent a container Meta never created.
+              return graphId(retryData, "Instagram coverless reel container");
+            },
+            poll: (id) => pollBusinessLoginContainerStatus(id, accessToken, {
+              deferKind: "ig_business_reel",
+              deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
+            }, 30, 2000, observeReply),
+          });
           if (!recovered) throw waitError;
           containerId = recovered.containerId;
           reelStatus = recovered.status;

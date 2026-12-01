@@ -465,3 +465,258 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
     globalThis.fetch = previousFetch;
   }
 });
+
+Deno.test("a deferred Reel whose container Meta refused is replaced once without the cover", async (test) => {
+  const previousFetch = globalThis.fetch;
+  const containers: Record<string, unknown>[] = [];
+  const checkpoints: Array<{ containerId: string; coverRetried?: boolean; publishRequested?: boolean; attempts: number }> = [];
+  const statusAnswers = new Map<string, Array<Record<string, unknown>>>();
+  // The container a previous run created and deferred: ids continue from it.
+  let seededContainers = 0;
+
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (url.hostname === "graph.facebook.com") {
+      if (url.pathname.endsWith("/media") && request.method === "POST") {
+        const body = await request.json() as Record<string, unknown>;
+        const id = `container-${seededContainers + containers.length + 1}`;
+        containers.push(body);
+        return Response.json({ id });
+      }
+      if (url.pathname.endsWith("/media_publish") && request.method === "POST") {
+        return Response.json({ id: "published-media" });
+      }
+      if (url.searchParams.get("fields")?.includes("status_code")) {
+        const containerId = url.pathname.split("/").pop() ?? "";
+        const next = statusAnswers.get(containerId)?.shift();
+        return Response.json(next ?? { status_code: "FINISHED" });
+      }
+      if (url.searchParams.get("fields")?.includes("permalink")) {
+        return Response.json({ permalink: "https://www.instagram.com/reel/fixture/", shortcode: "fixture" });
+      }
+      throw new Error(`Unexpected Graph call ${request.method} ${url.pathname}`);
+    }
+    throw new Error(`Unexpected call ${request.method} ${url.hostname}`);
+  };
+
+  try {
+    const { postToInstagram } = await loadProcessPost();
+
+    const deferredTiming = (containerId: string, deferral: Record<string, unknown> = {}) => ({
+      resume: {
+        platformPostId: "row-1",
+        deferral: {
+          kind: "ig_reel",
+          container_id: containerId,
+          attempts: 1,
+          first_deferred_at: new Date(Date.now() - 60_000).toISOString(),
+          give_up_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+          next_check_at: new Date(Date.now()).toISOString(),
+          // The follow-ups are already owned by an earlier run: this run only settles the reel.
+          followups_started_at: new Date(Date.now() - 30_000).toISOString(),
+          ...deferral,
+        },
+        checkpointContainer: async (next: { container_id: string; cover_retried?: boolean; publish_requested?: boolean; attempts: number }) => {
+          checkpoints.push({
+            containerId: String(next.container_id),
+            coverRetried: next.cover_retried,
+            publishRequested: next.publish_requested,
+            attempts: next.attempts,
+          });
+        },
+        unrecordedStory: null,
+      },
+      deadlineMs: Number.POSITIVE_INFINITY,
+    });
+
+    await test.step("a confirmed ERROR replaces the container once, checkpointed before it is published", async () => {
+      containers.length = 0;
+      checkpoints.length = 0;
+      seededContainers = 1;
+      statusAnswers.set("container-1", [{ status_code: "ERROR", status: "The cover image could not be fetched" }]);
+
+      const result = await postToInstagram(
+        instagramAccount() as never,
+        reelPost({
+          instagram_post_type: ["reel"],
+          instagram_cover_thumbnail_offset: 2000,
+          instagram_cover_url: COVER,
+          selected_account_ids: [ACCOUNT],
+        }) as never,
+        [REEL_VIDEO],
+        REEL_MEDIA_FILES as never,
+        serviceClient(),
+        deferredTiming("container-1") as never,
+      );
+
+      assertEquals(containers.length, 1, "A resumed run only creates the replacement");
+      const replacement = containers[0];
+      assertEquals("cover_url" in replacement, false, "The replacement carries no cover");
+      assertEquals(replacement.thumb_offset, 2000, "The chosen frame is not lost with the cover");
+      assertEquals(checkpoints.length, 1, "The replacement is checkpointed once");
+      assertEquals(checkpoints[0].containerId, "container-2");
+      assertEquals(checkpoints[0].coverRetried, true, "The replacement is marked so it is never replaced again");
+      assertEquals(checkpoints[0].publishRequested, undefined);
+      assertEquals(checkpoints[0].attempts, 2);
+      assertEquals((result as { publicationSubtype?: string }).publicationSubtype, "reel");
+    });
+
+    await test.step("a deferral that already had a publish attempt is never replaced", async () => {
+      containers.length = 0;
+      checkpoints.length = 0;
+      seededContainers = 1;
+      statusAnswers.set("container-1", [{ status_code: "ERROR", status: "The cover image could not be fetched" }]);
+
+      let threw: unknown = null;
+      try {
+        await postToInstagram(
+          instagramAccount() as never,
+          reelPost({
+            instagram_post_type: ["reel"],
+            instagram_cover_url: COVER,
+            selected_account_ids: [ACCOUNT],
+          }) as never,
+          [REEL_VIDEO],
+          REEL_MEDIA_FILES as never,
+          serviceClient(),
+          deferredTiming("container-1", { publish_requested: true }) as never,
+        );
+      } catch (error) {
+        threw = error;
+      }
+      assert(threw, "The reel fails instead of replacing a container that may have been published");
+      assertEquals(containers.length, 0, "No replacement container is created");
+      assertEquals(checkpoints.length, 0, "Nothing is checkpointed");
+    });
+
+    await test.step("a deferral whose cover was already dropped is never replaced twice", async () => {
+      containers.length = 0;
+      checkpoints.length = 0;
+      seededContainers = 1;
+      statusAnswers.set("container-1", [{ status_code: "ERROR", status: "The cover image could not be fetched" }]);
+
+      let threw: unknown = null;
+      try {
+        await postToInstagram(
+          instagramAccount() as never,
+          reelPost({
+            instagram_post_type: ["reel"],
+            instagram_cover_thumbnail_offset: 2000,
+            instagram_cover_url: COVER,
+            selected_account_ids: [ACCOUNT],
+          }) as never,
+          [REEL_VIDEO],
+          REEL_MEDIA_FILES as never,
+          serviceClient(),
+          deferredTiming("container-1", { cover_retried: true }) as never,
+        );
+      } catch (error) {
+        threw = error;
+      }
+      assert(threw, "The reel fails instead of a second replacement");
+      assertEquals(containers.length, 0, "No second replacement is created");
+      assertEquals(checkpoints.length, 0, "Nothing is checkpointed");
+    });
+
+    await test.step("a deferral whose replacement itself defers keeps the live story on the row", async () => {
+      containers.length = 0;
+      checkpoints.length = 0;
+      seededContainers = 0;
+      // The Story is published first (its container, then the reel's), its receipt
+      // cannot be recorded, and the replacement reel container stays processing.
+      statusAnswers.set("container-2", [{ status_code: "ERROR", status: "The cover image could not be fetched" }]);
+      // The replacement stays processing until the wait's deadline runs out.
+      statusAnswers.set("container-3", [
+        { status_code: "IN_PROGRESS" },
+        { status_code: "IN_PROGRESS" },
+        { status_code: "IN_PROGRESS" },
+        { status_code: "IN_PROGRESS" },
+      ]);
+      const failingRecordStory = () => Promise.resolve("fixture refused the story row");
+
+      let threw: unknown = null;
+      try {
+        await postToInstagram(
+          instagramAccount() as never,
+          reelPost({
+            instagram_post_type: ["reel", "story"],
+            instagram_cover_thumbnail_offset: 2000,
+            instagram_cover_url: COVER,
+            selected_account_ids: [ACCOUNT],
+          }) as never,
+          [REEL_VIDEO],
+          REEL_MEDIA_FILES as never,
+          serviceClient(),
+          {
+            resume: null,
+            // Covers the Story's finished-buffer and the reel's first check, and
+            // runs out while the replacement is still processing.
+            deadlineMs: Date.now() + 9_000,
+          } as never,
+          failingRecordStory as never,
+        );
+      } catch (error) {
+        threw = error;
+      }
+      assert(threw instanceof Error, "The deferral is thrown for the reconciler");
+      assertEquals((threw as { name?: string }).name, "ContainerStillProcessing", "The replacement is deferred, not failed");
+      assertEquals(
+        (threw as { unrecordedStory?: { id: string; url: string } | null }).unrecordedStory,
+        { id: "published-media", url: "https://www.instagram.com/reel/fixture/" },
+        "The live story travels on the replacement's deferral",
+      );
+      const reels = containers.filter((body) => body.media_type === "REELS");
+      assertEquals(reels.length, 2, "The cover was dropped and the replacement asked for once");
+      assertEquals("cover_url" in reels[1], false);
+    });
+
+    await test.step("a coverless container answer without an id fails cleanly", async () => {
+      containers.length = 0;
+      checkpoints.length = 0;
+      const previousFetch = globalThis.fetch;
+      let mediaCalls = 0;
+      globalThis.fetch = async (input, init) => {
+        const request = new Request(input, init);
+        const url = new URL(request.url);
+        if (url.hostname === "graph.facebook.com" && url.pathname.endsWith("/media") && request.method === "POST") {
+          const body = await request.json() as Record<string, unknown>;
+          mediaCalls += 1;
+          if (body.cover_url) {
+            return Response.json({ error: { code: 9007, message: "The cover image could not be fetched" } });
+          }
+          // Meta answered with neither an error nor an id.
+          return Response.json({});
+        }
+        return previousFetch(input, init);
+      };
+      let threw: unknown = null;
+      try {
+        await postToInstagram(
+          instagramAccount() as never,
+          reelPost({
+            instagram_post_type: ["reel"],
+            instagram_cover_url: COVER,
+            selected_account_ids: [ACCOUNT],
+          }) as never,
+          [REEL_VIDEO],
+          REEL_MEDIA_FILES as never,
+          serviceClient(),
+        );
+      } catch (error) {
+        threw = error;
+      } finally {
+        globalThis.fetch = previousFetch;
+      }
+      assert(threw instanceof Error, "An answer with no id is an error");
+      assertEquals(
+        (threw as Error).message.includes("Meta returned no id"),
+        true,
+        `The failure names the missing id, not a poll of "undefined": ${threw instanceof Error ? threw.message : String(threw)}`,
+      );
+      assertEquals(mediaCalls, 2, "The refusal and the coverless retry are the only create calls");
+    });
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
