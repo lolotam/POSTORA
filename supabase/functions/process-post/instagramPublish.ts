@@ -84,13 +84,7 @@ export async function publishContainer(ports: PublishPorts, options: PublishOpti
   const now = ports.now ?? Date.now;
   const sleep = ports.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const remaining = () => (options.deadlineMs ?? Number.POSITIVE_INFINITY) - now();
-  const defer = () => {
-    const signal = new ContainerStillProcessing(options.deferKind!, options.creationId);
-    // The publish was already handed to Meta once: a resumed run must never
-    // replace this container, only settle its state.
-    signal.publishAttempted = true;
-    return signal;
-  };
+  const defer = () => new ContainerStillProcessing(options.deferKind!, options.creationId);
 
   const askContainer = (): Promise<ContainerState> => {
     const timeoutMs = Math.min(CHECK_TIMEOUT_MS, remaining());
