@@ -45,10 +45,17 @@ interface SubscriptionResult {
     price_id: string | null;
     subscription_end: string | null;
     cancel_at_period_end: boolean;
+    first_month_offer_eligible?: boolean;
+    promo_remaining_slots?: number | null;
   } | null;
 }
 
-export function useSubscription() {
+export interface UseSubscriptionOptions {
+  includeOfferEligibility?: boolean;
+}
+
+export function useSubscription(options: UseSubscriptionOptions = {}) {
+  const { includeOfferEligibility = false } = options;
   const { user, session } = useAuth();
   const queryClient = useQueryClient();
   const { isSubscriber, isAdmin } = useUserRole();
@@ -57,7 +64,9 @@ export function useSubscription() {
   const isReady = !!user?.id && !!session?.access_token;
 
   const { data, isLoading, refetch } = useQuery({
-    queryKey: ["user-subscription", user?.id],
+    queryKey: includeOfferEligibility
+      ? ["user-subscription", user?.id, "with-offer"]
+      : ["user-subscription", user?.id],
     queryFn: async (): Promise<SubscriptionResult & { stripeAuthError?: boolean; stripeUnavailable?: boolean }> => {
       // Double-check we have valid auth before proceeding
       if (!user?.id || !session?.access_token) {
@@ -70,7 +79,11 @@ export function useSubscription() {
       let stripeUnavailable = false;
       
       try {
-        const { data: stripeResponse, error: stripeError } = await supabase.functions.invoke("check-subscription");
+        const { data: stripeResponse, error: stripeError } = includeOfferEligibility
+          ? await supabase.functions.invoke("check-subscription", {
+              body: { include_offer_eligibility: true },
+            })
+          : await supabase.functions.invoke("check-subscription");
         
         if (stripeError) {
           console.error("Stripe check error:", stripeError);
@@ -195,6 +208,14 @@ export function useSubscription() {
   const isPro = planSlug === "pro" || planSlug === "business";
   const isBusiness = planSlug === "business";
   const isFree = !isSubscribed;
+  const firstMonthOfferEligible =
+    stripeData?.first_month_offer_eligible === true &&
+    !dbSubscription?.stripe_subscription_id &&
+    !isSubscribed;
+  const promoRemainingSlots =
+    typeof stripeData?.promo_remaining_slots === "number"
+      ? stripeData.promo_remaining_slots
+      : null;
 
   return {
     subscription: dbSubscription,
@@ -208,6 +229,8 @@ export function useSubscription() {
     isPro,
     isBusiness,
     isFree,
+    firstMonthOfferEligible,
+    promoRemainingSlots,
     cancelAtPeriodEnd: stripeData?.cancel_at_period_end || dbSubscription?.cancel_at_period_end || false,
     subscriptionEnd: stripeData?.subscription_end || dbSubscription?.current_period_end,
     refetch,

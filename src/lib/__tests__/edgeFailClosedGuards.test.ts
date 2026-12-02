@@ -1,12 +1,20 @@
 import fs from "node:fs";
 import path from "node:path";
 import { expect, it } from "vitest";
+import {
+  PRO_FIRST_MONTH_PRICE_USD,
+  PRO_REGULAR_MONTHLY_PRICE_LABEL,
+  PRO_REGULAR_MONTHLY_PRICE_USD,
+} from "@/lib/stripePricing";
 
 const sources = {
   verifyMfaReset: "supabase/functions/verify-mfa-reset/index.ts",
   stripeWebhook: "supabase/functions/stripe-webhook/index.ts",
   stripeWebhookRequestHandler: "supabase/functions/stripe-webhook/requestHandler.ts",
   stripeWebhookVerify: "supabase/functions/stripe-webhook/verifyEvent.ts",
+  stripeCheckoutIndex: "supabase/functions/stripe-checkout/index.ts",
+  stripeCheckoutHandler: "supabase/functions/stripe-checkout/checkoutHandler.ts",
+  stripeCheckoutOffer: "supabase/functions/stripe-checkout/firstMonthOffer.ts",
   tiktokWebhook: "supabase/functions/tiktok-webhook/index.ts",
   tiktokWebhookHandler: "supabase/functions/tiktok-webhook/handler.ts",
   whatsappWebhook: "supabase/functions/whatsapp-webhook/index.ts",
@@ -119,4 +127,32 @@ it("whatsapp-webhook processing catch does not acknowledge fake success", () => 
   expect(source).not.toMatch(
     /catch\s*(?:\([^)]*\))?\s*\{[\s\S]{0,150}Webhook processing failed[\s\S]{0,300}success: true/,
   );
+});
+
+it("stripe-checkout never uses the forever-$5 price for new checkouts", () => {
+  for (const pathKey of [
+    sources.stripeCheckoutIndex,
+    sources.stripeCheckoutHandler,
+    sources.stripeCheckoutOffer,
+  ]) {
+    const source = readSource(pathKey).replace(/\/\/.*$/gm, "");
+    expect(source).not.toContain("price_1TMF1a07RNvknHFcuZUDzZSb");
+  }
+});
+
+it("stripe-checkout uses the deterministic first-month coupon and does not fall back silently", () => {
+  const offerSource = readSource(sources.stripeCheckoutOffer);
+  expect(offerSource).toContain("postora_pro_first_month_5");
+  expect(offerSource).not.toContain("using regular price");
+});
+
+it("frontend Pro offer pricing constants match stripe-checkout discount math", () => {
+  const offerSource = readSource(sources.stripeCheckoutOffer);
+  expect(offerSource).toContain(
+    `PRO_REGULAR_MONTHLY_PRICE_CENTS = ${Math.round(PRO_REGULAR_MONTHLY_PRICE_USD * 100)}`,
+  );
+  const expectedDiscountCents =
+    Math.round(PRO_REGULAR_MONTHLY_PRICE_USD * 100) - Math.round(PRO_FIRST_MONTH_PRICE_USD * 100);
+  expect(offerSource).toContain(`FIRST_MONTH_DISCOUNT_AMOUNT_CENTS = ${expectedDiscountCents}`);
+  expect(PRO_REGULAR_MONTHLY_PRICE_LABEL).toBe("19.99");
 });

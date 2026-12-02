@@ -15,7 +15,6 @@ import { supabase } from "@/integrations/supabase/client";
 import { PlanCard } from "@/components/pricing/PlanCard";
 import { PlanComparison } from "@/components/pricing/PlanComparison";
 import { AiCreditsSection } from "@/components/pricing/AiCreditsSection";
-import { CouponInput } from "@/components/pricing/CouponInput";
 import { PromotionBanner } from "@/components/pricing/PromotionBanner";
 import { GradientHeading, Reveal, GradientDivider } from "@/components/fx";
 
@@ -30,14 +29,27 @@ export default function Pricing() {
   const { t } = useTranslation("billing");
   const [isYearly, setIsYearly] = useState(false);
   const [loadingPlanId, setLoadingPlanId] = useState<string | null>(null);
-  const [couponCode, setCouponCode] = useState("");
+  const [couponCodes, setCouponCodes] = useState<Record<string, string>>({});
   const [tierLimits, setTierLimits] = useState<TierRateLimit[]>([]);
   const { data: plans = [], isLoading } = useSubscriptionPlans();
   const { user } = useAuth();
   const { isAdmin } = useUserRole();
-  const { planSlug, isSubscribed } = useSubscription();
+  const {
+    planSlug,
+    isSubscribed,
+    firstMonthOfferEligible,
+    promoRemainingSlots,
+    isLoading: isSubscriptionLoading,
+  } = useSubscription({ includeOfferEligibility: true });
   const { toast } = useToast();
   const navigate = useNavigate();
+
+  const isSignedInEligible = Boolean(user && firstMonthOfferEligible);
+  const isEligibilityUnknown = !user;
+  const proMonthlyOfferApplies = !isYearly && isSignedInEligible;
+  const showPromoBanner = Boolean(
+    user && firstMonthOfferEligible && typeof promoRemainingSlots === "number" && promoRemainingSlots > 0,
+  );
 
   useEffect(() => {
     async function fetchTierLimits() {
@@ -66,8 +78,15 @@ export default function Pricing() {
       if (!session?.access_token) throw new Error(t("pricing.errors.pleaseLogIn", "Please log in to subscribe"));
 
       const referralCode = localStorage.getItem("referral_code");
+      const ignoreCouponForOffer = plan.slug === "pro" && proMonthlyOfferApplies;
+      const planCouponCode = (couponCodes[plan.id] ?? "").trim();
       const response = await supabase.functions.invoke("stripe-checkout", {
-        body: { plan_id: plan.id, price_type: isYearly ? "yearly" : "monthly", coupon_code: couponCode.trim() || undefined, referral_code: referralCode || undefined },
+        body: {
+          plan_id: plan.id,
+          price_type: isYearly ? "yearly" : "monthly",
+          coupon_code: ignoreCouponForOffer ? undefined : planCouponCode || undefined,
+          referral_code: referralCode || undefined,
+        },
       });
 
       if (response.error) throw new Error(response.error.message || t("pricing.errors.createCheckout", "Failed to create checkout session"));
@@ -95,7 +114,7 @@ export default function Pricing() {
     }
   };
 
-  if (isLoading) {
+  if (isLoading || (user && isSubscriptionLoading)) {
     return (
       <StandaloneLayout>
         <div className="flex items-center justify-center py-24">
@@ -128,14 +147,13 @@ export default function Pricing() {
               <Badge variant="default" className="bg-green-500/10 text-green-600 border-green-500/30">{t("pricing.billing.saveUpTo", "Save up to 17%")}</Badge>
             </div>
           </div>
-
-          <div className="flex items-center justify-center gap-2 pt-4 relative">
-            <CouponInput couponCode={couponCode} setCouponCode={setCouponCode} />
-          </div>
         </section>
 
-        {/* Promotion Banner */}
-        <PromotionBanner />
+        {/* Promotion Banner — only shown when logged-in user eligibility & live remaining slots are verified */}
+        <PromotionBanner
+          isActive={showPromoBanner}
+          remainingSlots={promoRemainingSlots ?? 0}
+        />
 
         <GradientDivider tone="violet" />
 
@@ -150,6 +168,11 @@ export default function Pricing() {
                 planSlug={planSlug}
                 isSubscribed={isSubscribed}
                 loadingPlanId={loadingPlanId}
+                firstMonthOfferApplies={proMonthlyOfferApplies && plan.slug === "pro"}
+                showNewCustomerOfferNote={isEligibilityUnknown && !isYearly && plan.slug === "pro"}
+                showCouponInput={plan.slug !== "free" && !(proMonthlyOfferApplies && plan.slug === "pro")}
+                couponCode={couponCodes[plan.id] ?? ""}
+                setCouponCode={(code) => setCouponCodes((prev) => ({ ...prev, [plan.id]: code }))}
                 onSelect={handleSelectPlan}
               />
             </Reveal>

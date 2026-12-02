@@ -1,5 +1,10 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.89.0";
 import Stripe from "https://esm.sh/stripe@18.5.0";
+import type { StripePromoClient } from "../stripe-checkout/firstMonthOffer.ts";
+import {
+  resolveFirstMonthOfferStatus,
+  type UserSubscriptionHistoryClient,
+} from "./offerEligibility.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -74,11 +79,20 @@ Deno.serve(async (req) => {
 
     logStep("User authenticated", { userId, email: userEmail });
 
+    const body = await req.json().catch(() => null);
+    const includeOfferEligibility = body?.include_offer_eligibility === true;
+
     if (!STRIPE_SECRET_KEY) {
       logStep("Stripe not configured, returning stripe_unavailable");
       return new Response(
-        JSON.stringify({ subscribed: null, stripe_unavailable: true }),
-        { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 }
+        JSON.stringify({
+          subscribed: null,
+          stripe_unavailable: true,
+          ...(includeOfferEligibility
+            ? { first_month_offer_eligible: false, promo_remaining_slots: 0 }
+            : {}),
+        }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 },
       );
     }
 
@@ -86,14 +100,33 @@ Deno.serve(async (req) => {
       apiVersion: "2025-08-27.basil",
     });
 
-    const customers = await stripe.customers.list({ email: userEmail, limit: 1 });
+    const customers = await stripe.customers.list({
+      email: userEmail,
+      limit: includeOfferEligibility ? 100 : 1,
+    });
+    const customerIds = customers.data.map((c: Stripe.Customer) => c.id);
 
     if (customers.data.length === 0) {
       logStep("No customer found, returning unsubscribed");
-      return new Response(JSON.stringify({ subscribed: false }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-        status: 200,
-      });
+      const offerStatus = includeOfferEligibility
+        ? await resolveFirstMonthOfferStatus({
+          supabaseClient: supabaseClient as unknown as UserSubscriptionHistoryClient,
+          stripe: stripe as unknown as Pick<StripePromoClient, "subscriptions">,
+          userId,
+          customerIds: [],
+          logStep,
+        })
+        : {};
+      return new Response(
+        JSON.stringify({
+          subscribed: false,
+          ...offerStatus,
+        }),
+        {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+          status: 200,
+        },
+      );
     }
 
     const customerId = customers.data[0].id;
@@ -113,23 +146,23 @@ Deno.serve(async (req) => {
 
     if (hasActiveSub) {
       const subscription = subscriptions.data[0];
-      
+
       // Safely handle the date conversion
       try {
         const endTimestamp = subscription.current_period_end;
-        if (endTimestamp && typeof endTimestamp === 'number') {
+        if (endTimestamp && typeof endTimestamp === "number") {
           subscriptionEnd = new Date(endTimestamp * 1000).toISOString();
         }
       } catch (dateError) {
         logStep("Date conversion error", { error: String(dateError) });
       }
-      
+
       cancelAtPeriodEnd = subscription.cancel_at_period_end || false;
       priceId = subscription.items.data[0]?.price?.id;
       productId = subscription.items.data[0]?.price?.product;
-      
-      logStep("Active subscription found", { 
-        subscriptionId: subscription.id, 
+
+      logStep("Active subscription found", {
+        subscriptionId: subscription.id,
         endDate: subscriptionEnd,
         cancelAtPeriodEnd,
         productId,
@@ -139,16 +172,33 @@ Deno.serve(async (req) => {
       logStep("No active subscription found");
     }
 
-    return new Response(JSON.stringify({
-      subscribed: hasActiveSub,
-      product_id: productId,
-      price_id: priceId,
-      subscription_end: subscriptionEnd,
-      cancel_at_period_end: cancelAtPeriodEnd,
-    }), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-      status: 200,
-    });
+    const offerStatus = includeOfferEligibility
+      ? hasActiveSub
+        ? { first_month_offer_eligible: false, promo_remaining_slots: 0 }
+        : await resolveFirstMonthOfferStatus({
+          supabaseClient: supabaseClient as unknown as UserSubscriptionHistoryClient,
+          stripe: stripe as unknown as Pick<StripePromoClient, "subscriptions">,
+          userId,
+          customerIds,
+          hasUncheckedCustomerPages: customers.has_more === true,
+          logStep,
+        })
+      : {};
+
+    return new Response(
+      JSON.stringify({
+        subscribed: hasActiveSub,
+        product_id: productId,
+        price_id: priceId,
+        subscription_end: subscriptionEnd,
+        cancel_at_period_end: cancelAtPeriodEnd,
+        ...offerStatus,
+      }),
+      {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        status: 200,
+      },
+    );
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     logStep("ERROR", { message: errorMessage });
