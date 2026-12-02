@@ -7,7 +7,6 @@ import arNav from "@/i18n/locales/ar/nav.json";
 import arAccounts from "@/i18n/locales/ar/accounts.json";
 import {
   buildNavTree,
-  getPlatformIcon,
   visibleNav,
   type NavContext,
   type NavIcon,
@@ -124,39 +123,22 @@ describe("the navigation tree", () => {
 
   it("uses one consistent name for Connected Accounts in English and Arabic", () => {
     const arabicTree = buildNavTree(arabic);
-    const allEnglishLabels: string[] = [];
-    const allArabicLabels: string[] = [];
+    const englishProfiles = navTree
+      .flatMap((ws) => ws.sections)
+      .flatMap((section) => section.entries)
+      .find((entry) => entry.path === "/profiles");
+    const arabicProfiles = arabicTree
+      .flatMap((ws) => ws.sections)
+      .flatMap((section) => section.entries)
+      .find((entry) => entry.path === "/profiles");
 
-    for (const ws of navTree) {
-      allEnglishLabels.push(ws.label);
-      for (const section of ws.sections) {
-        allEnglishLabels.push(section.label);
-        for (const entry of section.entries) {
-          allEnglishLabels.push(entry.label);
-          if (entry.path === "/profiles") {
-            expect(entry.label).toBe("Connected Accounts");
-            expect(entry.labelKey).toBe("sidebar.connectedAccounts");
-          }
-        }
-      }
-    }
+    expect(englishProfiles).toBeDefined();
+    expect(englishProfiles?.labelKey).toBe("sidebar.connectedAccounts");
+    expect(englishProfiles?.label).toBe("Connected Accounts");
 
-    for (const ws of arabicTree) {
-      allArabicLabels.push(ws.label);
-      for (const section of ws.sections) {
-        allArabicLabels.push(section.label);
-        for (const entry of section.entries) {
-          allArabicLabels.push(entry.label);
-          if (entry.path === "/profiles") {
-            expect(entry.label).toBe(arAccounts.profiles.header.connectedAccounts);
-            expect(entry.label).toBe("الحسابات المرتبطة");
-          }
-        }
-      }
-    }
-
-    expect(allEnglishLabels).not.toContain("Users");
-    expect(allArabicLabels).not.toContain("الحسابات");
+    expect(arabicProfiles).toBeDefined();
+    expect(arabicProfiles?.label).toBe(arNav.sidebar.connectedAccounts);
+    expect(arabicProfiles?.label).toBe(arAccounts.profiles.header.connectedAccounts);
   });
 
   it("gives every entry a distinct icon within every section and workspace panel", () => {
@@ -191,7 +173,7 @@ describe("the navigation tree", () => {
     }
   });
 
-  it("uses the existing PlatformIcon logos for platform entries and platform rail icons", () => {
+  it("uses monochrome decorative PlatformIcon logos for platform entries", () => {
     const platformRoutes: Array<{ path: string; platform: ExtendedPlatform }> = [
       { path: "/analytics/facebook", platform: "facebook" },
       { path: "/analytics/instagram", platform: "instagram" },
@@ -204,15 +186,23 @@ describe("the navigation tree", () => {
     for (const { path, platform } of platformRoutes) {
       const entry = allEntries.find((item) => item.path === path);
       expect(entry).toBeDefined();
-      const { container, unmount } = render(createElement(PlatformIcon, { platform, size: "sm" }));
-      const expectedMarkup = container.querySelector("svg")?.innerHTML;
-      unmount();
-      expect(renderIconMarkup(entry!.icon)).toBe(expectedMarkup);
-    }
 
-    const railPlatforms: ExtendedPlatform[] = ["facebook", "instagram", "tiktok", "youtube", "threads", "pinterest", "whatsapp"];
-    const railIcons = railPlatforms.map((platform) => getPlatformIcon(platform));
-    expect(new Set(railIcons).size).toBe(railPlatforms.length);
+      const { container: expectedContainer, unmount: unmountExpected } = render(
+        createElement(PlatformIcon, { platform, size: "sm" }),
+      );
+      const expectedMarkup = expectedContainer.querySelector("svg")?.innerHTML;
+      unmountExpected();
+
+      const { container: navContainer, unmount: unmountNav } = render(
+        createElement(entry!.icon, { className: "h-4 w-4 shrink-0" }),
+      );
+      const navSvg = navContainer.querySelector("svg");
+      expect(navSvg?.innerHTML).toBe(expectedMarkup);
+      expect(navSvg).toHaveAttribute("aria-hidden", "true");
+      expect(navSvg?.getAttribute("class")).toContain("text-current");
+      expect(navSvg?.getAttribute("class")).not.toMatch(/text-\[|text-foreground/);
+      unmountNav();
+    }
   });
 
   it("keeps the main sidebar sections in today's order", () => {

@@ -45,15 +45,21 @@ export type NavIcon = ComponentType<{ className?: string }>;
 const platformNavIcons = new Map<ExtendedPlatform, NavIcon>();
 
 /**
- * Return a cached icon component backed by `PlatformIcon` that accepts `className`,
- * matching the `LucideIcon` signature used by navigation entries and workspaces.
+ * Return a cached monochrome, decorative icon component backed by `PlatformIcon`
+ * that accepts `className`, matching the `LucideIcon` signature used by nav entries.
  */
-export function getPlatformIcon(platform: ExtendedPlatform): NavIcon {
+function getPlatformIcon(platform: ExtendedPlatform): NavIcon {
   const existing = platformNavIcons.get(platform);
   if (existing) return existing;
 
   const Icon: NavIcon = ({ className }) =>
-    createElement(PlatformIcon, { platform, size: "sm", className });
+    createElement(PlatformIcon, {
+      platform,
+      size: "sm",
+      monochrome: true,
+      "aria-hidden": true,
+      className,
+    });
   Icon.displayName = `PlatformIcon(${platform})`;
   platformNavIcons.set(platform, Icon);
   return Icon;
@@ -100,7 +106,7 @@ export interface NavGroup {
   entries: NavEntry[];
 }
 
-/** Entries rendered one after another, without a heading. */
+/** Flat list in DashboardLayout; plan step 4 (`RailShell`) renders `labelKey`/`label` as the section heading. */
 export interface NavLinkSection {
   kind: "links";
   id: string;
@@ -157,6 +163,7 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
         {
           kind: "links",
           id: "dashboard",
+          // Section headings on "links" sections are rendered by RailShell in plan step 4.
           labelKey: "sidebar.today",
           label: t("sidebar.today", "Today"),
           entries: [

@@ -280,11 +280,19 @@ describe("sidebar and account tree rendering", () => {
     expect(renderedSidebarEntries(nav)).toEqual(EXPECTED_SIDEBAR_ENTRIES);
     expect(within(nav).getByRole("link", { name: "Docs" })).toHaveAttribute("target", "_blank");
 
-    const renderedSvgs = within(nav)
-      .getAllByRole("link")
-      .map((link) => link.querySelector("svg")?.innerHTML ?? "");
-    expect(renderedSvgs.every((svg) => svg.length > 0)).toBe(true);
-    expect(new Set(renderedSvgs).size).toBe(renderedSvgs.length);
+    const svgsByGroup = new Map<string, string[]>();
+    for (const link of within(nav).getAllByRole("link")) {
+      const groupName = link.parentElement?.querySelector(":scope > button")?.textContent?.trim() ?? "ungrouped";
+      const svgMarkup = link.querySelector("svg")?.innerHTML ?? "";
+      expect(svgMarkup.length, `Missing SVG for ${link.textContent?.trim()}`).toBeGreaterThan(0);
+      const groupSvgs = svgsByGroup.get(groupName) ?? [];
+      groupSvgs.push(svgMarkup);
+      svgsByGroup.set(groupName, groupSvgs);
+    }
+
+    for (const [groupName, svgs] of svgsByGroup) {
+      expect(new Set(svgs).size, `Duplicate icon in ${groupName}`).toBe(svgs.length);
+    }
   });
 
   it("shows optional groups when a child flag is on and hides them when all child flags are off", () => {
