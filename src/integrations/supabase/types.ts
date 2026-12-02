@@ -8634,8 +8634,37 @@ export type Database = {
           },
         ]
       }
+      stripe_checkout_side_effects: {
+        Row: {
+          checkout_session_id: string
+          created_at: string
+          referral_completed_at: string | null
+          user_id: string
+          welcome_email_claimed_at: string | null
+          welcome_email_sent_at: string | null
+        }
+        Insert: {
+          checkout_session_id: string
+          created_at?: string
+          referral_completed_at?: string | null
+          user_id: string
+          welcome_email_claimed_at?: string | null
+          welcome_email_sent_at?: string | null
+        }
+        Update: {
+          checkout_session_id?: string
+          created_at?: string
+          referral_completed_at?: string | null
+          user_id?: string
+          welcome_email_claimed_at?: string | null
+          welcome_email_sent_at?: string | null
+        }
+        Relationships: []
+      }
       stripe_webhook_events: {
         Row: {
+          attempts: number
+          claimed_at: string | null
           error: string | null
           event_id: string
           event_type: string
@@ -8644,6 +8673,8 @@ export type Database = {
           status: string
         }
         Insert: {
+          attempts?: number
+          claimed_at?: string | null
           error?: string | null
           event_id: string
           event_type: string
@@ -8652,6 +8683,8 @@ export type Database = {
           status?: string
         }
         Update: {
+          attempts?: number
+          claimed_at?: string | null
           error?: string | null
           event_id?: string
           event_type?: string
@@ -8660,6 +8693,38 @@ export type Database = {
           status?: string
         }
         Relationships: []
+      }
+      subscription_plan_prices: {
+        Row: {
+          billing_interval: string
+          created_at: string
+          is_promo: boolean
+          plan_id: string
+          stripe_price_id: string
+        }
+        Insert: {
+          billing_interval: string
+          created_at?: string
+          is_promo?: boolean
+          plan_id: string
+          stripe_price_id: string
+        }
+        Update: {
+          billing_interval?: string
+          created_at?: string
+          is_promo?: boolean
+          plan_id?: string
+          stripe_price_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "subscription_plan_prices_plan_id_fkey"
+            columns: ["plan_id"]
+            isOneToOne: false
+            referencedRelation: "subscription_plans"
+            referencedColumns: ["id"]
+          },
+        ]
       }
       subscription_plans: {
         Row: {
@@ -9907,6 +9972,7 @@ export type Database = {
           plan_id: string
           status: string
           stripe_customer_id: string | null
+          stripe_snapshot_at: string | null
           stripe_subscription_id: string | null
           updated_at: string | null
           user_id: string
@@ -9921,6 +9987,7 @@ export type Database = {
           plan_id: string
           status?: string
           stripe_customer_id?: string | null
+          stripe_snapshot_at?: string | null
           stripe_subscription_id?: string | null
           updated_at?: string | null
           user_id: string
@@ -9935,6 +10002,7 @@ export type Database = {
           plan_id?: string
           status?: string
           stripe_customer_id?: string | null
+          stripe_snapshot_at?: string | null
           stripe_subscription_id?: string | null
           updated_at?: string | null
           user_id?: string
@@ -11947,6 +12015,70 @@ export type Database = {
       get_ai_oauth_credentials: {
         Args: { p_oauth_provider: string }
         Returns: Json
+      }
+      claim_stripe_webhook_event: {
+        Args: {
+          p_event_id: string
+          p_event_type: string
+          p_stale_seconds?: number
+        }
+        Returns: {
+          claim_outcome: string
+          claim_attempts: number
+        }[]
+      }
+      admin_set_user_role_and_plan: {
+        Args: {
+          p_user_id: string
+          p_new_role: Database["public"]["Enums"]["app_role"]
+          p_plan_slug?: string | null
+          p_sync_quotas?: boolean
+          p_expected_sub_id?: string | null
+          p_expected_status?: string | null
+          p_expected_stripe_subscription_id?: string | null
+          p_expected_updated_at?: string | null
+        }
+        Returns: undefined
+      }
+      claim_stripe_checkout_side_effects: {
+        Args: {
+          p_checkout_session_id: string
+          p_user_id: string
+        }
+        Returns: boolean
+      }
+      complete_stripe_checkout_welcome_email: {
+        Args: {
+          p_checkout_session_id: string
+          p_succeeded?: boolean
+        }
+        Returns: undefined
+      }
+      reconcile_stripe_subscription: {
+        Args: {
+          p_user_id: string
+          p_plan_id: string
+          p_status: string
+          p_stripe_customer_id: string | null
+          p_stripe_subscription_id: string
+          p_current_period_start: string | null
+          p_current_period_end: string | null
+          p_cancel_at_period_end: boolean
+          p_coupon_id?: string | null
+          p_clear_coupon?: boolean
+          p_expected_current_subscription_id?: string | null
+          p_snapshot_at?: string | null
+        }
+        Returns: string
+      }
+      record_stripe_referral: {
+        Args: {
+          p_referrer_id: string
+          p_referred_user_id: string
+          p_referral_code: string
+          p_checkout_session_id?: string | null
+        }
+        Returns: undefined
       }
       claim_ai_oauth_refresh: {
         Args: { p_oauth_provider: string; p_lease_seconds: number; p_lease_token?: string }

@@ -65,6 +65,10 @@ import { useToast } from "@/hooks/use-toast";
 import { useAdminQuotas, UserQuota } from "@/hooks/useQuotas";
 import { ENTITLED_SUBSCRIPTION_STATUSES } from "@/lib/subscriptionStatus";
 import { validateQuotaFieldInput } from "@/lib/quotaValidation";
+import {
+  executeAdminRoleChangeWithCancel,
+  type AdminRolePlanRpcClient,
+} from "./adminSubscriptionPlanMutation";
 
 type AppRole = "user" | "admin" | "subscriber";
 type PlanSlug = "free" | "pro" | "business";
@@ -656,75 +660,6 @@ export default function AdminUsers() {
     admin: "business",
   };
 
-  const fetchPlanIdBySlug = async (planSlug: string) => {
-    const { data: plan, error } = await supabase
-      .from("subscription_plans")
-      .select("id")
-      .eq("slug", planSlug)
-      .maybeSingle();
-    if (error) throw error;
-    if (!plan) throw new Error(`Plan "${planSlug}" was not found`);
-    return plan.id;
-  };
-
-  const cancelSubscriptionsByIds = async (subscriptionIds: string[]) => {
-    const { error } = await supabase
-      .from("user_subscriptions")
-      .update({ status: "cancelled", updated_at: new Date().toISOString() })
-      .in("id", subscriptionIds);
-    if (error) throw error;
-  };
-
-  // Point the user's single active (or past_due/dunning) subscription at the
-  // selected plan. F5: widened from `.eq("status", "active")` - a dunning
-  // user's existing row must be updated in place, not left behind while a
-  // second "active" row gets created for the new plan (which used to leave
-  // a stale past_due row the arbiter could still resolve against).
-  const applySubscriptionPlan = async (userId: string, planSlug: string) => {
-    const planId = await fetchPlanIdBySlug(planSlug);
-
-    const { data: activeSubs, error: activeError } = await supabase
-      .from("user_subscriptions")
-      .select("id")
-      .eq("user_id", userId)
-      .in("status", ENTITLED_SUBSCRIPTION_STATUSES)
-      .order("created_at", { ascending: false });
-    if (activeError) throw activeError;
-
-    const [currentSub, ...duplicateSubs] = activeSubs || [];
-
-    if (currentSub) {
-      const { error } = await supabase
-        .from("user_subscriptions")
-        .update({
-          plan_id: planId,
-          cancel_at_period_end: false,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", currentSub.id);
-      if (error) throw error;
-    } else {
-      const periodStart = new Date();
-      const periodEnd = new Date(periodStart);
-      periodEnd.setFullYear(periodEnd.getFullYear() + 1);
-
-      const { error } = await supabase.from("user_subscriptions").insert({
-        user_id: userId,
-        plan_id: planId,
-        status: "active",
-        current_period_start: periodStart.toISOString(),
-        current_period_end: periodEnd.toISOString(),
-        cancel_at_period_end: false,
-      });
-      if (error) throw error;
-    }
-
-    // Subscription readers use maybeSingle() on the active row, so never leave more than one
-    if (duplicateSubs.length > 0) {
-      await cancelSubscriptionsByIds(duplicateSubs.map((sub) => sub.id));
-    }
-  };
-
   // Cancelling only the local row would leave Stripe billing the customer
   const cancelStripeSubscription = async (stripeSubscriptionId: string) => {
     const { data, error } = await supabase.functions.invoke("stripe-manage-subscription", {
@@ -734,20 +669,8 @@ export default function AdminUsers() {
     if (data?.error) throw new Error(data.error);
   };
 
-  // F5: widened from `.eq("status", "active")` - downgrading a dunning
-  // (past_due) user to Free must cancel their existing row too, or it stays
-  // behind as a stale past_due row that effective_user_quotas() still
-  // resolves as entitled after the admin "downgraded" them.
-  const cancelActiveSubscriptions = async (userId: string) => {
-    const { error } = await supabase
-      .from("user_subscriptions")
-      .update({ status: "cancelled", updated_at: new Date().toISOString() })
-      .eq("user_id", userId)
-      .in("status", ENTITLED_SUBSCRIPTION_STATUSES);
-    if (error) throw error;
-  };
-
-  // Change user role mutation
+  // Change user role mutation: executes role, CAS-guarded subscription transition, and
+  // quota reset inside a single database transaction so CAS conflicts roll back all three.
   const changeRoleMutation = useMutation({
     mutationFn: async ({
       userId,
@@ -765,43 +688,26 @@ export default function AdminUsers() {
       // entitlement is actually changing - never sent to the server.
       currentPlanSlug?: string | null;
     }) => {
-      await supabase.from("user_roles").delete().eq("user_id", userId);
-      const { error } = await supabase.from("user_roles").insert({
-        user_id: userId,
-        role: newRole,
-      });
-      if (error) throw error;
-
-      // Use provided planSlug or fall back to role mapping
       const plan = planSlug || roleToPlan[newRole];
 
-      // Keep the subscription record in step with the role, otherwise the plan badge,
-      // the user detail page and useSubscription() all keep reading the stale plan
-      if (newRole === "subscriber") {
-        await applySubscriptionPlan(userId, plan);
-      } else if (newRole === "user") {
-        // Stripe first: if it refuses, the user keeps their plan rather than losing
-        // access while still being billed
-        if (stripeSubscriptionIdToCancel) {
-          await cancelStripeSubscription(stripeSubscriptionIdToCancel);
-        }
-        await cancelActiveSubscriptions(userId);
-      }
-
-      // F4 (CodeRabbit round 1): only sync quotas (which clears per-user
-      // overrides) when the entitlement is actually changing. This used to
-      // run unconditionally - "also covers re-assigning the same plan,
-      // where the plan_id trigger does not fire" was true but backwards:
-      // reassigning the SAME plan is exactly the case where nothing should
-      // be cleared. A real change still needs this call because the SQL
-      // trigger only fires off user_subscriptions writes, not user_roles.
-      if (shouldSyncQuotasForPlanChange(currentPlanSlug, plan)) {
-        const { error: quotaError } = await supabase.rpc("set_user_quotas_for_plan", {
-          p_user_id: userId,
-          p_plan_slug: plan,
-        });
-        if (quotaError) throw quotaError;
-      }
+      await executeAdminRoleChangeWithCancel({
+        client: supabase as unknown as AdminRolePlanRpcClient,
+        userId,
+        newRole,
+        planSlug: newRole === "subscriber" ? plan : null,
+        syncQuotas: shouldSyncQuotasForPlanChange(currentPlanSlug, plan),
+        stripeSubscriptionIdToCancel,
+        cancelStripeSubscription,
+        readSubscriptions: async (targetUserId) => {
+          const { data, error: existingError } = await supabase
+            .from("user_subscriptions")
+            .select("id, status, stripe_subscription_id, updated_at")
+            .eq("user_id", targetUserId)
+            .order("created_at", { ascending: false });
+          if (existingError) throw existingError;
+          return data || [];
+        },
+      });
     },
     onSuccess: async () => {
       await queryClient.refetchQueries({ queryKey: ["admin-users"] });

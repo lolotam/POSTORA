@@ -361,6 +361,18 @@ jobs:
           deno check --node-modules-dir=none supabase/functions/_shared/svixSignature.ts supabase/functions/resend-webhook/refusalLog.ts
           deno test --node-modules-dir=none supabase/functions/_shared/svixSignature.test.ts supabase/functions/resend-webhook/refusalLog.test.ts
 
+      - name: Typecheck and test the Stripe webhook
+        run: |
+          set -euo pipefail
+          fn="supabase/functions"
+          deno check --node-modules-dir=none "${fn}/stripe-webhook/index.ts" "${fn}/sync-user-quotas/index.ts" "${fn}/backfill-subscription/index.ts"
+          deno test --node-modules-dir=none \
+            "${fn}/stripe-webhook/verifyEvent.test.ts" "${fn}/stripe-webhook/metadata.test.ts" \
+            "${fn}/stripe-webhook/subscriptionSync.test.ts" "${fn}/stripe-webhook/eventLedger.test.ts" \
+            "${fn}/stripe-webhook/handlers.test.ts" "${fn}/stripe-webhook/requestHandler.test.ts" \
+            "${fn}/stripe-webhook/subscriptionStatus.test.ts" "${fn}/stripe-webhook/overrideClearing.test.ts" \
+            "${fn}/sync-user-quotas/syncUserQuotas.test.ts"
+
       - name: Typecheck and test the unpaired WhatsApp QR cleanup
         run: |
           set -euo pipefail

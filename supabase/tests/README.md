@@ -57,6 +57,7 @@ below). So the harness does not replay history. It:
 | `meta_owned_analytics_inventory.sql` | claimed-state reader, page request reservation, replay/conflict, foreign Page IDs, stale position and truthful 500-ID/100-page truncation; rolls back |
 | `meta_owned_analytics_retention.sql` | private role boundaries, independent normalized retention scope, actual physical deletion/dry-run counts, no-op revisions and durable cross-platform claim turns; rolls back |
 | `meta_owned_analytics_cron.sql` | six exact inactive schedules, reapplication, active-to-inactive reconciliation, all three missing prerequisites and runtime secret rotation through a request recorder with no network; rolls back |
+| `stripe_webhook_562.sql` | Stripe webhook schema contract (#562): `user_subscriptions` unique constraints and FK, guarded `user_roles` updates, `claim_stripe_webhook_event` state machine and stale takeover, `stripe_webhook_events` status CHECK, `subscription_plan_prices` seed/lookup, least-privilege grants, and idempotent migration re-application; rolls back |
 
 The harness's `SUITES` array is the complete executable inventory; the table
 above highlights selected suites, not the entire list. No existing suite may

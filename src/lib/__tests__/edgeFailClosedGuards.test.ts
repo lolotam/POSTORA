@@ -5,6 +5,8 @@ import { expect, it } from "vitest";
 const sources = {
   verifyMfaReset: "supabase/functions/verify-mfa-reset/index.ts",
   stripeWebhook: "supabase/functions/stripe-webhook/index.ts",
+  stripeWebhookRequestHandler: "supabase/functions/stripe-webhook/requestHandler.ts",
+  stripeWebhookVerify: "supabase/functions/stripe-webhook/verifyEvent.ts",
   tiktokWebhook: "supabase/functions/tiktok-webhook/index.ts",
   tiktokWebhookHandler: "supabase/functions/tiktok-webhook/handler.ts",
   whatsappWebhook: "supabase/functions/whatsapp-webhook/index.ts",
@@ -42,22 +44,44 @@ it("stripe-webhook requires its signing secret", () => {
   expect(readSource(sources.stripeWebhook)).toContain("STRIPE_WEBHOOK_SECRET");
 });
 
-it("stripe-webhook constructs events through Stripe verification", () => {
-  expect(readSource(sources.stripeWebhook)).toContain(
-    "stripe.webhooks.constructEvent",
+it("stripe-webhook constructs events through async Stripe verification", () => {
+  expect(readSource(sources.stripeWebhook)).toContain("verifyStripeEvent");
+  expect(readSource(sources.stripeWebhookVerify)).toContain(
+    "stripe.webhooks.constructEventAsync",
+  );
+  expect(readSource(sources.stripeWebhookVerify)).toContain(
+    "Stripe.createSubtleCryptoProvider()",
   );
 });
 
 it("stripe-webhook never parses the raw body as unsigned JSON", () => {
-  expect(readSource(sources.stripeWebhook)).not.toContain("JSON.parse(body)");
+  for (const pathKey of [
+    sources.stripeWebhook,
+    sources.stripeWebhookRequestHandler,
+    sources.stripeWebhookVerify,
+  ]) {
+    expect(readSource(pathKey)).not.toContain("JSON.parse(body)");
+  }
 });
 
 it("stripe-webhook never parses a request directly as unsigned JSON", () => {
-  expect(readSource(sources.stripeWebhook)).not.toMatch(/JSON\.parse\(await\s+req/);
+  for (const pathKey of [
+    sources.stripeWebhook,
+    sources.stripeWebhookRequestHandler,
+    sources.stripeWebhookVerify,
+  ]) {
+    expect(readSource(pathKey)).not.toMatch(/JSON\.parse\(await\s+req/);
+  }
 });
 
 it("stripe-webhook has no development signature bypass", () => {
-  expect(readSource(sources.stripeWebhook)).not.toContain("Development mode");
+  for (const pathKey of [
+    sources.stripeWebhook,
+    sources.stripeWebhookRequestHandler,
+    sources.stripeWebhookVerify,
+  ]) {
+    expect(readSource(pathKey)).not.toContain("Development mode");
+  }
 });
 
 it("tiktok-webhook reads the configured webhook secret", () => {
