@@ -80,6 +80,7 @@ async function handleCheckoutCompleted(
 ): Promise<HandleResult> {
   const session = asRecord(sessionObj);
   const subscriptionId = session ? extractStripeId(session.subscription) : null;
+  const sessionId = session ? emptyToNull(session.id) : null;
   if (!session || session.mode !== "subscription" || !subscriptionId) {
     return { outcome: "ignored", reason: "not_a_subscription_checkout" };
   }
@@ -91,6 +92,7 @@ async function handleCheckoutCompleted(
     return { outcome: "ignored", reason: "missing_metadata" };
   }
 
+  const snapshotAt = new Date().toISOString();
   const subscription = await deps.retrieveSubscription(subscriptionId);
   if (subscription.status === "incomplete") {
     if (attempts < MAX_INCOMPLETE_CHECKOUT_ATTEMPTS) {
@@ -109,7 +111,7 @@ async function handleCheckoutCompleted(
   const syncResult = await syncSubscriptionFromStripe(
     deps.store,
     subscription,
-    { userId, planId, couponId },
+    { userId, planId, couponId, snapshotAt },
     deps.log,
     deps.lookup,
   );
@@ -117,12 +119,23 @@ async function handleCheckoutCompleted(
     return { outcome: "ignored", reason: syncResult.reason, userId };
   }
 
-  if (syncResult.status === "active" || syncResult.status === "past_due") {
-    await applyReferralBestEffort(deps, syncResult.userId, emptyToNull(metadata?.referral_code));
-    const planName = emptyToNull(metadata?.plan_name) ?? "";
-    await runBestEffort(deps.log, "subscription_created email", () =>
-      deps.sendEmail("subscription_created", syncResult.userId, { plan_name: planName }),
+  const canRunCheckoutSideEffects =
+    syncResult.subscriptionId === subscription.id &&
+    (syncResult.status === "active" || syncResult.status === "past_due") &&
+    Boolean(sessionId);
+
+  if (canRunCheckoutSideEffects && sessionId) {
+    const claimedSideEffects = await deps.store.claimCheckoutSideEffects(
+      sessionId,
+      syncResult.userId,
     );
+    if (claimedSideEffects) {
+      await applyReferralBestEffort(deps, syncResult.userId, emptyToNull(metadata?.referral_code));
+      const planName = emptyToNull(metadata?.plan_name) ?? "";
+      await runBestEffort(deps.log, "subscription_created email", () =>
+        deps.sendEmail("subscription_created", syncResult.userId, { plan_name: planName }),
+      );
+    }
   }
   return { outcome: "processed", userId: syncResult.userId };
 }
@@ -137,11 +150,12 @@ async function handleSubscriptionLifecycle(
     return { outcome: "ignored", reason: "missing_subscription_id" };
   }
 
+  const snapshotAt = new Date().toISOString();
   const subscription = await deps.retrieveSubscription(subscriptionId);
   const syncResult = await syncSubscriptionFromStripe(
     deps.store,
     subscription,
-    {},
+    { snapshotAt },
     deps.log,
     deps.lookup,
   );
@@ -151,6 +165,7 @@ async function handleSubscriptionLifecycle(
 
   const prev = asRecord(event.data.previous_attributes);
   if (
+    syncResult.subscriptionId === subscription.id &&
     event.type === "customer.subscription.updated" &&
     prev?.cancel_at_period_end === false &&
     subscription.cancel_at_period_end === true
@@ -180,11 +195,12 @@ async function handleInvoiceEvent(
     return { outcome: "ignored", reason: "not_a_subscription_invoice" };
   }
 
+  const snapshotAt = new Date().toISOString();
   const subscription = await deps.retrieveSubscription(subscriptionId);
   const syncResult = await syncSubscriptionFromStripe(
     deps.store,
     subscription,
-    {},
+    { snapshotAt },
     deps.log,
     deps.lookup,
   );
@@ -192,7 +208,11 @@ async function handleInvoiceEvent(
     return { outcome: "ignored", reason: syncResult.reason };
   }
 
-  if (event.type === "invoice.payment_failed" && syncResult.status === "past_due") {
+  if (
+    event.type === "invoice.payment_failed" &&
+    syncResult.subscriptionId === subscription.id &&
+    syncResult.status === "past_due"
+  ) {
     await runBestEffort(deps.log, "payment_failed email", () =>
       deps.sendEmail("payment_failed", syncResult.userId, {}),
     );

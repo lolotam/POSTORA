@@ -40,7 +40,12 @@ function isMissingUserFkError(error: PostgrestErrorLike): boolean {
 }
 
 function isReconcileOutcome(value: unknown): value is ReconcileSubscriptionOutcome {
-  return value === "synced" || value === "user_missing" || value === "not_current_subscription";
+  return (
+    value === "synced" ||
+    value === "user_missing" ||
+    value === "not_current_subscription" ||
+    value === "stale_snapshot"
+  );
 }
 
 async function insertSubscriberRole(
@@ -86,7 +91,7 @@ export function createSupabaseSubscriptionStore(
     async findBySubscriptionId(id: string): Promise<SubscriptionRow | null> {
       const { data, error } = await supabase
         .from("user_subscriptions")
-        .select("user_id, plan_id, status, stripe_customer_id, stripe_subscription_id, cancel_at_period_end")
+        .select("user_id, plan_id, status, stripe_customer_id, stripe_subscription_id, stripe_snapshot_at, cancel_at_period_end")
         .eq("stripe_subscription_id", id)
         .maybeSingle();
 
@@ -97,7 +102,7 @@ export function createSupabaseSubscriptionStore(
     async findByUserId(userId: string): Promise<SubscriptionRow | null> {
       const { data, error } = await supabase
         .from("user_subscriptions")
-        .select("user_id, plan_id, status, stripe_customer_id, stripe_subscription_id, cancel_at_period_end")
+        .select("user_id, plan_id, status, stripe_customer_id, stripe_subscription_id, stripe_snapshot_at, cancel_at_period_end")
         .eq("user_id", userId)
         .maybeSingle();
 
@@ -106,7 +111,12 @@ export function createSupabaseSubscriptionStore(
     },
 
     async reconcileSubscription(input: ReconcileSubscriptionInput): Promise<ReconcileSubscriptionOutcome> {
-      const { row, clearCoupon = false, allowRelink = false } = input;
+      const {
+        row,
+        clearCoupon = false,
+        expectedCurrentSubscriptionId = null,
+        snapshotAt = new Date().toISOString(),
+      } = input;
       const { data, error } = await supabase.rpc("reconcile_stripe_subscription", {
         p_user_id: row.user_id,
         p_plan_id: row.plan_id,
@@ -118,7 +128,8 @@ export function createSupabaseSubscriptionStore(
         p_cancel_at_period_end: row.cancel_at_period_end,
         p_coupon_id: row.coupon_id ?? null,
         p_clear_coupon: clearCoupon,
-        p_allow_relink: allowRelink,
+        p_expected_current_subscription_id: expectedCurrentSubscriptionId,
+        p_snapshot_at: snapshotAt,
       });
 
       if (error) throw storeError("reconcileSubscription", error);
@@ -126,6 +137,16 @@ export function createSupabaseSubscriptionStore(
         throw new Error("reconcileSubscription failed: invalid RPC result");
       }
       return data;
+    },
+
+    async claimCheckoutSideEffects(checkoutSessionId: string, userId: string): Promise<boolean> {
+      const { data, error } = await supabase.rpc("claim_stripe_checkout_side_effects", {
+        p_checkout_session_id: checkoutSessionId,
+        p_user_id: userId,
+      });
+
+      if (error) throw storeError("claimCheckoutSideEffects", error);
+      return Boolean(data);
     },
 
     async upsertForUser(row: SubscriptionWrite): Promise<"written" | "user_missing"> {

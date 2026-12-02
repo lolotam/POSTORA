@@ -32,6 +32,7 @@ export class FakeSubscriptionStore implements SubscriptionStore {
   overridesByUser = new Map<string, FakeQuotaOverrides>();
   referrersByCode = new Map<string, string>();
   referrals: FakeReferralRecord[] = [];
+  claimedCheckoutSessions = new Map<string, string>();
   missingUsers = new Set<string>();
   calls: StoreMethodName[] = [];
 
@@ -66,7 +67,12 @@ export class FakeSubscriptionStore implements SubscriptionStore {
   // deno-lint-ignore require-await
   async reconcileSubscription(input: ReconcileSubscriptionInput): Promise<ReconcileSubscriptionOutcome> {
     this.checkFailure("reconcileSubscription");
-    const { row, clearCoupon = false, allowRelink = false } = input;
+    const {
+      row,
+      clearCoupon = false,
+      expectedCurrentSubscriptionId = null,
+      snapshotAt = new Date().toISOString(),
+    } = input;
 
     if (this.missingUsers.has(row.user_id)) {
       return "user_missing";
@@ -85,9 +91,19 @@ export class FakeSubscriptionStore implements SubscriptionStore {
       existing.stripe_subscription_id !== null &&
       existing.stripe_subscription_id !== row.stripe_subscription_id &&
       (existing.status === "active" || existing.status === "past_due") &&
-      !allowRelink
+      (!expectedCurrentSubscriptionId ||
+        existing.stripe_subscription_id !== expectedCurrentSubscriptionId)
     ) {
       return "not_current_subscription";
+    }
+
+    const effectiveSnapshotIso = snapshotAt ?? new Date().toISOString();
+    if (existing?.stripe_snapshot_at) {
+      const existingMs = Date.parse(existing.stripe_snapshot_at);
+      const nextMs = Date.parse(effectiveSnapshotIso);
+      if (Number.isFinite(existingMs) && Number.isFinite(nextMs) && nextMs < existingMs) {
+        return "stale_snapshot";
+      }
     }
 
     const wasEntitling = Boolean(
@@ -115,6 +131,7 @@ export class FakeSubscriptionStore implements SubscriptionStore {
       status: row.status,
       stripe_customer_id: row.stripe_customer_id,
       stripe_subscription_id: row.stripe_subscription_id,
+      stripe_snapshot_at: effectiveSnapshotIso,
       cancel_at_period_end: row.cancel_at_period_end,
     });
 
@@ -138,6 +155,16 @@ export class FakeSubscriptionStore implements SubscriptionStore {
     }
 
     return "synced";
+  }
+
+  // deno-lint-ignore require-await
+  async claimCheckoutSideEffects(checkoutSessionId: string, userId: string): Promise<boolean> {
+    this.checkFailure("claimCheckoutSideEffects");
+    if (this.claimedCheckoutSessions.has(checkoutSessionId)) {
+      return false;
+    }
+    this.claimedCheckoutSessions.set(checkoutSessionId, userId);
+    return true;
   }
 
   // deno-lint-ignore require-await

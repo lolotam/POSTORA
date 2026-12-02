@@ -135,7 +135,7 @@ BEGIN
   -- Missing user returns 'user_missing'.
   v_res := public.reconcile_stripe_subscription(
     '99999999-9999-4999-8999-999999999999',
-    v_pro_id, 'active', 'cus_m', 'sub_m', now(), now() + interval '30 days', false, NULL, true, false
+    v_pro_id, 'active', 'cus_m', 'sub_m', now(), now() + interval '30 days', false, NULL, true, NULL, now()
   );
   ASSERT v_res = 'user_missing', format('expected user_missing, got %s', v_res);
 
@@ -144,7 +144,7 @@ BEGIN
     PERFORM public.reconcile_stripe_subscription(
       'b4444444-4444-4444-8444-444444444444',
       '99999999-9999-4999-8999-999999999998',
-      'active', 'cus_4', 'sub_4', now(), now() + interval '30 days', false, NULL, true, false
+      'active', 'cus_4', 'sub_4', now(), now() + interval '30 days', false, NULL, true, NULL, now()
     );
     RAISE EXCEPTION 'expected 23503 for non-existent plan_id';
   EXCEPTION WHEN foreign_key_violation THEN
@@ -159,7 +159,8 @@ BEGIN
 
   v_res := public.reconcile_stripe_subscription(
     'b4444444-4444-4444-8444-444444444444',
-    v_pro_id, 'active', 'cus_4', 'sub_4', now(), now() + interval '30 days', false, NULL, true, false
+    v_pro_id, 'active', 'cus_4', 'sub_4', now(), now() + interval '30 days', false, NULL, true, NULL,
+    '2026-12-02T10:00:00Z'::timestamptz
   );
   ASSERT v_res = 'synced', format('u4 initial sync expected synced, got %s', v_res);
 
@@ -173,29 +174,62 @@ BEGIN
   SELECT max_profiles INTO v_max_profiles FROM public.user_quotas WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
   ASSERT v_max_profiles IS NULL, 'initial sync must clear quota overrides';
 
-  -- Replay on u4 preserves a deliberate admin override.
+  -- Replay on u4 with equal/newer snapshot preserves a deliberate admin override.
   UPDATE public.user_quotas SET max_profiles = 99 WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
   v_res := public.reconcile_stripe_subscription(
     'b4444444-4444-4444-8444-444444444444',
-    v_pro_id, 'active', 'cus_4', 'sub_4', now(), now() + interval '30 days', false, NULL, false, false
+    v_pro_id, 'active', 'cus_4', 'sub_4', now(), now() + interval '30 days', false, NULL, false, NULL,
+    '2026-12-02T10:05:00Z'::timestamptz
   );
   ASSERT v_res = 'synced';
   SELECT max_profiles INTO v_max_profiles FROM public.user_quotas WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
   ASSERT v_max_profiles = 99, 'same-plan active replay must preserve deliberate override';
 
-  -- Different active subscription without allow_relink is refused at commit time.
+  -- Older snapshot for u4 is refused ('stale_snapshot') leaving status, plan, and override untouched.
   v_res := public.reconcile_stripe_subscription(
     'b4444444-4444-4444-8444-444444444444',
-    v_biz_id, 'active', 'cus_4', 'sub_4_other', now(), now() + interval '30 days', false, NULL, true, false
+    v_biz_id, 'past_due', 'cus_4', 'sub_4', now() - interval '10 days', now(), false, NULL, true, NULL,
+    '2026-12-02T10:02:00Z'::timestamptz
+  );
+  ASSERT v_res = 'stale_snapshot', format('expected stale_snapshot, got %s', v_res);
+  SELECT status INTO v_sub_status FROM public.user_subscriptions WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
+  ASSERT v_sub_status = 'active', format('stale snapshot must not change status, got %s', v_sub_status);
+  SELECT max_profiles INTO v_max_profiles FROM public.user_quotas WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
+  ASSERT v_max_profiles = 99, 'stale snapshot must preserve deliberate override';
+
+  -- Different active subscription without matching expected_current_subscription_id is refused.
+  v_res := public.reconcile_stripe_subscription(
+    'b4444444-4444-4444-8444-444444444444',
+    v_biz_id, 'active', 'cus_4', 'sub_4_other', now(), now() + interval '30 days', false, NULL, true, NULL,
+    '2026-12-02T10:06:00Z'::timestamptz
   );
   ASSERT v_res = 'not_current_subscription', format('expected not_current_subscription, got %s', v_res);
+
+  v_res := public.reconcile_stripe_subscription(
+    'b4444444-4444-4444-8444-444444444444',
+    v_biz_id, 'active', 'cus_4', 'sub_4_other', now(), now() + interval '30 days', false, NULL, true, 'sub_wrong',
+    '2026-12-02T10:06:00Z'::timestamptz
+  );
+  ASSERT v_res = 'not_current_subscription', format('mismatched expected sub id must refuse, got %s', v_res);
   SELECT stripe_subscription_id INTO v_sub_id FROM public.user_subscriptions WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
   ASSERT v_sub_id = 'sub_4', 'refused relink must keep sub_4';
 
-  -- Same-plan cancellation clears override and demotes subscriber -> user in one transaction.
+  -- Matching expected_current_subscription_id permits relink cleanly.
   v_res := public.reconcile_stripe_subscription(
     'b4444444-4444-4444-8444-444444444444',
-    v_pro_id, 'cancelled', 'cus_4', 'sub_4', now(), now() + interval '30 days', true, NULL, false, false
+    v_biz_id, 'active', 'cus_4', 'sub_4_other', now(), now() + interval '30 days', false, NULL, true, 'sub_4',
+    '2026-12-02T10:07:00Z'::timestamptz
+  );
+  ASSERT v_res = 'synced', format('matching expected sub id should sync, got %s', v_res);
+  SELECT stripe_subscription_id INTO v_sub_id FROM public.user_subscriptions WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
+  ASSERT v_sub_id = 'sub_4_other';
+
+  -- Same-plan cancellation clears override and demotes subscriber -> user in one transaction.
+  UPDATE public.user_quotas SET max_profiles = 55 WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
+  v_res := public.reconcile_stripe_subscription(
+    'b4444444-4444-4444-8444-444444444444',
+    v_biz_id, 'cancelled', 'cus_4', 'sub_4_other', now(), now() + interval '30 days', true, NULL, false, NULL,
+    '2026-12-02T10:08:00Z'::timestamptz
   );
   ASSERT v_res = 'synced';
   SELECT max_profiles INTO v_max_profiles FROM public.user_quotas WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
@@ -208,13 +242,13 @@ BEGIN
   -- Admin (u2) holding a grant (NULL stripe_subscription_id) stays admin on promote & ignored cancel.
   v_res := public.reconcile_stripe_subscription(
     'b2222222-2222-4222-8222-222222222222',
-    v_pro_id, 'cancelled', 'cus_2', 'sub_2_old', now(), now(), false, NULL, false, false
+    v_pro_id, 'cancelled', 'cus_2', 'sub_2_old', now(), now(), false, NULL, false, NULL, now()
   );
   ASSERT v_res = 'not_current_subscription', 'cancel must not overwrite admin grant';
 
   v_res := public.reconcile_stripe_subscription(
     'b2222222-2222-4222-8222-222222222222',
-    v_pro_id, 'active', 'cus_2', 'sub_2_paid', now(), now() + interval '30 days', false, NULL, true, false
+    v_pro_id, 'active', 'cus_2', 'sub_2_paid', now(), now() + interval '30 days', false, NULL, true, NULL, now()
   );
   ASSERT v_res = 'synced';
   SELECT count(*) FILTER (WHERE role = 'admin'::public.app_role)
@@ -224,7 +258,7 @@ BEGIN
 
   v_res := public.reconcile_stripe_subscription(
     'b2222222-2222-4222-8222-222222222222',
-    v_pro_id, 'cancelled', 'cus_2', 'sub_2_paid', now(), now(), false, NULL, false, false
+    v_pro_id, 'cancelled', 'cus_2', 'sub_2_paid', now(), now(), false, NULL, false, NULL, now() + interval '1 second'
   );
   ASSERT v_res = 'synced';
   SELECT count(*) FILTER (WHERE role = 'admin'::public.app_role)
@@ -235,7 +269,7 @@ BEGIN
   -- Dual-role user (u5 holds both 'user' and 'subscriber'): promote & demote without 23505.
   v_res := public.reconcile_stripe_subscription(
     'b5555555-5555-4555-8555-555555555555',
-    v_pro_id, 'active', 'cus_5', 'sub_5', now(), now() + interval '30 days', false, NULL, true, false
+    v_pro_id, 'active', 'cus_5', 'sub_5', now(), now() + interval '30 days', false, NULL, true, NULL, now()
   );
   ASSERT v_res = 'synced';
   SELECT count(*), count(*) FILTER (WHERE role = 'subscriber'::public.app_role)
@@ -250,7 +284,7 @@ BEGIN
 
   v_res := public.reconcile_stripe_subscription(
     'b5555555-5555-4555-8555-555555555555',
-    v_pro_id, 'cancelled', 'cus_5', 'sub_5', now(), now(), false, NULL, false, false
+    v_pro_id, 'cancelled', 'cus_5', 'sub_5', now(), now(), false, NULL, false, NULL, now() + interval '1 second'
   );
   ASSERT v_res = 'synced';
   SELECT count(*), count(*) FILTER (WHERE role = 'user'::public.app_role)
@@ -343,22 +377,34 @@ BEGIN
   END;
 END $ledger_contract$;
 
--- 4. Atomic referral recording.
+-- 4. Atomic, idempotent referral & checkout side-effect deduplication.
 DO $referral_contract$
 DECLARE
   v_referred_by uuid;
   v_ref_count integer;
+  v_claimed boolean;
 BEGIN
   PERFORM public.record_stripe_referral(
     'b1111111-1111-4111-8111-111111111111',
     'b3333333-3333-4333-8333-333333333333',
     'REF562TEST'
   );
+  -- Second call (e.g., concurrent async checkout event) is idempotent and preserves attribution.
+  PERFORM public.record_stripe_referral(
+    'b4444444-4444-4444-8444-444444444444',
+    'b3333333-3333-4333-8333-333333333333',
+    'REF562SECOND'
+  );
   SELECT referred_by INTO v_referred_by
     FROM public.profiles WHERE id = 'b3333333-3333-4333-8333-333333333333';
   SELECT count(*) INTO v_ref_count
-    FROM public.referrals WHERE referral_code = 'REF562TEST';
+    FROM public.referrals WHERE referred_user_id = 'b3333333-3333-4333-8333-333333333333';
   ASSERT v_referred_by = 'b1111111-1111-4111-8111-111111111111' AND v_ref_count = 1;
+
+  v_claimed := public.claim_stripe_checkout_side_effects('cs_sql_562_1', 'b3333333-3333-4333-8333-333333333333');
+  ASSERT v_claimed = true, 'first side-effect claim must return true';
+  v_claimed := public.claim_stripe_checkout_side_effects('cs_sql_562_1', 'b3333333-3333-4333-8333-333333333333');
+  ASSERT v_claimed = false, 'duplicate checkout side-effect claim must return false';
 END $referral_contract$;
 
 -- 5. Price lookup.
@@ -419,7 +465,7 @@ BEGIN
     BEGIN
       PERFORM public.reconcile_stripe_subscription(
         'b1111111-1111-4111-8111-111111111111',
-        v_pro_id, 'active', 'cus_x', 'sub_x', now(), now(), false, NULL, true, false
+        v_pro_id, 'active', 'cus_x', 'sub_x', now(), now(), false, NULL, true, NULL, now()
       );
       RAISE EXCEPTION '% must not execute reconcile_stripe_subscription', v_role;
     EXCEPTION WHEN insufficient_privilege THEN
@@ -433,6 +479,20 @@ BEGIN
         'DENIED562'
       );
       RAISE EXCEPTION '% must not execute record_stripe_referral', v_role;
+    EXCEPTION WHEN insufficient_privilege THEN
+      NULL;
+    END;
+
+    BEGIN
+      PERFORM public.claim_stripe_checkout_side_effects('cs_denied_' || v_role, 'b1111111-1111-4111-8111-111111111111');
+      RAISE EXCEPTION '% must not execute claim_stripe_checkout_side_effects', v_role;
+    EXCEPTION WHEN insufficient_privilege THEN
+      NULL;
+    END;
+
+    BEGIN
+      SELECT count(*) INTO v_dummy FROM public.stripe_checkout_side_effects;
+      RAISE EXCEPTION '% must not select from stripe_checkout_side_effects', v_role;
     EXCEPTION WHEN insufficient_privilege THEN
       NULL;
     END;

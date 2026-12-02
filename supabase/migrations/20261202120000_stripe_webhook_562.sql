@@ -29,10 +29,13 @@ BEGIN
   END IF;
 END $$;
 
--- 3. A Stripe subscription belongs to at most one row.
+-- 3. A Stripe subscription belongs to at most one row, and snapshots carry a monotonic timestamp.
 CREATE UNIQUE INDEX IF NOT EXISTS user_subscriptions_stripe_subscription_id_key
   ON public.user_subscriptions (stripe_subscription_id)
   WHERE stripe_subscription_id IS NOT NULL;
+
+ALTER TABLE public.user_subscriptions
+  ADD COLUMN IF NOT EXISTS stripe_snapshot_at timestamptz;
 
 -- 4. The event ledger (created by supabase/manual-sql/20260627180000_stripe_webhook_events.sql).
 ALTER TABLE public.stripe_webhook_events
@@ -110,7 +113,8 @@ GRANT EXECUTE ON FUNCTION public.claim_stripe_webhook_event(text, text, integer)
 -- 6. Atomic subscription + role + quota-override reconciliation in one transaction.
 --    Serializes per user_id via advisory xact lock, checks auth.users existence before upsert
 --    (so plan/coupon FK 23503 errors still raise), enforces the current-subscription guard
---    under lock, handles dual (user + subscriber) rows without 23505, and never demotes admins.
+--    and monotonic snapshot timestamp under lock, handles dual (user + subscriber) rows
+--    without 23505, and never demotes admins.
 CREATE OR REPLACE FUNCTION public.reconcile_stripe_subscription(
   p_user_id uuid,
   p_plan_id uuid,
@@ -122,7 +126,8 @@ CREATE OR REPLACE FUNCTION public.reconcile_stripe_subscription(
   p_cancel_at_period_end boolean,
   p_coupon_id uuid DEFAULT NULL,
   p_clear_coupon boolean DEFAULT false,
-  p_allow_relink boolean DEFAULT false
+  p_expected_current_subscription_id text DEFAULT NULL,
+  p_snapshot_at timestamptz DEFAULT pg_catalog.now()
 )
 RETURNS text
 LANGUAGE plpgsql
@@ -137,6 +142,7 @@ DECLARE
   v_plan_changed_or_created boolean;
   v_lost_entitlement boolean;
   v_effective_coupon_id uuid;
+  v_snapshot_at timestamptz := COALESCE(p_snapshot_at, pg_catalog.now());
 BEGIN
   IF p_status NOT IN ('active', 'past_due', 'cancelled', 'expired') THEN
     RAISE EXCEPTION 'Invalid subscription status: %', p_status USING ERRCODE = '22023';
@@ -164,8 +170,17 @@ BEGIN
     AND v_existing.stripe_subscription_id IS NOT NULL
     AND v_existing.stripe_subscription_id <> p_stripe_subscription_id
     AND v_existing.status IN ('active', 'past_due')
-    AND NOT p_allow_relink THEN
+    AND (
+      p_expected_current_subscription_id IS NULL
+      OR v_existing.stripe_subscription_id IS DISTINCT FROM p_expected_current_subscription_id
+    ) THEN
     RETURN 'not_current_subscription';
+  END IF;
+
+  IF v_has_existing
+    AND v_existing.stripe_snapshot_at IS NOT NULL
+    AND v_snapshot_at < v_existing.stripe_snapshot_at THEN
+    RETURN 'stale_snapshot';
   END IF;
 
   v_was_entitling := v_has_existing AND v_existing.status IN ('active', 'past_due');
@@ -187,7 +202,8 @@ BEGIN
     current_period_start,
     current_period_end,
     cancel_at_period_end,
-    coupon_id
+    coupon_id,
+    stripe_snapshot_at
   )
   VALUES (
     p_user_id,
@@ -198,7 +214,8 @@ BEGIN
     p_current_period_start,
     p_current_period_end,
     COALESCE(p_cancel_at_period_end, false),
-    v_effective_coupon_id
+    v_effective_coupon_id,
+    v_snapshot_at
   )
   ON CONFLICT (user_id) DO UPDATE
     SET plan_id = EXCLUDED.plan_id,
@@ -209,6 +226,7 @@ BEGIN
         current_period_end = EXCLUDED.current_period_end,
         cancel_at_period_end = EXCLUDED.cancel_at_period_end,
         coupon_id = EXCLUDED.coupon_id,
+        stripe_snapshot_at = EXCLUDED.stripe_snapshot_at,
         updated_at = pg_catalog.now();
 
   IF v_entitling THEN
@@ -274,13 +292,13 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION public.reconcile_stripe_subscription(
-  uuid, uuid, text, text, text, timestamptz, timestamptz, boolean, uuid, boolean, boolean
+  uuid, uuid, text, text, text, timestamptz, timestamptz, boolean, uuid, boolean, text, timestamptz
 ) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.reconcile_stripe_subscription(
-  uuid, uuid, text, text, text, timestamptz, timestamptz, boolean, uuid, boolean, boolean
+  uuid, uuid, text, text, text, timestamptz, timestamptz, boolean, uuid, boolean, text, timestamptz
 ) TO service_role;
 
--- 7. Atomic referral reward + profile attribution.
+-- 7. Atomic, idempotent referral reward + profile attribution.
 CREATE OR REPLACE FUNCTION public.record_stripe_referral(
   p_referrer_id uuid,
   p_referred_user_id uuid,
@@ -292,6 +310,16 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 BEGIN
+  IF p_referrer_id IS NULL OR p_referred_user_id IS NULL OR p_referrer_id = p_referred_user_id THEN
+    RETURN;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.referrals WHERE referred_user_id = p_referred_user_id
+  ) THEN
+    RETURN;
+  END IF;
+
   INSERT INTO public.referrals (
     referrer_id,
     referred_user_id,
@@ -307,16 +335,55 @@ BEGIN
     'completed',
     10.00,
     pg_catalog.now()
-  );
+  )
+  ON CONFLICT (referral_code) DO NOTHING;
 
   UPDATE public.profiles
      SET referred_by = p_referrer_id
-   WHERE id = p_referred_user_id;
+   WHERE id = p_referred_user_id
+     AND referred_by IS NULL;
 END;
 $$;
 
 REVOKE ALL ON FUNCTION public.record_stripe_referral(uuid, uuid, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.record_stripe_referral(uuid, uuid, text) TO service_role;
+
+-- 7b. Per-checkout-session deduplication for welcome emails and referral side effects
+--     across checkout.session.completed and checkout.session.async_payment_succeeded.
+CREATE TABLE IF NOT EXISTS public.stripe_checkout_side_effects (
+  checkout_session_id text PRIMARY KEY,
+  user_id             uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  created_at          timestamptz NOT NULL DEFAULT pg_catalog.now()
+);
+
+ALTER TABLE public.stripe_checkout_side_effects ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.stripe_checkout_side_effects FROM PUBLIC, anon, authenticated;
+GRANT ALL ON TABLE public.stripe_checkout_side_effects TO service_role;
+
+CREATE OR REPLACE FUNCTION public.claim_stripe_checkout_side_effects(
+  p_checkout_session_id text,
+  p_user_id uuid
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF p_checkout_session_id IS NULL OR p_checkout_session_id = '' OR p_user_id IS NULL THEN
+    RAISE EXCEPTION 'p_checkout_session_id and p_user_id are required' USING ERRCODE = '22023';
+  END IF;
+
+  INSERT INTO public.stripe_checkout_side_effects (checkout_session_id, user_id)
+  VALUES (p_checkout_session_id, p_user_id)
+  ON CONFLICT (checkout_session_id) DO NOTHING;
+
+  RETURN FOUND;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.claim_stripe_checkout_side_effects(text, uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_stripe_checkout_side_effects(text, uuid) TO service_role;
 
 -- 8. Stripe price -> plan. subscription_plans stores no price id.
 CREATE TABLE IF NOT EXISTS public.subscription_plan_prices (

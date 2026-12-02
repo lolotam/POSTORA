@@ -1,12 +1,24 @@
 import { describe, expect, it } from "vitest";
-import { buildAdminSubscriptionPlanMutation } from "../adminSubscriptionPlanMutation";
+import {
+  buildAdminSubscriptionPlanMutation,
+  executeAdminSubscriptionPlanMutation,
+  type AdminPlanUpdateFilterChain,
+  type AdminPlanWriteTable,
+} from "../adminSubscriptionPlanMutation";
 
 const NOW = new Date("2026-12-02T10:00:00.000Z");
 
 describe("buildAdminSubscriptionPlanMutation", () => {
-  it("reactivates a cancelled row via UPDATE in place instead of inserting a duplicate user_id row", () => {
+  it("reactivates a cancelled row via conditional UPDATE in place instead of inserting", () => {
     const result = buildAdminSubscriptionPlanMutation(
-      [{ id: "sub-cancelled-1", status: "cancelled" }],
+      [
+        {
+          id: "sub-cancelled-1",
+          status: "cancelled",
+          stripe_subscription_id: "sub_old",
+          updated_at: "2026-11-01T00:00:00.000Z",
+        },
+      ],
       "user-1",
       "plan-pro",
       NOW,
@@ -15,6 +27,9 @@ describe("buildAdminSubscriptionPlanMutation", () => {
     expect(result).toEqual({
       action: "update",
       id: "sub-cancelled-1",
+      expectedStatus: "cancelled",
+      expectedStripeSubscriptionId: "sub_old",
+      expectedUpdatedAt: "2026-11-01T00:00:00.000Z",
       values: {
         plan_id: "plan-pro",
         status: "active",
@@ -29,9 +44,16 @@ describe("buildAdminSubscriptionPlanMutation", () => {
     });
   });
 
-  it("reactivates an expired row via UPDATE in place", () => {
+  it("reactivates an expired row via conditional UPDATE in place", () => {
     const result = buildAdminSubscriptionPlanMutation(
-      [{ id: "sub-expired-1", status: "expired" }],
+      [
+        {
+          id: "sub-expired-1",
+          status: "expired",
+          stripe_subscription_id: null,
+          updated_at: null,
+        },
+      ],
       "user-1",
       "plan-biz",
       NOW,
@@ -40,6 +62,9 @@ describe("buildAdminSubscriptionPlanMutation", () => {
     expect(result.action).toBe("update");
     if (result.action === "update") {
       expect(result.id).toBe("sub-expired-1");
+      expect(result.expectedStatus).toBe("expired");
+      expect(result.expectedStripeSubscriptionId).toBeNull();
+      expect(result.expectedUpdatedAt).toBeNull();
       expect(result.values.status).toBe("active");
       expect(result.values.stripe_subscription_id).toBeNull();
     }
@@ -47,7 +72,14 @@ describe("buildAdminSubscriptionPlanMutation", () => {
 
   it("updates an existing active or past_due row in place without overwriting status", () => {
     const result = buildAdminSubscriptionPlanMutation(
-      [{ id: "sub-past-due-1", status: "past_due" }],
+      [
+        {
+          id: "sub-past-due-1",
+          status: "past_due",
+          stripe_subscription_id: "sub_live_1",
+          updated_at: "2026-12-01T00:00:00.000Z",
+        },
+      ],
       "user-1",
       "plan-pro",
       NOW,
@@ -56,6 +88,9 @@ describe("buildAdminSubscriptionPlanMutation", () => {
     expect(result).toEqual({
       action: "update",
       id: "sub-past-due-1",
+      expectedStatus: "past_due",
+      expectedStripeSubscriptionId: "sub_live_1",
+      expectedUpdatedAt: "2026-12-01T00:00:00.000Z",
       values: {
         plan_id: "plan-pro",
         cancel_at_period_end: false,
@@ -80,5 +115,52 @@ describe("buildAdminSubscriptionPlanMutation", () => {
       },
       duplicateIdsToCancel: [],
     });
+  });
+});
+
+describe("executeAdminSubscriptionPlanMutation", () => {
+  it("throws when compare-and-set filters match 0 rows after a concurrent Stripe write", async () => {
+    const filters: Array<[string, unknown]> = [];
+    const chain: AdminPlanUpdateFilterChain = {
+      eq(col, val) {
+        filters.push([col, val]);
+        return chain;
+      },
+      is(col, val) {
+        filters.push([col, val]);
+        return chain;
+      },
+      select() {
+        return Promise.resolve({ data: [], error: null });
+      },
+    };
+    const table: AdminPlanWriteTable = {
+      update: () => chain,
+      insert: () => Promise.resolve({ error: null }),
+    };
+
+    const mutation = buildAdminSubscriptionPlanMutation(
+      [
+        {
+          id: "sub-row-1",
+          status: "cancelled",
+          stripe_subscription_id: null,
+          updated_at: "2026-11-01T00:00:00.000Z",
+        },
+      ],
+      "user-1",
+      "plan-pro",
+      NOW,
+    );
+
+    await expect(executeAdminSubscriptionPlanMutation(table, mutation)).rejects.toThrow(
+      "changed concurrently",
+    );
+    expect(filters).toEqual([
+      ["id", "sub-row-1"],
+      ["status", "cancelled"],
+      ["stripe_subscription_id", null],
+      ["updated_at", "2026-11-01T00:00:00.000Z"],
+    ]);
   });
 });

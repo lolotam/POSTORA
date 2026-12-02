@@ -1,4 +1,5 @@
 import { asUuid, extractStripeId, firstPriceId, type StripeSubscriptionLike } from "./metadata.ts";
+import { pickBestEntitlingSubscription } from "./subscriptionSelection.ts";
 import {
   mapStripeSubscriptionStatus,
   resolveSubscriptionPeriod,
@@ -11,7 +12,8 @@ export interface SyncHints {
   planId?: string | null;
   couponId?: string | null;
   clearCoupon?: boolean;
-  allowRelink?: boolean;
+  expectedCurrentSubscriptionId?: string | null;
+  snapshotAt?: string | null;
 }
 
 export interface StripeSubscriptionLookup {
@@ -20,32 +22,20 @@ export interface StripeSubscriptionLookup {
 }
 
 export type SyncResult =
-  | { outcome: "synced"; userId: string; status: PermittedSubscriptionStatus; planId: string }
-  | { outcome: "ignored"; reason: "no_user" | "not_current_subscription" | "user_missing" };
+  | {
+      outcome: "synced";
+      userId: string;
+      status: PermittedSubscriptionStatus;
+      planId: string;
+      subscriptionId: string;
+    }
+  | {
+      outcome: "ignored";
+      reason: "no_user" | "not_current_subscription" | "user_missing" | "stale_snapshot";
+    };
 
 function isEntitlingStatus(status: PermittedSubscriptionStatus | string): boolean {
   return status === "active" || status === "past_due";
-}
-
-function pickReplacementEntitlingSubscription(
-  subs: readonly StripeSubscriptionLike[],
-  excludedSubId: string,
-): StripeSubscriptionLike | null {
-  const eligible = subs.filter(
-    (candidate) =>
-      candidate.id !== excludedSubId &&
-      isEntitlingStatus(mapStripeSubscriptionStatus(candidate.status)),
-  );
-  if (eligible.length === 0) return null;
-
-  eligible.sort((a, b) => {
-    const aActive = mapStripeSubscriptionStatus(a.status) === "active" ? 1 : 0;
-    const bActive = mapStripeSubscriptionStatus(b.status) === "active" ? 1 : 0;
-    if (bActive !== aActive) return bActive - aActive;
-    return (b.current_period_end ?? 0) - (a.current_period_end ?? 0);
-  });
-
-  return eligible[0];
 }
 
 export async function resolvePlanIdFromPriceOrMetadata(
@@ -138,12 +128,16 @@ export async function syncSubscriptionFromStripe(
     return { outcome: "ignored", reason: "not_current_subscription" };
   }
 
+  const snapshotAt = hints.snapshotAt ?? new Date().toISOString();
+
   // Before demoting a user whose linked subscription ended, check whether they
   // still hold another entitling Stripe subscription we should relink to instead.
   const customerId = extractStripeId(subscription.customer);
   if (!entitling && existing?.stripe_subscription_id === subscription.id && lookup && customerId) {
     const customerSubs = await lookup.listCustomerSubscriptions(customerId);
-    const replacement = pickReplacementEntitlingSubscription(customerSubs, subscription.id);
+    const replacement = pickBestEntitlingSubscription(customerSubs, {
+      excludedSubId: subscription.id,
+    });
     if (replacement) {
       log?.("Relinking user to remaining active Stripe subscription before demotion", {
         userId,
@@ -153,20 +147,29 @@ export async function syncSubscriptionFromStripe(
       return await syncSubscriptionFromStripe(
         store,
         replacement,
-        { userId, couponId: null, clearCoupon: true, allowRelink: true },
+        {
+          userId,
+          couponId: null,
+          clearCoupon: true,
+          expectedCurrentSubscriptionId: subscription.id,
+          snapshotAt,
+        },
         log,
       );
     }
   }
 
-  let allowRelink = Boolean(hints.allowRelink);
+  let expectedCurrentSubscriptionId = hints.expectedCurrentSubscriptionId ?? null;
   const isCompetingSub = Boolean(
     entitling &&
       existing?.stripe_subscription_id &&
       existing.stripe_subscription_id !== subscription.id,
   );
   if (isCompetingSub && existing?.stripe_subscription_id) {
-    if (isEntitlingStatus(existing.status) && !allowRelink) {
+    if (
+      isEntitlingStatus(existing.status) &&
+      expectedCurrentSubscriptionId !== existing.stripe_subscription_id
+    ) {
       const currentStripeSub = lookup
         ? await lookup.retrieveSubscription(existing.stripe_subscription_id)
         : null;
@@ -181,7 +184,7 @@ export async function syncSubscriptionFromStripe(
         });
         return { outcome: "ignored", reason: "not_current_subscription" };
       }
-      allowRelink = true;
+      expectedCurrentSubscriptionId = existing.stripe_subscription_id;
     }
 
     log?.("Warning: replacing existing Stripe subscription on user row (R11)", {
@@ -211,15 +214,13 @@ export async function syncSubscriptionFromStripe(
   const outcome = await store.reconcileSubscription({
     row,
     clearCoupon: hints.clearCoupon ?? hints.couponId === null,
-    allowRelink,
+    expectedCurrentSubscriptionId,
+    snapshotAt,
   });
 
-  if (outcome === "user_missing") {
-    return { outcome: "ignored", reason: "user_missing" };
-  }
-  if (outcome === "not_current_subscription") {
-    return { outcome: "ignored", reason: "not_current_subscription" };
+  if (outcome !== "synced") {
+    return { outcome: "ignored", reason: outcome };
   }
 
-  return { outcome: "synced", userId, status, planId };
+  return { outcome: "synced", userId, status, planId, subscriptionId: subscription.id };
 }

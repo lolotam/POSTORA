@@ -3,12 +3,17 @@ import { ENTITLED_SUBSCRIPTION_STATUSES } from "@/lib/subscriptionStatus";
 export interface AdminExistingSubscriptionRow {
   id: string;
   status: string;
+  stripe_subscription_id: string | null;
+  updated_at: string | null;
 }
 
 export type AdminSubscriptionPlanMutation =
   | {
       action: "update";
       id: string;
+      expectedStatus: string;
+      expectedStripeSubscriptionId: string | null;
+      expectedUpdatedAt: string | null;
       values: {
         plan_id: string;
         cancel_at_period_end: boolean;
@@ -37,7 +42,9 @@ export type AdminSubscriptionPlanMutation =
 /**
  * Decides the single user_subscriptions write needed to assign a plan to a user.
  * Because user_subscriptions enforces UNIQUE (user_id), a cancelled or expired row
- * must be reactivated via UPDATE in place instead of inserting a duplicate row.
+ * must be reactivated via UPDATE in place instead of inserting a duplicate row, and
+ * carries optimistic compare-and-set tokens so concurrent Stripe reconciles are never
+ * overwritten.
  */
 export function buildAdminSubscriptionPlanMutation(
   existingSubs: readonly AdminExistingSubscriptionRow[],
@@ -82,6 +89,9 @@ export function buildAdminSubscriptionPlanMutation(
     return {
       action: "update",
       id: currentSub.id,
+      expectedStatus: currentSub.status,
+      expectedStripeSubscriptionId: currentSub.stripe_subscription_id,
+      expectedUpdatedAt: currentSub.updated_at,
       values: {
         plan_id: planId,
         cancel_at_period_end: false,
@@ -94,6 +104,9 @@ export function buildAdminSubscriptionPlanMutation(
   return {
     action: "update",
     id: currentSub.id,
+    expectedStatus: currentSub.status,
+    expectedStripeSubscriptionId: currentSub.stripe_subscription_id,
+    expectedUpdatedAt: currentSub.updated_at,
     values: {
       plan_id: planId,
       status: "active",
@@ -106,4 +119,54 @@ export function buildAdminSubscriptionPlanMutation(
     },
     duplicateIdsToCancel,
   };
+}
+
+export interface AdminPlanUpdateFilterChain {
+  eq(column: string, value: string): AdminPlanUpdateFilterChain;
+  is(column: string, value: null): AdminPlanUpdateFilterChain;
+  select(columns: string): PromiseLike<{ data: Array<{ id: string }> | null; error: unknown }>;
+}
+
+export interface AdminPlanWriteTable {
+  update(values: Record<string, unknown>): AdminPlanUpdateFilterChain;
+  insert(values: Record<string, unknown>): PromiseLike<{ error: unknown }>;
+}
+
+function applyNullableFilter(
+  chain: AdminPlanUpdateFilterChain,
+  column: string,
+  value: string | null,
+): AdminPlanUpdateFilterChain {
+  return value === null ? chain.is(column, null) : chain.eq(column, value);
+}
+
+/**
+ * Executes an admin subscription plan mutation with compare-and-set guards on
+ * status, stripe_subscription_id, and updated_at so a concurrent Stripe reconcile
+ * cannot be overwritten by a stale admin read.
+ */
+export async function executeAdminSubscriptionPlanMutation(
+  table: AdminPlanWriteTable,
+  mutation: AdminSubscriptionPlanMutation,
+): Promise<void> {
+  if (mutation.action === "insert") {
+    const { error } = await table.insert(mutation.values);
+    if (error) throw error;
+    return;
+  }
+
+  let chain = table
+    .update(mutation.values)
+    .eq("id", mutation.id)
+    .eq("status", mutation.expectedStatus);
+  chain = applyNullableFilter(chain, "stripe_subscription_id", mutation.expectedStripeSubscriptionId);
+  chain = applyNullableFilter(chain, "updated_at", mutation.expectedUpdatedAt);
+
+  const { data: updatedRows, error } = await chain.select("id");
+  if (error) throw error;
+  if (!updatedRows || updatedRows.length === 0) {
+    throw new Error(
+      "Subscription row changed concurrently before update could apply; refresh and try again.",
+    );
+  }
 }

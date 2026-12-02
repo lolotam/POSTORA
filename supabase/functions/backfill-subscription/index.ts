@@ -2,7 +2,13 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
-import { firstPriceId, type StripeSubscriptionLike } from "../stripe-webhook/metadata.ts";
+import { extractStripeId, firstPriceId, type StripeSubscriptionLike } from "../stripe-webhook/metadata.ts";
+import {
+  listAllCustomerSubscriptions,
+  pickBestEntitlingSubscription,
+  resolveExclusiveStripeCustomerId,
+  type StripeClientLike,
+} from "../stripe-webhook/subscriptionSelection.ts";
 import {
   mapStripeSubscriptionStatus,
   resolveSubscriptionPeriod,
@@ -85,36 +91,35 @@ Deno.serve(async (req) => {
       timeout: 15_000,
     });
 
-    const customers = await stripe.customers.list({
-      email: email,
-      limit: 1,
-    });
+    const existingRow = await store.findByUserId(profile.id);
+    const snapshotAt = new Date().toISOString();
+    const stripeClient = stripe as unknown as StripeClientLike;
 
-    if (customers.data.length === 0) {
+    const customerId = await resolveExclusiveStripeCustomerId(
+      stripeClient,
+      email,
+      existingRow?.stripe_customer_id,
+      existingRow?.stripe_subscription_id,
+    );
+
+    if (!customerId) {
       throw new Error(`No Stripe customer found for email: ${email}`);
     }
 
-    const customerId = customers.data[0].id;
-    logStep("Stripe customer found", { customerId });
+    logStep("Stripe customer resolved", { customerId });
 
-    const subscriptions = await stripe.subscriptions.list({
-      customer: customerId,
-      status: "all",
-      limit: 100,
+    const allSubs = await listAllCustomerSubscriptions(stripeClient, customerId);
+    const subscription = pickBestEntitlingSubscription(allSubs, {
+      preferredSubId: existingRow?.stripe_subscription_id,
     });
-
-    const subscription =
-      subscriptions.data.find((sub: Stripe.Subscription) => mapStripeSubscriptionStatus(sub.status) === "active") ??
-      subscriptions.data.find((sub: Stripe.Subscription) => mapStripeSubscriptionStatus(sub.status) === "past_due");
 
     if (!subscription) {
       throw new Error(`No entitling Stripe subscription found for email: ${email}`);
     }
 
     const mappedStatus = mapStripeSubscriptionStatus(subscription.status) as "active" | "past_due";
-    const subLike = subscription as unknown as StripeSubscriptionLike;
-    const priceId = firstPriceId(subLike);
-    const resolvedPlanId = await resolvePlanIdFromPriceOrMetadata(store, subLike);
+    const priceId = firstPriceId(subscription);
+    const resolvedPlanId = await resolvePlanIdFromPriceOrMetadata(store, subscription);
 
     if (!resolvedPlanId) {
       throw new Error(`Unknown price ID: ${priceId}. Cannot determine plan.`);
@@ -132,21 +137,26 @@ Deno.serve(async (req) => {
 
     logStep("Plan found in database", { planId: plan.id, planName: plan.name, slug: plan.slug });
 
-    const { start: periodStart, end: periodEnd } = resolveSubscriptionPeriod(subLike);
+    const { start: periodStart, end: periodEnd } = resolveSubscriptionPeriod(subscription);
+    const expectedCurrentSubscriptionId =
+      existingRow?.stripe_subscription_id && existingRow.stripe_subscription_id !== subscription.id
+        ? existingRow.stripe_subscription_id
+        : null;
 
     const reconcileOutcome = await store.reconcileSubscription({
       row: {
         user_id: profile.id,
         plan_id: plan.id,
         status: mappedStatus,
-        stripe_customer_id: customerId,
+        stripe_customer_id: extractStripeId(subscription.customer) ?? customerId,
         stripe_subscription_id: subscription.id,
         current_period_start: periodStart,
         current_period_end: periodEnd,
         cancel_at_period_end: Boolean(subscription.cancel_at_period_end),
       },
       clearCoupon: false,
-      allowRelink: true,
+      expectedCurrentSubscriptionId,
+      snapshotAt,
     });
 
     if (reconcileOutcome !== "synced") {

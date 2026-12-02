@@ -211,6 +211,7 @@ Deno.test("6. checkout referral records valid referrer and skips self-referral",
   await handleStripeEvent(
     env.deps,
     makeEvent("checkout.session.completed", {
+      id: "cs_self",
       mode: "subscription",
       subscription: "sub_live_1",
       metadata: { user_id: USER_ID, plan_id: PRO_PLAN_ID, referral_code: "SELF" },
@@ -221,6 +222,7 @@ Deno.test("6. checkout referral records valid referrer and skips self-referral",
   await handleStripeEvent(
     env.deps,
     makeEvent("checkout.session.completed", {
+      id: "cs_other",
       mode: "subscription",
       subscription: "sub_live_1",
       metadata: { user_id: USER_ID, plan_id: PRO_PLAN_ID, referral_code: "OTHER" },
@@ -241,6 +243,7 @@ Deno.test("7. failing recordReferral or sendEmail does not fail the event", asyn
   const res = await handleStripeEvent(
     env.deps,
     makeEvent("checkout.session.completed", {
+      id: "cs_err",
       mode: "subscription",
       subscription: "sub_live_1",
       metadata: { user_id: USER_ID, plan_id: PRO_PLAN_ID, referral_code: "OTHER" },
@@ -417,6 +420,7 @@ Deno.test("17. checkout.session.async_payment_succeeded activates subscription, 
   const res = await handleStripeEvent(
     env.deps,
     makeEvent("checkout.session.async_payment_succeeded", {
+      id: "cs_async_17",
       mode: "subscription",
       subscription: "sub_live_1",
       metadata: {
@@ -438,6 +442,7 @@ Deno.test("18. checkout with incomplete subscription retries below cap and ignor
   const env = makeEnv();
   env.subscriptions.set("sub_live_1", makeSub({ status: "incomplete" }));
   const sessionObj = {
+    id: "cs_incomplete_18",
     mode: "subscription",
     subscription: "sub_live_1",
     metadata: { user_id: USER_ID, plan_id: PRO_PLAN_ID },
@@ -477,6 +482,7 @@ Deno.test("19. checkout syncing a non-entitling (cancelled) subscription skips r
   const res = await handleStripeEvent(
     env.deps,
     makeEvent("checkout.session.completed", {
+      id: "cs_cancelled_19",
       mode: "subscription",
       subscription: "sub_live_1",
       metadata: {
@@ -511,5 +517,88 @@ Deno.test("20. invoice.payment_failed skips payment_failed email when live subsc
   );
 
   assertEquals(res, { outcome: "processed", userId: USER_ID });
+  assertEquals(env.emails.length, 0);
+});
+
+Deno.test("21. checkout.session.completed + async_payment_succeeded sharing session.id run referral and email only once", async () => {
+  const env = makeEnv();
+  env.store.referrersByCode.set("FRIEND10", REFERRER_ID);
+  env.subscriptions.set("sub_live_1", makeSub({ status: "active" }));
+
+  const sharedSession = {
+    id: "cs_shared_async",
+    mode: "subscription",
+    subscription: "sub_live_1",
+    metadata: {
+      user_id: USER_ID,
+      plan_id: PRO_PLAN_ID,
+      plan_name: "Pro",
+      referral_code: "FRIEND10",
+    },
+  };
+
+  await handleStripeEvent(env.deps, makeEvent("checkout.session.completed", sharedSession));
+  await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.async_payment_succeeded", sharedSession),
+  );
+
+  assertEquals(env.store.referrals.length, 1);
+  assertEquals(env.emails.length, 1);
+});
+
+Deno.test("22. replacement relink during cancelled checkout/invoice does not fire side effects for the replacement subscription", async () => {
+  const env = makeEnv();
+  env.store.referrersByCode.set("FRIEND10", REFERRER_ID);
+  env.store.rolesByUser.set(USER_ID, "subscriber");
+  env.store.subscriptionsByUser.set(USER_ID, {
+    user_id: USER_ID,
+    plan_id: PRO_PLAN_ID,
+    status: "active",
+    stripe_subscription_id: "sub_ended",
+    cancel_at_period_end: false,
+  });
+
+  const endedSub = makeSub({ id: "sub_ended", status: "canceled", customer: "cus_live_1" });
+  const replacementSub = makeSub({ id: "sub_replacement", status: "past_due", customer: "cus_live_1" });
+  env.subscriptions.set("sub_ended", endedSub);
+  env.deps.lookup = {
+    retrieveSubscription: () => Promise.resolve(null),
+    listCustomerSubscriptions: () => Promise.resolve([endedSub, replacementSub]),
+  };
+
+  const checkoutRes = await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.completed", {
+      id: "cs_ended",
+      mode: "subscription",
+      subscription: "sub_ended",
+      metadata: {
+        user_id: USER_ID,
+        plan_id: PRO_PLAN_ID,
+        plan_name: "Pro",
+        referral_code: "FRIEND10",
+      },
+    }),
+  );
+
+  assertEquals(checkoutRes, { outcome: "processed", userId: USER_ID });
+  assertEquals(env.store.writesByUser.get(USER_ID)?.stripe_subscription_id, "sub_replacement");
+  assertEquals(env.store.referrals.length, 0);
+  assertEquals(env.emails.length, 0);
+
+  // Reset user back to sub_ended and test invoice.payment_failed replacement to past_due sub_replacement
+  env.store.subscriptionsByUser.set(USER_ID, {
+    user_id: USER_ID,
+    plan_id: PRO_PLAN_ID,
+    status: "active",
+    stripe_subscription_id: "sub_ended",
+    cancel_at_period_end: false,
+  });
+  const failRes = await handleStripeEvent(
+    env.deps,
+    makeEvent("invoice.payment_failed", { id: "in_old_sub", subscription: "sub_ended" }),
+  );
+  assertEquals(failRes, { outcome: "processed", userId: USER_ID });
   assertEquals(env.emails.length, 0);
 });

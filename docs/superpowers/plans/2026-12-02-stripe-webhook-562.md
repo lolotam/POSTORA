@@ -721,14 +721,14 @@ If the reviewer wants a smaller PR, this task can move to its own follow-up PR, 
 
 1. **Gates.** CI green on the exact head commit, the three implementer guard skills run, the manager's `/code-review` done, review bots handled, Waleed's card approval for the merge and the migration.
 2. **Snapshot.** Dump the affected tables and keep the receipt (file name, size, SHA-256, row counts):
-   `pg_dump --data-only --table=public.user_subscriptions --table=public.user_roles --table=public.user_quotas --table=public.stripe_webhook_events`, plus a schema-only dump of the same tables.
+   `pg_dump --data-only --table=public.user_subscriptions --table=public.user_roles --table=public.user_quotas --table=public.stripe_webhook_events --table=public.referrals`, plus a schema-only dump of those tables and a pre-replay snapshot of `SELECT id, referred_by FROM public.profiles WHERE referred_by IS NOT NULL` (plus any target user ids about to be replayed).
 3. **Pre-check.** Run the three queries of §5.1. All must return 0 rows.
 4. **Migration.** Waleed applies `20261202120000_stripe_webhook_562.sql` in a single transaction (`psql -X -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261202120000_stripe_webhook_562.sql`).
 5. **Post-migration check (read-only).**
-   - `user_subscriptions_user_id_key` and `user_subscriptions_stripe_subscription_id_key` exist.
+   - `user_subscriptions_user_id_key` and `user_subscriptions_stripe_subscription_id_key` exist, and `stripe_snapshot_at` exists on `user_subscriptions`.
    - `subscription_plan_prices` has 6 rows, 4 for pro and 2 for business.
-   - `stripe_webhook_events` has `claimed_at` and `attempts`.
-   - `reconcile_stripe_subscription` and `record_stripe_referral` exist with `EXECUTE` granted only to `service_role`.
+   - `stripe_webhook_events` has `claimed_at` and `attempts`; `stripe_checkout_side_effects` exists with `service_role`-only grants.
+   - `reconcile_stripe_subscription`, `record_stripe_referral`, and `claim_stripe_checkout_side_effects` exist with `EXECUTE` granted only to `service_role`.
 6. **Claim check.** Waleed (or the manager with his approval, since it writes one row and deletes it) runs:
    `select * from claim_stripe_webhook_event('evt_selftest_562', 'selftest');` → `claimed, 1`; again at once → `in_progress, 1`; then `delete from stripe_webhook_events where event_id = 'evt_selftest_562';`.
 7. **Merge.** The merge to `main` syncs the edge functions within about two minutes. Confirm the deployed `stripe-webhook`, `sync-user-quotas`, and `backfill-subscription` hashes equal the merged commit's files (`docs/runbooks/deploy-edge-function.md`).
@@ -746,7 +746,7 @@ If the reviewer wants a smaller PR, this task can move to its own follow-up PR, 
     - This paginated list also gives the exact number of customers on a promo price, which Q4 needs.
 11. **Watch.** Check the ledger again after 24 hours and after the 2027-01-01 renewal of `sub_…jLms43`.
 
-**Rollback.** Revert the merge commit on `main`; the sync restores the previous function, which answers 400 again, and Stripe keeps retrying for about three days, so no event is lost inside that window. Then, only if the schema must also go, Waleed runs the rollback SQL of §5.3. Restore table data from the snapshot only if a row was written wrongly, and say which rows.
+**Rollback.** Revert the merge commit on `main`; the sync restores the previous function, which answers 400 again, and Stripe keeps retrying for about three days, so no event is lost inside that window. Then, only if the schema must also go, Waleed runs the rollback SQL of §5.3. If a replay wrongly mutates any row (including `referrals` or `profiles.referred_by`), restore only the affected rows from the pre-migration snapshot (delete mistaken `referrals` rows created after the snapshot and restore prior `profiles.referred_by`), and record which rows changed.
 
 ## 8. Owner-only steps
 

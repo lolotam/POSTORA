@@ -6,6 +6,7 @@ export interface SubscriptionRow {
   status: string;
   stripe_customer_id?: string | null;
   stripe_subscription_id: string | null;
+  stripe_snapshot_at?: string | null;
   cancel_at_period_end: boolean | null;
 }
 
@@ -24,18 +25,21 @@ export interface SubscriptionWrite {
 export type ReconcileSubscriptionOutcome =
   | "synced"
   | "user_missing"
-  | "not_current_subscription";
+  | "not_current_subscription"
+  | "stale_snapshot";
 
 export interface ReconcileSubscriptionInput {
   row: SubscriptionWrite;
   clearCoupon?: boolean;
-  allowRelink?: boolean;
+  expectedCurrentSubscriptionId?: string | null;
+  snapshotAt?: string | null;
 }
 
 export interface SubscriptionStore {
   findBySubscriptionId(id: string): Promise<SubscriptionRow | null>;
   findByUserId(userId: string): Promise<SubscriptionRow | null>;
   reconcileSubscription(input: ReconcileSubscriptionInput): Promise<ReconcileSubscriptionOutcome>;
+  claimCheckoutSideEffects(checkoutSessionId: string, userId: string): Promise<boolean>;
   upsertForUser(row: SubscriptionWrite): Promise<"written" | "user_missing">;
   planIdForPrice(priceId: string): Promise<string | null>;
   planExists(planId: string): Promise<boolean>;

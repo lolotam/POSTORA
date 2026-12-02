@@ -8634,6 +8634,24 @@ export type Database = {
           },
         ]
       }
+      stripe_checkout_side_effects: {
+        Row: {
+          checkout_session_id: string
+          created_at: string
+          user_id: string
+        }
+        Insert: {
+          checkout_session_id: string
+          created_at?: string
+          user_id: string
+        }
+        Update: {
+          checkout_session_id?: string
+          created_at?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       stripe_webhook_events: {
         Row: {
           attempts: number
@@ -9945,6 +9963,7 @@ export type Database = {
           plan_id: string
           status: string
           stripe_customer_id: string | null
+          stripe_snapshot_at: string | null
           stripe_subscription_id: string | null
           updated_at: string | null
           user_id: string
@@ -9959,6 +9978,7 @@ export type Database = {
           plan_id: string
           status?: string
           stripe_customer_id?: string | null
+          stripe_snapshot_at?: string | null
           stripe_subscription_id?: string | null
           updated_at?: string | null
           user_id: string
@@ -9973,6 +9993,7 @@ export type Database = {
           plan_id?: string
           status?: string
           stripe_customer_id?: string | null
+          stripe_snapshot_at?: string | null
           stripe_subscription_id?: string | null
           updated_at?: string | null
           user_id?: string
@@ -11997,6 +12018,13 @@ export type Database = {
           claim_attempts: number
         }[]
       }
+      claim_stripe_checkout_side_effects: {
+        Args: {
+          p_checkout_session_id: string
+          p_user_id: string
+        }
+        Returns: boolean
+      }
       reconcile_stripe_subscription: {
         Args: {
           p_user_id: string
@@ -12009,7 +12037,8 @@ export type Database = {
           p_cancel_at_period_end: boolean
           p_coupon_id?: string | null
           p_clear_coupon?: boolean
-          p_allow_relink?: boolean
+          p_expected_current_subscription_id?: string | null
+          p_snapshot_at?: string | null
         }
         Returns: string
       }

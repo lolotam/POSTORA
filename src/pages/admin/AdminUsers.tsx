@@ -65,7 +65,11 @@ import { useToast } from "@/hooks/use-toast";
 import { useAdminQuotas, UserQuota } from "@/hooks/useQuotas";
 import { ENTITLED_SUBSCRIPTION_STATUSES } from "@/lib/subscriptionStatus";
 import { validateQuotaFieldInput } from "@/lib/quotaValidation";
-import { buildAdminSubscriptionPlanMutation } from "./adminSubscriptionPlanMutation";
+import {
+  buildAdminSubscriptionPlanMutation,
+  executeAdminSubscriptionPlanMutation,
+  type AdminPlanWriteTable,
+} from "./adminSubscriptionPlanMutation";
 
 type AppRole = "user" | "admin" | "subscriber";
 type PlanSlug = "free" | "pro" | "business";
@@ -678,29 +682,23 @@ export default function AdminUsers() {
 
   // Point the user's single subscription row at the selected plan. With
   // UNIQUE (user_id) on user_subscriptions, a cancelled or expired row must
-  // be reactivated in place via UPDATE rather than inserting a second row.
+  // be reactivated in place via UPDATE rather than inserting a second row,
+  // guarded by compare-and-set on the observed status/Stripe link/updated_at.
   const applySubscriptionPlan = async (userId: string, planSlug: string) => {
     const planId = await fetchPlanIdBySlug(planSlug);
 
     const { data: existingSubs, error: existingError } = await supabase
       .from("user_subscriptions")
-      .select("id, status")
+      .select("id, status, stripe_subscription_id, updated_at")
       .eq("user_id", userId)
       .order("created_at", { ascending: false });
     if (existingError) throw existingError;
 
     const mutation = buildAdminSubscriptionPlanMutation(existingSubs || [], userId, planId);
-
-    if (mutation.action === "update") {
-      const { error } = await supabase
-        .from("user_subscriptions")
-        .update(mutation.values)
-        .eq("id", mutation.id);
-      if (error) throw error;
-    } else {
-      const { error } = await supabase.from("user_subscriptions").insert(mutation.values);
-      if (error) throw error;
-    }
+    await executeAdminSubscriptionPlanMutation(
+      supabase.from("user_subscriptions") as unknown as AdminPlanWriteTable,
+      mutation,
+    );
 
     // Subscription readers use maybeSingle() on the active row, so never leave more than one
     if (mutation.duplicateIdsToCancel.length > 0) {

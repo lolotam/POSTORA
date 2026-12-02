@@ -3,8 +3,8 @@ import Stripe from "https://esm.sh/stripe@18.5.0";
 
 import { claimEvent, completeEvent, failEvent, ignoreEvent } from "./eventLedger.ts";
 import { handleStripeEvent } from "./handlers.ts";
-import type { StripeSubscriptionLike } from "./metadata.ts";
 import { handleWebhookRequest } from "./requestHandler.ts";
+import { isStripeNotFoundError, listAllCustomerSubscriptions } from "./subscriptionSelection.ts";
 import { createSupabaseSubscriptionStore } from "./supabaseSubscriptionStore.ts";
 import { verifyStripeEvent } from "./verifyEvent.ts";
 
@@ -132,34 +132,6 @@ async function sendSubscriptionEmail(
   }
 }
 
-function isStripeNotFound(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const err = error as { statusCode?: number; code?: string };
-  return err.statusCode === 404 || err.code === "resource_missing";
-}
-
-async function listAllCustomerSubscriptions(
-  stripe: Stripe,
-  customerId: string,
-): Promise<StripeSubscriptionLike[]> {
-  const subscriptions: StripeSubscriptionLike[] = [];
-  let startingAfter: string | undefined;
-
-  while (true) {
-    const page = await stripe.subscriptions.list({
-      customer: customerId,
-      status: "all",
-      limit: 100,
-      ...(startingAfter ? { starting_after: startingAfter } : {}),
-    });
-    subscriptions.push(...page.data);
-    if (!page.has_more || page.data.length === 0) break;
-    startingAfter = page.data[page.data.length - 1].id;
-  }
-
-  return subscriptions;
-}
-
 Deno.serve(async (req) => {
   const hasConfig = Boolean(STRIPE_WEBHOOK_SECRET && STRIPE_SECRET_KEY);
   if (!hasConfig) {
@@ -202,7 +174,7 @@ Deno.serve(async (req) => {
               try {
                 return await stripe.subscriptions.retrieve(id);
               } catch (err) {
-                if (isStripeNotFound(err)) return null;
+                if (isStripeNotFoundError(err)) return null;
                 throw err;
               }
             },
