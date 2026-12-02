@@ -29,8 +29,10 @@
     "automation": "الأتمتة",
     "calendar": "التقويم",
     "canvas": "Canvas",
+    "channelsAndAccounts": "القنوات والحسابات",
     "commentManager": "إدارة التعليقات",
     "commentWorkflow": "مسار التعليقات",
+    "connectedAccounts": "الحسابات المرتبطة",
     "createPost": "إنشاء منشور",
     "dashboard": "لوحة التحكم",
     "docs": "التوثيق",
@@ -39,20 +41,21 @@
     "humanAgent": "الوكيل البشري",
     "instagram": "Instagram",
     "leadsCrm": "إدارة العملاء المحتملين",
+    "main": "القائمة الرئيسية",
     "overview": "نظرة عامة",
     "pricing": "الأسعار",
     "publishing": "النشر",
+    "resources": "المصادر",
     "scheduled": "المنشورات المجدولة",
     "smartSchedule": "الجدولة الذكية",
     "threads": "Threads",
     "tiktok": "TikTok",
+    "today": "اليوم",
     "unifiedInboxes": "صندوق الرسائل الموحد",
-    "users": "الحسابات",
     "whatsappShop": "متجر WhatsApp",
-    "youtubeManagement": "قناة YouTube",
-    "youtubeBenchmark": "مقارنة قنوات YouTube",
     "youtube": "YouTube",
-    "main": "القائمة الرئيسية"
+    "youtubeBenchmark": "مقارنة قنوات YouTube",
+    "youtubeManagement": "قناة YouTube"
   },
   "userMenu": {
     "adminDashboard": "لوحة تحكم الأدمن",
@@ -63,8 +66,10 @@
     "mcpApi": "MCP و API",
     "mediaLibrary": "مكتبة الوسائط",
     "postAnalytics": "تحليلات المنشورات",
+    "preferences": "التفضيلات",
     "settings": "الإعدادات",
     "systemLogs": "سجلات النظام",
-    "templates": "القوالب"
+    "templates": "القوالب",
+    "tools": "الأدوات والدعم"
   }
 }

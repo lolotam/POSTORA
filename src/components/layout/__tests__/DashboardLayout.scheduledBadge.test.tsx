@@ -157,7 +157,7 @@ const EXPECTED_SIDEBAR_ENTRIES: Array<{ label: string; path: string; group: stri
   { label: "Calendar", path: "/calendar", group: "Publishing" },
   { label: "Smart Schedule", path: "/smart-scheduling", group: "Publishing" },
   { label: "Canvas", path: "/canvas", group: "Publishing" },
-  { label: "Users", path: "/profiles", group: null },
+  { label: "Connected Accounts", path: "/profiles", group: null },
   { label: "YouTube Channel", path: "/youtube", group: null },
   { label: "YouTube Benchmark", path: "/youtube/benchmark", group: null },
   { label: "Facebook", path: "/analytics/facebook", group: "Analytics" },
@@ -249,7 +249,7 @@ describe("sidebar and account tree rendering", () => {
     const nav = screen.getByRole("navigation", { name: "Main" });
 
     expect(within(nav).getByRole("link", { name: "Dashboard" })).toHaveAttribute("href", "/dashboard");
-    expect(within(nav).getByRole("link", { name: "Users" })).toHaveAttribute("href", "/profiles");
+    expect(within(nav).getByRole("link", { name: "Connected Accounts" })).toHaveAttribute("href", "/profiles");
     expect(within(nav).getByRole("link", { name: "Pricing" })).toHaveAttribute("href", "/pricing");
 
     expect(within(nav).getByRole("link", { name: "Create Post" })).toHaveAttribute("href", "/post");
@@ -279,6 +279,12 @@ describe("sidebar and account tree rendering", () => {
 
     expect(renderedSidebarEntries(nav)).toEqual(EXPECTED_SIDEBAR_ENTRIES);
     expect(within(nav).getByRole("link", { name: "Docs" })).toHaveAttribute("target", "_blank");
+
+    const renderedSvgs = within(nav)
+      .getAllByRole("link")
+      .map((link) => link.querySelector("svg")?.innerHTML ?? "");
+    expect(renderedSvgs.every((svg) => svg.length > 0)).toBe(true);
+    expect(new Set(renderedSvgs).size).toBe(renderedSvgs.length);
   });
 
   it("shows optional groups when a child flag is on and hides them when all child flags are off", () => {

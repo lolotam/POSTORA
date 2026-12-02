@@ -124,8 +124,13 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
     [navTree, flags, isAdmin, flagsLoading],
   );
 
+  const mainWorkspace = useMemo(
+    () => visibleTree.find((workspace) => workspace.id === "main"),
+    [visibleTree],
+  );
+
   const navSections = useMemo(() => {
-    const sections = visibleTree.find((workspace) => workspace.id === "main")?.sections ?? [];
+    const sections = mainWorkspace?.sections ?? [];
 
     if (import.meta.env.DEV) {
       const childLabels = (id: string) =>
@@ -137,11 +142,16 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
     }
 
     return sections;
-  }, [visibleTree]);
+  }, [mainWorkspace]);
+
+  const accountWorkspace = useMemo(
+    () => visibleTree.find((workspace) => workspace.id === "account"),
+    [visibleTree],
+  );
 
   const accountSections = useMemo(
-    () => visibleTree.find((workspace) => workspace.id === "account")?.sections ?? [],
-    [visibleTree],
+    () => accountWorkspace?.sections ?? [],
+    [accountWorkspace],
   );
 
   const accountItems = useMemo(
@@ -274,7 +284,7 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
         <Link to="/" className="flex items-center h-14 px-4 shrink-0">
           <Logo size="sm" showText />
         </Link>
-        <nav aria-label={t("sidebar.main", "Main")} className="flex-1 overflow-y-auto px-3 pb-4">
+        <nav aria-label={mainWorkspace?.label ?? t("sidebar.main", "Main")} className="flex-1 overflow-y-auto px-3 pb-4">
           {renderNav()}
         </nav>
       </aside>
@@ -371,10 +381,10 @@ export function DashboardLayout({ children, contentClassName, noPadding = false,
 
           {/* Mobile navigation: the same tree as the sidebar, plus the account links. */}
           {mobileMenuOpen && (
-            <nav aria-label={t("sidebar.main", "Main")} className="lg:hidden border-t border-border bg-background max-h-[75vh] overflow-y-auto p-3">
+            <nav aria-label={mainWorkspace?.label ?? t("sidebar.main", "Main")} className="lg:hidden border-t border-border bg-background max-h-[75vh] overflow-y-auto p-3">
               {renderNav(() => setMobileMenuOpen(false))}
               <div className="border-t border-border mt-3 pt-3 flex flex-col gap-1">
-                <p className="px-2.5 pb-1 text-xs font-medium text-muted-foreground">{t("sidebar.account", "Account")}</p>
+                <p className="px-2.5 pb-1 text-xs font-medium text-muted-foreground">{accountWorkspace?.label ?? t("sidebar.account", "Account")}</p>
                 {accountItems.map((item) => (
                   <Link key={item.path} to={item.path} onClick={() => setMobileMenuOpen(false)} className={itemClass(location.pathname === item.path)}>
                     <item.icon className="h-4 w-4 shrink-0" />
