@@ -168,7 +168,7 @@ Deno.serve(async (req) => {
             if (typeof parsed.error?.message === "string") message = parsed.error.message;
             else if (headerDetail) message = headerDetail;
             else {
-              const safeCode = sanitizeErrorCode(parsed.error?.code);
+              const safeCode = sanitizeErrorCode(parsed.error?.code, apiKey);
               if (safeCode) message = safeCode;
             }
           } catch {

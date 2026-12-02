@@ -69,6 +69,10 @@ export type DevicePollResult =
     message: string;
   };
 
+function compactSecrets(...values: Array<string | undefined | null>): string[] {
+  return values.filter((value): value is string => typeof value === "string" && value.length > 0);
+}
+
 function randomHex(byteLength: number): string {
   const bytes = new Uint8Array(byteLength);
   crypto.getRandomValues(bytes);
@@ -313,7 +317,11 @@ async function pollCodexDevice(
       const text = await tokenRes.text().catch(() => "");
       throw new AiOAuthError(
         "exchange_failed",
-        redactProviderError(`Codex device token exchange failed (${tokenRes.status}): ${text}`, "", 300),
+        redactProviderError(
+          `Codex device token exchange failed (${tokenRes.status}): ${text}`,
+          compactSecrets(authorizationCode, codeVerifier, attempt.deviceAuthId, attempt.userCode),
+          300,
+        ),
       );
     }
     const tokenJson = await safeReadJson(tokenRes);
@@ -342,7 +350,11 @@ async function pollCodexDevice(
   const detail = extractErrorDescription(body);
   throw new AiOAuthError(
     "exchange_failed",
-    redactProviderError(`Codex device auth failed (${response.status})${detail ? `: ${detail}` : ""}`, "", 300),
+    redactProviderError(
+      `Codex device auth failed (${response.status})${detail ? `: ${detail}` : ""}`,
+      compactSecrets(attempt.deviceAuthId, attempt.userCode),
+      300,
+    ),
   );
 }
 
@@ -476,7 +488,7 @@ async function pollKimiDevice(
   const detail = extractErrorDescription(json);
   throw new AiOAuthError(
     "exchange_failed",
-    redactProviderError(`Kimi device poll failed (${response.status})${detail ? `: ${detail}` : ""}`, "", 300),
+    redactProviderError(`Kimi device poll failed (${response.status})${detail ? `: ${detail}` : ""}`, attempt.deviceCode, 300),
   );
 }
 
@@ -485,24 +497,30 @@ export async function refreshKimiCredentials(
   refreshToken: string,
   now: number,
 ): Promise<{ credentials: OAuthCredentials; expiresAt: string }> {
-  const response = await boundedFetch(fetchImpl, `${KIMI_OAUTH_HOST}/api/oauth/token`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-www-form-urlencoded",
-      accept: "application/json",
-    },
-    body: new URLSearchParams({
-      client_id: KIMI_CLIENT_ID,
-      grant_type: "refresh_token",
-      refresh_token: refreshToken,
-    }).toString(),
-  });
+  let response: Response;
+  try {
+    response = await boundedFetch(fetchImpl, `${KIMI_OAUTH_HOST}/api/oauth/token`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json",
+      },
+      body: new URLSearchParams({
+        client_id: KIMI_CLIENT_ID,
+        grant_type: "refresh_token",
+        refresh_token: refreshToken,
+      }).toString(),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new AiOAuthError("refresh_failed", redactProviderError(`Kimi refresh failed: ${msg}`, refreshToken, 300));
+  }
   const json = await safeReadJson(response);
   if (response.ok) {
     const parsed = parseKimiTokenCredentials(json, now, refreshToken, "refresh_failed");
     return { credentials: parsed.credentials, expiresAt: parsed.expiresAt };
   }
-  const code = extractOAuthErrorCode(json);
+  const code = sanitizeErrorCode(extractOAuthErrorCode(json), refreshToken);
   if (response.status === 400 || response.status === 401 || response.status === 403 || code === "invalid_grant") {
     throw new AiOAuthError("reauth_required", `Kimi refresh unauthorized (${response.status})`);
   }
@@ -514,20 +532,29 @@ export async function refreshKimiCredentials(
 async function startMiniMaxDevice(fetchImpl: typeof fetch, now: number): Promise<DeviceStartResult> {
   const { verifier, challenge } = await generatePkce();
   const state = randomHex(16);
-  const response = await boundedFetch(fetchImpl, `${MINIMAX_HOST}/oauth2/device/code`, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      client_id: MINIMAX_CLIENT_ID,
-      scope: "openid profile coding_plan",
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      state,
-    }).toString(),
-  });
+  let response: Response;
+  try {
+    response = await boundedFetch(fetchImpl, `${MINIMAX_HOST}/oauth2/device/code`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: MINIMAX_CLIENT_ID,
+        scope: "openid profile coding_plan",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        state,
+      }).toString(),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new AiOAuthError(
+      "device_start_failed",
+      redactProviderError(`MiniMax device start failed: ${msg}`, compactSecrets(verifier, challenge, state), 300),
+    );
+  }
   const raw = await safeReadJson(response);
   if (!response.ok) {
-    const code = sanitizeErrorCode(extractOAuthErrorCode(raw));
+    const code = sanitizeErrorCode(extractOAuthErrorCode(raw), compactSecrets(state, challenge));
     throw new AiOAuthError("device_start_failed", `MiniMax device start failed (${response.status})${code ? `: ${code}` : ""}`);
   }
   const start = assertPlanEnvelopeOk(raw, "device_start_failed");
@@ -619,7 +646,7 @@ async function pollMiniMaxDevice(
     if (code === "access_denied" || code === "invalid_grant") {
       return { status: "denied", message: "MiniMax authorization was denied." };
     }
-    const safeCode = sanitizeErrorCode(code);
+    const safeCode = sanitizeErrorCode(code, compactSecrets(attempt.codeVerifier, attempt.userCode));
     throw new AiOAuthError("exchange_failed", `MiniMax device poll failed (${response.status})${safeCode ? `: ${safeCode}` : ""}`);
   }
   const body = assertPlanEnvelopeOk(raw, "exchange_failed");
@@ -637,18 +664,24 @@ export async function refreshMiniMaxCredentials(
   refreshToken: string,
   now: number,
 ): Promise<{ credentials: OAuthCredentials; expiresAt: string }> {
-  const response = await boundedFetch(fetchImpl, `${MINIMAX_HOST}/oauth2/token`, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      client_id: MINIMAX_CLIENT_ID,
-      refresh_token: refreshToken,
-    }).toString(),
-  });
+  let response: Response;
+  try {
+    response = await boundedFetch(fetchImpl, `${MINIMAX_HOST}/oauth2/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: MINIMAX_CLIENT_ID,
+        refresh_token: refreshToken,
+      }).toString(),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new AiOAuthError("refresh_failed", redactProviderError(`MiniMax refresh failed: ${msg}`, refreshToken, 300));
+  }
   const raw = await safeReadJson(response);
   if (!response.ok) {
-    const code = extractOAuthErrorCode(raw);
+    const code = sanitizeErrorCode(extractOAuthErrorCode(raw), refreshToken);
     if (response.status === 400 || response.status === 401 || response.status === 403 || code === "invalid_grant") {
       throw new AiOAuthError("reauth_required", `MiniMax refresh unauthorized (${response.status})`);
     }
@@ -670,17 +703,24 @@ async function zaiJsonRequest(
   init: RequestInit,
   errorCode: "device_start_failed" | "exchange_failed" | "refresh_failed",
   signal?: AbortSignal,
+  knownSecrets: readonly string[] = [],
 ): Promise<Record<string, unknown>> {
-  const response = await boundedFetch(fetchImpl, url, init, signal);
+  let response: Response;
+  try {
+    response = await boundedFetch(fetchImpl, url, init, signal);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new AiOAuthError(errorCode, redactProviderError(`Z.ai request failed: ${msg}`, knownSecrets, 300));
+  }
   const raw = await safeReadJson(response);
   if (!response.ok) {
     const code = extractOAuthErrorCode(raw);
-    if (response.status === 401 || response.status === 403 || code === "invalid_grant") {
+    const safeCode = sanitizeErrorCode(code, knownSecrets);
+    if (response.status === 401 || response.status === 403 || safeCode === "invalid_grant") {
       if (errorCode === "refresh_failed") {
         throw new AiOAuthError("reauth_required", `Z.ai authorization failed (${response.status})`);
       }
     }
-    const safeCode = sanitizeErrorCode(code);
     throw new AiOAuthError(errorCode, `Z.ai request failed (${response.status})${safeCode ? `: ${safeCode}` : ""}`);
   }
   return assertPlanEnvelopeOk(raw, errorCode);
@@ -699,7 +739,7 @@ export async function mintZaiProjectToken(
   } = {},
 ): Promise<{ credentials: OAuthCredentials; expiresAt: string; accountLabel: string | null }> {
   const errCode = options.errorCode ?? "exchange_failed";
-  const postJson = (url: string, body: unknown, bearerToken?: string) =>
+  const postJson = (url: string, body: unknown, bearerToken?: string, extraSecrets: readonly string[] = []) =>
     zaiJsonRequest(
       fetchImpl,
       url,
@@ -713,6 +753,7 @@ export async function mintZaiProjectToken(
       },
       errCode,
       options.signal,
+      compactSecrets(oauthToken, bearerToken, options.accountId, options.location?.apiKeyId, ...extraSecrets),
     );
 
   const loginRes = await postJson(`${ZAI_HOST}/api/auth/z/login`, { token: oauthToken });
@@ -721,12 +762,14 @@ export async function mintZaiProjectToken(
 
   let location = options.location;
   if (!location) {
+    const bizSecrets = compactSecrets(oauthToken, business, options.accountId);
     const customerRes = await zaiJsonRequest(
       fetchImpl,
       `${ZAI_HOST}/api/biz/customer/getCustomerInfo`,
       { method: "GET", headers: { Authorization: business } },
       errCode,
       options.signal,
+      bizSecrets,
     );
     const customerData = (customerRes.data ?? {}) as {
       organizations?: Array<{
@@ -749,6 +792,7 @@ export async function mintZaiProjectToken(
       { method: "GET", headers: { Authorization: `Bearer ${business}` } },
       errCode,
       options.signal,
+      bizSecrets,
     );
     if (!Array.isArray(keysRes.data)) {
       throw new AiOAuthError(errCode, "Invalid Z.ai api_keys response");
@@ -765,7 +809,12 @@ export async function mintZaiProjectToken(
 
   const tokenUrl = `${ZAI_HOST}/api/biz/v1/organization/${encodeURIComponent(location.organizationId)}/projects/${encodeURIComponent(location.projectId)}/api_keys/${encodeURIComponent(location.apiKeyId)}/access_tokens`;
   const startedAt = now;
-  const tokenRes = await postJson(tokenUrl, { clientType: "postora", clientVersion: "0.4.7" }, business);
+  const tokenRes = await postJson(
+    tokenUrl,
+    { clientType: "postora", clientVersion: "0.4.7" },
+    business,
+    [location.apiKeyId],
+  );
   const token = (tokenRes.data ?? {}) as Record<string, unknown>;
   if (token.enable === false) {
     throw new AiOAuthError(errCode, "Z.ai project access tokens are not enabled for this account");
@@ -818,6 +867,8 @@ async function startZaiDevice(fetchImpl: typeof fetch, now: number): Promise<Dev
       body: JSON.stringify({ provider: "zai" }),
     },
     "device_start_failed",
+    undefined,
+    [pollToken],
   );
   const data = (res.data ?? {}) as Record<string, unknown>;
   const flowId = requireText(data.flow_id, "device_start_failed", "flow_id");
@@ -875,6 +926,7 @@ async function pollZaiDevice(
     },
     "exchange_failed",
     signal,
+    [attempt.pollToken],
   );
   const data = (res.data ?? {}) as Record<string, unknown>;
   if (data.status === "pending") {
@@ -901,7 +953,7 @@ async function pollZaiDevice(
     return {
       status: "mint_failed",
       message: err instanceof AiOAuthError
-        ? redactProviderError(err.message, "", 300)
+        ? redactProviderError(err.message, compactSecrets(oauthToken, attempt.pollToken, accountId), 300)
         : "Z.ai project token minting failed",
     };
   }
@@ -950,6 +1002,13 @@ export async function pollDeviceAuthorization(
   } catch (err) {
     if (err instanceof AiOAuthError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
-    throw new AiOAuthError("exchange_failed", redactProviderError(`Device auth poll failed: ${msg}`, "", 300));
+    const attemptSecrets = compactSecrets(
+      attempt.deviceAuthId,
+      attempt.userCode,
+      attempt.deviceCode,
+      attempt.codeVerifier,
+      attempt.pollToken,
+    );
+    throw new AiOAuthError("exchange_failed", redactProviderError(`Device auth poll failed: ${msg}`, attemptSecrets, 300));
   }
 }

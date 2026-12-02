@@ -78,7 +78,7 @@ const UNSUPPORTED_CODES: Record<string, string> = {
   response_invalid: "oauth_response_invalid",
 };
 
-async function unsupportedOutcome(response: Response): Promise<{
+async function unsupportedOutcome(response: Response, apiKey = ""): Promise<{
   error: string;
   detail?: string;
   upstreamStatus?: number;
@@ -87,10 +87,10 @@ async function unsupportedOutcome(response: Response): Promise<{
   const body = await response.json().catch(() => null) as { error?: { code?: unknown } } | null;
   const code = typeof body?.error?.code === "string" ? body.error.code : "";
   const rawDetail = response.headers.get("x-oauth-error-detail");
-  const detail = rawDetail ? redactProviderError(rawDetail, "", 300) : undefined;
+  const detail = rawDetail ? redactProviderError(rawDetail, apiKey, 300) : undefined;
   const rawStatus = response.headers.get("x-oauth-upstream-status");
   const upstreamStatus = rawStatus && /^\d{3}$/.test(rawStatus) ? Number(rawStatus) : undefined;
-  const upstreamCode = sanitizeErrorCode(response.headers.get("x-oauth-upstream-code"));
+  const upstreamCode = sanitizeErrorCode(response.headers.get("x-oauth-upstream-code"), apiKey);
   return {
     error: UNSUPPORTED_CODES[code] ?? "oauth_request_unsupported",
     ...(detail ? { detail } : {}),
@@ -211,16 +211,16 @@ export async function callOAuthTier(
     signal?.throwIfAborted();
     const response = await callPiOAuth(pi, oauthProvider, tier.model, requestBody, resolved.apiKey, remainingMs, signal, { toolsEnabled, continuation: injected?.continuation });
     if (response.status === 422 && response.headers.get("x-oauth-local-refusal") === "1") {
-      return await unsupportedOutcome(response);
+      return await unsupportedOutcome(response, resolved.apiKey);
     }
     return { response };
   } catch (cause) {
     if (cause instanceof AiOAuthError) {
-      return { error: cause.code, detail: redactProviderError(cause.message, "", 300) };
+      return { error: cause.code, detail: redactProviderError(cause.message, resolved.apiKey, 300) };
     }
     return {
       error: "refresh_failed",
-      detail: cause instanceof Error ? redactProviderError(cause.message, "", 300) : undefined,
+      detail: cause instanceof Error ? redactProviderError(cause.message, resolved.apiKey, 300) : undefined,
     };
   }
 }

@@ -199,6 +199,29 @@ interface Lease {
   token: string;
 }
 
+function collectCredentialSecrets(
+  current: StoredCredentials,
+  rotated?: Record<string, unknown>,
+): string[] {
+  const secrets: string[] = [];
+  const push = (value: unknown) => {
+    if (typeof value === "string" && value.length > 0) secrets.push(value);
+  };
+  const fromRecord = (record: Record<string, unknown> | undefined) => {
+    if (!record) return;
+    push(record.access);
+    push(record.refresh);
+    push(record.accountId);
+    const location = record.location;
+    if (location && typeof location === "object") {
+      push((location as Record<string, unknown>).apiKeyId);
+    }
+  };
+  fromRecord(current);
+  fromRecord(rotated);
+  return secrets;
+}
+
 /** Records the failure on the row only while this caller still holds the lease. */
 async function throwAfterFail(
   deps: CredentialDeps,
@@ -206,8 +229,9 @@ async function throwAfterFail(
   code: AiOAuthErrorCode,
   message: string,
   reauth: boolean,
+  knownSecrets: string | readonly string[] = "",
 ): Promise<never> {
-  const safeMessage = redactProviderError(message, "", 500);
+  const safeMessage = redactProviderError(message, knownSecrets, 500);
   const { data: recorded } = await credentialRpc(deps, "fail_ai_oauth_refresh", {
     p_oauth_provider: lease.provider,
     p_lease_token: lease.token,
@@ -236,8 +260,9 @@ async function refreshUnderLease(
     // Nothing to rotate: only a fresh browser login can fix this row.
     await throwAfterFail(deps, lease, "reauth_required", "stored credential carries no refresh token", true);
   }
+  let rotated: { access: string; refresh: string; expires: number; [k: string]: unknown } | undefined;
   try {
-    const rotated = await deps.refresh(lease.provider, current.refresh, current);
+    rotated = await deps.refresh(lease.provider, current.refresh, current);
     const { data: saved } = await credentialRpc(deps, "complete_ai_oauth_refresh", {
       p_oauth_provider: lease.provider,
       p_lease_token: lease.token,
@@ -251,7 +276,14 @@ async function refreshUnderLease(
     // committed. Keep the fence until expiry instead of rotating again.
     if (cause instanceof AiOAuthStorageError || cause instanceof AiOAuthError && cause.code === "lease_lost") throw cause;
     if (cause instanceof AiOAuthError) {
-      await throwAfterFail(deps, lease, cause.code, cause.message, cause.code === "reauth_required");
+      await throwAfterFail(
+        deps,
+        lease,
+        cause.code,
+        cause.message,
+        cause.code === "reauth_required",
+        collectCredentialSecrets(current, rotated),
+      );
     }
     // pi-ai's message can quote the token endpoint's response body, so only
     // a fixed sentence is stored and returned.

@@ -334,3 +334,79 @@ Deno.test("deviceClients honors provider backoff intervals > 30s, expires if wai
   assertEquals(zaiErr.message.includes(embeddedJwt), false);
   assertEquals(zaiErr.message, "Z.ai request failed (500)");
 });
+
+Deno.test("deviceClients refresh and poll errors strip short opaque credentials from echoed error codes and messages", async () => {
+  const now = 1_700_000_000_000;
+  const shortCred = "abc123";
+
+  // Refresh path (Z.ai project token mint) where upstream echoes shortCred in BOTH code and message.
+  const zaiLoginErr = await assertRejects(
+    () =>
+      mintZaiProjectToken(
+        async () =>
+          Response.json(
+            { error: { code: shortCred, message: `rejected ${shortCred}` } },
+            { status: 500 },
+          ),
+        shortCred,
+        now,
+        { errorCode: "refresh_failed" },
+      ),
+    AiOAuthError,
+  );
+  assertEquals(zaiLoginErr.code, "refresh_failed");
+  assertEquals(zaiLoginErr.message.includes(shortCred), false);
+  assertEquals(zaiLoginErr.message, "Z.ai request failed (500)");
+
+  // Refresh path where the intermediate business access token is shortCred and /access_tokens echoes it.
+  const zaiBizErr = await assertRejects(
+    () =>
+      mintZaiProjectToken(
+        async (input) => {
+          const path = new URL(String(input)).pathname;
+          if (path === "/api/auth/z/login") return Response.json({ data: { accessToken: shortCred } });
+          return Response.json(
+            { error: { code: shortCred, message: `bad token ${shortCred}` } },
+            { status: 502 },
+          );
+        },
+        "z-refresh-outer",
+        now,
+        {
+          location: { organizationId: "o1", projectId: "p1", apiKeyId: "k1" },
+          errorCode: "refresh_failed",
+        },
+      ),
+    AiOAuthError,
+  );
+  assertEquals(zaiBizErr.code, "refresh_failed");
+  assertEquals(zaiBizErr.message.includes(shortCred), false);
+  assertEquals(zaiBizErr.message, "Z.ai request failed (502)");
+
+  // Device poll path (Kimi) where error_description echoes the device_code.
+  const kimiPollErr = await assertRejects(
+    () =>
+      pollDeviceAuthorization(
+        {
+          kind: "device_code",
+          provider: "kimi-coding",
+          intervalSec: 5,
+          nextPollAt: now,
+          expiresAtMs: now + 60_000,
+          verificationUri: "https://auth.kimi.ai/device",
+          userCode: "UC-1",
+          deviceCode: shortCred,
+        },
+        async () =>
+          Response.json(
+            { error: "invalid_request", error_description: `device code ${shortCred} invalid` },
+            { status: 400 },
+          ),
+        now,
+      ),
+    AiOAuthError,
+  );
+  assertEquals(kimiPollErr.code, "exchange_failed");
+  assertEquals(kimiPollErr.message.includes(shortCred), false);
+  assert(kimiPollErr.message.includes("[REDACTED]"));
+});

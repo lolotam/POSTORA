@@ -64,3 +64,15 @@ Deno.test('redactProviderError strips Bearer, JWT, hex/base64 tokens before trun
   assertEquals(sanitizeErrorCode('a'.repeat(65)), undefined);
   assertEquals(sanitizeHeaderValue('line1\r\nline2 中文🚀'), 'line1 line2');
 });
+
+Deno.test('sanitizeErrorCode and redactProviderError strip short non-token-shaped known credentials before normalizing or truncating', () => {
+  const shortCred = 'abc123';
+  assertEquals(sanitizeErrorCode(shortCred, shortCred), undefined);
+  assertEquals(sanitizeErrorCode('ABC123', shortCred), undefined);
+  assertEquals(sanitizeErrorCode(`err_${shortCred}_denied`, [shortCred]), undefined);
+  assertEquals(sanitizeErrorCode('rate_limit_exceeded', [shortCred]), 'rate_limit_exceeded');
+  assertEquals(
+    redactProviderError('upstream code abc123 and secondary xyz789', ['abc', 'abc123', 'xyz789'], 100),
+    'upstream code [REDACTED] and secondary [REDACTED]',
+  );
+});

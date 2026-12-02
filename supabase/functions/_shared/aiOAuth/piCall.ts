@@ -65,6 +65,7 @@ function extractStreamErrorInfo(event: unknown, apiKey: string): {
       : typeof errObj?.type === "string"
         ? errObj.type
         : undefined,
+    apiKey,
   );
   return {
     detail: redactProviderError(rawMessage, apiKey, 300),
@@ -163,8 +164,8 @@ async function completeOpenAICompatible(
     let upstreamMessage = `Upstream HTTP ${response.status}`;
     try {
       const parsed = JSON.parse(rawText) as { error?: { code?: unknown; type?: unknown; message?: unknown }; msg?: unknown };
-      if (typeof parsed.error?.code === "string") upstreamCode = sanitizeErrorCode(parsed.error.code);
-      else if (typeof parsed.error?.type === "string") upstreamCode = sanitizeErrorCode(parsed.error.type);
+      if (typeof parsed.error?.code === "string") upstreamCode = sanitizeErrorCode(parsed.error.code, options.apiKey);
+      else if (typeof parsed.error?.type === "string") upstreamCode = sanitizeErrorCode(parsed.error.type, options.apiKey);
       if (typeof parsed.error?.message === "string" && parsed.error.message.trim()) {
         upstreamMessage = parsed.error.message.trim();
       } else if (typeof parsed.msg === "string" && parsed.msg.trim()) {
@@ -191,7 +192,7 @@ async function completeOpenAICompatible(
   if (payload?.base_resp?.status_code && payload.base_resp.status_code !== 0) {
     throw new UpstreamHttpError(
       502,
-      sanitizeErrorCode(String(payload.base_resp.status_code)),
+      sanitizeErrorCode(String(payload.base_resp.status_code), options.apiKey),
       redactProviderError(payload.base_resp.status_msg ?? "MiniMax error response", options.apiKey, 300),
     );
   }
@@ -205,7 +206,11 @@ async function completeOpenAICompatible(
   const totalTokens = Number(payload?.usage?.total_tokens ?? input + output) || input + output;
 
   if (!content.trim()) {
-    throw new ToolContractError("response_invalid", `upstream returned empty output (finish_reason=${finishReason})`, 200);
+    throw new ToolContractError(
+      "response_invalid",
+      redactProviderError(`upstream returned empty output (finish_reason=${finishReason})`, options.apiKey, 300),
+      200,
+    );
   }
 
   return {
@@ -456,7 +461,7 @@ function unsupported(
   if (diag?.upstreamStatus !== undefined) {
     headers["x-oauth-upstream-status"] = String(diag.upstreamStatus);
   }
-  const safeCode = sanitizeErrorCode(diag?.upstreamCode);
+  const safeCode = sanitizeErrorCode(diag?.upstreamCode, apiKey);
   if (safeCode) {
     const headerCode = sanitizeHeaderValue(safeCode, 64);
     if (headerCode) headers["x-oauth-upstream-code"] = headerCode;
@@ -473,12 +478,12 @@ function outputTokenLimit(openAiBody: Record<string, unknown>): number | undefin
   return typeof limit === "number" ? limit : undefined;
 }
 
-function errorShape(message: string, status: number, upstreamCode?: string): Response {
-  const safeCode = sanitizeErrorCode(upstreamCode);
+function errorShape(message: string, status: number, upstreamCode?: string, apiKey = ""): Response {
+  const safeCode = sanitizeErrorCode(upstreamCode, apiKey);
   return new Response(
     JSON.stringify({
       error: {
-        message: redactProviderError(message, "", 500),
+        message: redactProviderError(message, apiKey, 500),
         ...(safeCode ? { code: safeCode } : {}),
         status,
       },
@@ -514,7 +519,7 @@ export async function callPiOAuth(
   const maxTokens = outputTokenLimit(openAiBody);
 
   const model = deps.getModel(provider, modelId);
-  if (!model) return errorShape(`unknown model ${modelId} for ${provider}`, 424);
+  if (!model) return errorShape(`unknown model ${modelId} for ${provider}`, 424, undefined, apiKey);
 
   try {
     const signal = outerSignal ? AbortSignal.any([outerSignal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
@@ -541,7 +546,7 @@ export async function callPiOAuth(
     if (assistant.stopReason === "error" || assistant.errorMessage) {
       const message = assistant.errorMessage ?? `pi-ai completed with stopReason ${assistant.stopReason}`;
       const inferredStatus = extractHttpStatus(message) ?? 502;
-      return errorShape(redactProviderError(message, apiKey), inferredStatus);
+      return errorShape(redactProviderError(message, apiKey), inferredStatus, undefined, apiKey);
     }
 
     const text = assistant.content
@@ -571,12 +576,13 @@ export async function callPiOAuth(
         redactProviderError(`${cause.message} (status ${cause.status})`, apiKey),
         cause.status,
         cause.upstreamCode,
+        apiKey,
       );
     }
     const name = cause instanceof Error ? cause.name : "";
     const rawMsg = cause instanceof Error ? cause.message : "pi-ai request failed";
     const status = name === "TimeoutError" ? 504 : (extractHttpStatus(rawMsg) ?? 502);
-    return errorShape(redactProviderError(`${rawMsg} (status ${status})`, apiKey), status);
+    return errorShape(redactProviderError(`${rawMsg} (status ${status})`, apiKey), status, undefined, apiKey);
   }
 }
 
@@ -604,12 +610,12 @@ function validatedAssistant(
   if (assistant.errorMessage) {
     throw new ToolContractError(
       "response_invalid",
-      redactProviderError(assistant.errorMessage, apiKey).slice(0, 300),
+      redactProviderError(assistant.errorMessage, apiKey, 300),
       extractHttpStatus(assistant.errorMessage),
     );
   }
   if (!["stop", "toolUse"].includes(assistant.stopReason)) {
-    throw new ToolContractError("response_invalid", `unexpected stopReason: ${assistant.stopReason}`);
+    throw new ToolContractError("response_invalid", redactProviderError(`unexpected stopReason: ${assistant.stopReason}`, apiKey, 300));
   }
   if (!Array.isArray(assistant.content)) {
     throw new ToolContractError("response_invalid", "assistant content is missing");

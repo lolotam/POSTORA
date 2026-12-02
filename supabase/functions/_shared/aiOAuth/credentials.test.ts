@@ -550,3 +550,30 @@ Deno.test('a committed refresh claim with a lost response is recovered using the
   assertEquals(reads, 2);
   assertEquals(storedToken, null);
 });
+
+Deno.test("refresh failure redacts short opaque credentials from stored last_refresh_error and thrown diagnostic", async () => {
+  const shortCred = "abc123";
+  const fake = fakeAdmin({
+    credentials: {
+      access: "access-1",
+      refresh: shortCred,
+      expires: 5_000,
+      location: { organizationId: "o1", projectId: "p1", apiKeyId: "key999" },
+    },
+  });
+  const deps = testDeps(fake, {
+    refresh: async () => {
+      throw new AiOAuthError("refresh_failed", `upstream rejected ${shortCred} and key999`);
+    },
+  });
+
+  const err = await assertRejects(() => getFreshOAuthCredential(deps, "zai-coding"), AiOAuthError);
+  assertEquals(err.code, "refresh_failed");
+  assertEquals(err.message.includes(shortCred), false);
+  assertEquals(err.message.includes("key999"), false);
+  const fail = fake.calls.find((c) => c.name === "fail_ai_oauth_refresh");
+  assert(fail !== undefined);
+  assertEquals(String(fail.args.p_error).includes(shortCred), false);
+  assertEquals(String(fail.args.p_error).includes("key999"), false);
+  assert(String(fail.args.p_error).includes("[REDACTED]"));
+});

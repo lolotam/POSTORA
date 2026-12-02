@@ -42,6 +42,13 @@ export function redactProviderUrl(message: string): string {
     );
 }
 
+function normalizeKnownSecrets(knownSecrets?: string | readonly string[]): string[] {
+  const raw = typeof knownSecrets === "string"
+    ? (knownSecrets ? [knownSecrets] : [])
+    : (knownSecrets ?? []).filter((s) => typeof s === "string" && s.length > 0);
+  return Array.from(new Set(raw)).sort((a, b) => b.length - a.length);
+}
+
 /**
  * Redacts explicit secrets, URL query strings, key/value credentials, Bearer/Basic
  * headers, JWTs, known API token prefixes, and long hex/base64 opaque tokens
@@ -49,10 +56,7 @@ export function redactProviderUrl(message: string): string {
  */
 export function redactSensitiveTokens(message: string, knownSecrets?: string | readonly string[]): string {
   let out = message;
-  const secrets = typeof knownSecrets === "string"
-    ? (knownSecrets ? [knownSecrets] : [])
-    : (knownSecrets ?? []).filter((s) => typeof s === "string" && s.length > 0);
-  for (const secret of secrets) {
+  for (const secret of normalizeKnownSecrets(knownSecrets)) {
     out = out.split(secret).join("[REDACTED]");
   }
   out = redactProviderUrl(out)
@@ -72,22 +76,34 @@ export function redactSensitiveTokens(message: string, knownSecrets?: string | r
   return out;
 }
 
-export function redactProviderError(message: string, apiKey: string, maxLen = 500): string {
-  return redactSensitiveTokens(message, apiKey).slice(0, maxLen);
+export function redactProviderError(
+  message: string,
+  knownSecrets: string | readonly string[],
+  maxLen = 500,
+): string {
+  return redactSensitiveTokens(message, knownSecrets).slice(0, maxLen);
 }
 
 /**
  * Accepts only short, token-free error codes matching `[a-z0-9_.-]{1,64}`.
- * Redaction runs first so embedded tokens (JWTs, sk-*, long hex/base64) become
- * `[REDACTED]` and are rejected instead of being forwarded to logs or responses.
+ * Redaction runs first so known credentials and embedded tokens (JWTs, sk-*,
+ * long hex/base64) become `[REDACTED]` and are rejected instead of being
+ * forwarded to logs or responses.
  */
-export function sanitizeErrorCode(raw: unknown): string | undefined {
+export function sanitizeErrorCode(
+  raw: unknown,
+  knownSecrets?: string | readonly string[],
+): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  const redacted = redactSensitiveTokens(trimmed);
+  const secrets = normalizeKnownSecrets(knownSecrets);
+  const redacted = redactSensitiveTokens(trimmed, secrets);
   if (redacted !== trimmed) return undefined;
   const normalized = redacted.toLowerCase();
+  if (secrets.some((s) => s.length >= 4 && normalized.includes(s.toLowerCase()))) {
+    return undefined;
+  }
   return /^[a-z0-9_.-]{1,64}$/.test(normalized) ? normalized : undefined;
 }
 

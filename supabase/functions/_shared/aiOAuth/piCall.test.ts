@@ -308,3 +308,85 @@ Deno.test("piCall sanitizes Unicode header diagnostics, marks local 422s, and dr
     globalThis.fetch = original;
   }
 });
+
+Deno.test("piCall strips short opaque request credentials echoed in upstream error code, type, and message across compat and stream paths", async () => {
+  const shortCred = "abc123";
+  const original = globalThis.fetch;
+
+  // 1. OpenAI-compatible inference error (e.g. kimi-coding): code AND message contain shortCred.
+  globalThis.fetch = async () =>
+    Response.json(
+      { error: { code: shortCred, type: `type_${shortCred}`, message: `invalid credential ${shortCred}` } },
+      { status: 401 },
+    );
+  try {
+    const compatDeps = defaultPiCallDeps({ allowedModels: { "kimi-coding": ["kimi-for-coding"] } });
+    const compatRes = await callPiOAuth(
+      compatDeps,
+      "kimi-coding",
+      "kimi-for-coding",
+      { messages: [{ role: "user", content: "hi" }] },
+      shortCred,
+      1000,
+    );
+    assertEquals(compatRes.status, 401);
+    const compatText = await compatRes.text();
+    assert(!compatText.includes(shortCred), "short credential must never survive in compat error response");
+    const compatJson = JSON.parse(compatText);
+    assertEquals(compatJson.error.code, undefined);
+    assert(compatJson.error.message.includes("[REDACTED]"));
+  } finally {
+    globalThis.fetch = original;
+  }
+
+  // 2. MiniMax base_resp error where status_code and status_msg echo a short numeric credential.
+  const numericCred = "40199";
+  globalThis.fetch = async () =>
+    Response.json({ base_resp: { status_code: 40199, status_msg: `bad key ${numericCred}` } });
+  try {
+    const mmDeps = defaultPiCallDeps({ allowedModels: { "minimax-code": ["MiniMax-M3.1-Flash"] } });
+    const mmRes = await callPiOAuth(
+      mmDeps,
+      "minimax-code",
+      "MiniMax-M3.1-Flash",
+      { messages: [{ role: "user", content: "hi" }] },
+      numericCred,
+      1000,
+    );
+    assertEquals(mmRes.status, 502);
+    const mmText = await mmRes.text();
+    assert(!mmText.includes(numericCred));
+    const mmJson = JSON.parse(mmText);
+    assertEquals(mmJson.error.code, undefined);
+    assert(mmJson.error.message.includes("[REDACTED]"));
+  } finally {
+    globalThis.fetch = original;
+  }
+
+  // 3. Anthropic SSE stream error event where error.code AND error.message echo shortCred.
+  const sseBody = [
+    `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", content: [], model: "claude-sonnet-4-5", stop_reason: null, usage: { input_tokens: 1, output_tokens: 0 } } })}\n\n`,
+    `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: shortCred, code: shortCred, message: `stream rejected ${shortCred}` } })}\n\n`,
+  ].join("");
+  globalThis.fetch = async () =>
+    new Response(sseBody, { status: 200, headers: { "content-type": "text/event-stream" } });
+  try {
+    const streamDeps = defaultPiCallDeps();
+    const streamRes = await callPiOAuth(
+      streamDeps,
+      "anthropic",
+      "claude-sonnet-4-5",
+      { messages: [{ role: "user", content: "hi" }] },
+      shortCred,
+      1000,
+    );
+    const detailHeader = streamRes.headers.get("x-oauth-error-detail") ?? "";
+    const codeHeader = streamRes.headers.get("x-oauth-upstream-code");
+    const streamText = await streamRes.text();
+    assert(!detailHeader.includes(shortCred), "stream detail header must not leak short credential");
+    assertEquals(codeHeader, null);
+    assert(!streamText.includes(shortCred), "stream response body must not leak short credential");
+  } finally {
+    globalThis.fetch = original;
+  }
+});

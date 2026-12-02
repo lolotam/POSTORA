@@ -35,6 +35,7 @@ const POLL_LEASE_MS = POLL_WORK_TIMEOUT_MS + 10_000;
 async function exchangeCode(
   deps: LoginDeps,
   request: { url: string; init: RequestInit },
+  knownSecrets: string | readonly string[] = "",
 ): Promise<unknown> {
   try {
     const response = await deps.fetch(request.url, {
@@ -45,7 +46,7 @@ async function exchangeCode(
       const body = await response.text().catch(() => "");
       throw new AiOAuthError(
         "exchange_failed",
-        redactProviderError(`token exchange failed with status ${response.status}: ${body}`, ""),
+        redactProviderError(`token exchange failed with status ${response.status}: ${body}`, knownSecrets),
       );
     }
     return (await response.json()) as unknown;
@@ -162,7 +163,11 @@ export async function finishLogin(
   }
   const stored = consumed.data as { code_verifier: string };
 
-  const token = await exchangeCode(deps, client.exchangeRequest(parsed.code, parsed.state, stored.code_verifier));
+  const token = await exchangeCode(
+    deps,
+    client.exchangeRequest(parsed.code, parsed.state, stored.code_verifier),
+    [parsed.code, stored.code_verifier],
+  );
   // Every provider answers with its own token shape, so the client reads it.
   const { credentials, expiresAt, accountLabel } = client.credentialsFromToken(token, deps.now());
 
@@ -467,7 +472,16 @@ export async function pollDeviceLogin(
     p_user: userId,
   });
   if (error) {
-    throw new AiOAuthError("exchange_failed", redactProviderError(`could not store credentials: ${error.message}`, "", 300));
+    const credSecrets = [
+      outcome.credentials.access,
+      outcome.credentials.refresh,
+      outcome.credentials.accountId ?? "",
+      outcome.credentials.location?.apiKeyId ?? "",
+    ];
+    throw new AiOAuthError(
+      "exchange_failed",
+      redactProviderError(`could not store credentials: ${error.message}`, credSecrets, 300),
+    );
   }
   return { status: "connected", accountLabel: outcome.accountLabel };
 }
