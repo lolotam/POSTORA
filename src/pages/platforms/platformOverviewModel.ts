@@ -168,20 +168,42 @@ export function getPlatformSharedLinks(
   return links;
 }
 
+/** Explicit target check for scheduled posts: cross-brand posts belong to each targeted brand. */
+function isScheduledForBrand(
+  selectedAccountIds: string[] | undefined,
+  brandAccountIds: ReadonlySet<string>,
+  totalBrandCount: number,
+  hasPlatformAccountInBrand: boolean,
+): boolean {
+  if (selectedAccountIds && selectedAccountIds.length > 0) {
+    return selectedAccountIds.some((id) => brandAccountIds.has(id));
+  }
+  return totalBrandCount <= 1 && hasPlatformAccountInBrand;
+}
+
+/**
+ * Ambiguity-safe check for unattributed delivery results (`social_account_id === null`).
+ * Credits the brand only when targets are resolved exclusively to this brand on `platform`
+ * (or known active accounts on *other* platforms), omitting posts whose targets include
+ * another brand's active platform account or an unknown/disconnected target ID.
+ */
 function belongsUnambiguouslyToBrand(
   selectedAccountIds: string[] | undefined,
   brandAccountIds: ReadonlySet<string>,
   otherBrandPlatformAccountIds: ReadonlySet<string>,
+  allActiveAccountIds: ReadonlySet<string> | undefined,
   totalBrandCount: number,
   hasPlatformAccountInBrand: boolean,
 ): boolean {
   if (selectedAccountIds && selectedAccountIds.length > 0) {
     const matchesBrand = selectedAccountIds.some((id) => brandAccountIds.has(id));
     if (!matchesBrand) return false;
-    // If an unattributed result came from a post also targeting another brand's account
-    // on this platform, we cannot attribute it solely to the current brand.
-    const matchesOtherBrand = selectedAccountIds.some((id) => otherBrandPlatformAccountIds.has(id));
-    return !matchesOtherBrand;
+
+    for (const id of selectedAccountIds) {
+      if (otherBrandPlatformAccountIds.has(id)) return false;
+      if (allActiveAccountIds && !allActiveAccountIds.has(id)) return false;
+    }
+    return true;
   }
   return totalBrandCount <= 1 && hasPlatformAccountInBrand;
 }
@@ -197,6 +219,7 @@ export function computePlatformOverviewStats(
   totalBrandCount: number,
   nowMs: number = Date.now(),
   otherBrandPlatformAccountIds: ReadonlySet<string> = new Set(),
+  allActiveAccountIds?: ReadonlySet<string>,
 ): PlatformOverviewStats {
   const brandAccountIds = new Set(brandAccountsForPlatform.map((a) => a.id));
   const hasPlatformAccountInBrand = brandAccountsForPlatform.length > 0;
@@ -216,13 +239,7 @@ export function computePlatformOverviewStats(
       Boolean(post.scheduled_at) &&
       Date.parse(post.scheduled_at!) > nowMs &&
       Boolean(post.platforms?.includes(platform)) &&
-      belongsUnambiguouslyToBrand(
-        selectedIds,
-        brandAccountIds,
-        otherBrandPlatformAccountIds,
-        totalBrandCount,
-        hasPlatformAccountInBrand,
-      );
+      isScheduledForBrand(selectedIds, brandAccountIds, totalBrandCount, hasPlatformAccountInBrand);
 
     if (isScheduled) {
       scheduledCount += 1;
@@ -240,6 +257,7 @@ export function computePlatformOverviewStats(
             selectedIds,
             brandAccountIds,
             otherBrandPlatformAccountIds,
+            allActiveAccountIds,
             totalBrandCount,
             hasPlatformAccountInBrand,
           );

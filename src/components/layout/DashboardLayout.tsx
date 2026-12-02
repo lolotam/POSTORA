@@ -1,4 +1,4 @@
-import { Fragment, Suspense, useMemo, useState, type ReactNode } from "react";
+import { Fragment, Suspense, useCallback, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, Outlet, matchPath, useLocation, useNavigate } from "react-router-dom";
 import { ChevronDown, Crown, Loader2, LogOut, Shield } from "lucide-react";
@@ -64,7 +64,13 @@ function DashboardLayoutInner({
   const { planName, isPro, isBusiness, isFree } = useSubscription();
   const { publishingPosts, isPublishing } = usePublishing();
   const { flags, isLoading: flagsLoading } = useFeatureFlags();
-  const { accounts: brandAccounts } = useBrandScopedAccounts();
+  const {
+    accounts: brandAccounts,
+    accountsError,
+    refetchAccounts,
+    isError: brandError,
+    refetchProfiles,
+  } = useBrandScopedAccounts();
   const chromeOptions = useShellChromeOptions();
 
   const scheduledQuery = useScheduledPostCount();
@@ -117,6 +123,11 @@ function DashboardLayoutInner({
     navigate("/");
   };
 
+  const handleRetryScope = useCallback(() => {
+    if (brandError) void refetchProfiles();
+    if (accountsError) void refetchAccounts();
+  }, [brandError, accountsError, refetchProfiles, refetchAccounts]);
+
   const userInitials = profile?.full_name
     ? profile.full_name.split(" ").map((n) => n[0]).join("").toUpperCase().slice(0, 2)
     : profile?.email?.slice(0, 2).toUpperCase() || "U";
@@ -135,7 +146,8 @@ function DashboardLayoutInner({
   const topBarTrailing = (
     <>
       <PublishingStatusWidget publishingPosts={publishingPosts} isPublishing={isPublishing} />
-      <div className="hidden min-[600px]:flex items-center gap-1.5 md:gap-2">
+      {/* Secondary header controls stay collapsed below md (768px) so 600px tablets never overflow. */}
+      <div className="hidden md:flex items-center gap-1.5 lg:gap-2">
         {secondaryUtilities}
       </div>
       <NotificationBell />
@@ -222,6 +234,8 @@ function DashboardLayoutInner({
       activeWorkspaceId={activeWorkspaceId}
       activeEntryPath={activeEntryPath}
       connectedPlatforms={connectedPlatforms}
+      accountFetchError={accountsError}
+      onRetryAccounts={handleRetryScope}
       scheduledCount={scheduledCount}
       scheduledCountUnavailable={scheduledCountUnavailable}
       scheduledCountLabel={scheduledCountLabel}

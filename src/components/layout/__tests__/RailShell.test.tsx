@@ -16,6 +16,8 @@ const viewerState = vi.hoisted(() => ({
   flagsLoading: false,
   isAdmin: false,
   isPublishing: false,
+  accountsError: false,
+  refetchAccounts: vi.fn(),
   profiles: [
     { id: "prof-1", user_id: "user-1", name: "Brand One", share_token: null, is_public: false, created_at: "", updated_at: "" },
     { id: "prof-2", user_id: "user-1", name: "Brand Two", share_token: null, is_public: false, created_at: "", updated_at: "" },
@@ -60,7 +62,12 @@ vi.mock("@/hooks/useSocialProfiles", () => ({
 }));
 
 vi.mock("@/hooks/useSocialAccounts", () => ({
-  useSocialAccounts: () => ({ data: viewerState.accounts, isLoading: false, refetch: vi.fn() }),
+  useSocialAccounts: () => ({
+    data: viewerState.accounts,
+    isLoading: false,
+    isError: viewerState.accountsError,
+    refetch: viewerState.refetchAccounts,
+  }),
 }));
 
 vi.mock("@/hooks/useFeatureFlags", async (importOriginal) => {
@@ -156,6 +163,8 @@ describe("RailShell", () => {
     viewerState.flagsLoading = false;
     viewerState.isAdmin = false;
     viewerState.isPublishing = false;
+    viewerState.accountsError = false;
+    viewerState.refetchAccounts.mockReset();
     releaseLazyPage = null;
     localStorage.clear();
     useBrandProfileStore.setState({ byUser: {} });
@@ -336,6 +345,70 @@ describe("RailShell", () => {
 
     expect(within(rail).queryByRole("button", { name: "Facebook" })).not.toBeInTheDocument();
     expect(within(rail).getByRole("button", { name: "Threads" })).toBeInTheDocument();
+  });
+
+  it("attaches null-profile connected platforms ONLY to the default brand on the rail", async () => {
+    const nullWa = { ...viewerState.accounts[0], id: "acc-null-wa", platform: "whatsapp", platform_username: "Null WA", social_profile_id: null };
+    viewerState.accounts = [...viewerState.accounts, nullWa];
+    try {
+      renderShell(["/dashboard"]);
+      const rail = screen.getByRole("navigation", { name: "Workspace switcher" });
+      expect(within(rail).getByRole("button", { name: "WhatsApp" })).toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole("combobox", { name: "Select brand" }));
+      await userEvent.click(await screen.findByRole("option", { name: "Brand Two" }));
+      expect(within(rail).queryByRole("button", { name: "WhatsApp" })).not.toBeInTheDocument();
+    } finally {
+      viewerState.accounts = viewerState.accounts.slice(0, 5);
+    }
+  });
+
+  it("shows an accessible rail retry state when social_accounts fails instead of silent empty state", async () => {
+    viewerState.accountsError = true;
+    renderShell(["/dashboard"]);
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load connected platforms.");
+    await userEvent.click(screen.getByRole("button", { name: "Retry loading accounts" }));
+    expect(viewerState.refetchAccounts).toHaveBeenCalledTimes(1);
+  });
+
+  it("resets shell layout options immediately on route navigation away from CanvasPage", async () => {
+    const { container } = renderShell(["/canvas"]);
+    const main = container.querySelector("main") as HTMLElement;
+    expect(main.className).toContain("overflow-hidden");
+    expect(main.className).toContain("flex-none");
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const dialog = await screen.findByRole("dialog");
+    const searchInput = within(dialog).getByPlaceholderText("Jump to a page...");
+    await userEvent.type(searchInput, "Dashboard");
+    await userEvent.click(within(dialog).getByText("Dashboard"));
+
+    expect(await screen.findByText("Dashboard view")).toBeInTheDocument();
+    expect(main.className).not.toContain("overflow-hidden");
+    expect(main.className).toContain("flex-1");
+  });
+
+  it("collapses secondary header utilities below md for narrow 600px tablets", async () => {
+    mockMatchMedia("tablet");
+    renderShell(["/dashboard"]);
+    const header = document.querySelector("header") as HTMLElement;
+    const creditsInHeader = within(header).getByTestId("credits-indicator");
+    expect(creditsInHeader.parentElement?.className).toContain("hidden md:flex");
+
+    // Secondary utilities stay reachable inside the tablet floating panel
+    await userEvent.click(screen.getByRole("button", { name: "All" }));
+    const panelAside = screen.getByRole("navigation", { name: "All" }).closest("aside")!;
+    expect(within(panelAside).getByTestId("credits-indicator")).toBeInTheDocument();
+  });
+
+  it("gives phone drawer close control at least a 44px hit target", async () => {
+    mockMatchMedia("phone");
+    renderShell(["/dashboard"]);
+    await userEvent.click(screen.getByRole("button", { name: "Open menu" }));
+    const dialog = await screen.findByRole("dialog");
+    const closeBtn = within(dialog).getByRole("button", { name: "Close" });
+    expect(closeBtn.className).toContain("min-h-[44px]");
+    expect(closeBtn.className).toContain("min-w-[44px]");
   });
 
   it("keeps RailShell, PlatformOverviewPage, OtherChannels, sheet.tsx, and WhatsAppLayout free of physical horizontal CSS classes", () => {

@@ -5,7 +5,7 @@ export default function CanvasPage() {
   useShellLayoutOptions({ noPadding: true, hideFooter: true, fullBleed: true });
 
   return (
-    <div className="h-full w-full overflow-hidden">
+    <div className="flex-1 min-h-0 h-full w-full overflow-hidden">
       <Canvas />
     </div>
   );

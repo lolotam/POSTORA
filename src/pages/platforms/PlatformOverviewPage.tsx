@@ -46,7 +46,7 @@ import {
   requestYouTubeConnection,
 } from "@/components/profiles/YouTubeConnectMethodDialog";
 import { useBrandScopedAccounts, useEnsureBrandProfileId } from "@/hooks/useBrandProfile";
-import { useFeatureFlags } from "@/hooks/useFeatureFlags";
+import { useFeatureFlags, type FeatureFlags } from "@/hooks/useFeatureFlags";
 import { usePostsWithResults } from "@/hooks/usePosts";
 import { useProfileOAuth } from "@/hooks/useProfileOAuth";
 import { useConnectorWorkspace } from "@/features/connectors";
@@ -63,13 +63,13 @@ import {
 } from "@/pages/platforms/platformOverviewModel";
 import type { RailPlatform } from "@/components/layout/navTree";
 
-const HANDLER_PLATFORMS = new Set<RailPlatform>([
-  "facebook",
-  "instagram",
-  "threads",
-  "youtube",
-  "whatsapp",
-]);
+const HANDLER_PLATFORM_FLAG: Partial<Record<RailPlatform, keyof FeatureFlags>> = {
+  facebook: "msgFacebook",
+  instagram: "msgInstagram",
+  threads: "msgThreads",
+  youtube: "youtubeComments",
+  whatsapp: "msgWhatsapp",
+};
 
 function sharedLinkIcon(kind: PlatformSharedLinkKind) {
   switch (kind) {
@@ -103,7 +103,7 @@ export default function PlatformOverviewPage() {
   const { platform: rawPlatform } = useParams<{ platform: string }>();
   const { t } = useTranslation("nav");
   const { toast } = useToast();
-  const { flags } = useFeatureFlags();
+  const { flags, isLoading: flagsLoading } = useFeatureFlags();
   const {
     accounts: brandAccounts,
     allAccounts,
@@ -113,9 +113,15 @@ export default function PlatformOverviewPage() {
     isError: brandError,
     isResolved: brandResolved,
     accountsLoading,
+    accountsError,
     refetchProfiles,
+    refetchAccounts,
   } = useBrandScopedAccounts();
-  const { data: postsWithResults = [] } = usePostsWithResults();
+  const {
+    data: postsWithResults = [],
+    isLoading: postsLoading,
+    isError: postsError = false,
+  } = usePostsWithResults();
   const youtubeWorkspace = useConnectorWorkspace(null);
 
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
@@ -161,7 +167,9 @@ export default function PlatformOverviewPage() {
   } = useProfileOAuth();
 
   const platform = isRailPlatform(rawPlatform) ? rawPlatform : null;
-  const scopeReady = brandResolved && !accountsLoading;
+  const scopeError = brandError || accountsError;
+  const scopeReady = brandResolved && !accountsLoading && !accountsError;
+  const postsReady = scopeReady && !postsLoading && !postsError;
 
   const platformAccounts = useMemo(
     () => (platform && scopeReady ? brandAccounts.filter((account) => account.platform === platform) : []),
@@ -178,19 +186,33 @@ export default function PlatformOverviewPage() {
     );
   }, [allAccounts, platform, platformAccounts, scopeReady]);
 
+  const allActiveAccountIds = useMemo(
+    () => (scopeReady ? new Set(allAccounts.map((account) => account.id)) : undefined),
+    [allAccounts, scopeReady],
+  );
+
   const stats = useMemo(
     () =>
       platform
         ? computePlatformOverviewStats(
             platform,
             platformAccounts,
-            scopeReady ? postsWithResults : [],
+            postsReady ? postsWithResults : [],
             profiles.length,
             Date.now(),
             otherBrandPlatformAccountIds,
+            allActiveAccountIds,
           )
         : null,
-    [platform, platformAccounts, scopeReady, postsWithResults, profiles.length, otherBrandPlatformAccountIds],
+    [
+      platform,
+      platformAccounts,
+      postsReady,
+      postsWithResults,
+      profiles.length,
+      otherBrandPlatformAccountIds,
+      allActiveAccountIds,
+    ],
   );
 
   const sharedLinks = useMemo(
@@ -208,6 +230,12 @@ export default function PlatformOverviewPage() {
   const requiresMedia = MEDIA_REQUIRED_PLATFORMS.includes(platform);
   const whatsappSetupHref = flags.msgWhatsapp ? "/messaging/whatsapp/setup" : "/profiles";
   const actionsDisabled = !scopeReady || isResolvingProfile || connectingPlatform === platform;
+  const handlerFlag = HANDLER_PLATFORM_FLAG[platform];
+  const canRenderHandler =
+    scopeReady &&
+    !flagsLoading &&
+    Boolean(handlerFlag && flags[handlerFlag]) &&
+    platformAccounts.length > 0;
 
   const effectiveAccountId =
     selectedAccountId && platformAccounts.some((a) => a.id === selectedAccountId)
@@ -241,6 +269,11 @@ export default function PlatformOverviewPage() {
       case "whatsappShop":
         return t("sidebar.whatsappShop", "WhatsApp Shop");
     }
+  };
+
+  const handleRetryScope = () => {
+    if (brandError) void refetchProfiles();
+    if (accountsError) void refetchAccounts();
   };
 
   const onConnectClick = async () => {
@@ -367,13 +400,19 @@ export default function PlatformOverviewPage() {
           <CardHeader className="pb-2">
             <CardDescription>{t("platforms.stats.published", "Published Posts")}</CardDescription>
             <CardTitle className="text-2xl tabular-nums">
-              {scopeReady ? stats.publishedCount : "—"}
+              {postsReady ? stats.publishedCount : "—"}
             </CardTitle>
           </CardHeader>
           <CardContent>
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-              {stats.failedCount > 0 ? (
+              {!postsReady ? (
+                <span>
+                  {postsError
+                    ? t("platforms.stats.unavailable", "Post stats unavailable")
+                    : t("platforms.stats.loading", "Loading post stats...")}
+                </span>
+              ) : stats.failedCount > 0 ? (
                 <span>{t("platforms.stats.failedCount", "{{count}} failed", { count: stats.failedCount })}</span>
               ) : (
                 <span>{t("platforms.stats.delivered", "Delivered on {{platform}}", { platform: platformName })}</span>
@@ -386,13 +425,19 @@ export default function PlatformOverviewPage() {
           <CardHeader className="pb-2">
             <CardDescription>{t("platforms.stats.scheduled", "Scheduled Posts")}</CardDescription>
             <CardTitle className="text-2xl tabular-nums">
-              {scopeReady ? stats.scheduledCount : "—"}
+              {postsReady ? stats.scheduledCount : "—"}
             </CardTitle>
           </CardHeader>
           <CardContent>
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{t("platforms.stats.queued", "Upcoming queue")}</span>
+              <span>
+                {postsReady
+                  ? t("platforms.stats.queued", "Upcoming queue")
+                  : postsError
+                    ? t("platforms.stats.unavailable", "Post stats unavailable")
+                    : t("platforms.stats.loading", "Loading post stats...")}
+              </span>
             </div>
           </CardContent>
         </Card>
@@ -444,7 +489,7 @@ export default function PlatformOverviewPage() {
           </CardHeader>
           <CardContent className="space-y-3">
             {!scopeReady ? (
-              <BrandScopeStatus isError={brandError} onRetry={() => { void refetchProfiles(); }} />
+              <BrandScopeStatus isError={scopeError} onRetry={handleRetryScope} />
             ) : platformAccounts.length === 0 ? (
               <div className="rounded-lg border border-dashed border-border p-6 text-center space-y-3">
                 <p className="text-sm text-muted-foreground">
@@ -473,7 +518,7 @@ export default function PlatformOverviewPage() {
         </Card>
 
         <div className="space-y-6">
-          {scopeReady && HANDLER_PLATFORMS.has(platform) && platformAccounts.length > 0 && (
+          {canRenderHandler && (
             <div className="space-y-3">
               {platformAccounts.length > 1 && (
                 <div className="flex items-center justify-between gap-3">

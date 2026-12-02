@@ -25,7 +25,9 @@ export default function OtherChannels() {
     isError: brandError,
     isResolved: brandResolved,
     accountsLoading,
+    accountsError,
     refetchProfiles,
+    refetchAccounts,
   } = useBrandScopedAccounts();
 
   const onProfileError = useCallback(
@@ -57,8 +59,14 @@ export default function OtherChannels() {
     clearBlueskyDialog,
   } = useProfileOAuth();
 
-  const scopeReady = brandResolved && !accountsLoading;
+  const scopeError = brandError || accountsError;
+  const scopeReady = brandResolved && !accountsLoading && !accountsError;
   const actionsDisabled = !scopeReady || isResolvingProfile;
+
+  const handleRetryScope = () => {
+    if (brandError) void refetchProfiles();
+    if (accountsError) void refetchAccounts();
+  };
 
   const onConnect = async (platform: Platform) => {
     if (!scopeReady) return;
@@ -106,7 +114,7 @@ export default function OtherChannels() {
       </div>
 
       {!scopeReady ? (
-        <BrandScopeStatus isError={brandError} onRetry={() => { void refetchProfiles(); }} />
+        <BrandScopeStatus isError={scopeError} onRetry={handleRetryScope} />
       ) : null}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -132,7 +140,9 @@ export default function OtherChannels() {
                           ? t("otherChannels.connectedCount", "{{count}} connected", {
                               count: channelAccounts.length,
                             })
-                          : t("platforms.loadingAccounts", "Loading brand accounts...")}
+                          : scopeError
+                            ? t("platforms.loadErrorShort", "Unavailable until retry")
+                            : t("platforms.loadingAccounts", "Loading brand accounts...")}
                       </CardDescription>
                     </div>
                   </div>
@@ -159,7 +169,9 @@ export default function OtherChannels() {
               <CardContent className="space-y-2">
                 {!scopeReady ? (
                   <p className="text-xs text-muted-foreground">
-                    {t("platforms.loadingAccounts", "Loading brand accounts...")}
+                    {scopeError
+                      ? t("platforms.loadErrorShort", "Unavailable until retry")
+                      : t("platforms.loadingAccounts", "Loading brand accounts...")}
                   </p>
                 ) : channelAccounts.length === 0 ? (
                   <p className="text-xs text-muted-foreground">

@@ -121,6 +121,8 @@ export interface NavEntry {
   matchPrefixes?: readonly string[];
   /** Optional dynamic path resolver; returning `null` hides the entry. */
   resolvePath?: (flags: FeatureFlags, ctx: NavContext) => string | null;
+  /** Optional dynamic `matchPaths` resolver evaluated against flags and context. */
+  resolveMatchPaths?: (flags: FeatureFlags, ctx: NavContext) => readonly string[];
   /** Absent means the entry is always visible. */
   visibleWhen?: NavVisibilityRule;
 }
@@ -247,6 +249,11 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
               icon: Inbox,
               visibleWhen: anyMessagingFlagOn,
               matchPaths: ["/messaging"],
+              resolveMatchPaths: (flags) => [
+                "/messaging",
+                ...(flags.msgFacebook ? ["/messaging/facebook"] : []),
+                ...(flags.msgInstagram ? ["/messaging/instagram"] : []),
+              ],
             },
             { labelKey: "sidebar.commentManager", label: t("sidebar.commentManager", "Comment Manager"), path: "/comments", icon: MessageCircle, visibleWhen: flagOn("commentManager") },
             { labelKey: "sidebar.humanAgent", label: t("sidebar.humanAgent", "Human Agent"), path: "/human-agent", icon: Headphones, visibleWhen: flagOn("humanAgent") },
@@ -588,13 +595,14 @@ function resolveEntries(entries: NavEntry[], flags: FeatureFlags, ctx: NavContex
   const out: NavEntry[] = [];
   for (const entry of entries) {
     if (entry.visibleWhen && entry.visibleWhen(flags, ctx) !== true) continue;
+    const matchPaths = entry.resolveMatchPaths ? entry.resolveMatchPaths(flags, ctx) : entry.matchPaths;
     if (entry.resolvePath) {
       const resolved = entry.resolvePath(flags, ctx);
       if (!resolved) continue;
-      out.push({ ...entry, path: resolved });
+      out.push({ ...entry, matchPaths, path: resolved });
       continue;
     }
-    out.push(entry);
+    out.push(matchPaths === entry.matchPaths ? entry : { ...entry, matchPaths });
   }
   return out;
 }

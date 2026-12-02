@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect } from "react";
+import { useLocation } from "react-router-dom";
 
 export interface ShellChromeOptions {
   noPadding?: boolean;
@@ -6,15 +7,30 @@ export interface ShellChromeOptions {
   fullBleed?: boolean;
 }
 
-export interface ShellChromeContextValue {
+export interface ShellChromeRegistration {
+  ownerPathname: string;
   options: ShellChromeOptions;
-  setOptions: (next: ShellChromeOptions) => void;
+}
+
+export interface ShellChromeContextValue {
+  registration: ShellChromeRegistration | null;
+  setRegistration: (next: ShellChromeRegistration | null) => void;
 }
 
 export const ShellChromeStateContext = createContext<ShellChromeContextValue | null>(null);
 
+/**
+ * Reads shell chrome options only when they were registered for the active pathname,
+ * so an outgoing page's fullBleed/noPadding/hideFooter never leaks onto the destination
+ * route while its chunk loads or before passive effects clean up.
+ */
 export function useShellChromeOptions(): ShellChromeOptions {
-  return useContext(ShellChromeStateContext)?.options ?? {};
+  const { pathname } = useLocation();
+  const registration = useContext(ShellChromeStateContext)?.registration;
+  if (!registration || registration.ownerPathname !== pathname) {
+    return {};
+  }
+  return registration.options;
 }
 
 /**
@@ -27,12 +43,16 @@ export function useShellLayoutOptions({
   hideFooter = false,
   fullBleed = false,
 }: ShellChromeOptions) {
+  const { pathname } = useLocation();
   const ctx = useContext(ShellChromeStateContext);
-  const setOptions = ctx?.setOptions;
+  const setRegistration = ctx?.setRegistration;
 
   useEffect(() => {
-    if (!setOptions) return;
-    setOptions({ noPadding, hideFooter, fullBleed });
-    return () => setOptions({});
-  }, [setOptions, noPadding, hideFooter, fullBleed]);
+    if (!setRegistration) return;
+    setRegistration({
+      ownerPathname: pathname,
+      options: { noPadding, hideFooter, fullBleed },
+    });
+    return () => setRegistration(null);
+  }, [setRegistration, pathname, noPadding, hideFooter, fullBleed]);
 }

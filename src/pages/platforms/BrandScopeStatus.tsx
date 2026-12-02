@@ -9,7 +9,7 @@ interface BrandScopeStatusProps {
 
 /**
  * Shared loading / error banner shown by brand-scoped platform pages while
- * `social_profiles` or `social_accounts` are resolving or if the profile query failed.
+ * `social_profiles` or `social_accounts` are resolving or if either query failed.
  */
 export function BrandScopeStatus({ isError, onRetry }: BrandScopeStatusProps) {
   const { t } = useTranslation("nav");
@@ -22,7 +22,7 @@ export function BrandScopeStatus({ isError, onRetry }: BrandScopeStatusProps) {
       >
         <div className="flex items-center gap-2 text-destructive">
           <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{t("platforms.loadError", "Could not load brand profiles. Please retry.")}</span>
+          <span>{t("platforms.loadError", "Could not load brand accounts. Please retry.")}</span>
         </div>
         <Button type="button" variant="outline" size="sm" onClick={onRetry} className="min-h-[44px] w-fit">
           {t("platforms.retry", "Retry")}

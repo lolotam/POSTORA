@@ -18,9 +18,14 @@ import type { SocialAccount } from "@/hooks/useSocialAccounts";
 
 const mockState = vi.hoisted(() => ({
   flags: null as FeatureFlags | null,
+  flagsLoading: false,
   profilesLoading: false,
   profilesError: false,
+  accountsError: false,
+  postsLoading: false,
+  postsError: false,
   refetchProfiles: vi.fn(),
+  refetchAccounts: vi.fn(),
   handleConnectPlatform: vi.fn(),
   handleReconnectPlatform: vi.fn(),
   profiles: [
@@ -124,7 +129,7 @@ vi.mock("@/hooks/useFeatureFlags", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/hooks/useFeatureFlags")>();
   return {
     ...actual,
-    useFeatureFlags: () => ({ flags: mockState.flags ?? actual.DEFAULT_FLAGS, isLoading: false }),
+    useFeatureFlags: () => ({ flags: mockState.flags ?? actual.DEFAULT_FLAGS, isLoading: mockState.flagsLoading }),
   };
 });
 
@@ -140,11 +145,20 @@ vi.mock("@/hooks/useSocialProfiles", () => ({
 }));
 
 vi.mock("@/hooks/useSocialAccounts", () => ({
-  useSocialAccounts: () => ({ data: mockState.accounts, isLoading: false, refetch: vi.fn() }),
+  useSocialAccounts: () => ({
+    data: mockState.accounts,
+    isLoading: false,
+    isError: mockState.accountsError,
+    refetch: mockState.refetchAccounts,
+  }),
 }));
 
 vi.mock("@/hooks/usePosts", () => ({
-  usePostsWithResults: () => ({ data: mockState.posts, isLoading: false }),
+  usePostsWithResults: () => ({
+    data: mockState.posts,
+    isLoading: mockState.postsLoading,
+    isError: mockState.postsError,
+  }),
 }));
 
 vi.mock("@/hooks/useProfileOAuth", () => ({
@@ -272,7 +286,7 @@ describe("platformOverviewModel capability matrix", () => {
     });
   });
 
-  it("counts published posts once per post and omits ambiguous cross-brand unattributed results", () => {
+  it("counts published posts once per post, handles cross-brand scheduled posts, and omits ambiguous/disconnected unattributed results", () => {
     const brandOneAccA = { ...mockState.accounts[0], id: "acc-fb-1a" };
     const brandOneAccB = { ...mockState.accounts[0], id: "acc-fb-1b" };
     const posts = [
@@ -293,6 +307,21 @@ describe("platformOverviewModel capability matrix", () => {
           { platform: "facebook", social_account_id: null, status: "success" },
         ],
       },
+      {
+        status: "completed",
+        platforms: ["facebook"],
+        metadata: { selected_account_ids: ["acc-fb-1a", "acc-fb-disconnected"] },
+        platformResults: [
+          { platform: "facebook", social_account_id: null, status: "success" },
+        ],
+      },
+      {
+        status: "scheduled",
+        scheduled_at: "2099-07-01T00:00:00Z",
+        platforms: ["facebook"],
+        metadata: { selected_account_ids: ["acc-fb-1a", "acc-fb-2"] },
+        platformResults: [],
+      },
     ];
 
     const stats = computePlatformOverviewStats(
@@ -302,18 +331,25 @@ describe("platformOverviewModel capability matrix", () => {
       2,
       Date.now(),
       new Set(["acc-fb-2"]),
+      new Set(["acc-fb-1a", "acc-fb-1b", "acc-fb-2"]),
     );
     expect(stats.publishedCount).toBe(1);
+    expect(stats.scheduledCount).toBe(1);
   });
 
-  it("keeps null-profile accounts with the selected brand and returns empty while unresolved", () => {
-    const nullAccount = { ...mockState.accounts[0], id: "acc-null", social_profile_id: null };
+  it("attaches null-profile accounts ONLY to the default brand and returns empty while unresolved", () => {
+    const nullAccount = { ...mockState.accounts[0], id: "acc-null", platform_username: "Unassigned FB", social_profile_id: null };
     const items = [...mockState.accounts, nullAccount];
 
-    expect(scopeAccountsByBrand(items, "prof-1", false)).toEqual([]);
-    expect(scopeAccountsByBrand(items, "prof-1", true).map((a) => a.id)).toEqual([
+    expect(scopeAccountsByBrand(items, "prof-1", false, "prof-1")).toEqual([]);
+    // Attached to default brand (prof-1)
+    expect(scopeAccountsByBrand(items, "prof-1", true, "prof-1").map((a) => a.id)).toEqual([
       "acc-fb-1",
       "acc-null",
+    ]);
+    // NOT attached to non-default brand (prof-2)
+    expect(scopeAccountsByBrand(items, "prof-2", true, "prof-1").map((a) => a.id)).toEqual([
+      "acc-fb-2",
     ]);
   });
 });
@@ -323,14 +359,19 @@ describe("PlatformOverviewPage", () => {
     localStorage.clear();
     useBrandProfileStore.setState({ byUser: {} });
     mockState.flags = allFlagsEnabled();
+    mockState.flagsLoading = false;
     mockState.profilesLoading = false;
     mockState.profilesError = false;
+    mockState.accountsError = false;
+    mockState.postsLoading = false;
+    mockState.postsError = false;
     mockState.refetchProfiles.mockReset();
+    mockState.refetchAccounts.mockReset();
     mockState.handleConnectPlatform.mockReset();
     mockState.handleReconnectPlatform.mockReset();
   });
 
-  it("shows loading/error states cleanly without exposing accounts before profiles resolve", async () => {
+  it("shows loading/error states cleanly for profile or account failures without exposing accounts", async () => {
     mockState.profilesLoading = true;
     const { rerender } = renderPlatform("facebook");
 
@@ -343,10 +384,63 @@ describe("PlatformOverviewPage", () => {
     mockState.profilesError = true;
     rerender(<PlatformOverviewPage />);
 
-    expect(screen.getByRole("alert")).toHaveTextContent("Could not load brand profiles. Please retry.");
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load brand accounts. Please retry.");
     expect(screen.getByRole("button", { name: "Connect" })).toBeDisabled();
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(mockState.refetchProfiles).toHaveBeenCalledTimes(1);
+
+    mockState.profilesError = false;
+    mockState.accountsError = true;
+    rerender(<PlatformOverviewPage />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load brand accounts. Please retry.");
+    expect(screen.getByRole("button", { name: "Connect" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(mockState.refetchAccounts).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows loading/unavailable state on post stat cards and hides automation handler when its platform flag is off", () => {
+    mockState.postsLoading = true;
+    mockState.accounts = [
+      ...mockState.accounts,
+      { ...mockState.accounts[0], id: "acc-yt-1", platform: "youtube", platform_username: "YT Channel", social_profile_id: "prof-1" },
+    ];
+    mockState.flags = { ...allFlagsEnabled(), youtubeComments: false };
+
+    const { rerender } = renderPlatform("youtube");
+    expect(screen.getAllByText("Loading post stats...").length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByTestId("automation-handler-card")).not.toBeInTheDocument();
+
+    mockState.postsLoading = false;
+    mockState.postsError = true;
+    rerender(<PlatformOverviewPage />);
+    expect(screen.getAllByText("Post stats unavailable").length).toBeGreaterThanOrEqual(2);
+    mockState.accounts = mockState.accounts.slice(0, 2);
+  });
+
+  it("attaches a null-profile account only to the default brand in overview list and handler picker", () => {
+    const initialAccounts = mockState.accounts;
+    const nullFb = {
+      ...initialAccounts[0],
+      id: "acc-null-fb",
+      platform_username: "Legacy Unassigned FB",
+      social_profile_id: null,
+    };
+    mockState.accounts = [...initialAccounts, nullFb];
+    try {
+      const { rerender } = renderPlatform("facebook");
+      expect(screen.getAllByText("Brand One FB").length).toBeGreaterThanOrEqual(1);
+      expect(screen.getByText("Legacy Unassigned FB")).toBeInTheDocument();
+      // Handler picker also exposes accounts for default brand (including the unassigned one)
+      expect(screen.getByRole("combobox")).toBeInTheDocument();
+
+      // Switch to non-default brand prof-2: unassigned account must NOT appear
+      useBrandProfileStore.getState().setSelectedProfileId("user-1", "prof-2");
+      rerender(<PlatformOverviewPage />);
+      expect(screen.getByText("Brand Two FB")).toBeInTheDocument();
+      expect(screen.queryByText("Legacy Unassigned FB")).not.toBeInTheDocument();
+    } finally {
+      mockState.accounts = initialAccounts;
+    }
   });
 
   it("scopes rendered accounts, stats, handler card, and reconnect action to the selected brand", async () => {

@@ -457,6 +457,14 @@ describe("visibleNav and route resolution", () => {
       workspaceId: "setup",
       activeEntryPath: "/settings",
     });
+    expect(resolveActiveNav("/messaging/facebook", "", fullVisible)).toEqual({
+      workspaceId: "all",
+      activeEntryPath: "/messaging",
+    });
+    expect(resolveActiveNav("/messaging/instagram", "", fullVisible)).toEqual({
+      workspaceId: "all",
+      activeEntryPath: "/messaging",
+    });
     expect(activePlatformOverviewWorkspaceId("/Platforms/TikTok/")).toBe("tiktok");
 
     // Nav-only-gated route with flag off falls back to "all" with no current entry (spec §9.2)

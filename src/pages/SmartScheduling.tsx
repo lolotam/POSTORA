@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
-import { Navigate } from "react-router-dom";
+import { Link, Navigate } from "react-router-dom";
 import { useSmartScheduling } from "@/hooks/useSmartScheduling";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
@@ -144,11 +144,13 @@ export default function SmartScheduling() {
                         <p className="text-xs text-muted-foreground min-h-[2rem]">{slot.reason}</p>
                         <Button
                           size="sm"
+                          asChild
                           className="w-full mt-4 text-white border-0 shadow-lg hover:brightness-110 bg-neutral-900 dark:bg-neutral-800"
-                          onClick={() => window.location.href = `/post?schedule=${slot.day}&time=${slot.hour}`}
                         >
-                          <Sparkles className="h-3.5 w-3.5 me-1.5" />
-                          {t("smart.actions.schedulePost", "Schedule Post")}
+                          <Link to={`/post?schedule=${slot.day}&time=${slot.hour}`}>
+                            <Sparkles className="h-3.5 w-3.5 me-1.5" />
+                            {t("smart.actions.schedulePost", "Schedule Post")}
+                          </Link>
                         </Button>
                       </div>
                     </GradientRingCard>

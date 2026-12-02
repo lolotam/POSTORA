@@ -11,7 +11,9 @@ import type { SocialAccount } from "@/hooks/useSocialAccounts";
 const mockState = vi.hoisted(() => ({
   profilesLoading: false,
   profilesError: false,
+  accountsError: false,
   refetchProfiles: vi.fn(),
+  refetchAccounts: vi.fn(),
   handleConnectPlatform: vi.fn(),
   handleReconnectPlatform: vi.fn(),
   profiles: [
@@ -83,7 +85,12 @@ vi.mock("@/hooks/useSocialProfiles", () => ({
 }));
 
 vi.mock("@/hooks/useSocialAccounts", () => ({
-  useSocialAccounts: () => ({ data: mockState.accounts, isLoading: false, refetch: vi.fn() }),
+  useSocialAccounts: () => ({
+    data: mockState.accounts,
+    isLoading: false,
+    isError: mockState.accountsError,
+    refetch: mockState.refetchAccounts,
+  }),
 }));
 
 vi.mock("@/hooks/useProfileOAuth", () => ({
@@ -118,12 +125,14 @@ describe("OtherChannels", () => {
     useBrandProfileStore.setState({ byUser: {} });
     mockState.profilesLoading = false;
     mockState.profilesError = false;
+    mockState.accountsError = false;
     mockState.refetchProfiles.mockReset();
+    mockState.refetchAccounts.mockReset();
     mockState.handleConnectPlatform.mockReset();
     mockState.handleReconnectPlatform.mockReset();
   });
 
-  it("disables channel connect actions and hides accounts until brand profiles resolve", async () => {
+  it("disables channel connect actions and hides accounts until profiles and accounts resolve", async () => {
     mockState.profilesLoading = true;
     const { rerender } = renderPage();
 
@@ -138,12 +147,38 @@ describe("OtherChannels", () => {
     mockState.profilesError = true;
     rerender(<OtherChannels />);
 
-    expect(screen.getByRole("alert")).toHaveTextContent("Could not load brand profiles. Please retry.");
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load brand accounts. Please retry.");
     for (const btn of screen.getAllByRole("button", { name: "Connect" })) {
       expect(btn).toBeDisabled();
     }
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(mockState.refetchProfiles).toHaveBeenCalledTimes(1);
+
+    mockState.profilesError = false;
+    mockState.accountsError = true;
+    rerender(<OtherChannels />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load brand accounts. Please retry.");
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(mockState.refetchAccounts).toHaveBeenCalledTimes(1);
+  });
+
+  it("attaches null-profile accounts only to the user default brand on OtherChannels", () => {
+    const nullReddit = {
+      ...mockState.accounts[0],
+      id: "acc-null-reddit",
+      platform: "reddit" as const,
+      platform_username: "u/unassigned",
+      social_profile_id: null,
+    };
+    mockState.accounts = [...mockState.accounts, nullReddit];
+
+    const { rerender } = renderPage();
+    expect(screen.getByText("u/unassigned")).toBeInTheDocument();
+
+    useBrandProfileStore.getState().setSelectedProfileId("user-1", "prof-2");
+    rerender(<OtherChannels />);
+    expect(screen.queryByText("u/unassigned")).not.toBeInTheDocument();
+    mockState.accounts = mockState.accounts.slice(0, 2);
   });
 
   it("lists Pinterest, LinkedIn, X, Bluesky, and Reddit with connect and create actions scoped to the brand", async () => {

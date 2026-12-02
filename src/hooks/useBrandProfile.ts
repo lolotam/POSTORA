@@ -4,6 +4,8 @@ import { useSocialAccounts, type SocialAccount } from "@/hooks/useSocialAccounts
 import { useEnsureDefaultProfile, useSocialProfiles, type SocialProfile } from "@/hooks/useSocialProfiles";
 import { useBrandProfileStore } from "@/stores/brandProfileStore";
 
+const inFlightDefaultProfiles = new Map<string, Promise<string | null>>();
+
 /**
  * Filter active social accounts to the currently selected brand (`social_profile_id`).
  *
@@ -11,18 +13,22 @@ import { useBrandProfileStore } from "@/stores/brandProfileStore";
  *   brands are never exposed or acted on during initial load or after a failed profile query.
  * - When resolved with no profiles yet (`activeProfileId === null`), returns `accounts`
  *   so single-account onboarding before profile creation keeps working.
- * - When a brand is selected, accounts whose `social_profile_id` is `null` remain visible
- *   with the selected brand (matching `useSocialAccounts`).
+ * - Unassigned accounts (`social_profile_id === null`) attach ONLY to `defaultProfileId`
+ *   (the user's first brand by `created_at`), never to other brands.
  */
 export function scopeAccountsByBrand<T extends { social_profile_id: string | null }>(
   accounts: readonly T[],
   activeProfileId: string | null,
   isResolved = true,
+  defaultProfileId: string | null = activeProfileId,
 ): T[] {
   if (!isResolved) return [];
   if (!activeProfileId) return [...accounts];
+  const includeUnassigned = defaultProfileId !== null && activeProfileId === defaultProfileId;
   return accounts.filter(
-    (account) => account.social_profile_id === activeProfileId || account.social_profile_id === null,
+    (account) =>
+      account.social_profile_id === activeProfileId ||
+      (includeUnassigned && account.social_profile_id === null),
   );
 }
 
@@ -30,6 +36,7 @@ export interface BrandProfileSelection {
   profiles: SocialProfile[];
   activeProfile: SocialProfile | null;
   activeProfileId: string | null;
+  defaultProfileId: string | null;
   setSelectedProfileId: (profileId: string) => void;
   isLoading: boolean;
   isError: boolean;
@@ -53,6 +60,9 @@ export function useBrandProfile(): BrandProfileSelection {
   const hasError = Boolean(isError);
   const isResolved = !isLoading && !hasError && profilesData !== undefined;
   const profiles = useMemo(() => (isResolved ? profilesData : []), [isResolved, profilesData]);
+
+  // First profile ordered by created_at ASC, matching useSocialProfiles and Profiles.tsx.
+  const defaultProfileId = profiles[0]?.id ?? null;
 
   const storedProfileId = useBrandProfileStore((state) =>
     userId ? state.byUser[userId] ?? null : null,
@@ -85,6 +95,7 @@ export function useBrandProfile(): BrandProfileSelection {
     profiles,
     activeProfile,
     activeProfileId: activeProfile?.id ?? null,
+    defaultProfileId,
     setSelectedProfileId,
     isLoading,
     isError: hasError,
@@ -98,6 +109,7 @@ export interface BrandScopedAccountsResult extends BrandProfileSelection {
   accounts: SocialAccount[];
   allAccounts: SocialAccount[];
   accountsLoading: boolean;
+  accountsError: boolean;
   refetchAccounts: () => Promise<unknown>;
 }
 
@@ -107,12 +119,19 @@ export function useBrandScopedAccounts(): BrandScopedAccountsResult {
   const {
     data: allAccounts = [],
     isLoading: accountsLoading,
+    isError: accountsError = false,
     refetch: refetchAccounts,
   } = useSocialAccounts();
 
   const accounts = useMemo(
-    () => scopeAccountsByBrand(allAccounts, brand.activeProfileId, brand.isResolved),
-    [allAccounts, brand.activeProfileId, brand.isResolved],
+    () =>
+      scopeAccountsByBrand(
+        allAccounts,
+        brand.activeProfileId,
+        brand.isResolved,
+        brand.defaultProfileId,
+      ),
+    [allAccounts, brand.activeProfileId, brand.isResolved, brand.defaultProfileId],
   );
 
   return {
@@ -120,20 +139,25 @@ export function useBrandScopedAccounts(): BrandScopedAccountsResult {
     accounts,
     allAccounts,
     accountsLoading,
-    refetchAccounts,
+    accountsError: Boolean(accountsError),
+    refetchAccounts: useCallback(async () => {
+      if (typeof refetchAccounts !== "function") return undefined;
+      return refetchAccounts();
+    }, [refetchAccounts]),
   };
 }
 
 /**
  * Returns a single-flight `resolveProfileId` helper and `isResolving` flag.
  * Refuses to resolve while brand profiles are still loading or failed, and shares
- * one in-flight mutation across concurrent clicks so duplicate default profiles are not created.
+ * one in-flight mutation across clicks and components in the same tab.
  */
 export function useEnsureBrandProfileId(
   activeProfileId: string | null,
   isResolved = true,
   onError?: (error: unknown) => void,
 ): { resolveProfileId: () => Promise<string | null>; isResolving: boolean } {
+  const { user } = useAuth();
   const ensureDefaultProfile = useEnsureDefaultProfile();
   const inFlightRef = useRef<Promise<string | null> | null>(null);
   const [isResolving, setIsResolving] = useState(false);
@@ -142,6 +166,12 @@ export function useEnsureBrandProfileId(
     if (!isResolved) return null;
     if (activeProfileId) return activeProfileId;
     if (inFlightRef.current) return inFlightRef.current;
+
+    const flightKey = user?.id ?? "__anonymous__";
+    const sharedExisting = inFlightDefaultProfiles.get(flightKey);
+    if (sharedExisting) {
+      return sharedExisting;
+    }
 
     const task = (async () => {
       setIsResolving(true);
@@ -153,13 +183,15 @@ export function useEnsureBrandProfileId(
         return null;
       } finally {
         inFlightRef.current = null;
+        inFlightDefaultProfiles.delete(flightKey);
         setIsResolving(false);
       }
     })();
 
     inFlightRef.current = task;
+    inFlightDefaultProfiles.set(flightKey, task);
     return task;
-  }, [activeProfileId, isResolved, ensureDefaultProfile, onError]);
+  }, [activeProfileId, isResolved, ensureDefaultProfile, onError, user?.id]);
 
   return { resolveProfileId, isResolving };
 }
