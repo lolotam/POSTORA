@@ -37,16 +37,61 @@ export function redactProviderUrl(message: string): string {
     .replace(/(https?:\/\/[^\s"'<>?]+)\?[^\s"'<>]*/g, "$1?[REDACTED]")
     // A credential-named parameter on its own, with or without a URL around it.
     .replace(
-      /((?:^|[?&\s])(?:key|api[_-]?key|token|access[_-]?token|secret|password|auth)=)[^&\s"'<>]*/gi,
+      /((?:^|[?&\s])(?:key|api[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|device[_-]?code|code[_-]?verifier|poll[_-]?token|secret|password|auth)=)[^&\s"'<>]*/gi,
       "$1[REDACTED]",
     );
 }
 
-export function redactProviderError(message: string, apiKey: string): string {
-  return redactProviderUrl(
-    (apiKey ? message.split(apiKey).join("[REDACTED]") : message).replace(
-      /["']?(authorization|x-api-key)["']?\s*[:=]\s*[^\r\n,}]+/gi,
+/**
+ * Redacts explicit secrets, URL query strings, key/value credentials, Bearer/Basic
+ * headers, JWTs, known API token prefixes, and long hex/base64 opaque tokens
+ * BEFORE truncating so a boundary slice never leaves a secret prefix intact.
+ */
+export function redactSensitiveTokens(message: string, knownSecrets?: string | readonly string[]): string {
+  let out = message;
+  const secrets = typeof knownSecrets === "string"
+    ? (knownSecrets ? [knownSecrets] : [])
+    : (knownSecrets ?? []).filter((s) => typeof s === "string" && s.length > 0);
+  for (const secret of secrets) {
+    out = out.split(secret).join("[REDACTED]");
+  }
+  out = redactProviderUrl(out)
+    .replace(/["']?(authorization|x-api-key)["']?\s*[:=]\s*[^\r\n,}]+/gi, "$1: [REDACTED]")
+    .replace(
+      /["']?(access_token|refresh_token|client_secret|api_key|api-key|id_token|device_code|code_verifier|poll_token|secret|password)["']?\s*:\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,}\r\n]+)/gi,
       "$1: [REDACTED]",
-    ),
-  ).slice(0, 500);
+    )
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, "$1 [REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g, "[REDACTED]")
+    .replace(/\b[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
+    .replace(/\b(?:sk|pk|rk|xoxb|xoxp)-[A-Za-z0-9_-]{10,}\b/gi, "[REDACTED]")
+    .replace(/\bgh[pousr]_[A-Za-z0-9]{10,}\b/g, "[REDACTED]")
+    .replace(/\b[0-9a-f]{24,}\b/gi, "[REDACTED]")
+    .replace(/\b(?=[A-Za-z0-9+/]*[A-Za-z])(?=[A-Za-z0-9+/]*[0-9])[A-Za-z0-9+/]{32,}={0,2}\b/g, "[REDACTED]")
+    .replace(/\b(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{28,}\b/g, "[REDACTED]");
+  return out;
+}
+
+export function redactProviderError(message: string, apiKey: string, maxLen = 500): string {
+  return redactSensitiveTokens(message, apiKey).slice(0, maxLen);
+}
+
+/**
+ * Accepts only short, token-free error codes matching `[a-z0-9_.-]{1,64}`.
+ * Redaction runs first so embedded tokens (JWTs, sk-*, long hex/base64) become
+ * `[REDACTED]` and are rejected instead of being forwarded to logs or responses.
+ */
+export function sanitizeErrorCode(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const redacted = redactSensitiveTokens(trimmed);
+  if (redacted !== trimmed) return undefined;
+  const normalized = redacted.toLowerCase();
+  return /^[a-z0-9_.-]{1,64}$/.test(normalized) ? normalized : undefined;
+}
+
+/** Strips CR/LF and non-ASCII bytes so Response header construction cannot throw. */
+export function sanitizeHeaderValue(value: string, maxLen = 300): string {
+  return value.replace(/[\r\n]+/g, " ").replace(/[^\x20-\x7E]/g, "").trim().slice(0, maxLen);
 }

@@ -37,6 +37,13 @@ export function useStartDeviceAiOAuth() {
   });
 }
 
+export function useCancelDeviceAiOAuth() {
+  return useMutation({
+    mutationFn: ({ provider, attemptId }: { provider: OAuthProviderId; attemptId?: string }) =>
+      aiProviderAuthGateway.cancelDevice(provider, attemptId),
+  });
+}
+
 export function usePollAiOAuth() {
   const queryClient = useQueryClient();
   return useMutation({

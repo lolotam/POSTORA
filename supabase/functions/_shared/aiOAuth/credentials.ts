@@ -1,6 +1,7 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { getOAuthProvider, refreshAnthropicToken, refreshOpenAICodexToken } from "npm:@mariozechner/pi-ai@0.73.1/oauth";
 import { AiOAuthError, AiOAuthStorageError, type AiOAuthErrorCode } from "./errors.ts";
+import { redactProviderError } from "../ai-routing-errors.ts";
 import type { OAuthProviderId, ZaiProjectLocation } from "./clients.ts";
 import {
   mintZaiProjectToken,
@@ -206,10 +207,11 @@ async function throwAfterFail(
   message: string,
   reauth: boolean,
 ): Promise<never> {
+  const safeMessage = redactProviderError(message, "", 500);
   const { data: recorded } = await credentialRpc(deps, "fail_ai_oauth_refresh", {
     p_oauth_provider: lease.provider,
     p_lease_token: lease.token,
-    p_error: message,
+    p_error: safeMessage,
     p_reauth: reauth,
   });
   // The row still says connected and holds the lease, so the requested
@@ -217,7 +219,7 @@ async function throwAfterFail(
   // false: a disconnect or reconnect replaced this lease, so the row never
   // took the requested status and must not be reported as if it had.
   if (recorded !== true) throw new AiOAuthError("lease_lost", "the connection changed while refreshing");
-  throw new AiOAuthError(code, message);
+  throw new AiOAuthError(code, safeMessage);
 }
 
 /**

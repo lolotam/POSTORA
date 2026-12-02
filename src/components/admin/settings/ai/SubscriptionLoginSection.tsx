@@ -14,6 +14,7 @@ import { AlertTriangle, Check, Copy, ExternalLink, Loader2 } from 'lucide-react'
 import { toast } from 'sonner';
 import {
   useAiProviderAuthCapabilities,
+  useCancelDeviceAiOAuth,
   useDisconnectAiOAuth,
   useFinishAiOAuth,
   usePollAiOAuth,
@@ -144,6 +145,7 @@ export function SubscriptionLoginSection({
   const finishLogin = useFinishAiOAuth();
   const startDevice = useStartDeviceAiOAuth();
   const pollDevice = usePollAiOAuth();
+  const cancelDevice = useCancelDeviceAiOAuth();
   const disconnect = useDisconnectAiOAuth();
   const testConnection = useTestAiOAuth();
 
@@ -158,6 +160,18 @@ export function SubscriptionLoginSection({
 
   const pollMutateRef = useRef(pollDevice.mutateAsync);
   pollMutateRef.current = pollDevice.mutateAsync;
+  const cancelMutateRef = useRef(cancelDevice.mutateAsync);
+  cancelMutateRef.current = cancelDevice.mutateAsync;
+  const flowEpochRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      flowEpochRef.current += 1;
+    };
+  }, []);
 
   const oauthProvider = OAUTH_PROVIDER_FOR_CODE[providerCode];
   const capability = capabilities?.providers.find((p) => p.oauth_provider === oauthProvider);
@@ -165,12 +179,15 @@ export function SubscriptionLoginSection({
   const needsReconnect = capability?.status === 'reauth_required';
   const hasStoredLogin = connected || needsReconnect;
   const enabled = capabilities?.enabled === true;
+  const unknownFlow = capability?.flow === 'unknown';
   const usesCallbackFlow = capability?.flow === 'pkce_callback';
   const usesDeviceFlow = capability?.flow === 'device_code' && !usePasteFallback;
 
   useEffect(() => {
     if (!deviceSession || deviceSession.status !== 'polling') return;
     let cancelled = false;
+    const effectEpoch = flowEpochRef.current;
+    const attemptId = deviceSession.attemptId;
     const delaySec =
       deviceSession.consecutiveErrors > 0
         ? Math.min(30, deviceSession.intervalSec * 2 ** Math.min(deviceSession.consecutiveErrors, 4))
@@ -179,25 +196,31 @@ export function SubscriptionLoginSection({
       try {
         const result = await pollMutateRef.current({
           provider: oauthProvider,
-          attemptId: deviceSession.attemptId,
+          attemptId,
         });
-        if (cancelled) return;
+        if (cancelled || !mountedRef.current || flowEpochRef.current !== effectEpoch) return;
         if (result.status === 'connected') {
-          setDeviceSession(null);
+          setDeviceSession((prev) => (prev && prev.attemptId === attemptId ? null : prev));
           toast.success('Subscription connected');
         } else if (result.status === 'expired' || result.status === 'denied') {
           setDeviceSession((prev) =>
-            prev ? { ...prev, status: result.status, message: result.message } : null,
+            prev && prev.attemptId === attemptId
+              ? { ...prev, status: result.status, message: result.message }
+              : prev,
           );
         } else {
           setDeviceSession((prev) =>
-            prev ? { ...prev, intervalSec: result.interval_sec, consecutiveErrors: 0 } : null,
+            prev && prev.attemptId === attemptId
+              ? { ...prev, intervalSec: result.interval_sec, consecutiveErrors: 0 }
+              : prev,
           );
         }
       } catch (err) {
-        if (cancelled) return;
+        if (cancelled || !mountedRef.current || flowEpochRef.current !== effectEpoch) return;
         const nowMs = Date.now();
-        setDeviceSession((prev) => (prev ? nextPollStateAfterError(prev, err, nowMs) : null));
+        setDeviceSession((prev) =>
+          prev && prev.attemptId === attemptId ? nextPollStateAfterError(prev, err, nowMs) : prev,
+        );
       }
     }, delaySec * 1000);
 
@@ -255,7 +278,14 @@ export function SubscriptionLoginSection({
     }
   };
 
+  const cancelPendingSession = (attemptId?: string) => {
+    flowEpochRef.current += 1;
+    setDeviceSession(null);
+    cancelMutateRef.current({ provider: oauthProvider, attemptId }).catch(() => {});
+  };
+
   const handleStartDeviceLogin = async () => {
+    const startEpoch = ++flowEpochRef.current;
     setDeviceStartHint(null);
     setCopiedCode(false);
     // Open a blank window synchronously inside the click gesture so popup
@@ -270,6 +300,17 @@ export function SubscriptionLoginSection({
     }
     try {
       const started = await startDevice.mutateAsync(oauthProvider);
+      if (!mountedRef.current || flowEpochRef.current !== startEpoch) {
+        if (popup && !popup.closed) {
+          try {
+            popup.close();
+          } catch {
+            // Ignore already-closed window errors.
+          }
+        }
+        cancelMutateRef.current({ provider: oauthProvider, attemptId: started.attempt_id }).catch(() => {});
+        return;
+      }
       const parsedExpiresAt = Date.parse(started.expires_at);
       setDeviceSession({
         attemptId: started.attempt_id,
@@ -295,6 +336,7 @@ export function SubscriptionLoginSection({
           // Ignore already-closed window errors.
         }
       }
+      if (!mountedRef.current || flowEpochRef.current !== startEpoch) return;
       const code = error instanceof Error ? error.message : '';
       if (code === 'device_not_enabled') {
         setDeviceStartHint(ERROR_MESSAGES.device_not_enabled);
@@ -306,8 +348,13 @@ export function SubscriptionLoginSection({
 
   const handleCopyCode = async () => {
     if (!deviceSession?.userCode) return;
+    const writeText = navigator.clipboard?.writeText;
+    if (typeof writeText !== 'function') {
+      toast.error('Could not copy code automatically');
+      return;
+    }
     try {
-      await navigator.clipboard?.writeText(deviceSession.userCode);
+      await writeText.call(navigator.clipboard, deviceSession.userCode);
       setCopiedCode(true);
       window.setTimeout(() => setCopiedCode(false), 2000);
     } catch {
@@ -333,6 +380,7 @@ export function SubscriptionLoginSection({
 
   const handleDisconnect = async () => {
     setConfirmDisconnect(false);
+    flowEpochRef.current += 1;
     setDeviceSession(null);
     try {
       await disconnect.mutateAsync(oauthProvider);
@@ -486,7 +534,7 @@ export function SubscriptionLoginSection({
                 size="sm"
                 variant="ghost"
                 className="w-full h-6 text-[11px]"
-                onClick={() => setDeviceSession(null)}
+                onClick={() => cancelPendingSession(deviceSession.attemptId)}
               >
                 Cancel
               </Button>
@@ -519,7 +567,7 @@ export function SubscriptionLoginSection({
               type="button"
               className="text-[11px] text-muted-foreground underline underline-offset-2 hover:text-foreground"
               onClick={() => {
-                setDeviceSession(null);
+                cancelPendingSession(deviceSession?.attemptId);
                 setUsePasteFallback(true);
               }}
             >
@@ -529,7 +577,13 @@ export function SubscriptionLoginSection({
         </div>
       )}
 
-      {enabled && !connected && !usesCallbackFlow && !usesDeviceFlow && (
+      {enabled && !connected && unknownFlow && (
+        <p className="text-xs text-muted-foreground">
+          Sign-in for this provider requires reloading the page to match the latest server flow.
+        </p>
+      )}
+
+      {enabled && !connected && !unknownFlow && !usesCallbackFlow && !usesDeviceFlow && (
         <>
           {authorizeUrl ? (
             <Button asChild size="sm" variant="outline" className="w-full h-7 text-xs">

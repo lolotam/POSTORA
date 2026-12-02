@@ -1,5 +1,5 @@
 import { AiOAuthError } from "./errors.ts";
-import { redactProviderError } from "../ai-routing-errors.ts";
+import { redactProviderError, sanitizeErrorCode } from "../ai-routing-errors.ts";
 import { generatePkce } from "./pkce.ts";
 import type { OAuthCredentials, ZaiProjectLocation } from "./clients.ts";
 
@@ -78,7 +78,19 @@ function randomHex(byteLength: number): string {
 function clampPollIntervalSec(raw: unknown, fallbackSec: number): number {
   const parsed = typeof raw === "string" ? Number(raw.trim()) : typeof raw === "number" ? raw : NaN;
   if (!Number.isFinite(parsed) || parsed <= 0) return fallbackSec;
-  return Math.max(1, Math.min(Math.ceil(parsed), 30));
+  return Math.max(1, Math.ceil(parsed));
+}
+
+function slowDownOutcome(
+  nextIntervalSec: number,
+  attempt: DeviceAttemptState,
+  now: number,
+  expiredMessage: string,
+): DevicePollResult {
+  if (now + nextIntervalSec * 1000 >= attempt.expiresAtMs) {
+    return { status: "expired", message: expiredMessage };
+  }
+  return { status: "slow_down", intervalSec: nextIntervalSec };
 }
 
 function clampDeadlineMs(rawMs: number, now: number): number {
@@ -150,11 +162,17 @@ async function safeReadJson(response: Response): Promise<unknown> {
   }
 }
 
-async function boundedFetch(fetchImpl: typeof fetch, url: string, init: RequestInit): Promise<Response> {
+async function boundedFetch(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  outerSignal?: AbortSignal,
+): Promise<Response> {
+  const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   return await fetchImpl(url, {
     ...init,
     redirect: "error",
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    signal: outerSignal ? AbortSignal.any([outerSignal, timeoutSignal]) : timeoutSignal,
   });
 }
 
@@ -235,7 +253,7 @@ async function startCodexDevice(fetchImpl: typeof fetch, now: number): Promise<D
     const text = await response.text().catch(() => "");
     throw new AiOAuthError(
       "device_start_failed",
-      redactProviderError(`Codex device auth start failed (${response.status}): ${text}`, ""),
+      redactProviderError(`Codex device auth start failed (${response.status}): ${text}`, "", 300),
     );
   }
   const json = (await safeReadJson(response)) as Record<string, unknown> | null;
@@ -265,6 +283,7 @@ async function pollCodexDevice(
   fetchImpl: typeof fetch,
   attempt: DeviceAttemptState,
   now: number,
+  signal?: AbortSignal,
 ): Promise<DevicePollResult> {
   if (!attempt.deviceAuthId || !attempt.userCode) {
     throw new AiOAuthError("invalid_state", "Codex device state is incomplete");
@@ -273,7 +292,7 @@ async function pollCodexDevice(
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ device_auth_id: attempt.deviceAuthId, user_code: attempt.userCode }),
-  });
+  }, signal);
 
   if (response.ok) {
     const json = (await safeReadJson(response)) as Record<string, unknown> | null;
@@ -289,12 +308,12 @@ async function pollCodexDevice(
         code_verifier: codeVerifier,
         redirect_uri: CODEX_DEVICE_REDIRECT_URI,
       }).toString(),
-    });
+    }, signal);
     if (!tokenRes.ok) {
       const text = await tokenRes.text().catch(() => "");
       throw new AiOAuthError(
         "exchange_failed",
-        redactProviderError(`Codex device token exchange failed (${tokenRes.status}): ${text}`, ""),
+        redactProviderError(`Codex device token exchange failed (${tokenRes.status}): ${text}`, "", 300),
       );
     }
     const tokenJson = await safeReadJson(tokenRes);
@@ -312,7 +331,7 @@ async function pollCodexDevice(
     return { status: "pending", intervalSec: attempt.intervalSec };
   }
   if (code === "slow_down") {
-    return { status: "slow_down", intervalSec: Math.min(30, attempt.intervalSec + 5) };
+    return slowDownOutcome(attempt.intervalSec + 5, attempt, now, "ChatGPT device code expired. Start sign-in again.");
   }
   if (code === "expired_token") {
     return { status: "expired", message: "ChatGPT device code expired. Start sign-in again." };
@@ -323,7 +342,7 @@ async function pollCodexDevice(
   const detail = extractErrorDescription(body);
   throw new AiOAuthError(
     "exchange_failed",
-    redactProviderError(`Codex device auth failed (${response.status})${detail ? `: ${detail}` : ""}`, ""),
+    redactProviderError(`Codex device auth failed (${response.status})${detail ? `: ${detail}` : ""}`, "", 300),
   );
 }
 
@@ -342,7 +361,7 @@ async function startKimiDevice(fetchImpl: typeof fetch, now: number): Promise<De
     const text = await response.text().catch(() => "");
     throw new AiOAuthError(
       "device_start_failed",
-      redactProviderError(`Kimi device auth start failed (${response.status}): ${text}`, ""),
+      redactProviderError(`Kimi device auth start failed (${response.status}): ${text}`, "", 300),
     );
   }
   const json = (await safeReadJson(response)) as Record<string, unknown> | null;
@@ -410,6 +429,7 @@ async function pollKimiDevice(
   fetchImpl: typeof fetch,
   attempt: DeviceAttemptState,
   now: number,
+  signal?: AbortSignal,
 ): Promise<DevicePollResult> {
   if (!attempt.deviceCode) {
     throw new AiOAuthError("invalid_state", "Kimi device state is incomplete");
@@ -425,7 +445,7 @@ async function pollKimiDevice(
       device_code: attempt.deviceCode,
       grant_type: "urn:ietf:params:oauth:grant-type:device_code",
     }).toString(),
-  });
+  }, signal);
 
   if (response.status >= 500) {
     throw new AiOAuthError("exchange_failed", `Kimi token poll failed (${response.status})`);
@@ -439,8 +459,13 @@ async function pollKimiDevice(
     return { status: "pending", intervalSec: attempt.intervalSec };
   }
   if (error === "slow_down") {
-    const intervalSec = clampPollIntervalSec(json?.interval, Math.min(30, attempt.intervalSec + 5));
-    return { status: "slow_down", intervalSec: Math.max(intervalSec, attempt.intervalSec + 5) };
+    const intervalSec = clampPollIntervalSec(json?.interval, attempt.intervalSec + 5);
+    return slowDownOutcome(
+      Math.max(intervalSec, attempt.intervalSec + 5),
+      attempt,
+      now,
+      "Kimi device authorization expired. Restart sign-in.",
+    );
   }
   if (error === "expired_token") {
     return { status: "expired", message: "Kimi device authorization expired. Restart sign-in." };
@@ -451,7 +476,7 @@ async function pollKimiDevice(
   const detail = extractErrorDescription(json);
   throw new AiOAuthError(
     "exchange_failed",
-    redactProviderError(`Kimi device poll failed (${response.status})${detail ? `: ${detail}` : ""}`, ""),
+    redactProviderError(`Kimi device poll failed (${response.status})${detail ? `: ${detail}` : ""}`, "", 300),
   );
 }
 
@@ -502,7 +527,7 @@ async function startMiniMaxDevice(fetchImpl: typeof fetch, now: number): Promise
   });
   const raw = await safeReadJson(response);
   if (!response.ok) {
-    const code = extractOAuthErrorCode(raw);
+    const code = sanitizeErrorCode(extractOAuthErrorCode(raw));
     throw new AiOAuthError("device_start_failed", `MiniMax device start failed (${response.status})${code ? `: ${code}` : ""}`);
   }
   const start = assertPlanEnvelopeOk(raw, "device_start_failed");
@@ -521,7 +546,7 @@ async function startMiniMaxDevice(fetchImpl: typeof fetch, now: number): Promise
   const expiresAtMs = clampDeadlineMs(rawDeadline, now);
   // MiniMax reports interval in milliseconds.
   const rawIntervalMs = Number(start.interval) || 3000;
-  const intervalSec = Math.max(1, Math.min(30, Math.ceil(rawIntervalMs / 1000)));
+  const intervalSec = Math.max(1, Math.ceil(rawIntervalMs / 1000));
 
   return {
     attempt: {
@@ -568,6 +593,7 @@ async function pollMiniMaxDevice(
   fetchImpl: typeof fetch,
   attempt: DeviceAttemptState,
   now: number,
+  signal?: AbortSignal,
 ): Promise<DevicePollResult> {
   if (!attempt.userCode || !attempt.codeVerifier) {
     throw new AiOAuthError("invalid_state", "MiniMax device state is incomplete");
@@ -581,17 +607,20 @@ async function pollMiniMaxDevice(
       user_code: attempt.userCode,
       code_verifier: attempt.codeVerifier,
     }).toString(),
-  });
+  }, signal);
   const raw = await safeReadJson(response);
   if (!response.ok) {
     const code = extractOAuthErrorCode(raw);
     if (code === "authorization_pending") return { status: "pending", intervalSec: attempt.intervalSec };
-    if (code === "slow_down") return { status: "slow_down", intervalSec: Math.min(30, attempt.intervalSec + 5) };
+    if (code === "slow_down") {
+      return slowDownOutcome(attempt.intervalSec + 5, attempt, now, "MiniMax device code expired.");
+    }
     if (code === "expired_token") return { status: "expired", message: "MiniMax device code expired." };
     if (code === "access_denied" || code === "invalid_grant") {
       return { status: "denied", message: "MiniMax authorization was denied." };
     }
-    throw new AiOAuthError("exchange_failed", `MiniMax device poll failed (${response.status})${code ? `: ${code}` : ""}`);
+    const safeCode = sanitizeErrorCode(code);
+    throw new AiOAuthError("exchange_failed", `MiniMax device poll failed (${response.status})${safeCode ? `: ${safeCode}` : ""}`);
   }
   const body = assertPlanEnvelopeOk(raw, "exchange_failed");
   if (body.status === "pending") {
@@ -640,8 +669,9 @@ async function zaiJsonRequest(
   url: string,
   init: RequestInit,
   errorCode: "device_start_failed" | "exchange_failed" | "refresh_failed",
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
-  const response = await boundedFetch(fetchImpl, url, init);
+  const response = await boundedFetch(fetchImpl, url, init, signal);
   const raw = await safeReadJson(response);
   if (!response.ok) {
     const code = extractOAuthErrorCode(raw);
@@ -650,7 +680,8 @@ async function zaiJsonRequest(
         throw new AiOAuthError("reauth_required", `Z.ai authorization failed (${response.status})`);
       }
     }
-    throw new AiOAuthError(errorCode, `Z.ai request failed (${response.status})${code ? `: ${code}` : ""}`);
+    const safeCode = sanitizeErrorCode(code);
+    throw new AiOAuthError(errorCode, `Z.ai request failed (${response.status})${safeCode ? `: ${safeCode}` : ""}`);
   }
   return assertPlanEnvelopeOk(raw, errorCode);
 }
@@ -664,6 +695,7 @@ export async function mintZaiProjectToken(
     email?: string;
     accountId?: string;
     errorCode?: "exchange_failed" | "refresh_failed";
+    signal?: AbortSignal;
   } = {},
 ): Promise<{ credentials: OAuthCredentials; expiresAt: string; accountLabel: string | null }> {
   const errCode = options.errorCode ?? "exchange_failed";
@@ -680,6 +712,7 @@ export async function mintZaiProjectToken(
         body: JSON.stringify(body),
       },
       errCode,
+      options.signal,
     );
 
   const loginRes = await postJson(`${ZAI_HOST}/api/auth/z/login`, { token: oauthToken });
@@ -693,6 +726,7 @@ export async function mintZaiProjectToken(
       `${ZAI_HOST}/api/biz/customer/getCustomerInfo`,
       { method: "GET", headers: { Authorization: business } },
       errCode,
+      options.signal,
     );
     const customerData = (customerRes.data ?? {}) as {
       organizations?: Array<{
@@ -714,6 +748,7 @@ export async function mintZaiProjectToken(
       keysUrl,
       { method: "GET", headers: { Authorization: `Bearer ${business}` } },
       errCode,
+      options.signal,
     );
     if (!Array.isArray(keysRes.data)) {
       throw new AiOAuthError(errCode, "Invalid Z.ai api_keys response");
@@ -823,6 +858,7 @@ async function pollZaiDevice(
   fetchImpl: typeof fetch,
   attempt: DeviceAttemptState,
   now: number,
+  signal?: AbortSignal,
 ): Promise<DevicePollResult> {
   if (!attempt.flowId || !attempt.pollToken) {
     throw new AiOAuthError("invalid_state", "Z.ai login state is incomplete");
@@ -838,6 +874,7 @@ async function pollZaiDevice(
       },
     },
     "exchange_failed",
+    signal,
   );
   const data = (res.data ?? {}) as Record<string, unknown>;
   if (data.status === "pending") {
@@ -857,12 +894,15 @@ async function pollZaiDevice(
       email,
       accountId,
       errorCode: "exchange_failed",
+      signal,
     });
     return { status: "complete", ...minted };
   } catch (err) {
     return {
       status: "mint_failed",
-      message: err instanceof Error ? err.message : "Z.ai project token minting failed",
+      message: err instanceof AiOAuthError
+        ? redactProviderError(err.message, "", 300)
+        : "Z.ai project token minting failed",
     };
   }
 }
@@ -886,7 +926,7 @@ export async function startDeviceAuthorization(
   } catch (err) {
     if (err instanceof AiOAuthError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
-    throw new AiOAuthError("device_start_failed", redactProviderError(`Device auth start failed: ${msg}`, ""));
+    throw new AiOAuthError("device_start_failed", redactProviderError(`Device auth start failed: ${msg}`, "", 300));
   }
 }
 
@@ -894,21 +934,22 @@ export async function pollDeviceAuthorization(
   attempt: DeviceAttemptState,
   fetchImpl: typeof fetch,
   now: number,
+  signal?: AbortSignal,
 ): Promise<DevicePollResult> {
   try {
     switch (attempt.provider) {
       case "openai-codex":
-        return await pollCodexDevice(fetchImpl, attempt, now);
+        return await pollCodexDevice(fetchImpl, attempt, now, signal);
       case "kimi-coding":
-        return await pollKimiDevice(fetchImpl, attempt, now);
+        return await pollKimiDevice(fetchImpl, attempt, now, signal);
       case "minimax-code":
-        return await pollMiniMaxDevice(fetchImpl, attempt, now);
+        return await pollMiniMaxDevice(fetchImpl, attempt, now, signal);
       case "zai-coding":
-        return await pollZaiDevice(fetchImpl, attempt, now);
+        return await pollZaiDevice(fetchImpl, attempt, now, signal);
     }
   } catch (err) {
     if (err instanceof AiOAuthError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
-    throw new AiOAuthError("exchange_failed", redactProviderError(`Device auth poll failed: ${msg}`, ""));
+    throw new AiOAuthError("exchange_failed", redactProviderError(`Device auth poll failed: ${msg}`, "", 300));
   }
 }

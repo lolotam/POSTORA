@@ -26,6 +26,10 @@ const LOGIN_TTL_MS = 10 * 60 * 1000;
 // Bounds the whole exchange, response body included. The authorization code is
 // single use, so a timed-out exchange is reported, never retried.
 const EXCHANGE_TIMEOUT_MS = 15_000;
+// Bounds one poll's upstream provider work; the in-flight CAS lease exceeds it
+// by 10s so a second poll cannot overtake an active upstream request.
+const POLL_WORK_TIMEOUT_MS = 40_000;
+const POLL_LEASE_MS = POLL_WORK_TIMEOUT_MS + 10_000;
 
 /** One bounded POST to the token endpoint; the signal also cuts a stalled body read. */
 async function exchangeCode(
@@ -211,13 +215,60 @@ async function deleteExpiredStateRows(deps: LoginDeps): Promise<void> {
   }
 }
 
-async function deleteDeviceStateRow(deps: LoginDeps, attemptId: string, userId: string): Promise<void> {
-  await deps.admin
+async function deleteDeviceStateRow(
+  deps: Pick<LoginDeps, "admin">,
+  attemptId: string,
+  userId: string,
+  casVersion?: string,
+): Promise<boolean> {
+  let query = deps.admin
     .from("oauth_states")
     .delete()
     .eq("state", attemptId)
     .eq("scope_kind", "platform")
     .eq("user_id", userId);
+  if (casVersion !== undefined) {
+    query = query.eq("code_verifier", casVersion);
+  }
+  const { data, error } = await query.select("state").maybeSingle();
+  return !error && Boolean(data);
+}
+
+/** Cancels one (or all) pending platform device-login attempts for a specific admin. */
+export async function cancelDeviceLogin(
+  deps: Pick<LoginDeps, "admin">,
+  provider: OAuthProviderId,
+  userId: string,
+  attemptId?: string,
+): Promise<void> {
+  let query = deps.admin
+    .from("oauth_states")
+    .delete()
+    .eq("provider_code", provider)
+    .eq("scope_kind", "platform")
+    .eq("user_id", userId);
+  if (attemptId) {
+    query = query.eq("state", attemptId);
+  }
+  const { error } = await query;
+  if (error) {
+    throw new AiOAuthError("invalid_state", "could not cancel pending device login");
+  }
+}
+
+/** Invalidates all pending platform device-login attempts for a provider on disconnect. */
+export async function cancelPendingProviderDevices(
+  deps: Pick<LoginDeps, "admin">,
+  provider: OAuthProviderId,
+): Promise<void> {
+  const { error } = await deps.admin
+    .from("oauth_states")
+    .delete()
+    .eq("provider_code", provider)
+    .eq("scope_kind", "platform");
+  if (error) {
+    throw new Error("Could not cancel pending device login sessions");
+  }
 }
 
 /**
@@ -265,6 +316,27 @@ export async function startDeviceLogin(
   };
 }
 
+async function releasePollLease(
+  deps: LoginDeps,
+  provider: OAuthProviderId,
+  attemptId: string,
+  userId: string,
+  expectedCasVersion: string,
+  nextAttempt: DeviceAttemptState,
+): Promise<boolean> {
+  const { data, error } = await deps.admin
+    .from("oauth_states")
+    .update({ return_to: JSON.stringify(nextAttempt), code_verifier: crypto.randomUUID() })
+    .eq("state", attemptId)
+    .eq("provider_code", provider)
+    .eq("scope_kind", "platform")
+    .eq("user_id", userId)
+    .eq("code_verifier", expectedCasVersion)
+    .select("state")
+    .maybeSingle();
+  return !error && Boolean(data);
+}
+
 /**
  * Performs one bounded upstream poll for an active device session, enforcing
  * the server interval and saving Vault credentials once approved.
@@ -295,7 +367,7 @@ export async function pollDeviceLogin(
   const row = read.data as { code_verifier: string; return_to: unknown; expires_at: string };
   const now = deps.now();
   if (new Date(row.expires_at).getTime() <= now) {
-    await deleteDeviceStateRow(deps, attemptId, userId);
+    await deleteDeviceStateRow(deps, attemptId, userId, row.code_verifier);
     await deleteExpiredStateRows(deps);
     return { status: "expired", message: "Device login expired. Start sign-in again." };
   }
@@ -306,12 +378,12 @@ export async function pollDeviceLogin(
     throw new AiOAuthError("poll_too_fast", `Wait ${Math.ceil((attempt.nextPollAt - now) / 1000)}s before polling again.`);
   }
 
-  // Advance `nextPollAt` with compare-and-set on the non-secret `code_verifier`
-  // nonce before touching upstream so parallel tabs cannot duplicate polls and
-  // secrets never appear in PostgREST query strings.
+  // Acquire an in-flight lease covering the bounded upstream poll + margin with
+  // compare-and-set on the non-secret `code_verifier` nonce so parallel polls
+  // cannot overtake active upstream work and secrets stay out of query filters.
   const leasedState: DeviceAttemptState = {
     ...attempt,
-    nextPollAt: now + attempt.intervalSec * 1000,
+    nextPollAt: now + Math.max(attempt.intervalSec * 1000, POLL_LEASE_MS),
   };
   const nextCasVersion = crypto.randomUUID();
   const cas = await deps.admin
@@ -328,31 +400,62 @@ export async function pollDeviceLogin(
     throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
   }
 
-  const outcome = await pollDeviceAuthorization(attempt, deps.fetch, now);
+  let outcome: Awaited<ReturnType<typeof pollDeviceAuthorization>>;
+  try {
+    outcome = await pollDeviceAuthorization(
+      attempt,
+      deps.fetch,
+      now,
+      AbortSignal.timeout(POLL_WORK_TIMEOUT_MS),
+    );
+  } catch (cause) {
+    if (cause instanceof AiOAuthError && cause.code === "invalid_state") {
+      await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion);
+      throw cause;
+    }
+    await releasePollLease(deps, provider, attemptId, userId, nextCasVersion, {
+      ...attempt,
+      nextPollAt: deps.now() + attempt.intervalSec * 1000,
+    }).catch(() => {});
+    throw cause;
+  }
+
   if (outcome.status === "pending") {
+    const stillActive = await releasePollLease(deps, provider, attemptId, userId, nextCasVersion, {
+      ...attempt,
+      nextPollAt: deps.now() + outcome.intervalSec * 1000,
+    });
+    if (!stillActive) {
+      throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
+    }
     return { status: "pending", intervalSec: outcome.intervalSec };
   }
   if (outcome.status === "slow_down") {
-    const slowed: DeviceAttemptState = {
-      ...leasedState,
+    const stillActive = await releasePollLease(deps, provider, attemptId, userId, nextCasVersion, {
+      ...attempt,
       intervalSec: outcome.intervalSec,
-      nextPollAt: now + outcome.intervalSec * 1000,
-    };
-    await deps.admin
-      .from("oauth_states")
-      .update({ return_to: JSON.stringify(slowed), code_verifier: crypto.randomUUID() })
-      .eq("state", attemptId)
-      .eq("user_id", userId)
-      .eq("code_verifier", nextCasVersion);
+      nextPollAt: deps.now() + outcome.intervalSec * 1000,
+    });
+    if (!stillActive) {
+      throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
+    }
     return { status: "slow_down", intervalSec: outcome.intervalSec };
   }
   if (outcome.status === "mint_failed") {
-    await deleteDeviceStateRow(deps, attemptId, userId);
+    await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion);
     throw new AiOAuthError("exchange_failed", outcome.message);
   }
   if (outcome.status === "expired" || outcome.status === "denied") {
-    await deleteDeviceStateRow(deps, attemptId, userId);
+    await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion);
     return { status: outcome.status, message: outcome.message };
+  }
+
+  // Consume the attempt BEFORE saving credentials so a concurrent disconnect or
+  // cancel fences this completion and a failed Vault save cannot leave the
+  // spent one-time session pollable.
+  const consumed = await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion);
+  if (!consumed) {
+    throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
   }
 
   const { error } = await deps.admin.rpc("save_ai_oauth_credentials", {
@@ -364,8 +467,7 @@ export async function pollDeviceLogin(
     p_user: userId,
   });
   if (error) {
-    throw new AiOAuthError("exchange_failed", `could not store credentials: ${error.message}`);
+    throw new AiOAuthError("exchange_failed", redactProviderError(`could not store credentials: ${error.message}`, "", 300));
   }
-  await deleteDeviceStateRow(deps, attemptId, userId);
   return { status: "connected", accountLabel: outcome.accountLabel };
 }

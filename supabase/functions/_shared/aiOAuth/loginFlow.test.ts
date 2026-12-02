@@ -2,6 +2,8 @@ import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.208
 import { AiOAuthError } from "./errors.ts";
 import { OAUTH_PROVIDER_CODE, type OAuthProviderId } from "./clients.ts";
 import {
+  cancelDeviceLogin,
+  cancelPendingProviderDevices,
   finishLogin,
   parseAuthorizationInput,
   pollDeviceLogin,
@@ -650,4 +652,147 @@ Deno.test("startLogin, startDeviceLogin, and pollDeviceLogin clean up expired oa
   await startLogin(deps, "anthropic", "user-1");
   assertEquals(rows.some((r) => r.state === "expired-1"), false);
   assertEquals(rows.some((r) => r.state === "active-1"), true);
+});
+
+Deno.test("disconnect and cancel fence an in-flight poll so it cannot save credentials", async () => {
+  for (const mode of ["disconnect", "cancel"] as const) {
+    let clock = 1_700_000_000_000;
+    const { admin, rows, rpcCalls } = fakeAdmin();
+    let resolvePoll!: (res: Response) => void;
+    let markUpstreamStarted!: () => void;
+    const upstreamStarted = new Promise<void>((resolve) => {
+      markUpstreamStarted = resolve;
+    });
+    const access = jwtWithPayload({
+      email: "dev@example.com",
+      "https://api.openai.com/auth": { chatgpt_account_id: "acc_race" },
+    });
+    const deps: LoginDeps = {
+      admin: admin as never,
+      now: () => clock,
+      fetch: (input) => {
+        const url = String(input);
+        if (url.endsWith("/deviceauth/usercode")) {
+          return Promise.resolve(Response.json({ device_auth_id: "da_race", user_code: "RACE-1", interval: 5 }));
+        }
+        if (url.endsWith("/deviceauth/token")) {
+          markUpstreamStarted();
+          return new Promise<Response>((resolve) => {
+            resolvePoll = resolve;
+          });
+        }
+        if (url.endsWith("/oauth/token")) {
+          return Promise.resolve(Response.json({ access_token: access, refresh_token: "ref_race", expires_in: 3600 }));
+        }
+        throw new Error(`unexpected ${url}`);
+      },
+    };
+
+    const started = await startDeviceLogin(deps, "openai-codex", "user-1");
+    clock += 5_000;
+    const inflightPoll = pollDeviceLogin(deps, "openai-codex", started.attemptId, "user-1");
+
+    await upstreamStarted;
+    if (mode === "disconnect") {
+      await cancelPendingProviderDevices(deps, "openai-codex");
+    } else {
+      await cancelDeviceLogin(deps, "openai-codex", "user-1", started.attemptId);
+    }
+    assertEquals(rows.length, 0);
+
+    resolvePoll(Response.json({ authorization_code: "ac_race", code_verifier: "cv_race" }));
+    const err = await assertRejects(() => inflightPoll, AiOAuthError);
+    assertEquals(err.code, "invalid_state");
+    assertEquals(rpcCalls.filter((c) => c.name === "save_ai_oauth_credentials").length, 0);
+  }
+});
+
+Deno.test("in-flight poll lease prevents a second poll while upstream is slow, and failed Vault save deletes the spent session", async () => {
+  let clock = 1_700_000_000_000;
+  const { admin, rows, rpcCalls } = fakeAdmin();
+  let upstreamPollCount = 0;
+  let resolveFirstPoll!: (res: Response) => void;
+  let markFirstPollStarted!: () => void;
+  const firstPollStarted = new Promise<void>((resolve) => {
+    markFirstPollStarted = resolve;
+  });
+  let failSave = true;
+
+  const customAdmin = {
+    from: admin.from.bind(admin),
+    rpc(name: string, args: Record<string, unknown>) {
+      rpcCalls.push({ name, args });
+      if (name === "save_ai_oauth_credentials" && failSave) {
+        return { error: { message: "vault unavailable" } };
+      }
+      return { error: null };
+    },
+  };
+
+  const deps: LoginDeps = {
+    admin: customAdmin as never,
+    now: () => clock,
+    fetch: (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/device_authorization")) {
+        return Promise.resolve(Response.json({
+          device_code: "dc_lease",
+          user_code: "LEASE-1",
+          verification_uri: "https://auth.kimi.ai/device",
+          interval: 3,
+          expires_in: 600,
+        }));
+      }
+      if (url.endsWith("/api/oauth/token")) {
+        assert(init?.signal instanceof AbortSignal, "poll upstream call must be bounded by AbortSignal");
+        upstreamPollCount++;
+        if (upstreamPollCount === 1) {
+          markFirstPollStarted();
+          return new Promise<Response>((resolve) => {
+            resolveFirstPoll = resolve;
+          });
+        }
+        return Promise.resolve(Response.json({
+          access_token: "kimi-acc",
+          refresh_token: "kimi-ref",
+          expires_in: 3600,
+        }));
+      }
+      throw new Error(`unexpected ${url}`);
+    },
+  };
+
+  const started = await startDeviceLogin(deps, "kimi-coding", "user-1");
+  clock += 3_000;
+  const firstPoll = pollDeviceLogin(deps, "kimi-coding", started.attemptId, "user-1");
+  await firstPollStarted;
+
+  // Interval (3s) elapses while first poll is still in flight: second poll must be rejected by lease.
+  clock += 10_000;
+  const overlapping = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", started.attemptId, "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(overlapping.code, "poll_too_fast");
+  assertEquals(upstreamPollCount, 1);
+
+  resolveFirstPoll(Response.json({ error: "authorization_pending" }));
+  assertEquals(await firstPoll, { status: "pending", intervalSec: 3 });
+
+  // Once the first poll settles pending, the next poll after intervalSec succeeds and hits Vault.
+  clock += 3_000;
+  const vaultErr = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", started.attemptId, "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(vaultErr.code, "exchange_failed");
+  assertEquals(rows.length, 0, "failed Vault save must leave the spent session deleted");
+
+  const retryAfterVaultFail = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", started.attemptId, "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(retryAfterVaultFail.code, "invalid_state");
+  assertEquals(upstreamPollCount, 2);
+  failSave = false;
 });

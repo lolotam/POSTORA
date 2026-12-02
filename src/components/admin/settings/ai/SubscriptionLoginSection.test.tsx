@@ -10,6 +10,7 @@ const h = vi.hoisted(() => ({
   finish: vi.fn(),
   startDevice: vi.fn(),
   pollDevice: vi.fn(),
+  cancelDevice: vi.fn(),
   disconnect: vi.fn(),
   test: vi.fn(),
 }));
@@ -20,6 +21,7 @@ vi.mock('@/hooks/ai-config/useAiProviderAuth', () => ({
   useFinishAiOAuth: () => ({ mutateAsync: h.finish, isPending: false }),
   useStartDeviceAiOAuth: () => ({ mutateAsync: h.startDevice, isPending: false }),
   usePollAiOAuth: () => ({ mutateAsync: h.pollDevice, isPending: false }),
+  useCancelDeviceAiOAuth: () => ({ mutateAsync: h.cancelDevice, isPending: false }),
   useDisconnectAiOAuth: () => ({ mutateAsync: h.disconnect, isPending: false }),
   useTestAiOAuth: () => ({ mutateAsync: h.test, isPending: false }),
 }));
@@ -69,6 +71,8 @@ describe('SubscriptionLoginSection', () => {
     h.finish.mockReset();
     h.startDevice.mockReset();
     h.pollDevice.mockReset();
+    h.cancelDevice.mockReset();
+    h.cancelDevice.mockResolvedValue(undefined);
     h.disconnect.mockReset();
     h.test.mockReset();
     vi.mocked(toast.error).mockClear();
@@ -539,5 +543,117 @@ describe('SubscriptionLoginSection', () => {
     render(<SubscriptionLoginSection providerCode="claude" />);
     expect(screen.getByText(/Could not refresh live models.*HTTP 503/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Disconnect/i })).toBeInTheDocument();
+  });
+
+  it('calls cancelDevice and ignores an in-flight poll on Cancel, and prevents a late startDevice from reviving paste fallback', async () => {
+    const popup = { opener: window as unknown, closed: false, location: { href: '' }, close: vi.fn() };
+    const open = vi.spyOn(window, 'open').mockImplementation(() => popup as unknown as Window);
+    h.caps = {
+      enabled: true,
+      providers: [
+        {
+          provider_code: 'openai',
+          oauth_provider: 'openai-codex',
+          name: 'OpenAI',
+          active: true,
+          status: 'not_connected',
+          account_label: null,
+          expires_at: null,
+          models: ['gpt-5.4-codex'],
+          flow: 'device_code',
+          supports_paste_fallback: true,
+        },
+      ],
+    };
+
+    // 1. Cancel calls cancelDevice with attemptId and ignores an in-flight poll resolution.
+    let resolvePoll!: (v: unknown) => void;
+    h.startDevice.mockResolvedValueOnce({
+      attempt_id: 'dev-cancel-1',
+      verification_uri: 'https://auth.openai.com/codex/device',
+      user_code: 'CANC-1',
+      interval_sec: 0.01,
+      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+    });
+    h.pollDevice.mockImplementationOnce(() => new Promise((r) => { resolvePoll = r; }));
+
+    const { unmount } = render(<SubscriptionLoginSection providerCode="openai" />);
+    fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+    await screen.findByTestId('device-user-code');
+    await waitFor(() => expect(h.pollDevice).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole('button', { name: /^Cancel$/i }));
+    expect(h.cancelDevice).toHaveBeenCalledWith({ provider: 'openai-codex', attemptId: 'dev-cancel-1' });
+    resolvePoll({ status: 'connected', account_label: 'late@example.com' });
+    await Promise.resolve();
+    expect(toast.success).not.toHaveBeenCalledWith('Subscription connected');
+
+    // 2. Switching to paste fallback while startDevice is pending discards the late start.
+    h.cancelDevice.mockClear();
+    popup.location.href = '';
+    popup.close.mockClear();
+    let resolveLateStart!: (v: unknown) => void;
+    h.startDevice.mockImplementationOnce(() => new Promise((r) => { resolveLateStart = r; }));
+    fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Having trouble\? Paste redirect URL/i }));
+    expect(screen.getByRole('textbox')).toBeInTheDocument();
+
+    resolveLateStart({
+      attempt_id: 'dev-late-2',
+      verification_uri: 'https://auth.openai.com/codex/device',
+      user_code: 'LATE-2',
+      interval_sec: 5,
+      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+    });
+    await waitFor(() => expect(popup.close).toHaveBeenCalled());
+    expect(h.cancelDevice).toHaveBeenCalledWith({ provider: 'openai-codex', attemptId: 'dev-late-2' });
+    expect(screen.queryByTestId('device-user-code')).not.toBeInTheDocument();
+    expect(popup.location.href).toBe('');
+
+    unmount();
+    open.mockRestore();
+  });
+
+  it('reports copy error instead of Copied when navigator.clipboard is unavailable', async () => {
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    const originalClipboard = navigator.clipboard;
+    (navigator as { clipboard?: Clipboard }).clipboard = undefined;
+    h.caps = {
+      enabled: true,
+      providers: [
+        {
+          provider_code: 'moonshot',
+          oauth_provider: 'kimi-coding',
+          name: 'Kimi Code',
+          active: true,
+          status: 'not_connected',
+          account_label: null,
+          expires_at: null,
+          models: ['kimi-for-coding'],
+          flow: 'device_code',
+          supports_paste_fallback: false,
+        },
+      ],
+    };
+    h.startDevice.mockResolvedValueOnce({
+      attempt_id: 'kimi-copy-1',
+      verification_uri: 'https://auth.kimi.ai/device',
+      user_code: 'COPY-1',
+      interval_sec: 5,
+      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+    });
+
+    try {
+      render(<SubscriptionLoginSection providerCode="moonshot" />);
+      fireEvent.click(screen.getByRole('button', { name: /Sign in with Kimi Code/i }));
+      await screen.findByTestId('device-user-code');
+
+      fireEvent.click(screen.getByRole('button', { name: /Copy code/i }));
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Could not copy code automatically'));
+      expect(screen.queryByRole('button', { name: /^Copied$/i })).not.toBeInTheDocument();
+    } finally {
+      (navigator as { clipboard?: Clipboard }).clipboard = originalClipboard;
+      open.mockRestore();
+    }
   });
 });

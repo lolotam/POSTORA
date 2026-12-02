@@ -104,8 +104,15 @@ Deno.test("start answers the authorize URL and the flow the browser needs", asyn
   }
 });
 
-Deno.test("capabilities lists every provider with a client and never includes token fields", async () => {
-  const response = await callHandler({ action: "capabilities" }, baseDeps());
+Deno.test("capabilities lists every provider with a client, keeps legacy flow compatible, and never includes token fields", async () => {
+  const legacyResponse = await callHandler({ action: "capabilities" }, baseDeps());
+  assertEquals(legacyResponse.status, 200);
+  const legacyBody = await legacyResponse.json();
+  const legacyCodex = legacyBody.providers.find((p: { oauth_provider: string }) => p.oauth_provider === "openai-codex");
+  assertEquals(legacyCodex.flow, "pkce_paste", "older clients without supports_device_code must still receive pkce_paste for Codex");
+  assertEquals(legacyCodex.preferred_flow, "device_code");
+
+  const response = await callHandler({ action: "capabilities", supports_device_code: true }, baseDeps());
   assertEquals(response.status, 200);
   const body = await response.json();
   assertEquals(body.enabled, true);
@@ -386,4 +393,92 @@ Deno.test("capabilities with flag off disables live refresh and forces connected
   const anthropic = body.providers.find((p: { oauth_provider: string }) => p.oauth_provider === "anthropic");
   assertEquals(anthropic.status, "connected");
   assertEquals(anthropic.models, ["claude-cached-1"]);
+});
+
+Deno.test("capabilities skips live refresh for inactive providers and redacts unexpected model-list exceptions", async () => {
+  const seen: Array<{ provider: string; connected: boolean; forceRefresh: boolean }> = [];
+  const response = await callHandler(
+    { action: "capabilities", refresh_models: true },
+    baseDeps({
+      statuses: async () => [
+        {
+          oauth_provider: "anthropic",
+          provider_code: "claude",
+          status: "connected",
+          account_label: "a@b.com",
+          expires_at: null,
+        },
+        {
+          oauth_provider: "openai-codex",
+          provider_code: "openai",
+          status: "connected",
+          account_label: "c@d.com",
+          expires_at: null,
+        },
+      ],
+      providerInfo: async (code) => ({ name: code, active: code === "claude" }),
+      listModelsWithStatus: async (oauthProvider, connected, forceRefresh) => {
+        seen.push({ provider: oauthProvider, connected, forceRefresh: forceRefresh === true });
+        if (oauthProvider === "anthropic") {
+          throw new Error("Bearer secret-token-leaked-in-exception");
+        }
+        return { models: ["cached-codex"], syncedAt: null, error: null };
+      },
+    }),
+  );
+  assertEquals(response.status, 200);
+  const body = await response.json();
+  const codexCall = seen.find((c) => c.provider === "openai-codex");
+  assertEquals(codexCall?.connected, false, "inactive connected provider must not refresh credentials");
+  assertEquals(codexCall?.forceRefresh, false);
+  const claude = body.providers.find((p: { oauth_provider: string }) => p.oauth_provider === "anthropic");
+  assertEquals(claude.models_error, "model_list_failed");
+  assert(!JSON.stringify(body).includes("secret-token-leaked-in-exception"));
+});
+
+Deno.test("cancel_device forwards attempt_id, login does not block on slow model sync, and terminal poll does not stall on slow audit log", async () => {
+  const cancelled: Array<{ provider: string; attemptId: string | undefined; userId: string }> = [];
+  const cancelRes = await callHandler(
+    { action: "cancel_device", oauth_provider: "openai-codex", attempt_id: "att-cancel-1" },
+    baseDeps({
+      cancelDevice: async (provider, attemptId, userId) => {
+        cancelled.push({ provider, attemptId, userId });
+      },
+    }),
+  );
+  assertEquals(cancelRes.status, 200);
+  assertEquals(await cancelRes.json(), { status: "cancelled" });
+  assertEquals(cancelled, [{ provider: "openai-codex", attemptId: "att-cancel-1", userId: USER_ID }]);
+
+  const scheduled: Promise<unknown>[] = [];
+  const hangingPoll = await Promise.race([
+    callHandler(
+      { action: "poll", oauth_provider: "kimi-coding", attempt_id: "att-1" },
+      baseDeps({
+        pollDevice: async () => ({ status: "connected", accountLabel: "u" }),
+        onConnected: () => new Promise<void>(() => {}),
+        scheduleBackground: (work) => {
+          scheduled.push(work);
+        },
+      }),
+    ),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 150)),
+  ]);
+  assert(hangingPoll !== null, "poll connected must return immediately without waiting on onConnected");
+  assertEquals(hangingPoll.status, 200);
+  assertEquals(scheduled.length, 1);
+
+  const terminalPoll = await Promise.race([
+    callHandler(
+      { action: "poll", oauth_provider: "kimi-coding", attempt_id: "att-2" },
+      baseDeps({
+        pollDevice: async () => ({ status: "expired", message: "Expired" }),
+        logRefusal: () => new Promise<void>(() => {}),
+      }),
+    ),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 600)),
+  ]);
+  assert(terminalPoll !== null, "terminal poll must not stall when audit log hangs");
+  assertEquals(terminalPoll.status, 200);
+  assertEquals(await terminalPoll.json(), { status: "expired", message: "Expired" });
 });

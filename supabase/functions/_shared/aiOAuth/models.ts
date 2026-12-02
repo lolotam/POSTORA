@@ -57,6 +57,10 @@ function codexAccountIdFromToken(accessToken: string): string | null {
   return typeof auth?.chatgpt_account_id === "string" ? auth.chatgpt_account_id : null;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function parseCodexModelsPayload(body: unknown): ListedOAuthModel[] {
   const record = (body ?? {}) as { models?: unknown; data?: unknown };
   const rawList = Array.isArray(record.models)
@@ -64,32 +68,40 @@ function parseCodexModelsPayload(body: unknown): ListedOAuthModel[] {
     : Array.isArray(record.data)
       ? record.data
       : [];
-  const items = rawList as Array<Record<string, unknown>>;
+  const items = rawList.filter(isRecord);
   const isHidden = (m: Record<string, unknown>) => m.visibility === "hide" || m.visibility === "none";
   return items
     .map((m) => {
-      const id = String(m.slug ?? m.id ?? "").trim();
+      const id = typeof m.slug === "string"
+        ? m.slug.trim()
+        : typeof m.id === "string"
+          ? m.id.trim()
+          : "";
       const hidden = isHidden(m);
       return {
         id,
-        name: String(m.display_name ?? m.name ?? id),
+        name: typeof m.display_name === "string" && m.display_name.trim()
+          ? m.display_name.trim()
+          : typeof m.name === "string" && m.name.trim()
+            ? m.name.trim()
+            : id,
         description: typeof m.description === "string" && m.description.trim() ? m.description.trim() : null,
         contextWindow: typeof m.context_window === "number" && m.context_window > 0 ? m.context_window : null,
         hidden,
         priority: typeof m.priority === "number" ? m.priority : 99,
       };
     })
-    .filter((m) => m.id.length > 0)
-    .sort((a, b) => Number(a.hidden) - Number(b.hidden) || a.priority - b.priority)
-    .map(({ priority: _p, ...rest }) => rest);
+    .filter((m) => !m.hidden && m.id.length > 0)
+    .sort((a, b) => a.priority - b.priority)
+    .map(({ priority: _p, hidden: _h, ...rest }) => rest);
 }
 
 function parseAnthropicModelsPayload(body: unknown): ListedOAuthModel[] {
   const record = (body ?? {}) as { data?: unknown };
-  const rawList = Array.isArray(record.data) ? (record.data as Array<Record<string, unknown>>) : [];
+  const rawList = Array.isArray(record.data) ? record.data.filter(isRecord) : [];
   return rawList
     .map((m) => {
-      const id = String(m.id ?? "").trim();
+      const id = typeof m.id === "string" ? m.id.trim() : "";
       return {
         id,
         name: typeof m.display_name === "string" && m.display_name.trim() ? m.display_name.trim() : id,
@@ -107,11 +119,15 @@ function parseCompatibleModelsPayload(body: unknown): ListedOAuthModel[] {
     : Array.isArray(record.models)
       ? record.models
       : [];
-  return (rawList as Array<Record<string, unknown>>)
-    .map((m): Record<string, unknown> & { id: string } => ({
-      ...m,
-      id: String(m.id ?? m.name ?? "").trim().replace(/^models\//, ""),
-    }))
+  return rawList
+    .filter(isRecord)
+    .map((m): Record<string, unknown> & { id: string } => {
+      const rawId = typeof m.id === "string" ? m.id : typeof m.name === "string" ? m.name : "";
+      return {
+        ...m,
+        id: rawId.trim().replace(/^models\//, ""),
+      };
+    })
     .filter((m) => {
       if (!m.id) return false;
       const type = typeof m.type === "string" ? m.type : "";
@@ -178,7 +194,7 @@ async function fetchJsonModels(
   if (!res.ok) {
     const body = await res.text().catch(() => "");
     throw new Error(
-      redactProviderError(`HTTP ${res.status}${body ? `: ${body.slice(0, 200)}` : ""}`, accessToken),
+      redactProviderError(`HTTP ${res.status}${body ? `: ${body}` : ""}`, accessToken, 200),
     );
   }
   return (await res.json()) as unknown;
@@ -276,6 +292,7 @@ export async function listLiveOAuthModels(
     const safeMsg = redactProviderError(
       err instanceof Error ? err.message : "Model listing failed",
       accessToken,
+      200,
     );
     return { models: [], source: "fallback", error: safeMsg };
   }
@@ -338,7 +355,7 @@ export async function readSyncedOAuthModels(
   admin: SupabaseClient,
   provider: OAuthProviderId,
   signal?: AbortSignal,
-): Promise<{ models: ListedOAuthModel[]; syncedAt: string | null }> {
+): Promise<{ models: ListedOAuthModel[]; syncedAt: string | null; hasRows: boolean }> {
   const providerCode = OAUTH_PROVIDER_CODE[provider];
   const providerQuery = admin
     .from("ai_providers")
@@ -348,15 +365,14 @@ export async function readSyncedOAuthModels(
     signal && "abortSignal" in providerQuery ? providerQuery.abortSignal(signal) : providerQuery
   ).maybeSingle();
   if (providerErr) throw new Error(`AI provider read failed: ${providerErr.message}`);
-  if (!providerRow) return { models: [], syncedAt: null };
+  if (!providerRow) return { models: [], syncedAt: null, hasRows: false };
 
   const providerId = (providerRow as { id: string }).id;
   const rowsQuery = admin
     .from("ai_models")
-    .select("model_id, name, context_limit")
+    .select("model_id, name, context_limit, is_active")
     .eq("provider_id", providerId)
-    .eq("auth_method", "oauth")
-    .eq("is_active", true);
+    .eq("auth_method", "oauth");
   const stampQuery = admin
     .from("system_settings")
     .select("value")
@@ -372,9 +388,11 @@ export async function readSyncedOAuthModels(
   const syncedAt = typeof (stamp?.value as { at?: unknown } | undefined)?.at === "string"
     ? ((stamp?.value as { at: string }).at)
     : null;
-  if (!Array.isArray(rows)) return { models: [], syncedAt };
+  if (!Array.isArray(rows)) return { models: [], syncedAt, hasRows: false };
+  const typedRows = rows as Array<{ model_id?: unknown; name?: unknown; context_limit?: unknown; is_active?: unknown }>;
   return {
-    models: (rows as Array<{ model_id?: unknown; name?: unknown; context_limit?: unknown }>)
+    models: typedRows
+      .filter((r) => r.is_active !== false)
       .map((r) => {
         const id = typeof r.model_id === "string" ? r.model_id.trim() : "";
         return {
@@ -386,7 +404,23 @@ export async function readSyncedOAuthModels(
       })
       .filter((m) => m.id.length > 0),
     syncedAt,
+    hasRows: typedRows.length > 0,
   };
+}
+
+/**
+ * Canonical OAuth model eligibility shared across picker, test, and runtime:
+ * uses persisted synced rows whenever a sync/row exists, and falls back to
+ * curated/bundled defaults only before the first sync has persisted.
+ */
+export function resolveAllowedOAuthModels(
+  provider: OAuthProviderId,
+  synced: { models: ListedOAuthModel[]; syncedAt: string | null; hasRows?: boolean },
+): ListedOAuthModel[] {
+  if (synced.hasRows || synced.models.length > 0 || synced.syncedAt !== null) {
+    return synced.models;
+  }
+  return fallbackOAuthModels(provider);
 }
 
 export async function readCachedOAuthModels(
@@ -453,9 +487,16 @@ export async function listOAuthModelsWithStatus(
           error: live.error,
         };
       } catch (syncErr) {
+        const refreshed = await readSyncedOAuthModels(deps.admin, oauthProvider)
+          .then((s) => ({ models: s.models.map((m) => m.id), syncedAt: s.syncedAt, hasRows: s.hasRows }))
+          .catch(() => null);
+        const snapshot = refreshed ?? { ...cached, hasRows: cached.models.length > 0 };
+        const visible = snapshot.models.length > 0
+          ? snapshot.models
+          : (snapshot.hasRows || snapshot.syncedAt !== null ? [] : fallback);
         return {
-          models: cached.models.length > 0 ? cached.models : fallback,
-          syncedAt: cached.syncedAt,
+          models: visible,
+          syncedAt: snapshot.syncedAt,
           error: syncFailureMessage(syncErr),
         };
       }

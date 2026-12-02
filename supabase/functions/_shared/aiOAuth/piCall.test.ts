@@ -261,3 +261,50 @@ Deno.test("defaultPiCallDeps resolves a real pi model and rejects unlisted ids w
   assertEquals(allowedModel.contextWindow, 200_000);
   assertEquals(allowedDeps.getModel("zai-coding", "other-model"), undefined);
 });
+
+Deno.test("piCall sanitizes Unicode header diagnostics, marks local 422s, and drops token-shaped upstream codes", async () => {
+  const { deps: unicodeDeps } = captureDeps({
+    errorMessage: "upstream failure 日本語 🚀 Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig_val",
+    stopReason: "error",
+  });
+  const unicodeRes = await callPiOAuth(
+    unicodeDeps,
+    "anthropic",
+    "claude-sonnet-4-5",
+    { ...BODY, tools: [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }] },
+    "key-1",
+    1000,
+    undefined,
+    { toolsEnabled: true },
+  );
+  assertEquals(unicodeRes.status, 422);
+  assertEquals(unicodeRes.headers.get("x-oauth-local-refusal"), "1");
+  const detailHeader = unicodeRes.headers.get("x-oauth-error-detail") ?? "";
+  assert(!detailHeader.includes("sig_val"));
+  assert(/^[\x20-\x7E]*$/.test(detailHeader));
+
+  const original = globalThis.fetch;
+  const secretCode = ["sk", "ant", "secret", "token", "1234567890"].join("-");
+  globalThis.fetch = async () =>
+    Response.json(
+      { error: { code: secretCode, message: "bad entity" } },
+      { status: 422 },
+    );
+  try {
+    const compatDeps = defaultPiCallDeps({ allowedModels: { "kimi-coding": ["kimi-for-coding"] } });
+    const upstream422 = await callPiOAuth(
+      compatDeps,
+      "kimi-coding",
+      "kimi-for-coding",
+      { messages: [{ role: "user", content: "hi" }] },
+      "key-1",
+      1000,
+    );
+    assertEquals(upstream422.status, 422);
+    assertEquals(upstream422.headers.get("x-oauth-local-refusal"), null);
+    const body = await upstream422.json();
+    assertEquals(body.error.code, undefined);
+  } finally {
+    globalThis.fetch = original;
+  }
+});

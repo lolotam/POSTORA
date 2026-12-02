@@ -266,16 +266,24 @@ export async function fetchCategoryAiSettings(supabaseAdmin: SupabaseClient, cat
   // must not be able to take out the last line of defence for every AI category.
   let useConfiguredLastResort = false;
   if (configuredLastResortAuthMethod === 'oauth') {
-    useConfiguredLastResort = await isActiveOAuthTierModel(
-      supabaseAdmin as unknown as SupabaseClient | undefined,
-      configuredLastResortProvider,
-      configuredLastResortModel,
-      signal,
-    );
-    if (!useConfiguredLastResort) {
+    try {
+      useConfiguredLastResort = await isActiveOAuthTierModel(
+        supabaseAdmin as unknown as SupabaseClient | undefined,
+        configuredLastResortProvider,
+        configuredLastResortModel,
+        signal,
+      );
+      if (!useConfiguredLastResort) {
+        console.warn(
+          `[ai-fallback] ignoring ${category} third tier ` +
+          `${configuredLastResortProvider}/${configuredLastResortModel}: not a subscription model`,
+        );
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
       console.warn(
         `[ai-fallback] ignoring ${category} third tier ` +
-        `${configuredLastResortProvider}/${configuredLastResortModel}: not a subscription model`,
+        `${configuredLastResortProvider}/${configuredLastResortModel}: catalog read failed; keeping hardcoded floor`,
       );
     }
   } else if (configuredLastResortProvider && configuredLastResortModel) {
@@ -505,7 +513,11 @@ export async function callAiChain(admin: AiRoutingAdmin | undefined, requestBody
         attempt.error = redactProviderError(await outcome.response.text(), '');
       } else {
         if (outcome.upstreamStatus !== undefined) attempt.upstreamStatus = outcome.upstreamStatus;
-        attempt.error = outcome.detail ? `${outcome.error}: ${outcome.detail}` : outcome.error;
+        attempt.error = redactProviderError(
+          outcome.detail ? `${outcome.error}: ${outcome.detail}` : outcome.error,
+          '',
+          500,
+        );
       }
       continue;
     }

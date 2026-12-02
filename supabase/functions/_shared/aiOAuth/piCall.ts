@@ -1,5 +1,5 @@
 import { complete, stream, getModel } from "npm:@mariozechner/pi-ai@0.73.1";
-import { redactProviderError } from "../ai-routing-errors.ts";
+import { redactProviderError, sanitizeErrorCode, sanitizeHeaderValue } from "../ai-routing-errors.ts";
 import { OAUTH_PROVIDER_CODE, supportsOAuthToolTransport, type OAuthProviderId } from "./clients.ts";
 import { CODEX_CLIENT_VERSION, resolveOAuthModelTemplate } from "./models.ts";
 import { needsToolTransport, OAuthContinuation, parseArguments, ToolContractError, toolDefinitions, toToolContext, validatedTranscript, type TranscriptMessage } from "./toolTranscript.ts";
@@ -25,7 +25,7 @@ const OPENAI_COMPAT_ENDPOINTS: Partial<Record<OAuthProviderId, string>> = {
 };
 
 function isOAuthProviderId(value: string): value is OAuthProviderId {
-  return value in OAUTH_PROVIDER_CODE;
+  return Object.hasOwn(OAUTH_PROVIDER_CODE, value);
 }
 
 function stripLeadingThinkBlock(content: string): string {
@@ -59,13 +59,15 @@ function extractStreamErrorInfo(event: unknown, apiKey: string): {
   const upstreamStatus = typeof errObj?.status === "number"
     ? errObj.status
     : extractHttpStatus(rawMessage);
-  const upstreamCode = typeof errObj?.code === "string"
-    ? errObj.code
-    : typeof errObj?.type === "string"
-      ? errObj.type
-      : undefined;
+  const upstreamCode = sanitizeErrorCode(
+    typeof errObj?.code === "string"
+      ? errObj.code
+      : typeof errObj?.type === "string"
+        ? errObj.type
+        : undefined,
+  );
   return {
-    detail: redactProviderError(rawMessage, apiKey).slice(0, 300),
+    detail: redactProviderError(rawMessage, apiKey, 300),
     upstreamStatus,
     upstreamCode,
   };
@@ -161,8 +163,8 @@ async function completeOpenAICompatible(
     let upstreamMessage = `Upstream HTTP ${response.status}`;
     try {
       const parsed = JSON.parse(rawText) as { error?: { code?: unknown; type?: unknown; message?: unknown }; msg?: unknown };
-      if (typeof parsed.error?.code === "string") upstreamCode = parsed.error.code;
-      else if (typeof parsed.error?.type === "string") upstreamCode = parsed.error.type;
+      if (typeof parsed.error?.code === "string") upstreamCode = sanitizeErrorCode(parsed.error.code);
+      else if (typeof parsed.error?.type === "string") upstreamCode = sanitizeErrorCode(parsed.error.type);
       if (typeof parsed.error?.message === "string" && parsed.error.message.trim()) {
         upstreamMessage = parsed.error.message.trim();
       } else if (typeof parsed.msg === "string" && parsed.msg.trim()) {
@@ -176,7 +178,7 @@ async function completeOpenAICompatible(
     throw new UpstreamHttpError(
       response.status,
       upstreamCode,
-      redactProviderError(upstreamMessage, options.apiKey).slice(0, 300),
+      redactProviderError(upstreamMessage, options.apiKey, 300),
     );
   }
 
@@ -189,8 +191,8 @@ async function completeOpenAICompatible(
   if (payload?.base_resp?.status_code && payload.base_resp.status_code !== 0) {
     throw new UpstreamHttpError(
       502,
-      String(payload.base_resp.status_code),
-      redactProviderError(payload.base_resp.status_msg ?? "MiniMax error response", options.apiKey).slice(0, 300),
+      sanitizeErrorCode(String(payload.base_resp.status_code)),
+      redactProviderError(payload.base_resp.status_msg ?? "MiniMax error response", options.apiKey, 300),
     );
   }
 
@@ -443,15 +445,21 @@ function unsupported(
   apiKey: string,
   diag?: { detail?: string; upstreamStatus?: number; upstreamCode?: string },
 ): Response {
-  const headers: Record<string, string> = { "content-type": "application/json" };
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "x-oauth-local-refusal": "1",
+  };
   if (diag?.detail) {
-    headers["x-oauth-error-detail"] = redactProviderError(diag.detail, apiKey).replace(/[\r\n]+/g, " ").slice(0, 300);
+    const safeDetail = sanitizeHeaderValue(redactProviderError(diag.detail, apiKey, 300), 300);
+    if (safeDetail) headers["x-oauth-error-detail"] = safeDetail;
   }
   if (diag?.upstreamStatus !== undefined) {
     headers["x-oauth-upstream-status"] = String(diag.upstreamStatus);
   }
-  if (diag?.upstreamCode) {
-    headers["x-oauth-upstream-code"] = diag.upstreamCode.replace(/[\r\n]+/g, " ").slice(0, 80);
+  const safeCode = sanitizeErrorCode(diag?.upstreamCode);
+  if (safeCode) {
+    const headerCode = sanitizeHeaderValue(safeCode, 64);
+    if (headerCode) headers["x-oauth-upstream-code"] = headerCode;
   }
   return new Response(JSON.stringify({ error: { code: reason } }), {
     status: 422,
@@ -466,11 +474,12 @@ function outputTokenLimit(openAiBody: Record<string, unknown>): number | undefin
 }
 
 function errorShape(message: string, status: number, upstreamCode?: string): Response {
+  const safeCode = sanitizeErrorCode(upstreamCode);
   return new Response(
     JSON.stringify({
       error: {
-        message,
-        ...(upstreamCode ? { code: upstreamCode } : {}),
+        message: redactProviderError(message, "", 500),
+        ...(safeCode ? { code: safeCode } : {}),
         status,
       },
     }),

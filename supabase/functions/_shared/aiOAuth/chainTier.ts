@@ -1,10 +1,11 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { redactProviderError, sanitizeErrorCode } from "../ai-routing-errors.ts";
 import { serviceClient } from "../providerEndpoint.ts";
 import { oauthProviderForCode } from "./clients.ts";
 import { AiOAuthError } from "./errors.ts";
 import { defaultCredentialDeps, getFreshOAuthCredential, type CredentialDeps } from "./credentials.ts";
 import { isAiProviderOAuthEnabled } from "./flag.ts";
-import { fallbackOAuthModels, readSyncedOAuthModels } from "./models.ts";
+import { fallbackOAuthModels, readSyncedOAuthModels, resolveAllowedOAuthModels } from "./models.ts";
 import { callPiOAuth, defaultPiCallDeps, preflightPiRequest, raceSignal, type PiCallDeps } from "./piCall.ts";
 import { needsToolTransport, type OAuthContinuation } from "./toolTranscript.ts";
 import { readAiTextFlags } from "./textFlags.ts";
@@ -85,10 +86,11 @@ async function unsupportedOutcome(response: Response): Promise<{
 }> {
   const body = await response.json().catch(() => null) as { error?: { code?: unknown } } | null;
   const code = typeof body?.error?.code === "string" ? body.error.code : "";
-  const detail = response.headers.get("x-oauth-error-detail") ?? undefined;
+  const rawDetail = response.headers.get("x-oauth-error-detail");
+  const detail = rawDetail ? redactProviderError(rawDetail, "", 300) : undefined;
   const rawStatus = response.headers.get("x-oauth-upstream-status");
   const upstreamStatus = rawStatus && /^\d{3}$/.test(rawStatus) ? Number(rawStatus) : undefined;
-  const upstreamCode = response.headers.get("x-oauth-upstream-code") ?? undefined;
+  const upstreamCode = sanitizeErrorCode(response.headers.get("x-oauth-upstream-code"));
   return {
     error: UNSUPPORTED_CODES[code] ?? "oauth_request_unsupported",
     ...(detail ? { detail } : {}),
@@ -170,8 +172,9 @@ export async function callOAuthTier(
     } else if (admin) {
       try {
         const synced = await raceSignal(readSyncedOAuthModels(admin, oauthProvider, signal), signal);
-        if (synced.models.some((m) => m.id === tier.model)) {
-          pi = defaultPiCallDeps({ allowedModels: { [oauthProvider]: synced.models } });
+        const allowed = resolveAllowedOAuthModels(oauthProvider, synced);
+        if (allowed.some((m) => m.id === tier.model)) {
+          pi = defaultPiCallDeps({ allowedModels: { [oauthProvider]: allowed } });
         }
       } catch {
         return { error: signal.aborted ? "oauth_request_timeout" : "oauth_configuration_read_failed" };
@@ -207,12 +210,17 @@ export async function callOAuthTier(
     if (remainingMs <= 0) return { error: "refresh_timeout" };
     signal?.throwIfAborted();
     const response = await callPiOAuth(pi, oauthProvider, tier.model, requestBody, resolved.apiKey, remainingMs, signal, { toolsEnabled, continuation: injected?.continuation });
-    if (response.status === 422) return await unsupportedOutcome(response);
+    if (response.status === 422 && response.headers.get("x-oauth-local-refusal") === "1") {
+      return await unsupportedOutcome(response);
+    }
     return { response };
   } catch (cause) {
     if (cause instanceof AiOAuthError) {
-      return { error: cause.code, detail: cause.message };
+      return { error: cause.code, detail: redactProviderError(cause.message, "", 300) };
     }
-    return { error: "refresh_failed", detail: cause instanceof Error ? cause.message : undefined };
+    return {
+      error: "refresh_failed",
+      detail: cause instanceof Error ? redactProviderError(cause.message, "", 300) : undefined,
+    };
   }
 }

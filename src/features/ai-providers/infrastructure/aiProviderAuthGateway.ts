@@ -17,6 +17,14 @@ export type OAuthProviderId =
  * own callback route, or a server-polled device/browser-approval session.
  */
 export type OAuthFlow = "pkce_paste" | "pkce_callback" | "device_code";
+export type CapabilityOAuthFlow = OAuthFlow | "unknown";
+
+const KNOWN_FLOWS: readonly OAuthFlow[] = ["pkce_paste", "pkce_callback", "device_code"];
+function parseKnownFlow(value: unknown): OAuthFlow | null {
+  return typeof value === "string" && (KNOWN_FLOWS as readonly string[]).includes(value)
+    ? (value as OAuthFlow)
+    : null;
+}
 
 // The edge function's responses are validated at this boundary, so a contract
 // drift fails here with one stable code instead of deep inside a component.
@@ -41,8 +49,10 @@ const capabilityFields = z.object({
   models_synced_at: z.string().nullable().optional(),
   models_error: z.string().nullable().optional(),
   // An edge function deployed before this field existed sends none; every
-  // provider it knew then was a paste flow.
-  flow: z.enum(["pkce_paste", "pkce_callback", "device_code"]).default("pkce_paste"),
+  // provider it knew then was a paste flow. Unknown future flows resolve to
+  // "unknown" instead of breaking capabilities for every other provider.
+  flow: z.string().optional(),
+  preferred_flow: z.string().optional(),
   supports_paste_fallback: z.boolean().optional(),
   /**
    * Whether the provider also carries an API key. Null when the status could
@@ -61,10 +71,17 @@ const OAUTH_PROVIDER_OF: Record<z.infer<typeof capabilityFields>["provider_code"
   minimax: "minimax-code",
   zai: "zai-coding",
 };
-const capabilitySchema = capabilityFields.refine(
-  (row) => OAUTH_PROVIDER_OF[row.provider_code] === row.oauth_provider,
-  { message: "provider_code and oauth_provider do not belong together" },
-);
+const capabilitySchema = capabilityFields
+  .refine(
+    (row) => OAUTH_PROVIDER_OF[row.provider_code] === row.oauth_provider,
+    { message: "provider_code and oauth_provider do not belong together" },
+  )
+  .transform(({ preferred_flow, flow, ...rest }): Omit<typeof rest, never> & { flow: CapabilityOAuthFlow } => {
+    const resolved: CapabilityOAuthFlow =
+      parseKnownFlow(preferred_flow)
+      ?? (flow === undefined ? "pkce_paste" : parseKnownFlow(flow) ?? "unknown");
+    return { ...rest, flow: resolved };
+  });
 const KNOWN_PROVIDER_CODES: readonly unknown[] = capabilityFields.shape.provider_code.options;
 
 const capabilitiesSchema = z.object({
@@ -105,6 +122,7 @@ const pollDeviceSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("connected"), account_label: z.string().nullable() }),
 ]);
 const finishSchema = z.object({ status: z.literal("connected"), account_label: z.string().nullable() });
+const cancelDeviceSchema = z.object({ status: z.literal("cancelled") });
 const disconnectSchema = z.object({ status: z.literal("not_connected") });
 const testSchema = z.object({ ok: z.boolean(), latency_ms: z.number(), error: z.string().optional() });
 
@@ -136,7 +154,7 @@ async function serverErrorCode(error: unknown): Promise<string> {
   return GENERIC_FAILURE;
 }
 
-async function invoke<T>(body: Record<string, unknown>, schema: z.ZodType<T>): Promise<T> {
+async function invoke<T>(body: Record<string, unknown>, schema: z.ZodType<T, z.ZodTypeDef, unknown>): Promise<T> {
   const { data, error } = await supabase.functions.invoke("ai-provider-auth", { body });
   if (error) throw new Error(await serverErrorCode(error));
   const parsed = schema.safeParse(data);
@@ -155,12 +173,15 @@ export const aiProviderAuthGateway: {
   finish(provider: OAuthProviderId, pasted: string): Promise<AiOAuthFinishResult>;
   startDevice(provider: OAuthProviderId): Promise<AiOAuthStartDeviceResult>;
   poll(provider: OAuthProviderId, attemptId: string): Promise<AiOAuthPollDeviceResult>;
+  cancelDevice(provider: OAuthProviderId, attemptId?: string): Promise<void>;
   disconnect(provider: OAuthProviderId): Promise<void>;
   test(provider: OAuthProviderId, modelId: string): Promise<AiOAuthTestResult>;
 } = {
   capabilities(options) {
     return invoke(
-      options?.refreshModels ? { action: "capabilities", refresh_models: true } : { action: "capabilities" },
+      options?.refreshModels
+        ? { action: "capabilities", refresh_models: true, supports_device_code: true }
+        : { action: "capabilities", supports_device_code: true },
       capabilitiesSchema,
     );
   },
@@ -175,6 +196,14 @@ export const aiProviderAuthGateway: {
   },
   poll(provider, attemptId) {
     return invoke({ action: "poll", oauth_provider: provider, attempt_id: attemptId }, pollDeviceSchema);
+  },
+  async cancelDevice(provider, attemptId) {
+    await invoke(
+      attemptId
+        ? { action: "cancel_device", oauth_provider: provider, attempt_id: attemptId }
+        : { action: "cancel_device", oauth_provider: provider },
+      cancelDeviceSchema,
+    );
   },
   async disconnect(provider) {
     await invoke({ action: "disconnect", oauth_provider: provider }, disconnectSchema);

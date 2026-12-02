@@ -65,7 +65,9 @@ const CODE_TO_OAUTH_PROVIDER: Record<OAuthProviderCode, OAuthProviderId> = {
 };
 
 export function oauthProviderForCode(providerCode: string): OAuthProviderId | null {
-  return (CODE_TO_OAUTH_PROVIDER as Record<string, OAuthProviderId | undefined>)[providerCode] ?? null;
+  return Object.hasOwn(CODE_TO_OAUTH_PROVIDER, providerCode)
+    ? CODE_TO_OAUTH_PROVIDER[providerCode as OAuthProviderCode]
+    : null;
 }
 
 export const OAUTH_PROVIDER_FLOW: Record<OAuthProviderId, { flow: OAuthFlow; supportsPasteFallback: boolean }> = {

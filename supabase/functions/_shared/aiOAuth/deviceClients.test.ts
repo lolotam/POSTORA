@@ -1,6 +1,12 @@
 import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { AiOAuthError } from "./errors.ts";
-import { refreshKimiCredentials, refreshMiniMaxCredentials, mintZaiProjectToken } from "./deviceClients.ts";
+import {
+  mintZaiProjectToken,
+  pollDeviceAuthorization,
+  refreshKimiCredentials,
+  refreshMiniMaxCredentials,
+  startDeviceAuthorization,
+} from "./deviceClients.ts";
 import { callPiOAuth, defaultPiCallDeps } from "./piCall.ts";
 
 Deno.test("Kimi and MiniMax refresh preserves rotated tokens and maps 401/invalid_grant to reauth_required", async () => {
@@ -277,4 +283,54 @@ Deno.test("Codex inference rewrites originator header to codex_cli_rs while pres
   } finally {
     globalThis.fetch = original;
   }
+});
+
+Deno.test("deviceClients honors provider backoff intervals > 30s, expires if wait exceeds lifetime, and redacts tokens/codes in errors", async () => {
+  const now = 1_700_000_000_000;
+  const started = await startDeviceAuthorization(
+    "kimi-coding",
+    async () =>
+      Response.json({
+        device_code: "dc_1",
+        user_code: "UC-1",
+        verification_uri: "https://auth.kimi.ai/device",
+        interval: 45,
+        expires_in: 120,
+      }),
+    now,
+  );
+  assertEquals(started.intervalSec, 45);
+
+  const slowed = await pollDeviceAuthorization(
+    started.attempt,
+    async () => Response.json({ error: "slow_down", interval: 55 }, { status: 400 }),
+    now + 45_000,
+  );
+  assertEquals(slowed, { status: "slow_down", intervalSec: 55 });
+
+  const expiredWait = await pollDeviceAuthorization(
+    { ...started.attempt, intervalSec: 55 },
+    async () => Response.json({ error: "slow_down", interval: 80 }, { status: 400 }),
+    now + 60_000,
+  );
+  assertEquals(expiredWait.status, "expired");
+
+  const embeddedJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig_secret_value";
+  const zaiErr = await assertRejects(
+    () =>
+      mintZaiProjectToken(
+        async () =>
+          Response.json(
+            { error: `Bearer ${embeddedJwt}` },
+            { status: 500 },
+          ),
+        "z-refresh-secret",
+        now,
+        { errorCode: "refresh_failed" },
+      ),
+    AiOAuthError,
+  );
+  assertEquals(zaiErr.code, "refresh_failed");
+  assertEquals(zaiErr.message.includes(embeddedJwt), false);
+  assertEquals(zaiErr.message, "Z.ai request failed (500)");
 });

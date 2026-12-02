@@ -39,6 +39,9 @@ Deno.test("subscription provider mappings cover all 6 providers and device/paste
   assertEquals(oauthProviderForCode("minimax"), "minimax-code");
   assertEquals(oauthProviderForCode("zai"), "zai-coding");
   assertEquals(oauthProviderForCode("nope"), null);
+  assertEquals(oauthProviderForCode("constructor"), null);
+  assertEquals(oauthProviderForCode("toString"), null);
+  assertEquals(oauthProviderForCode("__proto__"), null);
   assertEquals(ALL_OAUTH_PROVIDERS.length, 6);
 });
 

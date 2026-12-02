@@ -63,7 +63,13 @@ export interface HandlerDeps {
     attemptId: string,
     userId: string,
   ): Promise<DevicePollStatusResult>;
+  cancelDevice?(
+    provider: OAuthProviderId,
+    attemptId: string | undefined,
+    userId: string,
+  ): Promise<void>;
   onConnected?(provider: OAuthProviderId): Promise<void>;
+  scheduleBackground?(work: Promise<unknown>): void;
   disconnect(provider: OAuthProviderId): Promise<void>;
   test(provider: OAuthProviderId, modelId: string): Promise<{ ok: boolean; latency_ms: number; error?: string }>;
   logRefusal(details: { action: string; reason: string; userId: string | null }): Promise<void>;
@@ -79,7 +85,11 @@ const OAuthProviderSchema = z.enum([
 ]);
 
 const RequestSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("capabilities"), refresh_models: z.boolean().optional() }),
+  z.object({
+    action: z.literal("capabilities"),
+    refresh_models: z.boolean().optional(),
+    supports_device_code: z.boolean().optional(),
+  }),
   z.object({ action: z.literal("start"), oauth_provider: OAuthProviderSchema }),
   z.object({
     action: z.literal("finish"),
@@ -92,6 +102,11 @@ const RequestSchema = z.discriminatedUnion("action", [
     oauth_provider: OAuthProviderSchema,
     attempt_id: z.string().min(1).max(128),
   }),
+  z.object({
+    action: z.literal("cancel_device"),
+    oauth_provider: OAuthProviderSchema,
+    attempt_id: z.string().min(1).max(128).optional(),
+  }),
   z.object({ action: z.literal("disconnect"), oauth_provider: OAuthProviderSchema }),
   z.object({
     action: z.literal("test"),
@@ -99,6 +114,8 @@ const RequestSchema = z.discriminatedUnion("action", [
     model_id: z.string().min(1).max(120),
   }),
 ]);
+
+const REFUSAL_LOG_DEADLINE_MS = 250;
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -114,11 +131,28 @@ async function logSanitizedRefusal(
   userId: string | null,
 ): Promise<void> {
   // Sanitized operational event only: action + reason, never credentials.
+  // Bounded so slow audit writes cannot stall terminal poll responses.
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await deps.logRefusal({ action, reason, userId });
+    const work = Promise.resolve(deps.logRefusal({ action, reason, userId }));
+    work.catch(() => {});
+    await Promise.race([
+      work,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, REFUSAL_LOG_DEADLINE_MS);
+      }),
+    ]);
   } catch (logError) {
     console.warn({ event: "ai_provider_auth_refusal_log_failed", reason: logError instanceof Error ? logError.message : "unknown" });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+function triggerBackgroundSync(deps: HandlerDeps, provider: OAuthProviderId): void {
+  if (!deps.onConnected) return;
+  const work = Promise.resolve(deps.onConnected(provider)).catch(() => {});
+  deps.scheduleBackground?.(work);
 }
 
 async function refusal(
@@ -165,33 +199,36 @@ export async function handle(body: unknown, caller: Caller, deps: HandlerDeps): 
   if (request.action === "capabilities") {
     const [statuses, enabled] = await Promise.all([deps.statuses(), deps.oauthEnabled()]);
     const entries = Object.entries(OAUTH_PROVIDER_CODE) as Array<[OAuthProviderId, string]>;
+    const supportsDeviceCode = request.supports_device_code === true;
     const providers = await Promise.all(
       entries.map(async ([oauthProvider, providerCode]) => {
         const flowMeta = OAUTH_PROVIDER_FLOW[oauthProvider];
         const row = statuses.find((s) => s.oauth_provider === oauthProvider);
         const status = row?.status ?? "not_connected";
-        // When the feature flag is off, never trigger token refresh, provider
-        // `/models` calls, or catalogue writes: pass connected=false so only
-        // cached/fallback models are returned.
-        const allowLiveModels = enabled && status === "connected";
-        const forceRefreshModels = enabled && request.refresh_models === true;
-        const [info, hasApiKey, modelSnapshot] = await Promise.all([
+        const [info, hasApiKey] = await Promise.all([
           deps.providerInfo(providerCode),
           apiKeyStatus(deps, providerCode),
-          deps.listModelsWithStatus
-            ? deps.listModelsWithStatus(oauthProvider, allowLiveModels, forceRefreshModels).catch(
-              (err): ModelListSnapshot => ({
-                models: deps.listModels(oauthProvider),
-                syncedAt: null,
-                error: err instanceof Error ? err.message : "Model listing failed",
-              }),
-            )
-            : Promise.resolve<ModelListSnapshot>({
+        ]);
+        // Never refresh tokens, hit `/models`, or write catalogues when the
+        // feature flag is off or the admin has switched the provider off.
+        const allowLiveModels = enabled && info.active && status === "connected";
+        const forceRefreshModels = allowLiveModels && request.refresh_models === true;
+        const modelSnapshot = deps.listModelsWithStatus
+          ? await deps.listModelsWithStatus(oauthProvider, allowLiveModels, forceRefreshModels).catch(
+            (err): ModelListSnapshot => ({
               models: deps.listModels(oauthProvider),
               syncedAt: null,
-              error: null,
+              error: err instanceof AiOAuthError ? err.code : "model_list_failed",
             }),
-        ]);
+          )
+          : {
+            models: deps.listModels(oauthProvider),
+            syncedAt: null,
+            error: null,
+          };
+        const advertisedFlow = !supportsDeviceCode && flowMeta.supportsPasteFallback
+          ? "pkce_paste"
+          : flowMeta.flow;
         return {
           provider_code: providerCode,
           oauth_provider: oauthProvider,
@@ -203,7 +240,8 @@ export async function handle(body: unknown, caller: Caller, deps: HandlerDeps): 
           models: modelSnapshot.models,
           models_synced_at: modelSnapshot.syncedAt,
           models_error: modelSnapshot.error,
-          flow: flowMeta.flow,
+          flow: advertisedFlow,
+          preferred_flow: flowMeta.flow,
           supports_paste_fallback: flowMeta.supportsPasteFallback,
           has_api_key: hasApiKey,
         };
@@ -217,6 +255,11 @@ export async function handle(body: unknown, caller: Caller, deps: HandlerDeps): 
     // remove a stored credential.
     await deps.disconnect(request.oauth_provider);
     return json({ status: "not_connected" });
+  }
+
+  if (request.action === "cancel_device") {
+    await deps.cancelDevice?.(request.oauth_provider, request.attempt_id, userId);
+    return json({ status: "cancelled" });
   }
 
   // start / finish / start_device / poll / test drive the subscription pathway,
@@ -240,7 +283,7 @@ export async function handle(body: unknown, caller: Caller, deps: HandlerDeps): 
       }
       try {
         const { accountLabel } = await deps.finish(request.oauth_provider, request.pasted, userId);
-        await deps.onConnected?.(request.oauth_provider).catch(() => {});
+        triggerBackgroundSync(deps, request.oauth_provider);
         return json({ status: "connected", account_label: accountLabel });
       } catch (cause) {
         // The stable code only: the error message can quote provider output.
@@ -273,7 +316,7 @@ export async function handle(body: unknown, caller: Caller, deps: HandlerDeps): 
       try {
         const outcome = await deps.pollDevice(request.oauth_provider, request.attempt_id, userId);
         if (outcome.status === "connected") {
-          await deps.onConnected?.(request.oauth_provider).catch(() => {});
+          triggerBackgroundSync(deps, request.oauth_provider);
           return json({ status: "connected", account_label: outcome.accountLabel });
         }
         if (outcome.status === "expired" || outcome.status === "denied") {

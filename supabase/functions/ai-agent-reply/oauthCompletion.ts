@@ -1,5 +1,5 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { redactProviderError } from "../_shared/ai-routing-errors.ts";
+import { redactProviderError, sanitizeErrorCode } from "../_shared/ai-routing-errors.ts";
 import { callOAuthTier, type OAuthChainDeps } from "../_shared/aiOAuth/chainTier.ts";
 import { raceSignal } from "../_shared/aiOAuth/piCall.ts";
 import { completionFailure } from "./logic.ts";
@@ -30,7 +30,7 @@ async function readHttpErrorDetail(response: Response): Promise<{
       detail = parsed.error.message.trim();
     }
     if (typeof parsed.error?.code === "string" && parsed.error.code.trim()) {
-      upstreamCode = parsed.error.code.trim();
+      upstreamCode = sanitizeErrorCode(parsed.error.code);
     }
     if (typeof parsed.error?.status === "number") {
       upstreamStatus = parsed.error.status;
@@ -39,7 +39,7 @@ async function readHttpErrorDetail(response: Response): Promise<{
     if (raw.trim()) detail = raw.trim();
   }
   return {
-    detail: detail ? redactProviderError(detail, "").slice(0, 300) : undefined,
+    detail: detail ? redactProviderError(detail, "", 300) : undefined,
     upstreamStatus,
     upstreamCode,
   };
@@ -68,7 +68,7 @@ export async function agentOAuthCompletion(admin: SupabaseClient | undefined, ti
     if (cause instanceof AgentOAuthRefusal) throw cause;
     throw new AgentOAuthRefusal(
       signal.aborted ? "oauth_request_timeout" : "oauth_configuration_read_failed",
-      cause instanceof Error ? redactProviderError(cause.message, "").slice(0, 300) : undefined,
+      cause instanceof Error ? redactProviderError(cause.message, "", 300) : undefined,
     );
   }
 }

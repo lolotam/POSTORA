@@ -15,7 +15,7 @@ function fakeJwt(payload: Record<string, unknown>): string {
   return `${encode({ alg: "none" })}.${encode(payload)}.sig`;
 }
 
-Deno.test("listLiveOAuthModels sends Codex originator, client_version, and ChatGPT-Account-ID and sorts hidden models last", async () => {
+Deno.test("listLiveOAuthModels sends Codex originator, client_version, and ChatGPT-Account-ID and excludes hidden models", async () => {
   let capturedUrl = "";
   let capturedHeaders = new Headers();
   const token = fakeJwt({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_42" } });
@@ -28,7 +28,9 @@ Deno.test("listLiveOAuthModels sends Codex originator, client_version, and ChatG
       capturedHeaders = new Headers(init?.headers);
       return Response.json({
         models: [
+          null,
           { slug: "hidden-exp", display_name: "Hidden", visibility: "hide", priority: 1 },
+          { slug: "hidden-none", display_name: "None", visibility: "none", priority: 1 },
           { slug: "gpt-5.4-codex", display_name: "GPT-5.4 Codex", visibility: "list", priority: 2, context_window: 272000 },
           { slug: "gpt-5.3-codex", display_name: "GPT-5.3 Codex", visibility: "list", priority: 1 },
         ],
@@ -42,7 +44,7 @@ Deno.test("listLiveOAuthModels sends Codex originator, client_version, and ChatG
   assertEquals(capturedHeaders.get("authorization"), `Bearer ${token}`);
   assertEquals(result.source, "live");
   assertEquals(result.error, null);
-  assertEquals(result.models.map((m) => m.id), ["gpt-5.3-codex", "gpt-5.4-codex", "hidden-exp"]);
+  assertEquals(result.models.map((m) => m.id), ["gpt-5.3-codex", "gpt-5.4-codex"]);
   assertEquals(result.models[1].contextWindow, 272000);
 });
 
@@ -311,4 +313,119 @@ Deno.test("listOAuthModelsWithStatus preserves previous snapshot and reports err
   assertEquals(emptySnap.models, []);
   assertEquals(emptySnap.syncedAt, null);
   assert(emptySnap.error !== null && emptySnap.error.includes("contract migration"));
+});
+
+Deno.test("null entries are skipped without discarding valid models, boundary-spanning tokens are redacted before truncation, and stamp failure re-reads fresh rows", async () => {
+  const secretToken = ["sk", "ant", "secret", "boundary", "token", "999"].join("-");
+  const prefix = "x".repeat(165);
+  const boundaryErr = await listLiveOAuthModels(
+    "anthropic",
+    secretToken,
+    async () => new Response(`${prefix}${secretToken}`, { status: 500 }),
+  );
+  assertEquals(boundaryErr.error?.includes("sk-ant-secret"), false);
+  assertEquals(boundaryErr.error?.includes("[REDACTED]"), true);
+
+  const kimiWithNull = await listLiveOAuthModels(
+    "kimi-coding",
+    "kimi-tok",
+    async () => Response.json({ data: [null, "bad", { id: "kimi-for-coding", type: "chat" }] }),
+  );
+  assertEquals(kimiWithNull.models.map((m) => m.id), ["kimi-for-coding"]);
+
+  const anthropicWithNull = await listLiveOAuthModels(
+    "anthropic",
+    "ant-tok",
+    async () => Response.json({ data: [null, { id: "claude-sonnet-4-6" }] }),
+  );
+  assertEquals(anthropicWithNull.models.map((m) => m.id), ["claude-sonnet-4-6"]);
+
+  // Stamp write failure after ai_models commit must return the freshly persisted rows, not the deactivated old row.
+  const syncedRows: Array<{
+    id?: string;
+    model_id: string;
+    name?: string;
+    description?: string | null;
+    capabilities?: string[];
+    context_limit?: number | null;
+    cost_per_1m_input_tokens?: number | null;
+    cost_per_1m_output_tokens?: number | null;
+    metadata?: Record<string, unknown> | null;
+    is_active?: boolean;
+  }> = [{
+    id: "m-old",
+    model_id: "old-kimi",
+    name: "old-kimi",
+    description: null,
+    capabilities: ["chat"],
+    context_limit: null,
+    cost_per_1m_input_tokens: null,
+    cost_per_1m_output_tokens: null,
+    metadata: {},
+    is_active: true,
+  }];
+  const stampFailingAdmin = {
+    from(table: string) {
+      if (table === "ai_providers") {
+        return {
+          select: () => ({
+            eq: () => ({
+              maybeSingle: async () => ({ data: { id: "p-kimi", provider_code: "moonshot", api_key_env_var: "MOONSHOT_API_KEY" }, error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === "ai_models") {
+        return {
+          select: () => {
+            const chain = {
+              eq: () => chain,
+              abortSignal: () => chain,
+              then: (resolve: (v: { data: unknown[]; error: null }) => void) => resolve({ data: [...syncedRows], error: null }),
+            };
+            return chain;
+          },
+          upsert: (rows: Array<{ model_id: string; is_active?: boolean }>) => {
+            for (const row of rows) {
+              const idx = syncedRows.findIndex((m) => m.model_id === row.model_id);
+              if (idx >= 0) syncedRows[idx] = { ...syncedRows[idx], ...row };
+              else syncedRows.push(row);
+            }
+            return Promise.resolve({ error: null });
+          },
+        };
+      }
+      if (table === "system_settings") {
+        return {
+          select: () => {
+            const chain = {
+              eq: () => chain,
+              like: () => chain,
+              abortSignal: () => chain,
+              maybeSingle: async () => ({ data: { value: { at: "2026-11-01T00:00:00.000Z" } }, error: null }),
+              then: (resolve: (v: { data: unknown[]; error: null }) => void) => resolve({ data: [], error: null }),
+            };
+            return chain;
+          },
+          upsert: () => Promise.resolve({ error: { message: "stamp write failed" } }),
+        };
+      }
+      throw new Error(`unexpected ${table}`);
+    },
+  };
+
+  const snap = await listOAuthModelsWithStatus(
+    {
+      admin: stampFailingAdmin as never,
+      getAccessToken: async () => "kimi-tok",
+      fetchImpl: async () => Response.json({ data: [{ id: "new-kimi", type: "chat" }] }),
+      nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+    },
+    "kimi-coding",
+    true,
+    true,
+  );
+  assertEquals(snap.models, ["new-kimi"]);
+  assertEquals(snap.syncedAt, "2026-11-01T00:00:00.000Z");
+  assert(snap.error !== null && snap.error.length > 0);
 });
