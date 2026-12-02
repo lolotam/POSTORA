@@ -66,8 +66,7 @@ import { useAdminQuotas, UserQuota } from "@/hooks/useQuotas";
 import { ENTITLED_SUBSCRIPTION_STATUSES } from "@/lib/subscriptionStatus";
 import { validateQuotaFieldInput } from "@/lib/quotaValidation";
 import {
-  executeAdminRoleAndPlanChange,
-  selectAdminSubscriptionCasTokens,
+  executeAdminRoleChangeWithCancel,
   type AdminRolePlanRpcClient,
 } from "./adminSubscriptionPlanMutation";
 
@@ -691,41 +690,23 @@ export default function AdminUsers() {
     }) => {
       const plan = planSlug || roleToPlan[newRole];
 
-      let existingSubs: Array<{
-        id: string;
-        status: string;
-        stripe_subscription_id: string | null;
-        updated_at: string | null;
-      }> = [];
-
-      if (newRole === "subscriber" || newRole === "user") {
-        const { data, error: existingError } = await supabase
-          .from("user_subscriptions")
-          .select("id, status, stripe_subscription_id, updated_at")
-          .eq("user_id", userId)
-          .order("created_at", { ascending: false });
-        if (existingError) throw existingError;
-        existingSubs = data || [];
-      }
-
-      // Stripe first: verify targeted subscription matches current DB state before cancelling
-      // Stripe, then let the RPC re-verify the same CAS tokens inside Postgres.
-      if (newRole === "user" && stripeSubscriptionIdToCancel) {
-        const cas = selectAdminSubscriptionCasTokens(existingSubs);
-        if (cas.expectedStripeSubscriptionId !== stripeSubscriptionIdToCancel) {
-          throw new Error(
-            "Subscription row changed concurrently before downgrade could apply; refresh and try again.",
-          );
-        }
-        await cancelStripeSubscription(stripeSubscriptionIdToCancel);
-      }
-
-      await executeAdminRoleAndPlanChange(supabase as unknown as AdminRolePlanRpcClient, {
+      await executeAdminRoleChangeWithCancel({
+        client: supabase as unknown as AdminRolePlanRpcClient,
         userId,
         newRole,
         planSlug: newRole === "subscriber" ? plan : null,
         syncQuotas: shouldSyncQuotasForPlanChange(currentPlanSlug, plan),
-        existingSubs,
+        stripeSubscriptionIdToCancel,
+        cancelStripeSubscription,
+        readSubscriptions: async (targetUserId) => {
+          const { data, error: existingError } = await supabase
+            .from("user_subscriptions")
+            .select("id, status, stripe_subscription_id, updated_at")
+            .eq("user_id", targetUserId)
+            .order("created_at", { ascending: false });
+          if (existingError) throw existingError;
+          return data || [];
+        },
       });
     },
     onSuccess: async () => {

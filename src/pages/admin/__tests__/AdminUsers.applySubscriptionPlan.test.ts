@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   buildAdminSubscriptionPlanMutation,
   executeAdminRoleAndPlanChange,
+  executeAdminRoleChangeWithCancel,
   executeAdminSubscriptionPlanMutation,
   selectAdminSubscriptionCasTokens,
+  type AdminExistingSubscriptionRow,
   type AdminPlanUpdateFilterChain,
   type AdminPlanWriteTable,
   type AdminRolePlanRpcClient,
@@ -300,5 +302,100 @@ describe("executeAdminRoleAndPlanChange", () => {
         },
       },
     ]);
+  });
+
+  it("re-reads fresh CAS tokens after cancel_now updates status and updated_at so Stripe downgrade succeeds", async () => {
+    let row: AdminExistingSubscriptionRow = {
+      id: "sub-row-1",
+      status: "active",
+      stripe_subscription_id: "sub_stripe_a",
+      updated_at: "2026-12-01T00:00:00.000Z",
+    };
+    const rpcCalls: Array<{ fn: string; args: AdminSetUserRoleAndPlanArgs }> = [];
+    const client: AdminRolePlanRpcClient = {
+      rpc(fn, args) {
+        rpcCalls.push({ fn, args });
+        if (
+          args.p_expected_sub_id !== row.id ||
+          args.p_expected_status !== row.status ||
+          args.p_expected_stripe_subscription_id !== row.stripe_subscription_id ||
+          args.p_expected_updated_at !== row.updated_at
+        ) {
+          return Promise.resolve({ error: new Error("CAS mismatch (40001)") });
+        }
+        return Promise.resolve({ error: null });
+      },
+    };
+
+    await executeAdminRoleChangeWithCancel({
+      client,
+      userId: "user-1",
+      newRole: "user",
+      planSlug: null,
+      syncQuotas: true,
+      stripeSubscriptionIdToCancel: "sub_stripe_a",
+      readSubscriptions: async () => [row],
+      cancelStripeSubscription: async (subId) => {
+        expect(subId).toBe("sub_stripe_a");
+        row = {
+          ...row,
+          status: "cancelled",
+          updated_at: "2026-12-02T10:00:00.000Z",
+        };
+      },
+    });
+
+    expect(rpcCalls).toEqual([
+      {
+        fn: "admin_set_user_role_and_plan",
+        args: {
+          p_user_id: "user-1",
+          p_new_role: "user",
+          p_plan_slug: null,
+          p_sync_quotas: true,
+          p_expected_sub_id: "sub-row-1",
+          p_expected_status: "cancelled",
+          p_expected_stripe_subscription_id: "sub_stripe_a",
+          p_expected_updated_at: "2026-12-02T10:00:00.000Z",
+        },
+      },
+    ]);
+  });
+
+  it("aborts downgrade when post-cancel re-read shows a different Stripe subscription took over", async () => {
+    let row: AdminExistingSubscriptionRow = {
+      id: "sub-row-1",
+      status: "active",
+      stripe_subscription_id: "sub_stripe_a",
+      updated_at: "2026-12-01T00:00:00.000Z",
+    };
+    const rpcCalls: AdminSetUserRoleAndPlanArgs[] = [];
+    const client: AdminRolePlanRpcClient = {
+      rpc(_fn, args) {
+        rpcCalls.push(args);
+        return Promise.resolve({ error: null });
+      },
+    };
+
+    await expect(
+      executeAdminRoleChangeWithCancel({
+        client,
+        userId: "user-1",
+        newRole: "user",
+        planSlug: null,
+        syncQuotas: true,
+        stripeSubscriptionIdToCancel: "sub_stripe_a",
+        readSubscriptions: async () => [row],
+        cancelStripeSubscription: async () => {
+          row = {
+            ...row,
+            status: "active",
+            stripe_subscription_id: "sub_stripe_b",
+            updated_at: "2026-12-02T10:00:05.000Z",
+          };
+        },
+      }),
+    ).rejects.toThrow("changed concurrently");
+    expect(rpcCalls).toHaveLength(0);
   });
 });

@@ -593,9 +593,20 @@ BEGIN
   END;
   RESET ROLE;
 
-  -- Non-admin authenticated user cannot execute admin_set_user_role_and_plan.
-  PERFORM set_config('request.jwt.claim.sub', 'b1111111-1111-4111-8111-111111111111', true);
-  PERFORM set_config('request.jwt.claim.role', 'authenticated', true);
+  -- Non-admin authenticated user (via request.jwt.claims with real uid holding only 'user' role) cannot execute admin_set_user_role_and_plan.
+  ASSERT (
+    SELECT array_agg(role ORDER BY role)
+      FROM public.user_roles
+     WHERE user_id = 'b1111111-1111-4111-8111-111111111111'
+  ) = ARRAY['user'::public.app_role], 'test setup requires b111... to have only the user role';
+
+  PERFORM set_config('request.jwt.claim.sub', '', true);
+  PERFORM set_config('request.jwt.claim.role', '', true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    '{"sub":"b1111111-1111-4111-8111-111111111111","role":"authenticated"}',
+    true
+  );
   SET LOCAL ROLE authenticated;
   BEGIN
     PERFORM public.admin_set_user_role_and_plan(
@@ -616,7 +627,11 @@ BEGIN
   RESET ROLE;
 
   -- Admin with stale CAS tokens fails (40001) and leaves admin role + plan + quotas completely unchanged.
-  PERFORM set_config('request.jwt.claim.sub', 'b2222222-2222-4222-8222-222222222222', true);
+  PERFORM set_config(
+    'request.jwt.claims',
+    '{"sub":"b2222222-2222-4222-8222-222222222222","role":"authenticated"}',
+    true
+  );
   SET LOCAL ROLE authenticated;
   BEGIN
     PERFORM public.admin_set_user_role_and_plan(
@@ -697,21 +712,52 @@ BEGIN
     SELECT status FROM public.user_subscriptions WHERE id = v_sub_id
   ) = 'active', 'downgrade CAS failure must keep replacement subscription active';
 
-  -- Matching CAS tokens on downgrade succeed atomically.
+  -- Downgrade after cancel_now already set status='cancelled' and bumped updated_at:
+  -- re-read fresh CAS tokens with the same stripe_subscription_id succeed, while a different
+  -- stripe_subscription_id still fails with 40001.
+  UPDATE public.user_subscriptions
+     SET status = 'cancelled',
+         cancel_at_period_end = false,
+         updated_at = now() + interval '10 seconds'
+   WHERE id = v_sub_id
+  RETURNING updated_at INTO v_sub_updated_at;
+
+  INSERT INTO public.user_quotas (user_id, max_profiles)
+  VALUES ('b3333333-3333-4333-8333-333333333333', 888)
+  ON CONFLICT (user_id) DO UPDATE SET max_profiles = EXCLUDED.max_profiles;
+
   SET LOCAL ROLE authenticated;
+  BEGIN
+    PERFORM public.admin_set_user_role_and_plan(
+      'b3333333-3333-4333-8333-333333333333',
+      'user'::public.app_role,
+      NULL,
+      true,
+      v_sub_id,
+      'cancelled',
+      'sub_different_562',
+      v_sub_updated_at
+    );
+    RAISE EXCEPTION 'downgrade after cancel_now must still reject a different stripe_subscription_id';
+  EXCEPTION WHEN serialization_failure THEN
+    GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
+    ASSERT v_sqlstate = '40001', format('expected 40001, got %s', v_sqlstate);
+  END;
+
   PERFORM public.admin_set_user_role_and_plan(
     'b3333333-3333-4333-8333-333333333333',
     'user'::public.app_role,
     NULL,
     true,
     v_sub_id,
-    'active',
+    'cancelled',
     'sub_replacement_562',
     v_sub_updated_at
   );
   RESET ROLE;
   SELECT role INTO v_role FROM public.user_roles WHERE user_id = 'b3333333-3333-4333-8333-333333333333';
-  ASSERT v_role = 'user'::public.app_role;
+  SELECT max_profiles INTO v_max_profiles FROM public.user_quotas WHERE user_id = 'b3333333-3333-4333-8333-333333333333';
+  ASSERT v_role = 'user'::public.app_role AND v_max_profiles IS NULL;
   ASSERT (SELECT status FROM public.user_subscriptions WHERE id = v_sub_id) = 'cancelled';
 END $admin_role_plan_contract$;
 

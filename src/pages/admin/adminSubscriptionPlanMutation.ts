@@ -226,6 +226,58 @@ export async function executeAdminRoleAndPlanChange(
   if (error) throw error;
 }
 
+/**
+ * Runs an admin role/plan transition with pre-cancel CAS verification, post-cancel
+ * CAS re-read (since stripe-manage-subscription cancel_now updates status and
+ * updated_at on the same row), and atomic RPC execution.
+ */
+export async function executeAdminRoleChangeWithCancel(params: {
+  client: AdminRolePlanRpcClient;
+  userId: string;
+  newRole: "user" | "admin" | "subscriber";
+  planSlug: string | null;
+  syncQuotas: boolean;
+  stripeSubscriptionIdToCancel?: string;
+  readSubscriptions: (userId: string) => Promise<AdminExistingSubscriptionRow[]>;
+  cancelStripeSubscription: (subscriptionId: string) => Promise<void>;
+}): Promise<void> {
+  let existingSubs =
+    params.newRole === "subscriber" || params.newRole === "user"
+      ? await params.readSubscriptions(params.userId)
+      : [];
+
+  if (params.newRole === "user" && params.stripeSubscriptionIdToCancel) {
+    const preCancelCas = selectAdminSubscriptionCasTokens(existingSubs);
+    if (preCancelCas.expectedStripeSubscriptionId !== params.stripeSubscriptionIdToCancel) {
+      throw new Error(
+        "Subscription row changed concurrently before downgrade could apply; refresh and try again.",
+      );
+    }
+    await params.cancelStripeSubscription(params.stripeSubscriptionIdToCancel);
+
+    // cancel_now updates status='cancelled' and updated_at on the same row; re-read fresh
+    // CAS tokens and confirm the row still points to the subscription we just cancelled.
+    existingSubs = await params.readSubscriptions(params.userId);
+    const postCancelCas = selectAdminSubscriptionCasTokens(existingSubs);
+    if (
+      postCancelCas.expectedStripeSubscriptionId !== params.stripeSubscriptionIdToCancel ||
+      postCancelCas.expectedStatus !== "cancelled"
+    ) {
+      throw new Error(
+        "Subscription row changed concurrently after Stripe cancellation; refresh and try again.",
+      );
+    }
+  }
+
+  await executeAdminRoleAndPlanChange(params.client, {
+    userId: params.userId,
+    newRole: params.newRole,
+    planSlug: params.planSlug,
+    syncQuotas: params.syncQuotas,
+    existingSubs,
+  });
+}
+
 export async function executeAdminSubscriptionPlanMutation(
   table: AdminPlanWriteTable,
   mutation: AdminSubscriptionPlanMutation,
