@@ -1,5 +1,4 @@
 import { asUuid, extractStripeId, firstPriceId, type StripeSubscriptionLike } from "./metadata.ts";
-import { shouldClearQuotaOverrides } from "./overrideClearing.ts";
 import {
   mapStripeSubscriptionStatus,
   resolveSubscriptionPeriod,
@@ -11,11 +10,43 @@ export interface SyncHints {
   userId?: string | null;
   planId?: string | null;
   couponId?: string | null;
+  clearCoupon?: boolean;
+  allowRelink?: boolean;
+}
+
+export interface StripeSubscriptionLookup {
+  retrieveSubscription(id: string): Promise<StripeSubscriptionLike | null>;
+  listCustomerSubscriptions(customerId: string): Promise<StripeSubscriptionLike[]>;
 }
 
 export type SyncResult =
   | { outcome: "synced"; userId: string; status: PermittedSubscriptionStatus; planId: string }
   | { outcome: "ignored"; reason: "no_user" | "not_current_subscription" | "user_missing" };
+
+function isEntitlingStatus(status: PermittedSubscriptionStatus | string): boolean {
+  return status === "active" || status === "past_due";
+}
+
+function pickReplacementEntitlingSubscription(
+  subs: readonly StripeSubscriptionLike[],
+  excludedSubId: string,
+): StripeSubscriptionLike | null {
+  const eligible = subs.filter(
+    (candidate) =>
+      candidate.id !== excludedSubId &&
+      isEntitlingStatus(mapStripeSubscriptionStatus(candidate.status)),
+  );
+  if (eligible.length === 0) return null;
+
+  eligible.sort((a, b) => {
+    const aActive = mapStripeSubscriptionStatus(a.status) === "active" ? 1 : 0;
+    const bActive = mapStripeSubscriptionStatus(b.status) === "active" ? 1 : 0;
+    if (bActive !== aActive) return bActive - aActive;
+    return (b.current_period_end ?? 0) - (a.current_period_end ?? 0);
+  });
+
+  return eligible[0];
+}
 
 export async function resolvePlanIdFromPriceOrMetadata(
   store: SubscriptionStore,
@@ -28,9 +59,17 @@ export async function resolvePlanIdFromPriceOrMetadata(
     if (byPrice) return byPrice;
   }
 
-  const candidatePlanId = asUuid(hintPlanId) ?? asUuid(subscription.metadata?.plan_id);
-  if (candidatePlanId && (await store.planExists(candidatePlanId))) {
-    return candidatePlanId;
+  const candidatePlanIds = Array.from(
+    new Set(
+      [asUuid(hintPlanId), asUuid(subscription.metadata?.plan_id)].filter(
+        (id): id is string => id !== null,
+      ),
+    ),
+  );
+  for (const candidatePlanId of candidatePlanIds) {
+    if (await store.planExists(candidatePlanId)) {
+      return candidatePlanId;
+    }
   }
 
   return null;
@@ -40,15 +79,15 @@ async function resolvePlanId(
   store: SubscriptionStore,
   subscription: StripeSubscriptionLike,
   hintPlanId: string | null | undefined,
-  existingPlanId: string | null,
+  existingSameSubPlanId: string | null,
 ): Promise<{ planId: string; usedExistingFallback: boolean }> {
   const resolved = await resolvePlanIdFromPriceOrMetadata(store, subscription, hintPlanId);
   if (resolved) {
     return { planId: resolved, usedExistingFallback: false };
   }
 
-  if (existingPlanId) {
-    return { planId: existingPlanId, usedExistingFallback: true };
+  if (existingSameSubPlanId) {
+    return { planId: existingSameSubPlanId, usedExistingFallback: true };
   }
 
   throw new Error("plan_unresolved");
@@ -78,34 +117,12 @@ function buildSubscriptionWrite(
   return row;
 }
 
-async function syncRoleAndOverrides(
-  store: SubscriptionStore,
-  userId: string,
-  previous: { planId: string | null; wasEntitling: boolean },
-  next: { planId: string; entitling: boolean },
-): Promise<void> {
-  if (next.entitling) {
-    await store.promoteToSubscriber(userId);
-  } else {
-    await store.demoteSubscriber(userId);
-  }
-
-  const shouldClear = shouldClearQuotaOverrides({
-    previousPlanId: previous.planId,
-    resolvedPlanId: next.planId,
-    subscriptionWriteFailed: false,
-  }) || (previous.wasEntitling && !next.entitling);
-
-  if (shouldClear) {
-    await store.clearQuotaOverrides(userId);
-  }
-}
-
 export async function syncSubscriptionFromStripe(
   store: SubscriptionStore,
   subscription: StripeSubscriptionLike,
   hints: SyncHints = {},
   log?: (step: string, details?: unknown) => void,
+  lookup?: StripeSubscriptionLookup,
 ): Promise<SyncResult> {
   const rowBySub = await store.findBySubscriptionId(subscription.id);
   const userId = rowBySub?.user_id ?? asUuid(hints.userId) ?? asUuid(subscription.metadata?.user_id);
@@ -115,13 +132,58 @@ export async function syncSubscriptionFromStripe(
 
   const existing = rowBySub ?? (await store.findByUserId(userId));
   const status = mapStripeSubscriptionStatus(subscription.status);
-  const entitling = status === "active" || status === "past_due";
+  const entitling = isEntitlingStatus(status);
 
   if (!entitling && existing?.stripe_subscription_id !== subscription.id) {
     return { outcome: "ignored", reason: "not_current_subscription" };
   }
 
-  if (entitling && existing?.stripe_subscription_id && existing.stripe_subscription_id !== subscription.id) {
+  // Before demoting a user whose linked subscription ended, check whether they
+  // still hold another entitling Stripe subscription we should relink to instead.
+  const customerId = extractStripeId(subscription.customer);
+  if (!entitling && existing?.stripe_subscription_id === subscription.id && lookup && customerId) {
+    const customerSubs = await lookup.listCustomerSubscriptions(customerId);
+    const replacement = pickReplacementEntitlingSubscription(customerSubs, subscription.id);
+    if (replacement) {
+      log?.("Relinking user to remaining active Stripe subscription before demotion", {
+        userId,
+        endedSubscriptionId: subscription.id,
+        replacementSubscriptionId: replacement.id,
+      });
+      return await syncSubscriptionFromStripe(
+        store,
+        replacement,
+        { userId, couponId: null, clearCoupon: true, allowRelink: true },
+        log,
+      );
+    }
+  }
+
+  let allowRelink = Boolean(hints.allowRelink);
+  const isCompetingSub = Boolean(
+    entitling &&
+      existing?.stripe_subscription_id &&
+      existing.stripe_subscription_id !== subscription.id,
+  );
+  if (isCompetingSub && existing?.stripe_subscription_id) {
+    if (isEntitlingStatus(existing.status) && !allowRelink) {
+      const currentStripeSub = lookup
+        ? await lookup.retrieveSubscription(existing.stripe_subscription_id)
+        : null;
+      const previousStillEntitling = lookup
+        ? Boolean(currentStripeSub && isEntitlingStatus(mapStripeSubscriptionStatus(currentStripeSub.status)))
+        : true;
+      if (previousStillEntitling) {
+        log?.("Refusing to overwrite active linked subscription with different Stripe subscription", {
+          userId,
+          activeSubscriptionId: existing.stripe_subscription_id,
+          competingSubscriptionId: subscription.id,
+        });
+        return { outcome: "ignored", reason: "not_current_subscription" };
+      }
+      allowRelink = true;
+    }
+
     log?.("Warning: replacing existing Stripe subscription on user row (R11)", {
       userId,
       previousSubscriptionId: existing.stripe_subscription_id,
@@ -129,11 +191,13 @@ export async function syncSubscriptionFromStripe(
     });
   }
 
+  const sameSubPlanId =
+    existing?.stripe_subscription_id === subscription.id ? existing.plan_id : null;
   const { planId, usedExistingFallback } = await resolvePlanId(
     store,
     subscription,
     hints.planId,
-    existing?.plan_id ?? null,
+    sameSubPlanId,
   );
   if (usedExistingFallback) {
     log?.("Warning: unresolved price/metadata; keeping existing plan_id", {
@@ -144,17 +208,18 @@ export async function syncSubscriptionFromStripe(
   }
 
   const row = buildSubscriptionWrite(userId, planId, status, subscription, asUuid(hints.couponId));
-  if ((await store.upsertForUser(row)) === "user_missing") {
+  const outcome = await store.reconcileSubscription({
+    row,
+    clearCoupon: hints.clearCoupon ?? hints.couponId === null,
+    allowRelink,
+  });
+
+  if (outcome === "user_missing") {
     return { outcome: "ignored", reason: "user_missing" };
   }
-
-  const wasEntitling = existing?.status === "active" || existing?.status === "past_due";
-  await syncRoleAndOverrides(
-    store,
-    userId,
-    { planId: existing?.plan_id ?? null, wasEntitling },
-    { planId, entitling },
-  );
+  if (outcome === "not_current_subscription") {
+    return { outcome: "ignored", reason: "not_current_subscription" };
+  }
 
   return { outcome: "synced", userId, status, planId };
 }

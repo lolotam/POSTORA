@@ -8,16 +8,18 @@
 2. `eventLedger.ts` calls `public.claim_stripe_webhook_event(p_event_id, p_event_type)`:
    - `duplicate` -> `200 {"received":true,"duplicate":true}`.
    - `in_progress` -> `409 {"error":"Event is being processed"}` (Stripe retries).
-   - `claimed` -> runs `handleStripeEvent`.
-3. `handlers.ts` retrieves the live subscription from Stripe (`stripe.subscriptions.retrieve(id)`) and reconciles `user_subscriptions`, `user_roles`, and `user_quotas` through `syncSubscriptionFromStripe` (`subscriptionSync.ts`).
-   - Required DB writes (`user_subscriptions`, `user_roles`, `user_quotas`) throw on failure, causing `failEvent`, a first-attempt admin alert (`attempts === 1`), and HTTP `500 {"error":"Webhook processing failed"}` so Stripe retries.
-   - Referrals and subscription emails are best-effort and never fail the event.
+   - `claimed` -> runs `handleStripeEvent(deps, event, claim.attempts)`. Terminal ledger updates (`completeEvent`, `ignoreEvent`, `failEvent`) fence on `attempts = claim.attempts AND status = 'received'`, so a stale timed-out worker cannot overwrite a retry claim.
+   - `claimEvent` or verifier unavailability (`verification_unavailable`) writes a persistent `system_logs` error row (and alerts admin on `claimEvent` failure) before returning HTTP `500`.
+3. `handlers.ts` retrieves the live subscription from Stripe (`stripe.subscriptions.retrieve(id)`) and atomically reconciles `user_subscriptions`, `user_roles`, and `user_quotas` in Postgres through `public.reconcile_stripe_subscription` (via `syncSubscriptionFromStripe`).
+   - `checkout.session.completed` and `checkout.session.async_payment_succeeded` share the same checkout path; if Stripe reports `subscription.status === "incomplete"`, retries are thrown up to `MAX_INCOMPLETE_CHECKOUT_ATTEMPTS` (`5`) and then marked `ignored` (`subscription_still_incomplete`) so an abandoned async checkout does not retry forever.
+   - Before demoting on cancellation/expiry, `syncSubscriptionFromStripe` checks `stripe.subscriptions.list` for another entitling subscription on the customer, and refuses to overwrite an active linked subscription unless Stripe confirms the linked subscription is no longer entitling.
+   - Referral attribution uses atomic `public.record_stripe_referral`; checkout emails/referrals run only when the reconciled subscription is entitling (`active` | `past_due`), and `payment_failed` emails run only when live Stripe status maps to `past_due`. Both referrals and emails are best-effort and never fail the event.
 
 ## Ledger Statuses (`public.stripe_webhook_events`)
 
 - `received`: Claimed and currently running. If older than 120 seconds (`p_stale_seconds`), a retry reclaims it.
 - `processed`: Handled and persisted. Future deliveries return `200` duplicate.
-- `ignored`: Intentionally skipped (e.g. `unhandled_type`, `handled_by_invoice_paid`, `not_a_subscription_invoice`, `not_current_subscription`, `missing_metadata`). `error` records the ignore reason. Future deliveries return `200` duplicate.
+- `ignored`: Intentionally skipped (e.g. `unhandled_type`, `handled_by_invoice_paid`, `not_a_subscription_invoice`, `not_current_subscription`, `missing_metadata`, `subscription_still_incomplete`). `error` records the ignore reason. Future deliveries return `200` duplicate.
 - `failed`: Handler or ledger completion threw. `error` holds up to 1000 chars. Stripe retries automatically reclaim the row and reset `error` to `NULL`.
 
 ## Reading a `failed` Row
@@ -49,14 +51,18 @@ ON CONFLICT (stripe_price_id) DO NOTHING;
 1. Confirm all CI gates, guard passes, `/code-review`, and Waleed's merge card approval.
 2. Snapshot affected tables (`user_subscriptions`, `user_roles`, `user_quotas`, `stripe_webhook_events` data-only + schema-only) and keep the receipt.
 3. Run the three §5.1 pre-check queries; all must return 0 rows.
-4. Apply `supabase/migrations/20261202120000_stripe_webhook_562.sql` on production.
-5. Verify constraints, 6 seeded rows in `subscription_plan_prices`, and new ledger columns.
+4. Apply `supabase/migrations/20261202120000_stripe_webhook_562.sql` in a single transaction on production (`psql -X -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261202120000_stripe_webhook_562.sql`) so schema, constraint, and RPC changes commit or roll back atomically.
+5. Verify constraints, 6 seeded rows in `subscription_plan_prices`, `reconcile_stripe_subscription` / `record_stripe_referral` grants (`service_role` only), and new ledger columns.
 6. Run the `claim_stripe_webhook_event` self-test and delete the selftest row.
-7. Merge to `main` and verify deployed edge functions match the commit SHA256 hashes (`docs/runbooks/deploy-edge-function.md`).
-8. Resend the failed live checkout event (`evt_1UhfMB07RNvknHFc77jZ79Hg`) from the Stripe dashboard (after adding `customer.subscription.updated` to the live endpoint).
-9. Confirm HTTP `200`, `processed` ledger row, intact `user_subscriptions`, `subscriber` role, and Pro quotas.
-10. Reconcile any active/past_due Stripe subscriptions missed before deployment.
-11. Monitor the ledger after 24 hours and after the next renewal.
+7. Merge to `main` and verify deployed edge functions (`stripe-webhook`, `sync-user-quotas`, `backfill-subscription`) match the commit SHA256 hashes (`docs/runbooks/deploy-edge-function.md`).
+8. In the Stripe dashboard on the live endpoint:
+   - Ensure `customer.subscription.updated`, `checkout.session.async_payment_succeeded`, and `invoice.paid` are enabled (and verify `invoice.paid` rather than relying on `invoice.payment_succeeded`, which is ignored).
+   - Resend the failed live checkout event (`evt_1UhfMB07RNvknHFc77jZ79Hg`).
+9. Confirm HTTP `200`, `processed` ledger row, intact `user_subscriptions`, `subscriber` role, and Pro quotas, plus confirm an `invoice.paid` delivery updates the stored period.
+10. Reconcile missed grants, missed cancellations, and any historically mis-marked `processed` events using full cursor pagination:
+    - Page through ALL Stripe subscriptions (`GET /v1/subscriptions?status=all&limit=100` looping with `starting_after`) and cross-check every `active`, `trialing`, `past_due`, and `unpaid` subscription against `user_subscriptions.stripe_subscription_id` (repair missing rows via `sync-user-quotas` or `backfill-subscription`, not just event replay, because legacy events previously marked `processed` will return `200` duplicate).
+    - Also inspect every locally entitling Stripe-linked row (`user_subscriptions WHERE status IN ('active', 'past_due') AND stripe_subscription_id IS NOT NULL`, leaving manual admin grants with `NULL stripe_subscription_id` untouched) against current Stripe state and reconcile any missed cancellations/expirations.
+11. Monitor the ledger and `system_logs` after 24 hours and after the next renewal.
 
 ## Rollback
 

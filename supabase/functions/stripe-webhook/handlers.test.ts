@@ -1,5 +1,10 @@
 import { assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { handleStripeEvent, type HandlerDeps, type StripeEventLike } from "./handlers.ts";
+import {
+  handleStripeEvent,
+  MAX_INCOMPLETE_CHECKOUT_ATTEMPTS,
+  type HandlerDeps,
+  type StripeEventLike,
+} from "./handlers.ts";
 import type { StripeSubscriptionLike } from "./metadata.ts";
 import { FakeSubscriptionStore } from "./subscriptionStoreFake.ts";
 
@@ -402,4 +407,109 @@ Deno.test("16. uses live subscription from retrieveSubscription, not event snaps
   );
   assertEquals(res, { outcome: "processed", userId: USER_ID });
   assertEquals(env.store.writesByUser.get(USER_ID)?.status, "cancelled");
+});
+
+Deno.test("17. checkout.session.async_payment_succeeded activates subscription, records referral, and sends welcome email", async () => {
+  const env = makeEnv();
+  env.store.referrersByCode.set("FRIEND10", REFERRER_ID);
+  env.subscriptions.set("sub_live_1", makeSub());
+
+  const res = await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.async_payment_succeeded", {
+      mode: "subscription",
+      subscription: "sub_live_1",
+      metadata: {
+        user_id: USER_ID,
+        plan_id: PRO_PLAN_ID,
+        plan_name: "Pro",
+        referral_code: "FRIEND10",
+      },
+    }),
+  );
+
+  assertEquals(res, { outcome: "processed", userId: USER_ID });
+  assertEquals(env.store.writesByUser.get(USER_ID)?.status, "active");
+  assertEquals(env.store.referrals.length, 1);
+  assertEquals(env.emails, [{ type: "subscription_created", userId: USER_ID, data: { plan_name: "Pro" } }]);
+});
+
+Deno.test("18. checkout with incomplete subscription retries below cap and ignores at MAX_INCOMPLETE_CHECKOUT_ATTEMPTS", async () => {
+  const env = makeEnv();
+  env.subscriptions.set("sub_live_1", makeSub({ status: "incomplete" }));
+  const sessionObj = {
+    mode: "subscription",
+    subscription: "sub_live_1",
+    metadata: { user_id: USER_ID, plan_id: PRO_PLAN_ID },
+  };
+
+  await assertRejects(
+    () => handleStripeEvent(env.deps, makeEvent("checkout.session.completed", sessionObj), 1),
+    Error,
+    "checkout_subscription_incomplete_retry",
+  );
+  assertEquals(env.store.writesByUser.size, 0);
+
+  const capped = await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.completed", sessionObj),
+    MAX_INCOMPLETE_CHECKOUT_ATTEMPTS,
+  );
+  assertEquals(capped, {
+    outcome: "ignored",
+    reason: "subscription_still_incomplete",
+    userId: USER_ID,
+  });
+});
+
+Deno.test("19. checkout syncing a non-entitling (cancelled) subscription skips referral and welcome email", async () => {
+  const env = makeEnv();
+  env.store.referrersByCode.set("FRIEND10", REFERRER_ID);
+  env.store.subscriptionsByUser.set(USER_ID, {
+    user_id: USER_ID,
+    plan_id: PRO_PLAN_ID,
+    status: "active",
+    stripe_subscription_id: "sub_live_1",
+    cancel_at_period_end: false,
+  });
+  env.subscriptions.set("sub_live_1", makeSub({ status: "canceled" }));
+
+  const res = await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.completed", {
+      mode: "subscription",
+      subscription: "sub_live_1",
+      metadata: {
+        user_id: USER_ID,
+        plan_id: PRO_PLAN_ID,
+        plan_name: "Pro",
+        referral_code: "FRIEND10",
+      },
+    }),
+  );
+
+  assertEquals(res, { outcome: "processed", userId: USER_ID });
+  assertEquals(env.store.referrals.length, 0);
+  assertEquals(env.emails.length, 0);
+});
+
+Deno.test("20. invoice.payment_failed skips payment_failed email when live subscription is active", async () => {
+  const env = makeEnv();
+  env.store.rolesByUser.set(USER_ID, "subscriber");
+  env.store.subscriptionsByUser.set(USER_ID, {
+    user_id: USER_ID,
+    plan_id: PRO_PLAN_ID,
+    status: "active",
+    stripe_subscription_id: "sub_live_1",
+    cancel_at_period_end: false,
+  });
+  env.subscriptions.set("sub_live_1", makeSub({ status: "active" }));
+
+  const res = await handleStripeEvent(
+    env.deps,
+    makeEvent("invoice.payment_failed", { id: "in_stale_fail", subscription: "sub_live_1" }),
+  );
+
+  assertEquals(res, { outcome: "processed", userId: USER_ID });
+  assertEquals(env.emails.length, 0);
 });

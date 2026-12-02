@@ -10,13 +10,13 @@ interface RecordedRpc {
 interface RecordedUpdate {
   table: string;
   payload: Record<string, unknown>;
-  col: string;
-  val: string;
+  filters: Array<[string, unknown]>;
 }
 
 function makeFakeSupabase(opts: {
   rpcData?: unknown;
   rpcError?: { message: string; code?: string } | null;
+  updateData?: Array<{ event_id: string }> | null;
   updateError?: { message: string; code?: string } | null;
   updateThrows?: Error;
 } = {}) {
@@ -32,15 +32,26 @@ function makeFakeSupabase(opts: {
       });
     },
     from: (table: string) => ({
-      update: (payload: Record<string, unknown>) => ({
-        eq: (col: string, val: string) => {
-          updates.push({ table, payload, col, val });
-          if (opts.updateThrows) {
-            return Promise.reject(opts.updateThrows);
-          }
-          return Promise.resolve({ error: opts.updateError ?? null });
-        },
-      }),
+      update: (payload: Record<string, unknown>) => {
+        const filters: Array<[string, unknown]> = [];
+        const builder = {
+          eq: (col: string, val: unknown) => {
+            filters.push([col, val]);
+            return builder;
+          },
+          select: (_cols: string) => {
+            updates.push({ table, payload, filters });
+            if (opts.updateThrows) {
+              return Promise.reject(opts.updateThrows);
+            }
+            return Promise.resolve({
+              data: opts.updateError ? null : (opts.updateData ?? [{ event_id: "evt_1" }]),
+              error: opts.updateError ?? null,
+            });
+          },
+        };
+        return builder;
+      },
     }),
   };
 
@@ -82,34 +93,54 @@ Deno.test("claimEvent: throws on RPC error or empty result", async () => {
   );
 });
 
-Deno.test("completeEvent and ignoreEvent: update status and throw on DB error", async () => {
+Deno.test("completeEvent and ignoreEvent: fence by attempts + status='received' and throw on DB error or lost claim", async () => {
   const okFake = makeFakeSupabase();
-  await completeEvent(okFake.client, "evt_ok");
+  await completeEvent(okFake.client, "evt_ok", 2);
   assertEquals(okFake.updates[0].table, "stripe_webhook_events");
   assertEquals(okFake.updates[0].payload.status, "processed");
   assertEquals(typeof okFake.updates[0].payload.processed_at, "string");
-  assertEquals(okFake.updates[0].col, "event_id");
-  assertEquals(okFake.updates[0].val, "evt_ok");
+  assertEquals(okFake.updates[0].filters, [
+    ["event_id", "evt_ok"],
+    ["attempts", 2],
+    ["status", "received"],
+  ]);
 
-  await ignoreEvent(okFake.client, "evt_ign", "unhandled_type");
+  await ignoreEvent(okFake.client, "evt_ign", 3, "unhandled_type");
   assertEquals(okFake.updates[1].payload.status, "ignored");
   assertEquals(okFake.updates[1].payload.error, "unhandled_type");
+  assertEquals(okFake.updates[1].filters, [
+    ["event_id", "evt_ign"],
+    ["attempts", 3],
+    ["status", "received"],
+  ]);
 
   const errFake = makeFakeSupabase({ updateError: { message: "fail", code: "40001" } });
-  await assertRejects(() => completeEvent(errFake.client, "evt_err"), Error, "40001");
-  await assertRejects(() => ignoreEvent(errFake.client, "evt_err", "reason"), Error, "40001");
+  await assertRejects(() => completeEvent(errFake.client, "evt_err", 1), Error, "40001");
+  await assertRejects(() => ignoreEvent(errFake.client, "evt_err", 1, "reason"), Error, "40001");
+
+  const lostFake = makeFakeSupabase({ updateData: [] });
+  await assertRejects(() => completeEvent(lostFake.client, "evt_lost", 1), Error, "claim_lost");
+  await assertRejects(() => ignoreEvent(lostFake.client, "evt_lost", 1, "reason"), Error, "claim_lost");
 });
 
-Deno.test("failEvent: truncates error message to 1000 chars and swallows errors", async () => {
+Deno.test("failEvent: truncates error message to 1000 chars, fences by attempts, and swallows errors", async () => {
   const longMsg = "x".repeat(1500);
   const okFake = makeFakeSupabase();
-  await failEvent(okFake.client, "evt_fail", longMsg);
+  await failEvent(okFake.client, "evt_fail", 4, longMsg);
   assertEquals(okFake.updates[0].payload.status, "failed");
   assertEquals((okFake.updates[0].payload.error as string).length, 1000);
+  assertEquals(okFake.updates[0].filters, [
+    ["event_id", "evt_fail"],
+    ["attempts", 4],
+    ["status", "received"],
+  ]);
+
+  const lostFake = makeFakeSupabase({ updateData: [] });
+  await failEvent(lostFake.client, "evt_fail_lost", 1, "boom");
 
   const errFake = makeFakeSupabase({ updateError: { message: "write failed", code: "57014" } });
-  await failEvent(errFake.client, "evt_fail_err", "boom");
+  await failEvent(errFake.client, "evt_fail_err", 1, "boom");
 
   const throwFake = makeFakeSupabase({ updateThrows: new Error("network lost") });
-  await failEvent(throwFake.client, "evt_fail_throw", "boom");
+  await failEvent(throwFake.client, "evt_fail_throw", 1, "boom");
 });

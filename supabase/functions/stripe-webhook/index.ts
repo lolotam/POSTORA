@@ -3,9 +3,13 @@ import Stripe from "https://esm.sh/stripe@18.5.0";
 
 import { claimEvent, completeEvent, failEvent, ignoreEvent } from "./eventLedger.ts";
 import { handleStripeEvent } from "./handlers.ts";
+import type { StripeSubscriptionLike } from "./metadata.ts";
 import { handleWebhookRequest } from "./requestHandler.ts";
 import { createSupabaseSubscriptionStore } from "./supabaseSubscriptionStore.ts";
 import { verifyStripeEvent } from "./verifyEvent.ts";
+
+const OUTBOUND_FETCH_TIMEOUT_MS = 10_000;
+const STRIPE_API_TIMEOUT_MS = 15_000;
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -75,6 +79,7 @@ async function sendWebhookFailureAlert(
           "Content-Type": "application/json",
           Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
         },
+        signal: AbortSignal.timeout(OUTBOUND_FETCH_TIMEOUT_MS),
         body: JSON.stringify({
           type: "webhook_failure",
           email: "admin@postora.cloud", // Admin email for alerts
@@ -111,6 +116,7 @@ async function sendSubscriptionEmail(
           "Content-Type": "application/json",
           Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
         },
+        signal: AbortSignal.timeout(OUTBOUND_FETCH_TIMEOUT_MS),
         body: JSON.stringify({ type, user_id: userId, data }),
       },
     );
@@ -124,6 +130,34 @@ async function sendSubscriptionEmail(
   } catch (error) {
     console.error("Error sending email:", error);
   }
+}
+
+function isStripeNotFound(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { statusCode?: number; code?: string };
+  return err.statusCode === 404 || err.code === "resource_missing";
+}
+
+async function listAllCustomerSubscriptions(
+  stripe: Stripe,
+  customerId: string,
+): Promise<StripeSubscriptionLike[]> {
+  const subscriptions: StripeSubscriptionLike[] = [];
+  let startingAfter: string | undefined;
+
+  while (true) {
+    const page = await stripe.subscriptions.list({
+      customer: customerId,
+      status: "all",
+      limit: 100,
+      ...(startingAfter ? { starting_after: startingAfter } : {}),
+    });
+    subscriptions.push(...page.data);
+    if (!page.has_more || page.data.length === 0) break;
+    startingAfter = page.data[page.data.length - 1].id;
+  }
+
+  return subscriptions;
 }
 
 Deno.serve(async (req) => {
@@ -145,6 +179,7 @@ Deno.serve(async (req) => {
 
   const stripe = new Stripe(STRIPE_SECRET_KEY!, {
     apiVersion: "2025-08-27.basil",
+    timeout: STRIPE_API_TIMEOUT_MS,
   });
   const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
   const store = createSupabaseSubscriptionStore(supabase);
@@ -154,18 +189,31 @@ Deno.serve(async (req) => {
     verifyEvent: (body, signature) =>
       verifyStripeEvent(stripe, body, signature, STRIPE_WEBHOOK_SECRET!),
     claimEvent: (eventId, eventType) => claimEvent(supabase, eventId, eventType),
-    completeEvent: (eventId) => completeEvent(supabase, eventId),
-    ignoreEvent: (eventId, reason) => ignoreEvent(supabase, eventId, reason),
-    failEvent: (eventId, message) => failEvent(supabase, eventId, message),
-    handleEvent: (event) =>
+    completeEvent: (eventId, attempts) => completeEvent(supabase, eventId, attempts),
+    ignoreEvent: (eventId, attempts, reason) => ignoreEvent(supabase, eventId, attempts, reason),
+    failEvent: (eventId, attempts, message) => failEvent(supabase, eventId, attempts, message),
+    handleEvent: (event, attempts) =>
       handleStripeEvent(
         {
           store,
           retrieveSubscription: (id) => stripe.subscriptions.retrieve(id),
+          lookup: {
+            retrieveSubscription: async (id) => {
+              try {
+                return await stripe.subscriptions.retrieve(id);
+              } catch (err) {
+                if (isStripeNotFound(err)) return null;
+                throw err;
+              }
+            },
+            listCustomerSubscriptions: (customerId) =>
+              listAllCustomerSubscriptions(stripe, customerId),
+          },
           sendEmail: sendSubscriptionEmail,
           log: logStep,
         },
         event,
+        attempts,
       ),
     logStep,
     logWebhookEvent: (level, eventType, message, metadata, userId) =>

@@ -2,6 +2,10 @@
 -- Run ONLY after the webhook / sync-user-quotas / backfill-subscription code has been reverted,
 -- because the new code requires every object dropped below.
 
+DROP FUNCTION IF EXISTS public.record_stripe_referral(uuid, uuid, text);
+DROP FUNCTION IF EXISTS public.reconcile_stripe_subscription(
+  uuid, uuid, text, text, text, timestamptz, timestamptz, boolean, uuid, boolean, boolean
+);
 DROP FUNCTION IF EXISTS public.claim_stripe_webhook_event(text, text, integer);
 DROP TABLE IF EXISTS public.subscription_plan_prices;
 ALTER TABLE public.stripe_webhook_events DROP CONSTRAINT IF EXISTS stripe_webhook_events_status_check;

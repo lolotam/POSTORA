@@ -1,15 +1,15 @@
 import type { ClaimOutcome } from "./eventLedger.ts";
 import type { HandleResult, StripeEventLike } from "./handlers.ts";
-import type { VerifyResult } from "./verifyEvent.ts";
+import { redactSensitiveText, type VerifyResult } from "./verifyEvent.ts";
 
 export interface WebhookRequestDeps {
   hasConfig: boolean;
   verifyEvent: (body: string, signature: string) => Promise<VerifyResult>;
   claimEvent: (eventId: string, eventType: string) => Promise<{ outcome: ClaimOutcome; attempts: number }>;
-  completeEvent: (eventId: string) => Promise<void>;
-  ignoreEvent: (eventId: string, reason: string) => Promise<void>;
-  failEvent: (eventId: string, message: string) => Promise<void>;
-  handleEvent: (event: StripeEventLike) => Promise<HandleResult>;
+  completeEvent: (eventId: string, attempts: number) => Promise<void>;
+  ignoreEvent: (eventId: string, attempts: number, reason: string) => Promise<void>;
+  failEvent: (eventId: string, attempts: number, message: string) => Promise<void>;
+  handleEvent: (event: StripeEventLike, attempts: number) => Promise<HandleResult>;
   logStep: (step: string, details?: unknown) => void;
   logWebhookEvent: (
     level: "info" | "warn" | "error",
@@ -19,6 +19,11 @@ export interface WebhookRequestDeps {
     userId?: string,
   ) => Promise<void>;
   sendFailureAlert: (eventType: string, errorMessage: string, eventId?: string) => Promise<void>;
+}
+
+function sanitizeErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : "Unknown error";
+  return redactSensitiveText(raw, [], 1000);
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -37,9 +42,9 @@ async function processClaimedEvent(
     await deps.logWebhookEvent("info", event.type, "Received webhook event", { eventId: event.id });
     deps.logStep("Processing event", { type: event.type, attempts });
 
-    const result = await deps.handleEvent(event);
+    const result = await deps.handleEvent(event, attempts);
     if (result.outcome === "processed") {
-      await deps.completeEvent(event.id);
+      await deps.completeEvent(event.id, attempts);
       await deps.logWebhookEvent(
         "info",
         event.type,
@@ -48,7 +53,7 @@ async function processClaimedEvent(
         result.userId,
       );
     } else {
-      await deps.ignoreEvent(event.id, result.reason);
+      await deps.ignoreEvent(event.id, attempts, result.reason);
       const level = result.reason === "unhandled_type" ? "warn" : "info";
       await deps.logWebhookEvent(
         level,
@@ -61,10 +66,10 @@ async function processClaimedEvent(
 
     return jsonResponse({ received: true });
   } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : "Unknown error";
+    const errorMessage = sanitizeErrorMessage(error);
     deps.logStep("ERROR", { eventId: event.id, attempts, message: errorMessage });
 
-    await deps.failEvent(event.id, errorMessage);
+    await deps.failEvent(event.id, attempts, errorMessage);
     await deps.logWebhookEvent("error", event.type, errorMessage, {
       eventId: event.id,
       attempts,
@@ -116,6 +121,12 @@ export async function handleWebhookRequest(
     if (verification.reason === "invalid_signature") {
       return jsonResponse({ error: "Invalid signature" }, 400);
     }
+    await deps.logWebhookEvent(
+      "error",
+      "webhook.signature",
+      `Signature verification unavailable: ${verification.detail}`,
+      { reason: verification.reason },
+    );
     return jsonResponse({ error: "Signature verification unavailable" }, 500);
   }
 
@@ -126,10 +137,18 @@ export async function handleWebhookRequest(
   try {
     claim = await deps.claimEvent(event.id, event.type);
   } catch (error) {
+    const claimErrMsg = sanitizeErrorMessage(error);
     deps.logStep("ERROR claiming event", {
       eventId: event.id,
-      message: error instanceof Error ? error.message : "Unknown error",
+      message: claimErrMsg,
     });
+    await deps.logWebhookEvent(
+      "error",
+      event.type,
+      `Failed to claim webhook event: ${claimErrMsg}`,
+      { eventId: event.id },
+    );
+    await deps.sendFailureAlert(event.type, `claimEvent failed: ${claimErrMsg}`, event.id);
     return jsonResponse({ error: "Webhook processing failed" }, 500);
   }
 

@@ -1,5 +1,7 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import type {
+  ReconcileSubscriptionInput,
+  ReconcileSubscriptionOutcome,
   SubscriptionRow,
   SubscriptionStore,
   SubscriptionWrite,
@@ -19,10 +21,26 @@ export const CLEARED_QUOTA_OVERRIDES = {
 
 interface PostgrestErrorLike {
   code?: string;
+  message?: string;
+  details?: string;
 }
 
 function storeError(operation: string, error: PostgrestErrorLike): Error {
   return new Error(`${operation} failed: ${error.code ?? "unknown"}`);
+}
+
+function isMissingUserFkError(error: PostgrestErrorLike): boolean {
+  if (error.code !== "23503") return false;
+  const msg = error.message ?? "";
+  const details = error.details ?? "";
+  return (
+    msg.includes("user_subscriptions_user_id_fkey") ||
+    details.includes("Key (user_id)=")
+  );
+}
+
+function isReconcileOutcome(value: unknown): value is ReconcileSubscriptionOutcome {
+  return value === "synced" || value === "user_missing" || value === "not_current_subscription";
 }
 
 async function insertSubscriberRole(
@@ -46,7 +64,19 @@ async function insertSubscriberRole(
     .eq("role", "user")
     .select("id");
 
-  if (retryError) throw storeError("promoteToSubscriber.retry", retryError);
+  if (retryError) {
+    if (retryError.code === "23505") {
+      // Another writer inserted a subscriber role concurrently alongside a user role.
+      const { error: cleanupError } = await supabase
+        .from("user_roles")
+        .delete()
+        .eq("user_id", userId)
+        .eq("role", "user");
+      if (cleanupError) throw storeError("promoteToSubscriber.cleanup", cleanupError);
+      return;
+    }
+    throw storeError("promoteToSubscriber.retry", retryError);
+  }
 }
 
 export function createSupabaseSubscriptionStore(
@@ -56,7 +86,7 @@ export function createSupabaseSubscriptionStore(
     async findBySubscriptionId(id: string): Promise<SubscriptionRow | null> {
       const { data, error } = await supabase
         .from("user_subscriptions")
-        .select("user_id, plan_id, status, stripe_subscription_id, cancel_at_period_end")
+        .select("user_id, plan_id, status, stripe_customer_id, stripe_subscription_id, cancel_at_period_end")
         .eq("stripe_subscription_id", id)
         .maybeSingle();
 
@@ -67,12 +97,35 @@ export function createSupabaseSubscriptionStore(
     async findByUserId(userId: string): Promise<SubscriptionRow | null> {
       const { data, error } = await supabase
         .from("user_subscriptions")
-        .select("user_id, plan_id, status, stripe_subscription_id, cancel_at_period_end")
+        .select("user_id, plan_id, status, stripe_customer_id, stripe_subscription_id, cancel_at_period_end")
         .eq("user_id", userId)
         .maybeSingle();
 
       if (error) throw storeError("findByUserId", error);
       return (data as SubscriptionRow | null) ?? null;
+    },
+
+    async reconcileSubscription(input: ReconcileSubscriptionInput): Promise<ReconcileSubscriptionOutcome> {
+      const { row, clearCoupon = false, allowRelink = false } = input;
+      const { data, error } = await supabase.rpc("reconcile_stripe_subscription", {
+        p_user_id: row.user_id,
+        p_plan_id: row.plan_id,
+        p_status: row.status,
+        p_stripe_customer_id: row.stripe_customer_id,
+        p_stripe_subscription_id: row.stripe_subscription_id,
+        p_current_period_start: row.current_period_start,
+        p_current_period_end: row.current_period_end,
+        p_cancel_at_period_end: row.cancel_at_period_end,
+        p_coupon_id: row.coupon_id ?? null,
+        p_clear_coupon: clearCoupon,
+        p_allow_relink: allowRelink,
+      });
+
+      if (error) throw storeError("reconcileSubscription", error);
+      if (!isReconcileOutcome(data)) {
+        throw new Error("reconcileSubscription failed: invalid RPC result");
+      }
+      return data;
     },
 
     async upsertForUser(row: SubscriptionWrite): Promise<"written" | "user_missing"> {
@@ -81,7 +134,7 @@ export function createSupabaseSubscriptionStore(
         .upsert(row, { onConflict: "user_id" });
 
       if (error) {
-        if (error.code === "23503") return "user_missing";
+        if (isMissingUserFkError(error)) return "user_missing";
         throw storeError("upsertForUser", error);
       }
       return "written";
@@ -122,37 +175,91 @@ export function createSupabaseSubscriptionStore(
 
     async promoteToSubscriber(userId: string): Promise<void> {
       const now = new Date().toISOString();
-      const { data: updated, error: updateError } = await supabase
+      const { data: roles, error: lookupError } = await supabase
         .from("user_roles")
-        .update({ role: "subscriber", updated_at: now })
-        .eq("user_id", userId)
-        .eq("role", "user")
-        .select("id");
-
-      if (updateError) throw storeError("promoteToSubscriber.update", updateError);
-      if (updated && updated.length > 0) return;
-
-      const { data: existing, error: lookupError } = await supabase
-        .from("user_roles")
-        .select("id")
-        .eq("user_id", userId)
-        .limit(1)
-        .maybeSingle();
+        .select("role")
+        .eq("user_id", userId);
 
       if (lookupError) throw storeError("promoteToSubscriber.lookup", lookupError);
-      if (existing) return;
+
+      const roleSet = new Set((roles ?? []).map((entry) => String((entry as { role?: unknown }).role)));
+      if (roleSet.has("admin")) return;
+
+      if (roleSet.has("subscriber")) {
+        if (roleSet.has("user")) {
+          const { error: deleteError } = await supabase
+            .from("user_roles")
+            .delete()
+            .eq("user_id", userId)
+            .eq("role", "user");
+          if (deleteError) throw storeError("promoteToSubscriber.cleanup", deleteError);
+        }
+        return;
+      }
+
+      if (roleSet.has("user")) {
+        const { error: updateError } = await supabase
+          .from("user_roles")
+          .update({ role: "subscriber", updated_at: now })
+          .eq("user_id", userId)
+          .eq("role", "user");
+
+        if (!updateError) return;
+        if (updateError.code !== "23505") {
+          throw storeError("promoteToSubscriber.update", updateError);
+        }
+
+        const { error: cleanupError } = await supabase
+          .from("user_roles")
+          .delete()
+          .eq("user_id", userId)
+          .eq("role", "user");
+        if (cleanupError) throw storeError("promoteToSubscriber.cleanup", cleanupError);
+        return;
+      }
 
       await insertSubscriberRole(supabase, userId, now);
     },
 
     async demoteSubscriber(userId: string): Promise<void> {
+      const { data: roles, error: lookupError } = await supabase
+        .from("user_roles")
+        .select("role")
+        .eq("user_id", userId);
+
+      if (lookupError) throw storeError("demoteSubscriber.lookup", lookupError);
+
+      const roleSet = new Set((roles ?? []).map((entry) => String((entry as { role?: unknown }).role)));
+      if (!roleSet.has("subscriber")) return;
+
+      if (roleSet.has("user")) {
+        const { error: deleteError } = await supabase
+          .from("user_roles")
+          .delete()
+          .eq("user_id", userId)
+          .eq("role", "subscriber");
+        if (deleteError) throw storeError("demoteSubscriber.delete", deleteError);
+        return;
+      }
+
       const { error } = await supabase
         .from("user_roles")
         .update({ role: "user", updated_at: new Date().toISOString() })
         .eq("user_id", userId)
         .eq("role", "subscriber");
 
-      if (error) throw storeError("demoteSubscriber", error);
+      if (error) {
+        if (error.code === "23505") {
+          const { error: deleteError } = await supabase
+            .from("user_roles")
+            .delete()
+            .eq("user_id", userId)
+            .eq("role", "subscriber");
+          if (deleteError) throw storeError("demoteSubscriber.cleanup", deleteError);
+          return;
+        }
+        throw storeError("demoteSubscriber", error);
+      }
     },
 
     async clearQuotaOverrides(userId: string): Promise<void> {
@@ -186,25 +293,13 @@ export function createSupabaseSubscriptionStore(
       referredUserId: string;
       referralCode: string;
     }): Promise<void> {
-      const { error: refError } = await supabase
-        .from("referrals")
-        .insert({
-          referrer_id: input.referrerId,
-          referred_user_id: input.referredUserId,
-          referral_code: input.referralCode,
-          status: "completed",
-          reward_amount: 10.00,
-          completed_at: new Date().toISOString(),
-        });
+      const { error } = await supabase.rpc("record_stripe_referral", {
+        p_referrer_id: input.referrerId,
+        p_referred_user_id: input.referredUserId,
+        p_referral_code: input.referralCode,
+      });
 
-      if (refError) throw storeError("recordReferral.insert", refError);
-
-      const { error: profileError } = await supabase
-        .from("profiles")
-        .update({ referred_by: input.referrerId })
-        .eq("id", input.referredUserId);
-
-      if (profileError) throw storeError("recordReferral.profile", profileError);
+      if (error) throw storeError("recordReferral", error);
     },
   };
 }

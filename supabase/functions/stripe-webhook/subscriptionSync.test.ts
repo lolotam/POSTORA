@@ -1,7 +1,11 @@
 import { assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import type { StripeSubscriptionLike } from "./metadata.ts";
 import { FakeSubscriptionStore } from "./subscriptionStoreFake.ts";
-import { syncSubscriptionFromStripe } from "./subscriptionSync.ts";
+import {
+  resolvePlanIdFromPriceOrMetadata,
+  syncSubscriptionFromStripe,
+  type StripeSubscriptionLookup,
+} from "./subscriptionSync.ts";
 
 const USER_ID = "f54f150c-1111-4111-8111-111111111111";
 const PRO_PLAN_ID = "11111111-1111-4111-8111-111111111111";
@@ -55,7 +59,8 @@ Deno.test("1. new paying user: writes plan, active, Stripe ids, item period and 
   assertEquals(written.current_period_start, new Date(1796086538 * 1000).toISOString());
   assertEquals(written.current_period_end, new Date(1798764938 * 1000).toISOString());
   assertEquals(store.rolesByUser.get(USER_ID), "subscriber");
-  assertEquals(store.calls.includes("clearQuotaOverrides"), true);
+  assertEquals(store.calls.includes("reconcileSubscription"), true);
+  assertEquals(store.overridesByUser.get(USER_ID)?.max_profiles, null);
 });
 
 Deno.test("2. yearly subscription: current_period_end uses item value a year ahead, not now + 30 days", async () => {
@@ -438,38 +443,45 @@ Deno.test("18. coupon_id is written when hint has one and absent when null", asy
   assertEquals("coupon_id" in store.writesByUser.get(USER_ID)!, false);
 });
 
-Deno.test("19. upsertForUser returning user_missing stops before role or quota calls", async () => {
+Deno.test("19. reconcileSubscription returning user_missing stops without mutating state", async () => {
   const store = makeSeededStore();
   store.missingUsers.add(USER_ID);
 
   const result = await syncSubscriptionFromStripe(store, makeSubscription({ metadata: { user_id: USER_ID } }));
   assertEquals(result, { outcome: "ignored", reason: "user_missing" });
-  assertEquals(store.calls.includes("promoteToSubscriber"), false);
-  assertEquals(store.calls.includes("clearQuotaOverrides"), false);
+  assertEquals(store.writesByUser.size, 0);
+  assertEquals(store.rolesByUser.get(USER_ID), "user");
+  assertEquals(store.overridesByUser.size, 0);
 });
 
-Deno.test("20. upsertForUser throw propagates without role or quota calls", async () => {
+Deno.test("20. reconcileSubscription throw propagates without partial role or quota mutations", async () => {
   const store = makeSeededStore();
-  store.failOn("upsertForUser", new Error("upsertForUser failed: 42P10"));
+  store.failOn("reconcileSubscription", new Error("reconcileSubscription failed: 23503"));
 
   await assertRejects(
     () => syncSubscriptionFromStripe(store, makeSubscription({ metadata: { user_id: USER_ID } })),
     Error,
-    "42P10",
+    "23503",
   );
-  assertEquals(store.calls.includes("promoteToSubscriber"), false);
-  assertEquals(store.calls.includes("clearQuotaOverrides"), false);
+  assertEquals(store.writesByUser.size, 0);
+  assertEquals(store.rolesByUser.get(USER_ID), "user");
+  assertEquals(store.overridesByUser.size, 0);
 });
 
-Deno.test("21. promoteToSubscriber throw propagates", async () => {
+Deno.test("21. stale hintPlanId falls through to valid subscription metadata plan_id", async () => {
   const store = makeSeededStore();
-  store.failOn("promoteToSubscriber", new Error("promote failed: 42501"));
+  const staleHintPlanId = "00000000-0000-4000-8000-000000009999";
 
-  await assertRejects(
-    () => syncSubscriptionFromStripe(store, makeSubscription({ metadata: { user_id: USER_ID } })),
-    Error,
-    "42501",
+  const resolved = await resolvePlanIdFromPriceOrMetadata(
+    store,
+    makeSubscription({
+      items: { data: [{ price: { id: "price_unknown" }, current_period_start: 1, current_period_end: 2 }] },
+      metadata: { user_id: USER_ID, plan_id: BIZ_PLAN_ID },
+    }),
+    staleHintPlanId,
   );
+
+  assertEquals(resolved, BIZ_PLAN_ID);
 });
 
 Deno.test("22. unknown Stripe status (paused) on linked subscription maps to expired and demotes", async () => {
@@ -486,5 +498,155 @@ Deno.test("22. unknown Stripe status (paused) on linked subscription maps to exp
   const result = await syncSubscriptionFromStripe(store, makeSubscription({ status: "paused" }));
   assertEquals(result, { outcome: "synced", userId: USER_ID, status: "expired", planId: PRO_PLAN_ID });
   assertEquals(store.rolesByUser.get(USER_ID), "user");
-  assertEquals(store.calls.includes("clearQuotaOverrides"), true);
+  assertEquals(store.overridesByUser.get(USER_ID)?.max_profiles, null);
+});
+
+Deno.test("23. replacement sub with unresolvable plan does not fall back to previous sub plan_id", async () => {
+  const store = makeSeededStore();
+  store.subscriptionsByUser.set(USER_ID, {
+    user_id: USER_ID,
+    plan_id: PRO_PLAN_ID,
+    status: "cancelled",
+    stripe_subscription_id: "sub_old_cancelled",
+    cancel_at_period_end: false,
+  });
+
+  await assertRejects(
+    () =>
+      syncSubscriptionFromStripe(
+        store,
+        makeSubscription({
+          id: "sub_new_unknown",
+          items: { data: [{ price: { id: "price_unknown" }, current_period_start: 1, current_period_end: 2 }] },
+          metadata: { user_id: USER_ID },
+        }),
+      ),
+    Error,
+    "plan_unresolved",
+  );
+});
+
+Deno.test("24. Item 6: refuses to overwrite an active linked subscription when Stripe says it is still active", async () => {
+  const store = makeSeededStore();
+  store.rolesByUser.set(USER_ID, "subscriber");
+  store.subscriptionsByUser.set(USER_ID, {
+    user_id: USER_ID,
+    plan_id: PRO_PLAN_ID,
+    status: "active",
+    stripe_subscription_id: "sub_A",
+    cancel_at_period_end: false,
+  });
+  const lookup: StripeSubscriptionLookup = {
+    retrieveSubscription: (id) =>
+      Promise.resolve(id === "sub_A" ? makeSubscription({ id: "sub_A", status: "active" }) : null),
+    listCustomerSubscriptions: () => Promise.resolve([]),
+  };
+
+  const result = await syncSubscriptionFromStripe(
+    store,
+    makeSubscription({ id: "sub_B", status: "active", metadata: { user_id: USER_ID } }),
+    {},
+    undefined,
+    lookup,
+  );
+
+  assertEquals(result, { outcome: "ignored", reason: "not_current_subscription" });
+  assertEquals(store.subscriptionsByUser.get(USER_ID)?.stripe_subscription_id, "sub_A");
+});
+
+Deno.test("25. Item 6: relinks to new subscription when Stripe confirms previously linked subscription is canceled", async () => {
+  const store = makeSeededStore();
+  store.rolesByUser.set(USER_ID, "subscriber");
+  store.subscriptionsByUser.set(USER_ID, {
+    user_id: USER_ID,
+    plan_id: PRO_PLAN_ID,
+    status: "active",
+    stripe_subscription_id: "sub_A",
+    cancel_at_period_end: false,
+  });
+  const lookup: StripeSubscriptionLookup = {
+    retrieveSubscription: (id) =>
+      Promise.resolve(id === "sub_A" ? makeSubscription({ id: "sub_A", status: "canceled" }) : null),
+    listCustomerSubscriptions: () => Promise.resolve([]),
+  };
+
+  const result = await syncSubscriptionFromStripe(
+    store,
+    makeSubscription({
+      id: "sub_B",
+      status: "active",
+      items: { data: [{ price: { id: "price_biz_monthly" }, current_period_start: 1, current_period_end: 2 }] },
+      metadata: { user_id: USER_ID },
+    }),
+    {},
+    undefined,
+    lookup,
+  );
+
+  assertEquals(result, { outcome: "synced", userId: USER_ID, status: "active", planId: BIZ_PLAN_ID });
+  assertEquals(store.subscriptionsByUser.get(USER_ID)?.stripe_subscription_id, "sub_B");
+});
+
+Deno.test("26. Item 6: cancelling linked sub relinks to remaining entitling customer subscription instead of demoting", async () => {
+  const store = makeSeededStore();
+  store.rolesByUser.set(USER_ID, "subscriber");
+  store.subscriptionsByUser.set(USER_ID, {
+    user_id: USER_ID,
+    plan_id: PRO_PLAN_ID,
+    status: "active",
+    stripe_subscription_id: "sub_A",
+    cancel_at_period_end: false,
+  });
+  const remainingSub = makeSubscription({
+    id: "sub_B",
+    status: "trialing",
+    items: { data: [{ price: { id: "price_biz_monthly" }, current_period_start: 10, current_period_end: 20 }] },
+    metadata: { user_id: USER_ID },
+  });
+  const lookup: StripeSubscriptionLookup = {
+    retrieveSubscription: () => Promise.resolve(null),
+    listCustomerSubscriptions: () =>
+      Promise.resolve([
+        makeSubscription({ id: "sub_A", status: "canceled" }),
+        remainingSub,
+      ]),
+  };
+
+  const result = await syncSubscriptionFromStripe(
+    store,
+    makeSubscription({ id: "sub_A", status: "canceled", customer: "cus_123" }),
+    {},
+    undefined,
+    lookup,
+  );
+
+  assertEquals(result, { outcome: "synced", userId: USER_ID, status: "active", planId: BIZ_PLAN_ID });
+  assertEquals(store.subscriptionsByUser.get(USER_ID)?.stripe_subscription_id, "sub_B");
+  assertEquals(store.rolesByUser.get(USER_ID), "subscriber");
+});
+
+Deno.test("27. coupon preserved on renewal (couponId undefined) and cleared on explicit null", async () => {
+  const store = makeSeededStore();
+  await syncSubscriptionFromStripe(
+    store,
+    makeSubscription({ metadata: { user_id: USER_ID } }),
+    { couponId: COUPON_ID },
+  );
+  assertEquals(store.writesByUser.get(USER_ID)?.coupon_id, COUPON_ID);
+
+  // Undefined couponId (e.g., invoice.paid / customer.subscription.updated) preserves existing coupon.
+  await syncSubscriptionFromStripe(
+    store,
+    makeSubscription({ metadata: { user_id: USER_ID } }),
+    {},
+  );
+  assertEquals(store.writesByUser.get(USER_ID)?.coupon_id, COUPON_ID);
+
+  // Explicit null (e.g., new checkout with no coupon) clears coupon.
+  await syncSubscriptionFromStripe(
+    store,
+    makeSubscription({ metadata: { user_id: USER_ID } }),
+    { couponId: null },
+  );
+  assertEquals("coupon_id" in store.writesByUser.get(USER_ID)!, false);
 });

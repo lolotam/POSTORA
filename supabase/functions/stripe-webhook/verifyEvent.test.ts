@@ -95,7 +95,7 @@ Deno.test("verifyStripeEvent: unexpected non-signature error maps to verificatio
   const brokenStripe = {
     webhooks: {
       constructEventAsync: () => {
-        throw new Error(`boom with ${signingKey} and sig_abc`);
+        throw new Error(`boom with ${signingKey} Bearer tok_1234567890abcdef and v1=0123456789abcdef0123`);
       },
     },
   } as unknown as Stripe;
@@ -107,6 +107,8 @@ Deno.test("verifyStripeEvent: unexpected non-signature error maps to verificatio
     assertMatch(result.detail, /^Error:/);
     assertEquals(result.detail.includes(signingKey), false);
     assertEquals(result.detail.includes("t=1,v1=abc"), false);
+    assertEquals(result.detail.includes("tok_1234567890abcdef"), false);
+    assertEquals(result.detail.includes("0123456789abcdef0123"), false);
   }
 });
 

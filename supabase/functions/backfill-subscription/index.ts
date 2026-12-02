@@ -2,12 +2,12 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
-import { firstPriceId } from "../stripe-webhook/metadata.ts";
-import { resolveSubscriptionPeriod } from "../stripe-webhook/subscriptionStatus.ts";
+import { firstPriceId, type StripeSubscriptionLike } from "../stripe-webhook/metadata.ts";
 import {
-  CLEARED_QUOTA_OVERRIDES,
-  createSupabaseSubscriptionStore,
-} from "../stripe-webhook/supabaseSubscriptionStore.ts";
+  mapStripeSubscriptionStatus,
+  resolveSubscriptionPeriod,
+} from "../stripe-webhook/subscriptionStatus.ts";
+import { createSupabaseSubscriptionStore } from "../stripe-webhook/supabaseSubscriptionStore.ts";
 import { resolvePlanIdFromPriceOrMetadata } from "../stripe-webhook/subscriptionSync.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -82,6 +82,7 @@ Deno.serve(async (req) => {
 
     const stripe = new Stripe(STRIPE_SECRET_KEY, {
       apiVersion: "2025-08-27.basil",
+      timeout: 15_000,
     });
 
     const customers = await stripe.customers.list({
@@ -98,17 +99,22 @@ Deno.serve(async (req) => {
 
     const subscriptions = await stripe.subscriptions.list({
       customer: customerId,
-      status: "active",
-      limit: 1,
+      status: "all",
+      limit: 100,
     });
 
-    if (subscriptions.data.length === 0) {
-      throw new Error(`No active Stripe subscription found for email: ${email}`);
+    const subscription =
+      subscriptions.data.find((sub: Stripe.Subscription) => mapStripeSubscriptionStatus(sub.status) === "active") ??
+      subscriptions.data.find((sub: Stripe.Subscription) => mapStripeSubscriptionStatus(sub.status) === "past_due");
+
+    if (!subscription) {
+      throw new Error(`No entitling Stripe subscription found for email: ${email}`);
     }
 
-    const subscription = subscriptions.data[0];
-    const priceId = firstPriceId(subscription);
-    const resolvedPlanId = await resolvePlanIdFromPriceOrMetadata(store, subscription);
+    const mappedStatus = mapStripeSubscriptionStatus(subscription.status) as "active" | "past_due";
+    const subLike = subscription as unknown as StripeSubscriptionLike;
+    const priceId = firstPriceId(subLike);
+    const resolvedPlanId = await resolvePlanIdFromPriceOrMetadata(store, subLike);
 
     if (!resolvedPlanId) {
       throw new Error(`Unknown price ID: ${priceId}. Cannot determine plan.`);
@@ -126,49 +132,29 @@ Deno.serve(async (req) => {
 
     logStep("Plan found in database", { planId: plan.id, planName: plan.name, slug: plan.slug });
 
-    const { start: periodStart, end: periodEnd } = resolveSubscriptionPeriod(subscription);
+    const { start: periodStart, end: periodEnd } = resolveSubscriptionPeriod(subLike);
 
-    const { error: subError } = await supabase
-      .from("user_subscriptions")
-      .upsert({
+    const reconcileOutcome = await store.reconcileSubscription({
+      row: {
         user_id: profile.id,
         plan_id: plan.id,
-        status: "active",
+        status: mappedStatus,
         stripe_customer_id: customerId,
         stripe_subscription_id: subscription.id,
         current_period_start: periodStart,
         current_period_end: periodEnd,
-        cancel_at_period_end: subscription.cancel_at_period_end,
-      }, {
-        onConflict: "user_id",
-      });
+        cancel_at_period_end: Boolean(subscription.cancel_at_period_end),
+      },
+      clearCoupon: false,
+      allowRelink: true,
+    });
 
-    if (subError) {
-      logStep("Error upserting subscription", { error: subError });
-      throw new Error("Failed to create subscription record");
+    if (reconcileOutcome !== "synced") {
+      throw new Error(`Failed to backfill subscription record: ${reconcileOutcome}`);
     }
 
-    logStep("Subscription upserted");
-
-    await store.promoteToSubscriber(profile.id);
-    logStep("User role synced via guarded promotion");
-
-    const quotas = CLEARED_QUOTA_OVERRIDES;
-
-    const { error: quotaUpsertError } = await supabase
-      .from("user_quotas")
-      .upsert({
-        user_id: profile.id,
-        ...quotas,
-      }, {
-        onConflict: "user_id",
-      });
-
-    if (quotaUpsertError) {
-      logStep("Quota override clear failed", { userId: profile.id, error: quotaUpsertError });
-    } else {
-      logStep("User quota overrides cleared", { quotas });
-    }
+    await store.clearQuotaOverrides(profile.id);
+    logStep("Subscription, role, and quota overrides reconciled");
 
     return new Response(
       JSON.stringify({

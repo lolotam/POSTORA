@@ -22,9 +22,10 @@ function makeFakeEvent(id = "evt_1", type = "checkout.session.completed"): Strip
 
 function makeDeps(overrides: Partial<WebhookRequestDeps> = {}) {
   const calls: string[] = [];
-  const failedEvents: Array<{ eventId: string; message: string }> = [];
-  const ignoredEvents: Array<{ eventId: string; reason: string }> = [];
-  const completedEvents: string[] = [];
+  const failedEvents: Array<{ eventId: string; attempts: number; message: string }> = [];
+  const ignoredEvents: Array<{ eventId: string; attempts: number; reason: string }> = [];
+  const completedEvents: Array<{ eventId: string; attempts: number }> = [];
+  const loggedEvents: Array<{ level: string; eventType: string; message: string }> = [];
   const alerts: Array<{ eventType: string; message: string; eventId?: string }> = [];
 
   const deps: WebhookRequestDeps = {
@@ -37,28 +38,30 @@ function makeDeps(overrides: Partial<WebhookRequestDeps> = {}) {
       return { outcome: "claimed", attempts: 1 };
     },
     // deno-lint-ignore require-await
-    completeEvent: async (eventId) => {
+    completeEvent: async (eventId, attempts) => {
       calls.push("completeEvent");
-      completedEvents.push(eventId);
+      completedEvents.push({ eventId, attempts });
     },
     // deno-lint-ignore require-await
-    ignoreEvent: async (eventId, reason) => {
+    ignoreEvent: async (eventId, attempts, reason) => {
       calls.push("ignoreEvent");
-      ignoredEvents.push({ eventId, reason });
+      ignoredEvents.push({ eventId, attempts, reason });
     },
     // deno-lint-ignore require-await
-    failEvent: async (eventId, message) => {
+    failEvent: async (eventId, attempts, message) => {
       calls.push("failEvent");
-      failedEvents.push({ eventId, message });
+      failedEvents.push({ eventId, attempts, message });
     },
     // deno-lint-ignore require-await
-    handleEvent: async (_event: StripeEventLike): Promise<HandleResult> => {
+    handleEvent: async (_event: StripeEventLike, _attempts: number): Promise<HandleResult> => {
       calls.push("handleEvent");
       return { outcome: "processed", userId: "user_1" };
     },
     logStep: () => {},
     // deno-lint-ignore require-await
-    logWebhookEvent: async () => {},
+    logWebhookEvent: async (level, eventType, message) => {
+      loggedEvents.push({ level, eventType, message });
+    },
     // deno-lint-ignore require-await
     sendFailureAlert: async (eventType, message, eventId) => {
       alerts.push({ eventType, message, eventId });
@@ -66,7 +69,7 @@ function makeDeps(overrides: Partial<WebhookRequestDeps> = {}) {
     ...overrides,
   };
 
-  return { deps, calls, failedEvents, ignoredEvents, completedEvents, alerts };
+  return { deps, calls, failedEvents, ignoredEvents, completedEvents, loggedEvents, alerts };
 }
 
 function makeReq(headers: Record<string, string> = {}, body = "{}", method = "POST"): Request {
@@ -150,8 +153,8 @@ Deno.test("claim in_progress returns 409 and skips handler", async () => {
   assertEquals(calls.includes("handleEvent"), false);
 });
 
-Deno.test("claim throws returns 500 and skips handler", async () => {
-  const { deps, calls } = makeDeps({
+Deno.test("claim throws returns 500, logs persistent error + failure alert, and skips handler", async () => {
+  const { deps, calls, loggedEvents, alerts } = makeDeps({
     // deno-lint-ignore require-await
     claimEvent: async () => {
       throw new Error("DB connection failed");
@@ -161,17 +164,20 @@ Deno.test("claim throws returns 500 and skips handler", async () => {
   assertEquals(res.status, 500);
   assertEquals(await res.json(), { error: "Webhook processing failed" });
   assertEquals(calls.includes("handleEvent"), false);
+  assertEquals(loggedEvents.length, 1);
+  assertEquals(loggedEvents[0].level, "error");
+  assertEquals(alerts.length, 1);
 });
 
-Deno.test("handler processed calls completeEvent and returns 200", async () => {
+Deno.test("handler processed calls completeEvent with attempts and returns 200", async () => {
   const { deps, completedEvents } = makeDeps();
   const res = await handleWebhookRequest(makeReq({ "stripe-signature": "t=1,v1=a" }), deps);
   assertEquals(res.status, 200);
   assertEquals(await res.json(), { received: true });
-  assertEquals(completedEvents, ["evt_1"]);
+  assertEquals(completedEvents, [{ eventId: "evt_1", attempts: 1 }]);
 });
 
-Deno.test("handler ignored calls ignoreEvent with reason and returns 200", async () => {
+Deno.test("handler ignored calls ignoreEvent with attempts and reason and returns 200", async () => {
   const { deps, ignoredEvents } = makeDeps({
     // deno-lint-ignore require-await
     handleEvent: async () => ({ outcome: "ignored", reason: "unhandled_type" }),
@@ -179,11 +185,11 @@ Deno.test("handler ignored calls ignoreEvent with reason and returns 200", async
   const res = await handleWebhookRequest(makeReq({ "stripe-signature": "t=1,v1=a" }), deps);
   assertEquals(res.status, 200);
   assertEquals(await res.json(), { received: true });
-  assertEquals(ignoredEvents, [{ eventId: "evt_1", reason: "unhandled_type" }]);
+  assertEquals(ignoredEvents, [{ eventId: "evt_1", attempts: 1, reason: "unhandled_type" }]);
 });
 
-Deno.test("handler throw marks failEvent, hides raw message from body, alerts only when attempts === 1", async () => {
-  const secretErrMsg = "upsertForUser failed: 42P10 on user_subscriptions";
+Deno.test("handler throw marks failEvent with attempts, redacts secrets, hides raw message from body, alerts only when attempts === 1", async () => {
+  const secretErrMsg = "upsertForUser failed: 42P10 with Bearer my_secret_token_value";
 
   const firstAttempt = makeDeps({
     // deno-lint-ignore require-await
@@ -196,9 +202,11 @@ Deno.test("handler throw marks failEvent, hides raw message from body, alerts on
   const r1 = await handleWebhookRequest(makeReq({ "stripe-signature": "t=1,v1=a" }), firstAttempt.deps);
   assertEquals(r1.status, 500);
   const body1 = await r1.text();
-  assertEquals(body1.includes(secretErrMsg), false);
+  assertEquals(body1.includes("42P10"), false);
   assertEquals(JSON.parse(body1), { error: "Webhook processing failed" });
-  assertEquals(firstAttempt.failedEvents, [{ eventId: "evt_1", message: secretErrMsg }]);
+  assertEquals(firstAttempt.failedEvents[0].attempts, 1);
+  assertEquals(firstAttempt.failedEvents[0].message.includes("my_secret_token_value"), false);
+  assertEquals(firstAttempt.failedEvents[0].message.includes("[REDACTED]"), true);
   assertEquals(firstAttempt.alerts.length, 1);
 
   const thirdAttempt = makeDeps({
@@ -206,12 +214,12 @@ Deno.test("handler throw marks failEvent, hides raw message from body, alerts on
     claimEvent: async () => ({ outcome: "claimed", attempts: 3 }),
     // deno-lint-ignore require-await
     handleEvent: async () => {
-      throw new Error(secretErrMsg);
+      throw new Error("DB timeout");
     },
   });
   const r3 = await handleWebhookRequest(makeReq({ "stripe-signature": "t=1,v1=a" }), thirdAttempt.deps);
   assertEquals(r3.status, 500);
-  assertEquals(thirdAttempt.failedEvents, [{ eventId: "evt_1", message: secretErrMsg }]);
+  assertEquals(thirdAttempt.failedEvents, [{ eventId: "evt_1", attempts: 3, message: "DB timeout" }]);
   assertEquals(thirdAttempt.alerts.length, 0);
 });
 
@@ -248,5 +256,5 @@ Deno.test("end-to-end with real verifyStripeEvent and HMAC signature returns 200
   assertEquals(res.status, 200);
   assertEquals(await res.json(), { received: true });
   assertEquals(completedEvents, []);
-  assertEquals(ignoredEvents, [{ eventId: "evt_e2e_1", reason: "unhandled_type" }]);
+  assertEquals(ignoredEvents, [{ eventId: "evt_e2e_1", attempts: 1, reason: "unhandled_type" }]);
 });

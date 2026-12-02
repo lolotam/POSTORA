@@ -65,6 +65,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useAdminQuotas, UserQuota } from "@/hooks/useQuotas";
 import { ENTITLED_SUBSCRIPTION_STATUSES } from "@/lib/subscriptionStatus";
 import { validateQuotaFieldInput } from "@/lib/quotaValidation";
+import { buildAdminSubscriptionPlanMutation } from "./adminSubscriptionPlanMutation";
 
 type AppRole = "user" | "admin" | "subscriber";
 type PlanSlug = "free" | "pro" | "business";
@@ -675,53 +676,35 @@ export default function AdminUsers() {
     if (error) throw error;
   };
 
-  // Point the user's single active (or past_due/dunning) subscription at the
-  // selected plan. F5: widened from `.eq("status", "active")` - a dunning
-  // user's existing row must be updated in place, not left behind while a
-  // second "active" row gets created for the new plan (which used to leave
-  // a stale past_due row the arbiter could still resolve against).
+  // Point the user's single subscription row at the selected plan. With
+  // UNIQUE (user_id) on user_subscriptions, a cancelled or expired row must
+  // be reactivated in place via UPDATE rather than inserting a second row.
   const applySubscriptionPlan = async (userId: string, planSlug: string) => {
     const planId = await fetchPlanIdBySlug(planSlug);
 
-    const { data: activeSubs, error: activeError } = await supabase
+    const { data: existingSubs, error: existingError } = await supabase
       .from("user_subscriptions")
-      .select("id")
+      .select("id, status")
       .eq("user_id", userId)
-      .in("status", ENTITLED_SUBSCRIPTION_STATUSES)
       .order("created_at", { ascending: false });
-    if (activeError) throw activeError;
+    if (existingError) throw existingError;
 
-    const [currentSub, ...duplicateSubs] = activeSubs || [];
+    const mutation = buildAdminSubscriptionPlanMutation(existingSubs || [], userId, planId);
 
-    if (currentSub) {
+    if (mutation.action === "update") {
       const { error } = await supabase
         .from("user_subscriptions")
-        .update({
-          plan_id: planId,
-          cancel_at_period_end: false,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", currentSub.id);
+        .update(mutation.values)
+        .eq("id", mutation.id);
       if (error) throw error;
     } else {
-      const periodStart = new Date();
-      const periodEnd = new Date(periodStart);
-      periodEnd.setFullYear(periodEnd.getFullYear() + 1);
-
-      const { error } = await supabase.from("user_subscriptions").insert({
-        user_id: userId,
-        plan_id: planId,
-        status: "active",
-        current_period_start: periodStart.toISOString(),
-        current_period_end: periodEnd.toISOString(),
-        cancel_at_period_end: false,
-      });
+      const { error } = await supabase.from("user_subscriptions").insert(mutation.values);
       if (error) throw error;
     }
 
     // Subscription readers use maybeSingle() on the active row, so never leave more than one
-    if (duplicateSubs.length > 0) {
-      await cancelSubscriptionsByIds(duplicateSubs.map((sub) => sub.id));
+    if (mutation.duplicateIdsToCancel.length > 0) {
+      await cancelSubscriptionsByIds(mutation.duplicateIdsToCancel);
     }
   };
 

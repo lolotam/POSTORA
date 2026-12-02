@@ -1,4 +1,6 @@
 import type {
+  ReconcileSubscriptionInput,
+  ReconcileSubscriptionOutcome,
   SubscriptionRow,
   SubscriptionStore,
   SubscriptionWrite,
@@ -62,6 +64,83 @@ export class FakeSubscriptionStore implements SubscriptionStore {
   }
 
   // deno-lint-ignore require-await
+  async reconcileSubscription(input: ReconcileSubscriptionInput): Promise<ReconcileSubscriptionOutcome> {
+    this.checkFailure("reconcileSubscription");
+    const { row, clearCoupon = false, allowRelink = false } = input;
+
+    if (this.missingUsers.has(row.user_id)) {
+      return "user_missing";
+    }
+
+    const existing = this.subscriptionsByUser.get(row.user_id);
+    const prevWrite = this.writesByUser.get(row.user_id);
+    const entitling = row.status === "active" || row.status === "past_due";
+
+    if (!entitling) {
+      if (!existing || existing.stripe_subscription_id !== row.stripe_subscription_id) {
+        return "not_current_subscription";
+      }
+    } else if (
+      existing &&
+      existing.stripe_subscription_id !== null &&
+      existing.stripe_subscription_id !== row.stripe_subscription_id &&
+      (existing.status === "active" || existing.status === "past_due") &&
+      !allowRelink
+    ) {
+      return "not_current_subscription";
+    }
+
+    const wasEntitling = Boolean(
+      existing && (existing.status === "active" || existing.status === "past_due"),
+    );
+    const planChangedOrCreated = !existing || existing.plan_id !== row.plan_id;
+    const lostEntitlement = wasEntitling && !entitling;
+
+    const effectiveCouponId =
+      clearCoupon || (existing && existing.stripe_subscription_id !== row.stripe_subscription_id)
+        ? row.coupon_id
+        : (row.coupon_id ?? prevWrite?.coupon_id);
+
+    const nextWrite: SubscriptionWrite = { ...row };
+    if (effectiveCouponId) {
+      nextWrite.coupon_id = effectiveCouponId;
+    } else {
+      delete nextWrite.coupon_id;
+    }
+
+    this.writesByUser.set(row.user_id, nextWrite);
+    this.subscriptionsByUser.set(row.user_id, {
+      user_id: row.user_id,
+      plan_id: row.plan_id,
+      status: row.status,
+      stripe_customer_id: row.stripe_customer_id,
+      stripe_subscription_id: row.stripe_subscription_id,
+      cancel_at_period_end: row.cancel_at_period_end,
+    });
+
+    const currentRole = this.rolesByUser.get(row.user_id);
+    if (entitling) {
+      if (!currentRole || currentRole === "user") {
+        this.rolesByUser.set(row.user_id, "subscriber");
+      }
+    } else if (currentRole === "subscriber") {
+      this.rolesByUser.set(row.user_id, "user");
+    }
+
+    if (planChangedOrCreated || lostEntitlement) {
+      this.overridesByUser.set(row.user_id, {
+        max_profiles: null,
+        max_social_accounts: null,
+        max_posts_per_month: null,
+        max_posts_per_day: null,
+        max_media_uploads_per_day: null,
+      });
+    }
+
+    return "synced";
+  }
+
+  // deno-lint-ignore require-await
   async upsertForUser(row: SubscriptionWrite): Promise<"written" | "user_missing"> {
     this.checkFailure("upsertForUser");
     if (this.missingUsers.has(row.user_id)) {
@@ -72,6 +151,7 @@ export class FakeSubscriptionStore implements SubscriptionStore {
       user_id: row.user_id,
       plan_id: row.plan_id,
       status: row.status,
+      stripe_customer_id: row.stripe_customer_id,
       stripe_subscription_id: row.stripe_subscription_id,
       cancel_at_period_end: row.cancel_at_period_end,
     });

@@ -42,49 +42,82 @@ export async function claimEvent(
   return { outcome: row.claim_outcome, attempts: row.claim_attempts };
 }
 
-export async function completeEvent(supabase: SupabaseClient, eventId: string): Promise<void> {
-  const { error } = await supabase
+/**
+ * Updates a claimed ledger row only if this worker still owns the active claim
+ * (`status = 'received'` and matching `attempts`). Returns false if another worker
+ * reclaimed the stale row after timeout.
+ */
+async function settleClaimedEvent(
+  supabase: SupabaseClient,
+  operation: string,
+  eventId: string,
+  attempts: number,
+  payload: Record<string, unknown>,
+): Promise<boolean> {
+  const { data, error } = await supabase
     .from("stripe_webhook_events")
-    .update({ status: "processed", processed_at: new Date().toISOString() })
-    .eq("event_id", eventId);
+    .update(payload)
+    .eq("event_id", eventId)
+    .eq("attempts", attempts)
+    .eq("status", "received")
+    .select("event_id");
 
   if (error) {
-    throw ledgerError("completeEvent", error);
+    throw ledgerError(operation, error);
+  }
+
+  return Array.isArray(data) && data.length > 0;
+}
+
+export async function completeEvent(
+  supabase: SupabaseClient,
+  eventId: string,
+  attempts: number,
+): Promise<void> {
+  const updated = await settleClaimedEvent(supabase, "completeEvent", eventId, attempts, {
+    status: "processed",
+    processed_at: new Date().toISOString(),
+  });
+
+  if (!updated) {
+    throw new Error("completeEvent failed: claim_lost");
   }
 }
 
 export async function ignoreEvent(
   supabase: SupabaseClient,
   eventId: string,
+  attempts: number,
   reason: string,
 ): Promise<void> {
-  const { error } = await supabase
-    .from("stripe_webhook_events")
-    .update({
-      status: "ignored",
-      error: reason.slice(0, 1000),
-      processed_at: new Date().toISOString(),
-    })
-    .eq("event_id", eventId);
+  const updated = await settleClaimedEvent(supabase, "ignoreEvent", eventId, attempts, {
+    status: "ignored",
+    error: reason.slice(0, 1000),
+    processed_at: new Date().toISOString(),
+  });
 
-  if (error) {
-    throw ledgerError("ignoreEvent", error);
+  if (!updated) {
+    throw new Error("ignoreEvent failed: claim_lost");
   }
 }
 
 export async function failEvent(
   supabase: SupabaseClient,
   eventId: string,
+  attempts: number,
   message: string,
 ): Promise<void> {
   try {
-    const { error } = await supabase
-      .from("stripe_webhook_events")
-      .update({ status: "failed", error: message.slice(0, 1000) })
-      .eq("event_id", eventId);
+    const updated = await settleClaimedEvent(supabase, "failEvent", eventId, attempts, {
+      status: "failed",
+      error: message.slice(0, 1000),
+    });
 
-    if (error) {
-      console.error("Failed to mark webhook event failed:", error.code ?? error.message);
+    if (!updated) {
+      console.warn("Skipped failEvent update because webhook claim ownership changed:", {
+        eventId,
+        attempts,
+      });
     }
   } catch (err) {
     console.error("Error in failEvent:", err instanceof Error ? err.message : String(err));

@@ -1,4 +1,4 @@
-import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import type Stripe from "https://esm.sh/stripe@18.5.0";
 import { syncUserQuotas } from "./syncUserQuotas.ts";
@@ -31,6 +31,35 @@ function fakeSupabase(opts: FakeDbOptions = {}) {
   const roles = { ...(opts.roles ?? {}) };
 
   const client = {
+    rpc: (fn: string, args: Record<string, unknown>) => {
+      if (fn !== "reconcile_stripe_subscription") {
+        return Promise.resolve({ data: null, error: { code: "42883", message: `Unknown rpc ${fn}` } });
+      }
+      const userId = args.p_user_id as string;
+      const status = args.p_status as string;
+      calls.push({
+        table: "user_subscriptions",
+        op: "upsert",
+        payload: {
+          user_id: userId,
+          plan_id: args.p_plan_id,
+          status,
+          stripe_customer_id: args.p_stripe_customer_id,
+          stripe_subscription_id: args.p_stripe_subscription_id,
+          current_period_start: args.p_current_period_start,
+          current_period_end: args.p_current_period_end,
+          cancel_at_period_end: args.p_cancel_at_period_end,
+        },
+      });
+      if (status === "active" || status === "past_due") {
+        if (roles[userId] !== "admin") {
+          roles[userId] = "subscriber";
+        }
+      } else if (roles[userId] === "subscriber") {
+        roles[userId] = "user";
+      }
+      return Promise.resolve({ data: "synced", error: null });
+    },
     from: (table: string) => ({
       select: (_columns: string) => ({
         eq: (_col: string, val: string) => ({
@@ -270,4 +299,48 @@ Deno.test("syncUserQuotas reads the billing period from the subscription item (S
   const payload = subUpsert.payload as Record<string, unknown>;
   assertEquals(payload.current_period_start, new Date(itemPeriod.start * 1000).toISOString());
   assertEquals(payload.current_period_end, new Date(itemPeriod.end * 1000).toISOString());
+});
+
+Deno.test("syncUserQuotas maps trialing -> active and unpaid -> past_due", async () => {
+  const trialDb = fakeSupabase({ roles: { "user-trial": "user" } });
+  const trialStripe = fakeStripeWithActiveSubscription("price_1TMF1W07RNvknHFcjDqtIPiG", {
+    status: "trialing",
+  });
+  const trialSlug = await syncUserQuotas(trialDb.client, trialStripe, "user-trial", "trial@example.com");
+  assertEquals(trialSlug, "pro");
+  assertEquals(
+    (trialDb.calls.find((c) => c.table === "user_subscriptions" && c.op === "upsert")?.payload as Record<string, unknown>)?.status,
+    "active",
+  );
+  assertEquals(trialDb.roles["user-trial"], "subscriber");
+
+  const unpaidDb = fakeSupabase({ roles: { "user-unpaid": "user" } });
+  const unpaidStripe = fakeStripeWithActiveSubscription("price_1TMF1W07RNvknHFcjDqtIPiG", {
+    status: "unpaid",
+  });
+  const unpaidSlug = await syncUserQuotas(unpaidDb.client, unpaidStripe, "user-unpaid", "unpaid@example.com");
+  assertEquals(unpaidSlug, "pro");
+  assertEquals(
+    (unpaidDb.calls.find((c) => c.table === "user_subscriptions" && c.op === "upsert")?.payload as Record<string, unknown>)?.status,
+    "past_due",
+  );
+  assertEquals(unpaidDb.roles["user-unpaid"], "subscriber");
+});
+
+Deno.test("syncUserQuotas throws before touching quotas or roles when an entitling subscription has an unresolvable plan", async () => {
+  const { client, calls, roles } = fakeSupabase({ roles: { "user-paid": "subscriber" } });
+  const stripe = fakeStripeWithActiveSubscription("price_completely_unknown", {
+    status: "active",
+    metadata: {},
+  });
+
+  await assertRejects(
+    () => syncUserQuotas(client, stripe, "user-paid", "paid@example.com"),
+    Error,
+    "Unresolvable Stripe plan",
+  );
+
+  assertEquals(calls.some((c) => c.table === "user_quotas" && c.op === "upsert"), false);
+  assertEquals(calls.some((c) => c.table === "user_subscriptions" && c.op === "upsert"), false);
+  assertEquals(roles["user-paid"], "subscriber");
 });

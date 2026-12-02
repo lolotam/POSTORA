@@ -11997,6 +11997,30 @@ export type Database = {
           claim_attempts: number
         }[]
       }
+      reconcile_stripe_subscription: {
+        Args: {
+          p_user_id: string
+          p_plan_id: string
+          p_status: string
+          p_stripe_customer_id: string | null
+          p_stripe_subscription_id: string
+          p_current_period_start: string | null
+          p_current_period_end: string | null
+          p_cancel_at_period_end: boolean
+          p_coupon_id?: string | null
+          p_clear_coupon?: boolean
+          p_allow_relink?: boolean
+        }
+        Returns: string
+      }
+      record_stripe_referral: {
+        Args: {
+          p_referrer_id: string
+          p_referred_user_id: string
+          p_referral_code: string
+        }
+        Returns: undefined
+      }
       claim_ai_oauth_refresh: {
         Args: { p_oauth_provider: string; p_lease_seconds: number; p_lease_token?: string }
         Returns: string | null

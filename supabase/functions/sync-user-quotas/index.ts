@@ -66,7 +66,10 @@ Deno.serve(async (req) => {
 
     // Use service role client for admin operations
     const supabaseAdmin = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
-    const stripe = new Stripe(STRIPE_SECRET_KEY, { apiVersion: "2025-08-27.basil" });
+    const stripe = new Stripe(STRIPE_SECRET_KEY, {
+      apiVersion: "2025-08-27.basil",
+      timeout: 15_000,
+    });
 
     // Check if user is admin
     const { data: roleData } = await supabaseAdmin

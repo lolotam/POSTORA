@@ -723,27 +723,27 @@ If the reviewer wants a smaller PR, this task can move to its own follow-up PR, 
 2. **Snapshot.** Dump the affected tables and keep the receipt (file name, size, SHA-256, row counts):
    `pg_dump --data-only --table=public.user_subscriptions --table=public.user_roles --table=public.user_quotas --table=public.stripe_webhook_events`, plus a schema-only dump of the same tables.
 3. **Pre-check.** Run the three queries of §5.1. All must return 0 rows.
-4. **Migration.** Waleed applies `20261202120000_stripe_webhook_562.sql`.
+4. **Migration.** Waleed applies `20261202120000_stripe_webhook_562.sql` in a single transaction (`psql -X -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261202120000_stripe_webhook_562.sql`).
 5. **Post-migration check (read-only).**
    - `user_subscriptions_user_id_key` and `user_subscriptions_stripe_subscription_id_key` exist.
    - `subscription_plan_prices` has 6 rows, 4 for pro and 2 for business.
    - `stripe_webhook_events` has `claimed_at` and `attempts`.
+   - `reconcile_stripe_subscription` and `record_stripe_referral` exist with `EXECUTE` granted only to `service_role`.
 6. **Claim check.** Waleed (or the manager with his approval, since it writes one row and deletes it) runs:
    `select * from claim_stripe_webhook_event('evt_selftest_562', 'selftest');` → `claimed, 1`; again at once → `in_progress, 1`; then `delete from stripe_webhook_events where event_id = 'evt_selftest_562';`.
-7. **Merge.** The merge to `main` syncs the edge functions within about two minutes. Confirm the deployed `stripe-webhook/index.ts` hash equals the merged commit's file (`docs/runbooks/deploy-edge-function.md`).
+7. **Merge.** The merge to `main` syncs the edge functions within about two minutes. Confirm the deployed `stripe-webhook`, `sync-user-quotas`, and `backfill-subscription` hashes equal the merged commit's files (`docs/runbooks/deploy-edge-function.md`).
 8. **Verification with a real signed event.** A Stripe test-mode event cannot verify: the function holds one secret, the live one. Use one of:
-   - **Preferred:** in the Stripe dashboard, on the live endpoint, "Resend" the failed delivery of `evt_1UhfMB07RNvknHFc77jZ79Hg`. §4 shows the replay is safe. Stripe may already have retried it on its own.
+   - **Preferred:** after confirming `customer.subscription.updated`, `checkout.session.async_payment_succeeded`, and `invoice.paid` are enabled on the live endpoint, in the Stripe dashboard "Resend" the failed delivery of `evt_1UhfMB07RNvknHFc77jZ79Hg`. §4 shows the replay is safe. Stripe may already have retried it on its own.
    - **Alternative:** "Send test event" on the live endpoint, if the dashboard offers it. Its fake checkout session has no metadata, so the expected result is 200 and a ledger row with status `ignored`.
 9. **Confirm (read-only).**
-   - Stripe shows `200` for the delivery.
+   - Stripe shows `200` for the delivery, and confirm an `invoice.paid` delivery updates the stored subscription period.
    - `select event_id, event_type, status, attempts, error from stripe_webhook_events order by received_at desc limit 10;` shows the event as `processed` (or `ignored` for the test event) with `attempts = 1`.
    - The `f54f150c` row still has plan pro, `active`, the same subscription id and `current_period_end = 2027-01-01 00:55:38+00`; its role is now `subscriber`; `effective_user_quotas` still returns the Pro limits.
    - No `failed` rows. If there are any, read `error` and stop.
-10. **Reconcile what the webhook never saw.** No event was ever processed, and Stripe redelivers only the last three days. List every Stripe subscription with status `active` or `past_due` (`GET /v1/subscriptions?status=all&limit=100`, read-only, reporting only id suffix, status, price suffix, amount and interval) and compare the ids with `user_subscriptions.stripe_subscription_id`.
-    - A Stripe subscription with no matching row: the owner clicks "Resend" on its latest `invoice.paid` or `customer.subscription.created` event, or the repaired `sync-user-quotas` is run for that user. Both go through the same reconciliation code.
-    - A row marked `active` whose Stripe subscription is cancelled: the same "Resend" of its `customer.subscription.deleted` event.
-    - This list also gives the number of customers on a promo price, which Q4 needs.
-    This call was attempted twice while writing the plan and refused both times because the approval prompt timed out.
+10. **Reconcile what the webhook never saw.** Cursor-paginate ALL Stripe subscriptions (`GET /v1/subscriptions?status=all&limit=100` looping with `starting_after`, never stopping after page 1, reporting only id suffix, status, price suffix, amount and interval) and compare against `user_subscriptions.stripe_subscription_id`:
+    - Any entitling Stripe subscription (`active`, `trialing`, `past_due`, `unpaid`) without an up-to-date local row: run the repaired `sync-user-quotas` (or `backfill-subscription`) rather than relying only on webhook replay, because legacy failed-write events previously marked `processed` return `200` duplicate without re-running reconciliation.
+    - Also inspect every locally entitling Stripe-linked row (`user_subscriptions WHERE status IN ('active', 'past_due') AND stripe_subscription_id IS NOT NULL`, leaving manual admin grants with `NULL stripe_subscription_id` untouched) against live Stripe state and reconcile any missed cancellations/expirations.
+    - This paginated list also gives the exact number of customers on a promo price, which Q4 needs.
 11. **Watch.** Check the ledger again after 24 hours and after the 2027-01-01 renewal of `sub_…jLms43`.
 
 **Rollback.** Revert the merge commit on `main`; the sync restores the previous function, which answers 400 again, and Stripe keeps retrying for about three days, so no event is lost inside that window. Then, only if the schema must also go, Waleed runs the rollback SQL of §5.3. Restore table data from the snapshot only if a row was written wrongly, and say which rows.
@@ -752,7 +752,7 @@ If the reviewer wants a smaller PR, this task can move to its own follow-up PR, 
 
 Stripe dashboard (nobody else changes Stripe):
 
-1. **Add `customer.subscription.updated` to the live endpoint's event list.** The handler needs it for plan changes, cancel-at-period-end set outside the app, `past_due` → `unpaid` transitions and period changes. Without it, renewals and failed payments are still covered through `invoice.paid` and `invoice.payment_failed`, but a cancellation scheduled in the Stripe portal is not seen until the subscription ends.
+1. **Add `customer.subscription.updated` and `checkout.session.async_payment_succeeded` to the live endpoint's event list, and verify `invoice.paid` is enabled.** `customer.subscription.updated` covers plan changes, cancel-at-period-end set outside the app, `past_due` → `unpaid` transitions, and period changes; `checkout.session.async_payment_succeeded` activates delayed payment methods whose checkout initially arrives `incomplete`; `invoice.paid` (not `invoice.payment_succeeded`, which the handler ignores) drives renewal period reconciliation.
 2. Optional: remove events the handler ignores (`payment_intent.succeeded`, `charge.refunded`, `subscription_schedule.*`, `invoice.payment_succeeded`). They are harmless and each adds one `ignored` ledger row.
 3. "Resend" the failed checkout event after the merge (§7 step 8).
 4. Phase B, after the answers in §9: create the intro coupons and, if Q4 says so, change the existing early-bird subscriptions (§9).

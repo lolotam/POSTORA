@@ -1,11 +1,13 @@
 -- SQL contract suite for issue #562 (Phase A).
 -- Proves supabase/migrations/20261202120000_stripe_webhook_562.sql:
 --   - user_subscriptions_user_id_key & user_subscriptions_stripe_subscription_id_key
---   - guarded user_roles promotion / demotion statements
---   - claim_stripe_webhook_event() state machine & stale takeover
---   - stripe_webhook_events_status_check
---   - subscription_plan_prices seed & lookup
---   - least-privilege grant surface (anon / authenticated denied)
+--   - reconcile_stripe_subscription() atomic upsert + role sync + override clear + guard
+--   - missing user returns 'user_missing', invalid plan/coupon raises 23503
+--   - dual (user + subscriber) role transitions without 23505; admin never demoted
+--   - claim_stripe_webhook_event() state machine, stale takeover, and fenced settlement
+--   - record_stripe_referral() atomic insert + profile attribution
+--   - stripe_webhook_events_status_check & subscription_plan_prices seed/lookup
+--   - least-privilege grant surface (anon / authenticated denied; service_role allowed)
 --   - idempotent re-application of the migration itself
 --
 -- Runs as supabase_admin inside one rolled-back transaction against the
@@ -33,7 +35,8 @@ VALUES
   ('b1111111-1111-4111-8111-111111111111', 'sw562-u1@example.invalid'),
   ('b2222222-2222-4222-8222-222222222222', 'sw562-u2@example.invalid'),
   ('b3333333-3333-4333-8333-333333333333', 'sw562-u3@example.invalid'),
-  ('b4444444-4444-4444-8444-444444444444', 'sw562-u4@example.invalid');
+  ('b4444444-4444-4444-8444-444444444444', 'sw562-u4@example.invalid'),
+  ('b5555555-5555-4555-8555-555555555555', 'sw562-u5@example.invalid');
 
 UPDATE public.user_roles
    SET role = 'admin'
@@ -41,6 +44,11 @@ UPDATE public.user_roles
 
 DELETE FROM public.user_roles
  WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
+
+-- Dual-role user (holds both 'user' and 'subscriber', allowed by UNIQUE (user_id, role)).
+INSERT INTO public.user_roles (user_id, role)
+VALUES ('b5555555-5555-4555-8555-555555555555', 'subscriber')
+ON CONFLICT (user_id, role) DO NOTHING;
 
 -- 1. user_subscriptions unique constraints and FK behavior.
 DO $user_subs_contract$
@@ -54,7 +62,6 @@ BEGIN
   SELECT id INTO v_pro_id FROM public.subscription_plans WHERE slug = 'pro';
   SELECT id INTO v_biz_id FROM public.subscription_plans WHERE slug = 'business';
 
-  -- Upsert inserts, then updates the exact same row.
   INSERT INTO public.user_subscriptions (user_id, plan_id, status, stripe_subscription_id)
   VALUES ('b1111111-1111-4111-8111-111111111111', v_pro_id, 'active', 'sub_test_562_1')
   ON CONFLICT (user_id) DO UPDATE
@@ -74,7 +81,6 @@ BEGIN
   ASSERT v_row_id_1 = v_row_id_2,
     'ON CONFLICT (user_id) DO UPDATE must keep the same row id';
 
-  -- Plain second insert for the same user fails with 23505.
   BEGIN
     INSERT INTO public.user_subscriptions (user_id, plan_id, status, stripe_subscription_id)
     VALUES ('b1111111-1111-4111-8111-111111111111', v_pro_id, 'active', 'sub_test_562_other');
@@ -84,7 +90,6 @@ BEGIN
     ASSERT v_sqlstate = '23505', format('expected 23505, got %s', v_sqlstate);
   END;
 
-  -- Two rows with the same non-null stripe_subscription_id fail with 23505.
   BEGIN
     INSERT INTO public.user_subscriptions (user_id, plan_id, status, stripe_subscription_id)
     VALUES ('b2222222-2222-4222-8222-222222222222', v_pro_id, 'active', 'sub_test_562_1');
@@ -94,13 +99,11 @@ BEGIN
     ASSERT v_sqlstate = '23505', format('expected 23505, got %s', v_sqlstate);
   END;
 
-  -- Two rows with NULL stripe_subscription_id (admin grants) are allowed.
   INSERT INTO public.user_subscriptions (user_id, plan_id, status, stripe_subscription_id)
   VALUES
     ('b2222222-2222-4222-8222-222222222222', v_pro_id, 'active', NULL),
     ('b3333333-3333-4333-8333-333333333333', v_pro_id, 'active', NULL);
 
-  -- Upsert for a missing auth.users id fails with 23503.
   BEGIN
     INSERT INTO public.user_subscriptions (user_id, plan_id, status, stripe_subscription_id)
     VALUES ('99999999-9999-4999-8999-999999999999', v_pro_id, 'active', 'sub_test_562_missing')
@@ -112,92 +115,171 @@ BEGIN
   END;
 END $user_subs_contract$;
 
--- 2. Guarded role statements (§3.4).
-DO $role_contract$
+-- 2. Atomic reconcile_stripe_subscription RPC: upsert, role sync, override clear, guard, FK separation.
+DO $reconcile_contract$
 DECLARE
-  v_role public.app_role;
-  v_count integer;
-  v_updated_id uuid;
+  v_pro_id uuid;
+  v_biz_id uuid;
+  v_res text;
+  v_sub_status text;
+  v_sub_id text;
+  v_max_profiles integer;
+  v_role_count integer;
+  v_sub_role_count integer;
+  v_admin_role_count integer;
+  v_sqlstate text;
 BEGIN
-  -- Promote u1 (user -> subscriber).
-  UPDATE public.user_roles
-     SET role = 'subscriber', updated_at = now()
-   WHERE user_id = 'b1111111-1111-4111-8111-111111111111'
-     AND role = 'user';
-  SELECT role INTO v_role FROM public.user_roles WHERE user_id = 'b1111111-1111-4111-8111-111111111111';
-  ASSERT v_role = 'subscriber', format('u1 should be subscriber, got %s', v_role);
+  SELECT id INTO v_pro_id FROM public.subscription_plans WHERE slug = 'pro';
+  SELECT id INTO v_biz_id FROM public.subscription_plans WHERE slug = 'business';
 
-  -- Promote and demote leave admin (u2) untouched.
-  UPDATE public.user_roles
-     SET role = 'subscriber', updated_at = now()
-   WHERE user_id = 'b2222222-2222-4222-8222-222222222222'
-     AND role = 'user';
-  SELECT role INTO v_role FROM public.user_roles WHERE user_id = 'b2222222-2222-4222-8222-222222222222';
-  ASSERT v_role = 'admin', format('admin u2 must stay admin after promote, got %s', v_role);
+  -- Missing user returns 'user_missing'.
+  v_res := public.reconcile_stripe_subscription(
+    '99999999-9999-4999-8999-999999999999',
+    v_pro_id, 'active', 'cus_m', 'sub_m', now(), now() + interval '30 days', false, NULL, true, false
+  );
+  ASSERT v_res = 'user_missing', format('expected user_missing, got %s', v_res);
 
-  UPDATE public.user_roles
-     SET role = 'user', updated_at = now()
-   WHERE user_id = 'b2222222-2222-4222-8222-222222222222'
-     AND role = 'subscriber';
-  SELECT role INTO v_role FROM public.user_roles WHERE user_id = 'b2222222-2222-4222-8222-222222222222';
-  ASSERT v_role = 'admin', format('admin u2 must stay admin after demote, got %s', v_role);
+  -- Invalid plan_id raises foreign_key_violation (23503), NOT user_missing.
+  BEGIN
+    PERFORM public.reconcile_stripe_subscription(
+      'b4444444-4444-4444-8444-444444444444',
+      '99999999-9999-4999-8999-999999999998',
+      'active', 'cus_4', 'sub_4', now(), now() + interval '30 days', false, NULL, true, false
+    );
+    RAISE EXCEPTION 'expected 23503 for non-existent plan_id';
+  EXCEPTION WHEN foreign_key_violation THEN
+    GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
+    ASSERT v_sqlstate = '23503', format('expected 23503, got %s', v_sqlstate);
+  END;
 
-  -- Demote changes subscriber (u1 -> user) and leaves plain user (u3) untouched.
-  UPDATE public.user_roles
-     SET role = 'user', updated_at = now()
-   WHERE user_id = 'b1111111-1111-4111-8111-111111111111'
-     AND role = 'subscriber';
-  SELECT role INTO v_role FROM public.user_roles WHERE user_id = 'b1111111-1111-4111-8111-111111111111';
-  ASSERT v_role = 'user', format('u1 should demote to user, got %s', v_role);
+  -- User with no role row (u4): reconcile creates sub, inserts subscriber role, clears overrides.
+  INSERT INTO public.user_quotas (user_id, max_profiles)
+  VALUES ('b4444444-4444-4444-8444-444444444444', 77)
+  ON CONFLICT (user_id) DO UPDATE SET max_profiles = EXCLUDED.max_profiles;
 
-  UPDATE public.user_roles
-     SET role = 'user', updated_at = now()
-   WHERE user_id = 'b3333333-3333-4333-8333-333333333333'
-     AND role = 'subscriber'
-  RETURNING id INTO v_updated_id;
-  ASSERT v_updated_id IS NULL, 'demote must not touch a non-subscriber row';
+  v_res := public.reconcile_stripe_subscription(
+    'b4444444-4444-4444-8444-444444444444',
+    v_pro_id, 'active', 'cus_4', 'sub_4', now(), now() + interval '30 days', false, NULL, true, false
+  );
+  ASSERT v_res = 'synced', format('u4 initial sync expected synced, got %s', v_res);
 
-  -- User with no role row (u4) gets one subscriber row when guarded update affects 0 rows.
-  UPDATE public.user_roles
-     SET role = 'subscriber', updated_at = now()
-   WHERE user_id = 'b4444444-4444-4444-8444-444444444444'
-     AND role = 'user'
-  RETURNING id INTO v_updated_id;
-  ASSERT v_updated_id IS NULL, 'u4 starts with no role row';
-
-  IF NOT EXISTS (SELECT 1 FROM public.user_roles WHERE user_id = 'b4444444-4444-4444-8444-444444444444') THEN
-    INSERT INTO public.user_roles (user_id, role)
-    VALUES ('b4444444-4444-4444-8444-444444444444', 'subscriber');
-  END IF;
-
-  SELECT count(*), min(role) INTO v_count, v_role
+  SELECT count(*), count(*) FILTER (WHERE role = 'subscriber'::public.app_role)
+    INTO v_role_count, v_sub_role_count
     FROM public.user_roles
    WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
-  ASSERT v_count = 1 AND v_role = 'subscriber',
-    format('u4 should have 1 subscriber row, got count=%s role=%s', v_count, v_role);
-END $role_contract$;
+  ASSERT v_role_count = 1 AND v_sub_role_count = 1,
+    format('u4 expected 1 subscriber role row, got total=%s sub=%s', v_role_count, v_sub_role_count);
 
--- 3. claim_stripe_webhook_event state machine & status check.
+  SELECT max_profiles INTO v_max_profiles FROM public.user_quotas WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
+  ASSERT v_max_profiles IS NULL, 'initial sync must clear quota overrides';
+
+  -- Replay on u4 preserves a deliberate admin override.
+  UPDATE public.user_quotas SET max_profiles = 99 WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
+  v_res := public.reconcile_stripe_subscription(
+    'b4444444-4444-4444-8444-444444444444',
+    v_pro_id, 'active', 'cus_4', 'sub_4', now(), now() + interval '30 days', false, NULL, false, false
+  );
+  ASSERT v_res = 'synced';
+  SELECT max_profiles INTO v_max_profiles FROM public.user_quotas WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
+  ASSERT v_max_profiles = 99, 'same-plan active replay must preserve deliberate override';
+
+  -- Different active subscription without allow_relink is refused at commit time.
+  v_res := public.reconcile_stripe_subscription(
+    'b4444444-4444-4444-8444-444444444444',
+    v_biz_id, 'active', 'cus_4', 'sub_4_other', now(), now() + interval '30 days', false, NULL, true, false
+  );
+  ASSERT v_res = 'not_current_subscription', format('expected not_current_subscription, got %s', v_res);
+  SELECT stripe_subscription_id INTO v_sub_id FROM public.user_subscriptions WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
+  ASSERT v_sub_id = 'sub_4', 'refused relink must keep sub_4';
+
+  -- Same-plan cancellation clears override and demotes subscriber -> user in one transaction.
+  v_res := public.reconcile_stripe_subscription(
+    'b4444444-4444-4444-8444-444444444444',
+    v_pro_id, 'cancelled', 'cus_4', 'sub_4', now(), now() + interval '30 days', true, NULL, false, false
+  );
+  ASSERT v_res = 'synced';
+  SELECT max_profiles INTO v_max_profiles FROM public.user_quotas WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
+  ASSERT v_max_profiles IS NULL, 'cancellation must clear quota override atomically';
+  SELECT count(*) FILTER (WHERE role = 'user'::public.app_role)
+    INTO v_role_count
+    FROM public.user_roles WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
+  ASSERT v_role_count = 1, 'cancellation must demote subscriber to user';
+
+  -- Admin (u2) holding a grant (NULL stripe_subscription_id) stays admin on promote & ignored cancel.
+  v_res := public.reconcile_stripe_subscription(
+    'b2222222-2222-4222-8222-222222222222',
+    v_pro_id, 'cancelled', 'cus_2', 'sub_2_old', now(), now(), false, NULL, false, false
+  );
+  ASSERT v_res = 'not_current_subscription', 'cancel must not overwrite admin grant';
+
+  v_res := public.reconcile_stripe_subscription(
+    'b2222222-2222-4222-8222-222222222222',
+    v_pro_id, 'active', 'cus_2', 'sub_2_paid', now(), now() + interval '30 days', false, NULL, true, false
+  );
+  ASSERT v_res = 'synced';
+  SELECT count(*) FILTER (WHERE role = 'admin'::public.app_role)
+    INTO v_admin_role_count
+    FROM public.user_roles WHERE user_id = 'b2222222-2222-4222-8222-222222222222';
+  ASSERT v_admin_role_count = 1, 'admin role must survive paid promotion';
+
+  v_res := public.reconcile_stripe_subscription(
+    'b2222222-2222-4222-8222-222222222222',
+    v_pro_id, 'cancelled', 'cus_2', 'sub_2_paid', now(), now(), false, NULL, false, false
+  );
+  ASSERT v_res = 'synced';
+  SELECT count(*) FILTER (WHERE role = 'admin'::public.app_role)
+    INTO v_admin_role_count
+    FROM public.user_roles WHERE user_id = 'b2222222-2222-4222-8222-222222222222';
+  ASSERT v_admin_role_count = 1, 'admin role must never be demoted on cancel';
+
+  -- Dual-role user (u5 holds both 'user' and 'subscriber'): promote & demote without 23505.
+  v_res := public.reconcile_stripe_subscription(
+    'b5555555-5555-4555-8555-555555555555',
+    v_pro_id, 'active', 'cus_5', 'sub_5', now(), now() + interval '30 days', false, NULL, true, false
+  );
+  ASSERT v_res = 'synced';
+  SELECT count(*), count(*) FILTER (WHERE role = 'subscriber'::public.app_role)
+    INTO v_role_count, v_sub_role_count
+    FROM public.user_roles WHERE user_id = 'b5555555-5555-4555-8555-555555555555';
+  ASSERT v_role_count = 1 AND v_sub_role_count = 1,
+    format('dual-role promote expected 1 subscriber, got total=%s sub=%s', v_role_count, v_sub_role_count);
+
+  INSERT INTO public.user_roles (user_id, role)
+  VALUES ('b5555555-5555-4555-8555-555555555555', 'user')
+  ON CONFLICT (user_id, role) DO NOTHING;
+
+  v_res := public.reconcile_stripe_subscription(
+    'b5555555-5555-4555-8555-555555555555',
+    v_pro_id, 'cancelled', 'cus_5', 'sub_5', now(), now(), false, NULL, false, false
+  );
+  ASSERT v_res = 'synced';
+  SELECT count(*), count(*) FILTER (WHERE role = 'user'::public.app_role)
+    INTO v_role_count, v_sub_role_count
+    FROM public.user_roles WHERE user_id = 'b5555555-5555-4555-8555-555555555555';
+  ASSERT v_role_count = 1 AND v_sub_role_count = 1,
+    format('dual-role demote expected 1 user, got total=%s user=%s', v_role_count, v_sub_role_count);
+
+  SELECT status INTO v_sub_status FROM public.user_subscriptions WHERE user_id = 'b5555555-5555-4555-8555-555555555555';
+  ASSERT v_sub_status = 'cancelled';
+END $reconcile_contract$;
+
+-- 3. claim_stripe_webhook_event state machine, fenced settlement, & status check.
 DO $ledger_contract$
 DECLARE
   v_outcome text;
   v_attempts integer;
   v_error text;
+  v_fenced_rows integer;
   v_sqlstate text;
 BEGIN
-  -- First claim.
   SELECT claim_outcome, claim_attempts INTO v_outcome, v_attempts
     FROM public.claim_stripe_webhook_event('evt_sql_562_1', 'checkout.session.completed');
-  ASSERT v_outcome = 'claimed' AND v_attempts = 1,
-    format('first claim expected (claimed, 1), got (%s, %s)', v_outcome, v_attempts);
+  ASSERT v_outcome = 'claimed' AND v_attempts = 1;
 
-  -- Concurrent duplicate while fresh received.
   SELECT claim_outcome, claim_attempts INTO v_outcome, v_attempts
     FROM public.claim_stripe_webhook_event('evt_sql_562_1', 'checkout.session.completed');
-  ASSERT v_outcome = 'in_progress' AND v_attempts = 1,
-    format('second claim expected (in_progress, 1), got (%s, %s)', v_outcome, v_attempts);
+  ASSERT v_outcome = 'in_progress' AND v_attempts = 1;
 
-  -- Failed event can be re-claimed and clears error.
   UPDATE public.stripe_webhook_events
      SET status = 'failed', error = 'previous transient failure'
    WHERE event_id = 'evt_sql_562_1';
@@ -207,44 +289,50 @@ BEGIN
   SELECT error INTO v_error
     FROM public.stripe_webhook_events
    WHERE event_id = 'evt_sql_562_1';
-  ASSERT v_outcome = 'claimed' AND v_attempts = 2 AND v_error IS NULL,
-    format('re-claim after failed expected (claimed, 2, null), got (%s, %s, %s)', v_outcome, v_attempts, v_error);
+  ASSERT v_outcome = 'claimed' AND v_attempts = 2 AND v_error IS NULL;
 
-  -- Stale received (> 120s) can be taken over.
+  -- Stale takeover bumps attempts to 3; old attempt (2) cannot settle the row.
   UPDATE public.stripe_webhook_events
      SET claimed_at = now() - interval '10 minutes'
    WHERE event_id = 'evt_sql_562_1';
 
   SELECT claim_outcome, claim_attempts INTO v_outcome, v_attempts
     FROM public.claim_stripe_webhook_event('evt_sql_562_1', 'checkout.session.completed');
-  ASSERT v_outcome = 'claimed' AND v_attempts = 3,
-    format('stale takeover expected (claimed, 3), got (%s, %s)', v_outcome, v_attempts);
+  ASSERT v_outcome = 'claimed' AND v_attempts = 3;
 
-  -- Processed event returns duplicate.
+  WITH stale_settle AS (
+    UPDATE public.stripe_webhook_events
+       SET status = 'processed', processed_at = now()
+     WHERE event_id = 'evt_sql_562_1'
+       AND attempts = 2
+       AND status = 'received'
+    RETURNING event_id
+  )
+  SELECT count(*) INTO v_fenced_rows FROM stale_settle;
+  ASSERT v_fenced_rows = 0, 'fenced settlement must reject superseded attempt 2';
+
   UPDATE public.stripe_webhook_events
      SET status = 'processed', processed_at = now()
-   WHERE event_id = 'evt_sql_562_1';
+   WHERE event_id = 'evt_sql_562_1'
+     AND attempts = 3
+     AND status = 'received';
 
   SELECT claim_outcome, claim_attempts INTO v_outcome, v_attempts
     FROM public.claim_stripe_webhook_event('evt_sql_562_1', 'checkout.session.completed');
-  ASSERT v_outcome = 'duplicate' AND v_attempts = 3,
-    format('processed event expected duplicate, got (%s, %s)', v_outcome, v_attempts);
+  ASSERT v_outcome = 'duplicate' AND v_attempts = 3;
 
-  -- Ignored event returns duplicate.
   SELECT claim_outcome, claim_attempts INTO v_outcome, v_attempts
     FROM public.claim_stripe_webhook_event('evt_sql_562_2', 'payment_intent.succeeded');
   ASSERT v_outcome = 'claimed' AND v_attempts = 1;
 
   UPDATE public.stripe_webhook_events
      SET status = 'ignored', error = 'unhandled_type', processed_at = now()
-   WHERE event_id = 'evt_sql_562_2';
+   WHERE event_id = 'evt_sql_562_2' AND attempts = 1 AND status = 'received';
 
   SELECT claim_outcome, claim_attempts INTO v_outcome, v_attempts
     FROM public.claim_stripe_webhook_event('evt_sql_562_2', 'payment_intent.succeeded');
-  ASSERT v_outcome = 'duplicate' AND v_attempts = 1,
-    format('ignored event expected duplicate, got (%s, %s)', v_outcome, v_attempts);
+  ASSERT v_outcome = 'duplicate' AND v_attempts = 1;
 
-  -- Status CHECK rejects unknown status.
   BEGIN
     INSERT INTO public.stripe_webhook_events (event_id, event_type, status)
     VALUES ('evt_sql_562_bad_status', 'test', 'unknown_status');
@@ -255,7 +343,25 @@ BEGIN
   END;
 END $ledger_contract$;
 
--- 4. Price lookup.
+-- 4. Atomic referral recording.
+DO $referral_contract$
+DECLARE
+  v_referred_by uuid;
+  v_ref_count integer;
+BEGIN
+  PERFORM public.record_stripe_referral(
+    'b1111111-1111-4111-8111-111111111111',
+    'b3333333-3333-4333-8333-333333333333',
+    'REF562TEST'
+  );
+  SELECT referred_by INTO v_referred_by
+    FROM public.profiles WHERE id = 'b3333333-3333-4333-8333-333333333333';
+  SELECT count(*) INTO v_ref_count
+    FROM public.referrals WHERE referral_code = 'REF562TEST';
+  ASSERT v_referred_by = 'b1111111-1111-4111-8111-111111111111' AND v_ref_count = 1;
+END $referral_contract$;
+
+-- 5. Price lookup.
 DO $price_lookup_contract$
 DECLARE
   v_pro_id uuid;
@@ -267,22 +373,24 @@ BEGIN
   SELECT plan_id INTO v_found_plan
     FROM public.subscription_plan_prices
    WHERE stripe_price_id = 'price_1TMF1a07RNvknHFcuZUDzZSb';
-  ASSERT v_found_plan = v_pro_id,
-    format('promo monthly price must map to pro (%s), got %s', v_pro_id, v_found_plan);
+  ASSERT v_found_plan = v_pro_id;
 
   SELECT plan_id INTO v_unknown_plan
     FROM public.subscription_plan_prices
    WHERE stripe_price_id = 'price_unknown_562';
-  ASSERT v_unknown_plan IS NULL, 'unknown price must return no row';
+  ASSERT v_unknown_plan IS NULL;
 END $price_lookup_contract$;
 
--- 5. Grant surface: anon and authenticated are denied; service_role succeeds.
+-- 6. Grant surface: anon and authenticated are denied; service_role succeeds.
 DO $grant_surface_contract$
 DECLARE
   v_role text;
   v_dummy bigint;
   v_outcome text;
+  v_pro_id uuid;
 BEGIN
+  SELECT id INTO v_pro_id FROM public.subscription_plans WHERE slug = 'pro';
+
   FOREACH v_role IN ARRAY ARRAY['anon', 'authenticated'] LOOP
     EXECUTE format('SET LOCAL ROLE %I', v_role);
 
@@ -304,6 +412,27 @@ BEGIN
       SELECT claim_outcome INTO v_outcome
         FROM public.claim_stripe_webhook_event('evt_denied_' || v_role, 'test');
       RAISE EXCEPTION '% must not execute claim_stripe_webhook_event', v_role;
+    EXCEPTION WHEN insufficient_privilege THEN
+      NULL;
+    END;
+
+    BEGIN
+      PERFORM public.reconcile_stripe_subscription(
+        'b1111111-1111-4111-8111-111111111111',
+        v_pro_id, 'active', 'cus_x', 'sub_x', now(), now(), false, NULL, true, false
+      );
+      RAISE EXCEPTION '% must not execute reconcile_stripe_subscription', v_role;
+    EXCEPTION WHEN insufficient_privilege THEN
+      NULL;
+    END;
+
+    BEGIN
+      PERFORM public.record_stripe_referral(
+        'b1111111-1111-4111-8111-111111111111',
+        'b3333333-3333-4333-8333-333333333333',
+        'DENIED562'
+      );
+      RAISE EXCEPTION '% must not execute record_stripe_referral', v_role;
     EXCEPTION WHEN insufficient_privilege THEN
       NULL;
     END;
