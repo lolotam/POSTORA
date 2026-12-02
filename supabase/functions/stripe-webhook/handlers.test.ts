@@ -1,0 +1,405 @@
+import { assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { handleStripeEvent, type HandlerDeps, type StripeEventLike } from "./handlers.ts";
+import type { StripeSubscriptionLike } from "./metadata.ts";
+import { FakeSubscriptionStore } from "./subscriptionStoreFake.ts";
+
+const USER_ID = "f54f150c-1111-4111-8111-111111111111";
+const REFERRER_ID = "aaaaaaaa-1111-4111-8111-111111111111";
+const PRO_PLAN_ID = "11111111-1111-4111-8111-111111111111";
+const COUPON_ID = "33333333-3333-4333-8333-333333333333";
+
+interface SentEmail {
+  type: string;
+  userId: string;
+  data: Record<string, unknown>;
+}
+
+function makeSub(overrides: Partial<StripeSubscriptionLike> = {}): StripeSubscriptionLike {
+  return {
+    id: "sub_live_1",
+    status: "active",
+    customer: "cus_live_1",
+    cancel_at_period_end: false,
+    metadata: { user_id: USER_ID, plan_id: PRO_PLAN_ID },
+    items: {
+      data: [
+        {
+          price: { id: "price_pro_monthly" },
+          current_period_start: 1796086538,
+          current_period_end: 1798764938,
+        },
+      ],
+    },
+    ...overrides,
+  };
+}
+
+function makeEnv() {
+  const store = new FakeSubscriptionStore();
+  store.plans.add(PRO_PLAN_ID);
+  store.prices.set("price_pro_monthly", PRO_PLAN_ID);
+  store.rolesByUser.set(USER_ID, "user");
+
+  const subscriptions = new Map<string, StripeSubscriptionLike>();
+  const retrievedIds: string[] = [];
+  const emails: SentEmail[] = [];
+  const logs: string[] = [];
+  let retrieveError: Error | null = null;
+  let emailError: Error | null = null;
+
+  const deps: HandlerDeps = {
+    store,
+    // deno-lint-ignore require-await
+    retrieveSubscription: async (id: string) => {
+      retrievedIds.push(id);
+      if (retrieveError) throw retrieveError;
+      const sub = subscriptions.get(id);
+      if (!sub) throw new Error(`Missing test subscription ${id}`);
+      return sub;
+    },
+    // deno-lint-ignore require-await
+    sendEmail: async (type, userId, data) => {
+      if (emailError) throw emailError;
+      emails.push({ type, userId, data });
+    },
+    log: (step) => logs.push(step),
+  };
+
+  return {
+    store,
+    subscriptions,
+    retrievedIds,
+    emails,
+    logs,
+    deps,
+    setRetrieveError: (err: Error) => {
+      retrieveError = err;
+    },
+    setEmailError: (err: Error) => {
+      emailError = err;
+    },
+  };
+}
+
+function makeEvent(
+  type: string,
+  object: Record<string, unknown>,
+  previousAttributes?: Record<string, unknown>,
+): StripeEventLike {
+  return {
+    id: `evt_${type}`,
+    type,
+    data: { object, previous_attributes: previousAttributes },
+  };
+}
+
+Deno.test("1. checkout.session.completed with live metadata shape writes row without coupon_id, skips referral lookup, sends welcome email", async () => {
+  const env = makeEnv();
+  env.subscriptions.set("sub_live_1", makeSub());
+
+  const event = makeEvent("checkout.session.completed", {
+    id: "cs_1",
+    mode: "subscription",
+    subscription: "sub_live_1",
+    client_reference_id: null,
+    metadata: {
+      user_id: USER_ID,
+      plan_id: PRO_PLAN_ID,
+      plan_slug: "pro",
+      plan_name: "Pro",
+      price_type: "monthly",
+      coupon_id: "",
+      referral_code: "",
+    },
+  });
+
+  const res = await handleStripeEvent(env.deps, event);
+  assertEquals(res, { outcome: "processed", userId: USER_ID });
+  const write = env.store.writesByUser.get(USER_ID)!;
+  assertEquals("coupon_id" in write, false);
+  assertEquals(env.store.calls.includes("findReferrerId"), false);
+  assertEquals(env.emails, [{ type: "subscription_created", userId: USER_ID, data: { plan_name: "Pro" } }]);
+});
+
+Deno.test("2. customer.subscription.created first, then checkout.session.completed: row converged, welcome email and referral run once", async () => {
+  const env = makeEnv();
+  env.store.referrersByCode.set("FRIEND10", REFERRER_ID);
+  env.subscriptions.set("sub_live_1", makeSub());
+
+  const subCreated = makeEvent("customer.subscription.created", { id: "sub_live_1" });
+  const r1 = await handleStripeEvent(env.deps, subCreated);
+  assertEquals(r1, { outcome: "processed", userId: USER_ID });
+  assertEquals(env.emails.length, 0);
+  assertEquals(env.store.referrals.length, 0);
+
+  const checkoutDone = makeEvent("checkout.session.completed", {
+    id: "cs_1",
+    mode: "subscription",
+    subscription: "sub_live_1",
+    metadata: {
+      user_id: USER_ID,
+      plan_id: PRO_PLAN_ID,
+      plan_name: "Pro",
+      referral_code: "FRIEND10",
+    },
+  });
+  const r2 = await handleStripeEvent(env.deps, checkoutDone);
+  assertEquals(r2, { outcome: "processed", userId: USER_ID });
+  assertEquals(env.emails.length, 1);
+  assertEquals(env.store.referrals.length, 1);
+});
+
+Deno.test("3. checkout with mode: payment is ignored without retrieving subscription", async () => {
+  const env = makeEnv();
+  const res = await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.completed", { id: "cs_pay", mode: "payment" }),
+  );
+  assertEquals(res.outcome, "ignored");
+  assertEquals(env.retrievedIds.length, 0);
+});
+
+Deno.test("4. checkout without user_id or with non-UUID plan_id returns ignored: missing_metadata", async () => {
+  const env = makeEnv();
+  const r1 = await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.completed", {
+      mode: "subscription",
+      subscription: "sub_1",
+      metadata: { plan_id: PRO_PLAN_ID },
+    }),
+  );
+  assertEquals(r1, { outcome: "ignored", reason: "missing_metadata" });
+
+  const r2 = await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.completed", {
+      mode: "subscription",
+      subscription: "sub_1",
+      metadata: { user_id: USER_ID, plan_id: "not-a-uuid" },
+    }),
+  );
+  assertEquals(r2, { outcome: "ignored", reason: "missing_metadata" });
+});
+
+Deno.test("5. checkout with non-existent coupon_id UUID writes without coupon_id", async () => {
+  const env = makeEnv();
+  env.subscriptions.set("sub_live_1", makeSub());
+
+  await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.completed", {
+      mode: "subscription",
+      subscription: "sub_live_1",
+      metadata: { user_id: USER_ID, plan_id: PRO_PLAN_ID, coupon_id: COUPON_ID },
+    }),
+  );
+  assertEquals("coupon_id" in env.store.writesByUser.get(USER_ID)!, false);
+});
+
+Deno.test("6. checkout referral records valid referrer and skips self-referral", async () => {
+  const env = makeEnv();
+  env.store.referrersByCode.set("SELF", USER_ID);
+  env.store.referrersByCode.set("OTHER", REFERRER_ID);
+  env.subscriptions.set("sub_live_1", makeSub());
+
+  await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.completed", {
+      mode: "subscription",
+      subscription: "sub_live_1",
+      metadata: { user_id: USER_ID, plan_id: PRO_PLAN_ID, referral_code: "SELF" },
+    }),
+  );
+  assertEquals(env.store.referrals.length, 0);
+
+  await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.completed", {
+      mode: "subscription",
+      subscription: "sub_live_1",
+      metadata: { user_id: USER_ID, plan_id: PRO_PLAN_ID, referral_code: "OTHER" },
+    }),
+  );
+  assertEquals(env.store.referrals, [
+    { referrerId: REFERRER_ID, referredUserId: USER_ID, referralCode: "OTHER" },
+  ]);
+});
+
+Deno.test("7. failing recordReferral or sendEmail does not fail the event", async () => {
+  const env = makeEnv();
+  env.store.referrersByCode.set("OTHER", REFERRER_ID);
+  env.store.failOn("recordReferral", new Error("23505 duplicate referral"));
+  env.setEmailError(new Error("Resend 502"));
+  env.subscriptions.set("sub_live_1", makeSub());
+
+  const res = await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.completed", {
+      mode: "subscription",
+      subscription: "sub_live_1",
+      metadata: { user_id: USER_ID, plan_id: PRO_PLAN_ID, referral_code: "OTHER" },
+    }),
+  );
+  assertEquals(res, { outcome: "processed", userId: USER_ID });
+});
+
+Deno.test("8. out-of-order deleted before checkout: both ignored, nothing written, no welcome email", async () => {
+  const env = makeEnv();
+  env.subscriptions.set("sub_live_1", makeSub({ status: "canceled" }));
+
+  const r1 = await handleStripeEvent(
+    env.deps,
+    makeEvent("customer.subscription.deleted", { id: "sub_live_1" }),
+  );
+  assertEquals(r1, { outcome: "ignored", reason: "not_current_subscription" });
+
+  const r2 = await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.completed", {
+      mode: "subscription",
+      subscription: "sub_live_1",
+      metadata: { user_id: USER_ID, plan_id: PRO_PLAN_ID },
+    }),
+  );
+  assertEquals(r2.outcome, "ignored");
+  assertEquals(env.store.writesByUser.size, 0);
+  assertEquals(env.emails.length, 0);
+});
+
+Deno.test("9. customer.subscription.updated sends cancellation email only when cancel_at_period_end transitions false -> true", async () => {
+  const env = makeEnv();
+  env.subscriptions.set("sub_live_1", makeSub({ cancel_at_period_end: true }));
+
+  await handleStripeEvent(
+    env.deps,
+    makeEvent("customer.subscription.updated", { id: "sub_live_1" }, { cancel_at_period_end: false }),
+  );
+  assertEquals(env.emails.length, 1);
+  assertEquals(env.emails[0].type, "subscription_cancelled");
+  assertEquals(typeof env.emails[0].data.end_date, "string");
+
+  await handleStripeEvent(
+    env.deps,
+    makeEvent("customer.subscription.updated", { id: "sub_live_1" }, {}),
+  );
+  assertEquals(env.emails.length, 1);
+});
+
+Deno.test("10. invoice.paid advances period on renewal and returns past_due to active", async () => {
+  const env = makeEnv();
+  env.store.rolesByUser.set(USER_ID, "subscriber");
+  env.store.subscriptionsByUser.set(USER_ID, {
+    user_id: USER_ID,
+    plan_id: PRO_PLAN_ID,
+    status: "past_due",
+    stripe_subscription_id: "sub_live_1",
+    cancel_at_period_end: false,
+  });
+  const renewedEnd = 1801443338;
+  env.subscriptions.set(
+    "sub_live_1",
+    makeSub({
+      status: "active",
+      items: {
+        data: [
+          {
+            price: { id: "price_pro_monthly" },
+            current_period_start: 1798764938,
+            current_period_end: renewedEnd,
+          },
+        ],
+      },
+    }),
+  );
+
+  const res = await handleStripeEvent(
+    env.deps,
+    makeEvent("invoice.paid", {
+      id: "in_1",
+      parent: { subscription_details: { subscription: "sub_live_1" } },
+    }),
+  );
+  assertEquals(res, { outcome: "processed", userId: USER_ID });
+  assertEquals(env.store.writesByUser.get(USER_ID)?.status, "active");
+  assertEquals(
+    env.store.writesByUser.get(USER_ID)?.current_period_end,
+    new Date(renewedEnd * 1000).toISOString(),
+  );
+});
+
+Deno.test("11. invoice.paid without subscription is ignored as not_a_subscription_invoice", async () => {
+  const env = makeEnv();
+  const res = await handleStripeEvent(env.deps, makeEvent("invoice.paid", { id: "in_credits" }));
+  assertEquals(res, { outcome: "ignored", reason: "not_a_subscription_invoice" });
+  assertEquals(env.retrievedIds.length, 0);
+});
+
+Deno.test("12. invoice.payment_failed sets past_due, sends payment_failed email, keeps subscriber role", async () => {
+  const env = makeEnv();
+  env.store.rolesByUser.set(USER_ID, "subscriber");
+  env.store.subscriptionsByUser.set(USER_ID, {
+    user_id: USER_ID,
+    plan_id: PRO_PLAN_ID,
+    status: "active",
+    stripe_subscription_id: "sub_live_1",
+    cancel_at_period_end: false,
+  });
+  env.subscriptions.set("sub_live_1", makeSub({ status: "past_due" }));
+
+  const res = await handleStripeEvent(
+    env.deps,
+    makeEvent("invoice.payment_failed", { id: "in_fail", subscription: "sub_live_1" }),
+  );
+  assertEquals(res, { outcome: "processed", userId: USER_ID });
+  assertEquals(env.store.writesByUser.get(USER_ID)?.status, "past_due");
+  assertEquals(env.store.rolesByUser.get(USER_ID), "subscriber");
+  assertEquals(env.emails, [{ type: "payment_failed", userId: USER_ID, data: {} }]);
+});
+
+Deno.test("13. invoice.payment_succeeded is ignored as handled_by_invoice_paid without retrieving", async () => {
+  const env = makeEnv();
+  const res = await handleStripeEvent(
+    env.deps,
+    makeEvent("invoice.payment_succeeded", { id: "in_1", subscription: "sub_live_1" }),
+  );
+  assertEquals(res, { outcome: "ignored", reason: "handled_by_invoice_paid" });
+  assertEquals(env.retrievedIds.length, 0);
+});
+
+Deno.test("14. unknown event type is ignored as unhandled_type", async () => {
+  const env = makeEnv();
+  const res = await handleStripeEvent(env.deps, makeEvent("payment_intent.succeeded", { id: "pi_1" }));
+  assertEquals(res, { outcome: "ignored", reason: "unhandled_type" });
+});
+
+Deno.test("15. retrieveSubscription throw propagates", async () => {
+  const env = makeEnv();
+  env.setRetrieveError(new Error("Stripe 503"));
+  await assertRejects(
+    () => handleStripeEvent(env.deps, makeEvent("invoice.paid", { subscription: "sub_live_1" })),
+    Error,
+    "Stripe 503",
+  );
+});
+
+Deno.test("16. uses live subscription from retrieveSubscription, not event snapshot", async () => {
+  const env = makeEnv();
+  env.store.rolesByUser.set(USER_ID, "subscriber");
+  env.store.subscriptionsByUser.set(USER_ID, {
+    user_id: USER_ID,
+    plan_id: PRO_PLAN_ID,
+    status: "active",
+    stripe_subscription_id: "sub_live_1",
+    cancel_at_period_end: false,
+  });
+  // Live Stripe returns canceled even though event snapshot says active
+  env.subscriptions.set("sub_live_1", makeSub({ status: "canceled" }));
+
+  const res = await handleStripeEvent(
+    env.deps,
+    makeEvent("customer.subscription.updated", { id: "sub_live_1", status: "active" }),
+  );
+  assertEquals(res, { outcome: "processed", userId: USER_ID });
+  assertEquals(env.store.writesByUser.get(USER_ID)?.status, "cancelled");
+});

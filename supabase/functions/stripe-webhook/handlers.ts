@@ -1,0 +1,190 @@
+import {
+  asUuid,
+  emptyToNull,
+  extractStripeId,
+  invoiceSubscriptionId,
+  type StripeSubscriptionLike,
+} from "./metadata.ts";
+import { resolveSubscriptionPeriod } from "./subscriptionStatus.ts";
+import type { SubscriptionStore } from "./subscriptionStore.ts";
+import { syncSubscriptionFromStripe } from "./subscriptionSync.ts";
+
+export interface HandlerDeps {
+  store: SubscriptionStore;
+  retrieveSubscription: (id: string) => Promise<StripeSubscriptionLike>;
+  sendEmail: (type: string, userId: string, data: Record<string, unknown>) => Promise<void>;
+  log: (step: string, details?: unknown) => void;
+}
+
+export type HandleResult =
+  | { outcome: "processed"; userId?: string }
+  | { outcome: "ignored"; reason: string; userId?: string };
+
+export interface StripeEventLike {
+  id: string;
+  type: string;
+  data: {
+    object: unknown;
+    previous_attributes?: unknown;
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" ? (value as Record<string, unknown>) : null;
+}
+
+async function runBestEffort(
+  log: HandlerDeps["log"],
+  label: string,
+  action: () => Promise<void>,
+): Promise<void> {
+  try {
+    await action();
+  } catch (err) {
+    log(`Best-effort ${label} failed`, {
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+async function resolveValidCoupon(
+  store: SubscriptionStore,
+  rawCouponId: unknown,
+): Promise<string | null> {
+  const couponId = asUuid(rawCouponId);
+  if (!couponId) return null;
+  return (await store.couponExists(couponId)) ? couponId : null;
+}
+
+async function applyReferralBestEffort(
+  deps: HandlerDeps,
+  userId: string,
+  referralCode: string | null,
+): Promise<void> {
+  if (!referralCode) return;
+  await runBestEffort(deps.log, "referral", async () => {
+    const referrerId = await deps.store.findReferrerId(referralCode);
+    if (referrerId && referrerId !== userId) {
+      await deps.store.recordReferral({ referrerId, referredUserId: userId, referralCode });
+    }
+  });
+}
+
+async function handleCheckoutCompleted(
+  deps: HandlerDeps,
+  sessionObj: unknown,
+): Promise<HandleResult> {
+  const session = asRecord(sessionObj);
+  const subscriptionId = session ? extractStripeId(session.subscription) : null;
+  if (!session || session.mode !== "subscription" || !subscriptionId) {
+    return { outcome: "ignored", reason: "not_a_subscription_checkout" };
+  }
+
+  const metadata = asRecord(session.metadata);
+  const userId = asUuid(metadata?.user_id);
+  const planId = asUuid(metadata?.plan_id);
+  if (!userId || !planId) {
+    return { outcome: "ignored", reason: "missing_metadata" };
+  }
+
+  const couponId = await resolveValidCoupon(deps.store, metadata?.coupon_id);
+  const subscription = await deps.retrieveSubscription(subscriptionId);
+  const syncResult = await syncSubscriptionFromStripe(
+    deps.store,
+    subscription,
+    { userId, planId, couponId },
+    deps.log,
+  );
+  if (syncResult.outcome === "ignored") {
+    return { outcome: "ignored", reason: syncResult.reason, userId };
+  }
+
+  await applyReferralBestEffort(deps, syncResult.userId, emptyToNull(metadata?.referral_code));
+  const planName = emptyToNull(metadata?.plan_name) ?? "";
+  await runBestEffort(deps.log, "subscription_created email", () =>
+    deps.sendEmail("subscription_created", syncResult.userId, { plan_name: planName }),
+  );
+  return { outcome: "processed", userId: syncResult.userId };
+}
+
+async function handleSubscriptionLifecycle(
+  deps: HandlerDeps,
+  event: StripeEventLike,
+): Promise<HandleResult> {
+  const subObj = asRecord(event.data.object);
+  const subscriptionId = subObj ? extractStripeId(subObj.id) : null;
+  if (!subscriptionId) {
+    return { outcome: "ignored", reason: "missing_subscription_id" };
+  }
+
+  const subscription = await deps.retrieveSubscription(subscriptionId);
+  const syncResult = await syncSubscriptionFromStripe(deps.store, subscription, {}, deps.log);
+  if (syncResult.outcome === "ignored") {
+    return { outcome: "ignored", reason: syncResult.reason };
+  }
+
+  const prev = asRecord(event.data.previous_attributes);
+  if (
+    event.type === "customer.subscription.updated" &&
+    prev?.cancel_at_period_end === false &&
+    subscription.cancel_at_period_end === true
+  ) {
+    const endIso = resolveSubscriptionPeriod(subscription).end;
+    if (endIso) {
+      const endDate = new Date(endIso).toLocaleDateString("en-US", {
+        year: "numeric",
+        month: "long",
+        day: "numeric",
+      });
+      await runBestEffort(deps.log, "subscription_cancelled email", () =>
+        deps.sendEmail("subscription_cancelled", syncResult.userId, { end_date: endDate }),
+      );
+    }
+  }
+
+  return { outcome: "processed", userId: syncResult.userId };
+}
+
+async function handleInvoiceEvent(
+  deps: HandlerDeps,
+  event: StripeEventLike,
+): Promise<HandleResult> {
+  const subscriptionId = invoiceSubscriptionId(event.data.object);
+  if (!subscriptionId) {
+    return { outcome: "ignored", reason: "not_a_subscription_invoice" };
+  }
+
+  const subscription = await deps.retrieveSubscription(subscriptionId);
+  const syncResult = await syncSubscriptionFromStripe(deps.store, subscription, {}, deps.log);
+  if (syncResult.outcome === "ignored") {
+    return { outcome: "ignored", reason: syncResult.reason };
+  }
+
+  if (event.type === "invoice.payment_failed") {
+    await runBestEffort(deps.log, "payment_failed email", () =>
+      deps.sendEmail("payment_failed", syncResult.userId, {}),
+    );
+  }
+  return { outcome: "processed", userId: syncResult.userId };
+}
+
+export async function handleStripeEvent(
+  deps: HandlerDeps,
+  event: StripeEventLike,
+): Promise<HandleResult> {
+  switch (event.type) {
+    case "checkout.session.completed":
+      return await handleCheckoutCompleted(deps, event.data.object);
+    case "customer.subscription.created":
+    case "customer.subscription.updated":
+    case "customer.subscription.deleted":
+      return await handleSubscriptionLifecycle(deps, event);
+    case "invoice.paid":
+    case "invoice.payment_failed":
+      return await handleInvoiceEvent(deps, event);
+    case "invoice.payment_succeeded":
+      return { outcome: "ignored", reason: "handled_by_invoice_paid" };
+    default:
+      return { outcome: "ignored", reason: "unhandled_type" };
+  }
+}

@@ -8636,6 +8636,8 @@ export type Database = {
       }
       stripe_webhook_events: {
         Row: {
+          attempts: number
+          claimed_at: string | null
           error: string | null
           event_id: string
           event_type: string
@@ -8644,6 +8646,8 @@ export type Database = {
           status: string
         }
         Insert: {
+          attempts?: number
+          claimed_at?: string | null
           error?: string | null
           event_id: string
           event_type: string
@@ -8652,6 +8656,8 @@ export type Database = {
           status?: string
         }
         Update: {
+          attempts?: number
+          claimed_at?: string | null
           error?: string | null
           event_id?: string
           event_type?: string
@@ -8660,6 +8666,38 @@ export type Database = {
           status?: string
         }
         Relationships: []
+      }
+      subscription_plan_prices: {
+        Row: {
+          billing_interval: string
+          created_at: string
+          is_promo: boolean
+          plan_id: string
+          stripe_price_id: string
+        }
+        Insert: {
+          billing_interval: string
+          created_at?: string
+          is_promo?: boolean
+          plan_id: string
+          stripe_price_id: string
+        }
+        Update: {
+          billing_interval?: string
+          created_at?: string
+          is_promo?: boolean
+          plan_id?: string
+          stripe_price_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "subscription_plan_prices_plan_id_fkey"
+            columns: ["plan_id"]
+            isOneToOne: false
+            referencedRelation: "subscription_plans"
+            referencedColumns: ["id"]
+          },
+        ]
       }
       subscription_plans: {
         Row: {
@@ -11947,6 +11985,17 @@ export type Database = {
       get_ai_oauth_credentials: {
         Args: { p_oauth_provider: string }
         Returns: Json
+      }
+      claim_stripe_webhook_event: {
+        Args: {
+          p_event_id: string
+          p_event_type: string
+          p_stale_seconds?: number
+        }
+        Returns: {
+          claim_outcome: string
+          claim_attempts: number
+        }[]
       }
       claim_ai_oauth_refresh: {
         Args: { p_oauth_provider: string; p_lease_seconds: number; p_lease_token?: string }
