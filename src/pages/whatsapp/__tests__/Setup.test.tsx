@@ -1,4 +1,4 @@
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useNavigate } from "react-router-dom";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -36,19 +36,36 @@ vi.mock("@/hooks/useMessaging", () => ({
 }));
 
 vi.mock("@/components/messaging/WebhookManager", () => ({ WebhookManager: () => <div>Webhooks</div> }));
-vi.mock("@/components/messaging/WhatsAppSetup", () => ({
-  WhatsAppSetup: ({
-    connectedAccounts,
-    focusedAccountId,
-  }: {
-    connectedAccounts: Array<{ id: string }>;
-    focusedAccountId?: string | null;
-  }) => (
-    <div data-testid="wa-setup">
-      {`${focusedAccountId ?? "all"}:${connectedAccounts.map((a) => a.id).join(",")}`}
-    </div>
-  ),
-}));
+vi.mock("@/components/messaging/WhatsAppSetup", async () => {
+  const React = await import("react");
+  return {
+    WhatsAppSetup: ({
+      connectedAccounts,
+      focusedAccountId,
+      onSwitchDisconnected,
+    }: {
+      connectedAccounts: Array<{ id: string }>;
+      focusedAccountId?: string | null;
+      onSwitchDisconnected?: () => void;
+    }) => {
+      const [dialogOpen, setDialogOpen] = React.useState(false);
+      return (
+        <div data-testid="wa-setup">
+          <span>{`${focusedAccountId ?? "all"}:${connectedAccounts.map((a) => a.id).join(",")}`}</span>
+          <button type="button" onClick={() => setDialogOpen(true)}>
+            Open confirmation
+          </button>
+          {dialogOpen && <span>Confirmation open</span>}
+          {onSwitchDisconnected && (
+            <button type="button" onClick={onSwitchDisconnected}>
+              Finish switch disconnect
+            </button>
+          )}
+        </div>
+      );
+    },
+  };
+});
 vi.mock("@/components/dashboard/UndeliveredStoreOrdersBanner", () => ({ UndeliveredStoreOrdersBanner: () => null }));
 vi.mock("@/components/whatsapp/WhatsAppPageHeader", () => ({
   WhatsAppPageHeader: ({ title }: { title: string }) => <h1>{title}</h1>,
@@ -91,6 +108,11 @@ describe("WhatsApp Setup ?account= targeting", () => {
 
     await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
     expect(await screen.findByTestId("wa-diagnostics")).toHaveTextContent("acc-wa-1");
+
+    // Switching mode clears ?account= on disconnect so the number stays accessible in reconnect list
+    await userEvent.click(screen.getByRole("tab", { name: "Connect" }));
+    await userEvent.click(screen.getByRole("button", { name: "Finish switch disconnect" }));
+    expect(screen.getByTestId("wa-setup")).toHaveTextContent("all:acc-wa-1,acc-wa-2");
   });
 
   it.each(["acc-disconnected", "", "   "])(
@@ -155,5 +177,31 @@ describe("WhatsApp Setup ?account= targeting", () => {
 
     await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
     expect(await screen.findByTestId("wa-diagnostics")).toHaveTextContent("acc-wa-1");
+  });
+
+  it("remounts WhatsAppSetup when ?account= changes between numbers so stale dialog state resets", async () => {
+    function AccountSwitcher() {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate("/messaging/whatsapp/setup?account=acc-wa-2")}>
+          Switch to second number
+        </button>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={["/messaging/whatsapp/setup?account=acc-wa-1"]}>
+        <AccountSwitcher />
+        <Setup />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId("wa-setup")).toHaveTextContent("acc-wa-1:acc-wa-1");
+    await userEvent.click(screen.getByRole("button", { name: "Open confirmation" }));
+    expect(screen.getByText("Confirmation open")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Switch to second number" }));
+    expect(screen.getByTestId("wa-setup")).toHaveTextContent("acc-wa-2:acc-wa-2");
+    expect(screen.queryByText("Confirmation open")).not.toBeInTheDocument();
   });
 });

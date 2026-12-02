@@ -21,7 +21,7 @@ export interface ShellChromeRegistration {
 export interface ShellNavigationGuard {
   ownerPathname: string;
   isDirty: boolean;
-  requestDiscard: (proceed: () => void) => void;
+  requestDiscard: (proceed: () => void, destination?: string) => boolean | void;
 }
 
 export interface ShellChromeContextValue {
@@ -77,7 +77,7 @@ export function useShellLayoutOptions({
  */
 export function useRegisterShellNavigationGuard(
   isDirty: boolean,
-  requestDiscard: (proceed: () => void) => void,
+  requestDiscard: (proceed: () => void, destination?: string) => boolean | void,
 ) {
   const { pathname } = useLocation();
   const ctx = useContext(ShellChromeStateContext);
@@ -114,21 +114,20 @@ export function useShellNavigationGuard() {
   const navigationGuard = useContext(ShellChromeStateContext)?.navigationGuard ?? null;
 
   const interceptNavigation = useCallback(
-    (proceed: () => void): boolean => {
+    (proceed: () => void, destination?: string): boolean => {
       if (!navigationGuard || navigationGuard.ownerPathname !== pathname || !navigationGuard.isDirty) {
         return false;
       }
-      navigationGuard.requestDiscard(proceed);
-      return true;
+      return navigationGuard.requestDiscard(proceed, destination) !== false;
     },
     [navigationGuard, pathname],
   );
 
   const guardLinkClick = useCallback(
-    (event: MouseEvent, proceed: () => void, beforeNavigate?: () => void) => {
+    (event: MouseEvent, proceed: () => void, beforeNavigate?: () => void, destination?: string) => {
       if (isModifiedClick(event)) return;
       beforeNavigate?.();
-      if (interceptNavigation(proceed)) {
+      if (interceptNavigation(proceed, destination)) {
         event.preventDefault();
       }
     },

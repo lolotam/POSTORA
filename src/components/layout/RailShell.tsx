@@ -335,7 +335,7 @@ export function RailShell({
       window.open(entry.path, "_blank", "noopener,noreferrer");
       return;
     }
-    if (!interceptNavigation(() => navigate(entry.path))) {
+    if (!interceptNavigation(() => navigate(entry.path), entry.path)) {
       navigate(entry.path);
     }
   };
@@ -389,7 +389,7 @@ export function RailShell({
       <Link
         key={entry.path}
         to={entry.path}
-        onClick={(event) => guardLinkClick(event, () => navigate(entry.path), onNavigate)}
+        onClick={(event) => guardLinkClick(event, () => navigate(entry.path), onNavigate, entry.path)}
         aria-current={active ? "page" : undefined}
         className={cn(entryItemClass(active), hidden && "border border-dashed border-amber-500/50")}
       >
@@ -417,7 +417,14 @@ export function RailShell({
             {t("platforms.accountLoadError", "Could not load connected platforms.")}
           </span>
         </div>
-        <Button type="button" variant="outline" size="sm" onClick={onRetryAccounts} className="min-h-[36px] text-xs shrink-0">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={onRetryAccounts}
+          aria-label={t("platforms.retryAccounts", "Retry loading platforms")}
+          className="min-h-[36px] text-xs shrink-0"
+        >
           {t("platforms.retry", "Retry")}
         </Button>
       </div>
@@ -466,7 +473,7 @@ export function RailShell({
         >
           <Link
             to="/"
-            onClick={(event) => guardLinkClick(event, () => navigate("/"))}
+            onClick={(event) => guardLinkClick(event, () => navigate("/"), undefined, "/")}
             className="flex items-center justify-center h-14 w-full shrink-0"
           >
             <Logo size="sm" showText={false} />
@@ -702,7 +709,7 @@ export function RailShell({
                 </Button>
                 <Link
                   to="/"
-                  onClick={(event) => guardLinkClick(event, () => navigate("/"))}
+                  onClick={(event) => guardLinkClick(event, () => navigate("/"), undefined, "/")}
                   className="flex items-center shrink-0"
                 >
                   <Logo size="sm" showText={false} />

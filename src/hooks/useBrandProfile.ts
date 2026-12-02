@@ -171,8 +171,9 @@ export function useEnsureBrandProfileId(
 ): { resolveProfileId: () => Promise<string | null>; isResolving: boolean } {
   const { user } = useAuth();
   const ensureDefaultProfile = useEnsureDefaultProfile();
-  const inFlightRef = useRef<Promise<string | null> | null>(null);
   const flightKey = user?.id ?? "__anonymous__";
+  const activeFlightKeyRef = useRef(flightKey);
+  activeFlightKeyRef.current = flightKey;
   const [isResolving, setIsResolving] = useState(() => inFlightDefaultProfiles.has(flightKey));
 
   useEffect(() => {
@@ -182,9 +183,14 @@ export function useEnsureBrandProfileId(
       listeners = new Set();
       flightListeners.set(flightKey, listeners);
     }
-    listeners.add(setIsResolving);
+    const handleFlightState = (resolving: boolean) => {
+      if (activeFlightKeyRef.current === flightKey) {
+        setIsResolving(resolving);
+      }
+    };
+    listeners.add(handleFlightState);
     return () => {
-      listeners?.delete(setIsResolving);
+      listeners?.delete(handleFlightState);
       if (listeners && listeners.size === 0) {
         flightListeners.delete(flightKey);
       }
@@ -194,23 +200,16 @@ export function useEnsureBrandProfileId(
   const resolveProfileId = useCallback(async () => {
     if (!isResolved) return null;
     if (activeProfileId) return activeProfileId;
-    if (inFlightRef.current) return inFlightRef.current;
 
-    const sharedExisting = inFlightDefaultProfiles.get(flightKey);
+    const flightKeyAtCall = activeFlightKeyRef.current;
+    const sharedExisting = inFlightDefaultProfiles.get(flightKeyAtCall);
     if (sharedExisting) {
-      setIsResolving(true);
-      inFlightRef.current = sharedExisting;
-      return sharedExisting.finally(() => {
-        if (inFlightRef.current === sharedExisting) {
-          inFlightRef.current = null;
-        }
-        setIsResolving(inFlightDefaultProfiles.has(flightKey));
-      });
+      const profileId = await sharedExisting;
+      return activeFlightKeyRef.current === flightKeyAtCall ? profileId : null;
     }
 
     const task = (async () => {
-      setIsResolving(true);
-      notifyFlightListeners(flightKey, true);
+      notifyFlightListeners(flightKeyAtCall, true);
       try {
         const createdId = await ensureDefaultProfile.mutateAsync();
         return typeof createdId === "string" ? createdId : null;
@@ -218,17 +217,15 @@ export function useEnsureBrandProfileId(
         onError?.(error);
         return null;
       } finally {
-        inFlightRef.current = null;
-        inFlightDefaultProfiles.delete(flightKey);
-        setIsResolving(false);
-        notifyFlightListeners(flightKey, false);
+        inFlightDefaultProfiles.delete(flightKeyAtCall);
+        notifyFlightListeners(flightKeyAtCall, false);
       }
     })();
 
-    inFlightRef.current = task;
-    inFlightDefaultProfiles.set(flightKey, task);
-    return task;
-  }, [activeProfileId, isResolved, ensureDefaultProfile, onError, flightKey]);
+    inFlightDefaultProfiles.set(flightKeyAtCall, task);
+    const createdId = await task;
+    return activeFlightKeyRef.current === flightKeyAtCall ? createdId : null;
+  }, [activeProfileId, isResolved, ensureDefaultProfile, onError]);
 
   return { resolveProfileId, isResolving };
 }

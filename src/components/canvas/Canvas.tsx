@@ -89,7 +89,20 @@ function CanvasInner() {
     confirmDiscard,
     cancel: cancelDiscard,
   } = useUnsavedChangesGuard(hasUnsavedChanges);
-  useRegisterShellNavigationGuard(hasUnsavedChanges, guardNavigation);
+  const handleShellNavigationGuard = useCallback(
+    (proceed: () => void, destination?: string) => {
+      if (destination) {
+        const destPath = new URL(destination, "http://local").pathname.replace(/\/+$/, "").toLowerCase();
+        if (destPath === "/canvas") {
+          return false;
+        }
+      }
+      guardNavigation(proceed);
+      return true;
+    },
+    [guardNavigation],
+  );
+  useRegisterShellNavigationGuard(hasUnsavedChanges, handleShellNavigationGuard);
   
   const {
     isSaving,

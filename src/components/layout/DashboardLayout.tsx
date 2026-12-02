@@ -179,7 +179,7 @@ function DashboardLayoutInner({
                   onClick={
                     !isAdmin && isFree
                       ? () => {
-                          if (!interceptNavigation(() => navigate("/pricing"))) {
+                          if (!interceptNavigation(() => navigate("/pricing"), "/pricing")) {
                             navigate("/pricing");
                           }
                         }
@@ -200,7 +200,7 @@ function DashboardLayoutInner({
                 <DropdownMenuItem key={item.path} asChild>
                   <Link
                     to={item.path}
-                    onClick={(event) => guardLinkClick(event, () => navigate(item.path))}
+                    onClick={(event) => guardLinkClick(event, () => navigate(item.path), undefined, item.path)}
                     className="flex items-center gap-2 cursor-pointer"
                   >
                     <item.icon className="h-4 w-4" />
@@ -216,7 +216,7 @@ function DashboardLayoutInner({
               <DropdownMenuItem asChild>
                 <Link
                   to="/admin"
-                  onClick={(event) => guardLinkClick(event, () => navigate("/admin"))}
+                  onClick={(event) => guardLinkClick(event, () => navigate("/admin"), undefined, "/admin")}
                   className="flex items-center gap-2 cursor-pointer"
                 >
                   <Shield className="h-4 w-4" />

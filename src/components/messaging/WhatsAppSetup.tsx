@@ -84,10 +84,15 @@ interface WhatsAppSetupProps {
   connectedAccounts: MessagingAccount[];
   /** When set (e.g. via `?account=<id>`), limit setup display to that account. */
   focusedAccountId?: string | null;
+  onSwitchDisconnected?: () => void;
   onConnectClick?: () => void;
 }
 
-export function WhatsAppSetup({ connectedAccounts, focusedAccountId }: WhatsAppSetupProps) {
+export function WhatsAppSetup({
+  connectedAccounts,
+  focusedAccountId,
+  onSwitchDisconnected,
+}: WhatsAppSetupProps) {
   const { t } = useTranslation("whatsapp");
   const whatsappAccounts = connectedAccounts.filter(
     (a) => a.platform === "whatsapp" && (!focusedAccountId || a.id === focusedAccountId),
@@ -248,7 +253,11 @@ export function WhatsAppSetup({ connectedAccounts, focusedAccountId }: WhatsAppS
 
   const handleConfirmSwitch = () => {
     if (!switchTarget) return;
-    disconnect.mutate(switchTarget.id);
+    disconnect.mutate(switchTarget.id, {
+      onSuccess: () => {
+        onSwitchDisconnected?.();
+      },
+    });
     setSwitchTarget(null);
   };
 

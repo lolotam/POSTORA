@@ -187,7 +187,15 @@ function renderShell(initialEntries = ["/dashboard"]) {
             <Route path="/platforms/:platform" element={<div>Platform view</div>} />
             <Route path="/platforms/other" element={<div>Other channels view</div>} />
             <Route path="/analytics/threads" element={<div>Threads analytics view</div>} />
-            <Route path="/analytics/instagram" element={<div role="alert">Failed to load connected accounts. Please try again.</div>} />
+            <Route
+              path="/analytics/instagram"
+              element={
+                <div role="alert">
+                  <p>Failed to load connected accounts. Please try again.</p>
+                  <button type="button">Retry</button>
+                </div>
+              }
+            />
             <Route path="/guarded" element={<GuardedTestRoute />} />
             <Route path="/canvas" element={<CanvasPage />} />
             <Route path="/lazy-page" element={<LazyTestPage />} />
@@ -406,12 +414,14 @@ describe("RailShell", () => {
     }
   });
 
-  it("shows an accessible rail retry status without conflicting with the active page alert", async () => {
+  it("shows an accessible rail retry status without conflicting with the active page alert or Retry button", async () => {
     viewerState.accountsError = true;
     renderShell(["/analytics/instagram"]);
     const alerts = screen.getAllByRole("alert");
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toHaveTextContent("Failed to load connected accounts. Please try again.");
+    // Exact "Retry" must resolve strictly to the page's Retry button (not the shell's retry control)
+    expect(screen.getAllByRole("button", { name: "Retry" })).toHaveLength(1);
     expect(screen.getByRole("status")).toHaveTextContent("Could not load connected platforms.");
     await userEvent.click(screen.getByRole("button", { name: "Retry loading accounts" }));
     expect(viewerState.refetchAccounts).toHaveBeenCalledTimes(1);

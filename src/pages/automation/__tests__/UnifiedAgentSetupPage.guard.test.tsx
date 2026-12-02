@@ -148,4 +148,46 @@ describe("UnifiedAgentSetupPage unsaved guard", () => {
     fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
     expect(screen.getByTestId("platform-param")).toHaveTextContent("facebook");
   });
+
+  it("skips prompt and keeps discard guard armed across same-editor shell navigations", async () => {
+    function SameEditorNavProbe() {
+      const navigate = useNavigate();
+      const { interceptNavigation } = useShellNavigationGuard();
+      const jumpTo = (dest: string) => {
+        if (!interceptNavigation(() => navigate(dest), dest)) {
+          navigate(dest);
+        }
+      };
+      return (
+        <div>
+          <button type="button" onClick={() => jumpTo("/automation/agents?platform=whatsapp&tab=knowledge")}>
+            Same editor jump
+          </button>
+          <button type="button" onClick={() => jumpTo("/automation/agents?platform=facebook")}>
+            Different editor jump
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={["/automation/agents"]}>
+        <ShellChromeProvider>
+          <SameEditorNavProbe />
+          <UnifiedAgentSetupPage />
+          <SearchProbe />
+        </ShellChromeProvider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /make dirty/i }));
+    // Jumping from default /automation/agents (whatsapp) to /automation/agents?platform=whatsapp&tab=knowledge
+    // preserves the editor key, so it must NOT prompt and must NOT disarm the guard.
+    fireEvent.click(screen.getByRole("button", { name: "Same editor jump" }));
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+
+    // Jumping away afterward must still prompt because edits are still unsaved.
+    fireEvent.click(screen.getByRole("button", { name: "Different editor jump" }));
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+  });
 });

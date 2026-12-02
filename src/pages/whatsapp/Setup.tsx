@@ -148,8 +148,18 @@ export default function Setup() {
               />
             )}
             <WhatsAppSetup
+              key={hasAccountParam ? requestedAccountId : "all"}
               connectedAccounts={scopedAccounts}
               focusedAccountId={hasAccountParam ? (requestedAccount?.id ?? null) : null}
+              onSwitchDisconnected={
+                hasAccountParam
+                  ? () => {
+                      const next = new URLSearchParams(searchParams);
+                      next.delete("account");
+                      setSearchParams(next, { replace: true });
+                    }
+                  : undefined
+              }
             />
           </TabsContent>
 

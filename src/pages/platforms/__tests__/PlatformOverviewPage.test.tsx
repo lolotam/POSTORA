@@ -17,6 +17,7 @@ import { useBrandProfileStore } from "@/stores/brandProfileStore";
 import type { SocialAccount } from "@/hooks/useSocialAccounts";
 
 const mockState = vi.hoisted(() => ({
+  userId: "user-1",
   flags: null as FeatureFlags | null,
   flagsLoading: false,
   profilesLoading: false,
@@ -123,7 +124,7 @@ vi.mock("react-i18next", () => ({
 }));
 
 vi.mock("@/hooks/useAuth", () => ({
-  useAuth: () => ({ user: { id: "user-1" } }),
+  useAuth: () => ({ user: { id: mockState.userId } }),
 }));
 
 vi.mock("@/hooks/useFeatureFlags", async (importOriginal) => {
@@ -615,6 +616,57 @@ describe("PlatformOverviewPage", () => {
     });
     expect(screen.getByTestId("first-state")).toHaveTextContent("false");
     expect(screen.getByTestId("second-state")).toHaveTextContent("false");
+    mockState.ensureDefaultProfile.mockResolvedValue("prof-1");
+  });
+
+  it("isolates in-flight profile creation and pending state when the authenticated user changes", async () => {
+    let resolveUserOne!: (id: string) => void;
+    let resolveUserTwo!: (id: string) => void;
+    mockState.ensureDefaultProfile
+      .mockImplementationOnce(() => new Promise<string>((resolve) => { resolveUserOne = resolve; }))
+      .mockImplementationOnce(() => new Promise<string>((resolve) => { resolveUserTwo = resolve; }));
+
+    let userOneResult: string | null | undefined;
+    function ProfileCaller() {
+      const { resolveProfileId, isResolving } = useEnsureBrandProfileId(null, true);
+      return (
+        <div>
+          <button type="button" onClick={() => { void resolveProfileId().then((id) => { userOneResult = id; }); }}>
+            Resolve
+          </button>
+          <span data-testid="resolving-state">{String(isResolving)}</span>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<ProfileCaller />);
+    await act(async () => {
+      screen.getByRole("button", { name: "Resolve" }).click();
+    });
+    expect(screen.getByTestId("resolving-state")).toHaveTextContent("true");
+
+    // Switch authenticated user while user-1's mutation is still pending
+    mockState.userId = "user-2";
+    rerender(<ProfileCaller />);
+    expect(screen.getByTestId("resolving-state")).toHaveTextContent("false");
+
+    await act(async () => {
+      screen.getByRole("button", { name: "Resolve" }).click();
+    });
+    expect(screen.getByTestId("resolving-state")).toHaveTextContent("true");
+
+    // Completing user-1's stale request must NOT clear user-2's pending state or return user-1's ID
+    await act(async () => {
+      resolveUserOne("prof-user-1");
+    });
+    expect(userOneResult).toBeNull();
+    expect(screen.getByTestId("resolving-state")).toHaveTextContent("true");
+
+    await act(async () => {
+      resolveUserTwo("prof-user-2");
+    });
+    expect(screen.getByTestId("resolving-state")).toHaveTextContent("false");
+    mockState.userId = "user-1";
     mockState.ensureDefaultProfile.mockResolvedValue("prof-1");
   });
 

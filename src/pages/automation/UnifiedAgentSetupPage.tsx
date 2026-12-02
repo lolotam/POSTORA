@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import "@/i18n";
-import { Navigate, useSearchParams } from "react-router-dom";
+import { Navigate, useLocation, useSearchParams } from "react-router-dom";
 import { motion } from "framer-motion";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { AI_AGENT_TABS, AiAgentManager, type AiAgentTab } from "@/components/messaging/AiAgentManager";
@@ -57,22 +57,75 @@ const PLATFORM_FLAG: Record<AiAgentPlatform, keyof ReturnType<typeof useFeatureF
 /** Platforms with public comments but no private messages at all. */
 const COMMENTS_ONLY_PLATFORMS: ReadonlySet<AiAgentPlatform> = new Set(["youtube"]);
 
+/**
+ * Computes the resolved editor instance key from query params so both rendering
+ * and the shell navigation guard agree on whether a navigation preserves the current editor.
+ */
+function resolveAgentEditorState(params: URLSearchParams) {
+  const platformParam = params.get("platform") as AiAgentPlatform;
+  const platform: AiAgentPlatform = PLATFORMS.some((p) => p.id === platformParam)
+    ? platformParam
+    : "whatsapp";
+  const selectedPlatformMeta = PLATFORMS.find((p) => p.id === platform) || PLATFORMS[0];
+  const commentsOnly = COMMENTS_ONLY_PLATFORMS.has(platform);
+  const surfaceState = commentsOnly
+    ? { dmsActive: false, commentsActive: true, surface: "comments" as const }
+    : resolveAgentSurface(params.get("surface"), selectedPlatformMeta.supportsComments);
+  const initialAccountId = params.get("account");
+  const editorKey = `${platform}-${initialAccountId ?? "default"}-${surfaceState.dmsActive ? "dms" : ""}-${surfaceState.commentsActive ? "comments" : ""}`;
+  return {
+    platform,
+    selectedPlatformMeta,
+    initialAccountId,
+    commentsOnly,
+    ...surfaceState,
+    editorKey,
+  };
+}
+
 export default function UnifiedAgentSetupPage() {
   const { t } = useTranslation("automation");
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const [agentDirty, setAgentDirty] = useState(false);
   const { guard, pending, confirmDiscard, cancel } = useUnsavedChangesGuard(agentDirty);
-  useRegisterShellNavigationGuard(agentDirty, guard);
-  
-  const platformParam = searchParams.get("platform") as AiAgentPlatform;
-  const platform: AiAgentPlatform = PLATFORMS.some((p) => p.id === platformParam) ? platformParam : "whatsapp";
   const { flags, isLoading: flagsLoading } = useFeatureFlags();
+
+  const {
+    platform,
+    selectedPlatformMeta,
+    initialAccountId,
+    commentsOnly,
+    dmsActive,
+    commentsActive,
+    surface: effectiveSurface,
+    editorKey,
+  } = resolveAgentEditorState(searchParams);
+
+  const handleShellNavigationGuard = useCallback(
+    (proceed: () => void, destination?: string) => {
+      if (destination) {
+        const parsed = new URL(destination, "http://local");
+        const destPath = parsed.pathname.replace(/\/+$/, "").toLowerCase();
+        const currentPath = location.pathname.replace(/\/+$/, "").toLowerCase();
+        const isSameEditorRoute =
+          destPath === currentPath ||
+          destPath === "/automation/messaging" ||
+          destPath === "/automation/comments";
+        if (isSameEditorRoute && resolveAgentEditorState(parsed.searchParams).editorKey === editorKey) {
+          return false;
+        }
+      }
+      guard(proceed);
+      return true;
+    },
+    [location.pathname, editorKey, guard],
+  );
+  useRegisterShellNavigationGuard(agentDirty, handleShellNavigationGuard);
 
   if (!flagsLoading && !flags[PLATFORM_FLAG[platform]]) {
     return <Navigate to="/dashboard" replace />;
   }
-
-  const selectedPlatformMeta = PLATFORMS.find((p) => p.id === platform) || PLATFORMS[0];
 
   const dmsSurfaceLabel = selectedPlatformMeta.dmsLabel === "Mentions"
     ? t("agent.surface.mentions", "Mentions")
@@ -95,20 +148,8 @@ export default function UnifiedAgentSetupPage() {
     ? t("agent.surface.repliesLower", "replies")
     : t("agent.surface.postCommentsLower", "post comments");
 
-  // The query parameter is the PREFERENCE; what is shown is that preference
-  // narrowed to what the platform can serve. See src/lib/agentSurface.ts.
-  const surfaceParam = searchParams.get("surface");
-  const commentsOnly = COMMENTS_ONLY_PLATFORMS.has(platform);
-  // A comments-only platform ignores the preference entirely; it is left untouched in the URL
-  // for the same reason a hop through WhatsApp leaves it alone. These three feed the
-  // AiAgentManager key below, so they are settled before anything renders.
-  const { dmsActive, commentsActive, surface: effectiveSurface } = commentsOnly
-    ? { dmsActive: false, commentsActive: true, surface: "comments" as const }
-    : resolveAgentSurface(surfaceParam, selectedPlatformMeta.supportsComments);
-
   const tabParam = searchParams.get("tab") as AiAgentTab;
   const activeTab: AiAgentTab = AI_AGENT_TABS.includes(tabParam) ? tabParam : "settings";
-  const initialAccountId = searchParams.get("account");
 
   const handlePlatformChange = (nextPlatform: AiAgentPlatform) => {
     // Clicking the already-active platform changes nothing, so it must not reach the
@@ -370,7 +411,7 @@ export default function UnifiedAgentSetupPage() {
               innerClassName="p-4 md:p-6"
             >
               <AiAgentManager
-                key={`${platform}-${initialAccountId ?? "default"}-${dmsActive ? "dms" : ""}-${commentsActive ? "comments" : ""}`}
+                key={editorKey}
                 platform={platform}
                 initialAccountId={initialAccountId}
                 activeTab={activeTab}
