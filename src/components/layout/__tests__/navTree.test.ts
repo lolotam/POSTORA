@@ -1,9 +1,15 @@
+import { createElement } from "react";
+import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_FLAGS, type FeatureFlags } from "@/hooks/useFeatureFlags";
+import { PlatformIcon, type ExtendedPlatform } from "@/components/PlatformIcon";
+import arNav from "@/i18n/locales/ar/nav.json";
+import arAccounts from "@/i18n/locales/ar/accounts.json";
 import {
   buildNavTree,
   visibleNav,
   type NavContext,
+  type NavIcon,
   type NavTranslator,
   type NavWorkspace,
 } from "@/components/layout/navTree";
@@ -15,6 +21,24 @@ const admin: NavContext = { isAdmin: true, flagsLoading: false };
 const english: NavTranslator = (_key, fallback) => fallback;
 const keyEcho: NavTranslator = (key) => key;
 const navTree = buildNavTree(english);
+
+function lookupTranslation(bundle: Record<string, unknown>, key: string): string | undefined {
+  let current: unknown = bundle;
+  for (const part of key.split(".")) {
+    if (!current || typeof current !== "object" || Array.isArray(current)) return undefined;
+    current = (current as Record<string, unknown>)[part];
+  }
+  return typeof current === "string" ? current : undefined;
+}
+
+const arabic: NavTranslator = (key, fallback) => lookupTranslation(arNav, key) ?? fallback;
+
+function renderIconMarkup(Icon: NavIcon): string {
+  const { container, unmount } = render(createElement(Icon, { className: "h-4 w-4 shrink-0" }));
+  const markup = container.querySelector("svg")?.innerHTML ?? "";
+  unmount();
+  return markup;
+}
 
 function workspace(tree: NavWorkspace[], id: string): NavWorkspace {
   const match = tree.find((entry) => entry.id === id);
@@ -43,10 +67,9 @@ describe("the navigation tree", () => {
     expect(paths.length).toBeGreaterThan(0);
 
     for (const ws of keyedTree) {
+      expect(ws.label).toMatch(/^(sidebar|userMenu)\./);
       for (const section of ws.sections) {
-        if (section.kind === "group") {
-          expect(section.label).toMatch(/^(sidebar|userMenu)\./);
-        }
+        expect(section.label).toMatch(/^(sidebar|userMenu)\./);
         for (const entry of section.entries) {
           expect(entry.label).toMatch(/^(sidebar|userMenu)\./);
         }
@@ -54,7 +77,7 @@ describe("the navigation tree", () => {
     }
   });
 
-  it("carries a non-empty labelKey on every entry and group matching its t() call", () => {
+  it("carries a non-empty labelKey on every workspace, section, group, and entry matching its t() call", () => {
     const fallbacks = new Map<string, string>();
     const mapTranslator: NavTranslator = (key, fallback) => {
       fallbacks.set(key, fallback);
@@ -63,16 +86,122 @@ describe("the navigation tree", () => {
     const mappedTree = buildNavTree(mapTranslator);
 
     for (const ws of mappedTree) {
+      expect(ws.labelKey.trim().length).toBeGreaterThan(0);
+      expect(ws.label).toBe(mapTranslator(ws.labelKey, fallbacks.get(ws.labelKey)!));
       for (const section of ws.sections) {
-        if (section.kind === "group") {
-          expect(section.labelKey.trim().length).toBeGreaterThan(0);
-          expect(section.label).toBe(mapTranslator(section.labelKey, fallbacks.get(section.labelKey)!));
-        }
+        expect(section.labelKey.trim().length).toBeGreaterThan(0);
+        expect(section.label).toBe(mapTranslator(section.labelKey, fallbacks.get(section.labelKey)!));
         for (const entry of section.entries) {
           expect(entry.labelKey.trim().length).toBeGreaterThan(0);
           expect(entry.label).toBe(mapTranslator(entry.labelKey, fallbacks.get(entry.labelKey)!));
         }
       }
+    }
+  });
+
+  it("maps every workspace, section, group, and entry labelKey to a non-empty entry in ar nav.json", () => {
+    const arabicTree = buildNavTree(arabic);
+
+    for (const ws of arabicTree) {
+      const wsTranslation = lookupTranslation(arNav, ws.labelKey);
+      expect(wsTranslation, `Missing ar/nav.json key: ${ws.labelKey}`).toBeTruthy();
+      expect(ws.label).toBe(wsTranslation);
+
+      for (const section of ws.sections) {
+        const sectionTranslation = lookupTranslation(arNav, section.labelKey);
+        expect(sectionTranslation, `Missing ar/nav.json key: ${section.labelKey}`).toBeTruthy();
+        expect(section.label).toBe(sectionTranslation);
+
+        for (const entry of section.entries) {
+          const entryTranslation = lookupTranslation(arNav, entry.labelKey);
+          expect(entryTranslation, `Missing ar/nav.json key: ${entry.labelKey}`).toBeTruthy();
+          expect(entry.label).toBe(entryTranslation);
+        }
+      }
+    }
+  });
+
+  it("uses one consistent name for Connected Accounts in English and Arabic", () => {
+    const arabicTree = buildNavTree(arabic);
+    const englishProfiles = navTree
+      .flatMap((ws) => ws.sections)
+      .flatMap((section) => section.entries)
+      .find((entry) => entry.path === "/profiles");
+    const arabicProfiles = arabicTree
+      .flatMap((ws) => ws.sections)
+      .flatMap((section) => section.entries)
+      .find((entry) => entry.path === "/profiles");
+
+    expect(englishProfiles).toBeDefined();
+    expect(englishProfiles?.labelKey).toBe("sidebar.connectedAccounts");
+    expect(englishProfiles?.label).toBe("Connected Accounts");
+
+    expect(arabicProfiles).toBeDefined();
+    expect(arabicProfiles?.label).toBe(arNav.sidebar.connectedAccounts);
+    expect(arabicProfiles?.label).toBe(arAccounts.profiles.header.connectedAccounts);
+  });
+
+  it("gives every entry a distinct icon within every section and workspace panel", () => {
+    const workspaceIconSet = new Set<NavIcon>();
+
+    for (const ws of navTree) {
+      expect(workspaceIconSet.has(ws.icon), `Duplicate workspace icon for "${ws.id}"`).toBe(false);
+      workspaceIconSet.add(ws.icon);
+
+      const workspaceIcons = new Set<NavIcon>([ws.icon]);
+      const workspaceSvgMarkup = new Set<string>([renderIconMarkup(ws.icon)]);
+
+      for (const section of ws.sections) {
+        const sectionIcons = new Set<NavIcon>();
+        const sectionSvgMarkup = new Set<string>();
+
+        for (const entry of section.entries) {
+          expect(sectionIcons.has(entry.icon), `Duplicate icon in section "${section.id}" for "${entry.path}"`).toBe(false);
+          sectionIcons.add(entry.icon);
+
+          expect(workspaceIcons.has(entry.icon), `Duplicate icon in workspace "${ws.id}" for "${entry.path}"`).toBe(false);
+          workspaceIcons.add(entry.icon);
+
+          const markup = renderIconMarkup(entry.icon);
+          expect(markup.length).toBeGreaterThan(0);
+          expect(sectionSvgMarkup.has(markup), `Duplicate SVG in section "${section.id}" for "${entry.path}"`).toBe(false);
+          sectionSvgMarkup.add(markup);
+          expect(workspaceSvgMarkup.has(markup), `Duplicate SVG in workspace "${ws.id}" for "${entry.path}"`).toBe(false);
+          workspaceSvgMarkup.add(markup);
+        }
+      }
+    }
+  });
+
+  it("uses monochrome decorative PlatformIcon logos for platform entries", () => {
+    const platformRoutes: Array<{ path: string; platform: ExtendedPlatform }> = [
+      { path: "/analytics/facebook", platform: "facebook" },
+      { path: "/analytics/instagram", platform: "instagram" },
+      { path: "/analytics/threads", platform: "threads" },
+      { path: "/analytics/tiktok", platform: "tiktok" },
+      { path: "/analytics/youtube", platform: "youtube" },
+    ];
+
+    const allEntries = navTree.flatMap((ws) => ws.sections).flatMap((s) => s.entries);
+    for (const { path, platform } of platformRoutes) {
+      const entry = allEntries.find((item) => item.path === path);
+      expect(entry).toBeDefined();
+
+      const { container: expectedContainer, unmount: unmountExpected } = render(
+        createElement(PlatformIcon, { platform, size: "sm" }),
+      );
+      const expectedMarkup = expectedContainer.querySelector("svg")?.innerHTML;
+      unmountExpected();
+
+      const { container: navContainer, unmount: unmountNav } = render(
+        createElement(entry!.icon, { className: "h-4 w-4 shrink-0" }),
+      );
+      const navSvg = navContainer.querySelector("svg");
+      expect(navSvg?.innerHTML).toBe(expectedMarkup);
+      expect(navSvg).toHaveAttribute("aria-hidden", "true");
+      expect(navSvg?.getAttribute("class")).toContain("text-current");
+      expect(navSvg?.getAttribute("class")).not.toMatch(/text-\[|text-foreground/);
+      unmountNav();
     }
   });
 
