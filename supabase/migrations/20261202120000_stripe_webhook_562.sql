@@ -14,6 +14,13 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'user_subscriptions has a stripe_subscription_id on more than one row';
   END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.referrals
+    WHERE referred_user_id IS NOT NULL
+    GROUP BY referred_user_id HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION 'referrals has a referred_user_id on more than one row';
+  END IF;
 END $$;
 
 -- 2. One subscription row per user. This is the arbiter for upsert(onConflict: "user_id").
@@ -36,6 +43,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS user_subscriptions_stripe_subscription_id_key
 
 ALTER TABLE public.user_subscriptions
   ADD COLUMN IF NOT EXISTS stripe_snapshot_at timestamptz;
+
+-- 3b. Multiple customers can be referred by the same referrer code; deduplicate rewards
+--     per referred_user_id instead of per referral_code.
+ALTER TABLE public.referrals
+  DROP CONSTRAINT IF EXISTS referrals_referral_code_key;
+
+CREATE UNIQUE INDEX IF NOT EXISTS referrals_referred_user_id_key
+  ON public.referrals (referred_user_id)
+  WHERE referred_user_id IS NOT NULL;
 
 -- 4. The event ledger (created by supabase/manual-sql/20260627180000_stripe_webhook_events.sql).
 ALTER TABLE public.stripe_webhook_events
@@ -180,6 +196,15 @@ BEGIN
   IF v_has_existing
     AND v_existing.stripe_snapshot_at IS NOT NULL
     AND v_snapshot_at < v_existing.stripe_snapshot_at THEN
+    -- Preserve checkout-only coupon attribution when an invoice/lifecycle event won the row first.
+    IF p_coupon_id IS NOT NULL
+      AND v_existing.coupon_id IS NULL
+      AND v_existing.stripe_subscription_id IS NOT DISTINCT FROM p_stripe_subscription_id THEN
+      UPDATE public.user_subscriptions
+         SET coupon_id = p_coupon_id,
+             updated_at = pg_catalog.now()
+       WHERE id = v_existing.id;
+    END IF;
     RETURN 'stale_snapshot';
   END IF;
 
@@ -298,11 +323,30 @@ GRANT EXECUTE ON FUNCTION public.reconcile_stripe_subscription(
   uuid, uuid, text, text, text, timestamptz, timestamptz, boolean, uuid, boolean, text, timestamptz
 ) TO service_role;
 
--- 7. Atomic, idempotent referral reward + profile attribution.
+-- 7. Per-checkout-session deduplication & atomic referral reward + profile attribution.
+CREATE TABLE IF NOT EXISTS public.stripe_checkout_side_effects (
+  checkout_session_id      text PRIMARY KEY,
+  user_id                  uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  referral_completed_at    timestamptz,
+  welcome_email_claimed_at timestamptz,
+  welcome_email_sent_at    timestamptz,
+  created_at               timestamptz NOT NULL DEFAULT pg_catalog.now()
+);
+
+ALTER TABLE public.stripe_checkout_side_effects
+  ADD COLUMN IF NOT EXISTS referral_completed_at timestamptz,
+  ADD COLUMN IF NOT EXISTS welcome_email_claimed_at timestamptz,
+  ADD COLUMN IF NOT EXISTS welcome_email_sent_at timestamptz;
+
+ALTER TABLE public.stripe_checkout_side_effects ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.stripe_checkout_side_effects FROM PUBLIC, anon, authenticated;
+GRANT ALL ON TABLE public.stripe_checkout_side_effects TO service_role;
+
 CREATE OR REPLACE FUNCTION public.record_stripe_referral(
   p_referrer_id uuid,
   p_referred_user_id uuid,
-  p_referral_code text
+  p_referral_code text,
+  p_checkout_session_id text DEFAULT NULL
 )
 RETURNS void
 LANGUAGE plpgsql
@@ -314,10 +358,14 @@ BEGIN
     RETURN;
   END IF;
 
-  IF EXISTS (
-    SELECT 1 FROM public.referrals WHERE referred_user_id = p_referred_user_id
-  ) THEN
-    RETURN;
+  IF p_checkout_session_id IS NOT NULL AND p_checkout_session_id <> '' THEN
+    IF EXISTS (
+      SELECT 1 FROM public.stripe_checkout_side_effects
+      WHERE checkout_session_id = p_checkout_session_id
+        AND referral_completed_at IS NOT NULL
+    ) THEN
+      RETURN;
+    END IF;
   END IF;
 
   INSERT INTO public.referrals (
@@ -336,30 +384,38 @@ BEGIN
     10.00,
     pg_catalog.now()
   )
-  ON CONFLICT (referral_code) DO NOTHING;
+  ON CONFLICT (referred_user_id) WHERE referred_user_id IS NOT NULL DO NOTHING;
 
   UPDATE public.profiles
      SET referred_by = p_referrer_id
    WHERE id = p_referred_user_id
      AND referred_by IS NULL;
+
+  IF p_checkout_session_id IS NOT NULL AND p_checkout_session_id <> '' THEN
+    INSERT INTO public.stripe_checkout_side_effects (
+      checkout_session_id,
+      user_id,
+      referral_completed_at
+    )
+    VALUES (
+      p_checkout_session_id,
+      p_referred_user_id,
+      pg_catalog.now()
+    )
+    ON CONFLICT (checkout_session_id) DO UPDATE
+      SET referral_completed_at = COALESCE(
+        public.stripe_checkout_side_effects.referral_completed_at,
+        EXCLUDED.referral_completed_at
+      );
+  END IF;
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.record_stripe_referral(uuid, uuid, text) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.record_stripe_referral(uuid, uuid, text) TO service_role;
+REVOKE ALL ON FUNCTION public.record_stripe_referral(uuid, uuid, text, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.record_stripe_referral(uuid, uuid, text, text) TO service_role;
 
--- 7b. Per-checkout-session deduplication for welcome emails and referral side effects
---     across checkout.session.completed and checkout.session.async_payment_succeeded.
-CREATE TABLE IF NOT EXISTS public.stripe_checkout_side_effects (
-  checkout_session_id text PRIMARY KEY,
-  user_id             uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
-  created_at          timestamptz NOT NULL DEFAULT pg_catalog.now()
-);
-
-ALTER TABLE public.stripe_checkout_side_effects ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON TABLE public.stripe_checkout_side_effects FROM PUBLIC, anon, authenticated;
-GRANT ALL ON TABLE public.stripe_checkout_side_effects TO service_role;
-
+-- 7b. Re-runnable lease for checkout welcome email delivery (unrelated to referral rewards,
+--     which commit their own completion marker inside record_stripe_referral).
 CREATE OR REPLACE FUNCTION public.claim_stripe_checkout_side_effects(
   p_checkout_session_id text,
   p_user_id uuid
@@ -374,9 +430,23 @@ BEGIN
     RAISE EXCEPTION 'p_checkout_session_id and p_user_id are required' USING ERRCODE = '22023';
   END IF;
 
-  INSERT INTO public.stripe_checkout_side_effects (checkout_session_id, user_id)
-  VALUES (p_checkout_session_id, p_user_id)
-  ON CONFLICT (checkout_session_id) DO NOTHING;
+  INSERT INTO public.stripe_checkout_side_effects (
+    checkout_session_id,
+    user_id,
+    welcome_email_claimed_at
+  )
+  VALUES (
+    p_checkout_session_id,
+    p_user_id,
+    pg_catalog.now()
+  )
+  ON CONFLICT (checkout_session_id) DO UPDATE
+    SET welcome_email_claimed_at = pg_catalog.now()
+    WHERE public.stripe_checkout_side_effects.welcome_email_sent_at IS NULL
+      AND (
+        public.stripe_checkout_side_effects.welcome_email_claimed_at IS NULL
+        OR public.stripe_checkout_side_effects.welcome_email_claimed_at < pg_catalog.now() - interval '60 seconds'
+      );
 
   RETURN FOUND;
 END;
@@ -384,6 +454,191 @@ $$;
 
 REVOKE ALL ON FUNCTION public.claim_stripe_checkout_side_effects(text, uuid) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.claim_stripe_checkout_side_effects(text, uuid) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.complete_stripe_checkout_welcome_email(
+  p_checkout_session_id text,
+  p_succeeded boolean DEFAULT true
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF p_checkout_session_id IS NULL OR p_checkout_session_id = '' THEN
+    RETURN;
+  END IF;
+
+  UPDATE public.stripe_checkout_side_effects
+     SET welcome_email_sent_at = CASE
+           WHEN p_succeeded THEN COALESCE(welcome_email_sent_at, pg_catalog.now())
+           ELSE welcome_email_sent_at
+         END,
+         welcome_email_claimed_at = NULL
+   WHERE checkout_session_id = p_checkout_session_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.complete_stripe_checkout_welcome_email(text, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.complete_stripe_checkout_welcome_email(text, boolean) TO service_role;
+
+-- 7c. Atomic admin role + compare-and-set subscription + quota-override transition.
+CREATE OR REPLACE FUNCTION public.admin_set_user_role_and_plan(
+  p_user_id uuid,
+  p_new_role public.app_role,
+  p_plan_slug text DEFAULT NULL,
+  p_sync_quotas boolean DEFAULT false,
+  p_expected_sub_id uuid DEFAULT NULL,
+  p_expected_status text DEFAULT NULL,
+  p_expected_stripe_subscription_id text DEFAULT NULL,
+  p_expected_updated_at timestamptz DEFAULT NULL
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_now timestamptz := pg_catalog.now();
+  v_plan_id uuid;
+  v_existing public.user_subscriptions%ROWTYPE;
+BEGIN
+  IF auth.uid() IS NOT NULL THEN
+    IF NOT public.has_role(auth.uid(), 'admin'::public.app_role) THEN
+      RAISE EXCEPTION 'admin_set_user_role_and_plan is restricted to admins'
+        USING ERRCODE = 'insufficient_privilege';
+    END IF;
+  ELSIF COALESCE(pg_catalog.current_setting('request.jwt.claim.role', true), '') <> 'service_role'
+    AND current_user NOT IN ('postgres', 'supabase_admin') THEN
+    RAISE EXCEPTION 'admin_set_user_role_and_plan requires admin or service_role'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
+  IF p_user_id IS NULL OR p_new_role IS NULL THEN
+    RAISE EXCEPTION 'p_user_id and p_new_role are required' USING ERRCODE = '22023';
+  END IF;
+
+  PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('stripe_sub:' || p_user_id::text));
+
+  IF p_new_role = 'subscriber'::public.app_role THEN
+    IF p_plan_slug IS NULL OR p_plan_slug = '' THEN
+      RAISE EXCEPTION 'p_plan_slug is required for subscriber role' USING ERRCODE = '22023';
+    END IF;
+
+    SELECT id INTO v_plan_id
+    FROM public.subscription_plans
+    WHERE slug = p_plan_slug;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Plan "%" was not found', p_plan_slug USING ERRCODE = '22023';
+    END IF;
+
+    SELECT * INTO v_existing
+    FROM public.user_subscriptions
+    WHERE user_id = p_user_id
+    FOR UPDATE;
+
+    IF p_expected_sub_id IS NULL THEN
+      IF FOUND THEN
+        RAISE EXCEPTION 'Subscription row changed concurrently before update could apply; refresh and try again.'
+          USING ERRCODE = '40001';
+      END IF;
+
+      INSERT INTO public.user_subscriptions (
+        user_id,
+        plan_id,
+        status,
+        current_period_start,
+        current_period_end,
+        cancel_at_period_end
+      )
+      VALUES (
+        p_user_id,
+        v_plan_id,
+        'active',
+        v_now,
+        v_now + interval '1 year',
+        false
+      );
+    ELSE
+      IF NOT FOUND
+        OR v_existing.id <> p_expected_sub_id
+        OR v_existing.status IS DISTINCT FROM p_expected_status
+        OR v_existing.stripe_subscription_id IS DISTINCT FROM p_expected_stripe_subscription_id
+        OR v_existing.updated_at IS DISTINCT FROM p_expected_updated_at THEN
+        RAISE EXCEPTION 'Subscription row changed concurrently before update could apply; refresh and try again.'
+          USING ERRCODE = '40001';
+      END IF;
+
+      IF v_existing.status IN ('active', 'past_due') THEN
+        UPDATE public.user_subscriptions
+           SET plan_id = v_plan_id,
+               cancel_at_period_end = false,
+               updated_at = v_now
+         WHERE id = v_existing.id;
+      ELSE
+        UPDATE public.user_subscriptions
+           SET plan_id = v_plan_id,
+               status = 'active',
+               current_period_start = v_now,
+               current_period_end = v_now + interval '1 year',
+               cancel_at_period_end = false,
+               stripe_subscription_id = NULL,
+               coupon_id = NULL,
+               updated_at = v_now
+         WHERE id = v_existing.id;
+      END IF;
+    END IF;
+  ELSIF p_new_role = 'user'::public.app_role THEN
+    UPDATE public.user_subscriptions
+       SET status = 'cancelled',
+           updated_at = v_now
+     WHERE user_id = p_user_id
+       AND status IN ('active', 'past_due');
+  END IF;
+
+  DELETE FROM public.user_roles
+  WHERE user_id = p_user_id;
+
+  INSERT INTO public.user_roles (user_id, role)
+  VALUES (p_user_id, p_new_role);
+
+  IF COALESCE(p_sync_quotas, false) THEN
+    INSERT INTO public.user_quotas (
+      user_id,
+      max_profiles,
+      max_social_accounts,
+      max_posts_per_month,
+      max_posts_per_day,
+      max_media_uploads_per_day,
+      updated_at
+    )
+    VALUES (
+      p_user_id,
+      NULL,
+      NULL,
+      NULL,
+      NULL,
+      NULL,
+      v_now
+    )
+    ON CONFLICT (user_id) DO UPDATE
+      SET max_profiles = NULL,
+          max_social_accounts = NULL,
+          max_posts_per_month = NULL,
+          max_posts_per_day = NULL,
+          max_media_uploads_per_day = NULL,
+          updated_at = v_now;
+  END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.admin_set_user_role_and_plan(
+  uuid, public.app_role, text, boolean, uuid, text, text, timestamptz
+) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.admin_set_user_role_and_plan(
+  uuid, public.app_role, text, boolean, uuid, text, text, timestamptz
+) TO authenticated, service_role;
 
 -- 8. Stripe price -> plan. subscription_plans stores no price id.
 CREATE TABLE IF NOT EXISTS public.subscription_plan_prices (

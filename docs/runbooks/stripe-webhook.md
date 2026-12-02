@@ -50,9 +50,9 @@ ON CONFLICT (stripe_price_id) DO NOTHING;
 
 1. Confirm all CI gates, guard passes, `/code-review`, and Waleed's merge card approval.
 2. Snapshot affected tables (`user_subscriptions`, `user_roles`, `user_quotas`, `stripe_webhook_events`, `referrals`, and `profiles (id, referred_by)` data-only + schema-only) before replaying live checkout events, and keep the receipt.
-3. Run the three §5.1 pre-check queries; all must return 0 rows.
+3. Run the four §5.1 pre-check queries; all must return 0 rows.
 4. Apply `supabase/migrations/20261202120000_stripe_webhook_562.sql` in a single transaction on production (`psql -X -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261202120000_stripe_webhook_562.sql`) so schema, constraint, and RPC changes commit or roll back atomically.
-5. Verify constraints, 6 seeded rows in `subscription_plan_prices`, `reconcile_stripe_subscription` / `record_stripe_referral` / `claim_stripe_checkout_side_effects` grants (`service_role` only), `stripe_snapshot_at`, `stripe_checkout_side_effects`, and new ledger columns.
+5. Verify constraints (`user_subscriptions_user_id_key`, `user_subscriptions_stripe_subscription_id_key`, `referrals_referred_user_id_key`), 6 seeded rows in `subscription_plan_prices`, `reconcile_stripe_subscription` / `record_stripe_referral` / `claim_stripe_checkout_side_effects` / `complete_stripe_checkout_welcome_email` (`service_role` only) and `admin_set_user_role_and_plan` (`authenticated` admin-guarded + `service_role`) grants, `stripe_snapshot_at`, `stripe_checkout_side_effects`, and new ledger columns.
 6. Run the `claim_stripe_webhook_event` self-test and delete the selftest row.
 7. Merge to `main` and verify deployed edge functions (`stripe-webhook`, `sync-user-quotas`, `backfill-subscription`) match the commit SHA256 hashes (`docs/runbooks/deploy-edge-function.md`).
 8. In the Stripe dashboard on the live endpoint:

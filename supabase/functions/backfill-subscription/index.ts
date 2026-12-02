@@ -2,8 +2,9 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
-import { extractStripeId, firstPriceId, type StripeSubscriptionLike } from "../stripe-webhook/metadata.ts";
+import { extractStripeId, firstPriceId } from "../stripe-webhook/metadata.ts";
 import {
+  filterOwnedSubscriptions,
   listAllCustomerSubscriptions,
   pickBestEntitlingSubscription,
   resolveExclusiveStripeCustomerId,
@@ -100,6 +101,7 @@ Deno.serve(async (req) => {
       email,
       existingRow?.stripe_customer_id,
       existingRow?.stripe_subscription_id,
+      profile.id,
     );
 
     if (!customerId) {
@@ -109,7 +111,10 @@ Deno.serve(async (req) => {
     logStep("Stripe customer resolved", { customerId });
 
     const allSubs = await listAllCustomerSubscriptions(stripeClient, customerId);
-    const subscription = pickBestEntitlingSubscription(allSubs, {
+    const isUnlinkedEmailLookup =
+      !existingRow?.stripe_customer_id && !existingRow?.stripe_subscription_id;
+    const ownedSubs = filterOwnedSubscriptions(allSubs, profile.id, isUnlinkedEmailLookup);
+    const subscription = pickBestEntitlingSubscription(ownedSubs, {
       preferredSubId: existingRow?.stripe_subscription_id,
     });
 

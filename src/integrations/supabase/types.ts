@@ -8638,17 +8638,26 @@ export type Database = {
         Row: {
           checkout_session_id: string
           created_at: string
+          referral_completed_at: string | null
           user_id: string
+          welcome_email_claimed_at: string | null
+          welcome_email_sent_at: string | null
         }
         Insert: {
           checkout_session_id: string
           created_at?: string
+          referral_completed_at?: string | null
           user_id: string
+          welcome_email_claimed_at?: string | null
+          welcome_email_sent_at?: string | null
         }
         Update: {
           checkout_session_id?: string
           created_at?: string
+          referral_completed_at?: string | null
           user_id?: string
+          welcome_email_claimed_at?: string | null
+          welcome_email_sent_at?: string | null
         }
         Relationships: []
       }
@@ -12018,12 +12027,32 @@ export type Database = {
           claim_attempts: number
         }[]
       }
+      admin_set_user_role_and_plan: {
+        Args: {
+          p_user_id: string
+          p_new_role: Database["public"]["Enums"]["app_role"]
+          p_plan_slug?: string | null
+          p_sync_quotas?: boolean
+          p_expected_sub_id?: string | null
+          p_expected_status?: string | null
+          p_expected_stripe_subscription_id?: string | null
+          p_expected_updated_at?: string | null
+        }
+        Returns: undefined
+      }
       claim_stripe_checkout_side_effects: {
         Args: {
           p_checkout_session_id: string
           p_user_id: string
         }
         Returns: boolean
+      }
+      complete_stripe_checkout_welcome_email: {
+        Args: {
+          p_checkout_session_id: string
+          p_succeeded?: boolean
+        }
+        Returns: undefined
       }
       reconcile_stripe_subscription: {
         Args: {
@@ -12047,6 +12076,7 @@ export type Database = {
           p_referrer_id: string
           p_referred_user_id: string
           p_referral_code: string
+          p_checkout_session_id?: string | null
         }
         Returns: undefined
       }

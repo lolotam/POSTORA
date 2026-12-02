@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   buildAdminSubscriptionPlanMutation,
+  executeAdminRoleAndPlanChange,
   executeAdminSubscriptionPlanMutation,
+  selectAdminSubscriptionCasTokens,
   type AdminPlanUpdateFilterChain,
   type AdminPlanWriteTable,
+  type AdminRolePlanRpcClient,
+  type AdminSetUserRoleAndPlanArgs,
 } from "../adminSubscriptionPlanMutation";
 
 const NOW = new Date("2026-12-02T10:00:00.000Z");
@@ -162,5 +166,92 @@ describe("executeAdminSubscriptionPlanMutation", () => {
       ["stripe_subscription_id", null],
       ["updated_at", "2026-11-01T00:00:00.000Z"],
     ]);
+  });
+});
+
+describe("executeAdminRoleAndPlanChange", () => {
+  it("submits role, CAS subscription tokens, and quota sync in one atomic RPC call", async () => {
+    const rpcCalls: Array<{ fn: string; args: AdminSetUserRoleAndPlanArgs }> = [];
+    const client: AdminRolePlanRpcClient = {
+      rpc(fn, args) {
+        rpcCalls.push({ fn, args });
+        return Promise.resolve({ error: null });
+      },
+    };
+
+    const tokens = selectAdminSubscriptionCasTokens([
+      {
+        id: "sub-cancelled-1",
+        status: "cancelled",
+        stripe_subscription_id: null,
+        updated_at: "2026-11-01T00:00:00.000Z",
+      },
+      {
+        id: "sub-active-1",
+        status: "active",
+        stripe_subscription_id: "sub_stripe_live",
+        updated_at: "2026-12-01T00:00:00.000Z",
+      },
+    ]);
+
+    expect(tokens).toEqual({
+      expectedSubId: "sub-active-1",
+      expectedStatus: "active",
+      expectedStripeSubscriptionId: "sub_stripe_live",
+      expectedUpdatedAt: "2026-12-01T00:00:00.000Z",
+    });
+
+    await executeAdminRoleAndPlanChange(client, {
+      userId: "user-1",
+      newRole: "subscriber",
+      planSlug: "business",
+      syncQuotas: true,
+      existingSubs: [
+        {
+          id: "sub-active-1",
+          status: "active",
+          stripe_subscription_id: "sub_stripe_live",
+          updated_at: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+    });
+
+    expect(rpcCalls).toEqual([
+      {
+        fn: "admin_set_user_role_and_plan",
+        args: {
+          p_user_id: "user-1",
+          p_new_role: "subscriber",
+          p_plan_slug: "business",
+          p_sync_quotas: true,
+          p_expected_sub_id: "sub-active-1",
+          p_expected_status: "active",
+          p_expected_stripe_subscription_id: "sub_stripe_live",
+          p_expected_updated_at: "2026-12-01T00:00:00.000Z",
+        },
+      },
+    ]);
+  });
+
+  it("propagates CAS conflict from atomic RPC so failed plan update never leaves partial role edits", async () => {
+    const client: AdminRolePlanRpcClient = {
+      rpc() {
+        return Promise.resolve({
+          error: new Error(
+            "Subscription row changed concurrently before update could apply; refresh and try again.",
+          ),
+        });
+      },
+    };
+
+    await expect(
+      executeAdminRoleAndPlanChange(client, {
+        userId: "user-1",
+        newRole: "subscriber",
+        planSlug: "pro",
+        syncQuotas: true,
+        existingSubs: [],
+      }),
+    ).rejects.toThrow("changed concurrently");
   });
 });

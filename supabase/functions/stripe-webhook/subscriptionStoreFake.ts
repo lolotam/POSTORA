@@ -18,6 +18,7 @@ export interface FakeReferralRecord {
   referrerId: string;
   referredUserId: string;
   referralCode: string;
+  checkoutSessionId?: string | null;
 }
 
 export type StoreMethodName = keyof SubscriptionStore;
@@ -33,6 +34,9 @@ export class FakeSubscriptionStore implements SubscriptionStore {
   referrersByCode = new Map<string, string>();
   referrals: FakeReferralRecord[] = [];
   claimedCheckoutSessions = new Map<string, string>();
+  completedCheckoutReferrals = new Set<string>();
+  welcomeEmailClaimed = new Set<string>();
+  welcomeEmailSent = new Set<string>();
   missingUsers = new Set<string>();
   calls: StoreMethodName[] = [];
 
@@ -40,6 +44,10 @@ export class FakeSubscriptionStore implements SubscriptionStore {
 
   failOn(method: StoreMethodName, error: Error = new Error(`${method} failed`)): void {
     this.failures.set(method, error);
+  }
+
+  clearFailure(method: StoreMethodName): void {
+    this.failures.delete(method);
   }
 
   private checkFailure(method: StoreMethodName): void {
@@ -102,6 +110,14 @@ export class FakeSubscriptionStore implements SubscriptionStore {
       const existingMs = Date.parse(existing.stripe_snapshot_at);
       const nextMs = Date.parse(effectiveSnapshotIso);
       if (Number.isFinite(existingMs) && Number.isFinite(nextMs) && nextMs < existingMs) {
+        if (
+          row.coupon_id &&
+          existing.stripe_subscription_id === row.stripe_subscription_id &&
+          prevWrite &&
+          !prevWrite.coupon_id
+        ) {
+          this.writesByUser.set(row.user_id, { ...prevWrite, coupon_id: row.coupon_id });
+        }
         return "stale_snapshot";
       }
     }
@@ -160,11 +176,21 @@ export class FakeSubscriptionStore implements SubscriptionStore {
   // deno-lint-ignore require-await
   async claimCheckoutSideEffects(checkoutSessionId: string, userId: string): Promise<boolean> {
     this.checkFailure("claimCheckoutSideEffects");
-    if (this.claimedCheckoutSessions.has(checkoutSessionId)) {
+    if (this.welcomeEmailSent.has(checkoutSessionId) || this.welcomeEmailClaimed.has(checkoutSessionId)) {
       return false;
     }
     this.claimedCheckoutSessions.set(checkoutSessionId, userId);
+    this.welcomeEmailClaimed.add(checkoutSessionId);
     return true;
+  }
+
+  // deno-lint-ignore require-await
+  async completeCheckoutWelcomeEmail(checkoutSessionId: string, succeeded = true): Promise<void> {
+    this.checkFailure("completeCheckoutWelcomeEmail");
+    this.welcomeEmailClaimed.delete(checkoutSessionId);
+    if (succeeded) {
+      this.welcomeEmailSent.add(checkoutSessionId);
+    }
   }
 
   // deno-lint-ignore require-await
@@ -241,6 +267,15 @@ export class FakeSubscriptionStore implements SubscriptionStore {
   // deno-lint-ignore require-await
   async recordReferral(input: FakeReferralRecord): Promise<void> {
     this.checkFailure("recordReferral");
+    if (input.checkoutSessionId && this.completedCheckoutReferrals.has(input.checkoutSessionId)) {
+      return;
+    }
+    if (this.referrals.some((entry) => entry.referredUserId === input.referredUserId)) {
+      return;
+    }
     this.referrals.push(input);
+    if (input.checkoutSessionId) {
+      this.completedCheckoutReferrals.add(input.checkoutSessionId);
+    }
   }
 }

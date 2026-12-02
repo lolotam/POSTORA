@@ -145,6 +145,87 @@ function applyNullableFilter(
  * status, stripe_subscription_id, and updated_at so a concurrent Stripe reconcile
  * cannot be overwritten by a stale admin read.
  */
+export interface AdminSetUserRoleAndPlanArgs {
+  p_user_id: string;
+  p_new_role: "user" | "admin" | "subscriber";
+  p_plan_slug: string | null;
+  p_sync_quotas: boolean;
+  p_expected_sub_id: string | null;
+  p_expected_status: string | null;
+  p_expected_stripe_subscription_id: string | null;
+  p_expected_updated_at: string | null;
+}
+
+export interface AdminRolePlanRpcClient {
+  rpc(
+    fn: "admin_set_user_role_and_plan",
+    args: AdminSetUserRoleAndPlanArgs,
+  ): PromiseLike<{ error: unknown }>;
+}
+
+/**
+ * Selects expected compare-and-set tokens for the user's current subscription row.
+ * Returns null tokens when no local row exists yet.
+ */
+export function selectAdminSubscriptionCasTokens(
+  existingSubs: readonly AdminExistingSubscriptionRow[],
+): {
+  expectedSubId: string | null;
+  expectedStatus: string | null;
+  expectedStripeSubscriptionId: string | null;
+  expectedUpdatedAt: string | null;
+} {
+  if (existingSubs.length === 0) {
+    return {
+      expectedSubId: null,
+      expectedStatus: null,
+      expectedStripeSubscriptionId: null,
+      expectedUpdatedAt: null,
+    };
+  }
+
+  const isEntitled = (status: string) =>
+    (ENTITLED_SUBSCRIPTION_STATUSES as readonly string[]).includes(status);
+  const [currentSub] = [...existingSubs].sort(
+    (a, b) => Number(isEntitled(b.status)) - Number(isEntitled(a.status)),
+  );
+
+  return {
+    expectedSubId: currentSub.id,
+    expectedStatus: currentSub.status,
+    expectedStripeSubscriptionId: currentSub.stripe_subscription_id,
+    expectedUpdatedAt: currentSub.updated_at,
+  };
+}
+
+/**
+ * Atomically transitions role, compare-and-set guarded subscription row, and quota
+ * overrides in a single database transaction so CAS conflicts roll back everything.
+ */
+export async function executeAdminRoleAndPlanChange(
+  client: AdminRolePlanRpcClient,
+  params: {
+    userId: string;
+    newRole: "user" | "admin" | "subscriber";
+    planSlug: string | null;
+    syncQuotas: boolean;
+    existingSubs?: readonly AdminExistingSubscriptionRow[];
+  },
+): Promise<void> {
+  const cas = selectAdminSubscriptionCasTokens(params.existingSubs ?? []);
+  const { error } = await client.rpc("admin_set_user_role_and_plan", {
+    p_user_id: params.userId,
+    p_new_role: params.newRole,
+    p_plan_slug: params.planSlug,
+    p_sync_quotas: params.syncQuotas,
+    p_expected_sub_id: cas.expectedSubId,
+    p_expected_status: cas.expectedStatus,
+    p_expected_stripe_subscription_id: cas.expectedStripeSubscriptionId,
+    p_expected_updated_at: cas.expectedUpdatedAt,
+  });
+  if (error) throw error;
+}
+
 export async function executeAdminSubscriptionPlanMutation(
   table: AdminPlanWriteTable,
   mutation: AdminSubscriptionPlanMutation,

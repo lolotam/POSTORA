@@ -1,6 +1,7 @@
 import { assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import type Stripe from "https://esm.sh/stripe@18.5.0";
+import { collectStripePages } from "../stripe-webhook/subscriptionSelection.ts";
 import { syncUserQuotas } from "./syncUserQuotas.ts";
 
 const PRO_PLAN_ID = "11111111-1111-4111-8111-111111111111";
@@ -423,6 +424,7 @@ Deno.test("syncUserQuotas throws on ambiguous unlinked email customer matches wi
       list: async () => ({ data: [{ id: "cus_1" }, { id: "cus_2" }] }),
     },
     subscriptions: {
+      // deno-lint-ignore require-await
       list: async () => ({ data: [] }),
     },
   } as unknown as Stripe;
@@ -485,7 +487,7 @@ Deno.test("syncUserQuotas revokes stale Stripe-linked subscription when Stripe h
   );
   assertEquals((revokeWrite?.payload as Record<string, unknown>)?.status, "cancelled");
 
-  // Manual admin grant (stripe_subscription_id: null) must stay untouched
+  // Manual admin grant (stripe_subscription_id: null) must stay untouched and keep overrides.
   const adminGrantDb = fakeSupabase({
     roles: { "user-manual": "subscriber" },
     subscriptions: {
@@ -499,16 +501,143 @@ Deno.test("syncUserQuotas revokes stale Stripe-linked subscription when Stripe h
       },
     },
   });
-  const freeSlug = await syncUserQuotas(
+  const preservedSlug = await syncUserQuotas(
     adminGrantDb.client,
     fakeStripeWithNoCustomer(),
     "user-manual",
     "manual@example.com",
   );
-  assertEquals(freeSlug, "free");
+  assertEquals(preservedSlug, "pro");
   assertEquals(adminGrantDb.roles["user-manual"], "subscriber");
   assertEquals(
     adminGrantDb.calls.some((c) => c.table === "user_subscriptions" && c.op === "upsert"),
     false,
+  );
+  assertEquals(
+    adminGrantDb.calls.some((c) => c.table === "user_quotas"),
+    false,
+  );
+});
+
+Deno.test("syncUserQuotas rejects unlinked customer or subscription owned by another user via metadata", async () => {
+  const { client, calls, roles } = fakeSupabase({ roles: { "user-a": "user" } });
+  const foreignCustomerStripe = {
+    customers: {
+      // deno-lint-ignore require-await
+      list: async () => ({
+        data: [{ id: "cus_b", metadata: { supabase_user_id: "user-b" } }],
+      }),
+    },
+    subscriptions: {
+      // deno-lint-ignore require-await
+      list: async () => ({ data: [] }),
+    },
+  } as unknown as Stripe;
+
+  await assertRejects(
+    () => syncUserQuotas(client, foreignCustomerStripe, "user-a", "shared@example.com"),
+    Error,
+    "belongs to another user",
+  );
+  assertEquals(calls.some((c) => c.op === "upsert"), false);
+  assertEquals(roles["user-a"], "user");
+
+  const foreignSubStripe = {
+    customers: {
+      // deno-lint-ignore require-await
+      list: async () => ({ data: [{ id: "cus_untagged" }] }),
+    },
+    subscriptions: {
+      // deno-lint-ignore require-await
+      list: async () => ({
+        data: [
+          {
+            id: "sub_foreign",
+            status: "active",
+            metadata: { user_id: "user-b", plan_id: PRO_PLAN_ID },
+            items: { data: [{ current_period_start: 100, current_period_end: 200 }] },
+          },
+        ],
+      }),
+    },
+  } as unknown as Stripe;
+
+  await assertRejects(
+    () => syncUserQuotas(client, foreignSubStripe, "user-a", "shared@example.com"),
+    Error,
+    "belongs to another user",
+  );
+  assertEquals(calls.some((c) => c.op === "upsert"), false);
+});
+
+Deno.test("syncUserQuotas reconciles an active fallback subscription omitted by list rather than cancelling it", async () => {
+  const { client, calls, roles } = fakeSupabase({
+    roles: { "user-fallback": "user" },
+    subscriptions: {
+      "user-fallback": {
+        user_id: "user-fallback",
+        plan_id: PRO_PLAN_ID,
+        status: "active",
+        stripe_customer_id: "cus_stale",
+        stripe_subscription_id: "sub_active_fallback",
+        cancel_at_period_end: false,
+      },
+    },
+  });
+
+  const stripe = {
+    customers: {
+      list: () => {
+        throw new Error("should not search by email when linked");
+      },
+    },
+    subscriptions: {
+      // deno-lint-ignore require-await
+      list: async () => ({ data: [] }),
+      // deno-lint-ignore require-await
+      retrieve: async (id: string) => ({
+        id,
+        status: "active",
+        customer: "cus_real_owner",
+        cancel_at_period_end: false,
+        metadata: { user_id: "user-fallback" },
+        items: {
+          data: [
+            {
+              price: { id: "price_1TMF1W07RNvknHFcjDqtIPiG" },
+              current_period_start: 1700000000,
+              current_period_end: 1702592000,
+            },
+          ],
+        },
+      }),
+    },
+  } as unknown as Stripe;
+
+  const slug = await syncUserQuotas(client, stripe, "user-fallback", "fallback@example.com");
+  assertEquals(slug, "pro");
+  assertEquals(roles["user-fallback"], "subscriber");
+  const subWrite = calls.find((c) => c.table === "user_subscriptions" && c.op === "upsert");
+  assertEquals((subWrite?.payload as Record<string, unknown>)?.status, "active");
+  assertEquals((subWrite?.payload as Record<string, unknown>)?.stripe_customer_id, "cus_real_owner");
+  assertEquals(
+    (subWrite?.payload as Record<string, unknown>)?.stripe_subscription_id,
+    "sub_active_fallback",
+  );
+});
+
+Deno.test("collectStripePages throws instead of silently truncating when has_more exceeds safety cap", async () => {
+  await assertRejects(
+    () =>
+      collectStripePages(
+        // deno-lint-ignore require-await
+        async () => ({
+          data: [{ id: "sub_1" }, { id: "sub_2" }],
+          has_more: true,
+        }),
+        2,
+      ),
+    Error,
+    "has_more remained true",
   );
 });

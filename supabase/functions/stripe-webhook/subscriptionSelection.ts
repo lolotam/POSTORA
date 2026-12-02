@@ -1,9 +1,14 @@
-import { extractStripeId, type StripeSubscriptionLike } from "./metadata.ts";
+import { emptyToNull, extractStripeId, type StripeSubscriptionLike } from "./metadata.ts";
 import { mapStripeSubscriptionStatus, resolveSubscriptionPeriod } from "./subscriptionStatus.ts";
 
 export interface StripeListPage<T extends { id: string }> {
   data: T[];
   has_more?: boolean;
+}
+
+export interface StripeCustomerLike {
+  id: string;
+  metadata?: Record<string, string | null | undefined> | null;
 }
 
 export interface StripeClientLike {
@@ -12,7 +17,7 @@ export interface StripeClientLike {
       email: string;
       limit: number;
       starting_after?: string;
-    }): Promise<StripeListPage<{ id: string }>>;
+    }): Promise<StripeListPage<StripeCustomerLike>>;
   };
   subscriptions: {
     list(params: {
@@ -23,6 +28,13 @@ export interface StripeClientLike {
     }): Promise<StripeListPage<StripeSubscriptionLike>>;
     retrieve?(id: string): Promise<StripeSubscriptionLike>;
   };
+}
+
+export function extractMetadataUserId(
+  metadata?: Record<string, string | null | undefined> | null,
+): string | null {
+  if (!metadata) return null;
+  return emptyToNull(metadata.supabase_user_id) ?? emptyToNull(metadata.user_id);
 }
 
 export function isStripeNotFoundError(error: unknown): boolean {
@@ -38,10 +50,15 @@ export async function collectStripePages<T extends { id: string }>(
   const items: T[] = [];
   let startingAfter: string | undefined;
 
-  while (items.length < maxItems) {
+  while (true) {
     const page = await fetchPage(startingAfter);
     items.push(...page.data);
     if (!page.has_more || page.data.length === 0) break;
+    if (items.length >= maxItems) {
+      throw new Error(
+        `Stripe list pagination exceeded safety cap (${maxItems} items) while has_more remained true`,
+      );
+    }
     startingAfter = page.data[page.data.length - 1].id;
   }
 
@@ -64,13 +81,14 @@ export async function listAllCustomerSubscriptions(
 
 /**
  * Resolves the authoritative Stripe customer for an account without allowing ambiguous
- * email lookups to override or hijack an already-linked Stripe customer/subscription.
+ * or cross-owner email lookups to override or hijack another user's Stripe customer.
  */
 export async function resolveExclusiveStripeCustomerId(
   stripe: StripeClientLike,
   email: string,
   linkedCustomerId?: string | null,
   linkedSubscriptionId?: string | null,
+  expectedUserId?: string,
 ): Promise<string | null> {
   if (linkedCustomerId) {
     return linkedCustomerId;
@@ -98,12 +116,57 @@ export async function resolveExclusiveStripeCustomerId(
   );
 
   if (customers.length === 0) return null;
+
+  if (expectedUserId) {
+    const ownedByTarget = customers.filter(
+      (customer) => extractMetadataUserId(customer.metadata) === expectedUserId,
+    );
+    if (ownedByTarget.length === 1) {
+      return ownedByTarget[0].id;
+    }
+    if (ownedByTarget.length > 1) {
+      throw new Error(
+        `Ambiguous Stripe customer lookup for ${email}: found ${ownedByTarget.length} matching customers`,
+      );
+    }
+  }
+
   if (customers.length > 1) {
     throw new Error(
       `Ambiguous Stripe customer lookup for ${email}: found ${customers.length} customers`,
     );
   }
-  return customers[0].id;
+
+  const onlyCustomer = customers[0];
+  const customerOwner = extractMetadataUserId(onlyCustomer.metadata);
+  if (expectedUserId && customerOwner && customerOwner !== expectedUserId) {
+    throw new Error(
+      `Stripe customer ${onlyCustomer.id} belongs to another user`,
+    );
+  }
+
+  return onlyCustomer.id;
+}
+
+/**
+ * Verifies unlinked subscriptions on an email-resolved customer do not claim ownership
+ * by another app user via subscription metadata.
+ */
+export function filterOwnedSubscriptions(
+  subs: readonly StripeSubscriptionLike[],
+  expectedUserId: string,
+  requireAbsentOrMatchingOwner: boolean,
+): StripeSubscriptionLike[] {
+  if (!requireAbsentOrMatchingOwner) return [...subs];
+  return subs.filter((sub) => {
+    const subOwner = extractMetadataUserId(sub.metadata);
+    if (subOwner && subOwner !== expectedUserId) {
+      throw new Error(
+        `Stripe subscription ${sub.id} belongs to another user`,
+      );
+    }
+    return true;
+  });
 }
 
 function periodEndMs(subscription: StripeSubscriptionLike): number {

@@ -663,6 +663,7 @@ Deno.test("28. relink passes expectedCurrentSubscriptionId (sub_A) and refuses i
   });
 
   const lookup: StripeSubscriptionLookup = {
+    // deno-lint-ignore require-await
     retrieveSubscription: async (id) => {
       if (id === "sub_A") {
         // Concurrent request installed sub_C while we checked sub_A in Stripe!

@@ -149,6 +149,18 @@ export function createSupabaseSubscriptionStore(
       return Boolean(data);
     },
 
+    async completeCheckoutWelcomeEmail(
+      checkoutSessionId: string,
+      succeeded = true,
+    ): Promise<void> {
+      const { error } = await supabase.rpc("complete_stripe_checkout_welcome_email", {
+        p_checkout_session_id: checkoutSessionId,
+        p_succeeded: succeeded,
+      });
+
+      if (error) throw storeError("completeCheckoutWelcomeEmail", error);
+    },
+
     async upsertForUser(row: SubscriptionWrite): Promise<"written" | "user_missing"> {
       const { error } = await supabase
         .from("user_subscriptions")
@@ -313,11 +325,13 @@ export function createSupabaseSubscriptionStore(
       referrerId: string;
       referredUserId: string;
       referralCode: string;
+      checkoutSessionId?: string | null;
     }): Promise<void> {
       const { error } = await supabase.rpc("record_stripe_referral", {
         p_referrer_id: input.referrerId,
         p_referred_user_id: input.referredUserId,
         p_referral_code: input.referralCode,
+        p_checkout_session_id: input.checkoutSessionId ?? null,
       });
 
       if (error) throw storeError("recordReferral", error);

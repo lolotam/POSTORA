@@ -286,6 +286,11 @@ SELECT stripe_subscription_id, count(*) FROM public.user_subscriptions
 WHERE stripe_subscription_id IS NOT NULL
 GROUP BY stripe_subscription_id HAVING count(*) > 1;
 
+-- Referred users with more than one reward row.
+SELECT referred_user_id, count(*) FROM public.referrals
+WHERE referred_user_id IS NOT NULL
+GROUP BY referred_user_id HAVING count(*) > 1;
+
 -- Plans the seed expects.
 SELECT s.slug FROM (VALUES ('pro'), ('business')) AS s(slug)
 WHERE NOT EXISTS (SELECT 1 FROM public.subscription_plans p WHERE p.slug = s.slug);

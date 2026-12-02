@@ -186,9 +186,15 @@ BEGIN
   ASSERT v_max_profiles = 99, 'same-plan active replay must preserve deliberate override';
 
   -- Older snapshot for u4 is refused ('stale_snapshot') leaving status, plan, and override untouched.
+  INSERT INTO public.coupons (id, code, discount_type, discount_amount)
+  VALUES ('c5620000-0000-4000-8000-000000000001', 'SAVE562', 'percentage', 20.00)
+  ON CONFLICT (id) DO NOTHING;
+
+  -- Stale snapshot with valid coupon on same subscription preserves coupon without overwriting status/overrides.
   v_res := public.reconcile_stripe_subscription(
     'b4444444-4444-4444-8444-444444444444',
-    v_biz_id, 'past_due', 'cus_4', 'sub_4', now() - interval '10 days', now(), false, NULL, true, NULL,
+    v_biz_id, 'past_due', 'cus_4', 'sub_4', now() - interval '10 days', now(), false,
+    'c5620000-0000-4000-8000-000000000001', false, NULL,
     '2026-12-02T10:02:00Z'::timestamptz
   );
   ASSERT v_res = 'stale_snapshot', format('expected stale_snapshot, got %s', v_res);
@@ -196,6 +202,9 @@ BEGIN
   ASSERT v_sub_status = 'active', format('stale snapshot must not change status, got %s', v_sub_status);
   SELECT max_profiles INTO v_max_profiles FROM public.user_quotas WHERE user_id = 'b4444444-4444-4444-8444-444444444444';
   ASSERT v_max_profiles = 99, 'stale snapshot must preserve deliberate override';
+  ASSERT (
+    SELECT coupon_id FROM public.user_subscriptions WHERE user_id = 'b4444444-4444-4444-8444-444444444444'
+  ) = 'c5620000-0000-4000-8000-000000000001', 'stale checkout snapshot must preserve null coupon_id on matching sub';
 
   -- Different active subscription without matching expected_current_subscription_id is refused.
   v_res := public.reconcile_stripe_subscription(
@@ -382,29 +391,49 @@ DO $referral_contract$
 DECLARE
   v_referred_by uuid;
   v_ref_count integer;
+  v_shared_count integer;
   v_claimed boolean;
 BEGIN
+  -- Two distinct referred users sharing the SAME referrer code must BOTH receive reward rows.
   PERFORM public.record_stripe_referral(
     'b1111111-1111-4111-8111-111111111111',
     'b3333333-3333-4333-8333-333333333333',
-    'REF562TEST'
+    'SHARED562',
+    'cs_sql_562_u3'
   );
-  -- Second call (e.g., concurrent async checkout event) is idempotent and preserves attribution.
+  PERFORM public.record_stripe_referral(
+    'b1111111-1111-4111-8111-111111111111',
+    'b5555555-5555-4555-8555-555555555555',
+    'SHARED562',
+    'cs_sql_562_u5'
+  );
+  -- Second call for same referred_user_id is idempotent and preserves attribution.
   PERFORM public.record_stripe_referral(
     'b4444444-4444-4444-8444-444444444444',
     'b3333333-3333-4333-8333-333333333333',
-    'REF562SECOND'
+    'REF562SECOND',
+    'cs_sql_562_u3_dup'
   );
   SELECT referred_by INTO v_referred_by
     FROM public.profiles WHERE id = 'b3333333-3333-4333-8333-333333333333';
   SELECT count(*) INTO v_ref_count
     FROM public.referrals WHERE referred_user_id = 'b3333333-3333-4333-8333-333333333333';
+  SELECT count(*) INTO v_shared_count
+    FROM public.referrals WHERE referral_code = 'SHARED562';
   ASSERT v_referred_by = 'b1111111-1111-4111-8111-111111111111' AND v_ref_count = 1;
+  ASSERT v_shared_count = 2, format('two users with same referral_code expected 2 rewards, got %s', v_shared_count);
 
+  -- Re-runnable welcome-email lease: failure releases lease; completion prevents duplicates.
   v_claimed := public.claim_stripe_checkout_side_effects('cs_sql_562_1', 'b3333333-3333-4333-8333-333333333333');
-  ASSERT v_claimed = true, 'first side-effect claim must return true';
+  ASSERT v_claimed = true, 'first welcome-email claim must return true';
   v_claimed := public.claim_stripe_checkout_side_effects('cs_sql_562_1', 'b3333333-3333-4333-8333-333333333333');
-  ASSERT v_claimed = false, 'duplicate checkout side-effect claim must return false';
+  ASSERT v_claimed = false, 'concurrent welcome-email claim within lease must return false';
+  PERFORM public.complete_stripe_checkout_welcome_email('cs_sql_562_1', false);
+  v_claimed := public.claim_stripe_checkout_side_effects('cs_sql_562_1', 'b3333333-3333-4333-8333-333333333333');
+  ASSERT v_claimed = true, 'released lease after failed email send must be re-claimable';
+  PERFORM public.complete_stripe_checkout_welcome_email('cs_sql_562_1', true);
+  v_claimed := public.claim_stripe_checkout_side_effects('cs_sql_562_1', 'b3333333-3333-4333-8333-333333333333');
+  ASSERT v_claimed = false, 'completed welcome-email send must suppress duplicates';
 END $referral_contract$;
 
 -- 5. Price lookup.
@@ -476,7 +505,8 @@ BEGIN
       PERFORM public.record_stripe_referral(
         'b1111111-1111-4111-8111-111111111111',
         'b3333333-3333-4333-8333-333333333333',
-        'DENIED562'
+        'DENIED562',
+        NULL
       );
       RAISE EXCEPTION '% must not execute record_stripe_referral', v_role;
     EXCEPTION WHEN insufficient_privilege THEN
@@ -486,6 +516,13 @@ BEGIN
     BEGIN
       PERFORM public.claim_stripe_checkout_side_effects('cs_denied_' || v_role, 'b1111111-1111-4111-8111-111111111111');
       RAISE EXCEPTION '% must not execute claim_stripe_checkout_side_effects', v_role;
+    EXCEPTION WHEN insufficient_privilege THEN
+      NULL;
+    END;
+
+    BEGIN
+      PERFORM public.complete_stripe_checkout_welcome_email('cs_denied_' || v_role, true);
+      RAISE EXCEPTION '% must not execute complete_stripe_checkout_welcome_email', v_role;
     EXCEPTION WHEN insufficient_privilege THEN
       NULL;
     END;
@@ -506,6 +543,101 @@ BEGIN
   ASSERT v_outcome = 'claimed', format('service_role claim expected claimed, got %s', v_outcome);
   RESET ROLE;
 END $grant_surface_contract$;
+
+-- 7. Atomic admin_set_user_role_and_plan: non-admin rejected, CAS rollback preserves role & quotas, happy path commits together.
+DO $admin_role_plan_contract$
+DECLARE
+  v_sub_id uuid;
+  v_sub_updated_at timestamptz;
+  v_pro_id uuid;
+  v_biz_id uuid;
+  v_sqlstate text;
+  v_role public.app_role;
+  v_max_profiles integer;
+  v_plan_id uuid;
+BEGIN
+  SELECT id INTO v_pro_id FROM public.subscription_plans WHERE slug = 'pro';
+  SELECT id INTO v_biz_id FROM public.subscription_plans WHERE slug = 'business';
+  SELECT id, updated_at INTO v_sub_id, v_sub_updated_at
+    FROM public.user_subscriptions
+   WHERE user_id = 'b3333333-3333-4333-8333-333333333333';
+
+  -- Target user starts as admin with active pro subscription and deliberate quota override.
+  UPDATE public.user_roles
+     SET role = 'admin'::public.app_role
+   WHERE user_id = 'b3333333-3333-4333-8333-333333333333';
+  INSERT INTO public.user_quotas (user_id, max_profiles)
+  VALUES ('b3333333-3333-4333-8333-333333333333', 777)
+  ON CONFLICT (user_id) DO UPDATE SET max_profiles = EXCLUDED.max_profiles;
+
+  -- Non-admin authenticated user cannot execute admin_set_user_role_and_plan.
+  PERFORM set_config('request.jwt.claim.sub', 'b1111111-1111-4111-8111-111111111111', true);
+  SET LOCAL ROLE authenticated;
+  BEGIN
+    PERFORM public.admin_set_user_role_and_plan(
+      'b3333333-3333-4333-8333-333333333333',
+      'subscriber'::public.app_role,
+      'business',
+      true,
+      v_sub_id,
+      'active',
+      NULL,
+      v_sub_updated_at
+    );
+    RAISE EXCEPTION 'non-admin authenticated caller must be rejected';
+  EXCEPTION WHEN insufficient_privilege THEN
+    GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
+    ASSERT v_sqlstate = '42501', format('expected 42501, got %s', v_sqlstate);
+  END;
+  RESET ROLE;
+
+  -- Admin with stale CAS tokens fails (40001) and leaves admin role + plan + quotas completely unchanged.
+  PERFORM set_config('request.jwt.claim.sub', 'b2222222-2222-4222-8222-222222222222', true);
+  SET LOCAL ROLE authenticated;
+  BEGIN
+    PERFORM public.admin_set_user_role_and_plan(
+      'b3333333-3333-4333-8333-333333333333',
+      'subscriber'::public.app_role,
+      'business',
+      true,
+      v_sub_id,
+      'cancelled',
+      NULL,
+      v_sub_updated_at
+    );
+    RAISE EXCEPTION 'expected CAS failure on stale expected status';
+  EXCEPTION WHEN serialization_failure THEN
+    GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
+    ASSERT v_sqlstate = '40001', format('expected 40001, got %s', v_sqlstate);
+  END;
+  RESET ROLE;
+
+  SELECT role INTO v_role FROM public.user_roles WHERE user_id = 'b3333333-3333-4333-8333-333333333333';
+  SELECT max_profiles INTO v_max_profiles FROM public.user_quotas WHERE user_id = 'b3333333-3333-4333-8333-333333333333';
+  SELECT plan_id INTO v_plan_id FROM public.user_subscriptions WHERE user_id = 'b3333333-3333-4333-8333-333333333333';
+  ASSERT v_role = 'admin'::public.app_role, 'CAS rejection must leave admin role unchanged';
+  ASSERT v_max_profiles = 777, 'CAS rejection must leave quota override unchanged';
+  ASSERT v_plan_id = v_pro_id, 'CAS rejection must leave plan_id unchanged';
+
+  -- Admin with matching CAS tokens updates role, plan, and quota overrides atomically.
+  SET LOCAL ROLE authenticated;
+  PERFORM public.admin_set_user_role_and_plan(
+    'b3333333-3333-4333-8333-333333333333',
+    'subscriber'::public.app_role,
+    'business',
+    true,
+    v_sub_id,
+    'active',
+    NULL,
+    v_sub_updated_at
+  );
+  RESET ROLE;
+
+  SELECT role INTO v_role FROM public.user_roles WHERE user_id = 'b3333333-3333-4333-8333-333333333333';
+  SELECT max_profiles INTO v_max_profiles FROM public.user_quotas WHERE user_id = 'b3333333-3333-4333-8333-333333333333';
+  SELECT plan_id INTO v_plan_id FROM public.user_subscriptions WHERE user_id = 'b3333333-3333-4333-8333-333333333333';
+  ASSERT v_role = 'subscriber'::public.app_role AND v_plan_id = v_biz_id AND v_max_profiles IS NULL;
+END $admin_role_plan_contract$;
 
 ROLLBACK;
 

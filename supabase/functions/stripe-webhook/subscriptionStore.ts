@@ -40,6 +40,7 @@ export interface SubscriptionStore {
   findByUserId(userId: string): Promise<SubscriptionRow | null>;
   reconcileSubscription(input: ReconcileSubscriptionInput): Promise<ReconcileSubscriptionOutcome>;
   claimCheckoutSideEffects(checkoutSessionId: string, userId: string): Promise<boolean>;
+  completeCheckoutWelcomeEmail(checkoutSessionId: string, succeeded?: boolean): Promise<void>;
   upsertForUser(row: SubscriptionWrite): Promise<"written" | "user_missing">;
   planIdForPrice(priceId: string): Promise<string | null>;
   planExists(planId: string): Promise<boolean>;
@@ -52,5 +53,6 @@ export interface SubscriptionStore {
     referrerId: string;
     referredUserId: string;
     referralCode: string;
+    checkoutSessionId?: string | null;
   }): Promise<void>;
 }

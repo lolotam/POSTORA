@@ -2,6 +2,7 @@ import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { extractStripeId, type StripeSubscriptionLike } from "../stripe-webhook/metadata.ts";
 import {
+  filterOwnedSubscriptions,
   isStripeNotFoundError,
   listAllCustomerSubscriptions,
   pickBestEntitlingSubscription,
@@ -13,6 +14,7 @@ import {
   resolveSubscriptionPeriod,
 } from "../stripe-webhook/subscriptionStatus.ts";
 import { createSupabaseSubscriptionStore } from "../stripe-webhook/supabaseSubscriptionStore.ts";
+import type { SubscriptionStore } from "../stripe-webhook/subscriptionStore.ts";
 import { resolvePlanIdFromPriceOrMetadata } from "../stripe-webhook/subscriptionSync.ts";
 
 export const logStep = (step: string, details?: unknown) => {
@@ -24,7 +26,26 @@ function isEntitlingLocalStatus(status: string): boolean {
   return status === "active" || status === "past_due";
 }
 
-async function resolveNonEntitlingStripeSubscription(
+async function lookupPlanSlug(
+  supabase: SupabaseClient,
+  planId: string,
+): Promise<string> {
+  const { data: planRow, error: planLookupError } = await supabase
+    .from("subscription_plans")
+    .select("slug")
+    .eq("id", planId)
+    .maybeSingle();
+
+  if (planLookupError) {
+    throw new Error(`Plan lookup failed for id ${planId}: ${planLookupError.message}`);
+  }
+  if (!planRow?.slug) {
+    throw new Error(`No subscription_plans row for id ${planId}`);
+  }
+  return planRow.slug;
+}
+
+async function retrieveLinkedSubscriptionFallback(
   stripe: Stripe,
   allSubs: readonly StripeSubscriptionLike[],
   linkedSubscriptionId: string,
@@ -40,10 +61,57 @@ async function resolveNonEntitlingStripeSubscription(
   }
 }
 
+async function reconcileEntitlingSubscription(
+  supabase: SupabaseClient,
+  store: SubscriptionStore,
+  userId: string,
+  match: StripeSubscriptionLike,
+  fallbackCustomerId: string,
+  existingSubscriptionId: string | null | undefined,
+  snapshotAt: string,
+): Promise<string> {
+  const resolvedPlanId = await resolvePlanIdFromPriceOrMetadata(store, match);
+  if (!resolvedPlanId) {
+    throw new Error(`Unresolvable Stripe plan for entitling subscription ${match.id}`);
+  }
+
+  const planSlug = await lookupPlanSlug(supabase, resolvedPlanId);
+  const mappedStatus = mapStripeSubscriptionStatus(match.status) as "active" | "past_due";
+  const { start: periodStart, end: periodEnd } = resolveSubscriptionPeriod(match);
+  const expectedCurrentSubscriptionId =
+    existingSubscriptionId && existingSubscriptionId !== match.id
+      ? existingSubscriptionId
+      : null;
+
+  const outcome = await store.reconcileSubscription({
+    row: {
+      user_id: userId,
+      plan_id: resolvedPlanId,
+      status: mappedStatus,
+      stripe_customer_id: extractStripeId(match.customer) ?? fallbackCustomerId,
+      stripe_subscription_id: match.id,
+      current_period_start: periodStart,
+      current_period_end: periodEnd,
+      cancel_at_period_end: Boolean(match.cancel_at_period_end),
+    },
+    clearCoupon: false,
+    expectedCurrentSubscriptionId,
+    snapshotAt,
+  });
+
+  if (outcome !== "synced") {
+    throw new Error(`Failed to reconcile user_subscriptions for ${userId}: ${outcome}`);
+  }
+
+  await store.clearQuotaOverrides(userId);
+  logStep("Repaired user_subscriptions and synced quotas from Stripe", { userId, planSlug });
+  return planSlug;
+}
+
 /**
  * Repairs one user's plan from Stripe, revokes stale Stripe-linked local
- * entitlements when Stripe has no active/past_due subscription, and clears
- * per-user overrides so effective_user_quotas() resolves current plan defaults.
+ * entitlements only after confirming Stripe has no entitling subscription,
+ * preserves manual grants without erasing overrides, and clears overrides otherwise.
  */
 export async function syncUserQuotas(
   supabase: SupabaseClient,
@@ -63,82 +131,70 @@ export async function syncUserQuotas(
     email,
     existingRow?.stripe_customer_id,
     existingRow?.stripe_subscription_id,
+    userId,
   );
 
   const allSubs = customerId
     ? await listAllCustomerSubscriptions(stripeClient, customerId)
     : [];
+  const isUnlinkedEmailLookup =
+    !existingRow?.stripe_customer_id && !existingRow?.stripe_subscription_id;
+  const ownedSubs = filterOwnedSubscriptions(allSubs, userId, isUnlinkedEmailLookup);
 
-  const match = pickBestEntitlingSubscription(allSubs, {
+  let match = pickBestEntitlingSubscription(ownedSubs, {
     preferredSubId: existingRow?.stripe_subscription_id,
   });
 
-  if (match && customerId) {
-    const resolvedPlanId = await resolvePlanIdFromPriceOrMetadata(store, match);
-    if (!resolvedPlanId) {
-      throw new Error(`Unresolvable Stripe plan for entitling subscription ${match.id}`);
-    }
-
-    const { data: planRow, error: planLookupError } = await supabase
-      .from("subscription_plans")
-      .select("slug")
-      .eq("id", resolvedPlanId)
-      .maybeSingle();
-
-    if (planLookupError) {
-      throw new Error(`Plan lookup failed for id ${resolvedPlanId}: ${planLookupError.message}`);
-    }
-    if (!planRow?.slug) {
-      throw new Error(`No subscription_plans row for id ${resolvedPlanId}`);
-    }
-
-    const planSlug = planRow.slug;
-    const mappedStatus = mapStripeSubscriptionStatus(match.status) as "active" | "past_due";
-    const { start: periodStart, end: periodEnd } = resolveSubscriptionPeriod(match);
-    const expectedCurrentSubscriptionId =
-      existingRow?.stripe_subscription_id && existingRow.stripe_subscription_id !== match.id
-        ? existingRow.stripe_subscription_id
-        : null;
-
-    const outcome = await store.reconcileSubscription({
-      row: {
-        user_id: userId,
-        plan_id: resolvedPlanId,
-        status: mappedStatus,
-        stripe_customer_id: extractStripeId(match.customer) ?? customerId,
-        stripe_subscription_id: match.id,
-        current_period_start: periodStart,
-        current_period_end: periodEnd,
-        cancel_at_period_end: Boolean(match.cancel_at_period_end),
-      },
-      clearCoupon: false,
-      expectedCurrentSubscriptionId,
-      snapshotAt,
-    });
-
-    if (outcome !== "synced") {
-      throw new Error(`Failed to reconcile user_subscriptions for ${userId}: ${outcome}`);
-    }
-
-    await store.clearQuotaOverrides(userId);
-    logStep("Repaired user_subscriptions and synced quotas from Stripe", { userId, planSlug });
-    return planSlug;
-  }
-
-  // Stripe has no entitling subscription. Revoke a stale Stripe-linked local
-  // entitlement through the locked RPC, while leaving unlinked admin grants alone.
-  if (existingRow?.stripe_subscription_id && isEntitlingLocalStatus(existingRow.status)) {
-    const liveLinked = await resolveNonEntitlingStripeSubscription(
+  let fallbackLinked: StripeSubscriptionLike | null = null;
+  if (!match && existingRow?.stripe_subscription_id) {
+    fallbackLinked = await retrieveLinkedSubscriptionFallback(
       stripe,
-      allSubs,
+      ownedSubs,
       existingRow.stripe_subscription_id,
     );
-    const mappedNonEntitling = liveLinked
+    if (
+      fallbackLinked &&
+      isEntitlingLocalStatus(mapStripeSubscriptionStatus(fallbackLinked.status))
+    ) {
+      match = fallbackLinked;
+    }
+  }
+
+  const effectiveCustomerId = extractStripeId(match?.customer) ?? customerId;
+  if (match && effectiveCustomerId) {
+    return await reconcileEntitlingSubscription(
+      supabase,
+      store,
+      userId,
+      match,
+      effectiveCustomerId,
+      existingRow?.stripe_subscription_id,
+      snapshotAt,
+    );
+  }
+
+  // Stripe has no entitling subscription. Preserve unlinked manual admin grants
+  // (leaving their quota overrides intact) and revoke only stale Stripe-linked rows.
+  if (existingRow && !existingRow.stripe_subscription_id && isEntitlingLocalStatus(existingRow.status)) {
+    const manualPlanSlug = await lookupPlanSlug(supabase, existingRow.plan_id);
+    logStep("Preserving manual subscription grant without modifying quotas", {
+      userId,
+      planSlug: manualPlanSlug,
+    });
+    return manualPlanSlug;
+  }
+
+  if (existingRow?.stripe_subscription_id && isEntitlingLocalStatus(existingRow.status)) {
+    const liveLinked =
+      fallbackLinked ??
+      (await retrieveLinkedSubscriptionFallback(
+        stripe,
+        ownedSubs,
+        existingRow.stripe_subscription_id,
+      ));
+    const revokeStatus = liveLinked
       ? mapStripeSubscriptionStatus(liveLinked.status)
       : "cancelled";
-    const revokeStatus = isEntitlingLocalStatus(mappedNonEntitling)
-      ? "cancelled"
-      : mappedNonEntitling;
     const { start: periodStart, end: periodEnd } = liveLinked
       ? resolveSubscriptionPeriod(liveLinked)
       : { start: null, end: null };

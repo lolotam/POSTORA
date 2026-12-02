@@ -2,9 +2,15 @@
 -- Run ONLY after the webhook / sync-user-quotas / backfill-subscription code has been reverted,
 -- because the new code requires every object dropped below.
 
+DROP FUNCTION IF EXISTS public.admin_set_user_role_and_plan(
+  uuid, public.app_role, text, boolean, uuid, text, text, timestamptz
+);
+DROP FUNCTION IF EXISTS public.complete_stripe_checkout_welcome_email(text, boolean);
 DROP FUNCTION IF EXISTS public.claim_stripe_checkout_side_effects(text, uuid);
+DROP FUNCTION IF EXISTS public.record_stripe_referral(uuid, uuid, text, text);
 DROP TABLE IF EXISTS public.stripe_checkout_side_effects;
-DROP FUNCTION IF EXISTS public.record_stripe_referral(uuid, uuid, text);
+DROP INDEX IF EXISTS public.referrals_referred_user_id_key;
+-- referrals_referral_code_key is intentionally not recreated if multiple rewards share a code.
 DROP FUNCTION IF EXISTS public.reconcile_stripe_subscription(
   uuid, uuid, text, text, text, timestamptz, timestamptz, boolean, uuid, boolean, text, timestamptz
 );

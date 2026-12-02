@@ -63,12 +63,18 @@ async function applyReferralBestEffort(
   deps: HandlerDeps,
   userId: string,
   referralCode: string | null,
+  checkoutSessionId: string | null,
 ): Promise<void> {
   if (!referralCode) return;
   await runBestEffort(deps.log, "referral", async () => {
     const referrerId = await deps.store.findReferrerId(referralCode);
     if (referrerId && referrerId !== userId) {
-      await deps.store.recordReferral({ referrerId, referredUserId: userId, referralCode });
+      await deps.store.recordReferral({
+        referrerId,
+        referredUserId: userId,
+        referralCode,
+        checkoutSessionId,
+      });
     }
   });
 }
@@ -115,29 +121,52 @@ async function handleCheckoutCompleted(
     deps.log,
     deps.lookup,
   );
+  let canRunCheckoutSideEffects = false;
   if (syncResult.outcome === "ignored") {
-    return { outcome: "ignored", reason: syncResult.reason, userId };
+    if (syncResult.reason !== "stale_snapshot") {
+      return { outcome: "ignored", reason: syncResult.reason, userId };
+    }
+    // A newer invoice/lifecycle event already reconciled the row; run checkout-only
+    // side effects if that committed row still belongs to this entitling subscription.
+    const currentRow = await deps.store.findByUserId(userId);
+    if (
+      !currentRow ||
+      currentRow.stripe_subscription_id !== subscription.id ||
+      (currentRow.status !== "active" && currentRow.status !== "past_due")
+    ) {
+      return { outcome: "ignored", reason: syncResult.reason, userId };
+    }
+    canRunCheckoutSideEffects = true;
+  } else {
+    canRunCheckoutSideEffects =
+      syncResult.subscriptionId === subscription.id &&
+      (syncResult.status === "active" || syncResult.status === "past_due");
   }
 
-  const canRunCheckoutSideEffects =
-    syncResult.subscriptionId === subscription.id &&
-    (syncResult.status === "active" || syncResult.status === "past_due") &&
-    Boolean(sessionId);
+  if (canRunCheckoutSideEffects) {
+    await applyReferralBestEffort(deps, userId, emptyToNull(metadata?.referral_code), sessionId);
 
-  if (canRunCheckoutSideEffects && sessionId) {
-    const claimedSideEffects = await deps.store.claimCheckoutSideEffects(
-      sessionId,
-      syncResult.userId,
-    );
-    if (claimedSideEffects) {
-      await applyReferralBestEffort(deps, syncResult.userId, emptyToNull(metadata?.referral_code));
-      const planName = emptyToNull(metadata?.plan_name) ?? "";
-      await runBestEffort(deps.log, "subscription_created email", () =>
-        deps.sendEmail("subscription_created", syncResult.userId, { plan_name: planName }),
-      );
+    const planName = emptyToNull(metadata?.plan_name) ?? "";
+    if (sessionId) {
+      const claimedWelcomeEmail = await deps.store.claimCheckoutSideEffects(sessionId, userId);
+      if (claimedWelcomeEmail) {
+        let emailSent = false;
+        try {
+          await deps.sendEmail("subscription_created", userId, { plan_name: planName });
+          emailSent = true;
+        } catch (err) {
+          deps.log("Best-effort subscription_created email failed", {
+            message: err instanceof Error ? err.message : String(err),
+          });
+        } finally {
+          await runBestEffort(deps.log, "completeCheckoutWelcomeEmail", () =>
+            deps.store.completeCheckoutWelcomeEmail(sessionId, emailSent),
+          );
+        }
+      }
     }
   }
-  return { outcome: "processed", userId: syncResult.userId };
+  return { outcome: "processed", userId };
 }
 
 async function handleSubscriptionLifecycle(

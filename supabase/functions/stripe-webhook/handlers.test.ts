@@ -77,10 +77,10 @@ function makeEnv() {
     emails,
     logs,
     deps,
-    setRetrieveError: (err: Error) => {
+    setRetrieveError: (err: Error | null) => {
       retrieveError = err;
     },
-    setEmailError: (err: Error) => {
+    setEmailError: (err: Error | null) => {
       emailError = err;
     },
   };
@@ -229,7 +229,12 @@ Deno.test("6. checkout referral records valid referrer and skips self-referral",
     }),
   );
   assertEquals(env.store.referrals, [
-    { referrerId: REFERRER_ID, referredUserId: USER_ID, referralCode: "OTHER" },
+    {
+      referrerId: REFERRER_ID,
+      referredUserId: USER_ID,
+      referralCode: "OTHER",
+      checkoutSessionId: "cs_other",
+    },
   ]);
 });
 
@@ -601,4 +606,97 @@ Deno.test("22. replacement relink during cancelled checkout/invoice does not fir
   );
   assertEquals(failRes, { outcome: "processed", userId: USER_ID });
   assertEquals(env.emails.length, 0);
+});
+
+Deno.test("23. checkout encountering stale_snapshot skips overwrite, preserves coupon_id, and runs referral and welcome email once", async () => {
+  const env = makeEnv();
+  env.store.coupons.add(COUPON_ID);
+  env.store.referrersByCode.set("FRIEND10", REFERRER_ID);
+  env.store.rolesByUser.set(USER_ID, "subscriber");
+  env.store.subscriptionsByUser.set(USER_ID, {
+    user_id: USER_ID,
+    plan_id: PRO_PLAN_ID,
+    status: "active",
+    stripe_customer_id: "cus_live_1",
+    stripe_subscription_id: "sub_live_1",
+    stripe_snapshot_at: "2099-01-01T00:00:00.000Z",
+    cancel_at_period_end: false,
+  });
+  env.store.writesByUser.set(USER_ID, {
+    user_id: USER_ID,
+    plan_id: PRO_PLAN_ID,
+    status: "active",
+    stripe_customer_id: "cus_live_1",
+    stripe_subscription_id: "sub_live_1",
+    current_period_start: "2026-12-01T00:00:00.000Z",
+    current_period_end: "2027-01-01T00:00:00.000Z",
+    cancel_at_period_end: false,
+  });
+  env.subscriptions.set("sub_live_1", makeSub());
+
+  const res = await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.completed", {
+      id: "cs_stale_checkout",
+      mode: "subscription",
+      subscription: "sub_live_1",
+      metadata: {
+        user_id: USER_ID,
+        plan_id: PRO_PLAN_ID,
+        plan_name: "Pro",
+        coupon_id: COUPON_ID,
+        referral_code: "FRIEND10",
+      },
+    }),
+  );
+
+  assertEquals(res, { outcome: "processed", userId: USER_ID });
+  assertEquals(env.store.writesByUser.get(USER_ID)?.coupon_id, COUPON_ID);
+  assertEquals(
+    env.store.subscriptionsByUser.get(USER_ID)?.stripe_snapshot_at,
+    "2099-01-01T00:00:00.000Z",
+  );
+  assertEquals(env.store.referrals.length, 1);
+  assertEquals(env.emails, [{ type: "subscription_created", userId: USER_ID, data: { plan_name: "Pro" } }]);
+});
+
+Deno.test("24. transient failure of referral or welcome email allows subsequent checkout delivery to complete missed work", async () => {
+  const env = makeEnv();
+  env.store.referrersByCode.set("FRIEND10", REFERRER_ID);
+  env.store.failOn("recordReferral", new Error("transient db error"));
+  env.setEmailError(new Error("Resend 503"));
+  env.subscriptions.set("sub_live_1", makeSub());
+
+  const session = {
+    id: "cs_retry_effects",
+    mode: "subscription",
+    subscription: "sub_live_1",
+    metadata: {
+      user_id: USER_ID,
+      plan_id: PRO_PLAN_ID,
+      plan_name: "Pro",
+      referral_code: "FRIEND10",
+    },
+  };
+
+  const first = await handleStripeEvent(env.deps, makeEvent("checkout.session.completed", session));
+  assertEquals(first, { outcome: "processed", userId: USER_ID });
+  assertEquals(env.store.referrals.length, 0);
+  assertEquals(env.emails.length, 0);
+
+  env.store.clearFailure("recordReferral");
+  env.setEmailError(null);
+
+  const second = await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.async_payment_succeeded", session),
+  );
+  assertEquals(second, { outcome: "processed", userId: USER_ID });
+  assertEquals(env.store.referrals.length, 1);
+  assertEquals(env.emails.length, 1);
+
+  // Third replay does not duplicate already completed referral or welcome email.
+  await handleStripeEvent(env.deps, makeEvent("checkout.session.completed", session));
+  assertEquals(env.store.referrals.length, 1);
+  assertEquals(env.emails.length, 1);
 });
