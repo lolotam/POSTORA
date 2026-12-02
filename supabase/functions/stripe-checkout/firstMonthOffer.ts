@@ -30,6 +30,7 @@ export const NON_TERMINAL_SUBSCRIPTION_STATUSES = new Set([
   "past_due",
   "unpaid",
   "incomplete",
+  "paused",
 ]);
 
 export interface StripeCouponLike {
@@ -110,7 +111,11 @@ export function validateFirstMonthCoupon(
     );
   }
   const products = coupon.applies_to?.products;
-  if (!Array.isArray(products) || !products.includes(expectedProProductId)) {
+  if (
+    !Array.isArray(products) ||
+    products.length !== 1 ||
+    products[0] !== expectedProProductId
+  ) {
     throw new Error(
       `First-month Stripe coupon ${FIRST_MONTH_COUPON_ID} is not restricted to Pro product ${expectedProProductId}`,
     );

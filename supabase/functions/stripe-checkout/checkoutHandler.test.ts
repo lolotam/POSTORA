@@ -320,6 +320,28 @@ Deno.test("fails closed when Pro product ID is missing or coupon applies_to is m
     "not restricted to Pro product",
   );
   assertEquals(wrongProductCoupon.createdSessions.length, 0);
+
+  const proAndBusinessCoupon = makeFakeDeps({
+    existingCoupon: {
+      id: FIRST_MONTH_COUPON_ID,
+      valid: true,
+      amount_off: 1499,
+      currency: "usd",
+      duration: "once",
+      applies_to: { products: ["prod_pro_live", "prod_business_only"] },
+    },
+  });
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(proAndBusinessCoupon.deps, {
+        user: { id: "user-1", email: "user@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    Error,
+    "not restricted to Pro product",
+  );
+  assertEquals(proAndBusinessCoupon.createdSessions.length, 0);
 });
 
 Deno.test("fails closed when Stripe coupon retrieval or creation or eligibility check errors on monthly", async () => {
@@ -479,7 +501,7 @@ Deno.test("fails closed on offer eligibility when customers.list has_more is tru
 });
 
 Deno.test("blocks duplicate checkout for any non-terminal subscription status", async () => {
-  for (const status of ["active", "trialing", "past_due", "unpaid", "incomplete"]) {
+  for (const status of ["active", "trialing", "past_due", "unpaid", "incomplete", "paused"]) {
     const { deps, createdSessions } = makeFakeDeps({
       stripeCustomers: [{ id: "cus_existing" }],
       priorStripeSubsByCustomer: {
