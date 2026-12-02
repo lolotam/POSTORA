@@ -1,6 +1,6 @@
 import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
+import { StandaloneLayout } from "@/components/layout/StandaloneLayout";
 import { Button } from "@/components/ui/button";
 import { XCircle, ArrowLeft } from "lucide-react";
 
@@ -9,7 +9,7 @@ export default function SubscriptionCancel() {
   const navigate = useNavigate();
 
   return (
-    <DashboardLayout>
+    <StandaloneLayout>
       <div className="flex flex-col items-center justify-center min-h-[60vh] text-center">
         <div className="w-20 h-20 rounded-full bg-muted flex items-center justify-center mb-6">
           <XCircle className="w-10 h-10 text-muted-foreground" />
@@ -30,6 +30,6 @@ export default function SubscriptionCancel() {
           </Button>
         </div>
       </div>
-    </DashboardLayout>
+    </StandaloneLayout>
   );
 }

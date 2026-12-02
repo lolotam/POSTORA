@@ -1,6 +1,5 @@
 import { useTranslation } from "react-i18next";
 import "@/i18n";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { useAuth } from "@/hooks/useAuth";
 import { Navigate } from "react-router-dom";
@@ -147,7 +146,7 @@ export default function HumanAgentMode() {
   };
 
   return (
-    <DashboardLayout>
+    <>
       <div className="space-y-6">
         {/* Header */}
         <Reveal>
@@ -346,6 +345,6 @@ export default function HumanAgentMode() {
           </div>
         </Reveal>
       </div>
-    </DashboardLayout>
+    </>
   );
 }

@@ -9,7 +9,7 @@ import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/s
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
+import { useShellLayoutOptions } from "@/components/layout/shellChromeHooks";
 import { WhatsAppNavList } from "./WhatsAppNavList";
 import { WhatsAppChromeProvider, useWhatsAppChrome } from "./WhatsAppChromeContext";
 import { WhatsAppWorkspaceProvider } from "./WhatsAppWorkspaceProvider";
@@ -49,23 +49,29 @@ function WhatsAppLayoutContent() {
     }
   }, [collapsed]);
 
-  if (!isLoading && !flags.msgWhatsapp) {
+  // Wait for flags to settle before rendering the outlet so child redirects (such as
+  // /messaging/whatsapp/webhooks or ai-agent) never navigate before the msgWhatsapp gate runs.
+  if (isLoading) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-6">
+        <p role="status" className="text-sm text-muted-foreground">
+          {t("common:loading", "Loading...")}
+        </p>
+      </div>
+    );
+  }
+
+  if (!flags.msgWhatsapp) {
     return <Navigate to="/dashboard" replace />;
   }
 
   return (
     <WhatsAppWorkspaceProvider>
       <TooltipProvider>
-        {/* Viewport height MINUS the dashboard navbar, at both of its sizes.
-            This shell used to be the top-level layout and owned h-screen. Once it moved inside
-            <DashboardLayout noPadding hideFooter> that meant navbar + 100vh, so the page grew
-            past the viewport and the chat composer fell below the fold. flex-1 does not fix it
-            either: DashboardLayout's root is min-h-screen, an indefinite height, so a flex child
-            grows to its content instead of shrinking. Hence an explicit calc -- and it has to be
-            responsive, because the navbar is h-14 (3.5rem) below md and h-16 (4rem) from md up,
-            so any single constant is wrong at one breakpoint. dvh keeps iOS Safari's collapsing
-            URL bar from clipping the composer. */}
-        <div className="flex h-[calc(100vh-3.5rem)] md:h-[calc(100vh-4rem)] supports-[height:100dvh]:h-[calc(100dvh-3.5rem)] md:supports-[height:100dvh]:h-[calc(100dvh-4rem)] flex-col overflow-hidden bg-background text-foreground">
+        {/* Viewport height MINUS the shell top bar and phone bottom bar, derived from
+            the shell CSS variables so the chat composer stays visible above the bottom bar
+            at 390x844 and fills the remaining height at tablet and desktop widths. */}
+        <div className="flex h-[calc(100vh-var(--shell-topbar-h,3.5rem)-var(--shell-bottombar-h,0px))] supports-[height:100dvh]:h-[calc(100dvh-var(--shell-topbar-h,3.5rem)-var(--shell-bottombar-h,0px))] flex-col overflow-hidden bg-background text-foreground">
           <header className="z-40 shrink-0 border-b border-[#25D366]/20 bg-[#075E54] text-white shadow-sm">
             <div
               className={cn(
@@ -85,7 +91,7 @@ function WhatsAppLayoutContent() {
                       <Menu className="h-5 w-5" />
                     </Button>
                   </SheetTrigger>
-                  <SheetContent side="left" className="w-72 overflow-y-auto p-4">
+                  <SheetContent side="start" className="w-72 overflow-y-auto p-4">
                     <SheetTitle className="mb-4 text-base">{t("header.title", "WhatsApp Business")}</SheetTitle>
                     <WhatsAppNavList onNavigate={() => setDrawerOpen(false)} />
                   </SheetContent>
@@ -132,7 +138,7 @@ function WhatsAppLayoutContent() {
                 would take most of the width; the header's drawer carries the same nav there. */}
             <aside
               className={cn(
-                "wa-app hidden min-h-0 shrink-0 flex-col border-r bg-card md:flex transition-[width] duration-200 ease-in-out",
+                "wa-app hidden min-h-0 shrink-0 flex-col border-e bg-card md:flex transition-[width] duration-200 ease-in-out",
                 collapsed ? "w-16" : "w-56 lg:w-60",
               )}
             >
@@ -157,7 +163,8 @@ function WhatsAppLayoutContent() {
               </div>
             </aside>
 
-            <main
+            <div
+              data-testid="whatsapp-content-pane"
               className={cn(
                 "wa-app min-h-0 min-w-0 flex-1",
                 immersive
@@ -169,7 +176,7 @@ function WhatsAppLayoutContent() {
                 {!immersive && <WhatsAppCoexistenceSetupBanner />}
                 <Outlet />
               </div>
-            </main>
+            </div>
           </div>
         </div>
       </TooltipProvider>
@@ -178,11 +185,11 @@ function WhatsAppLayoutContent() {
 }
 
 export default function WhatsAppLayout() {
+  useShellLayoutOptions({ noPadding: true, hideFooter: true });
+
   return (
-    <DashboardLayout noPadding hideFooter>
-      <WhatsAppChromeProvider>
-        <WhatsAppLayoutContent />
-      </WhatsAppChromeProvider>
-    </DashboardLayout>
+    <WhatsAppChromeProvider>
+      <WhatsAppLayoutContent />
+    </WhatsAppChromeProvider>
   );
 }

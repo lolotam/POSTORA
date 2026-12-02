@@ -82,20 +82,35 @@ import { supabase } from "@/integrations/supabase/client";
 
 interface WhatsAppSetupProps {
   connectedAccounts: MessagingAccount[];
+  /** When set (e.g. via `?account=<id>`), limit setup display to that account. */
+  focusedAccountId?: string | null;
+  onSwitchDisconnected?: () => void;
   onConnectClick?: () => void;
 }
 
-export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
+export function WhatsAppSetup({
+  connectedAccounts,
+  focusedAccountId,
+  onSwitchDisconnected,
+}: WhatsAppSetupProps) {
   const { t } = useTranslation("whatsapp");
-  const whatsappAccounts = connectedAccounts.filter((a) => a.platform === "whatsapp");
+  const whatsappAccounts = connectedAccounts.filter(
+    (a) => a.platform === "whatsapp" && (!focusedAccountId || a.id === focusedAccountId),
+  );
   const hasConnected = whatsappAccounts.length > 0;
   const connect = useWhatsAppConnect();
   const disconnect = useWhatsAppDisconnect();
   const reconnect = useWhatsAppReconnect();
   const discardPendingQr = useDiscardPendingWhatsAppQr();
   const deleteDisconnected = useDeleteDisconnectedWhatsApp();
-  const { data: reconnectable = [] } = useReconnectableWhatsApp();
-  const { data: reconnectableQr = [], isError: qrAccountsError, refetch: refetchQrAccounts } = useReconnectableQrAccounts();
+  const { data: rawReconnectable = [] } = useReconnectableWhatsApp();
+  const { data: rawReconnectableQr = [], isError: qrAccountsError, refetch: refetchQrAccounts } = useReconnectableQrAccounts();
+  const reconnectable = focusedAccountId
+    ? rawReconnectable.filter((a) => a.id === focusedAccountId)
+    : rawReconnectable;
+  const reconnectableQr = focusedAccountId
+    ? rawReconnectableQr.filter((a) => a.id === focusedAccountId)
+    : rawReconnectableQr;
   const requestSync = useWhatsAppRequestSync();
   const { isAdmin } = useUserRole();
   const { flags } = useFeatureFlags();
@@ -238,7 +253,11 @@ export function WhatsAppSetup({ connectedAccounts }: WhatsAppSetupProps) {
 
   const handleConfirmSwitch = () => {
     if (!switchTarget) return;
-    disconnect.mutate(switchTarget.id);
+    disconnect.mutate(switchTarget.id, {
+      onSuccess: () => {
+        onSwitchDisconnected?.();
+      },
+    });
     setSwitchTarget(null);
   };
 

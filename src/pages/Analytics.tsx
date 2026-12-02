@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { getPlatformName } from "@/components/PlatformIcon";
 import { Platform } from "@/lib/types";
 import { usePostsWithResults } from "@/hooks/usePosts";
@@ -162,7 +161,7 @@ export default function Analytics() {
   };
 
   return (
-    <DashboardLayout>
+    <>
       <div className="space-y-8">
         <AnalyticsHeader timeRange={timeRange} onTimeRangeChange={setTimeRange} />
 
@@ -211,6 +210,6 @@ export default function Analytics() {
           getPostCountForPlatform={getPostCountForPlatform}
         />
       </div>
-    </DashboardLayout>
+    </>
   );
 }

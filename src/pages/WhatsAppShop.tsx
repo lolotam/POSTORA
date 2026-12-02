@@ -1,7 +1,6 @@
 import { useState, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import "@/i18n";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { Navigate } from "react-router-dom";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -76,7 +75,7 @@ export default function WhatsAppShop() {
   };
 
   return (
-    <DashboardLayout>
+    <>
       <div className="max-w-6xl mx-auto space-y-6">
         {/* Header */}
         <Reveal>
@@ -228,6 +227,6 @@ export default function WhatsAppShop() {
           </GradientRingCard>
         </Reveal>
       </div>
-    </DashboardLayout>
+    </>
   );
 }

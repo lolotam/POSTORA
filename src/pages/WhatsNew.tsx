@@ -1,5 +1,4 @@
 import { useTranslation } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { useBlogPosts, useScheduledBlogPosts } from "@/hooks/useNotifications";
 import { format, formatDistanceToNow } from "date-fns";
 import { Link } from "react-router-dom";
@@ -20,7 +19,7 @@ export default function WhatsNew() {
   const otherPosts = posts.slice(1);
 
   return (
-    <DashboardLayout>
+    <>
       <div className="max-w-5xl mx-auto space-y-8">
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -193,6 +192,6 @@ export default function WhatsNew() {
           </div>
         )}
       </div>
-    </DashboardLayout>
+    </>
   );
 }

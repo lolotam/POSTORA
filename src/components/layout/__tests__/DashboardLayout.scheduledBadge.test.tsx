@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,6 +14,7 @@ const viewerState = vi.hoisted(() => ({
   flags: null as FeatureFlags | null,
   flagsLoading: false,
   isAdmin: false,
+  accounts: [] as Array<{ id: string; user_id: string; platform: string; platform_user_id: string; social_profile_id: string; is_active: boolean }>,
 }));
 
 vi.mock("react-i18next", () => ({
@@ -40,6 +41,21 @@ vi.mock("@/hooks/useSubscription", () => ({
 
 vi.mock("@/contexts/PublishingContext", () => ({
   usePublishing: () => ({ publishingPosts: [], isPublishing: false }),
+}));
+
+vi.mock("@/hooks/useSocialProfiles", () => ({
+  useSocialProfiles: () => ({
+    data: [{ id: "prof-1", user_id: "user-1", name: "Main Brand", share_token: null, is_public: false, created_at: "", updated_at: "" }],
+    isLoading: false,
+  }),
+}));
+
+vi.mock("@/hooks/useSocialAccounts", () => ({
+  useSocialAccounts: () => ({
+    data: viewerState.accounts,
+    isLoading: false,
+    refetch: vi.fn(),
+  }),
 }));
 
 vi.mock("@/hooks/useFeatureFlags", async (importOriginal) => {
@@ -81,11 +97,11 @@ function countBuilder() {
   return builder;
 }
 
-function renderLayout() {
+function renderLayout(initialEntry = "/dashboard") {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>
-      <MemoryRouter>{children}</MemoryRouter>
+      <MemoryRouter initialEntries={[initialEntry]}>{children}</MemoryRouter>
     </QueryClientProvider>
   );
   return { client, ...render(<DashboardLayout><div>page</div></DashboardLayout>, { wrapper }) };
@@ -97,6 +113,7 @@ function resetViewerDefaults() {
   viewerState.flags = { ...DEFAULT_FLAGS };
   viewerState.flagsLoading = false;
   viewerState.isAdmin = false;
+  viewerState.accounts = [];
   vi.mocked(supabase.from).mockImplementation(() => countBuilder() as never);
 }
 
@@ -121,244 +138,120 @@ describe("scheduled nav count", () => {
   });
 });
 
-describe("sidebar navigation", () => {
+describe("rail and panel navigation", () => {
   beforeEach(() => {
     resetViewerDefaults();
     queryMode.count = 2;
   });
 
-  it("lists the publishing pages directly, with the count beside Scheduled", async () => {
+  it("lists the publishing pages directly under the Publish section heading, with the count beside Scheduled", async () => {
     renderLayout();
-    expect(screen.getByRole("link", { name: "Create Post" })).toHaveAttribute("href", "/post");
-    const scheduled = screen.getByRole("link", { name: /Scheduled/ });
+    const panelNav = screen.getByRole("navigation", { name: "All" });
+    expect(within(panelNav).getByRole("heading", { name: "Publish" })).toBeInTheDocument();
+    expect(within(panelNav).getByRole("link", { name: "Create Post" })).toHaveAttribute("href", "/post");
+    const scheduled = within(panelNav).getByRole("link", { name: /Scheduled/ });
     await waitFor(() => expect(scheduled).toHaveTextContent("4"));
   });
 
-  it("collapsing Publishing hides its pages and keeps the count on the group header", async () => {
+  it("shows the entries a non-admin sees in All and Setup with default flags", async () => {
     renderLayout();
-    const group = screen.getByRole("button", { name: /Publishing/ });
-    expect(group).toHaveAttribute("aria-expanded", "true");
+    const allNav = screen.getByRole("navigation", { name: "All" });
 
-    fireEvent.click(group);
+    expect(within(allNav).getByRole("link", { name: "Dashboard" })).toHaveAttribute("href", "/dashboard");
+    expect(within(allNav).getByRole("link", { name: "Create Post" })).toHaveAttribute("href", "/post");
+    expect(within(allNav).getByRole("link", { name: "Calendar" })).toHaveAttribute("href", "/calendar");
+    expect(within(allNav).getByRole("link", { name: /Scheduled/ })).toHaveAttribute("href", "/scheduled");
+    expect(within(allNav).getByRole("link", { name: "History" })).toHaveAttribute("href", "/history");
+    expect(within(allNav).getByRole("link", { name: "Media Library" })).toHaveAttribute("href", "/media");
+    expect(within(allNav).getByRole("link", { name: "Templates" })).toHaveAttribute("href", "/templates");
+    expect(within(allNav).getByRole("link", { name: "Analytics Overview" })).toHaveAttribute("href", "/analytics");
 
-    expect(group).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByRole("link", { name: "Create Post" })).not.toBeInTheDocument();
-    await waitFor(() => expect(group).toHaveTextContent("4"));
-  });
-});
+    expect(within(allNav).queryByRole("link", { name: "Canvas" })).not.toBeInTheDocument();
+    expect(within(allNav).queryByRole("link", { name: "Unified Inboxes" })).not.toBeInTheDocument();
+    // Temporary Automation Hub entry stays visible until step 8 replaces it.
+    expect(within(allNav).getByRole("link", { name: "Automation Hub" })).toHaveAttribute("href", "/automation");
 
-// Expected sidebar and account menus captured verbatim from origin/main's DashboardLayout.tsx
-// so parity tests catch omitted, extra, moved, or reordered entries independently of navTree.ts.
-const EXPECTED_SIDEBAR_ENTRIES: Array<{ label: string; path: string; group: string | null }> = [
-  { label: "Dashboard", path: "/dashboard", group: null },
-  { label: "Create Post", path: "/post", group: "Publishing" },
-  { label: "History", path: "/history", group: "Publishing" },
-  { label: "Scheduled", path: "/scheduled", group: "Publishing" },
-  { label: "Calendar", path: "/calendar", group: "Publishing" },
-  { label: "Smart Schedule", path: "/smart-scheduling", group: "Publishing" },
-  { label: "Canvas", path: "/canvas", group: "Publishing" },
-  { label: "Connected Accounts", path: "/profiles", group: null },
-  { label: "YouTube Channel", path: "/youtube", group: null },
-  { label: "YouTube Benchmark", path: "/youtube/benchmark", group: null },
-  { label: "Facebook", path: "/analytics/facebook", group: "Analytics" },
-  { label: "Instagram", path: "/analytics/instagram", group: "Analytics" },
-  { label: "Threads", path: "/analytics/threads", group: "Analytics" },
-  { label: "TikTok", path: "/analytics/tiktok", group: "Analytics" },
-  { label: "YouTube", path: "/analytics/youtube", group: "Analytics" },
-  { label: "Overview", path: "/automation", group: "Automation" },
-  { label: "Agent Setup", path: "/automation/agents", group: "Automation" },
-  { label: "Human Agent", path: "/human-agent", group: "Automation" },
-  { label: "Unified Inboxes", path: "/messaging", group: "Automation" },
-  { label: "Comment Manager", path: "/comments", group: "Automation" },
-  { label: "Audience & Contacts", path: "/automation/audience", group: "Automation" },
-  { label: "Comment Workflow", path: "/automation/comment-workflow", group: "Automation" },
-  { label: "Ad Manager", path: "/ad-manager", group: "Ad Manager" },
-  { label: "Ad Analytics", path: "/ad-analytics", group: "Ad Manager" },
-  { label: "Leads CRM", path: "/leads-crm", group: "Ad Manager" },
-  { label: "WhatsApp Shop", path: "/whatsapp-shop", group: "Ad Manager" },
-  { label: "Docs", path: "https://postora.cloud/docs", group: null },
-  { label: "Pricing", path: "/pricing", group: null },
-];
+    // Switch rail to Setup and check Accounts / Account / Developers headings
+    await userEvent.click(screen.getByRole("button", { name: "Setup" }));
+    const setupNav = screen.getByRole("navigation", { name: "Setup" });
+    expect(within(setupNav).getByRole("heading", { name: "Accounts" })).toBeInTheDocument();
+    expect(within(setupNav).getByRole("heading", { name: "Account" })).toBeInTheDocument();
+    expect(within(setupNav).getByRole("heading", { name: "Developers" })).toBeInTheDocument();
+    expect(within(setupNav).getByRole("link", { name: "Connected Accounts" })).toHaveAttribute("href", "/profiles");
+    expect(within(setupNav).getByRole("link", { name: "Other Channels" })).toHaveAttribute("href", "/platforms/other");
+    expect(within(setupNav).getByRole("link", { name: "Pricing" })).toHaveAttribute("href", "/pricing");
 
-const EXPECTED_USER_MENU: Array<{ label: string; path: string | null }> = [
-  { label: "AI Credits", path: "/credits" },
-  { label: "Post Analytics", path: "/analytics" },
-  { label: "Templates", path: "/templates" },
-  { label: "Media Library", path: "/media" },
-  { label: "MCP & API", path: "/api-keys" },
-  { label: "Health", path: "/connection-health" },
-  { label: "Contact Us", path: "/contact" },
-  { label: "Settings", path: "/settings" },
-  { label: "Logout", path: null },
-];
-
-const EXPECTED_ADMIN_MENU: Array<{ label: string; path: string | null }> = [
-  { label: "Post Analytics", path: "/analytics" },
-  { label: "Templates", path: "/templates" },
-  { label: "Media Library", path: "/media" },
-  { label: "MCP & API", path: "/api-keys" },
-  { label: "Health", path: "/connection-health" },
-  { label: "System Logs", path: "/admin/logs" },
-  { label: "Contact Us", path: "/contact" },
-  { label: "Settings", path: "/settings" },
-  { label: "Admin Dashboard", path: "/admin" },
-  { label: "Logout", path: null },
-];
-
-function renderedSidebarEntries(nav: HTMLElement): Array<{ label: string; path: string; group: string | null }> {
-  return within(nav)
-    .getAllByRole("link")
-    .map((link) => {
-      const groupButton = link.parentElement?.querySelector(":scope > button");
-      return {
-        label: link.textContent?.trim() ?? "",
-        path: link.getAttribute("href") ?? "",
-        group: groupButton?.textContent?.trim() ?? null,
-      };
-    });
-}
-
-function renderedAccountMenuItems(menu: HTMLElement): Array<{ label: string; path: string | null }> {
-  return within(menu)
-    .getAllByRole("menuitem")
-    .map((item) => ({
-      label: item.textContent?.trim() ?? "",
-      path: item.getAttribute("href"),
-    }));
-}
-
-function renderedMobileAccountLinks(): Array<{ label: string; path: string | null }> {
-  const mobileNav = screen.getAllByRole("navigation", { name: "Main" })[1];
-  const accountHeading = within(mobileNav).getByText("Account");
-  return within(accountHeading.parentElement!)
-    .getAllByRole("link")
-    .map((link) => ({
-      label: link.textContent?.trim() ?? "",
-      path: link.getAttribute("href"),
-    }));
-}
-
-describe("sidebar and account tree rendering", () => {
-  beforeEach(() => {
-    resetViewerDefaults();
-    queryMode.count = 2;
-  });
-
-  it("shows the entries a non-admin sees with the default flags", () => {
-    renderLayout();
-    const nav = screen.getByRole("navigation", { name: "Main" });
-
-    expect(within(nav).getByRole("link", { name: "Dashboard" })).toHaveAttribute("href", "/dashboard");
-    expect(within(nav).getByRole("link", { name: "Connected Accounts" })).toHaveAttribute("href", "/profiles");
-    expect(within(nav).getByRole("link", { name: "Pricing" })).toHaveAttribute("href", "/pricing");
-
-    expect(within(nav).getByRole("link", { name: "Create Post" })).toHaveAttribute("href", "/post");
-    expect(within(nav).getByRole("link", { name: "History" })).toHaveAttribute("href", "/history");
-    expect(within(nav).getByRole("link", { name: /Scheduled/ })).toHaveAttribute("href", "/scheduled");
-    expect(within(nav).getByRole("link", { name: "Calendar" })).toHaveAttribute("href", "/calendar");
-
-    const docs = within(nav).getByRole("link", { name: "Docs" });
+    const docs = within(setupNav).getByRole("link", { name: "Docs" });
     expect(docs).toHaveAttribute("href", "https://postora.cloud/docs");
     expect(docs).toHaveAttribute("target", "_blank");
-
-    expect(within(nav).queryByRole("link", { name: "Canvas" })).not.toBeInTheDocument();
-    expect(within(nav).queryByRole("link", { name: "Unified Inboxes" })).not.toBeInTheDocument();
-    expect(within(nav).queryByRole("button", { name: /Analytics/ })).not.toBeInTheDocument();
-    expect(within(nav).queryByRole("button", { name: /Ad Manager/ })).not.toBeInTheDocument();
   });
 
-  it("matches the origin/main sidebar label, route, group, and order when all flags are enabled", () => {
-    queryMode.count = 0;
-    viewerState.flags = allFlagsEnabled();
-    renderLayout();
-    const nav = screen.getByRole("navigation", { name: "Main" });
-
-    for (const groupName of ["Analytics", "Automation", "Ad Manager"]) {
-      fireEvent.click(within(nav).getByRole("button", { name: new RegExp(groupName) }));
-    }
-
-    expect(renderedSidebarEntries(nav)).toEqual(EXPECTED_SIDEBAR_ENTRIES);
-    expect(within(nav).getByRole("link", { name: "Docs" })).toHaveAttribute("target", "_blank");
-
-    const svgsByGroup = new Map<string, string[]>();
-    for (const link of within(nav).getAllByRole("link")) {
-      const groupName = link.parentElement?.querySelector(":scope > button")?.textContent?.trim() ?? "ungrouped";
-      const svgMarkup = link.querySelector("svg")?.innerHTML ?? "";
-      expect(svgMarkup.length, `Missing SVG for ${link.textContent?.trim()}`).toBeGreaterThan(0);
-      const groupSvgs = svgsByGroup.get(groupName) ?? [];
-      groupSvgs.push(svgMarkup);
-      svgsByGroup.set(groupName, groupSvgs);
-    }
-
-    for (const [groupName, svgs] of svgsByGroup) {
-      expect(new Set(svgs).size, `Duplicate icon in ${groupName}`).toBe(svgs.length);
-    }
-  });
-
-  it("shows optional groups when a child flag is on and hides them when all child flags are off", () => {
-    viewerState.flags = { ...DEFAULT_FLAGS, analyticsFacebook: true, adManager: true };
-    const { unmount } = renderLayout();
-    const navWithOptionalGroups = screen.getByRole("navigation", { name: "Main" });
-    expect(within(navWithOptionalGroups).getByRole("button", { name: /Analytics/ })).toBeInTheDocument();
-    expect(within(navWithOptionalGroups).getByRole("button", { name: /Ad Manager/ })).toBeInTheDocument();
-    expect(within(navWithOptionalGroups).getByRole("button", { name: /Automation/ })).toBeInTheDocument();
-    unmount();
-
-    viewerState.flags = { ...DEFAULT_FLAGS };
-    renderLayout();
-    const navWithoutOptionalGroups = screen.getByRole("navigation", { name: "Main" });
-    expect(within(navWithoutOptionalGroups).queryByRole("button", { name: /Analytics/ })).not.toBeInTheDocument();
-    expect(within(navWithoutOptionalGroups).queryByRole("button", { name: /Ad Manager/ })).not.toBeInTheDocument();
-    expect(within(navWithoutOptionalGroups).getByRole("button", { name: /Automation/ })).toBeInTheDocument();
-  });
-
+  // Folded in from issue #564 & round-1 review: seed a connected platform account so
+  // platform workspaces always render cleanly, then assert positive controls and the
+  // absence of the gated entry unconditionally (zero conditional skips).
   it.each<{
     flag: keyof FeatureFlags;
     label: string;
     path: string;
-    group?: string;
+    workspace: string;
+    platform?: string;
     siblingFlag?: keyof FeatureFlags;
+    siblingLabel?: string;
+    siblingPath?: string;
   }>([
-    { flag: "smartScheduling", label: "Smart Schedule", path: "/smart-scheduling" },
-    { flag: "youtubeManagement", label: "YouTube Channel", path: "/youtube" },
-    { flag: "youtubeBenchmark", label: "YouTube Benchmark", path: "/youtube/benchmark" },
-    { flag: "analyticsFacebook", label: "Facebook", path: "/analytics/facebook", group: "Analytics", siblingFlag: "analyticsInstagram" },
-    { flag: "analyticsInstagram", label: "Instagram", path: "/analytics/instagram", group: "Analytics", siblingFlag: "analyticsFacebook" },
-    { flag: "analyticsThreads", label: "Threads", path: "/analytics/threads", group: "Analytics", siblingFlag: "analyticsFacebook" },
-    { flag: "analyticsTiktok", label: "TikTok", path: "/analytics/tiktok", group: "Analytics", siblingFlag: "analyticsFacebook" },
-    { flag: "analyticsYoutube", label: "YouTube", path: "/analytics/youtube", group: "Analytics", siblingFlag: "analyticsFacebook" },
-    { flag: "humanAgent", label: "Human Agent", path: "/human-agent", group: "Automation" },
-    { flag: "msgWhatsapp", label: "Unified Inboxes", path: "/messaging", group: "Automation" },
-    { flag: "msgFacebook", label: "Unified Inboxes", path: "/messaging", group: "Automation" },
-    { flag: "msgInstagram", label: "Unified Inboxes", path: "/messaging", group: "Automation" },
-    { flag: "msgThreads", label: "Unified Inboxes", path: "/messaging", group: "Automation" },
-    { flag: "commentManager", label: "Comment Manager", path: "/comments", group: "Automation" },
-    { flag: "audienceHub", label: "Audience & Contacts", path: "/automation/audience", group: "Automation" },
-    { flag: "commentWorkflow", label: "Comment Workflow", path: "/automation/comment-workflow", group: "Automation" },
-    { flag: "adManager", label: "Ad Manager", path: "/ad-manager", group: "Ad Manager", siblingFlag: "adAnalytics" },
-    { flag: "adAnalytics", label: "Ad Analytics", path: "/ad-analytics", group: "Ad Manager", siblingFlag: "adManager" },
-    { flag: "leadsCrm", label: "Leads CRM", path: "/leads-crm", group: "Ad Manager", siblingFlag: "adManager" },
-    { flag: "whatsappShop", label: "WhatsApp Shop", path: "/whatsapp-shop", group: "Ad Manager", siblingFlag: "adManager" },
-  ])("shows $label ($path) only when $flag is on", ({ flag, label, path, group, siblingFlag }) => {
+    { flag: "smartScheduling", label: "Smart Schedule", path: "/smart-scheduling", workspace: "All" },
+    { flag: "youtubeManagement", label: "YouTube Channel", path: "/youtube", workspace: "YouTube", platform: "youtube", siblingFlag: "analyticsYoutube", siblingLabel: "YouTube Analytics", siblingPath: "/analytics/youtube" },
+    { flag: "youtubeBenchmark", label: "YouTube Benchmark", path: "/youtube/benchmark", workspace: "YouTube", platform: "youtube", siblingFlag: "analyticsYoutube", siblingLabel: "YouTube Analytics", siblingPath: "/analytics/youtube" },
+    { flag: "analyticsFacebook", label: "Facebook Analytics", path: "/analytics/facebook", workspace: "Facebook", platform: "facebook", siblingFlag: "adManager", siblingLabel: "Ad Manager", siblingPath: "/ad-manager" },
+    { flag: "analyticsInstagram", label: "Instagram Analytics", path: "/analytics/instagram", workspace: "Instagram", platform: "instagram" },
+    { flag: "analyticsThreads", label: "Threads Analytics", path: "/analytics/threads", workspace: "Threads", platform: "threads", siblingFlag: "msgThreads", siblingLabel: "Threads Mentions", siblingPath: "/messaging/thread" },
+    { flag: "analyticsTiktok", label: "TikTok Analytics", path: "/analytics/tiktok", workspace: "TikTok", platform: "tiktok" },
+    { flag: "analyticsYoutube", label: "YouTube Analytics", path: "/analytics/youtube", workspace: "YouTube", platform: "youtube", siblingFlag: "youtubeBenchmark", siblingLabel: "YouTube Benchmark", siblingPath: "/youtube/benchmark" },
+    { flag: "humanAgent", label: "Human Agent", path: "/human-agent", workspace: "All" },
+    { flag: "msgWhatsapp", label: "Unified Inboxes", path: "/messaging", workspace: "All" },
+    { flag: "msgFacebook", label: "Unified Inboxes", path: "/messaging", workspace: "All" },
+    { flag: "msgInstagram", label: "Unified Inboxes", path: "/messaging", workspace: "All" },
+    { flag: "msgThreads", label: "Unified Inboxes", path: "/messaging", workspace: "All" },
+    { flag: "commentManager", label: "Comment Manager", path: "/comments", workspace: "All" },
+    { flag: "audienceHub", label: "Audience & Contacts", path: "/automation/audience", workspace: "All" },
+    { flag: "commentWorkflow", label: "Comment Workflow", path: "/automation/comment-workflow", workspace: "All", siblingFlag: "msgFacebook", siblingLabel: "Agent Setup", siblingPath: "/automation/agents?platform=facebook" },
+    { flag: "adManager", label: "Ad Manager", path: "/ad-manager", workspace: "Facebook", platform: "facebook", siblingFlag: "adAnalytics", siblingLabel: "Ad Analytics", siblingPath: "/ad-analytics" },
+    { flag: "adAnalytics", label: "Ad Analytics", path: "/ad-analytics", workspace: "Facebook", platform: "facebook", siblingFlag: "adManager", siblingLabel: "Ad Manager", siblingPath: "/ad-manager" },
+    { flag: "leadsCrm", label: "Leads CRM", path: "/leads-crm", workspace: "Facebook", platform: "facebook", siblingFlag: "adManager", siblingLabel: "Ad Manager", siblingPath: "/ad-manager" },
+    { flag: "whatsappShop", label: "WhatsApp Shop", path: "/whatsapp-shop", workspace: "WhatsApp", platform: "whatsapp", siblingFlag: "msgWhatsapp", siblingLabel: "WhatsApp Business", siblingPath: "/messaging/whatsapp" },
+  ])("shows $label ($path) only when $flag is on", async ({ flag, label, path, workspace, platform, siblingFlag, siblingLabel, siblingPath }) => {
     const baseFlags = siblingFlag ? { ...DEFAULT_FLAGS, [siblingFlag]: true } : DEFAULT_FLAGS;
     viewerState.flags = { ...baseFlags, [flag]: false };
+    viewerState.accounts = platform
+      ? [{ id: `acc-${platform}`, user_id: "user-1", platform, platform_user_id: platform, social_profile_id: "prof-1", is_active: true }]
+      : [];
     const { unmount } = renderLayout();
-    const navOff = screen.getByRole("navigation", { name: "Main" });
-    if (group) {
-      fireEvent.click(within(navOff).getByRole("button", { name: new RegExp(group) }));
-    }
-    expect(within(navOff).queryByRole("link", { name: label })).not.toBeInTheDocument();
-    if (group === "Automation") {
-      expect(within(navOff).getByRole("link", { name: "Overview" })).toHaveAttribute("href", "/automation");
+
+    if (workspace !== "All") {
+      await userEvent.click(screen.getByRole("button", { name: workspace }));
+      const wsNav = screen.getByRole("navigation", { name: workspace });
+      // Positive control: the platform's own overview link renders even when the gated entry is off.
+      expect(within(wsNav).getByRole("link", { name: workspace })).toHaveAttribute("href", `/platforms/${platform}`);
+      if (siblingLabel && siblingPath) {
+        expect(within(wsNav).getByRole("link", { name: siblingLabel })).toHaveAttribute("href", siblingPath);
+      }
+      expect(within(wsNav).queryByRole("link", { name: label })).not.toBeInTheDocument();
+    } else {
+      const allNav = screen.getByRole("navigation", { name: "All" });
+      expect(within(allNav).getByRole("link", { name: "Dashboard" })).toHaveAttribute("href", "/dashboard");
+      if (siblingLabel && siblingPath) {
+        expect(within(allNav).getByRole("link", { name: siblingLabel })).toHaveAttribute("href", siblingPath);
+      }
+      expect(within(allNav).queryByRole("link", { name: label })).not.toBeInTheDocument();
     }
     unmount();
 
     viewerState.flags = { ...baseFlags, [flag]: true };
     renderLayout();
-    const navOn = screen.getByRole("navigation", { name: "Main" });
-    if (group) {
-      fireEvent.click(within(navOn).getByRole("button", { name: new RegExp(group) }));
+    if (workspace !== "All") {
+      await userEvent.click(screen.getByRole("button", { name: workspace }));
     }
+    const navOn = screen.getByRole("navigation", { name: workspace });
     expect(within(navOn).getByRole("link", { name: label })).toHaveAttribute("href", path);
   });
 
@@ -366,19 +259,17 @@ describe("sidebar and account tree rendering", () => {
     viewerState.flags = { ...DEFAULT_FLAGS, canvas: true };
     viewerState.flagsLoading = true;
     const { unmount } = renderLayout();
-    const loadingNav = screen.getByRole("navigation", { name: "Main" });
+    const loadingNav = screen.getByRole("navigation", { name: "All" });
     expect(within(loadingNav).queryByRole("link", { name: /Canvas/ })).not.toBeInTheDocument();
     unmount();
 
     viewerState.flagsLoading = false;
     const { unmount: unmountEnabled } = renderLayout();
-    const userCanvas = within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: "Canvas" });
+    const userCanvas = within(screen.getByRole("navigation", { name: "All" })).getByRole("link", { name: "Canvas" });
     expect(userCanvas).toHaveAttribute("href", "/canvas");
     expect(userCanvas).not.toHaveTextContent("Hidden");
     unmountEnabled();
 
-    // useFeatureFlags always gives admins canvas: true because ALL_FLAGS_ENABLED sets it and
-    // VISIBILITY_FLAG_KEYS omits "canvas", so admins see Canvas without the "Hidden" badge.
     viewerState.isAdmin = true;
     viewerState.flags = {
       ...allFlagsEnabled(),
@@ -387,12 +278,12 @@ describe("sidebar and account tree rendering", () => {
       youtubeBenchmark: false,
     };
     renderLayout();
-    const adminCanvas = within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: /Canvas/ });
+    const adminCanvas = within(screen.getByRole("navigation", { name: "All" })).getByRole("link", { name: /Canvas/ });
     expect(adminCanvas).toHaveAttribute("href", "/canvas");
     expect(adminCanvas).not.toHaveTextContent("Hidden");
   });
 
-  it("keeps VISIBILITY_FLAG_KEYS hidden for admins when effective flags are off", () => {
+  it("keeps VISIBILITY_FLAG_KEYS hidden for admins when effective flags are off", async () => {
     viewerState.isAdmin = true;
     viewerState.flags = {
       ...allFlagsEnabled(),
@@ -401,47 +292,60 @@ describe("sidebar and account tree rendering", () => {
       commentWorkflow: false,
     };
     renderLayout();
-    const nav = screen.getByRole("navigation", { name: "Main" });
-    fireEvent.click(within(nav).getByRole("button", { name: /Analytics/ }));
-    fireEvent.click(within(nav).getByRole("button", { name: /Automation/ }));
 
-    expect(within(nav).queryByRole("link", { name: "YouTube Benchmark" })).not.toBeInTheDocument();
-    expect(within(nav).queryByRole("link", { name: "YouTube" })).not.toBeInTheDocument();
-    expect(within(nav).queryByRole("link", { name: "Comment Workflow" })).not.toBeInTheDocument();
+    const allNav = screen.getByRole("navigation", { name: "All" });
+    expect(within(allNav).queryByRole("link", { name: "Comment Workflow" })).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "YouTube" }));
+    const ytNav = screen.getByRole("navigation", { name: "YouTube" });
+    expect(within(ytNav).queryByRole("link", { name: "YouTube Benchmark" })).not.toBeInTheDocument();
+    expect(within(ytNav).queryByRole("link", { name: "YouTube Analytics" })).not.toBeInTheDocument();
   });
 
-  it("matches the origin/main account menu and mobile account section in exact order for users and admins", async () => {
+  it("preserves the avatar dropdown menu items for users and admins until step 10", async () => {
+    const expectedUserMenu = [
+      { label: "AI Credits", path: "/credits" },
+      { label: "Post Analytics", path: "/analytics" },
+      { label: "Templates", path: "/templates" },
+      { label: "Media Library", path: "/media" },
+      { label: "MCP & API", path: "/api-keys" },
+      { label: "Health", path: "/connection-health" },
+      { label: "Contact Us", path: "/contact" },
+      { label: "Settings", path: "/settings" },
+      { label: "Logout", path: null },
+    ];
+    const expectedAdminMenu = [
+      { label: "Post Analytics", path: "/analytics" },
+      { label: "Templates", path: "/templates" },
+      { label: "Media Library", path: "/media" },
+      { label: "MCP & API", path: "/api-keys" },
+      { label: "Health", path: "/connection-health" },
+      { label: "System Logs", path: "/admin/logs" },
+      { label: "Contact Us", path: "/contact" },
+      { label: "Settings", path: "/settings" },
+      { label: "Admin Dashboard", path: "/admin" },
+      { label: "Logout", path: null },
+    ];
+
+    const readMenu = (menu: HTMLElement) =>
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => ({
+          label: item.textContent?.trim() ?? "",
+          path: item.getAttribute("href"),
+        }));
+
     viewerState.isAdmin = false;
     const { unmount } = renderLayout();
     await userEvent.click(screen.getByRole("button", { name: "A" }));
-
-    const menu = await screen.findByRole("menu");
-    expect(renderedAccountMenuItems(menu)).toEqual(EXPECTED_USER_MENU);
-    expect(within(menu).getByRole("menuitem", { name: "Settings" }).previousElementSibling).toHaveAttribute(
-      "role",
-      "separator",
-    );
-
-    await userEvent.keyboard("{Escape}");
-    await userEvent.click(screen.getByRole("button", { name: "Open menu" }));
-    expect(renderedMobileAccountLinks()).toEqual(EXPECTED_USER_MENU.filter((item) => item.path !== null));
+    const userMenu = await screen.findByRole("menu");
+    expect(readMenu(userMenu)).toEqual(expectedUserMenu);
     unmount();
 
     viewerState.isAdmin = true;
     renderLayout();
     await userEvent.click(screen.getByRole("button", { name: "A" }));
-
     const adminMenu = await screen.findByRole("menu");
-    expect(renderedAccountMenuItems(adminMenu)).toEqual(EXPECTED_ADMIN_MENU);
-    expect(within(adminMenu).getByRole("menuitem", { name: "Settings" }).previousElementSibling).toHaveAttribute(
-      "role",
-      "separator",
-    );
-
-    await userEvent.keyboard("{Escape}");
-    await userEvent.click(screen.getByRole("button", { name: "Open menu" }));
-    expect(renderedMobileAccountLinks()).toEqual(
-      EXPECTED_ADMIN_MENU.filter((item) => item.path !== null && item.path !== "/admin"),
-    );
+    expect(readMenu(adminMenu)).toEqual(expectedAdminMenu);
   });
 });

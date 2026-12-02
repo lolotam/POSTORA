@@ -420,8 +420,15 @@
     "title": "WhatsApp Business",
     "tryAgain": "حاول تاني.",
     "webhookAutomation": "أتمتة Webhook",
+    "webhooksGlobalNotice": "إشعارات الـ Webhook بتشتغل على مساحة عمل WhatsApp كلها.",
     "whatsappDisconnected": "WhatsApp اتفصل",
-    "whatsappDisconnectedDesc": "WhatsApp اتفصل من Postora."
+    "whatsappDisconnectedDesc": "WhatsApp اتفصل من Postora.",
+    "accountLookupFailed": "مقدرناش نتحقق من رقم WhatsApp المطلوب. حاول تاني.",
+    "clearAccountFilter": "شيل فلتر الحساب",
+    "loadingAccount": "بنتحقق من رقم WhatsApp المطلوب...",
+    "requestedAccountUnavailable": "رقم WhatsApp المطلوب مش متاح أو اتفصل.",
+    "requestedAccountUnavailableHint": "افتح الإعداد من غير فلتر حساب عشان تدير الأرقام النشطة أو تعيد ربطه.",
+    "viewAllSetup": "اعرض كل إعدادات WhatsApp"
   },
   "shop": {
     "actions": "إجراءات",

@@ -1,5 +1,4 @@
 import { useTranslation, Trans } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
@@ -28,7 +27,7 @@ export default function UploadLimits() {
   };
 
   return (
-    <DashboardLayout>
+    <>
       <div className="space-y-8 max-w-4xl">
         <div>
           <h1 className="text-3xl font-bold">{t("uploadLimits.header.title", "Upload Limits")}</h1>
@@ -154,6 +153,6 @@ export default function UploadLimits() {
           </CardContent>
         </Card>
       </div>
-    </DashboardLayout>
+    </>
   );
 }

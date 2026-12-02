@@ -1,5 +1,4 @@
 import { useTranslation } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { MessagingInbox } from "@/components/messaging/MessagingInbox";
 import { Facebook, Sparkles, ArrowRight } from "lucide-react";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
@@ -16,7 +15,7 @@ export default function FacebookMessaging() {
   }
 
   return (
-    <DashboardLayout>
+    <>
       <div className="w-full space-y-6">
         <Reveal>
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -46,6 +45,6 @@ export default function FacebookMessaging() {
           </GradientRingCard>
         </Reveal>
       </div>
-    </DashboardLayout>
+    </>
   );
 }

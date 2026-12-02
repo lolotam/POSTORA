@@ -1,7 +1,6 @@
 import { useTranslation } from "react-i18next";
 import "@/i18n";
 import { Navigate, useSearchParams } from "react-router-dom";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { WorkflowPool, WorkflowRuleForm } from "@/features/comment-workflow";
@@ -32,7 +31,7 @@ export default function CommentWorkflowPage() {
     );
 
   return (
-    <DashboardLayout>
+    <>
       <div className="w-full space-y-6 pb-12">
         <header className="space-y-1">
           <h1 className="text-2xl font-bold">{t("header.workflow", "Comment Workflow")}</h1>
@@ -56,6 +55,6 @@ export default function CommentWorkflowPage() {
           </TabsContent>
         </Tabs>
       </div>
-    </DashboardLayout>
+    </>
   );
 }

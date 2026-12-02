@@ -115,11 +115,11 @@ async function callMessagingApi(action: string, body: Record<string, unknown>) {
 }
 
 export function useMessagingAccounts() {
-  const { data: allAccounts = [], isLoading } = useSocialAccounts();
+  const { data: allAccounts = [], isLoading, isError = false, refetch } = useSocialAccounts();
   const accounts = allAccounts.filter(
     (a) => (a.platform === "facebook" || a.platform === "instagram" || a.platform === "whatsapp") && a.is_active
   ) as MessagingAccount[];
-  return { accounts, isLoading };
+  return { accounts, isLoading, isError, refetch };
 }
 
 /**

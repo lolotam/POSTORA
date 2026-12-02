@@ -1,6 +1,5 @@
 import { useMemo, useState, useCallback, useEffect, useRef, useLayoutEffect } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Label } from "@/components/ui/label";
 import { Platform } from "@/lib/types";
 import { useToast } from "@/hooks/use-toast";
@@ -104,11 +103,11 @@ function CreatePostSession() {
 
   if (completion && completion.locationKey === location.key) {
     return (
-      <DashboardLayout>
+      <>
         <div className="space-y-6 pb-8">
           <PostSavedActions postId={completion.postId} status={completion.status} onCreateNewPost={startNewPost} />
         </div>
-      </DashboardLayout>
+      </>
     );
   }
 
@@ -1195,7 +1194,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   };
 
   return (
-    <DashboardLayout>
+    <>
       <div className="space-y-6 pb-8">
         <CreatePostHeader
           currentStep={currentStep}
@@ -1493,6 +1492,6 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
           onCompressComplete={mediaEditors.handleCompressComplete}
         />
       </div>
-    </DashboardLayout>
+    </>
   );
 }

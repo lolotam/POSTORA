@@ -1,6 +1,5 @@
 import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/hooks/useAuth";
 import { useSocialAccounts } from "@/hooks/useSocialAccounts";
@@ -36,7 +35,7 @@ export default function Dashboard() {
   ];
 
   return (
-    <DashboardLayout>
+    <>
       <div className="space-y-8">
         {/* Token Reauth Banner */}
         <TokenReauthBanner />
@@ -84,6 +83,6 @@ export default function Dashboard() {
           <RecentPosts posts={recentPosts} isLoading={postsLoading} />
         </div>
       </div>
-    </DashboardLayout>
+    </>
   );
 }

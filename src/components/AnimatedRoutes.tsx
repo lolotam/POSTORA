@@ -1,4 +1,4 @@
-import { Routes, Route, Navigate, useLocation } from "react-router-dom";
+import { Routes, Route, Navigate } from "react-router-dom";
 import { whatsappRetiredRoutes } from "@/components/whatsapp/waNav";
 import { Suspense } from "react";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
@@ -6,6 +6,11 @@ import { PageLoader } from "@/components/PageLoader";
 import { PageTransition } from "@/components/PageTransition";
 import { lazyWithRetry } from "@/lib/lazyWithRetry";
 import { Sentry } from "@/lib/sentry";
+
+const DashboardLayout = lazyWithRetry(
+  () => import("@/components/layout/DashboardLayout").then((m) => ({ default: m.DashboardLayout })),
+  "DashboardLayout",
+);
 
 // Lets Sentry read the route tree so pageload/navigation spans carry the route pattern.
 const SentryRoutes = Sentry.withSentryReactRouterV7Routing(Routes);
@@ -69,7 +74,8 @@ const SubscriptionCancel = lazyWithRetry(() => import("@/pages/SubscriptionCance
 const Credits = lazyWithRetry(() => import("@/pages/Credits"), "Credits");
 const PaymentSuccess = lazyWithRetry(() => import("@/pages/PaymentSuccess"), "PaymentSuccess");
 const CanvasPage = lazyWithRetry(() => import("@/pages/CanvasPage"), "CanvasPage");
-const BrandIntelligence = lazyWithRetry(() => import("@/pages/BrandIntelligence"), "BrandIntelligence");
+const PlatformOverviewPage = lazyWithRetry(() => import("@/pages/platforms/PlatformOverviewPage"), "PlatformOverviewPage");
+const OtherChannels = lazyWithRetry(() => import("@/pages/platforms/OtherChannels"), "OtherChannels");
 const FacebookAnalytics = lazyWithRetry(() => import("@/pages/analytics/FacebookAnalytics"), "FacebookAnalytics");
 const InstagramAnalytics = lazyWithRetry(() => import("@/pages/analytics/InstagramAnalytics"), "InstagramAnalytics");
 const ThreadsAnalytics = lazyWithRetry(() => import("@/pages/analytics/ThreadsAnalytics"), "ThreadsAnalytics");
@@ -178,22 +184,6 @@ export function AnimatedRoutes() {
         <Route path="/admin/settings/ai/oauth/openrouter/callback" element={<AnimatedPage><AdminAiOpenRouterCallback /></AnimatedPage>} />
         <Route path="/reset-password" element={<AnimatedPage><ResetPassword /></AnimatedPage>} />
         <Route
-          path="/dashboard"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><Dashboard /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/profiles"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><Profiles /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route
           path="/tiktok-callback"
           element={
             <ProtectedRoute>
@@ -209,179 +199,99 @@ export function AnimatedRoutes() {
             </ProtectedRoute>
           }
         />
+
+        {/* Shared navigation shell mounted once across all spec §6 routes and their aliases */}
         <Route
-          path="/post"
           element={
             <ProtectedRoute>
-              <AnimatedPage><CreatePost /></AnimatedPage>
+              <DashboardLayout />
             </ProtectedRoute>
           }
-        />
-        <Route
-          path="/history"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><History /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/settings"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><Settings /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        {/* Profile route redirects to Settings */}
-        <Route
-          path="/profile"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><Settings /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/media"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><MediaLibrary /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/analytics"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><Analytics /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/brand-intelligence"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><Navigate to="/analytics/instagram" replace /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/brand-intelligence/post/:postId"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><BrandIntelligencePost /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route path="/analytics/facebook" element={<ProtectedRoute><AnimatedPage><FacebookAnalytics /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/analytics/instagram" element={<ProtectedRoute><AnimatedPage><InstagramAnalytics /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/analytics/instagram/performance" element={<ProtectedRoute><AnimatedPage><InstagramAnalytics defaultTab="performance" /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/analytics/threads" element={<ProtectedRoute><AnimatedPage><ThreadsAnalytics /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/threads" element={<Navigate to="/analytics/threads" replace />} />
-        <Route path="/analytics/tiktok" element={<ProtectedRoute><AnimatedPage><TikTokAnalytics /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/analytics/youtube" element={<ProtectedRoute><AnimatedPage><YouTubeAnalytics /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/messaging" element={<ProtectedRoute><AnimatedPage><UnifiedInboxesPage /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/inbox" element={<Navigate to="/messaging" replace />} />
-        <Route path="/inboxes" element={<Navigate to="/messaging" replace />} />
-        <Route path="/messaging/facebook" element={<ProtectedRoute><AnimatedPage><FacebookMessaging /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/messaging/instagram" element={<ProtectedRoute><AnimatedPage><InstagramMessaging /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/messaging/whatsapp" element={<ProtectedRoute><WhatsAppLayout /></ProtectedRoute>}>
-          <Route index element={<AnimatedPage><WhatsAppDashboard /></AnimatedPage>} />
-          <Route path="pipelines" element={<AnimatedPage><WhatsAppPipelines /></AnimatedPage>} />
-          <Route path="conversations" element={<AnimatedPage fill><WhatsAppConversations /></AnimatedPage>} />
-          <Route path="contacts" element={<AnimatedPage><WhatsAppContacts /></AnimatedPage>} />
-          <Route path="templates" element={<AnimatedPage><WhatsAppTemplates /></AnimatedPage>} />
-          <Route path="analytics" element={<AnimatedPage><WhatsAppAnalytics /></AnimatedPage>} />
-          <Route path="quick-replies" element={<AnimatedPage><WhatsAppQuickReplies /></AnimatedPage>} />
-          {/* Auto-replies are configured inside the unified agent's settings tab. */}
-          <Route path="auto-replies" element={<Navigate to="/automation/agents?platform=whatsapp&surface=dms" replace />} />
-          <Route path="broadcasts" element={<AnimatedPage><WhatsAppBroadcasts /></AnimatedPage>} />
-          <Route path="agents" element={<AnimatedPage><WhatsAppAgents /></AnimatedPage>} />
-          {/* Legacy WhatsApp AI agent settings redirect to the Automation Hub, keeping the active tab. */}
-          <Route path="ai-agent" element={<WhatsAppAiAgent />} />
-          <Route path="ai-agent/:tab" element={<WhatsAppAiAgent />} />
-          {/* The WhatsApp automation hub was replaced by the unified Automation Hub portal. */}
-          <Route path="automation" element={<Navigate to="/automation/agents?platform=whatsapp&surface=dms" replace />} />
-          <Route path="profile" element={<AnimatedPage><WhatsAppBusinessProfile /></AnimatedPage>} />
-          {/* Webhooks now live as a tab inside Setup; existing links and bookmarks land there. */}
-          <Route path="webhooks" element={<Navigate to={whatsappRetiredRoutes.webhooks} replace />} />
-          <Route path="scheduled" element={<AnimatedPage><WhatsAppScheduled /></AnimatedPage>} />
-          <Route path="response-stats" element={<AnimatedPage><WhatsAppResponseStats /></AnimatedPage>} />
-          <Route path="catalog" element={<AnimatedPage><WhatsAppCatalog /></AnimatedPage>} />
-          <Route path="setup" element={<AnimatedPage><WhatsAppSetup /></AnimatedPage>} />
-          <Route path="docs" element={<AnimatedPage><WhatsAppDocs /></AnimatedPage>} />
+        >
+          <Route path="/dashboard" element={<AnimatedPage><Dashboard /></AnimatedPage>} />
+          <Route path="/profiles" element={<AnimatedPage><Profiles /></AnimatedPage>} />
+          <Route path="/post" element={<AnimatedPage><CreatePost /></AnimatedPage>} />
+          <Route path="/history" element={<AnimatedPage><History /></AnimatedPage>} />
+          <Route path="/settings" element={<AnimatedPage><Settings /></AnimatedPage>} />
+          {/* Profile route aliases Settings */}
+          <Route path="/profile" element={<AnimatedPage><Settings /></AnimatedPage>} />
+          <Route path="/media" element={<AnimatedPage><MediaLibrary /></AnimatedPage>} />
+          <Route path="/analytics" element={<AnimatedPage><Analytics /></AnimatedPage>} />
+          <Route path="/brand-intelligence" element={<Navigate to="/analytics/instagram" replace />} />
+          <Route path="/brand-intelligence/post/:postId" element={<AnimatedPage><BrandIntelligencePost /></AnimatedPage>} />
+          <Route path="/analytics/facebook" element={<AnimatedPage><FacebookAnalytics /></AnimatedPage>} />
+          <Route path="/analytics/instagram" element={<AnimatedPage><InstagramAnalytics /></AnimatedPage>} />
+          <Route path="/analytics/instagram/performance" element={<AnimatedPage><InstagramAnalytics defaultTab="performance" /></AnimatedPage>} />
+          <Route path="/analytics/threads" element={<AnimatedPage><ThreadsAnalytics /></AnimatedPage>} />
+          <Route path="/threads" element={<Navigate to="/analytics/threads" replace />} />
+          <Route path="/analytics/tiktok" element={<AnimatedPage><TikTokAnalytics /></AnimatedPage>} />
+          <Route path="/analytics/youtube" element={<AnimatedPage><YouTubeAnalytics /></AnimatedPage>} />
+          <Route path="/platforms/other" element={<AnimatedPage><OtherChannels /></AnimatedPage>} />
+          <Route path="/platforms/:platform" element={<AnimatedPage><PlatformOverviewPage /></AnimatedPage>} />
+          <Route path="/messaging" element={<AnimatedPage><UnifiedInboxesPage /></AnimatedPage>} />
+          <Route path="/inbox" element={<Navigate to="/messaging" replace />} />
+          <Route path="/inboxes" element={<Navigate to="/messaging" replace />} />
+          <Route path="/messaging/facebook" element={<AnimatedPage><FacebookMessaging /></AnimatedPage>} />
+          <Route path="/messaging/instagram" element={<AnimatedPage><InstagramMessaging /></AnimatedPage>} />
+          <Route path="/messaging/whatsapp" element={<WhatsAppLayout />}>
+            <Route index element={<AnimatedPage><WhatsAppDashboard /></AnimatedPage>} />
+            <Route path="pipelines" element={<AnimatedPage><WhatsAppPipelines /></AnimatedPage>} />
+            <Route path="conversations" element={<AnimatedPage fill><WhatsAppConversations /></AnimatedPage>} />
+            <Route path="contacts" element={<AnimatedPage><WhatsAppContacts /></AnimatedPage>} />
+            <Route path="templates" element={<AnimatedPage><WhatsAppTemplates /></AnimatedPage>} />
+            <Route path="analytics" element={<AnimatedPage><WhatsAppAnalytics /></AnimatedPage>} />
+            <Route path="quick-replies" element={<AnimatedPage><WhatsAppQuickReplies /></AnimatedPage>} />
+            {/* Auto-replies are configured inside the unified agent's settings tab. */}
+            <Route path="auto-replies" element={<Navigate to="/automation/agents?platform=whatsapp&surface=dms" replace />} />
+            <Route path="broadcasts" element={<AnimatedPage><WhatsAppBroadcasts /></AnimatedPage>} />
+            <Route path="agents" element={<AnimatedPage><WhatsAppAgents /></AnimatedPage>} />
+            {/* Legacy WhatsApp AI agent settings redirect to the Automation Hub, keeping the active tab. */}
+            <Route path="ai-agent" element={<WhatsAppAiAgent />} />
+            <Route path="ai-agent/:tab" element={<WhatsAppAiAgent />} />
+            {/* The WhatsApp automation hub was replaced by the unified Automation Hub portal. */}
+            <Route path="automation" element={<Navigate to="/automation/agents?platform=whatsapp&surface=dms" replace />} />
+            <Route path="profile" element={<AnimatedPage><WhatsAppBusinessProfile /></AnimatedPage>} />
+            {/* Webhooks now live as a tab inside Setup; existing links and bookmarks land there. */}
+            <Route path="webhooks" element={<Navigate to={whatsappRetiredRoutes.webhooks} replace />} />
+            <Route path="scheduled" element={<AnimatedPage><WhatsAppScheduled /></AnimatedPage>} />
+            <Route path="response-stats" element={<AnimatedPage><WhatsAppResponseStats /></AnimatedPage>} />
+            <Route path="catalog" element={<AnimatedPage><WhatsAppCatalog /></AnimatedPage>} />
+            <Route path="setup" element={<AnimatedPage><WhatsAppSetup /></AnimatedPage>} />
+            <Route path="docs" element={<AnimatedPage><WhatsAppDocs /></AnimatedPage>} />
+          </Route>
+          <Route path="/messaging/thread" element={<AnimatedPage><ThreadsMentions /></AnimatedPage>} />
+          <Route path="/messaging/threads" element={<Navigate to="/messaging/thread" replace />} />
+          <Route path="/comments" element={<AnimatedPage><CommentManagerPage /></AnimatedPage>} />
+          <Route path="/youtube" element={<AnimatedPage><YouTubeManagementPage /></AnimatedPage>} />
+          <Route path="/youtube/benchmark" element={<AnimatedPage><YouTubeBenchmarkPage /></AnimatedPage>} />
+          <Route path="/messaging/comments" element={<Navigate to="/comments" replace />} />
+
+          {/* Automation Hub */}
+          <Route path="/automation" element={<AnimatedPage><AutomationHub /></AnimatedPage>} />
+          <Route path="/automation/messaging" element={<Navigate to="/automation/agents" replace />} />
+          <Route path="/automation/comments" element={<Navigate to="/automation/agents" replace />} />
+          <Route path="/automation/agents" element={<AnimatedPage><UnifiedAgentSetupPage /></AnimatedPage>} />
+          <Route path="/automation/audience" element={<AnimatedPage><AudiencePage /></AnimatedPage>} />
+          <Route path="/automation/comment-workflow" element={<AnimatedPage><CommentWorkflowPage /></AnimatedPage>} />
+          <Route path="/automation-hub" element={<Navigate to="/automation" replace />} />
+          <Route path="/leads-crm" element={<AnimatedPage><LeadsCRM /></AnimatedPage>} />
+          <Route path="/leads" element={<Navigate to="/leads-crm" replace />} />
+          <Route path="/ad-analytics" element={<AnimatedPage><AdAnalytics /></AnimatedPage>} />
+          <Route path="/smart-scheduling" element={<AnimatedPage><SmartScheduling /></AnimatedPage>} />
+          <Route path="/human-agent" element={<AnimatedPage><HumanAgentMode /></AnimatedPage>} />
+          <Route path="/whatsapp-shop" element={<AnimatedPage><WhatsAppShop /></AnimatedPage>} />
+          <Route path="/ad-manager" element={<AnimatedPage><AdManager /></AnimatedPage>} />
+          <Route path="/calendar" element={<AnimatedPage><Calendar /></AnimatedPage>} />
+          <Route path="/templates" element={<AnimatedPage><Templates /></AnimatedPage>} />
+          <Route path="/scheduled" element={<AnimatedPage><ScheduledPosts /></AnimatedPage>} />
+          <Route path="/upload-limits" element={<AnimatedPage><UploadLimits /></AnimatedPage>} />
+          <Route path="/connection-health" element={<AnimatedPage><ConnectionHealth /></AnimatedPage>} />
+          <Route path="/api-keys" element={<AnimatedPage><ApiKeys /></AnimatedPage>} />
+          <Route path="/whats-new" element={<AnimatedPage><WhatsNew /></AnimatedPage>} />
+          <Route path="/whats-new/:id" element={<AnimatedPage><BlogPostDetail /></AnimatedPage>} />
+          <Route path="/credits" element={<AnimatedPage><Credits /></AnimatedPage>} />
+          <Route path="/canvas" element={<AnimatedPage fill><CanvasPage /></AnimatedPage>} />
         </Route>
-        <Route path="/messaging/thread" element={<ProtectedRoute><AnimatedPage><ThreadsMentions /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/messaging/threads" element={<Navigate to="/messaging/thread" replace />} />
-        <Route path="/comments" element={<ProtectedRoute><AnimatedPage><CommentManagerPage /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/youtube" element={<ProtectedRoute><AnimatedPage><YouTubeManagementPage /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/youtube/benchmark" element={<ProtectedRoute><AnimatedPage><YouTubeBenchmarkPage /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/messaging/comments" element={<Navigate to="/comments" replace />} />
-        
-        {/* Automation Hub */}
-        <Route path="/automation" element={<ProtectedRoute><AnimatedPage><AutomationHub /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/automation/messaging" element={<Navigate to="/automation/agents" replace />} />
-        <Route path="/automation/comments" element={<Navigate to="/automation/agents" replace />} />
-        <Route path="/automation/agents" element={<ProtectedRoute><AnimatedPage><UnifiedAgentSetupPage /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/automation/audience" element={<ProtectedRoute><AnimatedPage><AudiencePage /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/automation/comment-workflow" element={<ProtectedRoute><AnimatedPage><CommentWorkflowPage /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/automation-hub" element={<Navigate to="/automation" replace />} />
-        <Route path="/leads-crm" element={<ProtectedRoute><AnimatedPage><LeadsCRM /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/leads" element={<Navigate to="/leads-crm" replace />} />
-        <Route path="/ad-analytics" element={<ProtectedRoute><AnimatedPage><AdAnalytics /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/smart-scheduling" element={<ProtectedRoute><AnimatedPage><SmartScheduling /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/human-agent" element={<ProtectedRoute><AnimatedPage><HumanAgentMode /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/whatsapp-shop" element={<ProtectedRoute><AnimatedPage><WhatsAppShop /></AnimatedPage></ProtectedRoute>} />
-        <Route path="/ad-manager" element={<ProtectedRoute><AnimatedPage><AdManager /></AnimatedPage></ProtectedRoute>} />
-        <Route
-          path="/calendar"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><Calendar /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/templates"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><Templates /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/scheduled"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><ScheduledPosts /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/upload-limits"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><UploadLimits /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/connection-health"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><ConnectionHealth /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/api-keys"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><ApiKeys /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
         <Route path="/doc" element={<Navigate to="/docs" replace />} />
         <Route path="/docs" element={<AnimatedPage><Documentation /></AnimatedPage>} />
         <Route path="/docs/playground" element={<AnimatedPage><ApiPlayground /></AnimatedPage>} />
@@ -437,24 +347,6 @@ export function AnimatedRoutes() {
         <Route path="/p/:shareToken" element={<AnimatedPage><PublicProfile /></AnimatedPage>} />
         <Route path="/templates/content-calendar-template" element={<AnimatedPage><ContentCalendarTemplate /></AnimatedPage>} />
         
-        {/* What's New / Blog Routes */}
-        <Route
-          path="/whats-new"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><WhatsNew /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/whats-new/:id"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><BlogPostDetail /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        
         {/* Subscription Routes */}
         <Route
           path="/subscription/success"
@@ -475,28 +367,10 @@ export function AnimatedRoutes() {
         
         {/* Credits & One-time Payments */}
         <Route
-          path="/credits"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><Credits /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        <Route
           path="/payment-success"
           element={
             <ProtectedRoute>
               <AnimatedPage><PaymentSuccess /></AnimatedPage>
-            </ProtectedRoute>
-          }
-        />
-        
-        {/* Canvas Workflow Builder */}
-        <Route
-          path="/canvas"
-          element={
-            <ProtectedRoute>
-              <AnimatedPage><CanvasPage /></AnimatedPage>
             </ProtectedRoute>
           }
         />

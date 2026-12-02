@@ -1,16 +1,21 @@
 import { createElement, useMemo, type ComponentType } from "react";
 import { useTranslation } from "react-i18next";
+import { matchPath } from "react-router-dom";
 import {
   Activity,
+  AtSign,
   BarChart3,
   Bot,
   BookOpen,
   CalendarClock,
   CalendarDays,
   Clock,
+  Cpu,
   CreditCard,
   FileText,
   FolderOpen,
+  Gauge,
+  Globe,
   Headphones,
   Inbox,
   Key,
@@ -21,17 +26,19 @@ import {
   Mail,
   Megaphone,
   MessageCircle,
+  MessageSquare,
   MonitorPlay,
+  Newspaper,
   PenTool,
   Scale,
   ScrollText,
   Send,
   Settings,
   ShoppingBag,
+  SlidersHorizontal,
   Sparkles,
   TrendingUp,
   UserCheck,
-  UserCog,
   Users,
   Workflow,
   Zap,
@@ -65,10 +72,26 @@ function getPlatformIcon(platform: ExtendedPlatform): NavIcon {
   return Icon;
 }
 
-/** Viewer state evaluated by non-flag navigation visibility rules. */
+/** Platforms that own a dedicated workspace in the navigation rail. */
+export const RAIL_PLATFORMS = [
+  "facebook",
+  "instagram",
+  "threads",
+  "tiktok",
+  "youtube",
+  "whatsapp",
+] as const;
+
+export type RailPlatform = (typeof RAIL_PLATFORMS)[number];
+
+/** Viewer state evaluated by navigation visibility rules. */
 export interface NavContext {
   isAdmin: boolean;
   flagsLoading: boolean;
+  /** Platforms connected under the currently selected brand (`social_profile_id`). */
+  connectedPlatforms?: ReadonlySet<string>;
+  /** Set when viewing a platform overview route (`/platforms/:platform`) directly. */
+  activeWorkspaceId?: string;
 }
 
 /** A visibility rule: given the effective flags and the viewer, does the entry show? */
@@ -90,23 +113,21 @@ export interface NavEntry {
   icon: NavIcon;
   /** An absolute URL opens in a new tab instead of the router. */
   external?: boolean;
+  /** Platform overview entry: kept hidden if the whole platform workspace is hidden. */
+  isOverview?: boolean;
+  /** Exact pathnames (ignoring query string) that mark this entry current. */
+  matchPaths?: readonly string[];
+  /** Pathname prefixes (matched on segment boundaries) that mark this entry current. */
+  matchPrefixes?: readonly string[];
+  /** Optional dynamic path resolver; returning `null` hides the entry. */
+  resolvePath?: (flags: FeatureFlags, ctx: NavContext) => string | null;
+  /** Optional dynamic `matchPaths` resolver evaluated against flags and context. */
+  resolveMatchPaths?: (flags: FeatureFlags, ctx: NavContext) => readonly string[];
   /** Absent means the entry is always visible. */
   visibleWhen?: NavVisibilityRule;
 }
 
-/** A collapsible group: a heading plus the entries it opens. */
-export interface NavGroup {
-  kind: "group";
-  id: string;
-  /** The i18n key of the group heading, in the "nav" namespace. */
-  labelKey: string;
-  label: string;
-  /** Route prefix that marks the whole group as the current one. */
-  basePath: string;
-  entries: NavEntry[];
-}
-
-/** Flat list in DashboardLayout; plan step 4 (`RailShell`) renders `labelKey`/`label` as the section heading. */
+/** Flat section rendered with a section heading inside a workspace panel. */
 export interface NavLinkSection {
   kind: "links";
   id: string;
@@ -116,28 +137,30 @@ export interface NavLinkSection {
   entries: NavEntry[];
 }
 
-export type NavSection = NavGroup | NavLinkSection;
+export type NavSection = NavLinkSection;
 
-/** A top-level workspace in the navigation tree. */
+/** A top-level workspace in the navigation rail. */
 export interface NavWorkspace {
   id: string;
   /** The i18n key of the workspace label, in the "nav" namespace. */
   labelKey: string;
   label: string;
   icon: NavIcon;
+  /** Present on the 6 platform workspaces; absent on "all" and "setup". */
+  platform?: RailPlatform;
   sections: NavSection[];
 }
 
 /** The entry shows while its effective flag (from useFeatureFlags) is on. */
-const flagOn = (key: keyof FeatureFlags): NavVisibilityRule => (flags) => flags[key];
+const flagOn = (key: keyof FeatureFlags): NavVisibilityRule => (flags) => Boolean(flags[key]);
 
 /** The unified inbox exists as soon as one messaging platform is on. */
 const anyMessagingFlagOn: NavVisibilityRule = (flags) =>
-  flags.msgWhatsapp || flags.msgFacebook || flags.msgInstagram || flags.msgThreads;
+  Boolean(flags.msgWhatsapp || flags.msgFacebook || flags.msgInstagram || flags.msgThreads);
 
 /** Admins keep the Canvas entry even with the flag off; non-admins wait until flags load. */
 const canvasVisible: NavVisibilityRule = (flags, ctx) =>
-  ctx.isAdmin || (!ctx.flagsLoading && flags.canvas);
+  ctx.isAdmin || (!ctx.flagsLoading && Boolean(flags.canvas));
 
 /** AI credits belong to regular users; admins have the admin dashboard instead. */
 const nonAdminOnly: NavVisibilityRule = (_flags, ctx) => !ctx.isAdmin;
@@ -145,8 +168,28 @@ const nonAdminOnly: NavVisibilityRule = (_flags, ctx) => !ctx.isAdmin;
 /** System logs are an admin tool. */
 const adminOnly: NavVisibilityRule = (_flags, ctx) => ctx.isAdmin;
 
+const AGENT_PLATFORM_PRIORITY: ReadonlyArray<{
+  platform: "facebook" | "instagram" | "whatsapp" | "threads" | "youtube";
+  flag: keyof FeatureFlags;
+}> = [
+  { platform: "facebook", flag: "msgFacebook" },
+  { platform: "instagram", flag: "msgInstagram" },
+  { platform: "whatsapp", flag: "msgWhatsapp" },
+  { platform: "threads", flag: "msgThreads" },
+  { platform: "youtube", flag: "youtubeComments" },
+];
+
 /**
- * The complete navigation tree as data (workspace -> section -> entry).
+ * Spec §3: AI agent setup links to `/automation/agents?platform=` for the first
+ * enabled agent platform in priority order, or `null` (hidden) when none is enabled.
+ */
+export function resolveAgentSetupPath(flags: FeatureFlags): string | null {
+  const match = AGENT_PLATFORM_PRIORITY.find((item) => Boolean(flags[item.flag]));
+  return match ? `/automation/agents?platform=${match.platform}` : null;
+}
+
+/**
+ * The complete platform-first navigation tree as data (workspace -> section -> entry).
  *
  * Labels are translated here via literal translator calls rather than looked up
  * dynamically at render time, because the Arabic coverage gate scans source
@@ -155,15 +198,14 @@ const adminOnly: NavVisibilityRule = (_flags, ctx) => ctx.isAdmin;
 export function buildNavTree(t: NavTranslator): NavWorkspace[] {
   return [
     {
-      id: "main",
-      labelKey: "sidebar.main",
-      label: t("sidebar.main", "Main"),
+      id: "all",
+      labelKey: "sidebar.all",
+      label: t("sidebar.all", "All"),
       icon: Layers,
       sections: [
         {
           kind: "links",
-          id: "dashboard",
-          // Section headings on "links" sections are rendered by RailShell in plan step 4.
+          id: "today",
           labelKey: "sidebar.today",
           label: t("sidebar.today", "Today"),
           entries: [
@@ -171,120 +213,367 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           ],
         },
         {
-          kind: "group",
-          id: "publishing",
+          kind: "links",
+          id: "publish",
           labelKey: "sidebar.publishing",
-          label: t("sidebar.publishing", "Publishing"),
-          basePath: "/post",
+          label: t("sidebar.publishing", "Publish"),
           entries: [
             { labelKey: "sidebar.createPost", label: t("sidebar.createPost", "Create Post"), path: "/post", icon: Send },
-            { labelKey: "sidebar.history", label: t("sidebar.history", "History"), path: "/history", icon: Clock },
-            { labelKey: "sidebar.scheduled", label: t("sidebar.scheduled", "Scheduled"), path: "/scheduled", icon: CalendarClock },
             { labelKey: "sidebar.calendar", label: t("sidebar.calendar", "Calendar"), path: "/calendar", icon: CalendarDays },
+            { labelKey: "sidebar.scheduled", label: t("sidebar.scheduled", "Scheduled"), path: "/scheduled", icon: CalendarClock },
+            { labelKey: "sidebar.history", label: t("sidebar.history", "History"), path: "/history", icon: Clock },
             { labelKey: "sidebar.smartSchedule", label: t("sidebar.smartSchedule", "Smart Schedule"), path: "/smart-scheduling", icon: Sparkles, visibleWhen: flagOn("smartScheduling") },
+          ],
+        },
+        {
+          kind: "links",
+          id: "library",
+          labelKey: "sidebar.library",
+          label: t("sidebar.library", "Library"),
+          entries: [
+            { labelKey: "userMenu.mediaLibrary", label: t("userMenu.mediaLibrary", "Media Library"), path: "/media", icon: FolderOpen },
+            { labelKey: "userMenu.templates", label: t("userMenu.templates", "Templates"), path: "/templates", icon: FileText },
             { labelKey: "sidebar.canvas", label: t("sidebar.canvas", "Canvas"), path: "/canvas", icon: PenTool, visibleWhen: canvasVisible },
           ],
         },
         {
           kind: "links",
-          id: "accounts",
-          labelKey: "sidebar.channelsAndAccounts",
-          label: t("sidebar.channelsAndAccounts", "Channels & Accounts"),
+          id: "engage",
+          labelKey: "sidebar.engage",
+          label: t("sidebar.engage", "Engage"),
           entries: [
-            { labelKey: "sidebar.connectedAccounts", label: t("sidebar.connectedAccounts", "Connected Accounts"), path: "/profiles", icon: Link2 },
-            { labelKey: "sidebar.youtubeManagement", label: t("sidebar.youtubeManagement", "YouTube Channel"), path: "/youtube", icon: MonitorPlay, visibleWhen: flagOn("youtubeManagement") },
-            { labelKey: "sidebar.youtubeBenchmark", label: t("sidebar.youtubeBenchmark", "YouTube Benchmark"), path: "/youtube/benchmark", icon: Scale, visibleWhen: flagOn("youtubeBenchmark") },
-          ],
-        },
-        {
-          kind: "group",
-          id: "analytics",
-          labelKey: "sidebar.analytics",
-          label: t("sidebar.analytics", "Analytics"),
-          basePath: "/analytics/",
-          entries: [
-            { labelKey: "sidebar.facebook", label: t("sidebar.facebook", "Facebook"), path: "/analytics/facebook", icon: getPlatformIcon("facebook"), visibleWhen: flagOn("analyticsFacebook") },
-            { labelKey: "sidebar.instagram", label: t("sidebar.instagram", "Instagram"), path: "/analytics/instagram", icon: getPlatformIcon("instagram"), visibleWhen: flagOn("analyticsInstagram") },
-            { labelKey: "sidebar.threads", label: t("sidebar.threads", "Threads"), path: "/analytics/threads", icon: getPlatformIcon("threads"), visibleWhen: flagOn("analyticsThreads") },
-            { labelKey: "sidebar.tiktok", label: t("sidebar.tiktok", "TikTok"), path: "/analytics/tiktok", icon: getPlatformIcon("tiktok"), visibleWhen: flagOn("analyticsTiktok") },
-            { labelKey: "sidebar.youtube", label: t("sidebar.youtube", "YouTube"), path: "/analytics/youtube", icon: getPlatformIcon("youtube"), visibleWhen: flagOn("analyticsYoutube") },
-          ],
-        },
-        {
-          kind: "group",
-          id: "automation",
-          labelKey: "sidebar.automation",
-          label: t("sidebar.automation", "Automation"),
-          basePath: "/automation",
-          entries: [
-            { labelKey: "sidebar.overview", label: t("sidebar.overview", "Overview"), path: "/automation", icon: LayoutGrid },
-            { labelKey: "sidebar.agentSetup", label: t("sidebar.agentSetup", "Agent Setup"), path: "/automation/agents", icon: Bot },
-            // Sits beside Agent Setup deliberately: this is the human half of the same
-            // conversation pipeline the AI agent handles. It lived under Ad Manager until
-            // 2026-09-08, which put a live support queue next to advertising tools.
-            { labelKey: "sidebar.humanAgent", label: t("sidebar.humanAgent", "Human Agent"), path: "/human-agent", icon: Headphones, visibleWhen: flagOn("humanAgent") },
-            { labelKey: "sidebar.unifiedInboxes", label: t("sidebar.unifiedInboxes", "Unified Inboxes"), path: "/messaging", icon: Inbox, visibleWhen: anyMessagingFlagOn },
+            {
+              labelKey: "sidebar.unifiedInboxes",
+              label: t("sidebar.unifiedInboxes", "Unified Inboxes"),
+              path: "/messaging",
+              icon: Inbox,
+              visibleWhen: anyMessagingFlagOn,
+              matchPaths: ["/messaging"],
+              resolveMatchPaths: (flags) => [
+                "/messaging",
+                ...(flags.msgFacebook ? ["/messaging/facebook"] : []),
+                ...(flags.msgInstagram ? ["/messaging/instagram"] : []),
+              ],
+            },
             { labelKey: "sidebar.commentManager", label: t("sidebar.commentManager", "Comment Manager"), path: "/comments", icon: MessageCircle, visibleWhen: flagOn("commentManager") },
+            { labelKey: "sidebar.humanAgent", label: t("sidebar.humanAgent", "Human Agent"), path: "/human-agent", icon: Headphones, visibleWhen: flagOn("humanAgent") },
             { labelKey: "sidebar.audienceContacts", label: t("sidebar.audienceContacts", "Audience & Contacts"), path: "/automation/audience", icon: Users, visibleWhen: flagOn("audienceHub") },
-            { labelKey: "sidebar.commentWorkflow", label: t("sidebar.commentWorkflow", "Comment Workflow"), path: "/automation/comment-workflow", icon: Workflow, visibleWhen: flagOn("commentWorkflow") },
-          ],
-        },
-        {
-          kind: "group",
-          id: "ad",
-          labelKey: "sidebar.adManager",
-          label: t("sidebar.adManager", "Ad Manager"),
-          basePath: "/ad-",
-          entries: [
-            { labelKey: "sidebar.adManager", label: t("sidebar.adManager", "Ad Manager"), path: "/ad-manager", icon: Megaphone, visibleWhen: flagOn("adManager") },
-            { labelKey: "sidebar.adAnalytics", label: t("sidebar.adAnalytics", "Ad Analytics"), path: "/ad-analytics", icon: TrendingUp, visibleWhen: flagOn("adAnalytics") },
-            { labelKey: "sidebar.leadsCrm", label: t("sidebar.leadsCrm", "Leads CRM"), path: "/leads-crm", icon: UserCheck, visibleWhen: flagOn("leadsCrm") },
-            { labelKey: "sidebar.whatsappShop", label: t("sidebar.whatsappShop", "WhatsApp Shop"), path: "/whatsapp-shop", icon: ShoppingBag, visibleWhen: flagOn("whatsappShop") },
           ],
         },
         {
           kind: "links",
-          id: "resources",
-          labelKey: "sidebar.resources",
-          label: t("sidebar.resources", "Resources"),
+          id: "automation",
+          labelKey: "sidebar.automation",
+          label: t("sidebar.automation", "Automation"),
           entries: [
-            { labelKey: "sidebar.docs", label: t("sidebar.docs", "Docs"), path: "https://postora.cloud/docs", icon: BookOpen, external: true },
-            { labelKey: "sidebar.pricing", label: t("sidebar.pricing", "Pricing"), path: "/pricing", icon: CreditCard },
+            {
+              labelKey: "sidebar.automationHub",
+              label: t("sidebar.automationHub", "Automation Hub"),
+              path: "/automation",
+              icon: Cpu,
+            },
+            {
+              labelKey: "sidebar.agentSetup",
+              label: t("sidebar.agentSetup", "Agent Setup"),
+              path: "/automation/agents",
+              icon: Bot,
+              resolvePath: (flags) => resolveAgentSetupPath(flags),
+              matchPaths: ["/automation/agents"],
+            },
+            { labelKey: "sidebar.commentWorkflow", label: t("sidebar.commentWorkflow", "Comment Workflow"), path: "/automation/comment-workflow", icon: Workflow, visibleWhen: flagOn("commentWorkflow") },
+          ],
+        },
+        {
+          kind: "links",
+          id: "reports",
+          labelKey: "sidebar.reports",
+          label: t("sidebar.reports", "Reports"),
+          entries: [
+            { labelKey: "sidebar.analyticsOverview", label: t("sidebar.analyticsOverview", "Analytics Overview"), path: "/analytics", icon: BarChart3 },
           ],
         },
       ],
     },
     {
-      id: "account",
-      labelKey: "sidebar.account",
-      label: t("sidebar.account", "Account"),
-      icon: UserCog,
+      id: "facebook",
+      labelKey: "sidebar.facebook",
+      label: t("sidebar.facebook", "Facebook"),
+      icon: getPlatformIcon("facebook"),
+      platform: "facebook",
       sections: [
         {
           kind: "links",
-          id: "account-menu",
-          labelKey: "userMenu.tools",
-          label: t("userMenu.tools", "Tools & Support"),
+          id: "facebook-overview",
+          labelKey: "sidebar.overview",
+          label: t("sidebar.overview", "Overview"),
           entries: [
-            { labelKey: "userMenu.aiCredits", label: t("userMenu.aiCredits", "AI Credits"), path: "/credits", icon: Zap, visibleWhen: nonAdminOnly },
-            { labelKey: "userMenu.postAnalytics", label: t("userMenu.postAnalytics", "Post Analytics"), path: "/analytics", icon: BarChart3 },
-            { labelKey: "userMenu.templates", label: t("userMenu.templates", "Templates"), path: "/templates", icon: FileText },
-            { labelKey: "userMenu.mediaLibrary", label: t("userMenu.mediaLibrary", "Media Library"), path: "/media", icon: FolderOpen },
-            { labelKey: "userMenu.mcpApi", label: t("userMenu.mcpApi", "MCP & API"), path: "/api-keys", icon: Key },
-            { labelKey: "userMenu.health", label: t("userMenu.health", "Health"), path: "/connection-health", icon: Activity },
-            { labelKey: "userMenu.systemLogs", label: t("userMenu.systemLogs", "System Logs"), path: "/admin/logs", icon: ScrollText, visibleWhen: adminOnly },
-            { labelKey: "userMenu.contactUs", label: t("userMenu.contactUs", "Contact Us"), path: "/contact", icon: Mail },
+            { labelKey: "sidebar.facebook", label: t("sidebar.facebook", "Facebook"), path: "/platforms/facebook", icon: LayoutGrid, isOverview: true },
           ],
         },
         {
           kind: "links",
-          id: "account-settings",
-          labelKey: "userMenu.preferences",
-          label: t("userMenu.preferences", "Preferences"),
+          id: "facebook-insights",
+          labelKey: "sidebar.insights",
+          label: t("sidebar.insights", "Insights"),
           entries: [
-            { labelKey: "userMenu.settings", label: t("userMenu.settings", "Settings"), path: "/settings", icon: Settings },
+            { labelKey: "sidebar.facebookAnalytics", label: t("sidebar.facebookAnalytics", "Facebook Analytics"), path: "/analytics/facebook", icon: BarChart3, visibleWhen: flagOn("analyticsFacebook") },
           ],
         },
+        {
+          kind: "links",
+          id: "facebook-ads",
+          labelKey: "sidebar.adsAndLeads",
+          label: t("sidebar.adsAndLeads", "Ads & Leads"),
+          entries: [
+            { labelKey: "sidebar.adManager", label: t("sidebar.adManager", "Ad Manager"), path: "/ad-manager", icon: Megaphone, visibleWhen: flagOn("adManager") },
+            { labelKey: "sidebar.adAnalytics", label: t("sidebar.adAnalytics", "Ad Analytics"), path: "/ad-analytics", icon: TrendingUp, visibleWhen: flagOn("adAnalytics") },
+            { labelKey: "sidebar.leadsCrm", label: t("sidebar.leadsCrm", "Leads CRM"), path: "/leads-crm", icon: UserCheck, visibleWhen: flagOn("leadsCrm") },
+          ],
+        },
+      ],
+    },
+    {
+      id: "instagram",
+      labelKey: "sidebar.instagram",
+      label: t("sidebar.instagram", "Instagram"),
+      icon: getPlatformIcon("instagram"),
+      platform: "instagram",
+      sections: [
+        {
+          kind: "links",
+          id: "instagram-overview",
+          labelKey: "sidebar.overview",
+          label: t("sidebar.overview", "Overview"),
+          entries: [
+            { labelKey: "sidebar.instagram", label: t("sidebar.instagram", "Instagram"), path: "/platforms/instagram", icon: LayoutGrid, isOverview: true },
+          ],
+        },
+        {
+          kind: "links",
+          id: "instagram-insights",
+          labelKey: "sidebar.insights",
+          label: t("sidebar.insights", "Insights"),
+          entries: [
+            {
+              labelKey: "sidebar.instagramAnalytics",
+              label: t("sidebar.instagramAnalytics", "Instagram Analytics"),
+              path: "/analytics/instagram",
+              icon: BarChart3,
+              visibleWhen: flagOn("analyticsInstagram"),
+              matchPrefixes: ["/analytics/instagram", "/brand-intelligence/post"],
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: "threads",
+      labelKey: "sidebar.threads",
+      label: t("sidebar.threads", "Threads"),
+      icon: getPlatformIcon("threads"),
+      platform: "threads",
+      sections: [
+        {
+          kind: "links",
+          id: "threads-overview",
+          labelKey: "sidebar.overview",
+          label: t("sidebar.overview", "Overview"),
+          entries: [
+            { labelKey: "sidebar.threads", label: t("sidebar.threads", "Threads"), path: "/platforms/threads", icon: LayoutGrid, isOverview: true },
+          ],
+        },
+        {
+          kind: "links",
+          id: "threads-engage",
+          labelKey: "sidebar.engage",
+          label: t("sidebar.engage", "Engage"),
+          entries: [
+            { labelKey: "sidebar.threadsMentions", label: t("sidebar.threadsMentions", "Threads Mentions"), path: "/messaging/thread", icon: AtSign, visibleWhen: flagOn("msgThreads") },
+          ],
+        },
+        {
+          kind: "links",
+          id: "threads-insights",
+          labelKey: "sidebar.insights",
+          label: t("sidebar.insights", "Insights"),
+          entries: [
+            { labelKey: "sidebar.threadsAnalytics", label: t("sidebar.threadsAnalytics", "Threads Analytics"), path: "/analytics/threads", icon: BarChart3, visibleWhen: flagOn("analyticsThreads") },
+          ],
+        },
+      ],
+    },
+    {
+      id: "tiktok",
+      labelKey: "sidebar.tiktok",
+      label: t("sidebar.tiktok", "TikTok"),
+      icon: getPlatformIcon("tiktok"),
+      platform: "tiktok",
+      sections: [
+        {
+          kind: "links",
+          id: "tiktok-overview",
+          labelKey: "sidebar.overview",
+          label: t("sidebar.overview", "Overview"),
+          entries: [
+            { labelKey: "sidebar.tiktok", label: t("sidebar.tiktok", "TikTok"), path: "/platforms/tiktok", icon: LayoutGrid, isOverview: true },
+          ],
+        },
+        {
+          kind: "links",
+          id: "tiktok-insights",
+          labelKey: "sidebar.insights",
+          label: t("sidebar.insights", "Insights"),
+          entries: [
+            { labelKey: "sidebar.tiktokAnalytics", label: t("sidebar.tiktokAnalytics", "TikTok Analytics"), path: "/analytics/tiktok", icon: BarChart3, visibleWhen: flagOn("analyticsTiktok") },
+          ],
+        },
+      ],
+    },
+    {
+      id: "youtube",
+      labelKey: "sidebar.youtube",
+      label: t("sidebar.youtube", "YouTube"),
+      icon: getPlatformIcon("youtube"),
+      platform: "youtube",
+      sections: [
+        {
+          kind: "links",
+          id: "youtube-overview",
+          labelKey: "sidebar.overview",
+          label: t("sidebar.overview", "Overview"),
+          entries: [
+            { labelKey: "sidebar.youtube", label: t("sidebar.youtube", "YouTube"), path: "/platforms/youtube", icon: LayoutGrid, isOverview: true },
+          ],
+        },
+        {
+          kind: "links",
+          id: "youtube-channel",
+          labelKey: "sidebar.channel",
+          label: t("sidebar.channel", "Channel"),
+          entries: [
+            { labelKey: "sidebar.youtubeManagement", label: t("sidebar.youtubeManagement", "YouTube Channel"), path: "/youtube", icon: MonitorPlay, visibleWhen: flagOn("youtubeManagement") },
+          ],
+        },
+        {
+          kind: "links",
+          id: "youtube-insights",
+          labelKey: "sidebar.insights",
+          label: t("sidebar.insights", "Insights"),
+          entries: [
+            { labelKey: "sidebar.youtubeAnalytics", label: t("sidebar.youtubeAnalytics", "YouTube Analytics"), path: "/analytics/youtube", icon: BarChart3, visibleWhen: flagOn("analyticsYoutube") },
+            { labelKey: "sidebar.youtubeBenchmark", label: t("sidebar.youtubeBenchmark", "YouTube Benchmark"), path: "/youtube/benchmark", icon: Scale, visibleWhen: flagOn("youtubeBenchmark") },
+          ],
+        },
+      ],
+    },
+    {
+      id: "whatsapp",
+      labelKey: "sidebar.whatsapp",
+      label: t("sidebar.whatsapp", "WhatsApp"),
+      icon: getPlatformIcon("whatsapp"),
+      platform: "whatsapp",
+      sections: [
+        {
+          kind: "links",
+          id: "whatsapp-overview",
+          labelKey: "sidebar.overview",
+          label: t("sidebar.overview", "Overview"),
+          entries: [
+            { labelKey: "sidebar.whatsapp", label: t("sidebar.whatsapp", "WhatsApp"), path: "/platforms/whatsapp", icon: LayoutGrid, isOverview: true },
+          ],
+        },
+        {
+          kind: "links",
+          id: "whatsapp-workspace",
+          labelKey: "sidebar.workspace",
+          label: t("sidebar.workspace", "Workspace"),
+          entries: [
+            {
+              labelKey: "sidebar.whatsappBusiness",
+              label: t("sidebar.whatsappBusiness", "WhatsApp Business"),
+              path: "/messaging/whatsapp",
+              icon: MessageSquare,
+              visibleWhen: flagOn("msgWhatsapp"),
+              matchPrefixes: ["/messaging/whatsapp"],
+            },
+            { labelKey: "sidebar.whatsappShop", label: t("sidebar.whatsappShop", "WhatsApp Shop"), path: "/whatsapp-shop", icon: ShoppingBag, visibleWhen: flagOn("whatsappShop") },
+          ],
+        },
+      ],
+    },
+    {
+      id: "setup",
+      labelKey: "sidebar.setup",
+      label: t("sidebar.setup", "Setup"),
+      icon: SlidersHorizontal,
+      sections: [
+        {
+          kind: "links",
+          id: "setup-accounts",
+          labelKey: "sidebar.accounts",
+          label: t("sidebar.accounts", "Accounts"),
+          entries: [
+            { labelKey: "sidebar.connectedAccounts", label: t("sidebar.connectedAccounts", "Connected Accounts"), path: "/profiles", icon: Link2 },
+            { labelKey: "userMenu.health", label: t("userMenu.health", "Health"), path: "/connection-health", icon: Activity },
+            { labelKey: "sidebar.otherChannels", label: t("sidebar.otherChannels", "Other Channels"), path: "/platforms/other", icon: Globe },
+          ],
+        },
+        {
+          kind: "links",
+          id: "setup-account",
+          labelKey: "sidebar.account",
+          label: t("sidebar.account", "Account"),
+          entries: [
+            { labelKey: "userMenu.settings", label: t("userMenu.settings", "Settings"), path: "/settings", icon: Settings, matchPaths: ["/settings", "/profile"] },
+            { labelKey: "userMenu.aiCredits", label: t("userMenu.aiCredits", "AI Credits"), path: "/credits", icon: Zap, visibleWhen: nonAdminOnly },
+            { labelKey: "sidebar.whatsNew", label: t("sidebar.whatsNew", "What's New"), path: "/whats-new", icon: Newspaper, matchPrefixes: ["/whats-new"] },
+            { labelKey: "sidebar.docs", label: t("sidebar.docs", "Docs"), path: "https://postora.cloud/docs", icon: BookOpen, external: true },
+            { labelKey: "sidebar.pricing", label: t("sidebar.pricing", "Pricing"), path: "/pricing", icon: CreditCard },
+          ],
+        },
+        {
+          kind: "links",
+          id: "setup-developers",
+          labelKey: "sidebar.developers",
+          label: t("sidebar.developers", "Developers"),
+          entries: [
+            { labelKey: "userMenu.mcpApi", label: t("userMenu.mcpApi", "MCP & API"), path: "/api-keys", icon: Key },
+            { labelKey: "sidebar.uploadLimits", label: t("sidebar.uploadLimits", "Upload Limits"), path: "/upload-limits", icon: Gauge },
+          ],
+        },
+      ],
+    },
+  ];
+}
+
+/**
+ * Legacy account menu sections for the header avatar dropdown, retained until plan step 10.
+ */
+export function buildAccountMenuSections(t: NavTranslator): NavLinkSection[] {
+  return [
+    {
+      kind: "links",
+      id: "account-menu",
+      labelKey: "userMenu.tools",
+      label: t("userMenu.tools", "Tools & Support"),
+      entries: [
+        { labelKey: "userMenu.aiCredits", label: t("userMenu.aiCredits", "AI Credits"), path: "/credits", icon: Zap, visibleWhen: nonAdminOnly },
+        { labelKey: "userMenu.postAnalytics", label: t("userMenu.postAnalytics", "Post Analytics"), path: "/analytics", icon: BarChart3 },
+        { labelKey: "userMenu.templates", label: t("userMenu.templates", "Templates"), path: "/templates", icon: FileText },
+        { labelKey: "userMenu.mediaLibrary", label: t("userMenu.mediaLibrary", "Media Library"), path: "/media", icon: FolderOpen },
+        { labelKey: "userMenu.mcpApi", label: t("userMenu.mcpApi", "MCP & API"), path: "/api-keys", icon: Key },
+        { labelKey: "userMenu.health", label: t("userMenu.health", "Health"), path: "/connection-health", icon: Activity },
+        { labelKey: "userMenu.systemLogs", label: t("userMenu.systemLogs", "System Logs"), path: "/admin/logs", icon: ScrollText, visibleWhen: adminOnly },
+        { labelKey: "userMenu.contactUs", label: t("userMenu.contactUs", "Contact Us"), path: "/contact", icon: Mail },
+      ],
+    },
+    {
+      kind: "links",
+      id: "account-settings",
+      labelKey: "userMenu.preferences",
+      label: t("userMenu.preferences", "Preferences"),
+      entries: [
+        { labelKey: "userMenu.settings", label: t("userMenu.settings", "Settings"), path: "/settings", icon: Settings },
       ],
     },
   ];
@@ -296,21 +585,142 @@ export function useNavTree(): NavWorkspace[] {
   return useMemo(() => buildNavTree((key, fallback) => t(key, fallback)), [t]);
 }
 
-function visibleEntries(entries: NavEntry[], flags: FeatureFlags, ctx: NavContext): NavEntry[] {
-  return entries.filter((entry) => !entry.visibleWhen || entry.visibleWhen(flags, ctx) === true);
+/** Avatar dropdown account sections in the current language (until step 10). */
+export function useAccountMenuSections(): NavLinkSection[] {
+  const { t } = useTranslation("nav");
+  return useMemo(() => buildAccountMenuSections((key, fallback) => t(key, fallback)), [t]);
+}
+
+function resolveEntries(entries: NavEntry[], flags: FeatureFlags, ctx: NavContext): NavEntry[] {
+  const out: NavEntry[] = [];
+  for (const entry of entries) {
+    if (entry.visibleWhen && entry.visibleWhen(flags, ctx) !== true) continue;
+    const matchPaths = entry.resolveMatchPaths ? entry.resolveMatchPaths(flags, ctx) : entry.matchPaths;
+    if (entry.resolvePath) {
+      const resolved = entry.resolvePath(flags, ctx);
+      if (!resolved) continue;
+      out.push({ ...entry, matchPaths, path: resolved });
+      continue;
+    }
+    out.push(matchPaths === entry.matchPaths ? entry : { ...entry, matchPaths });
+  }
+  return out;
+}
+
+export function visibleSectionEntries(
+  sections: NavLinkSection[],
+  flags: FeatureFlags,
+  ctx: NavContext,
+): NavLinkSection[] {
+  return sections
+    .map((section): NavLinkSection => ({
+      ...section,
+      entries: resolveEntries(section.entries, flags, ctx),
+    }))
+    .filter((section) => section.entries.length > 0);
 }
 
 /**
  * Filter the navigation tree for a viewer. Hidden entries drop out, and any
- * section or workspace left empty disappears so no empty container is rendered.
+ * section or workspace left empty disappears. A platform workspace is also hidden
+ * when it has no visible entries beyond its overview page, its platform is not
+ * connected on the current brand, and it is not the currently open platform route.
  */
 export function visibleNav(tree: NavWorkspace[], flags: FeatureFlags, ctx: NavContext): NavWorkspace[] {
   return tree
     .map((workspace): NavWorkspace => ({
       ...workspace,
-      sections: workspace.sections
-        .map((section): NavSection => ({ ...section, entries: visibleEntries(section.entries, flags, ctx) }))
-        .filter((section) => section.entries.length > 0),
+      sections: visibleSectionEntries(workspace.sections, flags, ctx),
     }))
-    .filter((workspace) => workspace.sections.length > 0);
+    .filter((workspace) => {
+      if (workspace.sections.length === 0) return false;
+      if (!workspace.platform) return true;
+
+      const hasExtraEntries = workspace.sections.some((section) =>
+        section.entries.some((entry) => !entry.isOverview),
+      );
+      const isConnected = ctx.connectedPlatforms?.has(workspace.platform) ?? false;
+      const isCurrentPlatformRoute = ctx.activeWorkspaceId === workspace.id;
+
+      return hasExtraEntries || isConnected || isCurrentPlatformRoute;
+    });
+}
+
+/**
+ * Returns the platform workspace id when `pathname` targets a platform overview page
+ * (`/platforms/<platform>`), so a disconnected platform keeps its rail icon while open.
+ */
+export function activePlatformOverviewWorkspaceId(pathname: string): RailPlatform | undefined {
+  const match = matchPath({ path: "/platforms/:platform", end: true }, pathname);
+  const slug = match?.params.platform?.toLowerCase();
+  return slug && (RAIL_PLATFORMS as readonly string[]).includes(slug) ? (slug as RailPlatform) : undefined;
+}
+
+function matchesRouterPath(pattern: string, pathname: string): boolean {
+  return Boolean(matchPath({ path: pattern, end: true }, pathname));
+}
+
+function matchesSegmentPrefix(pathname: string, prefix: string): boolean {
+  return (
+    matchesRouterPath(prefix, pathname) ||
+    Boolean(matchPath({ path: `${prefix}/*`, end: false }, pathname))
+  );
+}
+
+function entryMatchesLocation(entry: NavEntry, pathname: string, search: string): boolean {
+  if (entry.external) return false;
+
+  if (entry.matchPaths?.some((candidate) => matchesRouterPath(candidate, pathname))) {
+    return true;
+  }
+
+  if (entry.matchPrefixes?.some((prefix) => matchesSegmentPrefix(pathname, prefix))) {
+    return true;
+  }
+
+  if (entry.path.includes("?")) {
+    const [entryPathname, entryQuery] = entry.path.split("?");
+    if (matchesRouterPath(entryPathname, pathname) && search === `?${entryQuery}`) {
+      return true;
+    }
+    return matchesRouterPath(entryPathname, pathname) && !entry.matchPaths;
+  }
+
+  return matchesRouterPath(entry.path, pathname);
+}
+
+export interface ActiveNavMatch {
+  workspaceId: string;
+  activeEntryPath: string | null;
+}
+
+/**
+ * Resolve the single current workspace and entry from `visibleTree` for the active URL.
+ * Per spec §9.2, routes that are not visible in `visibleTree` (e.g. nav-only-gated
+ * routes with their flag off) fall back to the `"all"` workspace with no current entry.
+ */
+export function resolveActiveNav(
+  pathname: string,
+  search: string,
+  visibleTree: NavWorkspace[],
+): ActiveNavMatch {
+  for (const workspace of visibleTree) {
+    for (const section of workspace.sections) {
+      for (const entry of section.entries) {
+        if (entryMatchesLocation(entry, pathname, search)) {
+          return {
+            workspaceId: workspace.id,
+            activeEntryPath: entry.path,
+          };
+        }
+      }
+    }
+  }
+
+  return {
+    workspaceId: visibleTree.some((ws) => ws.id === "all")
+      ? "all"
+      : visibleTree[0]?.id ?? "all",
+    activeEntryPath: null,
+  };
 }

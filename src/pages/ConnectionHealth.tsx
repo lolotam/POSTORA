@@ -2,7 +2,6 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { Link } from "react-router-dom";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/hooks/useAuth";
 import { supabase } from "@/integrations/supabase/client";
@@ -275,7 +274,7 @@ export default function ConnectionHealth() {
         : 0;
 
     return (
-        <DashboardLayout>
+        <>
             <div className="space-y-8">
                 {/* Header */}
                 <div className="flex items-center justify-between flex-wrap gap-4">
@@ -554,6 +553,6 @@ export default function ConnectionHealth() {
                     </CardContent>
                 </Card>
             </div>
-        </DashboardLayout>
+        </>
     );
 }

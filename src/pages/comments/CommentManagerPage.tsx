@@ -2,7 +2,6 @@ import { useTranslation } from "react-i18next";
 import "@/i18n";
 import { Navigate, useNavigate, useSearchParams } from "react-router-dom";
 import { motion } from "framer-motion";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { CommentManagerPanel } from "@/components/comments/CommentManagerPanel";
 import { AutomationHandlerCard } from "@/components/messaging/AutomationHandlerCard";
 import { useSocialAccounts } from "@/hooks/useSocialAccounts";
@@ -63,7 +62,7 @@ export default function CommentManagerPage() {
   }
 
   return (
-    <DashboardLayout>
+    <>
       <div className="w-full space-y-6 pb-12">
         {/* Animated Gliding Title & 3D Social Media Channels */}
         <Reveal>
@@ -187,6 +186,6 @@ export default function CommentManagerPage() {
           </GradientRingCard>
         </Reveal>
       </div>
-    </DashboardLayout>
+    </>
   );
 }

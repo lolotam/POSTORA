@@ -4,7 +4,6 @@ import { getAspectRatioLabel } from "@/lib/aspectRatioUtils";
 import { mergeHealedDimensions } from "@/lib/mediaMetadata";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { supabase } from "@/integrations/supabase/client";
@@ -913,7 +912,7 @@ export default function MediaLibrary() {
   const activeFile = activeId ? mediaFiles.find((f) => f.id === activeId) : null;
 
   return (
-    <DashboardLayout>
+    <>
       <DndContext sensors={sensors} onDragStart={handleDragStart} onDragEnd={handleDragEnd}>
         <div className="space-y-6">
           {/* Admin User Selector */}
@@ -1394,6 +1393,6 @@ export default function MediaLibrary() {
         <BulkDeleteDialog open={deleteDialogOpen} count={selectedFiles.size} onClose={() => setDeleteDialogOpen(false)} onConfirm={() => { handleBulkDelete(); setDeleteDialogOpen(false); }} />
         <DeleteFolderDialog folder={folderToDelete} onClose={() => setFolderToDelete(null)} onConfirm={handleDeleteFolder} />
       </DndContext>
-    </DashboardLayout>
+    </>
   );
 }

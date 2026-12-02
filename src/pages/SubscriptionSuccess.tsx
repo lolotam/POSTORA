@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
+import { StandaloneLayout } from "@/components/layout/StandaloneLayout";
 import { Button } from "@/components/ui/button";
 import { CheckCircle, Loader2, Sparkles, AlertCircle } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -81,19 +81,19 @@ export default function SubscriptionSuccess() {
 
   if (status === "loading") {
     return (
-      <DashboardLayout>
+      <StandaloneLayout>
         <div className="flex flex-col items-center justify-center min-h-[60vh] text-center">
           <Loader2 className="w-12 h-12 animate-spin text-primary mb-4" />
           <h1 className="text-2xl font-bold mb-2">{t("subscriptionSuccess.verifying.title", "Verifying your subscription...")}</h1>
           <p className="text-muted-foreground">{t("subscriptionSuccess.verifying.desc", "Please wait while we confirm your payment.")}</p>
         </div>
-      </DashboardLayout>
+      </StandaloneLayout>
     );
   }
 
   if (status === "error") {
     return (
-      <DashboardLayout>
+      <StandaloneLayout>
         <div className="flex flex-col items-center justify-center min-h-[60vh] text-center">
           <div className="w-20 h-20 rounded-full bg-destructive/10 flex items-center justify-center mb-6">
             <AlertCircle className="w-10 h-10 text-destructive" />
@@ -119,12 +119,12 @@ export default function SubscriptionSuccess() {
             </p>
           )}
         </div>
-      </DashboardLayout>
+      </StandaloneLayout>
     );
   }
 
   return (
-    <DashboardLayout>
+    <StandaloneLayout>
       <div className="flex flex-col items-center justify-center min-h-[60vh] text-center">
         <div className="w-20 h-20 rounded-full bg-green-500/10 flex items-center justify-center mb-6">
           <CheckCircle className="w-10 h-10 text-green-500" />
@@ -151,6 +151,6 @@ export default function SubscriptionSuccess() {
           </p>
         )}
       </div>
-    </DashboardLayout>
+    </StandaloneLayout>
   );
 }

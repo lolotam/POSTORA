@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
+import { StandaloneLayout } from "@/components/layout/StandaloneLayout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -101,7 +101,7 @@ export default function Contact() {
   };
 
   return (
-    <DashboardLayout>
+    <StandaloneLayout>
       <div className="max-w-2xl mx-auto space-y-8">
         {/* Header */}
         <div className="text-center">
@@ -221,6 +221,6 @@ export default function Contact() {
           <p>{t("contact.footer.previousMessages", "You can also view your previous messages in your account settings.")}</p>
         </div>
       </div>
-    </DashboardLayout>
+    </StandaloneLayout>
   );
 }

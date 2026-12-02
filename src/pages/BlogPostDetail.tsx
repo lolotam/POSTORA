@@ -1,6 +1,5 @@
 import { useParams, Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { useBlogPost, useBlogPosts, useMarkBlogPostRead } from "@/hooks/useNotifications";
 import { format, formatDistanceToNow } from "date-fns";
 import { ArrowLeft, ArrowRight, Calendar, Clock, Loader2, Share2, Newspaper, ChevronLeft, ChevronRight } from "lucide-react";
@@ -61,17 +60,17 @@ export default function BlogPostDetail() {
 
   if (isLoading) {
     return (
-      <DashboardLayout>
+      <>
         <div className="flex items-center justify-center py-16">
           <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
         </div>
-      </DashboardLayout>
+      </>
     );
   }
 
   if (error || !post) {
     return (
-      <DashboardLayout>
+      <>
         <div className="max-w-3xl mx-auto text-center py-16">
           <div className="w-16 h-16 rounded-full bg-muted mx-auto flex items-center justify-center mb-4">
             <Newspaper className="w-8 h-8 text-muted-foreground" />
@@ -87,12 +86,12 @@ export default function BlogPostDetail() {
             </Link>
           </Button>
         </div>
-      </DashboardLayout>
+      </>
     );
   }
 
   return (
-    <DashboardLayout>
+    <>
       <div className="max-w-4xl mx-auto">
         {/* Breadcrumb & Actions */}
         <div className="flex items-center justify-between mb-6">
@@ -249,6 +248,6 @@ export default function BlogPostDetail() {
           </>
         )}
       </div>
-    </DashboardLayout>
+    </>
   );
 }
