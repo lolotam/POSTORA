@@ -157,6 +157,10 @@
       "saveUpTo": "وفّر لحد 17%",
       "yearly": "سنوي"
     },
+    "coupon": {
+      "haveCode": "عندك كود خصم؟",
+      "placeholder": "اكتب كود الخصم"
+    },
     "errors": {
       "createCheckout": "فشلنا في إنشاء جلسة الدفع",
       "noCheckoutUrl": "مفيش رابط دفع رجع",
@@ -169,6 +173,33 @@
       "badge": "الأسعار",
       "subtitle": "ابدأ مجاناً، ورقّي لما تكون جاهز. كل الخطط فيها الميزات الأساسية.",
       "title": "اختار خطتك"
+    },
+    "landing": {
+      "promoLabel": "🔥 عرض البداية — أول 100 مستخدم جديد"
+    },
+    "plan": {
+      "adminCheckoutHint": "عشان تجرب الدفع، سجّل دخول بحساب تجريبي مش أدمن.",
+      "adminFullAccess": "أدمن — وصول كامل",
+      "currentPlan": "خطتك الحالية",
+      "downgrade": "الرجوع للمجاني",
+      "firstMonthThen": "لأول شهر، وبعدها ${{price}}/شهر",
+      "forever": "للأبد",
+      "free": "مجاني",
+      "managePlans": "إدارة خطط الاشتراك",
+      "mostPopular": "الأكثر شيوعاً",
+      "perMonth": "/شهر",
+      "perYear": "/سنة",
+      "processing": "جاري المعالجة...",
+      "savePercent": "وفّر {{percent}}%",
+      "unlimitedProfiles": "ملفات غير محدودة",
+      "upToProfiles": "حتى {{count}} ملفات",
+      "upgradeNow": "رقّي دلوقتي"
+    },
+    "promo": {
+      "badge": "محدود",
+      "description": "احصل على Pro مقابل <firstMonth>$5 لأول شهر، وبعدها $19.99/شهر</firstMonth> (أو <yearly>$99.99/سنة</yearly>) — متاح لأول 100 مستخدم جديد بس!",
+      "spotsRemaining": "فاضل <count>{{count}}</count> مكان",
+      "title": "🔥 عرض البداية"
     },
     "toast": {
       "alreadyDesc": "أنت بالفعل على خطة {{name}}.",

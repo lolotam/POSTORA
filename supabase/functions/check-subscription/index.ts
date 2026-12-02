@@ -1,5 +1,9 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2.89.0";
+import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.89.0";
 import Stripe from "https://esm.sh/stripe@18.5.0";
+import {
+  checkFirstMonthOfferEligibility,
+  type StripePromoClient,
+} from "../stripe-checkout/firstMonthOffer.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -14,6 +18,58 @@ const logStep = (step: string, details?: unknown) => {
   const detailsStr = details ? ` - ${JSON.stringify(details)}` : "";
   console.log(`[CHECK-SUBSCRIPTION] ${step}${detailsStr}`);
 };
+
+async function resolveFirstMonthOfferStatus(params: {
+  supabaseClient: SupabaseClient;
+  stripe: Stripe;
+  userId: string;
+  customerIds: readonly string[];
+}): Promise<{ first_month_offer_eligible: boolean; promo_remaining_slots: number }> {
+  try {
+    const { data: dbSubs, error: dbSubsError } = await params.supabaseClient
+      .from("user_subscriptions")
+      .select("stripe_customer_id, stripe_subscription_id")
+      .eq("user_id", params.userId);
+
+    if (dbSubsError) {
+      logStep("DB subscription history lookup failed, failing closed on offer", {
+        error: dbSubsError.message,
+      });
+      return { first_month_offer_eligible: false, promo_remaining_slots: 0 };
+    }
+
+    const rows = (dbSubs as Array<{
+      stripe_customer_id: string | null;
+      stripe_subscription_id: string | null;
+    }> | null) ?? [];
+
+    const hasDbStripeSubscription = rows.some((row) => Boolean(row.stripe_subscription_id));
+    const mergedCustomerIds = Array.from(
+      new Set([
+        ...params.customerIds,
+        ...rows
+          .map((row) => row.stripe_customer_id)
+          .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
+      ]),
+    );
+
+    const eligibility = await checkFirstMonthOfferEligibility({
+      stripe: params.stripe as unknown as Pick<StripePromoClient, "subscriptions">,
+      customerIds: mergedCustomerIds,
+      hasDbStripeSubscription,
+    });
+
+    return {
+      first_month_offer_eligible: eligibility.eligible,
+      promo_remaining_slots: eligibility.remainingSlots,
+    };
+  } catch (err) {
+    logStep("First-month offer eligibility check failed, failing closed", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return { first_month_offer_eligible: false, promo_remaining_slots: 0 };
+  }
+}
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -77,8 +133,13 @@ Deno.serve(async (req) => {
     if (!STRIPE_SECRET_KEY) {
       logStep("Stripe not configured, returning stripe_unavailable");
       return new Response(
-        JSON.stringify({ subscribed: null, stripe_unavailable: true }),
-        { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 }
+        JSON.stringify({
+          subscribed: null,
+          stripe_unavailable: true,
+          first_month_offer_eligible: false,
+          promo_remaining_slots: 0,
+        }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 },
       );
     }
 
@@ -86,14 +147,27 @@ Deno.serve(async (req) => {
       apiVersion: "2025-08-27.basil",
     });
 
-    const customers = await stripe.customers.list({ email: userEmail, limit: 1 });
+    const customers = await stripe.customers.list({ email: userEmail, limit: 100 });
+    const customerIds = customers.data.map((c: Stripe.Customer) => c.id);
 
     if (customers.data.length === 0) {
       logStep("No customer found, returning unsubscribed");
-      return new Response(JSON.stringify({ subscribed: false }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-        status: 200,
+      const offerStatus = await resolveFirstMonthOfferStatus({
+        supabaseClient,
+        stripe,
+        userId,
+        customerIds: [],
       });
+      return new Response(
+        JSON.stringify({
+          subscribed: false,
+          ...offerStatus,
+        }),
+        {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+          status: 200,
+        },
+      );
     }
 
     const customerId = customers.data[0].id;
@@ -113,23 +187,23 @@ Deno.serve(async (req) => {
 
     if (hasActiveSub) {
       const subscription = subscriptions.data[0];
-      
+
       // Safely handle the date conversion
       try {
         const endTimestamp = subscription.current_period_end;
-        if (endTimestamp && typeof endTimestamp === 'number') {
+        if (endTimestamp && typeof endTimestamp === "number") {
           subscriptionEnd = new Date(endTimestamp * 1000).toISOString();
         }
       } catch (dateError) {
         logStep("Date conversion error", { error: String(dateError) });
       }
-      
+
       cancelAtPeriodEnd = subscription.cancel_at_period_end || false;
       priceId = subscription.items.data[0]?.price?.id;
       productId = subscription.items.data[0]?.price?.product;
-      
-      logStep("Active subscription found", { 
-        subscriptionId: subscription.id, 
+
+      logStep("Active subscription found", {
+        subscriptionId: subscription.id,
         endDate: subscriptionEnd,
         cancelAtPeriodEnd,
         productId,
@@ -139,16 +213,29 @@ Deno.serve(async (req) => {
       logStep("No active subscription found");
     }
 
-    return new Response(JSON.stringify({
-      subscribed: hasActiveSub,
-      product_id: productId,
-      price_id: priceId,
-      subscription_end: subscriptionEnd,
-      cancel_at_period_end: cancelAtPeriodEnd,
-    }), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-      status: 200,
-    });
+    const offerStatus = hasActiveSub
+      ? { first_month_offer_eligible: false, promo_remaining_slots: 0 }
+      : await resolveFirstMonthOfferStatus({
+        supabaseClient,
+        stripe,
+        userId,
+        customerIds,
+      });
+
+    return new Response(
+      JSON.stringify({
+        subscribed: hasActiveSub,
+        product_id: productId,
+        price_id: priceId,
+        subscription_end: subscriptionEnd,
+        cancel_at_period_end: cancelAtPeriodEnd,
+        ...offerStatus,
+      }),
+      {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        status: 200,
+      },
+    );
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     logStep("ERROR", { message: errorMessage });

@@ -35,9 +35,18 @@ export default function Pricing() {
   const { data: plans = [], isLoading } = useSubscriptionPlans();
   const { user } = useAuth();
   const { isAdmin } = useUserRole();
-  const { planSlug, isSubscribed } = useSubscription();
+  const {
+    planSlug,
+    isSubscribed,
+    firstMonthOfferEligible,
+    promoRemainingSlots,
+    isLoading: isSubscriptionLoading,
+  } = useSubscription();
   const { toast } = useToast();
   const navigate = useNavigate();
+
+  const isFirstMonthOfferAvailable = user ? firstMonthOfferEligible : true;
+  const firstMonthOfferApplies = !isYearly && isFirstMonthOfferAvailable;
 
   useEffect(() => {
     async function fetchTierLimits() {
@@ -66,8 +75,14 @@ export default function Pricing() {
       if (!session?.access_token) throw new Error(t("pricing.errors.pleaseLogIn", "Please log in to subscribe"));
 
       const referralCode = localStorage.getItem("referral_code");
+      const ignoreCouponForOffer = plan.slug === "pro" && firstMonthOfferApplies;
       const response = await supabase.functions.invoke("stripe-checkout", {
-        body: { plan_id: plan.id, price_type: isYearly ? "yearly" : "monthly", coupon_code: couponCode.trim() || undefined, referral_code: referralCode || undefined },
+        body: {
+          plan_id: plan.id,
+          price_type: isYearly ? "yearly" : "monthly",
+          coupon_code: ignoreCouponForOffer ? undefined : couponCode.trim() || undefined,
+          referral_code: referralCode || undefined,
+        },
       });
 
       if (response.error) throw new Error(response.error.message || t("pricing.errors.createCheckout", "Failed to create checkout session"));
@@ -95,7 +110,7 @@ export default function Pricing() {
     }
   };
 
-  if (isLoading) {
+  if (isLoading || (user && isSubscriptionLoading)) {
     return (
       <StandaloneLayout>
         <div className="flex items-center justify-center py-24">
@@ -129,13 +144,18 @@ export default function Pricing() {
             </div>
           </div>
 
-          <div className="flex items-center justify-center gap-2 pt-4 relative">
-            <CouponInput couponCode={couponCode} setCouponCode={setCouponCode} />
-          </div>
+          {!firstMonthOfferApplies && (
+            <div className="flex items-center justify-center gap-2 pt-4 relative">
+              <CouponInput couponCode={couponCode} setCouponCode={setCouponCode} />
+            </div>
+          )}
         </section>
 
         {/* Promotion Banner */}
-        <PromotionBanner />
+        <PromotionBanner
+          isActive={isFirstMonthOfferAvailable}
+          remainingSlots={promoRemainingSlots ?? 100}
+        />
 
         <GradientDivider tone="violet" />
 
@@ -150,6 +170,7 @@ export default function Pricing() {
                 planSlug={planSlug}
                 isSubscribed={isSubscribed}
                 loadingPlanId={loadingPlanId}
+                firstMonthOfferApplies={firstMonthOfferApplies && plan.slug === "pro"}
                 onSelect={handleSelectPlan}
               />
             </Reveal>

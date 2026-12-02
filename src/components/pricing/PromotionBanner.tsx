@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { useTranslation, Trans } from "react-i18next";
 import { motion, AnimatePresence } from "framer-motion";
 import { X, Flame, Clock } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -9,6 +10,7 @@ interface PromotionBannerProps {
 }
 
 export function PromotionBanner({ remainingSlots = 100, isActive = true }: PromotionBannerProps) {
+  const { t } = useTranslation("billing");
   const [dismissed, setDismissed] = useState(false);
 
   useEffect(() => {
@@ -45,14 +47,21 @@ export function PromotionBanner({ remainingSlots = 100, isActive = true }: Promo
             </div>
             <div>
               <div className="flex items-center gap-2 mb-1">
-                <h3 className="text-lg font-bold">🔥 Early Bird Offer</h3>
+                <h3 className="text-lg font-bold">{t("pricing.promo.title", "🔥 Early Bird Offer")}</h3>
                 <Badge variant="default" className="bg-primary text-primary-foreground">
-                  Limited
+                  {t("pricing.promo.badge", "Limited")}
                 </Badge>
               </div>
               <p className="text-sm text-muted-foreground">
-                Get Pro for just <span className="text-primary font-bold">$5/mo</span> or{" "}
-                <span className="text-primary font-bold">$99.99/yr</span> — available for the first 100 users only!
+                <Trans
+                  ns="billing"
+                  i18nKey="pricing.promo.description"
+                  defaults="Get Pro for <firstMonth>$5 first month, then $19.99/month</firstMonth> (or <yearly>$99.99/yr</yearly>) — available for the first 100 new users only!"
+                  components={{
+                    firstMonth: <span className="text-primary font-bold" />,
+                    yearly: <span className="text-primary font-bold" />,
+                  }}
+                />
               </p>
             </div>
           </div>
@@ -60,7 +69,13 @@ export function PromotionBanner({ remainingSlots = 100, isActive = true }: Promo
           <div className="flex items-center gap-2 md:ms-auto shrink-0">
             <Clock className="w-4 h-4 text-muted-foreground" />
             <span className="text-sm font-medium">
-              <span className="text-primary font-bold">{remainingSlots}</span> spots remaining
+              <Trans
+                ns="billing"
+                i18nKey="pricing.promo.spotsRemaining"
+                defaults="<count>{{count}}</count> spots remaining"
+                values={{ count: remainingSlots }}
+                components={{ count: <span className="text-primary font-bold" /> }}
+              />
             </span>
           </div>
         </div>

@@ -69,3 +69,22 @@ ON CONFLICT (stripe_price_id) DO NOTHING;
 1. Revert the merge commit on `main` (and redeploy edge functions if needed).
 2. Only if schema rollback is also required after code revert, run `docs/runbooks/sql/20261202120000_stripe_webhook_562_rollback.sql`.
 3. Restore wrongly mutated rows from the pre-migration snapshot, including deleting any mistaken `referrals` row created during replay and restoring the prior `profiles.referred_by` value for the affected `referred_user_id`.
+
+---
+
+# Stripe Phase B: Pro First-Month Offer (`stripe-checkout` & `check-subscription`)
+
+## Behavior
+
+1. **Regular Pro monthly price**: `stripe-checkout` always bills Pro monthly at `price_1TMF1W07RNvknHFcjDqtIPiG` ($19.99/month). The legacy $5/month forever price (`price_1TMF1a07RNvknHFcuZUDzZSb`) is never used for new checkouts, but stays mapped in `public.subscription_plan_prices` and `useSubscription.tsx` so existing $5/month subscribers keep their plan and recognition.
+2. **First-month $5 discount (`postora_pro_first_month_5`)**:
+   - Eligible new customers receive Stripe coupon `postora_pro_first_month_5` (`amount_off: 1499`, `currency: "usd"`, `duration: "once"`, restricted via `applies_to.products` to the Pro product derived from `price_1TMF1W07RNvknHFcjDqtIPiG`).
+   - `ensureFirstMonthCoupon` retrieves `postora_pro_first_month_5` first and creates it only on `404` / `resource_missing` (handling concurrent `resource_already_exists` by re-retrieving). Any other Stripe error or mismatched coupon terms fails closed and aborts checkout — never falling back to silent full price or `price_1TMF1a07RNvknHFcuZUDzZSb`.
+3. **Eligibility (checked server-side)**:
+   - Plan is `pro` and interval is `monthly`.
+   - Total active Stripe subscribers `< 100` (`PROMO_USER_LIMIT`).
+   - User has never had a Stripe subscription before (checked via `user_subscriptions.stripe_subscription_id` in Postgres and `stripe.subscriptions.list({ customer, status: "all", limit: 1 })` across all matching Stripe customers).
+   - `check-subscription` exposes `first_month_offer_eligible` and `promo_remaining_slots` (failing closed to `false` / `0` on lookup error) so `useSubscription()` and the pricing UI show `"$5 first month, then $19.99/month"` when eligible and `"$19.99/month"` otherwise.
+4. **No coupon stacking**:
+   - When the first-month offer applies, `stripe-checkout` ignores any client-sent `coupon_code`, sets `discounts: [{ coupon: "postora_pro_first_month_5" }]`, and omits `allow_promotion_codes` (Stripe Checkout rejects combining `discounts` and `allow_promotion_codes`). The UI also hides `CouponInput` while the offer applies.
+5. **Out of scope**: Pro yearly (`price_1TMF1W07RNvknHFce9mxczSu` / `price_1TMF1b07RNvknHFckI9I49oD`) and Business plans (`price_1TMF1X07RNvknHFcCXqavjD7` / `price_1TMF1Y07RNvknHFcnV3Lan1K`) are unchanged.

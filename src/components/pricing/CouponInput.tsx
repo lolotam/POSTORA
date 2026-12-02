@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -10,6 +11,7 @@ interface CouponInputProps {
 }
 
 export function CouponInput({ couponCode, setCouponCode }: CouponInputProps) {
+  const { t } = useTranslation("billing");
   const [showInput, setShowInput] = useState(false);
 
   if (!showInput) {
@@ -21,7 +23,7 @@ export function CouponInput({ couponCode, setCouponCode }: CouponInputProps) {
         className="gap-2 text-muted-foreground"
       >
         <Tag className="w-4 h-4" />
-        Have a promo code?
+        {t("pricing.coupon.haveCode", "Have a promo code?")}
       </Button>
     );
   }
@@ -31,7 +33,7 @@ export function CouponInput({ couponCode, setCouponCode }: CouponInputProps) {
       <div className="relative">
         <Tag className="absolute start-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
         <Input
-          placeholder="Enter promo code"
+          placeholder={t("pricing.coupon.placeholder", "Enter promo code")}
           value={couponCode}
           onChange={(e) => setCouponCode(e.target.value.toUpperCase())}
           className="ps-9 w-48 uppercase"

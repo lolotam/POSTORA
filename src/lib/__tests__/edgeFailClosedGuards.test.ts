@@ -7,6 +7,9 @@ const sources = {
   stripeWebhook: "supabase/functions/stripe-webhook/index.ts",
   stripeWebhookRequestHandler: "supabase/functions/stripe-webhook/requestHandler.ts",
   stripeWebhookVerify: "supabase/functions/stripe-webhook/verifyEvent.ts",
+  stripeCheckoutIndex: "supabase/functions/stripe-checkout/index.ts",
+  stripeCheckoutHandler: "supabase/functions/stripe-checkout/checkoutHandler.ts",
+  stripeCheckoutOffer: "supabase/functions/stripe-checkout/firstMonthOffer.ts",
   tiktokWebhook: "supabase/functions/tiktok-webhook/index.ts",
   tiktokWebhookHandler: "supabase/functions/tiktok-webhook/handler.ts",
   whatsappWebhook: "supabase/functions/whatsapp-webhook/index.ts",
@@ -119,4 +122,21 @@ it("whatsapp-webhook processing catch does not acknowledge fake success", () => 
   expect(source).not.toMatch(
     /catch\s*(?:\([^)]*\))?\s*\{[\s\S]{0,150}Webhook processing failed[\s\S]{0,300}success: true/,
   );
+});
+
+it("stripe-checkout never uses the forever-$5 price for new checkouts", () => {
+  for (const pathKey of [
+    sources.stripeCheckoutIndex,
+    sources.stripeCheckoutHandler,
+    sources.stripeCheckoutOffer,
+  ]) {
+    const source = readSource(pathKey).replace(/\/\/.*$/gm, "");
+    expect(source).not.toContain("price_1TMF1a07RNvknHFcuZUDzZSb");
+  }
+});
+
+it("stripe-checkout uses the deterministic first-month coupon and does not fall back silently", () => {
+  const offerSource = readSource(sources.stripeCheckoutOffer);
+  expect(offerSource).toContain("postora_pro_first_month_5");
+  expect(offerSource).not.toContain("using regular price");
 });
