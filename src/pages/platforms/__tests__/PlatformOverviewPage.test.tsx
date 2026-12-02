@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import PlatformOverviewPage from "@/pages/platforms/PlatformOverviewPage";
+import { scopeAccountsByBrand } from "@/hooks/useBrandProfile";
 import {
   computePlatformOverviewStats,
   getPlatformSharedLinks,
@@ -17,6 +18,9 @@ import type { SocialAccount } from "@/hooks/useSocialAccounts";
 
 const mockState = vi.hoisted(() => ({
   flags: null as FeatureFlags | null,
+  profilesLoading: false,
+  profilesError: false,
+  refetchProfiles: vi.fn(),
   handleConnectPlatform: vi.fn(),
   handleReconnectPlatform: vi.fn(),
   profiles: [
@@ -125,7 +129,13 @@ vi.mock("@/hooks/useFeatureFlags", async (importOriginal) => {
 });
 
 vi.mock("@/hooks/useSocialProfiles", () => ({
-  useSocialProfiles: () => ({ data: mockState.profiles, isLoading: false }),
+  useSocialProfiles: () => ({
+    data: mockState.profiles,
+    isLoading: mockState.profilesLoading,
+    isError: mockState.profilesError,
+    error: mockState.profilesError ? new Error("profiles failed") : null,
+    refetch: mockState.refetchProfiles,
+  }),
   useEnsureDefaultProfile: () => ({ mutateAsync: vi.fn().mockResolvedValue("prof-1") }),
 }));
 
@@ -261,6 +271,51 @@ describe("platformOverviewModel capability matrix", () => {
       failedCount: 0,
     });
   });
+
+  it("counts published posts once per post and omits ambiguous cross-brand unattributed results", () => {
+    const brandOneAccA = { ...mockState.accounts[0], id: "acc-fb-1a" };
+    const brandOneAccB = { ...mockState.accounts[0], id: "acc-fb-1b" };
+    const posts = [
+      {
+        status: "completed",
+        platforms: ["facebook"],
+        metadata: { selected_account_ids: ["acc-fb-1a", "acc-fb-1b"] },
+        platformResults: [
+          { platform: "facebook", social_account_id: "acc-fb-1a", status: "success" },
+          { platform: "facebook", social_account_id: "acc-fb-1b", status: "success" },
+        ],
+      },
+      {
+        status: "completed",
+        platforms: ["facebook"],
+        metadata: { selected_account_ids: ["acc-fb-1a", "acc-fb-2"] },
+        platformResults: [
+          { platform: "facebook", social_account_id: null, status: "success" },
+        ],
+      },
+    ];
+
+    const stats = computePlatformOverviewStats(
+      "facebook",
+      [brandOneAccA, brandOneAccB],
+      posts as never,
+      2,
+      Date.now(),
+      new Set(["acc-fb-2"]),
+    );
+    expect(stats.publishedCount).toBe(1);
+  });
+
+  it("keeps null-profile accounts with the selected brand and returns empty while unresolved", () => {
+    const nullAccount = { ...mockState.accounts[0], id: "acc-null", social_profile_id: null };
+    const items = [...mockState.accounts, nullAccount];
+
+    expect(scopeAccountsByBrand(items, "prof-1", false)).toEqual([]);
+    expect(scopeAccountsByBrand(items, "prof-1", true).map((a) => a.id)).toEqual([
+      "acc-fb-1",
+      "acc-null",
+    ]);
+  });
 });
 
 describe("PlatformOverviewPage", () => {
@@ -268,8 +323,30 @@ describe("PlatformOverviewPage", () => {
     localStorage.clear();
     useBrandProfileStore.setState({ byUser: {} });
     mockState.flags = allFlagsEnabled();
+    mockState.profilesLoading = false;
+    mockState.profilesError = false;
+    mockState.refetchProfiles.mockReset();
     mockState.handleConnectPlatform.mockReset();
     mockState.handleReconnectPlatform.mockReset();
+  });
+
+  it("shows loading/error states cleanly without exposing accounts before profiles resolve", async () => {
+    mockState.profilesLoading = true;
+    const { rerender } = renderPlatform("facebook");
+
+    expect(screen.getByRole("status")).toHaveTextContent("Loading brand accounts...");
+    expect(screen.queryByText("Brand One FB")).not.toBeInTheDocument();
+    expect(screen.queryByText("Brand Two FB")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Connect" })).toBeDisabled();
+
+    mockState.profilesLoading = false;
+    mockState.profilesError = true;
+    rerender(<PlatformOverviewPage />);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load brand profiles. Please retry.");
+    expect(screen.getByRole("button", { name: "Connect" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(mockState.refetchProfiles).toHaveBeenCalledTimes(1);
   });
 
   it("scopes rendered accounts, stats, handler card, and reconnect action to the selected brand", async () => {

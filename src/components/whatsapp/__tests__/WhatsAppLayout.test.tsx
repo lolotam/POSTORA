@@ -77,7 +77,8 @@ describe("WhatsAppLayout immersive chrome", () => {
     const { container } = renderLayout();
     fireEvent.click(screen.getByRole("button", { name: "Use immersive layout" }));
 
-    expect(container.querySelector("main")).toHaveClass("overflow-hidden", "min-h-0");
+    expect(container.querySelector("main")).toBeNull();
+    expect(screen.getByTestId("whatsapp-content-pane")).toHaveClass("overflow-hidden", "min-h-0");
     expect(screen.queryByText("Coexistence setup")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Compact header" }).parentElement).toHaveClass(
       "h-full",

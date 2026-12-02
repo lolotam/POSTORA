@@ -1,5 +1,5 @@
 import { Canvas } from "@/components/canvas/Canvas";
-import { useShellLayoutOptions } from "@/components/layout/ShellChromeContext";
+import { useShellLayoutOptions } from "@/components/layout/shellChromeHooks";
 
 export default function CanvasPage() {
   useShellLayoutOptions({ noPadding: true, hideFooter: true, fullBleed: true });

@@ -1,6 +1,14 @@
-import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import { useTranslation } from "react-i18next";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import {
   EyeOff,
   Menu,
@@ -33,13 +41,15 @@ import type { NavEntry, NavWorkspace } from "@/components/layout/navTree";
 
 export type ViewportMode = "phone" | "tablet" | "desktop";
 
-const PHONE_MEDIA = "(max-width: 599px)";
-const TABLET_MEDIA = "(min-width: 600px) and (max-width: 1023px)";
+const DESKTOP_MEDIA = "(min-width: 1024px)";
+const TABLET_MEDIA = "(min-width: 600px)";
+const PHONE_MEDIA = "(max-width: 599.99px)";
 
 function readViewportMode(): ViewportMode {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
     return "desktop";
   }
+  if (window.matchMedia(DESKTOP_MEDIA).matches) return "desktop";
   if (window.matchMedia(PHONE_MEDIA).matches) return "phone";
   if (window.matchMedia(TABLET_MEDIA).matches) return "tablet";
   return "desktop";
@@ -50,20 +60,31 @@ function useViewportMode(): ViewportMode {
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const desktopQuery = window.matchMedia(DESKTOP_MEDIA);
     const phoneQuery = window.matchMedia(PHONE_MEDIA);
     const tabletQuery = window.matchMedia(TABLET_MEDIA);
     const update = () => setMode(readViewportMode());
 
     update();
+    desktopQuery.addEventListener("change", update);
     phoneQuery.addEventListener("change", update);
     tabletQuery.addEventListener("change", update);
     return () => {
+      desktopQuery.removeEventListener("change", update);
       phoneQuery.removeEventListener("change", update);
       tabletQuery.removeEventListener("change", update);
     };
   }, []);
 
   return mode;
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest?.("input, textarea, select, [contenteditable='true'], [contenteditable='']"));
 }
 
 export function ScheduledCountBadge({
@@ -116,7 +137,7 @@ export interface RailShellProps {
   activeWorkspaceId: string;
   /** Entry path matching the current URL (for `aria-current="page"` on the panel link), or `null`. */
   activeEntryPath: string | null;
-  /** Platforms connected under the current brand, used to prioritize phone bottom bar slots. */
+  /** Platforms connected under the current brand, used for phone bottom bar slots. */
   connectedPlatforms?: ReadonlySet<string>;
   scheduledCount: number | undefined;
   scheduledCountUnavailable: boolean;
@@ -124,6 +145,8 @@ export interface RailShellProps {
   isCanvasHiddenFromUsers: (path: string) => boolean;
   topBarLeading?: ReactNode;
   topBarTrailing?: ReactNode;
+  /** Secondary top-bar controls collapsed into the phone More drawer at <600px. */
+  mobileDrawerControls?: ReactNode;
   footer?: ReactNode;
   noPadding?: boolean;
   hideFooter?: boolean;
@@ -143,6 +166,7 @@ export function RailShell({
   isCanvasHiddenFromUsers,
   topBarLeading,
   topBarTrailing,
+  mobileDrawerControls,
   footer,
   noPadding = false,
   hideFooter = false,
@@ -152,6 +176,7 @@ export function RailShell({
 }: RailShellProps) {
   const { t } = useTranslation("nav");
   const navigate = useNavigate();
+  const location = useLocation();
   const viewportMode = useViewportMode();
 
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>(activeWorkspaceId);
@@ -159,17 +184,23 @@ export function RailShell({
   const [tabletPanelOpen, setTabletPanelOpen] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [finderOpen, setFinderOpen] = useState(false);
+  const drawerOpenerRef = useRef<HTMLElement | null>(null);
 
-  // Sync the displayed workspace panel whenever navigation changes the route's workspace.
+  // Sync the displayed workspace panel when navigation enters a different workspace/entry.
   useEffect(() => {
     setSelectedWorkspaceId(activeWorkspaceId);
-    setTabletPanelOpen(false);
-    setMobileDrawerOpen(false);
   }, [activeWorkspaceId, activeEntryPath]);
 
-  // Global Ctrl+K / Cmd+K shortcut for the page finder.
+  // Close transient overlays on any route or search change, even within the same nav entry.
+  useEffect(() => {
+    setTabletPanelOpen(false);
+    setMobileDrawerOpen(false);
+  }, [location.pathname, location.search]);
+
+  // Global Ctrl+K / Cmd+K shortcut for the page finder (yields to editable fields & handled events).
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isEditableTarget(event.target)) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setFinderOpen((prev) => !prev);
@@ -187,20 +218,28 @@ export function RailShell({
     );
   }, [visibleTree, selectedWorkspaceId, activeWorkspaceId]);
 
-  // Phone bottom bar: All, up to 3 connected (or visible) platform workspaces, then More.
+  // Spec §11 answer 2: phone bottom bar holds All, up to 3 connected platforms only, then More.
   const phoneBarWorkspaces = useMemo(() => {
     const allWs = visibleTree.find((ws) => ws.id === "all");
-    const platformWorkspaces = visibleTree.filter((ws) => Boolean(ws.platform));
-    const prioritized = [...platformWorkspaces].sort((a, b) => {
-      const aConnected = a.platform && connectedPlatforms?.has(a.platform) ? 1 : 0;
-      const bConnected = b.platform && connectedPlatforms?.has(b.platform) ? 1 : 0;
-      return bConnected - aConnected;
-    });
+    const connected = visibleTree.filter(
+      (ws) => Boolean(ws.platform && connectedPlatforms?.has(ws.platform)),
+    );
     return {
       allWs,
-      platforms: prioritized.slice(0, 3),
+      platforms: connected.slice(0, 3),
     };
   }, [visibleTree, connectedPlatforms]);
+
+  const bottomBarWorkspaceIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (phoneBarWorkspaces.allWs) ids.add(phoneBarWorkspaces.allWs.id);
+    for (const ws of phoneBarWorkspaces.platforms) {
+      ids.add(ws.id);
+    }
+    return ids;
+  }, [phoneBarWorkspaces]);
+
+  const isMoreCurrentOnPhone = !bottomBarWorkspaceIds.has(activeWorkspaceId);
 
   const handleRailWorkspaceClick = (workspaceId: string) => {
     if (viewportMode === "tablet") {
@@ -217,8 +256,11 @@ export function RailShell({
     setDesktopPanelOpen(true);
   };
 
-  const handlePhoneWorkspaceClick = (workspaceId: string) => {
-    setSelectedWorkspaceId(workspaceId);
+  const openMobileDrawerFrom = (event: MouseEvent<HTMLElement>, workspaceId?: string) => {
+    drawerOpenerRef.current = event.currentTarget;
+    if (workspaceId) {
+      setSelectedWorkspaceId(workspaceId);
+    }
     setMobileDrawerOpen(true);
   };
 
@@ -333,7 +375,7 @@ export function RailShell({
       {viewportMode !== "phone" && (
         <aside
           aria-label={t("rail.ariaLabel", "Workspaces")}
-          className="hidden min-[600px]:flex w-[84px] shrink-0 flex-col items-center border-e border-sidebar-border bg-sidebar sticky top-0 h-screen"
+          className="hidden min-[600px]:flex w-[84px] shrink-0 z-[46] flex-col items-center border-e border-sidebar-border bg-sidebar sticky top-0 h-screen"
         >
           <Link to="/" className="flex items-center justify-center h-14 w-full shrink-0">
             <Logo size="sm" showText={false} />
@@ -406,17 +448,17 @@ export function RailShell({
         </aside>
       )}
 
-      {/* Tablet floating workspace panel (600px - 1023px) */}
+      {/* Tablet floating workspace panel (600px - 1023px): sits above header (z-40) */}
       {viewportMode === "tablet" && tabletPanelOpen && resolvedWorkspace && (
         <>
           <div
             aria-hidden="true"
             onClick={() => setTabletPanelOpen(false)}
-            className="fixed inset-0 z-30 bg-black/40"
+            className="fixed inset-y-0 start-[84px] end-0 z-[45] bg-black/40"
           />
           <aside
             aria-label={t("panel.ariaLabel", "Workspace navigation")}
-            className="fixed inset-y-0 start-[84px] z-40 flex w-[272px] flex-col border-e border-sidebar-border bg-sidebar shadow-lg"
+            className="fixed inset-y-0 start-[84px] z-50 flex w-[272px] flex-col border-e border-sidebar-border bg-sidebar shadow-lg"
           >
             <div className="flex h-14 items-center justify-between gap-2 px-4 border-b border-sidebar-border shrink-0">
               <span className="font-semibold text-sm truncate">{resolvedWorkspace.label}</span>
@@ -441,6 +483,13 @@ export function RailShell({
         <Sheet open={mobileDrawerOpen} onOpenChange={setMobileDrawerOpen}>
           <SheetContent
             side="start"
+            onCloseAutoFocus={(event) => {
+              if (drawerOpenerRef.current && drawerOpenerRef.current.isConnected) {
+                event.preventDefault();
+                drawerOpenerRef.current.focus();
+                drawerOpenerRef.current = null;
+              }
+            }}
             className="w-[300px] max-w-[85vw] p-0 flex flex-col bg-sidebar"
           >
             <div className="flex h-14 items-center gap-2 px-4 border-b border-sidebar-border shrink-0">
@@ -452,15 +501,41 @@ export function RailShell({
               </SheetDescription>
             </div>
 
+            {/* Collapsed phone header controls: brand selector, page finder, and secondary utilities */}
+            <div className="border-b border-sidebar-border p-2.5 flex flex-col gap-2">
+              {topBarLeading && <div className="flex items-center">{topBarLeading}</div>}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setMobileDrawerOpen(false);
+                  setFinderOpen(true);
+                }}
+                aria-label={t("finder.buttonAria", "Search pages")}
+                className="min-h-[44px] w-full justify-start gap-2 text-muted-foreground"
+              >
+                <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{t("finder.searchLabel", "Jump to…")}</span>
+              </Button>
+              {mobileDrawerControls && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  {mobileDrawerControls}
+                </div>
+              )}
+            </div>
+
             <div className="border-b border-sidebar-border p-2">
               <div className="flex flex-wrap gap-1.5" role="group" aria-label={t("rail.workspacesNav", "Workspace switcher")}>
                 {visibleTree.map((ws) => {
+                  const isCurrent = ws.id === activeWorkspaceId;
                   const isSelected = ws.id === resolvedWorkspace?.id;
                   return (
                     <button
                       key={ws.id}
                       type="button"
                       onClick={() => setSelectedWorkspaceId(ws.id)}
+                      aria-current={isCurrent ? "true" : undefined}
                       aria-pressed={isSelected}
                       className={cn(
                         "min-h-[44px] min-w-[44px] inline-flex items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors",
@@ -492,10 +567,16 @@ export function RailShell({
                   type="button"
                   variant="ghost"
                   size="icon"
-                  className="min-h-[44px] min-w-[44px]"
+                  className="min-h-[44px] min-w-[44px] shrink-0"
                   aria-label={mobileDrawerOpen ? t("header.closeMenu", "Close menu") : t("header.openMenu", "Open menu")}
                   aria-expanded={mobileDrawerOpen}
-                  onClick={() => setMobileDrawerOpen((prev) => !prev)}
+                  onClick={(event) => {
+                    if (mobileDrawerOpen) {
+                      setMobileDrawerOpen(false);
+                      return;
+                    }
+                    openMobileDrawerFrom(event);
+                  }}
                 >
                   {mobileDrawerOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
                 </Button>
@@ -519,23 +600,25 @@ export function RailShell({
               </Button>
             )}
 
-            {topBarLeading}
+            {viewportMode !== "phone" && topBarLeading}
 
-            <div className="flex items-center gap-1 sm:gap-1.5 md:gap-2 ms-auto shrink-0">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setFinderOpen(true)}
-                aria-label={t("finder.buttonAria", "Search pages")}
-                className="min-h-[44px] min-w-[44px] gap-1.5 px-2.5 text-muted-foreground"
-              >
-                <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="hidden md:inline text-xs">{t("finder.searchLabel", "Jump to…")}</span>
-                <kbd className="hidden md:inline-flex items-center rounded border border-border bg-muted px-1.5 py-0.5 text-[10px] font-mono">
-                  Ctrl+K
-                </kbd>
-              </Button>
+            <div className="flex items-center gap-1 sm:gap-1.5 md:gap-2 ms-auto min-w-0 shrink-0">
+              {viewportMode !== "phone" && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setFinderOpen(true)}
+                  aria-label={t("finder.buttonAria", "Search pages")}
+                  className="min-h-[44px] min-w-[44px] gap-1.5 px-2.5 text-muted-foreground shrink-0"
+                >
+                  <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span className="hidden md:inline text-xs">{t("finder.searchLabel", "Jump to…")}</span>
+                  <kbd className="hidden md:inline-flex items-center rounded border border-border bg-muted px-1.5 py-0.5 text-[10px] font-mono">
+                    Ctrl+K
+                  </kbd>
+                </Button>
+              )}
               {topBarTrailing}
             </div>
           </div>
@@ -543,8 +626,10 @@ export function RailShell({
 
         <main
           className={cn(
-            "app-main flex-1 min-w-0 flex flex-col",
-            fullBleed && "h-[calc(100vh-var(--shell-topbar-h,3.5rem)-var(--shell-bottombar-h,0px))] supports-[height:100dvh]:h-[calc(100dvh-var(--shell-topbar-h,3.5rem)-var(--shell-bottombar-h,0px))] overflow-hidden",
+            "app-main min-w-0 flex flex-col",
+            fullBleed
+              ? "flex-none h-[calc(100vh-var(--shell-topbar-h,3.5rem)-var(--shell-bottombar-h,0px))] supports-[height:100dvh]:h-[calc(100dvh-var(--shell-topbar-h,3.5rem)-var(--shell-bottombar-h,0px))] overflow-hidden"
+              : "flex-1",
             !fullBleed && hideFooter && "pb-[var(--shell-bottombar-h,0px)]",
           )}
         >
@@ -576,7 +661,7 @@ export function RailShell({
           {phoneBarWorkspaces.allWs && (
             <button
               type="button"
-              onClick={() => handlePhoneWorkspaceClick(phoneBarWorkspaces.allWs!.id)}
+              onClick={(event) => openMobileDrawerFrom(event, phoneBarWorkspaces.allWs!.id)}
               aria-current={activeWorkspaceId === phoneBarWorkspaces.allWs.id ? "true" : undefined}
               className={cn(
                 "min-h-[44px] min-w-[44px] flex-1 flex flex-col items-center justify-center gap-0.5 rounded-lg px-1 text-[11px] font-medium transition-colors",
@@ -596,7 +681,7 @@ export function RailShell({
               <button
                 key={ws.id}
                 type="button"
-                onClick={() => handlePhoneWorkspaceClick(ws.id)}
+                onClick={(event) => openMobileDrawerFrom(event, ws.id)}
                 aria-current={isCurrent ? "true" : undefined}
                 className={cn(
                   "min-h-[44px] min-w-[44px] flex-1 flex flex-col items-center justify-center gap-0.5 rounded-lg px-1 text-[11px] font-medium transition-colors",
@@ -611,8 +696,12 @@ export function RailShell({
 
           <button
             type="button"
-            onClick={() => setMobileDrawerOpen(true)}
-            className="min-h-[44px] min-w-[44px] flex-1 flex flex-col items-center justify-center gap-0.5 rounded-lg px-1 text-[11px] font-medium text-muted-foreground transition-colors"
+            onClick={(event) => openMobileDrawerFrom(event)}
+            aria-current={isMoreCurrentOnPhone ? "true" : undefined}
+            className={cn(
+              "min-h-[44px] min-w-[44px] flex-1 flex flex-col items-center justify-center gap-0.5 rounded-lg px-1 text-[11px] font-medium transition-colors",
+              isMoreCurrentOnPhone ? "text-foreground" : "text-muted-foreground",
+            )}
           >
             <MoreHorizontal className="h-5 w-5 shrink-0" aria-hidden="true" />
             <span>{t("mobileBar.more", "More")}</span>

@@ -168,14 +168,20 @@ export function getPlatformSharedLinks(
   return links;
 }
 
-function belongsToBrandAccount(
+function belongsUnambiguouslyToBrand(
   selectedAccountIds: string[] | undefined,
   brandAccountIds: ReadonlySet<string>,
+  otherBrandPlatformAccountIds: ReadonlySet<string>,
   totalBrandCount: number,
   hasPlatformAccountInBrand: boolean,
 ): boolean {
   if (selectedAccountIds && selectedAccountIds.length > 0) {
-    return selectedAccountIds.some((id) => brandAccountIds.has(id));
+    const matchesBrand = selectedAccountIds.some((id) => brandAccountIds.has(id));
+    if (!matchesBrand) return false;
+    // If an unattributed result came from a post also targeting another brand's account
+    // on this platform, we cannot attribute it solely to the current brand.
+    const matchesOtherBrand = selectedAccountIds.some((id) => otherBrandPlatformAccountIds.has(id));
+    return !matchesOtherBrand;
   }
   return totalBrandCount <= 1 && hasPlatformAccountInBrand;
 }
@@ -190,6 +196,7 @@ export function computePlatformOverviewStats(
   postsWithResults: readonly PostWithPlatformResults[],
   totalBrandCount: number,
   nowMs: number = Date.now(),
+  otherBrandPlatformAccountIds: ReadonlySet<string> = new Set(),
 ): PlatformOverviewStats {
   const brandAccountIds = new Set(brandAccountsForPlatform.map((a) => a.id));
   const hasPlatformAccountInBrand = brandAccountsForPlatform.length > 0;
@@ -209,24 +216,42 @@ export function computePlatformOverviewStats(
       Boolean(post.scheduled_at) &&
       Date.parse(post.scheduled_at!) > nowMs &&
       Boolean(post.platforms?.includes(platform)) &&
-      belongsToBrandAccount(selectedIds, brandAccountIds, totalBrandCount, hasPlatformAccountInBrand);
+      belongsUnambiguouslyToBrand(
+        selectedIds,
+        brandAccountIds,
+        otherBrandPlatformAccountIds,
+        totalBrandCount,
+        hasPlatformAccountInBrand,
+      );
 
     if (isScheduled) {
       scheduledCount += 1;
     }
+
+    let postPublished = false;
+    let postFailed = false;
 
     for (const result of post.platformResults ?? []) {
       if (result.platform !== platform) continue;
 
       const matchesBrand = result.social_account_id
         ? brandAccountIds.has(result.social_account_id)
-        : belongsToBrandAccount(selectedIds, brandAccountIds, totalBrandCount, hasPlatformAccountInBrand);
+        : belongsUnambiguouslyToBrand(
+            selectedIds,
+            brandAccountIds,
+            otherBrandPlatformAccountIds,
+            totalBrandCount,
+            hasPlatformAccountInBrand,
+          );
 
       if (!matchesBrand) continue;
 
-      if (result.status === "success") publishedCount += 1;
-      else if (result.status === "failed") failedCount += 1;
+      if (result.status === "success") postPublished = true;
+      else if (result.status === "failed") postFailed = true;
     }
+
+    if (postPublished) publishedCount += 1;
+    if (postFailed) failedCount += 1;
   }
 
   return {

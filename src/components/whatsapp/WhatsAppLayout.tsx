@@ -9,7 +9,7 @@ import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/s
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
-import { useShellLayoutOptions } from "@/components/layout/ShellChromeContext";
+import { useShellLayoutOptions } from "@/components/layout/shellChromeHooks";
 import { WhatsAppNavList } from "./WhatsAppNavList";
 import { WhatsAppChromeProvider, useWhatsAppChrome } from "./WhatsAppChromeContext";
 import { WhatsAppWorkspaceProvider } from "./WhatsAppWorkspaceProvider";
@@ -163,7 +163,8 @@ function WhatsAppLayoutContent() {
               </div>
             </aside>
 
-            <main
+            <div
+              data-testid="whatsapp-content-pane"
               className={cn(
                 "wa-app min-h-0 min-w-0 flex-1",
                 immersive
@@ -175,7 +176,7 @@ function WhatsAppLayoutContent() {
                 {!immersive && <WhatsAppCoexistenceSetupBanner />}
                 <Outlet />
               </div>
-            </main>
+            </div>
           </div>
         </div>
       </TooltipProvider>

@@ -9,6 +9,9 @@ import { useBrandProfileStore } from "@/stores/brandProfileStore";
 import type { SocialAccount } from "@/hooks/useSocialAccounts";
 
 const mockState = vi.hoisted(() => ({
+  profilesLoading: false,
+  profilesError: false,
+  refetchProfiles: vi.fn(),
   handleConnectPlatform: vi.fn(),
   handleReconnectPlatform: vi.fn(),
   profiles: [
@@ -69,7 +72,13 @@ vi.mock("@/hooks/useAuth", () => ({
 }));
 
 vi.mock("@/hooks/useSocialProfiles", () => ({
-  useSocialProfiles: () => ({ data: mockState.profiles, isLoading: false }),
+  useSocialProfiles: () => ({
+    data: mockState.profiles,
+    isLoading: mockState.profilesLoading,
+    isError: mockState.profilesError,
+    error: mockState.profilesError ? new Error("profiles failed") : null,
+    refetch: mockState.refetchProfiles,
+  }),
   useEnsureDefaultProfile: () => ({ mutateAsync: vi.fn().mockResolvedValue("prof-1") }),
 }));
 
@@ -107,8 +116,34 @@ describe("OtherChannels", () => {
   beforeEach(() => {
     localStorage.clear();
     useBrandProfileStore.setState({ byUser: {} });
+    mockState.profilesLoading = false;
+    mockState.profilesError = false;
+    mockState.refetchProfiles.mockReset();
     mockState.handleConnectPlatform.mockReset();
     mockState.handleReconnectPlatform.mockReset();
+  });
+
+  it("disables channel connect actions and hides accounts until brand profiles resolve", async () => {
+    mockState.profilesLoading = true;
+    const { rerender } = renderPage();
+
+    expect(screen.getByRole("status")).toHaveTextContent("Loading brand accounts...");
+    expect(screen.queryByText("Brand One Pins")).not.toBeInTheDocument();
+    expect(screen.queryByText("brand2.bsky.social")).not.toBeInTheDocument();
+    for (const btn of screen.getAllByRole("button", { name: "Connect" })) {
+      expect(btn).toBeDisabled();
+    }
+
+    mockState.profilesLoading = false;
+    mockState.profilesError = true;
+    rerender(<OtherChannels />);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load brand profiles. Please retry.");
+    for (const btn of screen.getAllByRole("button", { name: "Connect" })) {
+      expect(btn).toBeDisabled();
+    }
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(mockState.refetchProfiles).toHaveBeenCalledTimes(1);
   });
 
   it("lists Pinterest, LinkedIn, X, Bluesky, and Reddit with connect and create actions scoped to the brand", async () => {

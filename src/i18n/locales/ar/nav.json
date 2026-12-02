@@ -8,6 +8,7 @@
   },
   "brandSelector": {
     "ariaLabel": "اختيار البراند",
+    "loadError": "إعادة تحميل البراندات",
     "placeholder": "البراند"
   },
   "finder": {
@@ -29,6 +30,7 @@
   },
   "header": {
     "closeMenu": "إغلاق القائمة",
+    "loadingPage": "جاري تحميل الصفحة...",
     "openMenu": "فتح القائمة",
     "user": "مستخدم"
   },
@@ -65,7 +67,10 @@
       "comments": "إدارة التعليقات",
       "inbox": "فتح صندوق الرسائل"
     },
+    "loadError": "مقدرناش نحمّل ملفات البراند. حاول تاني.",
+    "loadingAccounts": "جاري تحميل حسابات البراند...",
     "overviewSubtitle": "حسابات البراند والإحصائيات والأدوات المشتركة والإعدادات.",
+    "retry": "إعادة المحاولة",
     "stats": {
       "attention": "تحتاج مراجعة",
       "connected": "الحسابات المرتبطة",
@@ -100,6 +105,7 @@
     "analyticsOverview": "نظرة عامة على التحليلات",
     "audienceContacts": "الجمهور وجهات الاتصال",
     "automation": "الأتمتة",
+    "automationHub": "مركز الأتمتة",
     "calendar": "التقويم",
     "canvas": "Canvas",
     "channel": "القناة",

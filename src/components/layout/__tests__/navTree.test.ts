@@ -1,5 +1,6 @@
 import { createElement } from "react";
 import { readFileSync } from "node:fs";
+import ts from "typescript";
 import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_FLAGS, type FeatureFlags } from "@/hooks/useFeatureFlags";
@@ -213,11 +214,51 @@ describe("the platform-first navigation tree", () => {
   it("maps every in-scope route in AnimatedRoutes.tsx to a nav entry, redirect, or alias", () => {
     const routesSource = readFileSync("src/components/AnimatedRoutes.tsx", "utf8");
     const shellBlockMatch = routesSource.match(
-      /Shared navigation shell mounted once[\s\S]*?<Route[\s\S]*?>([\s\S]*?)<\/Route>\s*<Route path="\/doc"/,
+      /Shared navigation shell mounted once[\s\S]*?(<Route[\s\S]*?<\/Route>)\s*<Route path="\/doc"/,
     );
     expect(shellBlockMatch).not.toBeNull();
-    const shellRoutesSource = shellBlockMatch![1];
-    const declaredPaths = [...shellRoutesSource.matchAll(/<Route\s+path="([^"]+)"/g)].map((m) => m[1]);
+
+    const sourceFile = ts.createSourceFile(
+      "AnimatedRoutes.shell.tsx",
+      shellBlockMatch![1],
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TSX,
+    );
+
+    const declaredPaths: string[] = [];
+    const unresolvedRoutePaths: string[] = [];
+    let routeElementCount = 0;
+
+    const visit = (node: ts.Node) => {
+      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        const tagName = node.tagName.getText(sourceFile);
+        if (tagName === "Route") {
+          routeElementCount += 1;
+          for (const attr of node.attributes.properties) {
+            if (!ts.isJsxAttribute(attr) || attr.name.getText(sourceFile) !== "path") continue;
+            const init = attr.initializer;
+            if (init && ts.isStringLiteral(init)) {
+              declaredPaths.push(init.text);
+            } else if (
+              init &&
+              ts.isJsxExpression(init) &&
+              init.expression &&
+              ts.isStringLiteralLike(init.expression)
+            ) {
+              declaredPaths.push(init.expression.text);
+            } else {
+              unresolvedRoutePaths.push(node.getText(sourceFile));
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sourceFile);
+
+    expect(routeElementCount).toBeGreaterThan(20);
+    expect(unresolvedRoutePaths).toEqual([]);
 
     // Check every top-level route inside the shell layout wrapper.
     const knownTreePaths = new Set(pathsOf(navTree));
@@ -234,7 +275,6 @@ describe("the platform-first navigation tree", () => {
       "/messaging/instagram",
       "/messaging/threads",
       "/messaging/comments",
-      "/automation",
       "/automation/messaging",
       "/automation/comments",
       "/automation-hub",
@@ -413,6 +453,11 @@ describe("visibleNav and route resolution", () => {
       workspaceId: "all",
       activeEntryPath: "/automation/agents?platform=facebook",
     });
+    expect(resolveActiveNav("/Settings/", "", fullVisible)).toEqual({
+      workspaceId: "setup",
+      activeEntryPath: "/settings",
+    });
+    expect(activePlatformOverviewWorkspaceId("/Platforms/TikTok/")).toBe("tiktok");
 
     // Nav-only-gated route with flag off falls back to "all" with no current entry (spec §9.2)
     const defaultVisible = visibleNav(navTree, DEFAULT_FLAGS, {

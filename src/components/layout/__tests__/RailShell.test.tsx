@@ -1,11 +1,13 @@
-import type { ReactNode } from "react";
+import { lazy, type ReactNode } from "react";
 import { readFileSync } from "node:fs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DashboardLayout } from "@/components/layout/DashboardLayout";
+import CanvasPage from "@/pages/CanvasPage";
+import { useBrandProfileStore } from "@/stores/brandProfileStore";
 import { DEFAULT_FLAGS, type FeatureFlags } from "@/hooks/useFeatureFlags";
 import { allFlagsEnabled } from "@/components/layout/__tests__/featureFlagFixtures";
 
@@ -13,6 +15,7 @@ const viewerState = vi.hoisted(() => ({
   flags: null as FeatureFlags | null,
   flagsLoading: false,
   isAdmin: false,
+  isPublishing: false,
   profiles: [
     { id: "prof-1", user_id: "user-1", name: "Brand One", share_token: null, is_public: false, created_at: "", updated_at: "" },
     { id: "prof-2", user_id: "user-1", name: "Brand Two", share_token: null, is_public: false, created_at: "", updated_at: "" },
@@ -49,7 +52,7 @@ vi.mock("@/hooks/useSubscription", () => ({
 }));
 
 vi.mock("@/contexts/PublishingContext", () => ({
-  usePublishing: () => ({ publishingPosts: [], isPublishing: false }),
+  usePublishing: () => ({ publishingPosts: [], isPublishing: viewerState.isPublishing }),
 }));
 
 vi.mock("@/hooks/useSocialProfiles", () => ({
@@ -80,23 +83,37 @@ vi.mock("@/hooks/usePosts", async (importOriginal) => {
   };
 });
 
-vi.mock("@/components/PublishingStatusWidget", () => ({ PublishingStatusWidget: () => null }));
-vi.mock("@/components/CreditBalanceIndicator", () => ({ CreditBalanceIndicator: () => null }));
-vi.mock("@/components/NotificationBell", () => ({ NotificationBell: () => null }));
-vi.mock("@/components/ThemeToggle", () => ({ ThemeToggle: () => null }));
-vi.mock("@/components/LanguageToggle", () => ({ LanguageToggle: () => null }));
+vi.mock("@/components/PublishingStatusWidget", () => ({
+  PublishingStatusWidget: ({ isPublishing }: { isPublishing: boolean }) =>
+    isPublishing ? <div data-testid="publishing-widget">Publishing</div> : null,
+}));
+vi.mock("@/components/CreditBalanceIndicator", () => ({ CreditBalanceIndicator: () => <span data-testid="credits-indicator">10</span> }));
+vi.mock("@/components/NotificationBell", () => ({ NotificationBell: () => <button type="button" aria-label="Notifications" /> }));
+vi.mock("@/components/ThemeToggle", () => ({ ThemeToggle: () => <button type="button" aria-label="Theme" /> }));
+vi.mock("@/components/LanguageToggle", () => ({ LanguageToggle: () => <button type="button" aria-label="Language" /> }));
 vi.mock("@/components/Logo", () => ({ Logo: () => <span>Logo</span> }));
+vi.mock("@/components/canvas/Canvas", () => ({ Canvas: () => <div>Canvas view</div> }));
+
+let releaseLazyPage: (() => void) | null = null;
+const LazyTestPage = lazy(
+  () =>
+    new Promise<{ default: () => JSX.Element }>((resolve) => {
+      releaseLazyPage = () => resolve({ default: () => <div>Lazy destination</div> });
+    }),
+);
 
 function mockMatchMedia(mode: "phone" | "tablet" | "desktop") {
   Object.defineProperty(window, "matchMedia", {
     writable: true,
     value: vi.fn().mockImplementation((query: string) => {
       const matches =
-        mode === "phone"
-          ? query === "(max-width: 599px)"
-          : mode === "tablet"
-            ? query === "(min-width: 600px) and (max-width: 1023px)"
-            : false;
+        query === "(min-width: 1024px)"
+          ? mode === "desktop"
+          : query === "(max-width: 599.99px)"
+            ? mode === "phone"
+            : query === "(min-width: 600px)"
+              ? mode === "tablet" || mode === "desktop"
+              : false;
       return {
         matches,
         media: query,
@@ -118,13 +135,14 @@ function renderShell(initialEntries = ["/dashboard"]) {
       <MemoryRouter initialEntries={initialEntries}>
         <Routes>
           <Route element={<DashboardLayout />}>
-            <Route path="/dashboard" element={<div>Dashboard view</div>} />
+            <Route path="/dashboard" element={<div>Dashboard view <input aria-label="Draft caption" /></div>} />
             <Route path="/post" element={<div>Create post view</div>} />
             <Route path="/settings" element={<div>Settings view</div>} />
             <Route path="/platforms/:platform" element={<div>Platform view</div>} />
             <Route path="/platforms/other" element={<div>Other channels view</div>} />
             <Route path="/analytics/threads" element={<div>Threads analytics view</div>} />
-            <Route path="/canvas" element={<div>Canvas view</div>} />
+            <Route path="/canvas" element={<CanvasPage />} />
+            <Route path="/lazy-page" element={<LazyTestPage />} />
           </Route>
         </Routes>
       </MemoryRouter>
@@ -137,7 +155,10 @@ describe("RailShell", () => {
     viewerState.flags = { ...DEFAULT_FLAGS };
     viewerState.flagsLoading = false;
     viewerState.isAdmin = false;
+    viewerState.isPublishing = false;
+    releaseLazyPage = null;
     localStorage.clear();
+    useBrandProfileStore.setState({ byUser: {} });
     mockMatchMedia("desktop");
   });
 
@@ -208,15 +229,36 @@ describe("RailShell", () => {
     expect(within(fbPanel).getByRole("heading", { name: "Overview" })).toBeInTheDocument();
     expect(within(fbPanel).getByRole("link", { name: "Facebook" })).toHaveAttribute("href", "/platforms/facebook");
 
-    await userEvent.click(within(fbPanel).getByRole("link", { name: "Facebook" }));
+    // Floating panel sits above the header (z-40) and backdrop (z-[45] starting after rail)
+    const panelAside = fbPanel.closest("aside")!;
+    expect(panelAside.className).toContain("z-50");
+    const backdrop = panelAside.previousElementSibling as HTMLElement;
+    expect(backdrop.className).toContain("z-[45]");
+    expect(backdrop.className).toContain("start-[84px]");
+
+    // Switching to another rail workspace works in 1 click while panel is open
+    await userEvent.click(screen.getByRole("button", { name: "Setup" }));
+    expect(screen.getByRole("navigation", { name: "Setup" })).toBeInTheDocument();
+
+    // Navigate from Facebook floating panel and verify it closes
+    await userEvent.click(screen.getByRole("button", { name: "Facebook" }));
+    await userEvent.click(within(screen.getByRole("navigation", { name: "Facebook" })).getByRole("link", { name: "Facebook" }));
     expect(screen.getByText("Platform view")).toBeInTheDocument();
     // Floating overlay closes after navigating
     expect(screen.queryByRole("navigation", { name: "Facebook" })).not.toBeInTheDocument();
   });
 
-  it("renders phone bottom bar (All, up to 3 connected platforms, More) and opens inline-start drawer in <= 3 clicks", async () => {
+  it("renders phone bottom bar (All, up to 3 connected platforms, More), collapses header controls into More, and opens inline-start drawer", async () => {
     mockMatchMedia("phone");
-    renderShell(["/dashboard"]);
+    viewerState.isPublishing = true;
+    renderShell(["/settings"]);
+
+    // Top bar at phone width collapses BrandSelector, Finder, and utilities into the More drawer
+    const header = document.querySelector("header") as HTMLElement;
+    expect(within(header).queryByRole("combobox", { name: "Select brand" })).not.toBeInTheDocument();
+    expect(within(header).queryByRole("button", { name: "Search pages" })).not.toBeInTheDocument();
+    expect(within(header).getByTestId("publishing-widget")).toBeInTheDocument();
+    expect(within(header).getByRole("button", { name: "Notifications" })).toBeInTheDocument();
 
     const mobileBar = screen.getByRole("navigation", { name: "Mobile navigation" });
     const barButtons = within(mobileBar).getAllByRole("button");
@@ -224,17 +266,62 @@ describe("RailShell", () => {
     expect(barButtons).toHaveLength(5);
     expect(barButtons[0]).toHaveTextContent("All");
     expect(barButtons[4]).toHaveTextContent("More");
+    // On /settings (under Setup), More is marked current in the phone bar
+    expect(barButtons[4]).toHaveAttribute("aria-current", "true");
 
-    // 1. Click More
+    // 1. Click More -> collapsed header controls appear in the drawer
     await userEvent.click(within(mobileBar).getByRole("button", { name: "More" }));
-    // 2. Pick Setup in drawer (which isn't on the bottom bar)
-    const drawerSwitcher = screen.getByRole("group", { name: "Workspace switcher" });
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("combobox", { name: "Select brand" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Search pages" })).toBeInTheDocument();
+
+    // 2. Setup owns /settings so it carries aria-current="true" inside the drawer switcher
+    const drawerSwitcher = within(dialog).getByRole("group", { name: "Workspace switcher" });
+    expect(within(drawerSwitcher).getByRole("button", { name: "Setup" })).toHaveAttribute("aria-current", "true");
     await userEvent.click(within(drawerSwitcher).getByRole("button", { name: "Setup" }));
     // 3. Click Settings
-    const setupNav = screen.getByRole("navigation", { name: "Setup" });
+    const setupNav = within(dialog).getByRole("navigation", { name: "Setup" });
     await userEvent.click(within(setupNav).getByRole("link", { name: "Settings" }));
 
     expect(screen.getByText("Settings view")).toBeInTheDocument();
+  });
+
+  it("puts only connected platforms in phone bottom bar slots, leaving disconnected visible ones in More", () => {
+    mockMatchMedia("phone");
+    // Brand Two connects ONLY Threads; enabling youtubeBenchmark makes YouTube visible on desktop/More
+    // without being connected. Phone bar must only contain All, Threads, and More.
+    viewerState.flags = { ...DEFAULT_FLAGS, youtubeBenchmark: true };
+    useBrandProfileStore.getState().setSelectedProfileId("user-1", "prof-2");
+    renderShell(["/dashboard"]);
+
+    const mobileBar = screen.getByRole("navigation", { name: "Mobile navigation" });
+    const barButtons = within(mobileBar).getAllByRole("button");
+    expect(barButtons.map((b) => b.textContent?.trim())).toEqual(["All", "Threads", "More"]);
+  });
+
+  it("ignores Ctrl+K when focus is in an editable input or defaultPrevented is set", () => {
+    renderShell(["/dashboard"]);
+    const draftInput = screen.getByLabelText("Draft caption");
+    draftInput.focus();
+
+    fireEvent.keyDown(draftInput, { key: "k", ctrlKey: true });
+    expect(screen.queryByPlaceholderText("Jump to a page...")).not.toBeInTheDocument();
+
+    const preHandled = new KeyboardEvent("keydown", { key: "k", ctrlKey: true, cancelable: true });
+    preHandled.preventDefault();
+    window.dispatchEvent(preHandled);
+    expect(screen.queryByPlaceholderText("Jump to a page...")).not.toBeInTheDocument();
+  });
+
+  it("keeps the rail, panel, and top bar mounted inside DashboardLayout while a lazy page suspends", async () => {
+    renderShell(["/lazy-page"]);
+    expect(screen.getByRole("navigation", { name: "Workspace switcher" })).toBeInTheDocument();
+    expect(screen.getByRole("navigation", { name: "All" })).toBeInTheDocument();
+    expect(document.querySelector("header.app-topnav")).toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Loading page..." })).toBeInTheDocument();
+
+    releaseLazyPage?.();
+    await waitFor(() => expect(screen.getByText("Lazy destination")).toBeInTheDocument());
   });
 
   it("scopes visible rail workspaces to the selected brand in BrandSelector", async () => {
@@ -287,6 +374,8 @@ describe("RailShell", () => {
       expect(root.className).toContain("min-[600px]:[--shell-bottombar-h:0px]");
 
       const main = container.querySelector("main") as HTMLElement;
+      expect(main.className).toContain("flex-none");
+      expect(main.className).not.toContain("flex-1");
       expect(main.className).toContain("overflow-hidden");
       expect(main.className).toContain("var(--shell-bottombar-h,0px)");
       expect(screen.getByText("Canvas view")).toBeInTheDocument();

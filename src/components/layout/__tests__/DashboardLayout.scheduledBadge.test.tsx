@@ -14,6 +14,7 @@ const viewerState = vi.hoisted(() => ({
   flags: null as FeatureFlags | null,
   flagsLoading: false,
   isAdmin: false,
+  accounts: [] as Array<{ id: string; user_id: string; platform: string; platform_user_id: string; social_profile_id: string; is_active: boolean }>,
 }));
 
 vi.mock("react-i18next", () => ({
@@ -51,7 +52,7 @@ vi.mock("@/hooks/useSocialProfiles", () => ({
 
 vi.mock("@/hooks/useSocialAccounts", () => ({
   useSocialAccounts: () => ({
-    data: [],
+    data: viewerState.accounts,
     isLoading: false,
     refetch: vi.fn(),
   }),
@@ -112,6 +113,7 @@ function resetViewerDefaults() {
   viewerState.flags = { ...DEFAULT_FLAGS };
   viewerState.flagsLoading = false;
   viewerState.isAdmin = false;
+  viewerState.accounts = [];
   vi.mocked(supabase.from).mockImplementation(() => countBuilder() as never);
 }
 
@@ -166,7 +168,8 @@ describe("rail and panel navigation", () => {
 
     expect(within(allNav).queryByRole("link", { name: "Canvas" })).not.toBeInTheDocument();
     expect(within(allNav).queryByRole("link", { name: "Unified Inboxes" })).not.toBeInTheDocument();
-    expect(within(allNav).queryByRole("heading", { name: "Automation" })).not.toBeInTheDocument();
+    // Temporary Automation Hub entry stays visible until step 8 replaces it.
+    expect(within(allNav).getByRole("link", { name: "Automation Hub" })).toHaveAttribute("href", "/automation");
 
     // Switch rail to Setup and check Accounts / Account / Developers headings
     await userEvent.click(screen.getByRole("button", { name: "Setup" }));
@@ -183,25 +186,27 @@ describe("rail and panel navigation", () => {
     expect(docs).toHaveAttribute("target", "_blank");
   });
 
-  // Folded in from issue #564: flag-off sibling cases assert that the sibling entry renders
-  // as a positive control before asserting that the gated entry is absent.
+  // Folded in from issue #564 & round-1 review: seed a connected platform account so
+  // platform workspaces always render cleanly, then assert positive controls and the
+  // absence of the gated entry unconditionally (zero conditional skips).
   it.each<{
     flag: keyof FeatureFlags;
     label: string;
     path: string;
     workspace: string;
+    platform?: string;
     siblingFlag?: keyof FeatureFlags;
     siblingLabel?: string;
     siblingPath?: string;
   }>([
     { flag: "smartScheduling", label: "Smart Schedule", path: "/smart-scheduling", workspace: "All" },
-    { flag: "youtubeManagement", label: "YouTube Channel", path: "/youtube", workspace: "YouTube", siblingFlag: "analyticsYoutube", siblingLabel: "YouTube Analytics", siblingPath: "/analytics/youtube" },
-    { flag: "youtubeBenchmark", label: "YouTube Benchmark", path: "/youtube/benchmark", workspace: "YouTube", siblingFlag: "analyticsYoutube", siblingLabel: "YouTube Analytics", siblingPath: "/analytics/youtube" },
-    { flag: "analyticsFacebook", label: "Facebook Analytics", path: "/analytics/facebook", workspace: "Facebook", siblingFlag: "adManager", siblingLabel: "Ad Manager", siblingPath: "/ad-manager" },
-    { flag: "analyticsInstagram", label: "Instagram Analytics", path: "/analytics/instagram", workspace: "Instagram" },
-    { flag: "analyticsThreads", label: "Threads Analytics", path: "/analytics/threads", workspace: "Threads", siblingFlag: "msgThreads", siblingLabel: "Threads Mentions", siblingPath: "/messaging/thread" },
-    { flag: "analyticsTiktok", label: "TikTok Analytics", path: "/analytics/tiktok", workspace: "TikTok" },
-    { flag: "analyticsYoutube", label: "YouTube Analytics", path: "/analytics/youtube", workspace: "YouTube", siblingFlag: "youtubeBenchmark", siblingLabel: "YouTube Benchmark", siblingPath: "/youtube/benchmark" },
+    { flag: "youtubeManagement", label: "YouTube Channel", path: "/youtube", workspace: "YouTube", platform: "youtube", siblingFlag: "analyticsYoutube", siblingLabel: "YouTube Analytics", siblingPath: "/analytics/youtube" },
+    { flag: "youtubeBenchmark", label: "YouTube Benchmark", path: "/youtube/benchmark", workspace: "YouTube", platform: "youtube", siblingFlag: "analyticsYoutube", siblingLabel: "YouTube Analytics", siblingPath: "/analytics/youtube" },
+    { flag: "analyticsFacebook", label: "Facebook Analytics", path: "/analytics/facebook", workspace: "Facebook", platform: "facebook", siblingFlag: "adManager", siblingLabel: "Ad Manager", siblingPath: "/ad-manager" },
+    { flag: "analyticsInstagram", label: "Instagram Analytics", path: "/analytics/instagram", workspace: "Instagram", platform: "instagram" },
+    { flag: "analyticsThreads", label: "Threads Analytics", path: "/analytics/threads", workspace: "Threads", platform: "threads", siblingFlag: "msgThreads", siblingLabel: "Threads Mentions", siblingPath: "/messaging/thread" },
+    { flag: "analyticsTiktok", label: "TikTok Analytics", path: "/analytics/tiktok", workspace: "TikTok", platform: "tiktok" },
+    { flag: "analyticsYoutube", label: "YouTube Analytics", path: "/analytics/youtube", workspace: "YouTube", platform: "youtube", siblingFlag: "youtubeBenchmark", siblingLabel: "YouTube Benchmark", siblingPath: "/youtube/benchmark" },
     { flag: "humanAgent", label: "Human Agent", path: "/human-agent", workspace: "All" },
     { flag: "msgWhatsapp", label: "Unified Inboxes", path: "/messaging", workspace: "All" },
     { flag: "msgFacebook", label: "Unified Inboxes", path: "/messaging", workspace: "All" },
@@ -210,29 +215,30 @@ describe("rail and panel navigation", () => {
     { flag: "commentManager", label: "Comment Manager", path: "/comments", workspace: "All" },
     { flag: "audienceHub", label: "Audience & Contacts", path: "/automation/audience", workspace: "All" },
     { flag: "commentWorkflow", label: "Comment Workflow", path: "/automation/comment-workflow", workspace: "All", siblingFlag: "msgFacebook", siblingLabel: "Agent Setup", siblingPath: "/automation/agents?platform=facebook" },
-    { flag: "adManager", label: "Ad Manager", path: "/ad-manager", workspace: "Facebook", siblingFlag: "adAnalytics", siblingLabel: "Ad Analytics", siblingPath: "/ad-analytics" },
-    { flag: "adAnalytics", label: "Ad Analytics", path: "/ad-analytics", workspace: "Facebook", siblingFlag: "adManager", siblingLabel: "Ad Manager", siblingPath: "/ad-manager" },
-    { flag: "leadsCrm", label: "Leads CRM", path: "/leads-crm", workspace: "Facebook", siblingFlag: "adManager", siblingLabel: "Ad Manager", siblingPath: "/ad-manager" },
-    { flag: "whatsappShop", label: "WhatsApp Shop", path: "/whatsapp-shop", workspace: "WhatsApp", siblingFlag: "msgWhatsapp", siblingLabel: "WhatsApp Business", siblingPath: "/messaging/whatsapp" },
-  ])("shows $label ($path) only when $flag is on", async ({ flag, label, path, workspace, siblingFlag, siblingLabel, siblingPath }) => {
+    { flag: "adManager", label: "Ad Manager", path: "/ad-manager", workspace: "Facebook", platform: "facebook", siblingFlag: "adAnalytics", siblingLabel: "Ad Analytics", siblingPath: "/ad-analytics" },
+    { flag: "adAnalytics", label: "Ad Analytics", path: "/ad-analytics", workspace: "Facebook", platform: "facebook", siblingFlag: "adManager", siblingLabel: "Ad Manager", siblingPath: "/ad-manager" },
+    { flag: "leadsCrm", label: "Leads CRM", path: "/leads-crm", workspace: "Facebook", platform: "facebook", siblingFlag: "adManager", siblingLabel: "Ad Manager", siblingPath: "/ad-manager" },
+    { flag: "whatsappShop", label: "WhatsApp Shop", path: "/whatsapp-shop", workspace: "WhatsApp", platform: "whatsapp", siblingFlag: "msgWhatsapp", siblingLabel: "WhatsApp Business", siblingPath: "/messaging/whatsapp" },
+  ])("shows $label ($path) only when $flag is on", async ({ flag, label, path, workspace, platform, siblingFlag, siblingLabel, siblingPath }) => {
     const baseFlags = siblingFlag ? { ...DEFAULT_FLAGS, [siblingFlag]: true } : DEFAULT_FLAGS;
     viewerState.flags = { ...baseFlags, [flag]: false };
+    viewerState.accounts = platform
+      ? [{ id: `acc-${platform}`, user_id: "user-1", platform, platform_user_id: platform, social_profile_id: "prof-1", is_active: true }]
+      : [];
     const { unmount } = renderLayout();
 
     if (workspace !== "All") {
-      const wsButton = screen.queryByRole("button", { name: workspace });
-      if (wsButton) {
-        await userEvent.click(wsButton);
-        const wsNav = screen.getByRole("navigation", { name: workspace });
-        if (siblingLabel && siblingPath) {
-          expect(within(wsNav).getByRole("link", { name: siblingLabel })).toHaveAttribute("href", siblingPath);
-        }
-        expect(within(wsNav).queryByRole("link", { name: label })).not.toBeInTheDocument();
-      } else {
-        expect(siblingFlag).toBeUndefined();
+      await userEvent.click(screen.getByRole("button", { name: workspace }));
+      const wsNav = screen.getByRole("navigation", { name: workspace });
+      // Positive control: the platform's own overview link renders even when the gated entry is off.
+      expect(within(wsNav).getByRole("link", { name: workspace })).toHaveAttribute("href", `/platforms/${platform}`);
+      if (siblingLabel && siblingPath) {
+        expect(within(wsNav).getByRole("link", { name: siblingLabel })).toHaveAttribute("href", siblingPath);
       }
+      expect(within(wsNav).queryByRole("link", { name: label })).not.toBeInTheDocument();
     } else {
       const allNav = screen.getByRole("navigation", { name: "All" });
+      expect(within(allNav).getByRole("link", { name: "Dashboard" })).toHaveAttribute("href", "/dashboard");
       if (siblingLabel && siblingPath) {
         expect(within(allNav).getByRole("link", { name: siblingLabel })).toHaveAttribute("href", siblingPath);
       }

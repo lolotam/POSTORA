@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AnimatedRoutes } from "@/components/AnimatedRoutes";
@@ -139,8 +140,13 @@ vi.mock("@/pages/platforms/PlatformOverviewPage", () => ({ default: () => <div d
 vi.mock("@/pages/platforms/OtherChannels", () => ({ default: () => <div data-testid="page-other-channels">OtherChannels page</div> }));
 
 // Keep real routing behaviour for UnifiedInboxesPage (?platform=threads), WhatsAppDashboard (?tab=),
-// WhatsAppSetup, WhatsAppAiAgent, and BrandIntelligencePost (missing location.state -> /brand-intelligence).
+// WhatsAppAiAgent, and BrandIntelligencePost (missing location.state -> /brand-intelligence).
 vi.mock("@/pages/whatsapp/Setup", () => ({ default: () => <div data-testid="page-whatsapp-setup">WhatsAppSetup page</div> }));
+vi.mock("@/pages/whatsapp/Conversations", () => ({ default: () => <div data-testid="page-wa-conversations">WhatsAppConversations page</div> }));
+vi.mock("@/pages/whatsapp/Contacts", () => ({ default: () => <div data-testid="page-wa-contacts">WhatsAppContacts page</div> }));
+vi.mock("@/pages/whatsapp/Pipelines", () => ({ default: () => <div data-testid="page-wa-pipelines">WhatsAppPipelines page</div> }));
+vi.mock("@/pages/whatsapp/Templates", () => ({ default: () => <div data-testid="page-wa-templates">WhatsAppTemplates page</div> }));
+vi.mock("@/pages/whatsapp/Broadcasts", () => ({ default: () => <div data-testid="page-wa-broadcasts">WhatsAppBroadcasts page</div> }));
 vi.mock("@/hooks/useMessaging", () => ({ useMessagingAccounts: () => ({ accounts: [], isLoading: false }) }));
 vi.mock("@/components/messaging/MessagingInbox", () => ({ MessagingInbox: () => <div>MessagingInbox</div> }));
 vi.mock("@/components/messaging/AutomationHandlerCard", () => ({ AutomationHandlerCard: () => null }));
@@ -234,6 +240,7 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     { url: "/comments", testId: "page-comments", workspace: "All", entry: "/comments" },
     { url: "/human-agent", testId: "page-human-agent", workspace: "All", entry: "/human-agent" },
     { url: "/automation/audience", testId: "page-audience", workspace: "All", entry: "/automation/audience" },
+    { url: "/automation", testId: "page-automation-hub", workspace: "All", entry: "/automation" },
     { url: "/automation/agents?platform=facebook", testId: "page-agents", workspace: "All", entry: "/automation/agents?platform=facebook" },
     { url: "/automation/comment-workflow", testId: "page-comment-workflow", workspace: "All", entry: "/automation/comment-workflow" },
     { url: "/analytics", testId: "page-analytics", workspace: "All", entry: "/analytics" },
@@ -256,10 +263,17 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     { url: "/youtube/benchmark", testId: "page-youtube-benchmark", workspace: "YouTube", entry: "/youtube/benchmark" },
     { url: "/platforms/whatsapp", testId: "page-platform-overview", workspace: "WhatsApp", entry: "/platforms/whatsapp" },
     { url: "/whatsapp-shop", testId: "page-whatsapp-shop", workspace: "WhatsApp", entry: "/whatsapp-shop" },
+    { url: "/messaging/whatsapp/conversations", testId: "page-wa-conversations", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
+    { url: "/messaging/whatsapp/contacts", testId: "page-wa-contacts", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
+    { url: "/messaging/whatsapp/pipelines", testId: "page-wa-pipelines", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
+    { url: "/messaging/whatsapp/templates", testId: "page-wa-templates", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
+    { url: "/messaging/whatsapp/broadcasts", testId: "page-wa-broadcasts", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
+    { url: "/messaging/whatsapp/setup", testId: "page-whatsapp-setup", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
     { url: "/profiles", testId: "page-profiles", workspace: "Setup", entry: "/profiles" },
     { url: "/connection-health", testId: "page-health", workspace: "Setup", entry: "/connection-health" },
     { url: "/platforms/other", testId: "page-other-channels", workspace: "Setup", entry: "/platforms/other" },
     { url: "/settings", testId: "page-settings", workspace: "Setup", entry: "/settings" },
+    { url: "/Settings/", testId: "page-settings", workspace: "Setup", entry: "/settings" },
     { url: "/profile", testId: "page-settings", workspace: "Setup", entry: "/settings" },
     { url: "/credits", testId: "page-credits", workspace: "Setup", entry: "/credits" },
     { url: "/whats-new", testId: "page-whats-new", workspace: "Setup", entry: "/whats-new" },
@@ -277,19 +291,47 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
   });
 
   it.each([
-    { from: "/brand-intelligence", expectedUrl: "/analytics/instagram", workspace: "Instagram", entry: "/analytics/instagram" },
-    { from: "/threads", expectedUrl: "/analytics/threads", workspace: "Threads", entry: "/analytics/threads" },
-    { from: "/inbox", expectedUrl: "/messaging", workspace: "All", entry: "/messaging" },
-    { from: "/inboxes", expectedUrl: "/messaging", workspace: "All", entry: "/messaging" },
-    { from: "/messaging?platform=threads", expectedUrl: "/messaging/thread", workspace: "Threads", entry: "/messaging/thread" },
-    { from: "/messaging/threads", expectedUrl: "/messaging/thread", workspace: "Threads", entry: "/messaging/thread" },
-    { from: "/messaging/comments", expectedUrl: "/comments", workspace: "All", entry: "/comments" },
-    { from: "/leads", expectedUrl: "/leads-crm", workspace: "Facebook", entry: "/leads-crm" },
-    { from: "/automation-hub", expectedUrl: "/automation", workspace: "All", entry: null },
-  ])("resolves existing redirect $from -> $expectedUrl and marks $workspace / $entry", async ({ from, expectedUrl, workspace, entry }) => {
+    { from: "/brand-intelligence", expectedUrl: "/analytics/instagram", expectedTestId: "page-ig-analytics", workspace: "Instagram", entry: "/analytics/instagram" },
+    { from: "/threads", expectedUrl: "/analytics/threads", expectedTestId: "page-threads-analytics", workspace: "Threads", entry: "/analytics/threads" },
+    { from: "/inbox", expectedUrl: "/messaging", expectedText: "WhatsAppInboxScreen", workspace: "All", entry: "/messaging" },
+    { from: "/inboxes", expectedUrl: "/messaging", expectedText: "WhatsAppInboxScreen", workspace: "All", entry: "/messaging" },
+    { from: "/messaging?platform=threads", expectedUrl: "/messaging/thread", expectedTestId: "page-threads-mentions", workspace: "Threads", entry: "/messaging/thread" },
+    { from: "/messaging/threads", expectedUrl: "/messaging/thread", expectedTestId: "page-threads-mentions", workspace: "Threads", entry: "/messaging/thread" },
+    { from: "/messaging/comments", expectedUrl: "/comments", expectedTestId: "page-comments", workspace: "All", entry: "/comments" },
+    { from: "/leads", expectedUrl: "/leads-crm", expectedTestId: "page-leads-crm", workspace: "Facebook", entry: "/leads-crm" },
+    { from: "/automation-hub", expectedUrl: "/automation", expectedTestId: "page-automation-hub", workspace: "All", entry: "/automation" },
+  ])("resolves existing redirect $from -> $expectedUrl and marks $workspace / $entry", async ({ from, expectedUrl, expectedTestId, expectedText, workspace, entry }) => {
     renderAt(from);
-    await waitFor(() => expect(screen.getByTestId("current-location")).toHaveTextContent(expectedUrl));
+    if (expectedText) {
+      expect(await screen.findByText(expectedText, {}, { timeout: 10000 })).toBeInTheDocument();
+    } else {
+      expect(await screen.findByTestId(expectedTestId!, {}, { timeout: 10000 })).toBeInTheDocument();
+    }
+    await waitFor(() => expect(screen.getByTestId("current-location").textContent).toBe(expectedUrl));
     expectCurrentShellState(workspace, entry);
+  });
+
+  it("keeps shell mount and collapsed panel state intact across navigation in one router", async () => {
+    renderAt("/dashboard");
+    expect(await screen.findByTestId("page-dashboard")).toBeInTheDocument();
+    expectCurrentShellState("All", "/dashboard");
+
+    // Collapse the desktop panel in the mounted shell
+    await userEvent.click(screen.getByRole("button", { name: "Hide navigation panel" }));
+    expect(screen.getByRole("button", { name: "Show navigation panel" })).toHaveAttribute("aria-expanded", "false");
+
+    // Navigate via Ctrl+K inside the same router instance
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const searchInput = await screen.findByPlaceholderText("Jump to a page...");
+    await userEvent.type(searchInput, "Settings");
+    await userEvent.click(screen.getByText("Settings"));
+
+    expect(await screen.findByTestId("page-settings")).toBeInTheDocument();
+    expect(screen.getByTestId("current-location").textContent).toBe("/settings");
+    // Panel stayed collapsed AND the rail selection moved from All to Setup without remounting
+    expect(screen.getByRole("button", { name: "Show navigation panel" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Setup" })).toHaveAttribute("aria-current", "true");
+    expect(screen.getByRole("button", { name: "All" })).not.toHaveAttribute("aria-current", "true");
   });
 
   it("handles /brand-intelligence/post/:id both with router state and cold without state", async () => {
@@ -308,29 +350,30 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
         },
       },
     });
-    await waitFor(() => expect(screen.getByTestId("current-location")).toHaveTextContent("/brand-intelligence/post/p-123"));
     expect(await screen.findByText("Reel")).toBeInTheDocument();
+    expect(screen.getByTestId("current-location").textContent).toBe("/brand-intelligence/post/p-123");
     expectCurrentShellState("Instagram", "/analytics/instagram");
     unmount();
 
     // Cold URL without router state redirects to /brand-intelligence -> /analytics/instagram
     renderAt("/brand-intelligence/post/p-123");
     expect(await screen.findByTestId("page-ig-analytics")).toBeInTheDocument();
-    expect(screen.getByTestId("current-location")).toHaveTextContent("/analytics/instagram");
+    expect(screen.getByTestId("current-location").textContent).toBe("/analytics/instagram");
     expectCurrentShellState("Instagram", "/analytics/instagram");
   });
 
   it.each([
-    { from: "/messaging/whatsapp/auto-replies", expectedUrl: "/automation/agents?platform=whatsapp&surface=dms", workspace: "All", entry: "/automation/agents?platform=facebook" },
-    { from: "/messaging/whatsapp/automation", expectedUrl: "/automation/agents?platform=whatsapp&surface=dms", workspace: "All", entry: "/automation/agents?platform=facebook" },
-    { from: "/messaging/whatsapp/ai-agent", expectedUrl: "/automation/agents?platform=whatsapp&surface=dms", workspace: "All", entry: "/automation/agents?platform=facebook" },
-    { from: "/messaging/whatsapp/ai-agent/tools", expectedUrl: "/automation/agents?platform=whatsapp&surface=dms&tab=tools", workspace: "All", entry: "/automation/agents?platform=facebook" },
-    { from: "/messaging/whatsapp/webhooks", expectedUrl: "/messaging/whatsapp/setup?tab=webhooks", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { from: "/messaging/whatsapp?tab=webhooks", expectedUrl: "/messaging/whatsapp/setup?tab=webhooks", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-  ])("resolves WhatsApp child redirect $from -> $expectedUrl when msgWhatsapp is on", async ({ from, expectedUrl, workspace, entry }) => {
+    { from: "/messaging/whatsapp/auto-replies", expectedUrl: "/automation/agents?platform=whatsapp&surface=dms", expectedTestId: "page-agents", workspace: "All", entry: "/automation/agents?platform=facebook" },
+    { from: "/messaging/whatsapp/automation", expectedUrl: "/automation/agents?platform=whatsapp&surface=dms", expectedTestId: "page-agents", workspace: "All", entry: "/automation/agents?platform=facebook" },
+    { from: "/messaging/whatsapp/ai-agent", expectedUrl: "/automation/agents?platform=whatsapp&surface=dms", expectedTestId: "page-agents", workspace: "All", entry: "/automation/agents?platform=facebook" },
+    { from: "/messaging/whatsapp/ai-agent/tools", expectedUrl: "/automation/agents?platform=whatsapp&surface=dms&tab=tools", expectedTestId: "page-agents", workspace: "All", entry: "/automation/agents?platform=facebook" },
+    { from: "/messaging/whatsapp/webhooks", expectedUrl: "/messaging/whatsapp/setup?tab=webhooks", expectedTestId: "page-whatsapp-setup", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
+    { from: "/messaging/whatsapp?tab=webhooks", expectedUrl: "/messaging/whatsapp/setup?tab=webhooks", expectedTestId: "page-whatsapp-setup", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
+  ])("resolves WhatsApp child redirect $from -> $expectedUrl when msgWhatsapp is on", async ({ from, expectedUrl, expectedTestId, workspace, entry }) => {
     renderAt(from);
+    expect(await screen.findByTestId(expectedTestId, {}, { timeout: 10000 })).toBeInTheDocument();
     await waitFor(() => {
-      expect(screen.getByTestId("current-location")).toHaveTextContent(expectedUrl);
+      expect(screen.getByTestId("current-location").textContent).toBe(expectedUrl);
       expect(document.querySelectorAll('nav[aria-label="Workspace switcher"] button').length).toBeGreaterThan(0);
     });
     expectCurrentShellState(workspace, entry);
@@ -340,7 +383,7 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
   it("keeps unknown WhatsApp ?tab= values on /messaging/whatsapp without redirecting (#561)", async () => {
     renderAt("/messaging/whatsapp?tab=unknown");
     await waitFor(() => {
-      expect(screen.getByTestId("current-location")).toHaveTextContent("/messaging/whatsapp?tab=unknown");
+      expect(screen.getByTestId("current-location").textContent).toBe("/messaging/whatsapp?tab=unknown");
       expect(document.querySelectorAll('a[aria-current="page"]').length).toBe(1);
     });
     expectCurrentShellState("WhatsApp", "/messaging/whatsapp");
@@ -362,7 +405,7 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     );
 
     expect(await screen.findByRole("status")).toBeInTheDocument();
-    expect(screen.getByTestId("current-location")).toHaveTextContent("/messaging/whatsapp/webhooks");
+    expect(screen.getByTestId("current-location").textContent).toBe("/messaging/whatsapp/webhooks");
 
     viewerState.flagsLoading = false;
     rerender(
@@ -375,7 +418,7 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     );
 
     expect(await screen.findByTestId("page-dashboard")).toBeInTheDocument();
-    expect(screen.getByTestId("current-location")).toHaveTextContent("/dashboard");
+    expect(screen.getByTestId("current-location").textContent).toBe("/dashboard");
     expectCurrentShellState("All", "/dashboard");
   });
 

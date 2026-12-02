@@ -1,6 +1,6 @@
-import { Fragment, useMemo, useState, type ReactNode } from "react";
+import { Fragment, Suspense, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Link, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { Link, Outlet, matchPath, useLocation, useNavigate } from "react-router-dom";
 import { ChevronDown, Crown, Loader2, LogOut, Shield } from "lucide-react";
 import { useScheduledPostCount } from "@/hooks/usePosts";
 import { useAuth } from "@/hooks/useAuth";
@@ -29,10 +29,8 @@ import { PublishingStatusWidget } from "@/components/PublishingStatusWidget";
 import { AppFooter } from "@/components/layout/AppFooter";
 import { BrandSelector } from "@/components/layout/BrandSelector";
 import { RailShell } from "@/components/layout/RailShell";
-import {
-  ShellChromeProvider,
-  useShellChromeOptions,
-} from "@/components/layout/ShellChromeContext";
+import { ShellChromeProvider } from "@/components/layout/ShellChromeContext";
+import { useShellChromeOptions } from "@/components/layout/shellChromeHooks";
 import {
   activePlatformOverviewWorkspaceId,
   resolveActiveNav,
@@ -74,10 +72,10 @@ function DashboardLayoutInner({
   const scheduledCountUnavailable = scheduledQuery.isError && scheduledCount === undefined;
   const scheduledCountLabel = t("badge.scheduledCountUnavailable", "Couldn't load the scheduled count");
 
-  const isCanvasRoute = location.pathname === "/canvas";
+  const isCanvasRoute = Boolean(matchPath({ path: "/canvas", end: true }, location.pathname));
   const isWhatsAppRoute =
-    location.pathname === "/messaging/whatsapp" ||
-    location.pathname.startsWith("/messaging/whatsapp/");
+    Boolean(matchPath({ path: "/messaging/whatsapp", end: true }, location.pathname)) ||
+    Boolean(matchPath({ path: "/messaging/whatsapp/*", end: false }, location.pathname));
 
   const noPadding = propNoPadding ?? chromeOptions.noPadding ?? (isCanvasRoute || isWhatsAppRoute);
   const hideFooter = propHideFooter ?? chromeOptions.hideFooter ?? (isCanvasRoute || isWhatsAppRoute);
@@ -126,17 +124,25 @@ function DashboardLayoutInner({
   const isCanvasHiddenFromUsers = (path: string) =>
     path === "/canvas" && isAdmin && !flags.canvas;
 
+  const secondaryUtilities = (
+    <>
+      <CreditBalanceIndicator />
+      <ThemeToggle />
+      <LanguageToggle />
+    </>
+  );
+
   const topBarTrailing = (
     <>
       <PublishingStatusWidget publishingPosts={publishingPosts} isPublishing={isPublishing} />
-      <CreditBalanceIndicator />
+      <div className="hidden min-[600px]:flex items-center gap-1.5 md:gap-2">
+        {secondaryUtilities}
+      </div>
       <NotificationBell />
-      <ThemeToggle />
-      <LanguageToggle />
 
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button variant="ghost" className="flex items-center gap-2 min-h-[44px] min-w-[44px] px-2 rounded-full">
+          <Button variant="ghost" className="flex items-center gap-2 min-h-[44px] min-w-[44px] px-2 rounded-full shrink-0">
             <Avatar className="h-8 w-8">
               <AvatarImage src={profile?.avatar_url || ""} alt={profile?.full_name || t("header.user", "User")} referrerPolicy="no-referrer" />
               <AvatarFallback className="text-xs bg-secondary text-secondary-foreground font-semibold">{userInitials}</AvatarFallback>
@@ -200,6 +206,16 @@ function DashboardLayoutInner({
     </>
   );
 
+  const inContentFallback = (
+    <div
+      role="status"
+      aria-label={t("header.loadingPage", "Loading page...")}
+      className="flex flex-1 min-h-[240px] items-center justify-center"
+    >
+      <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" aria-hidden="true" />
+    </div>
+  );
+
   return (
     <RailShell
       visibleTree={visibleTree}
@@ -212,13 +228,16 @@ function DashboardLayoutInner({
       isCanvasHiddenFromUsers={isCanvasHiddenFromUsers}
       topBarLeading={<BrandSelector />}
       topBarTrailing={topBarTrailing}
+      mobileDrawerControls={secondaryUtilities}
       footer={<AppFooter />}
       noPadding={noPadding}
       hideFooter={hideFooter}
       fullBleed={fullBleed}
       contentClassName={contentClassName}
     >
-      {children ?? <Outlet />}
+      <Suspense fallback={inContentFallback}>
+        {children ?? <Outlet />}
+      </Suspense>
     </RailShell>
   );
 }

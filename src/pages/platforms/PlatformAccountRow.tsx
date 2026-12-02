@@ -11,7 +11,7 @@ interface PlatformAccountRowProps {
   account: SocialAccount;
   /** When set, renders a Link instead of calling `onReconnect` (used for WhatsApp setup). */
   reconnectHref?: string;
-  onReconnect?: (accountId: string) => void;
+  onReconnect?: (accountId: string, accountProfileId: string | null) => void;
   reconnectDisabled?: boolean;
   /** When true, hides the Reconnect button on healthy accounts to keep compact lists clean. */
   hideHealthyReconnect?: boolean;
@@ -62,7 +62,7 @@ export function PlatformAccountRow({
       </div>
 
       {showReconnect &&
-        (reconnectHref ? (
+        (reconnectHref && !reconnectDisabled ? (
           <Button variant="outline" size="sm" asChild className="min-h-[44px] shrink-0">
             <Link to={reconnectHref}>{t("common:reconnect", "Reconnect")}</Link>
           </Button>
@@ -71,7 +71,7 @@ export function PlatformAccountRow({
             type="button"
             variant={needsAttention ? "default" : "outline"}
             size="sm"
-            onClick={() => onReconnect?.(account.id)}
+            onClick={() => onReconnect?.(account.id, account.social_profile_id)}
             disabled={reconnectDisabled}
             className="min-h-[44px] shrink-0"
           >

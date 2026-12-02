@@ -53,6 +53,7 @@ import { useConnectorWorkspace } from "@/features/connectors";
 import { MEDIA_REQUIRED_PLATFORMS, platformCharLimits } from "@/lib/platformConstants";
 import { PLATFORM_TOKEN_INFO } from "@/lib/tokenExpiryConstants";
 import { useToast } from "@/hooks/use-toast";
+import { BrandScopeStatus } from "@/pages/platforms/BrandScopeStatus";
 import { PlatformAccountRow } from "@/pages/platforms/PlatformAccountRow";
 import {
   computePlatformOverviewStats,
@@ -105,9 +106,14 @@ export default function PlatformOverviewPage() {
   const { flags } = useFeatureFlags();
   const {
     accounts: brandAccounts,
+    allAccounts,
     profiles,
     activeProfile,
     activeProfileId,
+    isError: brandError,
+    isResolved: brandResolved,
+    accountsLoading,
+    refetchProfiles,
   } = useBrandScopedAccounts();
   const { data: postsWithResults = [] } = usePostsWithResults();
   const youtubeWorkspace = useConnectorWorkspace(null);
@@ -129,7 +135,11 @@ export default function PlatformOverviewPage() {
     },
     [toast, t],
   );
-  const resolveProfileId = useEnsureBrandProfileId(activeProfileId, onProfileError);
+  const { resolveProfileId, isResolving: isResolvingProfile } = useEnsureBrandProfileId(
+    activeProfileId,
+    brandResolved,
+    onProfileError,
+  );
 
   const {
     connectingPlatform,
@@ -151,11 +161,22 @@ export default function PlatformOverviewPage() {
   } = useProfileOAuth();
 
   const platform = isRailPlatform(rawPlatform) ? rawPlatform : null;
+  const scopeReady = brandResolved && !accountsLoading;
 
   const platformAccounts = useMemo(
-    () => (platform ? brandAccounts.filter((account) => account.platform === platform) : []),
-    [brandAccounts, platform],
+    () => (platform && scopeReady ? brandAccounts.filter((account) => account.platform === platform) : []),
+    [brandAccounts, platform, scopeReady],
   );
+
+  const otherBrandPlatformAccountIds = useMemo(() => {
+    if (!platform || !scopeReady) return new Set<string>();
+    const currentBrandIds = new Set(platformAccounts.map((account) => account.id));
+    return new Set(
+      allAccounts
+        .filter((account) => account.platform === platform && !currentBrandIds.has(account.id))
+        .map((account) => account.id),
+    );
+  }, [allAccounts, platform, platformAccounts, scopeReady]);
 
   const stats = useMemo(
     () =>
@@ -163,11 +184,13 @@ export default function PlatformOverviewPage() {
         ? computePlatformOverviewStats(
             platform,
             platformAccounts,
-            postsWithResults,
+            scopeReady ? postsWithResults : [],
             profiles.length,
+            Date.now(),
+            otherBrandPlatformAccountIds,
           )
         : null,
-    [platform, platformAccounts, postsWithResults, profiles.length],
+    [platform, platformAccounts, scopeReady, postsWithResults, profiles.length, otherBrandPlatformAccountIds],
   );
 
   const sharedLinks = useMemo(
@@ -184,6 +207,7 @@ export default function PlatformOverviewPage() {
   const charLimit = platformCharLimits[platform];
   const requiresMedia = MEDIA_REQUIRED_PLATFORMS.includes(platform);
   const whatsappSetupHref = flags.msgWhatsapp ? "/messaging/whatsapp/setup" : "/profiles";
+  const actionsDisabled = !scopeReady || isResolvingProfile || connectingPlatform === platform;
 
   const effectiveAccountId =
     selectedAccountId && platformAccounts.some((a) => a.id === selectedAccountId)
@@ -220,6 +244,7 @@ export default function PlatformOverviewPage() {
   };
 
   const onConnectClick = async () => {
+    if (!scopeReady) return;
     const profileId = await resolveProfileId();
     if (!profileId) return;
 
@@ -235,10 +260,38 @@ export default function PlatformOverviewPage() {
     handleConnectPlatform(profileId, platform);
   };
 
-  const onReconnectClick = async (socialAccountId: string) => {
-    const profileId = await resolveProfileId();
+  const onReconnectClick = async (socialAccountId: string, rowProfileId: string | null) => {
+    if (!scopeReady) return;
+    const profileId = rowProfileId ?? (await resolveProfileId());
     if (!profileId) return;
     handleReconnectPlatform(profileId, platform, socialAccountId);
+  };
+
+  const renderConnectAction = (size?: "sm") => {
+    if (platform === "whatsapp" && scopeReady) {
+      return (
+        <Button asChild variant={size ? "default" : "outline"} size={size} className="min-h-[44px]">
+          <Link to={whatsappSetupHref}>
+            <Plus className="h-4 w-4 me-2" aria-hidden="true" />
+            {t("common:connect", "Connect")}
+          </Link>
+        </Button>
+      );
+    }
+
+    return (
+      <Button
+        type="button"
+        variant={size ? "default" : "outline"}
+        size={size}
+        onClick={onConnectClick}
+        disabled={actionsDisabled}
+        className="min-h-[44px]"
+      >
+        <Plus className="h-4 w-4 me-2" aria-hidden="true" />
+        {t("common:connect", "Connect")}
+      </Button>
+    );
   };
 
   return (
@@ -267,25 +320,7 @@ export default function PlatformOverviewPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {platform === "whatsapp" ? (
-            <Button asChild variant="outline" className="min-h-[44px]">
-              <Link to={whatsappSetupHref}>
-                <Plus className="h-4 w-4 me-2" aria-hidden="true" />
-                {t("common:connect", "Connect")}
-              </Link>
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              variant="outline"
-              onClick={onConnectClick}
-              disabled={connectingPlatform === platform}
-              className="min-h-[44px]"
-            >
-              <Plus className="h-4 w-4 me-2" aria-hidden="true" />
-              {t("common:connect", "Connect")}
-            </Button>
-          )}
+          {renderConnectAction()}
 
           <Button asChild className="min-h-[44px]">
             <Link to="/post">
@@ -301,7 +336,9 @@ export default function PlatformOverviewPage() {
         <Card>
           <CardHeader className="pb-2">
             <CardDescription>{t("platforms.stats.connected", "Connected Accounts")}</CardDescription>
-            <CardTitle className="text-2xl tabular-nums">{stats.connectedCount}</CardTitle>
+            <CardTitle className="text-2xl tabular-nums">
+              {scopeReady ? stats.connectedCount : "—"}
+            </CardTitle>
           </CardHeader>
           <CardContent>
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -314,7 +351,9 @@ export default function PlatformOverviewPage() {
         <Card>
           <CardHeader className="pb-2">
             <CardDescription>{t("platforms.stats.attention", "Needs Attention")}</CardDescription>
-            <CardTitle className="text-2xl tabular-nums">{stats.attentionCount}</CardTitle>
+            <CardTitle className="text-2xl tabular-nums">
+              {scopeReady ? stats.attentionCount : "—"}
+            </CardTitle>
           </CardHeader>
           <CardContent>
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -327,7 +366,9 @@ export default function PlatformOverviewPage() {
         <Card>
           <CardHeader className="pb-2">
             <CardDescription>{t("platforms.stats.published", "Published Posts")}</CardDescription>
-            <CardTitle className="text-2xl tabular-nums">{stats.publishedCount}</CardTitle>
+            <CardTitle className="text-2xl tabular-nums">
+              {scopeReady ? stats.publishedCount : "—"}
+            </CardTitle>
           </CardHeader>
           <CardContent>
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -344,7 +385,9 @@ export default function PlatformOverviewPage() {
         <Card>
           <CardHeader className="pb-2">
             <CardDescription>{t("platforms.stats.scheduled", "Scheduled Posts")}</CardDescription>
-            <CardTitle className="text-2xl tabular-nums">{stats.scheduledCount}</CardTitle>
+            <CardTitle className="text-2xl tabular-nums">
+              {scopeReady ? stats.scheduledCount : "—"}
+            </CardTitle>
           </CardHeader>
           <CardContent>
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -400,29 +443,29 @@ export default function PlatformOverviewPage() {
             </div>
           </CardHeader>
           <CardContent className="space-y-3">
-            {platformAccounts.length === 0 ? (
+            {!scopeReady ? (
+              <BrandScopeStatus isError={brandError} onRetry={() => { void refetchProfiles(); }} />
+            ) : platformAccounts.length === 0 ? (
               <div className="rounded-lg border border-dashed border-border p-6 text-center space-y-3">
                 <p className="text-sm text-muted-foreground">
                   {t("platforms.emptyBrandAccounts", "No {{platform}} account connected for this brand yet.", { platform: platformName })}
                 </p>
-                {platform === "whatsapp" ? (
-                  <Button asChild size="sm" className="min-h-[44px]">
-                    <Link to={whatsappSetupHref}>{t("common:connect", "Connect")}</Link>
-                  </Button>
-                ) : (
-                  <Button type="button" size="sm" onClick={onConnectClick} className="min-h-[44px]">
-                    {t("common:connect", "Connect")}
-                  </Button>
-                )}
+                {renderConnectAction("sm")}
               </div>
             ) : (
               platformAccounts.map((account) => (
                 <PlatformAccountRow
                   key={account.id}
                   account={account}
-                  reconnectHref={platform === "whatsapp" ? whatsappSetupHref : undefined}
+                  reconnectHref={
+                    platform === "whatsapp"
+                      ? flags.msgWhatsapp
+                        ? `${whatsappSetupHref}?account=${encodeURIComponent(account.id)}`
+                        : "/profiles"
+                      : undefined
+                  }
                   onReconnect={onReconnectClick}
-                  reconnectDisabled={connectingPlatform === platform}
+                  reconnectDisabled={actionsDisabled}
                 />
               ))
             )}
@@ -430,15 +473,15 @@ export default function PlatformOverviewPage() {
         </Card>
 
         <div className="space-y-6">
-          {HANDLER_PLATFORMS.has(platform) && platformAccounts.length > 0 && (
+          {scopeReady && HANDLER_PLATFORMS.has(platform) && platformAccounts.length > 0 && (
             <div className="space-y-3">
               {platformAccounts.length > 1 && (
                 <div className="flex items-center justify-between gap-3">
-                  <span className="text-xs font-medium text-muted-foreground">
+                  <span id="handler-account-label" className="text-xs font-medium text-muted-foreground">
                     {t("platforms.handlerAccountLabel", "Account for handler")}
                   </span>
                   <Select value={effectiveAccountId ?? ""} onValueChange={setSelectedAccountId}>
-                    <SelectTrigger className="w-56">
+                    <SelectTrigger aria-labelledby="handler-account-label" className="w-56">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>

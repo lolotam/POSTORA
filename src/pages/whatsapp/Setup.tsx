@@ -29,13 +29,16 @@ export default function Setup() {
   const { accounts } = useMessagingAccounts();
   const [searchParams, setSearchParams] = useSearchParams();
   const whatsappAccounts = accounts.filter((account) => account.platform === "whatsapp");
+  const requestedAccountId = searchParams.get("account");
+  const requestedAccount = requestedAccountId
+    ? whatsappAccounts.find((account) => account.id === requestedAccountId)
+    : undefined;
   // useMessagingAccounts only returns active rows; among several live numbers the
-  // most recently connected one is the connection the owner is working with, so
-  // that is where a previous setup is offered to move into.
-  const primaryAccount = [...whatsappAccounts].sort(
-    (a, b) => lastConnectedMs(b) - lastConnectedMs(a),
-  )[0];
-  const diagnosticsAccount = whatsappAccounts[0];
+  // requested account (or otherwise the most recently connected one) is selected.
+  const primaryAccount =
+    requestedAccount ??
+    [...whatsappAccounts].sort((a, b) => lastConnectedMs(b) - lastConnectedMs(a))[0];
+  const diagnosticsAccount = requestedAccount ?? whatsappAccounts[0];
 
   // Kept in the URL so a tab stays linkable and survives a reload — the redirect from the
   // retired /webhooks route depends on it.

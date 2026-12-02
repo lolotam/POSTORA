@@ -1,5 +1,6 @@
 import { createElement, useMemo, type ComponentType } from "react";
 import { useTranslation } from "react-i18next";
+import { matchPath } from "react-router-dom";
 import {
   Activity,
   AtSign,
@@ -9,6 +10,7 @@ import {
   CalendarClock,
   CalendarDays,
   Clock,
+  Cpu,
   CreditCard,
   FileText,
   FolderOpen,
@@ -257,6 +259,12 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           labelKey: "sidebar.automation",
           label: t("sidebar.automation", "Automation"),
           entries: [
+            {
+              labelKey: "sidebar.automationHub",
+              label: t("sidebar.automationHub", "Automation Hub"),
+              path: "/automation",
+              icon: Cpu,
+            },
             {
               labelKey: "sidebar.agentSetup",
               label: t("sidebar.agentSetup", "Agent Setup"),
@@ -635,19 +643,26 @@ export function visibleNav(tree: NavWorkspace[], flags: FeatureFlags, ctx: NavCo
  * (`/platforms/<platform>`), so a disconnected platform keeps its rail icon while open.
  */
 export function activePlatformOverviewWorkspaceId(pathname: string): RailPlatform | undefined {
-  if (!pathname.startsWith("/platforms/")) return undefined;
-  const slug = pathname.slice("/platforms/".length).split("/")[0];
-  return (RAIL_PLATFORMS as readonly string[]).includes(slug) ? (slug as RailPlatform) : undefined;
+  const match = matchPath({ path: "/platforms/:platform", end: true }, pathname);
+  const slug = match?.params.platform?.toLowerCase();
+  return slug && (RAIL_PLATFORMS as readonly string[]).includes(slug) ? (slug as RailPlatform) : undefined;
+}
+
+function matchesRouterPath(pattern: string, pathname: string): boolean {
+  return Boolean(matchPath({ path: pattern, end: true }, pathname));
 }
 
 function matchesSegmentPrefix(pathname: string, prefix: string): boolean {
-  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+  return (
+    matchesRouterPath(prefix, pathname) ||
+    Boolean(matchPath({ path: `${prefix}/*`, end: false }, pathname))
+  );
 }
 
 function entryMatchesLocation(entry: NavEntry, pathname: string, search: string): boolean {
   if (entry.external) return false;
 
-  if (entry.matchPaths?.includes(pathname)) {
+  if (entry.matchPaths?.some((candidate) => matchesRouterPath(candidate, pathname))) {
     return true;
   }
 
@@ -656,14 +671,14 @@ function entryMatchesLocation(entry: NavEntry, pathname: string, search: string)
   }
 
   if (entry.path.includes("?")) {
-    const [entryPathname] = entry.path.split("?");
-    if (pathname === entryPathname && `${pathname}${search}` === entry.path) {
+    const [entryPathname, entryQuery] = entry.path.split("?");
+    if (matchesRouterPath(entryPathname, pathname) && search === `?${entryQuery}`) {
       return true;
     }
-    return pathname === entryPathname && !entry.matchPaths;
+    return matchesRouterPath(entryPathname, pathname) && !entry.matchPaths;
   }
 
-  return pathname === entry.path;
+  return matchesRouterPath(entry.path, pathname);
 }
 
 export interface ActiveNavMatch {

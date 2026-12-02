@@ -11,13 +11,22 @@ import { useBrandScopedAccounts, useEnsureBrandProfileId } from "@/hooks/useBran
 import { useProfileOAuth } from "@/hooks/useProfileOAuth";
 import { useToast } from "@/hooks/use-toast";
 import type { Platform } from "@/lib/types";
+import { BrandScopeStatus } from "@/pages/platforms/BrandScopeStatus";
 import { PlatformAccountRow } from "@/pages/platforms/PlatformAccountRow";
 import { OTHER_CHANNEL_PLATFORMS } from "@/pages/platforms/platformOverviewModel";
 
 export default function OtherChannels() {
   const { t } = useTranslation("nav");
   const { toast } = useToast();
-  const { accounts: brandAccounts, activeProfile, activeProfileId } = useBrandScopedAccounts();
+  const {
+    accounts: brandAccounts,
+    activeProfile,
+    activeProfileId,
+    isError: brandError,
+    isResolved: brandResolved,
+    accountsLoading,
+    refetchProfiles,
+  } = useBrandScopedAccounts();
 
   const onProfileError = useCallback(
     (error: unknown) => {
@@ -32,7 +41,11 @@ export default function OtherChannels() {
     },
     [toast, t],
   );
-  const resolveProfileId = useEnsureBrandProfileId(activeProfileId, onProfileError);
+  const { resolveProfileId, isResolving: isResolvingProfile } = useEnsureBrandProfileId(
+    activeProfileId,
+    brandResolved,
+    onProfileError,
+  );
 
   const {
     connectingPlatform,
@@ -44,14 +57,23 @@ export default function OtherChannels() {
     clearBlueskyDialog,
   } = useProfileOAuth();
 
+  const scopeReady = brandResolved && !accountsLoading;
+  const actionsDisabled = !scopeReady || isResolvingProfile;
+
   const onConnect = async (platform: Platform) => {
+    if (!scopeReady) return;
     const profileId = await resolveProfileId();
     if (!profileId) return;
     handleConnectPlatform(profileId, platform);
   };
 
-  const onReconnect = async (platform: Platform, socialAccountId: string) => {
-    const profileId = await resolveProfileId();
+  const onReconnect = async (
+    platform: Platform,
+    socialAccountId: string,
+    rowProfileId: string | null,
+  ) => {
+    if (!scopeReady) return;
+    const profileId = rowProfileId ?? (await resolveProfileId());
     if (!profileId) return;
     handleReconnectPlatform(profileId, platform, socialAccountId);
   };
@@ -83,10 +105,17 @@ export default function OtherChannels() {
         </Button>
       </div>
 
+      {!scopeReady ? (
+        <BrandScopeStatus isError={brandError} onRetry={() => { void refetchProfiles(); }} />
+      ) : null}
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {OTHER_CHANNEL_PLATFORMS.map((platform) => {
           const channelName = getPlatformName(platform);
-          const channelAccounts = brandAccounts.filter((account) => account.platform === platform);
+          const channelAccounts = scopeReady
+            ? brandAccounts.filter((account) => account.platform === platform)
+            : [];
+          const buttonDisabled = actionsDisabled || connectingPlatform === platform;
 
           return (
             <Card key={platform}>
@@ -99,9 +128,11 @@ export default function OtherChannels() {
                     <div className="min-w-0">
                       <CardTitle className="text-base truncate">{channelName}</CardTitle>
                       <CardDescription>
-                        {t("otherChannels.connectedCount", "{{count}} connected", {
-                          count: channelAccounts.length,
-                        })}
+                        {scopeReady
+                          ? t("otherChannels.connectedCount", "{{count}} connected", {
+                              count: channelAccounts.length,
+                            })
+                          : t("platforms.loadingAccounts", "Loading brand accounts...")}
                       </CardDescription>
                     </div>
                   </div>
@@ -112,7 +143,7 @@ export default function OtherChannels() {
                       variant="outline"
                       size="sm"
                       onClick={() => onConnect(platform)}
-                      disabled={connectingPlatform === platform}
+                      disabled={buttonDisabled}
                       className="min-h-[44px]"
                     >
                       <Plus className="h-4 w-4 me-1.5" aria-hidden="true" />
@@ -126,7 +157,11 @@ export default function OtherChannels() {
               </CardHeader>
 
               <CardContent className="space-y-2">
-                {channelAccounts.length === 0 ? (
+                {!scopeReady ? (
+                  <p className="text-xs text-muted-foreground">
+                    {t("platforms.loadingAccounts", "Loading brand accounts...")}
+                  </p>
+                ) : channelAccounts.length === 0 ? (
                   <p className="text-xs text-muted-foreground">
                     {t("otherChannels.empty", "No {{platform}} accounts connected in this brand.", {
                       platform: channelName,
@@ -137,8 +172,8 @@ export default function OtherChannels() {
                     <PlatformAccountRow
                       key={account.id}
                       account={account}
-                      onReconnect={(id) => onReconnect(platform, id)}
-                      reconnectDisabled={connectingPlatform === platform}
+                      onReconnect={(id, rowProfileId) => onReconnect(platform, id, rowProfileId)}
+                      reconnectDisabled={buttonDisabled}
                       hideHealthyReconnect
                     />
                   ))
