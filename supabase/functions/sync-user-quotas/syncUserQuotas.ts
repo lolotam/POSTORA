@@ -2,10 +2,8 @@ import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { extractStripeId, type StripeSubscriptionLike } from "../stripe-webhook/metadata.ts";
 import {
-  filterOwnedSubscriptions,
   isStripeNotFoundError,
-  listAllCustomerSubscriptions,
-  pickBestEntitlingSubscription,
+  resolveEntitlingSubscriptionForUser,
   resolveExclusiveStripeCustomerId,
   type StripeClientLike,
 } from "../stripe-webhook/subscriptionSelection.ts";
@@ -134,31 +132,12 @@ export async function syncUserQuotas(
     userId,
   );
 
-  const allSubs = customerId
-    ? await listAllCustomerSubscriptions(stripeClient, customerId)
-    : [];
-  const isUnlinkedEmailLookup =
-    !existingRow?.stripe_customer_id && !existingRow?.stripe_subscription_id;
-  const ownedSubs = filterOwnedSubscriptions(allSubs, userId, isUnlinkedEmailLookup);
-
-  let match = pickBestEntitlingSubscription(ownedSubs, {
-    preferredSubId: existingRow?.stripe_subscription_id,
+  const { ownedSubs, match, linkedFallback } = await resolveEntitlingSubscriptionForUser({
+    stripe: stripeClient,
+    customerId,
+    expectedUserId: userId,
+    linkedSubscriptionId: existingRow?.stripe_subscription_id,
   });
-
-  let fallbackLinked: StripeSubscriptionLike | null = null;
-  if (!match && existingRow?.stripe_subscription_id) {
-    fallbackLinked = await retrieveLinkedSubscriptionFallback(
-      stripe,
-      ownedSubs,
-      existingRow.stripe_subscription_id,
-    );
-    if (
-      fallbackLinked &&
-      isEntitlingLocalStatus(mapStripeSubscriptionStatus(fallbackLinked.status))
-    ) {
-      match = fallbackLinked;
-    }
-  }
 
   const effectiveCustomerId = extractStripeId(match?.customer) ?? customerId;
   if (match && effectiveCustomerId) {
@@ -186,7 +165,7 @@ export async function syncUserQuotas(
 
   if (existingRow?.stripe_subscription_id && isEntitlingLocalStatus(existingRow.status)) {
     const liveLinked =
-      fallbackLinked ??
+      linkedFallback ??
       (await retrieveLinkedSubscriptionFallback(
         stripe,
         ownedSubs,

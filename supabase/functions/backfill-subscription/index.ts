@@ -4,9 +4,7 @@ import Stripe from "https://esm.sh/stripe@18.5.0";
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
 import { extractStripeId, firstPriceId } from "../stripe-webhook/metadata.ts";
 import {
-  filterOwnedSubscriptions,
-  listAllCustomerSubscriptions,
-  pickBestEntitlingSubscription,
+  resolveEntitlingSubscriptionForUser,
   resolveExclusiveStripeCustomerId,
   type StripeClientLike,
 } from "../stripe-webhook/subscriptionSelection.ts";
@@ -110,12 +108,11 @@ Deno.serve(async (req) => {
 
     logStep("Stripe customer resolved", { customerId });
 
-    const allSubs = await listAllCustomerSubscriptions(stripeClient, customerId);
-    const isUnlinkedEmailLookup =
-      !existingRow?.stripe_customer_id && !existingRow?.stripe_subscription_id;
-    const ownedSubs = filterOwnedSubscriptions(allSubs, profile.id, isUnlinkedEmailLookup);
-    const subscription = pickBestEntitlingSubscription(ownedSubs, {
-      preferredSubId: existingRow?.stripe_subscription_id,
+    const { match: subscription } = await resolveEntitlingSubscriptionForUser({
+      stripe: stripeClient,
+      customerId,
+      expectedUserId: profile.id,
+      linkedSubscriptionId: existingRow?.stripe_subscription_id,
     });
 
     if (!subscription) {

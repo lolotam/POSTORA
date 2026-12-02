@@ -97,6 +97,10 @@ export async function resolveExclusiveStripeCustomerId(
   if (linkedSubscriptionId && stripe.subscriptions.retrieve) {
     try {
       const sub = await stripe.subscriptions.retrieve(linkedSubscriptionId);
+      const subOwner = extractMetadataUserId(sub.metadata);
+      if (expectedUserId && subOwner && subOwner !== expectedUserId) {
+        throw new Error(`Stripe subscription ${sub.id} belongs to another user`);
+      }
       const subCustomerId = extractStripeId(sub.customer);
       if (subCustomerId) return subCustomerId;
     } catch (error) {
@@ -149,15 +153,13 @@ export async function resolveExclusiveStripeCustomerId(
 }
 
 /**
- * Verifies unlinked subscriptions on an email-resolved customer do not claim ownership
- * by another app user via subscription metadata.
+ * Enforces subscription metadata ownership on every candidate (whether fetched via
+ * email lookup or via an existing stored customer link).
  */
 export function filterOwnedSubscriptions(
   subs: readonly StripeSubscriptionLike[],
   expectedUserId: string,
-  requireAbsentOrMatchingOwner: boolean,
 ): StripeSubscriptionLike[] {
-  if (!requireAbsentOrMatchingOwner) return [...subs];
   return subs.filter((sub) => {
     const subOwner = extractMetadataUserId(sub.metadata);
     if (subOwner && subOwner !== expectedUserId) {
@@ -167,6 +169,53 @@ export function filterOwnedSubscriptions(
     }
     return true;
   });
+}
+
+/**
+ * Loads owned Stripe subscriptions for a customer and retrieves any locally linked
+ * subscription omitted by the list before choosing deterministically, so a still-active
+ * linked subscription on a stale customer link is never skipped or replaced.
+ */
+export async function resolveEntitlingSubscriptionForUser(params: {
+  stripe: StripeClientLike;
+  customerId: string | null;
+  expectedUserId: string;
+  linkedSubscriptionId?: string | null;
+}): Promise<{
+  ownedSubs: StripeSubscriptionLike[];
+  match: StripeSubscriptionLike | null;
+  linkedFallback: StripeSubscriptionLike | null;
+}> {
+  const { stripe, customerId, expectedUserId, linkedSubscriptionId } = params;
+  const allSubs = customerId
+    ? await listAllCustomerSubscriptions(stripe, customerId)
+    : [];
+  const ownedSubs = filterOwnedSubscriptions(allSubs, expectedUserId);
+
+  let linkedFallback: StripeSubscriptionLike | null = null;
+  if (
+    linkedSubscriptionId &&
+    !ownedSubs.some((sub) => sub.id === linkedSubscriptionId) &&
+    stripe.subscriptions.retrieve
+  ) {
+    try {
+      const retrieved = await stripe.subscriptions.retrieve(linkedSubscriptionId);
+      const subOwner = extractMetadataUserId(retrieved.metadata);
+      if (subOwner && subOwner !== expectedUserId) {
+        throw new Error(`Stripe subscription ${retrieved.id} belongs to another user`);
+      }
+      linkedFallback = retrieved;
+    } catch (error) {
+      if (!isStripeNotFoundError(error)) throw error;
+    }
+  }
+
+  const candidates = linkedFallback ? [linkedFallback, ...ownedSubs] : ownedSubs;
+  const match = pickBestEntitlingSubscription(candidates, {
+    preferredSubId: linkedSubscriptionId,
+  });
+
+  return { ownedSubs, match, linkedFallback };
 }
 
 function periodEndMs(subscription: StripeSubscriptionLike): number {

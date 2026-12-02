@@ -92,9 +92,9 @@ async function handleCheckoutCompleted(
   }
 
   const metadata = asRecord(session.metadata);
-  const userId = asUuid(metadata?.user_id);
+  const metadataUserId = asUuid(metadata?.user_id);
   const planId = asUuid(metadata?.plan_id);
-  if (!userId || !planId) {
+  if (!metadataUserId || !planId) {
     return { outcome: "ignored", reason: "missing_metadata" };
   }
 
@@ -106,53 +106,82 @@ async function handleCheckoutCompleted(
     }
     deps.log("Incomplete subscription checkout exceeded max retry attempts; ignoring", {
       subscriptionId,
-      userId,
+      userId: metadataUserId,
       attempts,
       maxAttempts: MAX_INCOMPLETE_CHECKOUT_ATTEMPTS,
     });
-    return { outcome: "ignored", reason: "subscription_still_incomplete", userId };
+    return { outcome: "ignored", reason: "subscription_still_incomplete", userId: metadataUserId };
   }
 
   const couponId = await resolveValidCoupon(deps.store, metadata?.coupon_id);
   const syncResult = await syncSubscriptionFromStripe(
     deps.store,
     subscription,
-    { userId, planId, couponId, snapshotAt },
+    { userId: metadataUserId, planId, couponId, snapshotAt },
     deps.log,
     deps.lookup,
   );
-  let canRunCheckoutSideEffects = false;
+
+  let reconciledUserId: string;
+  let eligibleForCheckoutEffects = false;
+
   if (syncResult.outcome === "ignored") {
     if (syncResult.reason !== "stale_snapshot") {
-      return { outcome: "ignored", reason: syncResult.reason, userId };
+      return {
+        outcome: "ignored",
+        reason: syncResult.reason,
+        userId: metadataUserId,
+      };
     }
-    // A newer invoice/lifecycle event already reconciled the row; run checkout-only
-    // side effects if that committed row still belongs to this entitling subscription.
-    const currentRow = await deps.store.findByUserId(userId);
+    // Check the row actually stored for this subscription rather than trusting session metadata.
+    const currentRow = await deps.store.findBySubscriptionId(subscription.id);
     if (
       !currentRow ||
-      currentRow.stripe_subscription_id !== subscription.id ||
       (currentRow.status !== "active" && currentRow.status !== "past_due")
     ) {
-      return { outcome: "ignored", reason: syncResult.reason, userId };
+      return {
+        outcome: "ignored",
+        reason: syncResult.reason,
+        userId: currentRow?.user_id,
+      };
     }
-    canRunCheckoutSideEffects = true;
+    reconciledUserId = currentRow.user_id;
+    eligibleForCheckoutEffects = true;
   } else {
-    canRunCheckoutSideEffects =
+    reconciledUserId = syncResult.userId;
+    eligibleForCheckoutEffects =
       syncResult.subscriptionId === subscription.id &&
       (syncResult.status === "active" || syncResult.status === "past_due");
   }
 
-  if (canRunCheckoutSideEffects) {
-    await applyReferralBestEffort(deps, userId, emptyToNull(metadata?.referral_code), sessionId);
+  if (reconciledUserId !== metadataUserId) {
+    deps.log("Refusing checkout side effects: reconciled owner differs from session metadata user", {
+      subscriptionId: subscription.id,
+      sessionId,
+      reconciledUserId,
+      metadataUserId,
+    });
+    return { outcome: "processed", userId: reconciledUserId };
+  }
+
+  if (eligibleForCheckoutEffects) {
+    await applyReferralBestEffort(
+      deps,
+      reconciledUserId,
+      emptyToNull(metadata?.referral_code),
+      sessionId,
+    );
 
     const planName = emptyToNull(metadata?.plan_name) ?? "";
     if (sessionId) {
-      const claimedWelcomeEmail = await deps.store.claimCheckoutSideEffects(sessionId, userId);
+      const claimedWelcomeEmail = await deps.store.claimCheckoutSideEffects(
+        sessionId,
+        reconciledUserId,
+      );
       if (claimedWelcomeEmail) {
         let emailSent = false;
         try {
-          await deps.sendEmail("subscription_created", userId, { plan_name: planName });
+          await deps.sendEmail("subscription_created", reconciledUserId, { plan_name: planName });
           emailSent = true;
         } catch (err) {
           deps.log("Best-effort subscription_created email failed", {
@@ -166,7 +195,7 @@ async function handleCheckoutCompleted(
       }
     }
   }
-  return { outcome: "processed", userId };
+  return { outcome: "processed", userId: reconciledUserId };
 }
 
 async function handleSubscriptionLifecycle(

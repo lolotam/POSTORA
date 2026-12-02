@@ -700,3 +700,77 @@ Deno.test("24. transient failure of referral or welcome email allows subsequent 
   assertEquals(env.store.referrals.length, 1);
   assertEquals(env.emails.length, 1);
 });
+
+Deno.test("25. checkout refuses coupon, referral, and welcome email when reconciled owner differs from metadata user_id", async () => {
+  const OTHER_OWNER_ID = "bbbbbbbb-2222-4222-8222-222222222222";
+  const env = makeEnv();
+  env.store.coupons.add(COUPON_ID);
+  env.store.referrersByCode.set("FRIEND10", REFERRER_ID);
+  env.store.rolesByUser.set(OTHER_OWNER_ID, "subscriber");
+  env.store.subscriptionsByUser.set(OTHER_OWNER_ID, {
+    user_id: OTHER_OWNER_ID,
+    plan_id: PRO_PLAN_ID,
+    status: "active",
+    stripe_customer_id: "cus_live_1",
+    stripe_subscription_id: "sub_live_1",
+    cancel_at_period_end: false,
+  });
+  env.subscriptions.set("sub_live_1", makeSub({ metadata: { user_id: OTHER_OWNER_ID, plan_id: PRO_PLAN_ID } }));
+
+  const syncedRes = await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.completed", {
+      id: "cs_mismatch_synced",
+      mode: "subscription",
+      subscription: "sub_live_1",
+      metadata: {
+        user_id: USER_ID,
+        plan_id: PRO_PLAN_ID,
+        plan_name: "Pro",
+        coupon_id: COUPON_ID,
+        referral_code: "FRIEND10",
+      },
+    }),
+  );
+
+  assertEquals(syncedRes, { outcome: "processed", userId: OTHER_OWNER_ID });
+  assertEquals(env.store.writesByUser.has(USER_ID), false);
+  assertEquals(env.store.writesByUser.get(OTHER_OWNER_ID)?.coupon_id, undefined);
+  assertEquals(env.store.referrals.length, 0);
+  assertEquals(env.emails.length, 0);
+  assertEquals(
+    env.logs.some((msg) => msg.includes("Refusing checkout side effects")),
+    true,
+  );
+
+  // Also verify stale_snapshot with mismatching metadata refuses side effects.
+  env.logs.length = 0;
+  env.store.subscriptionsByUser.set(OTHER_OWNER_ID, {
+    ...env.store.subscriptionsByUser.get(OTHER_OWNER_ID)!,
+    stripe_snapshot_at: "2099-01-01T00:00:00.000Z",
+  });
+  const staleRes = await handleStripeEvent(
+    env.deps,
+    makeEvent("checkout.session.completed", {
+      id: "cs_mismatch_stale",
+      mode: "subscription",
+      subscription: "sub_live_1",
+      metadata: {
+        user_id: USER_ID,
+        plan_id: PRO_PLAN_ID,
+        plan_name: "Pro",
+        coupon_id: COUPON_ID,
+        referral_code: "FRIEND10",
+      },
+    }),
+  );
+
+  assertEquals(staleRes, { outcome: "processed", userId: OTHER_OWNER_ID });
+  assertEquals(env.store.writesByUser.get(OTHER_OWNER_ID)?.coupon_id, undefined);
+  assertEquals(env.store.referrals.length, 0);
+  assertEquals(env.emails.length, 0);
+  assertEquals(
+    env.logs.some((msg) => msg.includes("Refusing checkout side effects")),
+    true,
+  );
+});

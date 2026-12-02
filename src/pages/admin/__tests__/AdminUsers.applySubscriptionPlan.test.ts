@@ -254,4 +254,51 @@ describe("executeAdminRoleAndPlanChange", () => {
       }),
     ).rejects.toThrow("changed concurrently");
   });
+
+  it("passes CAS tokens on downgrade and propagates conflict if Stripe replaced the subscription", async () => {
+    const rpcCalls: Array<{ fn: string; args: AdminSetUserRoleAndPlanArgs }> = [];
+    const client: AdminRolePlanRpcClient = {
+      rpc(fn, args) {
+        rpcCalls.push({ fn, args });
+        return Promise.resolve({
+          error: new Error(
+            "Subscription row changed concurrently before update could apply; refresh and try again.",
+          ),
+        });
+      },
+    };
+
+    await expect(
+      executeAdminRoleAndPlanChange(client, {
+        userId: "user-1",
+        newRole: "user",
+        planSlug: null,
+        syncQuotas: true,
+        existingSubs: [
+          {
+            id: "sub-active-1",
+            status: "active",
+            stripe_subscription_id: "sub_stripe_a",
+            updated_at: "2026-12-01T00:00:00.000Z",
+          },
+        ],
+      }),
+    ).rejects.toThrow("changed concurrently");
+
+    expect(rpcCalls).toEqual([
+      {
+        fn: "admin_set_user_role_and_plan",
+        args: {
+          p_user_id: "user-1",
+          p_new_role: "user",
+          p_plan_slug: null,
+          p_sync_quotas: true,
+          p_expected_sub_id: "sub-active-1",
+          p_expected_status: "active",
+          p_expected_stripe_subscription_id: "sub_stripe_a",
+          p_expected_updated_at: "2026-12-01T00:00:00.000Z",
+        },
+      },
+    ]);
+  });
 });

@@ -641,3 +641,118 @@ Deno.test("collectStripePages throws instead of silently truncating when has_mor
     "has_more remained true",
   );
 });
+
+Deno.test("syncUserQuotas rejects foreign-owned subscription even when customer is locally linked", async () => {
+  const { client, calls } = fakeSupabase({
+    roles: { "user-a": "user" },
+    subscriptions: {
+      "user-a": {
+        user_id: "user-a",
+        plan_id: PRO_PLAN_ID,
+        status: "cancelled",
+        stripe_customer_id: "cus_stale_link",
+        stripe_subscription_id: null,
+        cancel_at_period_end: false,
+      },
+    },
+  });
+
+  const stripe = {
+    customers: {
+      list: () => {
+        throw new Error("should not search by email");
+      },
+    },
+    subscriptions: {
+      // deno-lint-ignore require-await
+      list: async () => ({
+        data: [
+          {
+            id: "sub_owned_by_b",
+            status: "active",
+            customer: "cus_stale_link",
+            metadata: { user_id: "user-b", plan_id: PRO_PLAN_ID },
+            items: { data: [{ current_period_start: 100, current_period_end: 200 }] },
+          },
+        ],
+      }),
+    },
+  } as unknown as Stripe;
+
+  await assertRejects(
+    () => syncUserQuotas(client, stripe, "user-a", "a@example.com"),
+    Error,
+    "belongs to another user",
+  );
+  assertEquals(calls.some((c) => c.op === "upsert"), false);
+});
+
+Deno.test("syncUserQuotas prefers active linked subscription retrieved from Stripe even when list contains another active sub", async () => {
+  const { client, calls } = fakeSupabase({
+    roles: { "user-a": "subscriber" },
+    subscriptions: {
+      "user-a": {
+        user_id: "user-a",
+        plan_id: PRO_PLAN_ID,
+        status: "active",
+        stripe_customer_id: "cus_stale",
+        stripe_subscription_id: "sub_linked_pro",
+        cancel_at_period_end: false,
+      },
+    },
+  });
+
+  const stripe = {
+    customers: {
+      list: () => {
+        throw new Error("should not search by email");
+      },
+    },
+    subscriptions: {
+      // deno-lint-ignore require-await
+      list: async () => ({
+        data: [
+          {
+            id: "sub_competing_biz",
+            status: "active",
+            customer: "cus_stale",
+            cancel_at_period_end: false,
+            metadata: { user_id: "user-a" },
+            items: {
+              data: [
+                {
+                  price: { id: "price_biz" },
+                  current_period_start: 1700000000,
+                  current_period_end: 1705000000,
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      // deno-lint-ignore require-await
+      retrieve: async (id: string) => ({
+        id,
+        status: "active",
+        customer: "cus_real",
+        cancel_at_period_end: false,
+        metadata: { user_id: "user-a" },
+        items: {
+          data: [
+            {
+              price: { id: "price_1TMF1W07RNvknHFcjDqtIPiG" },
+              current_period_start: 1700000000,
+              current_period_end: 1702592000,
+            },
+          ],
+        },
+      }),
+    },
+  } as unknown as Stripe;
+
+  const slug = await syncUserQuotas(client, stripe, "user-a", "a@example.com");
+  assertEquals(slug, "pro");
+  const subWrite = calls.find((c) => c.table === "user_subscriptions" && c.op === "upsert");
+  assertEquals((subWrite?.payload as Record<string, unknown>)?.stripe_subscription_id, "sub_linked_pro");
+  assertEquals((subWrite?.payload as Record<string, unknown>)?.stripe_customer_id, "cus_real");
+});

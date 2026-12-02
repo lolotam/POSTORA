@@ -500,17 +500,21 @@ SET search_path = ''
 AS $$
 DECLARE
   v_now timestamptz := pg_catalog.now();
+  v_caller_uid uuid := auth.uid();
+  v_caller_role text := COALESCE(
+    NULLIF(auth.role(), ''),
+    NULLIF(pg_catalog.current_setting('request.jwt.claim.role', true), ''),
+    NULLIF((NULLIF(pg_catalog.current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'), '')
+  );
   v_plan_id uuid;
   v_existing public.user_subscriptions%ROWTYPE;
 BEGIN
-  IF auth.uid() IS NOT NULL THEN
-    IF NOT public.has_role(auth.uid(), 'admin'::public.app_role) THEN
-      RAISE EXCEPTION 'admin_set_user_role_and_plan is restricted to admins'
-        USING ERRCODE = 'insufficient_privilege';
-    END IF;
-  ELSIF COALESCE(pg_catalog.current_setting('request.jwt.claim.role', true), '') <> 'service_role'
-    AND current_user NOT IN ('postgres', 'supabase_admin') THEN
-    RAISE EXCEPTION 'admin_set_user_role_and_plan requires admin or service_role'
+  IF v_caller_role = 'service_role' THEN
+    NULL;
+  ELSIF v_caller_uid IS NOT NULL AND public.has_role(v_caller_uid, 'admin'::public.app_role) THEN
+    NULL;
+  ELSE
+    RAISE EXCEPTION 'admin_set_user_role_and_plan requires an authenticated admin or service_role'
       USING ERRCODE = 'insufficient_privilege';
   END IF;
 
@@ -519,6 +523,27 @@ BEGIN
   END IF;
 
   PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('stripe_sub:' || p_user_id::text));
+
+  IF p_new_role IN ('subscriber'::public.app_role, 'user'::public.app_role) THEN
+    SELECT * INTO v_existing
+    FROM public.user_subscriptions
+    WHERE user_id = p_user_id
+    FOR UPDATE;
+
+    IF p_expected_sub_id IS NULL THEN
+      IF FOUND THEN
+        RAISE EXCEPTION 'Subscription row changed concurrently before update could apply; refresh and try again.'
+          USING ERRCODE = '40001';
+      END IF;
+    ELSIF NOT FOUND
+      OR v_existing.id <> p_expected_sub_id
+      OR v_existing.status IS DISTINCT FROM p_expected_status
+      OR v_existing.stripe_subscription_id IS DISTINCT FROM p_expected_stripe_subscription_id
+      OR v_existing.updated_at IS DISTINCT FROM p_expected_updated_at THEN
+      RAISE EXCEPTION 'Subscription row changed concurrently before update could apply; refresh and try again.'
+        USING ERRCODE = '40001';
+    END IF;
+  END IF;
 
   IF p_new_role = 'subscriber'::public.app_role THEN
     IF p_plan_slug IS NULL OR p_plan_slug = '' THEN
@@ -533,17 +558,7 @@ BEGIN
       RAISE EXCEPTION 'Plan "%" was not found', p_plan_slug USING ERRCODE = '22023';
     END IF;
 
-    SELECT * INTO v_existing
-    FROM public.user_subscriptions
-    WHERE user_id = p_user_id
-    FOR UPDATE;
-
     IF p_expected_sub_id IS NULL THEN
-      IF FOUND THEN
-        RAISE EXCEPTION 'Subscription row changed concurrently before update could apply; refresh and try again.'
-          USING ERRCODE = '40001';
-      END IF;
-
       INSERT INTO public.user_subscriptions (
         user_id,
         plan_id,
@@ -560,40 +575,29 @@ BEGIN
         v_now + interval '1 year',
         false
       );
+    ELSIF v_existing.status IN ('active', 'past_due') THEN
+      UPDATE public.user_subscriptions
+         SET plan_id = v_plan_id,
+             cancel_at_period_end = false,
+             updated_at = v_now
+       WHERE id = v_existing.id;
     ELSE
-      IF NOT FOUND
-        OR v_existing.id <> p_expected_sub_id
-        OR v_existing.status IS DISTINCT FROM p_expected_status
-        OR v_existing.stripe_subscription_id IS DISTINCT FROM p_expected_stripe_subscription_id
-        OR v_existing.updated_at IS DISTINCT FROM p_expected_updated_at THEN
-        RAISE EXCEPTION 'Subscription row changed concurrently before update could apply; refresh and try again.'
-          USING ERRCODE = '40001';
-      END IF;
-
-      IF v_existing.status IN ('active', 'past_due') THEN
-        UPDATE public.user_subscriptions
-           SET plan_id = v_plan_id,
-               cancel_at_period_end = false,
-               updated_at = v_now
-         WHERE id = v_existing.id;
-      ELSE
-        UPDATE public.user_subscriptions
-           SET plan_id = v_plan_id,
-               status = 'active',
-               current_period_start = v_now,
-               current_period_end = v_now + interval '1 year',
-               cancel_at_period_end = false,
-               stripe_subscription_id = NULL,
-               coupon_id = NULL,
-               updated_at = v_now
-         WHERE id = v_existing.id;
-      END IF;
+      UPDATE public.user_subscriptions
+         SET plan_id = v_plan_id,
+             status = 'active',
+             current_period_start = v_now,
+             current_period_end = v_now + interval '1 year',
+             cancel_at_period_end = false,
+             stripe_subscription_id = NULL,
+             coupon_id = NULL,
+             updated_at = v_now
+       WHERE id = v_existing.id;
     END IF;
-  ELSIF p_new_role = 'user'::public.app_role THEN
+  ELSIF p_new_role = 'user'::public.app_role AND p_expected_sub_id IS NOT NULL THEN
     UPDATE public.user_subscriptions
        SET status = 'cancelled',
            updated_at = v_now
-     WHERE user_id = p_user_id
+     WHERE id = v_existing.id
        AND status IN ('active', 'past_due');
   END IF;
 

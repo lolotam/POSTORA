@@ -115,7 +115,8 @@ export async function syncSubscriptionFromStripe(
   lookup?: StripeSubscriptionLookup,
 ): Promise<SyncResult> {
   const rowBySub = await store.findBySubscriptionId(subscription.id);
-  const userId = rowBySub?.user_id ?? asUuid(hints.userId) ?? asUuid(subscription.metadata?.user_id);
+  const hintUserId = asUuid(hints.userId);
+  const userId = rowBySub?.user_id ?? hintUserId ?? asUuid(subscription.metadata?.user_id);
   if (!userId) {
     return { outcome: "ignored", reason: "no_user" };
   }
@@ -210,10 +211,12 @@ export async function syncSubscriptionFromStripe(
     });
   }
 
-  const row = buildSubscriptionWrite(userId, planId, status, subscription, asUuid(hints.couponId));
+  const ownerMatchesCheckoutHint = !hintUserId || userId === hintUserId;
+  const effectiveHintCouponId = ownerMatchesCheckoutHint ? asUuid(hints.couponId) : null;
+  const row = buildSubscriptionWrite(userId, planId, status, subscription, effectiveHintCouponId);
   const outcome = await store.reconcileSubscription({
     row,
-    clearCoupon: hints.clearCoupon ?? hints.couponId === null,
+    clearCoupon: hints.clearCoupon ?? (ownerMatchesCheckoutHint && hints.couponId === null),
     expectedCurrentSubscriptionId,
     snapshotAt,
   });
