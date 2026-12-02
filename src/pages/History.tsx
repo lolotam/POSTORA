@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from "react";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { usePostsWithResults, Post, PlatformPost } from "@/hooks/usePosts";
 import { usePublishing } from "@/contexts/PublishingContext";
 import { Platform } from "@/lib/types";
@@ -271,7 +270,7 @@ export default function History() {
   };
 
   return (
-    <DashboardLayout>
+    <>
       <div className="space-y-10">
         {/* Live Publishing Status */}
         <PublishingStatusIndicator publishingPosts={publishingPosts} />
@@ -522,6 +521,6 @@ export default function History() {
         onRetry={actions.handleRetryWithNewMedia}
         isUploading={actions.retryMediaUploading}
       />
-    </DashboardLayout>
+    </>
   );
 }

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useSearchParams, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
+import { StandaloneLayout } from "@/components/layout/StandaloneLayout";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Check, Sparkles, ArrowRight, Loader2, Zap } from "lucide-react";
@@ -82,18 +82,18 @@ export default function PaymentSuccess() {
 
   if (isVerifying) {
     return (
-      <DashboardLayout>
+      <StandaloneLayout>
         <div className="flex flex-col items-center justify-center min-h-[60vh] space-y-4">
           <Loader2 className="w-12 h-12 animate-spin text-primary" />
           <p className="text-lg text-muted-foreground">{t("payment.verifying", "Verifying your payment...")}</p>
         </div>
-      </DashboardLayout>
+      </StandaloneLayout>
     );
   }
 
   if (!verificationResult?.success) {
     return (
-      <DashboardLayout>
+      <StandaloneLayout>
         <div className="max-w-lg mx-auto py-12">
           <Card className="text-center">
             <CardHeader>
@@ -116,12 +116,12 @@ export default function PaymentSuccess() {
             </CardContent>
           </Card>
         </div>
-      </DashboardLayout>
+      </StandaloneLayout>
     );
   }
 
   return (
-    <DashboardLayout>
+    <StandaloneLayout>
       <div className="max-w-lg mx-auto py-12">
         <Card className="text-center">
           <CardHeader>
@@ -170,6 +170,6 @@ export default function PaymentSuccess() {
           </CardContent>
         </Card>
       </div>
-    </DashboardLayout>
+    </StandaloneLayout>
   );
 }

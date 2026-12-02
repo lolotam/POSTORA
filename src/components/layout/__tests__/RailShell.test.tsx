@@ -1,0 +1,297 @@
+import type { ReactNode } from "react";
+import { readFileSync } from "node:fs";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DashboardLayout } from "@/components/layout/DashboardLayout";
+import { DEFAULT_FLAGS, type FeatureFlags } from "@/hooks/useFeatureFlags";
+import { allFlagsEnabled } from "@/components/layout/__tests__/featureFlagFixtures";
+
+const viewerState = vi.hoisted(() => ({
+  flags: null as FeatureFlags | null,
+  flagsLoading: false,
+  isAdmin: false,
+  profiles: [
+    { id: "prof-1", user_id: "user-1", name: "Brand One", share_token: null, is_public: false, created_at: "", updated_at: "" },
+    { id: "prof-2", user_id: "user-1", name: "Brand Two", share_token: null, is_public: false, created_at: "", updated_at: "" },
+  ],
+  accounts: [
+    { id: "acc-fb", user_id: "user-1", platform: "facebook", platform_user_id: "fb1", platform_username: "FB Page", avatar_url: null, is_active: true, connected_at: "", connection_mode: null, updated_at: "", social_profile_id: "prof-1", token_expires_at: null, needs_reauth: false, auth_provider: "native" },
+    { id: "acc-ig", user_id: "user-1", platform: "instagram", platform_user_id: "ig1", platform_username: "IG Page", avatar_url: null, is_active: true, connected_at: "", connection_mode: null, updated_at: "", social_profile_id: "prof-1", token_expires_at: null, needs_reauth: false, auth_provider: "native" },
+    { id: "acc-tt", user_id: "user-1", platform: "tiktok", platform_user_id: "tt1", platform_username: "TT Acc", avatar_url: null, is_active: true, connected_at: "", connection_mode: null, updated_at: "", social_profile_id: "prof-1", token_expires_at: null, needs_reauth: false, auth_provider: "native" },
+    { id: "acc-yt", user_id: "user-1", platform: "youtube", platform_user_id: "yt1", platform_username: "YT Chan", avatar_url: null, is_active: true, connected_at: "", connection_mode: null, updated_at: "", social_profile_id: "prof-1", token_expires_at: null, needs_reauth: false, auth_provider: "native" },
+    { id: "acc-th", user_id: "user-1", platform: "threads", platform_user_id: "th1", platform_username: "TH Acc", avatar_url: null, is_active: true, connected_at: "", connection_mode: null, updated_at: "", social_profile_id: "prof-2", token_expires_at: null, needs_reauth: false, auth_provider: "native" },
+  ],
+}));
+
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({
+    t: (_key: string, fallback?: string) => (typeof fallback === "string" ? fallback : _key),
+  }),
+}));
+
+vi.mock("@/hooks/useAuth", () => ({
+  useAuth: () => ({
+    user: { id: "user-1" },
+    profile: { full_name: "Ada", email: "ada@example.com" },
+    signOut: vi.fn(),
+  }),
+}));
+
+vi.mock("@/hooks/useUserRole", () => ({
+  useUserRole: () => ({ isAdmin: viewerState.isAdmin }),
+}));
+
+vi.mock("@/hooks/useSubscription", () => ({
+  useSubscription: () => ({ planName: "Pro", isPro: true, isBusiness: false, isFree: false }),
+}));
+
+vi.mock("@/contexts/PublishingContext", () => ({
+  usePublishing: () => ({ publishingPosts: [], isPublishing: false }),
+}));
+
+vi.mock("@/hooks/useSocialProfiles", () => ({
+  useSocialProfiles: () => ({ data: viewerState.profiles, isLoading: false }),
+}));
+
+vi.mock("@/hooks/useSocialAccounts", () => ({
+  useSocialAccounts: () => ({ data: viewerState.accounts, isLoading: false, refetch: vi.fn() }),
+}));
+
+vi.mock("@/hooks/useFeatureFlags", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useFeatureFlags")>();
+  return {
+    ...actual,
+    useFeatureFlags: () => ({
+      flags: viewerState.flags ?? actual.DEFAULT_FLAGS,
+      isLoading: viewerState.flagsLoading,
+      broadcastRefresh: vi.fn(),
+    }),
+  };
+});
+
+vi.mock("@/hooks/usePosts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/usePosts")>();
+  return {
+    ...actual,
+    useScheduledPostCount: () => ({ data: 3, isError: false }),
+  };
+});
+
+vi.mock("@/components/PublishingStatusWidget", () => ({ PublishingStatusWidget: () => null }));
+vi.mock("@/components/CreditBalanceIndicator", () => ({ CreditBalanceIndicator: () => null }));
+vi.mock("@/components/NotificationBell", () => ({ NotificationBell: () => null }));
+vi.mock("@/components/ThemeToggle", () => ({ ThemeToggle: () => null }));
+vi.mock("@/components/LanguageToggle", () => ({ LanguageToggle: () => null }));
+vi.mock("@/components/Logo", () => ({ Logo: () => <span>Logo</span> }));
+
+function mockMatchMedia(mode: "phone" | "tablet" | "desktop") {
+  Object.defineProperty(window, "matchMedia", {
+    writable: true,
+    value: vi.fn().mockImplementation((query: string) => {
+      const matches =
+        mode === "phone"
+          ? query === "(max-width: 599px)"
+          : mode === "tablet"
+            ? query === "(min-width: 600px) and (max-width: 1023px)"
+            : false;
+      return {
+        matches,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      };
+    }),
+  });
+}
+
+function renderShell(initialEntries = ["/dashboard"]) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={initialEntries}>
+        <Routes>
+          <Route element={<DashboardLayout />}>
+            <Route path="/dashboard" element={<div>Dashboard view</div>} />
+            <Route path="/post" element={<div>Create post view</div>} />
+            <Route path="/settings" element={<div>Settings view</div>} />
+            <Route path="/platforms/:platform" element={<div>Platform view</div>} />
+            <Route path="/platforms/other" element={<div>Other channels view</div>} />
+            <Route path="/analytics/threads" element={<div>Threads analytics view</div>} />
+            <Route path="/canvas" element={<div>Canvas view</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+describe("RailShell", () => {
+  beforeEach(() => {
+    viewerState.flags = { ...DEFAULT_FLAGS };
+    viewerState.flagsLoading = false;
+    viewerState.isAdmin = false;
+    localStorage.clear();
+    mockMatchMedia("desktop");
+  });
+
+  afterEach(() => {
+    mockMatchMedia("desktop");
+  });
+
+  it("renders the rail, section headings, and keeps panel collapse state across navigation", async () => {
+    renderShell(["/dashboard"]);
+
+    const rail = screen.getByRole("navigation", { name: "Workspace switcher" });
+    expect(within(rail).getByRole("button", { name: "All" })).toHaveAttribute("aria-current", "true");
+    // Brand One connects facebook, instagram, tiktok, youtube (not threads)
+    expect(within(rail).getByRole("button", { name: "Facebook" })).toBeInTheDocument();
+    expect(within(rail).getByRole("button", { name: "TikTok" })).toBeInTheDocument();
+    expect(within(rail).queryByRole("button", { name: "Threads" })).not.toBeInTheDocument();
+    expect(within(rail).getByRole("button", { name: "Setup" })).toBeInTheDocument();
+
+    // Panel renders section headings
+    const panel = screen.getByRole("navigation", { name: "All" });
+    expect(within(panel).getByRole("heading", { name: "Today" })).toBeInTheDocument();
+    expect(within(panel).getByRole("heading", { name: "Publish" })).toBeInTheDocument();
+    expect(within(panel).getByRole("heading", { name: "Library" })).toBeInTheDocument();
+    expect(within(panel).getByRole("heading", { name: "Reports" })).toBeInTheDocument();
+    expect(within(panel).getByRole("link", { name: "Dashboard" })).toHaveAttribute("aria-current", "page");
+
+    // Collapse the panel on desktop
+    await userEvent.click(screen.getByRole("button", { name: "Hide navigation panel" }));
+    expect(screen.queryByRole("navigation", { name: "All" })).not.toBeInTheDocument();
+    const showButton = screen.getByRole("button", { name: "Show navigation panel" });
+    expect(showButton).toHaveAttribute("aria-expanded", "false");
+
+    // Navigate via Ctrl+K while panel is collapsed — panel stays collapsed across navigation!
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const searchInput = await screen.findByPlaceholderText("Jump to a page...");
+    await userEvent.type(searchInput, "Create Post");
+    await userEvent.click(screen.getByText("Create Post"));
+
+    expect(screen.getByText("Create post view")).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "All" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show navigation panel" })).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("opens and navigates with the Ctrl+K page finder", async () => {
+    viewerState.flags = allFlagsEnabled();
+    renderShell(["/dashboard"]);
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const input = await screen.findByPlaceholderText("Jump to a page...");
+    await userEvent.type(input, "Other Channels");
+    await userEvent.click(screen.getByText("Other Channels"));
+
+    expect(screen.getByText("Other channels view")).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText("Jump to a page...")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Setup" })).toHaveAttribute("aria-current", "true");
+    expect(screen.getByRole("link", { name: "Other Channels" })).toHaveAttribute("aria-current", "page");
+  });
+
+  it("renders floating panel on tablet (820px) when opened from the rail", async () => {
+    mockMatchMedia("tablet");
+    renderShell(["/dashboard"]);
+
+    // Panel starts closed on tablet
+    expect(screen.queryByRole("navigation", { name: "All" })).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Facebook" }));
+    const fbPanel = screen.getByRole("navigation", { name: "Facebook" });
+    expect(within(fbPanel).getByRole("heading", { name: "Overview" })).toBeInTheDocument();
+    expect(within(fbPanel).getByRole("link", { name: "Facebook" })).toHaveAttribute("href", "/platforms/facebook");
+
+    await userEvent.click(within(fbPanel).getByRole("link", { name: "Facebook" }));
+    expect(screen.getByText("Platform view")).toBeInTheDocument();
+    // Floating overlay closes after navigating
+    expect(screen.queryByRole("navigation", { name: "Facebook" })).not.toBeInTheDocument();
+  });
+
+  it("renders phone bottom bar (All, up to 3 connected platforms, More) and opens inline-start drawer in <= 3 clicks", async () => {
+    mockMatchMedia("phone");
+    renderShell(["/dashboard"]);
+
+    const mobileBar = screen.getByRole("navigation", { name: "Mobile navigation" });
+    const barButtons = within(mobileBar).getAllByRole("button");
+    // All + 3 connected platforms (out of 4 connected on Brand One) + More = 5 buttons
+    expect(barButtons).toHaveLength(5);
+    expect(barButtons[0]).toHaveTextContent("All");
+    expect(barButtons[4]).toHaveTextContent("More");
+
+    // 1. Click More
+    await userEvent.click(within(mobileBar).getByRole("button", { name: "More" }));
+    // 2. Pick Setup in drawer (which isn't on the bottom bar)
+    const drawerSwitcher = screen.getByRole("group", { name: "Workspace switcher" });
+    await userEvent.click(within(drawerSwitcher).getByRole("button", { name: "Setup" }));
+    // 3. Click Settings
+    const setupNav = screen.getByRole("navigation", { name: "Setup" });
+    await userEvent.click(within(setupNav).getByRole("link", { name: "Settings" }));
+
+    expect(screen.getByText("Settings view")).toBeInTheDocument();
+  });
+
+  it("scopes visible rail workspaces to the selected brand in BrandSelector", async () => {
+    renderShell(["/dashboard"]);
+    const rail = screen.getByRole("navigation", { name: "Workspace switcher" });
+    expect(within(rail).getByRole("button", { name: "Facebook" })).toBeInTheDocument();
+    expect(within(rail).queryByRole("button", { name: "Threads" })).not.toBeInTheDocument();
+
+    // Switch to Brand Two (only Threads connected)
+    await userEvent.click(screen.getByRole("combobox", { name: "Select brand" }));
+    await userEvent.click(await screen.findByRole("option", { name: "Brand Two" }));
+
+    expect(within(rail).queryByRole("button", { name: "Facebook" })).not.toBeInTheDocument();
+    expect(within(rail).getByRole("button", { name: "Threads" })).toBeInTheDocument();
+  });
+
+  it("keeps RailShell, PlatformOverviewPage, OtherChannels, sheet.tsx, and WhatsAppLayout free of physical horizontal CSS classes", () => {
+    const filesToCheck = [
+      "src/components/layout/RailShell.tsx",
+      "src/components/layout/BrandSelector.tsx",
+      "src/pages/platforms/PlatformOverviewPage.tsx",
+      "src/pages/platforms/OtherChannels.tsx",
+      "src/components/whatsapp/WhatsAppLayout.tsx",
+    ];
+    const physicalHorizontalClass = /\b(?:left|right|ml|mr|pl|pr|border-l|border-r|text-left|text-right)-/;
+
+    for (const file of filesToCheck) {
+      const source = readFileSync(file, "utf8");
+      expect(source, `Physical directional class found in ${file}`).not.toMatch(physicalHorizontalClass);
+    }
+
+    const sheetSource = readFileSync("src/components/ui/sheet.tsx", "utf8");
+    expect(sheetSource).toContain("start:");
+    expect(sheetSource).toContain("border-e");
+    expect(sheetSource).toContain("border-s");
+  });
+
+  it("gives every rail, panel, and bottom-bar navigation target at least a 44px hit target", () => {
+    const railSource = readFileSync("src/components/layout/RailShell.tsx", "utf8");
+    expect(railSource).toContain("min-h-[44px]");
+  });
+
+  it("renders cleanly in RTL and exposes shell height variables for full-bleed Canvas and WhatsApp", () => {
+    document.documentElement.dir = "rtl";
+    try {
+      const { container } = renderShell(["/canvas"]);
+      const root = container.firstElementChild as HTMLElement;
+      expect(root.style.getPropertyValue("--shell-topbar-h")).toBe("3.5rem");
+      expect(root.className).toContain("[--shell-bottombar-h:calc(4rem+env(safe-area-inset-bottom,0px))]");
+      expect(root.className).toContain("min-[600px]:[--shell-bottombar-h:0px]");
+
+      const main = container.querySelector("main") as HTMLElement;
+      expect(main.className).toContain("overflow-hidden");
+      expect(main.className).toContain("var(--shell-bottombar-h,0px)");
+      expect(screen.getByText("Canvas view")).toBeInTheDocument();
+    } finally {
+      document.documentElement.dir = "ltr";
+    }
+  });
+});

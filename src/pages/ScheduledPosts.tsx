@@ -1,7 +1,6 @@
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PlatformIcon, getPlatformName } from "@/components/PlatformIcon";
@@ -493,7 +492,7 @@ export default function ScheduledPosts() {
   const cancelEntry = board.find((entry) => entry.kind === "whatsapp" && entry.id === cancelWhatsAppId);
 
   return (
-    <DashboardLayout>
+    <>
       <div className="space-y-8">
         {/* Header */}
         <Reveal>
@@ -1227,6 +1226,6 @@ export default function ScheduledPosts() {
         items={lightbox?.items ?? []}
         initialIndex={lightbox?.index ?? 0}
       />
-    </DashboardLayout>
+    </>
   );
 }

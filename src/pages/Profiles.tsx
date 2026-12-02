@@ -1,7 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Button } from "@/components/ui/button";
 import { getPlatformName } from "@/components/PlatformIcon";
 import { PlatformIcon } from "@/components/PlatformIcon";
@@ -240,7 +239,7 @@ export default function Profiles() {
   }, [accountsByPlatform, visiblePlatforms]);
 
   return (
-    <DashboardLayout>
+    <>
       <div className="space-y-10">
         <Reveal>
           <ProfilesHeader profileCount={totalAccounts} isAdmin={isAdmin} />
@@ -445,6 +444,6 @@ export default function Profiles() {
         currentUsage={upgradeModal.current}
         maxAllowed={upgradeModal.max}
       />
-    </DashboardLayout>
+    </>
   );
 }

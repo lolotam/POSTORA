@@ -2,7 +2,6 @@ import { compareBrandMetric, matchesMediaTypeFilter } from "@/lib/brandMetrics";
 import { useState, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { useAuth } from "@/hooks/useAuth";
 import { useUserRole } from "@/hooks/useUserRole";
 import { useQuery } from "@tanstack/react-query";
@@ -86,7 +85,7 @@ export default function FacebookAnalytics() {
   const hasResults = profile !== null;
 
   return (
-    <DashboardLayout>
+    <>
       <div className="w-full space-y-6">
         <Reveal>
           <div className="group flex items-center gap-4">
@@ -181,6 +180,6 @@ export default function FacebookAnalytics() {
         <PostDetailDrawer post={selectedPost} isOpen={!!selectedPost} onClose={() => setSelectedPost(null)} />
         </>}
       </div>
-    </DashboardLayout>
+    </>
   );
 }

@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from "react";
 import { useTranslation, Trans } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { motion } from "framer-motion";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -143,7 +142,7 @@ export default function ThreadsMentions() {
   const noAccounts = !accountsLoading && accounts.length === 0;
 
   return (
-    <DashboardLayout>
+    <>
       <div className="w-full space-y-6 pb-12">
         {/* Animated Gliding Title & 3D Social Media Channels — same style as Comments Manager */}
         <Reveal>
@@ -478,6 +477,6 @@ export default function ThreadsMentions() {
           </Reveal>
         )}
       </div>
-    </DashboardLayout>
+    </>
   );
 }

@@ -7,7 +7,6 @@ import {
 import { useState, useEffect, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useLocation, useParams } from "react-router-dom";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -205,7 +204,7 @@ export default function BrandIntelligencePost() {
   ];
 
   return (
-    <DashboardLayout>
+    <>
       <div className="max-w-6xl mx-auto space-y-6">
         {/* Header */}
         <div className="flex items-center gap-3">
@@ -558,6 +557,6 @@ export default function BrandIntelligencePost() {
           </div>
         </div>
       </div>
-    </DashboardLayout>
+    </>
   );
 }

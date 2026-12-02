@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { useTranslation, Trans } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
+import { StandaloneLayout } from "@/components/layout/StandaloneLayout";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
@@ -97,16 +97,16 @@ export default function Pricing() {
 
   if (isLoading) {
     return (
-      <DashboardLayout>
+      <StandaloneLayout>
         <div className="flex items-center justify-center py-24">
           <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
         </div>
-      </DashboardLayout>
+      </StandaloneLayout>
     );
   }
 
   return (
-    <DashboardLayout>
+    <StandaloneLayout>
       <div className="max-w-6xl mx-auto space-y-12">
         {/* Hero Section */}
         <section className="relative overflow-hidden rounded-3xl py-12 md:py-16 px-6 text-center">
@@ -173,6 +173,6 @@ export default function Pricing() {
           </p>
         </div>
       </div>
-    </DashboardLayout>
+    </StandaloneLayout>
   );
 }

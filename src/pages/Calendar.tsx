@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { usePosts } from "@/hooks/usePosts";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
@@ -119,7 +118,7 @@ export default function Calendar() {
   const cancelModel = modelFor(cancelId);
 
   return (
-    <DashboardLayout>
+    <>
       <div className="space-y-6">
         <Reveal>
           <CalendarHeader
@@ -205,6 +204,6 @@ export default function Calendar() {
           });
         }}
       />
-    </DashboardLayout>
+    </>
   );
 }

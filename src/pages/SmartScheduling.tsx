@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { Navigate } from "react-router-dom";
 import { useSmartScheduling } from "@/hooks/useSmartScheduling";
@@ -61,7 +60,7 @@ export default function SmartScheduling() {
   }
 
   return (
-    <DashboardLayout>
+    <>
       <div className="relative">
         <div className="max-w-5xl mx-auto space-y-8">
           {/* Header */}
@@ -177,6 +176,6 @@ export default function SmartScheduling() {
           </Reveal>
         </div>
       </div>
-    </DashboardLayout>
+    </>
   );
 }

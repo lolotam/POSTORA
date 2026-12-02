@@ -1,6 +1,5 @@
 import { useState, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { Navigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
@@ -77,7 +76,7 @@ export default function LeadsCRM() {
   };
 
   return (
-    <DashboardLayout>
+    <>
       <div className="w-full space-y-6">
         {/* Header */}
         <Reveal>
@@ -189,6 +188,6 @@ export default function LeadsCRM() {
           </div>
         )}
       </div>
-    </DashboardLayout>
+    </>
   );
 }

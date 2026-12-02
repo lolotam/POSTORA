@@ -1,7 +1,6 @@
 import { useMemo } from "react";
 import { Navigate, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { YouTubeAnalyticsScreen, type YouTubeAnalyticsAccount } from "@/features/youtube-analytics";
 import { useAuth } from "@/hooks/useAuth";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
@@ -23,12 +22,12 @@ export default function YouTubeAnalytics() {
     })), [accounts]);
 
   if (flagsLoading) {
-    return <DashboardLayout><p role="status" className="text-sm text-muted-foreground">{t("youtube.loading", "Loading…")}</p></DashboardLayout>;
+    return <><p role="status" className="text-sm text-muted-foreground">{t("youtube.loading", "Loading…")}</p></>;
   }
   if (!flags.analyticsYoutube) return <Navigate to="/dashboard" replace />;
 
   return (
-    <DashboardLayout>
+    <>
       <YouTubeAnalyticsScreen
         userId={user?.id ?? ""}
         accounts={options}
@@ -38,6 +37,6 @@ export default function YouTubeAnalytics() {
         initialAccountId={searchParams.get("account")}
         initialVideoId={searchParams.get("video")}
       />
-    </DashboardLayout>
+    </>
   );
 }

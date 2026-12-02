@@ -1,7 +1,6 @@
 import { useTranslation } from "react-i18next";
 import "@/i18n";
 import { Link } from "react-router-dom";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Icon3D, GradientHeading, GradientDivider, Reveal, GradientRingCard } from "@/components/fx";
 import { Sparkles, MessageSquare, MessageCircle, Bot, ArrowRight, Zap, Cpu } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -71,7 +70,7 @@ export default function AutomationHub() {
   ];
 
   return (
-    <DashboardLayout>
+    <>
       <div className="w-full space-y-8">
         <Reveal>
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -152,6 +151,6 @@ export default function AutomationHub() {
           ))}
         </div>
       </div>
-    </DashboardLayout>
+    </>
   );
 }

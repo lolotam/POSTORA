@@ -3,7 +3,6 @@ import { useTranslation } from "react-i18next";
 import "@/i18n";
 import { Navigate, useSearchParams } from "react-router-dom";
 import { motion } from "framer-motion";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { AI_AGENT_TABS, AiAgentManager, type AiAgentTab } from "@/components/messaging/AiAgentManager";
 import { AutomationHandlerCard } from "@/components/messaging/AutomationHandlerCard";
@@ -181,7 +180,7 @@ export default function UnifiedAgentSetupPage() {
   };
 
   return (
-    <DashboardLayout>
+    <>
       <div className="w-full space-y-6 pb-12">
         {/* Animated Gliding Title & 3D Social Media Channels */}
         <Reveal>
@@ -389,6 +388,6 @@ export default function UnifiedAgentSetupPage() {
           }}
         />
       </div>
-    </DashboardLayout>
+    </>
   );
 }

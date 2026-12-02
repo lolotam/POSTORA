@@ -2,7 +2,6 @@ import { useTranslation } from "react-i18next";
 import { useSearchParams, Link } from "react-router-dom";
 import { Navigate } from "react-router-dom";
 import { motion } from "framer-motion";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { MessagingInbox } from "@/components/messaging/MessagingInbox";
 import { AutomationHandlerCard } from "@/components/messaging/AutomationHandlerCard";
 import { GradientDivider, Reveal } from "@/components/fx";
@@ -75,7 +74,7 @@ export default function UnifiedInboxesPage() {
   };
 
   return (
-    <DashboardLayout>
+    <>
       <div className="w-full space-y-6 pb-12">
         {/* Animated Gliding Title & 3D Social Media Channels */}
         <Reveal>
@@ -204,6 +203,6 @@ export default function UnifiedInboxesPage() {
           </div>
         </Reveal>
       </div>
-    </DashboardLayout>
+    </>
   );
 }

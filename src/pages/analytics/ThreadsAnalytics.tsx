@@ -2,7 +2,6 @@ import { compareBrandMetric, matchesMediaTypeFilter } from "@/lib/brandMetrics";
 import { useState, useMemo, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { useAuth } from "@/hooks/useAuth";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
@@ -163,7 +162,7 @@ export default function ThreadsAnalytics() {
   const hasResults = profile !== null;
 
   return (
-    <DashboardLayout>
+    <>
       <div className="w-full space-y-6">
         <Reveal>
           <div className="group flex items-center gap-4">
@@ -286,6 +285,6 @@ export default function ThreadsAnalytics() {
           </AlertDialogContent>
         </AlertDialog>
       </div>
-    </DashboardLayout>
+    </>
   );
 }

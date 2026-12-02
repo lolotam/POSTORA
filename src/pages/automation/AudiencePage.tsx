@@ -5,7 +5,6 @@ import { Navigate } from "react-router-dom";
 
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { useUserRole } from "@/hooks/useUserRole";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { ContactFilters } from "@/components/audience/ContactFilters";
@@ -43,9 +42,9 @@ export default function AudiencePage() {
   // not have them. Hold until access is actually known.
   if (flagsLoading || roleLoading) {
     return (
-      <DashboardLayout>
+      <>
         <div className="p-10 text-center text-muted-foreground">{t("common:loading", "Loading…")}</div>
-      </DashboardLayout>
+      </>
     );
   }
   if (!flags.audienceHub) return <Navigate to="/automation" replace />;
@@ -63,7 +62,7 @@ export default function AudiencePage() {
   ];
 
   return (
-    <DashboardLayout>
+    <>
       <div className="space-y-6">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <h1 className="text-2xl font-semibold">{t("header.audience", "Audience & Contacts")}</h1>
@@ -121,6 +120,6 @@ export default function AudiencePage() {
           <SheetsSyncDialog contactIds={rows.map((row) => row.id)} onClose={() => setSyncOpen(false)} />
         )}
       </div>
-    </DashboardLayout>
+    </>
   );
 }

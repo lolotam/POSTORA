@@ -6,6 +6,19 @@
     "scheduledCountUnavailable": "مقدرناش نحمّل عدد المنشورات المجدولة",
     "upgrade": "ترقية"
   },
+  "brandSelector": {
+    "ariaLabel": "اختيار البراند",
+    "placeholder": "البراند"
+  },
+  "finder": {
+    "buttonAria": "البحث عن الصفحات",
+    "description": "ابحث وانتقل لأي صفحة بسرعة.",
+    "empty": "مفيش صفحات مطابقة.",
+    "open": "فتح الباحث السريع",
+    "placeholder": "روح لصفحة...",
+    "searchLabel": "انتقل إلى...",
+    "title": "الباحث السريع للصفحات"
+  },
   "footer": {
     "cookiePolicy": "سياسة الكوكيز",
     "copyright": "© 2026 Postora. منتج تم تطويره وتشغيله بواسطة WALEED PROLIFE LLC. جميع الحقوق محفوظة.",
@@ -15,45 +28,121 @@
     "termsOfService": "شروط الخدمة"
   },
   "header": {
-    "user": "مستخدم",
+    "closeMenu": "إغلاق القائمة",
     "openMenu": "فتح القائمة",
-    "closeMenu": "إغلاق القائمة"
+    "user": "مستخدم"
+  },
+  "mobileBar": {
+    "ariaLabel": "التنقل على الموبايل",
+    "more": "المزيد"
+  },
+  "otherChannels": {
+    "connectedCount": "{{count}} متصل",
+    "empty": "مفيش حسابات {{platform}} مربوطة بالبراند ده.",
+    "subtitle": "أدِر ربط حسابات Pinterest و LinkedIn و X و Bluesky و Reddit."
+  },
+  "panel": {
+    "ariaLabel": "قائمة مساحة العمل",
+    "hide": "إخفاء لوحة التنقل",
+    "show": "إظهار لوحة التنقل"
+  },
+  "platforms": {
+    "connectError": "مقدرناش نجهز ملف البراند.",
+    "connectionsDesc": "الحسابات في البراند المختار وحالة التوثيق بتاعتها.",
+    "connectionsTitle": "الحسابات المرتبطة وحالة التوكن",
+    "defaults": {
+      "charLimit": "الحد الأقصى للأحرف",
+      "mediaRequired": "الوسائط مطلوبة",
+      "mediaRequirement": "متطلبات الوسائط",
+      "textAllowed": "نص أو وسائط",
+      "tokenLifetime": "مدة صلاحية التوكن"
+    },
+    "defaultsDesc": "إعدادات النشر الافتراضية ومدة التوكن لـ {{platform}}.",
+    "defaultsTitle": "إعدادات المنصة والحدود",
+    "emptyBrandAccounts": "مفيش حساب {{platform}} مربوط بالبراند ده لسه.",
+    "handlerAccountLabel": "الحساب المطلوب تعديله",
+    "links": {
+      "comments": "إدارة التعليقات",
+      "inbox": "فتح صندوق الرسائل"
+    },
+    "overviewSubtitle": "حسابات البراند والإحصائيات والأدوات المشتركة والإعدادات.",
+    "stats": {
+      "attention": "تحتاج مراجعة",
+      "connected": "الحسابات المرتبطة",
+      "currentBrand": "البراند الحالي",
+      "delivered": "تم النشر على {{platform}}",
+      "failedCount": "{{count}} فشل",
+      "published": "المنشورات المنشورة",
+      "queued": "في قائمة الانتظار",
+      "scheduled": "المنشورات المجدولة",
+      "tokenOrReauth": "منتهي أو يحتاج إعادة ربط"
+    },
+    "status": {
+      "expired": "التوكن منتهي",
+      "reauth": "يحتاج إعادة ربط"
+    },
+    "toolsDesc": "انتقل للأدوات المشتركة متفلترة لـ {{platform}}.",
+    "toolsTitle": "أدوات المنصة ومساحات العمل",
+    "youtubeConnected": "تم ربط قناة YouTube"
+  },
+  "rail": {
+    "ariaLabel": "مساحات العمل",
+    "workspacesNav": "تبديل مساحة العمل"
   },
   "sidebar": {
     "account": "الحساب",
+    "accounts": "الحسابات",
     "adAnalytics": "تحليلات الإعلانات",
     "adManager": "إدارة الإعلانات",
+    "adsAndLeads": "الإعلانات والعملاء",
     "agentSetup": "إعداد الوكيل",
-    "analytics": "التحليلات",
+    "all": "الكل",
+    "analyticsOverview": "نظرة عامة على التحليلات",
     "audienceContacts": "الجمهور وجهات الاتصال",
     "automation": "الأتمتة",
     "calendar": "التقويم",
     "canvas": "Canvas",
-    "channelsAndAccounts": "القنوات والحسابات",
+    "channel": "القناة",
     "commentManager": "إدارة التعليقات",
     "commentWorkflow": "مسار التعليقات",
     "connectedAccounts": "الحسابات المرتبطة",
     "createPost": "إنشاء منشور",
     "dashboard": "لوحة التحكم",
+    "developers": "المطورين",
     "docs": "التوثيق",
+    "engage": "التفاعل",
     "facebook": "Facebook",
+    "facebookAnalytics": "تحليلات Facebook",
     "history": "السجل",
     "humanAgent": "الوكيل البشري",
+    "insights": "الإحصائيات",
     "instagram": "Instagram",
+    "instagramAnalytics": "تحليلات Instagram",
     "leadsCrm": "إدارة العملاء المحتملين",
-    "main": "القائمة الرئيسية",
+    "library": "المكتبة",
+    "otherChannels": "قنوات أخرى",
     "overview": "نظرة عامة",
     "pricing": "الأسعار",
     "publishing": "النشر",
-    "resources": "المصادر",
+    "reports": "التقارير",
     "scheduled": "المنشورات المجدولة",
+    "setup": "الإعداد",
     "smartSchedule": "الجدولة الذكية",
     "threads": "Threads",
+    "threadsAnalytics": "تحليلات Threads",
+    "threadsMentions": "إشارات Threads",
     "tiktok": "TikTok",
+    "tiktokAnalytics": "تحليلات TikTok",
     "today": "اليوم",
     "unifiedInboxes": "صندوق الرسائل الموحد",
+    "uploadLimits": "حدود الرفع",
+    "whatsNew": "ما الجديد",
+    "whatsapp": "WhatsApp",
+    "whatsappBusiness": "WhatsApp Business",
     "whatsappShop": "متجر WhatsApp",
+    "workspace": "مساحة العمل",
     "youtube": "YouTube",
+    "youtubeAnalytics": "تحليلات YouTube",
     "youtubeBenchmark": "مقارنة قنوات YouTube",
     "youtubeManagement": "قناة YouTube"
   },

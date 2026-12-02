@@ -1,4 +1,5 @@
 import { createElement } from "react";
+import { readFileSync } from "node:fs";
 import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_FLAGS, type FeatureFlags } from "@/hooks/useFeatureFlags";
@@ -6,7 +7,12 @@ import { PlatformIcon, type ExtendedPlatform } from "@/components/PlatformIcon";
 import arNav from "@/i18n/locales/ar/nav.json";
 import arAccounts from "@/i18n/locales/ar/accounts.json";
 import {
+  RAIL_PLATFORMS,
+  activePlatformOverviewWorkspaceId,
+  buildAccountMenuSections,
   buildNavTree,
+  resolveActiveNav,
+  resolveAgentSetupPath,
   visibleNav,
   type NavContext,
   type NavIcon,
@@ -21,6 +27,7 @@ const admin: NavContext = { isAdmin: true, flagsLoading: false };
 const english: NavTranslator = (_key, fallback) => fallback;
 const keyEcho: NavTranslator = (key) => key;
 const navTree = buildNavTree(english);
+const accountSections = buildAccountMenuSections(english);
 
 function lookupTranslation(bundle: Record<string, unknown>, key: string): string | undefined {
   let current: unknown = bundle;
@@ -53,11 +60,7 @@ function pathsOf(workspaces: NavWorkspace[]): string[] {
     .map((entry) => entry.path);
 }
 
-function sectionIdsOf(ws: NavWorkspace): string[] {
-  return ws.sections.map((section) => section.id);
-}
-
-describe("the navigation tree", () => {
+describe("the platform-first navigation tree", () => {
   it("gives every entry in the tree a unique route and translates every label", () => {
     const keyedTree = buildNavTree(keyEcho);
     const paths = pathsOf(navTree);
@@ -77,7 +80,7 @@ describe("the navigation tree", () => {
     }
   });
 
-  it("carries a non-empty labelKey on every workspace, section, group, and entry matching its t() call", () => {
+  it("carries a non-empty labelKey on every workspace, section, and entry matching its t() call", () => {
     const fallbacks = new Map<string, string>();
     const mapTranslator: NavTranslator = (key, fallback) => {
       fallbacks.set(key, fallback);
@@ -99,8 +102,9 @@ describe("the navigation tree", () => {
     }
   });
 
-  it("maps every workspace, section, group, and entry labelKey to a non-empty entry in ar nav.json", () => {
+  it("maps every workspace, section, and entry labelKey to a non-empty entry in ar nav.json", () => {
     const arabicTree = buildNavTree(arabic);
+    const arabicAccount = buildAccountMenuSections(arabic);
 
     for (const ws of arabicTree) {
       const wsTranslation = lookupTranslation(arNav, ws.labelKey);
@@ -117,6 +121,13 @@ describe("the navigation tree", () => {
           expect(entryTranslation, `Missing ar/nav.json key: ${entry.labelKey}`).toBeTruthy();
           expect(entry.label).toBe(entryTranslation);
         }
+      }
+    }
+
+    for (const section of arabicAccount) {
+      expect(lookupTranslation(arNav, section.labelKey)).toBeTruthy();
+      for (const entry of section.entries) {
+        expect(lookupTranslation(arNav, entry.labelKey)).toBeTruthy();
       }
     }
   });
@@ -171,30 +182,24 @@ describe("the navigation tree", () => {
         }
       }
     }
+
+    for (const section of accountSections) {
+      const svgs = section.entries.map((entry) => renderIconMarkup(entry.icon));
+      expect(new Set(svgs).size).toBe(svgs.length);
+    }
   });
 
-  it("uses monochrome decorative PlatformIcon logos for platform entries", () => {
-    const platformRoutes: Array<{ path: string; platform: ExtendedPlatform }> = [
-      { path: "/analytics/facebook", platform: "facebook" },
-      { path: "/analytics/instagram", platform: "instagram" },
-      { path: "/analytics/threads", platform: "threads" },
-      { path: "/analytics/tiktok", platform: "tiktok" },
-      { path: "/analytics/youtube", platform: "youtube" },
-    ];
-
-    const allEntries = navTree.flatMap((ws) => ws.sections).flatMap((s) => s.entries);
-    for (const { path, platform } of platformRoutes) {
-      const entry = allEntries.find((item) => item.path === path);
-      expect(entry).toBeDefined();
-
+  it("uses monochrome decorative PlatformIcon logos for the six platform rail workspaces", () => {
+    for (const platform of RAIL_PLATFORMS) {
+      const ws = workspace(navTree, platform);
       const { container: expectedContainer, unmount: unmountExpected } = render(
-        createElement(PlatformIcon, { platform, size: "sm" }),
+        createElement(PlatformIcon, { platform: platform as ExtendedPlatform, size: "sm" }),
       );
       const expectedMarkup = expectedContainer.querySelector("svg")?.innerHTML;
       unmountExpected();
 
       const { container: navContainer, unmount: unmountNav } = render(
-        createElement(entry!.icon, { className: "h-4 w-4 shrink-0" }),
+        createElement(ws.icon, { className: "h-5 w-5 shrink-0" }),
       );
       const navSvg = navContainer.querySelector("svg");
       expect(navSvg?.innerHTML).toBe(expectedMarkup);
@@ -205,38 +210,105 @@ describe("the navigation tree", () => {
     }
   });
 
-  it("keeps the main sidebar sections in today's order", () => {
-    const visible = visibleNav(navTree, DEFAULT_FLAGS, nonAdmin);
+  it("maps every in-scope route in AnimatedRoutes.tsx to a nav entry, redirect, or alias", () => {
+    const routesSource = readFileSync("src/components/AnimatedRoutes.tsx", "utf8");
+    const shellBlockMatch = routesSource.match(
+      /Shared navigation shell mounted once[\s\S]*?<Route[\s\S]*?>([\s\S]*?)<\/Route>\s*<Route path="\/doc"/,
+    );
+    expect(shellBlockMatch).not.toBeNull();
+    const shellRoutesSource = shellBlockMatch![1];
+    const declaredPaths = [...shellRoutesSource.matchAll(/<Route\s+path="([^"]+)"/g)].map((m) => m[1]);
 
-    expect(sectionIdsOf(workspace(visible, "main"))).toEqual([
-      "dashboard",
-      "publishing",
-      "accounts",
+    // Check every top-level route inside the shell layout wrapper.
+    const knownTreePaths = new Set(pathsOf(navTree));
+    const knownRedirectsOrAliases = new Set([
+      "/profile",
+      "/brand-intelligence",
+      "/brand-intelligence/post/:postId",
+      "/analytics/instagram/performance",
+      "/threads",
+      "/platforms/:platform",
+      "/inbox",
+      "/inboxes",
+      "/messaging/facebook",
+      "/messaging/instagram",
+      "/messaging/threads",
+      "/messaging/comments",
+      "/automation",
+      "/automation/messaging",
+      "/automation/comments",
+      "/automation-hub",
+      "/leads",
+      "/whats-new/:id",
+      // Child routes inside /messaging/whatsapp (folded in step 9):
+      "pipelines",
+      "conversations",
+      "contacts",
+      "templates",
+      "analytics",
+      "quick-replies",
+      "auto-replies",
+      "broadcasts",
+      "agents",
+      "ai-agent",
+      "ai-agent/:tab",
       "automation",
-      "resources",
+      "profile",
+      "webhooks",
+      "scheduled",
+      "response-stats",
+      "catalog",
+      "setup",
+      "docs",
     ]);
-  });
 
-  it("drops a group whose every entry is hidden", () => {
-    const withoutOptionalGroups = workspace(visibleNav(navTree, DEFAULT_FLAGS, nonAdmin), "main");
-    expect(sectionIdsOf(withoutOptionalGroups)).not.toContain("analytics");
-    expect(sectionIdsOf(withoutOptionalGroups)).not.toContain("ad");
-
-    const withAnalytics = workspace(
-      visibleNav(navTree, { ...DEFAULT_FLAGS, analyticsFacebook: true }, nonAdmin),
-      "main",
-    );
-    expect(sectionIdsOf(withAnalytics)).toContain("analytics");
-
-    const withAdManager = workspace(
-      visibleNav(navTree, { ...DEFAULT_FLAGS, adManager: true }, nonAdmin),
-      "main",
-    );
-    expect(sectionIdsOf(withAdManager)).toContain("ad");
+    expect(declaredPaths.length).toBeGreaterThan(20);
+    for (const path of declaredPaths) {
+      const covered = knownTreePaths.has(path) || knownRedirectsOrAliases.has(path);
+      expect(covered, `Route "${path}" inside the shared shell is neither a nav entry nor a known alias/redirect`).toBe(true);
+    }
   });
 });
 
-describe("visibleNav", () => {
+describe("visibleNav and route resolution", () => {
+  it("hides disconnected platform workspaces with no extra visible pages, and shows connected or active ones", () => {
+    const base = visibleNav(navTree, DEFAULT_FLAGS, nonAdmin);
+    expect(base.map((ws) => ws.id)).toEqual(["all", "setup"]);
+
+    const withConnectedTikTok = visibleNav(navTree, DEFAULT_FLAGS, {
+      ...nonAdmin,
+      connectedPlatforms: new Set(["tiktok"]),
+    });
+    expect(withConnectedTikTok.map((ws) => ws.id)).toEqual(["all", "tiktok", "setup"]);
+
+    const withBenchmarkFlag = visibleNav(navTree, { ...DEFAULT_FLAGS, youtubeBenchmark: true }, nonAdmin);
+    expect(withBenchmarkFlag.map((ws) => ws.id)).toEqual(["all", "youtube", "setup"]);
+
+    const onUnconnectedTikTokPage = visibleNav(navTree, DEFAULT_FLAGS, {
+      ...nonAdmin,
+      activeWorkspaceId: activePlatformOverviewWorkspaceId("/platforms/tiktok"),
+    });
+    expect(onUnconnectedTikTokPage.map((ws) => ws.id)).toEqual(["all", "tiktok", "setup"]);
+  });
+
+  it("resolves AI Agent Setup to the first enabled agent platform and hides it when none is enabled", () => {
+    expect(resolveAgentSetupPath(DEFAULT_FLAGS)).toBeNull();
+    expect(pathsOf(visibleNav(navTree, DEFAULT_FLAGS, nonAdmin))).not.toContain("/automation/agents");
+
+    expect(resolveAgentSetupPath({ ...DEFAULT_FLAGS, youtubeComments: true })).toBe(
+      "/automation/agents?platform=youtube",
+    );
+    expect(
+      resolveAgentSetupPath({ ...DEFAULT_FLAGS, msgThreads: true, msgWhatsapp: true }),
+    ).toBe("/automation/agents?platform=whatsapp");
+    expect(
+      resolveAgentSetupPath({ ...DEFAULT_FLAGS, msgInstagram: true, msgFacebook: true }),
+    ).toBe("/automation/agents?platform=facebook");
+
+    const withIgAgent = visibleNav(navTree, { ...DEFAULT_FLAGS, msgInstagram: true }, nonAdmin);
+    expect(pathsOf(withIgAgent)).toContain("/automation/agents?platform=instagram");
+  });
+
   it("hides the unified inbox while every messaging flag is off", () => {
     const visible = visibleNav(navTree, DEFAULT_FLAGS, nonAdmin);
     expect(pathsOf(visible)).not.toContain("/messaging");
@@ -269,6 +341,8 @@ describe("visibleNav", () => {
     { flag: "adAnalytics", path: "/ad-analytics" },
     { flag: "leadsCrm", path: "/leads-crm" },
     { flag: "whatsappShop", path: "/whatsapp-shop" },
+    { flag: "msgWhatsapp", path: "/messaging/whatsapp" },
+    { flag: "msgThreads", path: "/messaging/thread" },
   ])("shows $path only when $flag is on", ({ flag, path }) => {
     const offFlags: FeatureFlags = { ...DEFAULT_FLAGS, [flag]: false };
     const onFlags: FeatureFlags = { ...DEFAULT_FLAGS, [flag]: true };
@@ -292,40 +366,15 @@ describe("visibleNav", () => {
     expect(visiblePaths).not.toContain("/youtube/benchmark");
   });
 
-  it("keeps AI Credits for non-admins, System Logs for admins, and Settings for both", () => {
-    const nonAdminAccount = workspace(visibleNav(navTree, DEFAULT_FLAGS, nonAdmin), "account");
-    const adminAccount = workspace(visibleNav(navTree, DEFAULT_FLAGS, admin), "account");
+  it("keeps AI Credits for non-admins and Settings for both in Setup", () => {
+    const nonAdminSetup = workspace(visibleNav(navTree, DEFAULT_FLAGS, nonAdmin), "setup");
+    const adminSetup = workspace(visibleNav(navTree, DEFAULT_FLAGS, admin), "setup");
 
-    expect(pathsOf([nonAdminAccount])).toContain("/credits");
-    expect(pathsOf([nonAdminAccount])).not.toContain("/admin/logs");
-    expect(pathsOf([nonAdminAccount])).toContain("/settings");
+    expect(pathsOf([nonAdminSetup])).toContain("/credits");
+    expect(pathsOf([nonAdminSetup])).toContain("/settings");
 
-    expect(pathsOf([adminAccount])).not.toContain("/credits");
-    expect(pathsOf([adminAccount])).toContain("/admin/logs");
-    expect(pathsOf([adminAccount])).toContain("/settings");
-  });
-
-  it("keeps gated entries hidden when their flag key is missing from the flags object", () => {
-    const partialAllOn = { ...allFlagsEnabled() } as Partial<FeatureFlags>;
-    delete partialAllOn.smartScheduling;
-    delete partialAllOn.msgWhatsapp;
-    delete partialAllOn.msgFacebook;
-    delete partialAllOn.msgInstagram;
-    delete partialAllOn.msgThreads;
-
-    const partialPaths = pathsOf(visibleNav(navTree, partialAllOn as FeatureFlags, nonAdmin));
-    expect(partialPaths).not.toContain("/smart-scheduling");
-    expect(partialPaths).not.toContain("/messaging");
-    expect(partialPaths).toContain("/dashboard");
-    expect(partialPaths).toContain("/youtube");
-
-    const emptyFlagPaths = pathsOf(visibleNav(navTree, {} as FeatureFlags, nonAdmin));
-    expect(emptyFlagPaths).not.toContain("/smart-scheduling");
-    expect(emptyFlagPaths).not.toContain("/canvas");
-    expect(emptyFlagPaths).not.toContain("/messaging");
-    expect(emptyFlagPaths).not.toContain("/ad-manager");
-    expect(emptyFlagPaths).toContain("/dashboard");
-    expect(emptyFlagPaths).toContain("/settings");
+    expect(pathsOf([adminSetup])).not.toContain("/credits");
+    expect(pathsOf([adminSetup])).toContain("/settings");
   });
 
   it("keeps Canvas for admins, hides it while flags load for non-admins, and follows the flag once loaded", () => {
@@ -335,5 +384,48 @@ describe("visibleNav", () => {
     expect(pathsOf(visibleNav(navTree, canvasOn, { isAdmin: false, flagsLoading: true }))).not.toContain("/canvas");
     expect(pathsOf(visibleNav(navTree, canvasOn, nonAdmin))).toContain("/canvas");
     expect(pathsOf(visibleNav(navTree, DEFAULT_FLAGS, admin))).toContain("/canvas");
+  });
+
+  it("resolves active workspace and entry across aliases, child routes, and nav-only-gated off routes", () => {
+    const fullVisible = visibleNav(navTree, allFlagsEnabled(), nonAdmin);
+
+    expect(resolveActiveNav("/profile", "", fullVisible)).toEqual({
+      workspaceId: "setup",
+      activeEntryPath: "/settings",
+    });
+    expect(resolveActiveNav("/whats-new/post-42", "", fullVisible)).toEqual({
+      workspaceId: "setup",
+      activeEntryPath: "/whats-new",
+    });
+    expect(resolveActiveNav("/analytics/instagram/performance", "", fullVisible)).toEqual({
+      workspaceId: "instagram",
+      activeEntryPath: "/analytics/instagram",
+    });
+    expect(resolveActiveNav("/brand-intelligence/post/p99", "", fullVisible)).toEqual({
+      workspaceId: "instagram",
+      activeEntryPath: "/analytics/instagram",
+    });
+    expect(resolveActiveNav("/messaging/whatsapp/setup", "?tab=webhooks", fullVisible)).toEqual({
+      workspaceId: "whatsapp",
+      activeEntryPath: "/messaging/whatsapp",
+    });
+    expect(resolveActiveNav("/automation/agents", "?platform=whatsapp&surface=dms&tab=tools", fullVisible)).toEqual({
+      workspaceId: "all",
+      activeEntryPath: "/automation/agents?platform=facebook",
+    });
+
+    // Nav-only-gated route with flag off falls back to "all" with no current entry (spec §9.2)
+    const defaultVisible = visibleNav(navTree, DEFAULT_FLAGS, {
+      ...nonAdmin,
+      connectedPlatforms: new Set(["instagram"]),
+    });
+    expect(resolveActiveNav("/analytics/instagram", "", defaultVisible)).toEqual({
+      workspaceId: "all",
+      activeEntryPath: null,
+    });
+    expect(resolveActiveNav("/canvas", "", defaultVisible)).toEqual({
+      workspaceId: "all",
+      activeEntryPath: null,
+    });
   });
 });
