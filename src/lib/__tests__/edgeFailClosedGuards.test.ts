@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { expect, it } from "vitest";
+import {
+  PRO_FIRST_MONTH_PRICE_USD,
+  PRO_REGULAR_MONTHLY_PRICE_LABEL,
+  PRO_REGULAR_MONTHLY_PRICE_USD,
+} from "@/lib/stripePricing";
 
 const sources = {
   verifyMfaReset: "supabase/functions/verify-mfa-reset/index.ts",
@@ -139,4 +144,15 @@ it("stripe-checkout uses the deterministic first-month coupon and does not fall 
   const offerSource = readSource(sources.stripeCheckoutOffer);
   expect(offerSource).toContain("postora_pro_first_month_5");
   expect(offerSource).not.toContain("using regular price");
+});
+
+it("frontend Pro offer pricing constants match stripe-checkout discount math", () => {
+  const offerSource = readSource(sources.stripeCheckoutOffer);
+  expect(offerSource).toContain(
+    `PRO_REGULAR_MONTHLY_PRICE_CENTS = ${Math.round(PRO_REGULAR_MONTHLY_PRICE_USD * 100)}`,
+  );
+  const expectedDiscountCents =
+    Math.round(PRO_REGULAR_MONTHLY_PRICE_USD * 100) - Math.round(PRO_FIRST_MONTH_PRICE_USD * 100);
+  expect(offerSource).toContain(`FIRST_MONTH_DISCOUNT_AMOUNT_CENTS = ${expectedDiscountCents}`);
+  expect(PRO_REGULAR_MONTHLY_PRICE_LABEL).toBe("19.99");
 });

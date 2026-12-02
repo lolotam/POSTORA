@@ -1,9 +1,10 @@
-import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.89.0";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.89.0";
 import Stripe from "https://esm.sh/stripe@18.5.0";
+import type { StripePromoClient } from "../stripe-checkout/firstMonthOffer.ts";
 import {
-  checkFirstMonthOfferEligibility,
-  type StripePromoClient,
-} from "../stripe-checkout/firstMonthOffer.ts";
+  resolveFirstMonthOfferStatus,
+  type UserSubscriptionHistoryClient,
+} from "./offerEligibility.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -18,58 +19,6 @@ const logStep = (step: string, details?: unknown) => {
   const detailsStr = details ? ` - ${JSON.stringify(details)}` : "";
   console.log(`[CHECK-SUBSCRIPTION] ${step}${detailsStr}`);
 };
-
-async function resolveFirstMonthOfferStatus(params: {
-  supabaseClient: SupabaseClient;
-  stripe: Stripe;
-  userId: string;
-  customerIds: readonly string[];
-}): Promise<{ first_month_offer_eligible: boolean; promo_remaining_slots: number }> {
-  try {
-    const { data: dbSubs, error: dbSubsError } = await params.supabaseClient
-      .from("user_subscriptions")
-      .select("stripe_customer_id, stripe_subscription_id")
-      .eq("user_id", params.userId);
-
-    if (dbSubsError) {
-      logStep("DB subscription history lookup failed, failing closed on offer", {
-        error: dbSubsError.message,
-      });
-      return { first_month_offer_eligible: false, promo_remaining_slots: 0 };
-    }
-
-    const rows = (dbSubs as Array<{
-      stripe_customer_id: string | null;
-      stripe_subscription_id: string | null;
-    }> | null) ?? [];
-
-    const hasDbStripeSubscription = rows.some((row) => Boolean(row.stripe_subscription_id));
-    const mergedCustomerIds = Array.from(
-      new Set([
-        ...params.customerIds,
-        ...rows
-          .map((row) => row.stripe_customer_id)
-          .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
-      ]),
-    );
-
-    const eligibility = await checkFirstMonthOfferEligibility({
-      stripe: params.stripe as unknown as Pick<StripePromoClient, "subscriptions">,
-      customerIds: mergedCustomerIds,
-      hasDbStripeSubscription,
-    });
-
-    return {
-      first_month_offer_eligible: eligibility.eligible,
-      promo_remaining_slots: eligibility.remainingSlots,
-    };
-  } catch (err) {
-    logStep("First-month offer eligibility check failed, failing closed", {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return { first_month_offer_eligible: false, promo_remaining_slots: 0 };
-  }
-}
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -130,14 +79,18 @@ Deno.serve(async (req) => {
 
     logStep("User authenticated", { userId, email: userEmail });
 
+    const body = await req.json().catch(() => null);
+    const includeOfferEligibility = body?.include_offer_eligibility === true;
+
     if (!STRIPE_SECRET_KEY) {
       logStep("Stripe not configured, returning stripe_unavailable");
       return new Response(
         JSON.stringify({
           subscribed: null,
           stripe_unavailable: true,
-          first_month_offer_eligible: false,
-          promo_remaining_slots: 0,
+          ...(includeOfferEligibility
+            ? { first_month_offer_eligible: false, promo_remaining_slots: 0 }
+            : {}),
         }),
         { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 },
       );
@@ -147,17 +100,23 @@ Deno.serve(async (req) => {
       apiVersion: "2025-08-27.basil",
     });
 
-    const customers = await stripe.customers.list({ email: userEmail, limit: 100 });
+    const customers = await stripe.customers.list({
+      email: userEmail,
+      limit: includeOfferEligibility ? 100 : 1,
+    });
     const customerIds = customers.data.map((c: Stripe.Customer) => c.id);
 
     if (customers.data.length === 0) {
       logStep("No customer found, returning unsubscribed");
-      const offerStatus = await resolveFirstMonthOfferStatus({
-        supabaseClient,
-        stripe,
-        userId,
-        customerIds: [],
-      });
+      const offerStatus = includeOfferEligibility
+        ? await resolveFirstMonthOfferStatus({
+          supabaseClient: supabaseClient as unknown as UserSubscriptionHistoryClient,
+          stripe: stripe as unknown as Pick<StripePromoClient, "subscriptions">,
+          userId,
+          customerIds: [],
+          logStep,
+        })
+        : {};
       return new Response(
         JSON.stringify({
           subscribed: false,
@@ -213,14 +172,18 @@ Deno.serve(async (req) => {
       logStep("No active subscription found");
     }
 
-    const offerStatus = hasActiveSub
-      ? { first_month_offer_eligible: false, promo_remaining_slots: 0 }
-      : await resolveFirstMonthOfferStatus({
-        supabaseClient,
-        stripe,
-        userId,
-        customerIds,
-      });
+    const offerStatus = includeOfferEligibility
+      ? hasActiveSub
+        ? { first_month_offer_eligible: false, promo_remaining_slots: 0 }
+        : await resolveFirstMonthOfferStatus({
+          supabaseClient: supabaseClient as unknown as UserSubscriptionHistoryClient,
+          stripe: stripe as unknown as Pick<StripePromoClient, "subscriptions">,
+          userId,
+          customerIds,
+          hasUncheckedCustomerPages: customers.has_more === true,
+          logStep,
+        })
+      : {};
 
     return new Response(
       JSON.stringify({

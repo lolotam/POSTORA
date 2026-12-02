@@ -16,6 +16,7 @@ import {
   FIRST_MONTH_COUPON_ID,
   PRO_YEARLY_PROMO_PRICE_ID,
   REGULAR_PRICE_IDS,
+  type StripeCouponLike,
 } from "./firstMonthOffer.ts";
 
 const PRO_PLAN: CheckoutPlan = { id: "plan-pro", slug: "pro", name: "Pro" };
@@ -26,43 +27,45 @@ interface FakeHarnessOptions {
   userSubscriptions?: CheckoutUserSubscription[];
   activeCoupon?: CheckoutCoupon | null;
   stripeCustomers?: Array<{ id: string }>;
+  stripeCustomersHasMore?: boolean;
   priorStripeSubsByCustomer?: Record<string, Array<{ id: string; status?: string }>>;
-  activeStripeSubsByCustomer?: Record<string, Array<{ id: string; status?: string }>>;
   globalActiveSubCount?: number;
   globalActiveHasMore?: boolean;
-  existingCoupon?: {
-    id: string;
-    valid?: boolean;
-    amount_off?: number;
-    currency?: string;
-    duration?: string;
-  } | null;
+  existingCoupon?: StripeCouponLike | null;
   couponRetrieveError?: unknown;
   couponCreateError?: unknown;
   globalSubsListError?: unknown;
-  proProductId?: string;
+  proProductId?: string | null;
 }
 
 function makeFakeDeps(opts: FakeHarnessOptions = {}) {
   const createdSessions: CheckoutSessionCreateParams[] = [];
   const createdCoupons: Array<Record<string, unknown>> = [];
+  const retrieveCalls: Array<{ id: string; params?: { expand?: string[] } }> = [];
   const incrementedCoupons: Array<{ id: string; nextUses: number }> = [];
   let createdCustomerCount = 0;
 
-  let storedCoupon = opts.existingCoupon === undefined
+  const resolvedProProductId =
+    opts.proProductId === undefined ? "prod_pro_live" : opts.proProductId;
+
+  let storedCoupon: StripeCouponLike | null = opts.existingCoupon === undefined
     ? {
       id: FIRST_MONTH_COUPON_ID,
       valid: true,
       amount_off: 1499,
       currency: "usd",
       duration: "once",
+      applies_to: resolvedProProductId ? { products: [resolvedProProductId] } : undefined,
     }
     : opts.existingCoupon;
 
   const stripe: StripeCheckoutClient = {
     customers: {
       // deno-lint-ignore require-await
-      list: async () => ({ data: opts.stripeCustomers ?? [] }),
+      list: async () => ({
+        data: opts.stripeCustomers ?? [],
+        has_more: opts.stripeCustomersHasMore ?? false,
+      }),
       // deno-lint-ignore require-await
       create: async () => {
         createdCustomerCount += 1;
@@ -80,9 +83,6 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
             has_more: opts.globalActiveHasMore ?? false,
           };
         }
-        if (customer && status === "active") {
-          return { data: opts.activeStripeSubsByCustomer?.[customer] ?? [] };
-        }
         if (customer && status === "all") {
           return { data: opts.priorStripeSubsByCustomer?.[customer] ?? [] };
         }
@@ -93,12 +93,13 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
       // deno-lint-ignore require-await
       retrieve: async (id: string) => ({
         id,
-        product: opts.proProductId ?? "prod_pro_live",
+        product: resolvedProProductId,
       }),
     },
     coupons: {
       // deno-lint-ignore require-await
-      retrieve: async (id: string) => {
+      retrieve: async (id: string, params?: { expand?: string[] }) => {
+        retrieveCalls.push({ id, params });
         if (opts.couponRetrieveError) throw opts.couponRetrieveError;
         if (!storedCoupon || storedCoupon.id !== id) {
           throw { statusCode: 404, code: "resource_missing", message: `No such coupon: ${id}` };
@@ -109,21 +110,16 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
       create: async (params) => {
         if (opts.couponCreateError) throw opts.couponCreateError;
         createdCoupons.push(params as unknown as Record<string, unknown>);
-        const created = {
+        const created: StripeCouponLike = {
           id: params.id ?? `cpn_${createdCoupons.length}`,
           valid: true,
           amount_off: params.amount_off ?? null,
           currency: params.currency ?? null,
           duration: params.duration,
+          applies_to: params.applies_to,
         };
         if (params.id === FIRST_MONTH_COUPON_ID) {
-          storedCoupon = {
-            id: created.id,
-            valid: true,
-            amount_off: created.amount_off ?? 1499,
-            currency: created.currency ?? "usd",
-            duration: created.duration,
-          };
+          storedCoupon = created;
         }
         return created;
       },
@@ -155,11 +151,11 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
   };
 
   const deps: CheckoutDeps = { stripe, store, logStep: () => {} };
-  return { deps, createdSessions, createdCoupons, incrementedCoupons };
+  return { deps, createdSessions, createdCoupons, retrieveCalls, incrementedCoupons };
 }
 
 Deno.test("eligible new user on Pro monthly gets $19.99 price with once-$14.99 discount and promo codes disabled", async () => {
-  const { deps, createdSessions, createdCoupons, incrementedCoupons } = makeFakeDeps({
+  const { deps, createdSessions, createdCoupons, retrieveCalls, incrementedCoupons } = makeFakeDeps({
     globalActiveSubCount: 12,
     activeCoupon: {
       id: "coupon-db-1",
@@ -182,6 +178,10 @@ Deno.test("eligible new user on Pro monthly gets $19.99 price with once-$14.99 d
   assertEquals(result.first_month_offer_applied, true);
   assertEquals(result.discount_applied, false);
   assertEquals(createdSessions.length, 1);
+  assertEquals(retrieveCalls[0], {
+    id: FIRST_MONTH_COUPON_ID,
+    params: { expand: ["applies_to"] },
+  });
 
   const session = createdSessions[0];
   assertEquals(session.line_items, [{ price: REGULAR_PRICE_IDS.pro.monthly, quantity: 1 }]);
@@ -223,6 +223,7 @@ Deno.test("creates deterministic first-month coupon restricted to Pro product on
     duration: "once",
     name: "Pro First Month ($5)",
     applies_to: { products: ["prod_pro_123"] },
+    expand: ["applies_to"],
   });
   assertEquals(createdSessions[0].discounts, [{ coupon: FIRST_MONTH_COUPON_ID }]);
 });
@@ -241,6 +242,7 @@ Deno.test("handles concurrent coupon creation race via resource_already_exists",
       amount_off: 1499,
       currency: "usd",
       duration: "once",
+      applies_to: { products: ["prod_pro_live"] },
     };
   };
   deps.stripe.coupons.create = async () => {
@@ -257,7 +259,70 @@ Deno.test("handles concurrent coupon creation race via resource_already_exists",
   assertEquals(createdSessions[0].discounts, [{ coupon: FIRST_MONTH_COUPON_ID }]);
 });
 
-Deno.test("fails closed when Stripe coupon retrieval or creation or eligibility check errors", async () => {
+Deno.test("fails closed when Pro product ID is missing or coupon applies_to is missing/wrong", async () => {
+  const missingProduct = makeFakeDeps({
+    existingCoupon: null,
+    proProductId: null,
+  });
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(missingProduct.deps, {
+        user: { id: "user-1", email: "user@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    Error,
+    "Pro Stripe product ID",
+  );
+  assertEquals(missingProduct.createdCoupons.length, 0);
+  assertEquals(missingProduct.createdSessions.length, 0);
+
+  const unrestrictedCoupon = makeFakeDeps({
+    existingCoupon: {
+      id: FIRST_MONTH_COUPON_ID,
+      valid: true,
+      amount_off: 1499,
+      currency: "usd",
+      duration: "once",
+      applies_to: undefined,
+    },
+  });
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(unrestrictedCoupon.deps, {
+        user: { id: "user-1", email: "user@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    Error,
+    "not restricted to Pro product",
+  );
+  assertEquals(unrestrictedCoupon.createdSessions.length, 0);
+
+  const wrongProductCoupon = makeFakeDeps({
+    existingCoupon: {
+      id: FIRST_MONTH_COUPON_ID,
+      valid: true,
+      amount_off: 1499,
+      currency: "usd",
+      duration: "once",
+      applies_to: { products: ["prod_business_only"] },
+    },
+  });
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(wrongProductCoupon.deps, {
+        user: { id: "user-1", email: "user@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    Error,
+    "not restricted to Pro product",
+  );
+  assertEquals(wrongProductCoupon.createdSessions.length, 0);
+});
+
+Deno.test("fails closed when Stripe coupon retrieval or creation or eligibility check errors on monthly", async () => {
   const retrieveFail = makeFakeDeps({
     couponRetrieveError: { statusCode: 500, message: "Stripe outage" },
   });
@@ -307,6 +372,7 @@ Deno.test("fails closed when Stripe coupon retrieval or creation or eligibility 
       amount_off: 1499,
       currency: "usd",
       duration: "once",
+      applies_to: { products: ["prod_pro_live"] },
     },
   });
   await assertRejects(
@@ -392,28 +458,50 @@ Deno.test("ineligible when 100 active subscriptions already exist", async () => 
   assertEquals(createdSessions[0].allow_promotion_codes, true);
 });
 
-Deno.test("blocks duplicate active subscription on customer", async () => {
+Deno.test("fails closed on offer eligibility when customers.list has_more is true while keeping customer selection", async () => {
   const { deps, createdSessions } = makeFakeDeps({
-    stripeCustomers: [{ id: "cus_active" }],
-    activeStripeSubsByCustomer: {
-      cus_active: [{ id: "sub_live", status: "active" }],
-    },
+    stripeCustomers: [{ id: "cus_first_page" }],
+    stripeCustomersHasMore: true,
+    globalActiveSubCount: 5,
   });
 
-  await assertRejects(
-    () =>
-      handleCheckoutRequest(deps, {
-        user: { id: "user-1", email: "user@example.com" },
-        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
-        origin: "https://postora.cloud",
-      }),
-    Error,
-    "already have an active subscription",
-  );
-  assertEquals(createdSessions.length, 0);
+  const result = await handleCheckoutRequest(deps, {
+    user: { id: "user-1", email: "user@example.com" },
+    body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+    origin: "https://postora.cloud",
+  });
+
+  assertEquals(result.first_month_offer_applied, false);
+  assertEquals(createdSessions[0].customer, "cus_first_page");
+  assertEquals(createdSessions[0].line_items, [{ price: REGULAR_PRICE_IDS.pro.monthly, quantity: 1 }]);
+  assertEquals(createdSessions[0].discounts, undefined);
+  assertEquals(createdSessions[0].allow_promotion_codes, true);
 });
 
-Deno.test("leaves Pro yearly promo and Business plan pricing untouched", async () => {
+Deno.test("blocks duplicate checkout for any non-terminal subscription status", async () => {
+  for (const status of ["active", "trialing", "past_due", "unpaid", "incomplete"]) {
+    const { deps, createdSessions } = makeFakeDeps({
+      stripeCustomers: [{ id: "cus_existing" }],
+      priorStripeSubsByCustomer: {
+        cus_existing: [{ id: `sub_${status}`, status }],
+      },
+    });
+
+    await assertRejects(
+      () =>
+        handleCheckoutRequest(deps, {
+          user: { id: "user-1", email: "user@example.com" },
+          body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+          origin: "https://postora.cloud",
+        }),
+      Error,
+      "already have an active subscription",
+    );
+    assertEquals(createdSessions.length, 0);
+  }
+});
+
+Deno.test("leaves Pro yearly promo, yearly error fallback, and Business plan pricing untouched", async () => {
   const proYearly = makeFakeDeps({ globalActiveSubCount: 10 });
   await handleCheckoutRequest(proYearly.deps, {
     user: { id: "user-1", email: "user@example.com" },
@@ -423,12 +511,42 @@ Deno.test("leaves Pro yearly promo and Business plan pricing untouched", async (
   assertEquals(proYearly.createdSessions[0].line_items, [{ price: PRO_YEARLY_PROMO_PRICE_ID, quantity: 1 }]);
   assertEquals(proYearly.createdSessions[0].discounts, undefined);
 
-  const bizMonthly = makeFakeDeps({ plan: BUSINESS_PLAN, globalActiveSubCount: 10 });
-  await handleCheckoutRequest(bizMonthly.deps, {
+  // Yearly promo lookup failure falls back to regular yearly price (unchanged legacy behavior)
+  const proYearlyFallback = makeFakeDeps({
+    globalSubsListError: new Error("Stripe list timeout"),
+  });
+  await handleCheckoutRequest(proYearlyFallback.deps, {
     user: { id: "user-1", email: "user@example.com" },
-    body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly" },
+    body: { plan_id: PRO_PLAN.id, price_type: "yearly" },
     origin: "https://postora.cloud",
   });
+  assertEquals(
+    proYearlyFallback.createdSessions[0].line_items,
+    [{ price: REGULAR_PRICE_IDS.pro.yearly, quantity: 1 }],
+  );
+
+  // Business monthly allows client coupons even when Pro first-month slots are open
+  const bizMonthly = makeFakeDeps({
+    plan: BUSINESS_PLAN,
+    globalActiveSubCount: 10,
+    activeCoupon: {
+      id: "coupon-biz",
+      code: "BIZ25",
+      discount_amount: 0,
+      discount_percent: 25,
+      valid_from: null,
+      valid_until: null,
+      max_uses: 10,
+      current_uses: 0,
+    },
+  });
+  const bizResult = await handleCheckoutRequest(bizMonthly.deps, {
+    user: { id: "user-1", email: "user@example.com" },
+    body: { plan_id: BUSINESS_PLAN.id, price_type: "monthly", coupon_code: "BIZ25" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(bizResult.discount_applied, true);
+  assertEquals(bizResult.first_month_offer_applied, false);
   assertEquals(bizMonthly.createdSessions[0].line_items, [{ price: REGULAR_PRICE_IDS.business.monthly, quantity: 1 }]);
-  assertEquals(bizMonthly.createdSessions[0].discounts, undefined);
+  assertEquals(bizMonthly.createdSessions[0].discounts, [{ coupon: "cpn_1" }]);
 });

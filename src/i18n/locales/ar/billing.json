@@ -175,7 +175,7 @@
       "title": "اختار خطتك"
     },
     "landing": {
-      "promoLabel": "🔥 عرض البداية — أول 100 مستخدم جديد"
+      "promoLabel": "🔥 عرض بأماكن محدودة — للعملاء الجدد"
     },
     "plan": {
       "adminCheckoutHint": "عشان تجرب الدفع، سجّل دخول بحساب تجريبي مش أدمن.",
@@ -187,8 +187,10 @@
       "free": "مجاني",
       "managePlans": "إدارة خطط الاشتراك",
       "mostPopular": "الأكثر شيوعاً",
+      "newCustomersFirstMonth": "للعملاء الجدد: $5 لأول شهر",
       "perMonth": "/شهر",
       "perYear": "/سنة",
+      "priceUnavailable": "—",
       "processing": "جاري المعالجة...",
       "savePercent": "وفّر {{percent}}%",
       "unlimitedProfiles": "ملفات غير محدودة",
@@ -197,8 +199,8 @@
     },
     "promo": {
       "badge": "محدود",
-      "description": "احصل على Pro مقابل <firstMonth>$5 لأول شهر، وبعدها $19.99/شهر</firstMonth> (أو <yearly>$99.99/سنة</yearly>) — متاح لأول 100 مستخدم جديد بس!",
-      "spotsRemaining": "فاضل <count>{{count}}</count> مكان",
+      "description": "للعملاء الجدد: احصل على Pro مقابل <firstMonth>$5 لأول شهر، وبعدها ${{price}}/شهر</firstMonth> (أو <yearly>$99.99/سنة</yearly>) — عرض بأماكن محدودة!",
+      "limitedSpots": "عرض لفترة وأماكن محدودة للعملاء الجدد",
       "title": "🔥 عرض البداية"
     },
     "toast": {

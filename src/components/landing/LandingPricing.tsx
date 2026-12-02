@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Reveal, GradientRingCard, Icon3D, GradientHeading, type GradientKey } from "@/components/fx";
 import { useAuth } from "@/hooks/useAuth";
 import { useSubscription } from "@/hooks/useSubscription";
+import { PRO_FIRST_MONTH_PRICE_USD, PRO_REGULAR_MONTHLY_PRICE_LABEL } from "@/lib/stripePricing";
 
 interface LandingPlan {
   id: "free" | "pro" | "business";
@@ -35,7 +36,7 @@ const pricingPlans: LandingPlan[] = [
   {
     id: "pro",
     name: "Pro",
-    price: "$19.99",
+    price: `$${PRO_REGULAR_MONTHLY_PRICE_LABEL}`,
     period: "month",
     description: "For growing creators",
     features: ["10 social profiles", "Unlimited posts", "Advanced analytics", "Priority support", "AI caption generation", "Custom scheduling"],
@@ -58,21 +59,29 @@ const pricingPlans: LandingPlan[] = [
   },
 ];
 
+export type LandingOfferStatus = "eligible" | "ineligible" | "unknown";
+
 export interface LandingPricingProps {
-  firstMonthOfferApplies?: boolean;
+  offerStatus?: LandingOfferStatus;
 }
 
-export default function LandingPricing({ firstMonthOfferApplies: firstMonthOfferProp }: LandingPricingProps = {}) {
+export default function LandingPricing({ offerStatus: offerStatusProp }: LandingPricingProps = {}) {
   const { t } = useTranslation("billing");
   const { user } = useAuth();
-  const { firstMonthOfferEligible, isLoading: isSubscriptionLoading } = useSubscription();
+  const { firstMonthOfferEligible, isLoading: isSubscriptionLoading } = useSubscription({
+    includeOfferEligibility: true,
+  });
 
-  const offerApplies =
-    firstMonthOfferProp !== undefined
-      ? firstMonthOfferProp
+  const resolvedOfferStatus: LandingOfferStatus =
+    offerStatusProp !== undefined
+      ? offerStatusProp
       : user
-        ? !isSubscriptionLoading && firstMonthOfferEligible
-        : true;
+        ? isSubscriptionLoading
+          ? "ineligible"
+          : firstMonthOfferEligible
+            ? "eligible"
+            : "ineligible"
+        : "unknown";
 
   return (
     <section id="pricing" className="relative z-10 container mx-auto px-6 pb-32 scroll-mt-20">
@@ -85,7 +94,8 @@ export default function LandingPricing({ firstMonthOfferApplies: firstMonthOffer
 
       <div className="grid md:grid-cols-3 gap-6 max-w-5xl mx-auto">
         {pricingPlans.map((plan, index) => {
-          const isProFirstMonthOffer = plan.id === "pro" && offerApplies;
+          const isProEligible = plan.id === "pro" && resolvedOfferStatus === "eligible";
+          const isProUnknown = plan.id === "pro" && resolvedOfferStatus === "unknown";
 
           return (
             <Reveal key={plan.name} delay={index * 120}>
@@ -111,27 +121,34 @@ export default function LandingPricing({ firstMonthOfferApplies: firstMonthOffer
                   </div>
                 </div>
 
-                {isProFirstMonthOffer && (
+                {isProEligible && (
                   <span className="inline-block mb-3 px-2 py-0.5 rounded-full bg-muted text-foreground text-xs font-semibold w-fit">
-                    {t("pricing.landing.promoLabel", "🔥 Early Bird — First 100 New Users")}
+                    {t("pricing.landing.promoLabel", "🔥 Limited Offer — New Customers")}
                   </span>
                 )}
 
-                {isProFirstMonthOffer ? (
+                {isProEligible ? (
                   <div className="flex items-baseline gap-1.5 flex-wrap mb-6">
-                    <span className="text-4xl font-bold tracking-tight">$5</span>
+                    <span className="text-4xl font-bold tracking-tight">${PRO_FIRST_MONTH_PRICE_USD}</span>
                     <span className="text-muted-foreground text-sm">
                       {t("pricing.plan.firstMonthThen", "first month, then ${{price}}/month", {
-                        price: "19.99",
+                        price: PRO_REGULAR_MONTHLY_PRICE_LABEL,
                       })}
                     </span>
                   </div>
                 ) : plan.id === "pro" ? (
-                  <div className="flex items-baseline gap-1 mb-6">
-                    <span className="text-4xl font-bold tracking-tight">{plan.price}</span>
-                    <span className="text-muted-foreground text-sm">
-                      {t("pricing.plan.perMonth", "/month")}
-                    </span>
+                  <div className="mb-6 space-y-1">
+                    <div className="flex items-baseline gap-1">
+                      <span className="text-4xl font-bold tracking-tight">{plan.price}</span>
+                      <span className="text-muted-foreground text-sm">
+                        {t("pricing.plan.perMonth", "/month")}
+                      </span>
+                    </div>
+                    {isProUnknown && (
+                      <p className="text-xs font-medium text-primary">
+                        {t("pricing.plan.newCustomersFirstMonth", "New customers: $5 first month")}
+                      </p>
+                    )}
                   </div>
                 ) : (
                   <div className="flex items-baseline gap-1 mb-6">

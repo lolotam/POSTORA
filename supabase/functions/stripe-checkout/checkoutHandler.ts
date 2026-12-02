@@ -2,8 +2,10 @@ import {
   checkFirstMonthOfferEligibility,
   ensureFirstMonthCoupon,
   getRemainingEarlyBirdSlots,
+  NON_TERMINAL_SUBSCRIPTION_STATUSES,
   PRO_YEARLY_PROMO_PRICE_ID,
   REGULAR_PRICE_IDS,
+  type StripeCouponLike,
   type StripePromoClient,
 } from "./firstMonthOffer.ts";
 
@@ -58,7 +60,7 @@ export interface StripeCheckoutClient extends StripePromoClient {
     list(params: {
       email: string;
       limit: number;
-    }): Promise<{ data: Array<{ id: string }> }>;
+    }): Promise<{ data: Array<{ id: string }>; has_more?: boolean }>;
     create(params: {
       email?: string;
       name?: string;
@@ -75,13 +77,8 @@ export interface StripeCheckoutClient extends StripePromoClient {
       name?: string;
       applies_to?: { products: string[] };
       metadata?: Record<string, string>;
-    }): Promise<{
-      id: string;
-      valid?: boolean | null;
-      amount_off?: number | null;
-      currency?: string | null;
-      duration?: string | null;
-    }>;
+      expand?: string[];
+    }): Promise<StripeCouponLike>;
   };
   checkout: {
     sessions: {
@@ -148,12 +145,16 @@ async function resolveUserStripeCustomers(params: {
   stripe: StripeCheckoutClient;
   emails: readonly string[];
   dbCustomerIds: readonly string[];
-}): Promise<string[]> {
+}): Promise<{ customerIds: string[]; hasMoreCustomers: boolean }> {
   const customerIds = [...params.dbCustomerIds];
   const seen = new Set(customerIds);
+  let hasMoreCustomers = false;
 
   for (const email of params.emails) {
     const customers = await params.stripe.customers.list({ email, limit: 100 });
+    if (customers.has_more) {
+      hasMoreCustomers = true;
+    }
     for (const customer of customers.data) {
       if (!seen.has(customer.id)) {
         seen.add(customer.id);
@@ -162,29 +163,36 @@ async function resolveUserStripeCustomers(params: {
     }
   }
 
-  return customerIds;
+  return { customerIds, hasMoreCustomers };
 }
 
-async function assertNoActiveSubscription(
+async function assertNoNonTerminalSubscription(
   stripe: StripeCheckoutClient,
   customerIds: readonly string[],
   logStep: CheckoutDeps["logStep"],
 ): Promise<void> {
   for (const customerId of customerIds) {
-    const activeSubscriptions = await stripe.subscriptions.list({
-      customer: customerId,
-      status: "active",
-      limit: 1,
-    });
-    if (activeSubscriptions.data.length > 0) {
-      const activeSub = activeSubscriptions.data[0];
-      logStep("User already has active subscription", {
-        subscriptionId: activeSub.id,
-        status: activeSub.status,
+    let startingAfter: string | undefined;
+    while (true) {
+      const page = await stripe.subscriptions.list({
+        customer: customerId,
+        status: "all",
+        limit: 100,
+        ...(startingAfter ? { starting_after: startingAfter } : {}),
       });
-      throw new Error(
-        "You already have an active subscription. Please manage your existing subscription from the billing portal.",
-      );
+      for (const sub of page.data) {
+        if (sub.status && NON_TERMINAL_SUBSCRIPTION_STATUSES.has(sub.status)) {
+          logStep("User already has non-terminal subscription", {
+            subscriptionId: sub.id,
+            status: sub.status,
+          });
+          throw new Error(
+            "You already have an active subscription. Please manage your existing subscription from the billing portal.",
+          );
+        }
+      }
+      if (!page.has_more || page.data.length === 0) break;
+      startingAfter = page.data[page.data.length - 1].id;
     }
   }
 }
@@ -247,6 +255,7 @@ async function resolvePricingAndOffer(params: {
   priceType: "monthly" | "yearly";
   customerIds: readonly string[];
   hasDbStripeSubscription: boolean;
+  hasUncheckedCustomerPages: boolean;
   logStep: CheckoutDeps["logStep"];
 }): Promise<{
   priceId: string;
@@ -265,6 +274,7 @@ async function resolvePricingAndOffer(params: {
       stripe: params.stripe,
       customerIds: params.customerIds,
       hasDbStripeSubscription: params.hasDbStripeSubscription,
+      hasUncheckedCustomerPages: params.hasUncheckedCustomerPages,
     });
     params.logStep("First-month offer eligibility checked", eligibility);
 
@@ -281,10 +291,16 @@ async function resolvePricingAndOffer(params: {
   }
 
   if (params.planSlug === "pro" && params.priceType === "yearly") {
-    const remainingSlots = await getRemainingEarlyBirdSlots(params.stripe);
-    if (remainingSlots > 0) {
-      priceId = PRO_YEARLY_PROMO_PRICE_ID;
-      params.logStep("Yearly promotional price applied", { priceId, remainingSlots });
+    try {
+      const remainingSlots = await getRemainingEarlyBirdSlots(params.stripe);
+      if (remainingSlots > 0) {
+        priceId = PRO_YEARLY_PROMO_PRICE_ID;
+        params.logStep("Yearly promotional price applied", { priceId, remainingSlots });
+      }
+    } catch (promoErr) {
+      params.logStep("Error checking yearly promo eligibility, using regular price", {
+        error: promoErr instanceof Error ? promoErr.message : String(promoErr),
+      });
     }
   }
 
@@ -333,13 +349,13 @@ export async function handleCheckoutRequest(
 
   const dbCustomerIds = uniqueStrings(existingSubs.map((sub) => sub.stripe_customer_id));
   const candidateEmails = uniqueStrings([profile?.email, params.user.email]);
-  const customerIds = await resolveUserStripeCustomers({
+  const { customerIds, hasMoreCustomers } = await resolveUserStripeCustomers({
     stripe: deps.stripe,
     emails: candidateEmails,
     dbCustomerIds,
   });
 
-  await assertNoActiveSubscription(deps.stripe, customerIds, deps.logStep);
+  await assertNoNonTerminalSubscription(deps.stripe, customerIds, deps.logStep);
 
   const hasDbStripeSubscription = existingSubs.some((sub) => Boolean(sub.stripe_subscription_id));
   const { priceId, firstMonthOfferApplied, offerCouponId } = await resolvePricingAndOffer({
@@ -348,6 +364,7 @@ export async function handleCheckoutRequest(
     priceType,
     customerIds,
     hasDbStripeSubscription,
+    hasUncheckedCustomerPages: hasMoreCustomers,
     logStep: deps.logStep,
   });
 

@@ -3,13 +3,14 @@ import { useTranslation, Trans } from "react-i18next";
 import { motion, AnimatePresence } from "framer-motion";
 import { X, Flame, Clock } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { PRO_REGULAR_MONTHLY_PRICE_LABEL } from "@/lib/stripePricing";
 
 interface PromotionBannerProps {
   remainingSlots?: number;
   isActive?: boolean;
 }
 
-export function PromotionBanner({ remainingSlots = 100, isActive = true }: PromotionBannerProps) {
+export function PromotionBanner({ remainingSlots = 0, isActive = true }: PromotionBannerProps) {
   const { t } = useTranslation("billing");
   const [dismissed, setDismissed] = useState(false);
 
@@ -56,7 +57,8 @@ export function PromotionBanner({ remainingSlots = 100, isActive = true }: Promo
                 <Trans
                   ns="billing"
                   i18nKey="pricing.promo.description"
-                  defaults="Get Pro for <firstMonth>$5 first month, then $19.99/month</firstMonth> (or <yearly>$99.99/yr</yearly>) — available for the first 100 new users only!"
+                  defaults="New customers get Pro for <firstMonth>$5 first month, then ${{price}}/month</firstMonth> (or <yearly>$99.99/yr</yearly>) — limited-spots offer!"
+                  values={{ price: PRO_REGULAR_MONTHLY_PRICE_LABEL }}
                   components={{
                     firstMonth: <span className="text-primary font-bold" />,
                     yearly: <span className="text-primary font-bold" />,
@@ -68,14 +70,8 @@ export function PromotionBanner({ remainingSlots = 100, isActive = true }: Promo
 
           <div className="flex items-center gap-2 md:ms-auto shrink-0">
             <Clock className="w-4 h-4 text-muted-foreground" />
-            <span className="text-sm font-medium">
-              <Trans
-                ns="billing"
-                i18nKey="pricing.promo.spotsRemaining"
-                defaults="<count>{{count}}</count> spots remaining"
-                values={{ count: remainingSlots }}
-                components={{ count: <span className="text-primary font-bold" /> }}
-              />
+            <span className="text-sm font-medium text-primary">
+              {t("pricing.promo.limitedSpots", "Limited-time new customer offer")}
             </span>
           </div>
         </div>
