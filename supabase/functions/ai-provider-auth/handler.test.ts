@@ -270,12 +270,16 @@ Deno.test("start_device returns attempt_id, verification_uri, user_code, and int
   });
 });
 
-Deno.test("start_device maps device_not_enabled to 400 and poll maps poll_too_fast to 429", async () => {
+Deno.test("start_device maps device_not_enabled to 400 and poll maps poll_too_fast to 429 with refusal logs", async () => {
+  const refusals: Array<{ action: string; reason: string; userId: string | null }> = [];
   const notEnabled = await callHandler(
     { action: "start_device", oauth_provider: "openai-codex" },
     baseDeps({
       startDevice: async () => {
         throw new AiOAuthError("device_not_enabled", "disabled in ChatGPT settings");
+      },
+      logRefusal: async (details) => {
+        refusals.push(details);
       },
     }),
   );
@@ -288,10 +292,35 @@ Deno.test("start_device maps device_not_enabled to 400 and poll maps poll_too_fa
       pollDevice: async () => {
         throw new AiOAuthError("poll_too_fast", "slow down");
       },
+      logRefusal: async (details) => {
+        refusals.push(details);
+      },
     }),
   );
   assertEquals(tooFast.status, 429);
   assertEquals((await tooFast.json()).error, "poll_too_fast");
+  assertEquals(refusals, [
+    { action: "start_device", reason: "device_not_enabled", userId: USER_ID },
+    { action: "poll", reason: "poll_too_fast", userId: USER_ID },
+  ]);
+});
+
+Deno.test("poll logs expired and denied outcomes via logRefusal before returning status", async () => {
+  for (const status of ["expired", "denied"] as const) {
+    const refusals: Array<{ action: string; reason: string; userId: string | null }> = [];
+    const response = await callHandler(
+      { action: "poll", oauth_provider: "openai-codex", attempt_id: "attempt-secret-id" },
+      baseDeps({
+        pollDevice: async () => ({ status, message: `Device login ${status}` }),
+        logRefusal: async (details) => {
+          refusals.push(details);
+        },
+      }),
+    );
+    assertEquals(response.status, 200);
+    assertEquals(await response.json(), { status, message: `Device login ${status}` });
+    assertEquals(refusals, [{ action: "poll", reason: status, userId: USER_ID }]);
+  }
 });
 
 Deno.test("poll returns connected and triggers onConnected model sync without failing on sync error", async () => {

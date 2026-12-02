@@ -1,5 +1,5 @@
-import { assert, assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { callOAuthTier, isOAuthTierModel } from "./chainTier.ts";
+import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { callOAuthTier, isActiveOAuthTierModel, isOAuthTierModel } from "./chainTier.ts";
 import { defaultCredentialDeps, type CredentialDeps } from "./credentials.ts";
 import { defaultPiCallDeps, type PiCallDeps } from "./piCall.ts";
 
@@ -205,4 +205,76 @@ Deno.test("callOAuthTier returns oauth_model_unsupported for unlisted models and
     { enabled: async () => false, providerActive: async () => true },
   );
   assertEquals(allowed, { error: "oauth_disabled" });
+});
+
+Deno.test("catalogue read failures and timeouts surface as read errors, never as model rejection", async () => {
+  const failingCatalogAdmin = (mode: "error" | "stalled") => ({
+    from(table: string) {
+      if (table === "ai_providers") {
+        return {
+          select: () => ({
+            eq: () => {
+              const q = {
+                abortSignal: () => q,
+                maybeSingle: async () => ({ data: { id: "prov-kimi" }, error: null }),
+              };
+              return q;
+            },
+          }),
+        };
+      }
+      if (table === "ai_models") {
+        const q = {
+          select: () => q,
+          eq: () => q,
+          abortSignal: () => q,
+          maybeSingle: () =>
+            mode === "error"
+              ? Promise.resolve({ data: null, error: { message: "db error" } })
+              : new Promise(() => {}),
+          then: (resolve: (v: { data: null; error: { message: string } }) => void) =>
+            mode === "error" ? resolve({ data: null, error: { message: "db error" } }) : undefined,
+        };
+        return q;
+      }
+      if (table === "system_settings") {
+        return {
+          select: () => ({
+            eq: () => {
+              const q = {
+                abortSignal: () => q,
+                maybeSingle: async () => ({ data: null, error: null }),
+              };
+              return q;
+            },
+          }),
+        };
+      }
+      throw new Error(`unexpected table ${table}`);
+    },
+  });
+
+  await assertRejects(
+    () => isActiveOAuthTierModel(failingCatalogAdmin("error") as never, "moonshot", "kimi-k2-live"),
+    Error,
+    "AI model catalog read failed",
+  );
+
+  const tierReadFailed = await callOAuthTier(
+    failingCatalogAdmin("error") as never,
+    { provider: "moonshot", model: "kimi-k2-live" },
+    { messages: [{ role: "user", content: "hi" }] },
+    5_000,
+    { enabled: async () => true, providerActive: async () => true },
+  );
+  assertEquals(tierReadFailed, { error: "oauth_configuration_read_failed" });
+
+  const tierTimedOut = await callOAuthTier(
+    failingCatalogAdmin("stalled") as never,
+    { provider: "moonshot", model: "kimi-k2-live" },
+    { messages: [{ role: "user", content: "hi" }] },
+    15,
+    { enabled: async () => true, providerActive: async () => true },
+  );
+  assertEquals(tierTimedOut, { error: "oauth_request_timeout" });
 });

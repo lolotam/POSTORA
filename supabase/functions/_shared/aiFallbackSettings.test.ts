@@ -1,5 +1,5 @@
 // deno-lint-ignore-file no-import-prefix no-explicit-any
-import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { fetchCategoryAiSettings } from "./ai-fallback.ts";
 
 /** `knownModels` are the (provider, model) pairs that exist and are active in ai_models. */
@@ -106,4 +106,66 @@ Deno.test("a subscription third tier is validated against the subscription's mod
   ], ["claude/not-a-claude-model"]), "chat");
   assertEquals(unknown.lastResortProvider, "google", "an unknown subscription model falls back to the floor");
   assertEquals(unknown.lastResortAuthMethod, undefined);
+});
+
+Deno.test("a failed or timed-out subscription model catalogue read throws instead of substituting the floor", async () => {
+  const settingsRows = [
+    {
+      key: "default_ai_model_chat_fallback_2",
+      value: { provider_code: "zai", model_id: "glm-live-only", auth_method: "oauth" },
+    },
+  ];
+  const failingAdmin = {
+    from: (table: string) => {
+      if (table === "ai_models") {
+        const chain: any = {
+          select: () => chain,
+          eq: () => chain,
+          abortSignal: () => chain,
+          maybeSingle: () => Promise.resolve({ data: null, error: { message: "statement timeout" } }),
+        };
+        return chain;
+      }
+      const settingsChain: any = {
+        select: () => settingsChain,
+        in: () => settingsChain,
+        abortSignal: () => settingsChain,
+        then: (resolve: (v: unknown) => void) => resolve({ data: settingsRows, error: null }),
+      };
+      return settingsChain;
+    },
+  } as any;
+
+  await assertRejects(
+    () => fetchCategoryAiSettings(failingAdmin, "chat"),
+    Error,
+    "AI model catalog read failed",
+  );
+
+  const stalledAdmin = {
+    from: (table: string) => {
+      if (table === "ai_models") {
+        const chain: any = {
+          select: () => chain,
+          eq: () => chain,
+          abortSignal: () => chain,
+          maybeSingle: () => new Promise(() => {}),
+        };
+        return chain;
+      }
+      const settingsChain: any = {
+        select: () => settingsChain,
+        in: () => settingsChain,
+        abortSignal: () => settingsChain,
+        then: (resolve: (v: unknown) => void) => resolve({ data: settingsRows, error: null }),
+      };
+      return settingsChain;
+    },
+  } as any;
+
+  const controller = new AbortController();
+  controller.abort(new DOMException("timed out", "TimeoutError"));
+  await assertRejects(
+    () => fetchCategoryAiSettings(stalledAdmin, "chat", settingsRows, controller.signal),
+  );
 });

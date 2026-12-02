@@ -107,6 +107,20 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
+async function logSanitizedRefusal(
+  deps: HandlerDeps,
+  action: string,
+  reason: string,
+  userId: string | null,
+): Promise<void> {
+  // Sanitized operational event only: action + reason, never credentials.
+  try {
+    await deps.logRefusal({ action, reason, userId });
+  } catch (logError) {
+    console.warn({ event: "ai_provider_auth_refusal_log_failed", reason: logError instanceof Error ? logError.message : "unknown" });
+  }
+}
+
 async function refusal(
   deps: HandlerDeps,
   action: string,
@@ -114,12 +128,7 @@ async function refusal(
   userId: string | null,
   status: number,
 ): Promise<Response> {
-  // Sanitized operational event only: action + reason, never credentials.
-  try {
-    await deps.logRefusal({ action, reason, userId });
-  } catch (logError) {
-    console.warn({ event: "ai_provider_auth_refusal_log_failed", reason: logError instanceof Error ? logError.message : "unknown" });
-  }
+  await logSanitizedRefusal(deps, action, reason, userId);
   return json({ error: reason }, status);
 }
 
@@ -268,6 +277,7 @@ export async function handle(body: unknown, caller: Caller, deps: HandlerDeps): 
           return json({ status: "connected", account_label: outcome.accountLabel });
         }
         if (outcome.status === "expired" || outcome.status === "denied") {
+          await logSanitizedRefusal(deps, "poll", outcome.status, userId);
           return json({ status: outcome.status, message: outcome.message });
         }
         return json({ status: outcome.status, interval_sec: outcome.intervalSec });

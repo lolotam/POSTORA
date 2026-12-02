@@ -2,7 +2,7 @@ import { getModel, getModels } from "npm:@mariozechner/pi-ai@0.73.1";
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { redactProviderError } from "../ai-routing-errors.ts";
 import { mapIdOnlyChatCatalog, mapOpenRouterCatalog, type CatalogModel, type MappedCatalog } from "../modelCatalogSync.ts";
-import { runCatalogSync, type SyncReport } from "../modelCatalogSyncRun.ts";
+import { runCatalogSync, syncFailureMessage, type SyncReport } from "../modelCatalogSyncRun.ts";
 import { OAUTH_PROVIDER_CODE, type OAuthProviderId } from "./clients.ts";
 import { decodeJwtPayload } from "./deviceClients.ts";
 
@@ -443,11 +443,22 @@ export async function listOAuthModelsWithStatus(
     const live = await listLiveOAuthModels(oauthProvider, apiKey, deps.fetchImpl ?? globalThis.fetch);
     const hasSyncedCatalogue = cacheReadFailed || cached.models.length > 0 || cached.syncedAt !== null;
     const syncAndReturn = async (models: ListedOAuthModel[]): Promise<ModelListSnapshot> => {
-      const syncedAt = new Date(now).toISOString();
-      await syncOAuthModelsCatalog(deps.admin, oauthProvider, models, {
-        fetchImpl: deps.fetchImpl,
-      }).catch(() => null);
-      return { models: models.map((m) => m.id), syncedAt, error: live.error };
+      try {
+        const report = await syncOAuthModelsCatalog(deps.admin, oauthProvider, models, {
+          fetchImpl: deps.fetchImpl,
+        });
+        return {
+          models: models.map((m) => m.id),
+          syncedAt: report?.synced_at ?? new Date(now).toISOString(),
+          error: live.error,
+        };
+      } catch (syncErr) {
+        return {
+          models: cached.models.length > 0 ? cached.models : fallback,
+          syncedAt: cached.syncedAt,
+          error: syncFailureMessage(syncErr),
+        };
+      }
     };
     if (live.source === "live" && live.models.length > 0) {
       return await syncAndReturn(live.models);

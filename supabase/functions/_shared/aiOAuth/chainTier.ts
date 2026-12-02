@@ -46,15 +46,17 @@ export async function isActiveOAuthTierModel(
   if (isOAuthTierModel(providerCode, modelId)) return true;
   const oauthProvider = oauthProviderForCode(providerCode);
   if (!oauthProvider || !admin) return false;
-  const query = admin
+  signal?.throwIfAborted();
+  const baseQuery = admin
     .from("ai_models")
     .select("id, auth_method, ai_providers!inner(provider_code)")
     .eq("auth_method", "oauth")
     .eq("model_id", modelId)
     .eq("is_active", true)
     .eq("ai_providers.provider_code", providerCode);
-  const { data, error } = await (signal && "abortSignal" in query ? query.abortSignal(signal) : query).maybeSingle();
-  if (error) return false;
+  const query = (signal && "abortSignal" in baseQuery ? baseQuery.abortSignal(signal) : baseQuery).maybeSingle();
+  const { data, error } = await (signal ? raceSignal(query, signal) : query);
+  if (error) throw new Error("AI model catalog read failed");
   return (data as { auth_method?: unknown } | null)?.auth_method === "oauth";
 }
 
@@ -141,7 +143,7 @@ async function resolveTierCredential(
  * ai-fallback.ts (ARCHITECTURE §40): the chain grows by a few lines, the
  * OAuth machinery stays here. Every credential or
  * provider failure becomes a code the chain records on the attempt and skips
- * past; only a settings or catalogue read failure throws. timeoutMs bounds the whole
+ * past; only a settings read failure throws. timeoutMs bounds the whole
  * tier, credential refresh included.
  */
 export async function callOAuthTier(
@@ -172,7 +174,7 @@ export async function callOAuthTier(
           pi = defaultPiCallDeps({ allowedModels: { [oauthProvider]: synced.models } });
         }
       } catch {
-        return { error: "oauth_configuration_read_failed" };
+        return { error: signal.aborted ? "oauth_request_timeout" : "oauth_configuration_read_failed" };
       }
     }
     pi ??= basePi;

@@ -771,3 +771,68 @@ Deno.test("failed OAuth tier keeps attempt.status as 0 and records upstreamStatu
   assertEquals(tierMeta.status, 0);
   assertEquals(tierMeta.upstream_status, 200);
 });
+
+Deno.test("callAiChain skips OAuth tier with catalogue read error instead of oauth_model_unsupported", async () => {
+  const original = globalThis.fetch;
+  const catalogErrorAdmin = {
+    from(table: string) {
+      if (table === "ai_providers") {
+        return {
+          select: () => ({
+            eq: () => {
+              const q = { abortSignal: () => q, maybeSingle: async () => ({ data: { id: "prov-kimi" }, error: null }) };
+              return q;
+            },
+          }),
+        };
+      }
+      if (table === "ai_models") {
+        const q = {
+          select: () => q,
+          eq: () => q,
+          abortSignal: () => q,
+          then: (resolve: (v: { data: null; error: { message: string } }) => void) =>
+            resolve({ data: null, error: { message: "catalog timeout" } }),
+        };
+        return q;
+      }
+      if (table === "system_settings") {
+        return {
+          select: () => ({
+            eq: () => {
+              const q = { abortSignal: () => q, maybeSingle: async () => ({ data: null, error: null }) };
+              return q;
+            },
+          }),
+        };
+      }
+      if (table === "provider_api_keys") {
+        return {
+          select: () => ({
+            eq: () => {
+              const q = { abortSignal: () => q, maybeSingle: async () => ({ data: { api_key: "fallback-secret" }, error: null }) };
+              return q;
+            },
+          }),
+        };
+      }
+      throw new Error(`unexpected table ${table}`);
+    },
+  };
+  try {
+    globalThis.fetch = async () => Response.json({ choices: [{ message: { content: "ok" } }] });
+    const result = await callAiChain(
+      catalogErrorAdmin as unknown as AiRoutingAdmin,
+      { max_tokens: 10 },
+      [
+        { provider: "moonshot", model: "kimi-k2-live", credentialSource: "platform", authMethod: "oauth" },
+        { ...platformTier, provider: "openai", model: "gpt-4.1-mini" },
+      ],
+    );
+    assertEquals(result.tiers[0].error, "oauth_configuration_read_failed");
+    assertEquals(result.tierUsed, "fallback");
+    assertEquals(result.providerUsed, "openai");
+  } finally {
+    globalThis.fetch = original;
+  }
+});

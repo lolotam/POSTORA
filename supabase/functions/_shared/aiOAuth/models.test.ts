@@ -137,6 +137,7 @@ function fakeCatalogAdmin(initial: {
   providerId?: string;
   models?: Array<{ model_id: string; name?: string; context_limit?: number | null; is_active?: boolean; auth_method?: string }>;
   syncedAt?: string | null;
+  upsertError?: { message: string; code?: string } | null;
 } = {}) {
   const providerId = initial.providerId ?? "prov-1";
   const syncedModels = [...(initial.models ?? [])];
@@ -165,6 +166,9 @@ function fakeCatalogAdmin(initial: {
         return {
           select: () => queryChain(() => ({ data: [...syncedModels], error: null })),
           upsert: (rows: Array<{ model_id: string; name?: string; is_active?: boolean }>) => {
+            if (initial.upsertError) {
+              return Promise.resolve({ error: initial.upsertError });
+            }
             syncWrites++;
             for (const row of rows) {
               const idx = syncedModels.findIndex((m) => m.model_id === row.model_id);
@@ -260,4 +264,51 @@ Deno.test("listOAuthModelsWithStatus seeds fallback when nothing was ever synced
   );
   assertEquals(snap.models, ZAI_FALLBACK_MODELS.map((m) => m.id));
   assertEquals(getSyncWrites(), 1, "initial empty catalogue should be seeded with fallback once");
+});
+
+Deno.test("listOAuthModelsWithStatus preserves previous snapshot and reports error when catalogue persistence fails", async () => {
+  const previousSyncedAt = "2026-11-01T00:00:00.000Z";
+  const { admin } = fakeCatalogAdmin({
+    models: [{ model_id: "persisted-kimi-model" }],
+    syncedAt: previousSyncedAt,
+    upsertError: { message: "db write failed" },
+  });
+
+  const snap = await listOAuthModelsWithStatus(
+    {
+      admin: admin as never,
+      getAccessToken: async () => "kimi-tok",
+      fetchImpl: async () => Response.json({ data: [{ id: "unpersisted-new-model", type: "chat" }] }),
+      nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+    },
+    "kimi-coding",
+    true,
+    true,
+  );
+
+  assertEquals(snap.models, ["persisted-kimi-model"]);
+  assertEquals(snap.syncedAt, previousSyncedAt);
+  assert(snap.error !== null && snap.error.length > 0, "catalogue persistence failure must surface as models_error");
+
+  const emptyAdmin = fakeCatalogAdmin({
+    models: [],
+    syncedAt: null,
+    upsertError: { message: "duplicate key value violates unique constraint \"ai_models_provider_id_model_id_key\"", code: "23505" },
+  }).admin;
+
+  const emptySnap = await listOAuthModelsWithStatus(
+    {
+      admin: emptyAdmin as never,
+      getAccessToken: async () => "kimi-tok",
+      fetchImpl: async () => Response.json({ data: [{ id: "unpersisted-new-model", type: "chat" }] }),
+      nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+    },
+    "kimi-coding",
+    true,
+    true,
+  );
+
+  assertEquals(emptySnap.models, []);
+  assertEquals(emptySnap.syncedAt, null);
+  assert(emptySnap.error !== null && emptySnap.error.includes("contract migration"));
 });
