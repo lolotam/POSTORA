@@ -8,7 +8,10 @@ import {
   callChatCompletion,
   callAiWithFallback,
   fetchWithTimeout,
+  logAiCall,
+  platformChatTiers,
   resolvePlatformApiKey,
+  resolveTextModelConfig,
 } from "./ai-fallback.ts";
 import type { AiRoutingAdmin } from "./ai-user-routing.ts";
 import { clearProviderEndpointCache } from "./providerEndpoint.ts";
@@ -732,6 +735,177 @@ Deno.test("callChatCompletion refuses Claude and a missing key without calling o
     assertEquals(claude.status, 400);
     const noKey = await callChatCompletion(platformAdmin(null).admin as unknown as AiRoutingAdmin, { provider: "openai", model: "gpt-5.4-nano" }, {}, 1000);
     assertEquals(noKey.status, 401);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+Deno.test("failed OAuth tier keeps attempt.status as 0 and records upstreamStatus separately", async () => {
+  const result = await callAiChain(platformAdmin().admin, { max_tokens: 10 }, [claudeOauthTier], {
+    enabled: async () => true,
+    providerActive: async () => true,
+    credentials: oauthCredentialDeps({ access: "a", refresh: "r", expires: 1_000_000 }),
+    pi: {
+      getModel: (provider, modelId) => ({ provider, id: modelId }),
+      complete: async () => ({
+        content: [{ type: "text", text: "" }],
+        stopReason: "stop",
+        usage: { input: 1, output: 0, totalTokens: 1 },
+      }),
+    },
+  });
+
+  assertEquals(result.tiers[0].status, 0);
+  assertEquals(result.tiers[0].upstreamStatus, 200);
+  assertEquals(result.tiers[0].error, "oauth_response_invalid: upstream returned empty text output (stopReason=stop)");
+
+  const loggedRows: Array<Record<string, unknown>> = [];
+  const logClient = {
+    from: () => ({
+      insert: (row: Record<string, unknown>) => {
+        loggedRows.push(row);
+        return Promise.resolve({ error: null });
+      },
+    }),
+  };
+  await logAiCall(logClient as never, "chat", "test", "u1", false, result);
+  const tierMeta = (loggedRows[0].metadata as { tiers: { primary: { status: number; upstream_status: number } } }).tiers.primary;
+  assertEquals(tierMeta.status, 0);
+  assertEquals(tierMeta.upstream_status, 200);
+});
+
+Deno.test("callAiChain skips OAuth tier with catalogue read error instead of oauth_model_unsupported", async () => {
+  const original = globalThis.fetch;
+  const catalogErrorAdmin = {
+    from(table: string) {
+      if (table === "ai_providers") {
+        return {
+          select: () => ({
+            eq: () => {
+              const q = { abortSignal: () => q, maybeSingle: async () => ({ data: { id: "prov-kimi" }, error: null }) };
+              return q;
+            },
+          }),
+        };
+      }
+      if (table === "ai_models") {
+        const q = {
+          select: () => q,
+          eq: () => q,
+          abortSignal: () => q,
+          then: (resolve: (v: { data: null; error: { message: string } }) => void) =>
+            resolve({ data: null, error: { message: "catalog timeout" } }),
+        };
+        return q;
+      }
+      if (table === "system_settings") {
+        return {
+          select: () => ({
+            eq: () => {
+              const q = { abortSignal: () => q, maybeSingle: async () => ({ data: null, error: null }) };
+              return q;
+            },
+          }),
+        };
+      }
+      if (table === "provider_api_keys") {
+        return {
+          select: () => ({
+            eq: () => {
+              const q = { abortSignal: () => q, maybeSingle: async () => ({ data: { api_key: "fallback-secret" }, error: null }) };
+              return q;
+            },
+          }),
+        };
+      }
+      throw new Error(`unexpected table ${table}`);
+    },
+  };
+  try {
+    globalThis.fetch = async () => Response.json({ choices: [{ message: { content: "ok" } }] });
+    const result = await callAiChain(
+      catalogErrorAdmin as unknown as AiRoutingAdmin,
+      { max_tokens: 10 },
+      [
+        { provider: "moonshot", model: "kimi-k2-live", credentialSource: "platform", authMethod: "oauth" },
+        { ...platformTier, provider: "openai", model: "gpt-4.1-mini" },
+      ],
+    );
+    assertEquals(result.tiers[0].error, "oauth_configuration_read_failed");
+    assertEquals(result.tierUsed, "fallback");
+    assertEquals(result.providerUsed, "openai");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+Deno.test("third-tier OAuth catalog read failure degrades tier 3 to floor and lets user override and primary tiers run", async () => {
+  const original = globalThis.fetch;
+  const settingsRows = [
+    { key: "default_ai_model_chat", value: { provider_code: "openai", model_id: "gpt-4.1-mini" } },
+    { key: "default_ai_model_chat_fallback", value: { provider_code: "claude", model_id: "claude-sonnet-4-5" } },
+    { key: "default_ai_model_chat_fallback_2", value: { provider_code: "zai", model_id: "glm-live-only", auth_method: "oauth" } },
+  ];
+  const admin = {
+    from(table: string) {
+      if (table === "system_settings") {
+        const q = {
+          select: () => q,
+          in: () => q,
+          abortSignal: () => q,
+          then: (resolve: (v: { data: unknown[]; error: null }) => void) => resolve({ data: settingsRows, error: null }),
+        };
+        return q;
+      }
+      if (table === "ai_models") {
+        const q = {
+          select: () => q,
+          eq: () => q,
+          abortSignal: () => q,
+          maybeSingle: () => Promise.resolve({ data: null, error: { message: "catalog read failed" } }),
+        };
+        return q;
+      }
+      if (table === "user_ai_model_overrides") {
+        const q = {
+          select: () => q,
+          eq: () => q,
+          abortSignal: () => q,
+          maybeSingle: () => Promise.resolve({
+            data: { provider: "openai", model: "gpt-4.1", auth_method: "api_key", expires_at: null },
+            error: null,
+          }),
+        };
+        return q;
+      }
+      if (table === "provider_api_keys") {
+        const q = {
+          select: () => q,
+          eq: () => q,
+          abortSignal: () => q,
+          maybeSingle: () => Promise.resolve({ data: { api_key: "sk-working" }, error: null }),
+        };
+        return q;
+      }
+      throw new Error(`unexpected table ${table}`);
+    },
+  };
+
+  try {
+    globalThis.fetch = async () => Response.json({ choices: [{ message: { content: "ok" } }] });
+    const config = await resolveTextModelConfig(admin as never, "user-1", "chat");
+    assertEquals(config.primaryProvider, "openai");
+    assertEquals(config.primaryModel, "gpt-4.1");
+    assertEquals(config.source, "user_override");
+
+    const chainResult = await callAiChain(
+      admin as unknown as AiRoutingAdmin,
+      { messages: [{ role: "user", content: "hi" }] },
+      platformChatTiers(config),
+    );
+    assertEquals(chainResult.response.status, 200);
+    assertEquals(chainResult.tierUsed, "primary");
+    assertEquals(chainResult.modelUsed, "gpt-4.1");
   } finally {
     globalThis.fetch = original;
   }

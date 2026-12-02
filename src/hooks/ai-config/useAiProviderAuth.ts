@@ -31,6 +31,35 @@ export function useStartAiOAuth() {
   });
 }
 
+export function useStartDeviceAiOAuth() {
+  return useMutation({
+    mutationFn: (provider: OAuthProviderId) => aiProviderAuthGateway.startDevice(provider),
+  });
+}
+
+export function useCancelDeviceAiOAuth() {
+  return useMutation({
+    mutationFn: ({ provider, attemptId }: { provider: OAuthProviderId; attemptId?: string }) =>
+      aiProviderAuthGateway.cancelDevice(provider, attemptId),
+  });
+}
+
+export function usePollAiOAuth() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ provider, attemptId }: { provider: OAuthProviderId; attemptId: string }) =>
+      aiProviderAuthGateway.poll(provider, attemptId),
+    onSuccess: (result) => {
+      if (result.status === "connected") {
+        queryClient.invalidateQueries({ queryKey: CHAT_LIST_POLICY_QUERY_KEY });
+        queryClient.invalidateQueries({ queryKey: AI_PROVIDER_AUTH_QUERY_KEY });
+        queryClient.invalidateQueries({ queryKey: ["ai-config"] });
+        queryClient.invalidateQueries({ queryKey: AI_PROVIDER_HEALTH_QUERY_KEY });
+      }
+    },
+  });
+}
+
 export function useFinishAiOAuth() {
   const queryClient = useQueryClient();
   return useMutation({

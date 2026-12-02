@@ -1,39 +1,97 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { getOAuthProvider, refreshAnthropicToken, refreshOpenAICodexToken } from "npm:@mariozechner/pi-ai@0.73.1/oauth";
 import { AiOAuthError, AiOAuthStorageError, type AiOAuthErrorCode } from "./errors.ts";
-import type { OAuthProviderId } from "./clients.ts";
+import { redactProviderError } from "../ai-routing-errors.ts";
+import type { OAuthProviderId, ZaiProjectLocation } from "./clients.ts";
+import {
+  mintZaiProjectToken,
+  refreshKimiCredentials,
+  refreshMiniMaxCredentials,
+} from "./deviceClients.ts";
 
 export interface CredentialDeps {
   admin: SupabaseClient;
-  /** pi-ai refresh for the provider; returns the ROTATED credentials. */
+  /** Provider refresh; returns the ROTATED credentials. */
   refresh: (
     provider: OAuthProviderId,
     refreshToken: string,
+    current?: Record<string, unknown>,
   ) => Promise<{ access: string; refresh: string; expires: number; [k: string]: unknown }>;
-  /** pi-ai getApiKey: derives the request credential from stored OAuth credentials. */
+  /** Derives the request credential from stored OAuth credentials. */
   getApiKey: (provider: OAuthProviderId, creds: Record<string, unknown>) => string;
   now: () => number;
   sleep: (ms: number) => Promise<void>;
 }
 
-export function defaultCredentialDeps(admin: SupabaseClient): CredentialDeps {
+const BEARER_OAUTH_PROVIDERS = new Set<OAuthProviderId>([
+  "openrouter",
+  "kimi-coding",
+  "minimax-code",
+  "zai-coding",
+]);
+
+export function defaultCredentialDeps(
+  admin: SupabaseClient,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): CredentialDeps {
   return {
     admin,
-    async refresh(provider, refreshToken) {
+    async refresh(provider, refreshToken, current) {
       // OpenRouter's credential is a permanent API key: there is nothing to
       // rotate, and the key's expiry keeps it out of this path entirely.
       if (provider === "openrouter") {
         throw new AiOAuthError("oauth_unsupported_provider", provider);
       }
-      const refreshed = provider === "anthropic"
-        ? await refreshAnthropicToken(refreshToken)
-        : await refreshOpenAICodexToken(refreshToken);
-      return refreshed as { access: string; refresh: string; expires: number; [k: string]: unknown };
+      if (provider === "anthropic") {
+        return (await refreshAnthropicToken(refreshToken)) as {
+          access: string;
+          refresh: string;
+          expires: number;
+          [k: string]: unknown;
+        };
+      }
+      if (provider === "openai-codex") {
+        return (await refreshOpenAICodexToken(refreshToken)) as {
+          access: string;
+          refresh: string;
+          expires: number;
+          [k: string]: unknown;
+        };
+      }
+      if (provider === "kimi-coding") {
+        return (await refreshKimiCredentials(fetchImpl, refreshToken, Date.now())).credentials as unknown as {
+          access: string;
+          refresh: string;
+          expires: number;
+          [k: string]: unknown;
+        };
+      }
+      if (provider === "minimax-code") {
+        return (await refreshMiniMaxCredentials(fetchImpl, refreshToken, Date.now())).credentials as unknown as {
+          access: string;
+          refresh: string;
+          expires: number;
+          [k: string]: unknown;
+        };
+      }
+      if (provider === "zai-coding") {
+        const location = current?.location as ZaiProjectLocation | undefined;
+        const accountId = typeof current?.accountId === "string" ? current.accountId : undefined;
+        return (await mintZaiProjectToken(fetchImpl, refreshToken, Date.now(), {
+          location,
+          accountId,
+          errorCode: "refresh_failed",
+        })).credentials as unknown as {
+          access: string;
+          refresh: string;
+          expires: number;
+          [k: string]: unknown;
+        };
+      }
+      throw new AiOAuthError("oauth_unsupported_provider", provider);
     },
     getApiKey(provider, creds) {
-      // pi-ai has no OAuth provider for OpenRouter: the stored key IS the
-      // credential the request is sent with.
-      if (provider === "openrouter") {
+      if (BEARER_OAUTH_PROVIDERS.has(provider)) {
         const access = creds.access;
         if (typeof access !== "string" || access.length === 0) {
           throw new AiOAuthError("not_connected", provider);
@@ -141,6 +199,29 @@ interface Lease {
   token: string;
 }
 
+function collectCredentialSecrets(
+  current: StoredCredentials,
+  rotated?: Record<string, unknown>,
+): string[] {
+  const secrets: string[] = [];
+  const push = (value: unknown) => {
+    if (typeof value === "string" && value.length > 0) secrets.push(value);
+  };
+  const fromRecord = (record: Record<string, unknown> | undefined) => {
+    if (!record) return;
+    push(record.access);
+    push(record.refresh);
+    push(record.accountId);
+    const location = record.location;
+    if (location && typeof location === "object") {
+      push((location as Record<string, unknown>).apiKeyId);
+    }
+  };
+  fromRecord(current);
+  fromRecord(rotated);
+  return secrets;
+}
+
 /** Records the failure on the row only while this caller still holds the lease. */
 async function throwAfterFail(
   deps: CredentialDeps,
@@ -148,11 +229,13 @@ async function throwAfterFail(
   code: AiOAuthErrorCode,
   message: string,
   reauth: boolean,
+  knownSecrets: string | readonly string[] = "",
 ): Promise<never> {
+  const safeMessage = redactProviderError(message, knownSecrets, 500);
   const { data: recorded } = await credentialRpc(deps, "fail_ai_oauth_refresh", {
     p_oauth_provider: lease.provider,
     p_lease_token: lease.token,
-    p_error: message,
+    p_error: safeMessage,
     p_reauth: reauth,
   });
   // The row still says connected and holds the lease, so the requested
@@ -160,7 +243,7 @@ async function throwAfterFail(
   // false: a disconnect or reconnect replaced this lease, so the row never
   // took the requested status and must not be reported as if it had.
   if (recorded !== true) throw new AiOAuthError("lease_lost", "the connection changed while refreshing");
-  throw new AiOAuthError(code, message);
+  throw new AiOAuthError(code, safeMessage);
 }
 
 /**
@@ -177,8 +260,9 @@ async function refreshUnderLease(
     // Nothing to rotate: only a fresh browser login can fix this row.
     await throwAfterFail(deps, lease, "reauth_required", "stored credential carries no refresh token", true);
   }
+  let rotated: { access: string; refresh: string; expires: number; [k: string]: unknown } | undefined;
   try {
-    const rotated = await deps.refresh(lease.provider, current.refresh);
+    rotated = await deps.refresh(lease.provider, current.refresh, current);
     const { data: saved } = await credentialRpc(deps, "complete_ai_oauth_refresh", {
       p_oauth_provider: lease.provider,
       p_lease_token: lease.token,
@@ -191,7 +275,16 @@ async function refreshUnderLease(
     // Never clear the lease after an ambiguous save: the rotated token may have
     // committed. Keep the fence until expiry instead of rotating again.
     if (cause instanceof AiOAuthStorageError || cause instanceof AiOAuthError && cause.code === "lease_lost") throw cause;
-    if (cause instanceof AiOAuthError) await throwAfterFail(deps, lease, cause.code, cause.message, false);
+    if (cause instanceof AiOAuthError) {
+      await throwAfterFail(
+        deps,
+        lease,
+        cause.code,
+        cause.message,
+        cause.code === "reauth_required",
+        collectCredentialSecrets(current, rotated),
+      );
+    }
     // pi-ai's message can quote the token endpoint's response body, so only
     // a fixed sentence is stored and returned.
     const message = cause instanceof Error ? cause.message : "";

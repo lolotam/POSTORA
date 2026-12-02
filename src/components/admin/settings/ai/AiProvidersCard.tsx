@@ -35,7 +35,7 @@ function isOAuthProvider(provider: AIProvider | null) {
 // stays exactly as it was for them; the subscription is a second way in, not a
 // replacement. OpenRouter signs in through its own OAuth flow, pi-ai has only
 // the API-key provider for it.
-const SUBSCRIPTION_PROVIDER_CODES = ['claude', 'openai', 'openrouter'] as const;
+const SUBSCRIPTION_PROVIDER_CODES = ['claude', 'openai', 'openrouter', 'moonshot', 'minimax', 'zai'] as const;
 type SubscriptionProviderCode = (typeof SUBSCRIPTION_PROVIDER_CODES)[number];
 
 function subscriptionProviderCode(provider: AIProvider | null): SubscriptionProviderCode | null {

@@ -4,8 +4,29 @@
 // no OAuth provider for it — only the plain API-key provider.
 
 import { AiOAuthError } from "./errors.ts";
+import {
+  CODEX_CLIENT_ID,
+  parseCodexTokenCredentials,
+  type DeviceAuthProviderId,
+} from "./deviceClients.ts";
 
-export type OAuthProviderId = 'anthropic' | 'openai-codex' | 'openrouter';
+export type OAuthProviderId =
+  | 'anthropic'
+  | 'openai-codex'
+  | 'openrouter'
+  | 'kimi-coding'
+  | 'minimax-code'
+  | 'zai-coding';
+
+export type OAuthProviderCode =
+  | 'claude'
+  | 'openai'
+  | 'openrouter'
+  | 'moonshot'
+  | 'minimax'
+  | 'zai';
+
+export type PkceOAuthProviderId = 'anthropic' | 'openai-codex' | 'openrouter';
 
 /** Only transports covered by the pinned function-tool wire fixtures. */
 export function supportsOAuthToolTransport(provider: OAuthProviderId): boolean {
@@ -14,38 +35,56 @@ export function supportsOAuthToolTransport(provider: OAuthProviderId): boolean {
 
 /**
  * How the admin hands the authorization result back to us.
- * - `pkce_paste`: the provider lands on a page that cannot load, so the admin
- *   copies the address and pastes it into the settings card.
+ * - `pkce_paste`: the provider lands on a callback/copy page, so the admin
+ *   pastes the code or URL into the settings card.
  * - `pkce_callback`: the provider lands on our own route, which finishes the
  *   login by itself.
+ * - `device_code`: the server starts a device/browser-approval session and
+ *   polls until the user confirms sign-in.
  */
-export type OAuthFlow = 'pkce_paste' | 'pkce_callback';
+export type OAuthFlow = 'pkce_paste' | 'pkce_callback' | 'device_code';
 
-export const OAUTH_PROVIDER_CODE: Record<OAuthProviderId, 'claude' | 'openai' | 'openrouter'> = {
+export const OAUTH_PROVIDER_CODE: Record<OAuthProviderId, OAuthProviderCode> = {
   anthropic: 'claude',
   'openai-codex': 'openai',
   openrouter: 'openrouter',
+  'kimi-coding': 'moonshot',
+  'minimax-code': 'minimax',
+  'zai-coding': 'zai',
+};
+
+export const ALL_OAUTH_PROVIDERS = Object.keys(OAUTH_PROVIDER_CODE) as readonly OAuthProviderId[];
+
+const CODE_TO_OAUTH_PROVIDER: Record<OAuthProviderCode, OAuthProviderId> = {
+  claude: 'anthropic',
+  openai: 'openai-codex',
+  openrouter: 'openrouter',
+  moonshot: 'kimi-coding',
+  minimax: 'minimax-code',
+  zai: 'zai-coding',
 };
 
 export function oauthProviderForCode(providerCode: string): OAuthProviderId | null {
-  if (providerCode === 'claude') return 'anthropic';
-  if (providerCode === 'openai') return 'openai-codex';
-  if (providerCode === 'openrouter') return 'openrouter';
-  return null;
+  return Object.hasOwn(CODE_TO_OAUTH_PROVIDER, providerCode)
+    ? CODE_TO_OAUTH_PROVIDER[providerCode as OAuthProviderCode]
+    : null;
 }
 
-/** base64url-decode a JWT payload segment. Returns null on any malformed input. */
-function decodeJwtPayload(access: string): Record<string, unknown> | null {
-  const segments = access.split('.');
-  if (segments.length < 2) return null;
-  try {
-    const normalized = segments[1].replace(/-/g, '+').replace(/_/g, '/');
-    const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
-    const json = atob(padded);
-    return JSON.parse(json) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
+export const OAUTH_PROVIDER_FLOW: Record<OAuthProviderId, { flow: OAuthFlow; supportsPasteFallback: boolean }> = {
+  anthropic: { flow: 'pkce_paste', supportsPasteFallback: false },
+  'openai-codex': { flow: 'device_code', supportsPasteFallback: true },
+  openrouter: { flow: 'pkce_callback', supportsPasteFallback: false },
+  'kimi-coding': { flow: 'device_code', supportsPasteFallback: false },
+  'minimax-code': { flow: 'device_code', supportsPasteFallback: false },
+  'zai-coding': { flow: 'device_code', supportsPasteFallback: false },
+};
+
+export function isDeviceAuthProvider(provider: OAuthProviderId): provider is DeviceAuthProviderId {
+  return OAUTH_PROVIDER_FLOW[provider].flow === 'device_code';
+}
+
+export function isPkceOAuthProvider(provider: OAuthProviderId): provider is PkceOAuthProviderId {
+  return provider === 'anthropic' || provider === 'openai-codex' || provider === 'openrouter';
 }
 
 function hexRandom(): string {
@@ -62,16 +101,24 @@ const EXPIRY_SAFETY_MS = 5 * 60 * 1000;
  * OpenRouter's key never expires, so it carries the largest value a timestamp
  * can hold and is therefore never refreshed.
  */
+export interface ZaiProjectLocation {
+  organizationId: string;
+  projectId: string;
+  apiKeyId: string;
+}
+
 export interface OAuthCredentials {
   access: string;
   refresh: string;
   expires: number;
   /** The provider's own account id, when it carries one. */
   accountId?: string;
+  /** Z.ai organization/project/key location for project-token refreshes. */
+  location?: ZaiProjectLocation;
 }
 
 export interface OAuthClient {
-  id: OAuthProviderId;
+  id: PkceOAuthProviderId;
   flow: OAuthFlow;
   authorizeUrl(challenge: string, state: string): string;
   /** The address the provider redirects to. Resolved per call, not at import. */
@@ -141,7 +188,7 @@ const ANTHROPIC_CLIENT_ID = atob('OWQxYzI1MGEtZTYxYi00NGQ5LTg4ZWQtNTk0NGQxOTYyZj
 const anthropicClient: OAuthClient = {
   id: 'anthropic',
   flow: 'pkce_paste',
-  redirectUri: () => 'http://localhost:53692/callback',
+  redirectUri: () => 'https://platform.claude.com/oauth/code/callback',
   createState: (verifier) => verifier,
   authorizeUrl(challenge, state) {
     const params = new URLSearchParams({
@@ -178,28 +225,9 @@ const anthropicClient: OAuthClient = {
   credentialsFromToken: (body, now) => tokenCredentials(body, now, NO_ACCOUNT, false),
 };
 
-const CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
-
-/** The ChatGPT account the Codex token belongs to. */
-function codexAccountId(access: string): string | null {
-  const payload = decodeJwtPayload(access);
-  const auth = payload?.['https://api.openai.com/auth'] as { chatgpt_account_id?: string } | undefined;
-  return typeof auth?.chatgpt_account_id === 'string' ? auth.chatgpt_account_id : null;
-}
-
-/** What the admin sees next to a connected Codex subscription. */
-function codexAccountLabel(access: string): string | null {
-  const payload = decodeJwtPayload(access);
-  if (typeof payload?.email === 'string' && payload.email.length > 0) return payload.email;
-  const accountId = codexAccountId(access);
-  return accountId ? `acc_${accountId.slice(0, 6)}` : null;
-}
-
-const CODEX_ACCOUNT: TokenAccount = { id: codexAccountId, label: codexAccountLabel };
-
 const openaiCodexClient: OAuthClient = {
   id: 'openai-codex',
-  flow: 'pkce_paste',
+  flow: 'device_code',
   redirectUri: () => 'http://localhost:1455/auth/callback',
   createState: () => hexRandom(),
   authorizeUrl(challenge, state) {
@@ -213,7 +241,7 @@ const openaiCodexClient: OAuthClient = {
       state,
       id_token_add_organizations: 'true',
       codex_cli_simplified_flow: 'true',
-      originator: 'pi',
+      originator: 'codex_cli_rs',
     });
     return `https://auth.openai.com/oauth/authorize?${params.toString()}`;
   },
@@ -235,7 +263,7 @@ const openaiCodexClient: OAuthClient = {
     };
   },
   // Codex only answers for a ChatGPT account, so the account id must be there.
-  credentialsFromToken: (body, now) => tokenCredentials(body, now, CODEX_ACCOUNT, true),
+  credentialsFromToken: (body, now) => parseCodexTokenCredentials(body, now),
 };
 
 /**
@@ -315,7 +343,7 @@ const openrouterClient: OAuthClient = {
   },
 };
 
-export const OAUTH_CLIENTS: Record<OAuthProviderId, OAuthClient> = {
+export const OAUTH_CLIENTS: Record<PkceOAuthProviderId, OAuthClient> = {
   anthropic: anthropicClient,
   'openai-codex': openaiCodexClient,
   openrouter: openrouterClient,

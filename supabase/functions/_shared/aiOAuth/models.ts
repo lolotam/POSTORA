@@ -1,0 +1,639 @@
+import { getModel, getModels } from "npm:@mariozechner/pi-ai@0.73.1";
+import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { redactProviderError } from "../ai-routing-errors.ts";
+import { mapIdOnlyChatCatalog, mapOpenRouterCatalog, type CatalogModel, type MappedCatalog } from "../modelCatalogSync.ts";
+import { runCatalogSync, syncFailureMessage, type SyncReport } from "../modelCatalogSyncRun.ts";
+import { OAUTH_PROVIDER_CODE, type OAuthProviderId } from "./clients.ts";
+import { decodeJwtPayload } from "./deviceClients.ts";
+
+export interface ListedOAuthModel {
+  id: string;
+  name: string;
+  description: string | null;
+  contextWindow: number | null;
+  hidden?: boolean;
+}
+
+export interface LiveModelListResult {
+  models: ListedOAuthModel[];
+  source: "live" | "fallback";
+  syncedAt: string;
+  error: string | null;
+}
+
+export const CODEX_CLIENT_VERSION = "0.161.0";
+export const OAUTH_MODEL_CACHE_TTL_MS = 15 * 60 * 1000;
+const MODEL_LIST_TIMEOUT_MS = 10_000;
+
+export const MINIMAX_FALLBACK_MODELS: readonly ListedOAuthModel[] = [
+  { id: "MiniMax-M3.1-Flash", name: "MiniMax-M3.1-Flash", description: null, contextWindow: 204800 },
+  { id: "MiniMax-M2.7", name: "MiniMax-M2.7", description: null, contextWindow: 204800 },
+  { id: "MiniMax-M2.7-highspeed", name: "MiniMax-M2.7-highspeed", description: null, contextWindow: 204800 },
+  { id: "MiniMax-M2", name: "MiniMax-M2", description: null, contextWindow: 204800 },
+  { id: "MiniMax-M1", name: "MiniMax-M1", description: null, contextWindow: 1000000 },
+];
+
+export const ZAI_FALLBACK_MODELS: readonly ListedOAuthModel[] = [
+  { id: "glm-4.7", name: "glm-4.7", description: null, contextWindow: 128000 },
+  { id: "glm-4.6", name: "glm-4.6", description: null, contextWindow: 128000 },
+  { id: "glm-4.5", name: "glm-4.5", description: null, contextWindow: 128000 },
+  { id: "glm-4.5-air", name: "glm-4.5-air", description: null, contextWindow: 128000 },
+];
+
+const NON_CHAT_TYPES = new Set([
+  "embedding",
+  "image",
+  "video",
+  "reranking",
+  "speech",
+  "transcription",
+  "realtime",
+]);
+const NON_CHAT_ID = /embed|rerank/i;
+
+function codexAccountIdFromToken(accessToken: string): string | null {
+  const payload = decodeJwtPayload(accessToken);
+  const auth = payload?.["https://api.openai.com/auth"] as { chatgpt_account_id?: string } | undefined;
+  return typeof auth?.chatgpt_account_id === "string" ? auth.chatgpt_account_id : null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseCodexModelsPayload(body: unknown): ListedOAuthModel[] {
+  const record = (body ?? {}) as { models?: unknown; data?: unknown };
+  const rawList = Array.isArray(record.models)
+    ? record.models
+    : Array.isArray(record.data)
+      ? record.data
+      : [];
+  const items = rawList.filter(isRecord);
+  const isHidden = (m: Record<string, unknown>) => m.visibility === "hide" || m.visibility === "none";
+  return items
+    .map((m) => {
+      const id = typeof m.slug === "string"
+        ? m.slug.trim()
+        : typeof m.id === "string"
+          ? m.id.trim()
+          : "";
+      const hidden = isHidden(m);
+      return {
+        id,
+        name: typeof m.display_name === "string" && m.display_name.trim()
+          ? m.display_name.trim()
+          : typeof m.name === "string" && m.name.trim()
+            ? m.name.trim()
+            : id,
+        description: typeof m.description === "string" && m.description.trim() ? m.description.trim() : null,
+        contextWindow: typeof m.context_window === "number" && m.context_window > 0 ? m.context_window : null,
+        hidden,
+        priority: typeof m.priority === "number" ? m.priority : 99,
+      };
+    })
+    .filter((m) => !m.hidden && m.id.length > 0)
+    .sort((a, b) => a.priority - b.priority)
+    .map(({ priority: _p, hidden: _h, ...rest }) => rest);
+}
+
+function parseAnthropicModelsPayload(body: unknown): ListedOAuthModel[] {
+  const record = (body ?? {}) as { data?: unknown };
+  const rawList = Array.isArray(record.data) ? record.data.filter(isRecord) : [];
+  return rawList
+    .map((m) => {
+      const id = typeof m.id === "string" ? m.id.trim() : "";
+      return {
+        id,
+        name: typeof m.display_name === "string" && m.display_name.trim() ? m.display_name.trim() : id,
+        description: null,
+        contextWindow: null,
+      };
+    })
+    .filter((m) => m.id.length > 0);
+}
+
+function parseCompatibleModelsPayload(body: unknown): ListedOAuthModel[] {
+  const record = (body ?? {}) as { data?: unknown; models?: unknown };
+  const rawList = Array.isArray(record.data)
+    ? record.data
+    : Array.isArray(record.models)
+      ? record.models
+      : [];
+  return rawList
+    .filter(isRecord)
+    .map((m): Record<string, unknown> & { id: string } => {
+      const rawId = typeof m.id === "string" ? m.id : typeof m.name === "string" ? m.name : "";
+      return {
+        ...m,
+        id: rawId.trim().replace(/^models\//, ""),
+      };
+    })
+    .filter((m) => {
+      if (!m.id) return false;
+      const type = typeof m.type === "string" ? m.type : "";
+      if (type && NON_CHAT_TYPES.has(type)) return false;
+      if (NON_CHAT_ID.test(m.id)) return false;
+      if (type === "evaluation" || /^jev-/.test(m.id)) return false;
+      if (Array.isArray(m.supported_parameters) && !m.supported_parameters.includes("tools")) return false;
+      return true;
+    })
+    .map((m) => ({
+      id: m.id,
+      name: typeof m.display_name === "string" && m.display_name.trim() ? m.display_name.trim() : m.id,
+      description: typeof m.description === "string" && m.description.trim() ? m.description.trim() : null,
+      contextWindow: typeof m.context_window === "number" && m.context_window > 0 ? m.context_window : null,
+    }));
+}
+
+function parseOpenRouterModelsPayload(body: unknown): ListedOAuthModel[] {
+  const record = (body ?? {}) as { data?: unknown };
+  const rawList = Array.isArray(record.data) ? record.data : [];
+  const mapped = mapOpenRouterCatalog(rawList);
+  return mapped.models
+    .filter((m) => m.capabilities.includes("chat"))
+    .map((m) => ({
+      id: m.model_id,
+      name: m.name,
+      description: m.description,
+      contextWindow: m.context_limit,
+    }));
+}
+
+export function fallbackOAuthModels(provider: OAuthProviderId): ListedOAuthModel[] {
+  if (provider === "minimax-code") return [...MINIMAX_FALLBACK_MODELS];
+  if (provider === "zai-coding") return [...ZAI_FALLBACK_MODELS];
+  if (provider === "kimi-coding") return [];
+  try {
+    return getModels(provider as never).map((m) => ({
+      id: m.id,
+      name: m.name ?? m.id,
+      description: null,
+      contextWindow: typeof m.contextWindow === "number" && m.contextWindow > 0 ? m.contextWindow : null,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+async function fetchJsonModels(
+  fetchImpl: typeof fetch,
+  url: string,
+  headers: Record<string, string>,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const combined = signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(MODEL_LIST_TIMEOUT_MS)])
+    : AbortSignal.timeout(MODEL_LIST_TIMEOUT_MS);
+  const res = await fetchImpl(url, {
+    method: "GET",
+    headers,
+    redirect: "error",
+    signal: combined,
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(
+      redactProviderError(`HTTP ${res.status}${body ? `: ${body}` : ""}`, accessToken, 200),
+    );
+  }
+  return (await res.json()) as unknown;
+}
+
+/**
+ * Fetches the live model catalog from the provider using the subscription's
+ * OAuth token. MiniMax and Z.ai fall back cleanly to curated lists if their
+ * `/models` endpoint is unavailable or returns empty.
+ */
+export async function listLiveOAuthModels(
+  provider: OAuthProviderId,
+  accessToken: string,
+  fetchImpl: typeof fetch = globalThis.fetch,
+  options: { accountId?: string; signal?: AbortSignal } = {},
+): Promise<{ models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null }> {
+
+  try {
+    if (provider === "openai-codex") {
+      const accountId = options.accountId ?? codexAccountIdFromToken(accessToken);
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${accessToken}`,
+        originator: "codex_cli_rs",
+        ...(accountId ? { "ChatGPT-Account-ID": accountId } : {}),
+      };
+      const body = await fetchJsonModels(
+        fetchImpl,
+        `https://chatgpt.com/backend-api/codex/models?client_version=${CODEX_CLIENT_VERSION}`,
+        headers,
+        accessToken,
+        options.signal,
+      );
+      return { models: parseCodexModelsPayload(body), source: "live", error: null };
+    }
+
+    if (provider === "anthropic") {
+      const body = await fetchJsonModels(
+        fetchImpl,
+        "https://api.anthropic.com/v1/models?limit=1000",
+        {
+          Authorization: `Bearer ${accessToken}`,
+          "anthropic-version": "2023-06-01",
+          "anthropic-beta": "claude-code-20250219,oauth-2025-04-20",
+          "x-app": "cli",
+        },
+        accessToken,
+        options.signal,
+      );
+      return { models: parseAnthropicModelsPayload(body), source: "live", error: null };
+    }
+
+    if (provider === "kimi-coding") {
+      const body = await fetchJsonModels(
+        fetchImpl,
+        "https://api.kimi.ai/coding/v1/models",
+        { Authorization: `Bearer ${accessToken}` },
+        accessToken,
+        options.signal,
+      );
+      return { models: parseCompatibleModelsPayload(body), source: "live", error: null };
+    }
+
+    if (provider === "openrouter") {
+      const body = await fetchJsonModels(
+        fetchImpl,
+        "https://openrouter.ai/api/v1/models?output_modalities=all",
+        { Authorization: `Bearer ${accessToken}` },
+        accessToken,
+        options.signal,
+      );
+      return { models: parseOpenRouterModelsPayload(body), source: "live", error: null };
+    }
+
+    // MiniMax & Z.ai: try live `/models`, fall back to curated list without error.
+    const probeUrl = provider === "minimax-code"
+      ? "https://api.minimax.io/v1/models"
+      : "https://api.z.ai/api/coding/paas/v4/models";
+    try {
+      const body = await fetchJsonModels(
+        fetchImpl,
+        probeUrl,
+        { Authorization: `Bearer ${accessToken}` },
+        accessToken,
+        options.signal,
+      );
+      const parsed = parseCompatibleModelsPayload(body);
+      if (parsed.length > 0) {
+        return { models: parsed, source: "live", error: null };
+      }
+    } catch {
+      // Curated fallback covers accounts where coding endpoints reject `/models`.
+    }
+    return { models: fallbackOAuthModels(provider), source: "fallback", error: null };
+  } catch (err) {
+    const safeMsg = redactProviderError(
+      err instanceof Error ? err.message : "Model listing failed",
+      accessToken,
+      200,
+    );
+    return { models: [], source: "fallback", error: safeMsg };
+  }
+}
+
+export function toMappedOAuthCatalog(models: ListedOAuthModel[]): MappedCatalog {
+  const base = mapIdOnlyChatCatalog(models.map((m) => ({ id: m.id, name: m.name })));
+  const catalogModels: CatalogModel[] = base.models.map((cm, idx) => {
+    const src = models[idx];
+    return {
+      ...cm,
+      name: src?.name ?? cm.name,
+      description: src?.description ?? cm.description,
+      context_limit: src?.contextWindow ?? cm.context_limit,
+    };
+  });
+  return {
+    ...base,
+    models: catalogModels,
+    managedCapabilities: ["chat"],
+  };
+}
+
+/**
+ * Persists a live-listed OAuth model list into `ai_models` (`auth_method='oauth'`)
+ * and updates `model_catalog_synced_at_<providerCode>_oauth`.
+ */
+export async function syncOAuthModelsCatalog(
+  admin: SupabaseClient,
+  provider: OAuthProviderId,
+  models: ListedOAuthModel[],
+  options: { fetchImpl?: typeof fetch; signal?: AbortSignal; leaseHolder?: string } = {},
+): Promise<SyncReport | null> {
+  if (models.length === 0) return null;
+  const providerCode = OAUTH_PROVIDER_CODE[provider];
+  const catalogue = toMappedOAuthCatalog(models);
+  return await runCatalogSync(admin as never, providerCode, options.fetchImpl ?? globalThis.fetch, {
+    authMethod: "oauth",
+    catalogue,
+    signal: options.signal,
+    leaseHolder: options.leaseHolder,
+  });
+}
+
+export interface ModelListSnapshot {
+  models: string[];
+  syncedAt: string | null;
+  error: string | null;
+}
+
+export interface OAuthModelStatusDeps {
+  admin: SupabaseClient;
+  getAccessToken: (provider: OAuthProviderId) => Promise<string>;
+  fetchImpl?: typeof fetch;
+  nowMs?: () => number;
+  errorCodeFrom?: (cause: unknown) => string;
+}
+
+export async function readSyncedOAuthModels(
+  admin: SupabaseClient,
+  provider: OAuthProviderId,
+  signal?: AbortSignal,
+): Promise<{ models: ListedOAuthModel[]; syncedAt: string | null; hasRows: boolean }> {
+  const providerCode = OAUTH_PROVIDER_CODE[provider];
+  const providerQuery = admin
+    .from("ai_providers")
+    .select("id")
+    .eq("provider_code", providerCode);
+  const { data: providerRow, error: providerErr } = await (
+    signal && "abortSignal" in providerQuery ? providerQuery.abortSignal(signal) : providerQuery
+  ).maybeSingle();
+  if (providerErr) throw new Error(`AI provider read failed: ${providerErr.message}`);
+  if (!providerRow) return { models: [], syncedAt: null, hasRows: false };
+
+  const providerId = (providerRow as { id: string }).id;
+  const rowsQuery = admin
+    .from("ai_models")
+    .select("model_id, name, context_limit, is_active")
+    .eq("provider_id", providerId)
+    .eq("auth_method", "oauth");
+  const stampQuery = admin
+    .from("system_settings")
+    .select("value")
+    .eq("key", `model_catalog_synced_at_${providerCode}_oauth`);
+
+  const [{ data: rows, error: rowsErr }, { data: stamp, error: stampErr }] = await Promise.all([
+    signal && "abortSignal" in rowsQuery ? rowsQuery.abortSignal(signal) : rowsQuery,
+    (signal && "abortSignal" in stampQuery ? stampQuery.abortSignal(signal) : stampQuery).maybeSingle(),
+  ]);
+  if (rowsErr) throw new Error(`OAuth model catalog read failed: ${rowsErr.message}`);
+  if (stampErr) throw new Error(`OAuth model sync stamp read failed: ${stampErr.message}`);
+
+  const syncedAt = typeof (stamp?.value as { at?: unknown } | undefined)?.at === "string"
+    ? ((stamp?.value as { at: string }).at)
+    : null;
+  if (!Array.isArray(rows)) return { models: [], syncedAt, hasRows: false };
+  const typedRows = rows as Array<{ model_id?: unknown; name?: unknown; context_limit?: unknown; is_active?: unknown }>;
+  return {
+    models: typedRows
+      .filter((r) => r.is_active !== false)
+      .map((r) => {
+        const id = typeof r.model_id === "string" ? r.model_id.trim() : "";
+        return {
+          id,
+          name: typeof r.name === "string" && r.name.trim() ? r.name.trim() : id,
+          description: null,
+          contextWindow: typeof r.context_limit === "number" && r.context_limit > 0 ? r.context_limit : null,
+        };
+      })
+      .filter((m) => m.id.length > 0),
+    syncedAt,
+    hasRows: typedRows.length > 0,
+  };
+}
+
+/**
+ * Canonical OAuth model eligibility shared across picker, test, and runtime:
+ * uses persisted synced rows whenever a sync/row exists, and falls back to
+ * curated/bundled defaults only before the first sync has persisted.
+ */
+export function resolveAllowedOAuthModels(
+  provider: OAuthProviderId,
+  synced: { models: ListedOAuthModel[]; syncedAt: string | null; hasRows?: boolean },
+): ListedOAuthModel[] {
+  if (synced.hasRows || synced.models.length > 0 || synced.syncedAt !== null) {
+    return synced.models;
+  }
+  return fallbackOAuthModels(provider);
+}
+
+export async function readCachedOAuthModels(
+  admin: SupabaseClient,
+  provider: OAuthProviderId,
+): Promise<{ models: string[]; syncedAt: string | null }> {
+  try {
+    const synced = await readSyncedOAuthModels(admin, provider);
+    return {
+      models: synced.models.map((m) => m.id),
+      syncedAt: synced.syncedAt,
+    };
+  } catch {
+    return { models: [], syncedAt: null };
+  }
+}
+
+/**
+ * Resolves the model list snapshot for `capabilities` / post-login sync.
+ * When `connected` is false (including when the OAuth feature flag is off),
+ * returns cached/fallback models only without refreshing tokens, calling the
+ * provider, or writing to the catalogue. Never overwrites an existing synced
+ * catalogue with a curated fallback list.
+ */
+export async function listOAuthModelsWithStatus(
+  deps: OAuthModelStatusDeps,
+  oauthProvider: OAuthProviderId,
+  connected: boolean,
+  forceRefresh = false,
+): Promise<ModelListSnapshot> {
+  const now = deps.nowMs?.() ?? Date.now();
+  let cached: { models: string[]; syncedAt: string | null } = { models: [], syncedAt: null };
+  let cacheReadFailed = false;
+  try {
+    const synced = await readSyncedOAuthModels(deps.admin, oauthProvider);
+    cached = { models: synced.models.map((m) => m.id), syncedAt: synced.syncedAt };
+  } catch {
+    cacheReadFailed = true;
+  }
+  const fallback = fallbackOAuthModels(oauthProvider).map((m) => m.id);
+  if (!connected) {
+    return {
+      models: cached.models.length > 0 ? cached.models : fallback,
+      syncedAt: cached.syncedAt,
+      error: null,
+    };
+  }
+  const stale = forceRefresh || isModelCacheStale(cached.syncedAt, now) || cached.models.length === 0;
+  if (!stale) {
+    return { models: cached.models, syncedAt: cached.syncedAt, error: null };
+  }
+  try {
+    const apiKey = await deps.getAccessToken(oauthProvider);
+    const live = await listLiveOAuthModels(oauthProvider, apiKey, deps.fetchImpl ?? globalThis.fetch);
+    const hasSyncedCatalogue = cacheReadFailed || cached.models.length > 0 || cached.syncedAt !== null;
+    const syncAndReturn = async (models: ListedOAuthModel[]): Promise<ModelListSnapshot> => {
+      try {
+        const report = await syncOAuthModelsCatalog(deps.admin, oauthProvider, models, {
+          fetchImpl: deps.fetchImpl,
+        });
+        return {
+          models: models.map((m) => m.id),
+          syncedAt: report?.synced_at ?? new Date(now).toISOString(),
+          error: live.error,
+        };
+      } catch (syncErr) {
+        const refreshed = await readSyncedOAuthModels(deps.admin, oauthProvider)
+          .then((s) => ({ models: s.models.map((m) => m.id), syncedAt: s.syncedAt, hasRows: s.hasRows }))
+          .catch(() => null);
+        const snapshot = refreshed ?? { ...cached, hasRows: cached.models.length > 0 };
+        const visible = snapshot.models.length > 0
+          ? snapshot.models
+          : (snapshot.hasRows || snapshot.syncedAt !== null ? [] : fallback);
+        return {
+          models: visible,
+          syncedAt: snapshot.syncedAt,
+          error: syncFailureMessage(syncErr),
+        };
+      }
+    };
+    if (live.source === "live" && live.models.length > 0) {
+      return await syncAndReturn(live.models);
+    }
+    if (live.source === "fallback" && live.models.length > 0) {
+      if (!hasSyncedCatalogue) return await syncAndReturn(live.models);
+      return {
+        models: cached.models.length > 0 ? cached.models : fallback,
+        syncedAt: cached.syncedAt,
+        error: live.error,
+      };
+    }
+    return {
+      models: cached.models.length > 0 ? cached.models : fallback,
+      syncedAt: cached.syncedAt,
+      error: live.error ?? "No models returned by provider",
+    };
+  } catch (cause) {
+    const errCode = deps.errorCodeFrom ? deps.errorCodeFrom(cause) : "model_list_failed";
+    return {
+      models: cached.models.length > 0 ? cached.models : fallback,
+      syncedAt: cached.syncedAt,
+      error: errCode,
+    };
+  }
+}
+
+export function isModelCacheStale(syncedAt: string | null, nowMs: number): boolean {
+  if (!syncedAt) return true;
+  const parsed = Date.parse(syncedAt);
+  if (!Number.isFinite(parsed)) return true;
+  return nowMs - parsed >= OAUTH_MODEL_CACHE_TTL_MS;
+}
+
+/**
+ * Resolves a pi-ai `Model` descriptor for an OAuth model present in the
+ * bundled pi-ai registry, synced `ai_models` OAuth rows, or live `/models` list.
+ * Uses clean provider-level defaults instead of copying another model's caps.
+ */
+export function resolveOAuthModelTemplate(
+  provider: OAuthProviderId,
+  modelId: string,
+  meta?: { contextWindow?: number | null },
+): Record<string, unknown> {
+  if (provider === "anthropic" || provider === "openai-codex" || provider === "openrouter") {
+    try {
+      const exact = getModel(provider as never, modelId as never);
+      if (exact) return exact as unknown as Record<string, unknown>;
+    } catch {
+      // Fall through to provider template when modelId is absent from pi-ai's snapshot.
+    }
+  }
+  const contextWindow = typeof meta?.contextWindow === "number" && meta.contextWindow > 0
+    ? meta.contextWindow
+    : undefined;
+
+  switch (provider) {
+    case "anthropic":
+      return {
+        id: modelId,
+        name: modelId,
+        api: "anthropic-messages",
+        provider: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        reasoning: false,
+        input: ["text", "image"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: contextWindow ?? 200_000,
+        maxTokens: 16_384,
+      };
+    case "openai-codex":
+      return {
+        id: modelId,
+        name: modelId,
+        api: "openai-codex-responses",
+        provider: "openai-codex",
+        baseUrl: "https://chatgpt.com/backend-api",
+        reasoning: false,
+        input: ["text", "image"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: contextWindow ?? 272_000,
+        maxTokens: 128_000,
+      };
+    case "openrouter":
+      return {
+        id: modelId,
+        name: modelId,
+        api: "openai-completions",
+        provider: "openrouter",
+        baseUrl: "https://openrouter.ai/api/v1",
+        reasoning: false,
+        input: ["text", "image"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: contextWindow ?? 128_000,
+        maxTokens: 16_384,
+      };
+    case "kimi-coding":
+      return {
+        id: modelId,
+        name: modelId,
+        api: "openai-completions",
+        provider: "kimi-coding",
+        baseUrl: "https://api.kimi.ai/coding/v1",
+        reasoning: false,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: contextWindow ?? 256_000,
+        maxTokens: 16_384,
+      };
+    case "minimax-code":
+      return {
+        id: modelId,
+        name: modelId,
+        api: "openai-completions",
+        provider: "minimax-code",
+        baseUrl: "https://api.minimax.io/v1",
+        reasoning: false,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: contextWindow ?? 204_800,
+        maxTokens: 16_384,
+      };
+    case "zai-coding":
+      return {
+        id: modelId,
+        name: modelId,
+        api: "openai-completions",
+        provider: "zai-coding",
+        baseUrl: "https://api.z.ai/api/coding/paas/v4",
+        reasoning: false,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: contextWindow ?? 128_000,
+        maxTokens: 16_384,
+      };
+  }
+}

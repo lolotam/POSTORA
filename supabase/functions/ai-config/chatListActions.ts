@@ -1,6 +1,7 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { getModels } from "npm:@mariozechner/pi-ai@0.73.1";
-import { OAUTH_PROVIDER_CODE } from "../_shared/aiOAuth/clients.ts";
+import { OAUTH_PROVIDER_CODE, type OAuthProviderId } from "../_shared/aiOAuth/clients.ts";
+import { fallbackOAuthModels } from "../_shared/aiOAuth/models.ts";
 import { readAiTextFlags } from "../_shared/aiOAuth/textFlags.ts";
 import { resolveProviderKey } from "../_shared/providerKeys.ts";
 import type { RowReader } from "../_shared/providerEndpoint.ts";
@@ -24,17 +25,37 @@ export async function loadChatPolicySnapshot(admin: SupabaseClient, flags: ChatP
   const apiKeys = Object.fromEntries(await Promise.all((providers.data ?? []).map(async provider => [
     provider.provider_code, Boolean(await resolveProviderKey(admin as unknown as RowReader, provider.provider_code, signal)),
   ])));
-  const registry = Object.fromEntries(Object.entries(OAUTH_PROVIDER_CODE).map(([oauthProvider, providerCode]) => [
-    providerCode, getModels(oauthProvider as never).map(model => model.id),
-  ]));
+  const syncedOAuthIdsByProviderCode = new Map<string, string[]>();
+  const codeByProviderId = new Map((providers.data ?? []).map((p) => [p.id as string, p.provider_code as string]));
+  for (const row of catalogue.oauthModels as Array<{ provider_id: string; model_id: string; is_active: boolean }>) {
+    if (!row.is_active) continue;
+    const code = codeByProviderId.get(row.provider_id);
+    if (!code) continue;
+    const list = syncedOAuthIdsByProviderCode.get(code) ?? [];
+    list.push(row.model_id);
+    syncedOAuthIdsByProviderCode.set(code, list);
+  }
+  const registry = Object.fromEntries(
+    (Object.entries(OAUTH_PROVIDER_CODE) as Array<[OAuthProviderId, string]>).map(([oauthProvider, providerCode]) => {
+      const synced = syncedOAuthIdsByProviderCode.get(providerCode) ?? [];
+      const fallback = fallbackOAuthModels(oauthProvider).map((model) => model.id);
+      return [providerCode, [...new Set([...synced, ...fallback])]];
+    }),
+  );
   // The shared catalogue reader preserves provider-specific columns. This seam
   // projects only non-secret fields needed by eligibility and the admin UI.
   // Chat's inherited floor also serves Caption/Hashtags when category ladders
   // are disabled. Credential readiness must not depend on that picker flag.
   const textFloorAvailable = Boolean((await resolvePlatformApiKey(admin as unknown as AiRoutingAdmin, "google", signal)).trim());
   const toolRegistry = {
-    claude: getModels("anthropic").filter(model => model.api === "anthropic-messages").map(model => model.id),
-    openai: getModels("openai-codex").filter(model => model.api === "openai-codex-responses").map(model => model.id),
+    claude: [...new Set([
+      ...(syncedOAuthIdsByProviderCode.get("claude") ?? []),
+      ...getModels("anthropic").filter(model => model.api === "anthropic-messages").map(model => model.id),
+    ])],
+    openai: [...new Set([
+      ...(syncedOAuthIdsByProviderCode.get("openai") ?? []),
+      ...getModels("openai-codex").filter(model => model.api === "openai-codex-responses").map(model => model.id),
+    ])],
   };
   return { flags, providers: providers.data ?? [], settings: settings.data ?? [], statuses: statuses.data ?? [], apiKeys, registry, toolRegistry, textFloorAvailable,
     models: [...catalogue.models, ...catalogue.oauthModels] as unknown as ChatPolicySnapshot["models"] };

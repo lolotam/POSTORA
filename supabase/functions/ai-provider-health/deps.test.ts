@@ -250,3 +250,48 @@ Deno.test('claimed alerts keep the event name without querying the live provider
   assertEquals(claimed.display_name, 'Original name');
   assertEquals(claimed.alert_id, alertId);
 });
+
+Deno.test('syncOAuthCatalogue never overwrites an existing synced catalogue when MiniMax/Z.ai falls back', async () => {
+  let catalogWriteCalls = 0;
+  const admin = createClient('https://database.example.test', crypto.randomUUID(), {
+    global: {
+      fetch: (async (input) => {
+        const url = new URL(String(input));
+        const table = url.pathname.split('/').pop();
+        if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+          return Response.json({ access: 'mm-tok', refresh: 'mm-ref', expires: Date.now() + 3_600_000, status: 'connected' });
+        }
+        if (table === 'ai_providers') {
+          return Response.json({ id: 'prov-minimax', provider_code: 'minimax', is_active: true });
+        }
+        if (table === 'ai_models') {
+          if (url.searchParams.get('on_conflict')) catalogWriteCalls++;
+          return Response.json([{ model_id: 'MiniMax-Live-Real', name: 'MiniMax Live Real', context_limit: 204800 }]);
+        }
+        if (table === 'system_settings') {
+          return Response.json({ value: { at: '2026-12-01T00:00:00.000Z' } });
+        }
+        return Response.json([]);
+      }) as typeof fetch,
+    },
+  });
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response('not found', { status: 404 })) as typeof fetch;
+  try {
+    const ports = createHealthRunPorts(admin);
+    const report = await ports.syncOAuthCatalogue(
+      {
+        provider_code: 'minimax',
+        auth_method: 'oauth',
+        oauth_provider: 'minimax-code',
+        display_name: 'MiniMax',
+      },
+      AbortSignal.timeout(1000),
+    );
+    assertEquals(report, { added: 0, updated: 0, deactivated: 0 });
+    assertEquals(catalogWriteCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

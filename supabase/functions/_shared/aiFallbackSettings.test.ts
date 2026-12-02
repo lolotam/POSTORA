@@ -1,23 +1,40 @@
-// deno-lint-ignore-file no-import-prefix no-explicit-any
-import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+// deno-lint-ignore-file no-import-prefix
+import { assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { fetchCategoryAiSettings } from "./ai-fallback.ts";
+
+interface MockModelQuery {
+  select: () => MockModelQuery;
+  eq: (col: string, val: string) => MockModelQuery;
+  abortSignal: () => MockModelQuery;
+  maybeSingle: () => Promise<{ data: { id: string } | null; error?: { message: string } | null }>;
+}
+
+interface MockSettingsQuery {
+  select: () => MockSettingsQuery;
+  in: () => MockSettingsQuery;
+  abortSignal: () => MockSettingsQuery;
+  then: (resolve: (v: { data: Array<{ key: string; value: unknown }>; error: null }) => void) => void;
+}
+
+type CategoryAdmin = Parameters<typeof fetchCategoryAiSettings>[0];
 
 /** `knownModels` are the (provider, model) pairs that exist and are active in ai_models. */
 function adminWith(
   rows: Array<{ key: string; value: unknown }>,
   knownModels: string[] = ["gemini/gemini-2.5-flash"],
-) {
+): CategoryAdmin {
   return {
     from: (table: string) => {
       if (table === "ai_models") {
         let model = "", provider = "";
-        const chain: any = {
+        const chain: MockModelQuery = {
           select: () => chain,
           eq: (col: string, val: string) => {
             if (col === "model_id") model = val;
             if (col.includes("provider_code")) provider = val;
             return chain;
           },
+          abortSignal: () => chain,
           maybeSingle: () =>
             Promise.resolve({
               data: knownModels.includes(`${provider}/${model}`) ? { id: "m1" } : null,
@@ -27,7 +44,7 @@ function adminWith(
       }
       return { select: () => ({ in: () => Promise.resolve({ data: rows, error: null }) }) };
     },
-  } as any;
+  } as unknown as CategoryAdmin;
 }
 
 Deno.test("the admin's third tier is used, not the hardcoded floor", async () => {
@@ -106,4 +123,57 @@ Deno.test("a subscription third tier is validated against the subscription's mod
   ], ["claude/not-a-claude-model"]), "chat");
   assertEquals(unknown.lastResortProvider, "google", "an unknown subscription model falls back to the floor");
   assertEquals(unknown.lastResortAuthMethod, undefined);
+});
+
+Deno.test("a failed third-tier OAuth catalogue read degrades to the floor without blocking primary tiers, while aborted signals still reject", async () => {
+  const settingsRows = [
+    {
+      key: "default_ai_model_chat",
+      value: { provider_code: "openai", model_id: "gpt-4.1-mini" },
+    },
+    {
+      key: "default_ai_model_chat_fallback",
+      value: { provider_code: "claude", model_id: "claude-sonnet-4-5" },
+    },
+    {
+      key: "default_ai_model_chat_fallback_2",
+      value: { provider_code: "zai", model_id: "glm-live-only", auth_method: "oauth" },
+    },
+  ];
+  const makeAdmin = (maybeSingleResult: () => Promise<{ data: { id: string } | null; error?: { message: string } | null }>) =>
+    ({
+      from: (table: string) => {
+        if (table === "ai_models") {
+          const chain: MockModelQuery = {
+            select: () => chain,
+            eq: () => chain,
+            abortSignal: () => chain,
+            maybeSingle: maybeSingleResult,
+          };
+          return chain;
+        }
+        const settingsChain: MockSettingsQuery = {
+          select: () => settingsChain,
+          in: () => settingsChain,
+          abortSignal: () => settingsChain,
+          then: (resolve) => resolve({ data: settingsRows, error: null }),
+        };
+        return settingsChain;
+      },
+    }) as unknown as CategoryAdmin;
+
+  const failingAdmin = makeAdmin(() => Promise.resolve({ data: null, error: { message: "statement timeout" } }));
+  const degraded = await fetchCategoryAiSettings(failingAdmin, "chat");
+  assertEquals(degraded.primaryProvider, "openai");
+  assertEquals(degraded.primaryModel, "gpt-4.1-mini");
+  assertEquals(degraded.fallbackProvider, "claude");
+  assertEquals(degraded.lastResortProvider, "google");
+  assertEquals(degraded.lastResortModel, "gemini-3-flash-preview");
+
+  const stalledAdmin = makeAdmin(() => new Promise(() => {}));
+  const controller = new AbortController();
+  controller.abort(new DOMException("timed out", "TimeoutError"));
+  await assertRejects(
+    () => fetchCategoryAiSettings(stalledAdmin, "chat", settingsRows, controller.signal),
+  );
 });

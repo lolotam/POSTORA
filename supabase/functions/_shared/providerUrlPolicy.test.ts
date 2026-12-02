@@ -1,6 +1,6 @@
 import { assertEquals, assertRejects, assertThrows } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { assertProviderUrl, providerFetch } from './providerUrlPolicy.ts';
-import { redactProviderError } from './ai-routing-errors.ts';
+import { redactProviderError, sanitizeErrorCode, sanitizeHeaderValue } from './ai-routing-errors.ts';
 
 Deno.test('the seeded Moonshot endpoint passes the exact-host policy', () => {
   assertEquals(assertProviderUrl('https://api.moonshot.ai/v1').hostname, 'api.moonshot.ai');
@@ -38,4 +38,41 @@ Deno.test('standalone and whitespace credential parameters are redacted', () => 
       assertEquals(redactProviderError(`${boundary}${key}=encoded%2Bvalue`, 'other-key'), `${boundary}${key}=[REDACTED]`);
     }
   }
+});
+
+Deno.test('redactProviderError strips Bearer, JWT, hex/base64 tokens before truncating, and sanitizeErrorCode/HeaderValue harden codes and headers', () => {
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.signature_part_here';
+  const hex = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+  const padding = `${'x'.repeat(174)} `;
+  const crossBoundary = `${padding}Bearer secret_token_spanning_200_boundary`;
+  const redactedTruncated = redactProviderError(crossBoundary, '', 200);
+  assertEquals(redactedTruncated.includes('secret_token'), false);
+  assertEquals(redactedTruncated.includes('[REDACTED]'), true);
+  assertEquals(redactedTruncated.length <= 200, true);
+
+  const combined = redactProviderError(`err Bearer tok123456 jwt=${jwt} hex=${hex} {"refresh_token":"rt-secret-val"}`, '');
+  assertEquals(combined.includes('tok123456'), false);
+  assertEquals(combined.includes(jwt), false);
+  assertEquals(combined.includes(hex), false);
+  assertEquals(combined.includes('rt-secret-val'), false);
+
+  assertEquals(sanitizeErrorCode('rate_limit_exceeded'), 'rate_limit_exceeded');
+  assertEquals(sanitizeErrorCode('HTTP.429-retry'), 'http.429-retry');
+  assertEquals(sanitizeErrorCode(jwt), undefined);
+  assertEquals(sanitizeErrorCode('Bearer tok123456'), undefined);
+  assertEquals(sanitizeErrorCode(["sk", "ant", "api03", "1234567890abcdef"].join("-")), undefined);
+  assertEquals(sanitizeErrorCode('a'.repeat(65)), undefined);
+  assertEquals(sanitizeHeaderValue('line1\r\nline2 中文🚀'), 'line1 line2');
+});
+
+Deno.test('sanitizeErrorCode and redactProviderError strip short non-token-shaped known credentials before normalizing or truncating', () => {
+  const shortCred = 'abc123';
+  assertEquals(sanitizeErrorCode(shortCred, shortCred), undefined);
+  assertEquals(sanitizeErrorCode('ABC123', shortCred), undefined);
+  assertEquals(sanitizeErrorCode(`err_${shortCred}_denied`, [shortCred]), undefined);
+  assertEquals(sanitizeErrorCode('rate_limit_exceeded', [shortCred]), 'rate_limit_exceeded');
+  assertEquals(
+    redactProviderError('upstream code abc123 and secondary xyz789', ['abc', 'abc123', 'xyz789'], 100),
+    'upstream code [REDACTED] and secondary [REDACTED]',
+  );
 });

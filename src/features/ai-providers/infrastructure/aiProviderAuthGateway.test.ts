@@ -20,12 +20,41 @@ describe("aiProviderAuthGateway.capabilities across a rolling deploy", () => {
   });
 
   it("drops a provider this bundle does not know and keeps the others", async () => {
-    const unknown = { ...claude, provider_code: "zai", oauth_provider: "zai", flow: "pkce_paste" };
+    const unknown = { ...claude, provider_code: "bedrock", oauth_provider: "bedrock", flow: "pkce_paste" };
     invoke.mockResolvedValueOnce({ data: { enabled: true, providers: [unknown, claude] }, error: null });
 
     const result = await aiProviderAuthGateway.capabilities();
 
     expect(result.providers.map((p) => p.provider_code)).toEqual(["claude"]);
+  });
+
+  it("parses new device-code subscription providers (Kimi, MiniMax, Z.ai, Codex)", async () => {
+    const codex = {
+      provider_code: "openai",
+      oauth_provider: "openai-codex",
+      name: "OpenAI",
+      active: true,
+      status: "not_connected",
+      account_label: null,
+      expires_at: null,
+      models: ["gpt-5.4-codex"],
+      flow: "device_code",
+      supports_paste_fallback: true,
+    };
+    const kimi = {
+      ...codex,
+      provider_code: "moonshot",
+      oauth_provider: "kimi-coding",
+      supports_paste_fallback: false,
+      models: ["kimi-for-coding"],
+    };
+    invoke.mockResolvedValueOnce({ data: { enabled: true, providers: [codex, kimi] }, error: null });
+
+    const result = await aiProviderAuthGateway.capabilities();
+    expect(result.providers.map((p) => [p.provider_code, p.flow])).toEqual([
+      ["openai", "device_code"],
+      ["moonshot", "device_code"],
+    ]);
   });
 
   it.each([
@@ -35,5 +64,47 @@ describe("aiProviderAuthGateway.capabilities across a rolling deploy", () => {
     invoke.mockResolvedValueOnce({ data: { enabled: true, providers: [broken] }, error: null });
 
     await expect(aiProviderAuthGateway.capabilities()).rejects.toThrow("AI_PROVIDER_AUTH_INVALID_RESPONSE");
+  });
+
+  it("sends supports_device_code opt-in, resolves preferred_flow over legacy flow, and tolerates unknown flows", async () => {
+    invoke.mockResolvedValueOnce({
+      data: {
+        enabled: true,
+        providers: [
+          { ...claude, flow: "qr_code" },
+          {
+            provider_code: "openai",
+            oauth_provider: "openai-codex",
+            name: "OpenAI",
+            active: true,
+            status: "not_connected",
+            account_label: null,
+            expires_at: null,
+            models: ["gpt-5.4-codex"],
+            flow: "pkce_paste",
+            preferred_flow: "device_code",
+            supports_paste_fallback: true,
+          },
+        ],
+      },
+      error: null,
+    });
+
+    const result = await aiProviderAuthGateway.capabilities();
+    expect(invoke).toHaveBeenCalledWith("ai-provider-auth", {
+      body: { action: "capabilities", supports_device_code: true },
+    });
+    expect(result.providers.map((p) => [p.provider_code, p.flow])).toEqual([
+      ["claude", "unknown"],
+      ["openai", "device_code"],
+    ]);
+  });
+
+  it("sends cancel_device with provider and attempt_id", async () => {
+    invoke.mockResolvedValueOnce({ data: { status: "cancelled" }, error: null });
+    await aiProviderAuthGateway.cancelDevice("openai-codex", "att-cancel-1");
+    expect(invoke).toHaveBeenCalledWith("ai-provider-auth", {
+      body: { action: "cancel_device", oauth_provider: "openai-codex", attempt_id: "att-cancel-1" },
+    });
   });
 });

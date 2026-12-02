@@ -1,0 +1,412 @@
+import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { AiOAuthError } from "./errors.ts";
+import {
+  mintZaiProjectToken,
+  pollDeviceAuthorization,
+  refreshKimiCredentials,
+  refreshMiniMaxCredentials,
+  startDeviceAuthorization,
+} from "./deviceClients.ts";
+import { callPiOAuth, defaultPiCallDeps } from "./piCall.ts";
+
+Deno.test("Kimi and MiniMax refresh preserves rotated tokens and maps 401/invalid_grant to reauth_required", async () => {
+  const now = 1_700_000_000_000;
+  const kimi = await refreshKimiCredentials(
+    async () => Response.json({ access_token: "k-new", refresh_token: "k-ref-2", expires_in: 3600 }),
+    "k-ref-1",
+    now,
+  );
+  assertEquals(kimi.credentials.access, "k-new");
+  assertEquals(kimi.credentials.refresh, "k-ref-2");
+
+  const kimiRevoked = await assertRejects(
+    () =>
+      refreshKimiCredentials(
+        async () => Response.json({ error: "invalid_grant" }, { status: 400 }),
+        "k-ref-1",
+        now,
+      ),
+    AiOAuthError,
+  );
+  assertEquals(kimiRevoked.code, "reauth_required");
+
+  const mm = await refreshMiniMaxCredentials(
+    async () =>
+      Response.json({
+        status: "success",
+        access_token: "mm-new",
+        expired_in: now + 3_600_000,
+      }),
+    "mm-ref-keep",
+    now,
+  );
+  assertEquals(mm.credentials.access, "mm-new");
+  assertEquals(mm.credentials.refresh, "mm-ref-keep");
+});
+
+Deno.test("Z.ai refresh reuses saved location to mint a fresh project access token", async () => {
+  const now = 1_700_000_000_000;
+  const calledPaths: string[] = [];
+  const minted = await mintZaiProjectToken(
+    async (input) => {
+      const path = new URL(String(input)).pathname;
+      calledPaths.push(path);
+      if (path === "/api/auth/z/login") return Response.json({ data: { accessToken: "biz-2" } });
+      if (path.endsWith("/access_tokens")) {
+        return Response.json({
+          data: {
+            enable: true,
+            tokenType: "Bearer",
+            accessToken: "zai-proj-2",
+            expiresAt: Math.floor((now + 3_600_000) / 1000),
+            expiresIn: 3600,
+          },
+        });
+      }
+      throw new Error(`unexpected ${path}`);
+    },
+    "z-oauth-refresh",
+    now,
+    {
+      location: { organizationId: "o1", projectId: "p1", apiKeyId: "k1" },
+      errorCode: "refresh_failed",
+    },
+  );
+  assertEquals(calledPaths, [
+    "/api/auth/z/login",
+    "/api/biz/v1/organization/o1/projects/p1/api_keys/k1/access_tokens",
+  ]);
+  assertEquals(minted.credentials.access, "zai-proj-2");
+  assertEquals(minted.credentials.refresh, "z-oauth-refresh");
+});
+
+Deno.test("Z.ai first login matches plan-oauth.js Authorization scheme per call and handles partial expiry fields", async () => {
+  const now = 1_700_000_000_000;
+  const authHeaders: Array<{ method: string; path: string; auth: string | null }> = [];
+  const minted = await mintZaiProjectToken(
+    async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      authHeaders.push({ method, path, auth: new Headers(init?.headers).get("authorization") });
+      if (path === "/api/auth/z/login") return Response.json({ data: { access_token: "biz-first" } });
+      if (path === "/api/biz/customer/getCustomerInfo") {
+        return Response.json({
+          data: {
+            organizations: [{
+              organizationId: "org_1",
+              organizationName: "默认机构",
+              projects: [{ projectId: "proj_1", projectName: "默认项目" }],
+            }],
+          },
+        });
+      }
+      if (path.endsWith("/api_keys") && method === "GET") {
+        return Response.json({ data: [] });
+      }
+      if (path.endsWith("/api_keys") && method === "POST") {
+        return Response.json({ data: { apiKey: "created-key-1" } });
+      }
+      if (path.endsWith("/access_tokens") && method === "POST") {
+        return Response.json({
+          data: {
+            enable: true,
+            tokenType: "Bearer",
+            accessToken: "proj-tok-1",
+            // expiresAt intentionally omitted: finite expiresIn alone must succeed.
+            expiresIn: 3600,
+          },
+        });
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+    "z-oauth-1",
+    now,
+  );
+
+  assertEquals(authHeaders, [
+    { method: "POST", path: "/api/auth/z/login", auth: null },
+    { method: "GET", path: "/api/biz/customer/getCustomerInfo", auth: "biz-first" },
+    { method: "GET", path: "/api/biz/v1/organization/org_1/projects/proj_1/api_keys", auth: "Bearer biz-first" },
+    { method: "POST", path: "/api/biz/v1/organization/org_1/projects/proj_1/api_keys", auth: "Bearer biz-first" },
+    {
+      method: "POST",
+      path: "/api/biz/v1/organization/org_1/projects/proj_1/api_keys/created-key-1/access_tokens",
+      auth: "Bearer biz-first",
+    },
+  ]);
+  assertEquals(minted.credentials.location, {
+    organizationId: "org_1",
+    projectId: "proj_1",
+    apiKeyId: "created-key-1",
+  });
+  assertEquals(minted.credentials.expires, now + 3_600_000 - 300_000);
+
+  // Missing both expiry fields surfaces the caller's errorCode (refresh_failed vs exchange_failed).
+  const refreshErr = await assertRejects(
+    () =>
+      mintZaiProjectToken(
+        async (input) => {
+          const path = new URL(String(input)).pathname;
+          if (path === "/api/auth/z/login") return Response.json({ data: { accessToken: "biz-2" } });
+          return Response.json({ data: { enable: true, tokenType: "Bearer", accessToken: "proj-2" } });
+        },
+        "z-oauth-1",
+        now,
+        { location: { organizationId: "o1", projectId: "p1", apiKeyId: "k1" }, errorCode: "refresh_failed" },
+      ),
+    AiOAuthError,
+  );
+  assertEquals(refreshErr.code, "refresh_failed");
+});
+
+Deno.test("callPiOAuth routes Kimi, MiniMax, and Z.ai through coding endpoints and strips think blocks", async () => {
+  const original = globalThis.fetch;
+  const requests: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body));
+    requests.push({
+      url,
+      auth: new Headers(init?.headers).get("authorization"),
+      body,
+    });
+    if (url.includes("minimax.io")) {
+      return Response.json({
+        choices: [{ message: { content: "<think>internal</think>Final answer" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+      });
+    }
+    return Response.json({
+      choices: [{ message: { content: "OK" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 },
+    });
+  };
+
+  try {
+    const deps = defaultPiCallDeps({
+      allowedModels: {
+        "minimax-code": ["MiniMax-M3.1-Flash"],
+        "kimi-coding": ["kimi-for-coding"],
+        "zai-coding": ["glm-4.7"],
+      },
+    });
+    const mmRes = await callPiOAuth(deps, "minimax-code", "MiniMax-M3.1-Flash", { messages: [{ role: "user", content: "hi" }] }, "mm-tok", 2000);
+    assertEquals(mmRes.status, 200);
+    assertEquals((await mmRes.json()).choices[0].message.content, "Final answer");
+
+    const kimiRes = await callPiOAuth(deps, "kimi-coding", "kimi-for-coding", { messages: [{ role: "user", content: "hi" }] }, "kimi-tok", 2000);
+    assertEquals(kimiRes.status, 200);
+
+    const zaiRes = await callPiOAuth(deps, "zai-coding", "glm-4.7", { messages: [{ role: "user", content: "hi" }] }, "zai-tok", 2000);
+    assertEquals(zaiRes.status, 200);
+
+    assertEquals(requests[0].url, "https://api.minimax.io/v1/chat/completions");
+    assertEquals(requests[0].body.reasoning_split, true);
+    assertEquals(requests[1].url, "https://api.kimi.ai/coding/v1/chat/completions");
+    assertEquals(requests[2].url, "https://api.z.ai/api/coding/paas/v4/chat/completions");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+Deno.test("callPiOAuth preserves sanitized upstream status and code on OpenAI-compatible HTTP failures", async () => {
+  const original = globalThis.fetch;
+  const secret = "kimi-secret-xyz";
+  globalThis.fetch = async () =>
+    Response.json(
+      { error: { code: "rate_limit_exceeded", message: `quota hit for ${secret}` } },
+      { status: 429 },
+    );
+  try {
+    const res = await callPiOAuth(
+      defaultPiCallDeps({ allowedModels: { "kimi-coding": ["kimi-for-coding"] } }),
+      "kimi-coding",
+      "kimi-for-coding",
+      { messages: [{ role: "user", content: "hi" }] },
+      secret,
+      2000,
+    );
+    assertEquals(res.status, 429);
+    const body = await res.json();
+    assertEquals(body.error.code, "rate_limit_exceeded");
+    assertEquals(body.error.status, 429);
+    assert(body.error.message.includes("quota hit"));
+    assert(!JSON.stringify(body).includes(secret));
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+Deno.test("Codex inference rewrites originator header to codex_cli_rs while preserving existing fetch contracts", async () => {
+  const original = globalThis.fetch;
+  let capturedOriginator: string | null = null;
+  const encode = (o: Record<string, unknown>) =>
+    btoa(JSON.stringify(o)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const token = `${encode({ alg: "none" })}.${encode({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_1" } })}.sig`;
+
+  globalThis.fetch = async (_input, init) => {
+    const headers = new Headers(init?.headers);
+    capturedOriginator = headers.get("originator");
+    const msg = { type: "message", id: "m1", role: "assistant", content: [{ type: "output_text", text: "OK" }], status: "completed" };
+    const events = [
+      { type: "response.created", response: { id: "resp_1" } },
+      { type: "response.output_item.added", item: { ...msg, content: [] } },
+      { type: "response.content_part.added", part: { type: "output_text", text: "" } },
+      { type: "response.output_text.delta", delta: "OK" },
+      { type: "response.output_item.done", item: msg },
+      {
+        type: "response.completed",
+        response: {
+          id: "resp_1",
+          status: "completed",
+          usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2, input_tokens_details: { cached_tokens: 0 } },
+        },
+      },
+    ];
+    return new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+
+  try {
+    const res = await callPiOAuth(
+      defaultPiCallDeps({ allowedModels: { "openai-codex": ["gpt-5.4-codex"] } }),
+      "openai-codex",
+      "gpt-5.4-codex",
+      { messages: [{ role: "user", content: "hi" }] },
+      token,
+      2000,
+    );
+    assertEquals(res.status, 200);
+    assertEquals(capturedOriginator, "codex_cli_rs");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+Deno.test("deviceClients honors provider backoff intervals > 30s, expires if wait exceeds lifetime, and redacts tokens/codes in errors", async () => {
+  const now = 1_700_000_000_000;
+  const started = await startDeviceAuthorization(
+    "kimi-coding",
+    async () =>
+      Response.json({
+        device_code: "dc_1",
+        user_code: "UC-1",
+        verification_uri: "https://auth.kimi.ai/device",
+        interval: 45,
+        expires_in: 120,
+      }),
+    now,
+  );
+  assertEquals(started.intervalSec, 45);
+
+  const slowed = await pollDeviceAuthorization(
+    started.attempt,
+    async () => Response.json({ error: "slow_down", interval: 55 }, { status: 400 }),
+    now + 45_000,
+  );
+  assertEquals(slowed, { status: "slow_down", intervalSec: 55 });
+
+  const expiredWait = await pollDeviceAuthorization(
+    { ...started.attempt, intervalSec: 55 },
+    async () => Response.json({ error: "slow_down", interval: 80 }, { status: 400 }),
+    now + 60_000,
+  );
+  assertEquals(expiredWait.status, "expired");
+
+  const embeddedJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig_secret_value";
+  const zaiErr = await assertRejects(
+    () =>
+      mintZaiProjectToken(
+        async () =>
+          Response.json(
+            { error: `Bearer ${embeddedJwt}` },
+            { status: 500 },
+          ),
+        "z-refresh-secret",
+        now,
+        { errorCode: "refresh_failed" },
+      ),
+    AiOAuthError,
+  );
+  assertEquals(zaiErr.code, "refresh_failed");
+  assertEquals(zaiErr.message.includes(embeddedJwt), false);
+  assertEquals(zaiErr.message, "Z.ai request failed (500)");
+});
+
+Deno.test("deviceClients refresh and poll errors strip short opaque credentials from echoed error codes and messages", async () => {
+  const now = 1_700_000_000_000;
+  const shortCred = "abc123";
+
+  // Refresh path (Z.ai project token mint) where upstream echoes shortCred in BOTH code and message.
+  const zaiLoginErr = await assertRejects(
+    () =>
+      mintZaiProjectToken(
+        async () =>
+          Response.json(
+            { error: { code: shortCred, message: `rejected ${shortCred}` } },
+            { status: 500 },
+          ),
+        shortCred,
+        now,
+        { errorCode: "refresh_failed" },
+      ),
+    AiOAuthError,
+  );
+  assertEquals(zaiLoginErr.code, "refresh_failed");
+  assertEquals(zaiLoginErr.message.includes(shortCred), false);
+  assertEquals(zaiLoginErr.message, "Z.ai request failed (500)");
+
+  // Refresh path where the intermediate business access token is shortCred and /access_tokens echoes it.
+  const zaiBizErr = await assertRejects(
+    () =>
+      mintZaiProjectToken(
+        async (input) => {
+          const path = new URL(String(input)).pathname;
+          if (path === "/api/auth/z/login") return Response.json({ data: { accessToken: shortCred } });
+          return Response.json(
+            { error: { code: shortCred, message: `bad token ${shortCred}` } },
+            { status: 502 },
+          );
+        },
+        "z-refresh-outer",
+        now,
+        {
+          location: { organizationId: "o1", projectId: "p1", apiKeyId: "k1" },
+          errorCode: "refresh_failed",
+        },
+      ),
+    AiOAuthError,
+  );
+  assertEquals(zaiBizErr.code, "refresh_failed");
+  assertEquals(zaiBizErr.message.includes(shortCred), false);
+  assertEquals(zaiBizErr.message, "Z.ai request failed (502)");
+
+  // Device poll path (Kimi) where error_description echoes the device_code.
+  const kimiPollErr = await assertRejects(
+    () =>
+      pollDeviceAuthorization(
+        {
+          kind: "device_code",
+          provider: "kimi-coding",
+          intervalSec: 5,
+          nextPollAt: now,
+          expiresAtMs: now + 60_000,
+          verificationUri: "https://auth.kimi.ai/device",
+          userCode: "UC-1",
+          deviceCode: shortCred,
+        },
+        async () =>
+          Response.json(
+            { error: "invalid_request", error_description: `device code ${shortCred} invalid` },
+            { status: 400 },
+          ),
+        now,
+      ),
+    AiOAuthError,
+  );
+  assertEquals(kimiPollErr.code, "exchange_failed");
+  assertEquals(kimiPollErr.message.includes(shortCred), false);
+  assert(kimiPollErr.message.includes("[REDACTED]"));
+});

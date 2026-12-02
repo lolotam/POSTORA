@@ -1,5 +1,4 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { getModels } from "npm:@mariozechner/pi-ai@0.73.1";
 import { authenticateCaller } from "../_shared/auth-helper.ts";
 import {
   handleRestrictedCorsOptions,
@@ -9,11 +8,26 @@ import {
 } from "../_shared/cors.ts";
 import { callPiOAuth, defaultPiCallDeps } from "../_shared/aiOAuth/piCall.ts";
 import { defaultCredentialDeps, getFreshOAuthCredential } from "../_shared/aiOAuth/credentials.ts";
-import { finishLogin, startLogin } from "../_shared/aiOAuth/loginFlow.ts";
+import {
+  cancelDeviceLogin,
+  cancelPendingProviderDevices,
+  finishLogin,
+  pollDeviceLogin,
+  startDeviceLogin,
+  startLogin,
+} from "../_shared/aiOAuth/loginFlow.ts";
+import {
+  fallbackOAuthModels,
+  listLiveOAuthModels,
+  listOAuthModelsWithStatus,
+  readSyncedOAuthModels,
+  resolveAllowedOAuthModels,
+} from "../_shared/aiOAuth/models.ts";
+import { redactProviderError, sanitizeErrorCode } from "../_shared/ai-routing-errors.ts";
 import { isAiProviderOAuthEnabled } from "../_shared/aiOAuth/flag.ts";
 import { AiOAuthError } from "../_shared/aiOAuth/errors.ts";
 import { type OAuthProviderId } from "../_shared/aiOAuth/clients.ts";
-import { handle, type HandlerDeps, type OAuthStatusRow } from "./handler.ts";
+import { handle, type HandlerDeps, type ModelListSnapshot, type OAuthStatusRow } from "./handler.ts";
 import { resolveProviderKey } from "../_shared/providerKeys.ts";
 import type { RowReader } from "../_shared/providerEndpoint.ts";
 
@@ -42,6 +56,26 @@ Deno.serve(async (req) => {
 
   const loginDeps = { admin: admin as never, fetch: globalThis.fetch, now: () => Date.now() };
 
+  const listModelsWithStatus = (
+    oauthProvider: OAuthProviderId,
+    connected: boolean,
+    forceRefresh = false,
+  ): Promise<ModelListSnapshot> =>
+    listOAuthModelsWithStatus(
+      {
+        admin: admin as never,
+        getAccessToken: async (provider) => {
+          const credentials = defaultCredentialDeps(admin as never);
+          return (await getFreshOAuthCredential(credentials, provider)).apiKey;
+        },
+        fetchImpl: globalThis.fetch,
+        errorCodeFrom: (cause) => (cause instanceof AiOAuthError ? cause.code : "model_list_failed"),
+      },
+      oauthProvider,
+      connected,
+      forceRefresh,
+    );
+
   const deps: HandlerDeps = {
     isAdmin: async (userId) => {
       const { data, error } = await admin.from("user_roles")
@@ -49,15 +83,8 @@ Deno.serve(async (req) => {
       return !error && !!data;
     },
     oauthEnabled: async () => isAiProviderOAuthEnabled(admin as never),
-    listModels: (oauthProvider) => {
-      try {
-        // Infrastructure seam (ARCHITECTURE §31): pi-ai types the provider key
-        // as a narrow KnownProvider union; the registry seam keeps it a string.
-        return getModels(oauthProvider as never).map((m) => m.id);
-      } catch {
-        return [];
-      }
-    },
+    listModels: (oauthProvider) => fallbackOAuthModels(oauthProvider as OAuthProviderId).map((m) => m.id),
+    listModelsWithStatus,
     providerInfo: async (providerCode) => {
       const { data, error } = await admin.from("ai_providers")
         .select("name, is_active").eq("provider_code", providerCode).maybeSingle();
@@ -83,7 +110,22 @@ Deno.serve(async (req) => {
     start: (provider: OAuthProviderId, userId) => startLogin(loginDeps, provider, userId),
     finish: (provider: OAuthProviderId, pasted: string, userId) =>
       finishLogin(loginDeps, provider, pasted, userId),
+    startDevice: (provider: OAuthProviderId, userId) => startDeviceLogin(loginDeps, provider, userId),
+    pollDevice: (provider: OAuthProviderId, attemptId: string, userId) =>
+      pollDeviceLogin(loginDeps, provider, attemptId, userId),
+    cancelDevice: (provider: OAuthProviderId, attemptId, userId) =>
+      cancelDeviceLogin(loginDeps, provider, userId, attemptId),
+    onConnected: async (provider: OAuthProviderId) => {
+      await listModelsWithStatus(provider, true, true);
+    },
+    scheduleBackground: (work) => {
+      const runtime = (globalThis as { EdgeRuntime?: { waitUntil?: (promise: Promise<unknown>) => void } }).EdgeRuntime;
+      if (typeof runtime?.waitUntil === "function") runtime.waitUntil(work);
+    },
     disconnect: async (provider) => {
+      // Fence any in-flight device polls for this provider before removing the
+      // stored connection so a racing poll cannot re-save credentials.
+      await cancelPendingProviderDevices(loginDeps, provider);
       // Reporting not_connected after a failed delete would leave a live
       // credential the admin believes is gone.
       const { error } = await admin.rpc("delete_ai_oauth_connection", { p_oauth_provider: provider });
@@ -94,8 +136,20 @@ Deno.serve(async (req) => {
       try {
         const credentials = defaultCredentialDeps(admin as never);
         const { apiKey } = await getFreshOAuthCredential(credentials, provider);
+        const synced = await readSyncedOAuthModels(admin as never, provider).catch(() => ({
+          models: [],
+          syncedAt: null,
+          hasRows: false,
+        }));
+        let allowedModels = resolveAllowedOAuthModels(provider, synced);
+        if (!allowedModels.some((m) => m.id === modelId)) {
+          const live = await listLiveOAuthModels(provider, apiKey, globalThis.fetch).catch(() => null);
+          if (live && live.source === "live") {
+            allowedModels = live.models;
+          }
+        }
         const response = await callPiOAuth(
-          defaultPiCallDeps(),
+          defaultPiCallDeps({ allowedModels: { [provider]: allowedModels } }),
           provider,
           modelId,
           { messages: [{ role: "user", content: "Reply with OK" }] },
@@ -105,16 +159,22 @@ Deno.serve(async (req) => {
         const latency_ms = Date.now() - startedAt;
         if (!response.ok) {
           // callPiOAuth already redacted the provider text against the api key.
-          // Surface the message only, never the raw envelope.
+          // Surface the sanitized message only, never the raw envelope.
+          const headerDetail = response.headers.get("x-oauth-error-detail");
           const raw = await response.text().catch(() => "");
-          let message = raw.slice(0, 300);
+          let message = headerDetail ?? raw;
           try {
-            const parsed = JSON.parse(raw) as { error?: { message?: string } };
-            if (typeof parsed.error?.message === "string") message = parsed.error.message.slice(0, 300);
+            const parsed = JSON.parse(raw) as { error?: { message?: string; code?: string } };
+            if (typeof parsed.error?.message === "string") message = parsed.error.message;
+            else if (headerDetail) message = headerDetail;
+            else {
+              const safeCode = sanitizeErrorCode(parsed.error?.code, apiKey);
+              if (safeCode) message = safeCode;
+            }
           } catch {
-            // Not JSON: the truncated text is already redacted.
+            // Not JSON: fall through to shared sanitization.
           }
-          return { ok: false, latency_ms, error: message };
+          return { ok: false, latency_ms, error: redactProviderError(message, apiKey, 300) };
         }
         return { ok: true, latency_ms };
       } catch (cause) {
@@ -135,8 +195,8 @@ Deno.serve(async (req) => {
         source: "ai-provider-auth",
         message: "refused",
         user_id: userId,
-        metadata: { action, reason },
-      });
+        metadata: { action, reason: sanitizeErrorCode(reason) ?? "refused" },
+      }).abortSignal(AbortSignal.timeout(250));
       if (error) console.warn({ event: "ai_provider_auth_log_failed", action, reason });
     },
   };
@@ -157,7 +217,7 @@ Deno.serve(async (req) => {
   } catch (cause) {
     console.warn({
       event: "ai_provider_auth_failed",
-      reason: cause instanceof Error ? cause.message : "unknown",
+      reason: redactProviderError(cause instanceof Error ? cause.message : "unknown", "", 300),
     });
     return restrictedErrorResponse(req, "Internal error", 500);
   }

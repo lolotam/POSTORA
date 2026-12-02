@@ -22,7 +22,14 @@ export interface ChatPolicySnapshot {
   toolRegistry?: Record<string, string[]>;
 }
 
-const AUTH_NAMES: Record<string, string> = { claude: "Claude subscription", openai: "OpenAI Codex subscription", openrouter: "OpenRouter Auth" };
+const AUTH_NAMES: Record<string, string> = {
+  claude: "Claude subscription",
+  openai: "OpenAI Codex subscription",
+  openrouter: "OpenRouter Auth",
+  moonshot: "Kimi Code subscription",
+  minimax: "MiniMax Code subscription",
+  zai: "Z.ai Coding Plan subscription",
+};
 
 function catalogueFor(source: ChatPolicySnapshot, providerCode: string, authMethod: "api_key" | "oauth", category: "chat" | "agent_triage" | "search") {
   const provider = source.providers.find(p => p.provider_code === providerCode);

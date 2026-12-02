@@ -239,10 +239,154 @@ Deno.test("prompt_tokens includes cached prompt tokens", async () => {
   assertEquals(json.usage.total_tokens, 1060);
 });
 
-Deno.test("defaultPiCallDeps resolves a real pi model", () => {
+Deno.test("defaultPiCallDeps resolves a real pi model and rejects unlisted ids with 424", async () => {
   const deps = defaultPiCallDeps();
   const model = deps.getModel("openai", "gpt-4o-mini") as Record<string, unknown> | undefined;
   assert(model !== undefined, "pi-ai getModel must resolve gpt-4o-mini");
   assertEquals(model.id, "gpt-4o-mini");
   assertEquals(deps.getModel("openai", "not-a-real-model"), undefined);
+  assertEquals(deps.getModel("anthropic", "not-a-real-claude-model"), undefined);
+  assertEquals(deps.getModel("zai-coding", "not-a-real-zai-model"), undefined);
+
+  const refused = await callPiOAuth(deps, "anthropic", "not-a-real-claude-model", BODY, "key-1", 1000);
+  assertEquals(refused.status, 424);
+
+  const allowedDeps = defaultPiCallDeps({
+    allowedModels: {
+      "zai-coding": [{ id: "glm-future-9", contextWindow: 200_000 }],
+    },
+  });
+  const allowedModel = allowedDeps.getModel("zai-coding", "glm-future-9") as Record<string, unknown> | undefined;
+  assert(allowedModel !== undefined);
+  assertEquals(allowedModel.contextWindow, 200_000);
+  assertEquals(allowedDeps.getModel("zai-coding", "other-model"), undefined);
+});
+
+Deno.test("piCall sanitizes Unicode header diagnostics, marks local 422s, and drops token-shaped upstream codes", async () => {
+  const { deps: unicodeDeps } = captureDeps({
+    errorMessage: "upstream failure 日本語 🚀 Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig_val",
+    stopReason: "error",
+  });
+  const unicodeRes = await callPiOAuth(
+    unicodeDeps,
+    "anthropic",
+    "claude-sonnet-4-5",
+    { ...BODY, tools: [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }] },
+    "key-1",
+    1000,
+    undefined,
+    { toolsEnabled: true },
+  );
+  assertEquals(unicodeRes.status, 422);
+  assertEquals(unicodeRes.headers.get("x-oauth-local-refusal"), "1");
+  const detailHeader = unicodeRes.headers.get("x-oauth-error-detail") ?? "";
+  assert(!detailHeader.includes("sig_val"));
+  assert(/^[\x20-\x7E]*$/.test(detailHeader));
+
+  const original = globalThis.fetch;
+  const secretCode = ["sk", "ant", "secret", "token", "1234567890"].join("-");
+  globalThis.fetch = async () =>
+    Response.json(
+      { error: { code: secretCode, message: "bad entity" } },
+      { status: 422 },
+    );
+  try {
+    const compatDeps = defaultPiCallDeps({ allowedModels: { "kimi-coding": ["kimi-for-coding"] } });
+    const upstream422 = await callPiOAuth(
+      compatDeps,
+      "kimi-coding",
+      "kimi-for-coding",
+      { messages: [{ role: "user", content: "hi" }] },
+      "key-1",
+      1000,
+    );
+    assertEquals(upstream422.status, 422);
+    assertEquals(upstream422.headers.get("x-oauth-local-refusal"), null);
+    const body = await upstream422.json();
+    assertEquals(body.error.code, undefined);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+Deno.test("piCall strips short opaque request credentials echoed in upstream error code, type, and message across compat and stream paths", async () => {
+  const shortCred = "abc123";
+  const original = globalThis.fetch;
+
+  // 1. OpenAI-compatible inference error (e.g. kimi-coding): code AND message contain shortCred.
+  globalThis.fetch = async () =>
+    Response.json(
+      { error: { code: shortCred, type: `type_${shortCred}`, message: `invalid credential ${shortCred}` } },
+      { status: 401 },
+    );
+  try {
+    const compatDeps = defaultPiCallDeps({ allowedModels: { "kimi-coding": ["kimi-for-coding"] } });
+    const compatRes = await callPiOAuth(
+      compatDeps,
+      "kimi-coding",
+      "kimi-for-coding",
+      { messages: [{ role: "user", content: "hi" }] },
+      shortCred,
+      1000,
+    );
+    assertEquals(compatRes.status, 401);
+    const compatText = await compatRes.text();
+    assert(!compatText.includes(shortCred), "short credential must never survive in compat error response");
+    const compatJson = JSON.parse(compatText);
+    assertEquals(compatJson.error.code, undefined);
+    assert(compatJson.error.message.includes("[REDACTED]"));
+  } finally {
+    globalThis.fetch = original;
+  }
+
+  // 2. MiniMax base_resp error where status_code and status_msg echo a short numeric credential.
+  const numericCred = "40199";
+  globalThis.fetch = async () =>
+    Response.json({ base_resp: { status_code: 40199, status_msg: `bad key ${numericCred}` } });
+  try {
+    const mmDeps = defaultPiCallDeps({ allowedModels: { "minimax-code": ["MiniMax-M3.1-Flash"] } });
+    const mmRes = await callPiOAuth(
+      mmDeps,
+      "minimax-code",
+      "MiniMax-M3.1-Flash",
+      { messages: [{ role: "user", content: "hi" }] },
+      numericCred,
+      1000,
+    );
+    assertEquals(mmRes.status, 502);
+    const mmText = await mmRes.text();
+    assert(!mmText.includes(numericCred));
+    const mmJson = JSON.parse(mmText);
+    assertEquals(mmJson.error.code, undefined);
+    assert(mmJson.error.message.includes("[REDACTED]"));
+  } finally {
+    globalThis.fetch = original;
+  }
+
+  // 3. Anthropic SSE stream error event where error.code AND error.message echo shortCred.
+  const sseBody = [
+    `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", content: [], model: "claude-sonnet-4-5", stop_reason: null, usage: { input_tokens: 1, output_tokens: 0 } } })}\n\n`,
+    `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: shortCred, code: shortCred, message: `stream rejected ${shortCred}` } })}\n\n`,
+  ].join("");
+  globalThis.fetch = async () =>
+    new Response(sseBody, { status: 200, headers: { "content-type": "text/event-stream" } });
+  try {
+    const streamDeps = defaultPiCallDeps();
+    const streamRes = await callPiOAuth(
+      streamDeps,
+      "anthropic",
+      "claude-sonnet-4-5",
+      { messages: [{ role: "user", content: "hi" }] },
+      shortCred,
+      1000,
+    );
+    const detailHeader = streamRes.headers.get("x-oauth-error-detail") ?? "";
+    const codeHeader = streamRes.headers.get("x-oauth-upstream-code");
+    const streamText = await streamRes.text();
+    assert(!detailHeader.includes(shortCred), "stream detail header must not leak short credential");
+    assertEquals(codeHeader, null);
+    assert(!streamText.includes(shortCred), "stream response body must not leak short credential");
+  } finally {
+    globalThis.fetch = original;
+  }
 });

@@ -1964,7 +1964,12 @@ Deno.serve(async (req) => {
           }, Math.min(CHAT_TIMEOUT_MS, budgetMs), routingAdmin, { continuation: oauthContinuation }, signal), signal));
           if (authConfigured) {
             try { candidate.choices[0].message = canonicalAssistant(candidate.choices[0].message); }
-            catch { throw new AgentOAuthRefusal("oauth_response_invalid"); }
+            catch (cause) {
+              throw new AgentOAuthRefusal(
+                "oauth_response_invalid",
+                cause instanceof Error && cause.message ? cause.message : "assistant message failed canonical validation",
+              );
+            }
           }
           const selectedAuth = tier.credentialSource === "platform" && tier.authMethod === "oauth";
           if ((authToolsActive || selectedAuth) && budget === "tools") {
@@ -1974,9 +1979,11 @@ Deno.serve(async (req) => {
             const definitions = validateToolDefinitions({ tools: roundToolDefinitions });
             const allowed = new Set(definitions.map(tool => tool.function.name));
             const proposed = message.tool_calls ?? [];
-            if (proposed.some((call: { function: { name: string } }) => !allowed.has(call.function.name) || !authActionSafety(call.function.name, customToolByName))) throw new AgentOAuthRefusal("oauth_response_invalid");
+            if (proposed.some((call: { function: { name: string } }) => !allowed.has(call.function.name) || !authActionSafety(call.function.name, customToolByName))) {
+              throw new AgentOAuthRefusal("oauth_response_invalid", "assistant proposed disallowed tool call");
+            }
             try { validatedTranscript({ messages: [...messages, message, ...proposed.map((call: { id: string }) => ({ role: "tool", tool_call_id: call.id, content: "validation only" }))] }); }
-            catch { throw new AgentOAuthRefusal("oauth_response_invalid"); }
+            catch { throw new AgentOAuthRefusal("oauth_response_invalid", "assistant proposed invalid tool transcript"); }
           }
           if (selectedAuth) {
             authToolsActive = true;
@@ -1995,6 +2002,9 @@ Deno.serve(async (req) => {
           if (err instanceof AgentOAuthRefusal) await logAgentAuthEvent(admin, request.user_id, {
             provider: modelChain[mi].provider, model: modelChain[mi].model, level: mi, attempt: iteration,
             duration_ms: Date.now() - attemptStartedAt, code: err.code,
+            ...(err.detail ? { detail: err.detail } : {}),
+            ...(err.upstreamStatus !== undefined ? { upstream_status: err.upstreamStatus } : {}),
+            ...(err.upstreamCode ? { upstream_code: err.upstreamCode } : {}),
             auth_method: failedTier.credentialSource === "platform" && failedTier.authMethod === "oauth" ? "oauth" : "api_key",
           }, modelBudgetRemaining(startedAt, Date.now()));
           await invalidateRejectedUserTier(routingAdmin, request.user_id, route, err);

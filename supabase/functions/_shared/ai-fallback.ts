@@ -5,7 +5,7 @@ import { AI_USER_KEY_INVALID, redactProviderError } from "./ai-routing-errors.ts
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import type { AiRoutingAdmin } from "./ai-user-routing.ts";
 import type { OAuthChainDeps } from "./aiOAuth/chainTier.ts";
-import { callOAuthTier, isOAuthTierModel } from "./aiOAuth/chainTier.ts";
+import { callOAuthTier, isActiveOAuthTierModel } from "./aiOAuth/chainTier.ts";
 import { BUILTIN_CHAT_PROVIDERS, loadOpenAiCompatibleBase } from "./providerEndpoint.ts";
 import { resolveProviderKey } from "./providerKeys.ts";
 import { bufferedResponse, withDeadline } from "./deadline.ts";
@@ -28,6 +28,7 @@ export interface AiTierResult {
   provider: string;
   model: string;
   status: number;
+  upstreamStatus?: number;
   error?: string;
   credentialSource?: 'user' | 'platform';
   authMethod?: AiAuthMethod;
@@ -265,13 +266,24 @@ export async function fetchCategoryAiSettings(supabaseAdmin: SupabaseClient, cat
   // must not be able to take out the last line of defence for every AI category.
   let useConfiguredLastResort = false;
   if (configuredLastResortAuthMethod === 'oauth') {
-    // A subscription model has no ai_models row; the subscription's own model
-    // registry is its catalogue.
-    useConfiguredLastResort = isOAuthTierModel(configuredLastResortProvider, configuredLastResortModel);
-    if (!useConfiguredLastResort) {
+    try {
+      useConfiguredLastResort = await isActiveOAuthTierModel(
+        supabaseAdmin as unknown as SupabaseClient | undefined,
+        configuredLastResortProvider,
+        configuredLastResortModel,
+        signal,
+      );
+      if (!useConfiguredLastResort) {
+        console.warn(
+          `[ai-fallback] ignoring ${category} third tier ` +
+          `${configuredLastResortProvider}/${configuredLastResortModel}: not a subscription model`,
+        );
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
       console.warn(
         `[ai-fallback] ignoring ${category} third tier ` +
-        `${configuredLastResortProvider}/${configuredLastResortModel}: not a subscription model`,
+        `${configuredLastResortProvider}/${configuredLastResortModel}: catalog read failed; keeping hardcoded floor`,
       );
     }
   } else if (configuredLastResortProvider && configuredLastResortModel) {
@@ -500,7 +512,12 @@ export async function callAiChain(admin: AiRoutingAdmin | undefined, requestBody
           credentialSource: tier.credentialSource, fallbackReason, tiers: [...tiers, ...skipped] };
         attempt.error = redactProviderError(await outcome.response.text(), '');
       } else {
-        attempt.error = outcome.error;
+        if (outcome.upstreamStatus !== undefined) attempt.upstreamStatus = outcome.upstreamStatus;
+        attempt.error = redactProviderError(
+          outcome.detail ? `${outcome.error}: ${outcome.detail}` : outcome.error,
+          '',
+          500,
+        );
       }
       continue;
     }
@@ -591,6 +608,7 @@ export async function logAiCall(
         provider: t.provider,
         model: t.model,
         status: t.status,
+        ...(t.upstreamStatus !== undefined ? { upstream_status: t.upstreamStatus } : {}),
         error: t.error || undefined,
         credential_source: t.credentialSource,
         reason: t.reason,
