@@ -488,9 +488,21 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     expectCurrentShellState("All", null);
     unmount();
 
+    const { unmount: unmountThreads } = renderAt("/messaging?platform=threads");
+    expect(await screen.findByTestId("page-threads-mentions")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("current-location").textContent).toBe("/messaging/thread"));
+    expectCurrentShellState("All", null);
+    unmountThreads();
+
     renderAt("/platforms/tiktok");
     expect(await screen.findByTestId("page-platform-overview")).toBeInTheDocument();
     expectCurrentShellState("TikTok", "/platforms/tiktok");
+  });
+
+  it("lazy-loads DashboardLayout behind ProtectedRoute instead of importing it statically on public routes", async () => {
+    const routesSource = (await import("node:fs")).readFileSync("src/components/AnimatedRoutes.tsx", "utf8");
+    expect(routesSource).not.toMatch(/import\s+\{\s*DashboardLayout\s*\}\s+from/);
+    expect(routesSource).toMatch(/lazyWithRetry\([\s\S]*@\/components\/layout\/DashboardLayout/);
   });
 
   it.each([

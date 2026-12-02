@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -39,6 +40,7 @@ import {
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type { NavEntry, NavWorkspace } from "@/components/layout/navTree";
+import { useShellNavigationGuard } from "@/components/layout/shellChromeHooks";
 
 export type ViewportMode = "phone" | "tablet" | "desktop";
 
@@ -184,6 +186,7 @@ export function RailShell({
   const navigate = useNavigate();
   const location = useLocation();
   const viewportMode = useViewportMode();
+  const { interceptNavigation, guardLinkClick } = useShellNavigationGuard();
 
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>(activeWorkspaceId);
   const [desktopPanelOpen, setDesktopPanelOpen] = useState(true);
@@ -205,6 +208,12 @@ export function RailShell({
     setTabletPanelOpen(false);
     setMobileDrawerOpen(false);
   }, [activeWorkspaceId, activeEntryPath, location.pathname, location.search]);
+
+  // Close transient viewport overlays when crossing breakpoints so rotating back later never reopens them.
+  useEffect(() => {
+    setTabletPanelOpen(false);
+    setMobileDrawerOpen(false);
+  }, [viewportMode]);
 
   // Global Ctrl+K / Cmd+K shortcut for the page finder (yields to editable fields & handled events).
   useEffect(() => {
@@ -232,6 +241,12 @@ export function RailShell({
     );
   }, [visibleTree, selectedWorkspaceId, activeWorkspaceId]);
 
+  const closeTabletPanelAndRestoreFocus = useCallback(() => {
+    setTabletPanelOpen(false);
+    const targetId = resolvedWorkspace?.id ?? activeWorkspaceId;
+    railButtonsRef.current.get(targetId)?.focus();
+  }, [resolvedWorkspace?.id, activeWorkspaceId]);
+
   // Make covered main column inert and handle Escape when the tablet overlay is open.
   const isTabletOverlayOpen = viewportMode === "tablet" && tabletPanelOpen && Boolean(resolvedWorkspace);
   useEffect(() => {
@@ -242,18 +257,16 @@ export function RailShell({
     if (!isTabletOverlayOpen) return;
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.defaultPrevented || event.key !== "Escape") return;
       event.preventDefault();
-      setTabletPanelOpen(false);
-      const targetId = resolvedWorkspace?.id ?? activeWorkspaceId;
-      railButtonsRef.current.get(targetId)?.focus();
+      closeTabletPanelAndRestoreFocus();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       if (el) el.inert = false;
     };
-  }, [isTabletOverlayOpen, resolvedWorkspace?.id, activeWorkspaceId]);
+  }, [isTabletOverlayOpen, closeTabletPanelAndRestoreFocus]);
 
   // Spec §11 answer 2: phone bottom bar holds All, up to 3 connected platforms only, then More.
   const phoneBarWorkspaces = useMemo(() => {
@@ -322,7 +335,9 @@ export function RailShell({
       window.open(entry.path, "_blank", "noopener,noreferrer");
       return;
     }
-    navigate(entry.path);
+    if (!interceptNavigation(() => navigate(entry.path))) {
+      navigate(entry.path);
+    }
   };
 
   const entryItemClass = (active: boolean) =>
@@ -374,7 +389,7 @@ export function RailShell({
       <Link
         key={entry.path}
         to={entry.path}
-        onClick={onNavigate}
+        onClick={(event) => guardLinkClick(event, () => navigate(entry.path), onNavigate)}
         aria-current={active ? "page" : undefined}
         className={cn(entryItemClass(active), hidden && "border border-dashed border-amber-500/50")}
       >
@@ -398,7 +413,7 @@ export function RailShell({
       <div className="mx-3 mb-2 rounded-lg border border-destructive/40 bg-destructive/5 p-2.5 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs text-destructive min-w-0">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <span role="alert" className="truncate">
+          <span role="status" aria-live="polite" className="truncate">
             {t("platforms.accountLoadError", "Could not load connected platforms.")}
           </span>
         </div>
@@ -437,9 +452,9 @@ export function RailShell({
 
   return (
     <div
-      style={{ "--shell-topbar-h": "3.5rem" } as CSSProperties}
+      style={{ "--shell-topbar-h": "calc(3.5rem + 1px)" } as CSSProperties}
       className={cn(
-        "min-h-screen w-full bg-background flex overflow-x-clip",
+        "min-h-screen supports-[height:100dvh]:min-h-[100dvh] w-full bg-background flex overflow-x-clip",
         "[--shell-bottombar-h:calc(4rem+env(safe-area-inset-bottom,0px))] min-[600px]:[--shell-bottombar-h:0px]",
       )}
     >
@@ -449,7 +464,11 @@ export function RailShell({
           aria-label={t("rail.ariaLabel", "Workspaces")}
           className="hidden min-[600px]:flex w-[84px] shrink-0 z-[46] flex-col items-center border-e border-sidebar-border bg-sidebar sticky top-0 h-screen"
         >
-          <Link to="/" className="flex items-center justify-center h-14 w-full shrink-0">
+          <Link
+            to="/"
+            onClick={(event) => guardLinkClick(event, () => navigate("/"))}
+            className="flex items-center justify-center h-14 w-full shrink-0"
+          >
             <Logo size="sm" showText={false} />
           </Link>
 
@@ -556,7 +575,7 @@ export function RailShell({
                 type="button"
                 variant="ghost"
                 size="icon"
-                onClick={() => setTabletPanelOpen(false)}
+                onClick={closeTabletPanelAndRestoreFocus}
                 aria-label={t("panel.hide", "Hide navigation panel")}
                 className="min-h-[44px] min-w-[44px] text-muted-foreground"
               >
@@ -681,7 +700,11 @@ export function RailShell({
                 >
                   {mobileDrawerOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
                 </Button>
-                <Link to="/" className="flex items-center shrink-0">
+                <Link
+                  to="/"
+                  onClick={(event) => guardLinkClick(event, () => navigate("/"))}
+                  className="flex items-center shrink-0"
+                >
                   <Logo size="sm" showText={false} />
                 </Link>
               </>

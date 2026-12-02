@@ -38,6 +38,9 @@ import { useSearchParams } from "react-router-dom";
 import { useDebouncedCallback } from "@/hooks/shared";
 import { Icon3D } from "@/components/fx/Icon3D";
 import { Reveal } from "@/components/fx/Reveal";
+import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
+import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
+import { useRegisterShellNavigationGuard } from "@/components/layout/shellChromeHooks";
 
 // Custom node types mapping
 const nodeTypes = { 
@@ -80,6 +83,13 @@ function CanvasInner() {
   const [showWorkflowList, setShowWorkflowList] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const {
+    guard: guardNavigation,
+    pending: pendingDiscard,
+    confirmDiscard,
+    cancel: cancelDiscard,
+  } = useUnsavedChangesGuard(hasUnsavedChanges);
+  useRegisterShellNavigationGuard(hasUnsavedChanges, guardNavigation);
   
   const {
     isSaving,
@@ -529,6 +539,15 @@ function CanvasInner() {
           <KeyboardShortcutsDialog
             open={showShortcuts}
             onOpenChange={setShowShortcuts}
+          />
+
+          <UnsavedChangesDialog
+            open={pendingDiscard}
+            onCancel={cancelDiscard}
+            onDiscard={() => {
+              setHasUnsavedChanges(false);
+              confirmDiscard();
+            }}
           />
         </div>
       </div>

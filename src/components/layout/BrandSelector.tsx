@@ -15,7 +15,7 @@ import { useBrandProfile } from "@/hooks/useBrandProfile";
  * Selecting a brand scopes the rail workspaces and platform overview pages to that brand's accounts.
  */
 export function BrandSelector() {
-  const { t } = useTranslation("nav");
+  const { t, i18n } = useTranslation("nav");
   const {
     profiles,
     activeProfileId,
@@ -28,7 +28,7 @@ export function BrandSelector() {
   if (isError) {
     return (
       <div className="flex items-center gap-1.5 min-w-0">
-        <span role="alert" className="sr-only">
+        <span role="status" aria-live="polite" className="sr-only">
           {t("platforms.loadError", "Could not load brand profiles. Please retry.")}
         </span>
         <Button
@@ -48,7 +48,7 @@ export function BrandSelector() {
   if (!isResolved || profiles.length === 0 || !activeProfileId) return null;
 
   return (
-    <Select value={activeProfileId} onValueChange={setSelectedProfileId}>
+    <Select dir={i18n?.dir?.() ?? "ltr"} value={activeProfileId} onValueChange={setSelectedProfileId}>
       <SelectTrigger
         aria-label={t("brandSelector.ariaLabel", "Select brand")}
         className="min-h-[44px] min-w-0 w-auto max-w-[130px] sm:max-w-[160px] md:max-w-[200px] gap-1.5 border-border bg-background px-2.5 text-xs sm:text-sm font-medium [&>span]:truncate"

@@ -6,6 +6,8 @@ import Setup from "@/pages/whatsapp/Setup";
 
 const messagingState = vi.hoisted(() => ({
   isLoading: false,
+  isError: false,
+  refetch: vi.fn(),
   accounts: [
     {
       id: "acc-wa-1",
@@ -28,12 +30,25 @@ vi.mock("@/hooks/useMessaging", () => ({
   useMessagingAccounts: () => ({
     accounts: messagingState.accounts,
     isLoading: messagingState.isLoading,
-    isError: false,
+    isError: messagingState.isError,
+    refetch: messagingState.refetch,
   }),
 }));
 
 vi.mock("@/components/messaging/WebhookManager", () => ({ WebhookManager: () => <div>Webhooks</div> }));
-vi.mock("@/components/messaging/WhatsAppSetup", () => ({ WhatsAppSetup: () => <div>WhatsAppSetup</div> }));
+vi.mock("@/components/messaging/WhatsAppSetup", () => ({
+  WhatsAppSetup: ({
+    connectedAccounts,
+    focusedAccountId,
+  }: {
+    connectedAccounts: Array<{ id: string }>;
+    focusedAccountId?: string | null;
+  }) => (
+    <div data-testid="wa-setup">
+      {`${focusedAccountId ?? "all"}:${connectedAccounts.map((a) => a.id).join(",")}`}
+    </div>
+  ),
+}));
 vi.mock("@/components/dashboard/UndeliveredStoreOrdersBanner", () => ({ UndeliveredStoreOrdersBanner: () => null }));
 vi.mock("@/components/whatsapp/WhatsAppPageHeader", () => ({
   WhatsAppPageHeader: ({ title }: { title: string }) => <h1>{title}</h1>,
@@ -52,6 +67,8 @@ vi.mock("@/components/messaging/WhatsAppDiagnostics", () => ({
 describe("WhatsApp Setup ?account= targeting", () => {
   beforeEach(() => {
     messagingState.isLoading = false;
+    messagingState.isError = false;
+    messagingState.refetch.mockReset();
   });
 
   it("targets the explicit ?account=<id> across Connect and Diagnostics when active", async () => {
@@ -63,27 +80,66 @@ describe("WhatsApp Setup ?account= targeting", () => {
 
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByTestId("bring-over-banner")).toHaveTextContent("acc-wa-1");
+    expect(screen.getByTestId("wa-setup")).toHaveTextContent("acc-wa-1:acc-wa-1");
+
+    await userEvent.click(screen.getByRole("tab", { name: "Webhooks" }));
+    expect(screen.getByText("Webhooks apply to your whole WhatsApp workspace.")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Clear account filter" })).toHaveAttribute(
+      "href",
+      "/messaging/whatsapp/setup?tab=webhooks",
+    );
 
     await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
     expect(await screen.findByTestId("wa-diagnostics")).toHaveTextContent("acc-wa-1");
   });
 
-  it("shows a clear unavailable message instead of selecting another number when explicit ?account=<id> is missing or inactive", () => {
-    render(
-      <MemoryRouter initialEntries={["/messaging/whatsapp/setup?account=acc-disconnected"]}>
+  it.each(["acc-disconnected", "", "   "])(
+    "shows unavailable recovery card without falling back for invalid ?account=%s",
+    (paramValue) => {
+      render(
+        <MemoryRouter initialEntries={[`/messaging/whatsapp/setup?account=${encodeURIComponent(paramValue)}`]}>
+          <Setup />
+        </MemoryRouter>,
+      );
+
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "The requested WhatsApp number is unavailable or no longer active.",
+      );
+      expect(screen.queryByTestId("bring-over-banner")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("wa-setup")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("wa-diagnostics")).not.toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "View all WhatsApp setup" })).toHaveAttribute(
+        "href",
+        "/messaging/whatsapp/setup",
+      );
+    },
+  );
+
+  it("shows loading state and retryable error state before mounting Setup tabs when ?account= is explicit", async () => {
+    messagingState.isLoading = true;
+    const { rerender } = render(
+      <MemoryRouter initialEntries={["/messaging/whatsapp/setup?account=acc-wa-1"]}>
+        <Setup />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole("status")).toHaveTextContent("Loading WhatsApp account...");
+    expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+
+    messagingState.isLoading = false;
+    messagingState.isError = true;
+    rerender(
+      <MemoryRouter initialEntries={["/messaging/whatsapp/setup?account=acc-wa-1"]}>
         <Setup />
       </MemoryRouter>,
     );
 
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "The requested WhatsApp number is unavailable or no longer active.",
+      "Could not verify the requested WhatsApp number. Please try again.",
     );
-    expect(screen.queryByTestId("bring-over-banner")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("wa-diagnostics")).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "View all WhatsApp setup" })).toHaveAttribute(
-      "href",
-      "/messaging/whatsapp/setup",
-    );
+    expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(messagingState.refetch).toHaveBeenCalledTimes(1);
   });
 
   it("uses default most-recent selection when no ?account= param is passed", async () => {
@@ -95,6 +151,7 @@ describe("WhatsApp Setup ?account= targeting", () => {
 
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByTestId("bring-over-banner")).toHaveTextContent("acc-wa-2");
+    expect(screen.getByTestId("wa-setup")).toHaveTextContent("all:acc-wa-1,acc-wa-2");
 
     await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
     expect(await screen.findByTestId("wa-diagnostics")).toHaveTextContent("acc-wa-1");

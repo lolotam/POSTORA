@@ -192,11 +192,9 @@ describe("OtherChannels", () => {
     expect(screen.getByText("Brand One Pins")).toBeInTheDocument();
     expect(screen.queryByText("brand2.bsky.social")).not.toBeInTheDocument();
 
-    const createLinks = screen.getAllByRole("link", { name: /Create/ });
-    expect(createLinks.length).toBeGreaterThanOrEqual(6);
-    for (const link of createLinks) {
-      expect(link).toHaveAttribute("href", "/post");
-    }
+    const createPostLink = screen.getByRole("link", { name: /Create Post/i });
+    expect(createPostLink).toHaveAttribute("href", "/post");
+    expect(screen.getAllByRole("link", { name: /Create/ })).toHaveLength(1);
 
     const connectButtons = screen.getAllByRole("button", { name: "Connect" });
     expect(connectButtons).toHaveLength(5);

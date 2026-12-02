@@ -30,7 +30,7 @@ import { AppFooter } from "@/components/layout/AppFooter";
 import { BrandSelector } from "@/components/layout/BrandSelector";
 import { RailShell } from "@/components/layout/RailShell";
 import { ShellChromeProvider } from "@/components/layout/ShellChromeContext";
-import { useShellChromeOptions } from "@/components/layout/shellChromeHooks";
+import { useShellChromeOptions, useShellNavigationGuard } from "@/components/layout/shellChromeHooks";
 import {
   activePlatformOverviewWorkspaceId,
   resolveActiveNav,
@@ -72,6 +72,7 @@ function DashboardLayoutInner({
     refetchProfiles,
   } = useBrandScopedAccounts();
   const chromeOptions = useShellChromeOptions();
+  const { interceptNavigation, guardLinkClick } = useShellNavigationGuard();
 
   const scheduledQuery = useScheduledPostCount();
   const scheduledCount = scheduledQuery.data;
@@ -175,7 +176,15 @@ function DashboardLayoutInner({
                 <Badge
                   variant={isAdmin || isPro || isBusiness ? "secondary" : "destructive"}
                   className={cn("text-[10px] px-1.5 py-0 h-4 w-fit font-semibold", !isAdmin && isFree && "cursor-pointer hover:bg-destructive/90")}
-                  onClick={!isAdmin && isFree ? () => navigate("/pricing") : undefined}
+                  onClick={
+                    !isAdmin && isFree
+                      ? () => {
+                          if (!interceptNavigation(() => navigate("/pricing"))) {
+                            navigate("/pricing");
+                          }
+                        }
+                      : undefined
+                  }
                 >
                   {isAdmin && <Shield className="h-2.5 w-2.5 me-0.5" />}
                   {!isAdmin && (isPro || isBusiness) && <Crown className="h-2.5 w-2.5 me-0.5" />}
@@ -189,7 +198,11 @@ function DashboardLayoutInner({
               <DropdownMenuSeparator />
               {section.entries.map((item) => (
                 <DropdownMenuItem key={item.path} asChild>
-                  <Link to={item.path} className="flex items-center gap-2 cursor-pointer">
+                  <Link
+                    to={item.path}
+                    onClick={(event) => guardLinkClick(event, () => navigate(item.path))}
+                    className="flex items-center gap-2 cursor-pointer"
+                  >
                     <item.icon className="h-4 w-4" />
                     {item.label}
                   </Link>
@@ -201,7 +214,11 @@ function DashboardLayoutInner({
             <>
               <DropdownMenuSeparator />
               <DropdownMenuItem asChild>
-                <Link to="/admin" className="flex items-center gap-2 cursor-pointer">
+                <Link
+                  to="/admin"
+                  onClick={(event) => guardLinkClick(event, () => navigate("/admin"))}
+                  className="flex items-center gap-2 cursor-pointer"
+                >
                   <Shield className="h-4 w-4" />
                   {t("userMenu.adminDashboard", "Admin Dashboard")}
                 </Link>

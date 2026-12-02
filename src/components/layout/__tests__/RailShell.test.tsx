@@ -1,11 +1,14 @@
-import { lazy, type ReactNode } from "react";
+import { lazy, useState, type ReactNode } from "react";
 import { readFileSync } from "node:fs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DashboardLayout } from "@/components/layout/DashboardLayout";
+import { useRegisterShellNavigationGuard } from "@/components/layout/shellChromeHooks";
+import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
+import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import CanvasPage from "@/pages/CanvasPage";
 import { useBrandProfileStore } from "@/stores/brandProfileStore";
 import { DEFAULT_FLAGS, type FeatureFlags } from "@/hooks/useFeatureFlags";
@@ -109,30 +112,66 @@ const LazyTestPage = lazy(
     }),
 );
 
+let currentViewportMode: "phone" | "tablet" | "desktop" = "desktop";
+const matchMediaListeners = new Set<(event: MediaQueryListEvent) => void>();
+
+function matchesQueryForMode(query: string, mode: "phone" | "tablet" | "desktop"): boolean {
+  if (query === "(min-width: 1024px)") return mode === "desktop";
+  if (query === "(max-width: 599.99px)") return mode === "phone";
+  if (query === "(min-width: 600px)") return mode === "tablet" || mode === "desktop";
+  return false;
+}
+
 function mockMatchMedia(mode: "phone" | "tablet" | "desktop") {
+  const modeChanged = currentViewportMode !== mode;
+  currentViewportMode = mode;
+  if (typeof window.matchMedia === "function" && matchMediaListeners.size > 0 && modeChanged) {
+    act(() => {
+      for (const listener of matchMediaListeners) {
+        listener({ matches: true } as MediaQueryListEvent);
+      }
+    });
+    return;
+  }
+
   Object.defineProperty(window, "matchMedia", {
     writable: true,
-    value: vi.fn().mockImplementation((query: string) => {
-      const matches =
-        query === "(min-width: 1024px)"
-          ? mode === "desktop"
-          : query === "(max-width: 599.99px)"
-            ? mode === "phone"
-            : query === "(min-width: 600px)"
-              ? mode === "tablet" || mode === "desktop"
-              : false;
-      return {
-        matches,
-        media: query,
-        onchange: null,
-        addListener: vi.fn(),
-        removeListener: vi.fn(),
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-        dispatchEvent: vi.fn(),
-      };
-    }),
+    value: vi.fn().mockImplementation((query: string) => ({
+      get matches() {
+        return matchesQueryForMode(query, currentViewportMode);
+      },
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn((_event: string, listener: (event: MediaQueryListEvent) => void) => {
+        matchMediaListeners.add(listener);
+      }),
+      removeEventListener: vi.fn((_event: string, listener: (event: MediaQueryListEvent) => void) => {
+        matchMediaListeners.delete(listener);
+      }),
+      dispatchEvent: vi.fn(),
+    })),
   });
+}
+
+function GuardedTestRoute() {
+  const [dirty, setDirty] = useState(true);
+  const { guard, pending, confirmDiscard, cancel } = useUnsavedChangesGuard(dirty);
+  useRegisterShellNavigationGuard(dirty, guard);
+  return (
+    <div>
+      <span>Guarded view</span>
+      <UnsavedChangesDialog
+        open={pending}
+        onCancel={cancel}
+        onDiscard={() => {
+          setDirty(false);
+          confirmDiscard();
+        }}
+      />
+    </div>
+  );
 }
 
 function renderShell(initialEntries = ["/dashboard"]) {
@@ -148,6 +187,8 @@ function renderShell(initialEntries = ["/dashboard"]) {
             <Route path="/platforms/:platform" element={<div>Platform view</div>} />
             <Route path="/platforms/other" element={<div>Other channels view</div>} />
             <Route path="/analytics/threads" element={<div>Threads analytics view</div>} />
+            <Route path="/analytics/instagram" element={<div role="alert">Failed to load connected accounts. Please try again.</div>} />
+            <Route path="/guarded" element={<GuardedTestRoute />} />
             <Route path="/canvas" element={<CanvasPage />} />
             <Route path="/lazy-page" element={<LazyTestPage />} />
           </Route>
@@ -168,10 +209,12 @@ describe("RailShell", () => {
     releaseLazyPage = null;
     localStorage.clear();
     useBrandProfileStore.setState({ byUser: {} });
+    matchMediaListeners.clear();
     mockMatchMedia("desktop");
   });
 
   afterEach(() => {
+    matchMediaListeners.clear();
     mockMatchMedia("desktop");
   });
 
@@ -363,10 +406,13 @@ describe("RailShell", () => {
     }
   });
 
-  it("shows an accessible rail retry state when social_accounts fails instead of silent empty state", async () => {
+  it("shows an accessible rail retry status without conflicting with the active page alert", async () => {
     viewerState.accountsError = true;
-    renderShell(["/dashboard"]);
-    expect(screen.getByRole("alert")).toHaveTextContent("Could not load connected platforms.");
+    renderShell(["/analytics/instagram"]);
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent("Failed to load connected accounts. Please try again.");
+    expect(screen.getByRole("status")).toHaveTextContent("Could not load connected platforms.");
     await userEvent.click(screen.getByRole("button", { name: "Retry loading accounts" }));
     expect(viewerState.refetchAccounts).toHaveBeenCalledTimes(1);
   });
@@ -442,7 +488,8 @@ describe("RailShell", () => {
     try {
       const { container } = renderShell(["/canvas"]);
       const root = container.firstElementChild as HTMLElement;
-      expect(root.style.getPropertyValue("--shell-topbar-h")).toBe("3.5rem");
+      expect(root.style.getPropertyValue("--shell-topbar-h")).toBe("calc(3.5rem + 1px)");
+      expect(root.className).toContain("supports-[height:100dvh]:min-h-[100dvh]");
       expect(root.className).toContain("[--shell-bottombar-h:calc(4rem+env(safe-area-inset-bottom,0px))]");
       expect(root.className).toContain("min-[600px]:[--shell-bottombar-h:0px]");
 
@@ -455,5 +502,85 @@ describe("RailShell", () => {
     } finally {
       document.documentElement.dir = "ltr";
     }
+  });
+
+  it("resets transient phone drawer and tablet overlay across breakpoint round-trips while keeping desktop panel state", async () => {
+    mockMatchMedia("phone");
+    renderShell(["/dashboard"]);
+
+    // Open phone drawer, rotate to desktop and back -> drawer is closed
+    await userEvent.click(screen.getByRole("button", { name: "Open menu" }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    mockMatchMedia("desktop");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    mockMatchMedia("phone");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Open tablet floating overlay, rotate to phone and back -> overlay is closed
+    mockMatchMedia("tablet");
+    await userEvent.click(screen.getByRole("button", { name: "All" }));
+    expect(screen.getByRole("navigation", { name: "All" })).toBeInTheDocument();
+    mockMatchMedia("phone");
+    mockMatchMedia("tablet");
+    expect(screen.queryByRole("navigation", { name: "All" })).not.toBeInTheDocument();
+
+    // Desktop panel collapse persists across desktop -> tablet -> desktop round-trip
+    mockMatchMedia("desktop");
+    await userEvent.click(screen.getByRole("button", { name: "Hide navigation panel" }));
+    expect(screen.getByRole("button", { name: "Show navigation panel" })).toBeInTheDocument();
+    mockMatchMedia("tablet");
+    mockMatchMedia("desktop");
+    expect(screen.getByRole("button", { name: "Show navigation panel" })).toBeInTheDocument();
+  });
+
+  it("leaves the tablet floating panel open when Escape closes the Ctrl+K finder, and restores rail focus from close button", async () => {
+    mockMatchMedia("tablet");
+    renderShell(["/dashboard"]);
+
+    const fbRailBtn = screen.getByRole("button", { name: "Facebook" });
+    await userEvent.click(fbRailBtn);
+    const fbNav = screen.getByRole("navigation", { name: "Facebook" });
+    expect(fbNav).toBeInTheDocument();
+
+    // Open Ctrl+K finder while tablet panel is open, then press Escape -> only finder closes
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(await screen.findByPlaceholderText("Jump to a page...")).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByPlaceholderText("Jump to a page...")).not.toBeInTheDocument());
+    expect(screen.getByRole("navigation", { name: "Facebook" })).toBeInTheDocument();
+
+    // Clicking / activating the tablet close button returns focus to the displayed workspace rail button
+    const panelAside = screen.getByRole("navigation", { name: "Facebook" }).closest("aside")!;
+    const closeBtn = within(panelAside).getByRole("button", { name: "Hide navigation panel" });
+    await userEvent.click(closeBtn);
+    expect(screen.queryByRole("navigation", { name: "Facebook" })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(fbRailBtn);
+  });
+
+  it("enforces active page unsaved-changes guard for panel links and Ctrl+K page finder", async () => {
+    renderShell(["/guarded"]);
+    expect(screen.getByText("Guarded view")).toBeInTheDocument();
+
+    // Panel link click prompts before navigating
+    const panel = screen.getByRole("navigation", { name: "All" });
+    await userEvent.click(within(panel).getByRole("link", { name: "Create Post" }));
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+    expect(screen.getByText("Guarded view")).toBeInTheDocument();
+
+    // Keep editing stays on /guarded
+    await userEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+    expect(screen.getByText("Guarded view")).toBeInTheDocument();
+
+    // Ctrl+K finder also prompts and completes navigation on Discard changes
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const dialog = await screen.findByRole("dialog");
+    const searchInput = within(dialog).getByPlaceholderText("Jump to a page...");
+    await userEvent.type(searchInput, "Create Post");
+    await userEvent.click(within(dialog).getByText("Create Post"));
+
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    expect(await screen.findByText("Create post view")).toBeInTheDocument();
   });
 });

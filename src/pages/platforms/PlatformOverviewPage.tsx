@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import {
@@ -191,6 +191,14 @@ export default function PlatformOverviewPage() {
     [allAccounts, scopeReady],
   );
 
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const intervalId = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 60_000);
+    return () => window.clearInterval(intervalId);
+  }, []);
+
   const stats = useMemo(
     () =>
       platform
@@ -199,7 +207,7 @@ export default function PlatformOverviewPage() {
             platformAccounts,
             postsReady ? postsWithResults : [],
             profiles.length,
-            Date.now(),
+            nowMs,
             otherBrandPlatformAccountIds,
             allActiveAccountIds,
           )
@@ -210,6 +218,7 @@ export default function PlatformOverviewPage() {
       postsReady,
       postsWithResults,
       profiles.length,
+      nowMs,
       otherBrandPlatformAccountIds,
       allActiveAccountIds,
     ],
@@ -229,7 +238,11 @@ export default function PlatformOverviewPage() {
   const charLimit = platformCharLimits[platform];
   const requiresMedia = MEDIA_REQUIRED_PLATFORMS.includes(platform);
   const whatsappSetupHref = flags.msgWhatsapp ? "/messaging/whatsapp/setup" : "/profiles";
-  const actionsDisabled = !scopeReady || isResolvingProfile || connectingPlatform === platform;
+  const actionsDisabled =
+    !scopeReady ||
+    (platform === "whatsapp" && flagsLoading) ||
+    isResolvingProfile ||
+    connectingPlatform === platform;
   const handlerFlag = HANDLER_PLATFORM_FLAG[platform];
   const canRenderHandler =
     scopeReady &&
@@ -301,7 +314,7 @@ export default function PlatformOverviewPage() {
   };
 
   const renderConnectAction = (size?: "sm") => {
-    if (platform === "whatsapp" && scopeReady) {
+    if (platform === "whatsapp" && scopeReady && !flagsLoading) {
       return (
         <Button asChild variant={size ? "default" : "outline"} size={size} className="min-h-[44px]">
           <Link to={whatsappSetupHref}>
@@ -482,7 +495,7 @@ export default function PlatformOverviewPage() {
                   {t("platforms.connectionsDesc", "Accounts in the selected brand and their authorization status.")}
                 </CardDescription>
               </div>
-              <Button variant="ghost" size="sm" asChild>
+              <Button variant="ghost" size="sm" asChild className="min-h-[44px]">
                 <Link to="/connection-health">{t("userMenu.health", "Health")}</Link>
               </Button>
             </div>
@@ -556,7 +569,7 @@ export default function PlatformOverviewPage() {
                     {t("platforms.defaultsDesc", "Publishing constraints and token lifecycle for {{platform}}.", { platform: platformName })}
                   </CardDescription>
                 </div>
-                <Button variant="ghost" size="sm" asChild>
+                <Button variant="ghost" size="sm" asChild className="min-h-[44px]">
                   <Link to="/settings" className="gap-1.5">
                     <Settings className="h-3.5 w-3.5" aria-hidden="true" />
                     {t("userMenu.settings", "Settings")}

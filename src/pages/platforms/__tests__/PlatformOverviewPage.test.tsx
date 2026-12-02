@@ -1,11 +1,11 @@
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import PlatformOverviewPage from "@/pages/platforms/PlatformOverviewPage";
-import { scopeAccountsByBrand } from "@/hooks/useBrandProfile";
+import { scopeAccountsByBrand, useEnsureBrandProfileId } from "@/hooks/useBrandProfile";
 import {
   computePlatformOverviewStats,
   getPlatformSharedLinks,
@@ -28,6 +28,7 @@ const mockState = vi.hoisted(() => ({
   refetchAccounts: vi.fn(),
   handleConnectPlatform: vi.fn(),
   handleReconnectPlatform: vi.fn(),
+  ensureDefaultProfile: vi.fn().mockResolvedValue("prof-1"),
   profiles: [
     { id: "prof-1", user_id: "user-1", name: "Brand One", share_token: null, is_public: false, created_at: "", updated_at: "" },
     { id: "prof-2", user_id: "user-1", name: "Brand Two", share_token: null, is_public: false, created_at: "", updated_at: "" },
@@ -141,7 +142,7 @@ vi.mock("@/hooks/useSocialProfiles", () => ({
     error: mockState.profilesError ? new Error("profiles failed") : null,
     refetch: mockState.refetchProfiles,
   }),
-  useEnsureDefaultProfile: () => ({ mutateAsync: vi.fn().mockResolvedValue("prof-1") }),
+  useEnsureDefaultProfile: () => ({ mutateAsync: (...args: unknown[]) => mockState.ensureDefaultProfile(...args) }),
 }));
 
 vi.mock("@/hooks/useSocialAccounts", () => ({
@@ -351,6 +352,9 @@ describe("platformOverviewModel capability matrix", () => {
     expect(scopeAccountsByBrand(items, "prof-2", true, "prof-1").map((a) => a.id)).toEqual([
       "acc-fb-2",
     ]);
+    // Empty profile list (activeProfileId === null) still allows onboarding unassigned accounts
+    // WITHOUT leaking accounts already assigned to another brand.
+    expect(scopeAccountsByBrand(items, null, true, null).map((a) => a.id)).toEqual(["acc-null"]);
   });
 });
 
@@ -513,5 +517,139 @@ describe("PlatformOverviewPage", () => {
   it("renders NotFound for an unknown platform slug", () => {
     renderPlatform("myspace");
     expect(screen.queryByRole("button", { name: "Connect" })).not.toBeInTheDocument();
+  });
+
+  it("disables WhatsApp Connect and Reconnect while feature flags are loading instead of linking to /profiles", () => {
+    const initialAccounts = mockState.accounts;
+    mockState.accounts = [
+      ...initialAccounts,
+      {
+        ...initialAccounts[0],
+        id: "acc-wa-1",
+        platform: "whatsapp",
+        platform_username: "Main WA",
+        social_profile_id: "prof-1",
+      },
+    ];
+    mockState.flags = { ...allFlagsEnabled(), msgWhatsapp: true };
+    mockState.flagsLoading = true;
+    try {
+      const { rerender } = renderPlatform("whatsapp");
+      for (const btn of screen.getAllByRole("button", { name: /Connect/i })) {
+        expect(btn).toBeDisabled();
+      }
+      expect(screen.getByRole("button", { name: /Reconnect/i })).toBeDisabled();
+      expect(screen.queryByRole("link", { name: /Reconnect/i })).not.toBeInTheDocument();
+
+      mockState.flagsLoading = false;
+      rerender(<PlatformOverviewPage />);
+
+      expect(screen.getByRole("link", { name: /Reconnect/i })).toHaveAttribute(
+        "href",
+        "/messaging/whatsapp/setup?account=acc-wa-1",
+      );
+      expect(screen.getAllByRole("link", { name: /Connect/i }).some(
+        (link) => link.getAttribute("href") === "/messaging/whatsapp/setup",
+      )).toBe(true);
+    } finally {
+      mockState.accounts = initialAccounts;
+    }
+  });
+
+  it("keeps Health and Settings overview shortcuts at or above the 44px touch target", () => {
+    renderPlatform("facebook");
+    const healthLink = screen.getByRole("link", { name: "Health" });
+    const settingsLink = screen.getByRole("link", { name: "Settings" });
+    expect(healthLink.className).toContain("min-h-[44px]");
+    expect(settingsLink.className).toContain("min-h-[44px]");
+  });
+
+  it("stores brand selections per user key without overwriting another user's saved brand", () => {
+    useBrandProfileStore.getState().setSelectedProfileId("user-1", "prof-1");
+    useBrandProfileStore.getState().setSelectedProfileId("user-2", "prof-2");
+    expect(localStorage.getItem("postora.selectedBrandProfile.user-1")).toBe("prof-1");
+    expect(localStorage.getItem("postora.selectedBrandProfile.user-2")).toBe("prof-2");
+
+    useBrandProfileStore.getState().setSelectedProfileId("user-1", "prof-1b");
+    expect(localStorage.getItem("postora.selectedBrandProfile.user-1")).toBe("prof-1b");
+    expect(localStorage.getItem("postora.selectedBrandProfile.user-2")).toBe("prof-2");
+  });
+
+  it("sets isResolving on joining callers and sibling hook instances while shared default profile creation is pending", async () => {
+    let resolveMutation!: (id: string) => void;
+    mockState.ensureDefaultProfile.mockImplementationOnce(
+      () => new Promise<string>((resolve) => { resolveMutation = resolve; }),
+    );
+
+    function TwoCallers() {
+      const first = useEnsureBrandProfileId(null, true);
+      const second = useEnsureBrandProfileId(null, true);
+      return (
+        <div>
+          <button type="button" onClick={() => { void first.resolveProfileId(); }}>Start first</button>
+          <button type="button" onClick={() => { void second.resolveProfileId(); }}>Join second</button>
+          <span data-testid="first-state">{String(first.isResolving)}</span>
+          <span data-testid="second-state">{String(second.isResolving)}</span>
+        </div>
+      );
+    }
+
+    render(<TwoCallers />);
+    expect(screen.getByTestId("first-state")).toHaveTextContent("false");
+    expect(screen.getByTestId("second-state")).toHaveTextContent("false");
+
+    await act(async () => {
+      screen.getByRole("button", { name: "Start first" }).click();
+    });
+    expect(screen.getByTestId("first-state")).toHaveTextContent("true");
+    expect(screen.getByTestId("second-state")).toHaveTextContent("true");
+
+    await act(async () => {
+      screen.getByRole("button", { name: "Join second" }).click();
+    });
+    expect(mockState.ensureDefaultProfile).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("second-state")).toHaveTextContent("true");
+
+    await act(async () => {
+      resolveMutation("prof-created");
+    });
+    expect(screen.getByTestId("first-state")).toHaveTextContent("false");
+    expect(screen.getByTestId("second-state")).toHaveTextContent("false");
+    mockState.ensureDefaultProfile.mockResolvedValue("prof-1");
+  });
+
+  it("refreshes time-based scheduled post counts without data changes when the clock advances", () => {
+    vi.useFakeTimers();
+    const baseNow = new Date("2026-06-01T10:00:00Z");
+    vi.setSystemTime(baseNow);
+    const initialPosts = mockState.posts;
+    mockState.posts = [
+      {
+        id: "post-soon",
+        user_id: "user-1",
+        caption: "About to pass",
+        platforms: ["facebook"],
+        media_file_ids: null,
+        status: "scheduled",
+        scheduled_at: "2026-06-01T10:00:30Z",
+        posted_at: null,
+        created_at: "2026-06-01T09:00:00Z",
+        metadata: { selected_account_ids: ["acc-fb-1"] },
+        platformResults: [],
+      },
+    ];
+    try {
+      renderPlatform("facebook");
+      const scheduledHeader = screen.getByText("Scheduled Posts").parentElement!;
+      expect(within(scheduledHeader).getByRole("heading")).toHaveTextContent("1");
+
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(within(scheduledHeader).getByRole("heading")).toHaveTextContent("0");
+    } finally {
+      mockState.posts = initialPosts;
+      vi.useRealTimers();
+    }
   });
 });

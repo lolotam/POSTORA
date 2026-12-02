@@ -1,6 +1,8 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { MemoryRouter, useSearchParams } from "react-router-dom";
+import { MemoryRouter, useNavigate, useSearchParams } from "react-router-dom";
+import { ShellChromeProvider } from "@/components/layout/ShellChromeContext";
+import { useShellNavigationGuard } from "@/components/layout/shellChromeHooks";
 import UnifiedAgentSetupPage from "../UnifiedAgentSetupPage";
 
 vi.mock("@/components/layout/DashboardLayout", () => ({
@@ -108,5 +110,42 @@ describe("UnifiedAgentSetupPage unsaved guard", () => {
     fireEvent.click(await screen.findByRole("button", { name: /comments/i }));
 
     expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+  });
+
+  it("blocks shell navigation via Finder/links when edits are unsaved and allows it after Discard", async () => {
+    function ShellNavProbe() {
+      const navigate = useNavigate();
+      const { interceptNavigation } = useShellNavigationGuard();
+      const jump = () => {
+        const dest = "/automation?platform=facebook";
+        if (!interceptNavigation(() => navigate(dest))) {
+          navigate(dest);
+        }
+      };
+      return (
+        <button type="button" onClick={jump}>
+          Shell jump to Facebook
+        </button>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={["/automation?platform=instagram"]}>
+        <ShellChromeProvider>
+          <ShellNavProbe />
+          <UnifiedAgentSetupPage />
+          <SearchProbe />
+        </ShellChromeProvider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /make dirty/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Shell jump to Facebook" }));
+
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+    expect(screen.getByTestId("platform-param")).toHaveTextContent("instagram");
+
+    fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    expect(screen.getByTestId("platform-param")).toHaveTextContent("facebook");
   });
 });

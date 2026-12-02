@@ -159,9 +159,6 @@ export default function OtherChannels() {
                       <Plus className="h-4 w-4 me-1.5" aria-hidden="true" />
                       {t("common:connect", "Connect")}
                     </Button>
-                    <Button variant="secondary" size="sm" asChild className="min-h-[44px]">
-                      <Link to="/post">{t("common:create", "Create")}</Link>
-                    </Button>
                   </div>
                 </div>
               </CardHeader>

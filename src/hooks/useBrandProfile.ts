@@ -1,18 +1,28 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "@/hooks/useAuth";
 import { useSocialAccounts, type SocialAccount } from "@/hooks/useSocialAccounts";
 import { useEnsureDefaultProfile, useSocialProfiles, type SocialProfile } from "@/hooks/useSocialProfiles";
-import { useBrandProfileStore } from "@/stores/brandProfileStore";
+import { readStoredBrandProfileId, useBrandProfileStore } from "@/stores/brandProfileStore";
 
 const inFlightDefaultProfiles = new Map<string, Promise<string | null>>();
+const flightListeners = new Map<string, Set<(resolving: boolean) => void>>();
+
+function notifyFlightListeners(flightKey: string, resolving: boolean) {
+  const listeners = flightListeners.get(flightKey);
+  if (!listeners) return;
+  for (const listener of listeners) {
+    listener(resolving);
+  }
+}
 
 /**
  * Filter active social accounts to the currently selected brand (`social_profile_id`).
  *
  * - Before profiles resolve (`isResolved === false`), returns `[]` so accounts from other
  *   brands are never exposed or acted on during initial load or after a failed profile query.
- * - When resolved with no profiles yet (`activeProfileId === null`), returns `accounts`
- *   so single-account onboarding before profile creation keeps working.
+ * - When resolved with no profiles yet (`activeProfileId === null`), returns only unassigned
+ *   accounts (`social_profile_id === null`) so stale empty caches never leak accounts already
+ *   assigned to another brand.
  * - Unassigned accounts (`social_profile_id === null`) attach ONLY to `defaultProfileId`
  *   (the user's first brand by `created_at`), never to other brands.
  */
@@ -23,7 +33,9 @@ export function scopeAccountsByBrand<T extends { social_profile_id: string | nul
   defaultProfileId: string | null = activeProfileId,
 ): T[] {
   if (!isResolved) return [];
-  if (!activeProfileId) return [...accounts];
+  if (!activeProfileId) {
+    return accounts.filter((account) => account.social_profile_id === null);
+  }
   const includeUnassigned = defaultProfileId !== null && activeProfileId === defaultProfileId;
   return accounts.filter(
     (account) =>
@@ -65,7 +77,7 @@ export function useBrandProfile(): BrandProfileSelection {
   const defaultProfileId = profiles[0]?.id ?? null;
 
   const storedProfileId = useBrandProfileStore((state) =>
-    userId ? state.byUser[userId] ?? null : null,
+    userId ? state.byUser[userId] ?? readStoredBrandProfileId(userId) : null,
   );
   const persistSelection = useBrandProfileStore((state) => state.setSelectedProfileId);
 
@@ -160,21 +172,45 @@ export function useEnsureBrandProfileId(
   const { user } = useAuth();
   const ensureDefaultProfile = useEnsureDefaultProfile();
   const inFlightRef = useRef<Promise<string | null> | null>(null);
-  const [isResolving, setIsResolving] = useState(false);
+  const flightKey = user?.id ?? "__anonymous__";
+  const [isResolving, setIsResolving] = useState(() => inFlightDefaultProfiles.has(flightKey));
+
+  useEffect(() => {
+    setIsResolving(inFlightDefaultProfiles.has(flightKey));
+    let listeners = flightListeners.get(flightKey);
+    if (!listeners) {
+      listeners = new Set();
+      flightListeners.set(flightKey, listeners);
+    }
+    listeners.add(setIsResolving);
+    return () => {
+      listeners?.delete(setIsResolving);
+      if (listeners && listeners.size === 0) {
+        flightListeners.delete(flightKey);
+      }
+    };
+  }, [flightKey]);
 
   const resolveProfileId = useCallback(async () => {
     if (!isResolved) return null;
     if (activeProfileId) return activeProfileId;
     if (inFlightRef.current) return inFlightRef.current;
 
-    const flightKey = user?.id ?? "__anonymous__";
     const sharedExisting = inFlightDefaultProfiles.get(flightKey);
     if (sharedExisting) {
-      return sharedExisting;
+      setIsResolving(true);
+      inFlightRef.current = sharedExisting;
+      return sharedExisting.finally(() => {
+        if (inFlightRef.current === sharedExisting) {
+          inFlightRef.current = null;
+        }
+        setIsResolving(inFlightDefaultProfiles.has(flightKey));
+      });
     }
 
     const task = (async () => {
       setIsResolving(true);
+      notifyFlightListeners(flightKey, true);
       try {
         const createdId = await ensureDefaultProfile.mutateAsync();
         return typeof createdId === "string" ? createdId : null;
@@ -185,13 +221,14 @@ export function useEnsureBrandProfileId(
         inFlightRef.current = null;
         inFlightDefaultProfiles.delete(flightKey);
         setIsResolving(false);
+        notifyFlightListeners(flightKey, false);
       }
     })();
 
     inFlightRef.current = task;
     inFlightDefaultProfiles.set(flightKey, task);
     return task;
-  }, [activeProfileId, isResolved, ensureDefaultProfile, onError, user?.id]);
+  }, [activeProfileId, isResolved, ensureDefaultProfile, onError, flightKey]);
 
   return { resolveProfileId, isResolving };
 }

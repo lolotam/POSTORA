@@ -33,7 +33,8 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
+import { useShellNavigationGuard } from "@/components/layout/shellChromeHooks";
 
 interface CanvasToolbarProps {
   workflowName: string;
@@ -79,6 +80,8 @@ export function CanvasToolbar({
   hasUnsavedChanges = false,
 }: CanvasToolbarProps) {
   const [isEditingName, setIsEditingName] = useState(false);
+  const navigate = useNavigate();
+  const { guardLinkClick } = useShellNavigationGuard();
 
   return (
     <div className="relative h-14 bg-card flex items-center px-4 gap-3 ring-1 ring-white/10">
@@ -92,7 +95,7 @@ export function CanvasToolbar({
         <Tooltip>
           <TooltipTrigger asChild>
             <Button variant="ghost" size="icon" className="h-8 w-8 hover:bg-white/5" asChild>
-              <Link to="/dashboard">
+              <Link to="/dashboard" onClick={(event) => guardLinkClick(event, () => navigate("/dashboard"))}>
                 <ChevronLeft className="h-4 w-4" />
               </Link>
             </Button>
@@ -108,7 +111,7 @@ export function CanvasToolbar({
               size="sm"
               className="h-8 gap-1.5 px-2.5 bg-white/5 ring-1 ring-white/10 hover:ring-violet-400/40 hover:bg-white/10 rounded-xl"
             >
-              <Link to="/dashboard">
+              <Link to="/dashboard" onClick={(event) => guardLinkClick(event, () => navigate("/dashboard"))}>
                 <Home className="h-4 w-4" />
                 <span className="hidden sm:inline">Home</span>
               </Link>

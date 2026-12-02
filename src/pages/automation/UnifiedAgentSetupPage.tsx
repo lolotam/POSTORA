@@ -17,6 +17,7 @@ import { PlatformIcon } from "@/components/PlatformIcon";
 import { cn } from "@/lib/utils";
 import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
+import { useRegisterShellNavigationGuard } from "@/components/layout/shellChromeHooks";
 
 interface PlatformOption {
   id: AiAgentPlatform;
@@ -61,6 +62,7 @@ export default function UnifiedAgentSetupPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [agentDirty, setAgentDirty] = useState(false);
   const { guard, pending, confirmDiscard, cancel } = useUnsavedChangesGuard(agentDirty);
+  useRegisterShellNavigationGuard(agentDirty, guard);
   
   const platformParam = searchParams.get("platform") as AiAgentPlatform;
   const platform: AiAgentPlatform = PLATFORMS.some((p) => p.id === platformParam) ? platformParam : "whatsapp";

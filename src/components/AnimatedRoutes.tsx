@@ -2,11 +2,15 @@ import { Routes, Route, Navigate } from "react-router-dom";
 import { whatsappRetiredRoutes } from "@/components/whatsapp/waNav";
 import { Suspense } from "react";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
-import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { PageLoader } from "@/components/PageLoader";
 import { PageTransition } from "@/components/PageTransition";
 import { lazyWithRetry } from "@/lib/lazyWithRetry";
 import { Sentry } from "@/lib/sentry";
+
+const DashboardLayout = lazyWithRetry(
+  () => import("@/components/layout/DashboardLayout").then((m) => ({ default: m.DashboardLayout })),
+  "DashboardLayout",
+);
 
 // Lets Sentry read the route tree so pageload/navigation spans carry the route pattern.
 const SentryRoutes = Sentry.withSentryReactRouterV7Routing(Routes);
