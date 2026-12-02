@@ -27,7 +27,7 @@ HEAVY obligations:
 The work is split into two PRs:
 
 - **Phase A** (this branch): make the webhook work and keep subscription state correct. No owner decision blocks it.
-- **Phase B** (separate PR, blocked on owner answers in §9): make the early-bird offer bill $5 once and the regular price afterwards.
+- **Phase B** (separate PR, blocked on owner answers in §10): make the early-bird offer bill $5 once and the regular price afterwards.
 
 ## 1. Root cause and evidence
 
@@ -72,7 +72,7 @@ The same two broken upserts (F1, F2) and the same stale price map (F4) also live
 - Trigger `on_subscription_change` (`AFTER INSERT OR UPDATE OF plan_id` on `user_subscriptions`) already clears a user's quota overrides on insert and on a real plan change (`20260823140300_quota_writers_clear_overrides.sql`).
 - `effective_user_quotas()` entitles a user while `user_subscriptions.status` is `active` or `past_due`.
 - `subscription_plans` has no Stripe price or product column: `free`, `pro` (19.99 / 199.99), `business` (49.99 / 499.99).
-- `stripe_webhook_events` exists on production (`event_id` PK, `event_type`, `received_at`, `processed_at`, `status`, `error`; RLS on, no policies) but **no migration in the repository creates it**.
+- `stripe_webhook_events` exists on production (`event_id` PK, `event_type`, `received_at DEFAULT now()`, `processed_at`, `status DEFAULT 'received'`, `error`; RLS on, no policies, grants to `service_role` only). It was created by `supabase/manual-sql/20260627180000_stripe_webhook_events.sql`, not by a file under `supabase/migrations/`, and it is part of the harness baseline `supabase/tests/baseline_schema.sql`.
 - Production has no `supabase_migrations.schema_migrations` ledger. Migrations are applied by hand, so the SQL must be idempotent.
 - No SQL function inserts into `user_subscriptions`. The only TypeScript insert is `AdminUsers.tsx:711`, which runs only when the user has no row. A unique key on `user_id` is therefore safe for every existing writer.
 
@@ -98,9 +98,9 @@ Related facts the owner should know:
 - The regular price is **$19.99**, not $19. The landing page shows "$19" struck through.
 - `src/components/landing/LandingPricing.tsx:33-36` advertises "$5 per month" with no "first month" wording, and Stripe Checkout showed the customer "$5.00 per month".
 - The yearly promo has the same shape: $99.99 every year, not once.
-- A separate attempt to list all subscriptions on the promo price was not completed. The database shows 2 Stripe-linked subscriptions in total, so at most 2 customers are on a promo price.
+- The Stripe call that lists every subscription was refused twice because its approval prompt timed out, so the number of customers on a promo price is **not verified**. The database links only 2 rows to Stripe subscriptions, but §7 step 10 explains why that count cannot be trusted.
 
-The fix is Phase B (§7). It needs owner decisions (§9, Q1–Q4) and owner-only Stripe changes (§8).
+The fix is Phase B (§9). It needs owner decisions (§10, Q1–Q4) and owner-only Stripe changes (§8).
 
 ## 3. Design
 
@@ -131,6 +131,7 @@ All paths are under `supabase/functions/stripe-webhook/` unless stated.
 | `../sync-user-quotas/syncUserQuotas.ts` | edit | Use the store for price → plan and for the role. |
 | `../backfill-subscription/index.ts` | edit | The same two fixes, plus the period read. |
 | `supabase/migrations/20261202120000_stripe_webhook_562.sql` | new | §5. |
+| `supabase/tests/stripe_webhook_562.sql`, `scripts/db-harness.sh`, `supabase/tests/README.md` | new / edit | SQL suite for the schema contract (Task 3b). |
 | `docs/runbooks/sql/20261202120000_stripe_webhook_562_rollback.sql` | new | §5.3. |
 | `src/integrations/supabase/types.ts` | edit | New table, columns and function (ARCHITECTURE §23). |
 | `.github/workflows/ci.yml` | edit | One new step in `deno-service-suites` (§6.3). |
@@ -144,7 +145,7 @@ Other functions already import across function folders (`sync-user-quotas` impor
 Resolution order for a subscription:
 
 1. The price id of the first subscription item, looked up in `subscription_plan_prices`.
-2. `plan_id` from the checkout session metadata or from `subscription.metadata.plan_id`, accepted only when it is a UUID that exists in `subscription_plans`. (`stripe-checkout` writes it at `index.ts:291-297`.)
+2. `plan_id` from the checkout session metadata or from `subscription.metadata.plan_id`, accepted only when it is a UUID that exists in `subscription_plans`. (`stripe-checkout` writes it at `index.ts:284-290`.)
 3. The `plan_id` already stored on the user's row.
 4. Otherwise unresolved.
 
@@ -172,7 +173,7 @@ export interface SyncHints {
 
 export type SyncResult =
   | { outcome: "synced"; userId: string; status: PermittedSubscriptionStatus; planId: string }
-  | { outcome: "ignored"; reason: "no_user" | "superseded_subscription" | "user_missing" };
+  | { outcome: "ignored"; reason: "no_user" | "not_current_subscription" | "user_missing" };
 
 export async function syncSubscriptionFromStripe(
   store: SubscriptionStore,
@@ -187,7 +188,12 @@ Steps, in this order:
 2. `userId = rowBySub?.user_id ?? hints.userId ?? asUuid(subscription.metadata?.user_id)`. None → `ignored: no_user`.
 3. `existing = rowBySub ?? store.findByUserId(userId)`.
 4. `status = mapStripeSubscriptionStatus(subscription.status)`; `entitling = status === "active" || status === "past_due"`.
-5. **Supersede guard.** If `existing` holds a different non-null `stripe_subscription_id` and the incoming subscription is not entitling → `ignored: superseded_subscription`. The cancellation of an old subscription cannot overwrite a newer one. If the incoming one is entitling, it replaces the row and a warning is logged.
+5. **Current-subscription guard.** A subscription that is not entitling (`cancelled` or `expired`) may write only to a row that already carries that same `stripe_subscription_id`. In every other case return `ignored: not_current_subscription` and write nothing. That covers three situations:
+   - no row yet: a never-activated or already-ended subscription must not create an `expired` row (the insert trigger would clear the user's overrides);
+   - a row with a null `stripe_subscription_id`: 8 of the 10 production rows are admin grants, and a Stripe cancellation must not end a grant, demote the role or clear overrides;
+   - a row linked to a different subscription: the end of an old subscription must not overwrite a newer one.
+
+   An entitling subscription always writes. When it replaces a row linked to a different non-null subscription id, log a warning (R11).
 6. Resolve `planId` as in §3.3.
 7. `store.upsertForUser({...})` with `onConflict: "user_id"`: `user_id`, `plan_id`, `status`, `stripe_customer_id`, `stripe_subscription_id`, `current_period_start`, `current_period_end` (both from `resolveSubscriptionPeriod`), `cancel_at_period_end`. Include `coupon_id` only when `hints.couponId` is non-null, so a later event never erases it. A foreign-key violation (`23503`, the user was deleted) returns `ignored: user_missing`. Any other error throws.
 8. Role: promote when `entitling`, otherwise demote (§3.4).
@@ -326,18 +332,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS user_subscriptions_stripe_subscription_id_key
   ON public.user_subscriptions (stripe_subscription_id)
   WHERE stripe_subscription_id IS NOT NULL;
 
--- 4. The event ledger. It exists on production but no migration ever created it.
-CREATE TABLE IF NOT EXISTS public.stripe_webhook_events (
-  event_id     text PRIMARY KEY,
-  event_type   text NOT NULL,
-  received_at  timestamptz NOT NULL DEFAULT now(),
-  processed_at timestamptz,
-  status       text NOT NULL DEFAULT 'received',
-  error        text
-);
-CREATE INDEX IF NOT EXISTS idx_stripe_webhook_events_received_at
-  ON public.stripe_webhook_events (received_at DESC);
-
+-- 4. The event ledger (created by supabase/manual-sql/20260627180000_stripe_webhook_events.sql).
 ALTER TABLE public.stripe_webhook_events
   ADD COLUMN IF NOT EXISTS claimed_at timestamptz,
   ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0;
@@ -433,11 +428,11 @@ JOIN public.subscription_plans p ON p.slug = v.slug
 ON CONFLICT (stripe_price_id) DO NOTHING;
 ```
 
-The implementer runs this file twice against a scratch Postgres that has the current schema and confirms both runs succeed and the second changes nothing. The function's output columns are named `claim_outcome` and `claim_attempts` so they cannot be confused with the table's `attempts` column inside the function body.
+Task 3b proves this file against the harness database, including a second application. The function's output columns are named `claim_outcome` and `claim_attempts` so they cannot be confused with the table's `attempts` column inside the function body.
 
 The six price ids are copied from `stripe-checkout/index.ts:14-31` and were checked against the live account by id suffix, amount and interval (§2).
 
-Before the PR is opened, the manager compares step 4's `CREATE TABLE` with the production table (`\d public.stripe_webhook_events`), including column defaults, and corrects the file if they differ. On production the statement is a no-op either way.
+Step 4 alters the existing ledger table and does not create it. The table is on production and in the harness baseline; an environment built without the manual SQL file needs that file first.
 
 Compatibility with the code that is deployed today: it fails at signature verification before any query, so applying the migration first changes nothing for it. The admin UI updates a user's subscription row in place and inserts only when none exists.
 
@@ -568,7 +563,24 @@ export interface SubscriptionStore {
 - `clearQuotaOverrides` upserts `CLEARED_QUOTA_OVERRIDES` on `user_quotas` with `onConflict: "user_id"`. Move the constant from `index.ts:30-36` into this file.
 - `recordReferral` keeps the current insert (`index.ts:361-381`), including the `referred_by` update.
 
-This adapter is the only file in the webhook that names tables. It gets no fake-database unit test; it is exercised by the post-deploy verification in §7 and by review. `deno check` must pass on it.
+This adapter is the only file in the webhook that names tables. The original failures F1 and F2 were mismatches between the code and the schema, which fakes cannot catch, so the adapter's statements are rehearsed against real Postgres in Task 3b. `deno check` must pass on the file.
+
+### Task 3b: SQL suite for the schema contract
+
+New suite `supabase/tests/stripe_webhook_562.sql`, added to the `SUITES` array in `scripts/db-harness.sh` and to the table in `supabase/tests/README.md`. Follow the existing suites: one transaction, synthetic fixtures, labelled `ASSERT`s, `ROLLBACK`, sentinel last. The harness baseline is schema-only, so the suite inserts its own `auth.users`, `subscription_plans` and `subscription_plan_prices` fixture rows.
+
+Assertions:
+
+- `INSERT INTO user_subscriptions … ON CONFLICT (user_id) DO UPDATE` inserts, then updates the same row; a plain second insert for the same user fails with `23505`.
+- Two rows with the same non-null `stripe_subscription_id` fail with `23505`; two rows with a null id are allowed.
+- An upsert for a user id that is not in `auth.users` fails with `23503`.
+- Role statements of §3.4: `user` → `subscriber`; an `admin` row is unchanged by promote and by demote; demote changes only a `subscriber` row; a user with no row gets one `subscriber` row.
+- `claim_stripe_webhook_event`: first call `claimed, 1`; second call `in_progress, 1`; after status `failed` → `claimed, 2` with `error` reset to null; after `claimed_at` is moved 10 minutes back on a `received` row → `claimed`; after `processed` → `duplicate`; after `ignored` → `duplicate`.
+- The status check rejects an unknown status.
+- Price lookup: a fixture price returns its plan; an unknown price returns no row.
+- Grant surface: under `SET ROLE anon` and `SET ROLE authenticated`, selecting from `stripe_webhook_events` and `subscription_plan_prices` and executing `claim_stripe_webhook_event` are all denied.
+
+Run `scripts/db-harness.sh` locally before pushing. The harness applies the migration once; also apply the migration file a second time by hand in the same database and confirm it succeeds and changes nothing.
 
 ### Task 4: reconciliation
 
@@ -586,18 +598,21 @@ Cases:
 8. Metadata `plan_id` that is not a UUID or not an existing plan is not used.
 9. No user anywhere → `ignored: no_user`, nothing written.
 10. `past_due` → status `past_due`, role stays `subscriber`, overrides untouched.
-11. `canceled` → status `cancelled`, role `subscriber` → `user`, overrides cleared.
+11. `canceled` for the subscription the row is linked to → status `cancelled`, role `subscriber` → `user`, overrides cleared.
 12. Cancellation for an admin: the role stays `admin`.
 13. Promotion for an admin: the role stays `admin`.
 14. A user with no role row is given one `subscriber` row.
-15. Supersede guard: the row holds subscription B, a `canceled` subscription A arrives → `ignored: superseded_subscription`, row unchanged.
-16. Replacement: the row holds a cancelled subscription A, an `active` subscription B arrives → the row moves to B.
+15. Guard, different subscription: the row holds subscription B, a `canceled` subscription A arrives → `ignored: not_current_subscription`; row, role and overrides unchanged.
+16. Guard, admin grant: the row is `active` with a null `stripe_subscription_id`, role `subscriber`, an override set; a `canceled` subscription arrives for that user → `ignored: not_current_subscription`; row, role and override unchanged.
+17a. Guard, no row: an `incomplete_expired` subscription for a user with no row → `ignored: not_current_subscription`, nothing inserted.
+17b. Replacement: the row holds a cancelled subscription A, an `active` subscription B arrives → the row moves to B.
+17c. A paid subscription for a user holding an admin grant (null id): the row takes the Stripe subscription id and the paid plan.
 17. Plan change pro → business: plan updated, overrides cleared.
 18. `coupon_id` is written when the hint has one, and is absent from the write when the hint is null.
 19. `upsertForUser` returns `user_missing` → `ignored: user_missing`, and no role or quota call is made.
 20. `upsertForUser` throws → the error propagates and no role or quota call is made.
 21. `promoteToSubscriber` throws → the error propagates.
-22. Unknown Stripe status (`paused`) → `expired`, not entitling.
+22. Unknown Stripe status (`paused`) on the linked subscription → `expired`, not entitling.
 
 ### Task 5: the ledger
 
@@ -617,7 +632,7 @@ export async function failEvent(supabase, eventId: string, message: string): Pro
 
 Tests, `eventLedger.test.ts`, with a minimal fake that records the `rpc` and `update` calls: the RPC name and arguments; the three outcomes are passed through; an RPC error throws; `failEvent` truncates to 1000 characters and swallows its own error.
 
-The claim's SQL behaviour is verified against a real database in §7 step 6, because CI has no Postgres for these suites.
+The claim's SQL behaviour is proven by the suite in Task 3b and checked once more on production in §7 step 6.
 
 ### Task 6: dispatch
 
@@ -632,7 +647,7 @@ Cases:
 5. Checkout with a `coupon_id` UUID that does not exist → written without `coupon_id`.
 6. Checkout with a valid referral code of another user → one referral recorded; a self-referral → none.
 7. A failing `recordReferral` or `sendEmail` does not fail the event.
-8. `customer.subscription.deleted` arriving **before** checkout (no row, metadata has the user): the live subscription is `canceled` → the row is written as `cancelled` and the role is not promoted; the later checkout event leaves it `cancelled`.
+8. `customer.subscription.deleted` arriving **before** checkout (no row, metadata has the user): the live subscription is `canceled` → `ignored: not_current_subscription`, nothing written. The later checkout event for the same cancelled subscription is ignored the same way and sends no welcome email.
 9. `customer.subscription.updated` with `previous_attributes.cancel_at_period_end === false` and live `true` → one `subscription_cancelled` email with the period end date; without that previous attribute → no email.
 10. `invoice.paid` for a renewal → `current_period_end` advances; a `past_due` row returns to `active`.
 11. `invoice.paid` without a subscription (a credit purchase) → `ignored: not_a_subscription_invoice`.
@@ -676,8 +691,8 @@ Both share F1, F2 and F4.
 `backfill-subscription/index.ts`:
 
 - Remove `PRICE_TO_PLAN` (lines 11–16) and resolve the plan the same way.
-- Lines 160–161 read `subscription.current_period_start` at the top level, which is undefined under the pinned API version and makes `toISOString()` throw. Use `resolveSubscriptionPeriod(subscription)`.
-- Lines 184–191: replace the role upsert with `store.promoteToSubscriber(profile.id)`.
+- Lines 162–163 and 223 read `subscription.current_period_start` and `current_period_end` at the top level, which is undefined under the pinned API version and makes `toISOString()` throw. Use `resolveSubscriptionPeriod(subscription)`.
+- Lines 185–191: replace the role upsert with `store.promoteToSubscriber(profile.id)`.
 
 If the reviewer wants a smaller PR, this task can move to its own follow-up PR, but the migration makes both files half-working, so the default is to keep it here. Say which was done in the PR body.
 
@@ -698,7 +713,7 @@ If the reviewer wants a smaller PR, this task can move to its own follow-up PR, 
     "${fn}/sync-user-quotas/syncUserQuotas.test.ts"
   ```
 
-  The test files are listed one by one because `index.test.ts` in the same folder is an integration suite. If `deno check` on an entrypoint fails for a reason that existed before this branch, report the error in the PR instead of adding `--no-check`.
+  The test files are listed one by one because `index.test.ts` in the same folder is an integration suite. No CI step runs the stripe-webhook or sync-user-quotas tests today, so this is their first CI run: execute the exact command locally first and add only the permission flags it proves necessary (the Stripe SDK may need `--allow-env`). If `deno check` on an entrypoint fails for a reason that existed before this branch, report the error in the PR instead of adding `--no-check`.
 - `docs/runbooks/stripe-webhook.md` (new, short): the event flow, the ledger statuses, how to read a `failed` row, how to add a price to `subscription_plan_prices`, and the rollout and rollback steps of §7.
 - Run `graphify update .` after the code changes.
 
@@ -724,7 +739,12 @@ If the reviewer wants a smaller PR, this task can move to its own follow-up PR, 
    - `select event_id, event_type, status, attempts, error from stripe_webhook_events order by received_at desc limit 10;` shows the event as `processed` (or `ignored` for the test event) with `attempts = 1`.
    - The `f54f150c` row still has plan pro, `active`, the same subscription id and `current_period_end = 2027-01-01 00:55:38+00`; its role is now `subscriber`; `effective_user_quotas` still returns the Pro limits.
    - No `failed` rows. If there are any, read `error` and stop.
-10. **Watch.** Check the ledger again after 24 hours and after the 2027-01-01 renewal of `sub_…jLms43`.
+10. **Reconcile what the webhook never saw.** No event was ever processed, and Stripe redelivers only the last three days. List every Stripe subscription with status `active` or `past_due` (`GET /v1/subscriptions?status=all&limit=100`, read-only, reporting only id suffix, status, price suffix, amount and interval) and compare the ids with `user_subscriptions.stripe_subscription_id`.
+    - A Stripe subscription with no matching row: the owner clicks "Resend" on its latest `invoice.paid` or `customer.subscription.created` event, or the repaired `sync-user-quotas` is run for that user. Both go through the same reconciliation code.
+    - A row marked `active` whose Stripe subscription is cancelled: the same "Resend" of its `customer.subscription.deleted` event.
+    - This list also gives the number of customers on a promo price, which Q4 needs.
+    This call was attempted twice while writing the plan and refused both times because the approval prompt timed out.
+11. **Watch.** Check the ledger again after 24 hours and after the 2027-01-01 renewal of `sub_…jLms43`.
 
 **Rollback.** Revert the merge commit on `main`; the sync restores the previous function, which answers 400 again, and Stripe keeps retrying for about three days, so no event is lost inside that window. Then, only if the schema must also go, Waleed runs the rollback SQL of §5.3. Restore table data from the snapshot only if a row was written wrongly, and say which rows.
 
@@ -754,14 +774,14 @@ Code changes in `supabase/functions/stripe-checkout/index.ts`:
 
 - Lines 13–33: read the regular price for the plan and interval from `subscription_plan_prices` (`is_promo = false`) instead of `PRICE_IDS`; delete `PROMO_PRICE_IDS`.
 - Lines 104–124: keep the eligibility check, but set `earlyBirdCouponId` instead of swapping `priceId`.
-- Lines 272–305: when `earlyBirdCouponId` is set, send `discounts: [{ coupon: earlyBirdCouponId }]` and omit `allow_promotion_codes`. The implementer must confirm in the current Stripe docs that Checkout rejects `discounts` together with `allow_promotion_codes` and accepts only one discount, which is how line 285 already treats it.
+- Lines 262–296: when `earlyBirdCouponId` is set, send `discounts: [{ coupon: earlyBirdCouponId }]` and omit `allow_promotion_codes`. The implementer must confirm in the current Stripe docs that Checkout rejects `discounts` together with `allow_promotion_codes` and accepts only one discount, which is how line 273 already treats it.
 - Add `early_bird: "true"` to the session and subscription metadata.
 - Tests: extract the line-item and discount decision into a pure function and test eligible monthly, eligible yearly, not eligible, and the coupon-code interaction decided in Q3.
 
 Points to verify during Phase B, not assumed here:
 
 - The session has `adaptive_pricing.enabled: true`. Confirm a fixed-amount USD coupon is accepted when Checkout presents another currency. If it is not, use `percent_off = 75` (monthly → $5.00) and `percent_off = 50` (yearly → $100.00, one cent above today's $99.99).
-- The eligibility count (`stripe.subscriptions.list({ status: "active", limit: 100 })`, line 109) counts every active subscription of every plan.
+- The eligibility count (`stripe.subscriptions.list({ status: "active", limit: 100 })`, line 108) counts every active subscription of every plan.
 
 Frontend: `src/components/landing/LandingPricing.tsx:33-41` and the in-app pricing page must say what is billed, for example "$5 first month, then $19.99/month". The exact wording is the owner's (Q2).
 
@@ -786,7 +806,7 @@ Each question lists the options and a recommendation. Phase A does not wait for 
 - (b) A supplied coupon replaces the early-bird discount.
 - Recommendation: (a). The coupon path is currently broken anyway (R6).
 
-**Q4. Existing subscribers on the $5 recurring price (at least `f54f150c`, at most 2).**
+**Q4. Existing subscribers on the $5 recurring price (at least `f54f150c`; the full count comes from §7 step 10).**
 - (a) Honour $5/month for them; change nothing.
 - (b) Move them to $19.99 from the next renewal, after notifying them.
 - Recommendation: (a) for anyone who was shown "$5.00 per month" at checkout, unless the owner decides otherwise. If (b), it must happen before 2027-01-01 00:55 UTC.
@@ -796,30 +816,30 @@ Each question lists the options and a recommendation. Phase A does not wait for 
 - (b) Add `UNIQUE (user_id)` to lock in one role per user.
 - Recommendation: (a). It needs no schema change, and (b) would forbid a multi-role model the schema was designed to allow.
 
-**Q7. The late welcome email for `f54f150c`.** The replay of their checkout event sends the `subscription_created` email one to three days after the payment.
-- (a) Send it. It is the confirmation they never received.
-- (b) Suppress it: skip the welcome email when `event.created` is more than 48 hours old.
-- Recommendation: (a). Option (b) is one condition in `handlers.ts` plus one test if the owner prefers it.
-
 **Q6. Where the price → plan mapping lives.**
 - (a) A database table `subscription_plan_prices` (this plan).
 - (b) A shared TypeScript constant imported by checkout, webhook and the repair functions.
 - Recommendation: (a). The brief asked for no hard-coded table, and a new Stripe price then needs one row, not a deploy. Cost: one more table and one more query per event.
+
+**Q7. The late welcome email for `f54f150c`.** The replay of their checkout event sends the `subscription_created` email one to three days after the payment.
+- (a) Send it. It is the confirmation they never received.
+- (b) Suppress it: skip the welcome email when `event.created` is more than 48 hours old.
+- Recommendation: (a). Option (b) is one condition in `handlers.ts` plus one test if the owner prefers it.
 
 Risks:
 
 - **R1. The replay arrives before anyone watches.** Stripe retries on its own schedule. Mitigation: §4 shows the replay keeps the row and changes only the role and the welcome email; step 9 of §7 checks it.
 - **R2. Two concurrent deliveries of one event.** Mitigation: the atomic claim; the second answers 409 and is retried.
 - **R3. A run dies after the claim.** The row stays `received`. Mitigation: a claim older than 120 seconds can be taken again.
-- **R4. Out-of-order events.** Mitigation: every handler reads the live subscription; the supersede guard protects a newer subscription.
+- **R4. Out-of-order events.** Mitigation: every handler reads the live subscription; the current-subscription guard (§3.5 step 5) protects a newer subscription and admin grants.
 - **R5. Stripe API unavailable during a webhook.** The event fails, answers 500 and is retried by Stripe. The handler makes one Stripe call per handled event.
-- **R6. Coupon path in `stripe-checkout` reads columns that do not exist.** It uses `discount_percent`, `valid_until`, `max_uses` and `current_uses`; production has `discount_type`, `discount_amount`, `expires_at`, `max_redemptions` and `total_redemptions`. A percentage coupon would be applied as a dollar amount, expiry and usage limits are never enforced, and the usage counter update fails silently. Not fixed here; file a separate issue. Option: fix it inside Phase B, since that PR edits the same lines.
+- **R6. Coupon path in `stripe-checkout` reads columns that do not exist.** It uses `discount_percent`, `valid_until`, `max_uses` and `current_uses` (`index.ts:172, 181, 187, 305`); production has `discount_type`, `discount_amount`, `expires_at`, `max_redemptions` and `total_redemptions`. A percentage coupon would be applied as a dollar amount, expiry and usage limits are never enforced, and the usage counter update fails silently. Not fixed here; file a separate issue. Option: fix it inside Phase B, since that PR edits the same lines.
 - **R7. `referrals.referral_code` is `UNIQUE`,** and the webhook stores the referrer's code in it, so a referrer's second referral fails with `23505`. The referral write is best-effort, so the subscription is unaffected. Not fixed here; file a separate issue.
 - **R8. Advertised limits differ from `subscription_plans`** (issue #562, owner comment: the page says 10 profiles and unlimited posts for Pro; the plan row gives 15 profiles, 30 accounts, 30 posts a day, 500 a month). Out of scope; the webhook grants whatever the plan row says.
 - **R9. Admin alert volume.** A permanently failing event is retried for three days. Mitigation: the alert is sent on the first attempt only; later attempts are visible in `stripe_webhook_events.attempts`.
 - **R10. `deno check` on the entrypoints may surface older type errors** in files that were never type-checked in CI. Mitigation: fix what this branch touches and report the rest.
 - **R11. Two live subscriptions for one user.** `stripe-checkout` blocks a second one by customer email, but it can still happen. The row follows the most recent entitling event and a warning is logged; billing cleanup is manual.
-- **R12. Not verified:** the full list of subscriptions on a promo price (the Stripe list call was not completed), and the column defaults of the production `stripe_webhook_events` table (§5.2 note).
+- **R12. Not verified:** the full list of Stripe subscriptions and their prices. The list call was refused twice on an approval timeout. §7 step 10 closes this.
 
 ## 11. Out of scope
 
