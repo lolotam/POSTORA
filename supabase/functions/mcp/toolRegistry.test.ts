@@ -30,17 +30,14 @@ const PHASE0_LEGACY_THIRD_PARTY_FIELDS: Readonly<Record<string, readonly string[
   ],
   list_posts: [
     "posts[].platform_posts[].platform_post_url",
-    "posts[].platform_posts[].error_message",
   ],
   get_post: [
     "post.platform_results[].post_id",
     "post.platform_results[].post_url",
-    "post.platform_results[].error_message",
   ],
   create_post: [
     "platform_results[].post_id",
     "platform_results[].post_url",
-    "platform_results[].error_message",
   ],
   upload_media: ["errors[].error"],
   get_post_analytics: ["data", "posts", "videos", "profile"],
@@ -99,7 +96,7 @@ Deno.test("registry, TOOL_POLICIES and TOOL_SCOPES name exactly the same set of 
   const policyNames = Object.keys(TOOL_POLICIES).sort();
   const scopeNames = Object.keys(TOOL_SCOPES).sort();
 
-  assertEquals(registryNames.length, 32);
+  assertEquals(registryNames.length, 33);
   assertEquals(registryNames, policyNames);
   assertEquals(registryNames, scopeNames);
 
@@ -220,9 +217,13 @@ Deno.test("every tool declares valid outputProvenance and blocks unallowlisted t
   }
 });
 
-Deno.test("create_post conditionalScopes matches argumentScopes across all tools", () => {
+Deno.test("conditionalScopes matches argumentScopes across all tools", () => {
   assertEquals(TOOL_REGISTRY.create_post.conditionalScopes, [
     { scope: "webhooks:manage", when: "webhook_url" },
+  ]);
+  assertEquals(TOOL_REGISTRY.register_webhook.conditionalScopes, [
+    { scope: "messages:read", when: "events", whenEventPrefixes: ["message.", "*"] },
+    { scope: "comments:read", when: "events", whenEventPrefixes: ["comment.", "threads.mention.", "*"] },
   ]);
 
   for (const name of REGISTERED_TOOL_NAMES) {
@@ -237,8 +238,15 @@ Deno.test("create_post conditionalScopes matches argumentScopes across all tools
       assertEquals(argumentScopes(name, { webhook_url: 0 }), []);
       assertEquals(argumentScopes(name, {}), []);
       assertEquals(argumentScopes(name, null), []);
+    } else if (name === "register_webhook") {
+      assertEquals(argumentScopes(name, { events: ["post.completed"] }), []);
+      assertEquals(argumentScopes(name, { events: ["message.whatsapp"] }), ["messages:read"]);
+      assertEquals(argumentScopes(name, { events: ["comment.instagram"] }), ["comments:read"]);
+      assertEquals(argumentScopes(name, { events: ["threads.mention.created"] }), ["comments:read"]);
+      assertEquals(argumentScopes(name, { events: ["*"] }), ["messages:read", "comments:read"]);
+      assertEquals(argumentScopes(name, {}), []);
     } else {
-      assertEquals(argumentScopes(name, { webhook_url: "https://example.com/hook" }), [], name);
+      assertEquals(argumentScopes(name, { webhook_url: "https://example.com/hook", events: ["*"] }), [], name);
     }
   }
 });

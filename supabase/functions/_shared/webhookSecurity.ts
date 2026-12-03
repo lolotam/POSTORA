@@ -1,4 +1,6 @@
-const UNSAFE_WEBHOOK_URL = "webhook_url must be a public HTTPS URL";
+export const UNSAFE_WEBHOOK_URL = "webhook_url must be a public HTTPS URL";
+export const WEBHOOK_REDIRECT_BLOCKED =
+  "Webhook redirects are only allowed within the same origin";
 
 function isUnsafeIpv4(hostname: string): boolean {
   const octets = hostname.split(".").map(Number);
@@ -25,8 +27,33 @@ function isUnsafeIpv4(hostname: string): boolean {
     (first === 203 && second === 0 && third === 113);
 }
 
+function expandMixedIpv6(address: string): string {
+  const lastColon = address.lastIndexOf(":");
+  if (lastColon === -1) return address;
+  const tail = address.slice(lastColon + 1);
+  if (!tail.includes(".")) return address;
+  const octets = tail.split(".").map(Number);
+  if (
+    octets.length !== 4 ||
+    octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)
+  ) {
+    return address;
+  }
+  const hi = ((octets[0] << 8) | octets[1]).toString(16);
+  const lo = ((octets[2] << 8) | octets[3]).toString(16);
+  return `${address.slice(0, lastColon + 1)}${hi}:${lo}`;
+}
+
+function embeddedIpv4IsUnsafe(hiWord: number, loWord: number): boolean {
+  return isUnsafeIpv4(
+    `${hiWord >> 8}.${hiWord & 255}.${loWord >> 8}.${loWord & 255}`,
+  );
+}
+
 function isUnsafeIpv6(hostname: string): boolean {
-  const address = hostname.replace(/^\[|\]$/g, "");
+  const address = expandMixedIpv6(hostname.replace(/^\[|\]$/g, ""));
+  if (!address.includes(":")) return false;
+
   const [before, after] = address.split("::");
   const left = before ? before.split(":") : [];
   const right = after ? after.split(":") : [];
@@ -34,14 +61,15 @@ function isUnsafeIpv6(hostname: string): boolean {
     address.split("::").length > 2 ||
     left.concat(right).some((part) => !/^[\da-f]{1,4}$/i.test(part))
   ) {
-    return false;
+    // Colon-containing literal that failed parsing (e.g. zone ID like %eth0): fail closed
+    return true;
   }
 
   const missing = 8 - left.length - right.length;
   const groups = address.includes("::")
     ? [...left, ...Array(missing).fill("0"), ...right]
     : left;
-  if (groups.length !== 8) return false;
+  if (groups.length !== 8) return true;
 
   const values = groups.map((group) => Number.parseInt(group, 16));
   const ipv4Compatible = values.slice(0, 6).every((value) => value === 0);
@@ -50,19 +78,24 @@ function isUnsafeIpv6(hostname: string): boolean {
   );
   const ipv4Translated = values.slice(0, 4).every((value) => value === 0) &&
     values[4] === 0xffff && values[5] === 0;
-  if (ipv4Compatible || ipv4Mapped || ipv4Translated) {
-    return isUnsafeIpv4(
-      `${values[6] >> 8}.${values[6] & 255}.${values[7] >> 8}.${
-        values[7] & 255
-      }`,
-    );
+  const nat64WellKnown = values[0] === 0x0064 && values[1] === 0xff9b &&
+    values.slice(2, 6).every((value) => value === 0);
+  if (ipv4Compatible || ipv4Mapped || ipv4Translated || nat64WellKnown) {
+    return embeddedIpv4IsUnsafe(values[6], values[7]);
+  }
+  if (values[0] === 0x2002) {
+    // 6to4 embeds IPv4 in words 1..2; always treat as unsafe if embedded IPv4 is unsafe (or block 6to4 outright for private/relay safety)
+    return embeddedIpv4IsUnsafe(values[1], values[2]);
   }
   return values.every((value) => value === 0) ||
-    values.slice(0, 7).every((value) => value === 0) && values[7] === 1 ||
+    (values.slice(0, 7).every((value) => value === 0) && values[7] === 1) ||
     (values[0] & 0xfe00) === 0xfc00 ||
     (values[0] & 0xffc0) === 0xfe80 ||
+    (values[0] & 0xffc0) === 0xfec0 ||
     (values[0] & 0xff00) === 0xff00 ||
-    (values[0] === 0x2001 && values[1] === 0x0db8);
+    (values[0] === 0x0100 && values[1] === 0 && values[2] === 0 && values[3] === 0) ||
+    (values[0] === 0x0064 && values[1] === 0xff9b && values[2] === 0x0001) ||
+    (values[0] === 0x2001 && (values[1] === 0x0db8 || values[1] === 0x0000));
 }
 
 function isInternalHostname(hostname: string): boolean {
@@ -74,6 +107,21 @@ function isInternalHostname(hostname: string): boolean {
     hostname.endsWith(".home") || hostname.endsWith(".corp");
 }
 
+function normalizeHostname(rawHostname: string): string {
+  return rawHostname.toLowerCase().replace(/\.+$/, "");
+}
+
+function isIpLiteral(hostname: string): boolean {
+  const unbracketed = hostname.replace(/^\[|\]$/g, "");
+  if (unbracketed.includes(":")) return true;
+  const parts = unbracketed.split(".");
+  return parts.length === 4 &&
+    parts.every((part) => {
+      const n = Number(part);
+      return part.length > 0 && Number.isInteger(n) && n >= 0 && n <= 255;
+    });
+}
+
 export function validateWebhookTarget(webhookUrl: string): string | null {
   let url: URL;
   try {
@@ -82,7 +130,11 @@ export function validateWebhookTarget(webhookUrl: string): string | null {
     return UNSAFE_WEBHOOK_URL;
   }
 
-  const hostname = url.hostname.toLowerCase().replace(/\.+$/, "");
+  if (url.username !== "" || url.password !== "") {
+    return UNSAFE_WEBHOOK_URL;
+  }
+
+  const hostname = normalizeHostname(url.hostname);
   if (
     url.protocol !== "https:" || isInternalHostname(hostname) ||
     isUnsafeIpv4(hostname) || isUnsafeIpv6(hostname)
@@ -97,15 +149,48 @@ type WebhookFetcher = (
   init?: RequestInit,
 ) => Promise<Response>;
 
+export type DnsResolver = (
+  hostname: string,
+  recordType: "A" | "AAAA",
+) => Promise<string[]>;
+
 export interface PostWebhookOptions {
-  /** Per-hop ceiling. */
+  /** Total ceiling across the initial request and any redirects. */
   timeoutMs?: number;
   /**
-   * How many redirect hops to follow. Every hop is revalidated either way --
-   * this bounds the total TIME one call can take, since each hop carries its
-   * own timeout, not how safe it is.
+   * How many redirect hops to follow within the same origin. Every hop is
+   * revalidated (URL + DNS) either way -- this also bounds total redirect work.
    */
   maxRedirects?: number;
+  /** Optional DNS resolver override for tests; defaults to Deno.resolveDns. */
+  resolveDns?: DnsResolver;
+}
+
+const defaultResolveDns: DnsResolver = (hostname, recordType) =>
+  Deno.resolveDns(hostname, recordType);
+
+async function assertResolvedHostIsPublic(
+  hostname: string,
+  resolveDns: DnsResolver,
+): Promise<void> {
+  if (isIpLiteral(hostname)) return;
+  const [ipv4Result, ipv6Result] = await Promise.allSettled([
+    resolveDns(hostname, "A"),
+    resolveDns(hostname, "AAAA"),
+  ]);
+  const ips: string[] = [];
+  if (ipv4Result.status === "fulfilled") ips.push(...ipv4Result.value);
+  if (ipv6Result.status === "fulfilled") ips.push(...ipv6Result.value);
+
+  for (const ip of ips) {
+    const clean = normalizeHostname(ip);
+    if (isUnsafeIpv4(clean) || isUnsafeIpv6(clean)) {
+      throw new Error(UNSAFE_WEBHOOK_URL);
+    }
+  }
+  if (ips.length === 0) {
+    throw new Error(UNSAFE_WEBHOOK_URL);
+  }
 }
 
 export async function postWebhook(
@@ -116,10 +201,34 @@ export async function postWebhook(
 ): Promise<Response> {
   const timeoutMs = options.timeoutMs ?? 10_000;
   const maxRedirects = options.maxRedirects ?? 5;
+  const deadline = Date.now() + timeoutMs;
+  const dnsResolver = options.resolveDns ?? defaultResolveDns;
+
   let target = webhookUrl;
+  let initialOrigin: string | null = null;
+
   for (let redirects = 0; redirects <= maxRedirects; redirects++) {
     const validationError = validateWebhookTarget(target);
     if (validationError) throw new Error(validationError);
+
+    const parsedTarget = new URL(target);
+    if (initialOrigin === null) {
+      initialOrigin = parsedTarget.origin;
+    } else if (parsedTarget.origin !== initialOrigin) {
+      throw new Error(WEBHOOK_REDIRECT_BLOCKED);
+    }
+
+    if (dnsResolver) {
+      await assertResolvedHostIsPublic(
+        normalizeHostname(parsedTarget.hostname),
+        dnsResolver,
+      );
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new DOMException("Webhook request timed out", "TimeoutError");
+    }
 
     const controller = new AbortController();
     const timeout = setTimeout(
@@ -127,7 +236,7 @@ export async function postWebhook(
         controller.abort(
           new DOMException("Webhook request timed out", "TimeoutError"),
         ),
-      timeoutMs,
+      Math.max(1, remainingMs),
     );
     let response: Response;
     try {
@@ -143,7 +252,8 @@ export async function postWebhook(
 
     const location = response.headers.get("location");
     if (!location) return response;
+    await response.body?.cancel().catch(() => {});
     target = new URL(location, target).toString();
   }
-  throw new Error("Webhook redirect limit exceeded");
+  throw new Error(WEBHOOK_REDIRECT_BLOCKED);
 }

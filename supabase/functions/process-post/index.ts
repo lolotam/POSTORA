@@ -87,7 +87,7 @@ import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-
 // Import shared utilities from _shared folder
 // NOTE: These modules are now extracted to reduce file size and improve maintainability
 // See: supabase/functions/_shared/platforms/ for reusable platform utilities
-import type { PlatformMetadata as SharedPlatformMetadata } from "../_shared/platforms/types.ts";
+import type { PlatformMetadata as CanonicalPlatformMetadata } from "../_shared/platforms/metadata.ts";
 import { classifyMetaFailure } from "../_shared/metaErrors.ts";
 import { graphId, type GraphResponse } from "./graphResponse.ts";
 import {
@@ -151,6 +151,8 @@ import { scrubSettledPostCaptionInDb } from "./youtubeCaptionSettlement.ts";
 import { resolveYouTubeVideoTitle } from "../_shared/youtubeVideoTitle.ts";
 import { resolveYoutubeThumbnail } from "./youtubeThumbnailIntake.ts";
 import { prepareTikTokReviewPublish, recordReviewPublishId, requiredReviewSubmissionId } from "./tiktokReview.ts";
+import { queryCreatorInfo } from "../_shared/tiktokContentPostingApi.ts";
+import { validateTikTokCreatorCapabilities } from "../_shared/tiktokPublishOptions.ts";
 import { firstPublicPostId } from "../_shared/tiktokPublishOutcome.ts";
 import { CHECK_ONCE_DEADLINE, classifyContainerStatus, CONTAINER_STATUS_FIELDS, type ContainerState, containerFailureMessage, isTerminalContainerFailure, pollContainer, terminalContainerFailureReason } from "../_shared/metaContainerStatus.ts";
 import {
@@ -425,175 +427,10 @@ const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
- * Platform-specific metadata stored in posts.metadata
- * Each platform has its own settings that control how content is published
+ * Platform-specific metadata stored in posts.metadata.
+ * Defined canonically in _shared/platforms/metadata.ts (ARCHITECTURE.md §42).
  */
-interface PlatformMetadata
-  extends Pick<SharedPlatformMetadata, "threads_first_comment" | "threads_location_skipped_reason"> {
-  // Account selection
-  selected_account_ids?: string[] | null;
-
-  // Webhook configuration (per-request)
-  webhook_url?: string;
-  webhook_secret?: string;
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // BLUESKY
-  // ─────────────────────────────────────────────────────────────────────────
-  bluesky_alt_text?: string | null;
-  bluesky_language?: string | null;
-  bluesky_embed_link?: string | null;
-  bluesky_content_warning?: "sexual" | "nudity" | "porn" | "graphic-media" | "gore" | null;
-  bluesky_adult_content?: boolean;
-  bluesky_reply_control?: "everyone" | "following" | "mentioned" | null;
-  bluesky_reply_settings?: {
-    selectedOption: "anyone" | "nobody" | "following" | "mentioned" | "list";
-    selectedListUri: string | null;
-  } | null;
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // FACEBOOK
-  // ─────────────────────────────────────────────────────────────────────────
-  facebook_post_type?: ("feed" | "story" | "reel")[] | "feed" | "story" | "reel" | null;
-  
-  facebook_location?: string | null;
-  facebook_location_id?: string | null;
-  facebook_first_comment?: string | null;
-  facebook_link?: string | null;
-  facebook_share_to_story?: boolean;
-  facebook_reel_description?: string | null;
-  facebook_tags?: string | null;
-  facebook_reel_collaborator?: string | null;
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // INSTAGRAM
-  // ─────────────────────────────────────────────────────────────────────────
-  instagram_post_type?: ("feed" | "story" | "reel")[] | "feed" | "story" | "reel" | null;
-  instagram_location?: string | null;
-  instagram_first_comment?: string | null;
-  instagram_collaborator?: string | null;
-  instagram_share_to_feed?: boolean;
-  instagram_cover_thumbnail_offset?: number | null;
-  /** The public URL of the Reel's cover image. The Reel container only. */
-  instagram_cover_url?: string | null;
-  instagram_audio_name?: string | null;
-  instagram_location_id?: string | null;
-  instagram_alt_text?: string | null;
-  instagram_hide_like_counts?: boolean;
-  instagram_disable_comments?: boolean;
-  instagram_share_to_story?: boolean;
-  // ─────────────────────────────────────────────────────────────────────────
-  // LINKEDIN
-  // ─────────────────────────────────────────────────────────────────────────
-  linkedin_visibility?: "public" | "connections" | null;
-  linkedin_first_comment?: string | null;
-  linkedin_article_link?: string | null;
-  /** Multi-destination publish. "personal" + organization page IDs. */
-  linkedin_destination_ids?: string[] | null;
-  /** Account-scoped LinkedIn destinations selected by n8n. */
-  linkedin_destinations?: Array<{ account_id: string; destination_id: string }> | null;
-  /** @deprecated single-page legacy field; superseded by linkedin_destination_ids */
-  linkedin_page_id?: string | null;
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // PINTEREST
-  // ─────────────────────────────────────────────────────────────────────────
-  pinterest_board_id?: string | null;
-  pinterest_title?: string | null;
-  pinterest_link?: string | null;
-  pinterest_alt_text?: string | null;
-  pinterest_note?: string | null;
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // REDDIT
-  // ─────────────────────────────────────────────────────────────────────────
-  reddit_subreddit?: string | null;
-  reddit_title?: string | null;
-  reddit_post_type?: "self" | "link" | "image" | null;
-  reddit_link_url?: string | null;
-  reddit_spoiler?: boolean;
-  reddit_nsfw?: boolean;
-  reddit_send_replies?: boolean;
-  reddit_flair?: string | null;
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // THREADS
-  // ─────────────────────────────────────────────────────────────────────────
-  threads_reply_control?: "everyone" | "following" | "mentioned" | null;
-  threads_hide_from_feed?: boolean;
-  threads_alt_text?: string | null;
-  threads_location_id?: string | null;
-  threads_cross_share_to_ig?: boolean;
-  threads_cross_share_to_ig_dark_mode?: boolean;
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // TIKTOK
-  // ─────────────────────────────────────────────────────────────────────────
-  tiktok_privacy_level?: "SELF_ONLY" | "FOLLOWER_OF_CREATOR" | "MUTUAL_FOLLOW_FRIENDS" | "PUBLIC_TO_EVERYONE" | null;
-  tiktok_allow_comment?: boolean;
-  tiktok_allow_duet?: boolean;
-  tiktok_allow_stitch?: boolean;
-  tiktok_disclose_content?: boolean;
-  tiktok_your_brand?: boolean;
-  tiktok_branded_content?: boolean;
-  tiktok_ai_generated?: boolean;
-  tiktok_title?: string;
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // TWITTER/X
-  // ─────────────────────────────────────────────────────────────────────────
-  twitter_thread_mode?: boolean;
-  twitter_post_as_long_tweet?: boolean;
-  twitter_custom_title?: string | null;
-  twitter_reply_settings?: "everyone" | "following" | "mentionedUsers" | "subscribers" | "verified" | null;
-  twitter_for_super_followers_only?: boolean;
-  twitter_share_with_followers?: boolean;
-  twitter_reply_to_tweet_id?: string | null;
-  twitter_quote_tweet_url?: string | null;
-  twitter_tagged_user_ids?: string[] | null;
-  twitter_exclude_reply_user_ids?: string[] | null;
-  twitter_place_id?: string | null;
-  twitter_community_id?: string | null;
-  twitter_dm_deep_link?: string | null;
-  twitter_nullcast?: boolean;
-  twitter_thumbnail_url?: string | null;
-  twitter_poll_enabled?: boolean;
-  twitter_poll_options?: string[] | null;
-  twitter_poll_duration?: number | null;
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // YOUTUBE
-  // ─────────────────────────────────────────────────────────────────────────
-  youtube_video_type?: "video" | "short" | null;
-  youtube_title?: string | null;
-  youtube_description?: string | null;
-  youtube_visibility?: "public" | "unlisted" | "private" | null;
-  /**
-   * The time YouTube should make the video public.
-   *
-   * It is an RFC 3339 UTC string. `undefined`, `null` and an empty string all
-   * mean the post asked for no native schedule.
-   */
-  youtube_publish_at?: string | null;
-  youtube_tags?: string[] | null;
-  youtube_category?: string | null;
-  youtube_made_for_kids?: boolean;
-  youtube_allow_embedding?: boolean;
-  youtube_public_stats_viewable?: boolean;
-  youtube_contains_synthetic_media?: boolean;
-  youtube_has_paid_promotion?: boolean;
-  youtube_notify_subscribers?: boolean;
-  youtube_video_language?: string | null;
-  youtube_audio_language?: string | null;
-  youtube_recording_date?: string | null;
-  youtube_license?: "youtube" | "creativeCommon" | null;
-  youtube_allowed_countries?: string[] | null;
-  youtube_blocked_countries?: string[] | null;
-  youtube_first_comment?: string | null;
-  youtube_thumbnail_url?: string | null;
-  youtube_playlist_id?: string | null;
-  youtube_caption?: { language: string; name: string; format: "srt" | "vtt"; content?: string } | null;
-}
+type PlatformMetadata = CanonicalPlatformMetadata;
 
 /**
  * Post data from the posts table
@@ -8105,15 +7942,17 @@ async function postToPinterest(
 
   let boardId: string;
 
-  // Validate the specified board ID exists in user's boards
-  if (specifiedBoardId && validBoardIds.includes(specifiedBoardId)) {
+  // Validate the specified board ID exists in user's boards (D5: never silently fall back for an explicit ID)
+  if (specifiedBoardId) {
+    if (!validBoardIds.includes(specifiedBoardId)) {
+      throw new Error(
+        `PINTEREST_BOARD_NOT_FOUND: Specified Pinterest board "${specifiedBoardId}" was not found on this account.`,
+      );
+    }
     boardId = specifiedBoardId;
     console.log(`Using selected Pinterest board: ${boardId}`);
   } else {
-    // Fallback: use first available board
-    if (specifiedBoardId) {
-      console.log(`Pinterest: Specified board ID "${specifiedBoardId}" not found in user's boards. Using first available board instead.`);
-    }
+    // Fallback to the first available board only when pinterest_board_id was omitted
     boardId = boardsData.items[0].id;
     console.log(`Using first available Pinterest board: ${boardId}`);
   }
@@ -9244,63 +9083,52 @@ async function postToTikTok(
   }
 
   // ─────────────────────────────────────────────────────────────────────
-  // Pre-flight check: Query creator_info to verify account privacy settings
+  // Pre-flight check: Query creator_info and fail closed (C1)
+  // Re-checked at dispatch time so scheduled posts enforce live rules too.
   // ─────────────────────────────────────────────────────────────────────
+  let creatorCommentDisabled = false;
+  let creatorDuetDisabled = false;
+  let creatorStitchDisabled = false;
+
   if (!reviewPostInfo) {
-  console.log("TikTok: Checking creator info and account privacy...");
-  try {
-    const creatorInfoResponse = await fetch(
-      "https://open.tiktokapis.com/v2/post/publish/creator_info/query/",
-      {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${accessToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({}),
-      }
+    console.log("TikTok: Checking creator info and account privacy...");
+    const creatorLookup = await queryCreatorInfo(
+      fetch,
+      accessToken,
+      account.platform_username,
+      null,
     );
-
-    const creatorInfo = await creatorInfoResponse.json();
-    console.log("TikTok creator_info response:", JSON.stringify(creatorInfo));
-
-    if (creatorInfo?.error?.code && creatorInfo.error.code !== "ok") {
-      const errorCode = creatorInfo.error.code;
-      if (errorCode === "access_token_invalid") {
-        throw new Error("TikTok session expired. Please reconnect your TikTok account.");
-      }
-      console.warn(`TikTok creator_info check warning: ${creatorInfo.error.message}`);
-    } else if (creatorInfo?.data) {
-      const data = creatorInfo.data;
-
-      const privacyOptions = data.privacy_level_options || [];
-      const maxVideoPostDuration = data.max_video_post_duration_sec;
-
-      console.log(`TikTok account info - privacy options: ${JSON.stringify(privacyOptions)}, max duration: ${maxVideoPostDuration}s`);
-
-      // Check if this is an unaudited client scenario
-      if (privacyOptions.length === 1 && privacyOptions[0] === "SELF_ONLY") {
-        console.warn("TikTok: Only SELF_ONLY privacy is available. This typically means the app is unaudited and the account must be set to private.");
-      }
-
-      // Warn if privacy options don't include the selected privacy level
-      const selectedPrivacy = metadata?.tiktok_privacy_level || "SELF_ONLY";
-
-      if (privacyOptions.length > 0 && !privacyOptions.includes(selectedPrivacy)) {
-        throw new Error(
-          `TikTok: The selected privacy level "${selectedPrivacy}" is not available for your account. ` +
-          `Available options: ${privacyOptions.join(", ")}. ` +
-          `This may be because your account is public and our app requires private accounts. ` +
-          `Please set your TikTok account to PRIVATE in the TikTok app settings.`
-        );
-      }
+    if (creatorLookup.kind === "token_invalid") {
+      throw new Error("TikTok session expired. Please reconnect your TikTok account.");
     }
-  } catch (preflightError) {
-    if (preflightError instanceof Error && preflightError.message.includes("TikTok:")) {
-      throw preflightError;
+    if (creatorLookup.kind === "blocked") {
+      throw new Error(
+        `TIKTOK_POSTING_BLOCKED: ${creatorLookup.creator.postingBlockedReason || "TikTok is blocking new posts from this account."}`,
+      );
     }
-    console.warn("TikTok pre-flight check failed, proceeding with post attempt:", preflightError);
-  }
+    if (creatorLookup.kind === "unavailable") {
+      throw new Error(
+        "TIKTOK_CREATOR_INFO_UNAVAILABLE: TikTok creator_info could not be retrieved to verify privacy and interaction settings.",
+      );
+    }
+
+    const privacyToCheck = metadata?.tiktok_privacy_level || "SELF_ONLY";
+    const capabilityCheck = validateTikTokCreatorCapabilities(
+      {
+        privacyLevel: privacyToCheck,
+        allowComment: metadata?.tiktok_allow_comment,
+        allowDuet: metadata?.tiktok_allow_duet,
+        allowStitch: metadata?.tiktok_allow_stitch,
+      },
+      creatorLookup.capabilities,
+    );
+    if (!capabilityCheck.ok) {
+      throw new Error(`${capabilityCheck.errorCode}: ${capabilityCheck.message}`);
+    }
+
+    creatorCommentDisabled = creatorLookup.capabilities.commentDisabled;
+    creatorDuetDisabled = creatorLookup.capabilities.duetDisabled;
+    creatorStitchDisabled = creatorLookup.capabilities.stitchDisabled;
   }
 
   if (mediaUrls.length === 0) {
@@ -9356,9 +9184,15 @@ async function postToTikTok(
     postInfo = reviewPostInfo;
   } else {
   const privacyLevel = metadata?.tiktok_privacy_level || "SELF_ONLY";
-  const disableComment = metadata?.tiktok_allow_comment === false;
-  const disableDuet = metadata?.tiktok_allow_duet === false;
-  const disableStitch = metadata?.tiktok_allow_stitch === false;
+  const disableComment = metadata?.tiktok_allow_comment !== undefined
+    ? metadata.tiktok_allow_comment === false
+    : creatorCommentDisabled;
+  const disableDuet = metadata?.tiktok_allow_duet !== undefined
+    ? metadata.tiktok_allow_duet === false
+    : creatorDuetDisabled;
+  const disableStitch = metadata?.tiktok_allow_stitch !== undefined
+    ? metadata.tiktok_allow_stitch === false
+    : creatorStitchDisabled;
   const brandContentToggle = metadata?.tiktok_branded_content ?? false;
   const brandOrganicToggle = metadata?.tiktok_your_brand ?? false;
   const isAigc = metadata?.tiktok_ai_generated ?? false;
@@ -9381,8 +9215,11 @@ async function postToTikTok(
     disable_stitch: disableStitch,
   };
 
-  // Add brand content disclosure if enabled
-  if (brandContentToggle || brandOrganicToggle) {
+  // Add brand content disclosure when disclosure is enabled (or unset and either toggle is true)
+  if (
+    metadata?.tiktok_disclose_content !== false &&
+    (brandContentToggle || brandOrganicToggle)
+  ) {
     postInfo.brand_content_toggle = brandContentToggle;
     postInfo.brand_organic_toggle = brandOrganicToggle;
   }

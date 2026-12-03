@@ -131,7 +131,24 @@ export function argumentScopes(tool: string, args: unknown): string[] {
   // asks for the scope on exactly the values the handler stores, and only a
   // falsy value is left out.
   for (const rule of rules) {
-    if (Object.hasOwn(call, rule.when) && carriesWebhookUrl(call[rule.when])) {
+    if (!Object.hasOwn(call, rule.when)) continue;
+    const argValue = call[rule.when];
+    if (rule.whenEventPrefixes) {
+      if (
+        Array.isArray(argValue) &&
+        argValue.some(
+          (event) =>
+            typeof event === "string" &&
+            rule.whenEventPrefixes!.some((prefix) =>
+              prefix === "*" ? event === "*" : event.startsWith(prefix)
+            ),
+        )
+      ) {
+        scopes.push(rule.scope);
+      }
+      continue;
+    }
+    if (carriesWebhookUrl(argValue)) {
       scopes.push(rule.scope);
     }
   }

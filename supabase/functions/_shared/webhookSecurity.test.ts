@@ -2,7 +2,10 @@ import {
   assertEquals,
   assertRejects,
 } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { postWebhook, validateWebhookTarget } from "./webhookSecurity.ts";
+import { postWebhook, validateWebhookTarget, type DnsResolver } from "./webhookSecurity.ts";
+
+const publicDns: DnsResolver = (_host, recordType) =>
+  Promise.resolve(recordType === "A" ? ["93.184.216.34"] : []);
 
 Deno.test("postWebhook rejects an internal redirect without requesting it", async () => {
   const requestedUrls: string[] = [];
@@ -16,7 +19,7 @@ Deno.test("postWebhook rejects an internal redirect without requesting it", asyn
             headers: { location: "https://127.0.0.1/internal" },
           }),
         );
-      }),
+      }, { resolveDns: publicDns }),
     Error,
   );
   assertEquals(requestedUrls, ["https://hooks.example.com/start"]);
@@ -32,7 +35,7 @@ Deno.test("postWebhook aborts an unresponsive hop", async () => {
           receivedSignal?.addEventListener("abort", () =>
             reject(receivedSignal?.reason));
         });
-      }, { timeoutMs: 1 }),
+      }, { timeoutMs: 25, resolveDns: publicDns }),
     DOMException,
     "Webhook request timed out",
   );
@@ -113,4 +116,176 @@ Deno.test("validateWebhookTarget rejects unsafe IPv6 targets", () => {
   ) {
     assertEquals(validateWebhookTarget(webhookUrl) !== null, true, webhookUrl);
   }
+});
+
+Deno.test("validateWebhookTarget rejects URLs containing embedded credentials", () => {
+  assertEquals(
+    validateWebhookTarget("https://user:secret@hooks.example.com/events") !== null,
+    true,
+  );
+  assertEquals(
+    validateWebhookTarget("https://token@hooks.example.com/events") !== null,
+    true,
+  );
+});
+
+Deno.test("postWebhook allows same-origin redirect and blocks cross-origin redirect", async () => {
+  const sameOriginUrls: string[] = [];
+  const okResponse = await postWebhook(
+    "https://hooks.example.com/start",
+    {},
+    (input) => {
+      const url = String(input);
+      sameOriginUrls.push(url);
+      if (url.endsWith("/start")) {
+        return Promise.resolve(
+          new Response(null, { status: 307, headers: { location: "/final" } }),
+        );
+      }
+      return Promise.resolve(new Response("ok", { status: 200 }));
+    },
+    { resolveDns: publicDns },
+  );
+  assertEquals(okResponse.status, 200);
+  assertEquals(sameOriginUrls, [
+    "https://hooks.example.com/start",
+    "https://hooks.example.com/final",
+  ]);
+
+  const crossOriginUrls: string[] = [];
+  await assertRejects(
+    () =>
+      postWebhook("https://hooks.example.com/start", {}, (input) => {
+        crossOriginUrls.push(String(input));
+        return Promise.resolve(
+          new Response(null, {
+            status: 302,
+            headers: { location: "https://other.example.com/steal" },
+          }),
+        );
+      }, { resolveDns: publicDns }),
+    Error,
+    "same origin",
+  );
+  assertEquals(crossOriginUrls, ["https://hooks.example.com/start"]);
+});
+
+Deno.test("postWebhook enforces default Deno.resolveDns even when caller wraps fetch", async () => {
+  const prevResolveDns = Deno.resolveDns;
+  let fetched = false;
+  Deno.resolveDns = ((_host: string, recordType: Deno.RecordType) =>
+    Promise.resolve(recordType === "A" ? ["127.0.0.1"] : []) as Promise<never>) as typeof Deno.resolveDns;
+  try {
+    await assertRejects(
+      () =>
+        postWebhook(
+          "https://wrapped-fetcher.example.com/hook",
+          {},
+          () => {
+            fetched = true;
+            return Promise.resolve(new Response("nope", { status: 200 }));
+          },
+        ),
+      Error,
+      "public HTTPS URL",
+    );
+    assertEquals(fetched, false);
+  } finally {
+    Deno.resolveDns = prevResolveDns;
+  }
+});
+
+Deno.test("postWebhook rejects excessive same-origin redirects and extended unsafe IPv6 literals", async () => {
+  let hop = 0;
+  await assertRejects(
+    () =>
+      postWebhook(
+        "https://hooks.example.com/start",
+        {},
+        () => {
+          hop++;
+          return Promise.resolve(
+            new Response(null, { status: 302, headers: { location: `/hop-${hop}` } }),
+          );
+        },
+        { maxRedirects: 2, resolveDns: publicDns },
+      ),
+    Error,
+    "same origin",
+  );
+
+  for (
+    const badIpv6 of [
+      "https://[fe80::1]/hooks",
+      "https://[fec0::1]/hooks",
+      "https://[64:ff9b::127.0.0.1]/hooks",
+      "https://[2002:7f00:1::]/hooks",
+      "https://[2001::1]/hooks",
+    ]
+  ) {
+    assertEquals(validateWebhookTarget(badIpv6) !== null, true, badIpv6);
+  }
+});
+
+Deno.test("postWebhook rejects hostnames whose DNS resolves to unsafe IPv4/IPv6 (DNS rebinding)", async () => {
+  for (const badIp of ["127.0.0.1", "10.0.0.4", "169.254.169.254", "::1", "::ffff:127.0.0.1"]) {
+    let fetched = false;
+    await assertRejects(
+      () =>
+        postWebhook(
+          "https://rebind.example.com/hook",
+          {},
+          () => {
+            fetched = true;
+            return Promise.resolve(new Response("should not fetch", { status: 200 }));
+          },
+          {
+            resolveDns: (_host, recordType) => {
+              if (recordType === "A" && !badIp.includes(":")) return Promise.resolve([badIp]);
+              if (recordType === "AAAA" && badIp.includes(":")) return Promise.resolve([badIp]);
+              return Promise.resolve([]);
+            },
+          },
+        ),
+      Error,
+      "public HTTPS URL",
+    );
+    assertEquals(fetched, false, `must not fetch for ${badIp}`);
+  }
+});
+
+Deno.test("postWebhook re-checks DNS on redirect hop and fails closed when DNS returns no records", async () => {
+  let hop = 0;
+  await assertRejects(
+    () =>
+      postWebhook(
+        "https://hooks.example.com/start",
+        {},
+        () =>
+          Promise.resolve(
+            new Response(null, { status: 302, headers: { location: "/rebound" } }),
+          ),
+        {
+          resolveDns: (_host, recordType) => {
+            if (recordType === "AAAA") return Promise.resolve([]);
+            hop++;
+            return Promise.resolve(hop === 1 ? ["93.184.216.34"] : ["192.168.1.10"]);
+          },
+        },
+      ),
+    Error,
+    "public HTTPS URL",
+  );
+
+  await assertRejects(
+    () =>
+      postWebhook(
+        "https://nxdomain.example.com/hook",
+        {},
+        () => Promise.resolve(new Response("nope", { status: 200 })),
+        { resolveDns: () => Promise.resolve([]) },
+      ),
+    Error,
+    "public HTTPS URL",
+  );
 });
