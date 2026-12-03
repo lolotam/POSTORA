@@ -1,0 +1,86 @@
+{
+  "list_comments": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "social_account_id": {
+        "description": "Postora account UUID from list_accounts",
+        "type": "string"
+      },
+      "post_id": {
+        "description": "Platform post or video id; keeps only that post's comments",
+        "type": "string"
+      },
+      "limit": {
+        "description": "Maximum number of posts to return (1-50, default 25)",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50
+      }
+    },
+    "required": [
+      "social_account_id"
+    ],
+    "additionalProperties": false
+  },
+  "reply_to_comment": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "social_account_id": {
+        "description": "Postora social account UUID (from list_accounts)",
+        "type": "string"
+      },
+      "comment_id": {
+        "description": "Platform comment id",
+        "type": "string"
+      },
+      "message": {
+        "description": "Reply text",
+        "type": "string",
+        "minLength": 1
+      },
+      "platform": {
+        "description": "Optional; must match the account's platform",
+        "type": "string",
+        "enum": [
+          "facebook",
+          "instagram",
+          "threads"
+        ]
+      }
+    },
+    "required": [
+      "social_account_id",
+      "comment_id",
+      "message"
+    ],
+    "additionalProperties": false
+  },
+  "hide_comment": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "social_account_id": {
+        "description": "Postora social account UUID (from list_accounts)",
+        "type": "string"
+      },
+      "comment_id": {
+        "description": "Platform comment id",
+        "type": "string"
+      },
+      "hide": {
+        "description": "Default true; false unhides",
+        "type": "boolean"
+      },
+      "confirm": {
+        "description": "Must be the boolean true to run. Confirms you intend this irreversible action."
+      }
+    },
+    "required": [
+      "social_account_id",
+      "comment_id"
+    ],
+    "additionalProperties": false
+  }
+}

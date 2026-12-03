@@ -41,6 +41,7 @@
 // function imports too, so the two deployed functions cannot drift apart.
 
 import { NOT_YET_GRANTABLE_SCOPES } from "../_shared/mcpScopes.ts";
+import { TOOL_REGISTRY, type ToolRegistryEntry } from "./toolRegistry.ts";
 
 export { NOT_YET_GRANTABLE_SCOPES };
 
@@ -61,53 +62,17 @@ export type ScopeGrant =
 // reconnect.
 export const UNCLASSIFIED_TOOL = "unclassified";
 
-// The scope each tool needs. Every registered tool is in this table: a tool
-// that is not is refused over OAuth instead of running ungated.
+// The scope each tool needs, derived from TOOL_REGISTRY so the registry stays
+// the single source of truth while keeping this exported shape unchanged.
 //
 // A string is the one scope the tool needs. An array is every scope the tool
 // needs: the tool may not run unless the grant holds all of them.
-export const TOOL_SCOPES: Readonly<Record<string, string | readonly string[]>> = {
-  list_accounts: "accounts:read",
-  list_posts: "posts:read",
-  get_post: "posts:read",
-  // create_post always needs posts:write AND media:write: it can upload
-  // media inline through several fields of a passthrough schema, so the
-  // media scope is required for every call (fail closed) and is not guessed
-  // from field names. Only the webhook part depends on the arguments the
-  // call carries, and it asks for the scope on every webhook_url the
-  // handler would store. See argumentScopes.
-  create_post: ["posts:write", "media:write"],
-  upload_media: "media:write",
-  list_webhooks: "webhooks:manage",
-  register_webhook: "webhooks:manage",
-  delete_webhook: "webhooks:manage",
-  get_post_analytics: "posts:read",
-  get_account_analytics: "posts:read",
-  trigger_analytics_sync: "posts:write",
-  list_competitors: "posts:read",
-  track_competitor: "posts:write",
-  untrack_competitor: "posts:write",
-  get_competitor_report: "posts:read",
-  analyze_brand: "posts:read",
-  generate_caption: "posts:write",
-  generate_hashtags: "posts:write",
-  // It saves the image to the media library, so it needs media:write as well
-  // as the posts:write its AI quota spends.
-  generate_image: ["posts:write", "media:write"],
-  cancel_scheduled_post: "posts:write",
-  reschedule_post: "posts:write",
-  retry_failed_post: "posts:write",
-  delete_post: "posts:write",
-  check_account_health: "accounts:read",
-  suggest_best_times: "posts:read",
-  get_media: "posts:read",
-  reply_to_comment: "comments:write",
-  hide_comment: "comments:write",
-  delete_comment: "comments:write",
-  reply_to_message: "messages:write",
-  list_comments: "comments:read",
-  list_messages: "messages:read",
-};
+export const TOOL_SCOPES: Readonly<Record<string, string | readonly string[]>> = Object.fromEntries(
+  Object.values(TOOL_REGISTRY).map((entry) => [
+    entry.name,
+    entry.scopes.length === 1 ? entry.scopes[0] : [...entry.scopes],
+  ]),
+);
 
 /**
  * Whether a webhook_url carries anything that registers a callback.
@@ -151,7 +116,10 @@ function carriesWebhookUrl(value: unknown): boolean {
  * Any other tool needs no extra scope today.
  */
 export function argumentScopes(tool: string, args: unknown): string[] {
-  if (tool !== "create_post") return [];
+  if (!Object.hasOwn(TOOL_REGISTRY, tool)) return [];
+  const entry: ToolRegistryEntry = TOOL_REGISTRY[tool as keyof typeof TOOL_REGISTRY];
+  const rules = entry.conditionalScopes;
+  if (!rules || rules.length === 0) return [];
   if (typeof args !== "object" || args === null || Array.isArray(args)) return [];
 
   const call = args as Record<string, unknown>;
@@ -162,9 +130,10 @@ export function argumentScopes(tool: string, args: unknown): string[] {
   // whenever that value is truthy, whatever its type. The check therefore
   // asks for the scope on exactly the values the handler stores, and only a
   // falsy value is left out.
-  const webhookUrl = call.webhook_url;
-  if (carriesWebhookUrl(webhookUrl)) {
-    scopes.push("webhooks:manage");
+  for (const rule of rules) {
+    if (Object.hasOwn(call, rule.when) && carriesWebhookUrl(call[rule.when])) {
+      scopes.push(rule.scope);
+    }
   }
 
   return scopes;

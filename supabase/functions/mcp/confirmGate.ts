@@ -50,7 +50,7 @@
 // outlives it would have to live in the database, and that needs a
 // migration: it is out of scope here.
 
-import { z } from "npm:zod@4.1.12";
+import { confirmField } from "./toolRegistry.ts";
 import {
   missingScope,
   NOT_YET_GRANTABLE_SCOPES,
@@ -59,9 +59,7 @@ import {
   type ScopeGrant,
 } from "./toolScopes.ts";
 
-export const confirmField = z.unknown().optional().describe(
-  "Must be the boolean true to run. Confirms you intend this irreversible action.",
-);
+export { confirmField };
 
 export interface ConfirmGateDeps {
   admin: any;
