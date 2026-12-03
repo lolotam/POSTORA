@@ -491,9 +491,9 @@ function parseFormBoolean(value: string, key = ''): boolean | string {
   return false;
 }
 
-function parseMediaUrlsInput(combinedMediaUrls: unknown): string[] {
+function parseMediaUrlsInput(combinedMediaUrls: unknown): unknown[] {
   if (Array.isArray(combinedMediaUrls)) {
-    return combinedMediaUrls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
+    return combinedMediaUrls;
   }
   if (typeof combinedMediaUrls === 'string' && combinedMediaUrls.trim()) {
     const trimmed = combinedMediaUrls.trim();
@@ -502,7 +502,7 @@ function parseMediaUrlsInput(combinedMediaUrls: unknown): string[] {
         const parsed = JSON.parse(trimmed);
         if (Array.isArray(parsed)) {
           console.log('Parsed JSON array string into', parsed.length, 'URLs');
-          return parsed.filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
+          return parsed;
         }
       } catch (_e) {
         console.log('Failed to parse as JSON array, treating as single URL');
@@ -1218,12 +1218,13 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
   }
 
   const mediaUrlsArray = parseMediaUrlsInput(media_urls || media_url);
-  const mediaBase64Array = (Array.isArray(media_base64) ? media_base64 : (media_base64 ? [media_base64] : []))
-    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+  const mediaBase64Array: unknown[] = Array.isArray(media_base64)
+    ? media_base64
+    : (media_base64 ? [media_base64] : []);
   const hasRequestedMedia =
     finalMediaFileIds.length > 0 ||
-    mediaUrlsArray.length > 0 ||
-    mediaBase64Array.length > 0;
+    mediaUrlsArray.some((u) => typeof u === 'string' && u.trim().length > 0) ||
+    mediaBase64Array.some((item) => typeof item === 'string' && item.trim().length > 0);
 
   // Facebook metadata (including Reels support + D4 flat keys)
   if (platforms.includes('facebook')) {

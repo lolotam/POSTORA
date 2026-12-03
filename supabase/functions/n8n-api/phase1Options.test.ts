@@ -1299,6 +1299,18 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       assertEquals(fbFeedRes.status, 201, await fbFeedRes.clone().text());
       assertEquals(insertedPosts.at(-1)!.metadata.facebook_post_type, ["feed", "reel"]);
 
+      // Malformed/blank media_base64 entries must reach base64 validation and return 400 MEDIA_UPLOAD_FAILED (r4791246847)
+      for (const badBase64 of [["   "], [123]]) {
+        const badBase64Res = await callCreatePost({
+          platforms: ["facebook"],
+          account_ids: [ACCOUNTS.facebook.id],
+          caption: "Invalid base64 must not drop silently",
+          media_base64: badBase64,
+        });
+        assertEquals(badBase64Res.status, 400, JSON.stringify(badBase64));
+        assertEquals((await badBase64Res.json()).error_code, "MEDIA_UPLOAD_FAILED");
+      }
+
       const badTikTokBoolForm = new FormData();
       badTikTokBoolForm.set("platforms", "tiktok");
       badTikTokBoolForm.set("account_ids", ACCOUNTS.tiktok.id);
