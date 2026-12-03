@@ -1,30 +1,25 @@
-import type { LucideIcon } from "lucide-react";
-import {
-  BarChart3,
-  BookOpen,
-  Building2,
-  Clock,
-  FileText,
-  Kanban,
-  LayoutDashboard,
-  MessageSquare,
-  PieChart,
-  Radio,
-  Settings2,
-  ShoppingBag,
-  UserCog,
-  Users,
-  Zap,
-} from "lucide-react";
-
-export interface WhatsAppNavItem {
-  path: string;
-  label: string;
-  icon: LucideIcon;
-  end?: boolean;
-}
-
 export const WHATSAPP_BASE_PATH = "/messaging/whatsapp";
+
+/** Canonical route slugs for the WhatsApp Business sub-pages, shared between navTree and legacy ?tab= resolution. */
+export const whatsappSectionSlugs = [
+  "",
+  "pipelines",
+  "conversations",
+  "contacts",
+  "templates",
+  "analytics",
+  "quick-replies",
+  "broadcasts",
+  "agents",
+  "profile",
+  "scheduled",
+  "response-stats",
+  "catalog",
+  "setup",
+  "docs",
+] as const;
+
+export type WhatsAppSectionSlug = (typeof whatsappSectionSlugs)[number];
 
 export function whatsappSectionRoute(path: string) {
   return path ? `${WHATSAPP_BASE_PATH}/${path}` : WHATSAPP_BASE_PATH;
@@ -32,7 +27,7 @@ export function whatsappSectionRoute(path: string) {
 
 /**
  * Sections that left the nav but whose URLs are still out there in bookmarks and docs. Kept
- * separate from whatsappNavItems precisely because a slug's absence from the nav says nothing
+ * separate from whatsappSectionSlugs precisely because a slug's absence from the nav says nothing
  * about whether its links should keep working.
  */
 export const whatsappRetiredRoutes: Record<string, string> = {
@@ -47,26 +42,8 @@ export function whatsappLegacyTabTarget(tab: string | null | undefined): string 
   if (Object.prototype.hasOwnProperty.call(whatsappRetiredRoutes, tab)) {
     return whatsappRetiredRoutes[tab];
   }
-  return whatsappNavItems.some((item) => item.path === tab) ? whatsappSectionRoute(tab) : null;
+  return (whatsappSectionSlugs as readonly string[]).includes(tab) ? whatsappSectionRoute(tab) : null;
 }
-
-export const whatsappNavItems: WhatsAppNavItem[] = [
-  { path: "", label: "Dashboard", icon: LayoutDashboard, end: true },
-  { path: "pipelines", label: "Pipelines", icon: Kanban },
-  { path: "conversations", label: "Conversations", icon: MessageSquare },
-  { path: "contacts", label: "Contacts", icon: Users },
-  { path: "templates", label: "Templates", icon: FileText },
-  { path: "analytics", label: "Analytics", icon: BarChart3 },
-  { path: "quick-replies", label: "Quick Replies", icon: Zap },
-  { path: "broadcasts", label: "Broadcasting", icon: Radio },
-  { path: "agents", label: "Agents", icon: UserCog },
-  { path: "profile", label: "Profile", icon: Building2 },
-  { path: "scheduled", label: "Scheduled", icon: Clock },
-  { path: "response-stats", label: "Response Stats", icon: PieChart },
-  { path: "catalog", label: "Catalog", icon: ShoppingBag },
-  { path: "setup", label: "Setup", icon: Settings2 },
-  { path: "docs", label: "Docs", icon: BookOpen },
-];
 
 export const whatsappSectionDescriptions: Record<string, string> = {
   conversations: "Handle live customer conversations from the WhatsApp inbox.",
