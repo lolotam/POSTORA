@@ -98,6 +98,9 @@ const CODE_MATCHERS: readonly { code: PlatformPostErrorCode; patterns: readonly 
   {
     code: "MEDIA_REJECTED",
     patterns: [
+      /FACEBOOK_REELS_MEDIA_REQUIRED/,
+      /FACEBOOK_STORY_MEDIA_REQUIRED/,
+      /facebook (?:reels?|stor(?:y|ies)) requires?/i,
       /picture_size_check_failed/i,
       /video dimensions/i,
       /video posts only/i,
@@ -110,6 +113,8 @@ const CODE_MATCHERS: readonly { code: PlatformPostErrorCode; patterns: readonly 
   {
     code: "INVALID_CONTENT",
     patterns: [
+      /INVALID_REDDIT_OPTION/,
+      /requires a valid .*reddit_link_url/i,
       /requires a subreddit/i,
       /requires a title/i,
       /caption.*long/i,
@@ -146,9 +151,142 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export const PLATFORM_POST_WARNING_CODES = [
+  "FIRST_COMMENT_FAILED",
+  "COLLABORATOR_INVITE_FAILED",
+  "STORY_SHARE_FAILED",
+  "LOCATION_NOT_APPLIED",
+  "DISABLE_COMMENTS_FAILED",
+  "REEL_COVER_REJECTED",
+  "LINK_PREVIEW_IGNORED",
+  "FEED_VIDEO_PUBLISHED_AS_REEL",
+  "POST_RECORDING_UNCERTAIN",
+  "FOLLOWUP_DEFERRED_SKIPPED",
+  "PLATFORM_WARNING",
+] as const;
+
+export type PlatformPostWarningCode = (typeof PLATFORM_POST_WARNING_CODES)[number];
+
+const CLOSED_WARNING_MESSAGES: Record<PlatformPostWarningCode, string> = {
+  FIRST_COMMENT_FAILED:
+    "The post published, but posting the first comment failed.",
+  COLLABORATOR_INVITE_FAILED:
+    "The post published, but the collaborator invitation could not be applied.",
+  STORY_SHARE_FAILED:
+    "The main post published, but also sharing to Story failed.",
+  LOCATION_NOT_APPLIED:
+    "The post published, but the requested location tag was not applied.",
+  DISABLE_COMMENTS_FAILED:
+    "The post published, but disabling comments failed.",
+  REEL_COVER_REJECTED:
+    "The Reel published, but the custom cover image was rejected.",
+  LINK_PREVIEW_IGNORED:
+    "The post published, but the requested link preview could not be applied.",
+  FEED_VIDEO_PUBLISHED_AS_REEL:
+    "The feed video was published as an Instagram Reel per Meta API requirements.",
+  POST_RECORDING_UNCERTAIN:
+    "The post published upstream, but confirmation or post-publish recording was incomplete.",
+  FOLLOWUP_DEFERRED_SKIPPED:
+    "The post published, but one or more post-publish follow-up actions were skipped.",
+  PLATFORM_WARNING:
+    "The post published with a non-fatal platform warning.",
+};
+
+const WARNING_CODE_MATCHERS: readonly { code: PlatformPostWarningCode; patterns: readonly RegExp[] }[] = [
+  {
+    code: "FIRST_COMMENT_FAILED",
+    patterns: [/first comment failed/i, /first_comment/i],
+  },
+  {
+    code: "COLLABORATOR_INVITE_FAILED",
+    patterns: [/collaborator.*(?:reject|fail|skip)/i, /collaborat.*invite/i],
+  },
+  {
+    code: "STORY_SHARE_FAILED",
+    patterns: [/also share to story failed/i, /story failed/i, /instagram story.*(?:fail|skip)/i],
+  },
+  {
+    code: "LOCATION_NOT_APPLIED",
+    patterns: [/location.*(?:skip|reject|fail|not attach|not show|ignored)/i, /place.*(?:drop|reject|not attach)/i, /retried without location/i],
+  },
+  {
+    code: "DISABLE_COMMENTS_FAILED",
+    patterns: [/disable comments? failed/i],
+  },
+  {
+    code: "REEL_COVER_REJECTED",
+    patterns: [/reel cover.*refus/i, /cover image.*reject/i],
+  },
+  {
+    code: "LINK_PREVIEW_IGNORED",
+    patterns: [/link.*(?:ignored|dropped|fallback)/i],
+  },
+  {
+    code: "FEED_VIDEO_PUBLISHED_AS_REEL",
+    patterns: [/feed-video posts are published as Reels/i],
+  },
+  {
+    code: "POST_RECORDING_UNCERTAIN",
+    patterns: [/could not be recorded/i, /could not be identified/i, /direct link could not be read/i],
+  },
+  {
+    code: "FOLLOWUP_DEFERRED_SKIPPED",
+    patterns: [/follow-?up.*skipped/i, /deferred.*skipped/i],
+  },
+];
+
+export function classifyPlatformPostWarning(
+  warning: unknown,
+): { warning_code: PlatformPostWarningCode; warning_message: string } | null {
+  if (typeof warning !== "string" || warning.trim().length === 0) {
+    return null;
+  }
+  for (const matcher of WARNING_CODE_MATCHERS) {
+    if (matcher.patterns.some((pattern) => pattern.test(warning))) {
+      return {
+        warning_code: matcher.code,
+        warning_message: CLOSED_WARNING_MESSAGES[matcher.code],
+      };
+    }
+  }
+  return {
+    warning_code: "PLATFORM_WARNING",
+    warning_message: CLOSED_WARNING_MESSAGES.PLATFORM_WARNING,
+  };
+}
+
+function sanitizeWarningsForMcp(
+  rawWarnings: unknown,
+  redactMessage: boolean,
+): { warnings: unknown[]; warning_codes: PlatformPostWarningCode[] } | null {
+  if (!Array.isArray(rawWarnings)) return null;
+  const sanitizedWarnings: unknown[] = [];
+  const warningCodes: PlatformPostWarningCode[] = [];
+  for (const entry of rawWarnings) {
+    if (entry === null || entry === undefined) continue;
+    if (typeof entry === "string" && entry.trim().length === 0) continue;
+    const classified = classifyPlatformPostWarning(entry);
+    if (classified) {
+      warningCodes.push(classified.warning_code);
+      sanitizedWarnings.push(redactMessage ? classified.warning_message : entry);
+    } else {
+      warningCodes.push("PLATFORM_WARNING");
+      sanitizedWarnings.push(redactMessage ? CLOSED_WARNING_MESSAGES.PLATFORM_WARNING : entry);
+    }
+  }
+  return {
+    warnings: sanitizedWarnings,
+    warning_codes: warningCodes,
+  };
+}
+
 function mapPlatformRow(row: unknown, redactMessage: boolean): unknown {
   if (!isRecord(row)) return row;
   const classified = classifyPlatformPostError(row.error_message);
+  const mappedWarnings = sanitizeWarningsForMcp(row.warnings, redactMessage);
+  const warningFields = mappedWarnings
+    ? { warnings: mappedWarnings.warnings, warning_codes: mappedWarnings.warning_codes }
+    : {};
   if (!classified) {
     const rawCode = row.error_code;
     const safeExistingCode = typeof rawCode === "string" && ALLOWED_PLATFORM_POST_ERROR_CODES.has(rawCode)
@@ -156,6 +294,7 @@ function mapPlatformRow(row: unknown, redactMessage: boolean): unknown {
       : null;
     return {
       ...row,
+      ...warningFields,
       error_code: redactMessage ? safeExistingCode : (rawCode ?? null),
       ...(redactMessage && row.error_message != null
         ? { error_message: CLOSED_MESSAGES.PLATFORM_REJECTED }
@@ -164,6 +303,7 @@ function mapPlatformRow(row: unknown, redactMessage: boolean): unknown {
   }
   return {
     ...row,
+    ...warningFields,
     error_code: classified.error_code,
     ...(redactMessage ? { error_message: classified.error_message } : {}),
   };

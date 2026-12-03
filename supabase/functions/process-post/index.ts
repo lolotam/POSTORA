@@ -4712,7 +4712,10 @@ async function postToFacebook(
 
   for (const postType of postTypes) {
     // Handle Facebook Reels
-    if (postType === "reel" && mediaUrls.length > 0) {
+    if (postType === "reel") {
+      if (mediaUrls.length === 0) {
+        throw new Error("FACEBOOK_REELS_MEDIA_REQUIRED: Facebook Reel requires at least one image or video.");
+      }
       const reelResult = await postFacebookReel(
         pageId,
         accessToken,
@@ -4728,7 +4731,10 @@ async function postToFacebook(
     }
 
     // Handle Facebook Stories (primary story posting path) — Two-step upload
-    if (postType === "story" && mediaUrls.length > 0) {
+    if (postType === "story") {
+      if (mediaUrls.length === 0) {
+        throw new Error("FACEBOOK_STORY_MEDIA_REQUIRED: Facebook Story requires at least one image or video.");
+      }
     let isVideo = false;
     if (mediaFiles.length > 0) {
       const ft = mediaFiles[0].file_type || (mediaFiles[0].mime_type?.startsWith("video/") ? "video" : "image");
@@ -8284,9 +8290,24 @@ async function postToReddit(
   }
 
   // Determine post type
-  if (postType === "link" && metadata?.reddit_link_url) {
+  if (postType === "link") {
+    const rawLinkUrl = typeof metadata?.reddit_link_url === "string" ? metadata.reddit_link_url.trim() : "";
+    let validLinkUrl: string | null = null;
+    if (rawLinkUrl) {
+      try {
+        const parsed = new URL(rawLinkUrl);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          validLinkUrl = rawLinkUrl;
+        }
+      } catch {
+        validLinkUrl = null;
+      }
+    }
+    if (!validLinkUrl) {
+      throw new Error("INVALID_REDDIT_OPTION: Reddit link post requires a valid http or https reddit_link_url.");
+    }
     apiParams.kind = "link";
-    apiParams.url = metadata.reddit_link_url;
+    apiParams.url = validLinkUrl;
   } else if (postType === "image" && mediaUrls.length > 0) {
     apiParams.kind = "link";
     apiParams.url = mediaUrls[0]; // Direct image URL
@@ -9091,6 +9112,12 @@ async function postToTikTok(
 ): Promise<PlatformPostResult> {
   const accessToken = account.access_token;
   const metadata = post.metadata;
+
+  if (metadata?.tiktok_post_mode && metadata.tiktok_post_mode !== "DIRECT_POST") {
+    throw new Error(
+      `TIKTOK_OPTION_NOT_ALLOWED: TikTok post mode '${String(metadata.tiktok_post_mode)}' is not supported; only direct posting is allowed.`,
+    );
+  }
 
   console.log(`TikTok posting - mediaUrls received:`, mediaUrls);
 

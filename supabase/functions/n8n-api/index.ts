@@ -14,7 +14,7 @@ import {
   validateTikTokCreatorCapabilities,
 } from "../_shared/tiktokPublishOptions.ts";
 import { queryCreatorInfo } from "../_shared/tiktokContentPostingApi.ts";
-import { classifyPlatformPostError } from "../_shared/platformPostError.ts";
+import { classifyPlatformPostError, classifyPlatformPostWarning } from "../_shared/platformPostError.ts";
 import { EVOLUTION_MEDIA_TYPES, sendMessage, type MessageSendAccount } from "../_shared/messageSend.ts";
 import { n8nWhatsAppSendRefusal } from "./optOutGate.ts";
 import { describeMessagingAccount } from "../_shared/n8nMessagingDispatch.ts";
@@ -619,6 +619,7 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     youtube_first_comment,
     youtube_thumbnail,
     youtube_recording_date,
+    youtube_playlist_id,
 
     // Instagram metadata - ENHANCED
     instagram_post_type, // 'feed', 'story', or 'reel'
@@ -987,6 +988,32 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     }
     // YouTube Shorts support - video_type can be 'video' or 'short'
     metadata.youtube_video_type = body.youtube_video_type || 'video';
+    if (youtube_playlist_id !== undefined && youtube_playlist_id !== null) {
+      if (typeof youtube_playlist_id !== 'string') {
+        return await refusePost(
+          supabase,
+          userId,
+          corsHeaders,
+          400,
+          'INVALID_REQUEST',
+          'youtube_playlist_id must be a string matching /^[A-Za-z0-9_-]{10,64}$/.',
+        );
+      }
+      const trimmedPlaylistId = youtube_playlist_id.trim();
+      if (trimmedPlaylistId.length > 0) {
+        if (!/^[A-Za-z0-9_-]{10,64}$/.test(trimmedPlaylistId)) {
+          return await refusePost(
+            supabase,
+            userId,
+            corsHeaders,
+            400,
+            'INVALID_REQUEST',
+            'youtube_playlist_id must match /^[A-Za-z0-9_-]{10,64}$/.',
+          );
+        }
+        metadata.youtube_playlist_id = trimmedPlaylistId;
+      }
+    }
 
     const missingDeclarations = missingYoutubeDeclarations(metadata);
     if (missingDeclarations.length > 0) {
@@ -1226,40 +1253,97 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     mediaUrlsArray.some((u) => typeof u === 'string' && u.trim().length > 0) ||
     mediaBase64Array.some((item) => typeof item === 'string' && item.trim().length > 0);
 
-  // Facebook metadata (including Reels support + D4 flat keys)
+  // Facebook metadata (including Reels support + D4 flat keys + D1 single-surface enforcement)
   if (platforms.includes('facebook')) {
-    let normalizedFbMediaType = facebook_media_type;
+    let normalizedFbMediaType: unknown = facebook_media_type;
     if (typeof facebook_media_type === 'string') {
       const trimmedFb = facebook_media_type.trim();
       if (trimmedFb.startsWith('[') && trimmedFb.endsWith(']')) {
         try {
           normalizedFbMediaType = JSON.parse(trimmedFb);
         } catch {
-          return await refusePost(supabase, userId, corsHeaders, 400, 'INVALID_REQUEST', 'facebook_media_type must be valid JSON or one of REELS, STORIES.');
+          return await refusePost(supabase, userId, corsHeaders, 400, 'INVALID_REQUEST', 'facebook_media_type must be valid JSON or one of REELS, STORIES, FEED.');
         }
       }
     }
-    const validFbMediaValues = new Set(['REELS', 'STORIES', 'FEED']);
+    const fbMediaMap: Record<string, 'feed' | 'story' | 'reel'> = {
+      REELS: 'reel',
+      STORIES: 'story',
+      FEED: 'feed',
+    };
+    let mediaSurfaces: Array<'feed' | 'story' | 'reel'> | null = null;
     if (normalizedFbMediaType !== undefined && normalizedFbMediaType !== null) {
       const checkEntries = Array.isArray(normalizedFbMediaType) ? normalizedFbMediaType : [normalizedFbMediaType];
-      if (checkEntries.some((entry) => typeof entry !== 'string' || !validFbMediaValues.has(entry))) {
+      if (checkEntries.length === 0 || checkEntries.some((entry) => typeof entry !== 'string' || !(entry in fbMediaMap))) {
         return await refusePost(supabase, userId, corsHeaders, 400, 'INVALID_REQUEST', 'facebook_media_type values must be one of: REELS, STORIES, FEED.');
       }
+      mediaSurfaces = (checkEntries as string[]).map((entry) => fbMediaMap[entry]);
+      if (new Set(mediaSurfaces).size > 1) {
+        return await refusePost(
+          supabase,
+          userId,
+          corsHeaders,
+          400,
+          'FACEBOOK_MULTI_SURFACE_UNSUPPORTED',
+          'Multi-surface Facebook posts are not supported; publish each surface (feed, story, or reel) as a separate post.',
+        );
+      }
     }
-    const inferredPostType = body.facebook_post_type
-      || (Array.isArray(normalizedFbMediaType)
-        ? normalizedFbMediaType.map((entry: string) =>
-            entry === 'REELS' ? 'reel' : entry === 'STORIES' ? 'story' : 'feed'
-          )
-        : normalizedFbMediaType === 'REELS'
-          ? 'reel'
-          : normalizedFbMediaType === 'STORIES'
-            ? 'story'
-            : 'feed');
+
+    let rawExplicitFbPostType: unknown = body.facebook_post_type;
+    if (typeof rawExplicitFbPostType === 'string') {
+      const trimmedType = rawExplicitFbPostType.trim();
+      if (trimmedType.startsWith('[') && trimmedType.endsWith(']')) {
+        try {
+          rawExplicitFbPostType = JSON.parse(trimmedType);
+        } catch {
+          return await refusePost(supabase, userId, corsHeaders, 400, 'INVALID_REQUEST', 'facebook_post_type must be one of: feed, story, reel.');
+        }
+      }
+    }
+    const validFbPostTypes = new Set(['feed', 'story', 'reel']);
+    let explicitPostSurfaces: Array<'feed' | 'story' | 'reel'> | null = null;
+    if (rawExplicitFbPostType !== undefined && rawExplicitFbPostType !== null) {
+      const explicitEntries = Array.isArray(rawExplicitFbPostType) ? rawExplicitFbPostType : [rawExplicitFbPostType];
+      if (
+        explicitEntries.length === 0 ||
+        explicitEntries.some((entry) => typeof entry !== 'string' || !validFbPostTypes.has(entry.trim().toLowerCase()))
+      ) {
+        return await refusePost(supabase, userId, corsHeaders, 400, 'INVALID_REQUEST', 'facebook_post_type must be one of: feed, story, reel.');
+      }
+      explicitPostSurfaces = (explicitEntries as string[]).map((entry) => entry.trim().toLowerCase() as 'feed' | 'story' | 'reel');
+      if (new Set(explicitPostSurfaces).size > 1) {
+        return await refusePost(
+          supabase,
+          userId,
+          corsHeaders,
+          400,
+          'FACEBOOK_MULTI_SURFACE_UNSUPPORTED',
+          'Multi-surface Facebook posts are not supported; publish each surface (feed, story, or reel) as a separate post.',
+        );
+      }
+    }
+
+    if (explicitPostSurfaces && mediaSurfaces && explicitPostSurfaces[0] !== mediaSurfaces[0]) {
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'FACEBOOK_MULTI_SURFACE_UNSUPPORTED',
+        'Conflicting Facebook surfaces specified in facebook_post_type and facebook_media_type; create separate posts for each surface.',
+      );
+    }
+
+    const inferredPostType = explicitPostSurfaces
+      ? (Array.isArray(rawExplicitFbPostType) ? explicitPostSurfaces : explicitPostSurfaces[0])
+      : mediaSurfaces
+        ? (Array.isArray(normalizedFbMediaType) ? mediaSurfaces : mediaSurfaces[0])
+        : 'feed';
 
     const fbPostTypes = Array.isArray(inferredPostType) ? inferredPostType : [inferredPostType];
     if (
-      fbPostTypes.some((entry) => typeof entry === 'string' && entry.toLowerCase() === 'reel') &&
+      fbPostTypes.some((entry) => entry === 'reel') &&
       !hasRequestedMedia
     ) {
       return await refusePost(
@@ -1271,10 +1355,25 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
         'Facebook Reels require at least one attached media file, URL, or base64 item.',
       );
     }
+    if (
+      fbPostTypes.some((entry) => entry === 'story') &&
+      !hasRequestedMedia
+    ) {
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'FACEBOOK_STORY_MEDIA_REQUIRED',
+        'Facebook Stories require at least one attached media file, URL, or base64 item.',
+      );
+    }
 
     metadata.facebook = {
       pageId: facebook_page_id,
-      mediaType: normalizedFbMediaType, // 'REELS' or 'STORIES'
+      mediaType: (Array.isArray(normalizedFbMediaType)
+        ? normalizedFbMediaType
+        : normalizedFbMediaType ?? undefined) as "REELS" | "STORIES" | ("REELS" | "STORIES")[] | undefined,
     };
     if (facebook_page_id !== undefined) metadata.facebook_page_id = facebook_page_id || null;
     metadata.facebook_post_type = inferredPostType;
@@ -1477,6 +1576,58 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
         'reddit_post_type must be one of: self, link, image.',
       );
     }
+    let normalizedRedditLinkUrl: string | null | undefined = undefined;
+    if (reddit_link_url !== undefined && reddit_link_url !== null) {
+      if (typeof reddit_link_url !== 'string') {
+        return await refusePost(
+          supabase,
+          userId,
+          corsHeaders,
+          400,
+          'INVALID_REDDIT_OPTION',
+          'reddit_link_url must be a valid http or https URL string.',
+        );
+      }
+      const trimmedLinkUrl = reddit_link_url.trim();
+      if (trimmedLinkUrl.length > 0) {
+        let parsedRedditLink: URL;
+        try {
+          parsedRedditLink = new URL(trimmedLinkUrl);
+        } catch {
+          return await refusePost(
+            supabase,
+            userId,
+            corsHeaders,
+            400,
+            'INVALID_REDDIT_OPTION',
+            'reddit_link_url must be a valid http or https URL.',
+          );
+        }
+        if (parsedRedditLink.protocol !== 'http:' && parsedRedditLink.protocol !== 'https:') {
+          return await refusePost(
+            supabase,
+            userId,
+            corsHeaders,
+            400,
+            'INVALID_REDDIT_OPTION',
+            'reddit_link_url must use http or https.',
+          );
+        }
+        normalizedRedditLinkUrl = trimmedLinkUrl;
+      } else {
+        normalizedRedditLinkUrl = null;
+      }
+    }
+    if (reddit_post_type === 'link' && !normalizedRedditLinkUrl) {
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'INVALID_REDDIT_OPTION',
+        'reddit_link_url is required when reddit_post_type is "link".',
+      );
+    }
     for (
       const [flagName, flagVal] of [
         ['reddit_spoiler', reddit_spoiler],
@@ -1499,7 +1650,7 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     metadata.reddit_subreddit = normalizedSubreddit;
     metadata.reddit_title = reddit_title || title || null;
     if (reddit_post_type !== undefined) metadata.reddit_post_type = reddit_post_type || null;
-    if (reddit_link_url !== undefined) metadata.reddit_link_url = reddit_link_url || null;
+    if (normalizedRedditLinkUrl !== undefined) metadata.reddit_link_url = normalizedRedditLinkUrl;
     if (reddit_spoiler !== undefined) metadata.reddit_spoiler = reddit_spoiler;
     if (reddit_nsfw !== undefined) metadata.reddit_nsfw = reddit_nsfw;
     if (reddit_send_replies !== undefined) metadata.reddit_send_replies = reddit_send_replies;
@@ -2514,6 +2665,11 @@ function toPlatformResult(pp: any) {
     // rest of response_data (tokens, URLs with credentials, provider bodies)
     // stays internal. The allowlist below is the only path to those fields.
     warnings: Array.isArray(pp.response_data?.warnings) ? pp.response_data.warnings : [],
+    warning_codes: Array.isArray(pp.response_data?.warnings)
+      ? pp.response_data.warnings
+          .map((w: unknown) => classifyPlatformPostWarning(w)?.warning_code ?? (w != null && String(w).trim() ? 'PLATFORM_WARNING' : null))
+          .filter((code: string | null): code is string => code !== null)
+      : [],
     ...(youtubeEvidenceOf(pp.response_data, pp.platform)
       ? { youtube_publish_evidence: youtubeEvidenceOf(pp.response_data, pp.platform) }
       : {}),

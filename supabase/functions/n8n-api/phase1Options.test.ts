@@ -15,6 +15,8 @@ const ACCOUNTS: Record<string, {
   platform_user_id: string;
   platform_username: string;
   access_token: string;
+  refresh_token?: string;
+  token_expires_at?: string;
   is_active: boolean;
   auth_provider: string;
   account_metadata: Record<string, unknown>;
@@ -85,6 +87,19 @@ const ACCOUNTS: Record<string, {
     auth_provider: "native",
     account_metadata: {},
   },
+  youtube: {
+    id: "f2000000-0000-4000-8000-000000000007",
+    user_id: OWNER,
+    platform: "youtube",
+    platform_user_id: "UCfixturechannel123",
+    platform_username: "yt_poster",
+    access_token: "test-not-real-yt",
+    refresh_token: "test-yt-refresh",
+    token_expires_at: new Date(Date.now() + 3600_000).toISOString(),
+    is_active: true,
+    auth_provider: "native",
+    account_metadata: {},
+  },
   foreign: {
     id: "f2000000-0000-4000-8000-000000000099",
     user_id: OTHER_OWNER,
@@ -142,6 +157,8 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
   let igMediaBodies: Record<string, unknown>[] = [];
   let linkedInUgcBodies: Record<string, unknown>[] = [];
   let fbFeedBodies: Record<string, unknown>[] = [];
+  let ytPlaylistCalls: Array<Record<string, unknown>> = [];
+  let ytUploadSession: Record<string, unknown> | null = null;
   const defaultPinterestBoards = [
     { id: "board-1", name: "First Board" },
     { id: "board-2", name: "Second Board" },
@@ -162,6 +179,8 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
     igMediaBodies = [];
     linkedInUgcBodies = [];
     fbFeedBodies = [];
+    ytPlaylistCalls = [];
+    ytUploadSession = null;
     mockPinterestState.boardRequests = [];
     platformRows = [];
     platformPostsQueriedForAccount = false;
@@ -289,10 +308,65 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       }
     }
 
+    if (url.hostname === "www.googleapis.com") {
+      if (url.pathname === "/upload/youtube/v3/videos" && request.method === "POST") {
+        return new Response(null, {
+          status: 200,
+          headers: { location: "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&upload_id=yt-session-1" },
+        });
+      }
+      if (url.pathname === "/upload/youtube/v3/videos" && request.method === "PUT") {
+        return Response.json({ id: "ytVideo0001" }, { status: 200 });
+      }
+      if (url.pathname === "/youtube/v3/playlists") {
+        const requestedId = url.searchParams.get("id");
+        ytPlaylistCalls.push({ endpoint: "playlists", id: requestedId });
+        return Response.json({
+          items: [{ id: requestedId, snippet: { channelId: ACCOUNTS.youtube.platform_user_id } }],
+        });
+      }
+      if (url.pathname === "/youtube/v3/playlistItems" && request.method === "POST") {
+        const body = await request.json();
+        ytPlaylistCalls.push({
+          endpoint: "playlistItems",
+          playlistId: body?.snippet?.playlistId ?? null,
+          videoId: body?.snippet?.resourceId?.videoId ?? null,
+        });
+        return Response.json({ id: "pli-1" });
+      }
+    }
+
     if (url.hostname === "media-fixture.invalid") {
-      return new Response(new Uint8Array([0, 1, 2, 3]), {
+      const isMp4 = url.pathname.endsWith(".mp4");
+      const bytes = new Uint8Array([0, 1, 2, 3]);
+      if (request.method === "HEAD") {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            "Content-Type": isMp4 ? "video/mp4" : "image/jpeg",
+            "Content-Length": String(bytes.byteLength),
+            "Accept-Ranges": "bytes",
+          },
+        });
+      }
+      const range = request.headers.get("range");
+      if (range) {
+        return new Response(bytes, {
+          status: 206,
+          headers: {
+            "Content-Type": isMp4 ? "video/mp4" : "image/jpeg",
+            "Content-Length": String(bytes.byteLength),
+            "Content-Range": `bytes 0-${bytes.byteLength - 1}/${bytes.byteLength}`,
+            "Accept-Ranges": "bytes",
+          },
+        });
+      }
+      return new Response(bytes, {
         status: 200,
-        headers: { "Content-Type": url.pathname.endsWith(".mp4") ? "video/mp4" : "image/jpeg" },
+        headers: {
+          "Content-Type": isMp4 ? "video/mp4" : "image/jpeg",
+          "Content-Length": String(bytes.byteLength),
+        },
       });
     }
 
@@ -389,6 +463,85 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       platformRows.push(row);
       return Response.json({ platform_post_id: row.id, recorded: true });
     }
+    if (table === "rpc/admit_youtube_upload") {
+      const body = await request.json();
+      const session = {
+        id: "yt-sess-1",
+        post_id: body.p_post_id ?? POST_ID,
+        social_account_id: body.p_social_account_id ?? ACCOUNTS.youtube.id,
+        user_id: body.p_user_id ?? OWNER,
+        state: "open",
+        lease_token: null,
+        confirmed_bytes: 0,
+        total_bytes: body.p_total_bytes ?? 4,
+        bytes_sent: 0,
+        session_uri: null,
+        video_id: null,
+        video_may_exist: false,
+        attempt_started_at: body.p_attempt_started_at ?? new Date().toISOString(),
+        session_expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        lease_expires_at: null,
+        platform_post_id: "pp-yt-1",
+        target_account_ids: body.p_target_account_ids ?? [ACCOUNTS.youtube.id],
+        upload_body: body.p_upload_body ?? {},
+        upload_settings: body.p_upload_settings ?? { part: "snippet,status", notifySubscribers: true, mimeType: "video/mp4" },
+      };
+      ytUploadSession = session;
+      return Response.json({ session, platform_post_id: "pp-yt-1" });
+    }
+    if (table === "rpc/claim_youtube_upload_session") {
+      const body = await request.json();
+      ytUploadSession = {
+        ...(ytUploadSession ?? {}),
+        id: body.p_session_id ?? "yt-sess-1",
+        post_id: POST_ID,
+        social_account_id: ACCOUNTS.youtube.id,
+        user_id: OWNER,
+        state: "open",
+        lease_token: body.p_lease_token ?? null,
+        lease_expires_at: new Date(Date.now() + Number(body.p_lease_ms ?? 60_000)).toISOString(),
+        platform_post_id: "pp-yt-1",
+      };
+      return Response.json(ytUploadSession);
+    }
+    if (
+      table === "rpc/checkpoint_youtube_upload_session" ||
+      table === "rpc/complete_youtube_upload_session" ||
+      table === "rpc/release_youtube_upload_session"
+    ) {
+      return Response.json(true);
+    }
+    if (table === "rpc/youtube_upload_effect_authority") {
+      return Response.json({ authorized: true, reason: null });
+    }
+    if (table === "rpc/settle_youtube_upload_session") {
+      const body = await request.json();
+      const row = {
+        id: "pp-yt-1",
+        post_id: POST_ID,
+        social_account_id: ACCOUNTS.youtube.id,
+        platform: "youtube",
+        status: body.p_status,
+        platform_post_id: body.p_video_id ?? null,
+        platform_post_url: body.p_video_id ? `https://www.youtube.com/watch?v=${body.p_video_id}` : null,
+        error_message: body.p_error_message ?? null,
+        response_data: body.p_response_data ?? {},
+        posted_at: body.p_status === "success" ? new Date().toISOString() : null,
+      };
+      platformRows.push(row);
+      return Response.json({ settled: true });
+    }
+    if (table === "rpc/close_post_fanout") {
+      return Response.json({ closed: true });
+    }
+    if (table === "rpc/check_weighted_rate_limit") {
+      const body = await request.json();
+      const cost = Number(body.p_cost ?? body.p_units ?? 50);
+      return Response.json({ allowed: true, count: cost, retry_after: 0 });
+    }
+    if (table === "youtube_quota_daily") {
+      return Response.json({ quota_units_used: 0 });
+    }
     if (table === "social_accounts") {
       const idFilter = url.searchParams.get("id");
       const platformUserFilter = url.searchParams.get("platform_user_id");
@@ -420,15 +573,21 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
     }
     if (table === "media_files") {
       const isVideo = currentPost?.platforms.includes("tiktok") ||
+        currentPost?.platforms.includes("youtube") ||
         Boolean(currentPost?.metadata?.instagram_audio_name);
-      return Response.json([{
+      const row = {
         id: MEDIA_ID,
         user_id: OWNER,
         file_path: isVideo ? "https://media-fixture.invalid/clip.mp4" : "https://media-fixture.invalid/photo.jpg",
         file_type: isVideo ? "video" : "image",
+        file_size: 4,
         storage_bucket: "openinary",
         mime_type: isVideo ? "video/mp4" : "image/jpeg",
-      }]);
+      };
+      if (request.headers.get("accept")?.includes("vnd.pgrst.object+json")) {
+        return Response.json(row);
+      }
+      return Response.json([row]);
     }
     if (table === "media_file_providers") {
       return Response.json([]);
@@ -1270,34 +1429,224 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
         "INVALID_REDDIT_OPTION",
       );
 
-      // Facebook FEED+REELS without media refuses with FACEBOOK_REELS_MEDIA_REQUIRED and records refusal;
-      // with media attached it succeeds and stores ["feed", "reel"] (PRRT_kwDOTBx00c6_YAbx)
-      const refusalsBeforeFbReel = recordedRefusals.length;
-      const fbFeedReelsNoMediaRes = await callCreatePost({
+      // D1 Facebook multi-surface requests are rejected at creation with FACEBOOK_MULTI_SURFACE_UNSUPPORTED and recorded (PRRT_kwDOTBx00c6_Z_ge),
+      // while single-surface arrays (["REELS"]) and scalars ("FEED") succeed.
+      for (const multiPayload of [
+        { facebook_media_type: ["FEED", "REELS"] },
+        { facebook_media_type: ["STORIES", "REELS"] },
+        { facebook_post_type: ["feed", "story"] },
+        { facebook_post_type: "feed", facebook_media_type: "REELS" },
+      ]) {
+        const refusalsBeforeFbMulti = recordedRefusals.length;
+        const fbMultiRes = await callCreatePost({
+          platforms: ["facebook"],
+          account_ids: [ACCOUNTS.facebook.id],
+          media_file_ids: [MEDIA_ID],
+          caption: "FB multi-surface",
+          scheduled_at: "2099-01-01T12:00:00Z",
+          ...multiPayload,
+        });
+        assertEquals(fbMultiRes.status, 400);
+        assertEquals((await fbMultiRes.json()).error_code, "FACEBOOK_MULTI_SURFACE_UNSUPPORTED");
+        assertEquals(recordedRefusals.length, refusalsBeforeFbMulti + 1);
+        assertEquals(
+          (recordedRefusals.at(-1)!.metadata as Record<string, unknown>)?.code,
+          "FACEBOOK_MULTI_SURFACE_UNSUPPORTED",
+        );
+      }
+
+      resetCaptures();
+      const fbSingleFeedRes = await callCreatePost({
         platforms: ["facebook"],
         account_ids: [ACCOUNTS.facebook.id],
-        caption: "FB FEED+REELS no media",
-        facebook_media_type: ["FEED", "REELS"],
-        scheduled_at: "2099-01-01T12:00:00Z",
+        caption: "FB single FEED",
+        facebook_media_type: "FEED",
       });
-      assertEquals(fbFeedReelsNoMediaRes.status, 400);
-      assertEquals((await fbFeedReelsNoMediaRes.json()).error_code, "FACEBOOK_REELS_MEDIA_REQUIRED");
-      assertEquals(recordedRefusals.length, refusalsBeforeFbReel + 1);
+      assertEquals(fbSingleFeedRes.status, 201, await fbSingleFeedRes.clone().text());
+      assertEquals(insertedPosts.at(-1)!.metadata.facebook_post_type, "feed");
+      assertEquals(fbFeedBodies.length, 1);
+
+      // F3: Facebook Story without media fails closed at creation AND at dispatch without falling back to /feed
+      for (const storyPayload of [
+        { facebook_post_type: "story" },
+        { facebook_media_type: "STORIES" },
+        { facebook_media_type: ["STORIES"] },
+      ]) {
+        const refusalsBeforeStory = recordedRefusals.length;
+        const fbStoryNoMediaRes = await callCreatePost({
+          platforms: ["facebook"],
+          account_ids: [ACCOUNTS.facebook.id],
+          caption: "FB Story no media",
+          ...storyPayload,
+        });
+        assertEquals(fbStoryNoMediaRes.status, 400);
+        assertEquals((await fbStoryNoMediaRes.json()).error_code, "FACEBOOK_STORY_MEDIA_REQUIRED");
+        assertEquals(recordedRefusals.length, refusalsBeforeStory + 1);
+        assertEquals(
+          (recordedRefusals.at(-1)!.metadata as Record<string, unknown>)?.code,
+          "FACEBOOK_STORY_MEDIA_REQUIRED",
+        );
+      }
+      for (const [surface, expectedErrCode] of [
+        ["story", "FACEBOOK_STORY_MEDIA_REQUIRED"],
+        ["reel", "FACEBOOK_REELS_MEDIA_REQUIRED"],
+      ] as const) {
+        resetCaptures();
+        insertedPosts.push({
+          id: POST_ID,
+          user_id: OWNER,
+          caption: `Stored ${surface} without media`,
+          platforms: ["facebook"],
+          media_file_ids: [],
+          scheduled_at: null,
+          status: "pending",
+          metadata: { selected_account_ids: [ACCOUNTS.facebook.id], facebook_post_type: surface },
+        });
+        currentPost = insertedPosts.at(-1)!;
+        const fbDispatchRes = await runPublish();
+        assertEquals(fbDispatchRes.status, 200);
+        assertEquals(fbFeedBodies.length, 0, `${surface} without media must never fall back to /feed`);
+        assertEquals(platformRows.at(-1)?.status, "failed");
+        assertEquals(String(platformRows.at(-1)?.error_message).includes(expectedErrCode), true);
+      }
+
+      // F1: TikTok MEDIA_UPLOAD (draft) is refused at creation (REST + MCP) and fails closed at dispatch
+      creatorInfoMode = "all";
+      const refusalsBeforeDraft = recordedRefusals.length;
+      const draftCreateRes = await callCreatePost({
+        platforms: ["tiktok"],
+        account_ids: [ACCOUNTS.tiktok.id],
+        media_file_ids: [MEDIA_ID],
+        caption: "TikTok draft refusal",
+        tiktok_post_mode: "MEDIA_UPLOAD",
+      });
+      assertEquals(draftCreateRes.status, 400);
+      assertEquals((await draftCreateRes.json()).error_code, "INVALID_TIKTOK_OPTION");
+      assertEquals(recordedRefusals.length, refusalsBeforeDraft + 1);
       assertEquals(
         (recordedRefusals.at(-1)!.metadata as Record<string, unknown>)?.code,
-        "FACEBOOK_REELS_MEDIA_REQUIRED",
+        "INVALID_TIKTOK_OPTION",
       );
-
-      const fbFeedRes = await callCreatePost({
-        platforms: ["facebook"],
-        account_ids: [ACCOUNTS.facebook.id],
-        media_file_ids: [MEDIA_ID],
-        caption: "FB FEED+REELS",
-        facebook_media_type: ["FEED", "REELS"],
-        scheduled_at: "2099-01-01T12:00:00Z",
+      const draftMcpRes = await callMcp("tools/call", {
+        name: "create_post",
+        arguments: {
+          platforms: ["tiktok"],
+          account_ids: [ACCOUNTS.tiktok.id],
+          media_file_ids: [MEDIA_ID],
+          caption: "TikTok draft via MCP",
+          tiktok_post_mode: "MEDIA_UPLOAD",
+        },
       });
-      assertEquals(fbFeedRes.status, 201, await fbFeedRes.clone().text());
-      assertEquals(insertedPosts.at(-1)!.metadata.facebook_post_type, ["feed", "reel"]);
+      assertEquals(draftMcpRes.result?.isError, true);
+      assertEquals(String(draftMcpRes.result.content[0].text).includes("INVALID_TIKTOK_OPTION"), true);
+
+      resetCaptures();
+      insertedPosts.push({
+        id: POST_ID,
+        user_id: OWNER,
+        caption: "Stored TikTok draft post",
+        platforms: ["tiktok"],
+        media_file_ids: [MEDIA_ID],
+        scheduled_at: null,
+        status: "pending",
+        metadata: { selected_account_ids: [ACCOUNTS.tiktok.id], tiktok_post_mode: "MEDIA_UPLOAD" },
+      });
+      currentPost = insertedPosts.at(-1)!;
+      const draftDispatchRes = await runPublish();
+      assertEquals(draftDispatchRes.status, 200);
+      assertEquals(tikTokInitBodies.length, 0, "Draft post must never call video/init/");
+      assertEquals(platformRows.at(-1)?.status, "failed");
+      assertEquals(String(platformRows.at(-1)?.error_message).includes("TIKTOK_OPTION_NOT_ALLOWED"), true);
+
+      // F4: Reddit link post requires valid http/https reddit_link_url at creation and dispatch
+      for (const badLinkUrl of [undefined, "", "ftp://example.com/file", "not-a-url"]) {
+        const refusalsBeforeLink = recordedRefusals.length;
+        const badRedditLinkRes = await callCreatePost({
+          platforms: ["reddit"],
+          account_ids: [ACCOUNTS.reddit.id],
+          caption: "Bad reddit link",
+          reddit_subreddit: "deno",
+          reddit_post_type: "link",
+          ...(badLinkUrl === undefined ? {} : { reddit_link_url: badLinkUrl }),
+        });
+        assertEquals(badRedditLinkRes.status, 400);
+        assertEquals((await badRedditLinkRes.json()).error_code, "INVALID_REDDIT_OPTION");
+        assertEquals(recordedRefusals.length, refusalsBeforeLink + 1);
+      }
+      resetCaptures();
+      const goodRedditLinkRes = await callCreatePost({
+        platforms: ["reddit"],
+        account_ids: [ACCOUNTS.reddit.id],
+        caption: "Good reddit link",
+        reddit_subreddit: "deno",
+        reddit_post_type: "link",
+        reddit_link_url: "https://example.com/news",
+      });
+      assertEquals(goodRedditLinkRes.status, 201, await goodRedditLinkRes.clone().text());
+      assertEquals(insertedPosts.at(-1)!.metadata.reddit_link_url, "https://example.com/news");
+      assertEquals(redditSubmitBodies.length, 1);
+      assertEquals(redditSubmitBodies[0].kind, "link");
+      assertEquals(redditSubmitBodies[0].url, "https://example.com/news");
+
+      resetCaptures();
+      insertedPosts.push({
+        id: POST_ID,
+        user_id: OWNER,
+        caption: "Stored Reddit link without URL",
+        platforms: ["reddit"],
+        media_file_ids: [],
+        scheduled_at: null,
+        status: "pending",
+        metadata: { selected_account_ids: [ACCOUNTS.reddit.id], reddit_subreddit: "deno", reddit_post_type: "link" },
+      });
+      currentPost = insertedPosts.at(-1)!;
+      const redditBadDispatchRes = await runPublish();
+      assertEquals(redditBadDispatchRes.status, 200);
+      assertEquals(redditSubmitBodies.length, 0, "Reddit link without URL must fail instead of falling back to self");
+      assertEquals(platformRows.at(-1)?.status, "failed");
+      assertEquals(String(platformRows.at(-1)?.error_message).includes("INVALID_REDDIT_OPTION"), true);
+
+      // F5: YouTube playlist id validates format, persists from MCP -> n8n-api, and dispatches through process-post
+      const refusalsBeforePlaylist = recordedRefusals.length;
+      const badPlaylistRes = await callCreatePost({
+        platforms: ["youtube"],
+        account_ids: [ACCOUNTS.youtube.id],
+        media_file_ids: [MEDIA_ID],
+        caption: "Bad YouTube playlist",
+        youtube_made_for_kids: false,
+        youtube_contains_synthetic_media: false,
+        youtube_playlist_id: "bad!id",
+      });
+      assertEquals(badPlaylistRes.status, 400);
+      assertEquals((await badPlaylistRes.json()).error_code, "INVALID_REQUEST");
+      assertEquals(recordedRefusals.length, refusalsBeforePlaylist + 1);
+
+      resetCaptures();
+      const mcpYtRes = await callMcp("tools/call", {
+        name: "create_post",
+        arguments: {
+          platforms: ["youtube"],
+          account_ids: [ACCOUNTS.youtube.id],
+          media_file_ids: [MEDIA_ID],
+          caption: "YouTube with playlist via MCP",
+          youtube_title: "Playlist Video",
+          youtube_made_for_kids: false,
+          youtube_contains_synthetic_media: false,
+          youtube_playlist_id: "PL1234567890abcdef",
+        },
+      });
+      assertEquals(mcpYtRes.result?.isError, undefined, JSON.stringify(mcpYtRes));
+      assertEquals(insertedPosts.at(-1)!.metadata.youtube_playlist_id, "PL1234567890abcdef");
+      assertEquals(
+        ytPlaylistCalls.some((c) => c.endpoint === "playlists" && c.id === "PL1234567890abcdef"),
+        true,
+        `Expected YouTube playlist precheck call, got ${JSON.stringify(ytPlaylistCalls)}`,
+      );
+      assertEquals(
+        ytPlaylistCalls.some((c) => c.endpoint === "playlistItems" && c.playlistId === "PL1234567890abcdef" && c.videoId === "ytVideo0001"),
+        true,
+        `Expected YouTube playlistItems insert call, got ${JSON.stringify(ytPlaylistCalls)}`,
+      );
 
       // Malformed/blank media_base64 entries must reach base64 validation and return 400 MEDIA_UPLOAD_FAILED (r4791246847)
       for (const badBase64 of [["   "], [123]]) {

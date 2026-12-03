@@ -52,6 +52,24 @@ Deno.test("registered MCP and create API preserve Story sharing and collaborator
       inserted.push(post);
       return Response.json(post, { status: 201 });
     }
+    if (url.pathname === "/rest/v1/posts" && request.method === "GET") {
+      const latest = inserted.at(-1) ?? { id: POST, user_id: OWNER, metadata: {} };
+      return Response.json({
+        ...latest,
+        caption: "One post and its Story",
+        platforms: ["instagram"],
+        status: "completed",
+        scheduled_at: null,
+        posted_at: new Date().toISOString(),
+        created_at: new Date().toISOString(),
+        source: "mcp",
+        platform_posts: [
+          { id: "feed-row", platform: "instagram", status: "success", platform_post_id: "feed-id", platform_post_url: "https://www.instagram.com/p/fixture/", error_message: null, posted_at: null, social_account_id: ACCOUNT,
+            response_data: { warnings: storyFailed ? ["Also share to Story failed: fixture refusal"] : ["Collaborator invitation rejected: fixture refusal"] } },
+          ...(storyFailed ? [] : [{ id: "story-row", platform: "instagram", status: "success", platform_post_id: "story-id", platform_post_url: "https://www.instagram.com/stories/fixture/story-id/", error_message: null, posted_at: null, social_account_id: ACCOUNT, response_data: {} }]),
+        ],
+      });
+    }
     if (url.pathname === "/rest/v1/platform_posts") return Response.json([
       { id: "feed-row", platform: "instagram", status: "success", platform_post_id: "feed-id", platform_post_url: "https://www.instagram.com/p/fixture/",
         response_data: { warnings: storyFailed ? ["Also share to Story failed: fixture refusal"] : ["Collaborator invitation rejected: fixture refusal"] } },
@@ -65,8 +83,8 @@ Deno.test("registered MCP and create API preserve Story sharing and collaborator
     await import("../mcp/index.ts");
     Deno.serve = previousServe;
     assert(mcp, "The production MCP composition must register its real HTTP handler");
-    const invoke = async (method: string, params?: unknown) => {
-      const response = await mcp!(new Request(`${ORIGIN}/functions/v1/mcp`, { method: "POST",
+    const invoke = async (method: string, params?: unknown, path = "/functions/v1/mcp") => {
+      const response = await mcp!(new Request(`${ORIGIN}${path}`, { method: "POST",
         headers: { Authorization: `Bearer ${API_KEY}`, Accept: "application/json", "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }));
       assertEquals(response.status, 200);
@@ -93,19 +111,39 @@ Deno.test("registered MCP and create API preserve Story sharing and collaborator
       });
     }
     for (const failed of [false, true]) {
-      await test.step(`immediate create retains the post/Story outcome and warnings: storyFailed=${failed}`, async () => {
+      await test.step(`immediate create sanitizes warnings on /mcp and preserves raw warnings on /mcp/read: storyFailed=${failed}`, async () => {
         storyFailed = failed;
         const before = inserted.length;
         const previousPublished = published;
         const response = await invoke("tools/call", { name: "create_post", arguments: { ...common, scheduled_at: undefined,
           instagram_share_to_story: true, instagram_collaborators: ["doctor_one"] } });
         assertEquals(response.result.isError, undefined, JSON.stringify(response));
-        const receipt = JSON.parse(response.result.content[0].text);
+        const rawCreateText: string = response.result.content[0].text;
+        assertEquals(rawCreateText.includes("fixture refusal"), false);
+        const receipt = JSON.parse(rawCreateText);
         assertEquals(receipt.scheduled, false);
         assertEquals(inserted.length, before + 1);
         assertEquals(published, previousPublished + 1);
         assertEquals(receipt.platform_results.map((entry: { post_id: string }) => entry.post_id), failed ? ["feed-id"] : ["feed-id", "story-id"]);
-        assertEquals(receipt.platform_results[0].warnings, [failed ? "Also share to Story failed: fixture refusal" : "Collaborator invitation rejected: fixture refusal"]);
+        assertEquals(
+          receipt.platform_results[0].warnings,
+          [failed
+            ? "The main post published, but also sharing to Story failed."
+            : "The post published, but the collaborator invitation could not be applied."],
+        );
+        assertEquals(
+          receipt.platform_results[0].warning_codes,
+          [failed ? "STORY_SHARE_FAILED" : "COLLABORATOR_INVITE_FAILED"],
+        );
+
+        const readGetRes = await invoke("tools/call", { name: "get_post", arguments: { post_id: POST } }, "/functions/v1/mcp/read");
+        assertEquals(readGetRes.result.isError, undefined, JSON.stringify(readGetRes));
+        const untrustedPayload = JSON.parse(readGetRes.result.content[0].text);
+        assertEquals(typeof untrustedPayload.notice, "string");
+        assertEquals(
+          untrustedPayload.content.post.platform_results[0].warnings,
+          [failed ? "Also share to Story failed: fixture refusal" : "Collaborator invitation rejected: fixture refusal"],
+        );
       });
     }
     for (const format of ["urlencoded", "multipart", "fallback"]) for (const raw of ["true", "false", "1", "0", "invalid"]) {

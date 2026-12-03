@@ -270,7 +270,7 @@
         ]
       },
       "facebook_media_type": {
-        "description": "Legacy alias inferred into facebook_post_type when facebook_post_type is omitted",
+        "description": "Single-surface legacy alias inferred into facebook_post_type when facebook_post_type is omitted; multi-surface combinations are not supported",
         "anyOf": [
           {
             "type": "string",
@@ -281,6 +281,8 @@
             ]
           },
           {
+            "minItems": 1,
+            "maxItems": 1,
             "type": "array",
             "items": {
               "type": "string",

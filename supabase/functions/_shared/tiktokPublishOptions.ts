@@ -16,7 +16,7 @@ export const TIKTOK_PRIVACY_VALUES = [
   "SELF_ONLY",
 ] as const;
 
-export const TIKTOK_POST_MODES = ["DIRECT_POST", "MEDIA_UPLOAD"] as const;
+export const TIKTOK_POST_MODES = ["DIRECT_POST"] as const;
 
 const PRIVACY_SET = new Set<string>(TIKTOK_PRIVACY_VALUES);
 const POST_MODE_SET = new Set<string>(TIKTOK_POST_MODES);
@@ -130,6 +130,13 @@ export function resolveTikTokPublishOptions(
 
   let postMode: TikTokPostMode | undefined;
   if (values.tiktok_post_mode !== undefined && values.tiktok_post_mode !== null) {
+    if (values.tiktok_post_mode === "MEDIA_UPLOAD") {
+      return {
+        ok: false,
+        errorCode: "INVALID_TIKTOK_OPTION",
+        message: "TikTok draft upload (MEDIA_UPLOAD) is not supported; omit tiktok_post_mode or use DIRECT_POST.",
+      };
+    }
     if (typeof values.tiktok_post_mode !== "string" || !POST_MODE_SET.has(values.tiktok_post_mode)) {
       return {
         ok: false,

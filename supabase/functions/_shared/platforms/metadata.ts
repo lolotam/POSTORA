@@ -17,7 +17,7 @@ export type TikTokPrivacyLevel =
   | "MUTUAL_FOLLOW_FRIENDS"
   | "PUBLIC_TO_EVERYONE";
 
-export type TikTokPostMode = "DIRECT_POST" | "MEDIA_UPLOAD";
+export type TikTokPostMode = "DIRECT_POST";
 
 export interface PlatformMetadata {
   // Account selection & request-level delivery

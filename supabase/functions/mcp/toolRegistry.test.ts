@@ -578,13 +578,19 @@ Deno.test("create_post schema declares only platform options persisted and read 
     }
   }
 
-  // Schema alignment checks for Facebook FEED alias and Threads followers reply control.
-  const fbFeedRes = TOOL_REGISTRY.create_post.inputSchema.safeParse({
+  // Schema alignment checks for single-surface Facebook alias, rejected multi-surface combination, and Threads followers reply control.
+  const fbMultiRes = TOOL_REGISTRY.create_post.inputSchema.safeParse({
     platforms: ["facebook"],
     caption: "FB",
     facebook_media_type: ["FEED", "REELS"],
   });
-  assertEquals(fbFeedRes.success, true);
+  assertEquals(fbMultiRes.success, false);
+  const fbSingleArrayRes = TOOL_REGISTRY.create_post.inputSchema.safeParse({
+    platforms: ["facebook"],
+    caption: "FB",
+    facebook_media_type: ["FEED"],
+  });
+  assertEquals(fbSingleArrayRes.success, true);
   const threadsFollowersRes = TOOL_REGISTRY.create_post.inputSchema.safeParse({
     platforms: ["threads"],
     caption: "Threads",
