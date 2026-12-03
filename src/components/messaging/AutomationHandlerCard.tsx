@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import { useTranslation, Trans } from "react-i18next";
-import { toast } from "sonner";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useSocialAccounts } from "@/hooks/useSocialAccounts";
@@ -49,15 +48,9 @@ export function AutomationHandlerCard({
   const accountId = isControlled ? controlledAccountId : ownAccountId;
 
   const { handlers, isLoading, save } = useAutomationHandlers(accountId);
-  // A rejected save used to be invisible: the Select snapped back to the stored value and
-  // nothing said why, which read as "the dropdown refuses to change".
-  const saveHandlers = (patch: Parameters<typeof save.mutate>[0]) =>
-    save.mutate(patch, {
-      onError: (error) =>
-        toast.error(t("handler.changeFailed", "Could not change the automation handler"), {
-          description: error instanceof Error ? error.message : t("errors.unknown", "Unknown error"),
-        }),
-    });
+  // Rejection feedback is handled at the mutation level in useAutomationHandlers
+  // so it survives a keyed remount if the account switches mid-request.
+  const saveHandlers = (patch: Parameters<typeof save.mutate>[0]) => save.mutate(patch);
 
   const messageOptions: HandlerOption[] = [
     { value: "off", label: t("handler.offDisabled", "Off (Disabled)") },

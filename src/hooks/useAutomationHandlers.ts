@@ -1,4 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { useAuth } from "@/hooks/useAuth";
 import { callMessagingApi } from "@/lib/messagingApi";
 
@@ -24,6 +26,7 @@ export type AutomationHandlersPatch = Partial<
 // ("n8n"), or nobody ("off"). Messages and comments are chosen separately because a common
 // setup is the AI agent on DMs and an n8n workflow on public comments.
 export function useAutomationHandlers(socialAccountId: string | null) {
+  const { t } = useTranslation("inbox");
   const { session } = useAuth();
   const queryClient = useQueryClient();
   const queryKey = ["automation-handlers", socialAccountId];
@@ -44,6 +47,19 @@ export function useAutomationHandlers(socialAccountId: string | null) {
         ...patch,
       })) as AutomationHandlers,
     onSuccess: () => queryClient.invalidateQueries({ queryKey }),
+    onError: (error) => {
+      // Keep failure feedback on the mutation itself so a keyed remount of
+      // AutomationHandlerCard (on account fallback) never drops the toast.
+      toast.error(
+        t("handler.changeFailed", "Could not change the automation handler") || "Could not change the automation handler",
+        {
+          description:
+            error instanceof Error
+              ? error.message
+              : t("errors.unknown", "Unknown error") || "Unknown error",
+        },
+      );
+    },
   });
 
   return { handlers: query.data, isLoading: query.isLoading, error: query.error, save };

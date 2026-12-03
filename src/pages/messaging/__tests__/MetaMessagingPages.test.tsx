@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -124,6 +125,7 @@ vi.mock("@/components/messaging/ConversationList", () => ({
 }));
 vi.mock("@/components/messaging/ConversationDetail", () => ({
   ConversationDetail: (props: { conversation: { id: string } | null; socialAccountId: string | null }) => {
+    const [draft, setDraft] = useState("");
     detailCalls.push({
       conversationId: props.conversation?.id ?? null,
       socialAccountId: props.socialAccountId,
@@ -131,6 +133,13 @@ vi.mock("@/components/messaging/ConversationDetail", () => ({
     return (
       <div data-testid="conversation-detail">
         {props.conversation ? `${props.socialAccountId}:${props.conversation.id}` : `${props.socialAccountId}:none`}
+        {props.conversation && (
+          <textarea
+            aria-label="Message draft"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+          />
+        )}
       </div>
     );
   },
@@ -261,10 +270,10 @@ describe("Dedicated Meta messaging pages", () => {
     },
   );
 
-  it("clears an open chat synchronously on fallback and clears selection when the last account disappears", async () => {
+  it("clears an open chat, its draft, and handler target in the same render on fallback, and clears selection when the last account disappears (#582)", async () => {
     const { rerender } = renderPage("facebook");
 
-    // Select second account fb-2 and open a conversation on it
+    // Select second account fb-2 and open a conversation on it with an unsent draft
     const inboxAccountTrigger = screen
       .getAllByRole("combobox")
       .find((el) => el.textContent?.includes("FB Page One"));
@@ -274,9 +283,19 @@ describe("Dedicated Meta messaging pages", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Customer On Page 2" }));
     expect(screen.getByTestId("conversation-detail")).toHaveTextContent("fb-2:conv-fb2");
+    const draftInput = screen.getByLabelText("Message draft") as HTMLTextAreaElement;
+    fireEvent.change(draftInput, { target: { value: "unsent draft for fb-2" } });
+    expect(draftInput.value).toBe("unsent draft for fb-2");
 
-    // Removing fb-2 while fb-1 remains must immediately clear the open conversation so fb-1 never pairs with conv-fb2
+    // Selecting fb-2 and opening its handler menu, then removing fb-2 must close the
+    // stale menu (remounting AutomationHandlerCard) so it cannot save to fb-1.
+    fireEvent.keyDown(screen.getByTestId("messages-handler"), { key: "Enter" });
+    expect(await screen.findByRole("option", { name: "n8n Workflow" })).toBeInTheDocument();
+
+    // Removing fb-2 while fb-1 remains must switch AutomationHandlerCard and MessagingInbox
+    // in the same render, close the stale handler menu, clear the open chat, and unmount the draft.
     const detailCallsBeforeRemove = detailCalls.length;
+    const snapshotsBeforeRemove = renderSnapshots.length;
     accountState.accounts = accountState.accounts.filter((a) => a.id !== "fb-2");
     rerender(
       <MemoryRouter initialEntries={["/messaging/facebook"]}>
@@ -286,6 +305,19 @@ describe("Dedicated Meta messaging pages", () => {
         </Routes>
       </MemoryRouter>,
     );
+    expect(screen.queryByRole("option", { name: "n8n Workflow" })).not.toBeInTheDocument();
+    expect(saveForAccountSpy).not.toHaveBeenCalled();
+
+    const fallbackSnapshots = renderSnapshots.slice(snapshotsBeforeRemove);
+    const fallbackHandlerSnapshots = fallbackSnapshots.filter((snap) => snap.source === "handler");
+    const fallbackInboxSnapshots = fallbackSnapshots.filter((snap) => snap.source === "inbox");
+    expect(fallbackHandlerSnapshots.length).toBeGreaterThan(0);
+    expect(fallbackHandlerSnapshots.every((snap) => snap.handlerAccountId === "fb-1")).toBe(true);
+    expect(fallbackInboxSnapshots.length).toBeGreaterThan(0);
+    expect(
+      fallbackInboxSnapshots.every((snap) => snap.handlerAccountId === "fb-1" && snap.inboxAccountId === "fb-1"),
+    ).toBe(true);
+
     const detailCallsAfterRemove = detailCalls.slice(detailCallsBeforeRemove);
     expect(detailCallsAfterRemove.length).toBeGreaterThan(0);
     expect(detailCallsAfterRemove.some((call) => call.conversationId === "conv-fb2")).toBe(false);
@@ -294,7 +326,13 @@ describe("Dedicated Meta messaging pages", () => {
     expect(useAutomationHandlersSpy).toHaveBeenLastCalledWith("fb-1");
     expect(useConversationsSpy).toHaveBeenLastCalledWith("fb-1", "MESSENGER");
 
-    // Disconnecting the last remaining account clears selection to null and hides stale conversations
+    // Opening a chat on the remaining account starts with an empty composer (no stale draft).
+    fireEvent.click(screen.getByRole("button", { name: "Customer On Page 1" }));
+    expect(screen.getByTestId("conversation-detail")).toHaveTextContent("fb-1:conv-fb1");
+    expect((screen.getByLabelText("Message draft") as HTMLTextAreaElement).value).toBe("");
+
+    // Disconnecting the last remaining account clears both handler and inbox to null in the same render.
+    const snapshotsBeforeLastRemove = renderSnapshots.length;
     accountState.accounts = accountState.accounts.filter((a) => a.platform !== "facebook");
     rerender(
       <MemoryRouter initialEntries={["/messaging/facebook"]}>
@@ -304,8 +342,47 @@ describe("Dedicated Meta messaging pages", () => {
         </Routes>
       </MemoryRouter>,
     );
+    const lastRemoveSnapshots = renderSnapshots.slice(snapshotsBeforeLastRemove);
+    const lastHandlerSnapshots = lastRemoveSnapshots.filter((snap) => snap.source === "handler");
+    const lastInboxSnapshots = lastRemoveSnapshots.filter((snap) => snap.source === "inbox");
+    expect(lastHandlerSnapshots.length).toBeGreaterThan(0);
+    expect(lastHandlerSnapshots.every((snap) => snap.handlerAccountId === null)).toBe(true);
+    expect(lastInboxSnapshots.length).toBeGreaterThan(0);
+    expect(lastInboxSnapshots.every((snap) => snap.handlerAccountId === null && snap.inboxAccountId === null)).toBe(true);
     expect(useAutomationHandlersSpy).toHaveBeenLastCalledWith(null);
     expect(useConversationsSpy).toHaveBeenLastCalledWith(null, "MESSENGER");
     expect(screen.queryByTestId("conversation-list")).not.toBeInTheDocument();
+  });
+
+  it("pins the default account on first load so reordering or inserting accounts keeps the open chat and draft", () => {
+    const { rerender } = renderPage("facebook");
+
+    // Open a chat on the default account (fb-1) without touching the account selector.
+    fireEvent.click(screen.getByRole("button", { name: "Customer On Page 1" }));
+    expect(screen.getByTestId("conversation-detail")).toHaveTextContent("fb-1:conv-fb1");
+    const draftInput = screen.getByLabelText("Message draft") as HTMLTextAreaElement;
+    fireEvent.change(draftInput, { target: { value: "keep default draft" } });
+
+    // A refresh inserts a new account ahead of fb-1 and reorders the list while fb-1 stays active.
+    accountState.accounts = [
+      { id: "fb-0", platform: "facebook", platform_user_id: "p-fb-0", platform_username: "FB Page Zero", avatar_url: null, is_active: true },
+      initialAccounts[1],
+      initialAccounts[0],
+      initialAccounts[2],
+      initialAccounts[3],
+    ];
+    rerender(
+      <MemoryRouter initialEntries={["/messaging/facebook"]}>
+        <Routes>
+          <Route path="/messaging/facebook" element={<FacebookMessaging />} />
+          <Route path="/dashboard" element={<div data-testid="dashboard" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(useAutomationHandlersSpy).toHaveBeenLastCalledWith("fb-1");
+    expect(useConversationsSpy).toHaveBeenLastCalledWith("fb-1", "MESSENGER");
+    expect(screen.getByTestId("conversation-detail")).toHaveTextContent("fb-1:conv-fb1");
+    expect((screen.getByLabelText("Message draft") as HTMLTextAreaElement).value).toBe("keep default draft");
   });
 });

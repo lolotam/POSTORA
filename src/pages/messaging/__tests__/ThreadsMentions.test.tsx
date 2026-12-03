@@ -1,6 +1,7 @@
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import ThreadsMentions from "../ThreadsMentions";
 
 const flagState = vi.hoisted(() => ({
@@ -57,10 +58,27 @@ vi.mock("@/components/messaging/AutomationHandlerCard", () => ({
 }));
 vi.mock("@/components/messaging/threads/ThreadsMentionCard", () => ({ ThreadsMentionCard: () => null }));
 vi.mock("@/components/messaging/threads/ThreadsMentionsFilters", () => ({ ThreadsMentionsFilters: () => null }));
-vi.mock("@/components/messaging/threads/replies/ThreadsRepliesTab", () => ({ ThreadsRepliesTab: () => null }));
+vi.mock("@/components/messaging/threads/replies/ThreadsRepliesTab", () => ({
+  ThreadsRepliesTab: ({ accountId }: { accountId: string | null }) => (
+    <div data-testid="threads-replies-tab">{accountId}</div>
+  ),
+}));
 vi.mock("@/components/messaging/threads/ThreadsAuthorAvatarContext", () => ({
   ThreadsAuthorAvatarProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
+
+function LocationProbe() {
+  const { pathname, search } = useLocation();
+  const navigate = useNavigate();
+  return (
+    <>
+      <div data-testid="current-location">{`${pathname}${search}`}</div>
+      <button type="button" onClick={() => navigate(-1)}>
+        Browser Back
+      </button>
+    </>
+  );
+}
 
 function resetState() {
   flagState.flags = { msgThreads: true };
@@ -69,9 +87,10 @@ function resetState() {
   useThreadsMentionsMock.mockClear();
 }
 
-function renderAtThreads() {
+function renderAtThreads(initialEntry = "/messaging/thread") {
   return render(
-    <MemoryRouter initialEntries={["/messaging/thread"]}>
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <LocationProbe />
       <Routes>
         <Route path="/messaging/thread" element={<ThreadsMentions />} />
         <Route path="/dashboard" element={<div data-testid="dashboard" />} />
@@ -95,6 +114,38 @@ describe("ThreadsMentions", () => {
       "href",
       "/platforms/threads/agent?surface=dms",
     );
+  });
+
+  it.each([
+    { url: "/messaging/thread?tab=replies", expectedTab: "replies" as const },
+    { url: "/messaging/thread?tab=unknown", expectedTab: "mentions" as const },
+    { url: "/messaging/thread", expectedTab: "mentions" as const },
+  ])("honours ?tab= on $url (expected active tab: $expectedTab)", ({ url, expectedTab }) => {
+    renderAtThreads(url);
+
+    const mentionsTab = screen.getByRole("tab", { name: /mentions/i });
+    const repliesTab = screen.getByRole("tab", { name: /replies/i });
+    expect(mentionsTab).toHaveAttribute("aria-selected", expectedTab === "mentions" ? "true" : "false");
+    expect(repliesTab).toHaveAttribute("aria-selected", expectedTab === "replies" ? "true" : "false");
+    if (expectedTab === "replies") {
+      expect(screen.getByTestId("threads-replies-tab")).toHaveTextContent("th-1");
+    } else {
+      expect(screen.queryByTestId("threads-replies-tab")).not.toBeInTheDocument();
+    }
+  });
+
+  it("pushes a history entry when switching tabs so Back returns to the previous tab", async () => {
+    renderAtThreads("/messaging/thread?tab=replies");
+
+    expect(screen.getByRole("tab", { name: /replies/i })).toHaveAttribute("aria-selected", "true");
+    await userEvent.click(screen.getByRole("tab", { name: /mentions/i }));
+
+    expect(screen.getByRole("tab", { name: /mentions/i })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("current-location")).toHaveTextContent("/messaging/thread?tab=mentions");
+
+    await userEvent.click(screen.getByRole("button", { name: "Browser Back" }));
+    expect(screen.getByRole("tab", { name: /replies/i })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("current-location")).toHaveTextContent("/messaging/thread?tab=replies");
   });
 
   it("waits while flags load without running Threads queries, then redirects when msgThreads is off", () => {

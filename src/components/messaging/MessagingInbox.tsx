@@ -84,17 +84,54 @@ export function MessagingInbox({
 
   const pageId = selectedAccount?.platform_user_id || "";
 
+  const selectConversation = useCallback(
+    (conversation: Conversation | null) => {
+      setSelectedConversationState(
+        conversation && selectedAccountId
+          ? { accountId: selectedAccountId, conversation }
+          : null,
+      );
+      if (platformTab !== "whatsapp") return;
+      setSearchParams(
+        (prev) =>
+          withInboxRoute(prev, {
+            accountId: selectedAccountId ?? undefined,
+            conversationCacheId: conversation?.cache_id,
+          }),
+        { replace: true },
+      );
+    },
+    [platformTab, selectedAccountId, setSearchParams],
+  );
+
   useEffect(() => {
     if (accountsLoading) return;
     const fallbackId = platformAccounts[0]?.id ?? null;
+    const hadEstablishedAccount = rawSelectedAccountId !== null;
     const stillValid = Boolean(
       rawSelectedAccountId && platformAccounts.some((account) => account.id === rawSelectedAccountId),
     );
     if (!stillValid && rawSelectedAccountId !== fallbackId) {
       setAccountId(fallbackId);
-      setSelectedConversationState(null);
+      // Only clear chat & deep-link params when an established account disappeared,
+      // not on first-time account selection (which would erase ?chat= before conversations load).
+      if (hadEstablishedAccount) {
+        selectConversation(null);
+      }
+      return;
     }
-  }, [accountsLoading, platformAccounts, rawSelectedAccountId, setAccountId]);
+    if (selectedConversationState && selectedConversationState.accountId !== selectedAccountId) {
+      selectConversation(null);
+    }
+  }, [
+    accountsLoading,
+    platformAccounts,
+    rawSelectedAccountId,
+    selectConversation,
+    selectedAccountId,
+    selectedConversationState,
+    setAccountId,
+  ]);
 
   // Deep links carry messaging_cache.id (`chat`), which is stable, rather than the
   // external conversation string. Restoring from the URL is WhatsApp-only and
@@ -113,22 +150,6 @@ export function MessagingInbox({
       setSelectedConversationState({ accountId: selectedAccountId, conversation: target });
     }
   }, [conversations, platformTab, routeChatId, selectedAccountId, selectedConversation]);
-
-  const selectConversation = (conversation: Conversation | null) => {
-    setSelectedConversationState(
-      conversation && selectedAccountId
-        ? { accountId: selectedAccountId, conversation }
-        : null,
-    );
-    if (platformTab !== "whatsapp") return;
-    setSearchParams(
-      withInboxRoute(searchParams, {
-        accountId: selectedAccountId ?? undefined,
-        conversationCacheId: conversation?.cache_id,
-      }),
-      { replace: true },
-    );
-  };
 
   const handleAccountChange = (id: string) => {
     setAccountId(id);
@@ -229,6 +250,7 @@ export function MessagingInbox({
                       {backToList}
                       <div className="min-h-0 flex-1">
                         <ConversationDetail
+                          key={`${selectedAccountId}:${selectedConversation?.id ?? "none"}`}
                           conversation={selectedConversation}
                           socialAccountId={selectedAccountId}
                           pageId={pageId}
@@ -265,6 +287,7 @@ export function MessagingInbox({
                 {backToList}
                 <div className="min-h-0 flex-1">
                   <ConversationDetail
+                    key={`${selectedAccountId}:${selectedConversation?.id ?? "none"}`}
                     conversation={selectedConversation}
                     socialAccountId={selectedAccountId}
                     pageId={pageId}
@@ -310,6 +333,7 @@ export function MessagingInbox({
                 {backToList}
                 <div className="min-h-0 flex-1">
                   <ConversationDetail
+                    key={`${selectedAccountId}:${selectedConversation?.id ?? "none"}`}
                     conversation={selectedConversation}
                     socialAccountId={selectedAccountId}
                     pageId={pageId}

@@ -67,7 +67,10 @@ export function WhatsAppComposer({
   const [sendingMedia, setSendingMedia] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const sendMutation = useSendMessage();
+  const sendMutation = useSendMessage({
+    notifySuccess: () => toast.success("Message sent"),
+    notifyError: (error) => toast.error(error.message),
+  });
   const api = useWhatsAppInboxApi();
   const queryClient = useQueryClient();
   const voice = voiceNoteCapability(connectionMode, canRecordForMode(connectionMode, browserTypeSupported));
@@ -133,9 +136,7 @@ export function WhatsAppComposer({
       {
         onSuccess: () => {
           setMessageText("");
-          toast.success("Message sent");
         },
-        onError: (error) => toast.error(error.message),
       },
     );
   };

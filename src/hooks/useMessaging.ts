@@ -1,4 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "./useAuth";
 import { useSocialAccounts } from "./useSocialAccounts";
@@ -204,7 +206,11 @@ export function useMessages(conversationId: string | null, socialAccountId: stri
   return query;
 }
 
-export function useSendMessage() {
+export function useSendMessage(options?: {
+  notifySuccess?: () => void;
+  notifyError?: (error: Error) => void;
+}) {
+  const { t } = useTranslation("inbox");
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (params: {
@@ -235,6 +241,21 @@ export function useSendMessage() {
     onSuccess: (_, vars) => {
       qc.invalidateQueries({ queryKey: ["messaging-messages", vars.conversationId] });
       qc.invalidateQueries({ queryKey: ["messaging-conversations"] });
+      if (options?.notifySuccess) {
+        options.notifySuccess();
+      } else {
+        toast.success(
+          t("conversation.messageSent", "Message sent") || "Message sent",
+        );
+      }
+    },
+    onError: (err) => {
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (options?.notifyError) {
+        options.notifyError(error);
+      } else {
+        toast.error(error.message);
+      }
     },
   });
 }
@@ -281,6 +302,7 @@ export function useSendMedia() {
 }
 
 export function useDeleteMessage() {
+  const { t } = useTranslation("inbox");
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (params: { socialAccountId: string; messageId: string }) => {
@@ -291,6 +313,10 @@ export function useDeleteMessage() {
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["messaging-messages"] });
+      toast.success(t("conversation.messageDeleted", "Message deleted") || "Message deleted");
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
     },
   });
 }

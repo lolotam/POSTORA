@@ -1,8 +1,13 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import CommentManagerPage, { type LockedCommentPlatform } from "../CommentManagerPage";
+
+function LocationProbe() {
+  const { pathname, search } = useLocation();
+  return <div data-testid="current-location">{`${pathname}${search}`}</div>;
+}
 
 const panelProps = vi.fn();
 const handlerProps = vi.fn();
@@ -102,9 +107,10 @@ describe("CommentManagerPage", () => {
     },
   );
 
-  it("navigates to /messaging/thread when clicking the Threads tile on shared /comments", async () => {
+  it("navigates to /messaging/thread?tab=replies when clicking the Threads tile on shared /comments", async () => {
     render(
       <MemoryRouter initialEntries={["/comments?platform=facebook"]}>
+        <LocationProbe />
         <Routes>
           <Route path="/comments" element={<CommentManagerPage />} />
           <Route path="/messaging/thread" element={<div data-testid="threads-mentions-route" />} />
@@ -114,6 +120,7 @@ describe("CommentManagerPage", () => {
 
     await userEvent.click(screen.getByRole("tab", { name: /threads/i }));
     expect(screen.getByTestId("threads-mentions-route")).toBeInTheDocument();
+    expect(screen.getByTestId("current-location")).toHaveTextContent("/messaging/thread?tab=replies");
   });
 
   it("remounts CommentManagerPanel on platform switches so local composer/reply state never leaks across platforms", async () => {
@@ -150,11 +157,12 @@ describe("CommentManagerPage", () => {
     expect(panelProps).toHaveBeenLastCalledWith({ platform: "facebook" });
   });
 
-  it("waits while flags load on direct /comments?platform=threads, then redirects to /messaging/thread when msgThreads is on", () => {
+  it("waits while flags load on direct /comments?platform=threads, then redirects to /messaging/thread?tab=replies when msgThreads is on", () => {
     flagState.flags = { commentManager: true, youtubeComments: true, msgThreads: true };
     flagState.isLoading = true;
     const { rerender } = render(
       <MemoryRouter initialEntries={["/comments?platform=threads"]}>
+        <LocationProbe />
         <Routes>
           <Route path="/comments" element={<CommentManagerPage />} />
           <Route path="/messaging/thread" element={<div data-testid="threads-mentions-route" />} />
@@ -169,6 +177,7 @@ describe("CommentManagerPage", () => {
     flagState.isLoading = false;
     rerender(
       <MemoryRouter initialEntries={["/comments?platform=threads"]}>
+        <LocationProbe />
         <Routes>
           <Route path="/comments" element={<CommentManagerPage />} />
           <Route path="/messaging/thread" element={<div data-testid="threads-mentions-route" />} />
@@ -177,6 +186,7 @@ describe("CommentManagerPage", () => {
     );
 
     expect(screen.getByTestId("threads-mentions-route")).toBeInTheDocument();
+    expect(screen.getByTestId("current-location")).toHaveTextContent("/messaging/thread?tab=replies");
     expect(panelProps).not.toHaveBeenCalled();
   });
 
