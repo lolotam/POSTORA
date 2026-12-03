@@ -8,7 +8,7 @@ target_publish_date: 2026-12-10
 
 ## English
 
-From 10 December, the TikTok privacy you send through the API, n8n or an AI agent will actually apply. If your automation sends Public, your videos will be public. Review your settings before then.
+From 10 December, the TikTok privacy you send through the API, n8n or an AI agent will actually apply. If your automation sends Public and TikTok allows it for your account, your videos will be public; if TikTok does not allow the requested level, the post is refused instead. Review your settings before then.
 
 ### What's changing on December 10, 2026
 
@@ -32,13 +32,13 @@ We are rolling out a consistency and reliability upgrade across the **Postora Pu
    - Webhooks enforce same-origin redirects, redirect limits, and check-then-fetch DNS resolution against private/internal IPs (known limitation: check-then-fetch does not pin the resolved IP onto the outgoing connection); MCP `register_webhook` no longer exposes signing secrets and `test_webhook` uses a synthetic payload with zero account identifiers.
 
 ### Action required
-- Review any automated workflows that rely on silent TikTok fallbacks, TikTok draft mode (`MEDIA_UPLOAD`), multi-surface Facebook posts, media-less Facebook Reels/Stories or Reddit link/image posts, or invalid `pinterest_board_id` values before December 10, 2026.
+- Review any automated workflows that rely on silent TikTok fallbacks, TikTok draft mode (`MEDIA_UPLOAD`), multi-surface Facebook posts, Facebook Reels/Stories without media, Reddit link posts without a `reddit_link_url`, Reddit image posts without media, or invalid `pinterest_board_id` values before December 10, 2026.
 
 ---
 
 ## العربية (Arabic)
 
-اعتباراً من 10 ديسمبر، سيتم تطبيق إعداد الخصوصية الذي ترسله لتيك توك عبر واجهة البرمجة (API) أو n8n أو وكلاء الذكاء الاصطناعي بشكل فعلي. إذا كانت أتمتتك ترسل خيار «عام» (Public)، فستُنشر فيديوهاتك للعامة. يُرجى مراجعة إعداداتك قبل ذلك الموعد.
+اعتباراً من 10 ديسمبر، سيتم تطبيق إعداد الخصوصية الذي ترسله لتيك توك عبر واجهة البرمجة (API) أو n8n أو وكلاء الذكاء الاصطناعي بشكل فعلي. إذا كانت أتمتتك ترسل خيار «عام» (Public) وكان تيك توك يسمح به لحسابك، فستُنشر فيديوهاتك للعامة؛ وإذا لم يسمح تيك توك بالمستوى المطلوب فسيُرفض المنشور بدلاً من نشره. يُرجى مراجعة إعداداتك قبل ذلك الموعد.
 
 ### ما الجديد في تحديث 10 ديسمبر 2026 (API و n8n و MCP)
 
