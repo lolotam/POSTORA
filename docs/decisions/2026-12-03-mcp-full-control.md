@@ -7,20 +7,38 @@ Delivery tier: **HEAVY**, for every phase.
 | Question | Decision | Source |
 |---|---|---|
 | Q1. One connection or keep the split | **A. Keep the split.** `/mcp`, `/mcp/read` and `/mcp/inbox` stay separate, and the Postora skill explains which connection to use for which job. | Owner card |
-| Q2. Confirmation for destructive tools | **B plus C.** A two-step preview token is the default for every destructive tool. Owner approval out of band, in the web app or by emailed link, is required for this short list: broadcasts, bans, message deletion, and switching automation on. Needs a migration (phase 8), which goes to Waleed for card approval. | Owner card |
+| Q2. Confirmation for destructive tools | **B plus C.** A two-step preview token is the default for every destructive tool. Owner approval out of band, in the web app or by emailed link, is required for this short list: broadcasts, bans, message deletion, and switching automation on. It is mandatory for every account, not a per-account opt-in, and there is no fallback to a preview token. Needs a migration (phase 6, the action gate), which goes to Waleed for card approval. | Owner card |
 | Q3. OAuth scope granularity | **A.** Add the eight family scopes and make the four inbox scopes grantable. Per-account grants (option C) may follow later. | Owner card |
 | Q4. YouTube functions that refuse the service role | **A. Extract the operations into shared modules.** The functions' own JWT checks stay unchanged. | Planner recommendation; technical, no owner question asked |
 | Q5. Behaviour change for existing API/n8n callers | **A. Change it for everyone**, with a changelog entry and a "What's New" post. | Owner card |
 | Q6. Order | **A. The plan's order:** fixes, reads, YouTube, configuration, engagement, destructive, then the skill. | Owner card |
-| Q7. Change log for agent edits to persona and rules | **A. A table plus a "changes" view with one-click revert.** Needs a migration (phase 6), which goes to Waleed for card approval. | Owner card |
+| Q7. Change log for agent edits to persona and rules | **A. A table plus a "changes" view with one-click revert.** Needs a migration (phase 7), which goes to Waleed for card approval. A revert checks the current revision first and reports a conflict when a later edit exists. | Owner card |
 | Q8. Instructions on connect | **A.** Resources, the `get_postora_skill` tool and a prompt; use `instructions` only if a newer SDK supports it. | Planner recommendation; technical |
-| Q9. Publish the skill publicly | **A. Yes.** A download on the docs page plus a public repository. It contains no secrets. | Owner card |
-| Q10. WhatsApp templates and broadcasts via MCP | **B. Add them behind owner approval** (the Q2 option C flow). This lifts the partner-api template suspension for MCP only through that approval flow. | Owner card |
+| Q9. Publish the skill publicly | **A. Yes.** A download on the docs page plus a public repository, generated from all three endpoint views so every tool is documented. It contains no secrets. | Owner card |
+| Q10. WhatsApp templates and broadcasts via MCP | **B. Add them behind owner approval** (the Q2 option C flow). Two gates apply, in this order: first the existing engineering restoration gate on the partner-api template suspension (`supabase/functions/partner-api/router.ts:296-310`), which MCP shares and which owner approval does not lift; then owner approval for each send. | Owner card |
 | Q11. Frontend freeze | **Treated as over.** Frontend navigation work merged on main on 2026-12-03 (#575, #579). The manager inferred this; it was not asked on a card. Confirm before phase 4 starts. | Manager inference |
 
-## Migrations this implies (each needs Waleed's card approval before its merge)
+## How the plan applies these decisions (added after review round 1)
 
-- Phase 6: the agent change-log table (Q7 A).
-- Phase 8: the owner-approval requests table (Q2 C), also used for WhatsApp templates and broadcasts (Q10 B).
+These points narrow or clarify a decision. C1 and C2 are waiting for the owner's confirmation; see the plan, section 4.3.
+
+- **Q1.** Separate endpoints protect only when they are used from separate agent contexts. Postora cannot control how a host combines connectors. The skill says so and recommends separate contexts with a restricted handoff.
+- **Q2 B.** A signed token alone cannot be single-use. The preview token is backed by a durable row with an atomic claim, and a retry after a timeout returns the recorded outcome.
+- **Q2 B and C.** Confirmation and approval are enforced by the n8n-api route that executes the action, so a raw API key cannot bypass them.
+- **Q2 C.** "Switching automation on" also covers creating an active rule, and editing a live rule or the persona while automation is on. Those edits are staged in the approval request and applied only when the owner approves.
+- **Q3.** A grant is bound to the endpoint it was approved for, and the binding survives refresh. A new scope never becomes active on an old grant or a pending authorization without fresh consent.
+- **Q5 (C1, to confirm).** The TikTok privacy fix reaches everyone, and a privacy level other than `SELF_ONLY` is honoured only from a request that opts in to the new contract. A legacy caller that already sends a public value keeps publishing privately and gets a warning.
+- **C2, to confirm.** Whether the preview gate also applies to direct API and n8n callers of the five existing destructive routes. The plan's default is yes.
+
+## Migrations and merge approvals this implies
+
+A PR merges only after Waleed's card approval when it contains a migration, money, or permissions/auth.
+
+| Phase | Migration | Waleed's approval before merge |
+|---|---|---|
+| 4. Scopes, consent, endpoint binding | Yes: bound resource and consent version on the OAuth tables; one-time strip of unknown scopes | Yes (permissions/auth, migration) |
+| 5. YouTube read | Possible | Yes (permissions/auth) |
+| 6. Action gate | Yes: the action-claims table (Q2 B and C, Q10 B, send idempotency) | Yes (permissions/auth, migration) |
+| 7. Configuration writes | Yes: the agent change-log table (Q7 A) | Yes (migration) |
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)

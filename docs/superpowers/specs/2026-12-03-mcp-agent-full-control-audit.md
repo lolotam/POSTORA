@@ -1,8 +1,8 @@
 # MCP agent full control: capability audit
 
-Date: 2026-12-03. Tier: HEAVY (owner card, 2026-12-03). Source audit only: no production code was changed, no provider was called, nothing was published and nothing was deployed.
+Date: 2026-12-03, revised the same day after review round 1. Tier: HEAVY (owner card, 2026-12-03). Source audit only: no production code was changed, no provider was called, nothing was published and nothing was deployed.
 
-Companion plan: `docs/superpowers/plans/2026-12-03-mcp-agent-full-control.md`.
+Companion plan: `docs/superpowers/plans/2026-12-03-mcp-agent-full-control.md`. Owner decisions: `docs/decisions/2026-12-03-mcp-full-control.md`.
 
 ## 1. Owner goal
 
@@ -31,7 +31,7 @@ Line numbers drift. Paths under `supabase/functions/` are written without that p
 ## 3. Summary
 
 1. **32 MCP tools exist today.** Each one is a thin proxy to the API-key partner route family `n8n-api` (`mcp/index.ts:132-160`, `mcp/index.ts:281-905`). The n8n-api router has 33 routes (`n8n-api/index.ts:2674-2746`); `POST /api/v1/webhooks/test` is the only route with no tool.
-2. **The security design conflicts with "one connection controls everything".** The server is mounted on three paths, and the path decides the tool set: a connection that can read third-party text (comments, DMs, competitor captions) is never the connection that can publish, delete or spend AI quota (`mcp/connectionMode.ts:14-24`, `:224-227`). This is deliberate protection against prompt injection. It is owner question 1.
+2. **The security design conflicts with "one connection controls everything".** The server is mounted on three paths, and the path decides the tool set: a connection that can read third-party text (comments, DMs, competitor captions) is never the connection that can publish, delete or spend AI quota (`mcp/connectionMode.ts:14-24`, `:224-227`). This is deliberate protection against prompt injection. The owner decided to keep the split (decision Q1 A). The split protects only when the endpoints are used from separate agent contexts (section 10, S11).
 3. **OAuth connectors cannot use comments or DMs at all today.** The four scopes `comments:read`, `comments:write`, `messages:read` and `messages:write` are advertised but cannot be granted (`_shared/mcpScopes.ts:11-16`, `mcp-oauth/index.ts:206-209`). Only API-key connections reach those tools.
 4. **Several publishing options the agent is offered do not reach the publisher.** The clearest one: `create_post` advertises `tiktok_privacy` (`mcp/index.ts:358`), n8n-api never reads it (no match for `tiktok_privacy` in `n8n-api/index.ts`), and the publisher defaults to `SELF_ONLY` (`process-post/index.ts:9358`). See section 8. These are source-proven mapping mismatches, not live-verified failures.
 5. **YouTube is the largest gap against the owner's example.** Browse, edit, playlists, captions, analytics, benchmark and comment moderation all exist in the web app, and none is reachable through MCP. The three YouTube functions refuse service-role callers on purpose (`youtube-resources/handler.ts:366-379`, `youtube-analytics/index.ts:37-38`, `comment-manager/stage4/handler.ts:953-956`), so they cannot be proxied the way the other tools are. Backing them is an authentication design change, not a wiring task.
@@ -199,7 +199,7 @@ Results of the two list tools are wrapped with a notice telling the model to tre
 | Tool (line) | Modes | Backend route | Input schema |
 |---|---|---|---|
 | `list_webhooks` (401) | F R | `GET /api/v1/webhooks` | none |
-| `register_webhook` (412) | F | `POST /api/v1/webhooks` | `url` **required**; `events`: string[]. Allowed events: `post.completed`, `post.failed`, `post.published`, `message.received`, `message.whatsapp`, `message.instagram`, `message.facebook`, `comment.received`, `comment.facebook`, `comment.instagram`, `comment.threads`, `comment.youtube`, `threads.mention.created`, `threads.mention.replied`, `*` (`n8n-api/index.ts:77-83`). The tool schema does not list them. |
+| `register_webhook` (412) | F | `POST /api/v1/webhooks` | `url` **required**; `events`: string[]. **The route requires `webhook_url`, not `url`** (section 8, D10). Allowed events: `post.completed`, `post.failed`, `post.published`, `message.received`, `message.whatsapp`, `message.instagram`, `message.facebook`, `comment.received`, `comment.facebook`, `comment.instagram`, `comment.threads`, `comment.youtube`, `threads.mention.created`, `threads.mention.replied`, `*` (`n8n-api/index.ts:77-83`). The tool schema does not list them. |
 | `delete_webhook` (426) | F | `DELETE /api/v1/webhooks/:id` | `webhook_id` **required**. No `confirm`. |
 | `generate_caption` (584) | F | `POST /api/v1/ai/caption` | `context`, `platform` **required**; `tone`; `language` |
 | `generate_hashtags` (602) | F | `POST /api/v1/ai/hashtags` | `caption`, `platform` **required** |
@@ -386,7 +386,7 @@ Shared facts used by many cells:
 | Brand discovery | `analyze_brand` (`:571`) | `brand-scrape` | DONE on `/mcp/read` for Facebook and Instagram |
 | Post templates | none | table `post_templates`, direct writes from `src/pages/Templates.tsx` († ) | MISSING |
 | Calendar | `list_posts` with `status: scheduled`, `reschedule_post` | n8n-api | PARTIAL: `GET /api/v1/posts` accepts `platform`, `account_id`, `date_from`, `date_to` (`n8n-api/index.ts:1718-1721`) and the tool declares none of them. `limit` has no upper bound (`:1714`). |
-| Webhooks | `list_webhooks`, `register_webhook`, `delete_webhook` | n8n-api | PARTIAL: `POST /api/v1/webhooks/test` (`:2692`) has no tool; the allowed event names are not in the schema |
+| Webhooks | `list_webhooks`, `register_webhook`, `delete_webhook` | n8n-api | PARTIAL: `register_webhook` sends the wrong field name (section 8, D10); `POST /api/v1/webhooks/test` (`:2692`) has no tool, and its answer carries the destination's response body (`n8n-api/index.ts:1994-2003`), which is third-party text; the allowed event names are not in the schema |
 | AI text and image | `generate_caption`, `generate_hashtags`, `generate_image` | `generate-caption`, `generate-hashtags`, `generate-image` | DONE |
 | AI video, speech, upscale, background removal, transcription | none | `generate-video`, `generate-speech`, `upscale-image`, `remove-background`, `transcribe-media` exist as functions (directory listing; operations not audited) | MISSING |
 | Best times | `suggest_best_times` (`:893`) | `POST /api/v1/best-times` | DONE; 5 requests per hour |
@@ -399,7 +399,9 @@ Shared facts used by many cells:
 
 `partner-api` is a second machine API. It authenticates with a workspace-scoped `x-postora-key` (`partner-api/index.ts:191`), has its own scopes, metering and idempotency, and is documented in `docs/api/openapi.yaml` (which documents only `partner-api` paths; n8n-api has no OpenAPI document †). Its routes cover agent configuration, auto-replies, automation handlers, agent tools, conversations, comments including YouTube, and WhatsApp numbers and templates (`partner-api/v1/router.ts:118-200`). The domain operations live in shared modules such as `_shared/agentConfigOps.ts` and `_shared/commentOps.ts` († ).
 
-This matters for the plan: new MCP tools should call the same shared operations partner-api calls, not re-implement them and not weaken the JWT-only checks on `messaging-api`. MCP cannot simply forward to partner-api, because the two use different key and tenancy models (user key versus workspace key).
+This matters for the plan: new MCP tools should call the same shared operations partner-api calls, not re-implement them and not weaken the JWT-only checks on `messaging-api`. MCP cannot simply forward to partner-api, because the two use different key and tenancy models (user key versus workspace key). The shared operations take a context with a workspace id and an explicit account set (`_shared/agentConfigOps.ts:15-20`); n8n-api authenticates only a user id. A route that reuses them needs an adapter that derives both on the server from the authenticated owner.
+
+partner-api also has a durable idempotency store for sends (`_shared/partnerApiIdempotency.ts`, table `partner_api_idempotency`). It is keyed by a partner key row (`supabase/migrations/20260813120000_partner_api_foundation.sql:59-60`), so n8n-api callers cannot use it as it is. n8n-api has no idempotency store of its own for sends (none found by grep).
 
 ## 8. Existing contract defects found by this audit
 
@@ -416,6 +418,7 @@ These are source-proven mismatches between what a tool advertises, what n8n-api 
 | D7 | Error envelopes differ. `apiError` returns `{success:false, error:{code, message}}`; create post returns a flat `{error, code}` and many of its 400s carry no code. | † `n8n-api/index.ts:2331`, `:659-946` | An agent cannot branch on a stable code for create-post failures. |
 | D8 | `PlatformMetadata` is defined three times. | `ARCHITECTURE.md` section 22, "Known live violation" | The root cause of D1, D3 and D4. A fix must follow `ARCHITECTURE.md` section 42. |
 | D9 | The web documentation page lists tools by hand. | `src/pages/docs/McpServer.tsx` ("Available tools" section, `:215`) | A second place that can drift from the server. |
+| D10 | `register_webhook` sends `url`; the route reads `webhook_url` and answers 400 without it. The tool forwards its arguments unchanged. | `mcp/index.ts:414-421`; `n8n-api/index.ts:1796-1800` | Registering a webhook through MCP fails (inferred from source; not live-verified). |
 
 ## 9. What the SDK supports for a skill
 
@@ -438,6 +441,10 @@ These are source-proven mismatches between what a tool advertises, what n8n-api 
 | S7 | **Persona and rule changes persist.** A changed AI-agent persona or auto-reply rule keeps acting after the session ends. | None through MCP today (no tool). | Needs a read-back, a change log and a way to revert. |
 | S8 | **Paid quota.** AI generation, best times and YouTube API units cost money or quota. | Per-route budgets (section 4.4); `youtube-resources` and the benchmark have their own per-user limits († ). | New YouTube tools must keep those limits when the auth path changes. |
 | S9 | **Consent that only the owner may give.** YouTube analytics requires recorded owner consent; TikTok publishing has a legal consent checkbox in the web app. | `youtube-analytics` `consent_accept` († ); `CONSENT_BOUND_POST` on reschedule († ). | An agent must never give consent on the owner's behalf. |
+| S11 | **Separate connectors do not isolate a shared agent context.** If one agent context holds both the read connector and the write connector, third-party text read through one can steer calls on the other. | The server enforces each endpoint's tool list. | Postora cannot see how a host combines connectors. The skill must say so and recommend separate agent contexts with a restricted handoff. |
+| S12 | **An OAuth grant is not bound to the endpoint it was approved for.** The endpoint comes from each request's URL; the token lookup returns only the owner key and scopes. | Per-endpoint metadata for discovery (`_shared/mcpEndpoints.ts`). | A token approved for `/mcp/read` is accepted on `/mcp` and can use any write scope it holds (`mcp/index.ts:87-119`, `:939`, `:964-972`). |
+| S13 | **A stored scope can become active later.** `/authorize` removes only the blocked names and stores the rest; the token copies the stored string. | Unknown scopes match no tool today. | A grant or pending authorization that already names a future scope would gain the capability when the tool ships, without fresh consent (`mcp-oauth/index.ts:206-209`, `:426`). |
+| S14 | **A gate only in the MCP adapter can be bypassed.** n8n-api authenticates the raw owner key by itself. | `confirm` is checked in the MCP handler only (`mcp/index.ts:677-678`). | A caller with the key reaches a destructive route directly. Gates must be enforced by the route. |
 | S10 | **Secrets in tool results.** | `stripCredentialUrls` on analytics results (`mcp/index.ts:11`, `:508`); health redacts the refresh error († ). | Each new tool needs the same review; webhook secrets and provider keys must never be returned. |
 
 ### Recommended owner-only exclusions
@@ -457,13 +464,13 @@ These should not become MCP tools, each for a stated reason:
 
 ## 11. What "full control" requires, in one list
 
-1. Decide the connection model (owner question 1), because it decides where every new tool may live.
-2. Fix the defects in section 8 so the options already offered work.
+1. Keep the connection split (decided, Q1 A) and classify every new tool by kind.
+2. Fix the defects in section 8 so the options already offered work, without changing what legacy callers publish.
 3. Declare every option the backend really accepts, per platform, with enums and defaults.
 4. Add the read tools that have a backend: Pinterest boards, TikTok creator info, post filters, media list, brand profiles, templates, agent configuration, auto-reply rules, handler switches, WhatsApp conversations, Threads replies, YouTube browse, YouTube analytics, YouTube benchmark.
 5. Add the write tools: agent configuration, rules, handlers, brand profiles, templates, media rename, YouTube video edit, playlists, captions, YouTube comment reply and moderation, Threads quote and repost, WhatsApp templates and richer sends.
-6. Add the destructive tools behind a confirmation the owner chose (owner question 2).
-7. Make the inbox scopes grantable and add the new scopes, with a consent screen.
+6. Build the action gate first (preview tokens, mandatory owner approval for a short list, send idempotency), enforced by the API route, then add the destructive tools behind it (decided, Q2 B and C).
+7. Make the inbox scopes grantable and add the new scopes, with a consent screen, grants bound to their endpoint, and no scope activating without fresh consent.
 8. Ship the Postora skill, generated from the tool tables so it cannot drift.
 
 The phased plan is in `docs/superpowers/plans/2026-12-03-mcp-agent-full-control.md`.
