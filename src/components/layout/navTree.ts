@@ -572,11 +572,19 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           label: t("sidebar.chats", "Chats"),
           entries: [
             whatsappEntry("", { labelKey: "sidebar.whatsappBusiness", label: t("sidebar.whatsappBusiness", "WhatsApp Business"), icon: MessageSquare, visibleWhen: whatsAppVisible }),
-            whatsappEntry("contacts", { labelKey: "sidebar.whatsappContacts", label: t("sidebar.whatsappContacts", "Contacts"), icon: Users, visibleWhen: whatsAppVisible }),
             whatsappEntry("pipelines", { labelKey: "sidebar.whatsappPipelines", label: t("sidebar.whatsappPipelines", "Pipelines"), icon: Kanban, visibleWhen: whatsAppVisible }),
             whatsappEntry("agents", { labelKey: "sidebar.whatsappAgents", label: t("sidebar.whatsappAgents", "Agents"), icon: UserCog, visibleWhen: whatsAppVisible }),
             whatsappEntry("analytics", { labelKey: "sidebar.whatsappAnalytics", label: t("sidebar.whatsappAnalytics", "Analytics"), icon: BarChart3, visibleWhen: whatsAppVisible }),
             whatsappEntry("response-stats", { labelKey: "sidebar.whatsappResponseStats", label: t("sidebar.whatsappResponseStats", "Response Stats"), icon: PieChart, visibleWhen: whatsAppVisible }),
+          ],
+        },
+        {
+          kind: "links",
+          id: "whatsapp-contacts",
+          labelKey: "sidebar.contacts",
+          label: t("sidebar.contacts", "Contacts"),
+          entries: [
+            whatsappEntry("contacts", { labelKey: "sidebar.whatsappContacts", label: t("sidebar.whatsappContacts", "Contact List"), icon: Users, visibleWhen: whatsAppVisible }),
           ],
         },
         {

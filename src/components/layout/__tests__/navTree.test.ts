@@ -535,11 +535,11 @@ describe("visibleNav and route resolution", () => {
       "/messaging/whatsapp/conversations",
       "/platforms/whatsapp/agent",
       "/messaging/whatsapp",
-      "/messaging/whatsapp/contacts",
       "/messaging/whatsapp/pipelines",
       "/messaging/whatsapp/agents",
       "/messaging/whatsapp/analytics",
       "/messaging/whatsapp/response-stats",
+      "/messaging/whatsapp/contacts",
       "/messaging/whatsapp/templates",
       "/messaging/whatsapp/quick-replies",
       "/messaging/whatsapp/broadcasts",
@@ -719,7 +719,7 @@ describe("visibleNav and route resolution", () => {
     });
   });
 
-  it("folds WhatsApp's inner entries under Chats, Messaging, and Setup while keeping Overview and Engage", () => {
+  it("folds WhatsApp's inner entries under Chats, Contacts, Messaging, and Setup while keeping Overview and Engage", () => {
     const enNav = buildNavTree((key, fallback) => i18next.getFixedT("en", "nav")(key, fallback));
     const arTranslatedNav = buildNavTree((key, fallback) => i18next.getFixedT("ar", "nav")(key, fallback));
 
@@ -728,9 +728,13 @@ describe("visibleNav and route resolution", () => {
       "Overview",
       "Engage",
       "Chats",
+      "Contacts",
       "Messaging",
       "Setup",
     ]);
+    const contactsSectionEn = waEn.sections.find((section) => section.id === "whatsapp-contacts");
+    expect(contactsSectionEn?.entries.map((entry) => entry.path)).toEqual(["/messaging/whatsapp/contacts"]);
+    expect(contactsSectionEn?.entries.map((entry) => entry.label)).toEqual(["Contact List"]);
 
     for (const section of waEn.sections) {
       if (section.entries.length === 1) {
@@ -739,6 +743,14 @@ describe("visibleNav and route resolution", () => {
     }
 
     const waAr = workspace(arTranslatedNav, "whatsapp");
+    expect(waAr.sections.map((section) => section.id)).toEqual([
+      "whatsapp-overview",
+      "whatsapp-engage",
+      "whatsapp-chats",
+      "whatsapp-contacts",
+      "whatsapp-messaging",
+      "whatsapp-setup",
+    ]);
     for (const section of waAr.sections) {
       expect(section.label).toBeTruthy();
       expect(section.label).not.toBe(section.labelKey);
