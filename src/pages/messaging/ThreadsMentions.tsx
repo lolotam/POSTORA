@@ -191,7 +191,20 @@ function ThreadsMentionsContent() {
                   accountId={selectedAccountId}
                   surface="comments"
                 />
-                <Tabs value={tab} onValueChange={(nextTab) => setSearchParams({ tab: nextTab })} className="w-full">
+                <Tabs
+                  value={tab}
+                  onValueChange={(nextTab) =>
+                    setSearchParams(
+                      (prev) => {
+                        const next = new URLSearchParams(prev);
+                        next.set("tab", nextTab);
+                        return next;
+                      },
+                      { replace: true },
+                    )
+                  }
+                  className="w-full"
+                >
                   {/* Unified one-line banner: account selector + Mentions/Replies toggle + Refresh + AI settings */}
                   <div className="rounded-2xl border border-border/40 bg-card p-3 sm:p-4 flex flex-wrap items-center gap-3">
                     <div className="flex items-center gap-2 min-w-0">

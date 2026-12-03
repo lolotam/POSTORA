@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Navigate, Link } from "react-router-dom";
 import { ArrowRight, Camera, Facebook, Sparkles } from "lucide-react";
@@ -7,6 +7,7 @@ import { MessagingInbox, type MessagingInboxPlatform } from "@/components/messag
 import { Icon3D, GradientHeading, GradientRingCard, GradientDivider, Reveal } from "@/components/fx";
 import { Button } from "@/components/ui/button";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
+import { useMessagingAccounts } from "@/hooks/useMessaging";
 
 const PLATFORM_CONFIG: Record<
   MessagingInboxPlatform,
@@ -66,7 +67,6 @@ function getMetaInboxCopy(
 export function MetaMessagingPage({ platform }: { platform: MessagingInboxPlatform }) {
   const { t } = useTranslation("inbox");
   const { flags, isLoading: flagsLoading } = useFeatureFlags();
-  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const config = PLATFORM_CONFIG[platform];
 
   if (flagsLoading) {
@@ -83,7 +83,37 @@ export function MetaMessagingPage({ platform }: { platform: MessagingInboxPlatfo
     return <Navigate to="/dashboard" replace />;
   }
 
+  return <MetaMessagingContent platform={platform} />;
+}
+
+function MetaMessagingContent({ platform }: { platform: MessagingInboxPlatform }) {
+  const { t } = useTranslation("inbox");
+  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
+  const { accounts, isLoading: accountsLoading } = useMessagingAccounts();
+  const config = PLATFORM_CONFIG[platform];
   const copy = getMetaInboxCopy(platform, t);
+
+  const platformAccounts = useMemo(
+    () => accounts.filter((account) => account.platform === platform),
+    [accounts, platform],
+  );
+
+  // Derive the effective account synchronously from the active list so
+  // AutomationHandlerCard and MessagingInbox switch in the same render when
+  // a refresh removes the selected account.
+  const effectiveAccountId = useMemo(() => {
+    if (selectedAccountId && platformAccounts.some((account) => account.id === selectedAccountId)) {
+      return selectedAccountId;
+    }
+    return !accountsLoading ? (platformAccounts[0]?.id ?? null) : null;
+  }, [accountsLoading, platformAccounts, selectedAccountId]);
+
+  useEffect(() => {
+    if (accountsLoading) return;
+    if (selectedAccountId !== null && selectedAccountId !== effectiveAccountId) {
+      setSelectedAccountId(effectiveAccountId);
+    }
+  }, [accountsLoading, effectiveAccountId, selectedAccountId]);
 
   return (
     <div className="w-full space-y-6">
@@ -121,10 +151,10 @@ export function MetaMessagingPage({ platform }: { platform: MessagingInboxPlatfo
           ringIntensity="subtle"
           innerClassName="space-y-4 p-4 md:p-5"
         >
-          <AutomationHandlerCard platform={platform} accountId={selectedAccountId} surface="dms" />
+          <AutomationHandlerCard platform={platform} accountId={effectiveAccountId} surface="dms" />
           <MessagingInbox
             platform={platform}
-            selectedAccountId={selectedAccountId}
+            selectedAccountId={effectiveAccountId}
             onAccountChange={setSelectedAccountId}
           />
         </GradientRingCard>

@@ -25,11 +25,13 @@ interface PlatformOption {
   externalPath?: string;
 }
 
+const THREADS_COMMENTS_PATH = "/messaging/thread?tab=replies";
+
 const PLATFORMS: PlatformOption[] = [
   { id: "facebook", colorPreset: "sky" },
   { id: "instagram", colorPreset: "rose" },
-  // Threads has its own dedicated page at /messaging/thread — redirect there
-  { id: "threads", colorPreset: "violet", externalPath: "/messaging/thread" },
+  // Threads replies live on the dedicated Threads page; deep-link straight to the Replies tab.
+  { id: "threads", colorPreset: "violet", externalPath: THREADS_COMMENTS_PATH },
   // GradientRingCard has no red preset; rose is the nearest, and adding one is not this tile's job.
   { id: "youtube", colorPreset: "rose" },
 ];
@@ -100,7 +102,7 @@ export default function CommentManagerPage({ lockedPlatform }: CommentManagerPag
   }
 
   if (platform === "threads") {
-    return <Navigate to="/messaging/thread" replace />;
+    return <Navigate to={THREADS_COMMENTS_PATH} replace />;
   }
 
   return (

@@ -93,8 +93,10 @@ export function MessagingInbox({
     if (!stillValid && rawSelectedAccountId !== fallbackId) {
       setAccountId(fallbackId);
       setSelectedConversationState(null);
+    } else if (selectedConversationState && selectedConversationState.accountId !== selectedAccountId) {
+      setSelectedConversationState(null);
     }
-  }, [accountsLoading, platformAccounts, rawSelectedAccountId, setAccountId]);
+  }, [accountsLoading, platformAccounts, rawSelectedAccountId, selectedAccountId, selectedConversationState, setAccountId]);
 
   // Deep links carry messaging_cache.id (`chat`), which is stable, rather than the
   // external conversation string. Restoring from the URL is WhatsApp-only and
@@ -229,6 +231,7 @@ export function MessagingInbox({
                       {backToList}
                       <div className="min-h-0 flex-1">
                         <ConversationDetail
+                          key={`${selectedAccountId}:${selectedConversation?.id ?? "none"}`}
                           conversation={selectedConversation}
                           socialAccountId={selectedAccountId}
                           pageId={pageId}
@@ -265,6 +268,7 @@ export function MessagingInbox({
                 {backToList}
                 <div className="min-h-0 flex-1">
                   <ConversationDetail
+                    key={`${selectedAccountId}:${selectedConversation?.id ?? "none"}`}
                     conversation={selectedConversation}
                     socialAccountId={selectedAccountId}
                     pageId={pageId}
@@ -310,6 +314,7 @@ export function MessagingInbox({
                 {backToList}
                 <div className="min-h-0 flex-1">
                   <ConversationDetail
+                    key={`${selectedAccountId}:${selectedConversation?.id ?? "none"}`}
                     conversation={selectedConversation}
                     socialAccountId={selectedAccountId}
                     pageId={pageId}
