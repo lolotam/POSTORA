@@ -462,7 +462,6 @@
   },
   "threads": {
     "aiSettings": "إعدادات الذكاء الاصطناعي والأتمتة",
-    "channelsAria": "قنوات المنشن",
     "failedLoad": "مقدرناش نحمّل المنشنات.",
     "goProfiles": "روح للحسابات",
     "lastSynced": "آخر مزامنة {{time}}",

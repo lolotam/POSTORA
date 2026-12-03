@@ -36,6 +36,7 @@
       "both": "اضبط تعليمات الذكاء الاصطناعي وقاعدة المعرفة (RAG) وموصلات قاعدة البيانات وحدود الرد لـ {{dms}} و {{comments}}.",
       "single": "اضبط تعليمات الذكاء الاصطناعي وقاعدة المعرفة (RAG) وموصلات قاعدة البيانات وحدود الرد لـ {{surface}}."
     },
+    "platformTitle": "وكيل الذكاء الاصطناعي لـ {{platform}}",
     "surface": {
       "comments": "التعليقات",
       "directMessagesLower": "الرسائل المباشرة",
@@ -67,6 +68,7 @@
   "comments": {
     "channelsAria": "قنوات التعليقات",
     "onPost": "على: {{message}}",
+    "platformTitle": "تعليقات {{platform}}",
     "replyMany": "{{count}} ردود",
     "replyOne": "رد واحد"
   },

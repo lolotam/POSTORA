@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation, Trans } from "react-i18next";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { motion } from "framer-motion";
+import { Link, Navigate, useSearchParams } from "react-router-dom";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -23,8 +22,6 @@ import {
   AlertTriangle,
   MessageCircle,
   Sparkles,
-  CheckCircle2,
-  ExternalLink,
 } from "lucide-react";
 import {
   useThreadsMentions,
@@ -48,30 +45,12 @@ import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { formatDistanceToNow } from "date-fns";
 import { Icon3D, GradientRingCard, GradientDivider, Reveal } from "@/components/fx";
 import { PlatformIcon } from "@/components/PlatformIcon";
-import { cn } from "@/lib/utils";
 
 interface ThreadsAccountOption {
   id: string;
   platform_username: string | null;
   avatar_url: string | null;
 }
-
-interface PlatformOption {
-  id: "facebook" | "instagram" | "threads" | "youtube";
-  label: string;
-  /** When set, clicking this platform navigates to that path instead of loading inline content */
-  externalPath?: string;
-}
-
-const PLATFORMS: PlatformOption[] = [
-  // Facebook / Instagram comments live in the Comments Manager, which shares this
-  // same persistent-logo layout — so switching keeps the header identical.
-  { id: "facebook", label: "Facebook", externalPath: "/comments?platform=facebook" },
-  { id: "instagram", label: "Instagram", externalPath: "/comments?platform=instagram" },
-  { id: "threads", label: "Threads" },
-  // Same tile and same flag as the Comments Manager, so both pages show the same channel bar.
-  { id: "youtube", label: "YouTube", externalPath: "/comments?platform=youtube" },
-];
 
 function useThreadsAccountOptions() {
   const { session } = useAuth();
@@ -98,10 +77,27 @@ function useThreadsAccountOptions() {
 
 export default function ThreadsMentions() {
   const { t } = useTranslation("inbox");
-  const navigate = useNavigate();
-  const { flags } = useFeatureFlags();
-  // The YouTube tile links into the Comments Manager, so it needs that page open as well as its own flag.
-  const platforms = PLATFORMS.filter((p) => p.id !== "youtube" || (flags.youtubeComments && flags.commentManager));
+  const { flags, isLoading: flagsLoading } = useFeatureFlags();
+
+  if (flagsLoading) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-6">
+        <p role="status" className="text-sm text-muted-foreground">
+          {t("common:loading", "Loading...")}
+        </p>
+      </div>
+    );
+  }
+
+  if (!flags.msgThreads) {
+    return <Navigate to="/dashboard" replace />;
+  }
+
+  return <ThreadsMentionsContent />;
+}
+
+function ThreadsMentionsContent() {
+  const { t } = useTranslation("inbox");
   const { data: accounts = [], isLoading: accountsLoading } = useThreadsAccountOptions();
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -144,88 +140,15 @@ export default function ThreadsMentions() {
   return (
     <>
       <div className="w-full space-y-6 pb-12">
-        {/* Animated Gliding Title & 3D Social Media Channels — same style as Comments Manager */}
         <Reveal>
-          <div className="flex flex-col items-center justify-center space-y-4 pt-1 pb-2">
-            {/* Animated Title Track moving across the width of the social media section */}
-            <div className="w-full max-w-3xl mx-auto overflow-hidden relative py-3 select-none">
-              <motion.div
-                className="flex items-center justify-center whitespace-nowrap"
-                initial={{ x: "-15%" }}
-                animate={{ x: ["-15%", "15%", "-15%"] }}
-                transition={{
-                  duration: 6,
-                  repeat: Infinity,
-                  ease: "easeInOut",
-                }}
-              >
-                <h1 className="text-lg sm:text-3xl md:text-4xl lg:text-5xl font-black uppercase tracking-[0.2em] sm:tracking-[0.48em] md:tracking-[0.6em] drop-shadow-sm text-center text-foreground">
-                  {t("threads.title", "Threads Mentions")}
-                </h1>
-              </motion.div>
+          <div className="flex items-center gap-3 pt-1">
+            <div className="h-12 w-12 rounded-xl border border-border bg-card flex items-center justify-center shrink-0">
+              <PlatformIcon platform="threads" size="lg" />
             </div>
-
-            <div
-              className="flex items-center justify-center gap-6 sm:gap-8 md:gap-10 lg:gap-12 px-4 py-3 sm:py-4 flex-wrap bg-transparent"
-              role="tablist"
-              aria-label={t("threads.channelsAria", "Mention Channels")}
-            >
-              {platforms.map((p) => {
-                const isSelected = p.id === "threads";
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={isSelected}
-                    onClick={() => {
-                      if (p.externalPath) navigate(p.externalPath);
-                    }}
-                    className="flex flex-col items-center gap-2 flex-shrink-0 transition-all duration-300 cursor-pointer group focus:outline-none"
-                  >
-                    <div
-                      className={cn(
-                        "relative w-20 h-20 sm:w-24 sm:h-24 md:w-28 md:h-28 rounded-2xl sm:rounded-3xl flex items-center justify-center border transition-all duration-300 overflow-visible",
-                        // 3D glass specular highlight
-                        "before:absolute before:inset-x-0 before:top-0 before:h-1/2 before:rounded-t-2xl sm:before:rounded-t-3xl before:pointer-events-none",
-                        isSelected
-                          ? "border-primary ring-4 ring-primary/40 shadow-[0_20px_40px_-8px_rgba(var(--primary-rgb,59,130,246),0.5),0_8px_16px_-4px_rgba(0,0,0,0.35),inset_0_2px_3px_rgba(255,255,255,0.9),inset_0_-3px_6px_rgba(0,0,0,0.25)] -translate-y-1.5 scale-105 bg-primary/25"
-                          : "bg-card border-border/70 shadow-[0_12px_28px_-6px_rgba(0,0,0,0.35),0_4px_10px_-2px_rgba(0,0,0,0.2),inset_0_1.5px_2px_rgba(255,255,255,0.7),inset_0_-2px_4px_rgba(0,0,0,0.2)] hover:border-primary/60 hover:shadow-[0_18px_36px_-8px_rgba(0,0,0,0.5),inset_0_2px_3px_rgba(255,255,255,0.9)] hover:-translate-y-1.5 hover:scale-105"
-                      )}
-                    >
-                      <PlatformIcon
-                        platform={p.id}
-                        size="2xl"
-                        className="drop-shadow-[0_8px_10px_rgba(0,0,0,0.3)] transition-transform duration-300 group-hover:scale-110"
-                      />
-                      {/* External link indicator for platforms served elsewhere */}
-                      {p.externalPath && (
-                        <div className="absolute -top-2 -end-2 w-5 h-5 rounded-full bg-muted border border-border/60 flex items-center justify-center shadow-sm">
-                          <ExternalLink className="w-2.5 h-2.5 text-muted-foreground" />
-                        </div>
-                      )}
-                      {isSelected && (
-                        <div className="absolute -top-2 -end-2 w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-primary text-primary-foreground flex items-center justify-center shadow-lg ring-2 ring-background animate-in zoom-in-50 duration-200">
-                          <CheckCircle2 className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="text-center">
-                      <span
-                        className={cn(
-                          "block text-xs sm:text-sm font-bold tracking-tight transition-colors",
-                          isSelected
-                            ? "text-foreground font-extrabold"
-                            : "text-muted-foreground group-hover:text-foreground"
-                        )}
-                      >
-                        {p.label}
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
+            <div>
+              <h1 className="text-2xl md:text-3xl font-bold tracking-tight text-foreground">
+                {t("threads.title", "Threads Mentions")}
+              </h1>
             </div>
           </div>
         </Reveal>
@@ -347,7 +270,7 @@ export default function ThreadsMentions() {
                         </span>
                       )}
                       <Button asChild variant="outline" size="sm" className="gap-2 border-border hover:bg-muted">
-                        <Link to="/automation/agents?platform=threads&surface=dms">
+                        <Link to="/platforms/threads/agent?surface=dms">
                           <Sparkles className="w-4 h-4 text-foreground" />
                           <span className="hidden sm:inline">{t("threads.aiSettings", "AI & Automation Settings")}</span>
                           <span className="sm:hidden">AI</span>

@@ -236,7 +236,7 @@ describe("platformOverviewModel capability matrix", () => {
       expect(hrefs).not.toContain("/analytics");
 
       if (platform === "youtube") {
-        expect(hrefs).toContain("/automation/agents?platform=youtube&surface=comments");
+        expect(hrefs).toContain("/platforms/youtube/agent?surface=comments");
       }
       if (platform === "whatsapp") {
         expect(hrefs.some((h) => h.startsWith("/analytics"))).toBe(false);
@@ -249,13 +249,13 @@ describe("platformOverviewModel capability matrix", () => {
     // YouTube comments link requires BOTH commentManager AND youtubeComments
     expect(
       getPlatformSharedLinks("youtube", { ...DEFAULT_FLAGS, commentManager: true, youtubeComments: false }).map((l) => l.to),
-    ).not.toContain("/comments?platform=youtube");
+    ).not.toContain("/platforms/youtube/comments");
     expect(
       getPlatformSharedLinks("youtube", { ...DEFAULT_FLAGS, commentManager: false, youtubeComments: true }).map((l) => l.to),
-    ).not.toContain("/comments?platform=youtube");
+    ).not.toContain("/platforms/youtube/comments");
     expect(
       getPlatformSharedLinks("youtube", { ...DEFAULT_FLAGS, commentManager: true, youtubeComments: true }).map((l) => l.to),
-    ).toContain("/comments?platform=youtube");
+    ).toContain("/platforms/youtube/comments");
   });
 
   it("computes counts strictly scoped to the selected brand accounts", () => {
@@ -475,33 +475,33 @@ describe("PlatformOverviewPage", () => {
   it.each<{ platform: RailPlatform; expectedLinks: string[]; forbiddenPrefixes: string[] }>([
     {
       platform: "facebook",
-      expectedLinks: ["/messaging?platform=facebook", "/comments?platform=facebook", "/automation/agents?platform=facebook", "/analytics/facebook"],
+      expectedLinks: ["/messaging/facebook", "/platforms/facebook/comments", "/platforms/facebook/agent", "/analytics/facebook"],
       forbiddenPrefixes: [],
     },
     {
       platform: "instagram",
-      expectedLinks: ["/messaging?platform=instagram", "/comments?platform=instagram", "/automation/agents?platform=instagram", "/analytics/instagram"],
+      expectedLinks: ["/messaging/instagram", "/platforms/instagram/comments", "/platforms/instagram/agent", "/analytics/instagram"],
       forbiddenPrefixes: [],
     },
     {
       platform: "threads",
-      expectedLinks: ["/messaging/thread", "/automation/agents?platform=threads", "/analytics/threads"],
-      forbiddenPrefixes: ["/messaging?platform=threads", "/comments"],
+      expectedLinks: ["/messaging/thread", "/platforms/threads/agent", "/analytics/threads"],
+      forbiddenPrefixes: ["/messaging?platform=threads", "/comments", "/platforms/threads/comments"],
     },
     {
       platform: "tiktok",
       expectedLinks: ["/analytics/tiktok"],
-      forbiddenPrefixes: ["/messaging", "/comments", "/automation/agents"],
+      forbiddenPrefixes: ["/messaging", "/comments", "/automation/agents", "/platforms/tiktok/comments", "/platforms/tiktok/agent"],
     },
     {
       platform: "youtube",
-      expectedLinks: ["/comments?platform=youtube", "/automation/agents?platform=youtube&surface=comments", "/analytics/youtube", "/youtube", "/youtube/benchmark"],
+      expectedLinks: ["/platforms/youtube/comments", "/platforms/youtube/agent?surface=comments", "/analytics/youtube", "/youtube", "/youtube/benchmark"],
       forbiddenPrefixes: ["/messaging"],
     },
     {
       platform: "whatsapp",
-      expectedLinks: ["/messaging?platform=whatsapp", "/automation/agents?platform=whatsapp", "/messaging/whatsapp", "/whatsapp-shop"],
-      forbiddenPrefixes: ["/comments", "/analytics"],
+      expectedLinks: ["/messaging/whatsapp/conversations", "/platforms/whatsapp/agent", "/messaging/whatsapp", "/whatsapp-shop"],
+      forbiddenPrefixes: ["/comments", "/analytics", "/platforms/whatsapp/comments"],
     },
   ])("renders only supported shared links on /platforms/$platform", ({ platform, expectedLinks, forbiddenPrefixes }) => {
     renderPlatform(platform);

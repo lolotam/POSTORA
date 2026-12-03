@@ -380,9 +380,9 @@ describe("DatabaseConnectorsManager read-only overview (Settings)", () => {
     // The all_accounts legacy row has no owner, so it sits in its own group.
     expect(screen.getByTestId("overview-account-all").textContent).toContain("legacy_global");
 
-    // Link-through lands on that account's agent tools tab.
+    // Link-through lands on that account's locked platform agent tools tab.
     expect(
       within(fbGroup).getByRole("link", { name: /edit/i }).getAttribute("href"),
-    ).toBe("/automation/agents?platform=facebook&tab=tools&account=fb-1");
+    ).toBe("/platforms/facebook/agent?tab=tools&account=fb-1");
   });
 });

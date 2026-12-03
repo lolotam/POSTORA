@@ -281,7 +281,7 @@ export default function WhatsAppDocs() {
               <CardContent className="space-y-3 text-sm flex-1">
                 <p className="text-muted-foreground">
                   A pure rules responder that matches incoming message text instantly. Setup is done in the <Link
-      to="/automation/agents?platform=whatsapp&surface=dms"
+      to="/platforms/whatsapp/agent?surface=dms"
       className="font-medium text-[#128C7E] underline-offset-4 hover:underline dark:text-[#25D366]"
     >
       Auto Replies
@@ -386,7 +386,7 @@ export default function WhatsAppDocs() {
                     <tr>
                       <td className="p-4 font-medium text-foreground">
                         <Link
-      to="/automation/agents?platform=whatsapp&surface=dms"
+      to="/platforms/whatsapp/agent?surface=dms"
       className="font-medium text-[#128C7E] underline-offset-4 hover:underline dark:text-[#25D366]"
     >
       Auto Replies

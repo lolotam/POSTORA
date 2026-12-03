@@ -264,6 +264,14 @@ export function AnimatedRoutes() {
           <Route path="/analytics/tiktok" element={<AnimatedPage><TikTokAnalytics /></AnimatedPage>} />
           <Route path="/analytics/youtube" element={<AnimatedPage><YouTubeAnalytics /></AnimatedPage>} />
           <Route path="/platforms/other" element={<AnimatedPage><OtherChannels /></AnimatedPage>} />
+          <Route path="/platforms/facebook/comments" element={<AnimatedPage><CommentManagerPage key="facebook" lockedPlatform="facebook" /></AnimatedPage>} />
+          <Route path="/platforms/facebook/agent" element={<AnimatedPage><UnifiedAgentSetupPage key="facebook" lockedPlatform="facebook" /></AnimatedPage>} />
+          <Route path="/platforms/instagram/comments" element={<AnimatedPage><CommentManagerPage key="instagram" lockedPlatform="instagram" /></AnimatedPage>} />
+          <Route path="/platforms/instagram/agent" element={<AnimatedPage><UnifiedAgentSetupPage key="instagram" lockedPlatform="instagram" /></AnimatedPage>} />
+          <Route path="/platforms/threads/agent" element={<AnimatedPage><UnifiedAgentSetupPage key="threads" lockedPlatform="threads" /></AnimatedPage>} />
+          <Route path="/platforms/youtube/comments" element={<AnimatedPage><CommentManagerPage key="youtube" lockedPlatform="youtube" /></AnimatedPage>} />
+          <Route path="/platforms/youtube/agent" element={<AnimatedPage><UnifiedAgentSetupPage key="youtube" lockedPlatform="youtube" /></AnimatedPage>} />
+          <Route path="/platforms/whatsapp/agent" element={<AnimatedPage><UnifiedAgentSetupPage key="whatsapp" lockedPlatform="whatsapp" /></AnimatedPage>} />
           <Route path="/platforms/:platform" element={<AnimatedPage><PlatformOverviewPage /></AnimatedPage>} />
           <Route path="/messaging" element={<AnimatedPage><UnifiedInboxesPage /></AnimatedPage>} />
           <Route path="/inbox" element={<Navigate to="/messaging" replace />} />
@@ -279,14 +287,14 @@ export function AnimatedRoutes() {
             <Route path="analytics" element={<AnimatedPage><WhatsAppAnalytics /></AnimatedPage>} />
             <Route path="quick-replies" element={<AnimatedPage><WhatsAppQuickReplies /></AnimatedPage>} />
             {/* Auto-replies are configured inside the unified agent's settings tab. */}
-            <Route path="auto-replies" element={<Navigate to="/automation/agents?platform=whatsapp&surface=dms" replace />} />
+            <Route path="auto-replies" element={<Navigate to="/platforms/whatsapp/agent?surface=dms" replace />} />
             <Route path="broadcasts" element={<AnimatedPage><WhatsAppBroadcasts /></AnimatedPage>} />
             <Route path="agents" element={<AnimatedPage><WhatsAppAgents /></AnimatedPage>} />
-            {/* Legacy WhatsApp AI agent settings redirect to the Automation Hub, keeping the active tab. */}
+            {/* Legacy WhatsApp AI agent settings redirect to the locked WhatsApp agent page, keeping the active tab. */}
             <Route path="ai-agent" element={<WhatsAppAiAgent />} />
             <Route path="ai-agent/:tab" element={<WhatsAppAiAgent />} />
-            {/* The WhatsApp automation hub was replaced by the unified Automation Hub portal. */}
-            <Route path="automation" element={<Navigate to="/automation/agents?platform=whatsapp&surface=dms" replace />} />
+            {/* The WhatsApp automation hub was replaced by the WhatsApp AI agent setup page. */}
+            <Route path="automation" element={<Navigate to="/platforms/whatsapp/agent?surface=dms" replace />} />
             <Route path="profile" element={<AnimatedPage><WhatsAppBusinessProfile /></AnimatedPage>} />
             {/* Webhooks now live as a tab inside Setup; existing links and bookmarks land there. */}
             <Route path="webhooks" element={<Navigate to={whatsappRetiredRoutes.webhooks} replace />} />

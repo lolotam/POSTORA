@@ -94,6 +94,10 @@ export interface NavContext {
   connectedPlatforms?: ReadonlySet<string>;
   /** Set when viewing a platform overview route (`/platforms/:platform`) directly. */
   activeWorkspaceId?: string;
+  /** Active location pathname so direct visits to visible platform routes keep their workspace in the rail. */
+  activePathname?: string;
+  /** Active location search query string paired with `activePathname`. */
+  activeSearch?: string;
 }
 
 /** A visibility rule: given the effective flags and the viewer, does the entry show? */
@@ -121,6 +125,8 @@ export interface NavEntry {
   matchPaths?: readonly string[];
   /** Pathname prefixes (matched on segment boundaries) that mark this entry current. */
   matchPrefixes?: readonly string[];
+  /** Pathname prefixes excluded from matching even if `matchPrefixes` matches. */
+  excludePrefixes?: readonly string[];
   /** Optional dynamic path resolver; returning `null` hides the entry. */
   resolvePath?: (flags: FeatureFlags, ctx: NavContext) => string | null;
   /** Optional dynamic `matchPaths` resolver evaluated against flags and context. */
@@ -136,6 +142,8 @@ export interface NavLinkSection {
   /** The i18n key of the section heading, in the "nav" namespace. */
   labelKey: string;
   label: string;
+  /** Engagement sections only appear when the platform itself is already visible (connected, non-engage capability, or active route). */
+  isEngage?: boolean;
   entries: NavEntry[];
 }
 
@@ -231,11 +239,6 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
               icon: Inbox,
               visibleWhen: anyMessagingFlagOn,
               matchPaths: ["/messaging"],
-              resolveMatchPaths: (flags) => [
-                "/messaging",
-                ...(flags.msgFacebook ? ["/messaging/facebook"] : []),
-                ...(flags.msgInstagram ? ["/messaging/instagram"] : []),
-              ],
             },
             { labelKey: "sidebar.commentManager", label: t("sidebar.commentManager", "Comment Manager"), path: "/comments", icon: MessageCircle, visibleWhen: flagOn("commentManager") },
             { labelKey: "sidebar.humanAgent", label: t("sidebar.humanAgent", "Human Agent"), path: "/human-agent", icon: Headphones, visibleWhen: flagOn("humanAgent") },
@@ -288,6 +291,18 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
         },
         {
           kind: "links",
+          id: "facebook-engage",
+          labelKey: "sidebar.engage",
+          label: t("sidebar.engage", "Engage"),
+          isEngage: true,
+          entries: [
+            { labelKey: "sidebar.inbox", label: t("sidebar.inbox", "Inbox"), path: "/messaging/facebook", icon: Inbox, visibleWhen: flagOn("msgFacebook") },
+            { labelKey: "sidebar.comments", label: t("sidebar.comments", "Comments"), path: "/platforms/facebook/comments", icon: MessageCircle, visibleWhen: flagOn("commentManager") },
+            { labelKey: "sidebar.agentSetup", label: t("sidebar.agentSetup", "Agent Setup"), path: "/platforms/facebook/agent", icon: Bot, visibleWhen: flagOn("msgFacebook") },
+          ],
+        },
+        {
+          kind: "links",
           id: "facebook-insights",
           labelKey: "sidebar.insights",
           label: t("sidebar.insights", "Insights"),
@@ -322,6 +337,18 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           label: t("sidebar.overview", "Overview"),
           entries: [
             { labelKey: "sidebar.instagram", label: t("sidebar.instagram", "Instagram"), path: "/platforms/instagram", icon: LayoutGrid, isOverview: true },
+          ],
+        },
+        {
+          kind: "links",
+          id: "instagram-engage",
+          labelKey: "sidebar.engage",
+          label: t("sidebar.engage", "Engage"),
+          isEngage: true,
+          entries: [
+            { labelKey: "sidebar.inbox", label: t("sidebar.inbox", "Inbox"), path: "/messaging/instagram", icon: Inbox, visibleWhen: flagOn("msgInstagram") },
+            { labelKey: "sidebar.comments", label: t("sidebar.comments", "Comments"), path: "/platforms/instagram/comments", icon: MessageCircle, visibleWhen: flagOn("commentManager") },
+            { labelKey: "sidebar.agentSetup", label: t("sidebar.agentSetup", "Agent Setup"), path: "/platforms/instagram/agent", icon: Bot, visibleWhen: flagOn("msgInstagram") },
           ],
         },
         {
@@ -363,8 +390,10 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           id: "threads-engage",
           labelKey: "sidebar.engage",
           label: t("sidebar.engage", "Engage"),
+          isEngage: true,
           entries: [
             { labelKey: "sidebar.threadsMentions", label: t("sidebar.threadsMentions", "Threads Mentions"), path: "/messaging/thread", icon: AtSign, visibleWhen: flagOn("msgThreads") },
+            { labelKey: "sidebar.agentSetup", label: t("sidebar.agentSetup", "Agent Setup"), path: "/platforms/threads/agent", icon: Bot, visibleWhen: flagOn("msgThreads") },
           ],
         },
         {
@@ -432,6 +461,23 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
         },
         {
           kind: "links",
+          id: "youtube-engage",
+          labelKey: "sidebar.engage",
+          label: t("sidebar.engage", "Engage"),
+          isEngage: true,
+          entries: [
+            {
+              labelKey: "sidebar.comments",
+              label: t("sidebar.comments", "Comments"),
+              path: "/platforms/youtube/comments",
+              icon: MessageCircle,
+              visibleWhen: (flags) => Boolean(flags.commentManager && flags.youtubeComments),
+            },
+            { labelKey: "sidebar.agentSetup", label: t("sidebar.agentSetup", "Agent Setup"), path: "/platforms/youtube/agent", icon: Bot, visibleWhen: flagOn("youtubeComments") },
+          ],
+        },
+        {
+          kind: "links",
           id: "youtube-insights",
           labelKey: "sidebar.insights",
           label: t("sidebar.insights", "Insights"),
@@ -460,6 +506,23 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
         },
         {
           kind: "links",
+          id: "whatsapp-engage",
+          labelKey: "sidebar.engage",
+          label: t("sidebar.engage", "Engage"),
+          isEngage: true,
+          entries: [
+            {
+              labelKey: "sidebar.inbox",
+              label: t("sidebar.inbox", "Inbox"),
+              path: "/messaging/whatsapp/conversations",
+              icon: Inbox,
+              visibleWhen: flagOn("msgWhatsapp"),
+            },
+            { labelKey: "sidebar.agentSetup", label: t("sidebar.agentSetup", "Agent Setup"), path: "/platforms/whatsapp/agent", icon: Bot, visibleWhen: flagOn("msgWhatsapp") },
+          ],
+        },
+        {
+          kind: "links",
           id: "whatsapp-workspace",
           labelKey: "sidebar.workspace",
           label: t("sidebar.workspace", "Workspace"),
@@ -471,6 +534,7 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
               icon: MessageSquare,
               visibleWhen: flagOn("msgWhatsapp"),
               matchPrefixes: ["/messaging/whatsapp"],
+              excludePrefixes: ["/messaging/whatsapp/conversations"],
             },
             { labelKey: "sidebar.whatsappShop", label: t("sidebar.whatsappShop", "WhatsApp Shop"), path: "/whatsapp-shop", icon: ShoppingBag, visibleWhen: flagOn("whatsappShop") },
           ],
@@ -613,10 +677,17 @@ export function visibleNav(tree: NavWorkspace[], flags: FeatureFlags, ctx: NavCo
       if (!workspace.platform) return true;
 
       const hasExtraEntries = workspace.sections.some((section) =>
-        section.entries.some((entry) => !entry.isOverview),
+        !section.isEngage && section.entries.some((entry) => !entry.isOverview),
       );
       const isConnected = ctx.connectedPlatforms?.has(workspace.platform) ?? false;
-      const isCurrentPlatformRoute = ctx.activeWorkspaceId === workspace.id;
+      const isCurrentPlatformRoute =
+        ctx.activeWorkspaceId === workspace.id ||
+        (ctx.activePathname !== undefined &&
+          workspace.sections.some((section) =>
+            section.entries.some((entry) =>
+              entryMatchesLocation(entry, ctx.activePathname!, ctx.activeSearch ?? ""),
+            ),
+          ));
 
       return hasExtraEntries || isConnected || isCurrentPlatformRoute;
     });
@@ -645,6 +716,10 @@ function matchesSegmentPrefix(pathname: string, prefix: string): boolean {
 
 function entryMatchesLocation(entry: NavEntry, pathname: string, search: string): boolean {
   if (entry.external) return false;
+
+  if (entry.excludePrefixes?.some((prefix) => matchesSegmentPrefix(pathname, prefix))) {
+    return false;
+  }
 
   if (entry.matchPaths?.some((candidate) => matchesRouterPath(candidate, pathname))) {
     return true;
