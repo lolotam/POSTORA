@@ -2054,7 +2054,7 @@ async function handleGetPosts(req: Request, supabase: any, userId: string, url: 
       console.error('Error fetching platform_posts for account filter:', ppError);
       return apiError(req, 'Failed to filter posts by account.', 500, 'INTERNAL_ERROR');
     }
-    const matchedIds: string[] = ppRows?.map((r: any) => r.post_id) || [];
+    const matchedIds: string[] = (ppRows as Array<{ post_id: string }> | null)?.map((r) => r.post_id) || [];
     postIdFilter = matchedIds;
     if (matchedIds.length === 0) {
       return new Response(
@@ -2968,7 +2968,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       'twitter_poll_duration',
     ]);
 
-    function assignFormField(body: Record<string, any>, key: string, value: string): void {
+    function assignFormField(body: Record<string, unknown>, key: string, value: string): void {
       if (key === 'instagram_collaborators' || key === 'instagram_user_tags') {
         body[key] = parseFormArray(value);
       } else if (FORM_COMMA_ARRAY_KEYS.has(key)) {
@@ -2999,14 +2999,14 @@ export async function handleRequest(req: Request): Promise<Response> {
       } else if (contentType.includes('application/x-www-form-urlencoded')) {
         const text = await request.text();
         const params = new URLSearchParams(text);
-        const body: Record<string, any> = {};
+        const body: Record<string, unknown> = {};
         for (const [key, value] of params.entries()) {
           assignFormField(body, key, value);
         }
         return body;
       } else if (contentType.includes('multipart/form-data')) {
         const formData = await request.formData();
-        const body: Record<string, any> = {};
+        const body: Record<string, unknown> = {};
         for (const [key, value] of formData.entries()) {
           if (typeof value === 'string') {
             assignFormField(body, key, value);
@@ -3025,7 +3025,7 @@ export async function handleRequest(req: Request): Promise<Response> {
         }
 
         const params = new URLSearchParams(text);
-        const body: Record<string, any> = {};
+        const body: Record<string, unknown> = {};
         for (const [key, value] of params.entries()) {
           assignFormField(body, key, value);
         }
