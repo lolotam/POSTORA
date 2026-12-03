@@ -122,3 +122,255 @@ describe("Canvas publish submission", () => {
     expect(supabase.from).not.toHaveBeenCalledWith("platform_posts");
   });
 });
+
+describe("Canvas workflow save generation guard", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("does not rebind currentWorkflowId when a slow insert resolves after Clear/New or Load", async () => {
+    let resolveInsert!: (value: { data: { id: string }; error: null }) => void;
+    const insertSingle = vi.fn(
+      () =>
+        new Promise<{ data: { id: string }; error: null }>((resolve) => {
+          resolveInsert = resolve;
+        }),
+    );
+
+    const loadSingle = vi.fn().mockResolvedValue({
+      data: { id: "wf-loaded", name: "Loaded", nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } },
+      error: null,
+    });
+
+    (supabase.from as Mock).mockReturnValue({
+      insert: () => ({ select: () => ({ single: insertSingle }) }),
+      select: () => ({ eq: () => ({ eq: () => ({ single: loadSingle }) }) }),
+    });
+
+    const client = new QueryClient();
+    const { result } = renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+
+    // Scenario A: insert in flight, user triggers Clear/New -> setCurrentWorkflowId(null)
+    let pendingSave!: Promise<string | null>;
+    act(() => {
+      pendingSave = result.current.saveWorkflow({ name: "Draft A", nodes: [], edges: [] });
+    });
+    act(() => {
+      result.current.setCurrentWorkflowId(null);
+    });
+    await act(async () => {
+      resolveInsert({ data: { id: "wf-stale-a" }, error: null });
+      await pendingSave;
+    });
+    expect(result.current.currentWorkflowId).toBeNull();
+
+    // Scenario B: insert in flight, user loads another workflow -> currentWorkflowId stays "wf-loaded"
+    act(() => {
+      pendingSave = result.current.saveWorkflow({ name: "Draft B", nodes: [], edges: [] });
+    });
+    await act(async () => {
+      await result.current.loadWorkflow("wf-loaded");
+    });
+    expect(result.current.currentWorkflowId).toBe("wf-loaded");
+
+    await act(async () => {
+      resolveInsert({ data: { id: "wf-stale-b" }, error: null });
+      await pendingSave;
+    });
+    expect(result.current.currentWorkflowId).toBe("wf-loaded");
+  });
+
+  it("uses a single load epoch so overlapping loads never pair one graph with another workflow id", async () => {
+    let resolveLoadA!: (value: { data: Record<string, unknown>; error: null }) => void;
+    let resolveLoadB!: (value: { data: Record<string, unknown>; error: null }) => void;
+
+    const single = vi.fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ data: Record<string, unknown>; error: null }>((resolve) => {
+            resolveLoadA = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ data: Record<string, unknown>; error: null }>((resolve) => {
+            resolveLoadB = resolve;
+          }),
+      );
+
+    (supabase.from as Mock).mockReturnValue({
+      select: () => ({ eq: () => ({ eq: () => ({ single }) }) }),
+    });
+
+    const client = new QueryClient();
+    const { result } = renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+
+    let promiseA!: ReturnType<typeof result.current.loadWorkflow>;
+    let promiseB!: ReturnType<typeof result.current.loadWorkflow>;
+    act(() => {
+      promiseA = result.current.loadWorkflow("wf-a");
+      promiseB = result.current.loadWorkflow("wf-b");
+    });
+
+    // Resolve stale Load A first: must return null and leave currentWorkflowId unset.
+    await act(async () => {
+      resolveLoadA({
+        data: { id: "wf-a", name: "A", nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } },
+        error: null,
+      });
+      expect(await promiseA).toBeNull();
+    });
+    expect(result.current.currentWorkflowId).toBeNull();
+
+    // Resolve winning Load B second: applies B's data and sets currentWorkflowId to "wf-b".
+    await act(async () => {
+      resolveLoadB({
+        data: {
+          id: "wf-b",
+          name: "B",
+          nodes: [
+            { id: "n1", type: "caption", position: { x: 0, y: 0 }, dragging: true, selected: true, data: {} },
+            { id: "n2", type: "platform", position: { x: 100, y: 0 }, data: {} },
+          ],
+          edges: [{ id: "e1", source: "n1", target: "n2", selected: true }],
+          viewport: { x: 0, y: 0, zoom: 1 },
+        },
+        error: null,
+      });
+      const loaded = await promiseB;
+      expect(loaded?.id).toBe("wf-b");
+      expect(loaded?.nodes[0]).not.toHaveProperty("dragging");
+      expect(loaded?.nodes[0]).not.toHaveProperty("selected");
+      expect(loaded?.edges[0]).not.toHaveProperty("selected");
+    });
+    expect(result.current.currentWorkflowId).toBe("wf-b");
+  });
+
+  it.each([
+    { label: "non-array nodes", nodes: "corrupt", edges: [] },
+    { label: "null node entry", nodes: [null], edges: [] },
+    { label: "non-array edges", nodes: [], edges: null },
+    { label: "null edge entry", nodes: [], edges: [null] },
+    { label: "node missing position (r4782966580)", nodes: [{ id: "n1" }], edges: [] },
+    { label: "node non-finite position (r4782966580)", nodes: [{ id: "n1", position: { x: Number.NaN, y: 0 } }], edges: [] },
+    {
+      label: "edge with dangling endpoint (r4782966580)",
+      nodes: [{ id: "n1", position: { x: 0, y: 0 } }],
+      edges: [{ id: "e1", source: "n1", target: "missing" }],
+    },
+  ])(
+    "rejects invalid loaded graph ($label) before changing currentWorkflowId and toasts an error (r4782870093)",
+    async ({ nodes, edges }) => {
+      const single = vi.fn()
+        .mockResolvedValueOnce({
+          data: { id: "wf-valid", name: "Valid", nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } },
+          error: null,
+        })
+        .mockResolvedValueOnce({
+          data: { id: "wf-corrupt", name: "Corrupt", nodes, edges, viewport: { x: 0, y: 0, zoom: 1 } },
+          error: null,
+        });
+
+      (supabase.from as Mock).mockReturnValue({
+        select: () => ({ eq: () => ({ eq: () => ({ single }) }) }),
+      });
+
+      const client = new QueryClient();
+      const { result } = renderHook(() => useCanvasWorkflow(), {
+        wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+      });
+
+      await act(async () => {
+        const valid = await result.current.loadWorkflow("wf-valid");
+        expect(valid?.id).toBe("wf-valid");
+      });
+      expect(result.current.currentWorkflowId).toBe("wf-valid");
+
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      await act(async () => {
+        expect(await result.current.loadWorkflow("wf-corrupt")).toBeNull();
+      });
+
+      expect(result.current.currentWorkflowId).toBe("wf-valid");
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Load failed",
+          description: "Invalid workflow graph data",
+          variant: "destructive",
+        }),
+      );
+    },
+  );
+
+  it("clears isLoading on cancelPendingLoad and does not let stale loads clear a newer load's isLoading (r4782966610)", async () => {
+    let resolveLoadA!: (value: { data: Record<string, unknown>; error: null }) => void;
+    let resolveLoadB!: (value: { data: Record<string, unknown>; error: null }) => void;
+
+    const single = vi.fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ data: Record<string, unknown>; error: null }>((resolve) => {
+            resolveLoadA = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ data: Record<string, unknown>; error: null }>((resolve) => {
+            resolveLoadB = resolve;
+          }),
+      );
+
+    (supabase.from as Mock).mockReturnValue({
+      select: () => ({ eq: () => ({ eq: () => ({ single }) }) }),
+    });
+
+    const client = new QueryClient();
+    const { result } = renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+
+    let promiseA!: ReturnType<typeof result.current.loadWorkflow>;
+    act(() => {
+      promiseA = result.current.loadWorkflow("wf-a");
+    });
+    expect(result.current.isLoading).toBe(true);
+
+    // Canceling pending load (New/Clear) bumps epoch and clears isLoading immediately
+    act(() => {
+      result.current.cancelPendingLoad();
+    });
+    expect(result.current.isLoading).toBe(false);
+
+    // Starting Load B sets isLoading true; settling stale Load A must not clear Load B's isLoading
+    let promiseB!: ReturnType<typeof result.current.loadWorkflow>;
+    act(() => {
+      promiseB = result.current.loadWorkflow("wf-b");
+    });
+    expect(result.current.isLoading).toBe(true);
+
+    await act(async () => {
+      resolveLoadA({
+        data: { id: "wf-a", name: "A", nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } },
+        error: null,
+      });
+      expect(await promiseA).toBeNull();
+    });
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.currentWorkflowId).toBeNull();
+
+    await act(async () => {
+      resolveLoadB({
+        data: { id: "wf-b", name: "B", nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } },
+        error: null,
+      });
+      const loadedB = await promiseB;
+      expect(loadedB?.id).toBe("wf-b");
+    });
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.currentWorkflowId).toBe("wf-b");
+  });
+});

@@ -108,11 +108,9 @@ export default function UnifiedAgentSetupPage() {
         const parsed = new URL(destination, "http://local");
         const destPath = parsed.pathname.replace(/\/+$/, "").toLowerCase();
         const currentPath = location.pathname.replace(/\/+$/, "").toLowerCase();
-        const isSameEditorRoute =
-          destPath === currentPath ||
-          destPath === "/automation/messaging" ||
-          destPath === "/automation/comments";
-        if (isSameEditorRoute && resolveAgentEditorState(parsed.searchParams).editorKey === editorKey) {
+        // Only same-route navigation preserves the mounted editor; legacy aliases mount a
+        // redirect component and unmount local state, so they must always go through the guard.
+        if (destPath === currentPath && resolveAgentEditorState(parsed.searchParams).editorKey === editorKey) {
           return false;
         }
       }

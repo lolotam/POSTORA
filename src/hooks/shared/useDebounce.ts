@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 
 /**
  * Hook for debouncing a value
@@ -32,25 +32,20 @@ export function useDebounce<T>(value: T, delay: number = 300): T {
   return debouncedValue;
 }
 
+export type DebouncedCallback<T extends (...args: unknown[]) => unknown> =
+  ((...args: Parameters<T>) => void) & { cancel: () => void };
+
 /**
- * Hook for creating a debounced callback function
+ * Hook for creating a debounced callback function with cancellation support.
  * 
  * @param callback - The function to debounce
  * @param delay - Delay in milliseconds (default: 300)
- * @returns A debounced version of the callback
- * 
- * @example
- * const debouncedSave = useDebouncedCallback((value: string) => {
- *   saveToServer(value);
- * }, 500);
- * 
- * // Call it normally - it will be debounced
- * onChange={(e) => debouncedSave(e.target.value)}
+ * @returns A stable debounced version of the callback with a `.cancel()` method
  */
 export function useDebouncedCallback<T extends (...args: unknown[]) => unknown>(
   callback: T,
   delay: number = 300
-): (...args: Parameters<T>) => void {
+): DebouncedCallback<T> {
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const callbackRef = useRef(callback);
 
@@ -59,22 +54,25 @@ export function useDebouncedCallback<T extends (...args: unknown[]) => unknown>(
     callbackRef.current = callback;
   }, [callback]);
 
-  // Cleanup on unmount
-  useEffect(() => {
-    return () => {
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-      }
-    };
-  }, []);
-
-  return (...args: Parameters<T>) => {
+  const cancel = useCallback(() => {
     if (timeoutRef.current) {
       clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
     }
+  }, []);
 
-    timeoutRef.current = setTimeout(() => {
-      callbackRef.current(...args);
-    }, delay);
-  };
+  // Cleanup on unmount
+  useEffect(() => cancel, [cancel]);
+
+  return useMemo(() => {
+    const debounced = (...args: Parameters<T>) => {
+      cancel();
+
+      timeoutRef.current = setTimeout(() => {
+        timeoutRef.current = null;
+        callbackRef.current(...args);
+      }, delay);
+    };
+    return Object.assign(debounced, { cancel });
+  }, [delay, cancel]);
 }

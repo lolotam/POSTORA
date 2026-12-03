@@ -1,9 +1,12 @@
 import { Routes, Route, Navigate } from "react-router-dom";
 import { whatsappRetiredRoutes } from "@/components/whatsapp/waNav";
 import { Suspense } from "react";
+import { useTranslation } from "react-i18next";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { PageLoader } from "@/components/PageLoader";
 import { PageTransition } from "@/components/PageTransition";
+import { useFeatureFlags } from "@/hooks/useFeatureFlags";
+import { resolveAgentSetupPath } from "@/components/layout/agentSetupPath";
 import { lazyWithRetry } from "@/lib/lazyWithRetry";
 import { Sentry } from "@/lib/sentry";
 
@@ -168,6 +171,40 @@ function AnimatedPage({ children, fill = false }: { children: React.ReactNode; f
   );
 }
 
+/**
+ * Waits for feature flags to settle before redirecting merged automation routes
+ * to the first enabled agent platform, or falling back to `/automation` when none is enabled.
+ */
+function AutomationRouteRedirect({ whenDisabled }: { whenDisabled: "hub" | "redirect-to-hub" }) {
+  const { t } = useTranslation("common");
+  const { flags, isLoading } = useFeatureFlags();
+
+  if (isLoading) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-6">
+        <p role="status" className="text-sm text-muted-foreground">
+          {t("loading", "Loading...")}
+        </p>
+      </div>
+    );
+  }
+
+  const agentTarget = resolveAgentSetupPath(flags);
+  if (agentTarget) {
+    return <Navigate to={agentTarget} replace />;
+  }
+
+  if (whenDisabled === "hub") {
+    return (
+      <AnimatedPage>
+        <AutomationHub />
+      </AnimatedPage>
+    );
+  }
+
+  return <Navigate to="/automation" replace />;
+}
+
 export function AnimatedRoutes() {
   return (
     <Suspense fallback={<PageLoader />}>
@@ -267,13 +304,13 @@ export function AnimatedRoutes() {
           <Route path="/messaging/comments" element={<Navigate to="/comments" replace />} />
 
           {/* Automation Hub */}
-          <Route path="/automation" element={<AnimatedPage><AutomationHub /></AnimatedPage>} />
-          <Route path="/automation/messaging" element={<Navigate to="/automation/agents" replace />} />
-          <Route path="/automation/comments" element={<Navigate to="/automation/agents" replace />} />
+          <Route path="/automation" element={<AutomationRouteRedirect whenDisabled="hub" />} />
+          <Route path="/automation/messaging" element={<AutomationRouteRedirect whenDisabled="redirect-to-hub" />} />
+          <Route path="/automation/comments" element={<AutomationRouteRedirect whenDisabled="redirect-to-hub" />} />
           <Route path="/automation/agents" element={<AnimatedPage><UnifiedAgentSetupPage /></AnimatedPage>} />
           <Route path="/automation/audience" element={<AnimatedPage><AudiencePage /></AnimatedPage>} />
           <Route path="/automation/comment-workflow" element={<AnimatedPage><CommentWorkflowPage /></AnimatedPage>} />
-          <Route path="/automation-hub" element={<Navigate to="/automation" replace />} />
+          <Route path="/automation-hub" element={<AutomationRouteRedirect whenDisabled="redirect-to-hub" />} />
           <Route path="/leads-crm" element={<AnimatedPage><LeadsCRM /></AnimatedPage>} />
           <Route path="/leads" element={<Navigate to="/leads-crm" replace />} />
           <Route path="/ad-analytics" element={<AnimatedPage><AdAnalytics /></AnimatedPage>} />

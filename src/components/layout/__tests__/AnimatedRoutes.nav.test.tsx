@@ -250,7 +250,6 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     { url: "/comments", testId: "page-comments", workspace: "All", entry: "/comments" },
     { url: "/human-agent", testId: "page-human-agent", workspace: "All", entry: "/human-agent" },
     { url: "/automation/audience", testId: "page-audience", workspace: "All", entry: "/automation/audience" },
-    { url: "/automation", testId: "page-automation-hub", workspace: "All", entry: "/automation" },
     { url: "/automation/agents?platform=facebook", testId: "page-agents", workspace: "All", entry: "/automation/agents?platform=facebook" },
     { url: "/automation/comment-workflow", testId: "page-comment-workflow", workspace: "All", entry: "/automation/comment-workflow" },
     { url: "/analytics", testId: "page-analytics", workspace: "All", entry: "/analytics" },
@@ -318,7 +317,6 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     { from: "/messaging/threads", expectedUrl: "/messaging/thread", expectedTestId: "page-threads-mentions", workspace: "Threads", entry: "/messaging/thread" },
     { from: "/messaging/comments", expectedUrl: "/comments", expectedTestId: "page-comments", workspace: "All", entry: "/comments" },
     { from: "/leads", expectedUrl: "/leads-crm", expectedTestId: "page-leads-crm", workspace: "Facebook", entry: "/leads-crm" },
-    { from: "/automation-hub", expectedUrl: "/automation", expectedTestId: "page-automation-hub", workspace: "All", entry: "/automation" },
   ])("resolves existing redirect $from -> $expectedUrl and marks $workspace / $entry", async ({ from, expectedUrl, expectedTestId, expectedText, workspace, entry }) => {
     renderAt(from);
     if (expectedText) {
@@ -328,6 +326,106 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     }
     await waitFor(() => expect(screen.getByTestId("current-location").textContent).toBe(expectedUrl));
     expectCurrentShellState(workspace, entry);
+  });
+
+  describe("step 8 automation redirects", () => {
+    const AUTOMATION_ROUTES = [
+      "/automation",
+      "/automation-hub",
+      "/automation/messaging",
+      "/automation/comments",
+    ] as const;
+
+    it.each(AUTOMATION_ROUTES)(
+      "redirects %s to the first enabled agent platform and marks All / Agent Setup current",
+      async (fromUrl) => {
+        viewerState.flags = allFlagsEnabled();
+        renderAt(fromUrl);
+        expect(await screen.findByTestId("page-agents", {}, { timeout: 10000 })).toBeInTheDocument();
+        await waitFor(() =>
+          expect(screen.getByTestId("current-location").textContent).toBe("/automation/agents?platform=facebook"),
+        );
+        expectCurrentShellState("All", "/automation/agents?platform=facebook");
+      },
+    );
+
+    it.each([
+      { flag: "msgInstagram" as const, expectedUrl: "/automation/agents?platform=instagram" },
+      { flag: "msgWhatsapp" as const, expectedUrl: "/automation/agents?platform=whatsapp" },
+      { flag: "msgThreads" as const, expectedUrl: "/automation/agents?platform=threads" },
+      { flag: "youtubeComments" as const, expectedUrl: "/automation/agents?platform=youtube" },
+    ])("follows agent platform priority order when only $flag is enabled", async ({ flag, expectedUrl }) => {
+      viewerState.flags = { ...DEFAULT_FLAGS, [flag]: true };
+      renderAt("/automation/messaging");
+      expect(await screen.findByTestId("page-agents", {}, { timeout: 10000 })).toBeInTheDocument();
+      await waitFor(() => expect(screen.getByTestId("current-location").textContent).toBe(expectedUrl));
+      expectCurrentShellState("All", expectedUrl);
+    });
+
+    it.each(AUTOMATION_ROUTES)(
+      "lands %s on /automation hub (never /dashboard) with no current entry when all agent flags are off",
+      async (fromUrl) => {
+        viewerState.flags = { ...DEFAULT_FLAGS };
+        renderAt(fromUrl);
+        expect(await screen.findByTestId("page-automation-hub", {}, { timeout: 10000 })).toBeInTheDocument();
+        await waitFor(() => expect(screen.getByTestId("current-location").textContent).toBe("/automation"));
+        expectCurrentShellState("All", null);
+      },
+    );
+
+    it.each(
+      AUTOMATION_ROUTES.flatMap((fromUrl) => [
+        {
+          fromUrl,
+          label: "enabled",
+          resolvedFlags: { ...DEFAULT_FLAGS, msgInstagram: true },
+          expectedUrl: "/automation/agents?platform=instagram",
+          expectedTestId: "page-agents",
+          expectedEntry: "/automation/agents?platform=instagram" as string | null,
+        },
+        {
+          fromUrl,
+          label: "disabled",
+          resolvedFlags: { ...DEFAULT_FLAGS },
+          expectedUrl: "/automation",
+          expectedTestId: "page-automation-hub",
+          expectedEntry: null as string | null,
+        },
+      ]),
+    )(
+      "waits while flags load on $fromUrl before resolving ($label -> $expectedUrl)",
+      async ({ fromUrl, resolvedFlags, expectedUrl, expectedTestId, expectedEntry }) => {
+        viewerState.flagsLoading = true;
+        viewerState.flags = resolvedFlags;
+
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        const { rerender } = render(
+          <QueryClientProvider client={client}>
+            <MemoryRouter initialEntries={[fromUrl]}>
+              <LocationProbe />
+              <AnimatedRoutes />
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+
+        expect(await screen.findByRole("status")).toBeInTheDocument();
+        expect(screen.getByTestId("current-location").textContent).toBe(fromUrl);
+
+        viewerState.flagsLoading = false;
+        rerender(
+          <QueryClientProvider client={client}>
+            <MemoryRouter initialEntries={[fromUrl]}>
+              <LocationProbe />
+              <AnimatedRoutes />
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+
+        expect(await screen.findByTestId(expectedTestId, {}, { timeout: 10000 })).toBeInTheDocument();
+        await waitFor(() => expect(screen.getByTestId("current-location").textContent).toBe(expectedUrl));
+        expectCurrentShellState("All", expectedEntry);
+      },
+    );
   });
 
   it("keeps shell mount and collapsed panel state intact across navigation in one router", async () => {

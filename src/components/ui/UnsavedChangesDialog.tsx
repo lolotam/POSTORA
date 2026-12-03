@@ -13,9 +13,10 @@ interface UnsavedChangesDialogProps {
   open: boolean;
   onCancel: () => void;
   onDiscard: () => void;
+  discardDisabled?: boolean;
 }
 
-export function UnsavedChangesDialog({ open, onCancel, onDiscard }: UnsavedChangesDialogProps) {
+export function UnsavedChangesDialog({ open, onCancel, onDiscard, discardDisabled = false }: UnsavedChangesDialogProps) {
   return (
     <AlertDialog open={open} onOpenChange={(next) => { if (!next) onCancel(); }}>
       <AlertDialogContent>
@@ -30,6 +31,7 @@ export function UnsavedChangesDialog({ open, onCancel, onDiscard }: UnsavedChang
           <AlertDialogCancel onClick={onCancel}>Keep editing</AlertDialogCancel>
           <AlertDialogAction
             onClick={onDiscard}
+            disabled={discardDisabled}
             className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
           >
             Discard changes
