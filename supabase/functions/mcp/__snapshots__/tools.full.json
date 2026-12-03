@@ -161,11 +161,11 @@
         }
       },
       "scheduled_at": {
-        "description": "ISO 8601 timestamp (e.g. 2026-06-05T14:30:00Z) to schedule the post. Omit to publish now.",
+        "description": "ISO 8601 timestamp (e.g. 2026-06-05T14:30:00Z) to schedule the post. Omit both scheduled_at and scheduled_date to publish now.",
         "type": "string"
       },
       "scheduled_date": {
-        "description": "Alias for scheduled_at",
+        "description": "Alias for scheduled_at. Omit both to publish now.",
         "type": "string"
       },
       "timezone": {
@@ -232,26 +232,8 @@
           }
         ]
       },
-      "instagram_user_tags": {
-        "description": "Instagram usernames to tag in feed media",
-        "anyOf": [
-          {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
       "instagram_location_id": {
         "description": "Meta place/location ID for Instagram tagging",
-        "type": "string"
-      },
-      "instagram_title": {
-        "description": "Instagram title fallback",
         "type": "string"
       },
       "instagram_alt_text": {
@@ -277,14 +259,6 @@
       "instagram_disable_comments": {
         "description": "Disable comments on Instagram post",
         "type": "boolean"
-      },
-      "instagram_hide_like_counts": {
-        "description": "Hide like counts on Instagram post",
-        "type": "boolean"
-      },
-      "facebook_page_id": {
-        "description": "Target Facebook Page ID override",
-        "type": "string"
       },
       "facebook_post_type": {
         "description": "Set to 'story' to publish as a Facebook Story, or 'reel' to publish as a Reel",
@@ -339,10 +313,6 @@
       },
       "facebook_reel_description": {
         "description": "Description text for Facebook Reels",
-        "type": "string"
-      },
-      "facebook_tags": {
-        "description": "Comma-separated tags for Facebook Reels",
         "type": "string"
       },
       "facebook_reel_collaborator": {
@@ -479,32 +449,67 @@
           "SELF_ONLY"
         ]
       },
-      "tiktok_post_mode": {
+      "tiktok_privacy_level": {
+        "description": "Alias for tiktok_privacy.",
         "type": "string",
         "enum": [
-          "DIRECT_POST",
-          "MEDIA_UPLOAD"
+          "PUBLIC_TO_EVERYONE",
+          "MUTUAL_FOLLOW_FRIENDS",
+          "FOLLOWER_OF_CREATOR",
+          "SELF_ONLY"
         ]
       },
       "tiktok_allow_comments": {
         "type": "boolean"
       },
+      "tiktok_allow_comment": {
+        "description": "Alias for tiktok_allow_comments",
+        "type": "boolean"
+      },
+      "tiktok_disable_comment": {
+        "description": "Inverse alias for tiktok_allow_comments",
+        "type": "boolean"
+      },
       "tiktok_allow_duet": {
         "type": "boolean"
       },
+      "tiktok_disable_duet": {
+        "description": "Inverse alias for tiktok_allow_duet",
+        "type": "boolean"
+      },
       "tiktok_allow_stitch": {
+        "type": "boolean"
+      },
+      "tiktok_disable_stitch": {
+        "description": "Inverse alias for tiktok_allow_stitch",
         "type": "boolean"
       },
       "tiktok_disclose_content": {
         "description": "Whether commercial content disclosure is active for the TikTok post",
         "type": "boolean"
       },
+      "tiktok_disclosure_content": {
+        "description": "Alias for tiktok_disclose_content",
+        "type": "boolean"
+      },
       "tiktok_your_brand": {
         "description": "Disclose that the TikTok post promotes your own brand",
         "type": "boolean"
       },
+      "tiktok_brand_organic_toggle": {
+        "description": "Alias for tiktok_your_brand",
+        "type": "boolean"
+      },
       "tiktok_branded_content": {
         "description": "Disclose paid partnership / branded content (not allowed with SELF_ONLY)",
+        "type": "boolean"
+      },
+      "tiktok_brand_content": {
+        "description": "Alias for tiktok_branded_content",
+        "type": "boolean"
+      },
+      "tiktok_brand_content_toggle": {
+        "description": "Alias for tiktok_branded_content",
         "type": "boolean"
       },
       "tiktok_ai_generated": {
@@ -546,9 +551,6 @@
           "connections"
         ]
       },
-      "linkedin_first_comment": {
-        "type": "string"
-      },
       "linkedin_destinations": {
         "description": "Explicit account-scoped LinkedIn destinations ('personal' or organization URN/ID)",
         "type": "array",
@@ -588,9 +590,6 @@
       "twitter_for_super_followers_only": {
         "type": "boolean"
       },
-      "twitter_share_with_followers": {
-        "type": "boolean"
-      },
       "twitter_tagged_user_ids": {
         "anyOf": [
           {
@@ -620,25 +619,13 @@
       "twitter_place_id": {
         "type": "string"
       },
-      "twitter_community_id": {
-        "type": "string"
-      },
       "twitter_dm_deep_link": {
-        "type": "string"
-      },
-      "twitter_nullcast": {
-        "type": "boolean"
-      },
-      "twitter_thumbnail_url": {
         "type": "string"
       },
       "twitter_custom_title": {
         "type": "string"
       },
       "twitter_thread_mode": {
-        "type": "boolean"
-      },
-      "twitter_post_as_long_tweet": {
         "type": "boolean"
       },
       "twitter_poll_enabled": {
@@ -697,15 +684,10 @@
         "type": "string",
         "enum": [
           "everyone",
+          "followers",
           "following",
           "mentioned"
         ]
-      },
-      "threads_hide_from_feed": {
-        "type": "boolean"
-      },
-      "threads_alt_text": {
-        "type": "string"
       },
       "threads_location_id": {
         "type": "string"
@@ -789,7 +771,8 @@
         "type": "string"
       },
       "events": {
-        "description": "Event types to subscribe to (defaults to post.completed, post.failed, post.published). Inbox events require comments:read or messages:read.",
+        "description": "Event types to subscribe to (defaults to ['post.completed', 'post.failed', 'post.published']). 'message.*' events require messages:read; 'comment.*' and 'threads.mention.*' require comments:read; '*' requires both comments:read and messages:read.",
+        "minItems": 1,
         "type": "array",
         "items": {
           "type": "string",

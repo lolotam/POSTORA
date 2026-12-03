@@ -1,4 +1,4 @@
-import { postWebhook } from "./webhookSecurity.ts";
+import { type DnsResolver, postWebhook } from "./webhookSecurity.ts";
 import { recordN8nDispatch } from "./automationDispatchLog.ts";
 
 export type MessagePlatform = "whatsapp" | "instagram" | "facebook";
@@ -170,6 +170,7 @@ export function shouldDispatchInboundMessage(input: {
 interface DispatchOptions {
   fetcher?: typeof fetch;
   deadlineMs?: number;
+  resolveDns?: DnsResolver | null;
 }
 
 interface Destination {
@@ -322,7 +323,7 @@ export async function dispatchN8nEvent(
         skipped++;
         continue;
       }
-      await deliverToDestination(adminClient, destination, payload, options.fetcher || fetch);
+      await deliverToDestination(adminClient, destination, payload, options.fetcher || fetch, options.resolveDns);
     }
   };
 
@@ -418,6 +419,7 @@ async function deliverToDestination(
   destination: Destination,
   payload: N8nEnvelope,
   fetcher: typeof fetch,
+  resolveDns?: DnsResolver | null,
 ): Promise<void> {
   // whatsapp_webhooks predates the standardized envelope and has live external
   // subscribers, so it keeps its original body and signature header. Only the
@@ -439,6 +441,7 @@ async function deliverToDestination(
   try {
     const response = await postWebhook(destination.url, { method: "POST", headers, body }, fetcher, {
       timeoutMs: WEBHOOK_TIMEOUT_MS,
+      ...(resolveDns !== undefined ? { resolveDns } : {}),
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     await updateDestination(adminClient, destination, 0, response.status);

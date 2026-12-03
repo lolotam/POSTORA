@@ -2,7 +2,14 @@ import {
   assertEquals,
   assertRejects,
 } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { postWebhook, validateWebhookTarget, type DnsResolver } from "./webhookSecurity.ts";
+import {
+  postWebhook,
+  UNSAFE_WEBHOOK_URL,
+  validateWebhookTarget,
+  WEBHOOK_DNS_UNAVAILABLE,
+  WEBHOOK_REDIRECT_LIMIT,
+  type DnsResolver,
+} from "./webhookSecurity.ts";
 
 const publicDns: DnsResolver = (_host, recordType) =>
   Promise.resolve(recordType === "A" ? ["93.184.216.34"] : []);
@@ -170,32 +177,47 @@ Deno.test("postWebhook allows same-origin redirect and blocks cross-origin redir
   assertEquals(crossOriginUrls, ["https://hooks.example.com/start"]);
 });
 
-Deno.test("postWebhook enforces default Deno.resolveDns even when caller wraps fetch", async () => {
+Deno.test("postWebhook uses injected resolveDns and leaves custom fetchers isolated when omitted", async () => {
   const prevResolveDns = Deno.resolveDns;
-  let fetched = false;
-  Deno.resolveDns = ((_host: string, recordType: Deno.RecordType) =>
-    Promise.resolve(recordType === "A" ? ["127.0.0.1"] : []) as Promise<never>) as typeof Deno.resolveDns;
+  let dnsCalled = false;
+  Deno.resolveDns = (() => {
+    dnsCalled = true;
+    return Promise.reject(new Error("should not call default DNS for custom fetcher"));
+  }) as unknown as typeof Deno.resolveDns;
   try {
-    await assertRejects(
-      () =>
-        postWebhook(
-          "https://wrapped-fetcher.example.com/hook",
-          {},
-          () => {
-            fetched = true;
-            return Promise.resolve(new Response("nope", { status: 200 }));
-          },
-        ),
-      Error,
-      "public HTTPS URL",
+    const okRes = await postWebhook(
+      "https://wrapped-fetcher.example.com/hook",
+      {},
+      () => Promise.resolve(new Response("ok", { status: 200 })),
     );
-    assertEquals(fetched, false);
+    assertEquals(okRes.status, 200);
+    assertEquals(dnsCalled, false);
   } finally {
     Deno.resolveDns = prevResolveDns;
   }
+
+  let fetched = false;
+  await assertRejects(
+    () =>
+      postWebhook(
+        "https://wrapped-fetcher.example.com/hook",
+        {},
+        () => {
+          fetched = true;
+          return Promise.resolve(new Response("nope", { status: 200 }));
+        },
+        {
+          resolveDns: (_host, recordType) =>
+            Promise.resolve(recordType === "A" ? ["127.0.0.1"] : []),
+        },
+      ),
+    Error,
+    UNSAFE_WEBHOOK_URL,
+  );
+  assertEquals(fetched, false);
 });
 
-Deno.test("postWebhook rejects excessive same-origin redirects and extended unsafe IPv6 literals", async () => {
+Deno.test("postWebhook rejects excessive same-origin redirects with WEBHOOK_REDIRECT_LIMIT and extended unsafe IPv6 literals", async () => {
   let hop = 0;
   await assertRejects(
     () =>
@@ -211,8 +233,9 @@ Deno.test("postWebhook rejects excessive same-origin redirects and extended unsa
         { maxRedirects: 2, resolveDns: publicDns },
       ),
     Error,
-    "same origin",
+    WEBHOOK_REDIRECT_LIMIT,
   );
+  assertEquals(hop, 3);
 
   for (
     const badIpv6 of [
@@ -254,7 +277,7 @@ Deno.test("postWebhook rejects hostnames whose DNS resolves to unsafe IPv4/IPv6 
   }
 });
 
-Deno.test("postWebhook re-checks DNS on redirect hop and fails closed when DNS returns no records", async () => {
+Deno.test("postWebhook re-checks DNS on redirect hop and reports WEBHOOK_DNS_UNAVAILABLE when resolver returns nothing", async () => {
   let hop = 0;
   await assertRejects(
     () =>
@@ -274,7 +297,7 @@ Deno.test("postWebhook re-checks DNS on redirect hop and fails closed when DNS r
         },
       ),
     Error,
-    "public HTTPS URL",
+    UNSAFE_WEBHOOK_URL,
   );
 
   await assertRejects(
@@ -286,6 +309,38 @@ Deno.test("postWebhook re-checks DNS on redirect hop and fails closed when DNS r
         { resolveDns: () => Promise.resolve([]) },
       ),
     Error,
-    "public HTTPS URL",
+    WEBHOOK_DNS_UNAVAILABLE,
   );
+
+  await assertRejects(
+    () =>
+      postWebhook(
+        "https://outage.example.com/hook",
+        {},
+        () => Promise.resolve(new Response("nope", { status: 200 })),
+        { resolveDns: () => Promise.reject(new Error("dns servfail")) },
+      ),
+    Error,
+    WEBHOOK_DNS_UNAVAILABLE,
+  );
+});
+
+Deno.test("postWebhook applies timeoutMs deadline to DNS resolution", async () => {
+  const startedAt = Date.now();
+  await assertRejects(
+    () =>
+      postWebhook(
+        "https://slow-dns.example.com/hook",
+        {},
+        () => Promise.resolve(new Response("never", { status: 200 })),
+        {
+          timeoutMs: 25,
+          resolveDns: () => new Promise(() => {}),
+        },
+      ),
+    DOMException,
+    "timed out",
+  );
+  const elapsedMs = Date.now() - startedAt;
+  assertEquals(elapsedMs < 500, true, `Expected DNS timeout under 500ms, got ${elapsedMs}ms`);
 });

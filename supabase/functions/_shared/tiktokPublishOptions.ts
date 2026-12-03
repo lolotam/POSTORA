@@ -63,14 +63,26 @@ export type TikTokCapabilityCheck =
 function readOptionalBoolean(
   values: Record<string, unknown>,
   keys: readonly { key: string; invert?: boolean }[],
-): { ok: true; value: boolean | undefined } | { ok: false; field: string } {
+): { ok: true; value: boolean | undefined } | { ok: false; message: string } {
+  let seenField: string | undefined;
+  let seenValue: boolean | undefined;
   for (const { key, invert } of keys) {
     const raw = values[key];
     if (raw === undefined || raw === null) continue;
-    if (typeof raw !== "boolean") return { ok: false, field: key };
-    return { ok: true, value: invert ? !raw : raw };
+    if (typeof raw !== "boolean") return { ok: false, message: `${key} must be a boolean` };
+    const normalized = invert ? !raw : raw;
+    if (seenValue !== undefined && seenValue !== normalized) {
+      return {
+        ok: false,
+        message: `Conflicting values provided for ${seenField} and ${key}.`,
+      };
+    }
+    if (seenValue === undefined) {
+      seenField = key;
+      seenValue = normalized;
+    }
   }
-  return { ok: true, value: undefined };
+  return { ok: true, value: seenValue };
 }
 
 /**
@@ -83,19 +95,36 @@ export function resolveTikTokPublishOptions(
   const values = (source ?? {}) as Record<string, unknown>;
 
   let explicitPrivacy: TikTokPrivacyLevel | undefined;
-  const privacyField = values.tiktok_privacy !== undefined && values.tiktok_privacy !== null
-    ? "tiktok_privacy"
-    : "tiktok_privacy_level";
-  const rawPrivacy = values[privacyField];
-  if (rawPrivacy !== undefined && rawPrivacy !== null) {
-    if (typeof rawPrivacy !== "string" || !PRIVACY_SET.has(rawPrivacy)) {
+  const rawPrimaryPrivacy = values.tiktok_privacy;
+  const rawAliasPrivacy = values.tiktok_privacy_level;
+  if (rawPrimaryPrivacy !== undefined && rawPrimaryPrivacy !== null) {
+    if (typeof rawPrimaryPrivacy !== "string" || !PRIVACY_SET.has(rawPrimaryPrivacy)) {
       return {
         ok: false,
         errorCode: "INVALID_TIKTOK_OPTION",
-        message: `${privacyField} must be one of: ${TIKTOK_PRIVACY_VALUES.join(", ")}`,
+        message: `tiktok_privacy must be one of: ${TIKTOK_PRIVACY_VALUES.join(", ")}`,
       };
     }
-    explicitPrivacy = rawPrivacy as TikTokPrivacyLevel;
+    explicitPrivacy = rawPrimaryPrivacy as TikTokPrivacyLevel;
+  }
+  if (rawAliasPrivacy !== undefined && rawAliasPrivacy !== null) {
+    if (typeof rawAliasPrivacy !== "string" || !PRIVACY_SET.has(rawAliasPrivacy)) {
+      return {
+        ok: false,
+        errorCode: "INVALID_TIKTOK_OPTION",
+        message: `tiktok_privacy_level must be one of: ${TIKTOK_PRIVACY_VALUES.join(", ")}`,
+      };
+    }
+    if (explicitPrivacy !== undefined && explicitPrivacy !== rawAliasPrivacy) {
+      return {
+        ok: false,
+        errorCode: "INVALID_TIKTOK_OPTION",
+        message: "Conflicting values provided for tiktok_privacy and tiktok_privacy_level.",
+      };
+    }
+    if (explicitPrivacy === undefined) {
+      explicitPrivacy = rawAliasPrivacy as TikTokPrivacyLevel;
+    }
   }
 
   let postMode: TikTokPostMode | undefined;
@@ -144,7 +173,7 @@ export function resolveTikTokPublishOptions(
   for (const [field, keys] of Object.entries(boolSpecs) as Array<[keyof typeof boolSpecs, readonly { key: string; invert?: boolean }[]]>) {
     const res = readOptionalBoolean(values, keys);
     if (!res.ok) {
-      return { ok: false, errorCode: "INVALID_TIKTOK_OPTION", message: `${res.field} must be a boolean` };
+      return { ok: false, errorCode: "INVALID_TIKTOK_OPTION", message: res.message };
     }
     resolvedBools[field] = res.value;
   }
@@ -199,6 +228,10 @@ export function resolveTikTokPublishOptions(
     allowComment !== undefined ||
     allowDuet !== undefined ||
     allowStitch !== undefined;
+  const hasExplicitDisclosureFlag =
+    discloseContent !== undefined ||
+    yourBrand !== undefined ||
+    brandedContent !== undefined;
 
   return {
     ok: true,
@@ -209,7 +242,8 @@ export function resolveTikTokPublishOptions(
       allowDuet,
       allowStitch,
       hasExplicitInteractionFlag,
-      requiresCreatorInfoCheck: explicitPrivacy !== undefined || hasExplicitInteractionFlag,
+      requiresCreatorInfoCheck:
+        explicitPrivacy !== undefined || hasExplicitInteractionFlag || hasExplicitDisclosureFlag,
       metadata: {
         tiktok_privacy_level: privacyLevel,
         ...(postMode !== undefined ? { tiktok_post_mode: postMode } : {}),
@@ -238,6 +272,7 @@ export function validateTikTokCreatorCapabilities(
     allowStitch?: boolean;
   },
   capabilities: TikTokCreatorCapabilities,
+  interactionFlagsKnown?: { comment: boolean; duet: boolean; stitch: boolean },
 ): TikTokCapabilityCheck {
   if (capabilities.postingBlocked) {
     return {
@@ -264,29 +299,59 @@ export function validateTikTokCreatorCapabilities(
       },
     };
   }
-  if (requested.allowComment === true && capabilities.commentDisabled) {
-    return {
-      ok: false,
-      errorCode: "TIKTOK_OPTION_NOT_ALLOWED",
-      message: "TikTok comments are disabled for this creator account.",
-      details: { disallowed_option: "tiktok_allow_comments" },
-    };
+  if (requested.allowComment === true) {
+    if (interactionFlagsKnown?.comment === false) {
+      return {
+        ok: false,
+        errorCode: "TIKTOK_CREATOR_INFO_UNAVAILABLE",
+        message: "TikTok creator_info did not report whether comments are allowed.",
+        details: { missing_capability: "comment_disabled" },
+      };
+    }
+    if (capabilities.commentDisabled) {
+      return {
+        ok: false,
+        errorCode: "TIKTOK_OPTION_NOT_ALLOWED",
+        message: "TikTok comments are disabled for this creator account.",
+        details: { disallowed_option: "tiktok_allow_comments" },
+      };
+    }
   }
-  if (requested.allowDuet === true && capabilities.duetDisabled) {
-    return {
-      ok: false,
-      errorCode: "TIKTOK_OPTION_NOT_ALLOWED",
-      message: "TikTok duet is disabled for this creator account.",
-      details: { disallowed_option: "tiktok_allow_duet" },
-    };
+  if (requested.allowDuet === true) {
+    if (interactionFlagsKnown?.duet === false) {
+      return {
+        ok: false,
+        errorCode: "TIKTOK_CREATOR_INFO_UNAVAILABLE",
+        message: "TikTok creator_info did not report whether duet is allowed.",
+        details: { missing_capability: "duet_disabled" },
+      };
+    }
+    if (capabilities.duetDisabled) {
+      return {
+        ok: false,
+        errorCode: "TIKTOK_OPTION_NOT_ALLOWED",
+        message: "TikTok duet is disabled for this creator account.",
+        details: { disallowed_option: "tiktok_allow_duet" },
+      };
+    }
   }
-  if (requested.allowStitch === true && capabilities.stitchDisabled) {
-    return {
-      ok: false,
-      errorCode: "TIKTOK_OPTION_NOT_ALLOWED",
-      message: "TikTok stitch is disabled for this creator account.",
-      details: { disallowed_option: "tiktok_allow_stitch" },
-    };
+  if (requested.allowStitch === true) {
+    if (interactionFlagsKnown?.stitch === false) {
+      return {
+        ok: false,
+        errorCode: "TIKTOK_CREATOR_INFO_UNAVAILABLE",
+        message: "TikTok creator_info did not report whether stitch is allowed.",
+        details: { missing_capability: "stitch_disabled" },
+      };
+    }
+    if (capabilities.stitchDisabled) {
+      return {
+        ok: false,
+        errorCode: "TIKTOK_OPTION_NOT_ALLOWED",
+        message: "TikTok stitch is disabled for this creator account.",
+        details: { disallowed_option: "tiktok_allow_stitch" },
+      };
+    }
   }
   return { ok: true };
 }

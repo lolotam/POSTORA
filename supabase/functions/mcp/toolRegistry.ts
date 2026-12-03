@@ -112,6 +112,12 @@ export const ALLOWED_WEBHOOK_EVENTS = [
   "*",
 ] as const;
 
+export const DEFAULT_WEBHOOK_EVENTS = [
+  "post.completed",
+  "post.failed",
+  "post.published",
+] as const;
+
 export interface ConditionalScopeRule {
   readonly scope: string;
   readonly when: string;
@@ -303,10 +309,10 @@ export const TOOL_REGISTRY = {
     name: "create_post",
     description:
       "Create a post and publish (or schedule) it across one or more connected social accounts. " +
-      "To schedule, pass a future ISO 8601 timestamp to 'scheduled_at'. " +
+      "To schedule, pass a future ISO 8601 timestamp to 'scheduled_at' (or its alias 'scheduled_date'). " +
       "To create a Carousel post, pass multiple files (2 to 10) in 'media_urls' or 'media_file_ids'. " +
       "Set 'instagram_share_to_story' to true to also share the first attached image or video as an Instagram Story. " +
-      "If scheduled_at is omitted, the post is published immediately.",
+      "If both scheduled_at and scheduled_date are omitted, the post is published immediately.",
     inputSchema: z.object({
       caption: z.string().optional().describe("The post caption or text content"),
       title: z.string().optional().describe("Optional title/main content fallback across platforms"),
@@ -319,8 +325,8 @@ export const TOOL_REGISTRY = {
       media_file_ids: stringList.optional().describe("List of media IDs from upload_media. Pass multiple for a Carousel post."),
       media_urls: stringList.optional().describe("List of public media URLs. Pass multiple for a Carousel post."),
       media_base64: z.array(z.string()).optional().describe("List of base64 encoded media strings"),
-      scheduled_at: z.string().optional().describe("ISO 8601 timestamp (e.g. 2026-06-05T14:30:00Z) to schedule the post. Omit to publish now."),
-      scheduled_date: z.string().optional().describe("Alias for scheduled_at"),
+      scheduled_at: z.string().optional().describe("ISO 8601 timestamp (e.g. 2026-06-05T14:30:00Z) to schedule the post. Omit both scheduled_at and scheduled_date to publish now."),
+      scheduled_date: z.string().optional().describe("Alias for scheduled_at. Omit both to publish now."),
       timezone: z.string().optional().describe("Target timezone for scheduling (e.g., 'America/New_York')"),
       operation: z.enum(["upload_photos", "upload_video", "upload_text", "upload_document"]).optional(),
       alt_text: z.string().optional().describe("Global alt text fallback across supported platforms"),
@@ -332,18 +338,14 @@ export const TOOL_REGISTRY = {
       instagram_share_to_story: z.boolean().optional().describe("Also publish the first attached image/video as a Story alongside the feed post or reel. The Story does not carry the post caption or collaborator invitation."),
       instagram_share_to_feed: z.boolean().optional().describe("For Instagram Reels, whether to also share to the main profile feed"),
       instagram_collaborators: stringList.optional().describe("Instagram usernames to invite as Collab co-authors on a feed image, carousel or reel (not stories). Only the first username is invited today. If Instagram rejects it, the post is published without it and create_post and get_post show a warning in platform_results[].warnings."),
-      instagram_user_tags: stringList.optional().describe("Instagram usernames to tag in feed media"),
       instagram_location_id: z.string().optional().describe("Meta place/location ID for Instagram tagging"),
-      instagram_title: z.string().optional().describe("Instagram title fallback"),
       instagram_alt_text: z.string().optional().describe("Accessibility alt text for Instagram images"),
       instagram_first_comment: z.string().optional().describe("First comment to post immediately after the Instagram post publishes"),
       instagram_audio_name: z.string().optional().describe("Custom audio track name for Instagram Reels"),
       instagram_cover_url: z.string().optional().describe("Public URL of the Reel cover image"),
       instagram_cover_thumbnail_offset: z.number().optional().describe("Reel cover thumbnail offset in milliseconds"),
       instagram_disable_comments: z.boolean().optional().describe("Disable comments on Instagram post"),
-      instagram_hide_like_counts: z.boolean().optional().describe("Hide like counts on Instagram post"),
       // Facebook
-      facebook_page_id: z.string().optional().describe("Target Facebook Page ID override"),
       facebook_post_type: z.enum(["feed", "story", "reel"]).optional().describe("Set to 'story' to publish as a Facebook Story, or 'reel' to publish as a Reel"),
       facebook_media_type: z.union([
         z.enum(["REELS", "STORIES"]),
@@ -355,7 +357,6 @@ export const TOOL_REGISTRY = {
       facebook_link: z.string().optional().describe("Link URL attached to a Facebook feed post"),
       facebook_share_to_story: z.boolean().optional().describe("Also share a Facebook feed post to Story"),
       facebook_reel_description: z.string().optional().describe("Description text for Facebook Reels"),
-      facebook_tags: z.string().optional().describe("Comma-separated tags for Facebook Reels"),
       facebook_reel_collaborator: z.string().optional().describe("Collaborator Page ID/username for Facebook Reels"),
       // YouTube
       youtube_title: z.string().optional(),
@@ -384,13 +385,23 @@ export const TOOL_REGISTRY = {
       tiktok_privacy: z.enum(["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"]).optional().describe(
         "TikTok visibility. Defaults to 'SELF_ONLY' when omitted. When explicitly specified, verified against live creator_info and fails closed if disallowed or creator_info is unavailable.",
       ),
-      tiktok_post_mode: z.enum(["DIRECT_POST", "MEDIA_UPLOAD"]).optional(),
+      tiktok_privacy_level: z.enum(["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"]).optional().describe(
+        "Alias for tiktok_privacy.",
+      ),
       tiktok_allow_comments: z.boolean().optional(),
+      tiktok_allow_comment: z.boolean().optional().describe("Alias for tiktok_allow_comments"),
+      tiktok_disable_comment: z.boolean().optional().describe("Inverse alias for tiktok_allow_comments"),
       tiktok_allow_duet: z.boolean().optional(),
+      tiktok_disable_duet: z.boolean().optional().describe("Inverse alias for tiktok_allow_duet"),
       tiktok_allow_stitch: z.boolean().optional(),
+      tiktok_disable_stitch: z.boolean().optional().describe("Inverse alias for tiktok_allow_stitch"),
       tiktok_disclose_content: z.boolean().optional().describe("Whether commercial content disclosure is active for the TikTok post"),
+      tiktok_disclosure_content: z.boolean().optional().describe("Alias for tiktok_disclose_content"),
       tiktok_your_brand: z.boolean().optional().describe("Disclose that the TikTok post promotes your own brand"),
+      tiktok_brand_organic_toggle: z.boolean().optional().describe("Alias for tiktok_your_brand"),
       tiktok_branded_content: z.boolean().optional().describe("Disclose paid partnership / branded content (not allowed with SELF_ONLY)"),
+      tiktok_brand_content: z.boolean().optional().describe("Alias for tiktok_branded_content"),
+      tiktok_brand_content_toggle: z.boolean().optional().describe("Alias for tiktok_branded_content"),
       tiktok_ai_generated: z.boolean().optional().describe("Mark TikTok content as AI-generated (is_aigc)"),
       tiktok_title: z.string().optional().describe("Optional TikTok title override"),
       // Pinterest
@@ -403,7 +414,6 @@ export const TOOL_REGISTRY = {
       linkedin_page_id: z.string().optional().describe("Legacy single LinkedIn organization/page destination ID"),
       linkedin_article_url: z.string().optional().describe("Article URL to attach as a LinkedIn article share"),
       linkedin_visibility: z.enum(["public", "connections"]).optional(),
-      linkedin_first_comment: z.string().optional(),
       linkedin_destinations: z.array(z.object({
         account_id: z.string(),
         destination_id: z.string(),
@@ -413,17 +423,12 @@ export const TOOL_REGISTRY = {
       twitter_quote_tweet_id: z.string().optional(),
       twitter_reply_settings: z.enum(["everyone", "following", "mentionedUsers", "subscribers", "verified"]).optional(),
       twitter_for_super_followers_only: z.boolean().optional(),
-      twitter_share_with_followers: z.boolean().optional(),
       twitter_tagged_user_ids: stringList.optional(),
       twitter_exclude_reply_user_ids: stringList.optional(),
       twitter_place_id: z.string().optional(),
-      twitter_community_id: z.string().optional(),
       twitter_dm_deep_link: z.string().optional(),
-      twitter_nullcast: z.boolean().optional(),
-      twitter_thumbnail_url: z.string().optional(),
       twitter_custom_title: z.string().optional(),
       twitter_thread_mode: z.boolean().optional(),
-      twitter_post_as_long_tweet: z.boolean().optional(),
       twitter_poll_enabled: z.boolean().optional(),
       twitter_poll_options: stringList.optional(),
       twitter_poll_duration: z.number().int().optional(),
@@ -437,9 +442,7 @@ export const TOOL_REGISTRY = {
       reddit_send_replies: z.boolean().optional(),
       reddit_flair: z.string().optional(),
       // Threads & Bluesky
-      threads_reply_control: z.enum(["everyone", "following", "mentioned"]).optional(),
-      threads_hide_from_feed: z.boolean().optional(),
-      threads_alt_text: z.string().optional(),
+      threads_reply_control: z.enum(["everyone", "followers", "following", "mentioned"]).optional(),
       threads_location_id: z.string().optional(),
       threads_first_comment: z.string().optional(),
       threads_cross_share_to_ig: z.boolean().optional(),
@@ -572,11 +575,15 @@ export const TOOL_REGISTRY = {
 
   register_webhook: defineTool({
     name: "register_webhook",
-    description: "Register a webhook URL to receive post or inbox event notifications. Signing secrets are excluded from MCP responses.",
+    description:
+      "Register a webhook URL to receive post or inbox event notifications. " +
+      "Signing secrets are excluded from MCP responses; owners retrieve the signing secret in the Postora web app.",
     inputSchema: z.object({
       url: z.string().describe("Public HTTPS URL to receive webhook events"),
-      events: z.array(z.enum(ALLOWED_WEBHOOK_EVENTS)).optional().describe(
-        "Event types to subscribe to (defaults to post.completed, post.failed, post.published). Inbox events require comments:read or messages:read.",
+      events: z.array(z.enum(ALLOWED_WEBHOOK_EVENTS)).min(1).optional().describe(
+        "Event types to subscribe to (defaults to ['post.completed', 'post.failed', 'post.published']). " +
+          "'message.*' events require messages:read; 'comment.*' and 'threads.mention.*' require comments:read; " +
+          "'*' requires both comments:read and messages:read.",
       ),
       platform: z.enum(["whatsapp", "instagram", "facebook", "threads"]).optional(),
       social_account_id: z.string().optional(),
@@ -627,6 +634,8 @@ export const TOOL_REGISTRY = {
       ...COMMON_MCP_ERRORS,
       "INVALID_WEBHOOK_URL",
       "WEBHOOK_REDIRECT_BLOCKED",
+      "WEBHOOK_REDIRECT_LIMIT",
+      "WEBHOOK_DNS_UNAVAILABLE",
       "WEBHOOK_TIMEOUT",
       "WEBHOOK_DELIVERY_FAILED",
       "WEBHOOK_HTTP_ERROR",

@@ -701,3 +701,25 @@ Deno.test("the settings registry body carries the five-key sender untouched", as
 
   assertEquals(sent.sender, { id: "96512345678", name: "Customer", username: null, handle: null, phone: "+96512345678" });
 });
+
+Deno.test("dispatchMessageEvent validates injected resolveDns and treats unsafe IPs as failures", async () => {
+  const updates: Array<{ key: string; value: Record<string, unknown> }> = [];
+  const fetched: string[] = [];
+  const admin = stubAdmin({
+    settings: [{ key: "k", value: { webhook_url: "https://rebind.example", events: ["message.received"], is_active: true, failure_count: 0 } }],
+    legacy: [],
+    updates,
+  });
+
+  await dispatchMessageEvent(admin, "user-1", messagePayload, {
+    fetcher: async (url) => {
+      fetched.push(String(url));
+      return new Response(null, { status: 204 });
+    },
+    resolveDns: (_host, recordType) => Promise.resolve(recordType === "A" ? ["127.0.0.1"] : []),
+  });
+
+  assertEquals(fetched, []);
+  assertEquals(updates.length, 1);
+  assertEquals((updates[0].value.value as Record<string, unknown>).failure_count, 1);
+});

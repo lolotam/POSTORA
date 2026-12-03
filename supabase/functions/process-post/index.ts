@@ -114,7 +114,7 @@ import {
   PUBLISHED_SEARCH_LIMIT,
 } from "./instagramPublish.ts";
 import { validateRequestBody, validationErrorResponse } from "../_shared/validate.ts";
-import { postWebhook, validateWebhookTarget } from "../_shared/webhookSecurity.ts";
+import { defaultResolveDns, postWebhook, validateWebhookTarget } from "../_shared/webhookSecurity.ts";
 import { getMissingMediaFileIds, orderPostMediaFiles } from "../_shared/post-media.ts";
 import { mediaKind, publishesAsReel, resolveReelCoverUrl } from "../_shared/instagramReelCover.ts";
 import {
@@ -1206,7 +1206,10 @@ async function postNotificationWebhook(url: string, request: RequestInit, delive
     const signals = init?.signal ? [init.signal, AbortSignal.timeout(timeoutMs)] : [AbortSignal.timeout(timeoutMs)];
     return fetch(target, { ...init, signal: AbortSignal.any(signals) });
   };
-  const response = await postWebhook(url, request, fetcher);
+  const resolveDns = typeof globalThis.fetch === "function" && globalThis.fetch.name === "fetch"
+    ? defaultResolveDns
+    : null;
+  const response = await postWebhook(url, request, fetcher, { resolveDns });
   if (delivery && !response.ok) throw new Error(`Final notification endpoint returned HTTP ${response.status}`);
   if (deliveryKey) await delivery?.recordAcknowledgement?.(deliveryKey);
 }
@@ -7919,26 +7922,45 @@ async function postToPinterest(
   // Support both legacy flat metadata keys and nested metadata.pinterest.* (used by our API)
   const specifiedBoardId = nestedBoardId ?? metadata?.pinterest_board_id;
 
-  // Fetch user's boards to validate the board ID or get the first one
-  const boardsResponse = await fetch(
-    "https://api.pinterest.com/v5/boards",
-    {
+  // Fetch user's boards (paginated via bookmark cursor) to validate the board ID or get the first one
+  const boardItems: Array<{ id: string; name?: string }> = [];
+  let bookmark: string | null = null;
+  for (let page = 0; page < 20; page++) {
+    const boardsUrl = new URL("https://api.pinterest.com/v5/boards");
+    boardsUrl.searchParams.set("page_size", "250");
+    if (bookmark) boardsUrl.searchParams.set("bookmark", bookmark);
+
+    const boardsResponse = await fetch(boardsUrl.toString(), {
       headers: {
         "Authorization": `Bearer ${accessToken}`,
       },
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    const boardsData = await boardsResponse.json();
+    console.log("Pinterest boards response:", boardsResponse.status);
+
+    if (!boardsResponse.ok) {
+      throw new Error("No Pinterest boards found. Please create a board first.");
     }
-  );
 
-  const boardsData = await boardsResponse.json();
-  console.log("Pinterest boards response:", boardsResponse.status);
+    const pageItems = Array.isArray(boardsData?.items) ? boardsData.items : [];
+    boardItems.push(...pageItems);
+    bookmark = typeof boardsData?.bookmark === "string" && boardsData.bookmark.length > 0
+      ? boardsData.bookmark
+      : null;
+    if (!bookmark || (specifiedBoardId && boardItems.some((b) => b.id === specifiedBoardId))) {
+      break;
+    }
+  }
 
-  if (!boardsResponse.ok || !boardsData.items || boardsData.items.length === 0) {
+  if (boardItems.length === 0) {
     throw new Error("No Pinterest boards found. Please create a board first.");
   }
 
   // Get list of valid board IDs
-  const validBoardIds = boardsData.items.map((b: { id: string }) => b.id);
-  console.log(`Pinterest: Available boards: ${validBoardIds.join(", ")}`);
+  const validBoardIds = boardItems.map((b) => b.id);
+  console.log(`Pinterest: Available boards: ${validBoardIds.length}`);
 
   let boardId: string;
 
@@ -7953,7 +7975,7 @@ async function postToPinterest(
     console.log(`Using selected Pinterest board: ${boardId}`);
   } else {
     // Fallback to the first available board only when pinterest_board_id was omitted
-    boardId = boardsData.items[0].id;
+    boardId = boardItems[0].id;
     console.log(`Using first available Pinterest board: ${boardId}`);
   }
 
@@ -9083,9 +9105,22 @@ async function postToTikTok(
   }
 
   // ─────────────────────────────────────────────────────────────────────
-  // Pre-flight check: Query creator_info and fail closed (C1)
+  // Pre-flight check: Query creator_info and fail closed when explicit options are carried (C1)
   // Re-checked at dispatch time so scheduled posts enforce live rules too.
+  // When no explicit TikTok options are set (web app default SELF_ONLY), preserve
+  // warn-and-continue behavior if creator_info is temporarily unavailable.
   // ─────────────────────────────────────────────────────────────────────
+  const hasExplicitTikTokOptions =
+    (metadata?.tiktok_privacy_level !== undefined &&
+      metadata?.tiktok_privacy_level !== null &&
+      metadata?.tiktok_privacy_level !== "SELF_ONLY") ||
+    metadata?.tiktok_allow_comment !== undefined ||
+    metadata?.tiktok_allow_duet !== undefined ||
+    metadata?.tiktok_allow_stitch !== undefined ||
+    metadata?.tiktok_disclose_content !== undefined ||
+    metadata?.tiktok_your_brand !== undefined ||
+    metadata?.tiktok_branded_content !== undefined;
+
   let creatorCommentDisabled = false;
   let creatorDuetDisabled = false;
   let creatorStitchDisabled = false;
@@ -9099,7 +9134,7 @@ async function postToTikTok(
       null,
     );
     if (creatorLookup.kind === "token_invalid") {
-      throw new Error("TikTok session expired. Please reconnect your TikTok account.");
+      throw new Error("TIKTOK_CREATOR_INFO_UNAVAILABLE: TikTok session expired. Please reconnect your TikTok account.");
     }
     if (creatorLookup.kind === "blocked") {
       throw new Error(
@@ -9107,28 +9142,34 @@ async function postToTikTok(
       );
     }
     if (creatorLookup.kind === "unavailable") {
-      throw new Error(
-        "TIKTOK_CREATOR_INFO_UNAVAILABLE: TikTok creator_info could not be retrieved to verify privacy and interaction settings.",
+      if (hasExplicitTikTokOptions) {
+        throw new Error(
+          "TIKTOK_CREATOR_INFO_UNAVAILABLE: TikTok creator_info could not be retrieved to verify privacy and interaction settings.",
+        );
+      }
+      console.warn(
+        "TikTok: creator_info unavailable during default SELF_ONLY publish; proceeding with default settings.",
       );
-    }
+    } else {
+      const privacyToCheck = metadata?.tiktok_privacy_level || "SELF_ONLY";
+      const capabilityCheck = validateTikTokCreatorCapabilities(
+        {
+          privacyLevel: privacyToCheck,
+          allowComment: metadata?.tiktok_allow_comment,
+          allowDuet: metadata?.tiktok_allow_duet,
+          allowStitch: metadata?.tiktok_allow_stitch,
+        },
+        creatorLookup.capabilities,
+        creatorLookup.interactionFlagsKnown,
+      );
+      if (!capabilityCheck.ok) {
+        throw new Error(`${capabilityCheck.errorCode}: ${capabilityCheck.message}`);
+      }
 
-    const privacyToCheck = metadata?.tiktok_privacy_level || "SELF_ONLY";
-    const capabilityCheck = validateTikTokCreatorCapabilities(
-      {
-        privacyLevel: privacyToCheck,
-        allowComment: metadata?.tiktok_allow_comment,
-        allowDuet: metadata?.tiktok_allow_duet,
-        allowStitch: metadata?.tiktok_allow_stitch,
-      },
-      creatorLookup.capabilities,
-    );
-    if (!capabilityCheck.ok) {
-      throw new Error(`${capabilityCheck.errorCode}: ${capabilityCheck.message}`);
+      creatorCommentDisabled = creatorLookup.capabilities.commentDisabled;
+      creatorDuetDisabled = creatorLookup.capabilities.duetDisabled;
+      creatorStitchDisabled = creatorLookup.capabilities.stitchDisabled;
     }
-
-    creatorCommentDisabled = creatorLookup.capabilities.commentDisabled;
-    creatorDuetDisabled = creatorLookup.capabilities.duetDisabled;
-    creatorStitchDisabled = creatorLookup.capabilities.stitchDisabled;
   }
 
   if (mediaUrls.length === 0) {

@@ -9,7 +9,7 @@
  * delivery is*.
  */
 
-import { postWebhook } from "./webhookSecurity.ts";
+import { type DnsResolver, postWebhook } from "./webhookSecurity.ts";
 
 /**
  * D5's ladder, verbatim: 1m / 5m / 30m / 2h / 6h.
@@ -189,11 +189,13 @@ export async function deliverWebhook(
   headers: Record<string, string>,
   body: string,
   fetcher: Fetcher = fetch,
+  options: { resolveDns?: DnsResolver | null } = {},
 ): Promise<DeliveryOutcome> {
   try {
     const response = await postWebhook(url, { method: "POST", headers, body }, fetcher, {
       timeoutMs: DELIVERY_TIMEOUT_MS,
       maxRedirects: DELIVERY_MAX_REDIRECTS,
+      ...(options.resolveDns !== undefined ? { resolveDns: options.resolveDns } : {}),
     });
     // The body is never read. A partner's response is not data Postora needs,
     // and reading an unbounded stream from a partner-controlled endpoint is an

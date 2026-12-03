@@ -20,7 +20,7 @@ import {
   refuseUngranted,
 } from "./confirmGate.ts";
 import { resolveKeyOwner } from "./keyOwner.ts";
-import { TOOL_REGISTRY } from "./toolRegistry.ts";
+import { DEFAULT_WEBHOOK_EVENTS, TOOL_REGISTRY } from "./toolRegistry.ts";
 import type { ScopeGrant } from "./toolScopes.ts";
 import {
   modeFromPath,
@@ -384,8 +384,12 @@ function buildServer(
     handler: async (args) => {
       const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "register_webhook", grant, args });
       if (scopeRefusal) return fail(403, scopeRefusal);
-      const { url, ...rest } = args as { url: string; [key: string]: unknown };
-      const r = await callN8n(apiKey, "POST", "/api/v1/webhooks", { ...rest, webhook_url: url });
+      const { url, events, ...rest } = args as { url: string; events?: string[]; [key: string]: unknown };
+      if (events !== undefined && (!Array.isArray(events) || events.length === 0)) {
+        return fail(400, { error_code: "INVALID_REQUEST", error: "events must contain at least one event" });
+      }
+      const effectiveEvents = events ?? [...DEFAULT_WEBHOOK_EVENTS];
+      const r = await callN8n(apiKey, "POST", "/api/v1/webhooks", { ...rest, events: effectiveEvents, webhook_url: url });
       if (r.status >= 400) return fail(r.status, r.data);
       const body = (r.data ?? {}) as { success?: unknown; webhook?: Record<string, unknown> };
       const wh = body.webhook ?? {};
@@ -415,6 +419,8 @@ function buildServer(
     },
   });
 
+  const TEST_WEBHOOK_ALLOWED_ERROR_CODES: ReadonlySet<string> = new Set(TOOL_REGISTRY.test_webhook.errorCodes);
+
   register("test_webhook", {
     description: TOOL_REGISTRY.test_webhook.description,
     inputSchema: TOOL_REGISTRY.test_webhook.inputSchema,
@@ -422,13 +428,21 @@ function buildServer(
       const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "test_webhook", grant });
       if (scopeRefusal) return fail(403, scopeRefusal);
       const r = await callN8n(apiKey, "POST", "/api/v1/webhooks/test", { webhook_url: url });
-      if (r.status >= 400) return fail(r.status, r.data);
-      const data = (r.data ?? {}) as { delivered?: unknown; status?: unknown; error_code?: unknown };
-      return ok({
-        delivered: Boolean(data.delivered),
+      const data = (typeof r.data === "object" && r.data !== null ? r.data : {}) as {
+        delivered?: unknown;
+        status?: unknown;
+        error_code?: unknown;
+      };
+      const projected = {
+        delivered: r.status < 400 ? Boolean(data.delivered) : false,
         status: typeof data.status === "number" ? data.status : null,
-        error_code: typeof data.error_code === "string" ? data.error_code : null,
-      });
+        error_code: typeof data.error_code === "string" && TEST_WEBHOOK_ALLOWED_ERROR_CODES.has(data.error_code)
+          ? data.error_code
+          : r.status >= 400
+          ? "WEBHOOK_DELIVERY_FAILED"
+          : null,
+      };
+      return r.status >= 400 ? fail(r.status, projected) : ok(projected);
     },
   });
 

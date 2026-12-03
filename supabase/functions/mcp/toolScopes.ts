@@ -41,7 +41,7 @@
 // function imports too, so the two deployed functions cannot drift apart.
 
 import { NOT_YET_GRANTABLE_SCOPES } from "../_shared/mcpScopes.ts";
-import { TOOL_REGISTRY, type ToolRegistryEntry } from "./toolRegistry.ts";
+import { DEFAULT_WEBHOOK_EVENTS, TOOL_REGISTRY, type ToolRegistryEntry } from "./toolRegistry.ts";
 
 export { NOT_YET_GRANTABLE_SCOPES };
 
@@ -131,12 +131,15 @@ export function argumentScopes(tool: string, args: unknown): string[] {
   // asks for the scope on exactly the values the handler stores, and only a
   // falsy value is left out.
   for (const rule of rules) {
-    if (!Object.hasOwn(call, rule.when)) continue;
-    const argValue = call[rule.when];
     if (rule.whenEventPrefixes) {
+      // Evaluate omitted events against the exact default subscription list stored
+      // by register_webhook so default scope requirements can never drift.
+      const effectiveEvents = call[rule.when] !== undefined
+        ? call[rule.when]
+        : (tool === "register_webhook" && rule.when === "events" ? DEFAULT_WEBHOOK_EVENTS : undefined);
       if (
-        Array.isArray(argValue) &&
-        argValue.some(
+        Array.isArray(effectiveEvents) &&
+        effectiveEvents.some(
           (event) =>
             typeof event === "string" &&
             rule.whenEventPrefixes!.some((prefix) =>
@@ -148,6 +151,8 @@ export function argumentScopes(tool: string, args: unknown): string[] {
       }
       continue;
     }
+    if (!Object.hasOwn(call, rule.when)) continue;
+    const argValue = call[rule.when];
     if (carriesWebhookUrl(argValue)) {
       scopes.push(rule.scope);
     }

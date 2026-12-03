@@ -136,7 +136,7 @@ Deno.test("Y1: a delivered row is settled as delivered, with the signed headers"
   assertEquals(seen?.get("X-Postora-Event-Id"), "evt_del-1");
   assert(seen?.get("X-Postora-Signature")?.startsWith("sha256="));
 
-  const settle = admin.calls.find((c: any) => c.name === "settle_partner_webhook_delivery");
+  const settle = admin.calls.find((c: { name: string; args: Record<string, unknown> }) => c.name === "settle_partner_webhook_delivery");
   assertEquals(settle.args.p_ok, true);
 });
 
@@ -190,7 +190,7 @@ Deno.test("Y3: each failed attempt asks for the next rung, in order", async () =
       fetcher: () => Promise.resolve(new Response(null, { status: 500 })),
       now: () => 1_000,
     });
-    const settle = admin.calls.find((c: any) => c.name === "settle_partner_webhook_delivery");
+    const settle = admin.calls.find((c: { name: string; args: Record<string, unknown> }) => c.name === "settle_partner_webhook_delivery");
     backoffs.push(settle.args.p_backoff_seconds);
     assertEquals(settle.args.p_ok, false);
     assertEquals(settle.args.p_max_attempts, WORKER_LIMITS.maxAttempts);
@@ -250,7 +250,7 @@ Deno.test("Y5: a delivery whose subscription vanished is spent, not looped", asy
 
   const summary = await runWebhookWorker({ admin, fetcher: ok, now: () => 1_000 });
 
-  const settle = admin.calls.find((c: any) => c.name === "settle_partner_webhook_delivery");
+  const settle = admin.calls.find((c: { name: string; args: Record<string, unknown> }) => c.name === "settle_partner_webhook_delivery");
   assert(settle, "returning without settling would leave the row leased for 90s");
   // Expressed as "the ladder is shorter than what has been spent" so that ONE
   // place -- the SQL -- decides what exhausted means.
@@ -387,4 +387,19 @@ Deno.test("Y6b: a row on the current version is NOT re-versioned", async () => {
   const admin = stub({ waves: [[delivery({ secret_version: 1 })]] });
   await runWebhookWorker({ admin, fetcher: ok, now: () => 1_000 });
   assertEquals(admin.updates.length, 0);
+});
+
+Deno.test("Y7c: a DNS outage with injected resolveDns settles as retryable pending", async () => {
+  const admin = stub({ waves: [[delivery({ attempts: 1 })]] });
+  const summary = await runWebhookWorker({
+    admin,
+    fetcher: ok,
+    resolveDns: () => Promise.reject(new Error("servfail")),
+    now: () => 1_000,
+  });
+  assertEquals(summary.retried, 1);
+  const settle = admin.calls.find((c: { name: string; args: Record<string, unknown> }) => c.name === "settle_partner_webhook_delivery");
+  assert(settle);
+  assertEquals(settle.args.p_ok, false);
+  assertEquals(settle.args.p_error, "Unable to resolve webhook hostname");
 });

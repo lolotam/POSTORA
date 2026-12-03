@@ -6,7 +6,7 @@ const OTHER_OWNER = "f1000000-0000-4000-8000-000000000002";
 const POST_ID = "f3000000-0000-4000-8000-000000000001";
 const MEDIA_ID = "f4000000-0000-4000-8000-000000000001";
 const SERVICE_KEY = "fixture-service-role";
-const FIXTURE_CALLER = "postora-phase1-fixture";
+const FIXTURE_CALLER = "postora-fixture-not-real";
 
 const ACCOUNTS: Record<string, {
   id: string;
@@ -25,7 +25,7 @@ const ACCOUNTS: Record<string, {
     platform: "tiktok",
     platform_user_id: "tt-user-1",
     platform_username: "tiktok_creator",
-    access_token: "tt-token",
+    access_token: "test-not-real-tt",
     is_active: true,
     auth_provider: "native",
     account_metadata: { tiktok_username: "tiktok_creator" },
@@ -36,7 +36,7 @@ const ACCOUNTS: Record<string, {
     platform: "reddit",
     platform_user_id: "rd-user-1",
     platform_username: "reddit_poster",
-    access_token: "rd-token",
+    access_token: "test-not-real-rd",
     is_active: true,
     auth_provider: "native",
     account_metadata: {},
@@ -47,7 +47,7 @@ const ACCOUNTS: Record<string, {
     platform: "instagram",
     platform_user_id: "ig-user-1",
     platform_username: "ig_poster",
-    access_token: "ig-token",
+    access_token: "test-not-real-ig",
     is_active: true,
     auth_provider: "native",
     account_metadata: {},
@@ -58,7 +58,7 @@ const ACCOUNTS: Record<string, {
     platform: "linkedin",
     platform_user_id: "li-user-1",
     platform_username: "li_poster",
-    access_token: "li-token",
+    access_token: "test-not-real-li",
     is_active: true,
     auth_provider: "native",
     account_metadata: {},
@@ -69,7 +69,7 @@ const ACCOUNTS: Record<string, {
     platform: "facebook",
     platform_user_id: "fb-page-1",
     platform_username: "fb_page",
-    access_token: "fb-token",
+    access_token: "test-not-real-fb",
     is_active: true,
     auth_provider: "native",
     account_metadata: { type: "page" },
@@ -80,7 +80,7 @@ const ACCOUNTS: Record<string, {
     platform: "pinterest",
     platform_user_id: "pin-user-1",
     platform_username: "pin_poster",
-    access_token: "pin-token",
+    access_token: "test-not-real-pin",
     is_active: true,
     auth_provider: "native",
     account_metadata: {},
@@ -91,7 +91,7 @@ const ACCOUNTS: Record<string, {
     platform: "facebook",
     platform_user_id: "fb-foreign",
     platform_username: "foreign_page",
-    access_token: "foreign-token",
+    access_token: "test-not-real-foreign",
     is_active: true,
     auth_provider: "native",
     account_metadata: { type: "page" },
@@ -136,18 +136,24 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
   let platformPostsQueriedForAccount = false;
   let lastPostsRange: string | null = null;
 
-  let creatorInfoMode: "all" | "self_only" | "unavailable" | "comment_disabled" = "all";
+  let creatorInfoMode: "all" | "self_only" | "unavailable" | "comment_disabled" | "missing_caps" = "all";
   let tikTokInitBodies: Record<string, unknown>[] = [];
   let redditSubmitBodies: Record<string, string>[] = [];
   let igMediaBodies: Record<string, unknown>[] = [];
   let linkedInUgcBodies: Record<string, unknown>[] = [];
   let fbFeedBodies: Record<string, unknown>[] = [];
-  let pinterestBoards = [
+  const defaultPinterestBoards = [
     { id: "board-1", name: "First Board" },
     { id: "board-2", name: "Second Board" },
   ];
+  const mockPinterestState = {
+    boards: [...defaultPinterestBoards],
+  };
   let webhookReceivedPayloads: Record<string, unknown>[] = [];
   let hugeBodyChunksRead = 0;
+  let readerCanceled = false;
+  let externalMediaDownloadCount = 0;
+  const recordedRefusals: Array<Record<string, unknown>> = [];
 
   function resetCaptures() {
     tikTokInitBodies = [];
@@ -160,6 +166,8 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
     lastPostsRange = null;
     webhookReceivedPayloads = [];
     hugeBodyChunksRead = 0;
+    readerCanceled = false;
+    externalMediaDownloadCount = 0;
   }
 
   globalThis.fetch = async (input, init) => {
@@ -173,17 +181,24 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
           throw new Error("Simulated TikTok timeout");
         }
         return Response.json({
-          data: {
-            creator_username: "tiktok_creator",
-            creator_nickname: "TikTok Creator",
-            privacy_level_options: creatorInfoMode === "self_only"
-              ? ["SELF_ONLY"]
-              : ["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"],
-            comment_disabled: creatorInfoMode === "comment_disabled",
-            duet_disabled: false,
-            stitch_disabled: false,
-            max_video_post_duration_sec: 600,
-          },
+          data: creatorInfoMode === "missing_caps"
+            ? {
+              creator_username: "tiktok_creator",
+              creator_nickname: "TikTok Creator",
+              privacy_level_options: ["PUBLIC_TO_EVERYONE", "SELF_ONLY"],
+              max_video_post_duration_sec: 600,
+            }
+            : {
+              creator_username: "tiktok_creator",
+              creator_nickname: "TikTok Creator",
+              privacy_level_options: creatorInfoMode === "self_only"
+                ? ["SELF_ONLY"]
+                : ["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"],
+              comment_disabled: creatorInfoMode === "comment_disabled",
+              duet_disabled: false,
+              stitch_disabled: false,
+              max_video_post_duration_sec: 600,
+            },
           error: { code: "ok" },
         });
       }
@@ -258,7 +273,12 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
 
     if (url.hostname === "api.pinterest.com") {
       if (url.pathname === "/v5/boards") {
-        return Response.json({ items: pinterestBoards });
+        const pageSize = Number(url.searchParams.get("page_size") ?? "25");
+        const cursor = url.searchParams.get("bookmark");
+        const start = cursor ? Number(cursor) : 0;
+        const page = mockPinterestState.boards.slice(start, start + pageSize);
+        const nextCursor = start + pageSize < mockPinterestState.boards.length ? String(start + pageSize) : null;
+        return Response.json({ items: page, ...(nextCursor ? { bookmark: nextCursor } : {}) });
       }
       if (url.pathname === "/v5/pins") {
         const body = await request.json();
@@ -273,8 +293,19 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       });
     }
 
+    if (url.hostname === "upload-skip-fixture.invalid") {
+      externalMediaDownloadCount++;
+      return new Response(new Uint8Array([0, 1, 2, 3]), {
+        status: 200,
+        headers: { "Content-Type": "image/jpeg" },
+      });
+    }
+
     if (url.hostname === "hooks.public-fixture.example") {
       webhookReceivedPayloads.push(await request.json());
+      if (url.pathname === "/fail502") {
+        return new Response("upstream bad gateway", { status: 502 });
+      }
       if (url.pathname === "/huge") {
         const stream = new ReadableStream<Uint8Array>({
           pull(controller) {
@@ -284,6 +315,9 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
               return;
             }
             controller.enqueue(new Uint8Array(1024).fill(65));
+          },
+          cancel() {
+            readerCanceled = true;
           },
         });
         return new Response(stream, { status: 200 });
@@ -316,6 +350,12 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
         : new Response(null, { status: 201 });
     }
     if (table === "system_logs") {
+      if (request.method === "POST") {
+        const logRow = await request.clone().json().catch(() => null);
+        if (logRow && typeof logRow === "object") {
+          recordedRefusals.push(logRow as Record<string, unknown>);
+        }
+      }
       return new Response(null, { status: 201 });
     }
     if (table === "app_settings") {
@@ -593,23 +633,115 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       const uBody = await unavailable.json();
       assertEquals(typeof uBody.error, "string");
       assertEquals(uBody.error_code, "TIKTOK_CREATOR_INFO_UNAVAILABLE");
+
+      // Disclosure-only request triggers creator_info check too (TKG5)
+      const discloseUnavailable = await callCreatePost({
+        platforms: ["tiktok"],
+        account_ids: [ACCOUNTS.tiktok.id],
+        media_file_ids: [MEDIA_ID],
+        caption: "Disclosure unavailable",
+        tiktok_disclose_content: true,
+        tiktok_your_brand: true,
+      });
+      assertEquals(discloseUnavailable.status, 400);
+      assertEquals((await discloseUnavailable.json()).error_code, "TIKTOK_CREATOR_INFO_UNAVAILABLE");
+
+      // Conflicting TikTok aliases are refused cleanly with 400 INVALID_TIKTOK_OPTION (TKCa)
+      creatorInfoMode = "all";
+      const conflictPrivacy = await callCreatePost({
+        platforms: ["tiktok"],
+        account_ids: [ACCOUNTS.tiktok.id],
+        media_file_ids: [MEDIA_ID],
+        caption: "Conflicting privacy aliases",
+        tiktok_privacy: "SELF_ONLY",
+        tiktok_privacy_level: "PUBLIC_TO_EVERYONE",
+      });
+      assertEquals(conflictPrivacy.status, 400);
+      assertEquals((await conflictPrivacy.json()).error_code, "INVALID_TIKTOK_OPTION");
+
+      const conflictInteract = await callCreatePost({
+        platforms: ["tiktok"],
+        account_ids: [ACCOUNTS.tiktok.id],
+        media_file_ids: [MEDIA_ID],
+        caption: "Conflicting interaction aliases",
+        tiktok_allow_comments: true,
+        tiktok_disable_comment: true,
+      });
+      assertEquals(conflictInteract.status, 400);
+      assertEquals((await conflictInteract.json()).error_code, "INVALID_TIKTOK_OPTION");
+
+      // Unknown boolean capability in creator_info refuses explicit interaction enablement (TKHp)
+      creatorInfoMode = "missing_caps";
+      const missingCapRes = await callCreatePost({
+        platforms: ["tiktok"],
+        account_ids: [ACCOUNTS.tiktok.id],
+        media_file_ids: [MEDIA_ID],
+        caption: "Missing capability",
+        tiktok_allow_comments: true,
+      });
+      assertEquals(missingCapRes.status, 400);
+      assertEquals((await missingCapRes.json()).error_code, "TIKTOK_CREATOR_INFO_UNAVAILABLE");
     });
 
-    await test.step("D1 TikTok: scheduled post re-checks creator_info at dispatch and publishes nothing if unavailable or disallowed", async () => {
+    await test.step("D1 TikTok: scheduled post with explicit options fails closed at dispatch, while omitted SELF_ONLY warns and continues", async () => {
       resetCaptures();
       creatorInfoMode = "all";
       const scheduledRes = await callCreatePost({
         platforms: ["tiktok"],
         account_ids: [ACCOUNTS.tiktok.id],
         media_file_ids: [MEDIA_ID],
-        caption: "Scheduled TikTok",
+        caption: "Scheduled TikTok explicit",
         tiktok_privacy: "PUBLIC_TO_EVERYONE",
         scheduled_at: "2099-01-01T12:00:00Z",
       });
       assertEquals(scheduledRes.status, 201, await scheduledRes.clone().text());
       assertEquals(tikTokInitBodies.length, 0);
 
+      // Unavailable creator_info at dispatch for explicit option -> fails closed (Item 6)
+      creatorInfoMode = "unavailable";
+      const failClosedRes = await processPostHandler!(new Request(`${ORIGIN}/functions/v1/process-post`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+        body: JSON.stringify({ post_id: POST_ID }),
+      }));
+      assertEquals(failClosedRes.status, 200);
+      assertEquals(platformRows.at(-1)?.status, "failed");
+      assertEquals(String(platformRows.at(-1)?.error_message).includes("TIKTOK_CREATOR_INFO_UNAVAILABLE"), true);
+      assertEquals(tikTokInitBodies.length, 0);
+
+      // Default SELF_ONLY (no explicit TikTok options) with unavailable creator_info -> warns and continues (Item 6)
+      resetCaptures();
+      creatorInfoMode = "self_only";
+      const defaultScheduledRes = await callCreatePost({
+        platforms: ["tiktok"],
+        account_ids: [ACCOUNTS.tiktok.id],
+        media_file_ids: [MEDIA_ID],
+        caption: "Scheduled TikTok default",
+        scheduled_at: "2099-01-01T12:00:00Z",
+      });
+      assertEquals(defaultScheduledRes.status, 201, await defaultScheduledRes.clone().text());
+      creatorInfoMode = "unavailable";
+      const warnContinueRes = await processPostHandler!(new Request(`${ORIGIN}/functions/v1/process-post`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+        body: JSON.stringify({ post_id: POST_ID }),
+      }));
+      assertEquals(warnContinueRes.status, 200);
+      assertEquals(platformRows.at(-1)?.status, "success");
+      assertEquals(tikTokInitBodies.length, 1);
+      assertEquals((tikTokInitBodies[0].post_info as Record<string, unknown>).privacy_level, "SELF_ONLY");
+
       // Creator privacy options narrow before scheduled dispatch -> fail closed with zero video/init calls
+      resetCaptures();
+      creatorInfoMode = "all";
+      await callCreatePost({
+        platforms: ["tiktok"],
+        account_ids: [ACCOUNTS.tiktok.id],
+        media_file_ids: [MEDIA_ID],
+        caption: "Scheduled TikTok narrowed",
+        tiktok_privacy: "PUBLIC_TO_EVERYONE",
+        scheduled_at: "2099-01-01T12:00:00Z",
+      });
       creatorInfoMode = "self_only";
       const dispatchRes = await processPostHandler!(new Request(`${ORIGIN}/functions/v1/process-post`, {
         method: "POST",
@@ -755,6 +887,48 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       const omittedBody = await omittedRes.json();
       assertEquals(omittedBody.pinterest_board_id_used, "board-1");
       assertEquals(omittedBody.metadata_applied.pinterest_board_id, "board-1");
+
+      // Paginated boards beyond 250 items (> 1 page) work at both creation and dispatch (Item 5 / TKHF)
+      mockPinterestState.boards = Array.from({ length: 260 }, (_, idx) => ({
+        id: `board-${idx + 1}`,
+        name: `Board ${idx + 1}`,
+      }));
+      try {
+        resetCaptures();
+        const pagedRes = await callCreatePost({
+          platforms: ["pinterest"],
+          account_ids: [ACCOUNTS.pinterest.id],
+          media_file_ids: [MEDIA_ID],
+          caption: "Paginated board",
+          pinterest_board_id: "board-260",
+        });
+        assertEquals(pagedRes.status, 201, await pagedRes.clone().text());
+        const pagedBody = await pagedRes.json();
+        assertEquals(pagedBody.pinterest_board_id_used, "board-260");
+        assertEquals(platformRows.at(-1)?.status, "success");
+
+        // Scheduled board removed before dispatch fails closed with PINTEREST_BOARD_NOT_FOUND (TKHO)
+        resetCaptures();
+        const schedPinRes = await callCreatePost({
+          platforms: ["pinterest"],
+          account_ids: [ACCOUNTS.pinterest.id],
+          media_file_ids: [MEDIA_ID],
+          caption: "Scheduled removed board",
+          pinterest_board_id: "board-260",
+          scheduled_at: "2099-01-01T12:00:00Z",
+        });
+        assertEquals(schedPinRes.status, 201, await schedPinRes.clone().text());
+        mockPinterestState.boards = [{ id: "board-1", name: "First Board" }];
+        await processPostHandler!(new Request(`${ORIGIN}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+          body: JSON.stringify({ post_id: POST_ID }),
+        }));
+        assertEquals(platformRows.at(-1)?.status, "failed");
+        assertEquals(String(platformRows.at(-1)?.error_message).includes("PINTEREST_BOARD_NOT_FOUND"), true);
+      } finally {
+        mockPinterestState.boards = [...defaultPinterestBoards];
+      }
     });
 
     // ---- Three body parsers ----
@@ -823,27 +997,41 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       }
     });
 
-    // ---- D7 contract test ----
-    await test.step("D7: every create-post 4xx refusal keeps string error and structured error_code", async () => {
-      const refusalPayloads = [
-        { platforms: [] },
-        { account_id: "bad", platforms: ["facebook"] },
-        { platforms: ["facebook"], media_file_ids: ["not-a-uuid"] },
-        { platforms: ["facebook"], instagram_share_to_story: "nope" },
-        { platforms: ["reddit"], caption: "missing subreddit" },
-        { platforms: ["tiktok"], tiktok_privacy: "INVALID_LEVEL" },
-        { platforms: ["youtube"], caption: "no declarations" },
-        { platforms: ["youtube"], caption: "has caption", youtube_caption: { language: "en", name: "E", format: "srt", content: "1" } },
+    // ---- D7 contract test + Codex P1 refusal logging + media skip on error ----
+    await test.step("D7: every create-post 4xx refusal keeps string error, exact error_code, records system_logs, and skips media upload", async () => {
+      recordedRefusals.length = 0;
+      resetCaptures();
+      const refusalCases: Array<{ payload: Record<string, unknown>; expectedCode: string; expectLogged?: boolean }> = [
+        { payload: { platforms: [] }, expectedCode: "PLATFORMS_REQUIRED", expectLogged: true },
+        { payload: { account_id: "bad", platforms: ["facebook"], account_ids: [ACCOUNTS.facebook.id] }, expectedCode: "INVALID_FIELD_NAME", expectLogged: true },
+        { payload: { platforms: ["facebook"], account_ids: [ACCOUNTS.facebook.id], media_file_ids: ["not-a-uuid"] }, expectedCode: "INVALID_MEDIA_FILE_ID", expectLogged: true },
+        { payload: { platforms: ["facebook"], account_ids: [ACCOUNTS.facebook.id], instagram_share_to_story: "nope" }, expectedCode: "INVALID_INSTAGRAM_STORY_OPTION", expectLogged: true },
+        { payload: { platforms: ["reddit"], account_ids: [ACCOUNTS.reddit.id], caption: "missing subreddit", media_urls: ["https://upload-skip-fixture.invalid/pic.jpg"] }, expectedCode: "REDDIT_SUBREDDIT_REQUIRED", expectLogged: true },
+        { payload: { platforms: ["reddit"], account_ids: [ACCOUNTS.reddit.id], reddit_subreddit: "deno", reddit_post_type: ["link"] }, expectedCode: "INVALID_REDDIT_OPTION", expectLogged: true },
+        { payload: { platforms: ["tiktok"], account_ids: [ACCOUNTS.tiktok.id], tiktok_privacy: "INVALID_LEVEL" }, expectedCode: "INVALID_TIKTOK_OPTION", expectLogged: true },
+        { payload: { platforms: ["pinterest"], account_ids: [ACCOUNTS.pinterest.id], media_file_ids: [MEDIA_ID], pinterest_board_id: "unknown-board" }, expectedCode: "PINTEREST_BOARD_NOT_FOUND", expectLogged: true },
+        { payload: { platforms: ["youtube"], caption: "no declarations" }, expectedCode: "youtube_declaration_required", expectLogged: true },
+        { payload: { platforms: ["youtube"], caption: "has caption", youtube_caption: { language: "en", name: "E", format: "srt", content: "1" } }, expectedCode: "youtube_caption_not_supported" },
       ];
-      for (const payload of refusalPayloads) {
+      for (const { payload, expectedCode, expectLogged } of refusalCases) {
+        const beforeLogs = recordedRefusals.length;
         const res = await callCreatePost(payload);
         assertEquals(res.status, 400, JSON.stringify(payload));
         const body = await res.json();
         assertEquals(typeof body.error, "string", JSON.stringify(body));
-        assertEquals(typeof body.error_code, "string", JSON.stringify(body));
+        assertEquals(body.error_code, expectedCode, JSON.stringify(body));
+        if (expectLogged) {
+          assertEquals(
+            recordedRefusals.slice(beforeLogs).some((row) => (row.metadata as Record<string, unknown>)?.code === expectedCode),
+            true,
+            `Expected system_logs refusal row for ${expectedCode}`,
+          );
+        }
       }
+      // Option validation happened before media URL download (TKGz)
+      assertEquals(externalMediaDownloadCount, 0);
 
-      // create_post validates webhook_url at boundary and never leaks webhook_secret in response
+      // create_post validates webhook_url at boundary and preserves webhook_secret in authenticated REST 201 (Item 4)
       const badWebhookRes = await callCreatePost({
         platforms: ["instagram"],
         account_ids: [ACCOUNTS.instagram.id],
@@ -862,17 +1050,25 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       });
       assertEquals(okWebhookRes.status, 201);
       const okWebhookBody = await okWebhookRes.json();
-      assertEquals(okWebhookBody.post?.metadata?.webhook_secret, undefined);
-      assertEquals(okWebhookBody.metadata_applied?.webhook_secret, undefined);
+      const storedWebhookPost = insertedPosts.at(-1)!;
+      assertEquals(typeof storedWebhookPost.metadata.webhook_secret, "string");
+      assert((storedWebhookPost.metadata.webhook_secret as string).length > 0);
+      assertEquals(okWebhookBody.post?.metadata?.webhook_secret, storedWebhookPost.metadata.webhook_secret);
+      assertEquals(okWebhookBody.metadata_applied?.webhook_secret, storedWebhookPost.metadata.webhook_secret);
 
-      // Form boolean aliases (multipart) preserve tiktok_disable_* & toggle aliases
+      // Form boolean aliases (multipart) preserve tiktok_disable_*, case-insensitive 'False'/'off', legacy fallback, and facebook_media_type array (Item 8 + TKHA)
       const aliasForm = new FormData();
-      aliasForm.set("platforms", "tiktok");
-      aliasForm.set("account_ids", ACCOUNTS.tiktok.id);
+      aliasForm.set("platforms", JSON.stringify(["tiktok", "facebook"]));
+      aliasForm.set("account_ids", JSON.stringify([ACCOUNTS.tiktok.id, ACCOUNTS.facebook.id]));
       aliasForm.set("caption", "Alias form");
       aliasForm.set("tiktok_privacy", "PUBLIC_TO_EVERYONE");
       aliasForm.set("tiktok_disable_comment", "true");
+      aliasForm.set("tiktok_allow_duet", "False");
+      aliasForm.set("tiktok_allow_stitch", "off");
       aliasForm.set("tiktok_brand_organic_toggle", "true");
+      aliasForm.set("facebook_share_to_story", "False");
+      aliasForm.set("facebook_media_type", JSON.stringify(["REELS"]));
+      aliasForm.set("twitter_thread_mode", "not-a-bool");
       aliasForm.set("scheduled_at", "2099-01-01T12:00:00Z");
       creatorInfoMode = "all";
       const aliasFormRes = await apiHandler!(new Request(`${ORIGIN}/n8n-api/api/v1/post`, {
@@ -883,8 +1079,57 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       assertEquals(aliasFormRes.status, 201, await aliasFormRes.clone().text());
       const aliasStored = insertedPosts.at(-1)!;
       assertEquals(aliasStored.metadata.tiktok_allow_comment, false);
+      assertEquals(aliasStored.metadata.tiktok_allow_duet, false);
+      assertEquals(aliasStored.metadata.tiktok_allow_stitch, false);
       assertEquals(aliasStored.metadata.tiktok_your_brand, true);
       assertEquals(aliasStored.metadata.tiktok_disclose_content, true);
+      assertEquals(aliasStored.metadata.facebook_share_to_story, false);
+      assertEquals(aliasStored.metadata.facebook_post_type, ["reel"]);
+
+      // Invalid string on tiktok_* form boolean returns 400 INVALID_TIKTOK_OPTION, unlike legacy keys
+      const badTikTokBoolForm = new FormData();
+      badTikTokBoolForm.set("platforms", "tiktok");
+      badTikTokBoolForm.set("account_ids", ACCOUNTS.tiktok.id);
+      badTikTokBoolForm.set("caption", "Bad bool form");
+      badTikTokBoolForm.set("tiktok_allow_comments", "maybe");
+      const badTikTokBoolRes = await apiHandler!(new Request(`${ORIGIN}/n8n-api/api/v1/post`, {
+        method: "POST",
+        headers: { "x-api-key": FIXTURE_CALLER },
+        body: badTikTokBoolForm,
+      }));
+      assertEquals(badTikTokBoolRes.status, 400);
+      assertEquals((await badTikTokBoolRes.json()).error_code, "INVALID_TIKTOK_OPTION");
+
+      // Threads & Bluesky options are persisted when requested (Codex r4788873482)
+      const tbRes = await callCreatePost({
+        platforms: ["threads", "bluesky"],
+        caption: "Threads and Bluesky options",
+        scheduled_at: "2099-01-01T12:00:00Z",
+        threads_reply_control: "following",
+        threads_location_id: "loc-th-1",
+        threads_first_comment: "Thread reply",
+        threads_cross_share_to_ig: true,
+        threads_cross_share_to_ig_dark_mode: false,
+        bluesky_alt_text: "Bsky alt",
+        bluesky_language: "en",
+        bluesky_embed_link: "https://example.com",
+        bluesky_content_warning: "graphic-media",
+        bluesky_adult_content: false,
+        bluesky_reply_control: "mentioned",
+      });
+      assertEquals(tbRes.status, 201, await tbRes.clone().text());
+      const tbStored = insertedPosts.at(-1)!;
+      assertEquals(tbStored.metadata.threads_reply_control, "following");
+      assertEquals(tbStored.metadata.threads_location_id, "loc-th-1");
+      assertEquals(tbStored.metadata.threads_first_comment, "Thread reply");
+      assertEquals(tbStored.metadata.threads_cross_share_to_ig, true);
+      assertEquals(tbStored.metadata.threads_cross_share_to_ig_dark_mode, false);
+      assertEquals(tbStored.metadata.bluesky_alt_text, "Bsky alt");
+      assertEquals(tbStored.metadata.bluesky_language, "en");
+      assertEquals(tbStored.metadata.bluesky_embed_link, "https://example.com");
+      assertEquals(tbStored.metadata.bluesky_content_warning, "graphic-media");
+      assertEquals(tbStored.metadata.bluesky_adult_content, false);
+      assertEquals(tbStored.metadata.bluesky_reply_control, "mentioned");
     });
 
     // ---- list_posts ownership + limit cap ----
@@ -908,8 +1153,8 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       assertEquals(platformPostsQueriedForAccount, false);
     });
 
-    // ---- handleTestWebhook synthetic payload + byte cap ----
-    await test.step("webhooks/test sends synthetic payload without owner id and stops reading huge bodies", async () => {
+    // ---- handleTestWebhook synthetic payload + byte cap + success/delivered on non-2xx ----
+    await test.step("webhooks/test sends synthetic payload without owner id, stops reading huge bodies, and separates success from delivered", async () => {
       resetCaptures();
       const res = await apiHandler!(new Request(`${ORIGIN}/n8n-api/api/v1/webhooks/test`, {
         method: "POST",
@@ -918,10 +1163,27 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       }));
       assertEquals(res.status, 200);
       const body = await res.json();
+      assertEquals(body.success, true);
       assertEquals(body.delivered, true);
       assertEquals(body.status, 200);
+      assertEquals(webhookReceivedPayloads.length, 1);
       assertEquals(JSON.stringify(webhookReceivedPayloads).includes(OWNER), false);
+      assertEquals(readerCanceled, true);
       assertEquals(hugeBodyChunksRead <= 5, true, `Expected early stream cancel, read ${hugeBodyChunksRead} chunks`);
+
+      resetCaptures();
+      const non2xxRes = await apiHandler!(new Request(`${ORIGIN}/n8n-api/api/v1/webhooks/test`, {
+        method: "POST",
+        headers: { "x-api-key": FIXTURE_CALLER, "Content-Type": "application/json" },
+        body: JSON.stringify({ webhook_url: "https://hooks.public-fixture.example/fail502" }),
+      }));
+      assertEquals(non2xxRes.status, 200);
+      const non2xxBody = await non2xxRes.json();
+      assertEquals(non2xxBody.success, true);
+      assertEquals(non2xxBody.delivered, false);
+      assertEquals(non2xxBody.status, 502);
+      assertEquals(non2xxBody.error_code, "WEBHOOK_HTTP_ERROR");
+      assertEquals(webhookReceivedPayloads.length, 1);
     });
   } finally {
     globalThis.fetch = prevFetch;

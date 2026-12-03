@@ -140,11 +140,6 @@ export function stripYoutubeCaptionFromMetadata<T>(metadata: T): T {
   let changed = false;
   const copy: Record<string, unknown> = { ...metadata };
 
-  if ("webhook_secret" in copy) {
-    delete copy.webhook_secret;
-    changed = true;
-  }
-
   if (isPlainRecord(copy.youtube_caption) && "content" in copy.youtube_caption) {
     const { content: _content, ...restCaption } = copy.youtube_caption;
     copy.youtube_caption = restCaption;

@@ -1,6 +1,8 @@
 export const UNSAFE_WEBHOOK_URL = "webhook_url must be a public HTTPS URL";
 export const WEBHOOK_REDIRECT_BLOCKED =
   "Webhook redirects are only allowed within the same origin";
+export const WEBHOOK_REDIRECT_LIMIT = "Webhook redirect limit exceeded";
+export const WEBHOOK_DNS_UNAVAILABLE = "Unable to resolve webhook hostname";
 
 function isUnsafeIpv4(hostname: string): boolean {
   const octets = hostname.split(".").map(Number);
@@ -155,29 +157,97 @@ export type DnsResolver = (
 ) => Promise<string[]>;
 
 export interface PostWebhookOptions {
-  /** Total ceiling across the initial request and any redirects. */
+  /** Total ceiling across DNS lookups, the initial request, and any redirects. */
   timeoutMs?: number;
   /**
    * How many redirect hops to follow within the same origin. Every hop is
-   * revalidated (URL + DNS) either way -- this also bounds total redirect work.
+   * revalidated (URL + DNS when a resolver is active) -- this also bounds total redirect work.
    */
   maxRedirects?: number;
-  /** Optional DNS resolver override for tests; defaults to Deno.resolveDns. */
-  resolveDns?: DnsResolver;
+  /**
+   * Optional DNS resolver dependency.
+   * Passing a custom `fetcher` without `resolveDns` skips implicit DNS lookups so
+   * test mocks can isolate HTTP behavior; production callers inject `defaultResolveDns`.
+   * Note: check-then-fetch DNS resolution checks the resolved IPs before `fetch`,
+   * but does not pin/bind the resolved IP onto the socket (TOCTOU DNS-rebinding remains
+   * a follow-up platform limitation).
+   */
+  resolveDns?: DnsResolver | null;
 }
 
-const defaultResolveDns: DnsResolver = (hostname, recordType) =>
+export const defaultResolveDns: DnsResolver = (hostname, recordType) =>
   Deno.resolveDns(hostname, recordType);
+
+async function resolveDnsWithTimeout(
+  hostname: string,
+  recordType: "A" | "AAAA",
+  resolveDns: DnsResolver,
+  deadline: number,
+): Promise<string[]> {
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) {
+    throw new DOMException("Webhook DNS lookup timed out", "TimeoutError");
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const lookup = Promise.resolve().then(() => resolveDns(hostname, recordType));
+  // Attach a no-op catch so a late rejection after timeout never triggers an unhandled rejection.
+  lookup.catch(() => {});
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new DOMException("Webhook DNS lookup timed out", "TimeoutError")),
+      Math.max(1, remainingMs),
+    );
+  });
+  try {
+    return await Promise.race([lookup, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 async function assertResolvedHostIsPublic(
   hostname: string,
   resolveDns: DnsResolver,
+  deadline: number,
 ): Promise<void> {
   if (isIpLiteral(hostname)) return;
-  const [ipv4Result, ipv6Result] = await Promise.allSettled([
-    resolveDns(hostname, "A"),
-    resolveDns(hostname, "AAAA"),
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) {
+    throw new DOMException("Webhook DNS lookup timed out", "TimeoutError");
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const lookups = Promise.allSettled([
+    resolveDnsWithTimeout(hostname, "A", resolveDns, deadline),
+    resolveDnsWithTimeout(hostname, "AAAA", resolveDns, deadline),
   ]);
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new DOMException("Webhook DNS lookup timed out", "TimeoutError")),
+      Math.max(1, remainingMs),
+    );
+  });
+  let ipv4Result: PromiseSettledResult<string[]>;
+  let ipv6Result: PromiseSettledResult<string[]>;
+  try {
+    [ipv4Result, ipv6Result] = await Promise.race([lookups, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+
+  if (
+    ipv4Result.status === "rejected" && ipv4Result.reason instanceof DOMException &&
+    ipv4Result.reason.name === "TimeoutError"
+  ) {
+    throw ipv4Result.reason;
+  }
+  if (
+    ipv6Result.status === "rejected" && ipv6Result.reason instanceof DOMException &&
+    ipv6Result.reason.name === "TimeoutError"
+  ) {
+    throw ipv6Result.reason;
+  }
+
   const ips: string[] = [];
   if (ipv4Result.status === "fulfilled") ips.push(...ipv4Result.value);
   if (ipv6Result.status === "fulfilled") ips.push(...ipv6Result.value);
@@ -189,7 +259,9 @@ async function assertResolvedHostIsPublic(
     }
   }
   if (ips.length === 0) {
-    throw new Error(UNSAFE_WEBHOOK_URL);
+    // Distinguish lookup outages / unresolvable names from genuinely private/unsafe targets
+    // so delivery workers treat DNS unavailability as retryable.
+    throw new Error(WEBHOOK_DNS_UNAVAILABLE);
   }
 }
 
@@ -202,7 +274,11 @@ export async function postWebhook(
   const timeoutMs = options.timeoutMs ?? 10_000;
   const maxRedirects = options.maxRedirects ?? 5;
   const deadline = Date.now() + timeoutMs;
-  const dnsResolver = options.resolveDns ?? defaultResolveDns;
+  const dnsResolver = options.resolveDns !== undefined
+    ? options.resolveDns
+    : fetcher === fetch && typeof fetch === "function" && fetch.name === "fetch"
+    ? defaultResolveDns
+    : null;
 
   let target = webhookUrl;
   let initialOrigin: string | null = null;
@@ -222,6 +298,7 @@ export async function postWebhook(
       await assertResolvedHostIsPublic(
         normalizeHostname(parsedTarget.hostname),
         dnsResolver,
+        deadline,
       );
     }
 
@@ -253,7 +330,10 @@ export async function postWebhook(
     const location = response.headers.get("location");
     if (!location) return response;
     await response.body?.cancel().catch(() => {});
+    if (redirects >= maxRedirects) {
+      throw new Error(WEBHOOK_REDIRECT_LIMIT);
+    }
     target = new URL(location, target).toString();
   }
-  throw new Error(WEBHOOK_REDIRECT_BLOCKED);
+  throw new Error(WEBHOOK_REDIRECT_LIMIT);
 }

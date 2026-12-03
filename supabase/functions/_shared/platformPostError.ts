@@ -25,6 +25,8 @@ export const PLATFORM_POST_ERROR_CODES = [
 
 export type PlatformPostErrorCode = (typeof PLATFORM_POST_ERROR_CODES)[number];
 
+const ALLOWED_PLATFORM_POST_ERROR_CODES: ReadonlySet<string> = new Set(PLATFORM_POST_ERROR_CODES);
+
 const CLOSED_MESSAGES: Record<PlatformPostErrorCode, string> = {
   TIKTOK_CREATOR_INFO_UNAVAILABLE:
     "TikTok creator info could not be verified before publishing. Retry publishing.",
@@ -148,9 +150,13 @@ function mapPlatformRow(row: unknown, redactMessage: boolean): unknown {
   if (!isRecord(row)) return row;
   const classified = classifyPlatformPostError(row.error_message);
   if (!classified) {
+    const rawCode = row.error_code;
+    const safeExistingCode = typeof rawCode === "string" && ALLOWED_PLATFORM_POST_ERROR_CODES.has(rawCode)
+      ? rawCode
+      : null;
     return {
       ...row,
-      error_code: row.error_code ?? null,
+      error_code: redactMessage ? safeExistingCode : (rawCode ?? null),
       ...(redactMessage && row.error_message != null
         ? { error_message: CLOSED_MESSAGES.PLATFORM_REJECTED }
         : {}),
@@ -184,21 +190,34 @@ export function transformPostReadForMcp(
     return {
       ...payload,
       posts: payload.posts.map((post) => {
-        if (!isRecord(post) || !Array.isArray(post.platform_posts)) return post;
+        if (!isRecord(post)) return post;
+        const sanitizedPost = isRecord(post.metadata)
+          ? { ...post, metadata: stripWebhookSecret(post.metadata) }
+          : post;
+        if (!Array.isArray(sanitizedPost.platform_posts)) return sanitizedPost;
         return {
-          ...post,
-          platform_posts: post.platform_posts.map((pp) => mapPlatformRow(pp, redactProviderText)),
+          ...sanitizedPost,
+          platform_posts: sanitizedPost.platform_posts.map((pp) => mapPlatformRow(pp, redactProviderText)),
         };
       }),
     };
   }
 
-  if (tool === "get_post" && isRecord(payload.post) && Array.isArray(payload.post.platform_results)) {
+  if (tool === "get_post" && isRecord(payload.post)) {
+    const sanitizedPost = isRecord(payload.post.metadata)
+      ? { ...payload.post, metadata: stripWebhookSecret(payload.post.metadata) }
+      : payload.post;
     return {
       ...payload,
       post: {
-        ...payload.post,
-        platform_results: payload.post.platform_results.map((pr) => mapPlatformRow(pr, redactProviderText)),
+        ...sanitizedPost,
+        ...(Array.isArray(sanitizedPost.platform_results)
+          ? {
+            platform_results: sanitizedPost.platform_results.map((pr) =>
+              mapPlatformRow(pr, redactProviderText)
+            ),
+          }
+          : {}),
       },
     };
   }

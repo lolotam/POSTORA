@@ -18,6 +18,7 @@ import {
   signWebhookPayload,
   type WebhookSecretState,
 } from "../_shared/partnerWebhookDelivery.ts";
+import type { DnsResolver } from "../_shared/webhookSecurity.ts";
 
 export const WORKER_LIMITS = {
   /** Never more than this in one tick, however much budget is left. */
@@ -65,6 +66,7 @@ export interface WorkerOptions {
   // deno-lint-ignore no-explicit-any
   admin: any;
   fetcher?: Fetcher;
+  resolveDns?: DnsResolver | null;
   now?: () => number;
   limits?: WorkerLimits;
 }
@@ -125,6 +127,7 @@ async function deliverOne(
   row: DeliveryRow,
   target: WebhookTarget | undefined,
   fetcher: Fetcher,
+  resolveDns: DnsResolver | null | undefined,
   now: () => number,
   limits: WorkerLimits,
 ): Promise<"delivered" | "pending" | "exhausted"> {
@@ -170,6 +173,7 @@ async function deliverOne(
     }),
     body,
     fetcher,
+    { ...(resolveDns !== undefined ? { resolveDns } : {}) },
   );
 
   return await settle(admin, row, outcome.ok, outcome.statusCode, outcome.error, limits, false);
@@ -280,6 +284,7 @@ async function settleAfterThrow(
 export async function runWebhookWorker(options: WorkerOptions): Promise<WorkerSummary> {
   const { admin } = options;
   const fetcher = options.fetcher ?? fetch;
+  const resolveDns = options.resolveDns;
   const now = options.now ?? Date.now;
   const limits = options.limits ?? WORKER_LIMITS;
 
@@ -342,7 +347,7 @@ export async function runWebhookWorker(options: WorkerOptions): Promise<WorkerSu
 
     const results = await Promise.all(rows.map(async (row) => {
       try {
-        return await deliverOne(admin, row, targets.get(row.webhook_id), fetcher, now, limits);
+        return await deliverOne(admin, row, targets.get(row.webhook_id), fetcher, resolveDns, now, limits);
       } catch (err) {
         // One row's failure must not abandon the rest of the wave -- and must
         // not abandon the ROW either. Leaving it leased is what strands it at

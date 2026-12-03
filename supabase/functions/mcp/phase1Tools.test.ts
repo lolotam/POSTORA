@@ -81,8 +81,8 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
   const origFetch = globalThis.fetch;
 
   const ownerId = "a1000000-0000-4000-8000-000000000001";
-  const ownerApiKey = "postora-owner-api-key";
-  const oauthTokenWebhooksOnly = "oauth-webhooks-only-token-123456";
+  const ownerApiKey = "postora-fixture-not-real";
+  const oauthTokenWebhooksOnly = "test-oauth-not-real-1";
   const oauthTokenWebhooksOnlyHash = await base64UrlSha256(oauthTokenWebhooksOnly);
 
   Deno.env.get = (k: string) =>
@@ -182,7 +182,7 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
           events: ["post.completed"],
           platform: "instagram",
           social_account_id: "11111111-1111-4111-8111-111111111111",
-          webhook_secret: "TOP_SECRET_SIGNING_KEY_MUST_NOT_LEAK",
+          webhook_secret: "test-secret-not-real",
           status: "active",
           created_at: "2026-12-03T12:00:00Z",
         },
@@ -198,13 +198,22 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
     assertEquals(n8nCalls[0].pathname, "/functions/v1/n8n-api/api/v1/webhooks");
     assertEquals((n8nCalls[0].body as Record<string, unknown>).webhook_url, "https://hooks.example.com/events");
     assertEquals((n8nCalls[0].body as Record<string, unknown>).url, undefined);
-    assertEquals(regRes.rawText.includes("TOP_SECRET_SIGNING_KEY"), false);
+    assertEquals(regRes.rawText.includes("test-secret-not-real"), false);
     const webhookObj = regRes.parsed.webhook as Record<string, unknown>;
     assertEquals("webhook_secret" in webhookObj, false);
     const allowedWebhookKeys = allowedKeysForProvenance(TOOL_REGISTRY.register_webhook.outputProvenance, "webhook");
     for (const key of Object.keys(webhookObj)) {
       assertEquals(allowedWebhookKeys.has(key), true, `Unexpected webhook key: ${key}`);
     }
+
+    // Empty events array is refused cleanly before hitting backend
+    n8nCalls.length = 0;
+    const emptyEventsRes = await callMcpTool(app, "/mcp", ownerApiKey, "register_webhook", {
+      url: "https://hooks.example.com/events",
+      events: [],
+    });
+    assertEquals(emptyEventsRes.isError, true);
+    assertEquals(n8nCalls.length, 0);
 
     // OAuth token without inbox scopes cannot subscribe to message.*, comment.*, threads.mention.*, or *
     for (const inboxEvent of ["message.whatsapp", "comment.instagram", "threads.mention.created", "*"]) {
@@ -238,6 +247,25 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
     assertEquals((n8nCalls[0].body as Record<string, unknown>).webhook_url, "https://hooks.example.com/test");
     assertEquals(testWhRes.rawText.includes("SENSITIVE_UPSTREAM_BODY"), false);
     assertEquals(testWhRes.parsed, { delivered: true, status: 200, error_code: null });
+
+    // test_webhook enforces strict { delivered, status, error_code } allowlist on >= 400 errors too
+    nextN8nResponse = {
+      status: 400,
+      data: {
+        error_code: "INVALID_WEBHOOK_URL",
+        error: "RAW_SECRET_INTERNAL_DETAIL",
+        extra_leak: "should not appear",
+      },
+    };
+    const testWhErrRes = await callMcpTool(app, "/mcp", ownerApiKey, "test_webhook", {
+      url: "https://hooks.example.com/test",
+    });
+    assertEquals(testWhErrRes.isError, true);
+    assertEquals(testWhErrRes.rawText.includes("RAW_SECRET_INTERNAL_DETAIL"), false);
+    assertEquals(testWhErrRes.rawText.includes("extra_leak"), false);
+    assertEquals(testWhErrRes.rawText.includes("\"delivered\":false"), true);
+    assertEquals(testWhErrRes.rawText.includes("\"status\":null"), true);
+    assertEquals(testWhErrRes.rawText.includes("\"error_code\":\"INVALID_WEBHOOK_URL\""), true);
 
     // test_webhook is NOT offered on /mcp/read
     const testOnRead = await callMcpTool(app, "/mcp/read", ownerApiKey, "test_webhook", {
@@ -352,7 +380,7 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
       status: 201,
       data: {
         success: true,
-        post: { id: "post-2", caption: "Pin", metadata: { webhook_secret: "MUST_NOT_LEAK_VIA_MCP" } },
+        post: { id: "post-2", caption: "Pin", metadata: { webhook_secret: "test-secret-not-real-create" } },
         scheduled: false,
         pinterest_board_id_used: "board-1",
         platform_results: [{
@@ -365,7 +393,7 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
         }],
         warnings: [],
         message: "Post created and processing started",
-        metadata_applied: { pinterest_board_id: "board-1", webhook_secret: "MUST_NOT_LEAK_VIA_MCP" },
+        metadata_applied: { pinterest_board_id: "board-1", webhook_secret: "test-secret-not-real-create" },
         account_ids_used: ["sa-pin"],
       },
     };
@@ -377,7 +405,8 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
     });
     assertEquals(createRes.isError, false);
     assertEquals(createRes.rawText.includes("RAW_UNTRUSTED"), false);
-    assertEquals(createRes.rawText.includes("MUST_NOT_LEAK_VIA_MCP"), false);
+    assertEquals(createRes.rawText.includes("test-secret-not-real-create"), false);
+    assertEquals(createRes.rawText.includes("webhook_secret"), false);
     assertEquals(createRes.parsed.pinterest_board_id_used, "board-1");
     const allowedCreateTopKeys = allowedKeysForProvenance(TOOL_REGISTRY.create_post.outputProvenance);
     for (const key of Object.keys(createRes.parsed)) {
@@ -385,6 +414,39 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
     }
     const createPr = (createRes.parsed.platform_results as Record<string, unknown>[])[0];
     assertEquals(createPr.error_code, "PINTEREST_BOARD_NOT_FOUND");
+
+    // 6. Unknown error_code when error_message is null/missing is scrubbed on /mcp
+    nextN8nResponse = {
+      status: 200,
+      data: {
+        success: true,
+        limit: 10,
+        offset: 0,
+        filters: {},
+        posts: [{
+          id: "post-unmapped",
+          caption: "Pin",
+          platforms: ["pinterest"],
+          status: "failed",
+          scheduled_at: null,
+          posted_at: null,
+          created_at: "2026-12-03T12:00:00Z",
+          platform_posts: [{
+            id: "pp-unmapped",
+            platform: "pinterest",
+            status: "failed",
+            platform_post_url: null,
+            error_code: "RAW_UNMAPPED_PROVIDER_CODE",
+            error_message: null,
+            posted_at: null,
+          }],
+        }],
+      },
+    };
+    const scrubbedList = await callMcpTool(app, "/mcp", ownerApiKey, "list_posts", { limit: 10 });
+    assertEquals(scrubbedList.isError, false);
+    const scrubbedPp = ((scrubbedList.parsed.posts as Record<string, unknown>[])[0].platform_posts as Record<string, unknown>[])[0];
+    assertEquals(scrubbedPp.error_code, null);
   } finally {
     globalThis.fetch = origFetch;
     Deno.serve = origServe;
