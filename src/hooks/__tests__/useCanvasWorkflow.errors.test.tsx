@@ -246,4 +246,53 @@ describe("Canvas workflow save generation guard", () => {
     });
     expect(result.current.currentWorkflowId).toBe("wf-b");
   });
+
+  it.each([
+    { label: "non-array nodes", nodes: "corrupt", edges: [] },
+    { label: "null node entry", nodes: [null], edges: [] },
+    { label: "non-array edges", nodes: [], edges: null },
+    { label: "null edge entry", nodes: [], edges: [null] },
+  ])(
+    "rejects invalid loaded graph ($label) before changing currentWorkflowId and toasts an error (r4782870093)",
+    async ({ nodes, edges }) => {
+      const single = vi.fn()
+        .mockResolvedValueOnce({
+          data: { id: "wf-valid", name: "Valid", nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } },
+          error: null,
+        })
+        .mockResolvedValueOnce({
+          data: { id: "wf-corrupt", name: "Corrupt", nodes, edges, viewport: { x: 0, y: 0, zoom: 1 } },
+          error: null,
+        });
+
+      (supabase.from as Mock).mockReturnValue({
+        select: () => ({ eq: () => ({ eq: () => ({ single }) }) }),
+      });
+
+      const client = new QueryClient();
+      const { result } = renderHook(() => useCanvasWorkflow(), {
+        wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+      });
+
+      await act(async () => {
+        const valid = await result.current.loadWorkflow("wf-valid");
+        expect(valid?.id).toBe("wf-valid");
+      });
+      expect(result.current.currentWorkflowId).toBe("wf-valid");
+
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      await act(async () => {
+        expect(await result.current.loadWorkflow("wf-corrupt")).toBeNull();
+      });
+
+      expect(result.current.currentWorkflowId).toBe("wf-valid");
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Load failed",
+          description: "Invalid workflow graph data",
+          variant: "destructive",
+        }),
+      );
+    },
+  );
 });

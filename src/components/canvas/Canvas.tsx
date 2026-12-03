@@ -102,7 +102,10 @@ function CanvasInner() {
     lastSnapshotRef.current = currentSnapshot;
   }, [currentSnapshot]);
   const hasUnsavedChanges = currentSnapshot !== baselineSnapshot;
-  const workflowGenerationRef = useRef(0);
+  // Keep active canvas session identity separate from load ordering so a failed load never
+  // invalidates an in-flight save of the currently open workflow.
+  const canvasSessionRef = useRef(0);
+  const loadRequestRef = useRef(0);
   const {
     guard: guardNavigation,
     pending: pendingDiscard,
@@ -169,6 +172,7 @@ function CanvasInner() {
 
   const applyWorkflowData = useCallback(
     (data: { name: string; nodes: Node[]; edges: Edge[]; viewport?: { x: number; y: number; zoom: number } }) => {
+      canvasSessionRef.current += 1;
       const cleanNodes = stripTransientNodesState(data.nodes);
       const cleanEdges = stripTransientEdgesState(data.edges);
       setNodes(cleanNodes);
@@ -184,7 +188,9 @@ function CanvasInner() {
 
   const commitWorkflowSave = useCallback(
     async (workflowId: string | undefined) => {
-      const saveGeneration = workflowGenerationRef.current;
+      if (saveInFlightRef.current) return;
+      saveInFlightRef.current = true;
+      const saveSession = canvasSessionRef.current;
       const cleanNodes = stripTransientNodesState(nodes);
       const cleanEdges = stripTransientEdgesState(edges);
       const snapshotName = workflowName;
@@ -198,10 +204,11 @@ function CanvasInner() {
           edges: cleanEdges,
           viewport: getViewport(),
         });
-        if (savedId !== null && workflowGenerationRef.current === saveGeneration) {
+        if (savedId !== null && canvasSessionRef.current === saveSession) {
           setBaselineSnapshot(savedSnapshot);
         }
       } finally {
+        saveInFlightRef.current = false;
         setIsSavePending(false);
       }
     },
@@ -221,11 +228,11 @@ function CanvasInner() {
   const startWorkflowLoad = useCallback(
     async (workflowId: string) => {
       debouncedAutoSave.cancel();
-      const loadToken = ++workflowGenerationRef.current;
+      const loadToken = ++loadRequestRef.current;
       setIsLoadPending(true);
       try {
         const data = await loadWorkflow(workflowId);
-        if (workflowGenerationRef.current === loadToken) {
+        if (loadRequestRef.current === loadToken) {
           if (data) {
             applyWorkflowData(data);
           } else {
@@ -233,7 +240,7 @@ function CanvasInner() {
           }
         }
       } finally {
-        if (workflowGenerationRef.current === loadToken) {
+        if (loadRequestRef.current === loadToken) {
           setIsLoadPending(false);
         }
       }
@@ -362,7 +369,7 @@ function CanvasInner() {
 
   // Save workflow
   const handleSave = useCallback(async () => {
-    if (pendingDiscardRef.current) return;
+    if (pendingDiscardRef.current || saveInFlightRef.current) return;
     debouncedAutoSave.cancel();
     await commitWorkflowSave(currentWorkflowId || undefined);
   }, [debouncedAutoSave, commitWorkflowSave, currentWorkflowId]);
@@ -411,7 +418,9 @@ function CanvasInner() {
 
   const handleNewWorkflow = useCallback(() => {
     debouncedAutoSave.cancel();
-    workflowGenerationRef.current += 1;
+    loadRequestRef.current += 1;
+    canvasSessionRef.current += 1;
+    setIsLoadPending(false);
     setNodes([]);
     setEdges([]);
     setCurrentWorkflowId(null);
@@ -439,7 +448,9 @@ function CanvasInner() {
 
   const handleClear = useCallback(() => {
     debouncedAutoSave.cancel();
-    workflowGenerationRef.current += 1;
+    loadRequestRef.current += 1;
+    canvasSessionRef.current += 1;
+    setIsLoadPending(false);
     saveToHistory();
     setNodes([]);
     setEdges([]);
@@ -485,7 +496,7 @@ function CanvasInner() {
 
       if ((e.metaKey || e.ctrlKey) && e.key === "s") {
         e.preventDefault();
-        if (!pendingDiscardRef.current) {
+        if (!pendingDiscardRef.current && !saveInFlightRef.current) {
           handleSave();
         }
       }
@@ -619,7 +630,7 @@ function CanvasInner() {
             canRedo={historyIndex < history.length - 1}
             zoom={viewport.zoom}
             nodeCount={nodes.length}
-            isSaving={isSaving}
+            isSaving={saveInFlight}
             isRunning={isExecuting}
             hasUnsavedChanges={hasUnsavedChanges}
           />

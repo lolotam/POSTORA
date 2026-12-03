@@ -382,7 +382,8 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
     fireEvent.click(screen.getByRole("button", { name: "New Workflow" }));
     expect(screen.getByText("0 nodes")).toBeInTheDocument();
-    expect(screen.getByText("Saved")).toBeInTheDocument();
+    expect(screen.queryByText("Unsaved")).not.toBeInTheDocument();
+    expect(screen.getByText("Saving")).toBeInTheDocument();
 
     // Stale save resolves: must NOT overwrite the new empty baseline with the old edited graph
     await act(async () => {
@@ -633,5 +634,125 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
 
     renameWorkflow("After Stripped Load");
     expect(screen.getByText("Unsaved")).toBeInTheDocument();
+  });
+
+  it("still updates A's baseline when an overlapping load B fails while A's save is in flight (r4782870052)", async () => {
+    let resolveSaveA!: (id: string | null) => void;
+    let resolveLoadB!: (wf: typeof workflowMock.loadedWorkflow | null) => void;
+    workflowMock.currentWorkflowId = "wf-1";
+
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+
+    workflowMock.saveWorkflow.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveSaveA = resolve;
+        }),
+    );
+    workflowMock.loadWorkflow.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLoadB = resolve;
+        }),
+    );
+
+    renameWorkflow("Saved A Edit");
+    expect(screen.getByText("Unsaved")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    // Start Load B while Save A is still in flight, then fail Load B
+    fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Load Second Workflow" }));
+    await act(async () => {
+      resolveLoadB(null);
+      await Promise.resolve();
+    });
+
+    // Save A settles afterward -> A's baseline must update so A shows Saved
+    await act(async () => {
+      resolveSaveA("wf-1");
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+  });
+
+  it("resets isLoadPending on New Workflow so subsequent saves and autosaves still run (r4782870066)", async () => {
+    vi.useFakeTimers();
+    let resolveStaleLoad!: (wf: typeof workflowMock.loadedWorkflow | null) => void;
+    workflowMock.loadWorkflow.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStaleLoad = resolve;
+        }),
+    );
+    workflowMock.saveWorkflow.mockImplementation(async () => {
+      workflowMock.currentWorkflowId = "wf-new";
+      return "wf-new";
+    });
+
+    renderCanvasWithShell();
+    fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Load Second Workflow" }));
+
+    // New Workflow invalidates the pending load and must clear isLoadPending
+    fireEvent.click(screen.getByRole("button", { name: "New Workflow" }));
+
+    // Old load settles late -> ignored
+    await act(async () => {
+      resolveStaleLoad(workflowMock.loadedWorkflow);
+      await Promise.resolve();
+    });
+
+    // Save the new draft, then rename it -> 5s autosave must run (not stranded by isLoadPending)
+    fireEvent.click(screen.getByRole("button", { name: "Untitled Workflow" }));
+    const initialInput = screen.getByDisplayValue("Untitled Workflow");
+    fireEvent.change(initialInput, { target: { value: "New Draft" } });
+    fireEvent.blur(initialInput);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "New Draft" }));
+    const nextInput = screen.getByDisplayValue("New Draft");
+    fireEvent.change(nextInput, { target: { value: "New Draft Autosaved" } });
+    fireEvent.blur(nextInput);
+
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(2);
+    expect(workflowMock.saveWorkflow).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "wf-new", name: "New Draft Autosaved" }),
+    );
+  });
+
+  it("ignores Ctrl/Cmd+S while a save is already in flight (r4782870081)", async () => {
+    let resolveSave!: (id: string | null) => void;
+    workflowMock.saveWorkflow.mockImplementation(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+    renameWorkflow("In Flight Edit");
+
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "s", metaKey: true });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveSave("wf-1");
+      await Promise.resolve();
+    });
   });
 });

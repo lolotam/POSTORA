@@ -22,6 +22,30 @@ export function stripTransientEdgesState(edges: readonly Edge[]): Edge[] {
   return edges.map(normalizeEdgeForSnapshot);
 }
 
+function isPlainObjectEntry(entry: unknown): entry is Record<string, unknown> {
+  return entry !== null && typeof entry === "object" && !Array.isArray(entry);
+}
+
+/**
+ * Validates that loaded `nodes` and `edges` are arrays with no null/primitive entries,
+ * then strips transient ReactFlow UI flags. Returns `null` when invalid.
+ */
+export function validateAndNormalizeLoadedGraph(
+  rawNodes: unknown,
+  rawEdges: unknown,
+): { nodes: Node[]; edges: Edge[] } | null {
+  if (!Array.isArray(rawNodes) || !Array.isArray(rawEdges)) {
+    return null;
+  }
+  if (!rawNodes.every(isPlainObjectEntry) || !rawEdges.every(isPlainObjectEntry)) {
+    return null;
+  }
+  return {
+    nodes: stripTransientNodesState(rawNodes as unknown as Node[]),
+    edges: stripTransientEdgesState(rawEdges as unknown as Edge[]),
+  };
+}
+
 /**
  * Produces a deterministic snapshot of the persisted workflow graph and name
  * for baseline comparison, including when all nodes and edges are deleted.

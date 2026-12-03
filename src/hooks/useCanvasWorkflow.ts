@@ -8,7 +8,11 @@ import { useToast } from "@/hooks/use-toast";
 import { useQueryClient } from "@tanstack/react-query";
 import { useQuotas } from "@/hooks/useQuotas";
 import { isMediaQuotaMessage, mediaQuotaHumanMessage } from "@/components/media/uploadErrors";
-import { stripTransientEdgesState, stripTransientNodesState } from "@/lib/canvas/snapshot";
+import {
+  stripTransientEdgesState,
+  stripTransientNodesState,
+  validateAndNormalizeLoadedGraph,
+} from "@/lib/canvas/snapshot";
 import type { Json } from "@/integrations/supabase/types";
 
 export interface WorkflowData {
@@ -43,11 +47,14 @@ export function useCanvasWorkflow() {
   const [isLoading, setIsLoading] = useState(false);
   const [isExecuting, setIsExecuting] = useState(false);
   const [currentWorkflowId, setCurrentWorkflowId] = useState<string | null>(null);
-  // Tracks workflow switches/clears so an in-flight insert cannot rebind currentWorkflowId later.
-  const workflowEpochRef = useRef(0);
+  // Separate active canvas session identity from overlapping load request ordering so a
+  // failing load does not invalidate an in-flight insert of the currently displayed draft.
+  const sessionEpochRef = useRef(0);
+  const loadEpochRef = useRef(0);
 
   const selectWorkflowId = useCallback((id: string | null) => {
-    workflowEpochRef.current += 1;
+    loadEpochRef.current += 1;
+    sessionEpochRef.current += 1;
     setCurrentWorkflowId(id);
   }, []);
 
@@ -57,7 +64,7 @@ export function useCanvasWorkflow() {
       return null;
     }
 
-    const saveEpoch = workflowEpochRef.current;
+    const saveSession = sessionEpochRef.current;
     setIsSaving(true);
     try {
       const cleanNodes = stripTransientNodesState(workflow.nodes);
@@ -90,7 +97,7 @@ export function useCanvasWorkflow() {
           .single();
         if (error) throw new Error(error.message);
         result = data;
-        if (workflowEpochRef.current === saveEpoch) {
+        if (sessionEpochRef.current === saveSession) {
           setCurrentWorkflowId(result.id);
         }
       }
@@ -113,8 +120,7 @@ export function useCanvasWorkflow() {
       return null;
     }
 
-    workflowEpochRef.current += 1;
-    const loadEpoch = workflowEpochRef.current;
+    const loadEpoch = ++loadEpochRef.current;
     setIsLoading(true);
     try {
       const { data, error } = await supabase
@@ -125,17 +131,25 @@ export function useCanvasWorkflow() {
         .single();
 
       if (error) throw new Error(error.message);
-      if (workflowEpochRef.current !== loadEpoch) {
+      if (loadEpochRef.current !== loadEpoch) {
         return null;
       }
+
+      const normalized = validateAndNormalizeLoadedGraph(data.nodes, data.edges);
+      if (!normalized) {
+        throw new Error("Invalid workflow graph data");
+      }
+
+      // Bind workflow id and advance session epoch only after graph validation succeeds.
+      sessionEpochRef.current += 1;
       setCurrentWorkflowId(data.id);
 
       return {
         id: data.id,
         name: data.name,
         description: data.description || undefined,
-        nodes: stripTransientNodesState((data.nodes as unknown as Node[]) || []),
-        edges: stripTransientEdgesState((data.edges as unknown as Edge[]) || []),
+        nodes: normalized.nodes,
+        edges: normalized.edges,
         viewport: (data.viewport as WorkflowData["viewport"]) || { x: 0, y: 0, zoom: 1 },
       };
     } catch (error: unknown) {
