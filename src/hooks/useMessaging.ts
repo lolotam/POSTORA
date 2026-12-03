@@ -302,6 +302,7 @@ export function useSendMedia() {
 }
 
 export function useDeleteMessage() {
+  const { t } = useTranslation("inbox");
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (params: { socialAccountId: string; messageId: string }) => {
@@ -312,6 +313,10 @@ export function useDeleteMessage() {
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["messaging-messages"] });
+      toast.success(t("conversation.messageDeleted", "Message deleted") || "Message deleted");
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
     },
   });
 }

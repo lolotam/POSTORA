@@ -1,12 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Conversation } from "@/hooks/useMessaging";
+import type { Conversation, Message } from "@/hooks/useMessaging";
 import { ConversationDetail } from "../ConversationDetail";
 
 const toastSpies = vi.hoisted(() => ({
   success: vi.fn(),
   error: vi.fn(),
+}));
+
+const messagesState = vi.hoisted(() => ({
+  messages: [] as Message[],
 }));
 
 vi.mock("sonner", () => ({
@@ -26,8 +30,7 @@ vi.mock("@/hooks/useMessaging", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/hooks/useMessaging")>();
   return {
     ...actual,
-    useMessages: () => ({ data: [], isLoading: false }),
-    useDeleteMessage: () => ({ mutate: vi.fn(), isPending: false }),
+    useMessages: () => ({ data: messagesState.messages, isLoading: false }),
   };
 });
 
@@ -37,7 +40,13 @@ vi.mock("../QuickReplyPicker", () => ({
 }));
 vi.mock("../InteractiveMessageBuilder", () => ({ InteractiveMessageBuilder: () => null }));
 vi.mock("../AiConversationModeSelect", () => ({ AiConversationModeSelect: () => null }));
-vi.mock("../MessageBubble", () => ({ MessageBubble: () => null }));
+vi.mock("../MessageBubble", () => ({
+  MessageBubble: ({ message, onDelete }: { message: Message; onDelete?: (id: string) => void }) => (
+    <button type="button" onClick={() => onDelete?.(message.id)}>
+      Delete {message.id}
+    </button>
+  ),
+}));
 
 function makeConversation(id: string, name: string): Conversation {
   return {
@@ -55,6 +64,7 @@ function makeConversation(id: string, name: string): Conversation {
 
 describe("ConversationDetail unmount lifecycle", () => {
   beforeEach(() => {
+    messagesState.messages = [];
     toastSpies.success.mockReset();
     toastSpies.error.mockReset();
     vi.stubGlobal("fetch", vi.fn());
@@ -134,6 +144,57 @@ describe("ConversationDetail unmount lifecycle", () => {
     await waitFor(
       () => {
         expect(toastSpies.error).toHaveBeenCalledWith("Meta API rejected send");
+      },
+      { timeout: 3000 },
+    );
+  });
+
+  it("still shows error toast if a pending delete fails after switching chats unmounts the composer", async () => {
+    let resolveFetch!: (response: Response) => void;
+    const pendingFetch = new Promise<Response>((resolve) => {
+      resolveFetch = resolve;
+    });
+    vi.stubGlobal("fetch", vi.fn(() => pendingFetch));
+
+    messagesState.messages = [
+      {
+        id: "msg-1",
+        message: "Hello",
+        from: { name: "Page", id: "page-1" },
+        to: [],
+        created_time: "2026-12-01T00:00:00Z",
+        attachments: [],
+      },
+    ];
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const conv1 = makeConversation("conv-1", "Alice");
+    const conv2 = makeConversation("conv-2", "Bob");
+
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <ConversationDetail key="acc-1:conv-1" conversation={conv1} socialAccountId="acc-1" pageId="page-1" />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete msg-1" }));
+
+    // Switch to another chat before the delete settles, unmounting conv-1's ConversationDetail.
+    rerender(
+      <QueryClientProvider client={qc}>
+        <ConversationDetail key="acc-1:conv-2" conversation={conv2} socialAccountId="acc-1" pageId="page-1" />
+      </QueryClientProvider>,
+    );
+
+    resolveFetch(
+      new Response(JSON.stringify({ error: "Meta API rejected delete" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await waitFor(
+      () => {
+        expect(toastSpies.error).toHaveBeenCalledWith("Meta API rejected delete");
       },
       { timeout: 3000 },
     );

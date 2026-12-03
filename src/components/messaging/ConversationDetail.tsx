@@ -161,13 +161,9 @@ export function ConversationDetail({ conversation, socialAccountId, pageId, plat
   };
 
   const handleDelete = (messageId: string) => {
-    deleteMutation.mutate(
-      { socialAccountId, messageId },
-      {
-        onSuccess: () => toast.success(t("conversation.messageDeleted", "Message deleted")),
-        onError: (err) => toast.error(err.message),
-      }
-    );
+    // Toast feedback lives at the mutation level in useDeleteMessage so switching
+    // chats while a delete is in flight never drops an error or success toast.
+    deleteMutation.mutate({ socialAccountId, messageId });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
