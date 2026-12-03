@@ -32,15 +32,25 @@ These points narrow or clarify a decision. The owner answered C1 to C4 by card o
 - **C3 (owner card): the frontend freeze is over.** Phase 4 proceeds as planned.
 - **C4 (owner card): lifetimes accepted.** A preview token lives 5 minutes; an owner-approval request stays pending for 24 hours; after approval, the agent has 15 minutes to execute.
 
+### Notes from review round 2
+
+- **C1.** A TikTok request is refused, not downgraded, when the creator info cannot be fetched or does not confirm the requested value.
+- **C2.** n8n community nodes do not update by themselves. A workflow on an older node gets a refusal and performs nothing until the node is updated; the announcement names the cutover date ahead of time.
+- **Merge approvals.** Phases 1, 8 and 9 also merge only on Waleed's card: phase 1 changes the visibility of customer posts, and phases 8 and 9 change what a credential may reach.
+- **Still open.** Items the owner or a phase PR must settle are in the plan, appendix A: endpoint-restricted API keys, whether owner approval extends to partner-api, two more existing routes on the gate, and `hide_comment` on the inbox endpoint.
+
 ## Migrations and merge approvals this implies
 
 A PR merges only after Waleed's card approval when it contains a migration, money, or permissions/auth.
 
 | Phase | Migration | Waleed's approval before merge |
 |---|---|---|
+| 1. Fixes | No | Yes (visibility of customer posts, C1; permissions/auth) |
 | 4. Scopes, consent, endpoint binding | Yes: bound resource and consent version on the OAuth tables; one-time strip of unknown scopes | Yes (permissions/auth, migration) |
 | 5. YouTube read | Possible | Yes (permissions/auth) |
 | 6. Action gate | Yes: the action-claims table (Q2 B and C, Q10 B, send idempotency) | Yes (permissions/auth, migration) |
-| 7. Configuration writes | Yes: the agent change-log table (Q7 A) | Yes (migration) |
+| 7. Configuration writes | Yes: the agent change-log table (Q7 A) | Yes (migration, permissions/auth) |
+| 8. Content and engagement writes | No | Yes (permissions/auth) |
+| 9. Destructive tools | No | Yes (permissions/auth) |
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)

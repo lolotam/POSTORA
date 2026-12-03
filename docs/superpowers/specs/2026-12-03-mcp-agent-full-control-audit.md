@@ -419,6 +419,10 @@ These are source-proven mismatches between what a tool advertises, what n8n-api 
 | D8 | `PlatformMetadata` is defined three times. | `ARCHITECTURE.md` section 22, "Known live violation" | The root cause of D1, D3 and D4. A fix must follow `ARCHITECTURE.md` section 42. |
 | D9 | The web documentation page lists tools by hand. | `src/pages/docs/McpServer.tsx` ("Available tools" section, `:215`) | A second place that can drift from the server. |
 | D10 | `register_webhook` sends `url`; the route reads `webhook_url` and answers 400 without it. The tool forwards its arguments unchanged. | `mcp/index.ts:414-421`; `n8n-api/index.ts:1796-1800` | Registering a webhook through MCP fails (inferred from source; not live-verified). |
+| D11 | The webhook registration answer includes the signing secret, and the tool forwards the route's answer as it is. Hidden today only because D10 makes registration fail. | `n8n-api/index.ts:1853`, `:1878`; `mcp/index.ts:421-422` | Once D10 is fixed, the secret would enter the agent's context. |
+| D12 | `list_posts` and `get_post` return `platform_posts.error_message` on `/mcp`. The column can hold text written by a platform. | `n8n-api/index.ts:1743`, `:2057` | Provider text reaches a connection that can publish and delete, despite the endpoint split (inferred; the writers of the column were not traced). |
+| D13 | Webhook registration checks event names and not who may receive inbox content: a `webhooks:manage` grant can subscribe to message and comment events. | `n8n-api/index.ts:77-83`, `:1796-1818` | An OAuth connector without an inbox scope could export inbox data once registration works (inferred). |
+| D14 | The OAuth code exchange and refresh rotation check and then update in separate statements. | `mcp-oauth/index.ts:381-387`, `:419-422`, `:436-455` | Two concurrent exchanges can both receive tokens (inferred from source). |
 
 ## 9. What the SDK supports for a skill
 
