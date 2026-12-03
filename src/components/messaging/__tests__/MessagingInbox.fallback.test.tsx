@@ -222,4 +222,78 @@ describe("MessagingInbox account fallback and transient refetch behavior", () =>
     expect(screen.getByTestId("location-probe").textContent).not.toContain("account=");
     expect(screen.getByTestId("location-probe").textContent).not.toContain("chat=");
   });
+
+  it("clears the stored conversation on controlled account switches so switching back does not reopen it", () => {
+    state.accounts = [
+      { id: "fb-1", platform: "facebook", platform_user_id: "p1", platform_username: "Page 1", avatar_url: null },
+      { id: "fb-2", platform: "facebook", platform_user_id: "p2", platform_username: "Page 2", avatar_url: null },
+    ];
+    state.conversationsByAccount = {
+      "fb-1": [makeConversation("conv-1", "Alice")],
+      "fb-2": [makeConversation("conv-2", "Bob")],
+    };
+
+    const { rerender } = render(
+      <MemoryRouter initialEntries={["/messaging/facebook"]}>
+        <MessagingInbox platform="facebook" selectedAccountId="fb-1" onAccountChange={vi.fn()} />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Alice" }));
+    expect(screen.getByTestId("conversation-detail")).toHaveTextContent("fb-1:conv-1");
+
+    // Host switches controlled account A -> B while both accounts remain connected.
+    rerender(
+      <MemoryRouter initialEntries={["/messaging/facebook"]}>
+        <MessagingInbox platform="facebook" selectedAccountId="fb-2" onAccountChange={vi.fn()} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("conversation-detail")).toHaveTextContent("fb-2:none");
+
+    // Switching back to A must NOT resurrect the stale conversation from before the switch.
+    rerender(
+      <MemoryRouter initialEntries={["/messaging/facebook"]}>
+        <MessagingInbox platform="facebook" selectedAccountId="fb-1" onAccountChange={vi.fn()} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("conversation-detail")).toHaveTextContent("fb-1:none");
+  });
+
+  it("preserves an incoming WhatsApp ?chat= deep link across initial account selection until conversations load", async () => {
+    state.accounts = [
+      { id: WA_ACC_1, platform: "whatsapp", platform_user_id: "9651", platform_username: "WA One", avatar_url: null },
+    ];
+    state.conversationsByAccount = {
+      [WA_ACC_1]: [],
+    };
+
+    const { rerender } = render(
+      <MemoryRouter initialEntries={[`/messaging?platform=whatsapp&chat=${WA_CHAT_1}`]}>
+        <LocationProbe />
+        <Routes>
+          <Route path="/messaging" element={<MessagingInbox />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await userEvent.click(screen.getByRole("tab", { name: /whatsapp/i }));
+    // Initial account selection has run, but conversations are still empty: ?chat= must survive.
+    expect(screen.getByTestId("location-probe").textContent).toContain(`chat=${WA_CHAT_1}`);
+    expect(screen.getByTestId("conversation-detail")).toHaveTextContent(`${WA_ACC_1}:none`);
+
+    // Conversations finish loading: deep-linked chat opens automatically.
+    state.conversationsByAccount = {
+      [WA_ACC_1]: [makeConversation("wa_1", "Client 1", WA_CHAT_1)],
+    };
+    rerender(
+      <MemoryRouter initialEntries={[`/messaging?platform=whatsapp&chat=${WA_CHAT_1}`]}>
+        <LocationProbe />
+        <Routes>
+          <Route path="/messaging" element={<MessagingInbox />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId("conversation-detail")).toHaveTextContent(`${WA_ACC_1}:wa_1`);
+  });
 });

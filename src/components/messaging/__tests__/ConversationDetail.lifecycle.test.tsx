@@ -16,7 +16,7 @@ vi.mock("sonner", () => ({
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
     auth: {
-      getSession: vi.fn(async () => ({ data: { session: { access_token: "jwt-token" } } })),
+      getSession: vi.fn(async () => ({ data: { session: { access_token: "fake-value" } } })),
       refreshSession: vi.fn(async () => ({ data: { session: null } })),
     },
   },
@@ -96,9 +96,9 @@ describe("ConversationDetail unmount lifecycle", () => {
   });
 
   it("still shows error toast if a pending send fails after switching chats unmounts the composer", async () => {
-    let rejectFetch!: (reason: Error) => void;
-    const pendingFetch = new Promise<Response>((_resolve, reject) => {
-      rejectFetch = reject;
+    let resolveFetch!: (response: Response) => void;
+    const pendingFetch = new Promise<Response>((resolve) => {
+      resolveFetch = resolve;
     });
     vi.stubGlobal("fetch", vi.fn(() => pendingFetch));
 
@@ -124,9 +124,18 @@ describe("ConversationDetail unmount lifecycle", () => {
       </QueryClientProvider>,
     );
 
-    rejectFetch(new Error("Meta API rejected send"));
-    await waitFor(() => {
-      expect(toastSpies.error).toHaveBeenCalledWith("Meta API rejected send");
-    });
+    // Resolve with a non-retryable 400 error so callMessagingApi surfaces it immediately without retry backoff.
+    resolveFetch(
+      new Response(JSON.stringify({ error: "Meta API rejected send" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await waitFor(
+      () => {
+        expect(toastSpies.error).toHaveBeenCalledWith("Meta API rejected send");
+      },
+      { timeout: 3000 },
+    );
   });
 });

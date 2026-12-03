@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import i18next from "i18next";
+import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "./useAuth";
@@ -210,6 +210,7 @@ export function useSendMessage(options?: {
   notifySuccess?: () => void;
   notifyError?: (error: Error) => void;
 }) {
+  const { t } = useTranslation("inbox");
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (params: {
@@ -243,7 +244,9 @@ export function useSendMessage(options?: {
       if (options?.notifySuccess) {
         options.notifySuccess();
       } else {
-        toast.success(i18next.t("conversation.messageSent", { ns: "inbox", defaultValue: "Message sent" }));
+        toast.success(
+          t("conversation.messageSent", "Message sent") || "Message sent",
+        );
       }
     },
     onError: (err) => {

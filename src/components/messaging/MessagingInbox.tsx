@@ -107,17 +107,20 @@ export function MessagingInbox({
   useEffect(() => {
     if (accountsLoading) return;
     const fallbackId = platformAccounts[0]?.id ?? null;
+    const hadEstablishedAccount = rawSelectedAccountId !== null;
     const stillValid = Boolean(
       rawSelectedAccountId && platformAccounts.some((account) => account.id === rawSelectedAccountId),
     );
-    const conversationAccountValid = Boolean(
-      selectedConversationState &&
-        platformAccounts.some((account) => account.id === selectedConversationState.accountId),
-    );
     if (!stillValid && rawSelectedAccountId !== fallbackId) {
       setAccountId(fallbackId);
-      selectConversation(null);
-    } else if (selectedConversationState && !conversationAccountValid) {
+      // Only clear chat & deep-link params when an established account disappeared,
+      // not on first-time account selection (which would erase ?chat= before conversations load).
+      if (hadEstablishedAccount) {
+        selectConversation(null);
+      }
+      return;
+    }
+    if (selectedConversationState && selectedConversationState.accountId !== selectedAccountId) {
       selectConversation(null);
     }
   }, [
@@ -125,6 +128,7 @@ export function MessagingInbox({
     platformAccounts,
     rawSelectedAccountId,
     selectConversation,
+    selectedAccountId,
     selectedConversationState,
     setAccountId,
   ]);
