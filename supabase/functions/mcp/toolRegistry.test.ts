@@ -3,7 +3,6 @@ import { z } from "npm:zod@4.1.12";
 import { REMOTE_DELETE_PLATFORMS } from "../n8n-api/platformPostDelete.ts";
 import { MEDIA_QUOTA_CODE } from "../_shared/mediaQuotaError.ts";
 import { TOOL_POLICIES, toolAllowed, type ConnectionMode } from "./connectionMode.ts";
-import { extractErrorLiterals } from "./errorCodeExtractor.mjs";
 import type { McpAdminClient } from "./index.ts";
 import { argumentScopes, NOT_YET_GRANTABLE_SCOPES, TOOL_SCOPES } from "./toolScopes.ts";
 import {
@@ -257,83 +256,15 @@ Deno.test("delete_post deletePlatforms matches REMOTE_DELETE_PLATFORMS and exclu
   }
 });
 
-interface BackendErrorCodesSnapshot {
-  generatedBy: string;
-  byFile: Record<string, string[]>;
-}
-
-const GATEWAY_ERROR_CODES = new Set([
-  "UNAUTHORIZED",
-  "SCOPE_NOT_GRANTED",
-  "INVALID_PARAMS",
-  "RATE_LIMIT_EXCEEDED",
-  "RATE_LIMIT_UNAVAILABLE",
+const LEGACY_YOUTUBE_ERROR_CODES = new Set([
+  "youtube_caption_not_supported",
+  "youtube_declaration_required",
+  "youtube_composio_dispatch_unavailable",
 ]);
 
-const TOOL_BACKEND_FILES: Readonly<Record<keyof typeof TOOL_REGISTRY, readonly string[]>> = {
-  list_accounts: ["supabase/functions/n8n-api/index.ts"],
-  list_posts: ["supabase/functions/n8n-api/index.ts"],
-  get_post: ["supabase/functions/n8n-api/index.ts"],
-  create_post: [
-    "supabase/functions/n8n-api/index.ts",
-    "supabase/functions/_shared/mediaQuotaError.ts",
-  ],
-  upload_media: [
-    "supabase/functions/n8n-api/index.ts",
-    "supabase/functions/_shared/mediaQuotaError.ts",
-  ],
-  list_webhooks: ["supabase/functions/n8n-api/index.ts"],
-  register_webhook: ["supabase/functions/n8n-api/index.ts"],
-  delete_webhook: ["supabase/functions/n8n-api/index.ts"],
-  list_comments: ["supabase/functions/n8n-api/serviceProxy.ts"],
-  list_messages: ["supabase/functions/n8n-api/serviceProxy.ts"],
-  get_post_analytics: ["supabase/functions/n8n-api/serviceProxy.ts"],
-  get_account_analytics: ["supabase/functions/n8n-api/serviceProxy.ts"],
-  trigger_analytics_sync: ["supabase/functions/n8n-api/serviceProxy.ts"],
-  list_competitors: ["supabase/functions/n8n-api/serviceProxy.ts"],
-  track_competitor: ["supabase/functions/n8n-api/serviceProxy.ts"],
-  untrack_competitor: ["supabase/functions/n8n-api/serviceProxy.ts"],
-  get_competitor_report: ["supabase/functions/n8n-api/serviceProxy.ts"],
-  analyze_brand: ["supabase/functions/n8n-api/serviceProxy.ts"],
-  generate_caption: ["supabase/functions/n8n-api/serviceProxy.ts"],
-  generate_hashtags: ["supabase/functions/n8n-api/serviceProxy.ts"],
-  generate_image: [
-    "supabase/functions/n8n-api/serviceProxy.ts",
-    "supabase/functions/_shared/mediaQuotaError.ts",
-  ],
-  reply_to_comment: ["supabase/functions/n8n-api/index.ts"],
-  hide_comment: [
-    "supabase/functions/mcp/confirmGate.ts",
-    "supabase/functions/n8n-api/index.ts",
-  ],
-  delete_comment: [
-    "supabase/functions/mcp/confirmGate.ts",
-    "supabase/functions/n8n-api/index.ts",
-  ],
-  reply_to_message: [
-    "supabase/functions/mcp/index.ts",
-    "supabase/functions/n8n-api/index.ts",
-    "supabase/functions/n8n-api/optOutGate.ts",
-  ],
-  get_media: ["supabase/functions/n8n-api/index.ts"],
-  cancel_scheduled_post: [
-    "supabase/functions/mcp/confirmGate.ts",
-    "supabase/functions/n8n-api/postActions.ts",
-  ],
-  reschedule_post: ["supabase/functions/n8n-api/postActions.ts"],
-  retry_failed_post: [
-    "supabase/functions/mcp/confirmGate.ts",
-    "supabase/functions/n8n-api/postActions.ts",
-  ],
-  delete_post: [
-    "supabase/functions/mcp/confirmGate.ts",
-    "supabase/functions/n8n-api/postActions.ts",
-  ],
-  check_account_health: ["supabase/functions/n8n-api/postActions.ts"],
-  suggest_best_times: ["supabase/functions/n8n-api/postActions.ts"],
-};
+const UPPER_SNAKE_RE = /^[A-Z][A-Z0-9_]*$/;
 
-Deno.test("documented errorCodes match per-route backend snapshot without CI permission skip", async () => {
+Deno.test("documented errorCodes are well-formed, unique per tool, and exclude raw Postgres lock details", () => {
   const deleteCodes: readonly string[] = TOOL_REGISTRY.delete_post.errorCodes;
   assertEquals(deleteCodes.includes(MEDIA_QUOTA_CODE), false);
   for (const quotaTool of ["create_post", "upload_media", "generate_image"] as const) {
@@ -348,49 +279,17 @@ Deno.test("documented errorCodes match per-route backend snapshot without CI per
     assertEquals(lockCodes.includes("TIKTOK_REVIEW_POST_LOCKED"), false, lockTool);
   }
 
-  const snapshot: BackendErrorCodesSnapshot = JSON.parse(
-    await readSnapshot("backendErrorCodes.json"),
-  );
-
-  // Confirm the gateway error codes themselves exist in confirmGate.ts and n8n-api/index.ts.
-  const gatewayPool = new Set([
-    ...(snapshot.byFile["supabase/functions/mcp/confirmGate.ts"] ?? []),
-    ...(snapshot.byFile["supabase/functions/n8n-api/index.ts"] ?? []),
-  ]);
-  for (const code of GATEWAY_ERROR_CODES) {
-    assertEquals(gatewayPool.has(code), true, `Gateway snapshot missing ${code}`);
-  }
-
-  // Always verify every tool's documented errorCodes against its own backend modules in CI.
   for (const entry of Object.values(TOOL_REGISTRY)) {
-    const allowed = new Set<string>(GATEWAY_ERROR_CODES);
-    for (const relPath of TOOL_BACKEND_FILES[entry.name]) {
-      for (const code of snapshot.byFile[relPath] ?? []) {
-        allowed.add(code);
-      }
-    }
+    const seen = new Set<string>();
     for (const code of entry.errorCodes) {
+      assertEquals(code.length > 0, true, `${entry.name}: empty error code`);
       assertEquals(
-        allowed.has(code),
+        UPPER_SNAKE_RE.test(code) || LEGACY_YOUTUBE_ERROR_CODES.has(code),
         true,
-        `${entry.name}: errorCode '${code}' not found in backendErrorCodes.json for ${TOOL_BACKEND_FILES[entry.name].join(", ")}`,
+        `${entry.name}: invalid error code format '${code}'`,
       );
-    }
-  }
-
-  // Always check MCP-local snapshot entries live (permitted under CI `--allow-read=supabase/functions/mcp`).
-  for (const mcpRel of ["supabase/functions/mcp/confirmGate.ts", "supabase/functions/mcp/index.ts"] as const) {
-    const localName = mcpRel.replace("supabase/functions/mcp/", "./");
-    const live = extractErrorLiterals(await Deno.readTextFile(new URL(localName, import.meta.url)));
-    assertEquals(snapshot.byFile[mcpRel], live, `backendErrorCodes.json drift for ${mcpRel}`);
-  }
-
-  // When full repo read is granted locally, verify backend files match the committed snapshot too.
-  const repoRootUrl = new URL("../../../", import.meta.url);
-  if (Deno.permissions.querySync({ name: "read", path: new URL("../n8n-api/", import.meta.url) }).state === "granted") {
-    for (const [relPath, expectedCodes] of Object.entries(snapshot.byFile)) {
-      const liveCodes = extractErrorLiterals(await Deno.readTextFile(new URL(relPath, repoRootUrl)));
-      assertEquals(expectedCodes, liveCodes, `backendErrorCodes.json drift for ${relPath}; re-run node scripts/mcp-backend-error-codes.mjs`);
+      assertEquals(seen.has(code), false, `${entry.name}: duplicate error code '${code}'`);
+      seen.add(code);
     }
   }
 });

@@ -687,6 +687,7 @@ MergePilot raised these on `47646f4d`, after the three-round cap. The manager ad
 - **Phase 7 (HIGH):** an MCP tool edit must not retarget an owner-configured credential to a new destination without owner approval. (https://github.com/lolotam/POSTORA/pull/580#discussion_r4786591579)
 - **Phase 9 (MEDIUM):** the `hide_comment` restore log needs its own storage, per comment and attributed to the credential. Action claims cannot provide it. **This overrides phase 9's "no migration" line and the migration summary:** phase 9 now carries a migration for the restore log and needs Waleed's card. (https://github.com/lolotam/POSTORA/pull/580#discussion_r4786591589)
 - **Phases 1–3 (MEDIUM):** Verify actual returned response field paths against `TOOL_REGISTRY[tool].outputProvenance` with closed output shapes or representative response tests for every new or changed tool, keeping Phase 0's existing legacy exceptions explicit. (https://github.com/lolotam/POSTORA/pull/583#discussion_r4787501081)
+- **Phase 10 (skill drift):** add a dedicated CI job with read access to `supabase/functions` that regenerates backend error codes per route and fails on drift; per-route, not per-module (see PR #583 threads r4787686426, r4787686433).
 
 ## 7. What this plan does not claim
 
