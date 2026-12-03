@@ -678,14 +678,14 @@ Each item came from review and could not be settled in a plan. It is a requireme
 
 MergePilot raised these on `47646f4d`, after the three-round cap. The manager added them here; none was verified against code in the plan. The phase PR must verify each one and either satisfy it or rebut it with evidence.
 
-- **Phase 4 (HIGH):** the single-use consent update must also check that the signed-in user owns the authorization being decided. (https://github.com/lolotam/POSTORA/pull/580#discussion_r4786591508)
+- **Phase 4 (HIGH):** the pending authorization has no owner before sign-in (`user_id` is set only on approval), so an ownership check cannot be literal. Bind the pending authorization to the browser session that opened the consent screen (a nonce in an HttpOnly cookie, checked by the single-use decision update) so that only that signed-in session can approve or deny it. (https://github.com/lolotam/POSTORA/pull/580#discussion_r4786591508)
 - **Phase 4 (HIGH):** dashboard revocation must revoke the whole token family, not one row. The row-level grant path must be closed or made family-wide. (https://github.com/lolotam/POSTORA/pull/580#discussion_r4786591522)
 - **Phase 4 (HIGH):** forwarding the owner key from MCP to n8n-api must carry the credential's restrictions and identity (key id, endpoint binding, scopes), not only the resolved user. (https://github.com/lolotam/POSTORA/pull/580#discussion_r4786591535)
 - **Phase 4 (HIGH):** an endpoint-restricted key must be refused on direct n8n-api calls outside its endpoint, or be MCP-only. (https://github.com/lolotam/POSTORA/pull/580#discussion_r4786591558)
 - **Phase 4 (HIGH):** webhook delivery status writes must not undo a disablement. Use a conditional or field-level update instead of writing back the settings captured before the request. The same applies to delivery bookkeeping in `app_settings.value`. (https://github.com/lolotam/POSTORA/pull/580#discussion_r4786591547, https://github.com/lolotam/POSTORA/pull/580#discussion_r4786591602)
 - **Phase 7 (HIGH):** tool rebinding must count the accounts that lose access as well as those that gain it, for the approval rule. (https://github.com/lolotam/POSTORA/pull/580#discussion_r4786591569)
 - **Phase 7 (HIGH):** an MCP tool edit must not retarget an owner-configured credential to a new destination without owner approval. (https://github.com/lolotam/POSTORA/pull/580#discussion_r4786591579)
-- **Phase 9 (MEDIUM):** the `hide_comment` restore log needs its own storage, per comment and attributed to the credential. Action claims cannot provide it, so flag the migration. (https://github.com/lolotam/POSTORA/pull/580#discussion_r4786591589)
+- **Phase 9 (MEDIUM):** the `hide_comment` restore log needs its own storage, per comment and attributed to the credential. Action claims cannot provide it. **This overrides phase 9's "no migration" line and the migration summary:** phase 9 now carries a migration for the restore log and needs Waleed's card. (https://github.com/lolotam/POSTORA/pull/580#discussion_r4786591589)
 
 ## 7. What this plan does not claim
 
