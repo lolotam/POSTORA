@@ -1197,6 +1197,7 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       const aliasForm = new FormData();
       aliasForm.set("platforms", JSON.stringify(["tiktok", "facebook"]));
       aliasForm.set("account_ids", JSON.stringify([ACCOUNTS.tiktok.id, ACCOUNTS.facebook.id]));
+      aliasForm.set("media_file_ids", JSON.stringify([MEDIA_ID]));
       aliasForm.set("caption", "Alias form");
       aliasForm.set("tiktok_privacy", "PUBLIC_TO_EVERYONE");
       aliasForm.set("tiktok_disable_comment", "true");
@@ -1269,9 +1270,28 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
         "INVALID_REDDIT_OPTION",
       );
 
-      // Facebook FEED array + Threads followers alignment
+      // Facebook FEED+REELS without media refuses with FACEBOOK_REELS_MEDIA_REQUIRED and records refusal;
+      // with media attached it succeeds and stores ["feed", "reel"] (PRRT_kwDOTBx00c6_YAbx)
+      const refusalsBeforeFbReel = recordedRefusals.length;
+      const fbFeedReelsNoMediaRes = await callCreatePost({
+        platforms: ["facebook"],
+        account_ids: [ACCOUNTS.facebook.id],
+        caption: "FB FEED+REELS no media",
+        facebook_media_type: ["FEED", "REELS"],
+        scheduled_at: "2099-01-01T12:00:00Z",
+      });
+      assertEquals(fbFeedReelsNoMediaRes.status, 400);
+      assertEquals((await fbFeedReelsNoMediaRes.json()).error_code, "FACEBOOK_REELS_MEDIA_REQUIRED");
+      assertEquals(recordedRefusals.length, refusalsBeforeFbReel + 1);
+      assertEquals(
+        (recordedRefusals.at(-1)!.metadata as Record<string, unknown>)?.code,
+        "FACEBOOK_REELS_MEDIA_REQUIRED",
+      );
+
       const fbFeedRes = await callCreatePost({
         platforms: ["facebook"],
+        account_ids: [ACCOUNTS.facebook.id],
+        media_file_ids: [MEDIA_ID],
         caption: "FB FEED+REELS",
         facebook_media_type: ["FEED", "REELS"],
         scheduled_at: "2099-01-01T12:00:00Z",

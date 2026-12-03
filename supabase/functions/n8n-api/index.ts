@@ -491,6 +491,34 @@ function parseFormBoolean(value: string, key = ''): boolean | string {
   return false;
 }
 
+function parseMediaUrlsInput(combinedMediaUrls: unknown): string[] {
+  if (Array.isArray(combinedMediaUrls)) {
+    return combinedMediaUrls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
+  }
+  if (typeof combinedMediaUrls === 'string' && combinedMediaUrls.trim()) {
+    const trimmed = combinedMediaUrls.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          console.log('Parsed JSON array string into', parsed.length, 'URLs');
+          return parsed.filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
+        }
+      } catch (_e) {
+        console.log('Failed to parse as JSON array, treating as single URL');
+        return [combinedMediaUrls];
+      }
+    }
+    if (trimmed.includes(',') && !trimmed.includes('?')) {
+      const split = trimmed.split(',').map((u) => u.trim()).filter((u) => u);
+      console.log('Split comma-separated into', split.length, 'URLs');
+      return split;
+    }
+    return [combinedMediaUrls];
+  }
+  return [];
+}
+
 // Helper function to parse array fields from various formats (JSON string, comma-separated, actual array)
 function parseArrayField(value: any, fieldName: string): string[] {
   if (!value) return [];
@@ -1189,6 +1217,14 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     }
   }
 
+  const mediaUrlsArray = parseMediaUrlsInput(media_urls || media_url);
+  const mediaBase64Array = (Array.isArray(media_base64) ? media_base64 : (media_base64 ? [media_base64] : []))
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+  const hasRequestedMedia =
+    finalMediaFileIds.length > 0 ||
+    mediaUrlsArray.length > 0 ||
+    mediaBase64Array.length > 0;
+
   // Facebook metadata (including Reels support + D4 flat keys)
   if (platforms.includes('facebook')) {
     let normalizedFbMediaType = facebook_media_type;
@@ -1219,6 +1255,21 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
           : normalizedFbMediaType === 'STORIES'
             ? 'story'
             : 'feed');
+
+    const fbPostTypes = Array.isArray(inferredPostType) ? inferredPostType : [inferredPostType];
+    if (
+      fbPostTypes.some((entry) => typeof entry === 'string' && entry.toLowerCase() === 'reel') &&
+      !hasRequestedMedia
+    ) {
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'FACEBOOK_REELS_MEDIA_REQUIRED',
+        'Facebook Reels require at least one attached media file, URL, or base64 item.',
+      );
+    }
 
     metadata.facebook = {
       pageId: facebook_page_id,
@@ -1533,34 +1584,6 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
 
   // Now that all request options, accounts, and platform preflight checks succeeded,
   // download media_urls and upload media_base64 (TKGz: never spend media quota on invalid requests).
-  const combinedMediaUrls = media_urls || media_url;
-
-  let mediaUrlsArray: string[] = [];
-  if (Array.isArray(combinedMediaUrls)) {
-    mediaUrlsArray = combinedMediaUrls;
-  } else if (typeof combinedMediaUrls === 'string' && combinedMediaUrls.trim()) {
-    const trimmed = combinedMediaUrls.trim();
-    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (Array.isArray(parsed)) {
-          mediaUrlsArray = parsed;
-          console.log('Parsed JSON array string into', parsed.length, 'URLs');
-        }
-      } catch (_e) {
-        console.log('Failed to parse as JSON array, treating as single URL');
-        mediaUrlsArray = [combinedMediaUrls];
-      }
-    } else {
-      if (trimmed.includes(',') && !trimmed.includes('?')) {
-        mediaUrlsArray = trimmed.split(',').map((u) => u.trim()).filter((u) => u);
-        console.log('Split comma-separated into', mediaUrlsArray.length, 'URLs');
-      } else {
-        mediaUrlsArray = [combinedMediaUrls];
-      }
-    }
-  }
-
   console.log('Media URLs to process:', mediaUrlsArray);
 
   if (mediaUrlsArray.length > 0) {
@@ -1594,9 +1617,6 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
 
     console.log('Final media_file_ids after URL processing:', finalMediaFileIds);
   }
-
-  const mediaBase64Array = Array.isArray(media_base64) ? media_base64 :
-    (media_base64 ? [media_base64] : []);
 
   if (mediaBase64Array.length > 0) {
     console.log('Processing', mediaBase64Array.length, 'base64 media items...');
