@@ -1,8 +1,60 @@
 import { assertEquals } from "jsr:@std/assert@1";
 import { z } from "npm:zod@4.1.12";
+import { REMOTE_DELETE_PLATFORMS } from "../n8n-api/platformPostDelete.ts";
+import { MEDIA_QUOTA_CODE } from "../_shared/mediaQuotaError.ts";
 import { TOOL_POLICIES, toolAllowed, type ConnectionMode } from "./connectionMode.ts";
-import { NOT_YET_GRANTABLE_SCOPES, TOOL_SCOPES } from "./toolScopes.ts";
-import { REGISTERED_TOOL_NAMES, TOOL_REGISTRY } from "./toolRegistry.ts";
+import { argumentScopes, NOT_YET_GRANTABLE_SCOPES, TOOL_SCOPES } from "./toolScopes.ts";
+import {
+  REGISTERED_TOOL_NAMES,
+  TOOL_REGISTRY,
+  type OutputFieldProvenance,
+} from "./toolRegistry.ts";
+
+const VALID_PROVENANCE = new Set<OutputFieldProvenance>([
+  "owner_authored",
+  "postora_generated",
+  "third_party",
+]);
+
+// Pre-Phase-0 legacy fields on non-untrusted_read tools that can carry
+// external platform values or raw provider text today (e.g. D12 in the audit).
+// Fixed in Phase 1+; keeping this list explicit prevents new non-untrusted_read
+// tools from declaring third_party fields undetected.
+const PHASE0_LEGACY_THIRD_PARTY_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  list_accounts: [
+    "accounts[].platform_username",
+    "accounts[].platform_user_id",
+    "accounts[].avatar_url",
+    "accounts[].linkedin_destinations",
+  ],
+  list_posts: [
+    "posts[].platform_posts[].platform_post_url",
+    "posts[].platform_posts[].error_message",
+  ],
+  get_post: [
+    "post.platform_results[].post_id",
+    "post.platform_results[].post_url",
+    "post.platform_results[].error_message",
+  ],
+  create_post: [
+    "platform_results[].post_id",
+    "platform_results[].post_url",
+    "platform_results[].error_message",
+  ],
+  upload_media: ["errors[].error"],
+  get_post_analytics: ["data", "posts", "videos", "profile"],
+  get_account_analytics: ["profile", "posts", "videos", "entries", "media", "metrics"],
+  list_competitors: ["content"],
+  generate_image: ["image_url"],
+  reply_to_comment: ["platform_comment_id"],
+  hide_comment: ["platform_comment_id"],
+  delete_comment: ["platform_comment_id"],
+  reply_to_message: ["platform_message_id", "message_id"],
+  get_media: ["media.metadata"],
+  retry_failed_post: ["results[].platform_post_url", "results[].error_message"],
+  delete_post: ["platforms[].platform_post_id", "platforms[].reason"],
+  check_account_health: ["account.platform_username", "account.last_refresh_error"],
+};
 
 const MODES: readonly ConnectionMode[] = ["full", "read", "inbox"];
 const MODE_PATHS: Record<ConnectionMode, string> = {
@@ -124,67 +176,187 @@ Deno.test("z.toJSONSchema of every tool input schema per mode matches committed 
   }
 });
 
+Deno.test("every tool declares valid outputProvenance and blocks unallowlisted third_party fields outside untrusted_read", () => {
+  for (const entry of Object.values(TOOL_REGISTRY)) {
+    const entries = Object.entries(entry.outputProvenance);
+    assertEquals(entries.length > 0, true, `${entry.name}: empty outputProvenance`);
+
+    const declaredThirdParty: string[] = [];
+    for (const [fieldPath, provenance] of entries) {
+      assertEquals(fieldPath.trim().length > 0, true, entry.name);
+      assertEquals(
+        VALID_PROVENANCE.has(provenance),
+        true,
+        `${entry.name}: invalid provenance ${provenance} for ${fieldPath}`,
+      );
+      if (provenance === "third_party") {
+        declaredThirdParty.push(fieldPath);
+      }
+    }
+
+    if (entry.kind === "untrusted_read") {
+      assertEquals(
+        declaredThirdParty.length > 0,
+        true,
+        `${entry.name}: untrusted_read tool must declare at least one third_party field`,
+      );
+    } else {
+      const legacyExpected = [...(PHASE0_LEGACY_THIRD_PARTY_FIELDS[entry.name] ?? [])].sort();
+      assertEquals(
+        declaredThirdParty.sort(),
+        legacyExpected,
+        `${entry.name} (${entry.kind}): third_party fields mismatch`,
+      );
+    }
+  }
+
+  for (const toolName of Object.keys(PHASE0_LEGACY_THIRD_PARTY_FIELDS)) {
+    assertEquals(
+      Object.hasOwn(TOOL_REGISTRY, toolName),
+      true,
+      `Unknown tool in PHASE0_LEGACY_THIRD_PARTY_FIELDS: ${toolName}`,
+    );
+  }
+});
+
+Deno.test("create_post conditionalScopes matches argumentScopes across all tools", () => {
+  assertEquals(TOOL_REGISTRY.create_post.conditionalScopes, [
+    { scope: "webhooks:manage", when: "webhook_url" },
+  ]);
+
+  for (const name of REGISTERED_TOOL_NAMES) {
+    if (name === "create_post") {
+      assertEquals(argumentScopes(name, { webhook_url: "https://example.com/hook" }), ["webhooks:manage"]);
+      assertEquals(argumentScopes(name, { webhook_url: "   " }), ["webhooks:manage"]);
+      assertEquals(argumentScopes(name, { webhook_url: ["https://example.com"] }), ["webhooks:manage"]);
+      assertEquals(argumentScopes(name, { webhook_url: { url: "x" } }), ["webhooks:manage"]);
+      assertEquals(argumentScopes(name, { webhook_url: "" }), []);
+      assertEquals(argumentScopes(name, { webhook_url: null }), []);
+      assertEquals(argumentScopes(name, { webhook_url: false }), []);
+      assertEquals(argumentScopes(name, { webhook_url: 0 }), []);
+      assertEquals(argumentScopes(name, {}), []);
+      assertEquals(argumentScopes(name, null), []);
+    } else {
+      assertEquals(argumentScopes(name, { webhook_url: "https://example.com/hook" }), [], name);
+    }
+  }
+});
+
+Deno.test("delete_post deletePlatforms matches REMOTE_DELETE_PLATFORMS and excludes Instagram/TikTok", () => {
+  const registeredDelete: readonly string[] = TOOL_REGISTRY.delete_post.deletePlatforms ?? [];
+  assertEquals(registeredDelete.length > 0, true);
+  assertEquals([...registeredDelete].sort(), [...REMOTE_DELETE_PLATFORMS].sort());
+  assertEquals(registeredDelete.includes("instagram"), false);
+  assertEquals(registeredDelete.includes("tiktok"), false);
+
+  const publishable = new Set<string>(TOOL_REGISTRY.delete_post.platforms);
+  for (const platform of registeredDelete) {
+    assertEquals(publishable.has(platform), true, platform);
+  }
+});
+
+Deno.test("documented errorCodes match backend literals and avoid raw Postgres lock details", async () => {
+  const deleteCodes: readonly string[] = TOOL_REGISTRY.delete_post.errorCodes;
+  assertEquals(deleteCodes.includes(MEDIA_QUOTA_CODE), false);
+  for (const quotaTool of ["create_post", "upload_media", "generate_image"] as const) {
+    const quotaCodes: readonly string[] = TOOL_REGISTRY[quotaTool].errorCodes;
+    assertEquals(quotaCodes.includes(MEDIA_QUOTA_CODE), true, quotaTool);
+    assertEquals(quotaCodes.includes("DAILY_MEDIA_QUOTA_EXCEEDED"), false, quotaTool);
+  }
+
+  for (const lockTool of ["delete_post", "cancel_scheduled_post", "reschedule_post"] as const) {
+    const lockCodes: readonly string[] = TOOL_REGISTRY[lockTool].errorCodes;
+    assertEquals(lockCodes.includes("POST_LOCKED"), true, lockTool);
+    assertEquals(lockCodes.includes("TIKTOK_REVIEW_POST_LOCKED"), false, lockTool);
+  }
+
+  const mcpSources = await Promise.all([
+    Deno.readTextFile(new URL("./confirmGate.ts", import.meta.url)),
+    Deno.readTextFile(new URL("./index.ts", import.meta.url)),
+  ]);
+  const n8nApiDir = new URL("../n8n-api/", import.meta.url);
+  const canReadBackend =
+    Deno.permissions.querySync({ name: "read", path: n8nApiDir }).state === "granted";
+
+  if (!canReadBackend) {
+    // Under CI `--allow-read=supabase/functions/mcp`, at minimum verify MCP
+    // confirm/auth gate literals and known quota constant exist in readable sources.
+    const mcpBlob = mcpSources.join("\n");
+    for (const code of ["SCOPE_NOT_GRANTED", "INVALID_PARAMS", "CONFIRMATION_REQUIRED", "INVALID_MESSAGE"]) {
+      assertEquals(mcpBlob.includes(`"${code}"`), true, code);
+    }
+    return;
+  }
+
+  const backendSources = await Promise.all([
+    Deno.readTextFile(new URL("../n8n-api/index.ts", import.meta.url)),
+    Deno.readTextFile(new URL("../n8n-api/postActions.ts", import.meta.url)),
+    Deno.readTextFile(new URL("../n8n-api/serviceProxy.ts", import.meta.url)),
+    Deno.readTextFile(new URL("../n8n-api/optOutGate.ts", import.meta.url)),
+    Deno.readTextFile(new URL("../_shared/mediaQuotaError.ts", import.meta.url)),
+  ]);
+  const corpus = [...mcpSources, ...backendSources].join("\n");
+
+  for (const entry of Object.values(TOOL_REGISTRY)) {
+    for (const code of entry.errorCodes) {
+      const quoted = corpus.includes(`"${code}"`) || corpus.includes(`'${code}'`);
+      assertEquals(quoted, true, `${entry.name}: errorCode '${code}' not found as literal in backend or MCP gates`);
+    }
+  }
+});
+
 Deno.test("tools/list output through StreamableHttpTransport is byte-identical to pre-refactor fixtures for all three endpoints", async () => {
-  type FetchHandler = (req: Request) => Response | Promise<Response>;
   const originalServe = Deno.serve;
-  const originalFetch = globalThis.fetch;
-  const originalEnvGet = Deno.env.get;
-
-  (Deno.env as { get: (key: string) => string | undefined }).get = (key: string) => {
-    if (key === "SUPABASE_URL") return "http://127.0.0.1:54321";
-    if (key === "SUPABASE_SERVICE_ROLE_KEY") return "test-service-role";
-    return undefined;
-  };
-
-  const handlers: FetchHandler[] = [];
-  Deno.serve = ((handler: FetchHandler) => {
-    handlers.push(handler);
+  Deno.serve = ((_handler: (req: Request) => Response | Promise<Response>) => {
     return {} as Deno.HttpServer;
   }) as typeof Deno.serve;
 
-  globalThis.fetch = (async () =>
-    new Response(
-      JSON.stringify({ id: "00000000-0000-0000-0000-000000000001" }),
-      { status: 200, headers: { "content-type": "application/json" } },
-    )) as typeof fetch;
-
+  let createMcpApp: typeof import("./index.ts").createMcpApp;
   try {
-    try {
-      await import("./index.ts");
-    } finally {
-      Deno.serve = originalServe;
-      (Deno.env as { get: typeof originalEnvGet }).get = originalEnvGet;
-    }
-
-    const capturedHandler = handlers[0];
-    if (!capturedHandler) {
-      throw new Error("Expected index.ts to register a Deno.serve handler");
-    }
-
-    for (const mode of MODES) {
-      const path = MODE_PATHS[mode];
-      const req = new Request(`http://localhost${path}`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "accept": "application/json",
-          "x-api-key": "postora-test-key",
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/list",
-          params: {},
-        }),
-      });
-
-      const res = await capturedHandler(req);
-      assertEquals(res.status, 200, `${path} returned ${res.status}`);
-      const actualBody = await res.text();
-      const expectedBody = await readSnapshot(`tools-list.${mode}.json`);
-      assertEquals(actualBody, expectedBody, `tools/list byte mismatch for ${path}`);
-    }
+    ({ createMcpApp } = await import("./index.ts"));
   } finally {
-    globalThis.fetch = originalFetch;
+    Deno.serve = originalServe;
+  }
+
+  const fakeAdmin = {
+    from: (table: string) => {
+      assertEquals(table, "profiles");
+      return {
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({
+              data: { id: "00000000-0000-0000-0000-000000000001" },
+              error: null,
+            }),
+          }),
+        }),
+      };
+    },
+  };
+
+  const app = createMcpApp({ admin: fakeAdmin });
+
+  for (const mode of MODES) {
+    const path = MODE_PATHS[mode];
+    const req = new Request(`http://localhost${path}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "accept": "application/json",
+        "x-api-key": "postora-test-key",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+        params: {},
+      }),
+    });
+
+    const res = await app.fetch(req);
+    assertEquals(res.status, 200, `${path} returned ${res.status}`);
+    const actualBody = await res.text();
+    const expectedBody = await readSnapshot(`tools-list.${mode}.json`);
+    assertEquals(actualBody, expectedBody, `tools/list byte mismatch for ${path}`);
   }
 });

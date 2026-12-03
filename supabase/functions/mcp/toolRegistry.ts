@@ -30,6 +30,7 @@ import {
   untrackCompetitorSchema,
 } from "../_shared/analyticsToolSchemas.ts";
 import { NOT_YET_GRANTABLE_SCOPES } from "../_shared/mcpScopes.ts";
+import { MEDIA_QUOTA_CODE } from "../_shared/mediaQuotaError.ts";
 
 /**
  * Confirmation input field shared by tools with a Phase 0 `confirm: true`
@@ -77,6 +78,27 @@ export interface ToolBackendRoute {
   path: string;
 }
 
+/**
+ * Provenance of a field returned by a tool (plan section 2, rule 2):
+ *
+ * - `"owner_authored"`: data written or configured by the Postora account owner
+ *   (or echoed from their request).
+ * - `"postora_generated"`: statuses, codes, messages, or AI suggestions authored
+ *   by Postora.
+ * - `"third_party"`: text or data authored by outside users or third-party
+ *   social platforms (comments, DMs, external profiles, raw provider errors/IDs).
+ *   Where uncertain, mark `"third_party"` (fail closed).
+ */
+export type OutputFieldProvenance =
+  | "owner_authored"
+  | "postora_generated"
+  | "third_party";
+
+export interface ConditionalScopeRule {
+  readonly scope: string;
+  readonly when: string;
+}
+
 export interface ToolRegistryEntry {
   name: string;
   description: string;
@@ -85,11 +107,14 @@ export interface ToolRegistryEntry {
   kind: ToolKind;
   annotations: ToolAnnotations;
   scopes: readonly string[];
+  conditionalScopes?: readonly ConditionalScopeRule[];
   requiresConfirm: boolean;
   gate: ToolGateClass;
   backend: ToolBackendRoute;
   errorCodes: readonly string[];
   platforms: ToolPlatforms;
+  deletePlatforms?: readonly string[];
+  outputProvenance: Readonly<Record<string, OutputFieldProvenance>>;
   oauthAvailable: boolean;
 }
 
@@ -112,7 +137,6 @@ const COMMON_MCP_ERRORS = [
   "INVALID_PARAMS",
   "RATE_LIMIT_EXCEEDED",
   "RATE_LIMIT_UNAVAILABLE",
-  "INTERNAL_ERROR",
 ] as const;
 
 function defineTool<const T extends Omit<ToolRegistryEntry, "oauthAvailable">>(
@@ -141,6 +165,20 @@ export const TOOL_REGISTRY = {
     backend: { method: "GET", path: "/api/v1/accounts" },
     errorCodes: [...COMMON_MCP_ERRORS],
     platforms: "all",
+    outputProvenance: {
+      success: "postora_generated",
+      usage_hint: "postora_generated",
+      "accounts[].id": "owner_authored",
+      "accounts[].platform": "postora_generated",
+      "accounts[].platform_username": "third_party",
+      "accounts[].platform_user_id": "third_party",
+      "accounts[].avatar_url": "third_party",
+      "accounts[].is_active": "owner_authored",
+      "accounts[].connected_at": "owner_authored",
+      "accounts[].social_profile_id": "owner_authored",
+      "accounts[].profile_name": "owner_authored",
+      "accounts[].linkedin_destinations": "third_party",
+    },
   }),
 
   // ---- Posts ----
@@ -160,6 +198,25 @@ export const TOOL_REGISTRY = {
     backend: { method: "GET", path: "/api/v1/posts" },
     errorCodes: [...COMMON_MCP_ERRORS],
     platforms: PUBLISHABLE_PLATFORMS,
+    outputProvenance: {
+      success: "postora_generated",
+      limit: "postora_generated",
+      offset: "postora_generated",
+      filters: "owner_authored",
+      "posts[].id": "postora_generated",
+      "posts[].caption": "owner_authored",
+      "posts[].platforms": "owner_authored",
+      "posts[].status": "postora_generated",
+      "posts[].scheduled_at": "owner_authored",
+      "posts[].posted_at": "postora_generated",
+      "posts[].created_at": "postora_generated",
+      "posts[].platform_posts[].id": "postora_generated",
+      "posts[].platform_posts[].platform": "owner_authored",
+      "posts[].platform_posts[].status": "postora_generated",
+      "posts[].platform_posts[].platform_post_url": "third_party",
+      "posts[].platform_posts[].error_message": "third_party",
+      "posts[].platform_posts[].posted_at": "postora_generated",
+    },
   }),
 
   get_post: defineTool({
@@ -172,8 +229,32 @@ export const TOOL_REGISTRY = {
     requiresConfirm: false,
     gate: "none",
     backend: { method: "GET", path: "/api/v1/post/:id" },
-    errorCodes: [...COMMON_MCP_ERRORS, "NOT_FOUND"],
+    errorCodes: [...COMMON_MCP_ERRORS, "NOT_FOUND", "INTERNAL_ERROR"],
     platforms: PUBLISHABLE_PLATFORMS,
+    outputProvenance: {
+      success: "postora_generated",
+      "post.id": "postora_generated",
+      "post.caption": "owner_authored",
+      "post.platforms": "owner_authored",
+      "post.status": "postora_generated",
+      "post.scheduled_at": "owner_authored",
+      "post.posted_at": "postora_generated",
+      "post.created_at": "postora_generated",
+      "post.source": "postora_generated",
+      "post.platform_results[].platform": "owner_authored",
+      "post.platform_results[].status": "postora_generated",
+      "post.platform_results[].post_id": "third_party",
+      "post.platform_results[].post_url": "third_party",
+      "post.platform_results[].error_message": "third_party",
+      "post.platform_results[].posted_at": "postora_generated",
+      "post.platform_results[].social_account_id": "owner_authored",
+      "post.platform_results[].story_result_id": "postora_generated",
+      "post.platform_results[].publication_type": "postora_generated",
+      "post.platform_results[].story_state": "postora_generated",
+      "post.platform_results[].story_retryable": "postora_generated",
+      "post.platform_results[].warnings": "postora_generated",
+      "post.platform_results[].youtube_publish_evidence": "postora_generated",
+    },
   }),
 
   // ---- Create / publish post ----
@@ -219,7 +300,14 @@ export const TOOL_REGISTRY = {
     }).passthrough(),
     kind: "write",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    // create_post always needs posts:write AND media:write: it can upload
+    // media inline through several fields of a passthrough schema, so the
+    // media scope is required for every call (fail closed) and is not guessed
+    // from field names. Only the webhook part depends on the arguments the
+    // call carries, and it asks for the scope on every webhook_url the
+    // handler would store. See `conditionalScopes` and `argumentScopes`.
     scopes: ["posts:write", "media:write"],
+    conditionalScopes: [{ scope: "webhooks:manage", when: "webhook_url" }],
     requiresConfirm: false,
     gate: "none",
     backend: { method: "POST", path: "/api/v1/post" },
@@ -227,12 +315,27 @@ export const TOOL_REGISTRY = {
       ...COMMON_MCP_ERRORS,
       "INVALID_REQUEST",
       "POST_QUOTA_EXCEEDED",
-      "DAILY_MEDIA_QUOTA_EXCEEDED",
+      MEDIA_QUOTA_CODE,
       "youtube_caption_not_supported",
       "youtube_declaration_required",
       "youtube_composio_dispatch_unavailable",
     ],
     platforms: PUBLISHABLE_PLATFORMS,
+    outputProvenance: {
+      success: "postora_generated",
+      post: "owner_authored",
+      scheduled: "postora_generated",
+      "platform_results[].platform": "owner_authored",
+      "platform_results[].status": "postora_generated",
+      "platform_results[].post_id": "third_party",
+      "platform_results[].post_url": "third_party",
+      "platform_results[].error_message": "third_party",
+      "platform_results[].warnings": "postora_generated",
+      warnings: "postora_generated",
+      message: "postora_generated",
+      metadata_applied: "owner_authored",
+      account_ids_used: "owner_authored",
+    },
   }),
 
   // ---- Media upload ----
@@ -256,8 +359,18 @@ export const TOOL_REGISTRY = {
     requiresConfirm: false,
     gate: "none",
     backend: { method: "POST", path: "/api/v1/upload-media" },
-    errorCodes: [...COMMON_MCP_ERRORS, "INVALID_REQUEST", "DAILY_MEDIA_QUOTA_EXCEEDED"],
+    errorCodes: [...COMMON_MCP_ERRORS, "INVALID_REQUEST", MEDIA_QUOTA_CODE],
     platforms: "platform_independent",
+    outputProvenance: {
+      success: "postora_generated",
+      media_files: "postora_generated",
+      media_file_ids: "postora_generated",
+      "errors[].index": "postora_generated",
+      "errors[].file_name": "owner_authored",
+      "errors[].error": "third_party",
+      total_uploaded: "postora_generated",
+      total_failed: "postora_generated",
+    },
   }),
 
   // ---- Webhooks ----
@@ -273,6 +386,16 @@ export const TOOL_REGISTRY = {
     backend: { method: "GET", path: "/api/v1/webhooks" },
     errorCodes: [...COMMON_MCP_ERRORS],
     platforms: "platform_independent",
+    outputProvenance: {
+      success: "postora_generated",
+      "webhooks[].id": "postora_generated",
+      "webhooks[].webhook_url": "owner_authored",
+      "webhooks[].events": "owner_authored",
+      "webhooks[].platform": "owner_authored",
+      "webhooks[].social_account_id": "owner_authored",
+      "webhooks[].is_active": "owner_authored",
+      "webhooks[].created_at": "postora_generated",
+    },
   }),
 
   register_webhook: defineTool({
@@ -296,6 +419,14 @@ export const TOOL_REGISTRY = {
       "INVALID_PLATFORM",
     ],
     platforms: "platform_independent",
+    outputProvenance: {
+      success: "postora_generated",
+      "webhook.id": "postora_generated",
+      "webhook.webhook_url": "owner_authored",
+      "webhook.events": "owner_authored",
+      "webhook.webhook_secret": "postora_generated",
+      "webhook.status": "postora_generated",
+    },
   }),
 
   delete_webhook: defineTool({
@@ -310,6 +441,10 @@ export const TOOL_REGISTRY = {
     backend: { method: "DELETE", path: "/api/v1/webhooks/:id" },
     errorCodes: [...COMMON_MCP_ERRORS],
     platforms: "platform_independent",
+    outputProvenance: {
+      success: "postora_generated",
+      message: "postora_generated",
+    },
   }),
 
   // ---- Comments, messages, analytics ----
@@ -334,6 +469,7 @@ export const TOOL_REGISTRY = {
     errorCodes: [
       ...COMMON_MCP_ERRORS,
       "INVALID_ACCOUNT_ID",
+      "INTERNAL_ERROR",
       "ACCOUNT_NOT_FOUND",
       "ACCOUNT_INACTIVE",
       "ACCOUNT_INCOMPLETE",
@@ -343,6 +479,10 @@ export const TOOL_REGISTRY = {
       "UPSTREAM_TIMEOUT",
     ],
     platforms: ["facebook", "instagram", "youtube"],
+    outputProvenance: {
+      notice: "postora_generated",
+      data: "third_party",
+    },
   }),
 
   list_messages: defineTool({
@@ -364,6 +504,7 @@ export const TOOL_REGISTRY = {
     errorCodes: [
       ...COMMON_MCP_ERRORS,
       "INVALID_ACCOUNT_ID",
+      "INTERNAL_ERROR",
       "ACCOUNT_NOT_FOUND",
       "ACCOUNT_INACTIVE",
       "INVALID_CONVERSATION_ID",
@@ -372,6 +513,10 @@ export const TOOL_REGISTRY = {
       "UPSTREAM_TIMEOUT",
     ],
     platforms: ["facebook", "instagram"],
+    outputProvenance: {
+      notice: "postora_generated",
+      data: "third_party",
+    },
   }),
 
   get_post_analytics: defineTool({
@@ -402,6 +547,7 @@ export const TOOL_REGISTRY = {
     errorCodes: [
       ...COMMON_MCP_ERRORS,
       "INVALID_ACCOUNT_ID",
+      "INTERNAL_ERROR",
       "ACCOUNT_NOT_FOUND",
       "ACCOUNT_INACTIVE",
       "UNSUPPORTED_CONTRACT_VERSION",
@@ -412,6 +558,15 @@ export const TOOL_REGISTRY = {
       "UPSTREAM_TIMEOUT",
     ],
     platforms: ["threads", "tiktok", "instagram", "facebook"],
+    outputProvenance: {
+      success: "postora_generated",
+      contract_version: "postora_generated",
+      availability: "postora_generated",
+      data: "third_party",
+      posts: "third_party",
+      videos: "third_party",
+      profile: "third_party",
+    },
   }),
 
   get_account_analytics: defineTool({
@@ -429,6 +584,7 @@ export const TOOL_REGISTRY = {
       ...COMMON_MCP_ERRORS,
       "INVALID_REQUEST",
       "INVALID_ACCOUNT_ID",
+      "INTERNAL_ERROR",
       "ACCOUNT_NOT_FOUND",
       "ACCOUNT_INACTIVE",
       "UNSUPPORTED_CONTRACT_VERSION",
@@ -439,6 +595,26 @@ export const TOOL_REGISTRY = {
       "UPSTREAM_TIMEOUT",
     ],
     platforms: ["instagram", "facebook", "threads", "tiktok"],
+    outputProvenance: {
+      contract_version: "postora_generated",
+      ok: "postora_generated",
+      transport_status: "postora_generated",
+      status: "postora_generated",
+      reason_code: "postora_generated",
+      reason_source: "postora_generated",
+      next_action: "postora_generated",
+      reconnect_can_help: "postora_generated",
+      retry_at: "postora_generated",
+      user_message: "postora_generated",
+      notice: "postora_generated",
+      untrusted_fields: "postora_generated",
+      profile: "third_party",
+      posts: "third_party",
+      videos: "third_party",
+      entries: "third_party",
+      media: "third_party",
+      metrics: "third_party",
+    },
   }),
 
   trigger_analytics_sync: defineTool({
@@ -456,6 +632,7 @@ export const TOOL_REGISTRY = {
       ...COMMON_MCP_ERRORS,
       "INVALID_REQUEST",
       "INVALID_ACCOUNT_ID",
+      "INTERNAL_ERROR",
       "ACCOUNT_NOT_FOUND",
       "ACCOUNT_INACTIVE",
       "UNSUPPORTED_PLATFORM",
@@ -463,6 +640,22 @@ export const TOOL_REGISTRY = {
       "UPSTREAM_TIMEOUT",
     ],
     platforms: ["instagram", "facebook", "threads"],
+    outputProvenance: {
+      contract_version: "postora_generated",
+      transport_status: "postora_generated",
+      ok: "postora_generated",
+      accepted: "postora_generated",
+      queued: "postora_generated",
+      status: "postora_generated",
+      reason_code: "postora_generated",
+      reason_source: "postora_generated",
+      next_action: "postora_generated",
+      reconnect_can_help: "postora_generated",
+      retry_at: "postora_generated",
+      notice: "postora_generated",
+      untrusted_fields: "postora_generated",
+      user_message: "postora_generated",
+    },
   }),
 
   list_competitors: defineTool({
@@ -483,6 +676,26 @@ export const TOOL_REGISTRY = {
       "UPSTREAM_TIMEOUT",
     ],
     platforms: ["instagram"],
+    outputProvenance: {
+      contract_version: "postora_generated",
+      ok: "postora_generated",
+      transport_status: "postora_generated",
+      status: "postora_generated",
+      reason_code: "postora_generated",
+      reason_source: "postora_generated",
+      next_action: "postora_generated",
+      reconnect_can_help: "postora_generated",
+      retry_at: "postora_generated",
+      user_message: "postora_generated",
+      notice: "postora_generated",
+      untrusted_fields: "postora_generated",
+      quota: "postora_generated",
+      next_cursor: "postora_generated",
+      "entries[].watchlist_id": "owner_authored",
+      "entries[].saved": "postora_generated",
+      "entries[].collection": "postora_generated",
+      content: "third_party",
+    },
   }),
 
   track_competitor: defineTool({
@@ -505,6 +718,27 @@ export const TOOL_REGISTRY = {
       "UPSTREAM_TIMEOUT",
     ],
     platforms: ["instagram"],
+    outputProvenance: {
+      contract_version: "postora_generated",
+      ok: "postora_generated",
+      transport_status: "postora_generated",
+      status: "postora_generated",
+      reason_code: "postora_generated",
+      reason_source: "postora_generated",
+      next_action: "postora_generated",
+      reconnect_can_help: "postora_generated",
+      retry_at: "postora_generated",
+      user_message: "postora_generated",
+      notice: "postora_generated",
+      untrusted_fields: "postora_generated",
+      saved: "postora_generated",
+      operation: "postora_generated",
+      watchlist_id: "postora_generated",
+      username: "owner_authored",
+      label: "owner_authored",
+      quota: "postora_generated",
+      collection: "postora_generated",
+    },
   }),
 
   untrack_competitor: defineTool({
@@ -524,6 +758,12 @@ export const TOOL_REGISTRY = {
       "COMPETITOR_UNAVAILABLE",
     ],
     platforms: ["instagram"],
+    outputProvenance: {
+      ok: "postora_generated",
+      success: "postora_generated",
+      watchlist_id: "owner_authored",
+      status: "postora_generated",
+    },
   }),
 
   get_competitor_report: defineTool({
@@ -544,6 +784,25 @@ export const TOOL_REGISTRY = {
       "COMPETITOR_UNAVAILABLE",
     ],
     platforms: ["instagram"],
+    outputProvenance: {
+      contract_version: "postora_generated",
+      ok: "postora_generated",
+      transport_status: "postora_generated",
+      status: "postora_generated",
+      reason_code: "postora_generated",
+      reason_source: "postora_generated",
+      next_action: "postora_generated",
+      reconnect_can_help: "postora_generated",
+      retry_at: "postora_generated",
+      user_message: "postora_generated",
+      notice: "postora_generated",
+      untrusted_fields: "postora_generated",
+      profile: "third_party",
+      posts: "third_party",
+      media: "third_party",
+      outliers: "third_party",
+      content: "third_party",
+    },
   }),
 
   analyze_brand: defineTool({
@@ -564,6 +823,25 @@ export const TOOL_REGISTRY = {
       "UPSTREAM_TIMEOUT",
     ],
     platforms: ["facebook", "instagram"],
+    outputProvenance: {
+      contract_version: "postora_generated",
+      ok: "postora_generated",
+      transport_status: "postora_generated",
+      status: "postora_generated",
+      reason_code: "postora_generated",
+      reason_source: "postora_generated",
+      next_action: "postora_generated",
+      reconnect_can_help: "postora_generated",
+      retry_at: "postora_generated",
+      user_message: "postora_generated",
+      notice: "postora_generated",
+      untrusted_fields: "postora_generated",
+      provenance: "postora_generated",
+      profile: "third_party",
+      posts: "third_party",
+      media: "third_party",
+      content: "third_party",
+    },
   }),
 
   // ---- AI generation ----
@@ -584,8 +862,20 @@ export const TOOL_REGISTRY = {
     requiresConfirm: false,
     gate: "none",
     backend: { method: "POST", path: "/api/v1/ai/caption" },
-    errorCodes: [...COMMON_MCP_ERRORS, "INVALID_REQUEST", "UPSTREAM_ERROR", "UPSTREAM_TIMEOUT"],
+    errorCodes: [
+      ...COMMON_MCP_ERRORS,
+      "INVALID_REQUEST",
+      "GENERATION_TIMEOUT",
+      "UPSTREAM_ERROR",
+      "UPSTREAM_TIMEOUT",
+    ],
     platforms: "all",
+    outputProvenance: {
+      success: "postora_generated",
+      caption: "postora_generated",
+      captions: "postora_generated",
+      suggestions: "postora_generated",
+    },
   }),
 
   generate_hashtags: defineTool({
@@ -602,8 +892,19 @@ export const TOOL_REGISTRY = {
     requiresConfirm: false,
     gate: "none",
     backend: { method: "POST", path: "/api/v1/ai/hashtags" },
-    errorCodes: [...COMMON_MCP_ERRORS, "INVALID_REQUEST", "UPSTREAM_ERROR", "UPSTREAM_TIMEOUT"],
+    errorCodes: [
+      ...COMMON_MCP_ERRORS,
+      "INVALID_REQUEST",
+      "GENERATION_TIMEOUT",
+      "UPSTREAM_ERROR",
+      "UPSTREAM_TIMEOUT",
+    ],
     platforms: "all",
+    outputProvenance: {
+      success: "postora_generated",
+      hashtags: "postora_generated",
+      suggestions: "postora_generated",
+    },
   }),
 
   generate_image: defineTool({
@@ -619,6 +920,8 @@ export const TOOL_REGISTRY = {
     }),
     kind: "ai",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    // Saves the generated image to the user's media library, so it needs
+    // media:write as well as the posts:write scope its AI quota spends.
     scopes: ["posts:write", "media:write"],
     requiresConfirm: false,
     gate: "none",
@@ -626,13 +929,19 @@ export const TOOL_REGISTRY = {
     errorCodes: [
       ...COMMON_MCP_ERRORS,
       "INVALID_REQUEST",
-      "DAILY_MEDIA_QUOTA_EXCEEDED",
+      MEDIA_QUOTA_CODE,
       "IMAGE_GENERATION_FAILED",
       "IMAGE_STORE_FAILED",
+      "GENERATION_TIMEOUT",
       "UPSTREAM_ERROR",
       "UPSTREAM_TIMEOUT",
     ],
     platforms: "platform_independent",
+    outputProvenance: {
+      success: "postora_generated",
+      media_file_id: "postora_generated",
+      image_url: "third_party",
+    },
   }),
 
   // ---- Comments ----
@@ -656,10 +965,17 @@ export const TOOL_REGISTRY = {
       ...COMMON_MCP_ERRORS,
       "INVALID_COMMENT_REQUEST",
       "INVALID_ACCOUNT_ID",
+      "INTERNAL_ERROR",
       "ACCOUNT_NOT_FOUND",
       "INVALID_PLATFORM",
+      "COMMENT_ACTION_FAILED",
+      "PLATFORM_UNREACHABLE",
     ],
     platforms: ["facebook", "instagram", "threads"],
+    outputProvenance: {
+      success: "postora_generated",
+      platform_comment_id: "third_party",
+    },
   }),
 
   hide_comment: defineTool({
@@ -683,10 +999,17 @@ export const TOOL_REGISTRY = {
       "CONFIRMATION_REQUIRED",
       "INVALID_COMMENT_REQUEST",
       "INVALID_ACCOUNT_ID",
+      "INTERNAL_ERROR",
       "ACCOUNT_NOT_FOUND",
       "INVALID_PLATFORM",
+      "COMMENT_ACTION_FAILED",
+      "PLATFORM_UNREACHABLE",
     ],
     platforms: ["facebook", "instagram", "threads"],
+    outputProvenance: {
+      success: "postora_generated",
+      platform_comment_id: "third_party",
+    },
   }),
 
   delete_comment: defineTool({
@@ -709,11 +1032,18 @@ export const TOOL_REGISTRY = {
       "CONFIRMATION_REQUIRED",
       "INVALID_COMMENT_REQUEST",
       "INVALID_ACCOUNT_ID",
+      "INTERNAL_ERROR",
       "ACCOUNT_NOT_FOUND",
       "INVALID_PLATFORM",
       "UNSUPPORTED_PLATFORM",
+      "COMMENT_ACTION_FAILED",
+      "PLATFORM_UNREACHABLE",
     ],
     platforms: ["facebook", "instagram"],
+    outputProvenance: {
+      success: "postora_generated",
+      platform_comment_id: "third_party",
+    },
   }),
 
   // ---- Messages ----
@@ -745,11 +1075,20 @@ export const TOOL_REGISTRY = {
       "INVALID_MEDIA",
       "INVALID_MEDIA_TYPE",
       "INVALID_ACCOUNT_ID",
+      "INTERNAL_ERROR",
       "ACCOUNT_NOT_FOUND",
       "INVALID_PLATFORM",
+      "RECIPIENT_OPTED_OUT",
+      "OPT_OUT_LOOKUP_FAILED",
+      "INBOUND_LOOKUP_FAILED",
       "MESSAGE_SEND_FAILED",
     ],
     platforms: ["whatsapp", "instagram", "facebook"],
+    outputProvenance: {
+      success: "postora_generated",
+      platform_message_id: "third_party",
+      message_id: "third_party",
+    },
   }),
 
   // ---- Media ----
@@ -766,8 +1105,19 @@ export const TOOL_REGISTRY = {
     requiresConfirm: false,
     gate: "none",
     backend: { method: "GET", path: "/api/v1/media/:id" },
-    errorCodes: [...COMMON_MCP_ERRORS, "INVALID_UUID", "MEDIA_NOT_FOUND"],
+    errorCodes: [...COMMON_MCP_ERRORS, "INVALID_UUID", "INTERNAL_ERROR", "MEDIA_NOT_FOUND"],
     platforms: "platform_independent",
+    outputProvenance: {
+      success: "postora_generated",
+      "media.id": "postora_generated",
+      "media.file_path": "postora_generated",
+      "media.file_type": "postora_generated",
+      "media.file_size": "postora_generated",
+      "media.mime_type": "postora_generated",
+      "media.storage_bucket": "postora_generated",
+      "media.metadata": "third_party",
+      "media.created_at": "postora_generated",
+    },
   }),
 
   // ---- Post management ----
@@ -792,10 +1142,15 @@ export const TOOL_REGISTRY = {
       "INVALID_POST_ID",
       "POST_NOT_FOUND",
       "POST_NOT_SCHEDULED",
-      "POST_PUBLISHING",
       "POST_STATE_CHANGED",
+      "POST_LOCKED",
+      "INTERNAL_ERROR",
     ],
     platforms: PUBLISHABLE_PLATFORMS,
+    outputProvenance: {
+      post_id: "owner_authored",
+      cancelled: "postora_generated",
+    },
   }),
 
   reschedule_post: defineTool({
@@ -821,11 +1176,16 @@ export const TOOL_REGISTRY = {
       "SCHEDULED_AT_TOO_FAR",
       "POST_NOT_FOUND",
       "POST_NOT_SCHEDULED",
-      "POST_PUBLISHING",
       "POST_STATE_CHANGED",
       "CONSENT_BOUND_POST",
+      "POST_LOCKED",
+      "INTERNAL_ERROR",
     ],
     platforms: PUBLISHABLE_PLATFORMS,
+    outputProvenance: {
+      post: "owner_authored",
+      rescheduled: "postora_generated",
+    },
   }),
 
   retry_failed_post: defineTool({
@@ -833,7 +1193,7 @@ export const TOOL_REGISTRY = {
     description:
       "Retry a post that failed to publish on some of its platforms. Only the failed platforms are published again: a platform that already published is never posted a second time. " +
       "For a managed Instagram Story, pass story_result_id from get_post to retry only that failed Story; pending or uncertain Stories cannot be retried. " +
-      "The answer may say 'results_pending', which means the publish was started and the results are not in yet â€” read them with get_post. " +
+      "The answer may say 'results_pending', which means the publish was started and the results are not in yet - read them with get_post. " +
       "Do not retry a post that is being retried from the Postora dashboard at the same time: the two retries are not coordinated yet and could publish the same account twice. Requires confirm: true.",
     inputSchema: z.object({
       post_id: z.string().describe("Postora post UUID"),
@@ -852,6 +1212,7 @@ export const TOOL_REGISTRY = {
       "INVALID_REQUEST",
       "INVALID_POST_ID",
       "INVALID_STORY_RESULT",
+      "FEATURE_NOT_READY",
       "POST_NOT_FOUND",
       "POST_NOT_RETRYABLE",
       "POST_BUSY",
@@ -859,8 +1220,19 @@ export const TOOL_REGISTRY = {
       "STORY_NOT_RETRYABLE",
       "STORY_RETRY_UNAVAILABLE",
       "RETRY_FAILED",
+      "INTERNAL_ERROR",
     ],
     platforms: PUBLISHABLE_PLATFORMS,
+    outputProvenance: {
+      post_id: "owner_authored",
+      status: "postora_generated",
+      retried: "postora_generated",
+      skipped: "postora_generated",
+      "results[].platform": "owner_authored",
+      "results[].status": "postora_generated",
+      "results[].platform_post_url": "third_party",
+      "results[].error_message": "third_party",
+    },
   }),
 
   delete_post: defineTool({
@@ -886,13 +1258,28 @@ export const TOOL_REGISTRY = {
       "CONFIRMATION_REQUIRED",
       "INVALID_REQUEST",
       "INVALID_POST_ID",
+      "FEATURE_NOT_READY",
       "POST_NOT_FOUND",
       "POST_NOT_DELETABLE",
+      "POST_BUSY",
+      "POST_PUBLISHING",
       "POST_LOCKED",
-      "TIKTOK_REVIEW_POST_LOCKED",
       "PLATFORM_DELETE_FAILED",
+      "POST_STATE_CHANGED",
+      "INTERNAL_ERROR",
     ],
     platforms: PUBLISHABLE_PLATFORMS,
+    deletePlatforms: ["facebook", "threads", "youtube", "pinterest", "linkedin"],
+    outputProvenance: {
+      post_id: "owner_authored",
+      deleted: "postora_generated",
+      "platforms[].platform": "owner_authored",
+      "platforms[].platform_post_id": "third_party",
+      "platforms[].outcome": "postora_generated",
+      "platforms[].reason": "third_party",
+      "media.removed": "postora_generated",
+      "media.failed": "postora_generated",
+    },
   }),
 
   // ---- Account health ----
@@ -910,8 +1297,21 @@ export const TOOL_REGISTRY = {
     requiresConfirm: false,
     gate: "none",
     backend: { method: "GET", path: "/api/v1/accounts/health" },
-    errorCodes: [...COMMON_MCP_ERRORS, "INVALID_ACCOUNT_ID", "ACCOUNT_NOT_FOUND"],
+    errorCodes: [...COMMON_MCP_ERRORS, "INVALID_ACCOUNT_ID", "ACCOUNT_NOT_FOUND", "INTERNAL_ERROR"],
     platforms: "all",
+    outputProvenance: {
+      "account.id": "owner_authored",
+      "account.platform": "owner_authored",
+      "account.platform_username": "third_party",
+      "account.is_active": "owner_authored",
+      "account.needs_reauth": "postora_generated",
+      "account.failure_count": "postora_generated",
+      "account.last_refresh_error": "third_party",
+      "account.token_expires_at": "postora_generated",
+      "account.token_expired": "postora_generated",
+      "account.days_until_expiry": "postora_generated",
+      "account.healthy": "postora_generated",
+    },
   }),
 
   // ---- Planning ----
@@ -928,8 +1328,22 @@ export const TOOL_REGISTRY = {
     requiresConfirm: false,
     gate: "none",
     backend: { method: "POST", path: "/api/v1/best-times" },
-    errorCodes: [...COMMON_MCP_ERRORS, "INVALID_REQUEST", "UNKNOWN_PLATFORM", "BEST_TIMES_FAILED"],
+    errorCodes: [
+      ...COMMON_MCP_ERRORS,
+      "INVALID_REQUEST",
+      "UNKNOWN_PLATFORM",
+      "BEST_TIMES_FAILED",
+      "BEST_TIMES_TIMEOUT",
+      "INTERNAL_ERROR",
+    ],
     platforms: PUBLISHABLE_PLATFORMS,
+    outputProvenance: {
+      "suggestions[].platform": "postora_generated",
+      "suggestions[].day": "postora_generated",
+      "suggestions[].time": "postora_generated",
+      "suggestions[].score": "postora_generated",
+      "suggestions[].reason": "postora_generated",
+    },
   }),
 } as const satisfies Record<string, ToolRegistryEntry>;
 

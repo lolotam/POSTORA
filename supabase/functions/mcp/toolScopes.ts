@@ -41,7 +41,7 @@
 // function imports too, so the two deployed functions cannot drift apart.
 
 import { NOT_YET_GRANTABLE_SCOPES } from "../_shared/mcpScopes.ts";
-import { TOOL_REGISTRY } from "./toolRegistry.ts";
+import { TOOL_REGISTRY, type ToolRegistryEntry } from "./toolRegistry.ts";
 
 export { NOT_YET_GRANTABLE_SCOPES };
 
@@ -116,7 +116,10 @@ function carriesWebhookUrl(value: unknown): boolean {
  * Any other tool needs no extra scope today.
  */
 export function argumentScopes(tool: string, args: unknown): string[] {
-  if (tool !== "create_post") return [];
+  if (!Object.hasOwn(TOOL_REGISTRY, tool)) return [];
+  const entry: ToolRegistryEntry = TOOL_REGISTRY[tool as keyof typeof TOOL_REGISTRY];
+  const rules = entry.conditionalScopes;
+  if (!rules || rules.length === 0) return [];
   if (typeof args !== "object" || args === null || Array.isArray(args)) return [];
 
   const call = args as Record<string, unknown>;
@@ -127,9 +130,10 @@ export function argumentScopes(tool: string, args: unknown): string[] {
   // whenever that value is truthy, whatever its type. The check therefore
   // asks for the scope on exactly the values the handler stores, and only a
   // falsy value is left out.
-  const webhookUrl = call.webhook_url;
-  if (carriesWebhookUrl(webhookUrl)) {
-    scopes.push("webhooks:manage");
+  for (const rule of rules) {
+    if (Object.hasOwn(call, rule.when) && carriesWebhookUrl(call[rule.when])) {
+      scopes.push(rule.scope);
+    }
   }
 
   return scopes;

@@ -39,30 +39,42 @@ const corsHeaders = {
   "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
 };
 
-const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
-const SERVICE_ROLE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-const API_ORIGIN = Deno.env.get("PUBLIC_API_ORIGIN") ?? "https://api.postora.cloud";
-const APP_ORIGIN = Deno.env.get("PUBLIC_APP_ORIGIN") ?? "https://postora.cloud";
-const PROTECTED_RESOURCE_METADATA_URL =
-  `${APP_ORIGIN}/.well-known/oauth-protected-resource`;
-const WWW_AUTHENTICATE =
-  `Bearer realm="postora-mcp", resource_metadata="${PROTECTED_RESOURCE_METADATA_URL}"`;
+function readEnv(name: string, fallback = ""): string {
+  return Deno.env.get(name) ?? fallback;
+}
 
 // The read and inbox endpoints each have their own protected-resource
 // metadata, served by mcp-oauth, so the resource a client discovers matches
 // the URL it was configured with. The full endpoint keeps the static document
 // on the app origin it always had.
 function wwwAuthenticateFor(mode: ConnectionMode): string {
-  if (mode === "full") return WWW_AUTHENTICATE;
-  const metadataUrl = `${API_ORIGIN}/functions/v1/mcp-oauth${metadataPathFor(mode)}`;
+  if (mode === "full") {
+    const appOrigin = readEnv("PUBLIC_APP_ORIGIN", "https://postora.cloud");
+    return `Bearer realm="postora-mcp", resource_metadata="${appOrigin}/.well-known/oauth-protected-resource"`;
+  }
+  const apiOrigin = readEnv("PUBLIC_API_ORIGIN", "https://api.postora.cloud");
+  const metadataUrl = `${apiOrigin}/functions/v1/mcp-oauth${metadataPathFor(mode)}`;
   return `Bearer realm="postora-mcp", resource_metadata="${metadataUrl}"`;
 }
 
-const N8N_API_BASE = `${SUPABASE_URL}/functions/v1/n8n-api`;
+// deno-lint-ignore no-explicit-any
+export type McpAdminClient = any;
 
-const admin = createClient(SUPABASE_URL, SERVICE_ROLE, {
-  auth: { autoRefreshToken: false, persistSession: false },
-});
+export interface McpAppDeps {
+  admin?: McpAdminClient;
+}
+
+let cachedDefaultAdmin: McpAdminClient | null = null;
+function getDefaultAdmin(): McpAdminClient {
+  if (!cachedDefaultAdmin) {
+    cachedDefaultAdmin = createClient(
+      readEnv("SUPABASE_URL"),
+      readEnv("SUPABASE_SERVICE_ROLE_KEY"),
+      { auth: { autoRefreshToken: false, persistSession: false } },
+    );
+  }
+  return cachedDefaultAdmin;
+}
 
 function base64UrlEncode(input: ArrayBuffer): string {
   const bytes = new Uint8Array(input);
@@ -83,6 +95,7 @@ async function sha256(text: string): Promise<string> {
 // along instead of being dropped, because a token may only run the tools its
 // scopes cover: the API key alone would let it reach every tool.
 async function resolveOAuthToken(
+  admin: McpAdminClient,
   token: string,
   userAgent?: string,
 ): Promise<{ apiKey: string; scopes: string[] } | null> {
@@ -135,7 +148,7 @@ async function callN8n(
   query?: Record<string, string | number | undefined>,
   timeoutMs = 50_000,
 ): Promise<{ status: number; data: unknown }> {
-  const url = new URL(N8N_API_BASE + path);
+  const url = new URL(`${readEnv("SUPABASE_URL")}/functions/v1/n8n-api${path}`);
   if (query) {
     for (const [k, v] of Object.entries(query)) {
       if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
@@ -242,6 +255,7 @@ function okUntrusted(data: unknown) {
 
 // Build a fresh MCP server bound to a specific user's API key, owner and grant.
 function buildServer(
+  admin: McpAdminClient,
   apiKey: string,
   ownerId: string,
   grant: ScopeGrant,
@@ -736,106 +750,114 @@ function buildServer(
   return server;
 }
 
-const app = new Hono();
+export function createMcpApp(deps: McpAppDeps = {}): Hono {
+  const app = new Hono();
+  const getAdmin = (): McpAdminClient => deps.admin ?? getDefaultAdmin();
 
-app.options("/*", (c) => new Response(null, { headers: corsHeaders }));
+  app.options("/*", (c) => new Response(null, { headers: corsHeaders }));
 
-// Friendly GET so users can sanity-check the URL in a browser.
-app.get("/mcp", (c) =>
-  new Response(
-    JSON.stringify({
-      name: "Postora MCP Server",
-      version: "1.0.0",
-      transport: "streamable-http",
-      auth: "Bearer <Postora API key> (or x-api-key header)",
-      docs: "https://postora.cloud/docs/mcp-server",
-      endpoints: {
-        full: "/functions/v1/mcp",
-        read: "/functions/v1/mcp/read",
-        inbox: "/functions/v1/mcp/inbox",
-      },
-    }),
-    { headers: { ...corsHeaders, "Content-Type": "application/json" } },
-  ),
-);
+  // Friendly GET so users can sanity-check the URL in a browser.
+  app.get("/mcp", (c) =>
+    new Response(
+      JSON.stringify({
+        name: "Postora MCP Server",
+        version: "1.0.0",
+        transport: "streamable-http",
+        auth: "Bearer <Postora API key> (or x-api-key header)",
+        docs: "https://postora.cloud/docs/mcp-server",
+        endpoints: {
+          full: "/functions/v1/mcp",
+          read: "/functions/v1/mcp/read",
+          inbox: "/functions/v1/mcp/inbox",
+        },
+      }),
+      { headers: { ...corsHeaders, "Content-Type": "application/json" } },
+    ),
+  );
 
-app.all("/*", async (c) => {
-  const req = c.req.raw;
-  const pathname = new URL(req.url).pathname;
-  // Which tool set this connection gets is decided by the path, and the
-  // path is read before the caller is authenticated: a request to a path
-  // that names no mode costs no database lookup.
-  const mode = modeFromPath(pathname);
-  if (!mode) {
-    // Refused before authentication, so it is logged to the edge logs and
-    // not to system_logs: an unauthenticated caller must never be able to
-    // write rows (see ./keyOwner.ts). The path is cut short so a long one
-    // cannot flood the log.
-    console.warn(JSON.stringify({
-      event: "mcp_unknown_endpoint",
-      method: req.method,
-      path: pathname.slice(0, 200),
-    }));
-    return jsonRpcError(
-      404,
-      -32601,
-      "Unknown MCP endpoint. Use /mcp, /mcp/read or /mcp/inbox.",
-    );
-  }
-  const presented = extractApiKey(req);
-  let apiKey: string | null = presented;
-  // What the caller may do. A Postora API key is the owner's own key and
-  // holds every scope. An MCP OAuth access token holds only the scopes it
-  // was granted, and the tools it may run are decided by those.
-  let grant: ScopeGrant = { kind: "all" };
-  // Postora-issued API keys start with "postora-". Anything else is treated as
-  // an MCP OAuth access token and resolved via mcp_oauth_tokens.
-  if (presented && !presented.startsWith("postora-")) {
-    const resolved = await resolveOAuthToken(presented, req.headers.get("user-agent") ?? undefined);
-    if (resolved) {
-      apiKey = resolved.apiKey;
-      grant = { kind: "granted", scopes: new Set(resolved.scopes) };
-    } else {
-      apiKey = null;
+  app.all("/*", async (c) => {
+    const req = c.req.raw;
+    const pathname = new URL(req.url).pathname;
+    // Which tool set this connection gets is decided by the path, and the
+    // path is read before the caller is authenticated: a request to a path
+    // that names no mode costs no database lookup.
+    const mode = modeFromPath(pathname);
+    if (!mode) {
+      // Refused before authentication, so it is logged to the edge logs and
+      // not to system_logs: an unauthenticated caller must never be able to
+      // write rows (see ./keyOwner.ts). The path is cut short so a long one
+      // cannot flood the log.
+      console.warn(JSON.stringify({
+        event: "mcp_unknown_endpoint",
+        method: req.method,
+        path: pathname.slice(0, 200),
+      }));
+      return jsonRpcError(
+        404,
+        -32601,
+        "Unknown MCP endpoint. Use /mcp, /mcp/read or /mcp/inbox.",
+      );
     }
-  }
-  if (!apiKey) {
-    return jsonRpcError(
-      401,
-      -32001,
-      presented
-        ? "Invalid or expired access token."
-        : "Missing access token. Authorize via OAuth or pass a Postora API key.",
-      { "WWW-Authenticate": wwwAuthenticateFor(mode) },
-    );
-  }
+    const admin = getAdmin();
+    const presented = extractApiKey(req);
+    let apiKey: string | null = presented;
+    // What the caller may do. A Postora API key is the owner's own key and
+    // holds every scope. An MCP OAuth access token holds only the scopes it
+    // was granted, and the tools it may run are decided by those.
+    let grant: ScopeGrant = { kind: "all" };
+    // Postora-issued API keys start with "postora-". Anything else is treated as
+    // an MCP OAuth access token and resolved via mcp_oauth_tokens.
+    if (presented && !presented.startsWith("postora-")) {
+      const resolved = await resolveOAuthToken(admin, presented, req.headers.get("user-agent") ?? undefined);
+      if (resolved) {
+        apiKey = resolved.apiKey;
+        grant = { kind: "granted", scopes: new Set(resolved.scopes) };
+      } else {
+        apiKey = null;
+      }
+    }
+    if (!apiKey) {
+      return jsonRpcError(
+        401,
+        -32001,
+        presented
+          ? "Invalid or expired access token."
+          : "Missing access token. Authorize via OAuth or pass a Postora API key.",
+        { "WWW-Authenticate": wwwAuthenticateFor(mode) },
+      );
+    }
 
-  // Authenticate the caller before anything else happens. A key that belongs
-  // to no profile is not a valid key: the request is refused here, before a
-  // server is built and before any tool can run, so an unauthenticated
-  // caller can never reach a refusal path that writes a system_logs row.
-  // The owner is resolved once and passed to the server, so every refusal is
-  // recorded under a real user.
-  const owner = await resolveKeyOwner({ admin, sha256Hex }, apiKey);
-  if (owner.kind === "unknown") {
-    return jsonRpcError(401, -32001, "Invalid or expired access token.", {
-      "WWW-Authenticate": wwwAuthenticateFor(mode),
-    });
-  }
-  if (owner.kind === "error") {
-    // The lookup failed, so the edge cannot tell whether the caller is
-    // allowed in. That is an outage, not an invalid key.
-    return jsonRpcError(503, -32603, "Authentication is temporarily unavailable. Try again.");
-  }
+    // Authenticate the caller before anything else happens. A key that belongs
+    // to no profile is not a valid key: the request is refused here, before a
+    // server is built and before any tool can run, so an unauthenticated
+    // caller can never reach a refusal path that writes a system_logs row.
+    // The owner is resolved once and passed to the server, so every refusal is
+    // recorded under a real user.
+    const owner = await resolveKeyOwner({ admin, sha256Hex }, apiKey);
+    if (owner.kind === "unknown") {
+      return jsonRpcError(401, -32001, "Invalid or expired access token.", {
+        "WWW-Authenticate": wwwAuthenticateFor(mode),
+      });
+    }
+    if (owner.kind === "error") {
+      // The lookup failed, so the edge cannot tell whether the caller is
+      // allowed in. That is an outage, not an invalid key.
+      return jsonRpcError(503, -32603, "Authentication is temporarily unavailable. Try again.");
+    }
 
-  const server = buildServer(apiKey, owner.userId, grant, mode);
-  const transport = new StreamableHttpTransport();
-  const handler = transport.bind(server);
-  const res = await handler(req);
-  // Re-wrap with CORS headers
-  const headers = new Headers(res.headers);
-  for (const [k, v] of Object.entries(corsHeaders)) headers.set(k, v);
-  return new Response(res.body, { status: res.status, headers });
-});
+    const server = buildServer(admin, apiKey, owner.userId, grant, mode);
+    const transport = new StreamableHttpTransport();
+    const handler = transport.bind(server);
+    const res = await handler(req);
+    // Re-wrap with CORS headers
+    const headers = new Headers(res.headers);
+    for (const [k, v] of Object.entries(corsHeaders)) headers.set(k, v);
+    return new Response(res.body, { status: res.status, headers });
+  });
+
+  return app;
+}
+
+export const app = createMcpApp();
 
 Deno.serve(app.fetch);

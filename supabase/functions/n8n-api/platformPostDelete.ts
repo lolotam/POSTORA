@@ -838,6 +838,10 @@ const DELETERS: Record<string, Deleter> = {
   linkedin: deleteLinkedin,
 };
 
+export const REMOTE_DELETE_PLATFORMS: readonly string[] = Object.freeze(
+  Object.keys(DELETERS),
+);
+
 export async function deletePublishedPost(
   row: PublishedPlatformPost,
   account: DeleteAccount | null,
