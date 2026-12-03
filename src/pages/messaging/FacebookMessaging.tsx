@@ -1,4 +1,5 @@
 import { useTranslation } from "react-i18next";
+import { AutomationHandlerCard } from "@/components/messaging/AutomationHandlerCard";
 import { MessagingInbox } from "@/components/messaging/MessagingInbox";
 import { Facebook, Sparkles, ArrowRight } from "lucide-react";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
@@ -40,7 +41,8 @@ export default function FacebookMessaging() {
         <GradientDivider tone="sky" />
 
         <Reveal delay={80}>
-          <GradientRingCard variant="sky" padded={false} hoverLift={false} ringIntensity="subtle" innerClassName="p-4 md:p-5">
+          <GradientRingCard variant="sky" padded={false} hoverLift={false} ringIntensity="subtle" innerClassName="space-y-4 p-4 md:p-5">
+            <AutomationHandlerCard platform="facebook" surface="dms" />
             <MessagingInbox platform="facebook" />
           </GradientRingCard>
         </Reveal>

@@ -382,7 +382,8 @@ describe("visibleNav and route resolution", () => {
     { flag: "adAnalytics", path: "/ad-analytics" },
     { flag: "leadsCrm", path: "/leads-crm" },
     { flag: "whatsappShop", path: "/whatsapp-shop" },
-    { flag: "msgWhatsapp", path: "/messaging/whatsapp", connected: "whatsapp" },
+    { flag: "msgWhatsapp", path: "/messaging/whatsapp" },
+    { flag: "msgWhatsapp", path: "/messaging/whatsapp/conversations", connected: "whatsapp" },
     { flag: "msgWhatsapp", path: "/platforms/whatsapp/agent", connected: "whatsapp" },
     { flag: "msgFacebook", path: "/messaging/facebook", connected: "facebook" },
     { flag: "msgFacebook", path: "/platforms/facebook/agent", connected: "facebook" },
@@ -404,18 +405,28 @@ describe("visibleNav and route resolution", () => {
     expect(pathsOf(visibleNav(navTree, onFlags, ctx))).toContain(path);
   });
 
-  it("does not reveal an unconnected platform via Engage flags unless active on that route", () => {
+  it("hides unconnected Engage-only platforms while keeping platforms with an onboarding/setup entry visible", () => {
     const engageOnlyFlags: FeatureFlags = {
       ...DEFAULT_FLAGS,
       commentManager: true,
       msgFacebook: true,
       msgInstagram: true,
       msgThreads: true,
-      msgWhatsapp: true,
       youtubeComments: true,
     };
 
     expect(visibleNav(navTree, engageOnlyFlags, nonAdmin).map((ws) => ws.id)).toEqual(["all", "setup"]);
+
+    // Onboarding/setup entries (WhatsApp Business, YouTube Channel) keep their workspaces reachable before connecting an account.
+    expect(
+      visibleNav(navTree, { ...DEFAULT_FLAGS, msgWhatsapp: true, whatsappShop: false }, nonAdmin).map((ws) => ws.id),
+    ).toEqual(["all", "whatsapp", "setup"]);
+    expect(
+      visibleNav(navTree, { ...DEFAULT_FLAGS, msgWhatsapp: false, whatsappShop: true }, nonAdmin).map((ws) => ws.id),
+    ).toEqual(["all", "whatsapp", "setup"]);
+    expect(
+      visibleNav(navTree, { ...DEFAULT_FLAGS, youtubeManagement: true }, nonAdmin).map((ws) => ws.id),
+    ).toEqual(["all", "youtube", "setup"]);
 
     const directVisit = visibleNav(navTree, engageOnlyFlags, {
       ...nonAdmin,
@@ -510,8 +521,9 @@ describe("visibleNav and route resolution", () => {
     ]);
     expect(pathsOf([workspace(fullVisible, "whatsapp")])).toEqual([
       "/platforms/whatsapp",
-      "/messaging/whatsapp",
+      "/messaging/whatsapp/conversations",
       "/platforms/whatsapp/agent",
+      "/messaging/whatsapp",
       "/whatsapp-shop",
     ]);
 
@@ -580,6 +592,14 @@ describe("visibleNav and route resolution", () => {
       activeEntryPath: "/analytics/instagram",
     });
     expect(resolveActiveNav("/messaging/whatsapp/setup", "?tab=webhooks", fullVisible)).toEqual({
+      workspaceId: "whatsapp",
+      activeEntryPath: "/messaging/whatsapp",
+    });
+    expect(resolveActiveNav("/messaging/whatsapp/conversations", "", fullVisible)).toEqual({
+      workspaceId: "whatsapp",
+      activeEntryPath: "/messaging/whatsapp/conversations",
+    });
+    expect(resolveActiveNav("/messaging/whatsapp", "", fullVisible)).toEqual({
       workspaceId: "whatsapp",
       activeEntryPath: "/messaging/whatsapp",
     });

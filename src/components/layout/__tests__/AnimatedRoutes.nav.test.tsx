@@ -295,7 +295,7 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     { url: "/platforms/whatsapp/agent", testId: "page-agents", lockedPlatform: "whatsapp", workspace: "WhatsApp", entry: "/platforms/whatsapp/agent" },
     { url: "/whatsapp-shop", testId: "page-whatsapp-shop", workspace: "WhatsApp", entry: "/whatsapp-shop" },
     { url: "/messaging/whatsapp", text: "WhatsApp Command Center", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { url: "/messaging/whatsapp/conversations", testId: "page-wa-conversations", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
+    { url: "/messaging/whatsapp/conversations", testId: "page-wa-conversations", workspace: "WhatsApp", entry: "/messaging/whatsapp/conversations" },
     { url: "/messaging/whatsapp/contacts", testId: "page-wa-contacts", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
     { url: "/messaging/whatsapp/pipelines", testId: "page-wa-pipelines", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
     { url: "/messaging/whatsapp/templates", testId: "page-wa-templates", workspace: "WhatsApp", entry: "/messaging/whatsapp" },

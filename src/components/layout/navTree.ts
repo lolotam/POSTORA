@@ -125,6 +125,8 @@ export interface NavEntry {
   matchPaths?: readonly string[];
   /** Pathname prefixes (matched on segment boundaries) that mark this entry current. */
   matchPrefixes?: readonly string[];
+  /** Pathname prefixes excluded from matching even if `matchPrefixes` matches. */
+  excludePrefixes?: readonly string[];
   /** Optional dynamic path resolver; returning `null` hides the entry. */
   resolvePath?: (flags: FeatureFlags, ctx: NavContext) => string | null;
   /** Optional dynamic `matchPaths` resolver evaluated against flags and context. */
@@ -510,12 +512,11 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           isEngage: true,
           entries: [
             {
-              labelKey: "sidebar.whatsappBusiness",
-              label: t("sidebar.whatsappBusiness", "WhatsApp Business"),
-              path: "/messaging/whatsapp",
-              icon: MessageSquare,
+              labelKey: "sidebar.inbox",
+              label: t("sidebar.inbox", "Inbox"),
+              path: "/messaging/whatsapp/conversations",
+              icon: Inbox,
               visibleWhen: flagOn("msgWhatsapp"),
-              matchPrefixes: ["/messaging/whatsapp"],
             },
             { labelKey: "sidebar.agentSetup", label: t("sidebar.agentSetup", "Agent Setup"), path: "/platforms/whatsapp/agent", icon: Bot, visibleWhen: flagOn("msgWhatsapp") },
           ],
@@ -526,6 +527,15 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           labelKey: "sidebar.workspace",
           label: t("sidebar.workspace", "Workspace"),
           entries: [
+            {
+              labelKey: "sidebar.whatsappBusiness",
+              label: t("sidebar.whatsappBusiness", "WhatsApp Business"),
+              path: "/messaging/whatsapp",
+              icon: MessageSquare,
+              visibleWhen: flagOn("msgWhatsapp"),
+              matchPrefixes: ["/messaging/whatsapp"],
+              excludePrefixes: ["/messaging/whatsapp/conversations"],
+            },
             { labelKey: "sidebar.whatsappShop", label: t("sidebar.whatsappShop", "WhatsApp Shop"), path: "/whatsapp-shop", icon: ShoppingBag, visibleWhen: flagOn("whatsappShop") },
           ],
         },
@@ -706,6 +716,10 @@ function matchesSegmentPrefix(pathname: string, prefix: string): boolean {
 
 function entryMatchesLocation(entry: NavEntry, pathname: string, search: string): boolean {
   if (entry.external) return false;
+
+  if (entry.excludePrefixes?.some((prefix) => matchesSegmentPrefix(pathname, prefix))) {
+    return false;
+  }
 
   if (entry.matchPaths?.some((candidate) => matchesRouterPath(candidate, pathname))) {
     return true;

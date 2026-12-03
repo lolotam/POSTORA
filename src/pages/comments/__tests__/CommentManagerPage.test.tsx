@@ -1,4 +1,3 @@
-import { useEffect } from "react";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,18 +5,17 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import CommentManagerPage, { type LockedCommentPlatform } from "../CommentManagerPage";
 
 const panelProps = vi.fn();
-const panelMount = vi.fn();
-const panelUnmount = vi.fn();
 const handlerProps = vi.fn();
 
 vi.mock("@/components/comments/CommentManagerPanel", () => ({
   CommentManagerPanel: (props: { platform: string }) => {
     panelProps(props);
-    useEffect(() => {
-      panelMount(props.platform);
-      return () => panelUnmount(props.platform);
-    }, []);
-    return <div data-testid="comment-manager-panel">{props.platform}</div>;
+    return (
+      <div data-testid="comment-manager-panel">
+        {props.platform}
+        <input aria-label="Mock panel draft" defaultValue="" />
+      </div>
+    );
   },
 }));
 
@@ -32,6 +30,7 @@ const flagState = vi.hoisted(() => ({
   flags: {
     commentManager: true,
     youtubeComments: true,
+    msgThreads: true,
   },
   isLoading: false,
 }));
@@ -60,11 +59,9 @@ function renderLocked(platform: LockedCommentPlatform, search = "") {
 
 describe("CommentManagerPage", () => {
   beforeEach(() => {
-    flagState.flags = { commentManager: true, youtubeComments: true };
+    flagState.flags = { commentManager: true, youtubeComments: true, msgThreads: true };
     flagState.isLoading = false;
     panelProps.mockClear();
-    panelMount.mockClear();
-    panelUnmount.mockClear();
     handlerProps.mockClear();
   });
 
@@ -128,18 +125,33 @@ describe("CommentManagerPage", () => {
       </MemoryRouter>,
     );
 
-    expect(panelMount).toHaveBeenCalledTimes(1);
-    expect(panelMount).toHaveBeenLastCalledWith("facebook");
+    const fbDraft = screen.getByLabelText("Mock panel draft") as HTMLInputElement;
+    await userEvent.type(fbDraft, "unsent fb reply");
+    expect(fbDraft.value).toBe("unsent fb reply");
 
     await userEvent.click(screen.getByRole("tab", { name: /instagram/i }));
 
-    expect(panelUnmount).toHaveBeenCalledWith("facebook");
-    expect(panelMount).toHaveBeenCalledTimes(2);
-    expect(panelMount).toHaveBeenLastCalledWith("instagram");
+    expect((screen.getByLabelText("Mock panel draft") as HTMLInputElement).value).toBe("");
+    expect(panelProps).toHaveBeenLastCalledWith({ platform: "instagram" });
+  });
+
+  it("hides the Threads tile on shared /comments when msgThreads is off and falls back from ?platform=threads", () => {
+    flagState.flags = { commentManager: true, youtubeComments: true, msgThreads: false };
+    render(
+      <MemoryRouter initialEntries={["/comments?platform=threads"]}>
+        <Routes>
+          <Route path="/comments" element={<CommentManagerPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(screen.queryByRole("tab", { name: /threads/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /facebook/i })).toHaveAttribute("aria-selected", "true");
+    expect(panelProps).toHaveBeenLastCalledWith({ platform: "facebook" });
   });
 
   it("waits while flags are loading on shared /comments?platform=youtube instead of mounting Facebook first", () => {
-    flagState.flags = { commentManager: true, youtubeComments: false };
+    flagState.flags = { commentManager: true, youtubeComments: false, msgThreads: true };
     flagState.isLoading = true;
     const { rerender } = render(
       <MemoryRouter initialEntries={["/comments?platform=youtube"]}>
@@ -152,7 +164,7 @@ describe("CommentManagerPage", () => {
     expect(screen.getByRole("status")).toBeInTheDocument();
     expect(panelProps).not.toHaveBeenCalled();
 
-    flagState.flags = { commentManager: true, youtubeComments: true };
+    flagState.flags = { commentManager: true, youtubeComments: true, msgThreads: true };
     flagState.isLoading = false;
     rerender(
       <MemoryRouter initialEntries={["/comments?platform=youtube"]}>
@@ -175,7 +187,7 @@ describe("CommentManagerPage", () => {
   });
 
   it("redirects /platforms/youtube/comments to /dashboard when youtubeComments is off without falling back to Facebook", () => {
-    flagState.flags = { commentManager: true, youtubeComments: false };
+    flagState.flags = { commentManager: true, youtubeComments: false, msgThreads: true };
     renderLocked("youtube");
 
     expect(screen.getByTestId("dashboard")).toBeInTheDocument();

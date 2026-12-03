@@ -1,4 +1,5 @@
 import { useTranslation } from "react-i18next";
+import { AutomationHandlerCard } from "@/components/messaging/AutomationHandlerCard";
 import { MessagingInbox } from "@/components/messaging/MessagingInbox";
 import { Camera, Sparkles, ArrowRight } from "lucide-react";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
@@ -40,7 +41,8 @@ export default function InstagramMessaging() {
         <GradientDivider tone="rose" />
 
         <Reveal delay={80}>
-          <GradientRingCard variant="rose" padded={false} hoverLift={false} ringIntensity="subtle" innerClassName="p-4 md:p-5">
+          <GradientRingCard variant="rose" padded={false} hoverLift={false} ringIntensity="subtle" innerClassName="space-y-4 p-4 md:p-5">
+            <AutomationHandlerCard platform="instagram" surface="dms" />
             <MessagingInbox platform="instagram" />
           </GradientRingCard>
         </Reveal>

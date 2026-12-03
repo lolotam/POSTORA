@@ -57,9 +57,10 @@ export default function CommentManagerPage({ lockedPlatform }: CommentManagerPag
   const { flags, isLoading: flagsLoading } = useFeatureFlags();
   useSocialAccounts();
 
-  // The YouTube tile is flag-gated, and the flag stays off for admins too until the migration
-  // that admits youtube rows has been applied by hand (see VISIBILITY_FLAG_KEYS).
-  const platforms = PLATFORMS.filter((p) => p.id !== "youtube" || flags.youtubeComments);
+  // The YouTube and Threads tiles are flag-gated so disabled destinations never appear in the switcher.
+  const platforms = PLATFORMS.filter(
+    (p) => (p.id !== "youtube" || flags.youtubeComments) && (p.id !== "threads" || flags.msgThreads),
+  );
 
   const platformParam = searchParams.get("platform") as CommentPlatform;
   const platform: CommentPlatform = lockedPlatform
