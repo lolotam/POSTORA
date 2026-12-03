@@ -1,6 +1,8 @@
 import { createElement } from "react";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
+import i18next from "i18next";
+import "@/i18n";
 import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_FLAGS, type FeatureFlags } from "@/hooks/useFeatureFlags";
@@ -363,7 +365,7 @@ describe("visibleNav and route resolution", () => {
     expect(pathsOf(visibleNav(navTree, flags, nonAdmin))).toContain("/messaging");
   });
 
-  it.each<{ flag: keyof FeatureFlags; path: string }>([
+  it.each<{ flag: keyof FeatureFlags; path: string; connected?: string }>([
     { flag: "smartScheduling", path: "/smart-scheduling" },
     { flag: "youtubeManagement", path: "/youtube" },
     { flag: "youtubeBenchmark", path: "/youtube/benchmark" },
@@ -380,34 +382,91 @@ describe("visibleNav and route resolution", () => {
     { flag: "adAnalytics", path: "/ad-analytics" },
     { flag: "leadsCrm", path: "/leads-crm" },
     { flag: "whatsappShop", path: "/whatsapp-shop" },
-    { flag: "msgWhatsapp", path: "/messaging/whatsapp" },
-    { flag: "msgWhatsapp", path: "/platforms/whatsapp/agent" },
-    { flag: "msgFacebook", path: "/messaging/facebook" },
-    { flag: "msgFacebook", path: "/platforms/facebook/agent" },
-    { flag: "msgInstagram", path: "/messaging/instagram" },
-    { flag: "msgInstagram", path: "/platforms/instagram/agent" },
-    { flag: "msgThreads", path: "/messaging/thread" },
-    { flag: "msgThreads", path: "/platforms/threads/agent" },
-    { flag: "commentManager", path: "/platforms/facebook/comments" },
-    { flag: "commentManager", path: "/platforms/instagram/comments" },
-    { flag: "youtubeComments", path: "/platforms/youtube/agent" },
-  ])("shows $path only when $flag is on", ({ flag, path }) => {
+    { flag: "msgWhatsapp", path: "/messaging/whatsapp", connected: "whatsapp" },
+    { flag: "msgWhatsapp", path: "/platforms/whatsapp/agent", connected: "whatsapp" },
+    { flag: "msgFacebook", path: "/messaging/facebook", connected: "facebook" },
+    { flag: "msgFacebook", path: "/platforms/facebook/agent", connected: "facebook" },
+    { flag: "msgInstagram", path: "/messaging/instagram", connected: "instagram" },
+    { flag: "msgInstagram", path: "/platforms/instagram/agent", connected: "instagram" },
+    { flag: "msgThreads", path: "/messaging/thread", connected: "threads" },
+    { flag: "msgThreads", path: "/platforms/threads/agent", connected: "threads" },
+    { flag: "commentManager", path: "/platforms/facebook/comments", connected: "facebook" },
+    { flag: "commentManager", path: "/platforms/instagram/comments", connected: "instagram" },
+    { flag: "youtubeComments", path: "/platforms/youtube/agent", connected: "youtube" },
+  ])("shows $path only when $flag is on", ({ flag, path, connected }) => {
     const offFlags: FeatureFlags = { ...DEFAULT_FLAGS, [flag]: false };
     const onFlags: FeatureFlags = { ...DEFAULT_FLAGS, [flag]: true };
+    const ctx: NavContext = connected
+      ? { ...nonAdmin, connectedPlatforms: new Set([connected]) }
+      : nonAdmin;
 
-    expect(pathsOf(visibleNav(navTree, offFlags, nonAdmin))).not.toContain(path);
-    expect(pathsOf(visibleNav(navTree, onFlags, nonAdmin))).toContain(path);
+    expect(pathsOf(visibleNav(navTree, offFlags, ctx))).not.toContain(path);
+    expect(pathsOf(visibleNav(navTree, onFlags, ctx))).toContain(path);
+  });
+
+  it("does not reveal an unconnected platform via Engage flags unless active on that route", () => {
+    const engageOnlyFlags: FeatureFlags = {
+      ...DEFAULT_FLAGS,
+      commentManager: true,
+      msgFacebook: true,
+      msgInstagram: true,
+      msgThreads: true,
+      msgWhatsapp: true,
+      youtubeComments: true,
+    };
+
+    expect(visibleNav(navTree, engageOnlyFlags, nonAdmin).map((ws) => ws.id)).toEqual(["all", "setup"]);
+
+    const directVisit = visibleNav(navTree, engageOnlyFlags, {
+      ...nonAdmin,
+      activePathname: "/platforms/instagram/comments",
+    });
+    expect(directVisit.map((ws) => ws.id)).toEqual(["all", "instagram", "setup"]);
+    expect(resolveActiveNav("/platforms/instagram/comments", "", directVisit)).toEqual({
+      workspaceId: "instagram",
+      activeEntryPath: "/platforms/instagram/comments",
+    });
+
+    const flagOffDirectVisit = visibleNav(
+      navTree,
+      { ...engageOnlyFlags, commentManager: false },
+      { ...nonAdmin, activePathname: "/platforms/instagram/comments" },
+    );
+    expect(flagOffDirectVisit.map((ws) => ws.id)).toEqual(["all", "setup"]);
+  });
+
+  it("resolves Engage section and entry labels in both English and Arabic via i18next", () => {
+    const enNav = buildNavTree((key, fallback) => i18next.getFixedT("en", "nav")(key, fallback));
+    const arTranslatedNav = buildNavTree((key, fallback) => i18next.getFixedT("ar", "nav")(key, fallback));
+
+    const fbEn = workspace(enNav, "facebook");
+    const fbEnEngage = fbEn.sections.find((s) => s.id === "facebook-engage");
+    expect(fbEnEngage?.label).toBe("Engage");
+    expect(fbEnEngage?.entries.map((e) => e.label)).toEqual(["Inbox", "Comments", "Agent Setup"]);
+
+    const fbAr = workspace(arTranslatedNav, "facebook");
+    const fbArEngage = fbAr.sections.find((s) => s.id === "facebook-engage");
+    expect(fbArEngage?.label).toBeTruthy();
+    expect(fbArEngage?.label).not.toBe("sidebar.engage");
+    for (const entry of fbArEngage?.entries ?? []) {
+      expect(entry.label).toBeTruthy();
+      expect(entry.label).not.toBe(entry.labelKey);
+    }
   });
 
   it("shows YouTube Comments only when both commentManager and youtubeComments are on", () => {
+    const withYoutubeConnected: NavContext = {
+      ...nonAdmin,
+      connectedPlatforms: new Set(["youtube"]),
+    };
     expect(
-      pathsOf(visibleNav(navTree, { ...DEFAULT_FLAGS, commentManager: true, youtubeComments: false }, nonAdmin)),
+      pathsOf(visibleNav(navTree, { ...DEFAULT_FLAGS, commentManager: true, youtubeComments: false }, withYoutubeConnected)),
     ).not.toContain("/platforms/youtube/comments");
     expect(
-      pathsOf(visibleNav(navTree, { ...DEFAULT_FLAGS, commentManager: false, youtubeComments: true }, nonAdmin)),
+      pathsOf(visibleNav(navTree, { ...DEFAULT_FLAGS, commentManager: false, youtubeComments: true }, withYoutubeConnected)),
     ).not.toContain("/platforms/youtube/comments");
     expect(
-      pathsOf(visibleNav(navTree, { ...DEFAULT_FLAGS, commentManager: true, youtubeComments: true }, nonAdmin)),
+      pathsOf(visibleNav(navTree, { ...DEFAULT_FLAGS, commentManager: true, youtubeComments: true }, withYoutubeConnected)),
     ).toContain("/platforms/youtube/comments");
   });
 

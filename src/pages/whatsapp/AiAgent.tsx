@@ -1,7 +1,7 @@
 import { Navigate, useParams } from "react-router-dom";
 import { AI_AGENT_TABS, type AiAgentTab } from "@/components/messaging/AiAgentManager";
 
-const UNIFIED_AGENT_SETTINGS = "/automation/agents?platform=whatsapp&surface=dms";
+const UNIFIED_AGENT_SETTINGS = "/platforms/whatsapp/agent?surface=dms";
 
 /**
  * Legacy WhatsApp AI agent settings now live in the Automation Hub's unified agent

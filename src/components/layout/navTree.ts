@@ -94,6 +94,10 @@ export interface NavContext {
   connectedPlatforms?: ReadonlySet<string>;
   /** Set when viewing a platform overview route (`/platforms/:platform`) directly. */
   activeWorkspaceId?: string;
+  /** Active location pathname so direct visits to visible platform routes keep their workspace in the rail. */
+  activePathname?: string;
+  /** Active location search query string paired with `activePathname`. */
+  activeSearch?: string;
 }
 
 /** A visibility rule: given the effective flags and the viewer, does the entry show? */
@@ -136,6 +140,8 @@ export interface NavLinkSection {
   /** The i18n key of the section heading, in the "nav" namespace. */
   labelKey: string;
   label: string;
+  /** Engagement sections only appear when the platform itself is already visible (connected, non-engage capability, or active route). */
+  isEngage?: boolean;
   entries: NavEntry[];
 }
 
@@ -286,6 +292,7 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           id: "facebook-engage",
           labelKey: "sidebar.engage",
           label: t("sidebar.engage", "Engage"),
+          isEngage: true,
           entries: [
             { labelKey: "sidebar.inbox", label: t("sidebar.inbox", "Inbox"), path: "/messaging/facebook", icon: Inbox, visibleWhen: flagOn("msgFacebook") },
             { labelKey: "sidebar.comments", label: t("sidebar.comments", "Comments"), path: "/platforms/facebook/comments", icon: MessageCircle, visibleWhen: flagOn("commentManager") },
@@ -335,6 +342,7 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           id: "instagram-engage",
           labelKey: "sidebar.engage",
           label: t("sidebar.engage", "Engage"),
+          isEngage: true,
           entries: [
             { labelKey: "sidebar.inbox", label: t("sidebar.inbox", "Inbox"), path: "/messaging/instagram", icon: Inbox, visibleWhen: flagOn("msgInstagram") },
             { labelKey: "sidebar.comments", label: t("sidebar.comments", "Comments"), path: "/platforms/instagram/comments", icon: MessageCircle, visibleWhen: flagOn("commentManager") },
@@ -380,6 +388,7 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           id: "threads-engage",
           labelKey: "sidebar.engage",
           label: t("sidebar.engage", "Engage"),
+          isEngage: true,
           entries: [
             { labelKey: "sidebar.threadsMentions", label: t("sidebar.threadsMentions", "Threads Mentions"), path: "/messaging/thread", icon: AtSign, visibleWhen: flagOn("msgThreads") },
             { labelKey: "sidebar.agentSetup", label: t("sidebar.agentSetup", "Agent Setup"), path: "/platforms/threads/agent", icon: Bot, visibleWhen: flagOn("msgThreads") },
@@ -453,6 +462,7 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           id: "youtube-engage",
           labelKey: "sidebar.engage",
           label: t("sidebar.engage", "Engage"),
+          isEngage: true,
           entries: [
             {
               labelKey: "sidebar.comments",
@@ -497,6 +507,7 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           id: "whatsapp-engage",
           labelKey: "sidebar.engage",
           label: t("sidebar.engage", "Engage"),
+          isEngage: true,
           entries: [
             {
               labelKey: "sidebar.whatsappBusiness",
@@ -656,10 +667,17 @@ export function visibleNav(tree: NavWorkspace[], flags: FeatureFlags, ctx: NavCo
       if (!workspace.platform) return true;
 
       const hasExtraEntries = workspace.sections.some((section) =>
-        section.entries.some((entry) => !entry.isOverview),
+        !section.isEngage && section.entries.some((entry) => !entry.isOverview),
       );
       const isConnected = ctx.connectedPlatforms?.has(workspace.platform) ?? false;
-      const isCurrentPlatformRoute = ctx.activeWorkspaceId === workspace.id;
+      const isCurrentPlatformRoute =
+        ctx.activeWorkspaceId === workspace.id ||
+        (ctx.activePathname !== undefined &&
+          workspace.sections.some((section) =>
+            section.entries.some((entry) =>
+              entryMatchesLocation(entry, ctx.activePathname!, ctx.activeSearch ?? ""),
+            ),
+          ));
 
       return hasExtraEntries || isConnected || isCurrentPlatformRoute;
     });

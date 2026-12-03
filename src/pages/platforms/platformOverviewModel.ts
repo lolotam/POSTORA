@@ -73,13 +73,13 @@ export function getPlatformSharedLinks(
   switch (platform) {
     case "facebook": {
       if (flags.msgFacebook) {
-        links.push({ kind: "inbox", to: "/messaging?platform=facebook" });
+        links.push({ kind: "inbox", to: "/messaging/facebook" });
       }
       if (flags.commentManager) {
-        links.push({ kind: "comments", to: "/comments?platform=facebook" });
+        links.push({ kind: "comments", to: "/platforms/facebook/comments" });
       }
       if (flags.msgFacebook) {
-        links.push({ kind: "agent", to: "/automation/agents?platform=facebook" });
+        links.push({ kind: "agent", to: "/platforms/facebook/agent" });
       }
       if (flags.analyticsFacebook) {
         links.push({ kind: "analytics", to: "/analytics/facebook" });
@@ -98,13 +98,13 @@ export function getPlatformSharedLinks(
 
     case "instagram": {
       if (flags.msgInstagram) {
-        links.push({ kind: "inbox", to: "/messaging?platform=instagram" });
+        links.push({ kind: "inbox", to: "/messaging/instagram" });
       }
       if (flags.commentManager) {
-        links.push({ kind: "comments", to: "/comments?platform=instagram" });
+        links.push({ kind: "comments", to: "/platforms/instagram/comments" });
       }
       if (flags.msgInstagram) {
-        links.push({ kind: "agent", to: "/automation/agents?platform=instagram" });
+        links.push({ kind: "agent", to: "/platforms/instagram/agent" });
       }
       if (flags.analyticsInstagram) {
         links.push({ kind: "analytics", to: "/analytics/instagram" });
@@ -115,7 +115,7 @@ export function getPlatformSharedLinks(
     case "threads": {
       if (flags.msgThreads) {
         links.push({ kind: "mentions", to: "/messaging/thread" });
-        links.push({ kind: "agent", to: "/automation/agents?platform=threads" });
+        links.push({ kind: "agent", to: "/platforms/threads/agent" });
       }
       if (flags.analyticsThreads) {
         links.push({ kind: "analytics", to: "/analytics/threads" });
@@ -132,12 +132,12 @@ export function getPlatformSharedLinks(
 
     case "youtube": {
       if (flags.commentManager && flags.youtubeComments) {
-        links.push({ kind: "comments", to: "/comments?platform=youtube" });
+        links.push({ kind: "comments", to: "/platforms/youtube/comments" });
       }
       if (flags.youtubeComments) {
         links.push({
           kind: "agent",
-          to: "/automation/agents?platform=youtube&surface=comments",
+          to: "/platforms/youtube/agent?surface=comments",
         });
       }
       if (flags.youtubeManagement) {
@@ -154,8 +154,8 @@ export function getPlatformSharedLinks(
 
     case "whatsapp": {
       if (flags.msgWhatsapp) {
-        links.push({ kind: "inbox", to: "/messaging?platform=whatsapp" });
-        links.push({ kind: "agent", to: "/automation/agents?platform=whatsapp" });
+        links.push({ kind: "inbox", to: "/messaging/whatsapp/conversations" });
+        links.push({ kind: "agent", to: "/platforms/whatsapp/agent" });
         links.push({ kind: "whatsappBusiness", to: "/messaging/whatsapp" });
       }
       if (flags.whatsappShop) {

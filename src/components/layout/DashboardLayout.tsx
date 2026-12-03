@@ -103,8 +103,10 @@ function DashboardLayoutInner({
         flagsLoading,
         connectedPlatforms,
         activeWorkspaceId: overviewWorkspaceId,
+        activePathname: location.pathname,
+        activeSearch: location.search,
       }),
-    [navTree, flags, isAdmin, flagsLoading, connectedPlatforms, overviewWorkspaceId],
+    [navTree, flags, isAdmin, flagsLoading, connectedPlatforms, overviewWorkspaceId, location.pathname, location.search],
   );
 
   const { workspaceId: activeWorkspaceId, activeEntryPath } = useMemo(

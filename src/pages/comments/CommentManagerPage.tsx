@@ -84,7 +84,7 @@ export default function CommentManagerPage({ lockedPlatform }: CommentManagerPag
     }, { replace: true });
   };
 
-  if (lockedPlatform && flagsLoading) {
+  if (flagsLoading) {
     return (
       <div className="flex flex-1 items-center justify-center p-6">
         <p role="status" className="text-sm text-muted-foreground">

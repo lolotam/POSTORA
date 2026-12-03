@@ -131,11 +131,7 @@ vi.mock("@/pages/AdManager", () => ({ default: () => <div data-testid="page-ad-m
 vi.mock("@/pages/AdAnalytics", () => ({ default: () => <div data-testid="page-ad-analytics">AdAnalytics page</div> }));
 vi.mock("@/pages/LeadsCRM", () => ({ default: () => <div data-testid="page-leads-crm">LeadsCRM page</div> }));
 vi.mock("@/pages/messaging/ThreadsMentions", () => ({
-  default: ({ lockedPlatform }: { lockedPlatform?: string }) => (
-    <div data-testid="page-threads-mentions" data-locked-platform={lockedPlatform ?? ""}>
-      ThreadsMentions page
-    </div>
-  ),
+  default: () => <div data-testid="page-threads-mentions">ThreadsMentions page</div>,
 }));
 vi.mock("@/pages/messaging/FacebookMessaging", () => ({ default: () => <div data-testid="page-fb-messaging">FacebookMessaging page</div> }));
 vi.mock("@/pages/messaging/InstagramMessaging", () => ({ default: () => <div data-testid="page-ig-messaging">InstagramMessaging page</div> }));
@@ -284,7 +280,7 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     { url: "/analytics/instagram", testId: "page-ig-analytics", workspace: "Instagram", entry: "/analytics/instagram" },
     { url: "/analytics/instagram/performance", testId: "page-ig-analytics", workspace: "Instagram", entry: "/analytics/instagram" },
     { url: "/platforms/threads", testId: "page-platform-overview", workspace: "Threads", entry: "/platforms/threads" },
-    { url: "/messaging/thread", testId: "page-threads-mentions", lockedPlatform: "threads", workspace: "Threads", entry: "/messaging/thread" },
+    { url: "/messaging/thread", testId: "page-threads-mentions", workspace: "Threads", entry: "/messaging/thread" },
     { url: "/platforms/threads/agent", testId: "page-agents", lockedPlatform: "threads", workspace: "Threads", entry: "/platforms/threads/agent" },
     { url: "/analytics/threads", testId: "page-threads-analytics", workspace: "Threads", entry: "/analytics/threads" },
     { url: "/platforms/tiktok", testId: "page-platform-overview", workspace: "TikTok", entry: "/platforms/tiktok" },
@@ -510,10 +506,10 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
   });
 
   it.each([
-    { from: "/messaging/whatsapp/auto-replies", expectedUrl: "/automation/agents?platform=whatsapp&surface=dms", expectedTestId: "page-agents", workspace: "All", entry: "/automation/agents?platform=facebook" },
-    { from: "/messaging/whatsapp/automation", expectedUrl: "/automation/agents?platform=whatsapp&surface=dms", expectedTestId: "page-agents", workspace: "All", entry: "/automation/agents?platform=facebook" },
-    { from: "/messaging/whatsapp/ai-agent", expectedUrl: "/automation/agents?platform=whatsapp&surface=dms", expectedTestId: "page-agents", workspace: "All", entry: "/automation/agents?platform=facebook" },
-    { from: "/messaging/whatsapp/ai-agent/tools", expectedUrl: "/automation/agents?platform=whatsapp&surface=dms&tab=tools", expectedTestId: "page-agents", workspace: "All", entry: "/automation/agents?platform=facebook" },
+    { from: "/messaging/whatsapp/auto-replies", expectedUrl: "/platforms/whatsapp/agent?surface=dms", expectedTestId: "page-agents", workspace: "WhatsApp", entry: "/platforms/whatsapp/agent" },
+    { from: "/messaging/whatsapp/automation", expectedUrl: "/platforms/whatsapp/agent?surface=dms", expectedTestId: "page-agents", workspace: "WhatsApp", entry: "/platforms/whatsapp/agent" },
+    { from: "/messaging/whatsapp/ai-agent", expectedUrl: "/platforms/whatsapp/agent?surface=dms", expectedTestId: "page-agents", workspace: "WhatsApp", entry: "/platforms/whatsapp/agent" },
+    { from: "/messaging/whatsapp/ai-agent/tools", expectedUrl: "/platforms/whatsapp/agent?surface=dms&tab=tools", expectedTestId: "page-agents", workspace: "WhatsApp", entry: "/platforms/whatsapp/agent" },
     { from: "/messaging/whatsapp/webhooks", expectedUrl: "/messaging/whatsapp/setup?tab=webhooks", expectedTestId: "page-whatsapp-setup", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
     { from: "/messaging/whatsapp?tab=webhooks", expectedUrl: "/messaging/whatsapp/setup?tab=webhooks", expectedTestId: "page-whatsapp-setup", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
   ])("resolves WhatsApp child redirect $from -> $expectedUrl when msgWhatsapp is on", async ({ from, expectedUrl, expectedTestId, workspace, entry }) => {

@@ -1,4 +1,5 @@
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import CommentManagerPage, { type LockedCommentPlatform } from "../CommentManagerPage";
@@ -74,14 +75,19 @@ describe("CommentManagerPage", () => {
     expect(panelProps).toHaveBeenLastCalledWith({ platform: "instagram" });
   });
 
-  it.each<LockedCommentPlatform>(["facebook", "instagram", "youtube"])(
-    "hides the platform switcher and locks %s even when ?platform= asks for another platform",
-    (platform) => {
+  it.each<{ platform: LockedCommentPlatform; heading: string }>([
+    { platform: "facebook", heading: "Facebook Comments" },
+    { platform: "instagram", heading: "Instagram Comments" },
+    { platform: "youtube", heading: "YouTube Comments" },
+  ])(
+    "hides the platform switcher and locks $platform even when ?platform= asks for another platform",
+    ({ platform, heading }) => {
       const other = platform === "facebook" ? "instagram" : "facebook";
       renderLocked(platform, `?platform=${other}`);
 
       expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
       expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: heading })).toBeInTheDocument();
       expect(panelProps).toHaveBeenCalledTimes(1);
       expect(panelProps).toHaveBeenLastCalledWith({ platform });
       expect(handlerProps).toHaveBeenLastCalledWith(
@@ -89,6 +95,48 @@ describe("CommentManagerPage", () => {
       );
     },
   );
+
+  it("navigates to /messaging/thread when clicking the Threads tile on shared /comments", async () => {
+    render(
+      <MemoryRouter initialEntries={["/comments?platform=facebook"]}>
+        <Routes>
+          <Route path="/comments" element={<CommentManagerPage />} />
+          <Route path="/messaging/thread" element={<div data-testid="threads-mentions-route" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await userEvent.click(screen.getByRole("tab", { name: /threads/i }));
+    expect(screen.getByTestId("threads-mentions-route")).toBeInTheDocument();
+  });
+
+  it("waits while flags are loading on shared /comments?platform=youtube instead of mounting Facebook first", () => {
+    flagState.flags = { commentManager: true, youtubeComments: false };
+    flagState.isLoading = true;
+    const { rerender } = render(
+      <MemoryRouter initialEntries={["/comments?platform=youtube"]}>
+        <Routes>
+          <Route path="/comments" element={<CommentManagerPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    expect(panelProps).not.toHaveBeenCalled();
+
+    flagState.flags = { commentManager: true, youtubeComments: true };
+    flagState.isLoading = false;
+    rerender(
+      <MemoryRouter initialEntries={["/comments?platform=youtube"]}>
+        <Routes>
+          <Route path="/comments" element={<CommentManagerPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(panelProps).toHaveBeenCalledTimes(1);
+    expect(panelProps).toHaveBeenLastCalledWith({ platform: "youtube" });
+  });
 
   it("redirects locked routes to /dashboard when commentManager is off", () => {
     flagState.flags.commentManager = false;

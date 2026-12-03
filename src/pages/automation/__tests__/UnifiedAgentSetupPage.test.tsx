@@ -1,5 +1,5 @@
 import { render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import UnifiedAgentSetupPage from "../UnifiedAgentSetupPage";
 
@@ -50,6 +50,19 @@ function renderAt(search: string) {
   );
 }
 
+function resetMockState() {
+  flags.msgWhatsapp = true;
+  flags.msgFacebook = true;
+  flags.msgInstagram = true;
+  flags.msgThreads = true;
+  flags.youtubeComments = true;
+  flagLoadState.isLoading = false;
+  managerProps.mockClear();
+}
+
+beforeEach(resetMockState);
+afterEach(resetMockState);
+
 describe("UnifiedAgentSetupPage for YouTube", () => {
   it("offers YouTube as a comments-only surface: no DM toggle, comments handed to the agent", () => {
     // YouTube has no private messages, so the DM toggle would configure nothing. The page owns
@@ -67,7 +80,36 @@ describe("UnifiedAgentSetupPage for YouTube", () => {
     flags.youtubeComments = false;
     renderAt("?platform=youtube");
     expect(screen.getByTestId("dashboard")).toBeInTheDocument();
+  });
+
+  it("waits while flags are loading on unlocked /automation?platform=youtube before redirecting or mounting", () => {
+    flagLoadState.isLoading = true;
+    flags.youtubeComments = false;
+    const { rerender } = render(
+      <MemoryRouter initialEntries={["/automation?platform=youtube"]}>
+        <Routes>
+          <Route path="/automation" element={<UnifiedAgentSetupPage />} />
+          <Route path="/dashboard" element={<span data-testid="dashboard" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    expect(screen.queryByTestId("dashboard")).not.toBeInTheDocument();
+    expect(managerProps).not.toHaveBeenCalled();
+
+    flagLoadState.isLoading = false;
     flags.youtubeComments = true;
+    rerender(
+      <MemoryRouter initialEntries={["/automation?platform=youtube"]}>
+        <Routes>
+          <Route path="/automation" element={<UnifiedAgentSetupPage />} />
+          <Route path="/dashboard" element={<span data-testid="dashboard" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(managerProps).toHaveBeenLastCalledWith(expect.objectContaining({ platform: "youtube", surface: "comments" }));
   });
 });
 
@@ -85,13 +127,12 @@ describe("UnifiedAgentSetupPage tab from the URL", () => {
 
 describe("UnifiedAgentSetupPage with lockedPlatform", () => {
   it.each([
-    { platform: "facebook" as const, flag: "msgFacebook" as const },
-    { platform: "instagram" as const, flag: "msgInstagram" as const },
-    { platform: "whatsapp" as const, flag: "msgWhatsapp" as const },
-    { platform: "threads" as const, flag: "msgThreads" as const },
-    { platform: "youtube" as const, flag: "youtubeComments" as const },
-  ])("hides the platform switcher and locks $platform even when ?platform= differs", ({ platform, flag }) => {
-    managerProps.mockClear();
+    { platform: "facebook" as const, flag: "msgFacebook" as const, heading: "Facebook AI Agent" },
+    { platform: "instagram" as const, flag: "msgInstagram" as const, heading: "Instagram AI Agent" },
+    { platform: "whatsapp" as const, flag: "msgWhatsapp" as const, heading: "WhatsApp AI Agent" },
+    { platform: "threads" as const, flag: "msgThreads" as const, heading: "Threads AI Agent" },
+    { platform: "youtube" as const, flag: "youtubeComments" as const, heading: "YouTube AI Agent" },
+  ])("hides the platform switcher and locks $platform even when ?platform= differs", ({ platform, flag, heading }) => {
     const otherPlatform = platform === "whatsapp" ? "facebook" : "whatsapp";
     const { unmount } = render(
       <MemoryRouter initialEntries={[`/platforms/${platform}/agent?platform=${otherPlatform}`]}>
@@ -104,6 +145,7 @@ describe("UnifiedAgentSetupPage with lockedPlatform", () => {
 
     expect(screen.queryByRole("tablist", { name: /social channels/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: heading })).toBeInTheDocument();
     expect(managerProps).toHaveBeenLastCalledWith(expect.objectContaining({ platform }));
     unmount();
 
@@ -118,11 +160,9 @@ describe("UnifiedAgentSetupPage with lockedPlatform", () => {
       </MemoryRouter>,
     );
     expect(screen.getByTestId("dashboard")).toBeInTheDocument();
-    flags[flag] = true;
   });
 
   it("waits while flags are loading before mounting AiAgentManager on a locked route", () => {
-    managerProps.mockClear();
     flagLoadState.isLoading = true;
     render(
       <MemoryRouter initialEntries={["/platforms/instagram/agent"]}>
@@ -134,6 +174,5 @@ describe("UnifiedAgentSetupPage with lockedPlatform", () => {
 
     expect(screen.getByRole("status")).toBeInTheDocument();
     expect(managerProps).not.toHaveBeenCalled();
-    flagLoadState.isLoading = false;
   });
 });

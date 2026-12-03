@@ -3,13 +3,6 @@ import { describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import ThreadsMentions from "../ThreadsMentions";
 
-vi.mock("@/hooks/useFeatureFlags", () => ({
-  useFeatureFlags: () => ({
-    flags: { msgThreads: true, youtubeComments: true, commentManager: true },
-    isLoading: false,
-  }),
-}));
-
 vi.mock("@/hooks/useAuth", () => ({
   useAuth: () => ({ session: { user: { id: "user-1" } } }),
 }));
@@ -50,29 +43,20 @@ vi.mock("@/components/messaging/threads/ThreadsAuthorAvatarContext", () => ({
 }));
 
 describe("ThreadsMentions", () => {
-  it("hides the cross-platform switcher and links AI settings to /platforms/threads/agent when lockedPlatform is threads", () => {
-    render(
-      <MemoryRouter initialEntries={["/messaging/thread"]}>
-        <ThreadsMentions lockedPlatform="threads" />
-      </MemoryRouter>,
-    );
-
-    expect(screen.queryByRole("tablist", { name: /mention channels/i })).not.toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: /threads mentions/i })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /ai & automation settings/i })).toHaveAttribute(
-      "href",
-      "/platforms/threads/agent?surface=dms",
-    );
-  });
-
-  it("renders the cross-platform channel switcher when unlocked", () => {
+  it("renders only the locked Threads view without a cross-platform switcher and links AI settings to /platforms/threads/agent", () => {
     render(
       <MemoryRouter initialEntries={["/messaging/thread"]}>
         <ThreadsMentions />
       </MemoryRouter>,
     );
 
-    expect(screen.getByRole("tablist", { name: /mention channels/i })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /facebook/i })).toBeInTheDocument();
+    expect(screen.queryByRole("tablist", { name: /mention channels/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /facebook|instagram|youtube/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /mentions/i })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /threads mentions/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /ai & automation settings/i })).toHaveAttribute(
+      "href",
+      "/platforms/threads/agent?surface=dms",
+    );
   });
 });

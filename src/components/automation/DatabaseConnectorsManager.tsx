@@ -76,6 +76,7 @@ import { CATEGORY_TABS, useConnectorWorkspace } from "@/features/connectors";
 import { ComposioConnectCard } from "@/components/automation/connectors/ComposioConnectCard";
 import { ConnectionPicker } from "@/components/automation/connectors/ConnectionPicker";
 import { ConnectorUsageLine, ToolUsageLine } from "@/components/automation/connectors/ConnectorUsageLine";
+import { resolvePlatformAgentSetupPath } from "@/components/layout/agentSetupPath";
 import { SupabaseSchemaPicker } from "@/components/automation/SupabaseSchemaPicker";
 import {
   accountLabel,
@@ -917,7 +918,10 @@ function DatabaseConnectorsOverview({
                         {owner && (
                           <Link
                             className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline"
-                            to={`/automation/agents?platform=${owner.platform}&tab=tools&account=${owner.id}`}
+                            to={resolvePlatformAgentSetupPath(owner.platform, {
+                              tab: "tools",
+                              account: owner.id,
+                            })}
                           >
                             {t("common:edit", "Edit")} <ExternalLink className="h-3.5 w-3.5" />
                           </Link>

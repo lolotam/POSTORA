@@ -287,14 +287,14 @@ export function AnimatedRoutes() {
             <Route path="analytics" element={<AnimatedPage><WhatsAppAnalytics /></AnimatedPage>} />
             <Route path="quick-replies" element={<AnimatedPage><WhatsAppQuickReplies /></AnimatedPage>} />
             {/* Auto-replies are configured inside the unified agent's settings tab. */}
-            <Route path="auto-replies" element={<Navigate to="/automation/agents?platform=whatsapp&surface=dms" replace />} />
+            <Route path="auto-replies" element={<Navigate to="/platforms/whatsapp/agent?surface=dms" replace />} />
             <Route path="broadcasts" element={<AnimatedPage><WhatsAppBroadcasts /></AnimatedPage>} />
             <Route path="agents" element={<AnimatedPage><WhatsAppAgents /></AnimatedPage>} />
-            {/* Legacy WhatsApp AI agent settings redirect to the Automation Hub, keeping the active tab. */}
+            {/* Legacy WhatsApp AI agent settings redirect to the locked WhatsApp agent page, keeping the active tab. */}
             <Route path="ai-agent" element={<WhatsAppAiAgent />} />
             <Route path="ai-agent/:tab" element={<WhatsAppAiAgent />} />
-            {/* The WhatsApp automation hub was replaced by the unified Automation Hub portal. */}
-            <Route path="automation" element={<Navigate to="/automation/agents?platform=whatsapp&surface=dms" replace />} />
+            {/* The WhatsApp automation hub was replaced by the WhatsApp AI agent setup page. */}
+            <Route path="automation" element={<Navigate to="/platforms/whatsapp/agent?surface=dms" replace />} />
             <Route path="profile" element={<AnimatedPage><WhatsAppBusinessProfile /></AnimatedPage>} />
             {/* Webhooks now live as a tab inside Setup; existing links and bookmarks land there. */}
             <Route path="webhooks" element={<Navigate to={whatsappRetiredRoutes.webhooks} replace />} />
@@ -304,7 +304,7 @@ export function AnimatedRoutes() {
             <Route path="setup" element={<AnimatedPage><WhatsAppSetup /></AnimatedPage>} />
             <Route path="docs" element={<AnimatedPage><WhatsAppDocs /></AnimatedPage>} />
           </Route>
-          <Route path="/messaging/thread" element={<AnimatedPage><ThreadsMentions lockedPlatform="threads" /></AnimatedPage>} />
+          <Route path="/messaging/thread" element={<AnimatedPage><ThreadsMentions /></AnimatedPage>} />
           <Route path="/messaging/threads" element={<Navigate to="/messaging/thread" replace />} />
           <Route path="/comments" element={<AnimatedPage><CommentManagerPage /></AnimatedPage>} />
           <Route path="/youtube" element={<AnimatedPage><YouTubeManagementPage /></AnimatedPage>} />
