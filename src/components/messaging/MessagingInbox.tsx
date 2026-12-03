@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Facebook, Camera, MessageSquare, Loader2, Plus, AlertTriangle, ArrowLeft } from "lucide-react";
@@ -21,25 +21,52 @@ export type MessagingInboxPlatform = "facebook" | "instagram";
 
 interface MessagingInboxProps {
   platform?: MessagingInboxPlatform;
-  /** Notified whenever the active account changes (including initial auto-selection). */
+  /** Controlled active account id owned by the host page. */
+  selectedAccountId?: string | null;
+  /** Notified whenever the active account changes or clears. */
   onAccountChange?: (accountId: string | null) => void;
 }
 
 type InboxTab = MessagingInboxPlatform | "whatsapp";
 
-export function MessagingInbox({ platform, onAccountChange }: MessagingInboxProps) {
+export function MessagingInbox({
+  platform,
+  selectedAccountId: controlledAccountId,
+  onAccountChange,
+}: MessagingInboxProps) {
   const { t } = useTranslation("inbox");
   const { flags } = useFeatureFlags();
   const { accounts, isLoading: accountsLoading } = useMessagingAccounts();
   const defaultTab: InboxTab = platform || (flags.msgFacebook ? "facebook" : flags.msgInstagram ? "instagram" : flags.msgWhatsapp ? "whatsapp" : "facebook");
   const [platformTab, setPlatformTab] = useState<InboxTab>(defaultTab);
-  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
+  const isControlledAccount = controlledAccountId !== undefined;
+  const [uncontrolledAccountId, setUncontrolledAccountId] = useState<string | null>(null);
+  const rawSelectedAccountId = isControlledAccount ? controlledAccountId : uncontrolledAccountId;
   const [selectedConversation, setSelectedConversation] = useState<Conversation | null>(null);
+
+  const setAccountId = useCallback(
+    (nextId: string | null) => {
+      if (!isControlledAccount) {
+        setUncontrolledAccountId(nextId);
+      }
+      onAccountChange?.(nextId);
+    },
+    [isControlledAccount, onAccountChange],
+  );
 
   const [searchParams, setSearchParams] = useSearchParams();
   const [newConvOpen, setNewConvOpen] = useState(false);
   const [labelFilter, setLabelFilter] = useState<string | null>(null);
   const { assignments } = useWhatsAppLabels();
+
+  const platformAccounts = useMemo(
+    () => accounts.filter((account) => account.platform === platformTab),
+    [accounts, platformTab],
+  );
+  const selectedAccount =
+    platformAccounts.find((account) => account.id === rawSelectedAccountId) ??
+    (!accountsLoading ? platformAccounts[0] ?? null : null);
+  const selectedAccountId = selectedAccount?.id ?? null;
 
   const messagingPlatform = platformTab === "facebook" ? "MESSENGER" : platformTab === "instagram" ? "INSTAGRAM" : "WHATSAPP";
   const { data: conversations = [], isLoading: convsLoading, error: convsError } = useConversations(selectedAccountId, messagingPlatform);
@@ -47,22 +74,19 @@ export function MessagingInbox({ platform, onAccountChange }: MessagingInboxProp
     && convsError instanceof Error
     && /instagram_manage_messages|instagram_business_manage_messages|MISSING_SCOPE|PERMISSION_ERROR|TOKEN_EXPIRED/i.test(convsError.message);
 
-  const selectedAccount = accounts.find((a) => a.id === selectedAccountId);
   const pageId = selectedAccount?.platform_user_id || "";
 
   useEffect(() => {
-    const platformAccounts = accounts.filter((account) => account.platform === platformTab);
-    if (platformAccounts.length === 0) return;
-    const stillValid = selectedAccountId && platformAccounts.some((account) => account.id === selectedAccountId);
-    if (!stillValid) {
-      setSelectedAccountId(platformAccounts[0].id);
+    if (accountsLoading) return;
+    const fallbackId = platformAccounts[0]?.id ?? null;
+    const stillValid = Boolean(
+      rawSelectedAccountId && platformAccounts.some((account) => account.id === rawSelectedAccountId),
+    );
+    if (!stillValid && rawSelectedAccountId !== fallbackId) {
+      setAccountId(fallbackId);
       setSelectedConversation(null);
     }
-  }, [accounts, platformTab, selectedAccountId]);
-
-  useEffect(() => {
-    onAccountChange?.(selectedAccountId);
-  }, [onAccountChange, selectedAccountId]);
+  }, [accountsLoading, platformAccounts, rawSelectedAccountId, setAccountId]);
 
   // Deep links carry messaging_cache.id (`chat`), which is stable, rather than the
   // external conversation string. Restoring from the URL is WhatsApp-only and
@@ -93,13 +117,13 @@ export function MessagingInbox({ platform, onAccountChange }: MessagingInboxProp
   };
 
   const handleAccountChange = (id: string) => {
-    setSelectedAccountId(id);
+    setAccountId(id);
     selectConversation(null);
   };
 
   const handleTabChange = (tab: string) => {
     setPlatformTab(tab as InboxTab);
-    setSelectedAccountId(null);
+    setAccountId(null);
     setSelectedConversation(null);
   };
 

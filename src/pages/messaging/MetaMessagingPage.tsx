@@ -122,7 +122,11 @@ export function MetaMessagingPage({ platform }: { platform: MessagingInboxPlatfo
           innerClassName="space-y-4 p-4 md:p-5"
         >
           <AutomationHandlerCard platform={platform} accountId={selectedAccountId} surface="dms" />
-          <MessagingInbox platform={platform} onAccountChange={setSelectedAccountId} />
+          <MessagingInbox
+            platform={platform}
+            selectedAccountId={selectedAccountId}
+            onAccountChange={setSelectedAccountId}
+          />
         </GradientRingCard>
       </Reveal>
     </div>

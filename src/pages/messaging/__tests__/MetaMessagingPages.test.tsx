@@ -4,12 +4,16 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import FacebookMessaging from "../FacebookMessaging";
 import InstagramMessaging from "../InstagramMessaging";
 
-const messagingAccounts = vi.hoisted(() => [
+const initialAccounts = vi.hoisted(() => [
   { id: "fb-1", platform: "facebook", platform_username: "FB Page One", platform_user_id: "p-fb-1", avatar_url: null, is_active: true },
   { id: "fb-2", platform: "facebook", platform_username: "FB Page Two", platform_user_id: "p-fb-2", avatar_url: null, is_active: true },
   { id: "ig-1", platform: "instagram", platform_username: "IG Brand One", platform_user_id: "p-ig-1", avatar_url: null, is_active: true },
   { id: "ig-2", platform: "instagram", platform_username: "IG Brand Two", platform_user_id: "p-ig-2", avatar_url: null, is_active: true },
 ]);
+
+const accountState = vi.hoisted(() => ({
+  accounts: [] as typeof initialAccounts,
+}));
 
 const flagState = vi.hoisted(() => ({
   flags: {
@@ -21,10 +25,14 @@ const flagState = vi.hoisted(() => ({
 }));
 
 const useMessagingAccountsSpy = vi.hoisted(() =>
-  vi.fn(() => ({ accounts: messagingAccounts, isLoading: false })),
+  vi.fn(() => ({ accounts: accountState.accounts, isLoading: false })),
+);
+const useConversationsSpy = vi.hoisted(() =>
+  vi.fn((_accountId: string | null, _platform: string) => ({ data: [], isLoading: false, error: null })),
 );
 const useAutomationHandlersSpy = vi.hoisted(() => vi.fn());
 const saveForAccountSpy = vi.hoisted(() => vi.fn());
+const renderPairs: Array<{ handlerAccountId: string | null; inboxAccountId: string | null }> = [];
 
 vi.mock("@/hooks/useFeatureFlags", () => ({
   useFeatureFlags: () => ({ flags: flagState.flags, isLoading: flagState.isLoading }),
@@ -32,15 +40,22 @@ vi.mock("@/hooks/useFeatureFlags", () => ({
 
 vi.mock("@/hooks/useMessaging", () => ({
   useMessagingAccounts: useMessagingAccountsSpy,
-  useConversations: () => ({ data: [], isLoading: false, error: null }),
+  useConversations: (accountId: string | null, platform: string) => {
+    const result = useConversationsSpy(accountId, platform);
+    if (renderPairs.length > 0) {
+      renderPairs[renderPairs.length - 1].inboxAccountId = accountId;
+    }
+    return result;
+  },
 }));
 
 vi.mock("@/hooks/useSocialAccounts", () => ({
-  useSocialAccounts: () => ({ data: messagingAccounts }),
+  useSocialAccounts: () => ({ data: accountState.accounts }),
 }));
 
 vi.mock("@/hooks/useAutomationHandlers", () => ({
   useAutomationHandlers: (accountId: string | null) => {
+    renderPairs.push({ handlerAccountId: accountId, inboxAccountId: null });
     useAutomationHandlersSpy(accountId);
     return {
       handlers: accountId
@@ -90,9 +105,12 @@ function renderPage(platform: "facebook" | "instagram") {
 
 describe("Dedicated Meta messaging pages", () => {
   beforeEach(() => {
+    accountState.accounts = [...initialAccounts];
     flagState.flags = { msgFacebook: true, msgInstagram: true, msgWhatsapp: false };
     flagState.isLoading = false;
+    renderPairs.length = 0;
     useMessagingAccountsSpy.mockClear();
+    useConversationsSpy.mockClear();
     useAutomationHandlersSpy.mockClear();
     saveForAccountSpy.mockClear();
   });
@@ -164,6 +182,7 @@ describe("Dedicated Meta messaging pages", () => {
       expect(useAutomationHandlersSpy).toHaveBeenLastCalledWith(firstId);
 
       // Switch account inside MessagingInbox's AccountSelector.
+      const pairsBeforeSwitch = renderPairs.length;
       const inboxAccountTrigger = screen
         .getAllByRole("combobox")
         .find((el) => el.textContent?.includes(firstName));
@@ -172,6 +191,10 @@ describe("Dedicated Meta messaging pages", () => {
       fireEvent.keyDown(inboxAccountTrigger!, { key: "Enter" });
       fireEvent.click(await screen.findByRole("option", { name: new RegExp(secondName) }));
 
+      // Controlled selection updates both handler card and inbox in the exact same render commit.
+      const switchPairs = renderPairs.slice(pairsBeforeSwitch);
+      expect(switchPairs.some((pair) => pair.handlerAccountId === firstId && pair.inboxAccountId === secondId)).toBe(false);
+      expect(switchPairs.some((pair) => pair.handlerAccountId === secondId && pair.inboxAccountId === secondId)).toBe(true);
       expect(useAutomationHandlersSpy).toHaveBeenLastCalledWith(secondId);
 
       // Saving a handler setting targets the newly selected second account.
@@ -181,4 +204,44 @@ describe("Dedicated Meta messaging pages", () => {
       expect(saveForAccountSpy).toHaveBeenCalledWith(secondId, { automation_handler: "n8n" });
     },
   );
+
+  it("clears or falls back cleanly when the selected account disappears from the active list", async () => {
+    const { rerender } = renderPage("facebook");
+
+    // Select second account fb-2
+    const inboxAccountTrigger = screen
+      .getAllByRole("combobox")
+      .find((el) => el.textContent?.includes("FB Page One"));
+    fireEvent.keyDown(inboxAccountTrigger!, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: /FB Page Two/ }));
+    expect(useAutomationHandlersSpy).toHaveBeenLastCalledWith("fb-2");
+    expect(screen.getByTestId("conversation-list")).toBeInTheDocument();
+
+    // Disconnecting fb-2 falls back to the remaining fb-1 account
+    accountState.accounts = accountState.accounts.filter((a) => a.id !== "fb-2");
+    rerender(
+      <MemoryRouter initialEntries={["/messaging/facebook"]}>
+        <Routes>
+          <Route path="/messaging/facebook" element={<FacebookMessaging />} />
+          <Route path="/dashboard" element={<div data-testid="dashboard" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(useAutomationHandlersSpy).toHaveBeenLastCalledWith("fb-1");
+    expect(useConversationsSpy).toHaveBeenLastCalledWith("fb-1", "MESSENGER");
+
+    // Disconnecting the last remaining account clears selection to null and hides stale conversations
+    accountState.accounts = accountState.accounts.filter((a) => a.platform !== "facebook");
+    rerender(
+      <MemoryRouter initialEntries={["/messaging/facebook"]}>
+        <Routes>
+          <Route path="/messaging/facebook" element={<FacebookMessaging />} />
+          <Route path="/dashboard" element={<div data-testid="dashboard" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(useAutomationHandlersSpy).toHaveBeenLastCalledWith(null);
+    expect(useConversationsSpy).toHaveBeenLastCalledWith(null, "MESSENGER");
+    expect(screen.queryByTestId("conversation-list")).not.toBeInTheDocument();
+  });
 });

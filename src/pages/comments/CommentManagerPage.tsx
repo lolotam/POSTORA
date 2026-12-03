@@ -99,7 +99,7 @@ export default function CommentManagerPage({ lockedPlatform }: CommentManagerPag
     return <Navigate to="/dashboard" replace />;
   }
 
-  if (!lockedPlatform && platform === "threads") {
+  if (platform === "threads") {
     return <Navigate to="/messaging/thread" replace />;
   }
 
