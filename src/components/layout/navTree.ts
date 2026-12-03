@@ -7,6 +7,7 @@ import {
   BarChart3,
   Bot,
   BookOpen,
+  Building2,
   CalendarClock,
   CalendarDays,
   Clock,
@@ -17,6 +18,7 @@ import {
   Globe,
   Headphones,
   Inbox,
+  Kanban,
   Key,
   Layers,
   LayoutDashboard,
@@ -28,16 +30,21 @@ import {
   MessageSquare,
   MonitorPlay,
   Newspaper,
+  Package,
   PenTool,
+  PieChart,
+  Radio,
   Scale,
   ScrollText,
   Send,
   Settings,
+  Settings2,
   ShoppingBag,
   SlidersHorizontal,
   Sparkles,
   TrendingUp,
   UserCheck,
+  UserCog,
   Users,
   Workflow,
   Zap,
@@ -45,6 +52,12 @@ import {
 import { PlatformIcon, type ExtendedPlatform } from "@/components/PlatformIcon";
 import type { FeatureFlags } from "@/hooks/useFeatureFlags";
 import { resolveAgentSetupPath } from "@/components/layout/agentSetupPath";
+import {
+  WHATSAPP_BASE_PATH,
+  whatsappLegacyTabTarget,
+  whatsappSectionRoute,
+  type WhatsAppSectionSlug,
+} from "@/components/whatsapp/waNav";
 
 export { resolveAgentSetupPath };
 
@@ -177,6 +190,26 @@ const nonAdminOnly: NavVisibilityRule = (_flags, ctx) => !ctx.isAdmin;
 
 /** System logs are an admin tool. */
 const adminOnly: NavVisibilityRule = (_flags, ctx) => ctx.isAdmin;
+
+function isWhatsAppShellPath(pathname: string | undefined): boolean {
+  if (!pathname) return false;
+  return (
+    matchesSegmentPrefix(pathname, WHATSAPP_BASE_PATH) ||
+    matchesSegmentPrefix(pathname, "/platforms/whatsapp")
+  );
+}
+
+/** Keeps WhatsApp entries visible while flags load when already inside a WhatsApp route. */
+const whatsAppVisible: NavVisibilityRule = (flags, ctx) =>
+  Boolean(flags.msgWhatsapp) ||
+  (ctx.flagsLoading && isWhatsAppShellPath(ctx.activePathname));
+
+function whatsappEntry(slug: WhatsAppSectionSlug, entry: Omit<NavEntry, "path">): NavEntry {
+  return {
+    ...entry,
+    path: whatsappSectionRoute(slug),
+  };
+}
 
 /**
  * The complete platform-first navigation tree as data (workspace -> section -> entry).
@@ -511,32 +544,78 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           label: t("sidebar.engage", "Engage"),
           isEngage: true,
           entries: [
-            {
+            whatsappEntry("conversations", {
               labelKey: "sidebar.inbox",
               label: t("sidebar.inbox", "Inbox"),
-              path: "/messaging/whatsapp/conversations",
               icon: Inbox,
-              visibleWhen: flagOn("msgWhatsapp"),
+              visibleWhen: whatsAppVisible,
+            }),
+            {
+              labelKey: "sidebar.agentSetup",
+              label: t("sidebar.agentSetup", "Agent Setup"),
+              path: "/platforms/whatsapp/agent",
+              icon: Bot,
+              visibleWhen: whatsAppVisible,
+              matchPaths: [
+                "/platforms/whatsapp/agent",
+                whatsappSectionRoute("auto-replies"),
+                whatsappSectionRoute("automation"),
+              ],
+              matchPrefixes: [whatsappSectionRoute("ai-agent")],
             },
-            { labelKey: "sidebar.agentSetup", label: t("sidebar.agentSetup", "Agent Setup"), path: "/platforms/whatsapp/agent", icon: Bot, visibleWhen: flagOn("msgWhatsapp") },
           ],
         },
         {
           kind: "links",
-          id: "whatsapp-workspace",
-          labelKey: "sidebar.workspace",
-          label: t("sidebar.workspace", "Workspace"),
+          id: "whatsapp-chats",
+          labelKey: "sidebar.chats",
+          label: t("sidebar.chats", "Chats"),
           entries: [
-            {
-              labelKey: "sidebar.whatsappBusiness",
-              label: t("sidebar.whatsappBusiness", "WhatsApp Business"),
-              path: "/messaging/whatsapp",
-              icon: MessageSquare,
-              visibleWhen: flagOn("msgWhatsapp"),
-              matchPrefixes: ["/messaging/whatsapp"],
-              excludePrefixes: ["/messaging/whatsapp/conversations"],
-            },
+            whatsappEntry("", { labelKey: "sidebar.whatsappBusiness", label: t("sidebar.whatsappBusiness", "WhatsApp Business"), icon: MessageSquare, visibleWhen: whatsAppVisible }),
+            whatsappEntry("pipelines", { labelKey: "sidebar.whatsappPipelines", label: t("sidebar.whatsappPipelines", "Pipelines"), icon: Kanban, visibleWhen: whatsAppVisible }),
+            whatsappEntry("agents", { labelKey: "sidebar.whatsappAgents", label: t("sidebar.whatsappAgents", "Agents"), icon: UserCog, visibleWhen: whatsAppVisible }),
+            whatsappEntry("analytics", { labelKey: "sidebar.whatsappAnalytics", label: t("sidebar.whatsappAnalytics", "Analytics"), icon: BarChart3, visibleWhen: whatsAppVisible }),
+            whatsappEntry("response-stats", { labelKey: "sidebar.whatsappResponseStats", label: t("sidebar.whatsappResponseStats", "Response Stats"), icon: PieChart, visibleWhen: whatsAppVisible }),
+          ],
+        },
+        {
+          kind: "links",
+          id: "whatsapp-contacts",
+          labelKey: "sidebar.contacts",
+          label: t("sidebar.contacts", "Contacts"),
+          entries: [
+            whatsappEntry("contacts", { labelKey: "sidebar.whatsappContacts", label: t("sidebar.whatsappContacts", "Contact List"), icon: Users, visibleWhen: whatsAppVisible }),
+          ],
+        },
+        {
+          kind: "links",
+          id: "whatsapp-messaging",
+          labelKey: "sidebar.messaging",
+          label: t("sidebar.messaging", "Messaging"),
+          entries: [
+            whatsappEntry("templates", { labelKey: "sidebar.whatsappTemplates", label: t("sidebar.whatsappTemplates", "Templates"), icon: FileText, visibleWhen: whatsAppVisible }),
+            whatsappEntry("quick-replies", { labelKey: "sidebar.whatsappQuickReplies", label: t("sidebar.whatsappQuickReplies", "Quick Replies"), icon: Zap, visibleWhen: whatsAppVisible }),
+            whatsappEntry("broadcasts", { labelKey: "sidebar.whatsappBroadcasts", label: t("sidebar.whatsappBroadcasts", "Broadcasting"), icon: Radio, visibleWhen: whatsAppVisible }),
+            whatsappEntry("scheduled", { labelKey: "sidebar.whatsappScheduled", label: t("sidebar.whatsappScheduled", "Scheduled"), icon: Clock, visibleWhen: whatsAppVisible }),
+            whatsappEntry("catalog", { labelKey: "sidebar.whatsappCatalog", label: t("sidebar.whatsappCatalog", "Catalog"), icon: Package, visibleWhen: whatsAppVisible }),
             { labelKey: "sidebar.whatsappShop", label: t("sidebar.whatsappShop", "WhatsApp Shop"), path: "/whatsapp-shop", icon: ShoppingBag, visibleWhen: flagOn("whatsappShop") },
+          ],
+        },
+        {
+          kind: "links",
+          id: "whatsapp-setup",
+          labelKey: "sidebar.setup",
+          label: t("sidebar.setup", "Setup"),
+          entries: [
+            whatsappEntry("setup", {
+              labelKey: "sidebar.whatsappSetup",
+              label: t("sidebar.whatsappSetup", "Connection & Setup"),
+              icon: Settings2,
+              visibleWhen: whatsAppVisible,
+              matchPaths: [whatsappSectionRoute("setup"), whatsappSectionRoute("webhooks")],
+            }),
+            whatsappEntry("profile", { labelKey: "sidebar.whatsappProfile", label: t("sidebar.whatsappProfile", "Profile"), icon: Building2, visibleWhen: whatsAppVisible }),
+            whatsappEntry("docs", { labelKey: "sidebar.whatsappDocs", label: t("sidebar.whatsappDocs", "Docs"), icon: BookOpen, visibleWhen: whatsAppVisible }),
           ],
         },
       ],
@@ -680,12 +759,15 @@ export function visibleNav(tree: NavWorkspace[], flags: FeatureFlags, ctx: NavCo
         !section.isEngage && section.entries.some((entry) => !entry.isOverview),
       );
       const isConnected = ctx.connectedPlatforms?.has(workspace.platform) ?? false;
+      const activeTarget = ctx.activePathname !== undefined
+        ? resolveNavLocation(ctx.activePathname, ctx.activeSearch ?? "")
+        : null;
       const isCurrentPlatformRoute =
         ctx.activeWorkspaceId === workspace.id ||
-        (ctx.activePathname !== undefined &&
+        (activeTarget !== null &&
           workspace.sections.some((section) =>
             section.entries.some((entry) =>
-              entryMatchesLocation(entry, ctx.activePathname!, ctx.activeSearch ?? ""),
+              entryMatchesLocation(entry, activeTarget.pathname, activeTarget.search),
             ),
           ));
 
@@ -740,6 +822,20 @@ function entryMatchesLocation(entry: NavEntry, pathname: string, search: string)
   return matchesRouterPath(entry.path, pathname);
 }
 
+function resolveNavLocation(pathname: string, search: string): { pathname: string; search: string } {
+  if (matchesRouterPath(WHATSAPP_BASE_PATH, pathname) && search) {
+    const legacyTarget = whatsappLegacyTabTarget(new URLSearchParams(search).get("tab"));
+    if (legacyTarget) {
+      const [targetPathname, targetQuery] = legacyTarget.split("?");
+      return {
+        pathname: targetPathname,
+        search: targetQuery ? `?${targetQuery}` : "",
+      };
+    }
+  }
+  return { pathname, search };
+}
+
 export interface ActiveNavMatch {
   workspaceId: string;
   activeEntryPath: string | null;
@@ -755,10 +851,12 @@ export function resolveActiveNav(
   search: string,
   visibleTree: NavWorkspace[],
 ): ActiveNavMatch {
+  const target = resolveNavLocation(pathname, search);
+
   for (const workspace of visibleTree) {
     for (const section of workspace.sections) {
       for (const entry of section.entries) {
-        if (entryMatchesLocation(entry, pathname, search)) {
+        if (entryMatchesLocation(entry, target.pathname, target.search)) {
           return {
             workspaceId: workspace.id,
             activeEntryPath: entry.path,

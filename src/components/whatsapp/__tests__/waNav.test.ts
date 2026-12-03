@@ -1,17 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
   whatsappLegacyTabTarget,
-  whatsappNavItems,
   whatsappRetiredRoutes,
   whatsappSectionRoute,
+  whatsappSectionSlugs,
   WHATSAPP_BASE_PATH,
 } from "../waNav";
 
 // The path slugs are a URL contract: they must match the child routes registered in
-// AnimatedRoutes.tsx and the legacy /messaging/whatsapp?tab=<slug> deep links.
-describe("whatsappNavItems", () => {
+// AnimatedRoutes.tsx, the navTree entries, and the legacy /messaging/whatsapp?tab=<slug> deep links.
+describe("whatsappSectionSlugs", () => {
   it("keeps the route slugs that external deep links and legacy ?tab= URLs depend on", () => {
-    expect(whatsappNavItems.map((item) => item.path)).toEqual([
+    expect(whatsappSectionSlugs).toEqual([
       "",
       "pipelines",
       "conversations",
@@ -30,11 +30,11 @@ describe("whatsappNavItems", () => {
     ]);
   });
 
-  it("drops Webhooks from the nav without breaking its URL", () => {
+  it("drops Webhooks from the active slugs without breaking its URL", () => {
     // Webhooks moved into Setup as a tab. The slug keeps working because AnimatedRoutes
     // redirects it to /setup?tab=webhooks, so existing links must not be treated as free to
     // repurpose even though nothing in the sidebar points at them any more.
-    expect(whatsappNavItems.some((item) => item.path === "webhooks")).toBe(false);
+    expect((whatsappSectionSlugs as readonly string[]).includes("webhooks")).toBe(false);
     expect(whatsappSectionRoute("webhooks")).toBe(`${WHATSAPP_BASE_PATH}/webhooks`);
   });
 });
@@ -69,11 +69,6 @@ describe("whatsappLegacyTabTarget", () => {
     for (const target of Object.values(whatsappRetiredRoutes)) {
       expect(target.startsWith(`${WHATSAPP_BASE_PATH}/`)).toBe(true);
     }
-  });
-
-  it("marks only the dashboard index route with end so it doesn't stay active on child routes", () => {
-    const endItems = whatsappNavItems.filter((item) => item.end);
-    expect(endItems.map((item) => item.path)).toEqual([""]);
   });
 
   it("builds absolute section routes under the mini-app base path", () => {

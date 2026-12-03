@@ -23,6 +23,11 @@ import {
   type NavWorkspace,
 } from "@/components/layout/navTree";
 import { allFlagsEnabled } from "@/components/layout/__tests__/featureFlagFixtures";
+import {
+  whatsappLegacyTabTarget,
+  whatsappSectionRoute,
+  whatsappSectionSlugs,
+} from "@/components/whatsapp/waNav";
 
 const nonAdmin: NavContext = { isAdmin: false, flagsLoading: false };
 const admin: NavContext = { isAdmin: true, flagsLoading: false };
@@ -232,37 +237,57 @@ describe("the platform-first navigation tree", () => {
     const unresolvedRoutePaths: string[] = [];
     let routeElementCount = 0;
 
-    const visit = (node: ts.Node) => {
-      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+    const getRoutePathAttr = (node: ts.JsxOpeningElement | ts.JsxSelfClosingElement): string | null => {
+      for (const attr of node.attributes.properties) {
+        if (!ts.isJsxAttribute(attr) || attr.name.getText(sourceFile) !== "path") continue;
+        const init = attr.initializer;
+        if (init && ts.isStringLiteral(init)) {
+          return init.text;
+        }
+        if (init && ts.isJsxExpression(init) && init.expression && ts.isStringLiteralLike(init.expression)) {
+          return init.expression.text;
+        }
+        unresolvedRoutePaths.push(node.getText(sourceFile));
+      }
+      return null;
+    };
+
+    const visit = (node: ts.Node, parentPath = "") => {
+      let nextParentPath = parentPath;
+      if (ts.isJsxElement(node)) {
+        const tagName = node.openingElement.tagName.getText(sourceFile);
+        if (tagName === "Route") {
+          routeElementCount += 1;
+          const rawPath = getRoutePathAttr(node.openingElement);
+          if (rawPath !== null) {
+            const fullPath = rawPath.startsWith("/") || !parentPath ? rawPath : `${parentPath}/${rawPath}`;
+            declaredPaths.push(fullPath);
+            nextParentPath = fullPath;
+          }
+        }
+        node.children.forEach((child) => visit(child, nextParentPath));
+        return;
+      }
+      if (ts.isJsxSelfClosingElement(node)) {
         const tagName = node.tagName.getText(sourceFile);
         if (tagName === "Route") {
           routeElementCount += 1;
-          for (const attr of node.attributes.properties) {
-            if (!ts.isJsxAttribute(attr) || attr.name.getText(sourceFile) !== "path") continue;
-            const init = attr.initializer;
-            if (init && ts.isStringLiteral(init)) {
-              declaredPaths.push(init.text);
-            } else if (
-              init &&
-              ts.isJsxExpression(init) &&
-              init.expression &&
-              ts.isStringLiteralLike(init.expression)
-            ) {
-              declaredPaths.push(init.expression.text);
-            } else {
-              unresolvedRoutePaths.push(node.getText(sourceFile));
-            }
+          const rawPath = getRoutePathAttr(node);
+          if (rawPath !== null) {
+            const fullPath = rawPath.startsWith("/") || !parentPath ? rawPath : `${parentPath}/${rawPath}`;
+            declaredPaths.push(fullPath);
           }
         }
+        return;
       }
-      ts.forEachChild(node, visit);
+      ts.forEachChild(node, (child) => visit(child, nextParentPath));
     };
     visit(sourceFile);
 
     expect(routeElementCount).toBeGreaterThan(20);
     expect(unresolvedRoutePaths).toEqual([]);
 
-    // Check every top-level route inside the shell layout wrapper.
+    // Check every route inside the shell layout wrapper (including child routes under /messaging/whatsapp).
     const knownTreePaths = new Set(pathsOf(navTree));
     const knownRedirectsOrAliases = new Set([
       "/profile",
@@ -281,26 +306,12 @@ describe("the platform-first navigation tree", () => {
       "/automation-hub",
       "/leads",
       "/whats-new/:id",
-      // Child routes inside /messaging/whatsapp (folded in step 9):
-      "pipelines",
-      "conversations",
-      "contacts",
-      "templates",
-      "analytics",
-      "quick-replies",
-      "auto-replies",
-      "broadcasts",
-      "agents",
-      "ai-agent",
-      "ai-agent/:tab",
-      "automation",
-      "profile",
-      "webhooks",
-      "scheduled",
-      "response-stats",
-      "catalog",
-      "setup",
-      "docs",
+      // Redirecting legacy child routes inside /messaging/whatsapp:
+      "/messaging/whatsapp/auto-replies",
+      "/messaging/whatsapp/ai-agent",
+      "/messaging/whatsapp/ai-agent/:tab",
+      "/messaging/whatsapp/automation",
+      "/messaging/whatsapp/webhooks",
     ]);
 
     expect(declaredPaths.length).toBeGreaterThan(20);
@@ -524,7 +535,20 @@ describe("visibleNav and route resolution", () => {
       "/messaging/whatsapp/conversations",
       "/platforms/whatsapp/agent",
       "/messaging/whatsapp",
+      "/messaging/whatsapp/pipelines",
+      "/messaging/whatsapp/agents",
+      "/messaging/whatsapp/analytics",
+      "/messaging/whatsapp/response-stats",
+      "/messaging/whatsapp/contacts",
+      "/messaging/whatsapp/templates",
+      "/messaging/whatsapp/quick-replies",
+      "/messaging/whatsapp/broadcasts",
+      "/messaging/whatsapp/scheduled",
+      "/messaging/whatsapp/catalog",
       "/whatsapp-shop",
+      "/messaging/whatsapp/setup",
+      "/messaging/whatsapp/profile",
+      "/messaging/whatsapp/docs",
     ]);
 
     // Shared Workspace overview pages stay in All
@@ -593,16 +617,43 @@ describe("visibleNav and route resolution", () => {
     });
     expect(resolveActiveNav("/messaging/whatsapp/setup", "?tab=webhooks", fullVisible)).toEqual({
       workspaceId: "whatsapp",
-      activeEntryPath: "/messaging/whatsapp",
+      activeEntryPath: "/messaging/whatsapp/setup",
     });
-    expect(resolveActiveNav("/messaging/whatsapp/conversations", "", fullVisible)).toEqual({
+    expect(resolveActiveNav("/messaging/whatsapp", "?tab=webhooks", fullVisible)).toEqual({
       workspaceId: "whatsapp",
-      activeEntryPath: "/messaging/whatsapp/conversations",
+      activeEntryPath: "/messaging/whatsapp/setup",
     });
-    expect(resolveActiveNav("/messaging/whatsapp", "", fullVisible)).toEqual({
+    expect(resolveActiveNav("/messaging/whatsapp", "?tab=contacts", fullVisible)).toEqual({
       workspaceId: "whatsapp",
-      activeEntryPath: "/messaging/whatsapp",
+      activeEntryPath: "/messaging/whatsapp/contacts",
     });
+    expect(resolveActiveNav("/messaging/whatsapp/webhooks", "", fullVisible)).toEqual({
+      workspaceId: "whatsapp",
+      activeEntryPath: "/messaging/whatsapp/setup",
+    });
+    expect(resolveActiveNav("/messaging/whatsapp/auto-replies", "", fullVisible)).toEqual({
+      workspaceId: "whatsapp",
+      activeEntryPath: "/platforms/whatsapp/agent",
+    });
+    expect(resolveActiveNav("/messaging/whatsapp/automation", "", fullVisible)).toEqual({
+      workspaceId: "whatsapp",
+      activeEntryPath: "/platforms/whatsapp/agent",
+    });
+    expect(resolveActiveNav("/messaging/whatsapp/ai-agent", "", fullVisible)).toEqual({
+      workspaceId: "whatsapp",
+      activeEntryPath: "/platforms/whatsapp/agent",
+    });
+    expect(resolveActiveNav("/messaging/whatsapp/ai-agent/tools", "", fullVisible)).toEqual({
+      workspaceId: "whatsapp",
+      activeEntryPath: "/platforms/whatsapp/agent",
+    });
+    for (const slug of whatsappSectionSlugs) {
+      const innerPath = whatsappSectionRoute(slug);
+      expect(resolveActiveNav(innerPath, "", fullVisible)).toEqual({
+        workspaceId: "whatsapp",
+        activeEntryPath: innerPath,
+      });
+    }
     expect(resolveActiveNav("/automation/agents", "?platform=whatsapp&surface=dms&tab=tools", fullVisible)).toEqual({
       workspaceId: "all",
       activeEntryPath: "/automation/agents?platform=facebook",
@@ -666,5 +717,86 @@ describe("visibleNav and route resolution", () => {
       workspaceId: "all",
       activeEntryPath: null,
     });
+  });
+
+  it("folds WhatsApp's inner entries under Chats, Contacts, Messaging, and Setup while keeping Overview and Engage", () => {
+    const enNav = buildNavTree((key, fallback) => i18next.getFixedT("en", "nav")(key, fallback));
+    const arTranslatedNav = buildNavTree((key, fallback) => i18next.getFixedT("ar", "nav")(key, fallback));
+
+    const waEn = workspace(enNav, "whatsapp");
+    expect(waEn.sections.map((section) => section.label)).toEqual([
+      "Overview",
+      "Engage",
+      "Chats",
+      "Contacts",
+      "Messaging",
+      "Setup",
+    ]);
+    const contactsSectionEn = waEn.sections.find((section) => section.id === "whatsapp-contacts");
+    expect(contactsSectionEn?.entries.map((entry) => entry.path)).toEqual(["/messaging/whatsapp/contacts"]);
+    expect(contactsSectionEn?.entries.map((entry) => entry.label)).toEqual(["Contact List"]);
+
+    for (const section of waEn.sections) {
+      if (section.entries.length === 1) {
+        expect(section.entries[0].label).not.toBe(section.label);
+      }
+    }
+
+    const waAr = workspace(arTranslatedNav, "whatsapp");
+    expect(waAr.sections.map((section) => section.id)).toEqual([
+      "whatsapp-overview",
+      "whatsapp-engage",
+      "whatsapp-chats",
+      "whatsapp-contacts",
+      "whatsapp-messaging",
+      "whatsapp-setup",
+    ]);
+    for (const section of waAr.sections) {
+      expect(section.label).toBeTruthy();
+      expect(section.label).not.toBe(section.labelKey);
+      if (section.entries.length === 1) {
+        expect(section.entries[0].label).not.toBe(section.label);
+      }
+      for (const entry of section.entries) {
+        expect(entry.label).toBeTruthy();
+        expect(entry.label).not.toBe(entry.labelKey);
+      }
+    }
+
+    // Every canonical waNav slug and ?tab= target maps to an entry in the WhatsApp workspace.
+    const waPaths = pathsOf([waEn]);
+    const waPathSet = new Set(waPaths);
+    for (const slug of whatsappSectionSlugs) {
+      const route = whatsappSectionRoute(slug);
+      expect(waPathSet.has(route)).toBe(true);
+      const legacyTarget = whatsappLegacyTabTarget(slug);
+      if (legacyTarget) {
+        expect(waPathSet.has(legacyTarget.split("?")[0])).toBe(true);
+      }
+    }
+
+    // Inbox and Agent Setup stay in Engage without duplicating /messaging/whatsapp/conversations or /platforms/whatsapp/agent.
+    expect(waPaths.filter((p) => p === "/messaging/whatsapp/conversations")).toHaveLength(1);
+    expect(waPaths.filter((p) => p === "/platforms/whatsapp/agent")).toHaveLength(1);
+  });
+
+  it("keeps the WhatsApp workspace and Agent Setup entry current while flags load on legacy WhatsApp routes", () => {
+    for (const legacyPath of [
+      "/messaging/whatsapp/auto-replies",
+      "/messaging/whatsapp/automation",
+      "/messaging/whatsapp/ai-agent",
+      "/messaging/whatsapp/ai-agent/tools",
+    ]) {
+      const loadingVisible = visibleNav(navTree, DEFAULT_FLAGS, {
+        ...nonAdmin,
+        flagsLoading: true,
+        activePathname: legacyPath,
+      });
+      expect(loadingVisible.map((ws) => ws.id)).toContain("whatsapp");
+      expect(resolveActiveNav(legacyPath, "", loadingVisible)).toEqual({
+        workspaceId: "whatsapp",
+        activeEntryPath: "/platforms/whatsapp/agent",
+      });
+    }
   });
 });
