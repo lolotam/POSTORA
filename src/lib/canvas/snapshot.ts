@@ -26,9 +26,38 @@ function isPlainObjectEntry(entry: unknown): entry is Record<string, unknown> {
   return entry !== null && typeof entry === "object" && !Array.isArray(entry);
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isValidLoadedNode(entry: unknown): entry is Node {
+  if (!isPlainObjectEntry(entry) || !isNonEmptyString(entry.id)) {
+    return false;
+  }
+  if (!isPlainObjectEntry(entry.position)) {
+    return false;
+  }
+  return isFiniteNumber(entry.position.x) && isFiniteNumber(entry.position.y);
+}
+
+function isValidLoadedEdge(entry: unknown, nodeIds: ReadonlySet<string>): entry is Edge {
+  if (!isPlainObjectEntry(entry) || !isNonEmptyString(entry.id)) {
+    return false;
+  }
+  if (typeof entry.source !== "string" || typeof entry.target !== "string") {
+    return false;
+  }
+  return nodeIds.has(entry.source) && nodeIds.has(entry.target);
+}
+
 /**
- * Validates that loaded `nodes` and `edges` are arrays with no null/primitive entries,
- * then strips transient ReactFlow UI flags. Returns `null` when invalid.
+ * Validates loaded `nodes` and `edges` structure (each node needs a non-empty string `id` and
+ * finite numeric `position.{x,y}`; each edge needs string `id`, `source`, `target` referencing
+ * loaded node ids), then strips transient ReactFlow UI flags. Returns `null` when invalid.
  */
 export function validateAndNormalizeLoadedGraph(
   rawNodes: unknown,
@@ -37,12 +66,25 @@ export function validateAndNormalizeLoadedGraph(
   if (!Array.isArray(rawNodes) || !Array.isArray(rawEdges)) {
     return null;
   }
-  if (!rawNodes.every(isPlainObjectEntry) || !rawEdges.every(isPlainObjectEntry)) {
-    return null;
+  const validNodes: Node[] = [];
+  const nodeIds = new Set<string>();
+  for (const rawNode of rawNodes) {
+    if (!isValidLoadedNode(rawNode)) {
+      return null;
+    }
+    nodeIds.add(rawNode.id);
+    validNodes.push(rawNode);
+  }
+  const validEdges: Edge[] = [];
+  for (const rawEdge of rawEdges) {
+    if (!isValidLoadedEdge(rawEdge, nodeIds)) {
+      return null;
+    }
+    validEdges.push(rawEdge);
   }
   return {
-    nodes: stripTransientNodesState(rawNodes as unknown as Node[]),
-    edges: stripTransientEdgesState(rawEdges as unknown as Edge[]),
+    nodes: stripTransientNodesState(validNodes),
+    edges: stripTransientEdgesState(validEdges),
   };
 }
 

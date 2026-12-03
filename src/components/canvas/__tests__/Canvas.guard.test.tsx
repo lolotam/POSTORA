@@ -136,13 +136,15 @@ vi.mock("../WorkflowListDrawer", () => ({
     open,
     onLoad,
     onNew,
+    isSaving,
   }: {
     open: boolean;
     onLoad: (workflowId: string) => void;
     onNew: () => void;
+    isSaving?: boolean;
   }) =>
     open ? (
-      <div>
+      <div data-testid="workflow-list-drawer" data-saving={String(Boolean(isSaving))}>
         <button type="button" onClick={() => onLoad("wf-1")}>
           Load Sample Workflow
         </button>
@@ -163,20 +165,50 @@ vi.mock("@/components/ui/tooltip", () => ({
   TooltipContent: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 
-vi.mock("@/hooks/useCanvasWorkflow", () => ({
-  useCanvasWorkflow: () => ({
-    isSaving: false,
-    isLoading: false,
-    isExecuting: false,
-    currentWorkflowId: workflowMock.currentWorkflowId,
-    saveWorkflow: workflowMock.saveWorkflow,
-    loadWorkflow: workflowMock.loadWorkflow,
-    executeWorkflow: vi.fn(),
-    setCurrentWorkflowId: vi.fn((id: string | null) => {
-      workflowMock.currentWorkflowId = id;
-    }),
-  }),
-}));
+vi.mock("@/hooks/useCanvasWorkflow", async () => {
+  const React = await import("react");
+  return {
+    useCanvasWorkflow: () => {
+      const [isLoading, setIsLoading] = React.useState(false);
+      const loadEpochRef = React.useRef(0);
+
+      const loadWorkflow = React.useCallback(async (...args: unknown[]) => {
+        const epoch = ++loadEpochRef.current;
+        setIsLoading(true);
+        try {
+          return await workflowMock.loadWorkflow(...args);
+        } finally {
+          if (loadEpochRef.current === epoch) {
+            setIsLoading(false);
+          }
+        }
+      }, []);
+
+      const cancelPendingLoad = React.useCallback(() => {
+        loadEpochRef.current += 1;
+        setIsLoading(false);
+      }, []);
+
+      const setCurrentWorkflowId = React.useCallback((id: string | null) => {
+        loadEpochRef.current += 1;
+        setIsLoading(false);
+        workflowMock.currentWorkflowId = id;
+      }, []);
+
+      return {
+        isSaving: false,
+        isLoading,
+        isExecuting: false,
+        currentWorkflowId: workflowMock.currentWorkflowId,
+        saveWorkflow: workflowMock.saveWorkflow,
+        loadWorkflow,
+        cancelPendingLoad,
+        executeWorkflow: vi.fn(),
+        setCurrentWorkflowId,
+      };
+    },
+  };
+});
 
 vi.mock("@/hooks/use-toast", () => ({
   useToast: () => ({ toast: vi.fn() }),
@@ -678,7 +710,7 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     expect(screen.getByText("Saved")).toBeInTheDocument();
   });
 
-  it("resets isLoadPending on New Workflow so subsequent saves and autosaves still run (r4782870066)", async () => {
+  it("resets both isLoadPending and hook isLoading on New Workflow so autosave runs even before stale load resolves (r4782870066, r4782966610)", async () => {
     vi.useFakeTimers();
     let resolveStaleLoad!: (wf: typeof workflowMock.loadedWorkflow | null) => void;
     workflowMock.loadWorkflow.mockImplementationOnce(
@@ -696,16 +728,10 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
     fireEvent.click(screen.getByRole("button", { name: "Load Second Workflow" }));
 
-    // New Workflow invalidates the pending load and must clear isLoadPending
+    // New Workflow invalidates the pending load and must clear both isLoadPending and hook isLoading
     fireEvent.click(screen.getByRole("button", { name: "New Workflow" }));
 
-    // Old load settles late -> ignored
-    await act(async () => {
-      resolveStaleLoad(workflowMock.loadedWorkflow);
-      await Promise.resolve();
-    });
-
-    // Save the new draft, then rename it -> 5s autosave must run (not stranded by isLoadPending)
+    // Save the new draft and rename it WHILE the stale load is still unresolved -> autosave must run
     fireEvent.click(screen.getByRole("button", { name: "Untitled Workflow" }));
     const initialInput = screen.getByDisplayValue("Untitled Workflow");
     fireEvent.change(initialInput, { target: { value: "New Draft" } });
@@ -730,6 +756,54 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     expect(workflowMock.saveWorkflow).toHaveBeenLastCalledWith(
       expect.objectContaining({ id: "wf-new", name: "New Draft Autosaved" }),
     );
+
+    // Late resolution of the obsolete load must remain ignored
+    await act(async () => {
+      resolveStaleLoad(workflowMock.loadedWorkflow);
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("button", { name: "New Draft Autosaved" })).toBeInTheDocument();
+  });
+
+  it("blocks reloading the active workflow from the drawer while its save is in flight (r4782966591)", async () => {
+    let resolveSave!: (id: string | null) => void;
+    workflowMock.currentWorkflowId = "wf-1";
+
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+    expect(workflowMock.loadWorkflow).toHaveBeenCalledTimes(1);
+
+    workflowMock.saveWorkflow.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+
+    renameWorkflow("In Flight Save");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
+    expect(screen.getByTestId("workflow-list-drawer")).toHaveAttribute("data-saving", "true");
+
+    // Clicking the currently active workflow ("wf-1") during save is blocked
+    fireEvent.click(screen.getByRole("button", { name: "Load Sample Workflow" }));
+    expect(workflowMock.loadWorkflow).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "In Flight Save" })).toBeInTheDocument();
+
+    // Loading a different workflow ("wf-2") remains allowed
+    fireEvent.click(screen.getByRole("button", { name: "Load Second Workflow" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(workflowMock.loadWorkflow).toHaveBeenCalledTimes(2);
+    expect(workflowMock.loadWorkflow).toHaveBeenLastCalledWith("wf-2");
+
+    await act(async () => {
+      resolveSave("wf-1");
+      await Promise.resolve();
+    });
   });
 
   it("ignores Ctrl/Cmd+S while a save is already in flight (r4782870081)", async () => {

@@ -52,11 +52,16 @@ export function useCanvasWorkflow() {
   const sessionEpochRef = useRef(0);
   const loadEpochRef = useRef(0);
 
-  const selectWorkflowId = useCallback((id: string | null) => {
+  const cancelPendingLoad = useCallback(() => {
     loadEpochRef.current += 1;
+    setIsLoading(false);
+  }, []);
+
+  const selectWorkflowId = useCallback((id: string | null) => {
+    cancelPendingLoad();
     sessionEpochRef.current += 1;
     setCurrentWorkflowId(id);
-  }, []);
+  }, [cancelPendingLoad]);
 
   const saveWorkflow = useCallback(async (workflow: WorkflowData): Promise<string | null> => {
     if (!user) {
@@ -157,7 +162,9 @@ export function useCanvasWorkflow() {
       toast({ title: "Load failed", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
       return null;
     } finally {
-      setIsLoading(false);
+      if (loadEpochRef.current === loadEpoch) {
+        setIsLoading(false);
+      }
     }
   }, [user, toast]);
 
@@ -348,6 +355,7 @@ export function useCanvasWorkflow() {
     currentWorkflowId,
     saveWorkflow,
     loadWorkflow,
+    cancelPendingLoad,
     listWorkflows,
     executeWorkflow,
     createExecution,

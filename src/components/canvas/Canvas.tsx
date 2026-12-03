@@ -138,6 +138,7 @@ function CanvasInner() {
     currentWorkflowId,
     saveWorkflow,
     loadWorkflow,
+    cancelPendingLoad,
     executeWorkflow,
     setCurrentWorkflowId,
   } = useCanvasWorkflow();
@@ -150,12 +151,16 @@ function CanvasInner() {
   const loadInFlight = isLoading || isLoadPending;
   const saveInFlightRef = useRef(saveInFlight);
   const loadInFlightRef = useRef(loadInFlight);
+  const currentWorkflowIdRef = useRef(currentWorkflowId);
   useEffect(() => {
     saveInFlightRef.current = saveInFlight;
   }, [saveInFlight]);
   useEffect(() => {
     loadInFlightRef.current = loadInFlight;
   }, [loadInFlight]);
+  useEffect(() => {
+    currentWorkflowIdRef.current = currentWorkflowId;
+  }, [currentWorkflowId]);
 
   // Refs to always access current nodes/edges (avoids stale closures)
   const nodesRef = useRef<Node[]>(nodes);
@@ -411,22 +416,32 @@ function CanvasInner() {
   // Load a workflow
   const handleLoadWorkflow = useCallback(
     async (workflowId: string) => {
+      if (
+        saveInFlightRef.current &&
+        currentWorkflowIdRef.current !== null &&
+        workflowId === currentWorkflowIdRef.current
+      ) {
+        return;
+      }
       await startWorkflowLoad(workflowId);
     },
     [startWorkflowLoad],
   );
 
-  const handleNewWorkflow = useCallback(() => {
+  const resetToBlankCanvas = useCallback(() => {
     debouncedAutoSave.cancel();
     loadRequestRef.current += 1;
     canvasSessionRef.current += 1;
+    cancelPendingLoad();
     setIsLoadPending(false);
     setNodes([]);
     setEdges([]);
     setCurrentWorkflowId(null);
     setWorkflowName("Untitled Workflow");
     setBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
-  }, [debouncedAutoSave, setNodes, setEdges, setCurrentWorkflowId]);
+  }, [debouncedAutoSave, cancelPendingLoad, setNodes, setEdges, setCurrentWorkflowId]);
+
+  const handleNewWorkflow = resetToBlankCanvas;
 
   const handleUndo = useCallback(() => {
     if (historyIndex > 0) {
@@ -447,18 +462,10 @@ function CanvasInner() {
   }, [history, historyIndex, setNodes, setEdges]);
 
   const handleClear = useCallback(() => {
-    debouncedAutoSave.cancel();
-    loadRequestRef.current += 1;
-    canvasSessionRef.current += 1;
-    setIsLoadPending(false);
     saveToHistory();
-    setNodes([]);
-    setEdges([]);
-    setCurrentWorkflowId(null);
-    setWorkflowName("Untitled Workflow");
-    setBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
+    resetToBlankCanvas();
     toast({ title: "Canvas cleared" });
-  }, [debouncedAutoSave, setNodes, setEdges, saveToHistory, setCurrentWorkflowId, toast]);
+  }, [saveToHistory, resetToBlankCanvas, toast]);
 
   // Handle delete with confirmation
   const requestDeleteNodes = useCallback((nodeIds: string[]) => {
@@ -650,6 +657,7 @@ function CanvasInner() {
             onLoad={handleLoadWorkflow}
             onNew={handleNewWorkflow}
             currentWorkflowId={currentWorkflowId}
+            isSaving={saveInFlight}
           />
 
           {/* Keyboard Shortcuts Dialog */}
