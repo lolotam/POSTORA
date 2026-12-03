@@ -8308,7 +8308,10 @@ async function postToReddit(
     }
     apiParams.kind = "link";
     apiParams.url = validLinkUrl;
-  } else if (postType === "image" && mediaUrls.length > 0) {
+  } else if (postType === "image") {
+    if (mediaUrls.length === 0) {
+      throw new Error("INVALID_REDDIT_OPTION: Reddit image post requires at least one image media URL.");
+    }
     apiParams.kind = "link";
     apiParams.url = mediaUrls[0]; // Direct image URL
   } else {

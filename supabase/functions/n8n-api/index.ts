@@ -14,7 +14,7 @@ import {
   validateTikTokCreatorCapabilities,
 } from "../_shared/tiktokPublishOptions.ts";
 import { queryCreatorInfo } from "../_shared/tiktokContentPostingApi.ts";
-import { classifyPlatformPostError, classifyPlatformPostWarning } from "../_shared/platformPostError.ts";
+import { classifyPlatformPostError, classifyPlatformPostWarningCodes } from "../_shared/platformPostError.ts";
 import { EVOLUTION_MEDIA_TYPES, sendMessage, type MessageSendAccount } from "../_shared/messageSend.ts";
 import { n8nWhatsAppSendRefusal } from "./optOutGate.ts";
 import { describeMessagingAccount } from "../_shared/n8nMessagingDispatch.ts";
@@ -1266,18 +1266,18 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
         }
       }
     }
-    const fbMediaMap: Record<string, 'feed' | 'story' | 'reel'> = {
-      REELS: 'reel',
-      STORIES: 'story',
-      FEED: 'feed',
-    };
+    const fbMediaMap = new Map<string, 'feed' | 'story' | 'reel'>([
+      ['REELS', 'reel'],
+      ['STORIES', 'story'],
+      ['FEED', 'feed'],
+    ]);
     let mediaSurfaces: Array<'feed' | 'story' | 'reel'> | null = null;
     if (normalizedFbMediaType !== undefined && normalizedFbMediaType !== null) {
       const checkEntries = Array.isArray(normalizedFbMediaType) ? normalizedFbMediaType : [normalizedFbMediaType];
-      if (checkEntries.length === 0 || checkEntries.some((entry) => typeof entry !== 'string' || !(entry in fbMediaMap))) {
+      if (checkEntries.length === 0 || checkEntries.some((entry) => typeof entry !== 'string' || !fbMediaMap.has(entry))) {
         return await refusePost(supabase, userId, corsHeaders, 400, 'INVALID_REQUEST', 'facebook_media_type values must be one of: REELS, STORIES, FEED.');
       }
-      mediaSurfaces = (checkEntries as string[]).map((entry) => fbMediaMap[entry]);
+      mediaSurfaces = (checkEntries as string[]).map((entry) => fbMediaMap.get(entry)!);
       if (new Set(mediaSurfaces).size > 1) {
         return await refusePost(
           supabase,
@@ -1626,6 +1626,16 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
         400,
         'INVALID_REDDIT_OPTION',
         'reddit_link_url is required when reddit_post_type is "link".',
+      );
+    }
+    if (reddit_post_type === 'image' && !hasRequestedMedia) {
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'INVALID_REDDIT_OPTION',
+        'At least one image media file, URL, or base64 item is required when reddit_post_type is "image".',
       );
     }
     for (
@@ -2665,11 +2675,7 @@ function toPlatformResult(pp: any) {
     // rest of response_data (tokens, URLs with credentials, provider bodies)
     // stays internal. The allowlist below is the only path to those fields.
     warnings: Array.isArray(pp.response_data?.warnings) ? pp.response_data.warnings : [],
-    warning_codes: Array.isArray(pp.response_data?.warnings)
-      ? pp.response_data.warnings
-          .map((w: unknown) => classifyPlatformPostWarning(w)?.warning_code ?? (w != null && String(w).trim() ? 'PLATFORM_WARNING' : null))
-          .filter((code: string | null): code is string => code !== null)
-      : [],
+    warning_codes: classifyPlatformPostWarningCodes(pp.response_data?.warnings),
     ...(youtubeEvidenceOf(pp.response_data, pp.platform)
       ? { youtube_publish_evidence: youtubeEvidenceOf(pp.response_data, pp.platform) }
       : {}),

@@ -1606,6 +1606,97 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       assertEquals(platformRows.at(-1)?.status, "failed");
       assertEquals(String(platformRows.at(-1)?.error_message).includes("INVALID_REDDIT_OPTION"), true);
 
+      // r4792583669: Reddit image post without media refuses at creation (400 INVALID_REDDIT_OPTION) and fails at dispatch instead of falling back to self
+      const refusalsBeforeRedditImg = recordedRefusals.length;
+      const redditImgNoMediaRes = await callCreatePost({
+        platforms: ["reddit"],
+        account_ids: [ACCOUNTS.reddit.id],
+        caption: "Reddit image missing media",
+        reddit_subreddit: "deno",
+        reddit_post_type: "image",
+      });
+      assertEquals(redditImgNoMediaRes.status, 400);
+      assertEquals((await redditImgNoMediaRes.json()).error_code, "INVALID_REDDIT_OPTION");
+      assertEquals(recordedRefusals.length, refusalsBeforeRedditImg + 1);
+
+      resetCaptures();
+      const redditImgOkRes = await callCreatePost({
+        platforms: ["reddit"],
+        account_ids: [ACCOUNTS.reddit.id],
+        media_file_ids: [MEDIA_ID],
+        caption: "Reddit image with media",
+        reddit_subreddit: "deno",
+        reddit_post_type: "image",
+      });
+      assertEquals(redditImgOkRes.status, 201, await redditImgOkRes.clone().text());
+      assertEquals(redditSubmitBodies.length, 1);
+      assertEquals(redditSubmitBodies[0].kind, "link");
+
+      resetCaptures();
+      insertedPosts.push({
+        id: POST_ID,
+        user_id: OWNER,
+        caption: "Stored Reddit image without media",
+        platforms: ["reddit"],
+        media_file_ids: [],
+        scheduled_at: null,
+        status: "pending",
+        metadata: { selected_account_ids: [ACCOUNTS.reddit.id], reddit_subreddit: "deno", reddit_post_type: "image" },
+      });
+      currentPost = insertedPosts.at(-1)!;
+      const redditImgBadDispatchRes = await runPublish();
+      assertEquals(redditImgBadDispatchRes.status, 200);
+      assertEquals(redditSubmitBodies.length, 0, "Reddit image without media must fail instead of falling back to self");
+      assertEquals(platformRows.at(-1)?.status, "failed");
+      assertEquals(String(platformRows.at(-1)?.error_message).includes("INVALID_REDDIT_OPTION"), true);
+
+      // r4792583652: Facebook surface check rejects inherited object keys such as constructor / toString
+      for (const inheritedKey of ["constructor", ["toString"]] as const) {
+        const refusalsBeforeInherited = recordedRefusals.length;
+        const fbInheritedRes = await callCreatePost({
+          platforms: ["facebook"],
+          account_ids: [ACCOUNTS.facebook.id],
+          media_file_ids: [MEDIA_ID],
+          caption: "Inherited key check",
+          facebook_media_type: inheritedKey,
+        });
+        assertEquals(fbInheritedRes.status, 400);
+        assertEquals((await fbInheritedRes.json()).error_code, "INVALID_REQUEST");
+        assertEquals(recordedRefusals.length, refusalsBeforeInherited + 1);
+      }
+
+      // r4792583661: Odd stored warning objects without a callable toString classify safely via GET /api/v1/post/:id without throwing
+      resetCaptures();
+      currentPost = {
+        id: POST_ID,
+        user_id: OWNER,
+        caption: "Odd warning row",
+        platforms: ["facebook"],
+        media_file_ids: [],
+        scheduled_at: null,
+        status: "completed",
+        metadata: {},
+      };
+      platformRows = [{
+        id: "pp-odd-warn",
+        post_id: POST_ID,
+        social_account_id: ACCOUNTS.facebook.id,
+        platform: "facebook",
+        status: "failed",
+        platform_post_id: null,
+        platform_post_url: null,
+        error_message: "upstream failed",
+        posted_at: null,
+        response_data: { warnings: [{ toString: null }, "First comment failed: raw"] },
+      }];
+      const oddWarnGetRes = await apiHandler!(new Request(`${ORIGIN}/n8n-api/api/v1/post/${POST_ID}`, {
+        method: "GET",
+        headers: { "x-api-key": FIXTURE_CALLER },
+      }));
+      assertEquals(oddWarnGetRes.status, 200, await oddWarnGetRes.clone().text());
+      const oddWarnBody = await oddWarnGetRes.json();
+      assertEquals(oddWarnBody.post.platform_results[0].warning_codes, ["PLATFORM_WARNING", "FIRST_COMMENT_FAILED"]);
+
       // F5: YouTube playlist id validates format, persists from MCP -> n8n-api, and dispatches through process-post
       const refusalsBeforePlaylist = recordedRefusals.length;
       const badPlaylistRes = await callCreatePost({

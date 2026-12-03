@@ -192,6 +192,35 @@ const CLOSED_WARNING_MESSAGES: Record<PlatformPostWarningCode, string> = {
     "The post published with a non-fatal platform warning.",
 };
 
+const CLOSED_NON_PUBLISHED_WARNING_MESSAGES: Record<PlatformPostWarningCode, string> = {
+  FIRST_COMMENT_FAILED:
+    "Posting the first comment reported a warning.",
+  COLLABORATOR_INVITE_FAILED:
+    "Applying the collaborator invitation reported a warning.",
+  STORY_SHARE_FAILED:
+    "Sharing to Story reported a warning.",
+  LOCATION_NOT_APPLIED:
+    "Applying the requested location tag reported a warning.",
+  DISABLE_COMMENTS_FAILED:
+    "Disabling comments reported a warning.",
+  REEL_COVER_REJECTED:
+    "The custom Reel cover image was rejected.",
+  LINK_PREVIEW_IGNORED:
+    "Applying the requested link preview reported a warning.",
+  FEED_VIDEO_PUBLISHED_AS_REEL:
+    "Instagram feed-video posting requires Reel handling.",
+  POST_RECORDING_UNCERTAIN:
+    "Post confirmation or follow-up recording was incomplete.",
+  FOLLOWUP_DEFERRED_SKIPPED:
+    "One or more post-publish follow-up actions were skipped.",
+  PLATFORM_WARNING:
+    "The platform reported a warning.",
+};
+
+function closedWarningMessage(code: PlatformPostWarningCode, isPublished: boolean): string {
+  return isPublished ? CLOSED_WARNING_MESSAGES[code] : CLOSED_NON_PUBLISHED_WARNING_MESSAGES[code];
+}
+
 const WARNING_CODE_MATCHERS: readonly { code: PlatformPostWarningCode; patterns: readonly RegExp[] }[] = [
   {
     code: "FIRST_COMMENT_FAILED",
@@ -237,42 +266,78 @@ const WARNING_CODE_MATCHERS: readonly { code: PlatformPostWarningCode; patterns:
 
 export function classifyPlatformPostWarning(
   warning: unknown,
+  isPublished = true,
 ): { warning_code: PlatformPostWarningCode; warning_message: string } | null {
-  if (typeof warning !== "string" || warning.trim().length === 0) {
-    return null;
+  try {
+    if (typeof warning !== "string" || warning.trim().length === 0) {
+      return null;
+    }
+    for (const matcher of WARNING_CODE_MATCHERS) {
+      if (matcher.patterns.some((pattern) => pattern.test(warning))) {
+        return {
+          warning_code: matcher.code,
+          warning_message: closedWarningMessage(matcher.code, isPublished),
+        };
+      }
+    }
+    return {
+      warning_code: "PLATFORM_WARNING",
+      warning_message: closedWarningMessage("PLATFORM_WARNING", isPublished),
+    };
+  } catch {
+    return {
+      warning_code: "PLATFORM_WARNING",
+      warning_message: closedWarningMessage("PLATFORM_WARNING", isPublished),
+    };
   }
-  for (const matcher of WARNING_CODE_MATCHERS) {
-    if (matcher.patterns.some((pattern) => pattern.test(warning))) {
-      return {
-        warning_code: matcher.code,
-        warning_message: CLOSED_WARNING_MESSAGES[matcher.code],
-      };
+}
+
+function classifyWarningEntry(
+  entry: unknown,
+  isPublished: boolean,
+): { warning_code: PlatformPostWarningCode; warning_message: string } | null {
+  try {
+    if (entry === null || entry === undefined) return null;
+    if (typeof entry === "string") {
+      return classifyPlatformPostWarning(entry, isPublished);
+    }
+    return {
+      warning_code: "PLATFORM_WARNING",
+      warning_message: closedWarningMessage("PLATFORM_WARNING", isPublished),
+    };
+  } catch {
+    return {
+      warning_code: "PLATFORM_WARNING",
+      warning_message: closedWarningMessage("PLATFORM_WARNING", isPublished),
+    };
+  }
+}
+
+export function classifyPlatformPostWarningCodes(rawWarnings: unknown): PlatformPostWarningCode[] {
+  if (!Array.isArray(rawWarnings)) return [];
+  const codes: PlatformPostWarningCode[] = [];
+  for (const entry of rawWarnings) {
+    const classified = classifyWarningEntry(entry, false);
+    if (classified) {
+      codes.push(classified.warning_code);
     }
   }
-  return {
-    warning_code: "PLATFORM_WARNING",
-    warning_message: CLOSED_WARNING_MESSAGES.PLATFORM_WARNING,
-  };
+  return codes;
 }
 
 function sanitizeWarningsForMcp(
   rawWarnings: unknown,
   redactMessage: boolean,
+  isPublished: boolean,
 ): { warnings: unknown[]; warning_codes: PlatformPostWarningCode[] } | null {
   if (!Array.isArray(rawWarnings)) return null;
   const sanitizedWarnings: unknown[] = [];
   const warningCodes: PlatformPostWarningCode[] = [];
   for (const entry of rawWarnings) {
-    if (entry === null || entry === undefined) continue;
-    if (typeof entry === "string" && entry.trim().length === 0) continue;
-    const classified = classifyPlatformPostWarning(entry);
-    if (classified) {
-      warningCodes.push(classified.warning_code);
-      sanitizedWarnings.push(redactMessage ? classified.warning_message : entry);
-    } else {
-      warningCodes.push("PLATFORM_WARNING");
-      sanitizedWarnings.push(redactMessage ? CLOSED_WARNING_MESSAGES.PLATFORM_WARNING : entry);
-    }
+    const classified = classifyWarningEntry(entry, isPublished);
+    if (!classified) continue;
+    warningCodes.push(classified.warning_code);
+    sanitizedWarnings.push(redactMessage ? classified.warning_message : entry);
   }
   return {
     warnings: sanitizedWarnings,
@@ -282,8 +347,9 @@ function sanitizeWarningsForMcp(
 
 function mapPlatformRow(row: unknown, redactMessage: boolean): unknown {
   if (!isRecord(row)) return row;
+  const isPublished = row.status === "success";
   const classified = classifyPlatformPostError(row.error_message);
-  const mappedWarnings = sanitizeWarningsForMcp(row.warnings, redactMessage);
+  const mappedWarnings = sanitizeWarningsForMcp(row.warnings, redactMessage, isPublished);
   const warningFields = mappedWarnings
     ? { warnings: mappedWarnings.warnings, warning_codes: mappedWarnings.warning_codes }
     : {};

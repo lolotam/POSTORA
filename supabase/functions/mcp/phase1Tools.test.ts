@@ -321,7 +321,8 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
     assertEquals(fullPp.error_code, "AUTH_EXPIRED");
     assertEquals(typeof fullPp.error_message, "string");
     assertEquals(fullPp.warning_codes, ["FIRST_COMMENT_FAILED"]);
-    assertEquals(fullPp.warnings, ["The post published, but posting the first comment failed."]);
+    // Failed row must never receive published wording (r4792583619)
+    assertEquals(fullPp.warnings, ["Posting the first comment reported a warning."]);
     const allowedListPpKeys = allowedKeysForProvenance(TOOL_REGISTRY.list_posts.outputProvenance, "posts[].platform_posts[]");
     for (const key of Object.keys(fullPp)) {
       assertEquals(allowedListPpKeys.has(key), true, `Unexpected list_posts.platform_posts key: ${key}`);
@@ -372,14 +373,76 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
     assertEquals(getPr.error_code, "TIKTOK_POSTING_BLOCKED");
     assertEquals(getPr.warning_codes, ["FIRST_COMMENT_FAILED", "STORY_SHARE_FAILED"]);
     assertEquals(getPr.warnings, [
-      "The post published, but posting the first comment failed.",
-      "The main post published, but also sharing to Story failed.",
+      "Posting the first comment reported a warning.",
+      "Sharing to Story reported a warning.",
     ]);
     const allowedGetPrKeys = allowedKeysForProvenance(TOOL_REGISTRY.get_post.outputProvenance, "post.platform_results[]");
     for (const key of Object.keys(getPr)) {
       assertEquals(allowedGetPrKeys.has(key), true, `Unexpected get_post.platform_results key: ${key}`);
     }
 
+    // Success row uses published wording (r4792583619) and odd objects classify safely (r4792583661)
+    nextN8nResponse = {
+      status: 200,
+      data: {
+        success: true,
+        post: {
+          id: "post-1-ok",
+          caption: "Owner caption",
+          platforms: ["facebook"],
+          status: "completed",
+          scheduled_at: null,
+          posted_at: "2026-12-03T12:05:00Z",
+          created_at: "2026-12-03T12:00:00Z",
+          source: "api",
+          platform_results: [{
+            platform: "facebook",
+            status: "success",
+            post_id: "fb-1",
+            post_url: "https://www.facebook.com/fb-1",
+            error_message: null,
+            posted_at: "2026-12-03T12:05:00Z",
+            social_account_id: "sa-fb",
+            warnings: [rawFacebookFirstCommentWarning, Object.assign(Object.create(null), { bad: true })],
+          }],
+        },
+      },
+    };
+    const fullGetOk = await callMcpTool(app, "/mcp", ownerApiKey, "get_post", { post_id: "post-1-ok" });
+    assertEquals(fullGetOk.isError, false);
+    const getOkPr = ((fullGetOk.parsed.post as Record<string, unknown>).platform_results as Record<string, unknown>[])[0];
+    assertEquals(getOkPr.warning_codes, ["FIRST_COMMENT_FAILED", "PLATFORM_WARNING"]);
+    assertEquals(getOkPr.warnings, [
+      "The post published, but posting the first comment failed.",
+      "The post published with a non-fatal platform warning.",
+    ]);
+
+    nextN8nResponse = {
+      status: 200,
+      data: {
+        success: true,
+        post: {
+          id: "post-1",
+          caption: "Owner caption",
+          platforms: ["tiktok"],
+          status: "failed",
+          scheduled_at: null,
+          posted_at: null,
+          created_at: "2026-12-03T12:00:00Z",
+          source: "api",
+          platform_results: [{
+            platform: "tiktok",
+            status: "failed",
+            post_id: null,
+            post_url: null,
+            error_message: "RAW_EVIL_INJECTION spam_risk_too_many_posts",
+            posted_at: null,
+            social_account_id: "sa-1",
+            warnings: [rawFacebookFirstCommentWarning, rawStoryWarning],
+          }],
+        },
+      },
+    };
     const readGet = await callMcpTool(app, "/mcp/read", ownerApiKey, "get_post", { post_id: "post-1" });
     assertEquals(readGet.isError, false);
     assertEquals(typeof readGet.parsed.notice, "string");
@@ -430,8 +493,8 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
     assertEquals(createPr.error_code, "PINTEREST_BOARD_NOT_FOUND");
     assertEquals(createPr.warning_codes, ["FIRST_COMMENT_FAILED", "PLATFORM_WARNING"]);
     assertEquals(createPr.warnings, [
-      "The post published, but posting the first comment failed.",
-      "The post published with a non-fatal platform warning.",
+      "Posting the first comment reported a warning.",
+      "The platform reported a warning.",
     ]);
 
     // 6. Unknown error_code when error_message is null/missing is scrubbed on /mcp
