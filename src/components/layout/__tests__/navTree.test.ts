@@ -275,6 +275,7 @@ describe("the platform-first navigation tree", () => {
       "/messaging/instagram",
       "/messaging/threads",
       "/messaging/comments",
+      "/automation",
       "/automation/messaging",
       "/automation/comments",
       "/automation-hub",

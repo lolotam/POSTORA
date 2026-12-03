@@ -10,7 +10,6 @@ import {
   CalendarClock,
   CalendarDays,
   Clock,
-  Cpu,
   CreditCard,
   FileText,
   FolderOpen,
@@ -45,6 +44,9 @@ import {
 } from "lucide-react";
 import { PlatformIcon, type ExtendedPlatform } from "@/components/PlatformIcon";
 import type { FeatureFlags } from "@/hooks/useFeatureFlags";
+import { resolveAgentSetupPath } from "@/components/layout/agentSetupPath";
+
+export { resolveAgentSetupPath };
 
 /** Icon component accepted by navigation workspaces and entries. */
 export type NavIcon = ComponentType<{ className?: string }>;
@@ -168,26 +170,6 @@ const nonAdminOnly: NavVisibilityRule = (_flags, ctx) => !ctx.isAdmin;
 /** System logs are an admin tool. */
 const adminOnly: NavVisibilityRule = (_flags, ctx) => ctx.isAdmin;
 
-const AGENT_PLATFORM_PRIORITY: ReadonlyArray<{
-  platform: "facebook" | "instagram" | "whatsapp" | "threads" | "youtube";
-  flag: keyof FeatureFlags;
-}> = [
-  { platform: "facebook", flag: "msgFacebook" },
-  { platform: "instagram", flag: "msgInstagram" },
-  { platform: "whatsapp", flag: "msgWhatsapp" },
-  { platform: "threads", flag: "msgThreads" },
-  { platform: "youtube", flag: "youtubeComments" },
-];
-
-/**
- * Spec §3: AI agent setup links to `/automation/agents?platform=` for the first
- * enabled agent platform in priority order, or `null` (hidden) when none is enabled.
- */
-export function resolveAgentSetupPath(flags: FeatureFlags): string | null {
-  const match = AGENT_PLATFORM_PRIORITY.find((item) => Boolean(flags[item.flag]));
-  return match ? `/automation/agents?platform=${match.platform}` : null;
-}
-
 /**
  * The complete platform-first navigation tree as data (workspace -> section -> entry).
  *
@@ -266,12 +248,6 @@ export function buildNavTree(t: NavTranslator): NavWorkspace[] {
           labelKey: "sidebar.automation",
           label: t("sidebar.automation", "Automation"),
           entries: [
-            {
-              labelKey: "sidebar.automationHub",
-              label: t("sidebar.automationHub", "Automation Hub"),
-              path: "/automation",
-              icon: Cpu,
-            },
             {
               labelKey: "sidebar.agentSetup",
               label: t("sidebar.agentSetup", "Agent Setup"),

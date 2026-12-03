@@ -168,8 +168,7 @@ describe("rail and panel navigation", () => {
 
     expect(within(allNav).queryByRole("link", { name: "Canvas" })).not.toBeInTheDocument();
     expect(within(allNav).queryByRole("link", { name: "Unified Inboxes" })).not.toBeInTheDocument();
-    // Temporary Automation Hub entry stays visible until step 8 replaces it.
-    expect(within(allNav).getByRole("link", { name: "Automation Hub" })).toHaveAttribute("href", "/automation");
+    expect(within(allNav).queryByRole("link", { name: "Automation Hub" })).not.toBeInTheDocument();
 
     // Switch rail to Setup and check Accounts / Account / Developers headings
     await userEvent.click(screen.getByRole("button", { name: "Setup" }));

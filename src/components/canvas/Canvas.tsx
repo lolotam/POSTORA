@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, useEffect } from "react";
+import { useCallback, useMemo, useRef, useState, useEffect } from "react";
 import { Type, Image as ImageIcon, Share2, Sparkles } from "lucide-react";
 import {
   ReactFlow,
@@ -31,6 +31,7 @@ import { DeleteNodeDialog } from "./DeleteNodeDialog";
 import { WorkflowListDrawer } from "./WorkflowListDrawer";
 import { KeyboardShortcutsDialog } from "./KeyboardShortcutsDialog";
 import { getNodeTypeDefinition, VALID_CONNECTIONS } from "@/lib/canvas/nodeTypes";
+import { EMPTY_CANVAS_SNAPSHOT, serializeCanvasSnapshot } from "@/lib/canvas/snapshot";
 import { useToast } from "@/hooks/use-toast";
 import { useCanvasWorkflow } from "@/hooks/useCanvasWorkflow";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -82,13 +83,22 @@ function CanvasInner() {
   const [searchParams] = useSearchParams();
   const [showWorkflowList, setShowWorkflowList] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
-  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [baselineSnapshot, setBaselineSnapshot] = useState(EMPTY_CANVAS_SNAPSHOT);
+  const currentSnapshot = useMemo(
+    () => serializeCanvasSnapshot(nodes, edges, workflowName),
+    [nodes, edges, workflowName],
+  );
+  const hasUnsavedChanges = currentSnapshot !== baselineSnapshot;
   const {
     guard: guardNavigation,
     pending: pendingDiscard,
     confirmDiscard,
     cancel: cancelDiscard,
   } = useUnsavedChangesGuard(hasUnsavedChanges);
+  const pendingDiscardRef = useRef(pendingDiscard);
+  useEffect(() => {
+    pendingDiscardRef.current = pendingDiscard;
+  }, [pendingDiscard]);
   const handleShellNavigationGuard = useCallback(
     (proceed: () => void, destination?: string) => {
       if (destination) {
@@ -128,50 +138,64 @@ function CanvasInner() {
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [pendingDeleteIds, setPendingDeleteIds] = useState<string[]>([]);
 
+  const applyWorkflowData = useCallback(
+    (data: { name: string; nodes: Node[]; edges: Edge[]; viewport?: { x: number; y: number; zoom: number } }) => {
+      setNodes(data.nodes);
+      setEdges(data.edges);
+      setWorkflowName(data.name);
+      if (data.viewport) {
+        setViewport(data.viewport);
+      }
+      setBaselineSnapshot(serializeCanvasSnapshot(data.nodes, data.edges, data.name));
+    },
+    [setNodes, setEdges, setViewport],
+  );
+
+  const commitWorkflowSave = useCallback(
+    async (workflowId: string | undefined) => {
+      const snapshotNodes = nodes;
+      const snapshotEdges = edges;
+      const snapshotName = workflowName;
+      const savedSnapshot = serializeCanvasSnapshot(snapshotNodes, snapshotEdges, snapshotName);
+      const savedId = await saveWorkflow({
+        id: workflowId,
+        name: snapshotName,
+        nodes: snapshotNodes,
+        edges: snapshotEdges,
+        viewport: getViewport(),
+      });
+      if (savedId !== null) {
+        setBaselineSnapshot(savedSnapshot);
+      }
+    },
+    [saveWorkflow, nodes, edges, workflowName, getViewport],
+  );
+
   // Load workflow from URL params
   useEffect(() => {
     const workflowId = searchParams.get("id");
     if (workflowId && !currentWorkflowId) {
       loadWorkflow(workflowId).then((data) => {
         if (data) {
-          setNodes(data.nodes);
-          setEdges(data.edges);
-          setWorkflowName(data.name);
-          if (data.viewport) {
-            setViewport(data.viewport);
-          }
-          setHasUnsavedChanges(false);
+          applyWorkflowData(data);
         }
       });
     }
-  }, [searchParams, currentWorkflowId, loadWorkflow, setNodes, setEdges, setViewport]);
+  }, [searchParams, currentWorkflowId, loadWorkflow, applyWorkflowData]);
 
-  // Track unsaved changes
-  useEffect(() => {
-    if (nodes.length > 0 || edges.length > 0) {
-      setHasUnsavedChanges(true);
-    }
-  }, [nodes, edges]);
-
-  // Auto-save (only if workflow was previously saved)
+  // Auto-save (only if workflow was previously saved and discard confirmation is closed)
   const debouncedAutoSave = useDebouncedCallback(async () => {
-    if (!currentWorkflowId || isSaving) return;
-    const viewport = getViewport();
-    await saveWorkflow({
-      id: currentWorkflowId,
-      name: workflowName,
-      nodes,
-      edges,
-      viewport,
-    });
-    setHasUnsavedChanges(false);
+    if (!currentWorkflowId || isSaving || pendingDiscardRef.current) return;
+    await commitWorkflowSave(currentWorkflowId);
   }, 5000);
 
   useEffect(() => {
-    if (currentWorkflowId && hasUnsavedChanges) {
-      debouncedAutoSave();
+    if (pendingDiscard || !currentWorkflowId || !hasUnsavedChanges) {
+      debouncedAutoSave.cancel();
+      return;
     }
-  }, [nodes, edges, currentWorkflowId, hasUnsavedChanges]);
+    debouncedAutoSave();
+  }, [nodes, edges, workflowName, currentWorkflowId, hasUnsavedChanges, pendingDiscard, debouncedAutoSave]);
 
   const saveToHistory = useCallback(() => {
     const newHistory = history.slice(0, historyIndex + 1);
@@ -266,16 +290,9 @@ function CanvasInner() {
 
   // Save workflow
   const handleSave = useCallback(async () => {
-    const viewport = getViewport();
-    await saveWorkflow({
-      id: currentWorkflowId || undefined,
-      name: workflowName,
-      nodes,
-      edges,
-      viewport,
-    });
-    setHasUnsavedChanges(false);
-  }, [saveWorkflow, currentWorkflowId, workflowName, nodes, edges, getViewport]);
+    debouncedAutoSave.cancel();
+    await commitWorkflowSave(currentWorkflowId || undefined);
+  }, [debouncedAutoSave, commitWorkflowSave, currentWorkflowId]);
 
   // Execute workflow
   const handleRun = useCallback(async () => {
@@ -313,23 +330,21 @@ function CanvasInner() {
 
   // Load a workflow
   const handleLoadWorkflow = useCallback(async (workflowId: string) => {
+    debouncedAutoSave.cancel();
     const data = await loadWorkflow(workflowId);
     if (data) {
-      setNodes(data.nodes);
-      setEdges(data.edges);
-      setWorkflowName(data.name);
-      if (data.viewport) setViewport(data.viewport);
-      setHasUnsavedChanges(false);
+      applyWorkflowData(data);
     }
-  }, [loadWorkflow, setNodes, setEdges, setViewport]);
+  }, [debouncedAutoSave, loadWorkflow, applyWorkflowData]);
 
   const handleNewWorkflow = useCallback(() => {
+    debouncedAutoSave.cancel();
     setNodes([]);
     setEdges([]);
     setCurrentWorkflowId(null);
     setWorkflowName("Untitled Workflow");
-    setHasUnsavedChanges(false);
-  }, [setNodes, setEdges, setCurrentWorkflowId]);
+    setBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
+  }, [debouncedAutoSave, setNodes, setEdges, setCurrentWorkflowId]);
 
   const handleUndo = useCallback(() => {
     if (historyIndex > 0) {
@@ -350,13 +365,14 @@ function CanvasInner() {
   }, [history, historyIndex, setNodes, setEdges]);
 
   const handleClear = useCallback(() => {
+    debouncedAutoSave.cancel();
     saveToHistory();
     setNodes([]);
     setEdges([]);
     setCurrentWorkflowId(null);
     setWorkflowName("Untitled Workflow");
     toast({ title: "Canvas cleared" });
-  }, [setNodes, setEdges, saveToHistory, setCurrentWorkflowId, toast]);
+  }, [debouncedAutoSave, setNodes, setEdges, saveToHistory, setCurrentWorkflowId, toast]);
 
   // Handle delete with confirmation
   const requestDeleteNodes = useCallback((nodeIds: string[]) => {
@@ -558,7 +574,8 @@ function CanvasInner() {
             open={pendingDiscard}
             onCancel={cancelDiscard}
             onDiscard={() => {
-              setHasUnsavedChanges(false);
+              debouncedAutoSave.cancel();
+              setBaselineSnapshot(currentSnapshot);
               confirmDiscard();
             }}
           />
