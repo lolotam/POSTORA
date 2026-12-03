@@ -150,6 +150,36 @@ describe("CommentManagerPage", () => {
     expect(panelProps).toHaveBeenLastCalledWith({ platform: "facebook" });
   });
 
+  it("waits while flags load on direct /comments?platform=threads, then redirects to /messaging/thread when msgThreads is on", () => {
+    flagState.flags = { commentManager: true, youtubeComments: true, msgThreads: true };
+    flagState.isLoading = true;
+    const { rerender } = render(
+      <MemoryRouter initialEntries={["/comments?platform=threads"]}>
+        <Routes>
+          <Route path="/comments" element={<CommentManagerPage />} />
+          <Route path="/messaging/thread" element={<div data-testid="threads-mentions-route" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    expect(screen.queryByTestId("threads-mentions-route")).not.toBeInTheDocument();
+    expect(panelProps).not.toHaveBeenCalled();
+
+    flagState.isLoading = false;
+    rerender(
+      <MemoryRouter initialEntries={["/comments?platform=threads"]}>
+        <Routes>
+          <Route path="/comments" element={<CommentManagerPage />} />
+          <Route path="/messaging/thread" element={<div data-testid="threads-mentions-route" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId("threads-mentions-route")).toBeInTheDocument();
+    expect(panelProps).not.toHaveBeenCalled();
+  });
+
   it("waits while flags are loading on shared /comments?platform=youtube instead of mounting Facebook first", () => {
     flagState.flags = { commentManager: true, youtubeComments: false, msgThreads: true };
     flagState.isLoading = true;

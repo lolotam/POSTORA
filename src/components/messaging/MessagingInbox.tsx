@@ -21,11 +21,13 @@ export type MessagingInboxPlatform = "facebook" | "instagram";
 
 interface MessagingInboxProps {
   platform?: MessagingInboxPlatform;
+  /** Notified whenever the active account changes (including initial auto-selection). */
+  onAccountChange?: (accountId: string | null) => void;
 }
 
 type InboxTab = MessagingInboxPlatform | "whatsapp";
 
-export function MessagingInbox({ platform }: MessagingInboxProps) {
+export function MessagingInbox({ platform, onAccountChange }: MessagingInboxProps) {
   const { t } = useTranslation("inbox");
   const { flags } = useFeatureFlags();
   const { accounts, isLoading: accountsLoading } = useMessagingAccounts();
@@ -57,6 +59,10 @@ export function MessagingInbox({ platform }: MessagingInboxProps) {
       setSelectedConversation(null);
     }
   }, [accounts, platformTab, selectedAccountId]);
+
+  useEffect(() => {
+    onAccountChange?.(selectedAccountId);
+  }, [onAccountChange, selectedAccountId]);
 
   // Deep links carry messaging_cache.id (`chat`), which is stable, rather than the
   // external conversation string. Restoring from the URL is WhatsApp-only and

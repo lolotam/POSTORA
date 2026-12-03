@@ -99,6 +99,10 @@ export default function CommentManagerPage({ lockedPlatform }: CommentManagerPag
     return <Navigate to="/dashboard" replace />;
   }
 
+  if (!lockedPlatform && platform === "threads") {
+    return <Navigate to="/messaging/thread" replace />;
+  }
+
   return (
     <>
       <div className="w-full space-y-6 pb-12">
@@ -215,12 +219,8 @@ export default function CommentManagerPage({ lockedPlatform }: CommentManagerPag
             ringIntensity="subtle"
             innerClassName="p-4 md:p-6"
           >
-            {platform !== "threads" && (
-              <>
-                <AutomationHandlerCard platform={platform} surface="comments" />
-                <CommentManagerPanel key={platform} platform={platform} />
-              </>
-            )}
+            <AutomationHandlerCard platform={platform} surface="comments" />
+            <CommentManagerPanel key={platform} platform={platform} />
           </GradientRingCard>
         </Reveal>
       </div>
