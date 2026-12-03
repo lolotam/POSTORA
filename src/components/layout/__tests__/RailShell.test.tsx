@@ -467,19 +467,20 @@ describe("RailShell", () => {
     expect(closeBtn.className).toContain("min-w-[44px]");
   });
 
-  it("keeps RailShell, PlatformOverviewPage, OtherChannels, sheet.tsx, and WhatsAppLayout free of physical horizontal CSS classes", () => {
+  it("keeps RailShell, PlatformOverviewPage, OtherChannels, sheet.tsx, Docs, and WhatsAppLayout free of physical horizontal CSS classes", () => {
     const filesToCheck = [
       "src/components/layout/RailShell.tsx",
       "src/components/layout/BrandSelector.tsx",
       "src/pages/platforms/PlatformOverviewPage.tsx",
       "src/pages/platforms/OtherChannels.tsx",
       "src/components/whatsapp/WhatsAppLayout.tsx",
+      "src/pages/whatsapp/Docs.tsx",
     ];
-    const physicalHorizontalClass = /\b(?:left|right|ml|mr|pl|pr|border-l|border-r|text-left|text-right)-/;
+    const physicalHorizontalClass = /(?:\b(?:left|right|ml|mr|pl|pr|border-l|border-r|text-left|text-right)-|\bborder-[lr]\b|side=["'](?:left|right)["'])/;
 
     for (const file of filesToCheck) {
       const source = readFileSync(file, "utf8");
-      expect(source, `Physical directional class found in ${file}`).not.toMatch(physicalHorizontalClass);
+      expect(source, `Physical directional class or side found in ${file}`).not.toMatch(physicalHorizontalClass);
     }
 
     const sheetSource = readFileSync("src/components/ui/sheet.tsx", "utf8");

@@ -82,7 +82,7 @@ export default function WhatsAppDocs() {
               className="inline-flex items-center gap-2 rounded-lg bg-emerald-700/30 border border-white/20 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700/50 transition-all active:scale-95"
             >
               Open Shared Inbox
-              <ArrowRight className="h-4 w-4" />
+              <ArrowRight className="h-4 w-4 rtl:rotate-180" aria-hidden="true" />
             </Link>
           </div>
         </div>
@@ -129,7 +129,7 @@ export default function WhatsAppDocs() {
                 </CardDescription>
               </CardHeader>
               <CardContent className="p-6 space-y-6">
-                <div className="relative ps-6 border-l-2 border-emerald-500/20 space-y-6">
+                <div className="relative ps-6 border-s-2 border-emerald-500/20 space-y-6">
                   {/* Step 1 */}
                   <div className="relative">
                     <div className="absolute -start-[31px] top-0 flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500 ring-4 ring-background text-[10px] font-bold text-white">1</div>

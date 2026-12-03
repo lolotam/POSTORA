@@ -232,30 +232,8 @@
   },
   "header": {
     "allInboxes": "كل الصناديق",
-    "collapse": "اطوي",
-    "collapseSidebar": "اطوي الشريط الجانبي",
-    "expandSidebar": "وسّع الشريط الجانبي",
-    "navAria": "أقسام WhatsApp",
-    "openNav": "افتح تنقل WhatsApp",
     "subtitle": "محادثات، أتمتة، تجارة، وتشخيص",
     "title": "WhatsApp Business"
-  },
-  "nav": {
-    "agents": "الوكلاء",
-    "analytics": "التحليلات",
-    "broadcasts": "البث",
-    "catalog": "الكتالوج",
-    "contacts": "الجهات",
-    "conversations": "المحادثات",
-    "dashboard": "لوحة التحكم",
-    "docs": "التوثيق",
-    "pipelines": "خطوط البيع",
-    "profile": "الملف",
-    "quick-replies": "ردود سريعة",
-    "response-stats": "إحصائيات الرد",
-    "scheduled": "المجدول",
-    "setup": "الإعداد",
-    "templates": "القوالب"
   },
   "pipeline": {
     "settingsDesc": "نتيجة المرحلة بتيجي من نوعها مش من اسمها، فتغيير الاسم مش بيغيّر حساب الصفقات.",

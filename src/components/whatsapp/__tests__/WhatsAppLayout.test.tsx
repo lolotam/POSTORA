@@ -22,10 +22,6 @@ vi.mock("../WorkspaceSwitcher", () => ({
   WorkspaceSwitcher: () => <button type="button">Workspace</button>,
 }));
 
-vi.mock("../WhatsAppNavList", () => ({
-  WhatsAppNavList: () => <nav>WhatsApp navigation</nav>,
-}));
-
 vi.mock("@/components/messaging/WhatsAppCoexistenceSetupBanner", () => ({
   WhatsAppCoexistenceSetupBanner: () => <div>Coexistence setup</div>,
 }));
@@ -120,5 +116,19 @@ describe("WhatsAppLayout immersive chrome", () => {
 
     expect(screen.getByText("dashboard")).toBeInTheDocument();
     expect(screen.queryByText("whatsapp-setup")).not.toBeInTheDocument();
+  });
+
+  it("removes the duplicate inner sidebar and derives viewport height from shell CSS variables", () => {
+    const { container } = renderLayout();
+    expect(container.querySelector("aside")).toBeNull();
+    expect(container.querySelector("nav")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open WhatsApp navigation" })).not.toBeInTheDocument();
+
+    const shellRoot = container.firstElementChild as HTMLElement;
+    expect(shellRoot.className).toContain("var(--shell-topbar-h,3.5rem)");
+    expect(shellRoot.className).toContain("var(--shell-bottombar-h,0px)");
+
+    const backLink = screen.getByRole("link", { name: "All Inboxes" });
+    expect(backLink.querySelector("svg")?.getAttribute("class")).toContain("rtl:rotate-180");
   });
 });

@@ -175,7 +175,6 @@ vi.mock("@/components/messaging/AutomationHandlerCard", () => ({ AutomationHandl
 vi.mock("@/features/whatsapp-inbox", () => ({ WhatsAppInboxScreen: () => <div>WhatsAppInboxScreen</div> }));
 vi.mock("@/components/whatsapp/WhatsAppWorkspaceProvider", () => ({ WhatsAppWorkspaceProvider: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
 vi.mock("@/components/whatsapp/WorkspaceSwitcher", () => ({ WorkspaceSwitcher: () => null }));
-vi.mock("@/components/whatsapp/WhatsAppNavList", () => ({ WhatsAppNavList: () => null }));
 vi.mock("@/components/messaging/WhatsAppCoexistenceSetupBanner", () => ({ WhatsAppCoexistenceSetupBanner: () => null }));
 vi.mock("@/hooks/useSubscriptionPlans", () => ({ useSubscriptionPlans: () => ({ data: [], isLoading: false }) }));
 vi.mock("@/hooks/useTranscription", () => ({
@@ -296,19 +295,19 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     { url: "/whatsapp-shop", testId: "page-whatsapp-shop", workspace: "WhatsApp", entry: "/whatsapp-shop" },
     { url: "/messaging/whatsapp", text: "WhatsApp Command Center", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
     { url: "/messaging/whatsapp/conversations", testId: "page-wa-conversations", workspace: "WhatsApp", entry: "/messaging/whatsapp/conversations" },
-    { url: "/messaging/whatsapp/contacts", testId: "page-wa-contacts", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { url: "/messaging/whatsapp/pipelines", testId: "page-wa-pipelines", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { url: "/messaging/whatsapp/templates", testId: "page-wa-templates", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { url: "/messaging/whatsapp/broadcasts", testId: "page-wa-broadcasts", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { url: "/messaging/whatsapp/analytics", testId: "page-wa-analytics", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { url: "/messaging/whatsapp/quick-replies", testId: "page-wa-quick-replies", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { url: "/messaging/whatsapp/agents", testId: "page-wa-agents", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { url: "/messaging/whatsapp/profile", testId: "page-wa-profile", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { url: "/messaging/whatsapp/scheduled", testId: "page-wa-scheduled", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { url: "/messaging/whatsapp/response-stats", testId: "page-wa-response-stats", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { url: "/messaging/whatsapp/catalog", testId: "page-wa-catalog", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { url: "/messaging/whatsapp/setup", testId: "page-whatsapp-setup", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { url: "/messaging/whatsapp/docs", testId: "page-wa-docs", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
+    { url: "/messaging/whatsapp/contacts", testId: "page-wa-contacts", workspace: "WhatsApp", entry: "/messaging/whatsapp/contacts" },
+    { url: "/messaging/whatsapp/pipelines", testId: "page-wa-pipelines", workspace: "WhatsApp", entry: "/messaging/whatsapp/pipelines" },
+    { url: "/messaging/whatsapp/templates", testId: "page-wa-templates", workspace: "WhatsApp", entry: "/messaging/whatsapp/templates" },
+    { url: "/messaging/whatsapp/broadcasts", testId: "page-wa-broadcasts", workspace: "WhatsApp", entry: "/messaging/whatsapp/broadcasts" },
+    { url: "/messaging/whatsapp/analytics", testId: "page-wa-analytics", workspace: "WhatsApp", entry: "/messaging/whatsapp/analytics" },
+    { url: "/messaging/whatsapp/quick-replies", testId: "page-wa-quick-replies", workspace: "WhatsApp", entry: "/messaging/whatsapp/quick-replies" },
+    { url: "/messaging/whatsapp/agents", testId: "page-wa-agents", workspace: "WhatsApp", entry: "/messaging/whatsapp/agents" },
+    { url: "/messaging/whatsapp/profile", testId: "page-wa-profile", workspace: "WhatsApp", entry: "/messaging/whatsapp/profile" },
+    { url: "/messaging/whatsapp/scheduled", testId: "page-wa-scheduled", workspace: "WhatsApp", entry: "/messaging/whatsapp/scheduled" },
+    { url: "/messaging/whatsapp/response-stats", testId: "page-wa-response-stats", workspace: "WhatsApp", entry: "/messaging/whatsapp/response-stats" },
+    { url: "/messaging/whatsapp/catalog", testId: "page-wa-catalog", workspace: "WhatsApp", entry: "/messaging/whatsapp/catalog" },
+    { url: "/messaging/whatsapp/setup", testId: "page-whatsapp-setup", workspace: "WhatsApp", entry: "/messaging/whatsapp/setup" },
+    { url: "/messaging/whatsapp/docs", testId: "page-wa-docs", workspace: "WhatsApp", entry: "/messaging/whatsapp/docs" },
     { url: "/profiles", testId: "page-profiles", workspace: "Setup", entry: "/profiles" },
     { url: "/connection-health", testId: "page-health", workspace: "Setup", entry: "/connection-health" },
     { url: "/platforms/other", testId: "page-other-channels", workspace: "Setup", entry: "/platforms/other" },
@@ -505,22 +504,53 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     expectCurrentShellState("Instagram", "/analytics/instagram");
   });
 
-  it.each([
+  const WHATSAPP_CHILD_REDIRECTS = [
     { from: "/messaging/whatsapp/auto-replies", expectedUrl: "/platforms/whatsapp/agent?surface=dms", expectedTestId: "page-agents", workspace: "WhatsApp", entry: "/platforms/whatsapp/agent" },
     { from: "/messaging/whatsapp/automation", expectedUrl: "/platforms/whatsapp/agent?surface=dms", expectedTestId: "page-agents", workspace: "WhatsApp", entry: "/platforms/whatsapp/agent" },
     { from: "/messaging/whatsapp/ai-agent", expectedUrl: "/platforms/whatsapp/agent?surface=dms", expectedTestId: "page-agents", workspace: "WhatsApp", entry: "/platforms/whatsapp/agent" },
     { from: "/messaging/whatsapp/ai-agent/tools", expectedUrl: "/platforms/whatsapp/agent?surface=dms&tab=tools", expectedTestId: "page-agents", workspace: "WhatsApp", entry: "/platforms/whatsapp/agent" },
-    { from: "/messaging/whatsapp/webhooks", expectedUrl: "/messaging/whatsapp/setup?tab=webhooks", expectedTestId: "page-whatsapp-setup", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-    { from: "/messaging/whatsapp?tab=webhooks", expectedUrl: "/messaging/whatsapp/setup?tab=webhooks", expectedTestId: "page-whatsapp-setup", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
-  ])("resolves WhatsApp child redirect $from -> $expectedUrl when msgWhatsapp is on", async ({ from, expectedUrl, expectedTestId, workspace, entry }) => {
-    renderAt(from);
-    expect(await screen.findByTestId(expectedTestId, {}, { timeout: 10000 })).toBeInTheDocument();
-    await waitFor(() => {
-      expect(screen.getByTestId("current-location").textContent).toBe(expectedUrl);
-      expect(document.querySelectorAll('nav[aria-label="Workspace switcher"] button').length).toBeGreaterThan(0);
-    });
-    expectCurrentShellState(workspace, entry);
-  });
+    { from: "/messaging/whatsapp/ai-agent/invalid-tab", expectedUrl: "/platforms/whatsapp/agent?surface=dms", expectedTestId: "page-agents", workspace: "WhatsApp", entry: "/platforms/whatsapp/agent" },
+    { from: "/messaging/whatsapp/webhooks", expectedUrl: "/messaging/whatsapp/setup?tab=webhooks", expectedTestId: "page-whatsapp-setup", workspace: "WhatsApp", entry: "/messaging/whatsapp/setup" },
+    { from: "/messaging/whatsapp?tab=webhooks", expectedUrl: "/messaging/whatsapp/setup?tab=webhooks", expectedTestId: "page-whatsapp-setup", workspace: "WhatsApp", entry: "/messaging/whatsapp/setup" },
+    { from: "/messaging/whatsapp?tab=pipelines", expectedUrl: "/messaging/whatsapp/pipelines", expectedTestId: "page-wa-pipelines", workspace: "WhatsApp", entry: "/messaging/whatsapp/pipelines" },
+    { from: "/messaging/whatsapp?tab=conversations", expectedUrl: "/messaging/whatsapp/conversations", expectedTestId: "page-wa-conversations", workspace: "WhatsApp", entry: "/messaging/whatsapp/conversations" },
+    { from: "/messaging/whatsapp?tab=contacts", expectedUrl: "/messaging/whatsapp/contacts", expectedTestId: "page-wa-contacts", workspace: "WhatsApp", entry: "/messaging/whatsapp/contacts" },
+    { from: "/messaging/whatsapp?tab=templates", expectedUrl: "/messaging/whatsapp/templates", expectedTestId: "page-wa-templates", workspace: "WhatsApp", entry: "/messaging/whatsapp/templates" },
+    { from: "/messaging/whatsapp?tab=analytics", expectedUrl: "/messaging/whatsapp/analytics", expectedTestId: "page-wa-analytics", workspace: "WhatsApp", entry: "/messaging/whatsapp/analytics" },
+    { from: "/messaging/whatsapp?tab=quick-replies", expectedUrl: "/messaging/whatsapp/quick-replies", expectedTestId: "page-wa-quick-replies", workspace: "WhatsApp", entry: "/messaging/whatsapp/quick-replies" },
+    { from: "/messaging/whatsapp?tab=broadcasts", expectedUrl: "/messaging/whatsapp/broadcasts", expectedTestId: "page-wa-broadcasts", workspace: "WhatsApp", entry: "/messaging/whatsapp/broadcasts" },
+    { from: "/messaging/whatsapp?tab=agents", expectedUrl: "/messaging/whatsapp/agents", expectedTestId: "page-wa-agents", workspace: "WhatsApp", entry: "/messaging/whatsapp/agents" },
+    { from: "/messaging/whatsapp?tab=profile", expectedUrl: "/messaging/whatsapp/profile", expectedTestId: "page-wa-profile", workspace: "WhatsApp", entry: "/messaging/whatsapp/profile" },
+    { from: "/messaging/whatsapp?tab=scheduled", expectedUrl: "/messaging/whatsapp/scheduled", expectedTestId: "page-wa-scheduled", workspace: "WhatsApp", entry: "/messaging/whatsapp/scheduled" },
+    { from: "/messaging/whatsapp?tab=response-stats", expectedUrl: "/messaging/whatsapp/response-stats", expectedTestId: "page-wa-response-stats", workspace: "WhatsApp", entry: "/messaging/whatsapp/response-stats" },
+    { from: "/messaging/whatsapp?tab=catalog", expectedUrl: "/messaging/whatsapp/catalog", expectedTestId: "page-wa-catalog", workspace: "WhatsApp", entry: "/messaging/whatsapp/catalog" },
+    { from: "/messaging/whatsapp?tab=setup", expectedUrl: "/messaging/whatsapp/setup", expectedTestId: "page-whatsapp-setup", workspace: "WhatsApp", entry: "/messaging/whatsapp/setup" },
+    { from: "/messaging/whatsapp?tab=docs", expectedUrl: "/messaging/whatsapp/docs", expectedTestId: "page-wa-docs", workspace: "WhatsApp", entry: "/messaging/whatsapp/docs" },
+  ] as const;
+
+  it.each(WHATSAPP_CHILD_REDIRECTS)(
+    "resolves WhatsApp child redirect $from -> $expectedUrl when msgWhatsapp is on",
+    async ({ from, expectedUrl, expectedTestId, workspace, entry }) => {
+      renderAt(from);
+      expect(await screen.findByTestId(expectedTestId, {}, { timeout: 10000 })).toBeInTheDocument();
+      await waitFor(() => {
+        expect(screen.getByTestId("current-location").textContent).toBe(expectedUrl);
+        expect(document.querySelectorAll('nav[aria-label="Workspace switcher"] button').length).toBeGreaterThan(0);
+      });
+      expectCurrentShellState(workspace, entry);
+    },
+  );
+
+  it.each(WHATSAPP_CHILD_REDIRECTS)(
+    "redirects $from to /dashboard when msgWhatsapp is off",
+    async ({ from }) => {
+      viewerState.flags = { ...DEFAULT_FLAGS, msgWhatsapp: false };
+      renderAt(from);
+      expect(await screen.findByTestId("page-dashboard", {}, { timeout: 10000 })).toBeInTheDocument();
+      expect(screen.getByTestId("current-location").textContent).toBe("/dashboard");
+      expectCurrentShellState("All", "/dashboard");
+    },
+  );
 
   // Issue #561 item 3: unknown ?tab= stays on WhatsApp dashboard after resolver runs
   it("keeps unknown WhatsApp ?tab= values on /messaging/whatsapp without redirecting (#561)", async () => {
@@ -534,6 +564,8 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
   // Issue #561 item 1: WhatsAppLayout waits for flags to settle before child redirects run (loading -> off)
   it.each([
     "/messaging/whatsapp/webhooks",
+    "/messaging/whatsapp?tab=webhooks",
+    "/messaging/whatsapp?tab=contacts",
     "/messaging/whatsapp/auto-replies",
     "/messaging/whatsapp/automation",
     "/messaging/whatsapp/ai-agent",
@@ -571,14 +603,18 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
   });
 
   // Round-2 coverage: loading -> enabled transition for WhatsApp child redirects
-  it("waits while flags load on /messaging/whatsapp/webhooks and completes redirect when msgWhatsapp resolves on", async () => {
+  it.each([
+    { from: "/messaging/whatsapp/webhooks", expectedUrl: "/messaging/whatsapp/setup?tab=webhooks", expectedTestId: "page-whatsapp-setup", entry: "/messaging/whatsapp/setup" },
+    { from: "/messaging/whatsapp?tab=contacts", expectedUrl: "/messaging/whatsapp/contacts", expectedTestId: "page-wa-contacts", entry: "/messaging/whatsapp/contacts" },
+    { from: "/messaging/whatsapp/ai-agent/tools", expectedUrl: "/platforms/whatsapp/agent?surface=dms&tab=tools", expectedTestId: "page-agents", entry: "/platforms/whatsapp/agent" },
+  ])("waits while flags load on $from and completes redirect to $expectedUrl when msgWhatsapp resolves on", async ({ from, expectedUrl, expectedTestId, entry }) => {
     viewerState.flagsLoading = true;
     viewerState.flags = { ...DEFAULT_FLAGS, msgWhatsapp: true };
 
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const { rerender } = render(
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={["/messaging/whatsapp/webhooks"]}>
+        <MemoryRouter initialEntries={[from]}>
           <LocationProbe />
           <AnimatedRoutes />
         </MemoryRouter>
@@ -586,23 +622,31 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     );
 
     expect(await screen.findByRole("status")).toBeInTheDocument();
-    expect(screen.getByTestId("current-location").textContent).toBe("/messaging/whatsapp/webhooks");
+    expect(screen.getByTestId("current-location").textContent).toBe(from);
 
     viewerState.flagsLoading = false;
     rerender(
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={["/messaging/whatsapp/webhooks"]}>
+        <MemoryRouter initialEntries={[from]}>
           <LocationProbe />
           <AnimatedRoutes />
         </MemoryRouter>
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByTestId("page-whatsapp-setup", {}, { timeout: 10000 })).toBeInTheDocument();
+    expect(await screen.findByTestId(expectedTestId, {}, { timeout: 10000 })).toBeInTheDocument();
     await waitFor(() =>
-      expect(screen.getByTestId("current-location").textContent).toBe("/messaging/whatsapp/setup?tab=webhooks"),
+      expect(screen.getByTestId("current-location").textContent).toBe(expectedUrl),
     );
-    expectCurrentShellState("WhatsApp", "/messaging/whatsapp");
+    expectCurrentShellState("WhatsApp", entry);
+  });
+
+  it("renders a single navigation panel for WhatsApp without a duplicate inner sidebar", async () => {
+    renderAt("/messaging/whatsapp/setup");
+    expect(await screen.findByTestId("page-whatsapp-setup")).toBeInTheDocument();
+    expect(document.querySelectorAll("aside.wa-app")).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "Open WhatsApp navigation" })).not.toBeInTheDocument();
+    expectCurrentShellState("WhatsApp", "/messaging/whatsapp/setup");
   });
 
   it("shows All with no current entry for nav-only-gated routes when their flag is off, and keeps unconnected /platforms/tiktok open", async () => {
