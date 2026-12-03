@@ -105,7 +105,47 @@ describe("validateAndNormalizeLoadedGraph", () => {
     { label: "edge missing target", nodes: [makeNode({ id: "n1" })], edges: [{ id: "e1", source: "n1" }] },
     { label: "edge unknown source node", nodes: [makeNode({ id: "n1" })], edges: [{ id: "e1", source: "missing", target: "n1" }] },
     { label: "edge unknown target node", nodes: [makeNode({ id: "n1" })], edges: [{ id: "e1", source: "n1", target: "missing" }] },
+    { label: "node missing data (#578)", nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 } }], edges: [] },
+    { label: "node null data (#578)", nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, data: null }], edges: [] },
+    { label: "node array data (#578)", nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, data: [] }], edges: [] },
+    { label: "text_caption non-array hashtags (#578)", nodes: [{ id: "n1", type: "text_caption", position: { x: 0, y: 0 }, data: { hashtags: "#bad" } }], edges: [] },
+    { label: "caption non-string generatedImage (#578)", nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, data: { generatedImage: 123 } }], edges: [] },
+    { label: "media non-array mediaFiles (#578)", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: "bad" } }], edges: [] },
+    { label: "media invalid mediaFiles entry (#578)", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: [null] } }], edges: [] },
+    { label: "platform non-array selectedAccountIds (#578)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { selectedAccountIds: "acc-1" } }], edges: [] },
+    { label: "platform invalid scheduledAt (#578)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "not-a-date" } }], edges: [] },
+    { label: "platform non-object settings (#578)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: "bad" } }], edges: [] },
+    { label: "duplicate node ids (#578)", nodes: [makeNode({ id: "dup" }), makeNode({ id: "dup", position: { x: 50, y: 50 } })], edges: [] },
+    {
+      label: "duplicate edge ids (#578)",
+      nodes: [makeNode({ id: "n1" }), makeNode({ id: "n2" })],
+      edges: [makeEdge({ id: "dup-e", source: "n1", target: "n2" }), makeEdge({ id: "dup-e", source: "n2", target: "n1" })],
+    },
   ])("rejects invalid graph structure ($label) (r4782966580)", ({ nodes, edges }) => {
     expect(validateAndNormalizeLoadedGraph(nodes, edges)).toBeNull();
+  });
+
+  it("accepts valid node-type-specific data payloads (#578)", () => {
+    const result = validateAndNormalizeLoadedGraph(
+      [
+        { id: "n1", type: "text_caption", position: { x: 0, y: 0 }, data: { caption: "Hello", hashtags: ["#postora"] } },
+        { id: "n2", type: "caption", position: { x: 10, y: 20 }, data: { caption: "Prompt", generatedImage: "https://example.com/a.png" } },
+        { id: "n3", type: "media", position: { x: 20, y: 30 }, data: { mediaFiles: [{ id: "m1", url: "https://example.com/a.png", type: "image", name: "a.png" }] } },
+        {
+          id: "n4",
+          type: "platform",
+          position: { x: 30, y: 40 },
+          data: {
+            selectedAccountIds: ["acc-1"],
+            enabledPlatforms: ["instagram"],
+            scheduledAt: "2026-12-01T10:00:00.000Z",
+            settings: { instagram: { postType: "feed" } },
+          },
+        },
+      ],
+      [makeEdge({ id: "e1", source: "n1", target: "n4" })],
+    );
+    expect(result).not.toBeNull();
+    expect(result?.nodes).toHaveLength(4);
   });
 });

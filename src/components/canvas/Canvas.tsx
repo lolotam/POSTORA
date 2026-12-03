@@ -37,6 +37,7 @@ import {
   stripTransientEdgesState,
   stripTransientNodesState,
 } from "@/lib/canvas/snapshot";
+import { getAutosaveDelayMs } from "@/lib/canvas/autosavePolicy";
 import { useToast } from "@/hooks/use-toast";
 import { useCanvasWorkflow } from "@/hooks/useCanvasWorkflow";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -85,7 +86,7 @@ function CanvasInner() {
   const [workflowName, setWorkflowName] = useState("Untitled Workflow");
   const { toast } = useToast();
   const { getViewport, fitView, zoomIn, zoomOut, setViewport } = useReactFlow();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [showWorkflowList, setShowWorkflowList] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [baselineSnapshot, setBaselineSnapshot] = useState(EMPTY_CANVAS_SNAPSHOT);
@@ -116,6 +117,7 @@ function CanvasInner() {
   useEffect(() => {
     pendingDiscardRef.current = pendingDiscard;
   }, [pendingDiscard]);
+  const pendingDiscardKindRef = useRef<"navigate" | "new" | "load">("navigate");
   const handleShellNavigationGuard = useCallback(
     (proceed: () => void, destination?: string) => {
       if (destination) {
@@ -124,6 +126,7 @@ function CanvasInner() {
           return false;
         }
       }
+      pendingDiscardKindRef.current = "navigate";
       guardNavigation(proceed);
       return true;
     },
@@ -137,6 +140,7 @@ function CanvasInner() {
     isExecuting,
     currentWorkflowId,
     saveWorkflow,
+    getLastSaveFailure,
     loadWorkflow,
     cancelPendingLoad,
     executeWorkflow,
@@ -145,12 +149,16 @@ function CanvasInner() {
 
   const [isSavePending, setIsSavePending] = useState(false);
   const [isLoadPending, setIsLoadPending] = useState(false);
+  const [savingWorkflowId, setSavingWorkflowId] = useState<string | null>(null);
+  const [autoSaveFailureCount, setAutoSaveFailureCount] = useState(0);
+  const [autoSaveStopped, setAutoSaveStopped] = useState(false);
   // Bumped on failed load so the autosave effect re-arms even if true->false load state batches.
   const [failedLoadNonce, setFailedLoadNonce] = useState(0);
   const saveInFlight = isSaving || isSavePending;
   const loadInFlight = isLoading || isLoadPending;
   const saveInFlightRef = useRef(saveInFlight);
   const loadInFlightRef = useRef(loadInFlight);
+  const savingWorkflowIdRef = useRef<string | null>(savingWorkflowId);
   const currentWorkflowIdRef = useRef(currentWorkflowId);
   useEffect(() => {
     saveInFlightRef.current = saveInFlight;
@@ -161,6 +169,14 @@ function CanvasInner() {
   useEffect(() => {
     currentWorkflowIdRef.current = currentWorkflowId;
   }, [currentWorkflowId]);
+
+  const lastEditSnapshotRef = useRef(currentSnapshot);
+  useEffect(() => {
+    if (currentSnapshot === lastEditSnapshotRef.current) return;
+    lastEditSnapshotRef.current = currentSnapshot;
+    setAutoSaveFailureCount(0);
+    setAutoSaveStopped(false);
+  }, [currentSnapshot]);
 
   // Refs to always access current nodes/edges (avoids stale closures)
   const nodesRef = useRef<Node[]>(nodes);
@@ -186,53 +202,83 @@ function CanvasInner() {
       if (data.viewport) {
         setViewport(data.viewport);
       }
+      setAutoSaveFailureCount(0);
+      setAutoSaveStopped(false);
       setBaselineSnapshot(serializeCanvasSnapshot(cleanNodes, cleanEdges, data.name));
     },
     [setNodes, setEdges, setViewport],
   );
 
   const commitWorkflowSave = useCallback(
-    async (workflowId: string | undefined) => {
+    async (workflowId: string | undefined, source: "manual" | "auto" = "manual") => {
       if (saveInFlightRef.current) return;
       saveInFlightRef.current = true;
       const saveSession = canvasSessionRef.current;
+      const targetWorkflowId = workflowId ?? null;
+      savingWorkflowIdRef.current = targetWorkflowId;
+      setSavingWorkflowId(targetWorkflowId);
       const cleanNodes = stripTransientNodesState(nodes);
       const cleanEdges = stripTransientEdgesState(edges);
       const snapshotName = workflowName;
       const savedSnapshot = serializeCanvasSnapshot(cleanNodes, cleanEdges, snapshotName);
       setIsSavePending(true);
       try {
-        const savedId = await saveWorkflow({
-          id: workflowId,
-          name: snapshotName,
-          nodes: cleanNodes,
-          edges: cleanEdges,
-          viewport: getViewport(),
-        });
-        if (savedId !== null && canvasSessionRef.current === saveSession) {
-          setBaselineSnapshot(savedSnapshot);
+        const savedId = await saveWorkflow(
+          {
+            id: workflowId,
+            name: snapshotName,
+            nodes: cleanNodes,
+            edges: cleanEdges,
+            viewport: getViewport(),
+          },
+          source === "auto" ? { isAutoSave: true } : undefined,
+        );
+        if (savedId !== null) {
+          if (canvasSessionRef.current === saveSession) {
+            setBaselineSnapshot(savedSnapshot);
+            setAutoSaveFailureCount(0);
+            setAutoSaveStopped(false);
+          }
+        } else if (
+          source === "auto" &&
+          canvasSessionRef.current === saveSession &&
+          lastSnapshotRef.current === savedSnapshot
+        ) {
+          const failure = getLastSaveFailure?.();
+          if (failure?.permanent) {
+            setAutoSaveStopped(true);
+          } else {
+            setAutoSaveFailureCount((count) => count + 1);
+          }
         }
       } finally {
         saveInFlightRef.current = false;
+        savingWorkflowIdRef.current = null;
+        setSavingWorkflowId(null);
         setIsSavePending(false);
       }
     },
-    [saveWorkflow, nodes, edges, workflowName, getViewport],
+    [saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport],
   );
+
+  const autoSaveDelay = getAutosaveDelayMs(autoSaveFailureCount);
+  const debouncedAutoSaveRef = useRef<((() => void) & { cancel: () => void }) | null>(null);
 
   // Auto-save (only if workflow was previously saved and discard confirmation is closed)
   const debouncedAutoSave = useDebouncedCallback(async () => {
-    if (!currentWorkflowId || pendingDiscardRef.current) return;
+    const workflowId = currentWorkflowIdRef.current;
+    if (!workflowId || pendingDiscardRef.current) return;
     if (saveInFlightRef.current || loadInFlightRef.current) {
-      debouncedAutoSave();
+      debouncedAutoSaveRef.current?.();
       return;
     }
-    await commitWorkflowSave(currentWorkflowId);
-  }, 5000);
+    await commitWorkflowSave(workflowId, "auto");
+  }, autoSaveDelay);
+  debouncedAutoSaveRef.current = debouncedAutoSave;
 
   const startWorkflowLoad = useCallback(
     async (workflowId: string) => {
-      debouncedAutoSave.cancel();
+      debouncedAutoSaveRef.current?.cancel();
       const loadToken = ++loadRequestRef.current;
       setIsLoadPending(true);
       try {
@@ -250,23 +296,37 @@ function CanvasInner() {
         }
       }
     },
-    [debouncedAutoSave, loadWorkflow, applyWorkflowData],
+    [loadWorkflow, applyWorkflowData],
   );
 
-  // Load workflow from URL params
+  // Load workflow from URL params once per ?id= value
+  const attemptedUrlWorkflowIdRef = useRef<string | null>(null);
   useEffect(() => {
     const workflowId = searchParams.get("id");
-    if (workflowId && !currentWorkflowId) {
+    if (!workflowId) {
+      attemptedUrlWorkflowIdRef.current = null;
+      return;
+    }
+    if (!currentWorkflowId && attemptedUrlWorkflowIdRef.current !== workflowId) {
+      attemptedUrlWorkflowIdRef.current = workflowId;
       void startWorkflowLoad(workflowId);
     }
   }, [searchParams, currentWorkflowId, startWorkflowLoad]);
 
   useEffect(() => {
-    if (pendingDiscard || saveInFlight || loadInFlight || !currentWorkflowId || !hasUnsavedChanges) {
+    if (
+      pendingDiscard ||
+      saveInFlight ||
+      loadInFlight ||
+      !currentWorkflowId ||
+      !hasUnsavedChanges ||
+      autoSaveStopped
+    ) {
       debouncedAutoSave.cancel();
       return;
     }
     debouncedAutoSave();
+    return () => debouncedAutoSave.cancel();
   }, [
     nodes,
     edges,
@@ -278,6 +338,8 @@ function CanvasInner() {
     loadInFlight,
     failedLoadNonce,
     baselineSnapshot,
+    autoSaveStopped,
+    autoSaveFailureCount,
     debouncedAutoSave,
   ]);
 
@@ -375,9 +437,9 @@ function CanvasInner() {
   // Save workflow
   const handleSave = useCallback(async () => {
     if (pendingDiscardRef.current || saveInFlightRef.current) return;
-    debouncedAutoSave.cancel();
-    await commitWorkflowSave(currentWorkflowId || undefined);
-  }, [debouncedAutoSave, commitWorkflowSave, currentWorkflowId]);
+    debouncedAutoSaveRef.current?.cancel();
+    await commitWorkflowSave(currentWorkflowIdRef.current || undefined, "manual");
+  }, [commitWorkflowSave]);
 
   // Execute workflow
   const handleRun = useCallback(async () => {
@@ -413,35 +475,52 @@ function CanvasInner() {
     }
   }, [executeWorkflow, toast]);
 
-  // Load a workflow
-  const handleLoadWorkflow = useCallback(
-    async (workflowId: string) => {
-      if (
-        saveInFlightRef.current &&
-        currentWorkflowIdRef.current !== null &&
-        workflowId === currentWorkflowIdRef.current
-      ) {
-        return;
-      }
-      await startWorkflowLoad(workflowId);
-    },
-    [startWorkflowLoad],
-  );
-
   const resetToBlankCanvas = useCallback(() => {
-    debouncedAutoSave.cancel();
+    debouncedAutoSaveRef.current?.cancel();
     loadRequestRef.current += 1;
     canvasSessionRef.current += 1;
     cancelPendingLoad();
     setIsLoadPending(false);
+    setAutoSaveFailureCount(0);
+    setAutoSaveStopped(false);
     setNodes([]);
     setEdges([]);
     setCurrentWorkflowId(null);
     setWorkflowName("Untitled Workflow");
     setBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
-  }, [debouncedAutoSave, cancelPendingLoad, setNodes, setEdges, setCurrentWorkflowId]);
+    setSearchParams(
+      (prev) => {
+        if (!prev.has("id")) return prev;
+        const next = new URLSearchParams(prev);
+        next.delete("id");
+        return next;
+      },
+      { replace: true },
+    );
+  }, [cancelPendingLoad, setNodes, setEdges, setCurrentWorkflowId, setSearchParams]);
 
-  const handleNewWorkflow = resetToBlankCanvas;
+  // Load a workflow
+  const handleLoadWorkflow = useCallback(
+    (workflowId: string) => {
+      if (
+        saveInFlightRef.current &&
+        savingWorkflowIdRef.current !== null &&
+        workflowId === savingWorkflowIdRef.current
+      ) {
+        return;
+      }
+      pendingDiscardKindRef.current = "load";
+      guardNavigation(() => {
+        void startWorkflowLoad(workflowId);
+      });
+    },
+    [guardNavigation, startWorkflowLoad],
+  );
+
+  const handleNewWorkflow = useCallback(() => {
+    pendingDiscardKindRef.current = "new";
+    guardNavigation(resetToBlankCanvas);
+  }, [guardNavigation, resetToBlankCanvas]);
 
   const handleUndo = useCallback(() => {
     if (historyIndex > 0) {
@@ -501,7 +580,7 @@ function CanvasInner() {
         return;
       }
 
-      if ((e.metaKey || e.ctrlKey) && e.key === "s") {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
         if (!pendingDiscardRef.current && !saveInFlightRef.current) {
           handleSave();
@@ -657,6 +736,7 @@ function CanvasInner() {
             onLoad={handleLoadWorkflow}
             onNew={handleNewWorkflow}
             currentWorkflowId={currentWorkflowId}
+            savingWorkflowId={savingWorkflowId}
             isSaving={saveInFlight}
           />
 
@@ -673,7 +753,9 @@ function CanvasInner() {
             onDiscard={() => {
               if (saveInFlightRef.current) return;
               debouncedAutoSave.cancel();
-              setBaselineSnapshot(currentSnapshot);
+              if (pendingDiscardKindRef.current === "navigate") {
+                setBaselineSnapshot(currentSnapshot);
+              }
               confirmDiscard();
             }}
           />

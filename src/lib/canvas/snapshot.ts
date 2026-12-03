@@ -34,14 +34,70 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || typeof value === "string";
+}
+
+function isOptionalStringArray(value: unknown): boolean {
+  return value === undefined || (Array.isArray(value) && value.every((item) => typeof item === "string"));
+}
+
+function isValidMediaFileEntry(entry: unknown): boolean {
+  if (!isPlainObjectEntry(entry)) return false;
+  return (
+    typeof entry.url === "string" &&
+    typeof entry.type === "string" &&
+    isOptionalString(entry.id) &&
+    isOptionalString(entry.name)
+  );
+}
+
+function isValidPlatformSettings(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isPlainObjectEntry(value)) return false;
+  return Object.values(value).every((entry) => entry === undefined || isPlainObjectEntry(entry));
+}
+
+function isValidNodeDataForType(type: unknown, data: Record<string, unknown>): boolean {
+  switch (type) {
+    case "text_caption":
+      return isOptionalString(data.caption) && isOptionalStringArray(data.hashtags);
+    case "caption":
+      return isOptionalString(data.caption) && isOptionalString(data.generatedImage);
+    case "media":
+      return (
+        isOptionalString(data.activeTab) &&
+        (data.mediaFiles === undefined ||
+          (Array.isArray(data.mediaFiles) && data.mediaFiles.every(isValidMediaFileEntry)))
+      );
+    case "platform":
+      return (
+        isOptionalStringArray(data.selectedAccountIds) &&
+        isOptionalStringArray(data.enabledPlatforms) &&
+        (data.scheduledAt === undefined ||
+          (typeof data.scheduledAt === "string" && Number.isFinite(Date.parse(data.scheduledAt)))) &&
+        isValidPlatformSettings(data.settings) &&
+        (data.executionResults === undefined || isPlainObjectEntry(data.executionResults))
+      );
+    default:
+      return true;
+  }
+}
+
 function isValidLoadedNode(entry: unknown): entry is Node {
   if (!isPlainObjectEntry(entry) || !isNonEmptyString(entry.id)) {
     return false;
   }
-  if (!isPlainObjectEntry(entry.position)) {
+  if (!isOptionalString(entry.type)) {
     return false;
   }
-  return isFiniteNumber(entry.position.x) && isFiniteNumber(entry.position.y);
+  if (!isPlainObjectEntry(entry.position) || !isFiniteNumber(entry.position.x) || !isFiniteNumber(entry.position.y)) {
+    return false;
+  }
+  if (!isPlainObjectEntry(entry.data)) {
+    return false;
+  }
+  return isValidNodeDataForType(entry.type, entry.data);
 }
 
 function isValidLoadedEdge(entry: unknown, nodeIds: ReadonlySet<string>): entry is Edge {
@@ -55,9 +111,9 @@ function isValidLoadedEdge(entry: unknown, nodeIds: ReadonlySet<string>): entry 
 }
 
 /**
- * Validates loaded `nodes` and `edges` structure (each node needs a non-empty string `id` and
- * finite numeric `position.{x,y}`; each edge needs string `id`, `source`, `target` referencing
- * loaded node ids), then strips transient ReactFlow UI flags. Returns `null` when invalid.
+ * Validates loaded `nodes` and `edges` structure (unique non-empty ids, finite numeric
+ * `position.{x,y}`, plain-object `data` matching node-type fields, and edge endpoints
+ * referencing loaded node ids), then strips transient ReactFlow UI flags. Returns `null` when invalid.
  */
 export function validateAndNormalizeLoadedGraph(
   rawNodes: unknown,
@@ -69,17 +125,19 @@ export function validateAndNormalizeLoadedGraph(
   const validNodes: Node[] = [];
   const nodeIds = new Set<string>();
   for (const rawNode of rawNodes) {
-    if (!isValidLoadedNode(rawNode)) {
+    if (!isValidLoadedNode(rawNode) || nodeIds.has(rawNode.id)) {
       return null;
     }
     nodeIds.add(rawNode.id);
     validNodes.push(rawNode);
   }
   const validEdges: Edge[] = [];
+  const edgeIds = new Set<string>();
   for (const rawEdge of rawEdges) {
-    if (!isValidLoadedEdge(rawEdge, nodeIds)) {
+    if (!isValidLoadedEdge(rawEdge, nodeIds) || edgeIds.has(rawEdge.id)) {
       return null;
     }
+    edgeIds.add(rawEdge.id);
     validEdges.push(rawEdge);
   }
   return {

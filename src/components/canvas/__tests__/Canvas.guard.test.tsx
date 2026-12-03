@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Canvas } from "@/components/canvas/Canvas";
 import { ShellChromeProvider } from "@/components/layout/ShellChromeContext";
@@ -9,6 +9,7 @@ import * as snapshotModule from "@/lib/canvas/snapshot";
 
 const workflowMock = vi.hoisted(() => ({
   currentWorkflowId: null as string | null,
+  lastSaveFailure: null as { message: string; permanent: boolean; status?: number } | null,
   loadedWorkflow: {
     id: "wf-1",
     name: "Sample",
@@ -136,15 +137,21 @@ vi.mock("../WorkflowListDrawer", () => ({
     open,
     onLoad,
     onNew,
+    savingWorkflowId,
     isSaving,
   }: {
     open: boolean;
     onLoad: (workflowId: string) => void;
     onNew: () => void;
+    savingWorkflowId?: string | null;
     isSaving?: boolean;
   }) =>
     open ? (
-      <div data-testid="workflow-list-drawer" data-saving={String(Boolean(isSaving))}>
+      <div
+        data-testid="workflow-list-drawer"
+        data-saving={String(Boolean(isSaving))}
+        data-saving-workflow-id={savingWorkflowId ?? ""}
+      >
         <button type="button" onClick={() => onLoad("wf-1")}>
           Load Sample Workflow
         </button>
@@ -201,6 +208,7 @@ vi.mock("@/hooks/useCanvasWorkflow", async () => {
         isExecuting: false,
         currentWorkflowId: workflowMock.currentWorkflowId,
         saveWorkflow: workflowMock.saveWorkflow,
+        getLastSaveFailure: () => workflowMock.lastSaveFailure,
         loadWorkflow,
         cancelPendingLoad,
         executeWorkflow: vi.fn(),
@@ -231,11 +239,17 @@ function FinderSimulator() {
   );
 }
 
-function renderCanvasWithShell() {
+function LocationSearchProbe() {
+  const { search } = useLocation();
+  return <span data-testid="location-search">{search}</span>;
+}
+
+function renderCanvasWithShell(initialEntry = "/canvas") {
   return render(
-    <MemoryRouter initialEntries={["/canvas"]}>
+    <MemoryRouter initialEntries={[initialEntry]}>
       <ShellChromeProvider>
         <FinderSimulator />
+        <LocationSearchProbe />
         <Routes>
           <Route path="/canvas" element={<Canvas />} />
           <Route path="/dashboard" element={<div>Dashboard destination</div>} />
@@ -266,6 +280,7 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     workflowMock.currentWorkflowId = null;
+    workflowMock.lastSaveFailure = null;
     workflowMock.loadedWorkflow = {
       id: "wf-1",
       name: "Sample",
@@ -273,7 +288,9 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
       edges: [],
       viewport: { x: 0, y: 0, zoom: 1 },
     };
+    workflowMock.saveWorkflow.mockReset();
     workflowMock.saveWorkflow.mockResolvedValue("wf-1");
+    workflowMock.loadWorkflow.mockReset();
     workflowMock.loadWorkflow.mockImplementation(async () => workflowMock.loadedWorkflow);
   });
 
@@ -363,6 +380,7 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
     expect(workflowMock.saveWorkflow).toHaveBeenCalledWith(
       expect.objectContaining({ id: "wf-1", name: "Sample Edited" }),
+      { isAutoSave: true },
     );
     expect(screen.getByText("Saved")).toBeInTheDocument();
   });
@@ -403,21 +421,18 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
 
     renderCanvasWithShell();
     await loadSampleWorkflowAndVerifyClean();
-    renameWorkflow("Sample Edited");
-    expect(screen.getByText("Unsaved")).toBeInTheDocument();
 
-    // Start saving while edited
+    // Start saving while clean (1 node), then switch to a fresh empty workflow before save resolves
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
 
-    // Switch to a fresh empty workflow before the save resolves
     fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
     fireEvent.click(screen.getByRole("button", { name: "New Workflow" }));
     expect(screen.getByText("0 nodes")).toBeInTheDocument();
     expect(screen.queryByText("Unsaved")).not.toBeInTheDocument();
     expect(screen.getByText("Saving")).toBeInTheDocument();
 
-    // Stale save resolves: must NOT overwrite the new empty baseline with the old edited graph
+    // Stale 1-node save resolves: must NOT overwrite the new empty baseline
     await act(async () => {
       resolveSave("wf-1");
       await Promise.resolve();
@@ -563,6 +578,7 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(2);
     expect(workflowMock.saveWorkflow).toHaveBeenLastCalledWith(
       expect.objectContaining({ id: "wf-1", name: "Edit 2" }),
+      { isAutoSave: true },
     );
     expect(screen.getByText("Saved")).toBeInTheDocument();
   });
@@ -578,11 +594,14 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
       vi.advanceTimersByTime(2500);
     });
 
-    // Next load fails and returns null
+    // Next load fails and returns null after confirming discard
     workflowMock.loadWorkflow.mockResolvedValueOnce(null);
     fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Load Second Workflow" }));
+    expect(screen.getByText(/you have unsaved changes/i)).toBeInTheDocument();
+
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Load Second Workflow" }));
+      fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
       await Promise.resolve();
     });
 
@@ -595,6 +614,7 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
     expect(workflowMock.saveWorkflow).toHaveBeenCalledWith(
       expect.objectContaining({ id: "wf-1", name: "Sample Dirty" }),
+      { isAutoSave: true },
     );
   });
 
@@ -689,10 +709,16 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
         }),
     );
 
+    // Save edited snapshot, then revert name back to baseline so Load B can proceed immediately
     renameWorkflow("Saved A Edit");
-    expect(screen.getByText("Unsaved")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Saved A Edit" }));
+    const revertInput = screen.getByDisplayValue("Saved A Edit");
+    fireEvent.change(revertInput, { target: { value: "Sample" } });
+    fireEvent.blur(revertInput);
+    expect(screen.getByText("Saving")).toBeInTheDocument();
 
     // Start Load B while Save A is still in flight, then fail Load B
     fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
@@ -702,12 +728,12 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
       await Promise.resolve();
     });
 
-    // Save A settles afterward -> A's baseline must update so A shows Saved
+    // Save A settles afterward -> A's baseline updates to "Saved A Edit" (so reverted "Sample" now differs -> Unsaved)
     await act(async () => {
       resolveSaveA("wf-1");
       await Promise.resolve();
     });
-    expect(screen.getByText("Saved")).toBeInTheDocument();
+    expect(screen.getByText("Unsaved")).toBeInTheDocument();
   });
 
   it("resets both isLoadPending and hook isLoading on New Workflow so autosave runs even before stale load resolves (r4782870066, r4782966610)", async () => {
@@ -755,6 +781,7 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(2);
     expect(workflowMock.saveWorkflow).toHaveBeenLastCalledWith(
       expect.objectContaining({ id: "wf-new", name: "New Draft Autosaved" }),
+      { isAutoSave: true },
     );
 
     // Late resolution of the obsolete load must remain ignored
@@ -765,7 +792,7 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     expect(screen.getByRole("button", { name: "New Draft Autosaved" })).toBeInTheDocument();
   });
 
-  it("blocks reloading the active workflow from the drawer while its save is in flight (r4782966591)", async () => {
+  it("blocks reloading the save target even after switching to another workflow (#578)", async () => {
     let resolveSave!: (id: string | null) => void;
     workflowMock.currentWorkflowId = "wf-1";
 
@@ -780,30 +807,230 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
         }),
     );
 
-    renameWorkflow("In Flight Save");
+    // Start slow save of wf-1 while clean
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
-    expect(screen.getByTestId("workflow-list-drawer")).toHaveAttribute("data-saving", "true");
+    const drawer = screen.getByTestId("workflow-list-drawer");
+    expect(drawer).toHaveAttribute("data-saving", "true");
+    expect(drawer).toHaveAttribute("data-saving-workflow-id", "wf-1");
 
-    // Clicking the currently active workflow ("wf-1") during save is blocked
+    // Clicking wf-1 (save target) is blocked
     fireEvent.click(screen.getByRole("button", { name: "Load Sample Workflow" }));
     expect(workflowMock.loadWorkflow).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: "In Flight Save" })).toBeInTheDocument();
 
-    // Loading a different workflow ("wf-2") remains allowed
+    // Loading wf-2 succeeds and selects wf-2 while wf-1's save is still in flight
+    workflowMock.loadWorkflow.mockImplementationOnce(async () => {
+      workflowMock.currentWorkflowId = "wf-2";
+      return {
+        id: "wf-2",
+        name: "Workflow B",
+        nodes: [{ id: "nb1", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+        edges: [],
+        viewport: { x: 0, y: 0, zoom: 1 },
+      };
+    });
     fireEvent.click(screen.getByRole("button", { name: "Load Second Workflow" }));
     await act(async () => {
       await Promise.resolve();
     });
     expect(workflowMock.loadWorkflow).toHaveBeenCalledTimes(2);
-    expect(workflowMock.loadWorkflow).toHaveBeenLastCalledWith("wf-2");
+    expect(screen.getByRole("button", { name: "Workflow B" })).toBeInTheDocument();
+
+    // Even with wf-2 active, reopening wf-1 is STILL blocked while wf-1 save is in flight
+    expect(screen.getByTestId("workflow-list-drawer")).toHaveAttribute("data-saving-workflow-id", "wf-1");
+    fireEvent.click(screen.getByRole("button", { name: "Load Sample Workflow" }));
+    expect(workflowMock.loadWorkflow).toHaveBeenCalledTimes(2);
 
     await act(async () => {
       resolveSave("wf-1");
       await Promise.resolve();
     });
+  });
+
+  it("ignores concurrent Ctrl/Cmd+S inserts on an unsaved blank canvas (#576 item 1)", async () => {
+    let resolveInsert!: (id: string | null) => void;
+    workflowMock.saveWorkflow.mockImplementation(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveInsert = resolve;
+        }),
+    );
+
+    renderCanvasWithShell();
+    fireEvent.click(screen.getByRole("button", { name: "Untitled Workflow" }));
+    const input = screen.getByDisplayValue("Untitled Workflow");
+    fireEvent.change(input, { target: { value: "Brand New Flow" } });
+    fireEvent.blur(input);
+
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "s", metaKey: true });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledWith(
+      expect.objectContaining({ id: undefined, name: "Brand New Flow" }),
+      undefined,
+    );
+
+    await act(async () => {
+      resolveInsert("wf-new");
+      await Promise.resolve();
+    });
+  });
+
+  it("clears the ?id= search param on New Workflow and Clear canvas so the workflow is not reloaded (#576 item 2)", async () => {
+    workflowMock.loadWorkflow.mockImplementation(async () => {
+      workflowMock.currentWorkflowId = "wf-1";
+      return workflowMock.loadedWorkflow;
+    });
+
+    renderCanvasWithShell("/canvas?id=wf-1");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(workflowMock.loadWorkflow).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Sample" })).toBeInTheDocument();
+    expect(screen.getByTestId("location-search")).toHaveTextContent("?id=wf-1");
+
+    // New Workflow clears ?id= and stays blank
+    fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "New Workflow" }));
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("location-search")).toHaveTextContent("");
+    expect(screen.getByRole("button", { name: "Untitled Workflow" })).toBeInTheDocument();
+    expect(workflowMock.loadWorkflow).toHaveBeenCalledTimes(1);
+
+    // Load again then Clear canvas -> also clears ?id= and does not reload
+    const secondView = renderCanvasWithShell("/canvas?id=wf-1");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(workflowMock.loadWorkflow).toHaveBeenCalledTimes(2);
+    const moreTriggers = document.querySelectorAll('button[aria-haspopup="menu"]');
+    await userEvent.click(moreTriggers[moreTriggers.length - 1] as HTMLElement);
+    await userEvent.click(await screen.findByRole("menuitem", { name: /clear canvas/i }));
+    expect(secondView.getAllByTestId("location-search")[1]).toHaveTextContent("");
+    expect(workflowMock.loadWorkflow).toHaveBeenCalledTimes(2);
+  });
+
+  it("routes drawer Load and New actions through guardNavigation when the canvas is dirty (#576 item 3)", async () => {
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+    renameWorkflow("Unsaved Drawer Test");
+    expect(screen.getByText("Unsaved")).toBeInTheDocument();
+
+    // Load -> Keep editing preserves edits and skips loadWorkflow
+    fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Load Second Workflow" }));
+    expect(screen.getByText(/you have unsaved changes/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    expect(workflowMock.loadWorkflow).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Unsaved Drawer Test" })).toBeInTheDocument();
+
+    // New Workflow -> Keep editing preserves edits; Discard resets to blank
+    fireEvent.click(screen.getByRole("button", { name: "New Workflow" }));
+    expect(screen.getByText(/you have unsaved changes/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    expect(screen.getByRole("button", { name: "Unsaved Drawer Test" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "New Workflow" }));
+    fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    expect(screen.getByRole("button", { name: "Untitled Workflow" })).toBeInTheDocument();
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+  });
+
+  it("backs off exponentially on transient autosave failures, stops on 4xx, and resets on edit or success (#577)", async () => {
+    vi.useFakeTimers();
+    workflowMock.currentWorkflowId = "wf-1";
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+
+    // Transient failures: 5s -> 10s -> 20s -> 40s -> 60s (cap)
+    workflowMock.lastSaveFailure = { message: "Service unavailable", permanent: false, status: 503 };
+    workflowMock.saveWorkflow.mockResolvedValue(null);
+
+    renameWorkflow("Backoff Edit");
+
+    // 1st attempt at 5s
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    // 2nd attempt requires 10s (not 5s)
+    await act(async () => {
+      vi.advanceTimersByTime(9999);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(2);
+
+    // 3rd attempt at +20s, 4th at +40s, 5th capped at +60s
+    await act(async () => {
+      vi.advanceTimersByTime(20000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      vi.advanceTimersByTime(40000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(4);
+
+    await act(async () => {
+      vi.advanceTimersByTime(59999);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(4);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(5);
+
+    // A new edit resets backoff back to 5s
+    fireEvent.click(screen.getByRole("button", { name: "Backoff Edit" }));
+    const editInput = screen.getByDisplayValue("Backoff Edit");
+    fireEvent.change(editInput, { target: { value: "Reset Edit" } });
+    fireEvent.blur(editInput);
+
+    // Permanent 4xx failure stops retries completely until a new edit or manual save success
+    workflowMock.lastSaveFailure = { message: "Forbidden", permanent: true, status: 403 };
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(6);
+
+    await act(async () => {
+      vi.advanceTimersByTime(120000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(6);
+
+    // A new edit re-enables autosave and succeeds cleanly
+    workflowMock.lastSaveFailure = null;
+    workflowMock.saveWorkflow.mockResolvedValue("wf-1");
+    fireEvent.click(screen.getByRole("button", { name: "Reset Edit" }));
+    const resumeInput = screen.getByDisplayValue("Reset Edit");
+    fireEvent.change(resumeInput, { target: { value: "Recovered Edit" } });
+    fireEvent.blur(resumeInput);
+
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(7);
+    expect(screen.getByText("Saved")).toBeInTheDocument();
   });
 
   it("ignores Ctrl/Cmd+S while a save is already in flight (r4782870081)", async () => {

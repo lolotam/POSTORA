@@ -13,7 +13,25 @@ import {
   stripTransientNodesState,
   validateAndNormalizeLoadedGraph,
 } from "@/lib/canvas/snapshot";
+import { isPermanentSaveFailure, type SaveFailureInfo } from "@/lib/canvas/autosavePolicy";
 import type { Json } from "@/integrations/supabase/types";
+
+export interface SaveWorkflowOptions {
+  isAutoSave?: boolean;
+}
+
+class WorkflowSaveError extends Error {
+  readonly permanent: boolean;
+  readonly status?: number;
+  readonly code?: string;
+
+  constructor(message: string, permanent: boolean, status?: number, code?: string) {
+    super(message);
+    this.permanent = permanent;
+    this.status = status;
+    this.code = code;
+  }
+}
 
 export interface WorkflowData {
   id?: string;
@@ -51,6 +69,10 @@ export function useCanvasWorkflow() {
   // failing load does not invalidate an in-flight insert of the currently displayed draft.
   const sessionEpochRef = useRef(0);
   const loadEpochRef = useRef(0);
+  const savingRef = useRef(false);
+  const lastSaveFailureRef = useRef<SaveFailureInfo | null>(null);
+
+  const getLastSaveFailure = useCallback(() => lastSaveFailureRef.current, []);
 
   const cancelPendingLoad = useCallback(() => {
     loadEpochRef.current += 1;
@@ -63,12 +85,21 @@ export function useCanvasWorkflow() {
     setCurrentWorkflowId(id);
   }, [cancelPendingLoad]);
 
-  const saveWorkflow = useCallback(async (workflow: WorkflowData): Promise<string | null> => {
+  const saveWorkflow = useCallback(async (
+    workflow: WorkflowData,
+    options?: SaveWorkflowOptions,
+  ): Promise<string | null> => {
     if (!user) {
+      lastSaveFailureRef.current = { message: "Login required", permanent: true, status: 401 };
       toast({ title: "Login required", variant: "destructive" });
       return null;
     }
+    if (savingRef.current) {
+      return null;
+    }
 
+    savingRef.current = true;
+    lastSaveFailureRef.current = null;
     const saveSession = sessionEpochRef.current;
     setIsSaving(true);
     try {
@@ -86,21 +117,25 @@ export function useCanvasWorkflow() {
 
       let result;
       if (workflow.id || currentWorkflowId) {
-        const { data, error } = await supabase
+        const { data, error, status } = await supabase
           .from("workflows")
           .update(workflowData)
           .eq("id", workflow.id || currentWorkflowId)
           .select("id")
           .single();
-        if (error) throw new Error(error.message);
+        if (error) {
+          throw new WorkflowSaveError(error.message, isPermanentSaveFailure(error, status), status, error.code);
+        }
         result = data;
       } else {
-        const { data, error } = await supabase
+        const { data, error, status } = await supabase
           .from("workflows")
           .insert(workflowData)
           .select("id")
           .single();
-        if (error) throw new Error(error.message);
+        if (error) {
+          throw new WorkflowSaveError(error.message, isPermanentSaveFailure(error, status), status, error.code);
+        }
         result = data;
         if (sessionEpochRef.current === saveSession) {
           setCurrentWorkflowId(result.id);
@@ -112,9 +147,19 @@ export function useCanvasWorkflow() {
       return result.id;
     } catch (error: unknown) {
       console.error("Save workflow error:", error);
-      toast({ title: "Save failed", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
+      const message = error instanceof Error ? error.message : String(error);
+      const permanent = error instanceof WorkflowSaveError ? error.permanent : isPermanentSaveFailure(error);
+      const status = error instanceof WorkflowSaveError ? error.status : undefined;
+      const code = error instanceof WorkflowSaveError ? error.code : undefined;
+      lastSaveFailureRef.current = { message, permanent, status, code };
+      toast({
+        title: options?.isAutoSave && permanent ? "Autosave stopped" : "Save failed",
+        description: message,
+        variant: "destructive",
+      });
       return null;
     } finally {
+      savingRef.current = false;
       setIsSaving(false);
     }
   }, [user, currentWorkflowId, toast, queryClient]);
@@ -135,10 +180,10 @@ export function useCanvasWorkflow() {
         .eq("user_id", user.id)
         .single();
 
-      if (error) throw new Error(error.message);
       if (loadEpochRef.current !== loadEpoch) {
         return null;
       }
+      if (error) throw new Error(error.message);
 
       const normalized = validateAndNormalizeLoadedGraph(data.nodes, data.edges);
       if (!normalized) {
@@ -158,6 +203,9 @@ export function useCanvasWorkflow() {
         viewport: (data.viewport as WorkflowData["viewport"]) || { x: 0, y: 0, zoom: 1 },
       };
     } catch (error: unknown) {
+      if (loadEpochRef.current !== loadEpoch) {
+        return null;
+      }
       console.error("Load workflow error:", error);
       toast({ title: "Load failed", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
       return null;
@@ -354,6 +402,7 @@ export function useCanvasWorkflow() {
     isExecuting,
     currentWorkflowId,
     saveWorkflow,
+    getLastSaveFailure,
     loadWorkflow,
     cancelPendingLoad,
     listWorkflows,
