@@ -1,4 +1,4 @@
-import { Routes, Route, Navigate } from "react-router-dom";
+import { Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { whatsappRetiredRoutes } from "@/components/whatsapp/waNav";
 import { Suspense } from "react";
 import { useTranslation } from "react-i18next";
@@ -205,6 +205,12 @@ function AutomationRouteRedirect({ whenDisabled }: { whenDisabled: "hub" | "redi
   return <Navigate to="/automation" replace />;
 }
 
+/** Preserves query params and hash (e.g. `?tab=replies`) when redirecting `/messaging/threads`. */
+function ThreadsAliasRedirect() {
+  const { search, hash } = useLocation();
+  return <Navigate to={{ pathname: "/messaging/thread", search, hash }} replace />;
+}
+
 export function AnimatedRoutes() {
   return (
     <Suspense fallback={<PageLoader />}>
@@ -305,7 +311,7 @@ export function AnimatedRoutes() {
             <Route path="docs" element={<AnimatedPage><WhatsAppDocs /></AnimatedPage>} />
           </Route>
           <Route path="/messaging/thread" element={<AnimatedPage><ThreadsMentions /></AnimatedPage>} />
-          <Route path="/messaging/threads" element={<Navigate to="/messaging/thread" replace />} />
+          <Route path="/messaging/threads" element={<ThreadsAliasRedirect />} />
           <Route path="/comments" element={<AnimatedPage><CommentManagerPage /></AnimatedPage>} />
           <Route path="/youtube" element={<AnimatedPage><YouTubeManagementPage /></AnimatedPage>} />
           <Route path="/youtube/benchmark" element={<AnimatedPage><YouTubeBenchmarkPage /></AnimatedPage>} />

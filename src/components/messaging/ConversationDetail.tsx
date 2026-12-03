@@ -64,6 +64,14 @@ export function ConversationDetail({ conversation, socialAccountId, pageId, plat
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  useEffect(() => {
+    const previewUrl = mediaPreview?.url;
+    if (!previewUrl) return;
+    return () => {
+      URL.revokeObjectURL(previewUrl);
+    };
+  }, [mediaPreview?.url]);
+
   if (!conversation) {
     return (
       <div className="flex flex-col items-center justify-center h-full text-center p-8">
@@ -96,8 +104,9 @@ export function ConversationDetail({ conversation, socialAccountId, pageId, plat
         recipientId: conversation.participant_id,
       },
       {
-        onSuccess: () => { setMessageText(""); toast.success(t("conversation.messageSent", "Message sent")); },
-        onError: (err) => toast.error(err.message),
+        // Toast feedback lives at the mutation level in useSendMessage so switching
+        // chats while a send is in flight never drops an error or success toast.
+        onSuccess: () => { setMessageText(""); },
       }
     );
   };
@@ -304,7 +313,7 @@ export function ConversationDetail({ conversation, socialAccountId, pageId, plat
               variant="destructive"
               size="icon"
               className="absolute -top-2 -end-2 h-5 w-5 rounded-full"
-              onClick={() => { URL.revokeObjectURL(mediaPreview.url); setMediaPreview(null); }}
+              onClick={() => { setMediaPreview(null); }}
             >
               <X className="h-3 w-3" />
             </Button>

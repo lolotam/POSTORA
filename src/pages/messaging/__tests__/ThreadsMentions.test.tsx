@@ -1,7 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import ThreadsMentions from "../ThreadsMentions";
 
 const flagState = vi.hoisted(() => ({
@@ -69,7 +69,15 @@ vi.mock("@/components/messaging/threads/ThreadsAuthorAvatarContext", () => ({
 
 function LocationProbe() {
   const { pathname, search } = useLocation();
-  return <div data-testid="current-location">{`${pathname}${search}`}</div>;
+  const navigate = useNavigate();
+  return (
+    <>
+      <div data-testid="current-location">{`${pathname}${search}`}</div>
+      <button type="button" onClick={() => navigate(-1)}>
+        Browser Back
+      </button>
+    </>
+  );
 }
 
 function resetState() {
@@ -126,7 +134,7 @@ describe("ThreadsMentions", () => {
     }
   });
 
-  it("updates the ?tab= query param when switching between Mentions and Replies", async () => {
+  it("pushes a history entry when switching tabs so Back returns to the previous tab", async () => {
     renderAtThreads("/messaging/thread?tab=replies");
 
     expect(screen.getByRole("tab", { name: /replies/i })).toHaveAttribute("aria-selected", "true");
@@ -134,6 +142,10 @@ describe("ThreadsMentions", () => {
 
     expect(screen.getByRole("tab", { name: /mentions/i })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByTestId("current-location")).toHaveTextContent("/messaging/thread?tab=mentions");
+
+    await userEvent.click(screen.getByRole("button", { name: "Browser Back" }));
+    expect(screen.getByRole("tab", { name: /replies/i })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("current-location")).toHaveTextContent("/messaging/thread?tab=replies");
   });
 
   it("waits while flags load without running Threads queries, then redirects when msgThreads is off", () => {

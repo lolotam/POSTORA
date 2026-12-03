@@ -84,19 +84,50 @@ export function MessagingInbox({
 
   const pageId = selectedAccount?.platform_user_id || "";
 
+  const selectConversation = useCallback(
+    (conversation: Conversation | null) => {
+      setSelectedConversationState(
+        conversation && selectedAccountId
+          ? { accountId: selectedAccountId, conversation }
+          : null,
+      );
+      if (platformTab !== "whatsapp") return;
+      setSearchParams(
+        (prev) =>
+          withInboxRoute(prev, {
+            accountId: selectedAccountId ?? undefined,
+            conversationCacheId: conversation?.cache_id,
+          }),
+        { replace: true },
+      );
+    },
+    [platformTab, selectedAccountId, setSearchParams],
+  );
+
   useEffect(() => {
     if (accountsLoading) return;
     const fallbackId = platformAccounts[0]?.id ?? null;
     const stillValid = Boolean(
       rawSelectedAccountId && platformAccounts.some((account) => account.id === rawSelectedAccountId),
     );
+    const conversationAccountValid = Boolean(
+      selectedConversationState &&
+        platformAccounts.some((account) => account.id === selectedConversationState.accountId),
+    );
     if (!stillValid && rawSelectedAccountId !== fallbackId) {
       setAccountId(fallbackId);
-      setSelectedConversationState(null);
-    } else if (selectedConversationState && selectedConversationState.accountId !== selectedAccountId) {
-      setSelectedConversationState(null);
+      selectConversation(null);
+    } else if (selectedConversationState && !conversationAccountValid) {
+      selectConversation(null);
     }
-  }, [accountsLoading, platformAccounts, rawSelectedAccountId, selectedAccountId, selectedConversationState, setAccountId]);
+  }, [
+    accountsLoading,
+    platformAccounts,
+    rawSelectedAccountId,
+    selectConversation,
+    selectedConversationState,
+    setAccountId,
+  ]);
 
   // Deep links carry messaging_cache.id (`chat`), which is stable, rather than the
   // external conversation string. Restoring from the URL is WhatsApp-only and
@@ -115,22 +146,6 @@ export function MessagingInbox({
       setSelectedConversationState({ accountId: selectedAccountId, conversation: target });
     }
   }, [conversations, platformTab, routeChatId, selectedAccountId, selectedConversation]);
-
-  const selectConversation = (conversation: Conversation | null) => {
-    setSelectedConversationState(
-      conversation && selectedAccountId
-        ? { accountId: selectedAccountId, conversation }
-        : null,
-    );
-    if (platformTab !== "whatsapp") return;
-    setSearchParams(
-      withInboxRoute(searchParams, {
-        accountId: selectedAccountId ?? undefined,
-        conversationCacheId: conversation?.cache_id,
-      }),
-      { replace: true },
-    );
-  };
 
   const handleAccountChange = (id: string) => {
     setAccountId(id);

@@ -287,8 +287,13 @@ describe("Dedicated Meta messaging pages", () => {
     fireEvent.change(draftInput, { target: { value: "unsent draft for fb-2" } });
     expect(draftInput.value).toBe("unsent draft for fb-2");
 
+    // Selecting fb-2 and opening its handler menu, then removing fb-2 must close the
+    // stale menu (remounting AutomationHandlerCard) so it cannot save to fb-1.
+    fireEvent.keyDown(screen.getByTestId("messages-handler"), { key: "Enter" });
+    expect(await screen.findByRole("option", { name: "n8n Workflow" })).toBeInTheDocument();
+
     // Removing fb-2 while fb-1 remains must switch AutomationHandlerCard and MessagingInbox
-    // in the same render, clear the open conversation, and unmount the old draft.
+    // in the same render, close the stale handler menu, clear the open chat, and unmount the draft.
     const detailCallsBeforeRemove = detailCalls.length;
     const snapshotsBeforeRemove = renderSnapshots.length;
     accountState.accounts = accountState.accounts.filter((a) => a.id !== "fb-2");
@@ -300,6 +305,8 @@ describe("Dedicated Meta messaging pages", () => {
         </Routes>
       </MemoryRouter>,
     );
+    expect(screen.queryByRole("option", { name: "n8n Workflow" })).not.toBeInTheDocument();
+    expect(saveForAccountSpy).not.toHaveBeenCalled();
 
     const fallbackSnapshots = renderSnapshots.slice(snapshotsBeforeRemove);
     const fallbackHandlerSnapshots = fallbackSnapshots.filter((snap) => snap.source === "handler");
@@ -345,5 +352,37 @@ describe("Dedicated Meta messaging pages", () => {
     expect(useAutomationHandlersSpy).toHaveBeenLastCalledWith(null);
     expect(useConversationsSpy).toHaveBeenLastCalledWith(null, "MESSENGER");
     expect(screen.queryByTestId("conversation-list")).not.toBeInTheDocument();
+  });
+
+  it("pins the default account on first load so reordering or inserting accounts keeps the open chat and draft", () => {
+    const { rerender } = renderPage("facebook");
+
+    // Open a chat on the default account (fb-1) without touching the account selector.
+    fireEvent.click(screen.getByRole("button", { name: "Customer On Page 1" }));
+    expect(screen.getByTestId("conversation-detail")).toHaveTextContent("fb-1:conv-fb1");
+    const draftInput = screen.getByLabelText("Message draft") as HTMLTextAreaElement;
+    fireEvent.change(draftInput, { target: { value: "keep default draft" } });
+
+    // A refresh inserts a new account ahead of fb-1 and reorders the list while fb-1 stays active.
+    accountState.accounts = [
+      { id: "fb-0", platform: "facebook", platform_user_id: "p-fb-0", platform_username: "FB Page Zero", avatar_url: null, is_active: true },
+      initialAccounts[1],
+      initialAccounts[0],
+      initialAccounts[2],
+      initialAccounts[3],
+    ];
+    rerender(
+      <MemoryRouter initialEntries={["/messaging/facebook"]}>
+        <Routes>
+          <Route path="/messaging/facebook" element={<FacebookMessaging />} />
+          <Route path="/dashboard" element={<div data-testid="dashboard" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(useAutomationHandlersSpy).toHaveBeenLastCalledWith("fb-1");
+    expect(useConversationsSpy).toHaveBeenLastCalledWith("fb-1", "MESSENGER");
+    expect(screen.getByTestId("conversation-detail")).toHaveTextContent("fb-1:conv-fb1");
+    expect((screen.getByLabelText("Message draft") as HTMLTextAreaElement).value).toBe("keep default draft");
   });
 });

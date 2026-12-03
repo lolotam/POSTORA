@@ -110,7 +110,7 @@ function MetaMessagingContent({ platform }: { platform: MessagingInboxPlatform }
 
   useEffect(() => {
     if (accountsLoading) return;
-    if (selectedAccountId !== null && selectedAccountId !== effectiveAccountId) {
+    if (selectedAccountId !== effectiveAccountId) {
       setSelectedAccountId(effectiveAccountId);
     }
   }, [accountsLoading, effectiveAccountId, selectedAccountId]);
@@ -151,7 +151,12 @@ function MetaMessagingContent({ platform }: { platform: MessagingInboxPlatform }
           ringIntensity="subtle"
           innerClassName="space-y-4 p-4 md:p-5"
         >
-          <AutomationHandlerCard platform={platform} accountId={effectiveAccountId} surface="dms" />
+          <AutomationHandlerCard
+            key={effectiveAccountId ?? "none"}
+            platform={platform}
+            accountId={effectiveAccountId}
+            surface="dms"
+          />
           <MessagingInbox
             platform={platform}
             selectedAccountId={effectiveAccountId}

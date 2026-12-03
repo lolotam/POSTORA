@@ -194,14 +194,11 @@ function ThreadsMentionsContent() {
                 <Tabs
                   value={tab}
                   onValueChange={(nextTab) =>
-                    setSearchParams(
-                      (prev) => {
-                        const next = new URLSearchParams(prev);
-                        next.set("tab", nextTab);
-                        return next;
-                      },
-                      { replace: true },
-                    )
+                    setSearchParams((prev) => {
+                      const next = new URLSearchParams(prev);
+                      next.set("tab", nextTab);
+                      return next;
+                    })
                   }
                   className="w-full"
                 >

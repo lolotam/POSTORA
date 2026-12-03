@@ -209,8 +209,8 @@ vi.mock("@/integrations/supabase/client", () => {
 });
 
 function LocationProbe() {
-  const { pathname, search } = useLocation();
-  return <div data-testid="current-location">{`${pathname}${search}`}</div>;
+  const { pathname, search, hash } = useLocation();
+  return <div data-testid="current-location">{`${pathname}${search}${hash}`}</div>;
 }
 
 function renderAt(initialEntry: string | { pathname: string; search?: string; state?: unknown }) {
@@ -341,6 +341,7 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     { from: "/inboxes", expectedUrl: "/messaging", expectedText: "WhatsAppInboxScreen", workspace: "All", entry: "/messaging" },
     { from: "/messaging?platform=threads", expectedUrl: "/messaging/thread", expectedTestId: "page-threads-mentions", workspace: "Threads", entry: "/messaging/thread" },
     { from: "/messaging/threads", expectedUrl: "/messaging/thread", expectedTestId: "page-threads-mentions", workspace: "Threads", entry: "/messaging/thread" },
+    { from: "/messaging/threads?tab=replies#top", expectedUrl: "/messaging/thread?tab=replies#top", expectedTestId: "page-threads-mentions", workspace: "Threads", entry: "/messaging/thread" },
     { from: "/messaging/comments", expectedUrl: "/comments", expectedTestId: "page-comments", workspace: "All", entry: "/comments" },
     { from: "/leads", expectedUrl: "/leads-crm", expectedTestId: "page-leads-crm", workspace: "Facebook", entry: "/leads-crm" },
   ])("resolves existing redirect $from -> $expectedUrl and marks $workspace / $entry", async ({ from, expectedUrl, expectedTestId, expectedText, workspace, entry }) => {
