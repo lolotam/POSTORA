@@ -33,6 +33,11 @@ import {
   MCP_ENDPOINTS,
   type McpEndpoint,
 } from "../_shared/mcpEndpoints.ts";
+import {
+  TOOL_REGISTRY,
+  type ToolAnnotations,
+  type ToolKind,
+} from "./toolRegistry.ts";
 
 /**
  * What a connection may be given.
@@ -46,174 +51,30 @@ import {
  */
 export type ConnectionMode = McpEndpoint;
 
-/**
- * What a tool does, which is what decides the modes it may be offered in.
- *
- * - `"read"`: reads the owner's own Postora data.
- * - `"untrusted_read"`: returns text written by third parties (comments,
- *   direct messages). That text may carry an instruction, so it may never be
- *   offered together with a tool that writes or spends quota.
- * - `"interaction"`: answers or hides a third-party comment or message.
- * - `"write"`: publishes, changes or deletes something.
- * - `"ai"`: spends the owner's AI quota.
- */
-export type ToolKind =
-  | "read"
-  | "untrusted_read"
-  | "interaction"
-  | "write"
-  | "ai";
+export type { ToolKind };
 
 export interface ToolPolicy {
   kind: ToolKind;
-  annotations: {
-    readOnlyHint: boolean;
-    destructiveHint: boolean;
-    openWorldHint: boolean;
-  };
+  annotations: ToolAnnotations;
 }
 
 /**
  * Every MCP tool, and what it does.
  *
+ * Derived from `TOOL_REGISTRY` in `./toolRegistry.ts` so the registry stays
+ * the single source of truth while keeping this exported shape unchanged.
  * The annotations travel to the host with the tool, so a host can tell a read
  * from a write without reading the description.
  */
-export const TOOL_POLICIES: Readonly<Record<string, ToolPolicy>> = {
-  list_accounts: {
-    kind: "read",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-  },
-  list_posts: {
-    kind: "read",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-  },
-  get_post: {
-    kind: "read",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-  },
-  list_webhooks: {
-    kind: "read",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-  },
-  get_post_analytics: {
-    kind: "read",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-  },
-  get_account_analytics: {
-    kind: "read",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-  },
-  trigger_analytics_sync: {
-    kind: "write",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-  },
-  // Owner-managed watchlist metadata and numeric captures; no third-party post text.
-  list_competitors: {
-    kind: "read",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-  },
-  track_competitor: {
-    kind: "write",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-  },
-  untrack_competitor: {
-    kind: "write",
-    // Soft removal: history stays and track_competitor reactivates the entry.
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-  },
-  get_competitor_report: {
-    kind: "untrusted_read",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-  },
-  analyze_brand: {
-    kind: "untrusted_read",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-  },
-  get_media: {
-    kind: "read",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-  },
-  check_account_health: {
-    kind: "read",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-  },
-  // Spends up to six paid AI calls per request, so it is "ai", not a read.
-  suggest_best_times: {
-    kind: "ai",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-  },
-  list_comments: {
-    kind: "untrusted_read",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-  },
-  list_messages: {
-    kind: "untrusted_read",
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-  },
-  reply_to_comment: {
-    kind: "interaction",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-  },
-  hide_comment: {
-    kind: "interaction",
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-  },
-  reply_to_message: {
-    kind: "interaction",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-  },
-  delete_comment: {
-    kind: "write",
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-  },
-  create_post: {
-    kind: "write",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-  },
-  upload_media: {
-    kind: "write",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-  },
-  register_webhook: {
-    kind: "write",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-  },
-  delete_webhook: {
-    kind: "write",
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
-  },
-  cancel_scheduled_post: {
-    kind: "write",
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
-  },
-  reschedule_post: {
-    kind: "write",
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
-  },
-  // Publishes again to the platforms: a write that reaches the outside world but deletes nothing.
-  retry_failed_post: {
-    kind: "write",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-  },
-  // Deletes the post, its platform copies and its media: cannot be undone.
-  delete_post: {
-    kind: "write",
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-  },
-  generate_caption: {
-    kind: "ai",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-  },
-  generate_hashtags: {
-    kind: "ai",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-  },
-  generate_image: {
-    kind: "ai",
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-  },
-};
+export const TOOL_POLICIES: Readonly<Record<string, ToolPolicy>> = Object.fromEntries(
+  Object.values(TOOL_REGISTRY).map((entry) => [
+    entry.name,
+    {
+      kind: entry.kind,
+      annotations: { ...entry.annotations },
+    },
+  ]),
+);
 
 // The kinds each mode is allowed to see.
 //

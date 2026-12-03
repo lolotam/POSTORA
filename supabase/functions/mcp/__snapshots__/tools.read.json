@@ -1,0 +1,373 @@
+{
+  "list_accounts": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "platform": {
+        "description": "Optional filter by platform",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "list_posts": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "status": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "processing",
+          "completed",
+          "failed",
+          "scheduled"
+        ]
+      },
+      "limit": {
+        "type": "number"
+      },
+      "offset": {
+        "type": "number"
+      }
+    },
+    "additionalProperties": false
+  },
+  "get_post": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "post_id": {
+        "description": "Postora post UUID",
+        "type": "string"
+      }
+    },
+    "required": [
+      "post_id"
+    ],
+    "additionalProperties": false
+  },
+  "list_webhooks": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "list_comments": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "social_account_id": {
+        "description": "Postora account UUID from list_accounts",
+        "type": "string"
+      },
+      "post_id": {
+        "description": "Platform post or video id; keeps only that post's comments",
+        "type": "string"
+      },
+      "limit": {
+        "description": "Maximum number of posts to return (1-50, default 25)",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50
+      }
+    },
+    "required": [
+      "social_account_id"
+    ],
+    "additionalProperties": false
+  },
+  "list_messages": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "social_account_id": {
+        "description": "Postora account UUID from list_accounts",
+        "type": "string"
+      },
+      "conversation_id": {
+        "description": "Conversation id from a previous list_messages call",
+        "type": "string"
+      }
+    },
+    "required": [
+      "social_account_id"
+    ],
+    "additionalProperties": false
+  },
+  "get_post_analytics": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "social_account_id": {
+        "description": "Postora account UUID from list_accounts",
+        "type": "string"
+      },
+      "period_days": {
+        "description": "Threads and Facebook: 7, 14, 30 or 90 days. Instagram: 1, 7, 14, 30, 90, 365 or \"all\". Default 7",
+        "anyOf": [
+          {
+            "type": "number",
+            "const": 1
+          },
+          {
+            "type": "number",
+            "const": 7
+          },
+          {
+            "type": "number",
+            "const": 14
+          },
+          {
+            "type": "number",
+            "const": 30
+          },
+          {
+            "type": "number",
+            "const": 90
+          },
+          {
+            "type": "number",
+            "const": 365
+          },
+          {
+            "type": "string",
+            "const": "all"
+          }
+        ]
+      },
+      "analyticsContractVersion": {
+        "description": "Threads or Facebook owned Page: select the unified analytics response",
+        "type": "number",
+        "const": 1
+      },
+      "cursor": {
+        "description": "Signed continuation from a versioned response; keep account and period_days unchanged",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384
+      }
+    },
+    "required": [
+      "social_account_id"
+    ],
+    "additionalProperties": false
+  },
+  "get_account_analytics": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "social_account_id": {
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      },
+      "period_days": {
+        "anyOf": [
+          {
+            "type": "number",
+            "const": 1
+          },
+          {
+            "type": "number",
+            "const": 7
+          },
+          {
+            "type": "number",
+            "const": 14
+          },
+          {
+            "type": "number",
+            "const": 30
+          },
+          {
+            "type": "number",
+            "const": 90
+          },
+          {
+            "type": "number",
+            "const": 365
+          },
+          {
+            "type": "string",
+            "const": "all"
+          }
+        ]
+      },
+      "media_type": {
+        "type": "string",
+        "enum": [
+          "all",
+          "image",
+          "video",
+          "reel",
+          "carousel"
+        ]
+      },
+      "cursor": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384
+      }
+    },
+    "required": [
+      "social_account_id"
+    ],
+    "additionalProperties": false
+  },
+  "list_competitors": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "state": {
+        "type": "string",
+        "enum": [
+          "active",
+          "removed"
+        ]
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50
+      },
+      "cursor": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+      }
+    },
+    "additionalProperties": false
+  },
+  "get_competitor_report": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "watchlist_id": {
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      },
+      "period_days": {
+        "anyOf": [
+          {
+            "type": "number",
+            "const": 7
+          },
+          {
+            "type": "number",
+            "const": 30
+          }
+        ]
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50
+      },
+      "cursor": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+      }
+    },
+    "required": [
+      "watchlist_id"
+    ],
+    "additionalProperties": false
+  },
+  "analyze_brand": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "enum": [
+          "facebook",
+          "instagram"
+        ]
+      },
+      "handle": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      },
+      "media_type": {
+        "type": "string",
+        "enum": [
+          "all",
+          "image",
+          "video",
+          "reel",
+          "carousel"
+        ]
+      },
+      "period": {
+        "type": "string",
+        "enum": [
+          "30d",
+          "3m",
+          "6m",
+          "1y",
+          "all"
+        ]
+      },
+      "sort": {
+        "type": "string",
+        "enum": [
+          "engagement",
+          "likes",
+          "comments",
+          "views",
+          "newest",
+          "oldest",
+          "shares",
+          "saves"
+        ]
+      },
+      "min_engagement": {
+        "type": "number",
+        "minimum": 0
+      },
+      "offset": {
+        "description": "Instagram: 0-100; Facebook: 0-125 (up to 100 posts plus 25 reels)",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 125
+      }
+    },
+    "required": [
+      "platform",
+      "handle"
+    ],
+    "additionalProperties": false
+  },
+  "get_media": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "media_id": {
+        "description": "Postora media file UUID",
+        "type": "string"
+      }
+    },
+    "required": [
+      "media_id"
+    ],
+    "additionalProperties": false
+  },
+  "check_account_health": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "social_account_id": {
+        "description": "Postora social account UUID (from list_accounts)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "social_account_id"
+    ],
+    "additionalProperties": false
+  }
+}
