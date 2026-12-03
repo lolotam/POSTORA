@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -5,11 +6,17 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import CommentManagerPage, { type LockedCommentPlatform } from "../CommentManagerPage";
 
 const panelProps = vi.fn();
+const panelMount = vi.fn();
+const panelUnmount = vi.fn();
 const handlerProps = vi.fn();
 
 vi.mock("@/components/comments/CommentManagerPanel", () => ({
   CommentManagerPanel: (props: { platform: string }) => {
     panelProps(props);
+    useEffect(() => {
+      panelMount(props.platform);
+      return () => panelUnmount(props.platform);
+    }, []);
     return <div data-testid="comment-manager-panel">{props.platform}</div>;
   },
 }));
@@ -56,6 +63,8 @@ describe("CommentManagerPage", () => {
     flagState.flags = { commentManager: true, youtubeComments: true };
     flagState.isLoading = false;
     panelProps.mockClear();
+    panelMount.mockClear();
+    panelUnmount.mockClear();
     handlerProps.mockClear();
   });
 
@@ -108,6 +117,25 @@ describe("CommentManagerPage", () => {
 
     await userEvent.click(screen.getByRole("tab", { name: /threads/i }));
     expect(screen.getByTestId("threads-mentions-route")).toBeInTheDocument();
+  });
+
+  it("remounts CommentManagerPanel on platform switches so local composer/reply state never leaks across platforms", async () => {
+    render(
+      <MemoryRouter initialEntries={["/comments?platform=facebook"]}>
+        <Routes>
+          <Route path="/comments" element={<CommentManagerPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(panelMount).toHaveBeenCalledTimes(1);
+    expect(panelMount).toHaveBeenLastCalledWith("facebook");
+
+    await userEvent.click(screen.getByRole("tab", { name: /instagram/i }));
+
+    expect(panelUnmount).toHaveBeenCalledWith("facebook");
+    expect(panelMount).toHaveBeenCalledTimes(2);
+    expect(panelMount).toHaveBeenLastCalledWith("instagram");
   });
 
   it("waits while flags are loading on shared /comments?platform=youtube instead of mounting Facebook first", () => {

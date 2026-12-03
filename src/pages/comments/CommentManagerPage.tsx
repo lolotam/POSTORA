@@ -217,7 +217,7 @@ export default function CommentManagerPage({ lockedPlatform }: CommentManagerPag
             {platform !== "threads" && (
               <>
                 <AutomationHandlerCard platform={platform} surface="comments" />
-                <CommentManagerPanel platform={platform} />
+                <CommentManagerPanel key={platform} platform={platform} />
               </>
             )}
           </GradientRingCard>

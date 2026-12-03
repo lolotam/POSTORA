@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation, Trans } from "react-i18next";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, Navigate, useSearchParams } from "react-router-dom";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -41,6 +41,7 @@ import { ThreadsAuthorAvatarProvider } from "@/components/messaging/threads/Thre
 import { supabase } from "@/integrations/supabase/client";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/useAuth";
+import { useFeatureFlags } from "@/hooks/useFeatureFlags";
 import { formatDistanceToNow } from "date-fns";
 import { Icon3D, GradientRingCard, GradientDivider, Reveal } from "@/components/fx";
 import { PlatformIcon } from "@/components/PlatformIcon";
@@ -75,6 +76,27 @@ function useThreadsAccountOptions() {
 }
 
 export default function ThreadsMentions() {
+  const { t } = useTranslation("inbox");
+  const { flags, isLoading: flagsLoading } = useFeatureFlags();
+
+  if (flagsLoading) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-6">
+        <p role="status" className="text-sm text-muted-foreground">
+          {t("common:loading", "Loading...")}
+        </p>
+      </div>
+    );
+  }
+
+  if (!flags.msgThreads) {
+    return <Navigate to="/dashboard" replace />;
+  }
+
+  return <ThreadsMentionsContent />;
+}
+
+function ThreadsMentionsContent() {
   const { t } = useTranslation("inbox");
   const { data: accounts = [], isLoading: accountsLoading } = useThreadsAccountOptions();
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
