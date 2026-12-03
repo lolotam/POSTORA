@@ -16,19 +16,21 @@ Delivery tier: **HEAVY**, for every phase.
 | Q8. Instructions on connect | **A.** Resources, the `get_postora_skill` tool and a prompt; use `instructions` only if a newer SDK supports it. | Planner recommendation; technical |
 | Q9. Publish the skill publicly | **A. Yes.** A download on the docs page plus a public repository, generated from all three endpoint views so every tool is documented. It contains no secrets. | Owner card |
 | Q10. WhatsApp templates and broadcasts via MCP | **B. Add them behind owner approval** (the Q2 option C flow). Two gates apply, in this order: first the existing engineering restoration gate on the partner-api template suspension (`supabase/functions/partner-api/router.ts:296-310`), which MCP shares and which owner approval does not lift; then owner approval for each send. | Owner card |
-| Q11. Frontend freeze | **Treated as over.** Frontend navigation work merged on main on 2026-12-03 (#575, #579). The manager inferred this; it was not asked on a card. Confirm before phase 4 starts. | Manager inference |
+| Q11. Frontend freeze | **Over.** Phase 4 proceeds as planned. | Owner card |
 
 ## How the plan applies these decisions (added after review round 1)
 
-These points narrow or clarify a decision. C1 and C2 are waiting for the owner's confirmation; see the plan, section 4.3.
+These points narrow or clarify a decision. The owner answered C1 to C4 by card on 2026-12-03.
 
 - **Q1.** Separate endpoints protect only when they are used from separate agent contexts. Postora cannot control how a host combines connectors. The skill says so and recommends separate contexts with a restricted handoff.
 - **Q2 B.** A signed token alone cannot be single-use. The preview token is backed by a durable row with an atomic claim, and a retry after a timeout returns the recorded outcome.
 - **Q2 B and C.** Confirmation and approval are enforced by the n8n-api route that executes the action, so a raw API key cannot bypass them.
 - **Q2 C.** "Switching automation on" also covers creating an active rule, and editing a live rule or the persona while automation is on. Those edits are staged in the approval request and applied only when the owner approves.
 - **Q3.** A grant is bound to the endpoint it was approved for, and the binding survives refresh. A new scope never becomes active on an old grant or a pending authorization without fresh consent.
-- **Q5 (C1, to confirm).** The TikTok privacy fix reaches everyone, and a privacy level other than `SELF_ONLY` is honoured only from a request that opts in to the new contract. A legacy caller that already sends a public value keeps publishing privately and gets a warning.
-- **C2, to confirm.** Whether the preview gate also applies to direct API and n8n callers of the five existing destructive routes. The plan's default is yes.
+- **Q5 / C1 (owner card): apply to everyone, with no opt-in.** The owner chose to make the TikTok privacy fix take effect for every caller, including legacy callers that already send a public value; the plan's opt-in narrowing (`tiktok_options_version: 2`) is **not** adopted. The phase that ships it must: (1) announce the change ahead of the deploy in a "What's New" post and the changelog, naming the date; (2) still refuse any level the account's TikTok creator info does not allow; (3) keep `SELF_ONLY` when the caller sends no privacy value. Phase 1 merges only after Waleed's card approval, because it changes outward visibility of customer posts.
+- **C2 (owner card): yes, for everyone at once.** The preview gate applies to direct API and n8n callers of the five existing destructive routes in the same release as MCP. A new `n8n-nodes-postora` release that supports the preview step ships in the same window, with a "What's New" post that tells n8n users to update the node.
+- **C3 (owner card): the frontend freeze is over.** Phase 4 proceeds as planned.
+- **C4 (owner card): lifetimes accepted.** A preview token lives 5 minutes; an owner-approval request stays pending for 24 hours; after approval, the agent has 15 minutes to execute.
 
 ## Migrations and merge approvals this implies
 
