@@ -148,6 +148,7 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
   ];
   const mockPinterestState = {
     boards: [...defaultPinterestBoards],
+    boardRequests: [] as Array<string | null>,
   };
   let webhookReceivedPayloads: Record<string, unknown>[] = [];
   let hugeBodyChunksRead = 0;
@@ -161,6 +162,7 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
     igMediaBodies = [];
     linkedInUgcBodies = [];
     fbFeedBodies = [];
+    mockPinterestState.boardRequests = [];
     platformRows = [];
     platformPostsQueriedForAccount = false;
     lastPostsRange = null;
@@ -275,6 +277,7 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       if (url.pathname === "/v5/boards") {
         const pageSize = Number(url.searchParams.get("page_size") ?? "25");
         const cursor = url.searchParams.get("bookmark");
+        mockPinterestState.boardRequests.push(cursor);
         const start = cursor ? Number(cursor) : 0;
         const page = mockPinterestState.boards.slice(start, start + pageSize);
         const nextCursor = start + pageSize < mockPinterestState.boards.length ? String(start + pageSize) : null;
@@ -720,6 +723,7 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
         scheduled_at: "2099-01-01T12:00:00Z",
       });
       assertEquals(defaultScheduledRes.status, 201, await defaultScheduledRes.clone().text());
+      assertEquals(insertedPosts.at(-1)!.metadata.tiktok_creator_info_required, false);
       creatorInfoMode = "unavailable";
       const warnContinueRes = await processPostHandler!(new Request(`${ORIGIN}/functions/v1/process-post`, {
         method: "POST",
@@ -730,6 +734,33 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       assertEquals(platformRows.at(-1)?.status, "success");
       assertEquals(tikTokInitBodies.length, 1);
       assertEquals((tikTokInitBodies[0].post_info as Record<string, unknown>).privacy_level, "SELF_ONLY");
+
+      // Explicit SELF_ONLY must fail closed when creator_info becomes unavailable at scheduled dispatch
+      resetCaptures();
+      creatorInfoMode = "self_only";
+      const explicitSelfOnlySchedRes = await callCreatePost({
+        platforms: ["tiktok"],
+        account_ids: [ACCOUNTS.tiktok.id],
+        media_file_ids: [MEDIA_ID],
+        caption: "Scheduled TikTok explicit SELF_ONLY",
+        tiktok_privacy: "SELF_ONLY",
+        scheduled_at: "2099-01-01T12:00:00Z",
+      });
+      assertEquals(explicitSelfOnlySchedRes.status, 201, await explicitSelfOnlySchedRes.clone().text());
+      assertEquals(insertedPosts.at(-1)!.metadata.tiktok_creator_info_required, true);
+      creatorInfoMode = "unavailable";
+      const explicitSelfOnlyFailRes = await processPostHandler!(new Request(`${ORIGIN}/functions/v1/process-post`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+        body: JSON.stringify({ post_id: POST_ID }),
+      }));
+      assertEquals(explicitSelfOnlyFailRes.status, 200);
+      assertEquals(platformRows.at(-1)?.status, "failed");
+      assertEquals(
+        String(platformRows.at(-1)?.error_message).includes("TIKTOK_CREATOR_INFO_UNAVAILABLE"),
+        true,
+      );
+      assertEquals(tikTokInitBodies.length, 0);
 
       // Creator privacy options narrow before scheduled dispatch -> fail closed with zero video/init calls
       resetCaptures();
@@ -894,6 +925,53 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
         name: `Board ${idx + 1}`,
       }));
       try {
+        // Omitted and blank pinterest_board_id inspect page 1 ONLY (no multi-page scan)
+        resetCaptures();
+        const omittedMultiPageRes = await callCreatePost({
+          platforms: ["pinterest"],
+          account_ids: [ACCOUNTS.pinterest.id],
+          media_file_ids: [MEDIA_ID],
+          caption: "Omitted multi-page board",
+          scheduled_at: "2099-01-01T12:00:00Z",
+        });
+        assertEquals(omittedMultiPageRes.status, 201, await omittedMultiPageRes.clone().text());
+        assertEquals((await omittedMultiPageRes.json()).pinterest_board_id_used, "board-1");
+        assertEquals(mockPinterestState.boardRequests, [null]);
+
+        resetCaptures();
+        const blankBoardRes = await callCreatePost({
+          platforms: ["pinterest"],
+          account_ids: [ACCOUNTS.pinterest.id],
+          media_file_ids: [MEDIA_ID],
+          caption: "Blank board treated as omitted",
+          pinterest_board_id: "   ",
+          scheduled_at: "2099-01-01T12:00:00Z",
+        });
+        assertEquals(blankBoardRes.status, 201, await blankBoardRes.clone().text());
+        assertEquals((await blankBoardRes.json()).pinterest_board_id_used, "board-1");
+        assertEquals(mockPinterestState.boardRequests, [null]);
+
+        // Process-post omitted board dispatch also reads page 1 only when metadata.pinterest_board_id is null
+        resetCaptures();
+        insertedPosts.push({
+          id: POST_ID,
+          user_id: OWNER,
+          caption: "Legacy omitted pin",
+          platforms: ["pinterest"],
+          media_file_ids: [MEDIA_ID],
+          scheduled_at: null,
+          status: "pending",
+          metadata: { selected_account_ids: [ACCOUNTS.pinterest.id], pinterest_board_id: null },
+        });
+        currentPost = insertedPosts.at(-1)!;
+        await processPostHandler!(new Request(`${ORIGIN}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+          body: JSON.stringify({ post_id: POST_ID }),
+        }));
+        assertEquals(platformRows.at(-1)?.status, "success");
+        assertEquals(mockPinterestState.boardRequests, [null]);
+
         resetCaptures();
         const pagedRes = await callCreatePost({
           platforms: ["pinterest"],
@@ -926,6 +1004,65 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
         }));
         assertEquals(platformRows.at(-1)?.status, "failed");
         assertEquals(String(platformRows.at(-1)?.error_message).includes("PINTEREST_BOARD_NOT_FOUND"), true);
+
+        // Empty board inventory fails with coded PINTEREST_BOARD_NOT_FOUND on explicit-deleted dispatch,
+        // omitted dispatch, and omitted create_post
+        mockPinterestState.boards = [];
+        resetCaptures();
+        insertedPosts.push({
+          id: POST_ID,
+          user_id: OWNER,
+          caption: "Explicit board deleted when inventory empty",
+          platforms: ["pinterest"],
+          media_file_ids: [MEDIA_ID],
+          scheduled_at: null,
+          status: "pending",
+          metadata: { selected_account_ids: [ACCOUNTS.pinterest.id], pinterest_board_id: "board-260" },
+        });
+        currentPost = insertedPosts.at(-1)!;
+        await processPostHandler!(new Request(`${ORIGIN}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+          body: JSON.stringify({ post_id: POST_ID }),
+        }));
+        assertEquals(platformRows.at(-1)?.status, "failed");
+        assertEquals(
+          String(platformRows.at(-1)?.error_message).includes("PINTEREST_BOARD_NOT_FOUND"),
+          true,
+        );
+
+        resetCaptures();
+        insertedPosts.push({
+          id: POST_ID,
+          user_id: OWNER,
+          caption: "Omitted board empty inventory at dispatch",
+          platforms: ["pinterest"],
+          media_file_ids: [MEDIA_ID],
+          scheduled_at: null,
+          status: "pending",
+          metadata: { selected_account_ids: [ACCOUNTS.pinterest.id] },
+        });
+        currentPost = insertedPosts.at(-1)!;
+        await processPostHandler!(new Request(`${ORIGIN}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+          body: JSON.stringify({ post_id: POST_ID }),
+        }));
+        assertEquals(platformRows.at(-1)?.status, "failed");
+        assertEquals(
+          String(platformRows.at(-1)?.error_message).includes("PINTEREST_BOARD_NOT_FOUND"),
+          true,
+        );
+
+        resetCaptures();
+        const emptyCreateRes = await callCreatePost({
+          platforms: ["pinterest"],
+          account_ids: [ACCOUNTS.pinterest.id],
+          media_file_ids: [MEDIA_ID],
+          caption: "Omitted board empty inventory at create",
+        });
+        assertEquals(emptyCreateRes.status, 400);
+        assertEquals((await emptyCreateRes.json()).error_code, "PINTEREST_BOARD_NOT_FOUND");
       } finally {
         mockPinterestState.boards = [...defaultPinterestBoards];
       }
@@ -1086,7 +1223,62 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       assertEquals(aliasStored.metadata.facebook_share_to_story, false);
       assertEquals(aliasStored.metadata.facebook_post_type, ["reel"]);
 
-      // Invalid string on tiktok_* form boolean returns 400 INVALID_TIKTOK_OPTION, unlike legacy keys
+      // Invalid string on tiktok_* or reddit_* form boolean returns 400, while valid case-insensitive values coerce
+      const goodRedditForm = new URLSearchParams();
+      goodRedditForm.set("platforms", "reddit");
+      goodRedditForm.set("account_ids", ACCOUNTS.reddit.id);
+      goodRedditForm.set("caption", "Case insensitive reddit form booleans");
+      goodRedditForm.set("reddit_subreddit", "typescript");
+      goodRedditForm.set("reddit_nsfw", "TRUE");
+      goodRedditForm.set("reddit_spoiler", "No");
+      goodRedditForm.set("reddit_send_replies", "1");
+      goodRedditForm.set("scheduled_at", "2099-01-01T12:00:00Z");
+      const goodRedditFormRes = await apiHandler!(new Request(`${ORIGIN}/n8n-api/api/v1/post`, {
+        method: "POST",
+        headers: {
+          "x-api-key": FIXTURE_CALLER,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: goodRedditForm.toString(),
+      }));
+      assertEquals(goodRedditFormRes.status, 201, await goodRedditFormRes.clone().text());
+      assertEquals(insertedPosts.at(-1)!.metadata.reddit_nsfw, true);
+      assertEquals(insertedPosts.at(-1)!.metadata.reddit_spoiler, false);
+      assertEquals(insertedPosts.at(-1)!.metadata.reddit_send_replies, true);
+
+      const refusalsBeforeBadReddit = recordedRefusals.length;
+      const badRedditBoolForm = new URLSearchParams();
+      badRedditBoolForm.set("platforms", "reddit");
+      badRedditBoolForm.set("account_ids", ACCOUNTS.reddit.id);
+      badRedditBoolForm.set("caption", "Bad reddit bool form");
+      badRedditBoolForm.set("reddit_subreddit", "typescript");
+      badRedditBoolForm.set("reddit_nsfw", "maybe");
+      const badRedditBoolRes = await apiHandler!(new Request(`${ORIGIN}/n8n-api/api/v1/post`, {
+        method: "POST",
+        headers: {
+          "x-api-key": FIXTURE_CALLER,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: badRedditBoolForm.toString(),
+      }));
+      assertEquals(badRedditBoolRes.status, 400);
+      assertEquals((await badRedditBoolRes.json()).error_code, "INVALID_REDDIT_OPTION");
+      assertEquals(recordedRefusals.length, refusalsBeforeBadReddit + 1);
+      assertEquals(
+        (recordedRefusals.at(-1)!.metadata as Record<string, unknown>)?.code,
+        "INVALID_REDDIT_OPTION",
+      );
+
+      // Facebook FEED array + Threads followers alignment
+      const fbFeedRes = await callCreatePost({
+        platforms: ["facebook"],
+        caption: "FB FEED+REELS",
+        facebook_media_type: ["FEED", "REELS"],
+        scheduled_at: "2099-01-01T12:00:00Z",
+      });
+      assertEquals(fbFeedRes.status, 201, await fbFeedRes.clone().text());
+      assertEquals(insertedPosts.at(-1)!.metadata.facebook_post_type, ["feed", "reel"]);
+
       const badTikTokBoolForm = new FormData();
       badTikTokBoolForm.set("platforms", "tiktok");
       badTikTokBoolForm.set("account_ids", ACCOUNTS.tiktok.id);
@@ -1105,7 +1297,7 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
         platforms: ["threads", "bluesky"],
         caption: "Threads and Bluesky options",
         scheduled_at: "2099-01-01T12:00:00Z",
-        threads_reply_control: "following",
+        threads_reply_control: "followers",
         threads_location_id: "loc-th-1",
         threads_first_comment: "Thread reply",
         threads_cross_share_to_ig: true,
@@ -1119,7 +1311,7 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       });
       assertEquals(tbRes.status, 201, await tbRes.clone().text());
       const tbStored = insertedPosts.at(-1)!;
-      assertEquals(tbStored.metadata.threads_reply_control, "following");
+      assertEquals(tbStored.metadata.threads_reply_control, "followers");
       assertEquals(tbStored.metadata.threads_location_id, "loc-th-1");
       assertEquals(tbStored.metadata.threads_first_comment, "Thread reply");
       assertEquals(tbStored.metadata.threads_cross_share_to_ig, true);

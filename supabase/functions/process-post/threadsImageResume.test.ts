@@ -132,9 +132,12 @@ function matchesPath(row: Row, path: string, expected: string): boolean {
 
 Deno.test("registered process-post durably completes single-image Threads containers", async (test) => {
   const previousFetch = globalThis.fetch;
+  const previousResolveDns = Deno.resolveDns;
   const previousServe = Deno.serve;
   const previousNow = Date.now;
   const previousDate = globalThis.Date;
+  Deno.resolveDns = ((_query: string, recordType: Deno.RecordType) =>
+    Promise.resolve(recordType === "A" ? ["93.184.216.34"] : []) as Promise<never>) as typeof Deno.resolveDns;
   const environment = new Map(["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_ANON_KEY"].map((key) => [key, Deno.env.get(key)]));
   Deno.env.set("SUPABASE_URL", ORIGIN);
   Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", SERVICE);
@@ -2663,6 +2666,7 @@ Deno.test("registered process-post durably completes single-image Threads contai
     assertEquals(unexpected, []);
   } finally {
     globalThis.fetch = previousFetch;
+    Deno.resolveDns = previousResolveDns;
     Deno.serve = previousServe;
     Date.now = previousNow;
     globalThis.Date = previousDate;

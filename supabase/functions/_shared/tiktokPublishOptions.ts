@@ -32,6 +32,7 @@ export interface ResolvedTikTokPublishOptions {
   readonly metadata: Pick<
     PlatformMetadata,
     | "tiktok_privacy_level"
+    | "tiktok_creator_info_required"
     | "tiktok_post_mode"
     | "tiktok_allow_comment"
     | "tiktok_allow_duet"
@@ -233,6 +234,9 @@ export function resolveTikTokPublishOptions(
     yourBrand !== undefined ||
     brandedContent !== undefined;
 
+  const requiresCreatorInfoCheck =
+    explicitPrivacy !== undefined || hasExplicitInteractionFlag || hasExplicitDisclosureFlag;
+
   return {
     ok: true,
     value: {
@@ -242,10 +246,10 @@ export function resolveTikTokPublishOptions(
       allowDuet,
       allowStitch,
       hasExplicitInteractionFlag,
-      requiresCreatorInfoCheck:
-        explicitPrivacy !== undefined || hasExplicitInteractionFlag || hasExplicitDisclosureFlag,
+      requiresCreatorInfoCheck,
       metadata: {
         tiktok_privacy_level: privacyLevel,
+        tiktok_creator_info_required: requiresCreatorInfoCheck,
         ...(postMode !== undefined ? { tiktok_post_mode: postMode } : {}),
         ...(allowComment !== undefined ? { tiktok_allow_comment: allowComment } : {}),
         ...(allowDuet !== undefined ? { tiktok_allow_duet: allowDuet } : {}),

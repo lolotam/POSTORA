@@ -182,7 +182,7 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
           events: ["post.completed"],
           platform: "instagram",
           social_account_id: "11111111-1111-4111-8111-111111111111",
-          webhook_secret: "test-secret-not-real",
+          webhook_secret: "fake",
           status: "active",
           created_at: "2026-12-03T12:00:00Z",
         },
@@ -198,7 +198,7 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
     assertEquals(n8nCalls[0].pathname, "/functions/v1/n8n-api/api/v1/webhooks");
     assertEquals((n8nCalls[0].body as Record<string, unknown>).webhook_url, "https://hooks.example.com/events");
     assertEquals((n8nCalls[0].body as Record<string, unknown>).url, undefined);
-    assertEquals(regRes.rawText.includes("test-secret-not-real"), false);
+    assertEquals(regRes.rawText.includes("fake"), false);
     const webhookObj = regRes.parsed.webhook as Record<string, unknown>;
     assertEquals("webhook_secret" in webhookObj, false);
     const allowedWebhookKeys = allowedKeysForProvenance(TOOL_REGISTRY.register_webhook.outputProvenance, "webhook");
@@ -380,7 +380,7 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
       status: 201,
       data: {
         success: true,
-        post: { id: "post-2", caption: "Pin", metadata: { webhook_secret: "test-secret-not-real-create" } },
+        post: { id: "post-2", caption: "Pin", metadata: { webhook_secret: "fake" } },
         scheduled: false,
         pinterest_board_id_used: "board-1",
         platform_results: [{
@@ -393,7 +393,7 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
         }],
         warnings: [],
         message: "Post created and processing started",
-        metadata_applied: { pinterest_board_id: "board-1", webhook_secret: "test-secret-not-real-create" },
+        metadata_applied: { pinterest_board_id: "board-1", webhook_secret: "fake" },
         account_ids_used: ["sa-pin"],
       },
     };
@@ -405,7 +405,7 @@ Deno.test("MCP Phase 1: register_webhook, test_webhook, list_posts, get_post, an
     });
     assertEquals(createRes.isError, false);
     assertEquals(createRes.rawText.includes("RAW_UNTRUSTED"), false);
-    assertEquals(createRes.rawText.includes("test-secret-not-real-create"), false);
+    assertEquals(createRes.rawText.includes("fake"), false);
     assertEquals(createRes.rawText.includes("webhook_secret"), false);
     assertEquals(createRes.parsed.pinterest_board_id_used, "board-1");
     const allowedCreateTopKeys = allowedKeysForProvenance(TOOL_REGISTRY.create_post.outputProvenance);

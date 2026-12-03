@@ -166,8 +166,9 @@ export interface PostWebhookOptions {
   maxRedirects?: number;
   /**
    * Optional DNS resolver dependency.
-   * Passing a custom `fetcher` without `resolveDns` skips implicit DNS lookups so
-   * test mocks can isolate HTTP behavior; production callers inject `defaultResolveDns`.
+   * Defaults to `defaultResolveDns` whenever omitted, regardless of whether a
+   * custom or wrapped `fetcher` is passed. Tests inject a stub resolver (or `null`
+   * only when explicitly opting out of DNS resolution in a unit test).
    * Note: check-then-fetch DNS resolution checks the resolved IPs before `fetch`,
    * but does not pin/bind the resolved IP onto the socket (TOCTOU DNS-rebinding remains
    * a follow-up platform limitation).
@@ -276,9 +277,7 @@ export async function postWebhook(
   const deadline = Date.now() + timeoutMs;
   const dnsResolver = options.resolveDns !== undefined
     ? options.resolveDns
-    : fetcher === fetch && typeof fetch === "function" && fetch.name === "fetch"
-    ? defaultResolveDns
-    : null;
+    : defaultResolveDns;
 
   let target = webhookUrl;
   let initialOrigin: string | null = null;

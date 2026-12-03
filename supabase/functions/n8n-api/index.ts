@@ -436,19 +436,25 @@ interface PinterestBoardItem {
   name?: string;
 }
 
-async function fetchAllPinterestBoards(
+async function fetchPinterestBoards(
   accessToken: string,
-  stopOnBoardId?: string | null,
+  options: { stopOnBoardId?: string | null; maxPages?: number; deadlineMs?: number } = {},
 ): Promise<{ ok: true; boards: PinterestBoardItem[] } | { ok: false; status?: number }> {
   const boards: PinterestBoardItem[] = [];
+  const maxPages = options.maxPages ?? 20;
+  const deadlineMs = options.deadlineMs ?? Date.now() + 15_000;
   let bookmark: string | null = null;
-  for (let page = 0; page < 20; page++) {
+  for (let page = 0; page < maxPages; page++) {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      return { ok: false };
+    }
     const url = new URL('https://api.pinterest.com/v5/boards');
     url.searchParams.set('page_size', '250');
     if (bookmark) url.searchParams.set('bookmark', bookmark);
     const res = await fetch(url.toString(), {
       headers: { Authorization: `Bearer ${accessToken}` },
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(Math.max(1, remainingMs)),
     });
     if (!res.ok) {
       return { ok: false, status: res.status };
@@ -457,14 +463,19 @@ async function fetchAllPinterestBoards(
     const pageItems = Array.isArray(data.items) ? data.items : [];
     boards.push(...pageItems);
     bookmark = typeof data.bookmark === 'string' && data.bookmark.length > 0 ? data.bookmark : null;
-    if (!bookmark || (stopOnBoardId && boards.some((b) => b.id === stopOnBoardId))) {
+    if (!bookmark || (options.stopOnBoardId && boards.some((b) => b.id === options.stopOnBoardId))) {
       break;
     }
   }
   return { ok: true, boards };
 }
 
-const STRICT_FORM_BOOLEAN_KEYS = new Set(['instagram_share_to_story']);
+const STRICT_FORM_BOOLEAN_KEYS = new Set([
+  'instagram_share_to_story',
+  'reddit_spoiler',
+  'reddit_nsfw',
+  'reddit_send_replies',
+]);
 
 function parseFormBoolean(value: string, key = ''): boolean | string {
   const normalized = value.trim().toLowerCase();
@@ -1272,9 +1283,13 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     }
 
     if (explicitBoardId) {
+      const pinterestDeadlineMs = Date.now() + 15_000;
       for (const account of pinterestAccounts) {
         try {
-          const boardsResult = await fetchAllPinterestBoards(account.access_token!, explicitBoardId);
+          const boardsResult = await fetchPinterestBoards(account.access_token!, {
+            stopOnBoardId: explicitBoardId,
+            deadlineMs: pinterestDeadlineMs,
+          });
           if (!boardsResult.ok) {
             console.error('Failed to fetch Pinterest boards for validation:', boardsResult.status);
             return await refusePost(
@@ -1320,16 +1335,31 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
       }
       validatedBoardId = explicitBoardId;
     } else if (pinterestAccounts.length === 1 && pinterestAccounts[0]?.access_token) {
-      // Single-account auto-selection: resolve and record first board ID.
+      // Single-account auto-selection: inspect page 1 only and refuse empty board inventory.
       // For multi-account posts with omitted board, leave per-destination selection to process-post.
+      let boardsResult: { ok: true; boards: PinterestBoardItem[] } | { ok: false; status?: number } | null = null;
       try {
-        const boardsResult = await fetchAllPinterestBoards(pinterestAccounts[0].access_token);
-        if (boardsResult.ok && boardsResult.boards.length > 0) {
-          validatedBoardId = boardsResult.boards[0].id;
-          console.log(`No board ID provided, auto-selected first board: ${validatedBoardId} (${boardsResult.boards[0].name})`);
-        }
+        boardsResult = await fetchPinterestBoards(pinterestAccounts[0].access_token, {
+          maxPages: 1,
+          deadlineMs: Date.now() + 10_000,
+        });
       } catch (boardFetchError) {
         console.error('Error fetching Pinterest boards for auto-selection:', boardFetchError);
+      }
+      if (boardsResult?.ok) {
+        if (boardsResult.boards.length === 0) {
+          return await refusePost(
+            supabase,
+            userId,
+            corsHeaders,
+            400,
+            'PINTEREST_BOARD_NOT_FOUND',
+            'No Pinterest boards found on connected account. Please create a board first.',
+            { error_details: { account_id: pinterestAccounts[0].id } },
+          );
+        }
+        validatedBoardId = boardsResult.boards[0].id;
+        console.log(`No board ID provided, auto-selected first board: ${validatedBoardId} (${boardsResult.boards[0].name})`);
       }
     }
 

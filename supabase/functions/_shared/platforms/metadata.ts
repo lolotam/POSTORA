@@ -144,7 +144,7 @@ export interface PlatformMetadata {
   // ─────────────────────────────────────────────────────────────────────────
   // THREADS
   // ─────────────────────────────────────────────────────────────────────────
-  threads_reply_control?: "everyone" | "following" | "mentioned" | null;
+  threads_reply_control?: "everyone" | "followers" | "following" | "mentioned" | null;
   threads_hide_from_feed?: boolean;
   threads_alt_text?: string | null;
   threads_location_id?: string | null;
@@ -159,6 +159,7 @@ export interface PlatformMetadata {
   // TIKTOK
   // ─────────────────────────────────────────────────────────────────────────
   tiktok_privacy_level?: TikTokPrivacyLevel | null;
+  tiktok_creator_info_required?: boolean;
   tiktok_post_mode?: TikTokPostMode | null;
   tiktok_allow_comment?: boolean;
   tiktok_allow_duet?: boolean;

@@ -276,7 +276,8 @@
             "type": "string",
             "enum": [
               "REELS",
-              "STORIES"
+              "STORIES",
+              "FEED"
             ]
           },
           {
@@ -285,7 +286,8 @@
               "type": "string",
               "enum": [
                 "REELS",
-                "STORIES"
+                "STORIES",
+                "FEED"
               ]
             }
           }

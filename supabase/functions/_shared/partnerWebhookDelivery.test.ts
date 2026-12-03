@@ -211,3 +211,26 @@ Deno.test("D4: DNS outage yields retryable WEBHOOK_DNS_UNAVAILABLE without reque
   assertEquals(outcome.statusCode, null);
   assertEquals(outcome.error, "Unable to resolve webhook hostname");
 });
+
+Deno.test("D5: wrapped fetcher without explicit resolveDns still validates DNS", async () => {
+  const prevResolveDns = Deno.resolveDns;
+  let dnsCalled = false;
+  let fetched = false;
+  Deno.resolveDns = ((_host: string, recordType: Deno.RecordType) => {
+    dnsCalled = true;
+    return Promise.resolve(recordType === "A" ? ["10.0.0.1"] : []) as Promise<never>;
+  }) as unknown as typeof Deno.resolveDns;
+  try {
+    function wrappedFetch() {
+      fetched = true;
+      return Promise.resolve(response(200));
+    }
+    const outcome = await deliverWebhook("https://internal.example.com/hook", {}, "{}", wrappedFetch);
+    assertEquals(dnsCalled, true);
+    assertEquals(fetched, false);
+    assertEquals(outcome.ok, false);
+    assertEquals(outcome.statusCode, null);
+  } finally {
+    Deno.resolveDns = prevResolveDns;
+  }
+});

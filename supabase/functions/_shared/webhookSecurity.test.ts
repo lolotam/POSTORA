@@ -177,21 +177,37 @@ Deno.test("postWebhook allows same-origin redirect and blocks cross-origin redir
   assertEquals(crossOriginUrls, ["https://hooks.example.com/start"]);
 });
 
-Deno.test("postWebhook uses injected resolveDns and leaves custom fetchers isolated when omitted", async () => {
+Deno.test("postWebhook uses injected resolveDns and enforces default DNS on wrapped fetchers when omitted", async () => {
   const prevResolveDns = Deno.resolveDns;
-  let dnsCalled = false;
-  Deno.resolveDns = (() => {
-    dnsCalled = true;
-    return Promise.reject(new Error("should not call default DNS for custom fetcher"));
+  let defaultDnsCalled = false;
+  Deno.resolveDns = ((_host: string, recordType: Deno.RecordType) => {
+    defaultDnsCalled = true;
+    return Promise.resolve(recordType === "A" ? ["127.0.0.1"] : []) as Promise<never>;
   }) as unknown as typeof Deno.resolveDns;
   try {
+    let wrappedFetched = false;
+    function wrappedFetch() {
+      wrappedFetched = true;
+      return Promise.resolve(new Response("ok", { status: 200 }));
+    }
+    await assertRejects(
+      () => postWebhook("https://wrapped-fetcher.example.com/hook", {}, wrappedFetch),
+      Error,
+      UNSAFE_WEBHOOK_URL,
+    );
+    assertEquals(defaultDnsCalled, true);
+    assertEquals(wrappedFetched, false);
+
+    defaultDnsCalled = false;
     const okRes = await postWebhook(
       "https://wrapped-fetcher.example.com/hook",
       {},
-      () => Promise.resolve(new Response("ok", { status: 200 })),
+      wrappedFetch,
+      { resolveDns: publicDns },
     );
     assertEquals(okRes.status, 200);
-    assertEquals(dnsCalled, false);
+    assertEquals(defaultDnsCalled, false);
+    assertEquals(wrappedFetched, true);
   } finally {
     Deno.resolveDns = prevResolveDns;
   }

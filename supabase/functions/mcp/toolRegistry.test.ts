@@ -2,6 +2,7 @@ import { assertEquals, assertThrows } from "jsr:@std/assert@1";
 import { z } from "npm:zod@4.1.12";
 import { REMOTE_DELETE_PLATFORMS } from "../n8n-api/platformPostDelete.ts";
 import { MEDIA_QUOTA_CODE } from "../_shared/mediaQuotaError.ts";
+import { resolveTikTokPublishOptions } from "../_shared/tiktokPublishOptions.ts";
 import { TOOL_POLICIES, toolAllowed, type ConnectionMode } from "./connectionMode.ts";
 import type { McpAdminClient } from "./index.ts";
 import { argumentScopes, NOT_YET_GRANTABLE_SCOPES, TOOL_SCOPES } from "./toolScopes.ts";
@@ -524,6 +525,70 @@ Deno.test("create_post schema declares only platform options persisted and read 
       true,
       `create_post declares platform option "${key}" that is not mapped to any process-post reader`,
     );
+    const targetKey = CREATE_POST_PUBLISHER_READ_MAP[key];
+    assertEquals(typeof targetKey === "string" && targetKey.trim().length > 0, true, `Empty publisher key for ${key}`);
   }
   assertEquals(platformProps.sort(), Object.keys(CREATE_POST_PUBLISHER_READ_MAP).sort());
+
+  // Behavioral check: exercise TikTok option normalization for every declared tiktok_* input
+  // key and prove each maps into the canonical metadata key referenced by process-post.
+  const sampleTikTokInputs: Array<[string, unknown, string]> = [
+    ["tiktok_privacy", "PUBLIC_TO_EVERYONE", "tiktok_privacy_level"],
+    ["tiktok_privacy_level", "MUTUAL_FOLLOW_FRIENDS", "tiktok_privacy_level"],
+    ["tiktok_allow_comments", false, "tiktok_allow_comment"],
+    ["tiktok_allow_comment", false, "tiktok_allow_comment"],
+    ["tiktok_disable_comment", true, "tiktok_allow_comment"],
+    ["tiktok_allow_duet", false, "tiktok_allow_duet"],
+    ["tiktok_disable_duet", true, "tiktok_allow_duet"],
+    ["tiktok_allow_stitch", false, "tiktok_allow_stitch"],
+    ["tiktok_disable_stitch", true, "tiktok_allow_stitch"],
+    ["tiktok_disclose_content", true, "tiktok_disclose_content"],
+    ["tiktok_disclosure_content", true, "tiktok_disclose_content"],
+    ["tiktok_your_brand", true, "tiktok_your_brand"],
+    ["tiktok_brand_organic_toggle", true, "tiktok_your_brand"],
+    ["tiktok_branded_content", true, "tiktok_branded_content"],
+    ["tiktok_brand_content", true, "tiktok_branded_content"],
+    ["tiktok_brand_content_toggle", true, "tiktok_branded_content"],
+    ["tiktok_ai_generated", true, "tiktok_ai_generated"],
+    ["tiktok_title", "Caption override", "tiktok_title"],
+  ];
+  const declaredTikTokProps = platformProps.filter((key) => key.startsWith("tiktok_")).sort();
+  assertEquals(sampleTikTokInputs.map(([k]) => k).sort(), declaredTikTokProps);
+  for (const [inputKey, val, expectedMetaKey] of sampleTikTokInputs) {
+    assertEquals(CREATE_POST_PUBLISHER_READ_MAP[inputKey], expectedMetaKey);
+    const payload: Record<string, unknown> = { [inputKey]: val };
+    if (inputKey === "tiktok_disclose_content" || inputKey === "tiktok_disclosure_content") {
+      payload.tiktok_your_brand = true;
+    }
+    if (
+      inputKey === "tiktok_branded_content" ||
+      inputKey === "tiktok_brand_content" ||
+      inputKey === "tiktok_brand_content_toggle"
+    ) {
+      payload.tiktok_privacy = "PUBLIC_TO_EVERYONE";
+    }
+    const res = resolveTikTokPublishOptions(payload);
+    assertEquals(res.ok, true, `Failed normalizing ${inputKey}`);
+    if (res.ok) {
+      assertEquals(
+        Object.hasOwn(res.value.metadata, expectedMetaKey),
+        true,
+        `${inputKey} did not populate canonical metadata key ${expectedMetaKey}`,
+      );
+    }
+  }
+
+  // Schema alignment checks for Facebook FEED alias and Threads followers reply control.
+  const fbFeedRes = TOOL_REGISTRY.create_post.inputSchema.safeParse({
+    platforms: ["facebook"],
+    caption: "FB",
+    facebook_media_type: ["FEED", "REELS"],
+  });
+  assertEquals(fbFeedRes.success, true);
+  const threadsFollowersRes = TOOL_REGISTRY.create_post.inputSchema.safeParse({
+    platforms: ["threads"],
+    caption: "Threads",
+    threads_reply_control: "followers",
+  });
+  assertEquals(threadsFollowersRes.success, true);
 });

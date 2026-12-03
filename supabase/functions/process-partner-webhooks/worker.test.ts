@@ -112,6 +112,10 @@ function emptyBacklog() {
 }
 
 const ok = () => Promise.resolve(new Response(null, { status: 200 }));
+const publicDns = (_host: string, recordType: "A" | "AAAA") =>
+  Promise.resolve(recordType === "A" ? ["93.184.216.34"] : []);
+const runWorker = (opts: Parameters<typeof runWebhookWorker>[0]) =>
+  runWebhookWorker({ resolveDns: publicDns, ...opts });
 
 // --- Y1: the happy path, so the rest means something -----------------------
 
@@ -119,7 +123,7 @@ Deno.test("Y1: a delivered row is settled as delivered, with the signed headers"
   let seen: Headers | undefined;
   const admin = stub({ waves: [[delivery()]] });
 
-  const summary = await runWebhookWorker({
+  const summary = await runWorker({
     admin,
     fetcher: (_input, init) => {
       seen = new Headers(init?.headers);
@@ -154,7 +158,7 @@ Deno.test("Y2: the budget is checked BEFORE claiming, by whole waves", () => {
 Deno.test("Y2b: a tick already out of budget claims nothing at all", async () => {
   const admin = stub({ waves: [[delivery()]] });
   let clock = 0;
-  const summary = await runWebhookWorker({
+  const summary = await runWorker({
     admin,
     fetcher: ok,
     // The first now() sets startedAt; the next is already past the budget.
@@ -173,7 +177,7 @@ Deno.test("Y2c: claiming stops at claimLimit even with budget to spare", async (
   const full = () => Array.from({ length: 5 }, (_, i) => delivery({ id: `del-${i}` }));
   const admin = stub({ waves: [full(), full(), full(), full(), full(), full()] });
 
-  const summary = await runWebhookWorker({ admin, fetcher: ok, now: () => 1_000 });
+  const summary = await runWorker({ admin, fetcher: ok, now: () => 1_000 });
 
   assertEquals(summary.claimed, WORKER_LIMITS.claimLimit);
   assertEquals(summary.delivered, WORKER_LIMITS.claimLimit);
@@ -185,7 +189,7 @@ Deno.test("Y3: each failed attempt asks for the next rung, in order", async () =
   const backoffs: number[] = [];
   for (let attemptsSpent = 1; attemptsSpent <= RETRY_BACKOFF_SECONDS.length; attemptsSpent++) {
     const admin = stub({ waves: [[delivery({ attempts: attemptsSpent })]] });
-    await runWebhookWorker({
+    await runWorker({
       admin,
       fetcher: () => Promise.resolve(new Response(null, { status: 500 })),
       now: () => 1_000,
@@ -221,7 +225,7 @@ Deno.test("Y4: an aged backlog writes a system_logs row", async () => {
     backlog: { ...emptyBacklog(), pending_count: 12, oldest_pending_age_secs: 1_200 },
   });
 
-  await runWebhookWorker({ admin, fetcher: ok, now: () => 1_000 });
+  await runWorker({ admin, fetcher: ok, now: () => 1_000 });
 
   const logged = admin.writes.find((w: any) => w.table === "system_logs");
   assert(logged, "a correct outbox accumulates undelivered rows in perfect silence");
@@ -233,13 +237,13 @@ Deno.test("Y4: an aged backlog writes a system_logs row", async () => {
 
 Deno.test("Y4b: a stuck lease alone is enough, and a healthy queue says nothing", async () => {
   const stuck = stub({ waves: [[]], backlog: { ...emptyBacklog(), stuck_lease_count: 3 } });
-  await runWebhookWorker({ admin: stuck, fetcher: ok, now: () => 1_000 });
+  await runWorker({ admin: stuck, fetcher: ok, now: () => 1_000 });
   assert(stuck.writes.find((w: any) => w.table === "system_logs"), "a stuck lease is a fault");
 
   // The control. Without it, Y4 would pass against a worker that logged on
   // every tick -- which is the same as not logging at all.
   const healthy = stub({ waves: [[]] });
-  await runWebhookWorker({ admin: healthy, fetcher: ok, now: () => 1_000 });
+  await runWorker({ admin: healthy, fetcher: ok, now: () => 1_000 });
   assertEquals(healthy.writes.length, 0);
 });
 
@@ -248,7 +252,7 @@ Deno.test("Y4b: a stuck lease alone is enough, and a healthy queue says nothing"
 Deno.test("Y5: a delivery whose subscription vanished is spent, not looped", async () => {
   const admin = stub({ waves: [[delivery()]], targets: [], settleReturns: "exhausted" });
 
-  const summary = await runWebhookWorker({ admin, fetcher: ok, now: () => 1_000 });
+  const summary = await runWorker({ admin, fetcher: ok, now: () => 1_000 });
 
   const settle = admin.calls.find((c: { name: string; args: Record<string, unknown> }) => c.name === "settle_partner_webhook_delivery");
   assert(settle, "returning without settling would leave the row leased for 90s");
@@ -261,7 +265,7 @@ Deno.test("Y5: a delivery whose subscription vanished is spent, not looped", asy
 Deno.test("Y5b: one row throwing does not abandon the rest of the wave", async () => {
   const admin = stub({ waves: [[delivery({ id: "del-a" }), delivery({ id: "del-b" })]] });
   let call = 0;
-  const summary = await runWebhookWorker({
+  const summary = await runWorker({
     admin,
     fetcher: () => {
       call++;
@@ -306,7 +310,7 @@ Deno.test("Y7b: a row that throws OUTSIDE deliverWebhook is still settled", asyn
     return realFrom(table);
   };
 
-  await runWebhookWorker({
+  await runWorker({
     admin,
     fetcher: ok,
     now: () => Date.parse("2026-09-02T00:00:00Z"),
@@ -339,7 +343,7 @@ Deno.test("Y7c: a target-lookup failure settles the WHOLE wave", async () => {
     return self;
   };
 
-  await runWebhookWorker({ admin, fetcher: ok, now: () => 1_000 });
+  await runWorker({ admin, fetcher: ok, now: () => 1_000 });
 
   const settles = admin.calls.filter((c: any) =>
     c.name === "settle_partner_webhook_delivery"
@@ -351,7 +355,7 @@ Deno.test("Y7c: a target-lookup failure settles the WHOLE wave", async () => {
 
 Deno.test("Y7d: every tick reaps rows a previous tick stranded", async () => {
   const admin = stub({ waves: [[]] });
-  await runWebhookWorker({ admin, fetcher: ok, now: () => 1_000 });
+  await runWorker({ admin, fetcher: ok, now: () => 1_000 });
 
   const reap = admin.calls.find((c: any) =>
     c.name === "reap_stuck_partner_webhook_deliveries"
@@ -374,7 +378,7 @@ Deno.test("Y6: a re-signed row records the version it was ACTUALLY signed with",
   };
   const admin = stub({ waves: [[delivery({ secret_version: 1 })]], targets: [rotatedLongAgo] });
 
-  await runWebhookWorker({ admin, fetcher: ok, now: () => Date.parse("2026-09-02T00:00:00Z") });
+  await runWorker({ admin, fetcher: ok, now: () => Date.parse("2026-09-02T00:00:00Z") });
 
   const update = admin.updates.find((u: any) => u.table === "partner_webhook_deliveries");
   assert(update, "an unrecorded re-signing is one event id under two signatures");
@@ -385,7 +389,7 @@ Deno.test("Y6b: a row on the current version is NOT re-versioned", async () => {
   // The control for Y6: without it, Y6 passes against a worker that rewrites
   // secret_version on every single delivery.
   const admin = stub({ waves: [[delivery({ secret_version: 1 })]] });
-  await runWebhookWorker({ admin, fetcher: ok, now: () => 1_000 });
+  await runWorker({ admin, fetcher: ok, now: () => 1_000 });
   assertEquals(admin.updates.length, 0);
 });
 
@@ -402,4 +406,30 @@ Deno.test("Y7c: a DNS outage with injected resolveDns settles as retryable pendi
   assert(settle);
   assertEquals(settle.args.p_ok, false);
   assertEquals(settle.args.p_error, "Unable to resolve webhook hostname");
+});
+
+Deno.test("Y7e: wrapped worker fetcher without resolveDns still checks default DNS", async () => {
+  const prevResolveDns = Deno.resolveDns;
+  let dnsChecked = false;
+  let fetched = false;
+  Deno.resolveDns = ((_host: string, recordType: Deno.RecordType) => {
+    dnsChecked = true;
+    return Promise.resolve(recordType === "A" ? ["127.0.0.1"] : []) as Promise<never>;
+  }) as unknown as typeof Deno.resolveDns;
+  try {
+    const admin = stub({ waves: [[delivery({ attempts: 1 })]] });
+    const summary = await runWebhookWorker({
+      admin,
+      fetcher: () => {
+        fetched = true;
+        return ok();
+      },
+      now: () => 1_000,
+    });
+    assertEquals(dnsChecked, true);
+    assertEquals(fetched, false);
+    assertEquals(summary.retried, 1);
+  } finally {
+    Deno.resolveDns = prevResolveDns;
+  }
 });

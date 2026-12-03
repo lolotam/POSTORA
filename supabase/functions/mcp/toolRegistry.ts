@@ -348,8 +348,8 @@ export const TOOL_REGISTRY = {
       // Facebook
       facebook_post_type: z.enum(["feed", "story", "reel"]).optional().describe("Set to 'story' to publish as a Facebook Story, or 'reel' to publish as a Reel"),
       facebook_media_type: z.union([
-        z.enum(["REELS", "STORIES"]),
-        z.array(z.enum(["REELS", "STORIES"])),
+        z.enum(["REELS", "STORIES", "FEED"]),
+        z.array(z.enum(["REELS", "STORIES", "FEED"])),
       ]).optional().describe("Legacy alias inferred into facebook_post_type when facebook_post_type is omitted"),
       facebook_location_id: z.string().optional().describe("Facebook Place/Location ID"),
       facebook_location: z.string().optional().describe("Alias for facebook_location_id"),

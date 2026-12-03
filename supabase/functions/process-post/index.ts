@@ -1206,10 +1206,7 @@ async function postNotificationWebhook(url: string, request: RequestInit, delive
     const signals = init?.signal ? [init.signal, AbortSignal.timeout(timeoutMs)] : [AbortSignal.timeout(timeoutMs)];
     return fetch(target, { ...init, signal: AbortSignal.any(signals) });
   };
-  const resolveDns = typeof globalThis.fetch === "function" && globalThis.fetch.name === "fetch"
-    ? defaultResolveDns
-    : null;
-  const response = await postWebhook(url, request, fetcher, { resolveDns });
+  const response = await postWebhook(url, request, fetcher, { resolveDns: defaultResolveDns });
   if (delivery && !response.ok) throw new Error(`Final notification endpoint returned HTTP ${response.status}`);
   if (deliveryKey) await delivery?.recordAcknowledgement?.(deliveryKey);
 }
@@ -7920,12 +7917,21 @@ async function postToPinterest(
 
   // Check if a board ID was specified in the post metadata
   // Support both legacy flat metadata keys and nested metadata.pinterest.* (used by our API)
-  const specifiedBoardId = nestedBoardId ?? metadata?.pinterest_board_id;
+  // Blank values are treated as omitted consistently with create_post preflight.
+  const rawBoardId = nestedBoardId ?? metadata?.pinterest_board_id;
+  const specifiedBoardId = typeof rawBoardId === "string" && rawBoardId.trim() !== ""
+    ? rawBoardId.trim()
+    : undefined;
 
-  // Fetch user's boards (paginated via bookmark cursor) to validate the board ID or get the first one
+  // Fetch user's boards (page 1 only when board is omitted; paginated via bookmark cursor for explicit validation)
   const boardItems: Array<{ id: string; name?: string }> = [];
+  const boardFetchDeadline = Date.now() + 15_000;
   let bookmark: string | null = null;
-  for (let page = 0; page < 20; page++) {
+  for (let page = 0; page < (specifiedBoardId ? 20 : 1); page++) {
+    const remainingMs = boardFetchDeadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error("Pinterest boards request timed out.");
+    }
     const boardsUrl = new URL("https://api.pinterest.com/v5/boards");
     boardsUrl.searchParams.set("page_size", "250");
     if (bookmark) boardsUrl.searchParams.set("bookmark", bookmark);
@@ -7934,14 +7940,19 @@ async function postToPinterest(
       headers: {
         "Authorization": `Bearer ${accessToken}`,
       },
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(Math.max(1, remainingMs)),
     });
 
     const boardsData = await boardsResponse.json();
     console.log("Pinterest boards response:", boardsResponse.status);
 
     if (!boardsResponse.ok) {
-      throw new Error("No Pinterest boards found. Please create a board first.");
+      if (specifiedBoardId && (boardsResponse.status === 404 || boardsResponse.status === 400)) {
+        throw new Error(
+          `PINTEREST_BOARD_NOT_FOUND: Specified Pinterest board "${specifiedBoardId}" could not be verified.`,
+        );
+      }
+      throw new Error(`Pinterest boards request failed (HTTP ${boardsResponse.status}).`);
     }
 
     const pageItems = Array.isArray(boardsData?.items) ? boardsData.items : [];
@@ -7949,13 +7960,9 @@ async function postToPinterest(
     bookmark = typeof boardsData?.bookmark === "string" && boardsData.bookmark.length > 0
       ? boardsData.bookmark
       : null;
-    if (!bookmark || (specifiedBoardId && boardItems.some((b) => b.id === specifiedBoardId))) {
+    if (!specifiedBoardId || !bookmark || boardItems.some((b) => b.id === specifiedBoardId)) {
       break;
     }
-  }
-
-  if (boardItems.length === 0) {
-    throw new Error("No Pinterest boards found. Please create a board first.");
   }
 
   // Get list of valid board IDs
@@ -7964,7 +7971,7 @@ async function postToPinterest(
 
   let boardId: string;
 
-  // Validate the specified board ID exists in user's boards (D5: never silently fall back for an explicit ID)
+  // Validate the specified board ID BEFORE empty-inventory fallback so deleted boards keep PINTEREST_BOARD_NOT_FOUND
   if (specifiedBoardId) {
     if (!validBoardIds.includes(specifiedBoardId)) {
       throw new Error(
@@ -7974,6 +7981,9 @@ async function postToPinterest(
     boardId = specifiedBoardId;
     console.log(`Using selected Pinterest board: ${boardId}`);
   } else {
+    if (boardItems.length === 0) {
+      throw new Error("PINTEREST_BOARD_NOT_FOUND: No Pinterest boards found. Please create a board first.");
+    }
     // Fallback to the first available board only when pinterest_board_id was omitted
     boardId = boardItems[0].id;
     console.log(`Using first available Pinterest board: ${boardId}`);
@@ -9106,11 +9116,13 @@ async function postToTikTok(
 
   // ─────────────────────────────────────────────────────────────────────
   // Pre-flight check: Query creator_info and fail closed when explicit options are carried (C1)
-  // Re-checked at dispatch time so scheduled posts enforce live rules too.
-  // When no explicit TikTok options are set (web app default SELF_ONLY), preserve
+  // Re-checked at dispatch time so scheduled posts enforce live rules too,
+  // including when SELF_ONLY was requested explicitly (tiktok_creator_info_required: true).
+  // When no explicit TikTok options are set (omitted default SELF_ONLY), preserve
   // warn-and-continue behavior if creator_info is temporarily unavailable.
   // ─────────────────────────────────────────────────────────────────────
   const hasExplicitTikTokOptions =
+    metadata?.tiktok_creator_info_required === true ||
     (metadata?.tiktok_privacy_level !== undefined &&
       metadata?.tiktok_privacy_level !== null &&
       metadata?.tiktok_privacy_level !== "SELF_ONLY") ||
