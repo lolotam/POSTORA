@@ -39,41 +39,30 @@ const corsHeaders = {
   "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
 };
 
-function readEnv(name: string, fallback = ""): string {
-  return Deno.env.get(name) ?? fallback;
-}
-
 // The read and inbox endpoints each have their own protected-resource
 // metadata, served by mcp-oauth, so the resource a client discovers matches
 // the URL it was configured with. The full endpoint keeps the static document
 // on the app origin it always had.
-function wwwAuthenticateFor(mode: ConnectionMode): string {
+function wwwAuthenticateFor(
+  mode: ConnectionMode,
+  apiOrigin: string,
+  appOrigin: string,
+): string {
   if (mode === "full") {
-    const appOrigin = readEnv("PUBLIC_APP_ORIGIN", "https://postora.cloud");
     return `Bearer realm="postora-mcp", resource_metadata="${appOrigin}/.well-known/oauth-protected-resource"`;
   }
-  const apiOrigin = readEnv("PUBLIC_API_ORIGIN", "https://api.postora.cloud");
   const metadataUrl = `${apiOrigin}/functions/v1/mcp-oauth${metadataPathFor(mode)}`;
   return `Bearer realm="postora-mcp", resource_metadata="${metadataUrl}"`;
 }
 
-// deno-lint-ignore no-explicit-any
-export type McpAdminClient = any;
+export type McpAdminClient = Pick<ReturnType<typeof createClient>, "from">;
 
 export interface McpAppDeps {
   admin?: McpAdminClient;
-}
-
-let cachedDefaultAdmin: McpAdminClient | null = null;
-function getDefaultAdmin(): McpAdminClient {
-  if (!cachedDefaultAdmin) {
-    cachedDefaultAdmin = createClient(
-      readEnv("SUPABASE_URL"),
-      readEnv("SUPABASE_SERVICE_ROLE_KEY"),
-      { auth: { autoRefreshToken: false, persistSession: false } },
-    );
-  }
-  return cachedDefaultAdmin;
+  supabaseUrl?: string;
+  serviceRoleKey?: string;
+  apiOrigin?: string;
+  appOrigin?: string;
 }
 
 function base64UrlEncode(input: ArrayBuffer): string {
@@ -101,20 +90,28 @@ async function resolveOAuthToken(
 ): Promise<{ apiKey: string; scopes: string[] } | null> {
   if (!token || token.length < 16) return null;
   const hash = await sha256(token);
-  const { data: row } = await admin
+  const { data: rawRow } = await admin
     .from("mcp_oauth_tokens")
     .select("id, user_id, expires_at, revoked_at, scopes")
     .eq("token_hash", hash)
     .maybeSingle();
+  const row = rawRow as {
+    id: string;
+    user_id: string;
+    expires_at: string;
+    revoked_at: string | null;
+    scopes: string[] | null;
+  } | null;
   if (!row) return null;
   if (row.revoked_at) return null;
   if (new Date(row.expires_at).getTime() < Date.now()) return null;
 
-  const { data: profile } = await admin
+  const { data: rawProfile } = await admin
     .from("profiles")
     .select("api_key")
     .eq("id", row.user_id)
     .maybeSingle();
+  const profile = rawProfile as { api_key?: string | null } | null;
   if (!profile?.api_key) return null;
 
   // Fire-and-forget activity update
@@ -140,7 +137,8 @@ function extractApiKey(req: Request): string | null {
   return auth.trim();
 }
 
-async function callN8n(
+async function postToN8n(
+  n8nApiBase: string,
   apiKey: string,
   method: string,
   path: string,
@@ -148,7 +146,7 @@ async function callN8n(
   query?: Record<string, string | number | undefined>,
   timeoutMs = 50_000,
 ): Promise<{ status: number; data: unknown }> {
-  const url = new URL(`${readEnv("SUPABASE_URL")}/functions/v1/n8n-api${path}`);
+  const url = new URL(`${n8nApiBase}${path}`);
   if (query) {
     for (const [k, v] of Object.entries(query)) {
       if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
@@ -260,7 +258,17 @@ function buildServer(
   ownerId: string,
   grant: ScopeGrant,
   mode: ConnectionMode,
+  n8nApiBase: string,
 ) {
+  const callN8n = (
+    key: string,
+    method: string,
+    path: string,
+    body?: unknown,
+    query?: Record<string, string | number | undefined>,
+    timeoutMs = 50_000,
+  ) => postToN8n(n8nApiBase, key, method, path, body, query, timeoutMs);
+
   const server = new McpServer({
     name: "postora",
     version: "1.0.0",
@@ -751,8 +759,16 @@ function buildServer(
 }
 
 export function createMcpApp(deps: McpAppDeps = {}): Hono {
+  const supabaseUrl = deps.supabaseUrl ?? (Deno.env.get("SUPABASE_URL") ?? "");
+  const apiOrigin = deps.apiOrigin ?? (Deno.env.get("PUBLIC_API_ORIGIN") ?? "https://api.postora.cloud");
+  const appOrigin = deps.appOrigin ?? (Deno.env.get("PUBLIC_APP_ORIGIN") ?? "https://postora.cloud");
+  const admin = deps.admin ?? createClient(
+    supabaseUrl,
+    deps.serviceRoleKey ?? (Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""),
+    { auth: { autoRefreshToken: false, persistSession: false } },
+  );
+  const n8nApiBase = `${supabaseUrl}/functions/v1/n8n-api`;
   const app = new Hono();
-  const getAdmin = (): McpAdminClient => deps.admin ?? getDefaultAdmin();
 
   app.options("/*", (c) => new Response(null, { headers: corsHeaders }));
 
@@ -798,7 +814,6 @@ export function createMcpApp(deps: McpAppDeps = {}): Hono {
         "Unknown MCP endpoint. Use /mcp, /mcp/read or /mcp/inbox.",
       );
     }
-    const admin = getAdmin();
     const presented = extractApiKey(req);
     let apiKey: string | null = presented;
     // What the caller may do. A Postora API key is the owner's own key and
@@ -823,7 +838,7 @@ export function createMcpApp(deps: McpAppDeps = {}): Hono {
         presented
           ? "Invalid or expired access token."
           : "Missing access token. Authorize via OAuth or pass a Postora API key.",
-        { "WWW-Authenticate": wwwAuthenticateFor(mode) },
+        { "WWW-Authenticate": wwwAuthenticateFor(mode, apiOrigin, appOrigin) },
       );
     }
 
@@ -836,7 +851,7 @@ export function createMcpApp(deps: McpAppDeps = {}): Hono {
     const owner = await resolveKeyOwner({ admin, sha256Hex }, apiKey);
     if (owner.kind === "unknown") {
       return jsonRpcError(401, -32001, "Invalid or expired access token.", {
-        "WWW-Authenticate": wwwAuthenticateFor(mode),
+        "WWW-Authenticate": wwwAuthenticateFor(mode, apiOrigin, appOrigin),
       });
     }
     if (owner.kind === "error") {
@@ -845,7 +860,7 @@ export function createMcpApp(deps: McpAppDeps = {}): Hono {
       return jsonRpcError(503, -32603, "Authentication is temporarily unavailable. Try again.");
     }
 
-    const server = buildServer(admin, apiKey, owner.userId, grant, mode);
+    const server = buildServer(admin, apiKey, owner.userId, grant, mode, n8nApiBase);
     const transport = new StreamableHttpTransport();
     const handler = transport.bind(server);
     const res = await handler(req);
@@ -858,6 +873,8 @@ export function createMcpApp(deps: McpAppDeps = {}): Hono {
   return app;
 }
 
+// Production entrypoint validates config and creates the Supabase client
+// eagerly at startup so missing env fails before serving requests.
 export const app = createMcpApp();
 
 Deno.serve(app.fetch);

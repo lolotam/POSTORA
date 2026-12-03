@@ -797,6 +797,7 @@ export const TOOL_REGISTRY = {
       user_message: "postora_generated",
       notice: "postora_generated",
       untrusted_fields: "postora_generated",
+      next_cursor: "postora_generated",
       profile: "third_party",
       posts: "third_party",
       media: "third_party",
