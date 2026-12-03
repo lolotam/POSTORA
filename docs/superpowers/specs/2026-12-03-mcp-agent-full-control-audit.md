@@ -401,6 +401,8 @@ Shared facts used by many cells:
 
 This matters for the plan: new MCP tools should call the same shared operations partner-api calls, not re-implement them and not weaken the JWT-only checks on `messaging-api`. MCP cannot simply forward to partner-api, because the two use different key and tenancy models (user key versus workspace key). The shared operations take a context with a workspace id and an explicit account set (`_shared/agentConfigOps.ts:15-20`); n8n-api authenticates only a user id. A route that reuses them needs an adapter that derives both on the server from the authenticated owner.
 
+By owner decision (2026-12-03), the owner-approval rule of the plan does not extend to partner-api's writers; they are reviewed separately later.
+
 partner-api also has a durable idempotency store for sends (`_shared/partnerApiIdempotency.ts`, table `partner_api_idempotency`). It is keyed by a partner key row (`supabase/migrations/20260813120000_partner_api_foundation.sql:59-60`), so n8n-api callers cannot use it as it is. n8n-api has no idempotency store of its own for sends (none found by grep).
 
 ## 8. Existing contract defects found by this audit
@@ -423,6 +425,9 @@ These are source-proven mismatches between what a tool advertises, what n8n-api 
 | D12 | `list_posts` and `get_post` return `platform_posts.error_message` on `/mcp`. The column can hold text written by a platform. | `n8n-api/index.ts:1743`, `:2057` | Provider text reaches a connection that can publish and delete, despite the endpoint split (inferred; the writers of the column were not traced). |
 | D13 | Webhook registration checks event names and not who may receive inbox content: a `webhooks:manage` grant can subscribe to message and comment events. | `n8n-api/index.ts:77-83`, `:1796-1818` | An OAuth connector without an inbox scope could export inbox data once registration works (inferred). |
 | D14 | The OAuth code exchange and refresh rotation check and then update in separate statements. | `mcp-oauth/index.ts:381-387`, `:419-422`, `:436-455` | Two concurrent exchanges can both receive tokens (inferred from source). |
+| D15 | Webhook delivery follows redirects and sends the same body and headers on every hop, including to another origin. | `_shared/webhookSecurity.ts:118-147` | Event data can leave the destination the owner configured. |
+| D16 | The webhook test payload carries the authenticated owner's real id. | `n8n-api/index.ts:1968-1981` | A real identifier is sent to any destination a caller supplies. |
+| D17 | The consent handler updates an authorization by id alone, and a denial does not close it. Refresh rotation does not authenticate confidential clients. | `mcp-oauth/index.ts:320-335`, `:430-449` | A second approval can replace the code; a leaked refresh token works without the client secret (inferred from source). |
 
 ## 9. What the SDK supports for a skill
 

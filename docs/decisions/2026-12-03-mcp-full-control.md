@@ -37,7 +37,17 @@ These points narrow or clarify a decision. The owner answered C1 to C4 by card o
 - **C1.** A TikTok request is refused, not downgraded, when the creator info cannot be fetched or does not confirm the requested value.
 - **C2.** n8n community nodes do not update by themselves. A workflow on an older node gets a refusal and performs nothing until the node is updated; the announcement names the cutover date ahead of time.
 - **Merge approvals.** Phases 1, 8 and 9 also merge only on Waleed's card: phase 1 changes the visibility of customer posts, and phases 8 and 9 change what a credential may reach.
-- **Still open.** Items the owner or a phase PR must settle are in the plan, appendix A: endpoint-restricted API keys, whether owner approval extends to partner-api, two more existing routes on the gate, and `hide_comment` on the inbox endpoint.
+
+### Appendix A decisions (owner card answers, 2026-12-03)
+
+| Item | Owner's answer |
+|---|---|
+| Endpoint-restricted API keys | **Optional, for new keys.** An owner can create a key limited to one endpoint. Existing keys keep working on all three endpoints, so nothing breaks. It needs a migration, which goes to Waleed for card approval before merge (phase 4). |
+| Does mandatory owner approval extend to partner-api writers? | **No.** It applies to MCP and the n8n/API routes only. partner-api is reviewed separately later. |
+| `webhooks/:id` DELETE and `posts/reschedule` | **Both go under the preview gate**, at the same time as the other five routes (C2), and the same n8n node release covers them. |
+| `hide_comment` on `/mcp/inbox` | **Keep it, without owner approval**, with a per-account hourly cap and a log the owner can see and restore from. |
+
+Review round 3 also added: phases 2 and 3 merge only on Waleed's card, because they give credentials new reads; and a change to an agent tool needs owner approval when the agent is enabled.
 
 ## Migrations and merge approvals this implies
 
@@ -46,7 +56,8 @@ A PR merges only after Waleed's card approval when it contains a migration, mone
 | Phase | Migration | Waleed's approval before merge |
 |---|---|---|
 | 1. Fixes | No | Yes (visibility of customer posts, C1; permissions/auth) |
-| 4. Scopes, consent, endpoint binding | Yes: bound resource and consent version on the OAuth tables; one-time strip of unknown scopes | Yes (permissions/auth, migration) |
+| 2 and 3. New reads | No | Yes (permissions/auth) |
+| 4. Scopes, consent, endpoint binding | Yes: bound resource and consent version on the OAuth tables; token family; webhook grant link; optional endpoint-restricted keys; one-time strip of unknown scopes | Yes (permissions/auth, migration) |
 | 5. YouTube read | Possible | Yes (permissions/auth) |
 | 6. Action gate | Yes: the action-claims table (Q2 B and C, Q10 B, send idempotency) | Yes (permissions/auth, migration) |
 | 7. Configuration writes | Yes: the agent change-log table (Q7 A) | Yes (migration, permissions/auth) |

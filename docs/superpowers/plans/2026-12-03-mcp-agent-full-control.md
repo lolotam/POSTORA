@@ -1,6 +1,6 @@
 # MCP agent full control: phased implementation plan
 
-Date: 2026-12-03. Revised the same day after the owner's decisions and review rounds 1 and 2. Tier: HEAVY (owner card, 2026-12-03). This document is a plan. It changes no production code.
+Date: 2026-12-03. Revised the same day after the owner's decisions and review rounds 1, 2 and 3. Tier: HEAVY (owner card, 2026-12-03). This document is a plan. It changes no production code.
 
 - Evidence for every statement about the current code: `docs/superpowers/specs/2026-12-03-mcp-agent-full-control-audit.md` ("audit §N" below).
 - The owner's decisions: `docs/decisions/2026-12-03-mcp-full-control.md` ("decision Qn" below). Section 4 of this plan shows how each decision is applied.
@@ -53,8 +53,8 @@ CI runs `supabase/functions/mcp` and a fixed list of n8n-api tests in the "Test 
 |---|---|---|---|---|---|
 | 0 | Tool-registry groundwork | No | No | unchanged | — |
 | 1 | Fix the options already offered | No | **Yes**: outward visibility of customer posts (decision C1) and permissions/auth (webhook registration starts working) | unchanged; inbox-event webhooks after phase 4 | 0 |
-| 2 | Read-only tools on existing data | No | No | tools on existing read scopes at once; `automation:read` tools after phase 4 | 0 |
-| 3 | Read-only tools with third-party text | No | No | after phase 4 (`comments:read`, `messages:read`, `whatsapp:read`, `automation:read`) | 0 |
+| 2 | Read-only tools on existing data | No | **Yes**: permissions/auth (API keys and grants reach agent configuration, rules and media they could not read before) | tools on existing read scopes at once; `automation:read` tools after phase 4 | 0 |
+| 3 | Read-only tools with third-party text | No | **Yes**: permissions/auth (new reads of WhatsApp messages, Threads replies and knowledge content) | after phase 4 (`comments:read`, `messages:read`, `whatsapp:read`, `automation:read`) | 0 |
 | 4 | Scopes, consent and endpoint binding | **Yes** | **Yes**: permissions/auth and migration | — | 0 |
 | 5 | YouTube read: browse, analytics, benchmark, comment threads | Possible | **Yes**: permissions/auth (new caller path into JWT-only functions) | after phase 4 (`youtube:read`, `comments:read`) | 0 |
 | 6 | Action gate: preview tokens, owner approval, idempotency | **Yes** | **Yes**: permissions/auth and migration | — | 0 |
@@ -109,14 +109,15 @@ Fixes audit §8 defects D1 to D5, D7 and D10, and declares the options n8n-api a
 6. **D10 `register_webhook`.** The tool takes `url`; the route requires `webhook_url` (`n8n-api/index.ts:1796-1800`). The adapter maps `url` to `webhook_url`. Add the allowed event names as an enum. Making registration work also makes two existing problems reachable, so both are fixed in the same change:
    - **The signing secret (D11).** The route's success answer includes `webhook_secret` (`n8n-api/index.ts:1853`, `:1878`). The tool returns an allowlisted shape (id, URL, events, creation time) and never the secret. The owner reads the secret in the Postora web app.
    - **Inbox events need inbox scopes (D13).** A subscription to `message.*`, `comment.*`, `threads.mention.*` or `*` delivers other people's messages and comments to an outside URL. `argumentScopes` requires `messages:read` for message events and `comments:read` for comment and mention events, on top of `webhooks:manage`; `*` requires both. Until phase 4 makes those scopes grantable, an OAuth connector can register post-status events only.
-7. **`test_webhook`** (new tool for `POST /api/v1/webhooks/test`, kind `write`, scope `webhooks:manage`). The route returns the destination's response body and status text (`n8n-api/index.ts:1994-2003`). That is third-party text and must not enter a write connection. The tool returns only `delivered` (boolean), the numeric `status` and a local `error_code`. A test feeds a destination body containing an instruction and asserts that no part of it, and no `status_text`, appears in the tool result. The route itself stops reading the response after a small byte cap and a fixed timeout, instead of buffering the whole body before truncating it.
+   - **No cross-origin redirects for event data.** `postWebhook` follows up to five redirects and sends the same body and headers on every hop (`_shared/webhookSecurity.ts:118-147`), so an event can be carried to an origin the owner never configured. Event deliveries and tests do not follow a redirect to a different origin: a redirect is followed only when scheme, host and port are unchanged, and otherwise the delivery fails with a code.
+7. **`test_webhook`** (new tool for `POST /api/v1/webhooks/test`, kind `write`, scope `webhooks:manage`). The route returns the destination's response body and status text (`n8n-api/index.ts:1994-2003`). That is third-party text and must not enter a write connection. The tool returns only `delivered` (boolean), the numeric `status` and a local `error_code`. A test feeds a destination body containing an instruction and asserts that no part of it, and no `status_text`, appears in the tool result. The route itself stops reading the response after a small byte cap and a fixed timeout, instead of buffering the whole body before truncating it. The test payload is synthetic: today it carries the authenticated owner's real id (`n8n-api/index.ts:1968-1981`), and it must carry no real account data.
 8. Declare in the `create_post` schema every option n8n-api reads, per platform (audit §6 rows "Platform options"). Name threads, bluesky and reddit in the `platforms` description. Keep `.passthrough()` for now.
 9. Declare the `list_posts` filters the route already accepts (`platform`, `account_id`, `date_from`, `date_to`) and cap `limit` at 100 in the route. The route today looks up `platform_posts` by the supplied `account_id` before any ownership check (`n8n-api/index.ts:1725-1729`). Change it to resolve the account by owner first and answer 404 for a foreign id, before any other query.
 10. **Provider text in post reads (rule 2, D12).** `list_posts` and `get_post` return `platform_posts.error_message` (`n8n-api/index.ts:1743`, `:2057`), which can hold text a platform wrote, and both tools are on `/mcp`. On `/mcp` they return a closed `error_code` and a Postora-written message. The raw provider text is returned only on `/mcp/read`, inside the untrusted-data wrapper. `response_data` is never returned by a `read` tool.
 
 **Files.** `supabase/functions/n8n-api/index.ts`, `_shared/platforms/types.ts`, `supabase/functions/process-post/` only if a test proves the reader side is the wrong one, `mcp/toolRegistry.ts`, `mcp/index.ts`, tests, `src/pages/docs/McpServer.tsx` if its tool list names changed fields.
 
-**Tests.** One persisted-metadata test per fixed option; the three body parsers (JSON, form, multipart) for each new field; TikTok (an explicit allowed level is stored and read by the publisher for an API caller and for an MCP caller; no value stays `SELF_ONLY`; a level creator info does not allow is refused; creator info that fails, times out or lacks the options refuses the request; a scheduled post whose check fails at dispatch publishes nothing to TikTok; no request field named `tiktok_options_version` is read); the D7 contract test; the `register_webhook` mapping through the real route; the secret is absent from the tool result; an inbox-event subscription is refused without the inbox scope and `*` needs both; the `test_webhook` redaction test and its byte cap; a foreign `account_id` filter returns 404 before any `platform_posts` query; a platform error containing an instruction does not appear in `list_posts` or `get_post` on `/mcp`; regression tests for the YouTube declarations and the Instagram Story options.
+**Tests.** One persisted-metadata test per fixed option; the three body parsers (JSON, form, multipart) for each new field; TikTok (an explicit allowed level is stored and read by the publisher for an API caller and for an MCP caller; no value stays `SELF_ONLY`; a level creator info does not allow is refused; creator info that fails, times out or lacks the options refuses the request; a scheduled post whose check fails at dispatch publishes nothing to TikTok; no request field named `tiktok_options_version` is read); the D7 contract test; the `register_webhook` mapping through the real route; the secret is absent from the tool result; an inbox-event subscription is refused without the inbox scope and `*` needs both; the `test_webhook` redaction test and its byte cap; the test payload contains no real user id; a delivery that is redirected to another origin is not sent there; a foreign `account_id` filter returns 404 before any `platform_posts` query; a platform error containing an instruction does not appear in `list_posts` or `get_post` on `/mcp`; regression tests for the YouTube declarations and the Instagram Story options.
 
 **Security checks.** A wider declared schema does not widen scope: `create_post` keeps `posts:write` and `media:write` for every call and `webhooks:manage` for a truthy `webhook_url`. Outbound webhook safety: confirm that `validateWebhookTarget` and `postWebhook` (`_shared/webhookSecurity.ts:77`, `:111-136`) refuse non-public destinations at connection time as well as by name, revalidate every redirect hop, and bound duration; add what is missing.
 
@@ -202,14 +203,19 @@ Merges only after Waleed's card approval: it changes permissions and auth, and i
 6. **Consent is tied to what was rendered.** The consent submission today carries only an authorization id (`mcp-oauth/index.ts:302-306`). It must also carry the resource, the scope set and the consent version the screen displayed. The server compares all three with the stored authorization and its own current version, and refuses on any difference, so a stale browser bundle or a rolling deploy cannot approve privileges it did not show.
 7. **Atomic single-use issuance (D14).** The code exchange and the refresh rotation read, check and then update in separate statements (`mcp-oauth/index.ts:381-387`, `:419-422`, `:436-455`), so two concurrent exchanges can both receive tokens. Each becomes one conditional update (`... WHERE code_used_at IS NULL RETURNING`, `... WHERE revoked_at IS NULL RETURNING`); zero rows is `invalid_grant`. A reused refresh token revokes the tokens issued from it.
 8. **Legacy codes and pending authorizations.** An authorization created before this phase has no resource. It cannot be exchanged after the rollout: `/token` answers `invalid_grant` and the client starts again. `/token` also refuses a `resource` parameter that differs from the approved one, for the code grant as well as for refresh.
+9. **Consent is frozen when it is given.** The consent handler updates the authorization by id alone, so a second approval can replace the code and the user before the exchange, and a denial leaves the authorization open (`mcp-oauth/index.ts:320-335`). The approval becomes one conditional update that succeeds only on an undecided, unexpired authorization and fixes the user, resource, scopes and code together. A denial closes the authorization. A second decision of either kind is refused.
+10. **Token families.** Each grant gets a family id that every rotated token carries. Rotation revokes the old token and inserts its replacement in one database function, and the insert is refused when the family is revoked. A replayed refresh token revokes the whole family, so a replacement inserted a moment later cannot survive.
+11. **Refresh authenticates confidential clients.** The refresh handler checks only an optional `client_id` (`mcp-oauth/index.ts:430-449`), while the code exchange verifies the client secret. Refresh applies the same client authentication as the code exchange for every client whose `token_endpoint_auth_method` is not `none`.
+12. **Inbox subscriptions follow the grant.** A webhook subscription created over OAuth records the token family that created it. When that grant is revoked, expires without refresh, or is re-authorized without the inbox scope, its inbox-event subscriptions are disabled, and the delivery path skips a subscription whose grant no longer holds the scope. Subscriptions created with an API key or in the web app are the owner's own and are not affected.
+13. **Optional endpoint-restricted API keys (owner decision, 2026-12-03).** An owner can create an additional key limited to one endpoint; the MCP edge refuses it on the other two. Existing keys keep working on all three, so nothing breaks. This needs key storage beyond the single `profiles.api_key`, a key screen in the web app, and the same owner resolution for the new keys in n8n-api.
 
 **Files.** `_shared/mcpScopes.ts`, `mcp-oauth/index.ts`, `mcp/index.ts`, `mcp/toolScopes.ts`, `src/pages/McpAuthorize.tsx`, `src/components/mcp/McpConnectionPanel.tsx`, i18n strings, the migration, tests.
 
-**Tests.** A token bound to `/mcp/read` is refused on `/mcp` and on `/mcp/inbox`; refresh keeps the binding and refuses a different `resource`; an unbound legacy token cannot refresh; a token whose stored scopes contain `automation:write` under consent version 1 is refused by an `automation:write` tool; a pending authorization created before the deploy cannot yield a token with a family scope; an unknown scope name is dropped; refresh never adds a scope; a consent submission whose resource, scope set or version differs from the stored authorization is refused; two concurrent exchanges of one code, and of one refresh token, yield exactly one token set (database harness); a pre-rollout authorization code cannot be exchanged; a code exchange with a conflicting `resource` is refused.
+**Tests.** A token bound to `/mcp/read` is refused on `/mcp` and on `/mcp/inbox`; refresh keeps the binding and refuses a different `resource`; an unbound legacy token cannot refresh; a token whose stored scopes contain `automation:write` under consent version 1 is refused by an `automation:write` tool; a pending authorization created before the deploy cannot yield a token with a family scope; an unknown scope name is dropped; refresh never adds a scope; a consent submission whose resource, scope set or version differs from the stored authorization is refused; two concurrent exchanges of one code, and of one refresh token, yield exactly one token set (database harness); a pre-rollout authorization code cannot be exchanged; a code exchange with a conflicting `resource` is refused; a second approval, and an approval after a denial, are refused; a replayed refresh token leaves no valid token in its family, including one inserted concurrently (database harness); a confidential client cannot refresh without its secret; revoking a grant disables the inbox subscriptions it created and nothing is delivered to them afterwards; an endpoint-restricted key is refused on the other endpoints and an existing key still works on all three.
 
 **Security checks.** Dynamic client registration is open, so the consent screen names the client, its redirect URI and the endpoint. `waleed-security-reviewer` on the whole OAuth flow.
 
-**Migration.** **Yes.** New columns for the bound resource and the consent version on `mcp_oauth_authorizations` and `mcp_oauth_tokens`, plus the one-time scope cleanup. The two tables store scopes differently: the authorization has a nullable, whitespace-delimited `scope` string and the token has a `scopes` array (`supabase/migrations/20260601224925_ca73c2f6-aa24-4ba5-8603-3dbb5d29865b.sql:39`, `:72`). The token array is filtered in place; unused authorizations created before the rollout are expired rather than rewritten. The migration and the new function are deployed so that the old exchange handler cannot serve a pre-rollout row afterwards. No scope constraint exists today (the `scopes` column is an unconstrained `text[]`, audit §4.2). Owner approval required.
+**Migration.** **Yes.** New columns for the bound resource, the consent version and the token family on `mcp_oauth_authorizations` and `mcp_oauth_tokens`, the decision state on authorizations, the creating grant on webhook subscriptions, storage for endpoint-restricted API keys, plus the one-time scope cleanup. The two tables store scopes differently: the authorization has a nullable, whitespace-delimited `scope` string and the token has a `scopes` array (`supabase/migrations/20260601224925_ca73c2f6-aa24-4ba5-8603-3dbb5d29865b.sql:39`, `:72`). The token array is filtered in place; unused authorizations created before the rollout are expired rather than rewritten. The migration and the new function are deployed so that the old exchange handler cannot serve a pre-rollout row afterwards. No scope constraint exists today (the `scopes` column is an unconstrained `text[]`, audit §4.2). Owner approval required.
 
 ---
 
@@ -296,6 +302,8 @@ Proposed table `api_action_claims`, written only by the service role through `SE
 
 Approval is **required for every account**. It is not a per-account opt-in, and there is no fallback to a preview token: if the approval flow is unavailable, the action is refused.
 
+**Scope of the rule (owner decision, 2026-12-03).** It applies to MCP and to the n8n-api routes behind it, for every caller of those routes. It does not extend to partner-api's own writers, which are reviewed separately later. Until then an account's automation can still be changed through a partner key without an owner decision; the audit records this.
+
 The short list:
 
 | Action | Phase that adds the tool |
@@ -308,6 +316,7 @@ The short list:
 | Handing one conversation back to the AI (`set_conversation_mode` to an AI mode or to the default) | 7 |
 | Creating a rule that is active, when automation is on for that account | 7 |
 | Editing a live rule, the persona or the reply-shaping settings while automation is on | 7 |
+| Creating, changing, deleting or re-binding an agent tool for an account whose agent is enabled | 7 |
 
 Flow:
 
@@ -335,7 +344,7 @@ Rule 4 applies. The gate lives in n8n-api (`n8n-api/actionGate.ts`), in front of
 - Every approval-class route is new, so no existing caller breaks.
 - **Existing destructive routes (decision C2).** The preview gate applies to direct API and n8n callers of `posts/delete`, `posts/cancel`, `posts/retry`, `comments/hide` and `comments/delete` in the same release as MCP, with a new `n8n-nodes-postora` release that supports the two-step call.
 - **What that does to installed nodes.** n8n community nodes never update by themselves (`CLAUDE.md`, "n8n community node workflow"). A workflow on an older node keeps making one call, gets 409 `CONFIRMATION_REQUIRED` and fails. It fails loudly and performs nothing; it does not delete or hide anything by mistake. To keep that from surprising customers: the node release ships first; the "What's New" post and an email name the cutover date ahead of time; the 409 message says which node version is needed; and the release notes list the affected operations. A test replays the old node's one-call request and asserts the refusal and its message.
-- Phase 9 also gates `webhooks/:id` DELETE and `posts/reschedule`, which decision C2 does not name. Whether direct callers of those two are gated in the same cutover is an open item (appendix A).
+- **Two more routes (owner decision, 2026-12-03).** `webhooks/:id` DELETE and `posts/reschedule` go under the preview gate in the same cutover as the five, for the same callers, and the same node release covers them. The cutover therefore gates seven existing routes.
 
 ### 6.6 Send idempotency
 
@@ -458,7 +467,8 @@ The same pair applies to `start_whatsapp_broadcast` in phase 9 if it sends templ
 |---|---|---|
 | `delete_media` | preview | refused when a scheduled post uses the file |
 | `delete_auto_reply_rule`, `delete_comment_workflow_rule` | preview | deleting a rule stops sends; it starts none |
-| `delete_agent_tool`, `delete_knowledge_source` | preview | |
+| `delete_agent_tool` | preview; **approval** when the agent is enabled for an account the tool is bound to | |
+| `delete_knowledge_source` | preview | |
 | `delete_brand_profile` | preview | refused while accounts are in it |
 | `delete_post_template` | preview | |
 | `delete_threads_post` | preview | |
@@ -468,7 +478,7 @@ The same pair applies to `start_whatsapp_broadcast` in phase 9 if it sends templ
 | `revoke_whatsapp_message`, `delete_message` | **approval** | |
 | `start_whatsapp_broadcast` | **approval**, after the restoration gate of phase 8 where it sends templates | reaches many people |
 | existing `delete_post`, `cancel_scheduled_post`, `retry_failed_post`, `delete_comment` | preview, replacing `confirm: true` | for MCP, direct API and n8n callers at once (decision C2, rollout in 6.5) |
-| existing `delete_webhook`, `reschedule_post` | preview | marked destructive, no confirmation today (audit §10 S2) |
+| existing `delete_webhook`, `reschedule_post` | preview | for MCP, direct API and n8n callers, in the same cutover as the five (owner decision, 2026-12-03) |
 | existing `hide_comment` | preview | **stays on `/mcp/inbox`**, see below |
 
 Not exposed under any gate: WhatsApp logout, conversation deletion, account disconnection, workspace member removal (audit §10).
@@ -477,11 +487,16 @@ Not exposed under any gate: WhatsApp logout, conversation deletion, account disc
 
 **`hide_comment` confirmation policy on `/mcp/inbox`.** It uses the preview token like every other destructive tool. The inbox connection reads public comments, so the preview is built to carry nothing from them: it shows the account, the comment id, the action (`hide` or `unhide`) and the comment's length. Hiding is reversible with `hide: false`. `delete_comment` is not reversible and stays off the inbox endpoint.
 
-**Residual risk, stated plainly.** On the inbox endpoint the model that read a comment is the model that claims the preview. A planted comment can therefore steer it to hide a comment, and leaving the text out of the preview does not prevent that. The preview token is not a human decision. This is the same exposure the inbox endpoint has today with `confirm: true`. What limits it: only public comments can be hidden, hiding is reversible, every hide is logged with the token or key that did it, and the route's hourly budget is lowered for inbox connections. Removing `hide_comment` from the inbox, or moving it to owner approval, would close the gap and is an owner choice (appendix A).
+**Owner decision (2026-12-03): keep it, without owner approval.** Two limits come with it:
+
+- **A per-account hourly cap** on hides made through the inbox endpoint, lower than the route's general budget, so a steered agent cannot hide a thread wholesale.
+- **A log the owner can see and restore from.** Every hide made through MCP is listed in the web app with the account, the comment, the time and the token or key that did it, and each entry has a restore action that unhides the comment.
+
+**Residual risk, stated plainly.** On the inbox endpoint the model that read a comment is the model that claims the preview, so a planted comment can steer it to hide a comment. The preview token is not a human decision. The owner accepted this for `hide_comment` because only public comments can be hidden, hiding is reversible, and the cap and the log bound and expose it.
 
 **Files.** `mcp/toolRegistry.ts`, `n8n-api` delete routes behind `actionGate.ts`, `rateLimitConfig.ts` (20 per hour or lower), tests.
 
-**Tests.** Standard tests; each tool refuses without a token or an approved request, through MCP and through the route; `hide_comment` is still listed on `/mcp/inbox`, works there with a token, and its preview contains no comment text; approval-class tools are refused on every account when no approved request exists.
+**Tests.** Standard tests; each tool refuses without a token or an approved request, through MCP and through the route; `hide_comment` is still listed on `/mcp/inbox`, works there with a token and without an approval request, and its preview contains no comment text; the per-account hourly cap refuses the next hide; each hide appears in the owner's log and its restore unhides the comment; approval-class tools are refused on every account when no approved request exists.
 
 **Migration.** None: the store is phase 6's. **Merge approval.** Waleed's card: the phase changes who may execute destructive routes, for API and n8n callers too.
 
@@ -608,15 +623,16 @@ Keeping three endpoints protects an agent only when the endpoints are used from 
 | C3 | Is the frontend freeze over? | **Yes.** | Phase 4 |
 | C4 | Lifetimes of 5 minutes, 24 hours and 15 minutes | **Accepted.** | 6.3, 6.4 |
 
-Items raised in review round 2 that need an owner or implementation decision are in appendix A.
+Requirements from review that a phase PR must still settle are in appendix A.
 
 ## 5. Migration and approval summary
 
 | Phase | Migration | Waleed's card approval before merge |
 |---|---|---|
-| 0, 2, 3, 10 | None | No |
+| 0, 10 | None | No: phase 0 changes no behaviour and phase 10 serves static text |
+| 2, 3 | None | **Yes** (permissions/auth: new reads) |
 | 1 | None | **Yes** (outward visibility, decision C1; permissions/auth for webhook registration) |
-| 4 | **Yes**: bound resource and consent version on the two OAuth tables; scope cleanup | **Yes** (permissions/auth, migration) |
+| 4 | **Yes**: bound resource, consent version and token family on the OAuth tables; scope cleanup; the grant link on webhook subscriptions; optional endpoint-restricted API keys | **Yes** (permissions/auth, migration) |
 | 5 | Possible: caller-type column on the YouTube quota ledger or consent record | **Yes** (permissions/auth) |
 | 6 | **Yes**: `api_action_claims` and its functions | **Yes** (permissions/auth, migration) |
 | 7 | **Yes**: the agent change-log table, the automation revision and the write functions | **Yes** (migration, permissions/auth) |
@@ -631,10 +647,10 @@ The audit found these backends. Each is either placed in a phase or left out wit
 
 | Capability (audit section) | Disposition |
 |---|---|
-| Agent tool create and update (`ai_upsert_tool`), tool-to-account binding (§7) | Add to phase 7 as `upsert_agent_tool` and `set_agent_tool_accounts`, `automation:write`, preview gate. Credentials for the external system are entered by the owner in the web app, never through MCP. |
+| Agent tool create and update (`ai_upsert_tool`), tool-to-account binding (§7) | Add to phase 7 as `upsert_agent_tool` and `set_agent_tool_accounts`, `automation:write`. Gate: preview while the agent is off for every account the tool is bound to; **owner approval** when the agent is enabled for any of them, like a live rule or persona edit, because a tool changes what a running agent can do. Deleting a tool (phase 9) follows the same rule. Credentials for the external system are entered by the owner in the web app, never through MCP. |
 | Media folders: create, rename, delete (§7) | Add to phase 7 (`create_media_folder`, `rename_media_folder`) and phase 9 (`delete_media_folder`, preview). |
 | WhatsApp product, product-list, voice, forward, message flags (§6.7) | Add to phase 8 as send and inbox tools under `whatsapp:send`, each with the idempotency key. |
-| WhatsApp scheduled sends (§6.7) | Deferred. The sender is a cron worker; creating a schedule is a send that happens later with no caller present, so it needs the approval design applied to a future time. Decide after phase 8. |
+| WhatsApp scheduled sends (§6.7) | Deferred. The sender is a cron worker (`whatsapp-scheduled-sender`); creating a schedule is a send that happens later with no caller present, so it needs the approval design applied to a future time. Existing schedule writers: the web app, in the owner's own session (`src/hooks/useWhatsAppScheduledMessages.ts`, `src/features/scheduled/`). A grep of `n8n-api`, `partner-api` and `mcp` finds no machine-authenticated writer, so no API key or agent can create a scheduled send today, and this plan adds none. The phase 8 PR re-checks that before it ships. |
 | WhatsApp catalog, analytics and template-list reads (§6.7) | Add to phase 2. |
 | WhatsApp template create and delete (§6.7) | Deferred until the template suspension is lifted. |
 | WhatsApp labels, quick replies, contacts (§6.7) | Deferred: direct table writes from the web app with no shared operation yet. |
@@ -648,17 +664,14 @@ The audit found these backends. Each is either placed in a phase or left out wit
 
 ## Appendix A: open review items for phase PRs
 
-Each item came from review round 2 and could not be settled in a plan. The phase PR named must settle it.
+Each item came from review and could not be settled in a plan. It is a requirement for the phase PR named. The four items the owner decided on 2026-12-03 (endpoint-restricted keys, partner-api, the two extra routes, `hide_comment`) are applied in the phases above and are no longer listed here.
 
 | Item | Phase | Thread |
 |---|---|---|
-| **Endpoint isolation for API keys.** The endpoint binding of phase 4 covers OAuth grants. A `postora-` key is the owner's own credential and works on all three endpoints, so the split does not restrict what a key holder may call. Options: endpoint-restricted API keys (a migration and a key-management screen), or recommending OAuth for agent hosts and keeping the key unrestricted. Owner choice. | 4 | [thread](https://github.com/lolotam/POSTORA/pull/580#discussion_r4785036415) |
-| **Does mandatory owner approval extend to partner-api?** partner-api has its own machine-authenticated writers for agent configuration, handlers and auto-replies (`partner-api/v1/router.ts:138-183`). This plan gates MCP and n8n-api. An account can still have automation switched on through a partner key without an owner decision. Whether partner keys fall under the same rule is an owner choice; until then the gap is real and recorded here. | 6, 7 | [thread](https://github.com/lolotam/POSTORA/pull/580#discussion_r4785036459) |
-| **Two more existing routes on the gate.** `webhooks/:id` DELETE and `posts/reschedule` are gated in phase 9, and decision C2 names five routes. Confirm they join the same cutover for direct callers. | 9 | [thread](https://github.com/lolotam/POSTORA/pull/580#discussion_r4785036465) |
-| **`hide_comment` on the inbox endpoint.** Keep it with the stated residual risk, remove it, or move it to owner approval. | 9 | [thread](https://github.com/lolotam/POSTORA/pull/580#discussion_r4785036524) |
 | **Provenance of YouTube fields.** Verify, field by field, which `youtube-resources` and `youtube-analytics` output fields can hold text not written by the owner, and classify the tools accordingly. Also trace the writers of `platform_posts.error_message`. | 1, 5 | [thread](https://github.com/lolotam/POSTORA/pull/580#discussion_r4785036353) |
 | **Outbound webhook safety.** Verify connection-time destination checks (DNS rebinding) in `postWebhook`, beyond the per-hop validation at `_shared/webhookSecurity.ts:111-136`. | 1 | [thread](https://github.com/lolotam/POSTORA/pull/580#discussion_r4785036571) |
 | **Reconcilers.** Decide per provider whether an `indeterminate` action can be settled by a lookup, and build it where it can. | 6, 8 | [thread](https://github.com/lolotam/POSTORA/pull/580#discussion_r4785036476) |
+| **Where webhook subscriptions are stored.** Linking a subscription to its grant (phase 4 item 12) needs a place to record it. Read the subscription storage first and size the migration from it. | 4 | — |
 | **Conversation hand-back.** Approval for every hand-back to the AI may be too heavy for daily use. Confirm, or relax to the preview gate. | 7 | [thread](https://github.com/lolotam/POSTORA/pull/580#discussion_r4785036483) |
 
 ## 7. What this plan does not claim
