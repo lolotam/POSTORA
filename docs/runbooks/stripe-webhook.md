@@ -87,3 +87,14 @@ ON CONFLICT (stripe_price_id) DO NOTHING;
 4. **No coupon stacking**:
    - When the first-month offer applies, `stripe-checkout` ignores any client-sent `coupon_code`, sets `discounts: [{ coupon: "postora_pro_first_month_5" }]`, and omits `allow_promotion_codes` (Stripe Checkout rejects combining `discounts` and `allow_promotion_codes`). On the pricing UI, `CouponInput` stays hidden on Pro monthly while remaining available for Business monthly and yearly plans.
 5. **Out of scope**: Pro yearly (`price_1TMF1W07RNvknHFce9mxczSu` / `price_1TMF1b07RNvknHFckI9I49oD`, including its fallback to regular yearly price on slot-check failure) and Business plans (`price_1TMF1X07RNvknHFcCXqavjD7` / `price_1TMF1Y07RNvknHFcnV3Lan1K`) are unchanged.
+
+---
+
+# `check-subscription` Multi-Customer Resolution & Precedence (Issue #573)
+
+1. **Stored customer preference**: `check-subscription` queries `user_subscriptions` first (failing closed on DB errors). If `stripe_customer_id` is stored, it inspects that customer's subscriptions before running any email search; if an entitling subscription exists there, it returns immediately without listing customers by email.
+2. **Paginated email fallback with hard cap**: Otherwise, it paginates all Stripe customers matching the authenticated email (`has_more` + `starting_after`, capped at `200` customers and `1000` subscriptions per customer), failing closed with HTTP `500` if the cap is exceeded or pagination returns `has_more: true` with an empty page.
+3. **Deterministic subscription precedence** (`pickBestActiveSubscription`):
+   - Only entitling Stripe statuses (`active`, `trialing`, `past_due`, `unpaid`) are eligible (`canceled`, `incomplete`, `incomplete_expired`, `paused` are excluded).
+   - Rank order: (1) `active` / `trialing` over `past_due` / `unpaid`; (2) higher plan tier (`enterprise` > `business` > `pro` > `free` > unknown, resolved from Stripe price ID or `metadata.plan_slug`); (3) latest `current_period_end` (Basil `items.data[0].current_period_end` with top-level fallback); (4) `subscription.id` descending tie-breaker.
+4. **Offer eligibility consistency**: When `include_offer_eligibility: true` and no entitling subscription exists, eligibility checks the full combined customer set (stored + all email-matched customers), denying the offer if any prior subscription exists on any of them. Full email addresses and customer PII are never logged (masked via `maskEmail`).

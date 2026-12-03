@@ -33,14 +33,16 @@ export async function getCachedRemainingEarlyBirdSlots(
   return remainingSlots;
 }
 
+export interface UserSubscriptionHistoryRow {
+  stripe_customer_id: string | null;
+  stripe_subscription_id: string | null;
+}
+
 export interface UserSubscriptionHistoryClient {
   from(table: "user_subscriptions"): {
     select(columns: string): {
       eq(column: string, value: string): PromiseLike<{
-        data: Array<{
-          stripe_customer_id: string | null;
-          stripe_subscription_id: string | null;
-        }> | null;
+        data: UserSubscriptionHistoryRow[] | null;
         error: { message: string } | null;
       }>;
     };
@@ -53,28 +55,37 @@ export async function resolveFirstMonthOfferStatus(params: {
   userId: string;
   customerIds: readonly string[];
   hasUncheckedCustomerPages?: boolean;
+  prefetchedUserSubscriptions?: readonly UserSubscriptionHistoryRow[];
+  checkedCustomerIds?: readonly string[];
+  hasPriorStripeSubscription?: boolean;
   nowMs?: number;
   logStep?: (step: string, details?: unknown) => void;
 }): Promise<{ first_month_offer_eligible: boolean; promo_remaining_slots: number }> {
   try {
-    if (params.hasUncheckedCustomerPages) {
+    if (params.hasUncheckedCustomerPages || params.hasPriorStripeSubscription) {
       return { first_month_offer_eligible: false, promo_remaining_slots: 0 };
     }
 
-    const { data: dbSubs, error: dbSubsError } = await params.supabaseClient
-      .from("user_subscriptions")
-      .select("stripe_customer_id, stripe_subscription_id")
-      .eq("user_id", params.userId);
+    let rows: readonly UserSubscriptionHistoryRow[];
+    if (params.prefetchedUserSubscriptions) {
+      rows = params.prefetchedUserSubscriptions;
+    } else {
+      const { data: dbSubs, error: dbSubsError } = await params.supabaseClient
+        .from("user_subscriptions")
+        .select("stripe_customer_id, stripe_subscription_id")
+        .eq("user_id", params.userId);
 
-    if (dbSubsError) {
-      params.logStep?.("DB subscription history lookup failed, failing closed on offer", {
-        error: dbSubsError.message,
-      });
-      return { first_month_offer_eligible: false, promo_remaining_slots: 0 };
+      if (dbSubsError) {
+        params.logStep?.("DB subscription history lookup failed, failing closed on offer", {
+          error: dbSubsError.message,
+        });
+        return { first_month_offer_eligible: false, promo_remaining_slots: 0 };
+      }
+      rows = dbSubs ?? [];
     }
 
-    const rows = dbSubs ?? [];
     const hasDbStripeSubscription = rows.some((row) => Boolean(row.stripe_subscription_id));
+    const alreadyChecked = new Set(params.checkedCustomerIds ?? []);
     const mergedCustomerIds = Array.from(
       new Set([
         ...params.customerIds,
@@ -82,7 +93,7 @@ export async function resolveFirstMonthOfferStatus(params: {
           .map((row) => row.stripe_customer_id)
           .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
       ]),
-    );
+    ).filter((id) => !alreadyChecked.has(id));
 
     const eligibility = await checkFirstMonthOfferEligibility({
       stripe: params.stripe,
