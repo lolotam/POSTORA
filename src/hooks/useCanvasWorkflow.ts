@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
-import { useState, useCallback } from "react";
+import { useState, useCallback, useRef } from "react";
 import { Node, Edge } from "@xyflow/react";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
@@ -42,6 +42,13 @@ export function useCanvasWorkflow() {
   const [isLoading, setIsLoading] = useState(false);
   const [isExecuting, setIsExecuting] = useState(false);
   const [currentWorkflowId, setCurrentWorkflowId] = useState<string | null>(null);
+  // Tracks workflow switches/clears so an in-flight insert cannot rebind currentWorkflowId later.
+  const workflowEpochRef = useRef(0);
+
+  const selectWorkflowId = useCallback((id: string | null) => {
+    workflowEpochRef.current += 1;
+    setCurrentWorkflowId(id);
+  }, []);
 
   const saveWorkflow = useCallback(async (workflow: WorkflowData): Promise<string | null> => {
     if (!user) {
@@ -49,6 +56,7 @@ export function useCanvasWorkflow() {
       return null;
     }
 
+    const saveEpoch = workflowEpochRef.current;
     setIsSaving(true);
     try {
       const workflowData = {
@@ -79,7 +87,9 @@ export function useCanvasWorkflow() {
           .single();
         if (error) throw new Error(error.message);
         result = data;
-        setCurrentWorkflowId(result.id);
+        if (workflowEpochRef.current === saveEpoch) {
+          setCurrentWorkflowId(result.id);
+        }
       }
 
       toast({ title: "Workflow saved" });
@@ -100,6 +110,8 @@ export function useCanvasWorkflow() {
       return null;
     }
 
+    workflowEpochRef.current += 1;
+    const loadEpoch = workflowEpochRef.current;
     setIsLoading(true);
     try {
       const { data, error } = await supabase
@@ -110,7 +122,9 @@ export function useCanvasWorkflow() {
         .single();
 
       if (error) throw new Error(error.message);
-      setCurrentWorkflowId(data.id);
+      if (workflowEpochRef.current === loadEpoch) {
+        setCurrentWorkflowId(data.id);
+      }
       
       return {
         id: data.id,
@@ -319,6 +333,6 @@ export function useCanvasWorkflow() {
     listWorkflows,
     executeWorkflow,
     createExecution,
-    setCurrentWorkflowId,
+    setCurrentWorkflowId: selectWorkflowId,
   };
 }

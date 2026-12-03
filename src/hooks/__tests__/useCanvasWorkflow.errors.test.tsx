@@ -122,3 +122,63 @@ describe("Canvas publish submission", () => {
     expect(supabase.from).not.toHaveBeenCalledWith("platform_posts");
   });
 });
+
+describe("Canvas workflow save generation guard", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("does not rebind currentWorkflowId when a slow insert resolves after Clear/New or Load", async () => {
+    let resolveInsert!: (value: { data: { id: string }; error: null }) => void;
+    const insertSingle = vi.fn(
+      () =>
+        new Promise<{ data: { id: string }; error: null }>((resolve) => {
+          resolveInsert = resolve;
+        }),
+    );
+
+    const loadSingle = vi.fn().mockResolvedValue({
+      data: { id: "wf-loaded", name: "Loaded", nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } },
+      error: null,
+    });
+
+    (supabase.from as Mock).mockReturnValue({
+      insert: () => ({ select: () => ({ single: insertSingle }) }),
+      select: () => ({ eq: () => ({ eq: () => ({ single: loadSingle }) }) }),
+    });
+
+    const client = new QueryClient();
+    const { result } = renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+
+    // Scenario A: insert in flight, user triggers Clear/New -> setCurrentWorkflowId(null)
+    let pendingSave!: Promise<string | null>;
+    act(() => {
+      pendingSave = result.current.saveWorkflow({ name: "Draft A", nodes: [], edges: [] });
+    });
+    act(() => {
+      result.current.setCurrentWorkflowId(null);
+    });
+    await act(async () => {
+      resolveInsert({ data: { id: "wf-stale-a" }, error: null });
+      await pendingSave;
+    });
+    expect(result.current.currentWorkflowId).toBeNull();
+
+    // Scenario B: insert in flight, user loads another workflow -> currentWorkflowId stays "wf-loaded"
+    act(() => {
+      pendingSave = result.current.saveWorkflow({ name: "Draft B", nodes: [], edges: [] });
+    });
+    await act(async () => {
+      await result.current.loadWorkflow("wf-loaded");
+    });
+    expect(result.current.currentWorkflowId).toBe("wf-loaded");
+
+    await act(async () => {
+      resolveInsert({ data: { id: "wf-stale-b" }, error: null });
+      await pendingSave;
+    });
+    expect(result.current.currentWorkflowId).toBe("wf-loaded");
+  });
+});

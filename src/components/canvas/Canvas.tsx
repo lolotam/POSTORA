@@ -84,11 +84,20 @@ function CanvasInner() {
   const [showWorkflowList, setShowWorkflowList] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [baselineSnapshot, setBaselineSnapshot] = useState(EMPTY_CANVAS_SNAPSHOT);
-  const currentSnapshot = useMemo(
-    () => serializeCanvasSnapshot(nodes, edges, workflowName),
-    [nodes, edges, workflowName],
-  );
+  // Skip expensive JSON serialization during 60fps node drags.
+  const isDraggingNode = nodes.some((node) => node.dragging);
+  const lastSnapshotRef = useRef(EMPTY_CANVAS_SNAPSHOT);
+  const currentSnapshot = useMemo(() => {
+    if (isDraggingNode) {
+      return lastSnapshotRef.current;
+    }
+    return serializeCanvasSnapshot(nodes, edges, workflowName);
+  }, [isDraggingNode, nodes, edges, workflowName]);
+  useEffect(() => {
+    lastSnapshotRef.current = currentSnapshot;
+  }, [currentSnapshot]);
   const hasUnsavedChanges = currentSnapshot !== baselineSnapshot;
+  const workflowGenerationRef = useRef(0);
   const {
     guard: guardNavigation,
     pending: pendingDiscard,
@@ -140,6 +149,7 @@ function CanvasInner() {
 
   const applyWorkflowData = useCallback(
     (data: { name: string; nodes: Node[]; edges: Edge[]; viewport?: { x: number; y: number; zoom: number } }) => {
+      workflowGenerationRef.current += 1;
       setNodes(data.nodes);
       setEdges(data.edges);
       setWorkflowName(data.name);
@@ -153,6 +163,7 @@ function CanvasInner() {
 
   const commitWorkflowSave = useCallback(
     async (workflowId: string | undefined) => {
+      const saveGeneration = workflowGenerationRef.current;
       const snapshotNodes = nodes;
       const snapshotEdges = edges;
       const snapshotName = workflowName;
@@ -164,7 +175,7 @@ function CanvasInner() {
         edges: snapshotEdges,
         viewport: getViewport(),
       });
-      if (savedId !== null) {
+      if (savedId !== null && workflowGenerationRef.current === saveGeneration) {
         setBaselineSnapshot(savedSnapshot);
       }
     },
@@ -175,8 +186,9 @@ function CanvasInner() {
   useEffect(() => {
     const workflowId = searchParams.get("id");
     if (workflowId && !currentWorkflowId) {
+      const loadGen = workflowGenerationRef.current;
       loadWorkflow(workflowId).then((data) => {
-        if (data) {
+        if (data && workflowGenerationRef.current === loadGen) {
           applyWorkflowData(data);
         }
       });
@@ -331,14 +343,16 @@ function CanvasInner() {
   // Load a workflow
   const handleLoadWorkflow = useCallback(async (workflowId: string) => {
     debouncedAutoSave.cancel();
+    const loadGen = workflowGenerationRef.current;
     const data = await loadWorkflow(workflowId);
-    if (data) {
+    if (data && workflowGenerationRef.current === loadGen) {
       applyWorkflowData(data);
     }
   }, [debouncedAutoSave, loadWorkflow, applyWorkflowData]);
 
   const handleNewWorkflow = useCallback(() => {
     debouncedAutoSave.cancel();
+    workflowGenerationRef.current += 1;
     setNodes([]);
     setEdges([]);
     setCurrentWorkflowId(null);
@@ -366,11 +380,13 @@ function CanvasInner() {
 
   const handleClear = useCallback(() => {
     debouncedAutoSave.cancel();
+    workflowGenerationRef.current += 1;
     saveToHistory();
     setNodes([]);
     setEdges([]);
     setCurrentWorkflowId(null);
     setWorkflowName("Untitled Workflow");
+    setBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
     toast({ title: "Canvas cleared" });
   }, [debouncedAutoSave, setNodes, setEdges, saveToHistory, setCurrentWorkflowId, toast]);
 

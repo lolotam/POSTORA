@@ -1,9 +1,11 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Canvas } from "@/components/canvas/Canvas";
 import { ShellChromeProvider } from "@/components/layout/ShellChromeContext";
 import { useShellNavigationGuard } from "@/components/layout/shellChromeHooks";
+import * as snapshotModule from "@/lib/canvas/snapshot";
 
 const workflowMock = vi.hoisted(() => ({
   currentWorkflowId: null as string | null,
@@ -19,9 +21,37 @@ const workflowMock = vi.hoisted(() => ({
 
 vi.mock("@xyflow/react", async () => {
   const React = await import("react");
+  let dragX = 0;
   return {
     ReactFlowProvider: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
-    ReactFlow: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
+    ReactFlow: ({
+      children,
+      onNodesChange,
+    }: {
+      children?: React.ReactNode;
+      onNodesChange?: (changes: unknown[]) => void;
+    }) => (
+      <div>
+        <button
+          type="button"
+          onClick={() => {
+            dragX += 25;
+            onNodesChange?.([{ id: "n1", type: "position", position: { x: dragX, y: 10 }, dragging: true }]);
+          }}
+        >
+          Simulate Drag Frame
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            onNodesChange?.([{ id: "n1", type: "position", position: { x: dragX, y: 10 }, dragging: false }]);
+          }}
+        >
+          Simulate Drag End
+        </button>
+        {children}
+      </div>
+    ),
     MiniMap: () => null,
     Controls: () => null,
     Background: () => null,
@@ -30,8 +60,21 @@ vi.mock("@xyflow/react", async () => {
     ConnectionLineType: { SmoothStep: "smoothstep" },
     MarkerType: { ArrowClosed: "arrowclosed" },
     useNodesState: () => {
-      const [nodes, setNodes] = React.useState<unknown[]>([]);
-      return [nodes, setNodes, vi.fn()];
+      const [nodes, setNodes] = React.useState<Array<Record<string, unknown>>>([]);
+      const onNodesChange = React.useCallback((changes: Array<Record<string, unknown>>) => {
+        setNodes((prev) =>
+          prev.map((node) => {
+            const match = changes.find((change) => change.id === node.id && change.type === "position");
+            if (!match) return node;
+            return {
+              ...node,
+              position: match.position ?? node.position,
+              dragging: match.dragging,
+            };
+          }),
+        );
+      }, []);
+      return [nodes, setNodes, onNodesChange];
     },
     useEdgesState: () => {
       const [edges, setEdges] = React.useState<unknown[]>([]);
@@ -77,11 +120,24 @@ vi.mock("../DeleteNodeDialog", () => ({
 }));
 vi.mock("../KeyboardShortcutsDialog", () => ({ KeyboardShortcutsDialog: () => null }));
 vi.mock("../WorkflowListDrawer", () => ({
-  WorkflowListDrawer: ({ open, onLoad }: { open: boolean; onLoad: (workflowId: string) => void }) =>
+  WorkflowListDrawer: ({
+    open,
+    onLoad,
+    onNew,
+  }: {
+    open: boolean;
+    onLoad: (workflowId: string) => void;
+    onNew: () => void;
+  }) =>
     open ? (
-      <button type="button" onClick={() => onLoad("wf-1")}>
-        Load Sample Workflow
-      </button>
+      <div>
+        <button type="button" onClick={() => onLoad("wf-1")}>
+          Load Sample Workflow
+        </button>
+        <button type="button" onClick={onNew}>
+          New Workflow
+        </button>
+      </div>
     ) : null,
 }));
 
@@ -278,5 +334,71 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
       vi.advanceTimersByTime(10000);
     });
     expect(workflowMock.saveWorkflow).not.toHaveBeenCalled();
+  });
+
+  it("ignores stale baseline updates when an in-flight save resolves after New Workflow", async () => {
+    let resolveSave!: (id: string | null) => void;
+    workflowMock.saveWorkflow.mockImplementation(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+    renameWorkflow("Sample Edited");
+    expect(screen.getByText("Unsaved")).toBeInTheDocument();
+
+    // Start saving while edited
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    // Switch to a fresh empty workflow before the save resolves
+    fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
+    fireEvent.click(screen.getByRole("button", { name: "New Workflow" }));
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+
+    // Stale save resolves: must NOT overwrite the new empty baseline with the old edited graph
+    await act(async () => {
+      resolveSave("wf-1");
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+  });
+
+  it("resets the baseline on Clear canvas so it shows Saved and navigates without prompting", async () => {
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+    renameWorkflow("Sample Edited");
+    expect(screen.getByText("Unsaved")).toBeInTheDocument();
+
+    const moreTrigger = document.querySelector('button[aria-haspopup="menu"]');
+    expect(moreTrigger).not.toBeNull();
+    await userEvent.click(moreTrigger as HTMLElement);
+    await userEvent.click(await screen.findByRole("menuitem", { name: /clear canvas/i }));
+
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Home" }));
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+    expect(await screen.findByText("Dashboard destination")).toBeInTheDocument();
+  });
+
+  it("skips JSON snapshot serialization while dragging a node and updates dirty state on drag end", async () => {
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+
+    const snapshotSpy = vi.spyOn(snapshotModule, "serializeCanvasSnapshot");
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Drag Frame" }));
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Drag Frame" }));
+    expect(snapshotSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Drag End" }));
+    expect(snapshotSpy).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Unsaved")).toBeInTheDocument();
+    snapshotSpy.mockRestore();
   });
 });
