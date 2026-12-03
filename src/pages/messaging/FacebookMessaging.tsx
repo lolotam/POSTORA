@@ -28,7 +28,7 @@ export default function FacebookMessaging() {
             </div>
 
             <Button asChild variant="outline" size="sm" className="gap-2 border-border hover:bg-muted">
-              <Link to="/automation/agents?platform=facebook&surface=dms">
+              <Link to="/platforms/facebook/agent?surface=dms">
                 <Sparkles className="w-4 h-4 text-foreground" />
                 <span>{t("facebook.aiSettings", "AI & Automation Settings")}</span>
                 <ArrowRight className="w-4 h-4" />

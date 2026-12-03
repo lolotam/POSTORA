@@ -28,7 +28,7 @@ export default function InstagramMessaging() {
             </div>
 
             <Button asChild variant="outline" size="sm" className="gap-2 border-rose-500/30 hover:bg-rose-500/10">
-              <Link to="/automation/agents?platform=instagram&surface=dms">
+              <Link to="/platforms/instagram/agent?surface=dms">
                 <Sparkles className="w-4 h-4 text-rose-400" />
                 <span>{t("instagram.aiSettings", "AI & Automation Settings")}</span>
                 <ArrowRight className="w-4 h-4" />

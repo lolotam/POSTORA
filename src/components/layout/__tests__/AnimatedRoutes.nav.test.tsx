@@ -103,10 +103,22 @@ vi.mock("@/pages/SmartScheduling", () => ({ default: () => <div data-testid="pag
 vi.mock("@/pages/MediaLibrary", () => ({ default: () => <div data-testid="page-media">Media page</div> }));
 vi.mock("@/pages/Templates", () => ({ default: () => <div data-testid="page-templates">Templates page</div> }));
 vi.mock("@/pages/CanvasPage", () => ({ default: () => <div data-testid="page-canvas">Canvas page</div> }));
-vi.mock("@/pages/comments/CommentManagerPage", () => ({ default: () => <div data-testid="page-comments">Comments page</div> }));
+vi.mock("@/pages/comments/CommentManagerPage", () => ({
+  default: ({ lockedPlatform }: { lockedPlatform?: string }) => (
+    <div data-testid="page-comments" data-locked-platform={lockedPlatform ?? ""}>
+      Comments page
+    </div>
+  ),
+}));
 vi.mock("@/pages/HumanAgentMode", () => ({ default: () => <div data-testid="page-human-agent">HumanAgent page</div> }));
 vi.mock("@/pages/automation/AudiencePage", () => ({ default: () => <div data-testid="page-audience">Audience page</div> }));
-vi.mock("@/pages/automation/UnifiedAgentSetupPage", () => ({ default: () => <div data-testid="page-agents">UnifiedAgentSetup page</div> }));
+vi.mock("@/pages/automation/UnifiedAgentSetupPage", () => ({
+  default: ({ lockedPlatform }: { lockedPlatform?: string }) => (
+    <div data-testid="page-agents" data-locked-platform={lockedPlatform ?? ""}>
+      UnifiedAgentSetup page
+    </div>
+  ),
+}));
 vi.mock("@/pages/automation/CommentWorkflowPage", () => ({ default: () => <div data-testid="page-comment-workflow">CommentWorkflow page</div> }));
 vi.mock("@/pages/automation/AutomationHub", () => ({ default: () => <div data-testid="page-automation-hub">AutomationHub page</div> }));
 vi.mock("@/pages/Analytics", () => ({ default: () => <div data-testid="page-analytics">Analytics page</div> }));
@@ -118,7 +130,13 @@ vi.mock("@/pages/analytics/YouTubeAnalytics", () => ({ default: () => <div data-
 vi.mock("@/pages/AdManager", () => ({ default: () => <div data-testid="page-ad-manager">AdManager page</div> }));
 vi.mock("@/pages/AdAnalytics", () => ({ default: () => <div data-testid="page-ad-analytics">AdAnalytics page</div> }));
 vi.mock("@/pages/LeadsCRM", () => ({ default: () => <div data-testid="page-leads-crm">LeadsCRM page</div> }));
-vi.mock("@/pages/messaging/ThreadsMentions", () => ({ default: () => <div data-testid="page-threads-mentions">ThreadsMentions page</div> }));
+vi.mock("@/pages/messaging/ThreadsMentions", () => ({
+  default: ({ lockedPlatform }: { lockedPlatform?: string }) => (
+    <div data-testid="page-threads-mentions" data-locked-platform={lockedPlatform ?? ""}>
+      ThreadsMentions page
+    </div>
+  ),
+}));
 vi.mock("@/pages/messaging/FacebookMessaging", () => ({ default: () => <div data-testid="page-fb-messaging">FacebookMessaging page</div> }));
 vi.mock("@/pages/messaging/InstagramMessaging", () => ({ default: () => <div data-testid="page-ig-messaging">InstagramMessaging page</div> }));
 vi.mock("@/pages/youtube/YouTubeManagementPage", () => ({ default: () => <div data-testid="page-youtube-channel">YouTubeManagement page</div> }));
@@ -245,32 +263,40 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     { url: "/templates", testId: "page-templates", workspace: "All", entry: "/templates" },
     { url: "/canvas", testId: "page-canvas", workspace: "All", entry: "/canvas" },
     { url: "/messaging", testId: "page-messaging", text: "WhatsAppInboxScreen", workspace: "All", entry: "/messaging" },
-    { url: "/messaging/facebook", testId: "page-fb-messaging", workspace: "All", entry: "/messaging" },
-    { url: "/messaging/instagram", testId: "page-ig-messaging", workspace: "All", entry: "/messaging" },
-    { url: "/comments", testId: "page-comments", workspace: "All", entry: "/comments" },
+    { url: "/messaging/facebook", testId: "page-fb-messaging", workspace: "Facebook", entry: "/messaging/facebook" },
+    { url: "/messaging/instagram", testId: "page-ig-messaging", workspace: "Instagram", entry: "/messaging/instagram" },
+    { url: "/comments", testId: "page-comments", lockedPlatform: "", workspace: "All", entry: "/comments" },
     { url: "/human-agent", testId: "page-human-agent", workspace: "All", entry: "/human-agent" },
     { url: "/automation/audience", testId: "page-audience", workspace: "All", entry: "/automation/audience" },
-    { url: "/automation/agents?platform=facebook", testId: "page-agents", workspace: "All", entry: "/automation/agents?platform=facebook" },
+    { url: "/automation/agents?platform=facebook", testId: "page-agents", lockedPlatform: "", workspace: "All", entry: "/automation/agents?platform=facebook" },
     { url: "/automation/comment-workflow", testId: "page-comment-workflow", workspace: "All", entry: "/automation/comment-workflow" },
     { url: "/analytics", testId: "page-analytics", workspace: "All", entry: "/analytics" },
     { url: "/platforms/facebook", testId: "page-platform-overview", workspace: "Facebook", entry: "/platforms/facebook" },
+    { url: "/platforms/facebook/comments", testId: "page-comments", lockedPlatform: "facebook", workspace: "Facebook", entry: "/platforms/facebook/comments" },
+    { url: "/platforms/facebook/agent", testId: "page-agents", lockedPlatform: "facebook", workspace: "Facebook", entry: "/platforms/facebook/agent" },
     { url: "/analytics/facebook", testId: "page-fb-analytics", workspace: "Facebook", entry: "/analytics/facebook" },
     { url: "/ad-manager", testId: "page-ad-manager", workspace: "Facebook", entry: "/ad-manager" },
     { url: "/ad-analytics", testId: "page-ad-analytics", workspace: "Facebook", entry: "/ad-analytics" },
     { url: "/leads-crm", testId: "page-leads-crm", workspace: "Facebook", entry: "/leads-crm" },
     { url: "/platforms/instagram", testId: "page-platform-overview", workspace: "Instagram", entry: "/platforms/instagram" },
+    { url: "/platforms/instagram/comments", testId: "page-comments", lockedPlatform: "instagram", workspace: "Instagram", entry: "/platforms/instagram/comments" },
+    { url: "/platforms/instagram/agent", testId: "page-agents", lockedPlatform: "instagram", workspace: "Instagram", entry: "/platforms/instagram/agent" },
     { url: "/analytics/instagram", testId: "page-ig-analytics", workspace: "Instagram", entry: "/analytics/instagram" },
     { url: "/analytics/instagram/performance", testId: "page-ig-analytics", workspace: "Instagram", entry: "/analytics/instagram" },
     { url: "/platforms/threads", testId: "page-platform-overview", workspace: "Threads", entry: "/platforms/threads" },
-    { url: "/messaging/thread", testId: "page-threads-mentions", workspace: "Threads", entry: "/messaging/thread" },
+    { url: "/messaging/thread", testId: "page-threads-mentions", lockedPlatform: "threads", workspace: "Threads", entry: "/messaging/thread" },
+    { url: "/platforms/threads/agent", testId: "page-agents", lockedPlatform: "threads", workspace: "Threads", entry: "/platforms/threads/agent" },
     { url: "/analytics/threads", testId: "page-threads-analytics", workspace: "Threads", entry: "/analytics/threads" },
     { url: "/platforms/tiktok", testId: "page-platform-overview", workspace: "TikTok", entry: "/platforms/tiktok" },
     { url: "/analytics/tiktok", testId: "page-tiktok-analytics", workspace: "TikTok", entry: "/analytics/tiktok" },
     { url: "/platforms/youtube", testId: "page-platform-overview", workspace: "YouTube", entry: "/platforms/youtube" },
     { url: "/youtube", testId: "page-youtube-channel", workspace: "YouTube", entry: "/youtube" },
+    { url: "/platforms/youtube/comments", testId: "page-comments", lockedPlatform: "youtube", workspace: "YouTube", entry: "/platforms/youtube/comments" },
+    { url: "/platforms/youtube/agent", testId: "page-agents", lockedPlatform: "youtube", workspace: "YouTube", entry: "/platforms/youtube/agent" },
     { url: "/analytics/youtube", testId: "page-youtube-analytics", workspace: "YouTube", entry: "/analytics/youtube" },
     { url: "/youtube/benchmark", testId: "page-youtube-benchmark", workspace: "YouTube", entry: "/youtube/benchmark" },
     { url: "/platforms/whatsapp", testId: "page-platform-overview", workspace: "WhatsApp", entry: "/platforms/whatsapp" },
+    { url: "/platforms/whatsapp/agent", testId: "page-agents", lockedPlatform: "whatsapp", workspace: "WhatsApp", entry: "/platforms/whatsapp/agent" },
     { url: "/whatsapp-shop", testId: "page-whatsapp-shop", workspace: "WhatsApp", entry: "/whatsapp-shop" },
     { url: "/messaging/whatsapp", text: "WhatsApp Command Center", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
     { url: "/messaging/whatsapp/conversations", testId: "page-wa-conversations", workspace: "WhatsApp", entry: "/messaging/whatsapp" },
@@ -298,12 +324,16 @@ describe("AnimatedRoutes + single layout shell navigation", () => {
     { url: "/whats-new/post-1", testId: "page-blog-detail", workspace: "Setup", entry: "/whats-new" },
     { url: "/api-keys", testId: "page-api-keys", workspace: "Setup", entry: "/api-keys" },
     { url: "/upload-limits", testId: "page-upload-limits", workspace: "Setup", entry: "/upload-limits" },
-  ])("marks $workspace › $entry as current on $url", async ({ url, testId, text, workspace, entry }) => {
+  ])("marks $workspace › $entry as current on $url", async ({ url, testId, text, lockedPlatform, workspace, entry }) => {
     renderAt(url);
     if (text) {
       expect(await screen.findByText(text)).toBeInTheDocument();
     } else {
-      expect(await screen.findByTestId(testId)).toBeInTheDocument();
+      const pageEl = await screen.findByTestId(testId);
+      expect(pageEl).toBeInTheDocument();
+      if (lockedPlatform !== undefined) {
+        expect(pageEl).toHaveAttribute("data-locked-platform", lockedPlatform);
+      }
     }
     expectCurrentShellState(workspace, entry);
   });

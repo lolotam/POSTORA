@@ -248,4 +248,55 @@ describe("UnifiedAgentSetupPage unsaved guard", () => {
       expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
     },
   );
+
+  it("enforces the discard-changes guard on a locked platform route", async () => {
+    function LockedShellNavProbe() {
+      const navigate = useNavigate();
+      const { interceptNavigation } = useShellNavigationGuard();
+      const jumpTo = (dest: string) => {
+        if (!interceptNavigation(() => navigate(dest), dest)) {
+          navigate(dest);
+        }
+      };
+      return (
+        <div>
+          <button type="button" onClick={() => jumpTo("/platforms/instagram/agent?tab=knowledge")}>
+            Same locked editor jump
+          </button>
+          <button type="button" onClick={() => jumpTo("/platforms/instagram/comments")}>
+            Leave locked agent
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={["/platforms/instagram/agent"]}>
+        <ShellChromeProvider>
+          <LockedShellNavProbe />
+          <UnifiedAgentSetupPage lockedPlatform="instagram" />
+          <SearchProbe />
+        </ShellChromeProvider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: /make dirty/i }));
+
+    // Same-editor tab jump preserves dirty state without prompting
+    fireEvent.click(screen.getByRole("button", { name: "Same locked editor jump" }));
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+
+    // Toggling surface on the locked route prompts
+    fireEvent.click(screen.getByRole("button", { name: /comments/i }));
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+
+    // Leaving the locked route via shell navigation prompts
+    fireEvent.click(screen.getByRole("button", { name: "Leave locked agent" }));
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+  });
 });

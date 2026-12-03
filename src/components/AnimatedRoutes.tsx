@@ -264,6 +264,14 @@ export function AnimatedRoutes() {
           <Route path="/analytics/tiktok" element={<AnimatedPage><TikTokAnalytics /></AnimatedPage>} />
           <Route path="/analytics/youtube" element={<AnimatedPage><YouTubeAnalytics /></AnimatedPage>} />
           <Route path="/platforms/other" element={<AnimatedPage><OtherChannels /></AnimatedPage>} />
+          <Route path="/platforms/facebook/comments" element={<AnimatedPage><CommentManagerPage key="facebook" lockedPlatform="facebook" /></AnimatedPage>} />
+          <Route path="/platforms/facebook/agent" element={<AnimatedPage><UnifiedAgentSetupPage key="facebook" lockedPlatform="facebook" /></AnimatedPage>} />
+          <Route path="/platforms/instagram/comments" element={<AnimatedPage><CommentManagerPage key="instagram" lockedPlatform="instagram" /></AnimatedPage>} />
+          <Route path="/platforms/instagram/agent" element={<AnimatedPage><UnifiedAgentSetupPage key="instagram" lockedPlatform="instagram" /></AnimatedPage>} />
+          <Route path="/platforms/threads/agent" element={<AnimatedPage><UnifiedAgentSetupPage key="threads" lockedPlatform="threads" /></AnimatedPage>} />
+          <Route path="/platforms/youtube/comments" element={<AnimatedPage><CommentManagerPage key="youtube" lockedPlatform="youtube" /></AnimatedPage>} />
+          <Route path="/platforms/youtube/agent" element={<AnimatedPage><UnifiedAgentSetupPage key="youtube" lockedPlatform="youtube" /></AnimatedPage>} />
+          <Route path="/platforms/whatsapp/agent" element={<AnimatedPage><UnifiedAgentSetupPage key="whatsapp" lockedPlatform="whatsapp" /></AnimatedPage>} />
           <Route path="/platforms/:platform" element={<AnimatedPage><PlatformOverviewPage /></AnimatedPage>} />
           <Route path="/messaging" element={<AnimatedPage><UnifiedInboxesPage /></AnimatedPage>} />
           <Route path="/inbox" element={<Navigate to="/messaging" replace />} />
@@ -296,7 +304,7 @@ export function AnimatedRoutes() {
             <Route path="setup" element={<AnimatedPage><WhatsAppSetup /></AnimatedPage>} />
             <Route path="docs" element={<AnimatedPage><WhatsAppDocs /></AnimatedPage>} />
           </Route>
-          <Route path="/messaging/thread" element={<AnimatedPage><ThreadsMentions /></AnimatedPage>} />
+          <Route path="/messaging/thread" element={<AnimatedPage><ThreadsMentions lockedPlatform="threads" /></AnimatedPage>} />
           <Route path="/messaging/threads" element={<Navigate to="/messaging/thread" replace />} />
           <Route path="/comments" element={<AnimatedPage><CommentManagerPage /></AnimatedPage>} />
           <Route path="/youtube" element={<AnimatedPage><YouTubeManagementPage /></AnimatedPage>} />

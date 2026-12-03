@@ -24,8 +24,9 @@ const flags = vi.hoisted(() => ({
   msgThreads: true,
   youtubeComments: true,
 }));
+const flagLoadState = vi.hoisted(() => ({ isLoading: false }));
 vi.mock("@/hooks/useFeatureFlags", () => ({
-  useFeatureFlags: () => ({ flags, isLoading: false }),
+  useFeatureFlags: () => ({ flags, isLoading: flagLoadState.isLoading }),
 }));
 
 vi.mock("@/hooks/useSocialAccounts", () => ({
@@ -79,5 +80,60 @@ describe("UnifiedAgentSetupPage tab from the URL", () => {
   it("falls back to settings for an unknown tab", () => {
     renderAt("?platform=youtube&tab=nope");
     expect(managerProps).toHaveBeenLastCalledWith(expect.objectContaining({ activeTab: "settings" }));
+  });
+});
+
+describe("UnifiedAgentSetupPage with lockedPlatform", () => {
+  it.each([
+    { platform: "facebook" as const, flag: "msgFacebook" as const },
+    { platform: "instagram" as const, flag: "msgInstagram" as const },
+    { platform: "whatsapp" as const, flag: "msgWhatsapp" as const },
+    { platform: "threads" as const, flag: "msgThreads" as const },
+    { platform: "youtube" as const, flag: "youtubeComments" as const },
+  ])("hides the platform switcher and locks $platform even when ?platform= differs", ({ platform, flag }) => {
+    managerProps.mockClear();
+    const otherPlatform = platform === "whatsapp" ? "facebook" : "whatsapp";
+    const { unmount } = render(
+      <MemoryRouter initialEntries={[`/platforms/${platform}/agent?platform=${otherPlatform}`]}>
+        <Routes>
+          <Route path={`/platforms/${platform}/agent`} element={<UnifiedAgentSetupPage lockedPlatform={platform} />} />
+          <Route path="/dashboard" element={<span data-testid="dashboard" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(screen.queryByRole("tablist", { name: /social channels/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+    expect(managerProps).toHaveBeenLastCalledWith(expect.objectContaining({ platform }));
+    unmount();
+
+    // Flag off redirects to /dashboard rather than showing another platform
+    flags[flag] = false;
+    render(
+      <MemoryRouter initialEntries={[`/platforms/${platform}/agent`]}>
+        <Routes>
+          <Route path={`/platforms/${platform}/agent`} element={<UnifiedAgentSetupPage lockedPlatform={platform} />} />
+          <Route path="/dashboard" element={<span data-testid="dashboard" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("dashboard")).toBeInTheDocument();
+    flags[flag] = true;
+  });
+
+  it("waits while flags are loading before mounting AiAgentManager on a locked route", () => {
+    managerProps.mockClear();
+    flagLoadState.isLoading = true;
+    render(
+      <MemoryRouter initialEntries={["/platforms/instagram/agent"]}>
+        <Routes>
+          <Route path="/platforms/instagram/agent" element={<UnifiedAgentSetupPage lockedPlatform="instagram" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    expect(managerProps).not.toHaveBeenCalled();
+    flagLoadState.isLoading = false;
   });
 });

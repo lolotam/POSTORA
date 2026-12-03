@@ -271,8 +271,6 @@ describe("the platform-first navigation tree", () => {
       "/platforms/:platform",
       "/inbox",
       "/inboxes",
-      "/messaging/facebook",
-      "/messaging/instagram",
       "/messaging/threads",
       "/messaging/comments",
       "/automation",
@@ -383,7 +381,16 @@ describe("visibleNav and route resolution", () => {
     { flag: "leadsCrm", path: "/leads-crm" },
     { flag: "whatsappShop", path: "/whatsapp-shop" },
     { flag: "msgWhatsapp", path: "/messaging/whatsapp" },
+    { flag: "msgWhatsapp", path: "/platforms/whatsapp/agent" },
+    { flag: "msgFacebook", path: "/messaging/facebook" },
+    { flag: "msgFacebook", path: "/platforms/facebook/agent" },
+    { flag: "msgInstagram", path: "/messaging/instagram" },
+    { flag: "msgInstagram", path: "/platforms/instagram/agent" },
     { flag: "msgThreads", path: "/messaging/thread" },
+    { flag: "msgThreads", path: "/platforms/threads/agent" },
+    { flag: "commentManager", path: "/platforms/facebook/comments" },
+    { flag: "commentManager", path: "/platforms/instagram/comments" },
+    { flag: "youtubeComments", path: "/platforms/youtube/agent" },
   ])("shows $path only when $flag is on", ({ flag, path }) => {
     const offFlags: FeatureFlags = { ...DEFAULT_FLAGS, [flag]: false };
     const onFlags: FeatureFlags = { ...DEFAULT_FLAGS, [flag]: true };
@@ -392,12 +399,77 @@ describe("visibleNav and route resolution", () => {
     expect(pathsOf(visibleNav(navTree, onFlags, nonAdmin))).toContain(path);
   });
 
+  it("shows YouTube Comments only when both commentManager and youtubeComments are on", () => {
+    expect(
+      pathsOf(visibleNav(navTree, { ...DEFAULT_FLAGS, commentManager: true, youtubeComments: false }, nonAdmin)),
+    ).not.toContain("/platforms/youtube/comments");
+    expect(
+      pathsOf(visibleNav(navTree, { ...DEFAULT_FLAGS, commentManager: false, youtubeComments: true }, nonAdmin)),
+    ).not.toContain("/platforms/youtube/comments");
+    expect(
+      pathsOf(visibleNav(navTree, { ...DEFAULT_FLAGS, commentManager: true, youtubeComments: true }, nonAdmin)),
+    ).toContain("/platforms/youtube/comments");
+  });
+
+  it("gives each supported platform workspace its engagement entries while keeping TikTok to Overview and Insights", () => {
+    const fullVisible = visibleNav(navTree, allFlagsEnabled(), nonAdmin);
+
+    expect(pathsOf([workspace(fullVisible, "facebook")])).toEqual([
+      "/platforms/facebook",
+      "/messaging/facebook",
+      "/platforms/facebook/comments",
+      "/platforms/facebook/agent",
+      "/analytics/facebook",
+      "/ad-manager",
+      "/ad-analytics",
+      "/leads-crm",
+    ]);
+    expect(pathsOf([workspace(fullVisible, "instagram")])).toEqual([
+      "/platforms/instagram",
+      "/messaging/instagram",
+      "/platforms/instagram/comments",
+      "/platforms/instagram/agent",
+      "/analytics/instagram",
+    ]);
+    expect(pathsOf([workspace(fullVisible, "threads")])).toEqual([
+      "/platforms/threads",
+      "/messaging/thread",
+      "/platforms/threads/agent",
+      "/analytics/threads",
+    ]);
+    expect(pathsOf([workspace(fullVisible, "tiktok")])).toEqual([
+      "/platforms/tiktok",
+      "/analytics/tiktok",
+    ]);
+    expect(pathsOf([workspace(fullVisible, "youtube")])).toEqual([
+      "/platforms/youtube",
+      "/youtube",
+      "/platforms/youtube/comments",
+      "/platforms/youtube/agent",
+      "/analytics/youtube",
+      "/youtube/benchmark",
+    ]);
+    expect(pathsOf([workspace(fullVisible, "whatsapp")])).toEqual([
+      "/platforms/whatsapp",
+      "/messaging/whatsapp",
+      "/platforms/whatsapp/agent",
+      "/whatsapp-shop",
+    ]);
+
+    // Shared Workspace overview pages stay in All
+    const allPaths = pathsOf([workspace(fullVisible, "all")]);
+    expect(allPaths).toContain("/messaging");
+    expect(allPaths).toContain("/comments");
+    expect(allPaths).toContain("/automation/agents?platform=facebook");
+  });
+
   it("keeps VISIBILITY_FLAG_KEYS dark for admins when the effective flag is off", () => {
     const effectiveAdminFlags: FeatureFlags = {
       ...allFlagsEnabled(),
       commentWorkflow: false,
       analyticsYoutube: false,
       youtubeBenchmark: false,
+      youtubeComments: false,
     };
 
     const visiblePaths = pathsOf(visibleNav(navTree, effectiveAdminFlags, admin));
@@ -405,6 +477,8 @@ describe("visibleNav and route resolution", () => {
     expect(visiblePaths).not.toContain("/automation/comment-workflow");
     expect(visiblePaths).not.toContain("/analytics/youtube");
     expect(visiblePaths).not.toContain("/youtube/benchmark");
+    expect(visiblePaths).not.toContain("/platforms/youtube/comments");
+    expect(visiblePaths).not.toContain("/platforms/youtube/agent");
   });
 
   it("keeps AI Credits for non-admins and Settings for both in Setup", () => {
@@ -459,12 +533,44 @@ describe("visibleNav and route resolution", () => {
       activeEntryPath: "/settings",
     });
     expect(resolveActiveNav("/messaging/facebook", "", fullVisible)).toEqual({
-      workspaceId: "all",
-      activeEntryPath: "/messaging",
+      workspaceId: "facebook",
+      activeEntryPath: "/messaging/facebook",
     });
     expect(resolveActiveNav("/messaging/instagram", "", fullVisible)).toEqual({
-      workspaceId: "all",
-      activeEntryPath: "/messaging",
+      workspaceId: "instagram",
+      activeEntryPath: "/messaging/instagram",
+    });
+    expect(resolveActiveNav("/platforms/facebook/comments", "", fullVisible)).toEqual({
+      workspaceId: "facebook",
+      activeEntryPath: "/platforms/facebook/comments",
+    });
+    expect(resolveActiveNav("/platforms/facebook/agent", "?tab=knowledge", fullVisible)).toEqual({
+      workspaceId: "facebook",
+      activeEntryPath: "/platforms/facebook/agent",
+    });
+    expect(resolveActiveNav("/platforms/instagram/comments", "", fullVisible)).toEqual({
+      workspaceId: "instagram",
+      activeEntryPath: "/platforms/instagram/comments",
+    });
+    expect(resolveActiveNav("/platforms/instagram/agent", "", fullVisible)).toEqual({
+      workspaceId: "instagram",
+      activeEntryPath: "/platforms/instagram/agent",
+    });
+    expect(resolveActiveNav("/platforms/threads/agent", "", fullVisible)).toEqual({
+      workspaceId: "threads",
+      activeEntryPath: "/platforms/threads/agent",
+    });
+    expect(resolveActiveNav("/platforms/youtube/comments", "", fullVisible)).toEqual({
+      workspaceId: "youtube",
+      activeEntryPath: "/platforms/youtube/comments",
+    });
+    expect(resolveActiveNav("/platforms/youtube/agent", "", fullVisible)).toEqual({
+      workspaceId: "youtube",
+      activeEntryPath: "/platforms/youtube/agent",
+    });
+    expect(resolveActiveNav("/platforms/whatsapp/agent", "", fullVisible)).toEqual({
+      workspaceId: "whatsapp",
+      activeEntryPath: "/platforms/whatsapp/agent",
     });
     expect(activePlatformOverviewWorkspaceId("/Platforms/TikTok/")).toBe("tiktok");
 

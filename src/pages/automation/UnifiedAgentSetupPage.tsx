@@ -57,15 +57,35 @@ const PLATFORM_FLAG: Record<AiAgentPlatform, keyof ReturnType<typeof useFeatureF
 /** Platforms with public comments but no private messages at all. */
 const COMMENTS_ONLY_PLATFORMS: ReadonlySet<AiAgentPlatform> = new Set(["youtube"]);
 
+function getAgentPlatformLabel(
+  platform: AiAgentPlatform,
+  t: (key: string, fallback: string) => string,
+): string {
+  switch (platform) {
+    case "whatsapp":
+      return t("platform.whatsapp", "WhatsApp");
+    case "facebook":
+      return t("platform.facebook", "Facebook");
+    case "instagram":
+      return t("platform.instagram", "Instagram");
+    case "threads":
+      return t("platform.threads", "Threads");
+    case "youtube":
+      return t("platform.youtube", "YouTube");
+  }
+}
+
 /**
  * Computes the resolved editor instance key from query params so both rendering
  * and the shell navigation guard agree on whether a navigation preserves the current editor.
  */
-function resolveAgentEditorState(params: URLSearchParams) {
+function resolveAgentEditorState(params: URLSearchParams, lockedPlatform?: AiAgentPlatform) {
   const platformParam = params.get("platform") as AiAgentPlatform;
-  const platform: AiAgentPlatform = PLATFORMS.some((p) => p.id === platformParam)
-    ? platformParam
-    : "whatsapp";
+  const platform: AiAgentPlatform = lockedPlatform
+    ? lockedPlatform
+    : PLATFORMS.some((p) => p.id === platformParam)
+      ? platformParam
+      : "whatsapp";
   const selectedPlatformMeta = PLATFORMS.find((p) => p.id === platform) || PLATFORMS[0];
   const commentsOnly = COMMENTS_ONLY_PLATFORMS.has(platform);
   const surfaceState = commentsOnly
@@ -83,7 +103,11 @@ function resolveAgentEditorState(params: URLSearchParams) {
   };
 }
 
-export default function UnifiedAgentSetupPage() {
+export interface UnifiedAgentSetupPageProps {
+  lockedPlatform?: AiAgentPlatform;
+}
+
+export default function UnifiedAgentSetupPage({ lockedPlatform }: UnifiedAgentSetupPageProps = {}) {
   const { t } = useTranslation("automation");
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -100,7 +124,7 @@ export default function UnifiedAgentSetupPage() {
     commentsActive,
     surface: effectiveSurface,
     editorKey,
-  } = resolveAgentEditorState(searchParams);
+  } = resolveAgentEditorState(searchParams, lockedPlatform);
 
   const handleShellNavigationGuard = useCallback(
     (proceed: () => void, destination?: string) => {
@@ -110,20 +134,35 @@ export default function UnifiedAgentSetupPage() {
         const currentPath = location.pathname.replace(/\/+$/, "").toLowerCase();
         // Only same-route navigation preserves the mounted editor; legacy aliases mount a
         // redirect component and unmount local state, so they must always go through the guard.
-        if (destPath === currentPath && resolveAgentEditorState(parsed.searchParams).editorKey === editorKey) {
+        if (
+          destPath === currentPath &&
+          resolveAgentEditorState(parsed.searchParams, lockedPlatform).editorKey === editorKey
+        ) {
           return false;
         }
       }
       guard(proceed);
       return true;
     },
-    [location.pathname, editorKey, guard],
+    [location.pathname, editorKey, guard, lockedPlatform],
   );
   useRegisterShellNavigationGuard(agentDirty, handleShellNavigationGuard);
+
+  if (lockedPlatform && flagsLoading) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-6">
+        <p role="status" className="text-sm text-muted-foreground">
+          {t("common:loading", "Loading...")}
+        </p>
+      </div>
+    );
+  }
 
   if (!flagsLoading && !flags[PLATFORM_FLAG[platform]]) {
     return <Navigate to="/dashboard" replace />;
   }
+
+  const platformLabel = getAgentPlatformLabel(selectedPlatformMeta.id, t);
 
   const dmsSurfaceLabel = selectedPlatformMeta.dmsLabel === "Mentions"
     ? t("agent.surface.mentions", "Mentions")
@@ -150,6 +189,7 @@ export default function UnifiedAgentSetupPage() {
   const activeTab: AiAgentTab = AI_AGENT_TABS.includes(tabParam) ? tabParam : "settings";
 
   const handlePlatformChange = (nextPlatform: AiAgentPlatform) => {
+    if (lockedPlatform) return;
     // Clicking the already-active platform changes nothing, so it must not reach the
     // guard. The dialog would open, and discarding it would clear agentDirty here while
     // the child -- whose `key` did not change, so it never remounted -- keeps both its
@@ -223,91 +263,101 @@ export default function UnifiedAgentSetupPage() {
   return (
     <>
       <div className="w-full space-y-6 pb-12">
-        {/* Animated Gliding Title & 3D Social Media Channels */}
-        <Reveal>
-          <div className="flex flex-col items-center justify-center space-y-4 pt-1 pb-2">
-            {/* Animated Title Track moving across the width of the social media section */}
-            <div className="w-full max-w-3xl mx-auto overflow-hidden relative py-3 select-none">
-              <motion.div
-                className="flex items-center justify-center whitespace-nowrap"
-                initial={{ x: "-15%" }}
-                animate={{ x: ["-15%", "15%", "-15%"] }}
-                transition={{
-                  duration: 6,
-                  repeat: Infinity,
-                  ease: "easeInOut",
-                }}
-              >
-                <h1 className="text-xl sm:text-3xl md:text-4xl lg:text-5xl font-black uppercase tracking-[0.18em] sm:tracking-[0.25em] md:tracking-[0.3em] drop-shadow-sm text-center text-foreground">
-                  {t("header.agentSetup", "Agent Setup Portal")}
+        {lockedPlatform ? (
+          <Reveal>
+            <div className="flex items-center gap-3 pt-1">
+              <div className="h-12 w-12 rounded-xl border border-border bg-card flex items-center justify-center shrink-0">
+                <PlatformIcon platform={lockedPlatform} size="lg" />
+              </div>
+              <div>
+                <h1 className="text-2xl md:text-3xl font-bold tracking-tight text-foreground">
+                  {t("agent.platformTitle", "{{platform}} AI Agent", { platform: platformLabel })}
                 </h1>
-              </motion.div>
+                <p className="text-sm text-muted-foreground mt-0.5">
+                  {t("header.agentSetup", "Agent Setup Portal")}
+                </p>
+              </div>
             </div>
+          </Reveal>
+        ) : (
+          /* Animated Gliding Title & 3D Social Media Channels */
+          <Reveal>
+            <div className="flex flex-col items-center justify-center space-y-4 pt-1 pb-2">
+              {/* Animated Title Track moving across the width of the social media section */}
+              <div className="w-full max-w-3xl mx-auto overflow-hidden relative py-3 select-none">
+                <motion.div
+                  className="flex items-center justify-center whitespace-nowrap"
+                  initial={{ x: "-15%" }}
+                  animate={{ x: ["-15%", "15%", "-15%"] }}
+                  transition={{
+                    duration: 6,
+                    repeat: Infinity,
+                    ease: "easeInOut",
+                  }}
+                >
+                  <h1 className="text-xl sm:text-3xl md:text-4xl lg:text-5xl font-black uppercase tracking-[0.18em] sm:tracking-[0.25em] md:tracking-[0.3em] drop-shadow-sm text-center text-foreground">
+                    {t("header.agentSetup", "Agent Setup Portal")}
+                  </h1>
+                </motion.div>
+              </div>
 
-            <div
-              className="flex items-center justify-center gap-6 sm:gap-8 md:gap-10 lg:gap-12 px-4 py-3 sm:py-4 flex-wrap bg-transparent"
-              role="tablist"
-              aria-label={t("agent.channelsAria", "Social Channels")}
-            >
-              {PLATFORMS.map((p) => {
-                const isSelected = platform === p.id;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={isSelected}
-                    onClick={() => handlePlatformChange(p.id)}
-                    className="flex flex-col items-center gap-2 flex-shrink-0 transition-all duration-300 cursor-pointer group focus:outline-none"
-                  >
-                    <div
-                      className={cn(
-                        "relative w-20 h-20 sm:w-24 sm:h-24 md:w-28 md:h-28 rounded-2xl sm:rounded-3xl flex items-center justify-center border transition-all duration-300 overflow-visible",
-                        // 3D glass specular highlight
-                        "before:absolute before:inset-x-0 before:top-0 before:h-1/2 before:rounded-t-2xl sm:before:rounded-t-3xl before:pointer-events-none",
-                        isSelected
-                          ? "border-primary ring-4 ring-primary/40 shadow-[0_20px_40px_-8px_rgba(var(--primary-rgb,59,130,246),0.5),0_8px_16px_-4px_rgba(0,0,0,0.35),inset_0_2px_3px_rgba(255,255,255,0.9),inset_0_-3px_6px_rgba(0,0,0,0.25)] -translate-y-1.5 scale-105 bg-primary/25"
-                          : "bg-card border-border/70 shadow-[0_12px_28px_-6px_rgba(0,0,0,0.35),0_4px_10px_-2px_rgba(0,0,0,0.2),inset_0_1.5px_2px_rgba(255,255,255,0.7),inset_0_-2px_4px_rgba(0,0,0,0.2)] hover:border-primary/60 hover:shadow-[0_18px_36px_-8px_rgba(0,0,0,0.5),inset_0_2px_3px_rgba(255,255,255,0.9)] hover:-translate-y-1.5 hover:scale-105"
-                      )}
+              <div
+                className="flex items-center justify-center gap-6 sm:gap-8 md:gap-10 lg:gap-12 px-4 py-3 sm:py-4 flex-wrap bg-transparent"
+                role="tablist"
+                aria-label={t("agent.channelsAria", "Social Channels")}
+              >
+                {PLATFORMS.map((p) => {
+                  const isSelected = platform === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={isSelected}
+                      onClick={() => handlePlatformChange(p.id)}
+                      className="flex flex-col items-center gap-2 flex-shrink-0 transition-all duration-300 cursor-pointer group focus:outline-none"
                     >
-                      <PlatformIcon
-                        platform={p.id}
-                        size="2xl"
-                        className="drop-shadow-[0_8px_10px_rgba(0,0,0,0.3)] transition-transform duration-300 group-hover:scale-110"
-                      />
-                      {isSelected && (
-                        <div className="absolute -top-2 -end-2 w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-primary text-primary-foreground flex items-center justify-center shadow-lg ring-2 ring-background animate-in zoom-in-50 duration-200">
-                          <CheckCircle2 className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="text-center">
-                      <span
+                      <div
                         className={cn(
-                          "block text-xs sm:text-sm font-bold tracking-tight transition-colors",
+                          "relative w-20 h-20 sm:w-24 sm:h-24 md:w-28 md:h-28 rounded-2xl sm:rounded-3xl flex items-center justify-center border transition-all duration-300 overflow-visible",
+                          // 3D glass specular highlight
+                          "before:absolute before:inset-x-0 before:top-0 before:h-1/2 before:rounded-t-2xl sm:before:rounded-t-3xl before:pointer-events-none",
                           isSelected
-                            ? "text-foreground font-extrabold"
-                            : "text-muted-foreground group-hover:text-foreground"
+                            ? "border-primary ring-4 ring-primary/40 shadow-[0_20px_40px_-8px_rgba(var(--primary-rgb,59,130,246),0.5),0_8px_16px_-4px_rgba(0,0,0,0.35),inset_0_2px_3px_rgba(255,255,255,0.9),inset_0_-3px_6px_rgba(0,0,0,0.25)] -translate-y-1.5 scale-105 bg-primary/25"
+                            : "bg-card border-border/70 shadow-[0_12px_28px_-6px_rgba(0,0,0,0.35),0_4px_10px_-2px_rgba(0,0,0,0.2),inset_0_1.5px_2px_rgba(255,255,255,0.7),inset_0_-2px_4px_rgba(0,0,0,0.2)] hover:border-primary/60 hover:shadow-[0_18px_36px_-8px_rgba(0,0,0,0.5),inset_0_2px_3px_rgba(255,255,255,0.9)] hover:-translate-y-1.5 hover:scale-105"
                         )}
                       >
-                        {p.id === "whatsapp"
-                          ? t("platform.whatsapp", "WhatsApp")
-                          : p.id === "facebook"
-                          ? t("platform.facebook", "Facebook")
-                          : p.id === "instagram"
-                          ? t("platform.instagram", "Instagram")
-                          : p.id === "threads"
-                          ? t("platform.threads", "Threads")
-                          : t("platform.youtube", "YouTube")}
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
+                        <PlatformIcon
+                          platform={p.id}
+                          size="2xl"
+                          className="drop-shadow-[0_8px_10px_rgba(0,0,0,0.3)] transition-transform duration-300 group-hover:scale-110"
+                        />
+                        {isSelected && (
+                          <div className="absolute -top-2 -end-2 w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-primary text-primary-foreground flex items-center justify-center shadow-lg ring-2 ring-background animate-in zoom-in-50 duration-200">
+                            <CheckCircle2 className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="text-center">
+                        <span
+                          className={cn(
+                            "block text-xs sm:text-sm font-bold tracking-tight transition-colors",
+                            isSelected
+                              ? "text-foreground font-extrabold"
+                              : "text-muted-foreground group-hover:text-foreground"
+                          )}
+                        >
+                          {getAgentPlatformLabel(p.id, t)}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        </Reveal>
+          </Reveal>
+        )}
 
         <GradientDivider tone="violet" />
 
@@ -336,15 +386,7 @@ export default function UnifiedAgentSetupPage() {
                         : t("agent.config.multi", "Multi-Surface Agent Configuration")}
                     </h3>
                     <Badge variant="outline" className="text-primary border-primary/30 bg-primary/10 text-xs">
-                      {selectedPlatformMeta.id === "whatsapp"
-                        ? t("platform.whatsapp", "WhatsApp")
-                        : selectedPlatformMeta.id === "facebook"
-                        ? t("platform.facebook", "Facebook")
-                        : selectedPlatformMeta.id === "instagram"
-                        ? t("platform.instagram", "Instagram")
-                        : selectedPlatformMeta.id === "threads"
-                        ? t("platform.threads", "Threads")
-                        : t("platform.youtube", "YouTube")}{" "}
+                      {platformLabel}{" "}
                       {dmsActive && commentsActive
                         ? t("agent.badge.both", "{{dms}} & {{comments}}", { dms: dmsBadgeLabel, comments: commentsBadgeLabel })
                         : dmsActive

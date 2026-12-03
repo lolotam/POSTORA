@@ -1,0 +1,116 @@
+import { render, screen } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import CommentManagerPage, { type LockedCommentPlatform } from "../CommentManagerPage";
+
+const panelProps = vi.fn();
+const handlerProps = vi.fn();
+
+vi.mock("@/components/comments/CommentManagerPanel", () => ({
+  CommentManagerPanel: (props: { platform: string }) => {
+    panelProps(props);
+    return <div data-testid="comment-manager-panel">{props.platform}</div>;
+  },
+}));
+
+vi.mock("@/components/messaging/AutomationHandlerCard", () => ({
+  AutomationHandlerCard: (props: { platform: string; surface?: string }) => {
+    handlerProps(props);
+    return <div data-testid="automation-handler">{props.platform}</div>;
+  },
+}));
+
+const flagState = vi.hoisted(() => ({
+  flags: {
+    commentManager: true,
+    youtubeComments: true,
+  },
+  isLoading: false,
+}));
+
+vi.mock("@/hooks/useFeatureFlags", () => ({
+  useFeatureFlags: () => ({ flags: flagState.flags, isLoading: flagState.isLoading }),
+}));
+
+vi.mock("@/hooks/useSocialAccounts", () => ({
+  useSocialAccounts: () => ({ data: [] }),
+}));
+
+function renderLocked(platform: LockedCommentPlatform, search = "") {
+  return render(
+    <MemoryRouter initialEntries={[`/platforms/${platform}/comments${search}`]}>
+      <Routes>
+        <Route
+          path={`/platforms/${platform}/comments`}
+          element={<CommentManagerPage lockedPlatform={platform} />}
+        />
+        <Route path="/dashboard" element={<div data-testid="dashboard" />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+
+describe("CommentManagerPage", () => {
+  beforeEach(() => {
+    flagState.flags = { commentManager: true, youtubeComments: true };
+    flagState.isLoading = false;
+    panelProps.mockClear();
+    handlerProps.mockClear();
+  });
+
+  it("renders the platform switcher on the unscoped Workspace /comments route", () => {
+    render(
+      <MemoryRouter initialEntries={["/comments?platform=instagram"]}>
+        <Routes>
+          <Route path="/comments" element={<CommentManagerPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const tablist = screen.getByRole("tablist", { name: /comment channels/i });
+    expect(tablist).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /facebook/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /instagram/i })).toHaveAttribute("aria-selected", "true");
+    expect(panelProps).toHaveBeenLastCalledWith({ platform: "instagram" });
+  });
+
+  it.each<LockedCommentPlatform>(["facebook", "instagram", "youtube"])(
+    "hides the platform switcher and locks %s even when ?platform= asks for another platform",
+    (platform) => {
+      const other = platform === "facebook" ? "instagram" : "facebook";
+      renderLocked(platform, `?platform=${other}`);
+
+      expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+      expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+      expect(panelProps).toHaveBeenCalledTimes(1);
+      expect(panelProps).toHaveBeenLastCalledWith({ platform });
+      expect(handlerProps).toHaveBeenLastCalledWith(
+        expect.objectContaining({ platform, surface: "comments" }),
+      );
+    },
+  );
+
+  it("redirects locked routes to /dashboard when commentManager is off", () => {
+    flagState.flags.commentManager = false;
+    renderLocked("instagram");
+
+    expect(screen.getByTestId("dashboard")).toBeInTheDocument();
+    expect(panelProps).not.toHaveBeenCalled();
+  });
+
+  it("redirects /platforms/youtube/comments to /dashboard when youtubeComments is off without falling back to Facebook", () => {
+    flagState.flags = { commentManager: true, youtubeComments: false };
+    renderLocked("youtube");
+
+    expect(screen.getByTestId("dashboard")).toBeInTheDocument();
+    expect(panelProps).not.toHaveBeenCalled();
+  });
+
+  it("waits while flags are loading before mounting CommentManagerPanel on a locked route", () => {
+    flagState.isLoading = true;
+    renderLocked("youtube");
+
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    expect(panelProps).not.toHaveBeenCalled();
+  });
+});
