@@ -40,7 +40,12 @@ export type CreatorInfo = {
 };
 
 export type CreatorLookup =
-  | { kind: "ok"; creator: CreatorInfo; capabilities: TikTokCreatorCapabilities }
+  | {
+    kind: "ok";
+    creator: CreatorInfo;
+    capabilities: TikTokCreatorCapabilities;
+    interactionFlagsKnown?: { comment: boolean; duet: boolean; stitch: boolean };
+  }
   | {
     kind: "blocked";
     creator: CreatorInfo;
@@ -168,9 +173,15 @@ export async function queryCreatorInfo(
     return { kind: "unavailable" };
   }
   if (!capabilities) return { kind: "unavailable" };
+  const rawRow = isRecord(parsed.data.data) ? parsed.data.data : null;
   return {
     kind: "ok",
     capabilities,
+    interactionFlagsKnown: {
+      comment: typeof rawRow?.comment_disabled === "boolean",
+      duet: typeof rawRow?.duet_disabled === "boolean",
+      stitch: typeof rawRow?.stitch_disabled === "boolean",
+    },
     creator: creatorFromData(
       parsed.data.data,
       capabilities,

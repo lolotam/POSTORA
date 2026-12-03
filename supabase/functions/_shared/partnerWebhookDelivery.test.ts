@@ -128,9 +128,12 @@ function response(status: number): Response {
   return new Response(null, { status });
 }
 
+const allowPublicDns = (_host: string, recordType: "A" | "AAAA") =>
+  Promise.resolve(recordType === "A" ? ["93.184.216.34"] : []);
+
 Deno.test("D1: 2xx succeeds, everything else goes back on the ladder", async () => {
   const ok = await deliverWebhook("https://hooks.example.com/x", {}, "{}", () =>
-    Promise.resolve(response(204)));
+    Promise.resolve(response(204)), { resolveDns: allowPublicDns });
   assertEquals(ok.ok, true);
   assertEquals(ok.statusCode, 204);
 
@@ -138,19 +141,25 @@ Deno.test("D1: 2xx succeeds, everything else goes back on the ladder", async () 
   // and 200 a minute later is the ordinary case; treating 4xx as permanent
   // would discard events for a partner whose endpoint recovered.
   const rejected = await deliverWebhook("https://hooks.example.com/x", {}, "{}", () =>
-    Promise.resolve(response(422)));
+    Promise.resolve(response(422)), { resolveDns: allowPublicDns });
   assertEquals(rejected.ok, false);
   assertEquals(rejected.statusCode, 422);
 });
 
 Deno.test("D2: an internal redirect is refused without being requested", async () => {
   const requested: string[] = [];
-  const outcome = await deliverWebhook("https://hooks.example.com/start", {}, "{}", (input) => {
-    requested.push(String(input));
-    return Promise.resolve(
-      new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest" } }),
-    );
-  });
+  const outcome = await deliverWebhook(
+    "https://hooks.example.com/start",
+    {},
+    "{}",
+    (input) => {
+      requested.push(String(input));
+      return Promise.resolve(
+        new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest" } }),
+      );
+    },
+    { resolveDns: allowPublicDns },
+  );
 
   assertEquals(outcome.ok, false);
   assertEquals(outcome.statusCode, null);
@@ -162,19 +171,66 @@ Deno.test("D2: an internal redirect is refused without being requested", async (
 
 Deno.test("D3: the redirect budget is spent, not unlimited", async () => {
   let hops = 0;
-  const outcome = await deliverWebhook("https://a.example.com/0", {}, "{}", () => {
-    hops++;
-    return Promise.resolve(
-      new Response(null, {
-        status: 302,
-        headers: { location: `https://a.example.com/${hops}` },
-      }),
-    );
-  });
+  const outcome = await deliverWebhook(
+    "https://a.example.com/0",
+    {},
+    "{}",
+    () => {
+      hops++;
+      return Promise.resolve(
+        new Response(null, {
+          status: 302,
+          headers: { location: `https://a.example.com/${hops}` },
+        }),
+      );
+    },
+    { resolveDns: allowPublicDns },
+  );
 
   assertEquals(outcome.ok, false);
   // Each hop carries its own 10s timeout, so an unbounded chain is a single
   // delivery that can eat the whole 45s tick and starve every subscription
   // behind it.
   assertEquals(hops, DELIVERY_MAX_REDIRECTS + 1);
+});
+
+Deno.test("D4: DNS outage yields retryable WEBHOOK_DNS_UNAVAILABLE without requesting target", async () => {
+  let fetched = false;
+  const outcome = await deliverWebhook(
+    "https://outage.example.com/hook",
+    {},
+    "{}",
+    () => {
+      fetched = true;
+      return Promise.resolve(response(200));
+    },
+    { resolveDns: () => Promise.reject(new Error("servfail")) },
+  );
+  assertEquals(fetched, false);
+  assertEquals(outcome.ok, false);
+  assertEquals(outcome.statusCode, null);
+  assertEquals(outcome.error, "Unable to resolve webhook hostname");
+});
+
+Deno.test("D5: wrapped fetcher without explicit resolveDns still validates DNS", async () => {
+  const prevResolveDns = Deno.resolveDns;
+  let dnsCalled = false;
+  let fetched = false;
+  Deno.resolveDns = ((_host: string, recordType: Deno.RecordType) => {
+    dnsCalled = true;
+    return Promise.resolve(recordType === "A" ? ["10.0.0.1"] : []) as Promise<never>;
+  }) as unknown as typeof Deno.resolveDns;
+  try {
+    function wrappedFetch() {
+      fetched = true;
+      return Promise.resolve(response(200));
+    }
+    const outcome = await deliverWebhook("https://internal.example.com/hook", {}, "{}", wrappedFetch);
+    assertEquals(dnsCalled, true);
+    assertEquals(fetched, false);
+    assertEquals(outcome.ok, false);
+    assertEquals(outcome.statusCode, null);
+  } finally {
+    Deno.resolveDns = prevResolveDns;
+  }
 });

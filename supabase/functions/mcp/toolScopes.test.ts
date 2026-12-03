@@ -351,7 +351,7 @@ Deno.test("an API-key grant runs create_post whatever its arguments carry", () =
   assertEquals(missingScope(ALL, "create_post", { webhook_url: "https://hook" }), null);
 });
 
-Deno.test("only create_post has scopes that depend on its arguments", () => {
+Deno.test("only create_post and register_webhook have scopes that depend on their arguments", () => {
   assertEquals(argumentScopes("list_posts", { media_urls: ["x"] }), []);
 
   // The media scope is not one of them: create_post needs it for every
@@ -365,6 +365,11 @@ Deno.test("only create_post has scopes that depend on its arguments", () => {
     }),
     ["webhooks:manage"],
   );
+  assertEquals(argumentScopes("register_webhook", { events: ["post.completed"] }), []);
+  assertEquals(argumentScopes("register_webhook", { events: ["message.whatsapp"] }), ["messages:read"]);
+  assertEquals(argumentScopes("register_webhook", { events: ["comment.youtube"] }), ["comments:read"]);
+  assertEquals(argumentScopes("register_webhook", { events: ["threads.mention.replied"] }), ["comments:read"]);
+  assertEquals(argumentScopes("register_webhook", { events: ["*"] }), ["messages:read", "comments:read"]);
 });
 
 Deno.test("a tool nobody classified is refused with the unclassified sentinel", () => {
@@ -379,6 +384,21 @@ Deno.test("a token missing a scope is refused for the tools that need it", () =>
 
   assertEquals(missingScope(grant, "create_post"), "posts:write");
   assertEquals(missingScope(grant, "delete_webhook"), "webhooks:manage");
+  assertEquals(missingScope(grant, "test_webhook"), "webhooks:manage");
+  assertEquals(
+    missingScope(granted("webhooks:manage"), "register_webhook", {
+      url: "https://hooks.example.com/events",
+      events: ["message.received"],
+    }),
+    "messages:read",
+  );
+  assertEquals(
+    missingScope(granted("webhooks:manage"), "register_webhook", {
+      url: "https://hooks.example.com/events",
+      events: ["comment.instagram"],
+    }),
+    "comments:read",
+  );
   assertEquals(missingScope(grant, "upload_media"), "media:write");
   assertEquals(missingScope(grant, "list_accounts"), "accounts:read");
   assertEquals(missingScope(grant, "list_posts"), null);

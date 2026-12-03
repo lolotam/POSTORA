@@ -215,6 +215,7 @@ Deno.test("hasDisallowedYoutubeCaptionInput and handleCreatePost reject youtube_
   const body = await response.json();
   assertEquals(body, {
     error: "youtube_caption is not supported via the public API",
+    error_code: "youtube_caption_not_supported",
     code: "youtube_caption_not_supported",
   });
   // Only system_logs refusal audit was written; posts table was never touched.

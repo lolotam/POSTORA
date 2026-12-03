@@ -1,6 +1,20 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { sanitizeErrorMessage, sanitizeErrorDetails, getSafeErrorResponse, containsSensitiveInfo } from "../_shared/errorSanitizer.ts";
-import { postWebhook, validateWebhookTarget } from "../_shared/webhookSecurity.ts";
+import {
+  WEBHOOK_DNS_UNAVAILABLE,
+  WEBHOOK_REDIRECT_BLOCKED,
+  WEBHOOK_REDIRECT_LIMIT,
+  defaultResolveDns,
+  postWebhook,
+  validateWebhookTarget,
+} from "../_shared/webhookSecurity.ts";
+import type { PlatformMetadata } from "../_shared/platforms/metadata.ts";
+import {
+  resolveTikTokPublishOptions,
+  validateTikTokCreatorCapabilities,
+} from "../_shared/tiktokPublishOptions.ts";
+import { queryCreatorInfo } from "../_shared/tiktokContentPostingApi.ts";
+import { classifyPlatformPostError, classifyPlatformPostWarningCodes } from "../_shared/platformPostError.ts";
 import { EVOLUTION_MEDIA_TYPES, sendMessage, type MessageSendAccount } from "../_shared/messageSend.ts";
 import { n8nWhatsAppSendRefusal } from "./optOutGate.ts";
 import { describeMessagingAccount } from "../_shared/n8nMessagingDispatch.ts";
@@ -23,7 +37,6 @@ import {
   type ResolvedRateLimit,
 } from "./rateLimitConfig.ts";
 import {
-  type LinkedInDestinationSelection,
   listLinkedInDestinations,
   normalizeLinkedInDestinationSelections,
 } from "../_shared/linkedinDestinations.ts";
@@ -225,104 +238,35 @@ async function authenticateApiKey(supabase: any, apiKey: string | null): Promise
   return { userId: profile.id, preferredTimezone: profile.preferred_timezone || null };
 }
 
-// Platform-specific metadata interface
-interface PlatformMetadata {
-  // YouTube
-  youtube_privacy?: 'private' | 'unlisted' | 'public';
-  youtube_title?: string;
-  youtube_description?: string;
-  youtube_tags?: string[];
-  youtube_category?: string;
-  youtube_made_for_kids?: boolean;
-  youtube_allow_embedding?: boolean;
-  youtube_public_stats_viewable?: boolean;
-  youtube_contains_synthetic_media?: boolean;
-  youtube_has_paid_product_placement?: boolean;
-  youtube_notify_subscribers?: boolean;
-  youtube_default_language?: string;
-  youtube_default_audio_language?: string;
-  youtube_license?: 'youtube' | 'creativeCommon';
-  youtube_allowed_countries?: string[];
-  youtube_blocked_countries?: string[];
-  youtube_first_comment?: string;
-  youtube_thumbnail?: string;
-  youtube_recording_date?: string;
-  youtube_publish_at?: string | null;
-  youtube_playlist_id?: string | null;
-  youtube_caption?: {
-    language: string;
-    name: string;
-    format: 'srt' | 'vtt';
-    content?: string;
-  } | null;
-  // Legacy YouTube field names, still accepted. The canonical names above win
-  // when both are present.
-  youtube_category_id?: string;
-  youtube_embeddable?: boolean;
-
-  // TikTok
-  tiktok_post_mode?: 'DIRECT_POST' | 'MEDIA_UPLOAD';
-  tiktok_allow_comments?: boolean;
-  tiktok_allow_duet?: boolean;
-  tiktok_allow_stitch?: boolean;
-  tiktok_disclosure_content?: boolean;
-  tiktok_brand_content?: boolean;
-
-  // Instagram - ENHANCED
-  instagram_media_type?: 'feed' | 'stories' | ('feed' | 'stories')[];
-  instagram_collaborators?: string[];
-  instagram_user_tags?: string[];
-  instagram_location_id?: string;
-  instagram_title?: string;
-  instagram_alt_text?: string;
-  instagram_first_comment?: string;
-  instagram_audio_name?: string;
-  instagram_share_to_feed?: boolean;
-  /** The public URL of the Reel's cover image. The Reel container only.
-   * Mirrors the shared contract in _shared/platforms/types.ts; deriving it from
-   * that module by type would pull its runtime graph (supabase-js) into this
-   * API's checked dependency tree, so the shape is kept here and must be kept
-   * in step with the shared declaration. */
-  instagram_cover_url?: string | null;
-
-  // Facebook
-  facebook_page_id?: string;
-  facebook_media_type?: 'REELS' | 'STORIES' | ('REELS' | 'STORIES')[];
-
-  // Pinterest
-  pinterest_board_id?: string;
-  pinterest_title?: string;
-  pinterest_link?: string;
-  pinterest_alt_text?: string;
-
-  // LinkedIn
-  linkedin_page_id?: string;
-  linkedin_article_url?: string;
-  linkedin_destinations?: LinkedInDestinationSelection[];
-
-  // Twitter/X - Complete settings
-  twitter_reply_to_tweet_id?: string;
-  twitter_quote_tweet_id?: string;
-  twitter_reply_settings?: 'everyone' | 'following' | 'mentionedUsers' | 'subscribers' | 'verified';
-  twitter_for_super_followers_only?: boolean;
-  twitter_share_with_followers?: boolean;
-  twitter_tagged_user_ids?: string[];
-  twitter_exclude_reply_user_ids?: string[];
-  twitter_place_id?: string;
-  twitter_community_id?: string;
-  twitter_dm_deep_link?: string;
-  twitter_nullcast?: boolean;
-  twitter_thumbnail_url?: string;
-  twitter_custom_title?: string;
-  twitter_thread_mode?: boolean;
-  twitter_post_as_long_tweet?: boolean;
-  twitter_poll_enabled?: boolean;
-  twitter_poll_options?: string[];
-  twitter_poll_duration?: number;
-}
+// PlatformMetadata is defined canonically in ../_shared/platforms/metadata.ts (ARCHITECTURE.md §42).
 
 // Operation types matching n8n node
 type OperationType = 'upload_photos' | 'upload_video' | 'upload_text' | 'upload_document';
+
+function classifyRowErrorCode(errorMessage: unknown): string | null {
+  return errorMessage
+    ? (classifyPlatformPostError(errorMessage)?.error_code ?? null)
+    : null;
+}
+
+function createPostError(
+  corsHeaders: Record<string, string>,
+  status: number,
+  errorCode: string,
+  error: string,
+  extra: Record<string, unknown> = {},
+): Response {
+  const { error_details, ...legacyExtras } = extra;
+  return new Response(
+    JSON.stringify({
+      error,
+      error_code: errorCode,
+      ...(error_details !== undefined ? { error_details } : {}),
+      ...legacyExtras,
+    }),
+    { status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+  );
+}
 
 function mediaQuotaFailureResponse(corsHeaders: Record<string, string>, errors: unknown[]): Response | null {
   const texts = errors.map((entry) => {
@@ -334,12 +278,12 @@ function mediaQuotaFailureResponse(corsHeaders: Record<string, string>, errors: 
   });
   const message = quotaOnlyMessage(texts);
   if (!message) return null;
-  return new Response(JSON.stringify({
+  return createPostError(corsHeaders, 429, MEDIA_QUOTA_CODE, message, {
     success: false,
-    error: message,
     code: MEDIA_QUOTA_CODE,
     details: errors,
-  }), { status: 429, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    error_details: { errors },
+  });
 }
 
 // Helper function to upload media via keys through cloudinary-upload function
@@ -460,10 +404,119 @@ async function uploadFileFromBase64(supabase: any, userId: string, fileData: str
 }
 
 // Keep malformed form values available for the typed option check to reject.
-function parseFormBoolean(value: string): boolean | string {
-  if (value === 'true' || value === '1') return true;
-  if (value === 'false' || value === '0') return false;
-  return value;
+async function refusePost(
+  supabase: unknown,
+  userId: string,
+  corsHeaders: Record<string, string>,
+  status: number,
+  errorCode: string,
+  error: string,
+  extra: Record<string, unknown> = {},
+  logCode: string = errorCode,
+): Promise<Response> {
+  await recordApiRefusal(supabase, { userId, route: '/api/v1/post', code: logCode, status });
+  return createPostError(corsHeaders, status, errorCode, error, extra);
+}
+
+interface SelectedAccountRow {
+  id: string;
+  platform: string;
+  platform_user_id: string;
+  platform_username?: string | null;
+  avatar_url?: string | null;
+  access_token?: string | null;
+  account_metadata?: { linkedin_pages?: { id?: unknown; name?: unknown }[] } | null;
+  auth_provider: string | null;
+  connection_id?: string | null;
+  workspace_id?: string | null;
+}
+
+interface PinterestBoardItem {
+  id: string;
+  name?: string;
+}
+
+async function fetchPinterestBoards(
+  accessToken: string,
+  options: { stopOnBoardId?: string | null; maxPages?: number; deadlineMs?: number } = {},
+): Promise<{ ok: true; boards: PinterestBoardItem[] } | { ok: false; status?: number }> {
+  const boards: PinterestBoardItem[] = [];
+  const maxPages = options.maxPages ?? 20;
+  const deadlineMs = options.deadlineMs ?? Date.now() + 15_000;
+  let bookmark: string | null = null;
+  for (let page = 0; page < maxPages; page++) {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      return { ok: false };
+    }
+    const url = new URL('https://api.pinterest.com/v5/boards');
+    url.searchParams.set('page_size', '250');
+    if (bookmark) url.searchParams.set('bookmark', bookmark);
+    const res = await fetch(url.toString(), {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(Math.max(1, remainingMs)),
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status };
+    }
+    const data = await res.json() as { items?: PinterestBoardItem[]; bookmark?: string | null };
+    const pageItems = Array.isArray(data.items) ? data.items : [];
+    boards.push(...pageItems);
+    bookmark = typeof data.bookmark === 'string' && data.bookmark.length > 0 ? data.bookmark : null;
+    if (!bookmark || (options.stopOnBoardId && boards.some((b) => b.id === options.stopOnBoardId))) {
+      break;
+    }
+  }
+  return { ok: true, boards };
+}
+
+const STRICT_FORM_BOOLEAN_KEYS = new Set([
+  'instagram_share_to_story',
+  'reddit_spoiler',
+  'reddit_nsfw',
+  'reddit_send_replies',
+]);
+
+function parseFormBoolean(value: string, key = ''): boolean | string {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1' || normalized === 'on' || normalized === 'yes') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0' || normalized === 'off' || normalized === 'no') {
+    return false;
+  }
+  if (STRICT_FORM_BOOLEAN_KEYS.has(key) || key.startsWith('tiktok_')) {
+    return value;
+  }
+  return false;
+}
+
+function parseMediaUrlsInput(combinedMediaUrls: unknown): unknown[] {
+  if (Array.isArray(combinedMediaUrls)) {
+    return combinedMediaUrls;
+  }
+  if (typeof combinedMediaUrls === 'string' && combinedMediaUrls.trim()) {
+    const trimmed = combinedMediaUrls.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          console.log('Parsed JSON array string into', parsed.length, 'URLs');
+          return parsed;
+        }
+      } catch (_e) {
+        console.log('Failed to parse as JSON array, treating as single URL');
+        return [combinedMediaUrls];
+      }
+    }
+    if (trimmed.includes(',') && !trimmed.includes('?')) {
+      const split = trimmed.split(',').map((u) => u.trim()).filter((u) => u);
+      console.log('Split comma-separated into', split.length, 'URLs');
+      return split;
+    }
+    return [combinedMediaUrls];
+  }
+  return [];
 }
 
 // Helper function to parse array fields from various formats (JSON string, comma-separated, actual array)
@@ -566,14 +619,7 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     youtube_first_comment,
     youtube_thumbnail,
     youtube_recording_date,
-
-    // TikTok metadata
-    tiktok_post_mode,
-    tiktok_allow_comments,
-    tiktok_allow_duet,
-    tiktok_allow_stitch,
-    tiktok_disclosure_content,
-    tiktok_brand_content,
+    youtube_playlist_id,
 
     // Instagram metadata - ENHANCED
     instagram_post_type, // 'feed', 'story', or 'reel'
@@ -597,6 +643,17 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     pinterest_title,
     pinterest_link,
     pinterest_alt_text,
+    pinterest_note,
+
+    // Reddit metadata
+    reddit_subreddit,
+    reddit_title,
+    reddit_post_type,
+    reddit_link_url,
+    reddit_spoiler,
+    reddit_nsfw,
+    reddit_send_replies,
+    reddit_flair,
 
     // LinkedIn metadata
     linkedin_page_id,
@@ -633,19 +690,14 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
 
   if (hasDisallowedYoutubeCaptionInput(body)) {
     await recordApiRefusal(supabase, { userId, route: '/api/v1/post', code: 'YOUTUBE_CAPTION_NOT_SUPPORTED', status: 400 });
-    return new Response(JSON.stringify({
-      error: 'youtube_caption is not supported via the public API',
+    return createPostError(corsHeaders, 400, 'youtube_caption_not_supported', 'youtube_caption is not supported via the public API', {
       code: 'youtube_caption_not_supported',
-    }), {
-      status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     });
   }
 
   if (instagram_share_to_story !== undefined && typeof instagram_share_to_story !== 'boolean') {
     await recordApiRefusal(supabase, { userId, route: '/api/v1/post', code: 'INVALID_INSTAGRAM_STORY_OPTION', status: 400 });
-    return new Response(JSON.stringify({ error: 'instagram_share_to_story must be a boolean' }), {
-      status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    });
+    return createPostError(corsHeaders, 400, 'INVALID_INSTAGRAM_STORY_OPTION', 'instagram_share_to_story must be a boolean');
   }
 
   // Parse platforms array from various formats (JSON string, comma-separated, actual array)
@@ -656,9 +708,15 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
   const invalidFieldNames = ['account_id', 'id', 'social_account_id', 'account_IDs', 'accountIds', 'accountID', 'account_ID', 'Account_ids', 'Account_IDs'];
   const foundInvalid = invalidFieldNames.filter(f => body[f] !== undefined);
   if (foundInvalid.length > 0) {
-    return new Response(
-      JSON.stringify({
-        error: `Invalid field name(s): ${foundInvalid.join(', ')}. Use "account_ids" (lowercase) or "ACCOUNT_IDS" (uppercase) only.`,
+    return await refusePost(
+      supabase,
+      userId,
+      corsHeaders,
+      400,
+      'INVALID_FIELD_NAME',
+      `Invalid field name(s): ${foundInvalid.join(', ')}. Use "account_ids" (lowercase) or "ACCOUNT_IDS" (uppercase) only.`,
+      {
+        error_details: { invalid_fields: foundInvalid },
         accepted_field_names: ['account_ids', 'ACCOUNT_IDS'],
         accepted_formats: {
           'JSON array of strings (recommended)': '["uuid-1", "uuid-2"]',
@@ -666,9 +724,8 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
           'Single string': '"uuid-1"',
           'JSON array of numbers (not recommended for large IDs)': '[123, 456]',
         },
-        warning: 'Always send IDs as strings. Large numeric IDs (e.g. 34767551309502570) exceed JavaScript safe integer limit and will lose precision.'
-      }),
-      { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        warning: 'Always send IDs as strings. Large numeric IDs (e.g. 34767551309502570) exceed JavaScript safe integer limit and will lose precision.',
+      },
     );
   }
 
@@ -696,16 +753,11 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
   }
 
   if (!platforms || platforms.length === 0) {
-    return new Response(
-      JSON.stringify({
-        error: 'platforms array is required',
-        hint: 'Provide platforms as: JSON array (["instagram", "facebook"]), comma-separated (instagram,facebook), or actual array'
-      }),
-      { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    );
+    return await refusePost(supabase, userId, corsHeaders, 400, 'PLATFORMS_REQUIRED', 'platforms array is required', {
+      hint: 'Provide platforms as: JSON array (["instagram", "facebook"]), comma-separated (instagram,facebook), or actual array',
+    });
   }
 
-  // Process media_urls if provided - download and upload each URL
   // Validate that every media_file_id is a proper UUID — the posts.media_file_ids
   // column is UUID[] and a non-UUID value (e.g. a Cloudinary URL from a wrong n8n
   // expression) would cause a 22P02 "invalid input syntax for type uuid" at insert.
@@ -720,134 +772,23 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
       const hint = /^https?:\/\//i.test(String(sample).trim())
         ? ' It looks like you passed a URL. Use the "media_urls" field (Media Source = URL) instead of "media_file_ids" (Media Source = Media File ID), or use the Media → Upload node first and reference the returned id (UUID), not file_path (URL).'
         : '';
-      return new Response(
-        JSON.stringify({
-          error: `Invalid media_file_ids: every ID must be a UUID. Got "${String(sample).slice(0, 120)}".${hint}`,
-        }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'INVALID_MEDIA_FILE_ID',
+        `Invalid media_file_ids: every ID must be a UUID. Got "${String(sample).slice(0, 120)}".${hint}`,
+        { error_details: { invalid_ids: invalid } },
       );
     }
   }
   const finalMediaFileIds: string[] = rawMediaFileIds.map((id: string) => id.trim());
 
-  // Combine media_url (singular) and media_urls (plural) - accept both formats
-  const combinedMediaUrls = media_urls || media_url;
-
-  // Handle media_urls - can be array, JSON string array, or single URL
-  let mediaUrlsArray: string[] = [];
-  if (Array.isArray(combinedMediaUrls)) {
-    mediaUrlsArray = combinedMediaUrls;
-  } else if (typeof combinedMediaUrls === 'string' && combinedMediaUrls.trim()) {
-    // Check if it's a JSON array string like '["url1", "url2"]'
-    const trimmed = combinedMediaUrls.trim();
-    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (Array.isArray(parsed)) {
-          mediaUrlsArray = parsed;
-          console.log('Parsed JSON array string into', parsed.length, 'URLs');
-        }
-      } catch (e) {
-        console.log('Failed to parse as JSON array, treating as single URL');
-        mediaUrlsArray = [combinedMediaUrls];
-      }
-    } else {
-      // Single URL or comma-separated URLs
-      if (trimmed.includes(',') && !trimmed.includes('?')) {
-        // Comma-separated (but not if comma is in query params)
-        mediaUrlsArray = trimmed.split(',').map(u => u.trim()).filter(u => u);
-        console.log('Split comma-separated into', mediaUrlsArray.length, 'URLs');
-      } else {
-        mediaUrlsArray = [combinedMediaUrls];
-      }
-    }
-  }
-
-  console.log('Media URLs to process:', mediaUrlsArray);
-
-  if (mediaUrlsArray.length > 0) {
-    console.log('Processing', mediaUrlsArray.length, 'media URLs...');
-    const uploadErrors: string[] = [];
-
-    for (const url of mediaUrlsArray) {
-      if (typeof url === 'string' && url.trim()) {
-        const result = await downloadAndUploadMedia(supabase, userId, url.trim());
-        if (result.id) {
-          finalMediaFileIds.push(result.id);
-        } else if (result.error) {
-          uploadErrors.push(`${url}: ${result.error}`);
-        }
-      }
-    }
-
-    if (uploadErrors.length > 0 && finalMediaFileIds.length === 0) {
-      const quota = mediaQuotaFailureResponse(corsHeaders, uploadErrors);
-      if (quota) return quota;
-      return new Response(
-        JSON.stringify({
-          error: 'Failed to upload media from URLs',
-          details: uploadErrors, // Return actual errors — these are our own messages, not sensitive DB errors
-          hint: 'Ensure all media URLs are publicly accessible direct links to image/video files'
-        }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      );
-    }
-
-    if (uploadErrors.length > 0) {
-      console.warn('Some media URLs failed to upload:', uploadErrors);
-    }
-
-    console.log('Final media_file_ids after URL processing:', finalMediaFileIds);
-  }
-
-  // Process base64 media if provided
-  const mediaBase64Array = Array.isArray(media_base64) ? media_base64 :
-    (media_base64 ? [media_base64] : []);
-
-  if (mediaBase64Array.length > 0) {
-    console.log('Processing', mediaBase64Array.length, 'base64 media items...');
-    const uploadErrors: string[] = [];
-
-    for (let i = 0; i < mediaBase64Array.length; i++) {
-      const base64Data = mediaBase64Array[i];
-      const normalized = normalizeBase64Media(typeof base64Data === 'string' ? base64Data : '', undefined);
-      if (!normalized.ok) {
-        uploadErrors.push(`base64[${i}]: ${describeBase64Failure(normalized.reason)}`);
-        continue;
-      }
-      try {
-        const mediaFile = await uploadFileFromBase64(supabase, userId, normalized.dataUrl);
-        if (mediaFile?.id) {
-          finalMediaFileIds.push(mediaFile.id);
-        }
-      } catch (err: any) {
-        uploadErrors.push(`base64[${i}]: ${err.message}`);
-      }
-    }
-
-    // Previously a console.warn, which meant a post whose image failed to upload went out
-    // as text and reported success. Someone asking for a post WITH media has not been
-    // served by a post without it, and nothing downstream reported the difference.
-    if (uploadErrors.length > 0 && finalMediaFileIds.length === 0) {
-      const quota = mediaQuotaFailureResponse(corsHeaders, uploadErrors);
-      if (quota) return quota;
-      return new Response(
-        JSON.stringify({
-          error: 'None of the supplied base64 media could be uploaded.',
-          details: uploadErrors,
-        }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      );
-    }
-    if (uploadErrors.length > 0) {
-      console.warn('Some base64 media failed to upload:', uploadErrors);
-    }
-  }
-
-  // Validate account_ids if provided - supports internal UUID 'id', 'platform_user_id', and 'user_identifier'
-  // Note: account_ids is already parsed by parseArrayField above
+  // Validate account_ids if provided BEFORE downloading/uploading any remote or base64 media.
+  // Supports internal UUID 'id', 'platform_user_id', and 'user_identifier'.
   let validatedAccountIds: string[] | undefined;
-  let selectedAccounts: any[] = [];
+  let selectedAccounts: SelectedAccountRow[] = [];
   let accountIdsArray = account_ids; // Already parsed as string[] above
 
   // Also check for user_identifier (username-based selection like "mturpo (instagram)")
@@ -891,7 +832,7 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     // First try to find by internal UUID id
     const { data: accountsById, error: byIdError } = await supabase
       .from('social_accounts')
-      .select('id, platform, platform_user_id, account_metadata, auth_provider, connection_id, workspace_id')
+      .select('id, platform, platform_user_id, platform_username, avatar_url, access_token, account_metadata, auth_provider, connection_id, workspace_id')
       .eq('user_id', userId)
       .eq('is_active', true)
       .in('id', accountIdsArray);
@@ -903,7 +844,7 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     // Also try to find by platform_user_id (Instagram/Facebook uses numeric IDs)
     const { data: accountsByPlatformId, error: byPlatformIdError } = await supabase
       .from('social_accounts')
-      .select('id, platform, platform_user_id, account_metadata, auth_provider, connection_id, workspace_id')
+      .select('id, platform, platform_user_id, platform_username, avatar_url, access_token, account_metadata, auth_provider, connection_id, workspace_id')
       .eq('user_id', userId)
       .eq('is_active', true)
       .in('platform_user_id', accountIdsArray);
@@ -913,9 +854,9 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     }
 
     // Merge results (dedupe by id)
-    const allAccounts = [...(accountsById || []), ...(accountsByPlatformId || [])];
+    const allAccounts = [...(accountsById || []), ...(accountsByPlatformId || [])] as SelectedAccountRow[];
     const uniqueAccounts = allAccounts.filter((account, index, self) =>
-      index === self.findIndex(a => a.id === account.id)
+      index === self.findIndex((a) => a.id === account.id)
     );
     selectedAccounts = uniqueAccounts;
 
@@ -924,34 +865,48 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     console.log('Total unique accounts:', uniqueAccounts.length);
 
     if (uniqueAccounts.length === 0) {
-      return new Response(
-        JSON.stringify({
-          error: 'No valid account IDs found. You can use: internal UUID, platform_user_id (e.g., Instagram numeric ID), or user_identifier (e.g., "username (instagram)"). Use GET /api/v1/accounts to see your available accounts.',
-          provided_ids: accountIdsArray
-        }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'ACCOUNT_NOT_FOUND',
+        'No valid account IDs found. You can use: internal UUID, platform_user_id (e.g., Instagram numeric ID), or user_identifier (e.g., "username (instagram)"). Use GET /api/v1/accounts to see your available accounts.',
+        {
+          provided_ids: accountIdsArray,
+          error_details: { provided_ids: accountIdsArray },
+        },
       );
     }
 
     // Check that platforms match the account platforms
-    const accountPlatforms = uniqueAccounts.map((a: any) => a.platform);
+    const accountPlatforms = uniqueAccounts.map((a) => a.platform);
     const missingPlatforms = platforms.filter((p: string) => !accountPlatforms.includes(p));
     if (missingPlatforms.length > 0) {
-      return new Response(
-        JSON.stringify({
-          error: `No account provided for platforms: ${missingPlatforms.join(', ')}. Either add account_ids for these platforms or remove them from platforms array.`,
-          available_accounts: uniqueAccounts.map((a: any) => ({ id: a.id, platform: a.platform, platform_user_id: a.platform_user_id }))
-        }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'PLATFORM_ACCOUNT_MISMATCH',
+        `No account provided for platforms: ${missingPlatforms.join(', ')}. Either add account_ids for these platforms or remove them from platforms array.`,
+        {
+          error_details: { missing_platforms: missingPlatforms },
+          available_accounts: uniqueAccounts.map((a) => ({
+            id: a.id,
+            platform: a.platform,
+            platform_user_id: a.platform_user_id,
+          })),
+        },
       );
     }
 
-    validatedAccountIds = uniqueAccounts.map((a: any) => a.id);
+    validatedAccountIds = uniqueAccounts.map((a) => a.id);
     console.log('Using specific account_ids (internal UUIDs):', validatedAccountIds);
   }
 
-  // Build platform-specific metadata object
-  const metadata: Record<string, any> = {};
+  // Build platform-specific metadata object (canonical PlatformMetadata + legacy compat containers)
+  const metadata: PlatformMetadata & Record<string, unknown> = {};
   // Request-level warnings surfaced in the response, for options that were
   // ambiguous rather than silently dropped.
   const youtubeWarnings: string[] = [];
@@ -968,9 +923,13 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
         selectedAccounts,
       );
     } catch (error) {
-      return new Response(
-        JSON.stringify({ error: error instanceof Error ? error.message : "Invalid LinkedIn destinations" }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'INVALID_LINKEDIN_DESTINATION',
+        error instanceof Error ? error.message : 'Invalid LinkedIn destinations',
       );
     }
   }
@@ -993,13 +952,13 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     metadata.youtube_description = youtube_description;
     metadata.youtube_tags = Array.isArray(youtube_tags) ? youtube_tags :
       (typeof youtube_tags === 'string' ? youtube_tags.split(',').map((t: string) => t.trim()).filter(Boolean) : []);
-    metadata.youtube_category = youtubeOptions.youtube_category || YOUTUBE_DEFAULT_CATEGORY_ID;
+    metadata.youtube_category = (youtubeOptions.youtube_category as string | undefined) || YOUTUBE_DEFAULT_CATEGORY_ID;
     // D3 provenance: only an explicit boolean is a declaration. A missing
     // input must stay absent so the worker cannot treat an old default as one.
     if (typeof youtube_made_for_kids === 'boolean') {
       metadata.youtube_made_for_kids = youtube_made_for_kids;
     }
-    metadata.youtube_allow_embedding = youtubeOptions.youtube_allow_embedding ?? true;
+    metadata.youtube_allow_embedding = (youtubeOptions.youtube_allow_embedding as boolean | undefined) ?? true;
     metadata.youtube_public_stats_viewable = youtube_public_stats_viewable ?? true;
     if (typeof youtube_contains_synthetic_media === 'boolean') {
       metadata.youtube_contains_synthetic_media = youtube_contains_synthetic_media;
@@ -1024,16 +983,45 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     metadata.youtube_first_comment = youtube_first_comment || first_comment || null;
     metadata.youtube_thumbnail_url = youtube_thumbnail || null;
     metadata.youtube_recording_date = youtube_recording_date || null;
+    if (body.youtube_publish_at !== undefined) {
+      metadata.youtube_publish_at = body.youtube_publish_at || null;
+    }
     // YouTube Shorts support - video_type can be 'video' or 'short'
     metadata.youtube_video_type = body.youtube_video_type || 'video';
+    if (youtube_playlist_id !== undefined && youtube_playlist_id !== null) {
+      if (typeof youtube_playlist_id !== 'string') {
+        return await refusePost(
+          supabase,
+          userId,
+          corsHeaders,
+          400,
+          'INVALID_REQUEST',
+          'youtube_playlist_id must be a string matching /^[A-Za-z0-9_-]{10,64}$/.',
+        );
+      }
+      const trimmedPlaylistId = youtube_playlist_id.trim();
+      if (trimmedPlaylistId.length > 0) {
+        if (!/^[A-Za-z0-9_-]{10,64}$/.test(trimmedPlaylistId)) {
+          return await refusePost(
+            supabase,
+            userId,
+            corsHeaders,
+            400,
+            'INVALID_REQUEST',
+            'youtube_playlist_id must match /^[A-Za-z0-9_-]{10,64}$/.',
+          );
+        }
+        metadata.youtube_playlist_id = trimmedPlaylistId;
+      }
+    }
 
     const missingDeclarations = missingYoutubeDeclarations(metadata);
     if (missingDeclarations.length > 0) {
-      return new Response(JSON.stringify({
-        error: 'youtube_declaration_required',
+      return await refusePost(supabase, userId, corsHeaders, 400, 'youtube_declaration_required', 'youtube_declaration_required', {
         code: 'youtube_declaration_required',
         missing_declarations: missingDeclarations,
-      }), { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        error_details: { missing_declarations: missingDeclarations },
+      });
     }
 
     let youtubeTargets: {
@@ -1087,44 +1075,162 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
             source: 'publish',
           }, { status: 'refused', errorCode: 'youtube_composio_dispatch_unavailable' });
         }));
-      return new Response(JSON.stringify({
-        error: 'youtube_composio_dispatch_unavailable',
-        code: 'youtube_composio_dispatch_unavailable',
-      }), { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+      return createPostError(
+        corsHeaders,
+        400,
+        'youtube_composio_dispatch_unavailable',
+        'youtube_composio_dispatch_unavailable',
+        { code: 'youtube_composio_dispatch_unavailable' },
+      );
     }
   }
 
-  // TikTok metadata
+  // TikTok metadata (C1: applies to all API & n8n callers with no version gate)
   if (platforms.includes('tiktok')) {
-    metadata.tiktok = {
-      postMode: tiktok_post_mode || 'DIRECT_POST',
-      allowComments: tiktok_allow_comments ?? true,
-      allowDuet: tiktok_allow_duet ?? true,
-      allowStitch: tiktok_allow_stitch ?? true,
-      disclosureContent: tiktok_disclosure_content ?? false,
-      brandContent: tiktok_brand_content ?? false,
-    };
+    const ttResolution = resolveTikTokPublishOptions(body);
+    if (!ttResolution.ok) {
+      return await refusePost(supabase, userId, corsHeaders, 400, ttResolution.errorCode, ttResolution.message);
+    }
+
+    Object.assign(metadata, ttResolution.value.metadata);
+
+    if (ttResolution.value.requiresCreatorInfoCheck) {
+      let tiktokAccounts: Array<{
+        id: string;
+        access_token?: string | null;
+        platform_username?: string | null;
+        avatar_url?: string | null;
+      }> = selectedAccounts.filter((account) => account.platform === 'tiktok');
+
+      if (tiktokAccounts.length === 0) {
+        const { data: queriedTikTok, error: tiktokQueryError } = await supabase
+          .from('social_accounts')
+          .select('id, platform_username, avatar_url, access_token')
+          .eq('user_id', userId)
+          .eq('platform', 'tiktok')
+          .eq('is_active', true);
+
+        if (tiktokQueryError) {
+          return await refusePost(
+            supabase,
+            userId,
+            corsHeaders,
+            400,
+            'TIKTOK_CREATOR_INFO_UNAVAILABLE',
+            'Unable to load TikTok account credentials to verify creator_info.',
+          );
+        }
+        tiktokAccounts = queriedTikTok || [];
+      }
+
+      if (tiktokAccounts.length === 0 || tiktokAccounts.some((acc) => !acc.access_token)) {
+        return await refusePost(
+          supabase,
+          userId,
+          corsHeaders,
+          400,
+          'TIKTOK_CREATOR_INFO_UNAVAILABLE',
+          'TikTok creator_info could not be verified because no active TikTok account token is available.',
+        );
+      }
+
+      for (const account of tiktokAccounts) {
+        const creatorLookup = await queryCreatorInfo(
+          fetch,
+          account.access_token!,
+          account.platform_username ?? null,
+          account.avatar_url ?? null,
+        );
+        if (creatorLookup.kind === 'token_invalid' || creatorLookup.kind === 'unavailable') {
+          return await refusePost(
+            supabase,
+            userId,
+            corsHeaders,
+            400,
+            'TIKTOK_CREATOR_INFO_UNAVAILABLE',
+            'Unable to verify TikTok creator_info for the selected account.',
+            { error_details: { account_id: account.id } },
+          );
+        }
+        if (creatorLookup.kind === 'blocked') {
+          return await refusePost(
+            supabase,
+            userId,
+            corsHeaders,
+            400,
+            'TIKTOK_POSTING_BLOCKED',
+            creatorLookup.creator.postingBlockedReason || 'TikTok is blocking new posts from this account.',
+            { error_details: { account_id: account.id } },
+          );
+        }
+
+        const capCheck = validateTikTokCreatorCapabilities(
+          {
+            privacyLevel: ttResolution.value.privacyLevel,
+            allowComment: ttResolution.value.allowComment,
+            allowDuet: ttResolution.value.allowDuet,
+            allowStitch: ttResolution.value.allowStitch,
+          },
+          creatorLookup.capabilities,
+          creatorLookup.interactionFlagsKnown,
+        );
+        if (!capCheck.ok) {
+          return await refusePost(
+            supabase,
+            userId,
+            corsHeaders,
+            400,
+            capCheck.errorCode,
+            capCheck.message,
+            { error_details: { account_id: account.id, ...(capCheck.details ?? {}) } },
+          );
+        }
+      }
+    }
   }
 
-  // Instagram metadata - ENHANCED with all n8n fields
+  // Instagram metadata - write both nested compat shape and flat keys read by process-post (D3)
   if (platforms.includes('instagram')) {
     const normalizedInstagramPostType = instagram_post_type
       || (instagram_media_type === 'stories' ? 'story' : 'feed');
+    const resolvedInstagramUserTags = instagram_user_tags !== undefined
+      ? parseArrayField(instagram_user_tags, 'instagram_user_tags')
+      : [];
 
     metadata.instagram = {
       mediaType: instagram_media_type || 'feed', // 'feed' or 'stories'
       collaborators: instagram_collaborators || [],
-      userTags: instagram_user_tags || [],
+      userTags: resolvedInstagramUserTags,
       locationId: instagram_location_id,
       title: instagram_title || title, // Override title for Instagram
       altText: instagram_alt_text || alt_text,
-     firstComment: instagram_first_comment || first_comment,
+      firstComment: instagram_first_comment || first_comment,
       audioName: instagram_audio_name,
       shareToFeed: instagram_share_to_feed ?? true,
     };
     metadata.instagram_post_type = normalizedInstagramPostType;
     if (instagram_share_to_story !== undefined) metadata.instagram_share_to_story = instagram_share_to_story;
     metadata.instagram_first_comment = instagram_first_comment || first_comment || null;
+    if (instagram_location_id !== undefined) metadata.instagram_location_id = instagram_location_id || null;
+    if (instagram_alt_text !== undefined || alt_text !== undefined) {
+      metadata.instagram_alt_text = instagram_alt_text || alt_text || null;
+    }
+    if (instagram_audio_name !== undefined) metadata.instagram_audio_name = instagram_audio_name || null;
+    if (instagram_title !== undefined || title !== undefined) {
+      metadata.instagram_title = instagram_title || title || null;
+    }
+    if (instagram_user_tags !== undefined) metadata.instagram_user_tags = resolvedInstagramUserTags;
+    if (instagram_share_to_feed !== undefined) metadata.instagram_share_to_feed = instagram_share_to_feed;
+    if (body.instagram_cover_url !== undefined) metadata.instagram_cover_url = body.instagram_cover_url || null;
+    if (body.instagram_cover_thumbnail_offset !== undefined) {
+      metadata.instagram_cover_thumbnail_offset = body.instagram_cover_thumbnail_offset;
+    }
+    if (body.instagram_disable_comments !== undefined) {
+      metadata.instagram_disable_comments = body.instagram_disable_comments;
+    }
+    if (body.instagram_hide_like_counts !== undefined) {
+      metadata.instagram_hide_like_counts = body.instagram_hide_like_counts;
+    }
 
     // The publisher (process-post) reads only the singular top-level key
     // `instagram_collaborator` and strips "@" itself, so mirror the first
@@ -1138,119 +1244,427 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     }
   }
 
-  // Facebook metadata (including Reels support)
+  const mediaUrlsArray = parseMediaUrlsInput(media_urls || media_url);
+  const mediaBase64Array: unknown[] = Array.isArray(media_base64)
+    ? media_base64
+    : (media_base64 ? [media_base64] : []);
+  const hasRequestedMedia =
+    finalMediaFileIds.length > 0 ||
+    mediaUrlsArray.some((u) => typeof u === 'string' && u.trim().length > 0) ||
+    mediaBase64Array.some((item) => typeof item === 'string' && item.trim().length > 0);
+
+  // Facebook metadata (including Reels support + D4 flat keys + D1 single-surface enforcement)
   if (platforms.includes('facebook')) {
+    let normalizedFbMediaType: unknown = facebook_media_type;
+    if (typeof facebook_media_type === 'string') {
+      const trimmedFb = facebook_media_type.trim();
+      if (trimmedFb.startsWith('[') && trimmedFb.endsWith(']')) {
+        try {
+          normalizedFbMediaType = JSON.parse(trimmedFb);
+        } catch {
+          return await refusePost(supabase, userId, corsHeaders, 400, 'INVALID_REQUEST', 'facebook_media_type must be valid JSON or one of REELS, STORIES, FEED.');
+        }
+      }
+    }
+    const fbMediaMap = new Map<string, 'feed' | 'story' | 'reel'>([
+      ['REELS', 'reel'],
+      ['STORIES', 'story'],
+      ['FEED', 'feed'],
+    ]);
+    let mediaSurfaces: Array<'feed' | 'story' | 'reel'> | null = null;
+    if (normalizedFbMediaType !== undefined && normalizedFbMediaType !== null) {
+      const checkEntries = Array.isArray(normalizedFbMediaType) ? normalizedFbMediaType : [normalizedFbMediaType];
+      if (checkEntries.length === 0 || checkEntries.some((entry) => typeof entry !== 'string' || !fbMediaMap.has(entry))) {
+        return await refusePost(supabase, userId, corsHeaders, 400, 'INVALID_REQUEST', 'facebook_media_type values must be one of: REELS, STORIES, FEED.');
+      }
+      mediaSurfaces = (checkEntries as string[]).map((entry) => fbMediaMap.get(entry)!);
+      if (new Set(mediaSurfaces).size > 1) {
+        return await refusePost(
+          supabase,
+          userId,
+          corsHeaders,
+          400,
+          'FACEBOOK_MULTI_SURFACE_UNSUPPORTED',
+          'Multi-surface Facebook posts are not supported; publish each surface (feed, story, or reel) as a separate post.',
+        );
+      }
+    }
+
+    let rawExplicitFbPostType: unknown = body.facebook_post_type;
+    if (typeof rawExplicitFbPostType === 'string') {
+      const trimmedType = rawExplicitFbPostType.trim();
+      if (trimmedType.startsWith('[') && trimmedType.endsWith(']')) {
+        try {
+          rawExplicitFbPostType = JSON.parse(trimmedType);
+        } catch {
+          return await refusePost(supabase, userId, corsHeaders, 400, 'INVALID_REQUEST', 'facebook_post_type must be one of: feed, story, reel.');
+        }
+      }
+    }
+    const validFbPostTypes = new Set(['feed', 'story', 'reel']);
+    let explicitPostSurfaces: Array<'feed' | 'story' | 'reel'> | null = null;
+    if (rawExplicitFbPostType !== undefined && rawExplicitFbPostType !== null) {
+      const explicitEntries = Array.isArray(rawExplicitFbPostType) ? rawExplicitFbPostType : [rawExplicitFbPostType];
+      if (
+        explicitEntries.length === 0 ||
+        explicitEntries.some((entry) => typeof entry !== 'string' || !validFbPostTypes.has(entry.trim().toLowerCase()))
+      ) {
+        return await refusePost(supabase, userId, corsHeaders, 400, 'INVALID_REQUEST', 'facebook_post_type must be one of: feed, story, reel.');
+      }
+      explicitPostSurfaces = (explicitEntries as string[]).map((entry) => entry.trim().toLowerCase() as 'feed' | 'story' | 'reel');
+      if (new Set(explicitPostSurfaces).size > 1) {
+        return await refusePost(
+          supabase,
+          userId,
+          corsHeaders,
+          400,
+          'FACEBOOK_MULTI_SURFACE_UNSUPPORTED',
+          'Multi-surface Facebook posts are not supported; publish each surface (feed, story, or reel) as a separate post.',
+        );
+      }
+    }
+
+    if (explicitPostSurfaces && mediaSurfaces && explicitPostSurfaces[0] !== mediaSurfaces[0]) {
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'FACEBOOK_MULTI_SURFACE_UNSUPPORTED',
+        'Conflicting Facebook surfaces specified in facebook_post_type and facebook_media_type; create separate posts for each surface.',
+      );
+    }
+
+    const inferredPostType = explicitPostSurfaces
+      ? (Array.isArray(rawExplicitFbPostType) ? explicitPostSurfaces : explicitPostSurfaces[0])
+      : mediaSurfaces
+        ? (Array.isArray(normalizedFbMediaType) ? mediaSurfaces : mediaSurfaces[0])
+        : 'feed';
+
+    const fbPostTypes = Array.isArray(inferredPostType) ? inferredPostType : [inferredPostType];
+    if (
+      fbPostTypes.some((entry) => entry === 'reel') &&
+      !hasRequestedMedia
+    ) {
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'FACEBOOK_REELS_MEDIA_REQUIRED',
+        'Facebook Reels require at least one attached media file, URL, or base64 item.',
+      );
+    }
+    if (
+      fbPostTypes.some((entry) => entry === 'story') &&
+      !hasRequestedMedia
+    ) {
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'FACEBOOK_STORY_MEDIA_REQUIRED',
+        'Facebook Stories require at least one attached media file, URL, or base64 item.',
+      );
+    }
+
     metadata.facebook = {
       pageId: facebook_page_id,
-      mediaType: facebook_media_type, // 'REELS' or 'STORIES'
+      mediaType: (Array.isArray(normalizedFbMediaType)
+        ? normalizedFbMediaType
+        : normalizedFbMediaType ?? undefined) as "REELS" | "STORIES" | ("REELS" | "STORIES")[] | undefined,
     };
-    // Facebook Reels support - post_type can be 'feed', 'story', or 'reel'
-    metadata.facebook_post_type = body.facebook_post_type || 'feed';
+    if (facebook_page_id !== undefined) metadata.facebook_page_id = facebook_page_id || null;
+    metadata.facebook_post_type = inferredPostType;
     metadata.facebook_reel_description = body.facebook_reel_description || null;
-    
-    metadata.facebook_location = body.facebook_location || null;
+
+    const resolvedFbLocationId = body.facebook_location_id || body.facebook_location || null;
+    metadata.facebook_location = resolvedFbLocationId;
+    if (resolvedFbLocationId !== null) {
+      metadata.facebook_location_id = resolvedFbLocationId;
+    }
     metadata.facebook_first_comment = body.facebook_first_comment || first_comment || null;
     metadata.facebook_link = body.facebook_link || null;
     metadata.facebook_share_to_story = body.facebook_share_to_story ?? false;
+    if (body.facebook_tags !== undefined) metadata.facebook_tags = body.facebook_tags || null;
+    if (body.facebook_reel_collaborator !== undefined) {
+      metadata.facebook_reel_collaborator = body.facebook_reel_collaborator || null;
+    }
   }
 
-  // Pinterest metadata - with board validation
+  // Pinterest metadata - fail closed on unknown explicit pinterest_board_id across ALL targeted accounts (D5)
+  let pinterestBoardIdUsed: string | null = null;
   if (platforms.includes('pinterest')) {
-    let validatedBoardId = pinterest_board_id;
+    const explicitBoardId = typeof pinterest_board_id === 'string' && pinterest_board_id.trim() !== ''
+      ? pinterest_board_id.trim()
+      : null;
+    if (pinterest_board_id !== undefined && pinterest_board_id !== null && typeof pinterest_board_id !== 'string') {
+      return await refusePost(supabase, userId, corsHeaders, 400, 'PINTEREST_BOARD_NOT_FOUND', 'pinterest_board_id must be a string.');
+    }
 
-    // Get the Pinterest account for this user
-    let pinterestAccountQuery = supabase
-      .from('social_accounts')
-      .select('id, access_token, platform_user_id')
-      .eq('user_id', userId)
-      .eq('platform', 'pinterest')
-      .eq('is_active', true);
+    let validatedBoardId: string | undefined = explicitBoardId ?? undefined;
 
-    // If specific account IDs were validated, filter by those
-    if (validatedAccountIds && validatedAccountIds.length > 0) {
-      // Get Pinterest accounts from the validated list
-      const { data: validatedPinterestAccounts } = await supabase
+    let pinterestAccounts: Array<{ id: string; access_token?: string | null; platform_user_id?: string | null }> =
+      selectedAccounts.filter((acc) => acc.platform === 'pinterest');
+
+    if (pinterestAccounts.length === 0 && !validatedAccountIds) {
+      const { data: queriedPinterest, error: pinterestAccountError } = await supabase
         .from('social_accounts')
-        .select('id')
+        .select('id, access_token, platform_user_id')
         .eq('user_id', userId)
         .eq('platform', 'pinterest')
-        .eq('is_active', true)
-        .in('id', validatedAccountIds);
+        .eq('is_active', true);
 
-      if (validatedPinterestAccounts && validatedPinterestAccounts.length > 0) {
-        pinterestAccountQuery = pinterestAccountQuery.in('id', validatedPinterestAccounts.map((a: any) => a.id));
+      if (pinterestAccountError) {
+        console.error('Error fetching Pinterest account:', pinterestAccountError);
       }
+      pinterestAccounts = queriedPinterest || [];
     }
 
-    const { data: pinterestAccount, error: pinterestAccountError } = await pinterestAccountQuery.limit(1).maybeSingle();
-
-    if (pinterestAccountError) {
-      console.error('Error fetching Pinterest account:', pinterestAccountError);
+    if (explicitBoardId && (pinterestAccounts.length === 0 || pinterestAccounts.some((acc) => !acc.access_token))) {
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'PINTEREST_BOARD_NOT_FOUND',
+        `Unable to verify Pinterest board "${explicitBoardId}" because no connected Pinterest token is available.`,
+      );
     }
 
-    if (pinterestAccount?.access_token) {
-      // Fetch actual boards from Pinterest API to validate
-      try {
-        const boardsResponse = await fetch('https://api.pinterest.com/v5/boards', {
-          headers: {
-            'Authorization': `Bearer ${pinterestAccount.access_token}`,
-          },
-        });
-
-        if (boardsResponse.ok) {
-          const boardsData = await boardsResponse.json();
-          const actualBoards = boardsData.items || [];
-          console.log(`Found ${actualBoards.length} Pinterest boards for validation`);
-
-          if (pinterest_board_id) {
-            // Check if the provided board ID is valid
-            const boardExists = actualBoards.some((b: any) => b.id === pinterest_board_id);
-
-            if (!boardExists) {
-              // The provided ID doesn't match any board - it might be a user ID or invalid
-              console.warn(`Provided pinterest_board_id "${pinterest_board_id}" not found in user's boards. User might have provided their Pinterest user ID instead of a board ID.`);
-
-              // Auto-select the first available board
-              if (actualBoards.length > 0) {
-                validatedBoardId = actualBoards[0].id;
-                console.log(`Auto-selected first available board: ${validatedBoardId} (${actualBoards[0].name})`);
-              } else {
-                console.error('No Pinterest boards available for this user');
-              }
-            } else {
-              console.log(`Validated pinterest_board_id: ${pinterest_board_id}`);
-            }
-          } else {
-            // No board ID provided, auto-select the first one
-            if (actualBoards.length > 0) {
-              validatedBoardId = actualBoards[0].id;
-              console.log(`No board ID provided, auto-selected first board: ${validatedBoardId} (${actualBoards[0].name})`);
-            } else {
-              console.error('No Pinterest boards available and none specified');
-            }
+    if (explicitBoardId) {
+      const pinterestDeadlineMs = Date.now() + 15_000;
+      for (const account of pinterestAccounts) {
+        try {
+          const boardsResult = await fetchPinterestBoards(account.access_token!, {
+            stopOnBoardId: explicitBoardId,
+            deadlineMs: pinterestDeadlineMs,
+          });
+          if (!boardsResult.ok) {
+            console.error('Failed to fetch Pinterest boards for validation:', boardsResult.status);
+            return await refusePost(
+              supabase,
+              userId,
+              corsHeaders,
+              400,
+              'PINTEREST_BOARD_NOT_FOUND',
+              `Unable to verify Pinterest board "${explicitBoardId}" because Pinterest boards could not be retrieved.`,
+              { error_details: { account_id: account.id, requested_board_id: explicitBoardId } },
+            );
           }
-        } else {
-          console.error('Failed to fetch Pinterest boards for validation:', boardsResponse.status);
+          const boardExists = boardsResult.boards.some((b) => b.id === explicitBoardId);
+          if (!boardExists) {
+            return await refusePost(
+              supabase,
+              userId,
+              corsHeaders,
+              400,
+              'PINTEREST_BOARD_NOT_FOUND',
+              `Pinterest board "${explicitBoardId}" was not found on connected account ${account.id}.`,
+              {
+                error_details: {
+                  account_id: account.id,
+                  requested_board_id: explicitBoardId,
+                  available_board_ids: boardsResult.boards.map((b) => b.id),
+                },
+              },
+            );
+          }
+        } catch (boardFetchError) {
+          console.error('Error fetching Pinterest boards:', boardFetchError);
+          return await refusePost(
+            supabase,
+            userId,
+            corsHeaders,
+            400,
+            'PINTEREST_BOARD_NOT_FOUND',
+            `Unable to verify Pinterest board "${explicitBoardId}".`,
+            { error_details: { account_id: account.id, requested_board_id: explicitBoardId } },
+          );
         }
+      }
+      validatedBoardId = explicitBoardId;
+    } else if (pinterestAccounts.length === 1 && pinterestAccounts[0]?.access_token) {
+      // Single-account auto-selection: inspect page 1 only and refuse empty board inventory.
+      // For multi-account posts with omitted board, leave per-destination selection to process-post.
+      let boardsResult: { ok: true; boards: PinterestBoardItem[] } | { ok: false; status?: number } | null = null;
+      try {
+        boardsResult = await fetchPinterestBoards(pinterestAccounts[0].access_token, {
+          maxPages: 1,
+          deadlineMs: Date.now() + 10_000,
+        });
       } catch (boardFetchError) {
-        console.error('Error fetching Pinterest boards:', boardFetchError);
+        console.error('Error fetching Pinterest boards for auto-selection:', boardFetchError);
+      }
+      if (boardsResult?.ok) {
+        if (boardsResult.boards.length === 0) {
+          return await refusePost(
+            supabase,
+            userId,
+            corsHeaders,
+            400,
+            'PINTEREST_BOARD_NOT_FOUND',
+            'No Pinterest boards found on connected account. Please create a board first.',
+            { error_details: { account_id: pinterestAccounts[0].id } },
+          );
+        }
+        validatedBoardId = boardsResult.boards[0].id;
+        console.log(`No board ID provided, auto-selected first board: ${validatedBoardId} (${boardsResult.boards[0].name})`);
       }
     }
 
+    pinterestBoardIdUsed = validatedBoardId ?? null;
     metadata.pinterest = {
       boardId: validatedBoardId,
       title: pinterest_title || title,
       link: pinterest_link,
       altText: pinterest_alt_text || alt_text,
     };
+    metadata.pinterest_board_id = pinterestBoardIdUsed;
+    if (pinterest_title !== undefined || title !== undefined) {
+      metadata.pinterest_title = pinterest_title || title || null;
+    }
+    if (pinterest_link !== undefined) metadata.pinterest_link = pinterest_link || null;
+    if (pinterest_alt_text !== undefined || alt_text !== undefined) {
+      metadata.pinterest_alt_text = pinterest_alt_text || alt_text || null;
+    }
+    if (pinterest_note !== undefined) metadata.pinterest_note = pinterest_note || null;
   }
 
-  // LinkedIn metadata
+  // LinkedIn metadata (D4: flat keys + nested compat)
   if (platforms.includes('linkedin')) {
+    const resolvedArticleLink = linkedin_article_url || body.linkedin_article_link || null;
     metadata.linkedin = {
       pageId: linkedin_page_id,
-      articleUrl: linkedin_article_url,
+      articleUrl: resolvedArticleLink ?? undefined,
     };
+    if (linkedin_page_id !== undefined) metadata.linkedin_page_id = linkedin_page_id || null;
+    if (resolvedArticleLink !== null) metadata.linkedin_article_link = resolvedArticleLink;
+    if (body.linkedin_visibility !== undefined) metadata.linkedin_visibility = body.linkedin_visibility || null;
+    if (body.linkedin_first_comment !== undefined || first_comment !== undefined) {
+      metadata.linkedin_first_comment = body.linkedin_first_comment || first_comment || null;
+    }
+  }
+
+  // Reddit metadata (D2: require subreddit when posting to reddit)
+  if (platforms.includes('reddit')) {
+    const normalizedSubreddit = typeof reddit_subreddit === 'string'
+      ? reddit_subreddit.trim().replace(/^\/?r\//i, '').trim()
+      : '';
+    if (!normalizedSubreddit) {
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'REDDIT_SUBREDDIT_REQUIRED',
+        'reddit_subreddit is required when posting to reddit.',
+      );
+    }
+    if (
+      reddit_post_type !== undefined &&
+      reddit_post_type !== null &&
+      (typeof reddit_post_type !== 'string' || !['self', 'link', 'image'].includes(reddit_post_type))
+    ) {
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'INVALID_REDDIT_OPTION',
+        'reddit_post_type must be one of: self, link, image.',
+      );
+    }
+    let normalizedRedditLinkUrl: string | null | undefined = undefined;
+    if (reddit_link_url !== undefined && reddit_link_url !== null) {
+      if (typeof reddit_link_url !== 'string') {
+        return await refusePost(
+          supabase,
+          userId,
+          corsHeaders,
+          400,
+          'INVALID_REDDIT_OPTION',
+          'reddit_link_url must be a valid http or https URL string.',
+        );
+      }
+      const trimmedLinkUrl = reddit_link_url.trim();
+      if (trimmedLinkUrl.length > 0) {
+        let parsedRedditLink: URL;
+        try {
+          parsedRedditLink = new URL(trimmedLinkUrl);
+        } catch {
+          return await refusePost(
+            supabase,
+            userId,
+            corsHeaders,
+            400,
+            'INVALID_REDDIT_OPTION',
+            'reddit_link_url must be a valid http or https URL.',
+          );
+        }
+        if (parsedRedditLink.protocol !== 'http:' && parsedRedditLink.protocol !== 'https:') {
+          return await refusePost(
+            supabase,
+            userId,
+            corsHeaders,
+            400,
+            'INVALID_REDDIT_OPTION',
+            'reddit_link_url must use http or https.',
+          );
+        }
+        normalizedRedditLinkUrl = trimmedLinkUrl;
+      } else {
+        normalizedRedditLinkUrl = null;
+      }
+    }
+    if (reddit_post_type === 'link' && !normalizedRedditLinkUrl) {
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'INVALID_REDDIT_OPTION',
+        'reddit_link_url is required when reddit_post_type is "link".',
+      );
+    }
+    if (reddit_post_type === 'image' && !hasRequestedMedia) {
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        'INVALID_REDDIT_OPTION',
+        'At least one image media file, URL, or base64 item is required when reddit_post_type is "image".',
+      );
+    }
+    for (
+      const [flagName, flagVal] of [
+        ['reddit_spoiler', reddit_spoiler],
+        ['reddit_nsfw', reddit_nsfw],
+        ['reddit_send_replies', reddit_send_replies],
+      ] as const
+    ) {
+      if (flagVal !== undefined && typeof flagVal !== 'boolean') {
+        return await refusePost(
+          supabase,
+          userId,
+          corsHeaders,
+          400,
+          'INVALID_REDDIT_OPTION',
+          `${flagName} must be a boolean.`,
+        );
+      }
+    }
+
+    metadata.reddit_subreddit = normalizedSubreddit;
+    metadata.reddit_title = reddit_title || title || null;
+    if (reddit_post_type !== undefined) metadata.reddit_post_type = reddit_post_type || null;
+    if (normalizedRedditLinkUrl !== undefined) metadata.reddit_link_url = normalizedRedditLinkUrl;
+    if (reddit_spoiler !== undefined) metadata.reddit_spoiler = reddit_spoiler;
+    if (reddit_nsfw !== undefined) metadata.reddit_nsfw = reddit_nsfw;
+    if (reddit_send_replies !== undefined) metadata.reddit_send_replies = reddit_send_replies;
+    if (reddit_flair !== undefined) metadata.reddit_flair = reddit_flair || null;
   }
 
   // Twitter metadata - Complete settings with process-post expected format
@@ -1275,6 +1689,29 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     metadata.twitter_poll_duration = twitter_poll_enabled ? (parseInt(String(twitter_poll_duration)) || 1440) : null;
   }
 
+  // Threads metadata
+  if (platforms.includes('threads')) {
+    if (body.threads_reply_control !== undefined) metadata.threads_reply_control = body.threads_reply_control || null;
+    if (body.threads_location_id !== undefined) metadata.threads_location_id = body.threads_location_id || null;
+    if (body.threads_first_comment !== undefined) metadata.threads_first_comment = body.threads_first_comment || null;
+    if (body.threads_cross_share_to_ig !== undefined) metadata.threads_cross_share_to_ig = body.threads_cross_share_to_ig;
+    if (body.threads_cross_share_to_ig_dark_mode !== undefined) {
+      metadata.threads_cross_share_to_ig_dark_mode = body.threads_cross_share_to_ig_dark_mode;
+    }
+  }
+
+  // Bluesky metadata
+  if (platforms.includes('bluesky')) {
+    if (body.bluesky_alt_text !== undefined || alt_text !== undefined) {
+      metadata.bluesky_alt_text = body.bluesky_alt_text || alt_text || null;
+    }
+    if (body.bluesky_language !== undefined) metadata.bluesky_language = body.bluesky_language || null;
+    if (body.bluesky_embed_link !== undefined) metadata.bluesky_embed_link = body.bluesky_embed_link || null;
+    if (body.bluesky_content_warning !== undefined) metadata.bluesky_content_warning = body.bluesky_content_warning || null;
+    if (body.bluesky_adult_content !== undefined) metadata.bluesky_adult_content = body.bluesky_adult_content;
+    if (body.bluesky_reply_control !== undefined) metadata.bluesky_reply_control = body.bluesky_reply_control || null;
+  }
+
   // Store operation type and async settings
   metadata.operation = operation || 'upload_photos';
   metadata.upload_async = upload_async ?? true;
@@ -1293,12 +1730,89 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
   // Store webhook configuration for per-request callbacks. The secret is
   // generated here so callers cannot choose or reuse signing material.
   if (webhook_url) {
+    if (typeof webhook_url !== 'string') {
+      return await refusePost(supabase, userId, corsHeaders, 400, 'INVALID_WEBHOOK_URL', 'webhook_url must be a public HTTPS URL');
+    }
+    const webhookValidationError = validateWebhookTarget(webhook_url);
+    if (webhookValidationError) {
+      return await refusePost(supabase, userId, corsHeaders, 400, 'INVALID_WEBHOOK_URL', webhookValidationError);
+    }
     const webhookSecret = crypto.randomUUID();
     metadata.webhook_url = webhook_url;
     metadata.webhook_secret = webhookSecret;
   }
 
   console.log('Built metadata fields:', Object.keys(metadata));
+
+  // Now that all request options, accounts, and platform preflight checks succeeded,
+  // download media_urls and upload media_base64 (TKGz: never spend media quota on invalid requests).
+  console.log('Media URLs to process:', mediaUrlsArray);
+
+  if (mediaUrlsArray.length > 0) {
+    console.log('Processing', mediaUrlsArray.length, 'media URLs...');
+    const uploadErrors: string[] = [];
+
+    for (const url of mediaUrlsArray) {
+      if (typeof url === 'string' && url.trim()) {
+        const result = await downloadAndUploadMedia(supabase, userId, url.trim());
+        if (result.id) {
+          finalMediaFileIds.push(result.id);
+        } else if (result.error) {
+          uploadErrors.push(`${url}: ${result.error}`);
+        }
+      }
+    }
+
+    if (uploadErrors.length > 0 && finalMediaFileIds.length === 0) {
+      const quota = mediaQuotaFailureResponse(corsHeaders, uploadErrors);
+      if (quota) return quota;
+      return await refusePost(supabase, userId, corsHeaders, 400, 'MEDIA_UPLOAD_FAILED', 'Failed to upload media from URLs', {
+        details: uploadErrors,
+        error_details: { errors: uploadErrors },
+        hint: 'Ensure all media URLs are publicly accessible direct links to image/video files',
+      });
+    }
+
+    if (uploadErrors.length > 0) {
+      console.warn('Some media URLs failed to upload:', uploadErrors);
+    }
+
+    console.log('Final media_file_ids after URL processing:', finalMediaFileIds);
+  }
+
+  if (mediaBase64Array.length > 0) {
+    console.log('Processing', mediaBase64Array.length, 'base64 media items...');
+    const uploadErrors: string[] = [];
+
+    for (let i = 0; i < mediaBase64Array.length; i++) {
+      const base64Data = mediaBase64Array[i];
+      const normalized = normalizeBase64Media(typeof base64Data === 'string' ? base64Data : '', undefined);
+      if (!normalized.ok) {
+        uploadErrors.push(`base64[${i}]: ${describeBase64Failure(normalized.reason)}`);
+        continue;
+      }
+      try {
+        const mediaFile = await uploadFileFromBase64(supabase, userId, normalized.dataUrl);
+        if (mediaFile?.id) {
+          finalMediaFileIds.push(mediaFile.id);
+        }
+      } catch (err: unknown) {
+        uploadErrors.push(`base64[${i}]: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    if (uploadErrors.length > 0 && finalMediaFileIds.length === 0) {
+      const quota = mediaQuotaFailureResponse(corsHeaders, uploadErrors);
+      if (quota) return quota;
+      return await refusePost(supabase, userId, corsHeaders, 400, 'MEDIA_UPLOAD_FAILED', 'None of the supplied base64 media could be uploaded.', {
+        details: uploadErrors,
+        error_details: { errors: uploadErrors },
+      });
+    }
+    if (uploadErrors.length > 0) {
+      console.warn('Some base64 media failed to upload:', uploadErrors);
+    }
+  }
 
   // Use title as caption fallback if caption not provided
   const finalCaption = caption || title || '';
@@ -1368,12 +1882,12 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
       console.error('Quota check error (continuing to insert; trigger will enforce):', quotaError);
     } else if (quotaAllowed === false) {
       console.log('Post quota exceeded for user:', userId);
-      return new Response(
-        JSON.stringify({
-          error: 'Post quota exceeded. Free plans are limited to 2 posts per day and 30 posts per month. Upgrade to continue.',
-          code: 'POST_QUOTA_EXCEEDED',
-        }),
-        { status: 429, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      return createPostError(
+        corsHeaders,
+        429,
+        'POST_QUOTA_EXCEEDED',
+        'Post quota exceeded. Free plans are limited to 2 posts per day and 30 posts per month. Upgrade to continue.',
+        { code: 'POST_QUOTA_EXCEEDED' },
       );
     }
   } catch (quotaCheckErr) {
@@ -1400,12 +1914,12 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     console.error('Error creating post:', postError);
     const msg = postError.message || '';
     if (msg.includes('POST_QUOTA_DAILY_EXCEEDED') || msg.includes('POST_QUOTA_MONTHLY_EXCEEDED') || msg.includes('POST_QUOTA_DENIED')) {
-      return new Response(
-        JSON.stringify({
-          error: msg.replace(/^.*POST_QUOTA_[A-Z_]+:\s*/i, '') || 'Post quota exceeded.',
-          code: 'POST_QUOTA_EXCEEDED',
-        }),
-        { status: 429, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      return createPostError(
+        corsHeaders,
+        429,
+        'POST_QUOTA_EXCEEDED',
+        msg.replace(/^.*POST_QUOTA_[A-Z_]+:\s*/i, '') || 'Post quota exceeded.',
+        { code: 'POST_QUOTA_EXCEEDED' },
       );
     }
     return new Response(
@@ -1468,6 +1982,7 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
       scheduled: !!finalScheduledAt,
       ...(platformResults ? { platform_results: platformResults } : {}),
       ...(youtubeWarnings.length > 0 ? { warnings: youtubeWarnings } : {}),
+      ...(pinterestBoardIdUsed ? { pinterest_board_id_used: pinterestBoardIdUsed } : {}),
       message: finalScheduledAt ? 'Post scheduled successfully' : 'Post created and processing started',
       metadata_applied: stripYoutubeCaptionFromMetadata(metadata),
       account_ids_used: validatedAccountIds || 'auto-selected first account per platform'
@@ -1712,25 +2227,50 @@ async function handleGetPosts(req: Request, supabase: any, userId: string, url: 
   const corsHeaders = restrictedCorsHeaders(req);
   console.log('Fetching posts for user:', userId);
 
-  const limit = parseInt(url.searchParams.get('limit') || '50');
-  const offset = parseInt(url.searchParams.get('offset') || '0');
+  const rawLimit = Number.parseInt(url.searchParams.get('limit') || '50', 10);
+  const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, rawLimit)) : 50;
+  const rawOffset = Number.parseInt(url.searchParams.get('offset') || '0', 10);
+  const offset = Number.isFinite(rawOffset) ? Math.max(0, rawOffset) : 0;
   const status = url.searchParams.get('status');
   const platform = url.searchParams.get('platform');
   const accountId = url.searchParams.get('account_id');
   const dateFrom = url.searchParams.get('date_from');
   const dateTo = url.searchParams.get('date_to');
 
-  // If filtering by account_id, we need to get matching post IDs first
+  // Verify account ownership before reading platform_posts for that account (D12)
   let postIdFilter: string[] | null = null;
   if (accountId) {
-    const { data: ppRows } = await supabase
+    if (!isValidUuid(accountId)) {
+      return apiError(req, 'account_id must be a valid UUID.', 400, 'INVALID_ACCOUNT_ID');
+    }
+    const { data: ownedAccount, error: accountCheckError } = await supabase
+      .from('social_accounts')
+      .select('id')
+      .eq('id', accountId)
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (accountCheckError) {
+      console.error('Error verifying account ownership:', accountCheckError);
+      return apiError(req, 'Failed to verify account ownership.', 500, 'INTERNAL_ERROR');
+    }
+    if (!ownedAccount) {
+      return apiError(req, 'Social account not found or not owned by the authenticated user.', 404, 'ACCOUNT_NOT_FOUND');
+    }
+
+    const { data: ppRows, error: ppError } = await supabase
       .from('platform_posts')
       .select('post_id')
       .eq('social_account_id', accountId);
-    postIdFilter = ppRows?.map((r: any) => r.post_id) || [];
-    if (!postIdFilter || postIdFilter.length === 0) {
+    if (ppError) {
+      console.error('Error fetching platform_posts for account filter:', ppError);
+      return apiError(req, 'Failed to filter posts by account.', 500, 'INTERNAL_ERROR');
+    }
+    const matchedIds: string[] = (ppRows as Array<{ post_id: string }> | null)?.map((r) => r.post_id) || [];
+    postIdFilter = matchedIds;
+    if (matchedIds.length === 0) {
       return new Response(
-        JSON.stringify({ success: true, posts: [], limit, offset }),
+        JSON.stringify({ success: true, posts: [], limit, offset, filters: { platform, account_id: accountId, date_from: dateFrom, date_to: dateTo } }),
         { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
@@ -1779,7 +2319,23 @@ async function handleGetPosts(req: Request, supabase: any, userId: string, url: 
   }
 
   const sanitizedPosts = Array.isArray(posts)
-    ? posts.map((row: unknown) => sanitizePostForPublicRead(row))
+    ? posts.map((row: Record<string, unknown>) => {
+        const cleaned = sanitizePostForPublicRead(row) as Record<string, unknown>;
+        const rawPlatformPosts = cleaned?.platform_posts;
+        if (cleaned && typeof cleaned === 'object' && Array.isArray(rawPlatformPosts)) {
+          return {
+            ...cleaned,
+            platform_posts: rawPlatformPosts.map((entry) => {
+              const pp = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
+              return {
+                ...pp,
+                error_code: classifyRowErrorCode(pp.error_message),
+              };
+            }),
+          };
+        }
+        return cleaned;
+      })
     : posts;
 
   return new Response(
@@ -1810,10 +2366,14 @@ async function handleRegisterWebhook(req: Request, supabase: any, userId: string
     );
   }
 
-  const subscribedEvents = events || ['post.completed', 'post.failed', 'post.published'];
-  if (!Array.isArray(subscribedEvents) || subscribedEvents.some((event) => typeof event !== 'string' || !ALLOWED_WEBHOOK_EVENTS.has(event))) {
+  const subscribedEvents = events === undefined ? ['post.completed', 'post.failed', 'post.published'] : events;
+  if (
+    !Array.isArray(subscribedEvents) ||
+    subscribedEvents.length === 0 ||
+    subscribedEvents.some((event) => typeof event !== 'string' || !ALLOWED_WEBHOOK_EVENTS.has(event))
+  ) {
     return new Response(
-      JSON.stringify({ error: 'events contains an unsupported webhook event' }),
+      JSON.stringify({ error: 'events contains an unsupported or empty webhook event list' }),
       { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
     );
   }
@@ -1839,6 +2399,7 @@ async function handleRegisterWebhook(req: Request, supabase: any, userId: string
   const webhookId = crypto.randomUUID();
   const webhookKey = `n8n_webhook_${userId}_${webhookId}`;
   const webhookSecret = crypto.randomUUID();
+  const createdAt = new Date().toISOString();
 
   const { error: settingsError } = await supabase
     .from('app_settings')
@@ -1851,7 +2412,7 @@ async function handleRegisterWebhook(req: Request, supabase: any, userId: string
         events: subscribedEvents,
         ...filters,
         webhook_secret: webhookSecret,
-        created_at: new Date().toISOString(),
+        created_at: createdAt,
         is_active: true
       },
       description: `n8n webhook for user ${userId}`
@@ -1876,7 +2437,8 @@ async function handleRegisterWebhook(req: Request, supabase: any, userId: string
         events: subscribedEvents,
         ...filters,
         webhook_secret: webhookSecret,
-        status: 'active'
+        status: 'active',
+        created_at: createdAt,
       }
     }),
     { status: 201, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -1943,34 +2505,78 @@ async function handleDeleteWebhook(req: Request, supabase: any, userId: string, 
   );
 }
 
+const WEBHOOK_TEST_MAX_RESPONSE_BYTES = 4096;
+const WEBHOOK_TEST_TIMEOUT_MS = 10_000;
+
+async function readCappedText(response: Response, maxBytes: number, deadline: number): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new DOMException("Webhook response timed out", "TimeoutError");
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const readPromise = reader.read();
+      readPromise.catch(() => {});
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new DOMException("Webhook response timed out", "TimeoutError")),
+          Math.max(1, remainingMs),
+        );
+      });
+      const { value, done } = await (async () => {
+        try {
+          return await Promise.race([readPromise, timeoutPromise]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      })();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      chunks.push(slice);
+      total += slice.byteLength;
+      if (total >= maxBytes) break;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(combined);
+}
+
 // Handle POST /api/v1/webhooks/test - Test a webhook by sending a sample payload
-async function handleTestWebhook(req: Request, supabase: any, userId: string, body: any) {
+async function handleTestWebhook(req: Request, _supabase: unknown, userId: string, body: Record<string, unknown>) {
   const corsHeaders = restrictedCorsHeaders(req);
   console.log('Testing webhook for user:', userId);
 
   const { webhook_url } = body;
 
-  if (!webhook_url) {
-    return new Response(
-      JSON.stringify({ error: 'webhook_url is required' }),
-      { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    );
+  if (!webhook_url || typeof webhook_url !== 'string') {
+    return createPostError(corsHeaders, 400, 'INVALID_WEBHOOK_URL', 'webhook_url is required');
   }
 
   const validationError = validateWebhookTarget(webhook_url);
   if (validationError) {
-    return new Response(
-      JSON.stringify({ error: validationError }),
-      { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    );
+    return createPostError(corsHeaders, 400, 'INVALID_WEBHOOK_URL', validationError);
   }
 
+  // Synthetic test payload with zero real account or owner IDs
   const testPayload = {
     event: 'test',
     timestamp: new Date().toISOString(),
     data: {
       message: 'This is a test webhook from Postora',
-      user_id: userId,
       post: {
         id: 'test-post-id',
         caption: 'Test post caption',
@@ -1981,21 +2587,34 @@ async function handleTestWebhook(req: Request, supabase: any, userId: string, bo
   };
 
   try {
-    const response = await postWebhook(webhook_url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Postora-Event': 'test',
-        'X-Postora-Signature': 'test-signature'
+    const deadline = Date.now() + WEBHOOK_TEST_TIMEOUT_MS;
+    const response = await postWebhook(
+      webhook_url,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Postora-Event': 'test',
+          'X-Postora-Signature': 'test-signature'
+        },
+        body: JSON.stringify(testPayload)
       },
-      body: JSON.stringify(testPayload)
-    });
+      fetch,
+      {
+        timeoutMs: WEBHOOK_TEST_TIMEOUT_MS,
+        resolveDns: defaultResolveDns,
+      },
+    );
 
-    const responseText = await response.text();
+    const responseText = await readCappedText(response, WEBHOOK_TEST_MAX_RESPONSE_BYTES, deadline);
+    const delivered = response.ok;
 
     return new Response(
       JSON.stringify({
         success: true,
+        delivered,
+        status: response.status,
+        error_code: delivered ? null : 'WEBHOOK_HTTP_ERROR',
         webhook_response: {
           status: response.status,
           status_text: response.statusText,
@@ -2007,9 +2626,25 @@ async function handleTestWebhook(req: Request, supabase: any, userId: string, bo
     );
   } catch (error) {
     console.error('Error testing webhook:', error);
+    const message = error instanceof Error ? error.message : String(error);
+    const errorCode = message === WEBHOOK_REDIRECT_BLOCKED
+      ? 'WEBHOOK_REDIRECT_BLOCKED'
+      : message === WEBHOOK_REDIRECT_LIMIT
+      ? 'WEBHOOK_REDIRECT_LIMIT'
+      : message === WEBHOOK_DNS_UNAVAILABLE
+      ? 'WEBHOOK_DNS_UNAVAILABLE'
+      : error instanceof DOMException && error.name === 'TimeoutError'
+      ? 'WEBHOOK_TIMEOUT'
+      : message.includes('public HTTPS URL')
+      ? 'INVALID_WEBHOOK_URL'
+      : 'WEBHOOK_DELIVERY_FAILED';
+
     return new Response(
       JSON.stringify({
         success: false,
+        delivered: false,
+        status: null,
+        error_code: errorCode,
         error: 'Failed to reach webhook URL. Please verify the URL is correct and accessible.'
       }),
       { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -2027,6 +2662,7 @@ function toPlatformResult(pp: any) {
     post_id: pp.platform_post_id,
     post_url: pp.platform_post_url,
     error_message: pp.error_message,
+    error_code: classifyRowErrorCode(pp.error_message),
     posted_at: pp.posted_at,
     social_account_id: pp.social_account_id,
     ...(pp.platform === "instagram" && pp.response_data?.ig_post_subtype === "story" && pp.response_data?.story_job_id ? {
@@ -2039,6 +2675,7 @@ function toPlatformResult(pp: any) {
     // rest of response_data (tokens, URLs with credentials, provider bodies)
     // stays internal. The allowlist below is the only path to those fields.
     warnings: Array.isArray(pp.response_data?.warnings) ? pp.response_data.warnings : [],
+    warning_codes: classifyPlatformPostWarningCodes(pp.response_data?.warnings),
     ...(youtubeEvidenceOf(pp.response_data, pp.platform)
       ? { youtube_publish_evidence: youtubeEvidenceOf(pp.response_data, pp.platform) }
       : {}),
@@ -2373,54 +3010,6 @@ export function invalidRequestBodyResponse(req: Request, rateLimit: { remaining:
   );
 }
 
-// Helper function to send webhook notifications (can be imported by process-post)
-async function sendWebhookNotification(
-  supabase: any,
-  userId: string,
-  event: string,
-  data: any
-) {
-  console.log('Sending webhook notification:', event, 'for user:', userId);
-
-  const { data: settings, error } = await supabase
-    .from('app_settings')
-    .select('value')
-    .like('key', `n8n_webhook_${userId}_%`);
-
-  if (error || !settings?.length) {
-    console.log('No webhooks found for user:', userId);
-    return;
-  }
-
-  const payload = {
-    event,
-    timestamp: new Date().toISOString(),
-    data
-  };
-
-  for (const setting of settings) {
-    const webhook = setting.value;
-
-    if (!webhook.is_active) continue;
-    if (!webhook.events.includes(event) && !webhook.events.includes('*')) continue;
-
-    try {
-      console.log('Sending to webhook:', webhook.webhook_url);
-      await fetch(webhook.webhook_url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Postora-Event': event,
-          'X-Postora-Timestamp': payload.timestamp
-        },
-        body: JSON.stringify(payload)
-      });
-    } catch (error) {
-      console.error('Failed to send webhook to:', webhook.webhook_url, error);
-    }
-  }
-}
-
 // The router is a named, exported function so the Deno test suite
 // (rateLimitEnforcement.test.ts) can import this module without binding a
 // port and assert on the live handler source. `import.meta.main` is true
@@ -2535,7 +3124,86 @@ export async function handleRequest(req: Request): Promise<Response> {
       );
     }
 
-    // Helper to parse body as JSON or form-urlencoded
+    const FORM_COMMA_ARRAY_KEYS = new Set([
+      'platforms',
+      'media_file_ids',
+      'account_ids',
+      'youtube_tags',
+      'youtube_allowed_countries',
+      'youtube_blocked_countries',
+      'twitter_tagged_user_ids',
+      'twitter_exclude_reply_user_ids',
+      'twitter_poll_options',
+      'linkedin_destination_ids',
+      'facebook_media_type',
+    ]);
+    const FORM_BOOLEAN_KEYS = new Set([
+      'instagram_share_to_story',
+      'instagram_share_to_feed',
+      'instagram_disable_comments',
+      'instagram_hide_like_counts',
+      'facebook_share_to_story',
+      'reddit_spoiler',
+      'reddit_nsfw',
+      'reddit_send_replies',
+      'tiktok_allow_comments',
+      'tiktok_allow_comment',
+      'tiktok_disable_comment',
+      'tiktok_allow_duet',
+      'tiktok_disable_duet',
+      'tiktok_allow_stitch',
+      'tiktok_disable_stitch',
+      'tiktok_disclose_content',
+      'tiktok_disclosure_content',
+      'tiktok_your_brand',
+      'tiktok_brand_organic_toggle',
+      'tiktok_brand_content',
+      'tiktok_branded_content',
+      'tiktok_brand_content_toggle',
+      'tiktok_ai_generated',
+      'youtube_allow_embedding',
+      'youtube_embeddable',
+      'youtube_public_stats_viewable',
+      'youtube_has_paid_product_placement',
+      'youtube_notify_subscribers',
+      'bluesky_adult_content',
+      'threads_cross_share_to_ig',
+      'threads_cross_share_to_ig_dark_mode',
+      'twitter_for_super_followers_only',
+      'twitter_share_with_followers',
+      'twitter_nullcast',
+      'twitter_thread_mode',
+      'twitter_post_as_long_tweet',
+      'twitter_poll_enabled',
+    ]);
+    const FORM_NUMBER_KEYS = new Set([
+      'instagram_cover_thumbnail_offset',
+      'twitter_poll_duration',
+    ]);
+
+    function assignFormField(body: Record<string, unknown>, key: string, value: string): void {
+      if (key === 'instagram_collaborators' || key === 'instagram_user_tags') {
+        body[key] = parseFormArray(value);
+      } else if (FORM_COMMA_ARRAY_KEYS.has(key)) {
+        try {
+          body[key] = JSON.parse(value);
+        } catch {
+          body[key] = value.split(',').map((s) => s.trim()).filter(Boolean);
+        }
+      } else if (YOUTUBE_DECLARATION_FORM_KEYS.has(key)) {
+        body[key] = parseExplicitDeclaration(value);
+      } else if (FORM_BOOLEAN_KEYS.has(key)) {
+        body[key] = parseFormBoolean(value, key);
+      } else if (FORM_NUMBER_KEYS.has(key)) {
+        const trimmed = value.trim();
+        const parsed = Number(trimmed);
+        body[key] = trimmed !== '' && Number.isFinite(parsed) ? parsed : value;
+      } else {
+        body[key] = value;
+      }
+    }
+
+    // Helper to parse body as JSON, form-urlencoded, or multipart form-data
     async function parseRequestBody(request: Request): Promise<any> {
       const contentType = request.headers.get('content-type') || '';
 
@@ -2544,78 +3212,21 @@ export async function handleRequest(req: Request): Promise<Response> {
       } else if (contentType.includes('application/x-www-form-urlencoded')) {
         const text = await request.text();
         const params = new URLSearchParams(text);
-        const body: Record<string, any> = {};
-
+        const body: Record<string, unknown> = {};
         for (const [key, value] of params.entries()) {
-          // Handle array fields (platforms, media_file_ids, account_ids, etc.)
-          if (key === 'instagram_collaborators') {
-            body[key] = parseFormArray(value);
-          } else if (key === 'platforms' || key === 'media_file_ids' || key === 'account_ids' ||
-            key === 'youtube_tags' ||
-            key === 'youtube_allowed_countries' || key === 'youtube_blocked_countries') {
-            // Try to parse as JSON array first, otherwise split by comma
-            try {
-              body[key] = JSON.parse(value);
-            } catch {
-              body[key] = value.split(',').map(s => s.trim()).filter(Boolean);
-            }
-          } else if (YOUTUBE_DECLARATION_FORM_KEYS.has(key)) {
-            body[key] = parseExplicitDeclaration(value);
-          } else if (key === 'instagram_share_to_story') {
-            body[key] = parseFormBoolean(value);
-          } else if (key === 'youtube_allow_embedding' ||
-            key === 'youtube_embeddable' ||
-            key === 'youtube_public_stats_viewable' ||
-            key === 'youtube_has_paid_product_placement' || key === 'youtube_notify_subscribers' ||
-            key === 'tiktok_allow_comments' ||
-            key === 'tiktok_allow_duet' || key === 'tiktok_allow_stitch' ||
-            key === 'tiktok_disclosure_content' || key === 'tiktok_brand_content' ||
-            key === 'instagram_share_to_feed') {
-            // Handle boolean fields
-            body[key] = value === 'true' || value === '1';
+          assignFormField(body, key, value);
+        }
+        return body;
+      } else if (contentType.includes('multipart/form-data')) {
+        const formData = await request.formData();
+        const body: Record<string, unknown> = {};
+        for (const [key, value] of formData.entries()) {
+          if (typeof value === 'string') {
+            assignFormField(body, key, value);
           } else {
             body[key] = value;
           }
         }
-
-        return body;
-      } else if (contentType.includes('multipart/form-data')) {
-        // Handle multipart form data
-        const formData = await request.formData();
-        const body: Record<string, any> = {};
-
-        for (const [key, value] of formData.entries()) {
-          if (YOUTUBE_DECLARATION_FORM_KEYS.has(key)) {
-            body[key] = typeof value === 'string' ? parseExplicitDeclaration(value) : value;
-          } else if (key === 'instagram_share_to_story') {
-            body[key] = typeof value === 'string' ? parseFormBoolean(value) : value;
-          } else if (typeof value === 'string') {
-            // Handle array fields
-            if (key === 'instagram_collaborators') {
-              body[key] = parseFormArray(value);
-            } else if (key === 'platforms' || key === 'media_file_ids' || key === 'account_ids' ||
-              key === 'youtube_tags' ||
-              key === 'youtube_allowed_countries' || key === 'youtube_blocked_countries') {
-              try {
-                body[key] = JSON.parse(value);
-              } catch {
-                body[key] = value.split(',').map(s => s.trim()).filter(Boolean);
-              }
-            } else if (key === 'youtube_allow_embedding' ||
-              key === 'youtube_embeddable' ||
-              key === 'youtube_public_stats_viewable' ||
-              key === 'youtube_has_paid_product_placement' || key === 'youtube_notify_subscribers' ||
-              key === 'tiktok_allow_comments' ||
-              key === 'tiktok_allow_duet' || key === 'tiktok_allow_stitch' ||
-              key === 'tiktok_disclosure_content' || key === 'tiktok_brand_content' ||
-              key === 'instagram_share_to_feed') {
-              body[key] = value === 'true' || value === '1';
-            } else {
-              body[key] = value;
-            }
-          }
-        }
-
         return body;
       } else {
         // No recognised content-type: read the body once and decide from the
@@ -2626,28 +3237,11 @@ export async function handleRequest(req: Request): Promise<Response> {
           return parseJsonText(text);
         }
 
-        // Try form-urlencoded as last resort
         const params = new URLSearchParams(text);
-        const body: Record<string, any> = {};
-
+        const body: Record<string, unknown> = {};
         for (const [key, value] of params.entries()) {
-          if (key === 'instagram_collaborators') {
-            body[key] = parseFormArray(value);
-          } else if (key === 'platforms' || key === 'media_file_ids' || key === 'account_ids') {
-            try {
-              body[key] = JSON.parse(value);
-            } catch {
-              body[key] = value.split(',').map(s => s.trim()).filter(Boolean);
-            }
-          } else if (YOUTUBE_DECLARATION_FORM_KEYS.has(key)) {
-            body[key] = parseExplicitDeclaration(value);
-          } else if (key === 'instagram_share_to_story') {
-            body[key] = parseFormBoolean(value);
-          } else {
-            body[key] = value;
-          }
+          assignFormField(body, key, value);
         }
-
         return body;
       }
     }

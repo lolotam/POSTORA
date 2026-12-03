@@ -23,6 +23,8 @@ const messageInput = {
   timestamp: "2026-08-20T03:10:00.000Z",
 };
 const messagePayload = buildMessagePayload(messageInput);
+const allowPublicDns = (_host: string, recordType: "A" | "AAAA") =>
+  Promise.resolve(recordType === "A" ? ["93.184.216.34"] : []);
 
 Deno.test("buildMessagePayload emits the shared messaging envelope", () => {
   assertEquals(buildMessagePayload(messageInput), {
@@ -89,6 +91,7 @@ Deno.test("dispatchMessageEvent matches aliases, wildcard, and active subscripti
       requests.push(String(url));
       return new Response(null, { status: 204 });
     },
+    resolveDns: allowPublicDns,
   });
 
   assertEquals(requests.sort(), ["https://a.example", "https://b.example"]);
@@ -105,6 +108,7 @@ Deno.test("dispatchMessageEvent disables a destination at ten failures", async (
 
   await dispatchMessageEvent(admin, "user-1", messagePayload, {
     fetcher: async () => new Response(null, { status: 500 }),
+    resolveDns: allowPublicDns,
   });
 
   assertEquals((updates[0].value.value as Record<string, unknown>).failure_count, 10);
@@ -129,6 +133,7 @@ Deno.test("dispatchMessageEvent keeps at most five destinations in flight", asyn
       active -= 1;
       return new Response(null, { status: 204 });
     },
+    resolveDns: allowPublicDns,
     deadlineMs: 1000,
   });
 
@@ -153,6 +158,7 @@ Deno.test("dispatchMessageEvent skips undelivered destinations once the deadline
 
   await dispatchMessageEvent(admin, "user-1", messagePayload, {
     deadlineMs: 50,
+    resolveDns: allowPublicDns,
     fetcher: async (url) => {
       attempted.push(String(url));
       await new Promise((resolve) => setTimeout(resolve, 80));
@@ -177,6 +183,7 @@ Deno.test("legacy whatsapp_webhooks subscribers keep their original body and sig
   let sent: any;
 
   await dispatchMessageEvent(admin, "user-1", messagePayload, {
+    resolveDns: allowPublicDns,
     fetcher: async (_url, init) => {
       sent = { body: JSON.parse(String(init?.body)), headers: init?.headers as Record<string, string> };
       return new Response(null, { status: 204 });
@@ -201,6 +208,7 @@ Deno.test("a legacy row with no events column still receives every message", asy
   let delivered = false;
 
   await dispatchMessageEvent(admin, "user-1", messagePayload, {
+    resolveDns: allowPublicDns,
     fetcher: async () => {
       delivered = true;
       return new Response(null, { status: 204 });
@@ -381,6 +389,7 @@ Deno.test("dispatchN8nEvent honours platform and account filters and comment ali
     updates: [],
   });
   await dispatchN8nEvent(admin, "user-1", buildCommentPayload(commentInput), {
+    resolveDns: allowPublicDns,
     fetcher: async (url) => { requests.push(String(url)); return new Response(null, { status: 204 }); },
   });
   assertEquals(requests.sort(), ["https://alias.example", "https://generic.example", "https://this-account.example"]);
@@ -397,6 +406,7 @@ Deno.test("legacy whatsapp_webhooks rows never receive non-message events", asyn
     updates,
   });
   await dispatchN8nEvent(admin, "user-1", buildCommentPayload(commentInput), {
+    resolveDns: allowPublicDns,
     fetcher: async (url) => { requests.push(String(url)); return new Response(null, { status: 204 }); },
   });
   assertEquals(requests, []);
@@ -441,6 +451,7 @@ Deno.test("threads mention envelope keeps the legacy event/timestamp/data body",
     updates: [],
   });
   await dispatchN8nEvent(admin, "user-1", envelope, {
+    resolveDns: allowPublicDns,
     fetcher: async (_url, init) => {
       headers.push((init as RequestInit).headers as Record<string, string>);
       return new Response(null, { status: 204 });
@@ -664,6 +675,7 @@ Deno.test("toLegacyPayload body is byte-for-byte unchanged: it reads only sender
   let sent: any;
 
   await dispatchMessageEvent(admin, "user-1", messagePayload, {
+    resolveDns: allowPublicDns,
     fetcher: async (_url, init) => {
       sent = JSON.parse(String(init?.body));
       return new Response(null, { status: 204 });
@@ -693,6 +705,7 @@ Deno.test("the settings registry body carries the five-key sender untouched", as
   let sent: any;
 
   await dispatchMessageEvent(admin, "user-1", messagePayload, {
+    resolveDns: allowPublicDns,
     fetcher: async (_url, init) => {
       sent = JSON.parse(String(init?.body));
       return new Response(null, { status: 204 });
@@ -700,4 +713,55 @@ Deno.test("the settings registry body carries the five-key sender untouched", as
   });
 
   assertEquals(sent.sender, { id: "96512345678", name: "Customer", username: null, handle: null, phone: "+96512345678" });
+});
+
+Deno.test("dispatchMessageEvent validates injected resolveDns and treats unsafe IPs as failures", async () => {
+  const updates: Array<{ key: string; value: Record<string, unknown> }> = [];
+  const fetched: string[] = [];
+  const admin = stubAdmin({
+    settings: [{ key: "k", value: { webhook_url: "https://rebind.example", events: ["message.received"], is_active: true, failure_count: 0 } }],
+    legacy: [],
+    updates,
+  });
+
+  await dispatchMessageEvent(admin, "user-1", messagePayload, {
+    fetcher: async (url) => {
+      fetched.push(String(url));
+      return new Response(null, { status: 204 });
+    },
+    resolveDns: (_host, recordType) => Promise.resolve(recordType === "A" ? ["127.0.0.1"] : []),
+  });
+
+  assertEquals(fetched, []);
+  assertEquals(updates.length, 1);
+  assertEquals((updates[0].value.value as Record<string, unknown>).failure_count, 1);
+});
+
+Deno.test("dispatchMessageEvent still enforces default DNS validation when fetcher is wrapped", async () => {
+  const prevResolveDns = Deno.resolveDns;
+  let dnsCalled = false;
+  const fetched: string[] = [];
+  Deno.resolveDns = ((_host: string, recordType: Deno.RecordType) => {
+    dnsCalled = true;
+    return Promise.resolve(recordType === "A" ? ["169.254.169.254"] : []) as Promise<never>;
+  }) as unknown as typeof Deno.resolveDns;
+  try {
+    const updates: Array<{ key: string; value: Record<string, unknown> }> = [];
+    const admin = stubAdmin({
+      settings: [{ key: "k", value: { webhook_url: "https://wrapped.example", events: ["message.received"], is_active: true, failure_count: 0 } }],
+      legacy: [],
+      updates,
+    });
+    await dispatchMessageEvent(admin, "user-1", messagePayload, {
+      fetcher: async (url) => {
+        fetched.push(String(url));
+        return new Response(null, { status: 204 });
+      },
+    });
+    assertEquals(dnsCalled, true);
+    assertEquals(fetched, []);
+    assertEquals((updates[0].value.value as Record<string, unknown>).failure_count, 1);
+  } finally {
+    Deno.resolveDns = prevResolveDns;
+  }
 });

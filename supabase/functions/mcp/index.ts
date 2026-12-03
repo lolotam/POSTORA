@@ -20,7 +20,7 @@ import {
   refuseUngranted,
 } from "./confirmGate.ts";
 import { resolveKeyOwner } from "./keyOwner.ts";
-import { TOOL_REGISTRY } from "./toolRegistry.ts";
+import { DEFAULT_WEBHOOK_EVENTS, TOOL_REGISTRY } from "./toolRegistry.ts";
 import type { ScopeGrant } from "./toolScopes.ts";
 import {
   modeFromPath,
@@ -30,6 +30,7 @@ import {
 } from "./connectionMode.ts";
 import { sha256Hex } from "../_shared/crypto.ts";
 import { metadataPathFor } from "../_shared/mcpEndpoints.ts";
+import { transformPostReadForMcp } from "../_shared/platformPostError.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -309,6 +310,11 @@ function buildServer(
     },
   });
 
+  const postResultForMode = (tool: "list_posts" | "get_post", data: unknown) => {
+    const transformed = transformPostReadForMcp(tool, data, mode !== "read");
+    return mode === "read" ? okUntrusted(transformed) : ok(transformed);
+  };
+
   // ---- Posts ----
   register("list_posts", {
     description: TOOL_REGISTRY.list_posts.description,
@@ -317,7 +323,7 @@ function buildServer(
       const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "list_posts", grant });
       if (scopeRefusal) return fail(403, scopeRefusal);
       const r = await callN8n(apiKey, "GET", "/api/v1/posts", undefined, args);
-      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+      return r.status >= 400 ? fail(r.status, r.data) : postResultForMode("list_posts", r.data);
     },
   });
 
@@ -328,7 +334,7 @@ function buildServer(
       const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "get_post", grant });
       if (scopeRefusal) return fail(403, scopeRefusal);
       const r = await callN8n(apiKey, "GET", `/api/v1/post/${encodeURIComponent(post_id)}`);
-      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+      return r.status >= 400 ? fail(r.status, r.data) : postResultForMode("get_post", r.data);
     },
   });
 
@@ -344,7 +350,7 @@ function buildServer(
       const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "create_post", grant, args });
       if (scopeRefusal) return fail(403, scopeRefusal);
       const r = await callN8n(apiKey, "POST", "/api/v1/post", normalizeListFields(args as Record<string, unknown>));
-      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+      return r.status >= 400 ? fail(r.status, r.data) : ok(transformPostReadForMcp("create_post", r.data, true));
     },
   });
 
@@ -376,10 +382,29 @@ function buildServer(
     description: TOOL_REGISTRY.register_webhook.description,
     inputSchema: TOOL_REGISTRY.register_webhook.inputSchema,
     handler: async (args) => {
-      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "register_webhook", grant });
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "register_webhook", grant, args });
       if (scopeRefusal) return fail(403, scopeRefusal);
-      const r = await callN8n(apiKey, "POST", "/api/v1/webhooks", args);
-      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+      const { url, events, ...rest } = args as { url: string; events?: string[]; [key: string]: unknown };
+      if (events !== undefined && (!Array.isArray(events) || events.length === 0)) {
+        return fail(400, { error_code: "INVALID_REQUEST", error: "events must contain at least one event" });
+      }
+      const effectiveEvents = events ?? [...DEFAULT_WEBHOOK_EVENTS];
+      const r = await callN8n(apiKey, "POST", "/api/v1/webhooks", { ...rest, events: effectiveEvents, webhook_url: url });
+      if (r.status >= 400) return fail(r.status, r.data);
+      const body = (r.data ?? {}) as { success?: unknown; webhook?: Record<string, unknown> };
+      const wh = body.webhook ?? {};
+      return ok({
+        success: body.success ?? true,
+        webhook: {
+          id: wh.id ?? null,
+          webhook_url: wh.webhook_url ?? null,
+          events: Array.isArray(wh.events) ? wh.events : [],
+          ...(wh.platform !== undefined ? { platform: wh.platform } : {}),
+          ...(wh.social_account_id !== undefined ? { social_account_id: wh.social_account_id } : {}),
+          status: wh.status ?? "active",
+          ...(wh.created_at !== undefined ? { created_at: wh.created_at } : {}),
+        },
+      });
     },
   });
 
@@ -391,6 +416,33 @@ function buildServer(
       if (scopeRefusal) return fail(403, scopeRefusal);
       const r = await callN8n(apiKey, "DELETE", `/api/v1/webhooks/${encodeURIComponent(webhook_id)}`);
       return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  const TEST_WEBHOOK_ALLOWED_ERROR_CODES: ReadonlySet<string> = new Set(TOOL_REGISTRY.test_webhook.errorCodes);
+
+  register("test_webhook", {
+    description: TOOL_REGISTRY.test_webhook.description,
+    inputSchema: TOOL_REGISTRY.test_webhook.inputSchema,
+    handler: async ({ url }) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "test_webhook", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "POST", "/api/v1/webhooks/test", { webhook_url: url });
+      const data = (typeof r.data === "object" && r.data !== null ? r.data : {}) as {
+        delivered?: unknown;
+        status?: unknown;
+        error_code?: unknown;
+      };
+      const projected = {
+        delivered: r.status < 400 ? Boolean(data.delivered) : false,
+        status: typeof data.status === "number" ? data.status : null,
+        error_code: typeof data.error_code === "string" && TEST_WEBHOOK_ALLOWED_ERROR_CODES.has(data.error_code)
+          ? data.error_code
+          : r.status >= 400
+          ? "WEBHOOK_DELIVERY_FAILED"
+          : null,
+      };
+      return r.status >= 400 ? fail(r.status, projected) : ok(projected);
     },
   });
 

@@ -24,11 +24,45 @@
           "scheduled"
         ]
       },
+      "platform": {
+        "description": "Filter posts by target platform",
+        "type": "string",
+        "enum": [
+          "facebook",
+          "instagram",
+          "tiktok",
+          "twitter",
+          "linkedin",
+          "youtube",
+          "pinterest",
+          "threads",
+          "bluesky",
+          "reddit"
+        ]
+      },
+      "account_id": {
+        "description": "Filter posts for an owned Postora social account UUID",
+        "type": "string"
+      },
+      "date_from": {
+        "description": "ISO 8601 lower bound on post created_at",
+        "type": "string"
+      },
+      "date_to": {
+        "description": "ISO 8601 upper bound on post created_at",
+        "type": "string"
+      },
       "limit": {
-        "type": "number"
+        "description": "Number of posts to return (1-100, default 50)",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
       },
       "offset": {
-        "type": "number"
+        "description": "Pagination offset (default 0)",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
       }
     },
     "additionalProperties": false
@@ -55,8 +89,12 @@
         "description": "The post caption or text content",
         "type": "string"
       },
+      "title": {
+        "description": "Optional title/main content fallback across platforms",
+        "type": "string"
+      },
       "platforms": {
-        "description": "e.g. ['facebook','instagram','tiktok','pinterest','youtube','linkedin','twitter'] Accepts an array, JSON-array text or comma-separated text.",
+        "description": "e.g. ['facebook','instagram','tiktok','pinterest','youtube','linkedin','twitter','threads','bluesky','reddit'] Accepts an array, JSON-array text or comma-separated text.",
         "anyOf": [
           {
             "type": "array",
@@ -82,6 +120,10 @@
             "type": "string"
           }
         ]
+      },
+      "user_identifier": {
+        "description": "Optional username selector such as 'handle (instagram)'",
+        "type": "string"
       },
       "media_file_ids": {
         "description": "List of media IDs from upload_media. Pass multiple for a Carousel post.",
@@ -119,16 +161,46 @@
         }
       },
       "scheduled_at": {
-        "description": "ISO 8601 timestamp (e.g. 2026-06-05T14:30:00Z) to schedule the post. Omit to publish now.",
+        "description": "ISO 8601 timestamp (e.g. 2026-06-05T14:30:00Z) to schedule the post. Omit both scheduled_at and scheduled_date to publish now.",
+        "type": "string"
+      },
+      "scheduled_date": {
+        "description": "Alias for scheduled_at. Omit both to publish now.",
         "type": "string"
       },
       "timezone": {
         "description": "Target timezone for scheduling (e.g., 'America/New_York')",
         "type": "string"
       },
+      "operation": {
+        "type": "string",
+        "enum": [
+          "upload_photos",
+          "upload_video",
+          "upload_text",
+          "upload_document"
+        ]
+      },
+      "alt_text": {
+        "description": "Global alt text fallback across supported platforms",
+        "type": "string"
+      },
       "first_comment": {
         "description": "Optional comment to automatically post immediately after publishing",
         "type": "string"
+      },
+      "webhook_url": {
+        "description": "Optional HTTPS callback URL for post completion events (requires webhooks:manage scope)",
+        "type": "string"
+      },
+      "instagram_post_type": {
+        "description": "Explicit Instagram target surface: feed, story, or reel",
+        "type": "string",
+        "enum": [
+          "feed",
+          "story",
+          "reel"
+        ]
       },
       "instagram_media_type": {
         "description": "Set to 'stories' to publish as an Instagram Story instead of a feed post",
@@ -143,7 +215,7 @@
         "type": "boolean"
       },
       "instagram_share_to_feed": {
-        "description": "For Instagram videos, whether to also share to the main profile feed",
+        "description": "For Instagram Reels, whether to also share to the main profile feed",
         "type": "boolean"
       },
       "instagram_collaborators": {
@@ -160,6 +232,34 @@
           }
         ]
       },
+      "instagram_location_id": {
+        "description": "Meta place/location ID for Instagram tagging",
+        "type": "string"
+      },
+      "instagram_alt_text": {
+        "description": "Accessibility alt text for Instagram images",
+        "type": "string"
+      },
+      "instagram_first_comment": {
+        "description": "First comment to post immediately after the Instagram post publishes",
+        "type": "string"
+      },
+      "instagram_audio_name": {
+        "description": "Custom audio track name for Instagram Reels",
+        "type": "string"
+      },
+      "instagram_cover_url": {
+        "description": "Public URL of the Reel cover image",
+        "type": "string"
+      },
+      "instagram_cover_thumbnail_offset": {
+        "description": "Reel cover thumbnail offset in milliseconds",
+        "type": "number"
+      },
+      "instagram_disable_comments": {
+        "description": "Disable comments on Instagram post",
+        "type": "boolean"
+      },
       "facebook_post_type": {
         "description": "Set to 'story' to publish as a Facebook Story, or 'reel' to publish as a Reel",
         "type": "string",
@@ -169,7 +269,64 @@
           "reel"
         ]
       },
+      "facebook_media_type": {
+        "description": "Single-surface legacy alias inferred into facebook_post_type when facebook_post_type is omitted; multi-surface combinations are not supported",
+        "anyOf": [
+          {
+            "type": "string",
+            "enum": [
+              "REELS",
+              "STORIES",
+              "FEED"
+            ]
+          },
+          {
+            "minItems": 1,
+            "maxItems": 1,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "REELS",
+                "STORIES",
+                "FEED"
+              ]
+            }
+          }
+        ]
+      },
+      "facebook_location_id": {
+        "description": "Facebook Place/Location ID",
+        "type": "string"
+      },
+      "facebook_location": {
+        "description": "Alias for facebook_location_id",
+        "type": "string"
+      },
+      "facebook_first_comment": {
+        "description": "First comment to publish on Facebook",
+        "type": "string"
+      },
+      "facebook_link": {
+        "description": "Link URL attached to a Facebook feed post",
+        "type": "string"
+      },
+      "facebook_share_to_story": {
+        "description": "Also share a Facebook feed post to Story",
+        "type": "boolean"
+      },
+      "facebook_reel_description": {
+        "description": "Description text for Facebook Reels",
+        "type": "string"
+      },
+      "facebook_reel_collaborator": {
+        "description": "Collaborator Page ID/username for Facebook Reels",
+        "type": "string"
+      },
       "youtube_title": {
+        "type": "string"
+      },
+      "youtube_description": {
         "type": "string"
       },
       "youtube_privacy": {
@@ -210,6 +367,10 @@
         "description": "Whether the video may be embedded on other sites. Defaults to true.",
         "type": "boolean"
       },
+      "youtube_public_stats_viewable": {
+        "description": "Whether public view statistics are visible on YouTube",
+        "type": "boolean"
+      },
       "youtube_made_for_kids": {
         "description": "Required explicit Yes (true) or No (false) for a YouTube audience declaration. An omitted value is not a declaration and the upload is refused.",
         "type": "boolean"
@@ -222,7 +383,78 @@
         "description": "Declare whether the video contains paid product placement. Only sent when you set it, so Postora never declares it on your behalf.",
         "type": "boolean"
       },
+      "youtube_notify_subscribers": {
+        "type": "boolean"
+      },
+      "youtube_default_language": {
+        "type": "string"
+      },
+      "youtube_default_audio_language": {
+        "type": "string"
+      },
+      "youtube_license": {
+        "type": "string",
+        "enum": [
+          "youtube",
+          "creativeCommon"
+        ]
+      },
+      "youtube_allowed_countries": {
+        "anyOf": [
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "youtube_blocked_countries": {
+        "anyOf": [
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "youtube_first_comment": {
+        "type": "string"
+      },
+      "youtube_thumbnail": {
+        "description": "Public URL of custom YouTube video thumbnail",
+        "type": "string"
+      },
+      "youtube_recording_date": {
+        "type": "string"
+      },
+      "youtube_publish_at": {
+        "description": "RFC 3339 timestamp for native YouTube scheduled publish when youtube_privacy is private",
+        "type": "string"
+      },
+      "youtube_playlist_id": {
+        "description": "Owned YouTube playlist ID to add the uploaded video to",
+        "type": "string"
+      },
       "tiktok_privacy": {
+        "description": "TikTok visibility. Defaults to 'SELF_ONLY' when omitted. When explicitly specified, verified against live creator_info and fails closed if disallowed or creator_info is unavailable.",
+        "type": "string",
+        "enum": [
+          "PUBLIC_TO_EVERYONE",
+          "MUTUAL_FOLLOW_FRIENDS",
+          "FOLLOWER_OF_CREATOR",
+          "SELF_ONLY"
+        ]
+      },
+      "tiktok_privacy_level": {
+        "description": "Alias for tiktok_privacy.",
         "type": "string",
         "enum": [
           "PUBLIC_TO_EVERYONE",
@@ -234,13 +466,66 @@
       "tiktok_allow_comments": {
         "type": "boolean"
       },
+      "tiktok_allow_comment": {
+        "description": "Alias for tiktok_allow_comments",
+        "type": "boolean"
+      },
+      "tiktok_disable_comment": {
+        "description": "Inverse alias for tiktok_allow_comments",
+        "type": "boolean"
+      },
       "tiktok_allow_duet": {
+        "type": "boolean"
+      },
+      "tiktok_disable_duet": {
+        "description": "Inverse alias for tiktok_allow_duet",
         "type": "boolean"
       },
       "tiktok_allow_stitch": {
         "type": "boolean"
       },
+      "tiktok_disable_stitch": {
+        "description": "Inverse alias for tiktok_allow_stitch",
+        "type": "boolean"
+      },
+      "tiktok_disclose_content": {
+        "description": "Whether commercial content disclosure is active for the TikTok post",
+        "type": "boolean"
+      },
+      "tiktok_disclosure_content": {
+        "description": "Alias for tiktok_disclose_content",
+        "type": "boolean"
+      },
+      "tiktok_your_brand": {
+        "description": "Disclose that the TikTok post promotes your own brand",
+        "type": "boolean"
+      },
+      "tiktok_brand_organic_toggle": {
+        "description": "Alias for tiktok_your_brand",
+        "type": "boolean"
+      },
+      "tiktok_branded_content": {
+        "description": "Disclose paid partnership / branded content (not allowed with SELF_ONLY)",
+        "type": "boolean"
+      },
+      "tiktok_brand_content": {
+        "description": "Alias for tiktok_branded_content",
+        "type": "boolean"
+      },
+      "tiktok_brand_content_toggle": {
+        "description": "Alias for tiktok_branded_content",
+        "type": "boolean"
+      },
+      "tiktok_ai_generated": {
+        "description": "Mark TikTok content as AI-generated (is_aigc)",
+        "type": "boolean"
+      },
+      "tiktok_title": {
+        "description": "Optional TikTok title override",
+        "type": "string"
+      },
       "pinterest_board_id": {
+        "description": "Explicit Pinterest board ID; fails with PINTEREST_BOARD_NOT_FOUND if unknown, or selects first board when omitted",
         "type": "string"
       },
       "pinterest_title": {
@@ -248,6 +533,207 @@
       },
       "pinterest_link": {
         "type": "string"
+      },
+      "pinterest_alt_text": {
+        "type": "string"
+      },
+      "pinterest_note": {
+        "type": "string"
+      },
+      "linkedin_page_id": {
+        "description": "Legacy single LinkedIn organization/page destination ID",
+        "type": "string"
+      },
+      "linkedin_article_url": {
+        "description": "Article URL to attach as a LinkedIn article share",
+        "type": "string"
+      },
+      "linkedin_visibility": {
+        "type": "string",
+        "enum": [
+          "public",
+          "connections"
+        ]
+      },
+      "linkedin_destinations": {
+        "description": "Explicit account-scoped LinkedIn destinations ('personal' or organization URN/ID)",
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "account_id": {
+              "type": "string"
+            },
+            "destination_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "account_id",
+            "destination_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "twitter_reply_to_tweet_id": {
+        "type": "string"
+      },
+      "twitter_quote_tweet_id": {
+        "type": "string"
+      },
+      "twitter_reply_settings": {
+        "type": "string",
+        "enum": [
+          "everyone",
+          "following",
+          "mentionedUsers",
+          "subscribers",
+          "verified"
+        ]
+      },
+      "twitter_for_super_followers_only": {
+        "type": "boolean"
+      },
+      "twitter_tagged_user_ids": {
+        "anyOf": [
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "twitter_exclude_reply_user_ids": {
+        "anyOf": [
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "twitter_place_id": {
+        "type": "string"
+      },
+      "twitter_dm_deep_link": {
+        "type": "string"
+      },
+      "twitter_custom_title": {
+        "type": "string"
+      },
+      "twitter_thread_mode": {
+        "type": "boolean"
+      },
+      "twitter_poll_enabled": {
+        "type": "boolean"
+      },
+      "twitter_poll_options": {
+        "anyOf": [
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "twitter_poll_duration": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
+      },
+      "reddit_subreddit": {
+        "description": "Required when posting to reddit (without or with 'r/' prefix, e.g. 'SaaS')",
+        "type": "string"
+      },
+      "reddit_title": {
+        "description": "Reddit submission title",
+        "type": "string"
+      },
+      "reddit_post_type": {
+        "type": "string",
+        "enum": [
+          "self",
+          "link",
+          "image"
+        ]
+      },
+      "reddit_link_url": {
+        "type": "string"
+      },
+      "reddit_spoiler": {
+        "type": "boolean"
+      },
+      "reddit_nsfw": {
+        "type": "boolean"
+      },
+      "reddit_send_replies": {
+        "type": "boolean"
+      },
+      "reddit_flair": {
+        "type": "string"
+      },
+      "threads_reply_control": {
+        "type": "string",
+        "enum": [
+          "everyone",
+          "followers",
+          "following",
+          "mentioned"
+        ]
+      },
+      "threads_location_id": {
+        "type": "string"
+      },
+      "threads_first_comment": {
+        "type": "string"
+      },
+      "threads_cross_share_to_ig": {
+        "type": "boolean"
+      },
+      "threads_cross_share_to_ig_dark_mode": {
+        "type": "boolean"
+      },
+      "bluesky_alt_text": {
+        "type": "string"
+      },
+      "bluesky_language": {
+        "type": "string"
+      },
+      "bluesky_embed_link": {
+        "type": "string"
+      },
+      "bluesky_content_warning": {
+        "type": "string",
+        "enum": [
+          "sexual",
+          "nudity",
+          "porn",
+          "graphic-media",
+          "gore"
+        ]
+      },
+      "bluesky_adult_content": {
+        "type": "boolean"
+      },
+      "bluesky_reply_control": {
+        "type": "string",
+        "enum": [
+          "everyone",
+          "following",
+          "mentioned"
+        ]
       }
     },
     "required": [
@@ -285,14 +771,59 @@
     "type": "object",
     "properties": {
       "url": {
-        "description": "HTTPS URL to receive webhook events",
+        "description": "Public HTTPS URL to receive webhook events",
         "type": "string"
       },
       "events": {
+        "description": "Event types to subscribe to (defaults to ['post.completed', 'post.failed', 'post.published']). 'message.*' events require messages:read; 'comment.*' and 'threads.mention.*' require comments:read; '*' requires both comments:read and messages:read.",
+        "minItems": 1,
         "type": "array",
         "items": {
-          "type": "string"
+          "type": "string",
+          "enum": [
+            "post.completed",
+            "post.failed",
+            "post.published",
+            "message.received",
+            "message.whatsapp",
+            "message.instagram",
+            "message.facebook",
+            "comment.received",
+            "comment.facebook",
+            "comment.instagram",
+            "comment.threads",
+            "comment.youtube",
+            "threads.mention.created",
+            "threads.mention.replied",
+            "*"
+          ]
         }
+      },
+      "platform": {
+        "type": "string",
+        "enum": [
+          "whatsapp",
+          "instagram",
+          "facebook",
+          "threads"
+        ]
+      },
+      "social_account_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "url"
+    ],
+    "additionalProperties": false
+  },
+  "test_webhook": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "url": {
+        "description": "Public HTTPS URL to test",
+        "type": "string"
       }
     },
     "required": [
