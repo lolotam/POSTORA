@@ -42,7 +42,10 @@ export function MessagingInbox({
   const isControlledAccount = controlledAccountId !== undefined;
   const [uncontrolledAccountId, setUncontrolledAccountId] = useState<string | null>(null);
   const rawSelectedAccountId = isControlledAccount ? controlledAccountId : uncontrolledAccountId;
-  const [selectedConversation, setSelectedConversation] = useState<Conversation | null>(null);
+  const [selectedConversationState, setSelectedConversationState] = useState<{
+    accountId: string;
+    conversation: Conversation;
+  } | null>(null);
 
   const setAccountId = useCallback(
     (nextId: string | null) => {
@@ -67,6 +70,11 @@ export function MessagingInbox({
     platformAccounts.find((account) => account.id === rawSelectedAccountId) ??
     (!accountsLoading ? platformAccounts[0] ?? null : null);
   const selectedAccountId = selectedAccount?.id ?? null;
+  // Never pair a stored conversation with a different account during a fallback render.
+  const selectedConversation =
+    selectedAccountId && selectedConversationState?.accountId === selectedAccountId
+      ? selectedConversationState.conversation
+      : null;
 
   const messagingPlatform = platformTab === "facebook" ? "MESSENGER" : platformTab === "instagram" ? "INSTAGRAM" : "WHATSAPP";
   const { data: conversations = [], isLoading: convsLoading, error: convsError } = useConversations(selectedAccountId, messagingPlatform);
@@ -84,7 +92,7 @@ export function MessagingInbox({
     );
     if (!stillValid && rawSelectedAccountId !== fallbackId) {
       setAccountId(fallbackId);
-      setSelectedConversation(null);
+      setSelectedConversationState(null);
     }
   }, [accountsLoading, platformAccounts, rawSelectedAccountId, setAccountId]);
 
@@ -98,14 +106,20 @@ export function MessagingInbox({
   const routeChatId = routeSelection.conversationCacheId;
 
   useEffect(() => {
-    if (platformTab !== "whatsapp" || !routeChatId) return;
+    if (platformTab !== "whatsapp" || !routeChatId || !selectedAccountId) return;
     if (selectedConversation?.cache_id === routeChatId) return;
     const target = conversations.find((conv) => conv.cache_id === routeChatId);
-    if (target) setSelectedConversation(target);
-  }, [conversations, platformTab, routeChatId, selectedConversation]);
+    if (target) {
+      setSelectedConversationState({ accountId: selectedAccountId, conversation: target });
+    }
+  }, [conversations, platformTab, routeChatId, selectedAccountId, selectedConversation]);
 
   const selectConversation = (conversation: Conversation | null) => {
-    setSelectedConversation(conversation);
+    setSelectedConversationState(
+      conversation && selectedAccountId
+        ? { accountId: selectedAccountId, conversation }
+        : null,
+    );
     if (platformTab !== "whatsapp") return;
     setSearchParams(
       withInboxRoute(searchParams, {
@@ -124,7 +138,7 @@ export function MessagingInbox({
   const handleTabChange = (tab: string) => {
     setPlatformTab(tab as InboxTab);
     setAccountId(null);
-    setSelectedConversation(null);
+    setSelectedConversationState(null);
   };
 
   if (accountsLoading) {

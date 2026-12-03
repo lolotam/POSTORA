@@ -24,15 +24,33 @@ const flagState = vi.hoisted(() => ({
   isLoading: false,
 }));
 
+const conversationsByAccount: Record<string, Array<{ id: string; participant_name: string }>> = {
+  "fb-1": [{ id: "conv-fb1", participant_name: "Customer On Page 1" }],
+  "fb-2": [{ id: "conv-fb2", participant_name: "Customer On Page 2" }],
+};
+
 const useMessagingAccountsSpy = vi.hoisted(() =>
   vi.fn(() => ({ accounts: accountState.accounts, isLoading: false })),
 );
 const useConversationsSpy = vi.hoisted(() =>
-  vi.fn((_accountId: string | null, _platform: string) => ({ data: [], isLoading: false, error: null })),
+  vi.fn((accountId: string | null, _platform: string) => ({
+    data: accountId ? (conversationsByAccount[accountId] ?? []) : [],
+    isLoading: false,
+    error: null,
+  })),
 );
 const useAutomationHandlersSpy = vi.hoisted(() => vi.fn());
 const saveForAccountSpy = vi.hoisted(() => vi.fn());
-const renderPairs: Array<{ handlerAccountId: string | null; inboxAccountId: string | null }> = [];
+const renderSnapshots: Array<{
+  source: "handler" | "inbox";
+  handlerAccountId: string | null;
+  inboxAccountId: string | null;
+}> = [];
+const renderCounters = {
+  handlerAccountId: null as string | null,
+  inboxAccountId: null as string | null,
+};
+const detailCalls: Array<{ conversationId: string | null; socialAccountId: string | null }> = [];
 
 vi.mock("@/hooks/useFeatureFlags", () => ({
   useFeatureFlags: () => ({ flags: flagState.flags, isLoading: flagState.isLoading }),
@@ -41,11 +59,13 @@ vi.mock("@/hooks/useFeatureFlags", () => ({
 vi.mock("@/hooks/useMessaging", () => ({
   useMessagingAccounts: useMessagingAccountsSpy,
   useConversations: (accountId: string | null, platform: string) => {
-    const result = useConversationsSpy(accountId, platform);
-    if (renderPairs.length > 0) {
-      renderPairs[renderPairs.length - 1].inboxAccountId = accountId;
-    }
-    return result;
+    renderCounters.inboxAccountId = accountId;
+    renderSnapshots.push({
+      source: "inbox",
+      handlerAccountId: renderCounters.handlerAccountId,
+      inboxAccountId: renderCounters.inboxAccountId,
+    });
+    return useConversationsSpy(accountId, platform);
   },
 }));
 
@@ -55,7 +75,12 @@ vi.mock("@/hooks/useSocialAccounts", () => ({
 
 vi.mock("@/hooks/useAutomationHandlers", () => ({
   useAutomationHandlers: (accountId: string | null) => {
-    renderPairs.push({ handlerAccountId: accountId, inboxAccountId: null });
+    renderCounters.handlerAccountId = accountId;
+    renderSnapshots.push({
+      source: "handler",
+      handlerAccountId: renderCounters.handlerAccountId,
+      inboxAccountId: renderCounters.inboxAccountId,
+    });
     useAutomationHandlersSpy(accountId);
     return {
       handlers: accountId
@@ -81,10 +106,34 @@ vi.mock("@/hooks/useWhatsAppLabels", () => ({
 }));
 
 vi.mock("@/components/messaging/ConversationList", () => ({
-  ConversationList: () => <div data-testid="conversation-list" />,
+  ConversationList: ({
+    conversations,
+    onSelect,
+  }: {
+    conversations: Array<{ id: string; participant_name: string }>;
+    onSelect: (conversation: { id: string; participant_name: string }) => void;
+  }) => (
+    <div data-testid="conversation-list">
+      {conversations.map((conversation) => (
+        <button key={conversation.id} type="button" onClick={() => onSelect(conversation)}>
+          {conversation.participant_name}
+        </button>
+      ))}
+    </div>
+  ),
 }));
 vi.mock("@/components/messaging/ConversationDetail", () => ({
-  ConversationDetail: () => <div data-testid="conversation-detail" />,
+  ConversationDetail: (props: { conversation: { id: string } | null; socialAccountId: string | null }) => {
+    detailCalls.push({
+      conversationId: props.conversation?.id ?? null,
+      socialAccountId: props.socialAccountId,
+    });
+    return (
+      <div data-testid="conversation-detail">
+        {props.conversation ? `${props.socialAccountId}:${props.conversation.id}` : `${props.socialAccountId}:none`}
+      </div>
+    );
+  },
 }));
 vi.mock("@/components/messaging/WhatsAppSetup", () => ({ WhatsAppSetup: () => null }));
 vi.mock("@/components/messaging/NewConversationDialog", () => ({ NewConversationDialog: () => null }));
@@ -108,7 +157,10 @@ describe("Dedicated Meta messaging pages", () => {
     accountState.accounts = [...initialAccounts];
     flagState.flags = { msgFacebook: true, msgInstagram: true, msgWhatsapp: false };
     flagState.isLoading = false;
-    renderPairs.length = 0;
+    renderSnapshots.length = 0;
+    renderCounters.handlerAccountId = null;
+    renderCounters.inboxAccountId = null;
+    detailCalls.length = 0;
     useMessagingAccountsSpy.mockClear();
     useConversationsSpy.mockClear();
     useAutomationHandlersSpy.mockClear();
@@ -182,7 +234,7 @@ describe("Dedicated Meta messaging pages", () => {
       expect(useAutomationHandlersSpy).toHaveBeenLastCalledWith(firstId);
 
       // Switch account inside MessagingInbox's AccountSelector.
-      const pairsBeforeSwitch = renderPairs.length;
+      const snapshotsBeforeSwitch = renderSnapshots.length;
       const inboxAccountTrigger = screen
         .getAllByRole("combobox")
         .find((el) => el.textContent?.includes(firstName));
@@ -191,10 +243,14 @@ describe("Dedicated Meta messaging pages", () => {
       fireEvent.keyDown(inboxAccountTrigger!, { key: "Enter" });
       fireEvent.click(await screen.findByRole("option", { name: new RegExp(secondName) }));
 
-      // Controlled selection updates both handler card and inbox in the exact same render commit.
-      const switchPairs = renderPairs.slice(pairsBeforeSwitch);
-      expect(switchPairs.some((pair) => pair.handlerAccountId === firstId && pair.inboxAccountId === secondId)).toBe(false);
-      expect(switchPairs.some((pair) => pair.handlerAccountId === secondId && pair.inboxAccountId === secondId)).toBe(true);
+      // Controlled selection updates handler first and inbox second in the same render pass:
+      // no inbox render may ever pair the new inbox account with the previous handler account.
+      const switchSnapshots = renderSnapshots.slice(snapshotsBeforeSwitch);
+      const inboxSnapshots = switchSnapshots.filter((snap) => snap.source === "inbox");
+      expect(inboxSnapshots.length).toBeGreaterThan(0);
+      expect(inboxSnapshots.every((snap) => snap.handlerAccountId === snap.inboxAccountId)).toBe(true);
+      expect(switchSnapshots.some((snap) => snap.handlerAccountId === firstId && snap.inboxAccountId === secondId)).toBe(false);
+      expect(inboxSnapshots.some((snap) => snap.handlerAccountId === secondId && snap.inboxAccountId === secondId)).toBe(true);
       expect(useAutomationHandlersSpy).toHaveBeenLastCalledWith(secondId);
 
       // Saving a handler setting targets the newly selected second account.
@@ -205,19 +261,22 @@ describe("Dedicated Meta messaging pages", () => {
     },
   );
 
-  it("clears or falls back cleanly when the selected account disappears from the active list", async () => {
+  it("clears an open chat synchronously on fallback and clears selection when the last account disappears", async () => {
     const { rerender } = renderPage("facebook");
 
-    // Select second account fb-2
+    // Select second account fb-2 and open a conversation on it
     const inboxAccountTrigger = screen
       .getAllByRole("combobox")
       .find((el) => el.textContent?.includes("FB Page One"));
     fireEvent.keyDown(inboxAccountTrigger!, { key: "Enter" });
     fireEvent.click(await screen.findByRole("option", { name: /FB Page Two/ }));
     expect(useAutomationHandlersSpy).toHaveBeenLastCalledWith("fb-2");
-    expect(screen.getByTestId("conversation-list")).toBeInTheDocument();
 
-    // Disconnecting fb-2 falls back to the remaining fb-1 account
+    fireEvent.click(screen.getByRole("button", { name: "Customer On Page 2" }));
+    expect(screen.getByTestId("conversation-detail")).toHaveTextContent("fb-2:conv-fb2");
+
+    // Removing fb-2 while fb-1 remains must immediately clear the open conversation so fb-1 never pairs with conv-fb2
+    const detailCallsBeforeRemove = detailCalls.length;
     accountState.accounts = accountState.accounts.filter((a) => a.id !== "fb-2");
     rerender(
       <MemoryRouter initialEntries={["/messaging/facebook"]}>
@@ -227,6 +286,11 @@ describe("Dedicated Meta messaging pages", () => {
         </Routes>
       </MemoryRouter>,
     );
+    const detailCallsAfterRemove = detailCalls.slice(detailCallsBeforeRemove);
+    expect(detailCallsAfterRemove.length).toBeGreaterThan(0);
+    expect(detailCallsAfterRemove.some((call) => call.conversationId === "conv-fb2")).toBe(false);
+    expect(detailCallsAfterRemove.every((call) => call.socialAccountId === "fb-1" && call.conversationId === null)).toBe(true);
+    expect(screen.getByTestId("conversation-detail")).toHaveTextContent("fb-1:none");
     expect(useAutomationHandlersSpy).toHaveBeenLastCalledWith("fb-1");
     expect(useConversationsSpy).toHaveBeenLastCalledWith("fb-1", "MESSENGER");
 
