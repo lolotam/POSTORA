@@ -183,7 +183,7 @@ describe("WhatsAppComposer outbound upload", () => {
     });
     expect(getPublicUrl).not.toHaveBeenCalled();
     expect(queryClient.invalidateQueries).toHaveBeenCalledWith({
-      queryKey: ["messaging-messages", conversation.id],
+      queryKey: ["messaging-messages", "account-1", conversation.id],
     });
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:preview");
   });

@@ -106,7 +106,7 @@ export function WhatsAppComposer({
         caption: messageText.trim() || undefined,
       });
 
-      await queryClient.invalidateQueries({ queryKey: ["messaging-messages", conversation.id] });
+      await queryClient.invalidateQueries({ queryKey: ["messaging-messages", socialAccountId, conversation.id] });
       toast.success("Media sent");
       clearPreview(mediaPreview);
       setMessageText("");
@@ -225,7 +225,7 @@ export function WhatsAppComposer({
       throw new Error(result.error ?? "Failed to send voice note");
     }
 
-    await queryClient.invalidateQueries({ queryKey: ["messaging-messages", conversation.id] });
+    await queryClient.invalidateQueries({ queryKey: ["messaging-messages", socialAccountId, conversation.id] });
     await queryClient.invalidateQueries({ queryKey: waLatestQueryKey(socialAccountId, conversation.id) });
     await queryClient.invalidateQueries({ queryKey: waHistoryQueryKey(socialAccountId, conversation.id) });
     toast.success("Voice note sent");

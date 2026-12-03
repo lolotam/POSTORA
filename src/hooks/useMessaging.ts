@@ -58,6 +58,22 @@ export interface Message {
   }>;
 }
 
+function readMessagingErrorMessage(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const root = payload as Record<string, unknown>;
+  for (const candidate of [root, root.data]) {
+    if (!candidate || typeof candidate !== "object") continue;
+    const obj = candidate as Record<string, unknown>;
+    if (typeof obj.error === "string" && obj.error) return obj.error;
+    if (obj.error && typeof obj.error === "object") {
+      const msg = (obj.error as Record<string, unknown>).message;
+      if (typeof msg === "string" && msg) return msg;
+    }
+    if (typeof obj.message === "string" && obj.message) return obj.message;
+  }
+  return undefined;
+}
+
 async function callMessagingApi(action: string, body: Record<string, unknown>) {
   // Always try to refresh session first to avoid stale tokens
   let { data: { session } } = await supabase.auth.getSession();
@@ -112,6 +128,9 @@ async function callMessagingApi(action: string, body: Record<string, unknown>) {
   
   if (!res.ok) {
     throw new Error(data.error || `API error ${res.status}`);
+  }
+  if (data && typeof data === "object" && data.success === false) {
+    throw new Error(readMessagingErrorMessage(data) || "Request failed");
   }
   return data;
 }
@@ -183,7 +202,7 @@ export function useConversations(
 export function useMessages(conversationId: string | null, socialAccountId: string | null, platform?: string) {
   const { session } = useAuth();
   const query = useQuery({
-    queryKey: ["messaging-messages", conversationId],
+    queryKey: ["messaging-messages", socialAccountId, conversationId],
     queryFn: async () => {
       if (!conversationId || !socialAccountId) return [];
       // WhatsApp messages come from webhooks, not Graph API
@@ -201,7 +220,7 @@ export function useMessages(conversationId: string | null, socialAccountId: stri
     table: platform === "whatsapp" ? "whatsapp_messages" : "social_inbox_events",
     userId: session?.user?.id,
     socialAccountId,
-    queryKey: ["messaging-messages", conversationId],
+    queryKey: ["messaging-messages", socialAccountId, conversationId],
   });
   return query;
 }
@@ -239,8 +258,8 @@ export function useSendMessage(options?: {
       });
     },
     onSuccess: (_, vars) => {
-      qc.invalidateQueries({ queryKey: ["messaging-messages", vars.conversationId] });
-      qc.invalidateQueries({ queryKey: ["messaging-conversations"] });
+      qc.invalidateQueries({ queryKey: ["messaging-messages", vars.socialAccountId, vars.conversationId] });
+      qc.invalidateQueries({ queryKey: ["messaging-conversations", vars.socialAccountId] });
       if (options?.notifySuccess) {
         options.notifySuccess();
       } else {
@@ -278,8 +297,8 @@ export function useWhatsAppSendTemplate() {
         template_components: params.templateComponents || [],
       });
     },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["messaging-conversations"] });
+    onSuccess: (_, vars) => {
+      qc.invalidateQueries({ queryKey: ["messaging-conversations", vars.socialAccountId] });
     },
   });
 }
@@ -295,8 +314,8 @@ export function useSendMedia() {
         media_type: params.mediaType || "image",
       });
     },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["messaging-messages"] });
+    onSuccess: (_, vars) => {
+      qc.invalidateQueries({ queryKey: ["messaging-messages", vars.socialAccountId] });
     },
   });
 }
@@ -311,8 +330,8 @@ export function useDeleteMessage() {
         message_id: params.messageId,
       });
     },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["messaging-messages"] });
+    onSuccess: (_, vars) => {
+      qc.invalidateQueries({ queryKey: ["messaging-messages", vars.socialAccountId] });
       toast.success(t("conversation.messageDeleted", "Message deleted") || "Message deleted");
     },
     onError: (err) => {
@@ -345,8 +364,8 @@ export function useMarkConversationRead() {
           ),
       );
     },
-    onSettled: () => {
-      qc.invalidateQueries({ queryKey: ["messaging-conversations"] });
+    onSettled: (_data, _error, params) => {
+      qc.invalidateQueries({ queryKey: ["messaging-conversations", params.socialAccountId] });
     },
   });
 }
