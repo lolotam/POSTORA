@@ -12,11 +12,14 @@ const workflowMock = vi.hoisted(() => ({
   loadedWorkflow: {
     id: "wf-1",
     name: "Sample",
-    nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, selected: true, data: {} }],
+    nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, data: {} }] as Array<Record<string, unknown>>,
     edges: [],
     viewport: { x: 0, y: 0, zoom: 1 },
   },
   saveWorkflow: vi.fn<(...args: unknown[]) => Promise<string | null>>(async () => "wf-1"),
+  loadWorkflow: vi.fn<(...args: unknown[]) => Promise<typeof workflowMock.loadedWorkflow | null>>(
+    async () => workflowMock.loadedWorkflow,
+  ),
 }));
 
 vi.mock("@xyflow/react", async () => {
@@ -49,6 +52,14 @@ vi.mock("@xyflow/react", async () => {
         >
           Simulate Drag End
         </button>
+        <button
+          type="button"
+          onClick={() => {
+            onNodesChange?.([{ id: "n1", type: "select", selected: true }]);
+          }}
+        >
+          Simulate Select Node
+        </button>
         {children}
       </div>
     ),
@@ -64,12 +75,13 @@ vi.mock("@xyflow/react", async () => {
       const onNodesChange = React.useCallback((changes: Array<Record<string, unknown>>) => {
         setNodes((prev) =>
           prev.map((node) => {
-            const match = changes.find((change) => change.id === node.id && change.type === "position");
-            if (!match) return node;
+            const posChange = changes.find((change) => change.id === node.id && change.type === "position");
+            const selChange = changes.find((change) => change.id === node.id && change.type === "select");
+            if (!posChange && !selChange) return node;
             return {
               ...node,
-              position: match.position ?? node.position,
-              dragging: match.dragging,
+              ...(posChange ? { position: posChange.position ?? node.position, dragging: posChange.dragging } : {}),
+              ...(selChange ? { selected: selChange.selected } : {}),
             };
           }),
         );
@@ -134,6 +146,9 @@ vi.mock("../WorkflowListDrawer", () => ({
         <button type="button" onClick={() => onLoad("wf-1")}>
           Load Sample Workflow
         </button>
+        <button type="button" onClick={() => onLoad("wf-2")}>
+          Load Second Workflow
+        </button>
         <button type="button" onClick={onNew}>
           New Workflow
         </button>
@@ -155,7 +170,7 @@ vi.mock("@/hooks/useCanvasWorkflow", () => ({
     isExecuting: false,
     currentWorkflowId: workflowMock.currentWorkflowId,
     saveWorkflow: workflowMock.saveWorkflow,
-    loadWorkflow: vi.fn(async () => workflowMock.loadedWorkflow),
+    loadWorkflow: workflowMock.loadWorkflow,
     executeWorkflow: vi.fn(),
     setCurrentWorkflowId: vi.fn((id: string | null) => {
       workflowMock.currentWorkflowId = id;
@@ -219,7 +234,15 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     workflowMock.currentWorkflowId = null;
+    workflowMock.loadedWorkflow = {
+      id: "wf-1",
+      name: "Sample",
+      nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+      edges: [],
+      viewport: { x: 0, y: 0, zoom: 1 },
+    };
     workflowMock.saveWorkflow.mockResolvedValue("wf-1");
+    workflowMock.loadWorkflow.mockImplementation(async () => workflowMock.loadedWorkflow);
   });
 
   afterEach(() => {
@@ -254,7 +277,8 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     renderCanvasWithShell();
     await loadSampleWorkflowAndVerifyClean();
 
-    // Delete the sole node via keyboard Delete + confirmation dialog
+    // Select the sole node, then delete via keyboard Delete + confirmation dialog
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Select Node" }));
     fireEvent.keyDown(window, { key: "Delete" });
     expect(screen.getByRole("dialog", { name: "Delete node dialog" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Confirm Delete Node" }));
@@ -400,5 +424,214 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     expect(snapshotSpy).toHaveBeenCalledTimes(1);
     expect(await screen.findByText("Unsaved")).toBeInTheDocument();
     snapshotSpy.mockRestore();
+  });
+
+  it("ignores Ctrl/Cmd+S and manual Save while the discard confirmation dialog is open", async () => {
+    workflowMock.currentWorkflowId = "wf-1";
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+    renameWorkflow("Sample Edited");
+    expect(screen.getByText("Unsaved")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Home" }));
+    expect(screen.getByText(/you have unsaved changes/i)).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "s", metaKey: true });
+    fireEvent.click(screen.getByRole("button", { name: "Save", hidden: true }));
+    expect(workflowMock.saveWorkflow).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    expect(await screen.findByText("Dashboard destination")).toBeInTheDocument();
+    expect(workflowMock.saveWorkflow).not.toHaveBeenCalled();
+  });
+
+  it("disables Discard while an autosave write is in flight until the save settles", async () => {
+    vi.useFakeTimers();
+    let resolveSave!: (id: string | null) => void;
+    workflowMock.saveWorkflow.mockImplementation(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+
+    workflowMock.currentWorkflowId = "wf-1";
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+
+    renameWorkflow("First Edit");
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    // Edit again while Save 1 is still writing, then request navigation
+    fireEvent.click(screen.getByRole("button", { name: "First Edit" }));
+    const input = screen.getByDisplayValue("First Edit");
+    fireEvent.change(input, { target: { value: "Second Edit" } });
+    fireEvent.blur(input);
+
+    fireEvent.click(screen.getByRole("link", { name: "Home" }));
+    const discardBtn = screen.getByRole("button", { name: /discard changes/i });
+    expect(discardBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveSave("wf-1");
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("button", { name: /discard changes/i })).toBeEnabled();
+  });
+
+  it("re-queues and saves newer edits made during a slow autosave (#576 item 1)", async () => {
+    vi.useFakeTimers();
+    let resolveFirstSave!: (id: string | null) => void;
+    workflowMock.saveWorkflow
+      .mockImplementationOnce(
+        () =>
+          new Promise<string | null>((resolve) => {
+            resolveFirstSave = resolve;
+          }),
+      )
+      .mockResolvedValueOnce("wf-1");
+
+    workflowMock.currentWorkflowId = "wf-1";
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+
+    renameWorkflow("Edit 1");
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    // Edit 2 arrives while Save 1 is still in flight
+    fireEvent.click(screen.getByRole("button", { name: "Edit 1" }));
+    const input = screen.getByDisplayValue("Edit 1");
+    fireEvent.change(input, { target: { value: "Edit 2" } });
+    fireEvent.blur(input);
+
+    act(() => {
+      vi.advanceTimersByTime(6000);
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    // First save settles -> effect re-arms autosave for Edit 2
+    await act(async () => {
+      resolveFirstSave("wf-1");
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Unsaved")).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(2);
+    expect(workflowMock.saveWorkflow).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "wf-1", name: "Edit 2" }),
+    );
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+  });
+
+  it("re-arms autosave when loading another workflow fails while current canvas is dirty", async () => {
+    vi.useFakeTimers();
+    workflowMock.currentWorkflowId = "wf-1";
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+
+    renameWorkflow("Sample Dirty");
+    act(() => {
+      vi.advanceTimersByTime(2500);
+    });
+
+    // Next load fails and returns null
+    workflowMock.loadWorkflow.mockResolvedValueOnce(null);
+    fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Load Second Workflow" }));
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("Unsaved")).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "wf-1", name: "Sample Dirty" }),
+    );
+  });
+
+  it("uses a single load token so overlapping loads never apply stale graph data", async () => {
+    let resolveLoadA!: (wf: typeof workflowMock.loadedWorkflow | null) => void;
+    let resolveLoadB!: (wf: typeof workflowMock.loadedWorkflow | null) => void;
+    workflowMock.loadWorkflow
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveLoadA = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveLoadB = resolve;
+          }),
+      );
+
+    renderCanvasWithShell();
+    fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Load Sample Workflow" }));
+    fireEvent.click(screen.getByRole("button", { name: "Load Second Workflow" }));
+
+    // Resolve stale A first -> ignored
+    await act(async () => {
+      resolveLoadA({
+        id: "wf-1",
+        name: "Workflow A",
+        nodes: [{ id: "na", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+        edges: [],
+        viewport: { x: 0, y: 0, zoom: 1 },
+      });
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("button", { name: "Workflow A" })).not.toBeInTheDocument();
+
+    // Resolve winning B second -> applied
+    await act(async () => {
+      resolveLoadB({
+        id: "wf-2",
+        name: "Workflow B",
+        nodes: [
+          { id: "nb1", type: "caption", position: { x: 0, y: 0 }, data: {} },
+          { id: "nb2", type: "caption", position: { x: 10, y: 10 }, data: {} },
+        ],
+        edges: [],
+        viewport: { x: 0, y: 0, zoom: 1 },
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("button", { name: "Workflow B" })).toBeInTheDocument();
+    expect(screen.getByText("2 nodes")).toBeInTheDocument();
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+  });
+
+  it("strips persisted dragging and selected flags on load so dirty tracking stays active", async () => {
+    workflowMock.loadedWorkflow = {
+      id: "wf-1",
+      name: "Sample",
+      nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, dragging: true, selected: true, data: {} }],
+      edges: [],
+      viewport: { x: 0, y: 0, zoom: 1 },
+    };
+
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+
+    renameWorkflow("After Stripped Load");
+    expect(screen.getByText("Unsaved")).toBeInTheDocument();
   });
 });

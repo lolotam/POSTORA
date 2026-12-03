@@ -8,6 +8,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useQueryClient } from "@tanstack/react-query";
 import { useQuotas } from "@/hooks/useQuotas";
 import { isMediaQuotaMessage, mediaQuotaHumanMessage } from "@/components/media/uploadErrors";
+import { stripTransientEdgesState, stripTransientNodesState } from "@/lib/canvas/snapshot";
 import type { Json } from "@/integrations/supabase/types";
 
 export interface WorkflowData {
@@ -59,12 +60,14 @@ export function useCanvasWorkflow() {
     const saveEpoch = workflowEpochRef.current;
     setIsSaving(true);
     try {
+      const cleanNodes = stripTransientNodesState(workflow.nodes);
+      const cleanEdges = stripTransientEdgesState(workflow.edges);
       const workflowData = {
         user_id: user.id,
         name: workflow.name || "Untitled Workflow",
         description: workflow.description || null,
-        nodes: workflow.nodes as unknown as Json,
-        edges: workflow.edges as unknown as Json,
+        nodes: cleanNodes as unknown as Json,
+        edges: cleanEdges as unknown as Json,
         viewport: workflow.viewport || { x: 0, y: 0, zoom: 1 },
         updated_at: new Date().toISOString(),
       };
@@ -122,16 +125,17 @@ export function useCanvasWorkflow() {
         .single();
 
       if (error) throw new Error(error.message);
-      if (workflowEpochRef.current === loadEpoch) {
-        setCurrentWorkflowId(data.id);
+      if (workflowEpochRef.current !== loadEpoch) {
+        return null;
       }
-      
+      setCurrentWorkflowId(data.id);
+
       return {
         id: data.id,
         name: data.name,
         description: data.description || undefined,
-        nodes: (data.nodes as unknown as Node[]) || [],
-        edges: (data.edges as unknown as Edge[]) || [],
+        nodes: stripTransientNodesState((data.nodes as unknown as Node[]) || []),
+        edges: stripTransientEdgesState((data.edges as unknown as Edge[]) || []),
         viewport: (data.viewport as WorkflowData["viewport"]) || { x: 0, y: 0, zoom: 1 },
       };
     } catch (error: unknown) {

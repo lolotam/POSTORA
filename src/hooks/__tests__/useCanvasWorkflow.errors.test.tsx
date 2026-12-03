@@ -181,4 +181,69 @@ describe("Canvas workflow save generation guard", () => {
     });
     expect(result.current.currentWorkflowId).toBe("wf-loaded");
   });
+
+  it("uses a single load epoch so overlapping loads never pair one graph with another workflow id", async () => {
+    let resolveLoadA!: (value: { data: Record<string, unknown>; error: null }) => void;
+    let resolveLoadB!: (value: { data: Record<string, unknown>; error: null }) => void;
+
+    const single = vi.fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ data: Record<string, unknown>; error: null }>((resolve) => {
+            resolveLoadA = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ data: Record<string, unknown>; error: null }>((resolve) => {
+            resolveLoadB = resolve;
+          }),
+      );
+
+    (supabase.from as Mock).mockReturnValue({
+      select: () => ({ eq: () => ({ eq: () => ({ single }) }) }),
+    });
+
+    const client = new QueryClient();
+    const { result } = renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+
+    let promiseA!: ReturnType<typeof result.current.loadWorkflow>;
+    let promiseB!: ReturnType<typeof result.current.loadWorkflow>;
+    act(() => {
+      promiseA = result.current.loadWorkflow("wf-a");
+      promiseB = result.current.loadWorkflow("wf-b");
+    });
+
+    // Resolve stale Load A first: must return null and leave currentWorkflowId unset.
+    await act(async () => {
+      resolveLoadA({
+        data: { id: "wf-a", name: "A", nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } },
+        error: null,
+      });
+      expect(await promiseA).toBeNull();
+    });
+    expect(result.current.currentWorkflowId).toBeNull();
+
+    // Resolve winning Load B second: applies B's data and sets currentWorkflowId to "wf-b".
+    await act(async () => {
+      resolveLoadB({
+        data: {
+          id: "wf-b",
+          name: "B",
+          nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, dragging: true, selected: true, data: {} }],
+          edges: [{ id: "e1", source: "n1", target: "n2", selected: true }],
+          viewport: { x: 0, y: 0, zoom: 1 },
+        },
+        error: null,
+      });
+      const loaded = await promiseB;
+      expect(loaded?.id).toBe("wf-b");
+      expect(loaded?.nodes[0]).not.toHaveProperty("dragging");
+      expect(loaded?.nodes[0]).not.toHaveProperty("selected");
+      expect(loaded?.edges[0]).not.toHaveProperty("selected");
+    });
+    expect(result.current.currentWorkflowId).toBe("wf-b");
+  });
 });

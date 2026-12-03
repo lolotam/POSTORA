@@ -205,9 +205,16 @@ describe("UnifiedAgentSetupPage unsaved guard", () => {
     expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
   });
 
-  it.each(["/automation/messaging", "/automation/comments", "/automation", "/automation-hub"])(
-    "prompts before navigating to legacy redirect %s when it resolves to another platform",
-    async (legacyDest) => {
+  it.each([
+    { initialUrl: "/automation/agents?platform=whatsapp", legacyDest: "/automation/messaging" },
+    { initialUrl: "/automation/agents?platform=whatsapp", legacyDest: "/automation/comments" },
+    { initialUrl: "/automation/agents?platform=whatsapp", legacyDest: "/automation" },
+    { initialUrl: "/automation/agents?platform=whatsapp", legacyDest: "/automation-hub" },
+    { initialUrl: "/automation/agents?platform=facebook", legacyDest: "/automation/messaging" },
+    { initialUrl: "/automation/agents?platform=facebook", legacyDest: "/automation" },
+  ])(
+    "always prompts from $initialUrl when navigating to legacy redirect $legacyDest (unmounts editor)",
+    async ({ initialUrl, legacyDest }) => {
       function LegacyNavProbe() {
         const navigate = useNavigate();
         const { interceptNavigation } = useShellNavigationGuard();
@@ -225,10 +232,8 @@ describe("UnifiedAgentSetupPage unsaved guard", () => {
         );
       }
 
-      // msgFacebook + msgWhatsapp are both on -> legacy routes redirect to facebook,
-      // while the user is editing whatsapp on /automation/agents.
       render(
-        <MemoryRouter initialEntries={["/automation/agents?platform=whatsapp"]}>
+        <MemoryRouter initialEntries={[initialUrl]}>
           <ShellChromeProvider>
             <LegacyNavProbe />
             <UnifiedAgentSetupPage />
@@ -241,57 +246,6 @@ describe("UnifiedAgentSetupPage unsaved guard", () => {
       fireEvent.click(screen.getByRole("button", { name: "Jump legacy" }));
 
       expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
-      expect(screen.getByTestId("platform-param")).toHaveTextContent("whatsapp");
     },
   );
-
-  it("prompts on legacy redirect while flags are still loading and skips only when resolved platform matches", async () => {
-    function LegacyNavProbe() {
-      const navigate = useNavigate();
-      const { interceptNavigation } = useShellNavigationGuard();
-      return (
-        <button
-          type="button"
-          onClick={() => {
-            const dest = "/automation/messaging";
-            if (!interceptNavigation(() => navigate(dest), dest)) {
-              navigate(dest);
-            }
-          }}
-        >
-          Jump messaging
-        </button>
-      );
-    }
-
-    flagMockState.isLoading = true;
-    const { unmount } = render(
-      <MemoryRouter initialEntries={["/automation/agents?platform=facebook"]}>
-        <ShellChromeProvider>
-          <LegacyNavProbe />
-          <UnifiedAgentSetupPage />
-        </ShellChromeProvider>
-      </MemoryRouter>,
-    );
-
-    fireEvent.click(await screen.findByRole("button", { name: /make dirty/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Jump messaging" }));
-    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
-    unmount();
-
-    // Once loaded, /automation/messaging resolves to facebook, matching the active facebook editor.
-    flagMockState.isLoading = false;
-    render(
-      <MemoryRouter initialEntries={["/automation/agents?platform=facebook"]}>
-        <ShellChromeProvider>
-          <LegacyNavProbe />
-          <UnifiedAgentSetupPage />
-        </ShellChromeProvider>
-      </MemoryRouter>,
-    );
-
-    fireEvent.click(await screen.findByRole("button", { name: /make dirty/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Jump messaging" }));
-    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
-  });
 });

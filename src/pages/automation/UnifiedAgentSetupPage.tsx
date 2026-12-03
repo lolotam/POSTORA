@@ -18,7 +18,6 @@ import { cn } from "@/lib/utils";
 import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import { useRegisterShellNavigationGuard } from "@/components/layout/shellChromeHooks";
-import { resolveAgentSetupPath } from "@/components/layout/agentSetupPath";
 
 interface PlatformOption {
   id: AiAgentPlatform;
@@ -57,14 +56,6 @@ const PLATFORM_FLAG: Record<AiAgentPlatform, keyof ReturnType<typeof useFeatureF
 
 /** Platforms with public comments but no private messages at all. */
 const COMMENTS_ONLY_PLATFORMS: ReadonlySet<AiAgentPlatform> = new Set(["youtube"]);
-
-/** Legacy routes that redirect dynamically to `resolveAgentSetupPath(flags)`. */
-const LEGACY_AUTOMATION_REDIRECTS: ReadonlySet<string> = new Set([
-  "/automation",
-  "/automation-hub",
-  "/automation/messaging",
-  "/automation/comments",
-]);
 
 /**
  * Computes the resolved editor instance key from query params so both rendering
@@ -117,24 +108,16 @@ export default function UnifiedAgentSetupPage() {
         const parsed = new URL(destination, "http://local");
         const destPath = parsed.pathname.replace(/\/+$/, "").toLowerCase();
         const currentPath = location.pathname.replace(/\/+$/, "").toLowerCase();
-        if (destPath === currentPath) {
-          if (resolveAgentEditorState(parsed.searchParams).editorKey === editorKey) {
-            return false;
-          }
-        } else if (LEGACY_AUTOMATION_REDIRECTS.has(destPath) && !flagsLoading) {
-          const redirectTarget = resolveAgentSetupPath(flags);
-          if (redirectTarget) {
-            const resolvedUrl = new URL(redirectTarget, "http://local");
-            if (resolveAgentEditorState(resolvedUrl.searchParams).editorKey === editorKey) {
-              return false;
-            }
-          }
+        // Only same-route navigation preserves the mounted editor; legacy aliases mount a
+        // redirect component and unmount local state, so they must always go through the guard.
+        if (destPath === currentPath && resolveAgentEditorState(parsed.searchParams).editorKey === editorKey) {
+          return false;
         }
       }
       guard(proceed);
       return true;
     },
-    [location.pathname, editorKey, flags, flagsLoading, guard],
+    [location.pathname, editorKey, guard],
   );
   useRegisterShellNavigationGuard(agentDirty, handleShellNavigationGuard);
 

@@ -1,15 +1,25 @@
 import type { Edge, Node } from "@xyflow/react";
 
-function normalizeNodeForSnapshot(node: Node) {
-  // Strip ReactFlow-managed transient UI fields so selecting, dragging-start,
-  // or DOM measurement does not mark an unchanged workflow dirty.
+function normalizeNodeForSnapshot(node: Node): Node {
+  // Strip ReactFlow-managed transient UI fields so selecting, dragging,
+  // or DOM measurement does not mark an unchanged workflow dirty or leak into saves.
   const { selected: _selected, dragging: _dragging, measured: _measured, resizing: _resizing, ...rest } = node;
-  return rest;
+  return rest as Node;
 }
 
-function normalizeEdgeForSnapshot(edge: Edge) {
+function normalizeEdgeForSnapshot(edge: Edge): Edge {
   const { selected: _selected, ...rest } = edge;
-  return rest;
+  return rest as Edge;
+}
+
+/** Strips transient ReactFlow selection/drag/measurement state from nodes before persisting or applying a loaded workflow. */
+export function stripTransientNodesState(nodes: readonly Node[]): Node[] {
+  return nodes.map(normalizeNodeForSnapshot);
+}
+
+/** Strips transient ReactFlow selection state from edges before persisting or applying a loaded workflow. */
+export function stripTransientEdgesState(edges: readonly Edge[]): Edge[] {
+  return edges.map(normalizeEdgeForSnapshot);
 }
 
 /**
@@ -23,8 +33,8 @@ export function serializeCanvasSnapshot(
 ): string {
   return JSON.stringify({
     name,
-    nodes: nodes.map(normalizeNodeForSnapshot),
-    edges: edges.map(normalizeEdgeForSnapshot),
+    nodes: stripTransientNodesState(nodes),
+    edges: stripTransientEdgesState(edges),
   });
 }
 

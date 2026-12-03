@@ -2,12 +2,16 @@ import { useTranslation } from "react-i18next";
 import "@/i18n";
 import { Link } from "react-router-dom";
 import { Icon3D, GradientHeading, GradientDivider, Reveal, GradientRingCard } from "@/components/fx";
-import { Sparkles, MessageSquare, MessageCircle, Bot, ArrowRight, Zap, Cpu } from "lucide-react";
+import { Sparkles, MessageSquare, MessageCircle, Bot, ArrowRight, Zap, Cpu, Info } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useFeatureFlags } from "@/hooks/useFeatureFlags";
+import { resolveAgentSetupPath } from "@/components/layout/agentSetupPath";
 
 export default function AutomationHub() {
   const { t } = useTranslation("automation");
+  const { flags, isLoading: flagsLoading } = useFeatureFlags();
+  const agentBasePath = !flagsLoading ? resolveAgentSetupPath(flags) : null;
 
   const cards = [
     {
@@ -20,7 +24,7 @@ export default function AutomationHub() {
       ),
       icon: Bot,
       variant: "violet" as const,
-      path: "/automation/agents",
+      path: agentBasePath,
       badge: t("hub.agents.badge", "Flagship AI"),
       features: [
         { id: "routing", text: t("hub.agents.featureRouting", "Multi-model routing (GPT-4o, Claude 3.5, Gemini 2.0)") },
@@ -39,7 +43,7 @@ export default function AutomationHub() {
       ),
       icon: MessageSquare,
       variant: "sky" as const,
-      path: "/automation/agents?surface=dms",
+      path: agentBasePath ? `${agentBasePath}&surface=dms` : null,
       badge: t("hub.messaging.badge", "Inbound DMs"),
       features: [
         { id: "keywords", text: t("hub.messaging.featureKeywords", "Rule-based keyword auto-replies") },
@@ -58,7 +62,7 @@ export default function AutomationHub() {
       ),
       icon: MessageCircle,
       variant: "emerald" as const,
-      path: "/automation/agents?surface=comments",
+      path: agentBasePath ? `${agentBasePath}&surface=comments` : null,
       badge: t("hub.comments.badge", "Public Posts"),
       features: [
         { id: "replies", text: t("hub.comments.featureReplies", "Post comment auto-replies") },
@@ -95,14 +99,24 @@ export default function AutomationHub() {
 
         <GradientDivider tone="violet" />
 
+        {!flagsLoading && !agentBasePath && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-lg border border-border bg-muted/60 px-4 py-3 text-sm text-muted-foreground"
+          >
+            <Info className="w-4 h-4 shrink-0 text-primary" />
+            <span>{t("hub.noPlatformHint", "Enable a messaging platform first to configure AI agents and automation.")}</span>
+          </div>
+        )}
+
         {/* 3 Core Cards Grid */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
           {cards.map((card, idx) => (
-            <Reveal key={card.path} delay={idx * 60}>
+            <Reveal key={card.id} delay={idx * 60}>
               <GradientRingCard
                 variant={card.variant}
                 padded={false}
-                hoverLift={true}
+                hoverLift={Boolean(card.path)}
                 ringIntensity="subtle"
                 className="h-full flex flex-col"
                 innerClassName="p-6 flex flex-col justify-between h-full"
@@ -139,12 +153,19 @@ export default function AutomationHub() {
                 </div>
 
                 <div className="pt-6 mt-auto">
-                  <Button asChild className="w-full gap-2 justify-between">
-                    <Link to={card.path}>
+                  {card.path ? (
+                    <Button asChild className="w-full gap-2 justify-between">
+                      <Link to={card.path}>
+                        <span>{t("hub.openCard", "Open {{title}}", { title: card.title })}</span>
+                        <ArrowRight className="w-4 h-4" />
+                      </Link>
+                    </Button>
+                  ) : (
+                    <Button type="button" disabled className="w-full gap-2 justify-between">
                       <span>{t("hub.openCard", "Open {{title}}", { title: card.title })}</span>
                       <ArrowRight className="w-4 h-4" />
-                    </Link>
-                  </Button>
+                    </Button>
+                  )}
                 </div>
               </GradientRingCard>
             </Reveal>
