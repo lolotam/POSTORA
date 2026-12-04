@@ -56,6 +56,7 @@ interface CanvasToolbarProps {
   isSaving?: boolean;
   isRunning?: boolean;
   hasUnsavedChanges?: boolean;
+  saveDisabled?: boolean;
 }
 
 export function CanvasToolbar({
@@ -78,6 +79,7 @@ export function CanvasToolbar({
   isSaving = false,
   isRunning = false,
   hasUnsavedChanges = false,
+  saveDisabled = false,
 }: CanvasToolbarProps) {
   const [isEditingName, setIsEditingName] = useState(false);
   const navigate = useNavigate();
@@ -185,7 +187,7 @@ export function CanvasToolbar({
               variant="ghost"
               size="sm"
               onClick={onSave}
-              disabled={isSaving}
+              disabled={isSaving || saveDisabled}
               className="h-8 gap-1.5 bg-white/5 ring-1 ring-violet-400/30 hover:ring-violet-400/60 hover:bg-white/10 text-foreground"
             >
               <Save className={cn("h-4 w-4", isSaving && "animate-pulse")} />

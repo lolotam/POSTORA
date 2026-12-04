@@ -1,5 +1,5 @@
 import { resolveAiImageResponse } from "@/lib/aiGenerationJobWatcher";
-import { memo, useState, useCallback, useEffect } from "react";
+import { memo, useState, useCallback, useEffect, useRef } from "react";
 import { Handle, Position, type NodeProps, NodeResizer, useReactFlow } from "@xyflow/react";
 import { Image as ImageIcon, Loader2, Wand2, Play, Maximize2, Copy, Trash2, Minus, Plus, ArrowRight, Upload, X } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -62,9 +62,18 @@ function CaptionNodeComponent({ id, data, selected }: NodeProps) {
     ));
   }, [id, setNodes]);
 
+  const lastSyncedRef = useRef({ prompt, generatedImage });
+
   useEffect(() => {
+    if (
+      lastSyncedRef.current.prompt === prompt &&
+      lastSyncedRef.current.generatedImage === generatedImage
+    ) {
+      return;
+    }
+    lastSyncedRef.current = { prompt, generatedImage };
     updateNodeData({ caption: prompt, generatedImage: generatedImage || undefined });
-  }, [prompt, generatedImage]);
+  }, [prompt, generatedImage, updateNodeData]);
 
   const handleReferenceUpload = useCallback((file: File) => {
     const reader = new FileReader();

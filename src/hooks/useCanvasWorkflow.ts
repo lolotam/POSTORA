@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
 import { useState, useCallback, useRef } from "react";
-import { Node, Edge } from "@xyflow/react";
+import { Node, Edge, type Viewport } from "@xyflow/react";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
@@ -9,6 +9,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useQuotas } from "@/hooks/useQuotas";
 import { isMediaQuotaMessage, mediaQuotaHumanMessage } from "@/components/media/uploadErrors";
 import {
+  parseValidViewport,
   stripTransientEdgesState,
   stripTransientNodesState,
   validateAndNormalizeLoadedGraph,
@@ -39,7 +40,7 @@ export interface WorkflowData {
   description?: string;
   nodes: Node[];
   edges: Edge[];
-  viewport?: { x: number; y: number; zoom: number };
+  viewport?: Viewport;
 }
 
 interface ExecutionResult {
@@ -70,6 +71,7 @@ export function useCanvasWorkflow() {
   const sessionEpochRef = useRef(0);
   const loadEpochRef = useRef(0);
   const savingRef = useRef(false);
+  const executingRef = useRef(false);
   const lastSaveFailureRef = useRef<SaveFailureInfo | null>(null);
 
   const getLastSaveFailure = useCallback(() => lastSaveFailureRef.current, []);
@@ -205,7 +207,7 @@ export function useCanvasWorkflow() {
         description: data.description || undefined,
         nodes: normalized.nodes,
         edges: normalized.edges,
-        viewport: (data.viewport as WorkflowData["viewport"]) || { x: 0, y: 0, zoom: 1 },
+        viewport: parseValidViewport(data.viewport),
       };
     } catch (error: unknown) {
       if (loadEpochRef.current !== loadEpoch) {
@@ -246,20 +248,24 @@ export function useCanvasWorkflow() {
       toast({ title: "Login required", variant: "destructive" });
       return { status: "failed", errors: ["Not authenticated"] };
     }
-
-    const quotaCheck = await canCreatePost();
-    if (!quotaCheck.allowed) {
-      toast({
-        title: "Post limit reached",
-        description: quotaCheck.message || "You've reached your post quota.",
-        variant: "destructive",
-      });
-      return { status: "failed", errors: [quotaCheck.message || "Post quota exceeded"] };
+    if (executingRef.current) {
+      return { status: "failed", errors: [] };
     }
 
+    executingRef.current = true;
     setIsExecuting(true);
 
     try {
+      const quotaCheck = await canCreatePost();
+      if (!quotaCheck.allowed) {
+        toast({
+          title: "Post limit reached",
+          description: quotaCheck.message || "You've reached your post quota.",
+          variant: "destructive",
+        });
+        return { status: "failed", errors: [quotaCheck.message || "Post quota exceeded"] };
+      }
+
       // Find nodes - support both text_caption and caption (image gen) as caption source
       const textCaptionNode = nodes.find(n => n.type === "text_caption");
       const captionNode = nodes.find(n => n.type === "caption"); // image gen node
@@ -368,6 +374,7 @@ export function useCanvasWorkflow() {
       toast({ title: "Execution failed", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
       return { status: "failed", errors: [error instanceof Error ? error.message : String(error)] };
     } finally {
+      executingRef.current = false;
       setIsExecuting(false);
     }
   }, [user, toast, queryClient, canCreatePost, t]);

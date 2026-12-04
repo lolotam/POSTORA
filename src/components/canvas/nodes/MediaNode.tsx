@@ -1,5 +1,5 @@
 import { resolveAiImageResponse } from "@/lib/aiGenerationJobWatcher";
-import { memo, useState, useCallback, useEffect } from "react";
+import { memo, useState, useCallback, useEffect, useRef } from "react";
 import { Handle, Position, type NodeProps, NodeResizer, useReactFlow } from "@xyflow/react";
 import { Image, Upload, Sparkles, FolderOpen, Plus, X, Loader2, Video, FileImage, RefreshCw, Play, Maximize2, Copy, Trash2, Download, Check, AlertCircle } from "lucide-react";
 import { useDropzone } from "react-dropzone";
@@ -67,9 +67,15 @@ function MediaNodeComponent({ id, data, selected }: NodeProps) {
     ));
   }, [id, setNodes]);
 
+  const lastSyncedRef = useRef(mediaFiles);
+
   useEffect(() => {
+    if (lastSyncedRef.current === mediaFiles) {
+      return;
+    }
+    lastSyncedRef.current = mediaFiles;
     updateNodeData({ mediaFiles });
-  }, [mediaFiles]);
+  }, [mediaFiles, updateNodeData]);
 
   const fileToBase64 = (file: File): Promise<string> => {
     return new Promise((resolve, reject) => {

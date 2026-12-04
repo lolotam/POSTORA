@@ -1,6 +1,11 @@
 import type { Edge, Node } from "@xyflow/react";
 import { describe, expect, it } from "vitest";
-import { deduplicateMediaFiles, serializeCanvasSnapshot, validateAndNormalizeLoadedGraph } from "@/lib/canvas/snapshot";
+import {
+  deduplicateMediaFiles,
+  parseValidViewport,
+  serializeCanvasSnapshot,
+  validateAndNormalizeLoadedGraph,
+} from "@/lib/canvas/snapshot";
 
 function makeNode(overrides: Partial<Node> = {}): Node {
   return {
@@ -145,6 +150,7 @@ describe("validateAndNormalizeLoadedGraph", () => {
     { label: "media entry empty id", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: [{ id: "", url: "https://example.com/a.png", type: "image" }] } }], edges: [] },
     { label: "media entry non-finite width", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: [{ id: "m1", url: "https://example.com/a.png", type: "image", width: "100" }] } }], edges: [] },
     { label: "media entry non-finite height", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: [{ id: "m1", url: "https://example.com/a.png", type: "image", height: Number.NaN }] } }], edges: [] },
+    { label: "media entry unsupported type (F4)", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: [{ id: "m1", url: "https://example.com/a.png", type: "bogus" }] } }], edges: [] },
     { label: "platform non-array selectedAccountIds (#578)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { selectedAccountIds: "acc-1" } }], edges: [] },
     { label: "platform invalid scheduledAt (#578)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "not-a-date" } }], edges: [] },
     { label: "platform date-only scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-12-01" } }], edges: [] },
@@ -231,5 +237,20 @@ describe("validateAndNormalizeLoadedGraph", () => {
       [],
     );
     expect(result).not.toBeNull();
+  });
+});
+
+describe("parseValidViewport (fjvK, fjvi)", () => {
+  it.each([
+    { label: "null", raw: null, expected: undefined },
+    { label: "undefined", raw: undefined, expected: undefined },
+    { label: "empty object", raw: {}, expected: undefined },
+    { label: "zero zoom", raw: { x: 0, y: 0, zoom: 0 }, expected: undefined },
+    { label: "negative zoom", raw: { x: 0, y: 0, zoom: -1 }, expected: undefined },
+    { label: "non-finite x", raw: { x: Number.NaN, y: 0, zoom: 1 }, expected: undefined },
+    { label: "array", raw: [0, 0, 1], expected: undefined },
+    { label: "valid viewport", raw: { x: 140, y: -60, zoom: 1.5 }, expected: { x: 140, y: -60, zoom: 1.5 } },
+  ])("parses $label", ({ raw, expected }) => {
+    expect(parseValidViewport(raw)).toEqual(expected);
   });
 });

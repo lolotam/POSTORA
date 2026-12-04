@@ -5,9 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vite
 import { supabase } from "@/integrations/supabase/client";
 import { useCanvasWorkflow } from "../useCanvasWorkflow";
 
-const { toast, authState } = vi.hoisted(() => ({
+const { toast, authState, quotaState } = vi.hoisted(() => ({
   toast: vi.fn(),
   authState: { user: { id: "user-1" } as { id: string } | null },
+  quotaState: {
+    canCreatePost: vi.fn(async () => ({ allowed: true })),
+  },
 }));
 
 vi.mock("@/integrations/supabase/client", () => ({
@@ -20,7 +23,7 @@ vi.mock("@/hooks/useAuth", () => ({
   useAuth: () => ({ user: authState.user }),
 }));
 vi.mock("@/hooks/useQuotas", () => ({
-  useQuotas: () => ({ canCreatePost: async () => ({ allowed: true }) }),
+  useQuotas: () => ({ canCreatePost: quotaState.canCreatePost }),
 }));
 vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
 
@@ -123,6 +126,40 @@ describe("Canvas publish submission", () => {
     expect(insert).toHaveBeenCalledWith(expect.objectContaining({ status: "pending", scheduled_at: scheduledAt.toISOString(), publish_requested_at: null }));
     expect(supabase.functions.invoke).not.toHaveBeenCalled();
     expect(supabase.from).not.toHaveBeenCalledWith("platform_posts");
+  });
+
+  it("ignores concurrent executeWorkflow calls while quota check is still pending so only one post is created (F1)", async () => {
+    let resolveQuota!: (value: { allowed: boolean }) => void;
+    quotaState.canCreatePost.mockImplementationOnce(
+      () =>
+        new Promise<{ allowed: boolean }>((resolve) => {
+          resolveQuota = resolve;
+        }),
+    );
+    (supabase.functions.invoke as Mock).mockResolvedValue({
+      data: { accepted: true, post_id: "post-1", status: "processing" },
+      error: null,
+    });
+    const { result } = renderWorkflow();
+
+    let firstRun!: ReturnType<typeof result.current.executeWorkflow>;
+    let secondRun!: ReturnType<typeof result.current.executeWorkflow>;
+    act(() => {
+      firstRun = result.current.executeWorkflow(nodes, []);
+      secondRun = result.current.executeWorkflow(nodes, []);
+    });
+    expect(result.current.isExecuting).toBe(true);
+    expect(quotaState.canCreatePost).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveQuota({ allowed: true });
+      const [firstOutcome, secondOutcome] = await Promise.all([firstRun, secondRun]);
+      expect(firstOutcome).toEqual({ status: "submitted", postId: "post-1" });
+      expect(secondOutcome).toEqual({ status: "failed", errors: [] });
+    });
+
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(result.current.isExecuting).toBe(false);
   });
 });
 
@@ -557,5 +594,31 @@ describe("Canvas workflow save generation guard", () => {
     } finally {
       authState.user = { id: "user-1" };
     }
+  });
+
+  it.each([
+    { label: "null viewport (fjvi)", viewport: null },
+    { label: "empty object viewport (fjvK)", viewport: {} },
+    { label: "zero zoom viewport (fjvK)", viewport: { x: 0, y: 0, zoom: 0 } },
+  ])("returns undefined viewport on load when stored viewport is $label", async ({ viewport }) => {
+    const single = vi.fn().mockResolvedValue({
+      data: { id: "wf-1", name: "Flow", nodes: [], edges: [], viewport },
+      error: null,
+    });
+    (supabase.from as Mock).mockReturnValue({
+      select: () => ({ eq: () => ({ eq: () => ({ single }) }) }),
+    });
+
+    const client = new QueryClient();
+    const { result } = renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+
+    let loaded!: Awaited<ReturnType<typeof result.current.loadWorkflow>>;
+    await act(async () => {
+      loaded = await result.current.loadWorkflow("wf-1");
+    });
+    expect(loaded).not.toBeNull();
+    expect(loaded?.viewport).toBeUndefined();
   });
 });

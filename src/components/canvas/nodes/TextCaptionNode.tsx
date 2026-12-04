@@ -1,4 +1,4 @@
-import { memo, useState, useCallback, useEffect } from "react";
+import { memo, useState, useCallback, useEffect, useRef } from "react";
 import { Handle, Position, type NodeProps, NodeResizer, useReactFlow } from "@xyflow/react";
 import { Type, Sparkles, Hash, Loader2, Copy, Trash2, Maximize2, ArrowRight, AlertCircle, Check, X } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -58,9 +58,15 @@ function TextCaptionNodeComponent({ id, data, selected }: NodeProps) {
     ));
   }, [id, setNodes]);
 
+  const lastSyncedRef = useRef({ caption, hashtags });
+
   useEffect(() => {
+    if (lastSyncedRef.current.caption === caption && lastSyncedRef.current.hashtags === hashtags) {
+      return;
+    }
+    lastSyncedRef.current = { caption, hashtags };
     updateNodeData({ caption, hashtags });
-  }, [caption, hashtags]);
+  }, [caption, hashtags, updateNodeData]);
 
   const handleGenerateCaption = useCallback(async () => {
     setIsGeneratingCaption(true);

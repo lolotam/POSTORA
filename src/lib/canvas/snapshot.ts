@@ -1,4 +1,4 @@
-import type { Edge, Node } from "@xyflow/react";
+import type { Edge, Node, Viewport } from "@xyflow/react";
 
 function isPlainObjectEntry(entry: unknown): entry is Record<string, unknown> {
   return entry !== null && typeof entry === "object" && !Array.isArray(entry);
@@ -121,7 +121,7 @@ function isValidMediaFileEntry(entry: unknown): entry is { id: string } {
   return (
     isNonEmptyString(entry.id) &&
     typeof entry.url === "string" &&
-    typeof entry.type === "string" &&
+    (entry.type === "image" || entry.type === "video") &&
     isOptionalString(entry.name) &&
     (entry.width === undefined || isFiniteNumber(entry.width)) &&
     (entry.height === undefined || isFiniteNumber(entry.height))
@@ -221,6 +221,16 @@ export function validateAndNormalizeLoadedGraph(
     nodes: stripTransientNodesState(validNodes),
     edges: stripTransientEdgesState(validEdges),
   };
+}
+
+/** Validates a persisted ReactFlow viewport, returning `undefined` when missing or invalid so `fitView` stays active. */
+export function parseValidViewport(raw: unknown): Viewport | undefined {
+  if (!isPlainObjectEntry(raw)) return undefined;
+  const { x, y, zoom } = raw;
+  if (!isFiniteNumber(x) || !isFiniteNumber(y) || !isFiniteNumber(zoom) || zoom <= 0) {
+    return undefined;
+  }
+  return { x, y, zoom };
 }
 
 /**
