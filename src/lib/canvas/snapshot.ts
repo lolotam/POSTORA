@@ -349,3 +349,114 @@ export function serializeCanvasSnapshot(
 }
 
 export const EMPTY_CANVAS_SNAPSHOT = serializeCanvasSnapshot([], [], "Untitled Workflow");
+
+export interface PlatformExecutionScope {
+  platformNode: Node;
+  textCaptionNode?: Node;
+  captionNode?: Node;
+  mediaNode?: Node;
+  nodes: Node[];
+  edges: Edge[];
+}
+
+const EXPECTED_PLATFORM_HANDLES: Readonly<
+  Record<string, { source: string; target: string }>
+> = {
+  text_caption: { source: "caption", target: "caption" },
+  media: { source: "media", target: "media" },
+  caption: { source: "image-out", target: "media" },
+};
+
+function isValidDirectPlatformEdge(sourceType: string | undefined, edge: Edge): boolean {
+  if (!sourceType || sourceType === "platform") {
+    return false;
+  }
+  const expected = EXPECTED_PLATFORM_HANDLES[sourceType];
+  if (!expected) {
+    return false;
+  }
+  const sourceOk =
+    edge.sourceHandle == null || edge.sourceHandle === "" || edge.sourceHandle === expected.source;
+  const targetOk =
+    edge.targetHandle == null || edge.targetHandle === "" || edge.targetHandle === expected.target;
+  return sourceOk && targetOk;
+}
+
+function collectUpstreamContentNodeIds(
+  platformNodeId: string,
+  nodeById: ReadonlyMap<string, Node>,
+  validEdges: readonly Edge[],
+): Set<string> {
+  const upstreamIds = new Set<string>();
+  const queue: string[] = [];
+
+  for (const edge of validEdges) {
+    if (edge.target !== platformNodeId) continue;
+    const sourceNode = nodeById.get(edge.source);
+    if (!sourceNode || !isValidDirectPlatformEdge(sourceNode.type, edge)) continue;
+    if (!upstreamIds.has(sourceNode.id)) {
+      upstreamIds.add(sourceNode.id);
+      queue.push(sourceNode.id);
+    }
+  }
+
+  for (let i = 0; i < queue.length; i += 1) {
+    const currentId = queue[i];
+    for (const edge of validEdges) {
+      if (edge.target !== currentId) continue;
+      const ancestor = nodeById.get(edge.source);
+      // Never traverse across another platform branch.
+      if (!ancestor || ancestor.type === "platform" || upstreamIds.has(ancestor.id)) continue;
+      upstreamIds.add(ancestor.id);
+      queue.push(ancestor.id);
+    }
+  }
+
+  return upstreamIds;
+}
+
+/**
+ * Resolves the target Platform node and its upstream content branch.
+ * Falls back to canvas-wide non-platform nodes only when the original graph has a
+ * single Platform node and zero valid edges (legacy unwired canvas).
+ */
+export function resolvePlatformExecutionScope(
+  nodes: readonly Node[],
+  edges: readonly Edge[],
+  targetPlatformNodeId?: string,
+): PlatformExecutionScope | null {
+  const platformNodes = nodes.filter((node) => node.type === "platform");
+  const platformNode = targetPlatformNodeId
+    ? platformNodes.find((node) => node.id === targetPlatformNodeId)
+    : platformNodes[0];
+  if (!platformNode) {
+    return null;
+  }
+
+  const nodeById = new Map(nodes.map((node) => [node.id, node]));
+  const validEdges = edges.filter(
+    (edge) => edge.source !== edge.target && nodeById.has(edge.source) && nodeById.has(edge.target),
+  );
+  const upstreamIds = collectUpstreamContentNodeIds(platformNode.id, nodeById, validEdges);
+
+  const allowLegacyFallback =
+    upstreamIds.size === 0 && platformNodes.length === 1 && validEdges.length === 0;
+  const contentNodes = allowLegacyFallback
+    ? nodes.filter((node) => node.type !== "platform")
+    : nodes.filter((node) => upstreamIds.has(node.id) && node.type !== "platform");
+
+  const scopedNodeIds = new Set<string>([...contentNodes.map((node) => node.id), platformNode.id]);
+  const scopedNodes = nodes.filter((node) => scopedNodeIds.has(node.id));
+  const scopedEdges = validEdges.filter(
+    (edge) => scopedNodeIds.has(edge.source) && scopedNodeIds.has(edge.target),
+  );
+
+  return {
+    platformNode,
+    textCaptionNode: contentNodes.find((node) => node.type === "text_caption"),
+    captionNode: contentNodes.find((node) => node.type === "caption"),
+    mediaNode: contentNodes.find((node) => node.type === "media"),
+    nodes: scopedNodes,
+    edges: scopedEdges,
+  };
+}

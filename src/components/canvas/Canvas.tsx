@@ -41,6 +41,7 @@ import {
   filterDeletedNodes,
   filterIncidentEdges,
   parseValidViewport,
+  resolvePlatformExecutionScope,
   serializeCanvasSnapshot,
   stripTransientEdgesState,
   stripTransientNodesState,
@@ -103,6 +104,37 @@ interface CanvasHistoryEntry {
   isClearedBlank?: boolean;
 }
 
+function getWorkflowBaselineKey(userId: string | undefined, workflowId: string): string {
+  return `${userId ?? ""}\0${workflowId}`;
+}
+
+function backfillDraftHistoryWorkflowId(
+  prevHistory: readonly CanvasHistoryEntry[],
+  activeIndex: number,
+  savedId: string,
+): CanvasHistoryEntry[] {
+  if (activeIndex < 0 || activeIndex >= prevHistory.length || prevHistory[activeIndex]?.isClearedBlank) {
+    return prevHistory as CanvasHistoryEntry[];
+  }
+  let start = activeIndex;
+  while (start > 0 && !prevHistory[start - 1].isClearedBlank) {
+    start -= 1;
+  }
+  let end = activeIndex;
+  while (end + 1 < prevHistory.length && !prevHistory[end + 1].isClearedBlank) {
+    end += 1;
+  }
+  let changed = false;
+  const updated = prevHistory.map((entry, index) => {
+    if (index < start || index > end) return entry;
+    if (entry.workflowId === savedId) return entry;
+    if (entry.workflowId !== undefined && entry.workflowId !== null) return entry;
+    changed = true;
+    return { ...entry, workflowId: savedId };
+  });
+  return changed ? updated : (prevHistory as CanvasHistoryEntry[]);
+}
+
 function CanvasInner() {
   const reactFlowWrapper = useRef<HTMLDivElement>(null);
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
@@ -116,6 +148,11 @@ function CanvasInner() {
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [baselineSnapshot, setBaselineSnapshot] = useState(EMPTY_CANVAS_SNAPSHOT);
   const baselineSnapshotRef = useRef(EMPTY_CANVAS_SNAPSHOT);
+  const savedBaselinesByWorkflowIdRef = useRef<Map<string, string>>(new Map());
+  const userIdRef = useRef(user?.id);
+  useEffect(() => {
+    userIdRef.current = user?.id;
+  }, [user?.id]);
   const updateBaselineSnapshot = useCallback((nextBaseline: string) => {
     baselineSnapshotRef.current = nextBaseline;
     setBaselineSnapshot(nextBaseline);
@@ -170,7 +207,8 @@ function CanvasInner() {
     pendingDiscardRef.current = pendingDiscard;
   }, [pendingDiscard]);
   const pendingDiscardKindRef = useRef<"navigate" | "new" | "load">("navigate");
-  const pendingUrlLoadTargetRef = useRef<string | null>(null);
+  // undefined = non-URL guard; string = URL ?id= load target; null = URL ?id= removal reset target.
+  const pendingUrlLoadTargetRef = useRef<string | null | undefined>(undefined);
   const activeUrlLoadIdRef = useRef<string | null>(null);
   const attemptedUrlWorkflowIdRef = useRef<string | null>(null);
   const prevUrlWorkflowIdRef = useRef<string | null | undefined>(undefined);
@@ -189,7 +227,7 @@ function CanvasInner() {
         return false;
       }
       pendingDiscardKindRef.current = "navigate";
-      pendingUrlLoadTargetRef.current = null;
+      pendingUrlLoadTargetRef.current = undefined;
       pendingDiscardRef.current = hasUnsavedChangesRef.current;
       guardNavigation(proceed);
       return true;
@@ -257,14 +295,14 @@ function CanvasInner() {
       loadRequestRef.current += 1;
       // If unmount (including React StrictMode's simulated unmount) cancels an unfinished
       // URL ?id= load, allow the remount to restart it instead of sticking as attempted.
-      if (activeUrlLoadIdRef.current !== null || pendingUrlLoadTargetRef.current !== null) {
+      if (activeUrlLoadIdRef.current !== null || pendingUrlLoadTargetRef.current !== undefined) {
         attemptedUrlWorkflowIdRef.current = null;
         prevUrlWorkflowIdRef.current = undefined;
       }
       activeUrlLoadIdRef.current = null;
       loadInFlightRef.current = false;
       historyLoadPendingRef.current = false;
-      pendingUrlLoadTargetRef.current = null;
+      pendingUrlLoadTargetRef.current = undefined;
       cancelPendingLoad();
     };
   }, [cancelPendingLoad]);
@@ -287,6 +325,10 @@ function CanvasInner() {
 
   const [history, setHistory] = useState<CanvasHistoryEntry[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
+  const historyIndexRef = useRef(-1);
+  useEffect(() => {
+    historyIndexRef.current = historyIndex;
+  }, [historyIndex]);
   const runningRef = useRef(false);
   
   // Delete confirmation dialog state
@@ -309,10 +351,8 @@ function CanvasInner() {
     }
 
     const resolvedTargetId = typeof targetPlatformNodeId === "string" ? targetPlatformNodeId : undefined;
-    const platformNode = resolvedTargetId
-      ? currentNodes.find((n) => n.id === resolvedTargetId && n.type === "platform")
-      : currentNodes.find((n) => n.type === "platform");
-    if (!platformNode) {
+    const scope = resolvePlatformExecutionScope(currentNodes, currentEdges, resolvedTargetId);
+    if (!scope) {
       toast({ 
         title: "Missing Platform node", 
         description: "Add a Platform node to publish your post.", 
@@ -321,15 +361,12 @@ function CanvasInner() {
       return;
     }
 
-    const platformData = platformNode.data as { scheduledAt?: string };
+    const platformData = scope.platformNode.data as { scheduledAt?: string };
     const scheduledAt = platformData?.scheduledAt ? new Date(platformData.scheduledAt) : undefined;
-    const scopedNodes = resolvedTargetId
-      ? currentNodes.filter((n) => n.type !== "platform" || n.id === platformNode.id)
-      : currentNodes;
 
     runningRef.current = true;
     try {
-      const result = await executeWorkflow(scopedNodes, currentEdges, scheduledAt, platformNode.id);
+      const result = await executeWorkflow(scope.nodes, scope.edges, scheduledAt, scope.platformNode.id);
 
       if (result.errors && result.errors.length > 0) {
         toast({ 
@@ -381,6 +418,7 @@ function CanvasInner() {
       setNodes(cleanNodes);
       setEdges(cleanEdges);
       setWorkflowName(data.name);
+      historyIndexRef.current = -1;
       setHistory([]);
       setHistoryIndex(-1);
       const validViewport = parseValidViewport(data.viewport);
@@ -396,6 +434,12 @@ function CanvasInner() {
       setAutoSaveFailureCount(0);
       setAutoSaveStopped(false);
       const nextSnapshot = serializeCanvasSnapshot(cleanNodes, cleanEdges, data.name);
+      if (data.id) {
+        savedBaselinesByWorkflowIdRef.current.set(
+          getWorkflowBaselineKey(userIdRef.current, data.id),
+          nextSnapshot,
+        );
+      }
       lastSnapshotRef.current = nextSnapshot;
       hasUnsavedChangesRef.current = false;
       updateBaselineSnapshot(nextSnapshot);
@@ -434,10 +478,10 @@ function CanvasInner() {
     (nextUrlWorkflowId: string | null) => {
       if (
         pendingDiscardKindRef.current === "load" &&
-        pendingUrlLoadTargetRef.current !== null &&
+        pendingUrlLoadTargetRef.current !== undefined &&
         pendingUrlLoadTargetRef.current !== nextUrlWorkflowId
       ) {
-        pendingUrlLoadTargetRef.current = null;
+        pendingUrlLoadTargetRef.current = undefined;
         pendingDiscardRef.current = false;
         cancelDiscard();
       }
@@ -451,6 +495,7 @@ function CanvasInner() {
       saveInFlightRef.current = true;
       invalidatePendingLoad();
       const saveSession = canvasSessionRef.current;
+      const saveUserId = userIdRef.current;
       const targetWorkflowId = workflowId ?? null;
       savingWorkflowIdRef.current = targetWorkflowId;
       setSavingWorkflowId(targetWorkflowId);
@@ -471,11 +516,24 @@ function CanvasInner() {
           source === "auto" ? { isAutoSave: true } : undefined,
         );
         if (savedId !== null) {
+          savedBaselinesByWorkflowIdRef.current.set(
+            getWorkflowBaselineKey(saveUserId, savedId),
+            savedSnapshot,
+          );
           if (canvasSessionRef.current === saveSession) {
             currentWorkflowIdRef.current = savedId;
             updateBaselineSnapshot(savedSnapshot);
+            hasUnsavedChangesRef.current = isDraggingNodeRef.current || getLiveSnapshot() !== savedSnapshot;
             setAutoSaveFailureCount(0);
             setAutoSaveStopped(false);
+            if (targetWorkflowId === null && historyIndexRef.current >= 0) {
+              setHistory((prevHistory) =>
+                backfillDraftHistoryWorkflowId(prevHistory, historyIndexRef.current, savedId),
+              );
+            }
+          } else if (currentWorkflowIdRef.current === savedId && saveUserId === userIdRef.current) {
+            updateBaselineSnapshot(savedSnapshot);
+            hasUnsavedChangesRef.current = isDraggingNodeRef.current || getLiveSnapshot() !== savedSnapshot;
           }
         } else if (
           source === "auto" &&
@@ -502,7 +560,7 @@ function CanvasInner() {
         setIsSavePending(false);
       }
     },
-    [invalidatePendingLoad, saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, toast, updateBaselineSnapshot],
+    [invalidatePendingLoad, saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, getLiveSnapshot, toast, updateBaselineSnapshot],
   );
 
   const autoSaveDelay = getAutosaveDelayMs(autoSaveFailureCount);
@@ -564,10 +622,10 @@ function CanvasInner() {
               (!wasDirtyAtLoadStart || hasInterimEdits || baselineAdvanced);
             if (shouldReGuard) {
               pendingDiscardKindRef.current = "load";
-              pendingUrlLoadTargetRef.current = source === "url" ? workflowId : null;
+              pendingUrlLoadTargetRef.current = source === "url" ? workflowId : undefined;
               pendingDiscardRef.current = true;
               forceGuardNavigationRef.current(() => {
-                pendingUrlLoadTargetRef.current = null;
+                pendingUrlLoadTargetRef.current = undefined;
                 if (!isMountedRef.current) {
                   return;
                 }
@@ -631,8 +689,10 @@ function CanvasInner() {
   const saveToHistory = useCallback(() => {
     const newHistory = history.slice(0, historyIndex + 1);
     newHistory.push({ nodes: [...nodes], edges: [...edges] });
+    const nextIndex = newHistory.length - 1;
+    historyIndexRef.current = nextIndex;
     setHistory(newHistory);
-    setHistoryIndex(newHistory.length - 1);
+    setHistoryIndex(nextIndex);
   }, [nodes, edges, history, historyIndex]);
 
   // Connection validation
@@ -813,6 +873,7 @@ function CanvasInner() {
   const resetToBlankCanvas = useCallback(
     (options?: { preserveSearchParam?: boolean }) => {
       applyBlankCanvasState(options);
+      historyIndexRef.current = -1;
       setHistory([]);
       setHistoryIndex(-1);
     },
@@ -829,22 +890,35 @@ function CanvasInner() {
         invalidatePendingLoad();
       }
       dismissPendingUrlDiscard(null);
+      if (clearingUrlIdRef.current) {
+        clearingUrlIdRef.current = false;
+        prevUrlWorkflowIdRef.current = null;
+        attemptedUrlWorkflowIdRef.current = null;
+        return;
+      }
       if (pendingDiscardRef.current) {
         return;
       }
       const prevUrlWorkflowId = prevUrlWorkflowIdRef.current;
       prevUrlWorkflowIdRef.current = null;
       attemptedUrlWorkflowIdRef.current = null;
-      if (clearingUrlIdRef.current) {
-        clearingUrlIdRef.current = false;
-        return;
-      }
-      if (
-        prevUrlWorkflowId !== undefined &&
-        prevUrlWorkflowId !== null &&
-        (currentWorkflowIdRef.current !== null || !hasUnsavedChangesRef.current)
-      ) {
-        resetToBlankCanvas({ preserveSearchParam: true });
+      if (prevUrlWorkflowId !== undefined && prevUrlWorkflowId !== null) {
+        const isDirtyNow =
+          isDraggingNodeRef.current || getLiveSnapshot() !== baselineSnapshotRef.current;
+        if (!isDirtyNow) {
+          resetToBlankCanvas({ preserveSearchParam: true });
+        } else if (currentWorkflowIdRef.current !== null) {
+          pendingDiscardKindRef.current = "load";
+          pendingUrlLoadTargetRef.current = null;
+          pendingDiscardRef.current = true;
+          forceGuardNavigationRef.current(() => {
+            pendingUrlLoadTargetRef.current = undefined;
+            if (!isMountedRef.current || urlWorkflowIdRef.current !== null) {
+              return;
+            }
+            resetToBlankCanvas({ preserveSearchParam: true });
+          });
+        }
       }
       return;
     }
@@ -867,7 +941,9 @@ function CanvasInner() {
     }
     const prevUrlWorkflowId = prevUrlWorkflowIdRef.current;
     const isUrlWorkflowSwitch =
-      prevUrlWorkflowId !== undefined && prevUrlWorkflowId !== workflowId;
+      prevUrlWorkflowId !== undefined &&
+      prevUrlWorkflowId !== workflowId &&
+      workflowId !== currentWorkflowIdRef.current;
     prevUrlWorkflowIdRef.current = workflowId;
     if (isUrlWorkflowSwitch || (!currentWorkflowId && attemptedUrlWorkflowIdRef.current !== workflowId)) {
       attemptedUrlWorkflowIdRef.current = workflowId;
@@ -875,12 +951,13 @@ function CanvasInner() {
       pendingUrlLoadTargetRef.current = workflowId;
       pendingDiscardRef.current = hasUnsavedChangesRef.current;
       guardNavigationRef.current(() => {
-        pendingUrlLoadTargetRef.current = null;
+        pendingUrlLoadTargetRef.current = undefined;
         if (!isMountedRef.current || urlWorkflowIdRef.current !== workflowId) {
           return;
         }
         if (isUrlWorkflowSwitch) {
           applyBlankCanvasState({ preserveSearchParam: true });
+          historyIndexRef.current = -1;
           setHistory([]);
           setHistoryIndex(-1);
         }
@@ -893,6 +970,7 @@ function CanvasInner() {
     saveInFlight,
     pendingDiscard,
     user,
+    getLiveSnapshot,
     invalidatePendingLoad,
     dismissPendingUrlDiscard,
     resetToBlankCanvas,
@@ -911,7 +989,7 @@ function CanvasInner() {
         return;
       }
       pendingDiscardKindRef.current = "load";
-      pendingUrlLoadTargetRef.current = null;
+      pendingUrlLoadTargetRef.current = undefined;
       pendingDiscardRef.current = hasUnsavedChangesRef.current;
       guardNavigation(() => {
         void startWorkflowLoad(workflowId);
@@ -922,7 +1000,7 @@ function CanvasInner() {
 
   const handleNewWorkflow = useCallback(() => {
     pendingDiscardKindRef.current = "new";
-    pendingUrlLoadTargetRef.current = null;
+    pendingUrlLoadTargetRef.current = undefined;
     pendingDiscardRef.current = hasUnsavedChangesRef.current;
     guardNavigation(resetToBlankCanvas);
   }, [guardNavigation, resetToBlankCanvas]);
@@ -958,10 +1036,16 @@ function CanvasInner() {
         workflowNameRef.current = entry.workflowName;
         setWorkflowName(entry.workflowName);
       }
-      if (entry.baselineSnapshot !== undefined) {
-        updateBaselineSnapshot(entry.baselineSnapshot);
-      } else if (entry.isClearedBlank) {
+      if (entry.isClearedBlank || nextWorkflowId === null) {
         updateBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
+      } else if (nextWorkflowId) {
+        const persistedBaseline =
+          savedBaselinesByWorkflowIdRef.current.get(
+            getWorkflowBaselineKey(userIdRef.current, nextWorkflowId),
+          ) ?? entry.baselineSnapshot;
+        if (persistedBaseline !== undefined) {
+          updateBaselineSnapshot(persistedBaseline);
+        }
       }
       if (entry.hasExplicitViewport !== undefined) {
         const validViewport = entry.hasExplicitViewport
@@ -969,11 +1053,14 @@ function CanvasInner() {
           : undefined;
         if (validViewport) {
           setHasExplicitViewport(true);
-          pendingViewportRef.current = validViewport;
+          pendingViewportRef.current = null;
           void setViewport(validViewport);
         } else {
           setHasExplicitViewport(false);
           pendingViewportRef.current = null;
+          if (entry.isClearedBlank) {
+            void setViewport({ x: 0, y: 0, zoom: 1 });
+          }
         }
       }
       if (identityChanged || crossedClearBoundary) {
@@ -998,16 +1085,20 @@ function CanvasInner() {
   const handleUndo = useCallback(() => {
     if (historyLoadPendingRef.current) return;
     if (historyIndex > 0) {
-      applyHistoryEntry(history[historyIndex - 1], history[historyIndex]);
-      setHistoryIndex(historyIndex - 1);
+      const nextIndex = historyIndex - 1;
+      historyIndexRef.current = nextIndex;
+      applyHistoryEntry(history[nextIndex], history[historyIndex]);
+      setHistoryIndex(nextIndex);
     }
   }, [history, historyIndex, applyHistoryEntry]);
 
   const handleRedo = useCallback(() => {
     if (historyLoadPendingRef.current) return;
     if (historyIndex < history.length - 1) {
-      applyHistoryEntry(history[historyIndex + 1], history[historyIndex]);
-      setHistoryIndex(historyIndex + 1);
+      const nextIndex = historyIndex + 1;
+      historyIndexRef.current = nextIndex;
+      applyHistoryEntry(history[nextIndex], history[historyIndex]);
+      setHistoryIndex(nextIndex);
     }
   }, [history, historyIndex, applyHistoryEntry]);
 
@@ -1022,8 +1113,8 @@ function CanvasInner() {
         workflowId: currentWorkflowIdRef.current,
         workflowName: workflowNameRef.current,
         baselineSnapshot: baselineSnapshotRef.current,
-        hasExplicitViewport,
-        ...(hasExplicitViewport && currentViewport ? { viewport: currentViewport } : {}),
+        hasExplicitViewport: Boolean(currentViewport) || hasExplicitViewport,
+        ...(currentViewport ? { viewport: currentViewport } : {}),
       },
       {
         nodes: [],
@@ -1035,8 +1126,10 @@ function CanvasInner() {
         isClearedBlank: true,
       },
     );
+    const nextIndex = newHistory.length - 1;
+    historyIndexRef.current = nextIndex;
     setHistory(newHistory);
-    setHistoryIndex(newHistory.length - 1);
+    setHistoryIndex(nextIndex);
     applyBlankCanvasState();
     toast({ title: "Canvas cleared" });
   }, [history, historyIndex, nodes, edges, getViewport, hasExplicitViewport, applyBlankCanvasState, toast]);
@@ -1258,7 +1351,7 @@ function CanvasInner() {
           <UnsavedChangesDialog
             open={pendingDiscard}
             onCancel={() => {
-              pendingUrlLoadTargetRef.current = null;
+              pendingUrlLoadTargetRef.current = undefined;
               pendingDiscardRef.current = false;
               cancelDiscard();
             }}
@@ -1267,9 +1360,10 @@ function CanvasInner() {
               if (saveInFlightRef.current) return;
               const settled = confirmDiscard(() => {
                 debouncedAutoSave.cancel();
-                pendingUrlLoadTargetRef.current = null;
+                pendingUrlLoadTargetRef.current = undefined;
                 pendingDiscardRef.current = false;
                 if (pendingDiscardKindRef.current === "navigate") {
+                  hasUnsavedChangesRef.current = false;
                   updateBaselineSnapshot(currentSnapshot);
                 }
               });

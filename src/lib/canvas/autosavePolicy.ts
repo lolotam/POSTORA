@@ -59,7 +59,9 @@ const PGRST_HTTP_STATUS: Readonly<Record<string, number>> = {
 };
 
 function isPermanentHttpStatus(status: number): boolean {
-  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+  // PostgREST returns HTTP 300 for deterministic ambiguity errors (PGRST201, PGRST203)
+  // that retrying the same request will never resolve.
+  return status === 300 || (status >= 400 && status < 500 && status !== 408 && status !== 429);
 }
 
 /**

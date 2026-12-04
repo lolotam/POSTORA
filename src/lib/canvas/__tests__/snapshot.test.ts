@@ -5,6 +5,7 @@ import {
   deduplicateMediaFiles,
   hasUniqueNodeIds,
   parseValidViewport,
+  resolvePlatformExecutionScope,
   serializeCanvasSnapshot,
   validateAndNormalizeLoadedGraph,
 } from "@/lib/canvas/snapshot";
@@ -321,5 +322,74 @@ describe("createCanvasNodeId and hasUniqueNodeIds (gb9n)", () => {
     { label: "non-array input", nodes: "bad", expected: false },
   ])("validates node ID uniqueness for $label", ({ nodes, expected }) => {
     expect(hasUniqueNodeIds(nodes)).toBe(expected);
+  });
+});
+
+describe("resolvePlatformExecutionScope (mRf6)", () => {
+  it("scopes execution to only upstream nodes of the targeted platform branch", () => {
+    const tc1 = makeNode({ id: "tc1", type: "text_caption", data: { caption: "Branch 1" } });
+    const m1 = makeNode({ id: "m1", type: "media", data: { mediaFiles: [{ id: "1", url: "https://example.com/1.png", type: "image" }] } });
+    const p1 = makeNode({ id: "p1", type: "platform", data: { enabledPlatforms: ["facebook"] } });
+    const tc2 = makeNode({ id: "tc2", type: "text_caption", data: { caption: "Branch 2" } });
+    const m2 = makeNode({ id: "m2", type: "media", data: { mediaFiles: [{ id: "2", url: "https://example.com/2.png", type: "image" }] } });
+    const p2 = makeNode({ id: "p2", type: "platform", data: { enabledPlatforms: ["instagram"] } });
+    const edges = [
+      makeEdge({ id: "e1", source: "tc1", target: "p1", sourceHandle: "caption", targetHandle: "caption" }),
+      makeEdge({ id: "e2", source: "m1", target: "p1", sourceHandle: "media", targetHandle: "media" }),
+      makeEdge({ id: "e3", source: "tc2", target: "p2", sourceHandle: "caption", targetHandle: "caption" }),
+      makeEdge({ id: "e4", source: "m2", target: "p2", sourceHandle: "media", targetHandle: "media" }),
+    ];
+
+    const scope = resolvePlatformExecutionScope([tc1, m1, p1, tc2, m2, p2], edges, "p2");
+    expect(scope?.platformNode.id).toBe("p2");
+    expect(scope?.textCaptionNode?.id).toBe("tc2");
+    expect(scope?.mediaNode?.id).toBe("m2");
+    expect(scope?.nodes.map((n) => n.id)).toEqual(["tc2", "m2", "p2"]);
+    expect(scope?.edges.map((e) => e.id)).toEqual(["e3", "e4"]);
+  });
+
+  it("does not inherit media from another branch on a text-only branch or unconnected platform", () => {
+    const tc1 = makeNode({ id: "tc1", type: "text_caption", data: { caption: "Branch 1" } });
+    const m1 = makeNode({ id: "m1", type: "media", data: { mediaFiles: [{ id: "1", url: "https://example.com/1.png", type: "image" }] } });
+    const p1 = makeNode({ id: "p1", type: "platform", data: { enabledPlatforms: ["facebook"] } });
+    const tc2 = makeNode({ id: "tc2", type: "text_caption", data: { caption: "Text only" } });
+    const p2 = makeNode({ id: "p2", type: "platform", data: { enabledPlatforms: ["instagram"] } });
+    const p3 = makeNode({ id: "p3", type: "platform", data: { enabledPlatforms: ["twitter"] } });
+    const edges = [
+      makeEdge({ id: "e1", source: "tc1", target: "p1", sourceHandle: "caption", targetHandle: "caption" }),
+      makeEdge({ id: "e2", source: "m1", target: "p1", sourceHandle: "media", targetHandle: "media" }),
+      makeEdge({ id: "e3", source: "tc2", target: "p2", sourceHandle: "caption", targetHandle: "caption" }),
+      // Cross-platform edge and mismatched handle must never leak tc1/m1 into p3
+      makeEdge({ id: "e4", source: "p1", target: "p3" }),
+      makeEdge({ id: "e5", source: "tc1", target: "p3", sourceHandle: "caption", targetHandle: "media" }),
+    ];
+
+    const textOnlyScope = resolvePlatformExecutionScope([tc1, m1, p1, tc2, p2, p3], edges, "p2");
+    expect(textOnlyScope?.textCaptionNode?.id).toBe("tc2");
+    expect(textOnlyScope?.mediaNode).toBeUndefined();
+    expect(textOnlyScope?.nodes.map((n) => n.id)).toEqual(["tc2", "p2"]);
+
+    const unconnectedScope = resolvePlatformExecutionScope([tc1, m1, p1, tc2, p2, p3], edges, "p3");
+    expect(unconnectedScope?.textCaptionNode).toBeUndefined();
+    expect(unconnectedScope?.mediaNode).toBeUndefined();
+    expect(unconnectedScope?.nodes.map((n) => n.id)).toEqual(["p3"]);
+  });
+
+  it("preserves legacy array-order fallback only on single-platform zero-edge graphs", () => {
+    const tc1 = makeNode({ id: "tc1", type: "text_caption", data: { caption: "Legacy" } });
+    const m1 = makeNode({ id: "m1", type: "media", data: { mediaFiles: [{ id: "1", url: "https://example.com/1.png", type: "image" }] } });
+    const p1 = makeNode({ id: "p1", type: "platform", data: { enabledPlatforms: ["facebook"] } });
+
+    const legacyScope = resolvePlatformExecutionScope([tc1, m1, p1], []);
+    expect(legacyScope?.textCaptionNode?.id).toBe("tc1");
+    expect(legacyScope?.mediaNode?.id).toBe("m1");
+    expect(legacyScope?.nodes.map((n) => n.id)).toEqual(["tc1", "m1", "p1"]);
+
+    const invalidEdgeScope = resolvePlatformExecutionScope(
+      [tc1, m1, p1],
+      [makeEdge({ id: "e-bad", source: "tc1", target: "p1", sourceHandle: "caption", targetHandle: "media" })],
+    );
+    expect(invalidEdgeScope?.textCaptionNode).toBeUndefined();
+    expect(invalidEdgeScope?.mediaNode).toBeUndefined();
   });
 });

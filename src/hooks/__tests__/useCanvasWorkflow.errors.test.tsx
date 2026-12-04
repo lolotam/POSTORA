@@ -199,6 +199,149 @@ describe("Canvas publish submission", () => {
       }),
     );
   });
+
+  it("publishes only upstream branch content and user-scoped media/post rows across branch topologies (mRf6)", async () => {
+    (supabase.functions.invoke as Mock).mockResolvedValue({
+      data: { accepted: true, post_id: "post-1", status: "processing" },
+      error: null,
+    });
+    const mediaInserts: Array<Record<string, unknown>> = [];
+    const postInserts: Array<Record<string, unknown>> = [];
+    let mediaCounter = 0;
+
+    (supabase.from as Mock).mockImplementation((table: string) => ({
+      insert: (payload: Record<string, unknown>) => {
+        if (table === "media_files") {
+          mediaInserts.push(payload);
+          const id = `media-row-${++mediaCounter}`;
+          return { select: () => ({ single: async () => ({ data: { id }, error: null }) }) };
+        }
+        postInserts.push(payload);
+        return { select: () => ({ single: async () => ({ data: { id: "post-1" }, error: null }) }) };
+      },
+    }));
+
+    const branchNodes = [
+      { id: "tc-1", type: "text_caption", position: { x: 0, y: 0 }, data: { caption: "Branch A caption" } },
+      {
+        id: "m-1",
+        type: "media",
+        position: { x: 0, y: 120 },
+        data: { mediaFiles: [{ id: "f1", url: "https://cdn.example.com/a.jpg", type: "image" }] },
+      },
+      {
+        id: "p-1",
+        type: "platform",
+        position: { x: 300, y: 0 },
+        data: { enabledPlatforms: ["facebook"], selectedAccountIds: ["fb-acc-1"] },
+      },
+      { id: "tc-2", type: "text_caption", position: { x: 0, y: 300 }, data: { caption: "Branch B caption" } },
+      {
+        id: "m-2",
+        type: "media",
+        position: { x: 0, y: 420 },
+        data: { mediaFiles: [{ id: "f2", url: "https://cdn.example.com/b.jpg", type: "image" }] },
+      },
+      {
+        id: "p-2",
+        type: "platform",
+        position: { x: 300, y: 300 },
+        data: { enabledPlatforms: ["instagram"], selectedAccountIds: ["ig-acc-2"] },
+      },
+    ];
+    const branchEdges = [
+      { id: "e1", source: "tc-1", target: "p-1", sourceHandle: "caption", targetHandle: "caption" },
+      { id: "e2", source: "m-1", target: "p-1", sourceHandle: "media", targetHandle: "media" },
+      { id: "e3", source: "tc-2", target: "p-2", sourceHandle: "caption", targetHandle: "caption" },
+      { id: "e4", source: "m-2", target: "p-2", sourceHandle: "media", targetHandle: "media" },
+    ];
+
+    const { result } = renderWorkflow();
+
+    // 1) Two wired branches: targeting p-2 publishes only Branch B media & caption
+    await act(async () => {
+      expect(await result.current.executeWorkflow(branchNodes, branchEdges, undefined, "p-2")).toEqual({
+        status: "submitted",
+        postId: "post-1",
+      });
+    });
+    expect(mediaInserts).toEqual([
+      expect.objectContaining({
+        user_id: "user-1",
+        file_path: "https://cdn.example.com/b.jpg",
+        file_type: "image",
+      }),
+    ]);
+    expect(postInserts[0]).toMatchObject({
+      user_id: "user-1",
+      caption: "Branch B caption",
+      platforms: ["instagram"],
+      media_file_ids: ["media-row-1"],
+      metadata: expect.objectContaining({ selected_account_ids: ["ig-acc-2"] }),
+    });
+
+    // 2) Text-only branch (p-2 has only tc-2 edge) does not inherit Branch A media
+    mediaInserts.length = 0;
+    postInserts.length = 0;
+    const textOnlyEdges = branchEdges.filter((edge) => edge.id !== "e4");
+    await act(async () => {
+      expect(await result.current.executeWorkflow(branchNodes, textOnlyEdges, undefined, "p-2")).toEqual({
+        status: "submitted",
+        postId: "post-1",
+      });
+    });
+    expect(mediaInserts).toHaveLength(0);
+    expect(postInserts[0]).toMatchObject({
+      user_id: "user-1",
+      caption: "Branch B caption",
+      platforms: ["instagram"],
+      media_file_ids: null,
+      metadata: expect.objectContaining({ selected_account_ids: ["ig-acc-2"] }),
+    });
+
+    // 3) Unconnected p-2 on multi-platform graph receives neither Branch A caption nor media
+    mediaInserts.length = 0;
+    postInserts.length = 0;
+    const disconnectedTargetEdges = branchEdges.filter((edge) => edge.target !== "p-2");
+    await act(async () => {
+      expect(await result.current.executeWorkflow(branchNodes, disconnectedTargetEdges, undefined, "p-2")).toEqual({
+        status: "submitted",
+        postId: "post-1",
+      });
+    });
+    expect(mediaInserts).toHaveLength(0);
+    expect(postInserts[0]).toMatchObject({
+      user_id: "user-1",
+      caption: "",
+      platforms: ["instagram"],
+      media_file_ids: null,
+      metadata: expect.objectContaining({ selected_account_ids: ["ig-acc-2"] }),
+    });
+
+    // 4) Single-platform zero-edge legacy fallback keeps array-order content resolution
+    mediaInserts.length = 0;
+    postInserts.length = 0;
+    const legacyNodes = branchNodes.slice(0, 3);
+    await act(async () => {
+      expect(await result.current.executeWorkflow(legacyNodes, [])).toEqual({
+        status: "submitted",
+        postId: "post-1",
+      });
+    });
+    expect(mediaInserts).toEqual([
+      expect.objectContaining({
+        user_id: "user-1",
+        file_path: "https://cdn.example.com/a.jpg",
+      }),
+    ]);
+    expect(postInserts[0]).toMatchObject({
+      user_id: "user-1",
+      caption: "Branch A caption",
+      platforms: ["facebook"],
+      media_file_ids: ["media-row-2"],
+      metadata: expect.objectContaining({ selected_account_ids: ["fb-acc-1"] }),
+    });
+  });
 });
 
 describe("Canvas workflow save generation guard", () => {

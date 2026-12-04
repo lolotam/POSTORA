@@ -39,7 +39,10 @@ describe("isPermanentSaveFailure", () => {
     { label: "PGRST121 (500 invalid error JSON) without status is transient", error: { code: "PGRST121" }, status: undefined, expected: false },
     { label: "PGRST300 (500 missing JWT secret) without status is transient", error: { code: "PGRST300" }, status: undefined, expected: false },
     { label: "PGRST111 (500 invalid response headers) without status is transient", error: { code: "PGRST111" }, status: undefined, expected: false },
-    { label: "PGRST201 (300 ambiguous embed) without status is transient", error: { code: "PGRST201" }, status: undefined, expected: false },
+    { label: "PGRST201 (300 ambiguous embed) without status is permanent", error: { code: "PGRST201" }, status: undefined, expected: true },
+    { label: "PGRST201 with HTTP 300 status is permanent", error: { code: "PGRST201" }, status: 300, expected: true },
+    { label: "PGRST203 (300 ambiguous function) without status is permanent", error: { code: "PGRST203" }, status: undefined, expected: true },
+    { label: "PGRST203 with error.status 300 is permanent", error: { code: "PGRST203", status: 300 }, status: undefined, expected: true },
     { label: "unknown PGRST999 without status is transient", error: { code: "PGRST999" }, status: undefined, expected: false },
     { label: "null error without status is transient", error: null, status: undefined, expected: false },
   ])("classifies $label -> permanent=$expected", ({ error, status, expected }) => {

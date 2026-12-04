@@ -10,6 +10,7 @@ import { useQuotas } from "@/hooks/useQuotas";
 import { isMediaQuotaMessage, mediaQuotaHumanMessage } from "@/components/media/uploadErrors";
 import {
   parseValidViewport,
+  resolvePlatformExecutionScope,
   validateAndNormalizeLoadedGraph,
 } from "@/lib/canvas/snapshot";
 import { isPermanentSaveFailure, type SaveFailureInfo } from "@/lib/canvas/autosavePolicy";
@@ -289,17 +290,11 @@ export function useCanvasWorkflow() {
         return { status: "failed", errors: [quotaCheck.message || "Post quota exceeded"] };
       }
 
-      // Find nodes - support both text_caption and caption (image gen) as caption source
-      const textCaptionNode = nodes.find(n => n.type === "text_caption");
-      const captionNode = nodes.find(n => n.type === "caption"); // image gen node
-      const mediaNode = nodes.find(n => n.type === "media");
-      const platformNode = targetPlatformNodeId
-        ? nodes.find(n => n.id === targetPlatformNodeId && n.type === "platform")
-        : nodes.find(n => n.type === "platform");
-
-      if (!platformNode) {
+      const scope = resolvePlatformExecutionScope(nodes, edges, targetPlatformNodeId);
+      if (!scope) {
         throw new Error("No Platform node found. Add a Platform node to publish.");
       }
+      const { platformNode, textCaptionNode, captionNode, mediaNode } = scope;
 
       const platformData = platformNode.data as PlatformNodeData;
       const selectedAccountIds: string[] = platformData.selectedAccountIds || [];
