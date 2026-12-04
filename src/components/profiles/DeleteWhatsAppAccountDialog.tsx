@@ -34,58 +34,28 @@ export interface DeleteWhatsAppAccountDialogProps {
   onConfirm: (accountId: string) => Promise<void>;
 }
 
-type OpeningStatus = "pending" | "failed" | "retrying" | "settled";
-
-interface OpeningState {
-  id: string | null;
-  status: OpeningStatus;
-  sawError: boolean;
-}
-
-/**
- * Advances the per-opening verification state on account change or post-failure
- * recovery refetches triggered while the dialog stays open.
- */
-function nextOpeningState(
-  current: OpeningState,
-  openingId: string | null,
-  summary: {
-    data: unknown;
-    isFetching: boolean;
-    fetchStatus: string;
-    isError: boolean;
-  },
-): OpeningState | null {
-  if (current.id !== openingId) {
-    return { id: openingId, status: "pending", sawError: false };
-  }
-  const isFetching = summary.isFetching || summary.fetchStatus === "fetching";
-  const isSettledIdle =
-    !isFetching && summary.fetchStatus === "idle" && !summary.isError && Boolean(summary.data);
-
-  if (current.status === "failed") {
-    if (isFetching) return { ...current, status: "retrying" };
-    if (summary.isError && !current.sawError) return { ...current, sawError: true };
-    // Returning from error to idle with data indicates a recovery refetch succeeded.
-    if (current.sawError && isSettledIdle) return { ...current, status: "settled" };
-    return null;
-  }
-
-  if (current.status === "retrying" && !isFetching && summary.fetchStatus === "idle") {
-    if (isSettledIdle) return { ...current, status: "settled" };
-    return { ...current, status: "failed", sawError: summary.isError };
-  }
-
-  return null;
-}
-
 export function DeleteWhatsAppAccountDialog({
   account,
   onCancel,
   onConfirm,
 }: DeleteWhatsAppAccountDialogProps) {
   const { t } = useTranslation("accounts");
-  const summary = useWhatsAppSetupSummary(account?.id ?? null);
+  const open = account !== null;
+  const accountId = account?.id ?? null;
+  // Allocate a fresh query key per dialog opening during render so a reopened account
+  // never reads cached counts from an earlier opening or races with an in-flight RPC.
+  const [opening, setOpening] = useState<{ accountId: string | null; key: number }>(() => ({
+    accountId,
+    key: open && accountId ? 1 : 0,
+  }));
+  const nextOpening =
+    opening.accountId !== accountId
+      ? { accountId, key: open && accountId ? opening.key + 1 : opening.key }
+      : opening;
+  if (nextOpening !== opening) {
+    setOpening(nextOpening);
+  }
+  const summary = useWhatsAppSetupSummary(open ? accountId : null, nextOpening.key);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -93,65 +63,6 @@ export function DeleteWhatsAppAccountDialog({
     setErrorText(null);
     setDeleting(false);
   }, [account?.id]);
-
-  // The setup summary is cached app-wide for five minutes, so the connector count is
-  // refetched when the dialog opens: the number the user reads has to be the current one.
-  const openingId = account?.id ?? null;
-  const refetchSummary = summary.refetch;
-  // The query state cannot tell a cached count from a proven one. With a fresh cached
-  // summary the first render of an opening already has data and fetchStatus "idle",
-  // because the refetch below only starts in a passive effect, so nothing in the query
-  // state marks that window. The opening therefore carries its own proof: the id it
-  // belongs to and whether that opening's refetch has landed. A different id, or no
-  // account at all, is unproven again from its very first render, which is why the
-  // reset happens while rendering rather than in an effect.
-  const [opening, setOpening] = useState<OpeningState>({
-    id: null,
-    status: "pending",
-    sawError: false,
-  });
-  const openingUpdate = nextOpeningState(opening, openingId, summary);
-  if (openingUpdate) {
-    setOpening(openingUpdate);
-  }
-  const effectiveOpening = openingUpdate ?? opening;
-  const openingRefetchSettled =
-    effectiveOpening.id === openingId && effectiveOpening.status === "settled";
-
-  useEffect(() => {
-    if (!openingId) return;
-    let cancelled = false;
-    void refetchSummary().then(
-      (result) => {
-        if (cancelled) return;
-        // A refetch that came back in error proves nothing about the count, so the
-        // opening stays unsettled; marking it failed lets a later retry refetch in
-        // this same opening settle it without closing and reopening the dialog.
-        setOpening((current) => {
-          if (current.id !== openingId) return current;
-          if (result.isError) {
-            return current.status === "pending"
-              ? { ...current, status: "failed" }
-              : current;
-          }
-          return { ...current, status: "settled" };
-        });
-      },
-      () => {
-        if (cancelled) return;
-        // A rejected refetch leaves the opening unproven for the same reason, and must
-        // not escape a fire-and-forget effect as an unhandled rejection.
-        setOpening((current) =>
-          current.id === openingId && current.status === "pending"
-            ? { ...current, status: "failed" }
-            : current,
-        );
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [openingId, refetchSummary]);
 
   if (!account) return null;
 
@@ -271,20 +182,16 @@ export function DeleteWhatsAppAccountDialog({
         {errorText && <p className="text-sm text-destructive">{errorText}</p>}
         <AlertDialogFooter>
           <AlertDialogCancel>{t("common:cancel", "Cancel")}</AlertDialogCancel>
-          {/* The button waits for the connector count: until the refetch lands the dialog
-              still shows the cached one, and nobody may confirm a delete against a count
-              that is already stale. The opening's own refetch has to have succeeded
-              first, and a paused (offline) or failed refetch leaves the cached count
-              unproven, so the delete stays locked until fetchStatus is idle too. */}
+          {/* Each opening fetches under its own openingKey, so cached counts from earlier
+              openings never pre-populate a new one; Delete stays locked until this
+              opening's query has succeeded and is idle (not refetching or paused). */}
           <AlertDialogAction
             className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             disabled={
               deleting ||
-              !openingRefetchSettled ||
-              !summary.data ||
-              summary.isFetching ||
-              summary.fetchStatus !== "idle" ||
-              summary.isError
+              !summary.isSuccess ||
+              summary.data == null ||
+              summary.fetchStatus !== "idle"
             }
             onClick={(event) => {
               // Radix closes an AlertDialog on Action unless preventDefault is

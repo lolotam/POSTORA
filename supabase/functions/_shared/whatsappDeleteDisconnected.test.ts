@@ -193,14 +193,34 @@ function recordingAdmin(
         return Promise.resolve({ data: true, error: null });
       }
       if (name === "delete_whatsapp_account_with_claim") {
-        // SQL refuses a request that omits any required argument before it reads
-        // any row (20261130120000_whatsapp_account_operation_claim.sql:381).
+        // PostgREST resolves RPC signatures from its schema cache: omitting any
+        // parameter without a SQL DEFAULT fails with PGRST202 before SQL runs.
+        const requiredKeys = [
+          "p_account_id",
+          "p_claim_token",
+          "p_user_id",
+          "p_workspace_id",
+          "p_connection_mode",
+          "p_require_inactive",
+        ] as const;
+        if (requiredKeys.some((key) => !(key in args) || args[key] === undefined)) {
+          return Promise.resolve({
+            data: null,
+            error: {
+              code: "PGRST202",
+              message:
+                "Could not find the function public.delete_whatsapp_account_with_claim without required parameter",
+            },
+          });
+        }
+        // SQL refuses a request that passes NULL for any non-nullable argument before
+        // it reads any row (20261130120000_whatsapp_account_operation_claim.sql:381).
         if (
-          args.p_account_id == null ||
-          args.p_claim_token == null ||
-          args.p_user_id == null ||
-          args.p_workspace_id == null ||
-          args.p_require_inactive == null
+          args.p_account_id === null ||
+          args.p_claim_token === null ||
+          args.p_user_id === null ||
+          args.p_workspace_id === null ||
+          args.p_require_inactive === null
         ) {
           return Promise.resolve({ data: { ok: false, reason: "invalid_request" }, error: null });
         }
@@ -938,7 +958,7 @@ Deno.test("the fake refuses a scope-less acquire the way SQL does, instead of ma
   assertEquals(answer.error, null);
 });
 
-Deno.test("the fake refuses a fenced delete that omits any required argument the way SQL does", async () => {
+Deno.test("the fake refuses a fenced delete with a null required argument the way SQL does", async () => {
   // The row is active and the caller asks for no inactive rule, which is the
   // dangerous shape: without the guard the fake would report a successful delete of
   // a live row.
@@ -970,11 +990,29 @@ Deno.test("the fake refuses a fenced delete that omits any required argument the
     assertEquals(answer.data, { ok: false, reason: "invalid_request" }, missingField);
     assertEquals(answer.error, null, missingField);
   }
+});
+
+Deno.test("the fake simulates PostgREST PGRST202 schema-cache failure when a required key is omitted from delete_whatsapp_account_with_claim", async () => {
+  const { admin } = recordingAdmin(
+    rowsFor("admin", accountRow({ is_active: true })).social_accounts,
+  );
+  const fullArgs = {
+    p_account_id: ACCOUNT_ID,
+    p_claim_token: CLAIM_TOKEN,
+    p_user_id: CONNECTOR,
+    p_workspace_id: WORKSPACE_ID,
+    p_connection_mode: "cloud_api",
+    p_require_inactive: false,
+  };
 
   const { p_claim_token: _omittedToken, ...withoutClaimToken } = fullArgs;
   const absentTokenAnswer = await admin.rpc("delete_whatsapp_account_with_claim", withoutClaimToken);
-  assertEquals(absentTokenAnswer.data, { ok: false, reason: "invalid_request" });
-  assertEquals(absentTokenAnswer.error, null);
+  assertEquals(absentTokenAnswer.data, null);
+  assertEquals(absentTokenAnswer.error, {
+    code: "PGRST202",
+    message:
+      "Could not find the function public.delete_whatsapp_account_with_claim without required parameter",
+  });
 });
 
 Deno.test("an acquire the SQL refuses as invalid_request is thrown, never read as a free claim", async () => {
