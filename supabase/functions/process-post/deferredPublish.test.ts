@@ -32,6 +32,7 @@ import {
   pollDeadline,
   readDeferral,
   recordStillProcessing,
+  settleResumedDeferredFailure,
   unfinishedError,
   withTerminalErrorMessage,
   withUnresolvedThreadsPublish,
@@ -1178,4 +1179,196 @@ Deno.test("legacy and Threads IMAGE give-up treat missing settled.id as retryabl
       alreadyTerminal: true,
     });
   }
+});
+
+Deno.test("CAS fences non-null string unrecorded_story.id with JSONB equality against numeric replacement (issue #623 / rKHW)", async (test) => {
+  const baseDeferral = newDeferral("ig_reel", "c-9", NOW);
+  const later = new Date(NOW.getTime() + 2 * 60 * 1000);
+  const pastGiveUp = new Date(NOW.getTime() + DEFERRAL_GIVE_UP_MS);
+
+  await test.step("concurrent string '42' -> numeric 42 replacement fails give-up CAS and preserves numeric 42", async () => {
+    let settleCalls = 0;
+    const { db, getRow, getCounts } = casRowDb(
+      {
+        id: "pp-1",
+        status: "pending",
+        response_data: {
+          deferred: baseDeferral,
+          unrecorded_story: { id: "42", url: "https://ig/s/42" },
+        },
+      },
+      (attempt, row) => {
+        if (attempt === 1) {
+          (row.response_data.unrecorded_story as Record<string, unknown>).id = 42;
+        }
+      },
+    );
+
+    const res = await recordStillProcessing(db, () => {
+      settleCalls += 1;
+      return Promise.resolve({ id: "pp-1", error: null });
+    }, {
+      postId: "post-1",
+      account: ACCOUNT,
+      signal: SIGNAL,
+      resume: { platformPostId: "pp-1", deferral: baseDeferral, unrecordedStory: { id: "42", url: "https://ig/s/42" } },
+      resumeResponseData: { deferred: baseDeferral },
+      recordedStoryIds: ["42"],
+    }, pastGiveUp);
+
+    assertEquals(settleCalls, 1);
+    assertEquals(getCounts(), { reads: 2, updateAttempt: 2 });
+    assertEquals(res.gaveUp, true);
+    assertEquals(res.error, null);
+    assertEquals(getRow().response_data.unrecorded_story, { id: 42, url: "https://ig/s/42" });
+  });
+
+  await test.step("concurrent string '42' -> numeric 42 replacement fails reschedule CAS and retries preserving numeric 42", async () => {
+    const { db, getRow, getCounts } = casRowDb(
+      {
+        id: "pp-1",
+        status: "pending",
+        response_data: {
+          deferred: baseDeferral,
+          unrecorded_story: { id: "42", url: "https://ig/s/42" },
+        },
+      },
+      (attempt, row) => {
+        if (attempt === 1) {
+          (row.response_data.unrecorded_story as Record<string, unknown>).id = 42;
+        }
+      },
+    );
+
+    const res = await recordStillProcessing(db, noSettle, {
+      postId: "post-1",
+      account: ACCOUNT,
+      signal: SIGNAL,
+      resume: { platformPostId: "pp-1", deferral: baseDeferral, unrecordedStory: { id: "42", url: "https://ig/s/42" } },
+      resumeResponseData: { deferred: baseDeferral },
+      recordedStoryIds: ["42"],
+    }, later);
+
+    assertEquals(res, { gaveUp: false, error: null });
+    assertEquals(getCounts(), { reads: 2, updateAttempt: 2 });
+    assertEquals(getRow().response_data.unrecorded_story, { id: 42, url: "https://ig/s/42" });
+  });
+});
+
+Deno.test("settleResumedDeferredFailure fences live pending row, story carries, and ownership (issue #623 / rKHd)", async (test) => {
+  const claimedAt = "2026-10-29T12:03:00.000Z";
+  const baseDeferral = { ...newDeferral("ig_business_reel", "c-bl", NOW), claimed_until: claimedAt };
+
+  await test.step("detects concurrent Story replacement on live row even when initial story was recorded", async () => {
+    let settleCalls = 0;
+    const { db, getCounts } = casRowDb(
+      {
+        id: "pp-1",
+        status: "pending",
+        response_data: {
+          deferred: baseDeferral,
+          unrecorded_story: { id: "story-1", url: "https://ig/s/1" },
+        },
+      },
+      (attempt, row) => {
+        if (attempt === 1) {
+          row.response_data.unrecorded_story = { id: "story-2", url: "https://ig/s/2" };
+        }
+      },
+    );
+
+    const res = await settleResumedDeferredFailure(db, () => {
+      settleCalls += 1;
+      return Promise.resolve({ id: "pp-1", error: null });
+    }, {
+      postId: "post-1",
+      account: ACCOUNT,
+      resume: { platformPostId: "pp-1", deferral: baseDeferral, unrecordedStory: { id: "story-1", url: "https://ig/s/1" } },
+      rawErrorMessage: "Reel failed",
+      isTerminalFailure: true,
+      recordedStoryIds: ["story-1"],
+    }, NOW);
+
+    assertEquals(settleCalls, 0);
+    assertEquals(getCounts(), { reads: 2, updateAttempt: 1 });
+    assertEquals(res.kind, "unrecorded_story");
+    if (res.kind === "unrecorded_story") {
+      assertEquals(res.unrecordedCarriedStory, { id: "story-2", url: "https://ig/s/2" });
+    }
+  });
+
+  await test.step("stops with ownership_lost when lease or followups_started_at changed concurrently", async () => {
+    for (const race of ["claimed_until", "attempts", "followups_started_at"] as const) {
+      let settleCalls = 0;
+      const { db } = casRowDb(
+        {
+          id: "pp-1",
+          status: "pending",
+          response_data: { deferred: baseDeferral },
+        },
+        (attempt, row) => {
+          if (attempt === 1) {
+            const d = row.response_data.deferred as Record<string, unknown>;
+            if (race === "claimed_until") d.claimed_until = "2026-10-29T12:15:00.000Z";
+            else if (race === "attempts") d.attempts = 2;
+            else d.followups_started_at = "2026-10-29T12:04:00.000Z";
+          }
+        },
+      );
+      const res = await settleResumedDeferredFailure(db, () => {
+        settleCalls += 1;
+        return Promise.resolve({ id: "pp-1", error: null });
+      }, {
+        postId: "post-1",
+        account: ACCOUNT,
+        resume: { platformPostId: "pp-1", deferral: baseDeferral },
+        rawErrorMessage: "Reel failed",
+        isTerminalFailure: true,
+        recordedStoryIds: [],
+      }, NOW);
+      assertEquals(settleCalls, 0);
+      assertEquals(res, { kind: "ownership_lost" });
+    }
+  });
+
+  await test.step("strips only confirmed Story carry from fresh row while preserving concurrent metadata", async () => {
+    const settlements: Array<Record<string, unknown>> = [];
+    const { db, getRow } = casRowDb(
+      {
+        id: "pp-1",
+        status: "pending",
+        response_data: {
+          deferred: baseDeferral,
+          unrecorded_story: { id: "story-1", url: "https://ig/s/1" },
+          account_username: "shop",
+        },
+      },
+      (attempt, row) => {
+        if (attempt === 1) {
+          (row.response_data.deferred as Record<string, unknown>).terminal_error_message = "Confirmed earlier";
+          row.response_data.extra_marker = "keep";
+        }
+      },
+    );
+
+    const res = await settleResumedDeferredFailure(db, (_db, args) => {
+      settlements.push(args as unknown as Record<string, unknown>);
+      return Promise.resolve({ id: "pp-1", error: null });
+    }, {
+      postId: "post-1",
+      account: ACCOUNT,
+      resume: { platformPostId: "pp-1", deferral: baseDeferral, unrecordedStory: { id: "story-1", url: "https://ig/s/1" } },
+      rawErrorMessage: "Session expired",
+      isTerminalFailure: false,
+      recordedStoryIds: ["story-1"],
+    }, NOW);
+
+    assertEquals(res, { kind: "settled", settledId: "pp-1", errorMessage: "Confirmed earlier" });
+    assertEquals(settlements.length, 1);
+    assertEquals(settlements[0].errorMessage, "Confirmed earlier");
+    const settledData = settlements[0].responseData as Record<string, unknown>;
+    assertEquals("unrecorded_story" in settledData, false);
+    assertEquals(settledData.extra_marker, "keep");
+    assertEquals("unrecorded_story" in getRow().response_data, false);
+  });
 });
