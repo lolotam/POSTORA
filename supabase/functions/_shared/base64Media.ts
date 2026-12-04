@@ -283,7 +283,6 @@ function walkEbmlTracks(
     }
     const declaredEnd = sz.size === null ? null : sz.nextOffset + sz.size;
     const complete = declaredEnd !== null && declaredEnd <= end;
-    if (!complete) state.incomplete = true;
     // Never clamp for validity: a truncated element may still reveal an early video
     // track, but `incomplete` already forbids the "no_video" verdict.
     const elemEnd = complete ? (declaredEnd as number) : end;
@@ -292,10 +291,31 @@ function walkEbmlTracks(
       return;
     }
 
-    if (parent === "root" && id.id === 0x18538067) {
+    const isRootSegment = parent === "root" && id.id === 0x18538067;
+    const isSegmentCluster = parent === "segment" && id.id === 0x1f43b675;
+    if (isSegmentCluster) {
+      state.sawCluster = true;
+      // WebM track declarations precede Cluster, so an unknown-length or prefix-cut
+      // Cluster does not invalidate an already-complete Tracks table.
+      if (state.sawCompleteTracks && !state.incomplete) return;
+      if (!complete) {
+        state.incomplete = true;
+        return;
+      }
+      pos = elemEnd;
+      continue;
+    }
+
+    // Root Segment may be unknown-size or extend past a streamed prefix; its children
+    // determine whether the Tracks table itself was read cleanly.
+    if (!isRootSegment && !complete) state.incomplete = true;
+
+    if (isRootSegment) {
       const before = state.incomplete;
+      const segmentBoundedAndComplete = !isPrefix && complete;
       walkEbmlTracks(bytes, sz.nextOffset, elemEnd, "segment", state, depth + 1, isPrefix);
-      if (!isPrefix && complete && state.incomplete === before) state.segmentComplete = true;
+      if (segmentBoundedAndComplete && state.incomplete === before) state.segmentComplete = true;
+      if (declaredEnd === null || !complete) return;
     } else if (parent === "segment" && id.id === 0x1654ae6b) {
       const before = state.incomplete;
       const settled = !state.sawCluster;
@@ -316,8 +336,6 @@ function walkEbmlTracks(
           return;
         }
       }
-    } else if (parent === "segment" && id.id === 0x1f43b675) {
-      state.sawCluster = true;
     }
 
     if (declaredEnd === null) {

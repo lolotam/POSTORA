@@ -169,12 +169,18 @@ interface UploadResponse {
   errors?: string[];
 }
 
+const STATELESS_AUTH_OPTIONS = {
+  persistSession: false,
+  autoRefreshToken: false,
+  detectSessionInUrl: false,
+} as const;
+
 async function logUploadRefusal(userId: string | undefined, message: string, metadata: Record<string, unknown>) {
   try {
     const supabaseUrl = Deno.env.get("SUPABASE_URL");
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
     if (!supabaseUrl || !serviceRoleKey) return;
-    const admin = createClient(supabaseUrl, serviceRoleKey);
+    const admin = createClient(supabaseUrl, serviceRoleKey, { auth: STATELESS_AUTH_OPTIONS });
     await logToDatabase(admin, {
       level: "warn",
       category: "system",
@@ -226,10 +232,12 @@ export async function handleCloudinaryUpload(
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const supabase = createClient(supabaseUrl, supabaseAnonKey, {
       global: { headers: { Authorization: authHeader } },
+      auth: STATELESS_AUTH_OPTIONS,
     });
 
     let userId: string;
     let userEmail: string;
+    let serviceAdminClient: typeof supabase | null = null;
 
     // Try JWT claims validation first (no session lookup needed)
     const token = authHeader.replace('Bearer ', '');
@@ -244,7 +252,9 @@ export async function handleCloudinaryUpload(
       if (!isServiceRoleBearer(token, serviceRoleKey)) {
         console.error("Rejected unparseable bearer that is not the service-role key");
         try {
-          const { error: logError } = await createClient(supabaseUrl, serviceRoleKey).from("system_logs").insert({
+          const { error: logError } = await createClient(supabaseUrl, serviceRoleKey, {
+            auth: STATELESS_AUTH_OPTIONS,
+          }).from("system_logs").insert({
             source: "cloudinary-upload",
             category: "auth",
             level: "warn",
@@ -284,7 +294,7 @@ export async function handleCloudinaryUpload(
       }
       
       // Verify userId exists using admin client
-      const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
+      const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey, { auth: STATELESS_AUTH_OPTIONS });
       const { data: profile, error: profileError } = await supabaseAdmin
         .from("profiles")
         .select("id, email")
@@ -303,7 +313,7 @@ export async function handleCloudinaryUpload(
       userEmail = profile.email || profile.id;
       
       (req as any)._parsedBody = bodyJson;
-      (req as any)._supabaseAdmin = supabaseAdmin;
+      serviceAdminClient = supabaseAdmin;
       
       console.log(`Service-role auth successful for user ${userId} (${userEmail})`);
     } else {
@@ -318,10 +328,12 @@ export async function handleCloudinaryUpload(
     }
 
     // Use admin client for DB ops if service-role caller, otherwise normal client
-    const dbClient = (req as any)._supabaseAdmin || supabase;
+    const dbClient = serviceAdminClient || supabase;
     // Provider-state writes (media_file_providers) always go through the admin client:
     // RLS on that table must never be able to fail an upload after bytes are stored.
-    const dbAdmin = (req as any)._supabaseAdmin || createClient(supabaseUrl, serviceRoleKey);
+    const dbAdmin = serviceAdminClient || createClient(supabaseUrl, serviceRoleKey, {
+      auth: STATELESS_AUTH_OPTIONS,
+    });
     const userFolder = sanitizeEmailForFolder(userEmail);
     const dailyFolder = getTodayFolder();
     const todayDate = dailyFolder; // For database
@@ -384,10 +396,22 @@ export async function handleCloudinaryUpload(
       return new Response(JSON.stringify({ success: false, error: replaceRequest.error }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
 
-    if ((!fileData && !externalUrl) || !fileName || !fileType) {
+    const hasFileData = typeof fileData === "string" && fileData.trim().length > 0;
+    const hasExternalUrl = typeof externalUrl === "string" && externalUrl.trim().length > 0;
+
+    if ((!hasFileData && !hasExternalUrl) || !fileName || !fileType) {
       return new Response(
         JSON.stringify({ success: false, error: "Missing required fields: (fileData or externalUrl), fileName, fileType" }),
         { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+    if (hasFileData && hasExternalUrl) {
+      await logUploadRefusal(userId, "Rejected upload with ambiguous sources", {
+        reason: "conflicting_upload_sources",
+      });
+      return new Response(
+        JSON.stringify({ success: false, error: "Provide either fileData or externalUrl, not both" }),
+        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );
     }
     if (!isAcceptedFileType(fileType)) {
@@ -415,7 +439,9 @@ export async function handleCloudinaryUpload(
       limits: UploadLimits;
     } | null = null;
     let externalContentType: string | null = null;
-    let uploadSource = externalUrl || "";
+    const trimmedFileData = hasFileData ? fileData!.trim() : "";
+    const trimmedExternalUrl = hasExternalUrl ? externalUrl!.trim() : "";
+    let uploadSource = trimmedExternalUrl;
     let incomingFileSize: number | null = null;
     let contentSha256: string | null = null;
     let idempotencyFingerprint: string | null = null;
@@ -450,16 +476,16 @@ export async function handleCloudinaryUpload(
     let openinaryUrl: string | null = null;
 
     try {
-      if (fileData) {
-        if (estimateBase64DecodedBytes(fileData) > MEDIA_DECODED_BYTE_CAP) {
+      if (hasFileData) {
+        if (estimateBase64DecodedBytes(trimmedFileData) > MEDIA_DECODED_BYTE_CAP) {
           await logUploadRefusal(userId, "Rejected oversized upload", { reason: "encoded_length" });
           return new Response(
             JSON.stringify({ success: false, error: "File exceeds the 10 MB limit" }),
             { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
           );
         }
-        const b64Part = fileData.includes(",") ? fileData.split(",")[1] : fileData;
-        uploadSource = fileData.startsWith("data:") ? fileData : `data:application/octet-stream;base64,${b64Part}`;
+        const b64Part = trimmedFileData.includes(",") ? trimmedFileData.split(",")[1] : trimmedFileData;
+        uploadSource = trimmedFileData.startsWith("data:") ? trimmedFileData : `data:application/octet-stream;base64,${b64Part}`;
         try {
           payloadBytes = Uint8Array.from(atob(b64Part), (c) => c.charCodeAt(0));
         } catch {
@@ -483,9 +509,9 @@ export async function handleCloudinaryUpload(
       // Pre-fetch keyed lookup. A retry carrying the same idempotencyKey must be answered
       // from storage, never by re-opening a single-use or expiring source URL.
       if (idempotencyKey && !replaceRequest.id && !skipMediaFiles) {
-        const fingerprintSource = externalUrl
-          ? `url:${fileType}\0${originalBasename(fileName)}\0${externalUrl.trim()}`
-          : fileData && contentSha256
+        const fingerprintSource = hasExternalUrl
+          ? `url:${fileType}\0${originalBasename(fileName)}\0${trimmedExternalUrl}`
+          : hasFileData && contentSha256
             ? `b64:${fileType}\0${originalBasename(fileName)}\0${contentSha256}`
             : null;
         if (fingerprintSource) {
@@ -507,7 +533,13 @@ export async function handleCloudinaryUpload(
                 { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
               );
             }
-            const keyedMerge = await mergeDuplicateAssociations(dbClient, userId, candidate, platforms, socialAccountIds);
+            const keyedMerge = await mergeDuplicateAssociations(
+              dbClient as unknown as Parameters<typeof mergeDuplicateAssociations>[0],
+              userId,
+              candidate,
+              platforms,
+              socialAccountIds,
+            );
             if (keyedMerge.ok) {
               const keyedResponse: UploadResponse = {
                 success: true,
@@ -536,9 +568,9 @@ export async function handleCloudinaryUpload(
         }
       }
 
-      if (externalUrl) {
+      if (!hasFileData && hasExternalUrl) {
         try {
-          const session = await openExternalFetch(externalUrl, {
+          const session = await openExternalFetch(trimmedExternalUrl, {
             fetcher: deps?.externalFetcher,
             resolveDns: deps?.resolveDns,
           });
@@ -607,7 +639,7 @@ export async function handleCloudinaryUpload(
         fileType,
         bytes: payloadBytes ?? externalStream?.prefix,
         contentType: externalContentType,
-        isExternalUrl: Boolean(externalUrl),
+        isExternalUrl: hasExternalUrl,
         // Only the head of a >10 MB stream was read, so its container track table may be
         // cut short; that must answer "unknown", never "audio-only video".
         isPrefixBytes: Boolean(externalStream),
@@ -718,7 +750,7 @@ export async function handleCloudinaryUpload(
         console.log(`Found matching recent file (size=${incomingFileSize}), reusing: ${existingFile.id}`);
 
         const mergeOutcome = await mergeDuplicateAssociations(
-          dbClient,
+          dbClient as unknown as Parameters<typeof mergeDuplicateAssociations>[0],
           userId,
           existingFile,
           platforms,
@@ -760,7 +792,10 @@ export async function handleCloudinaryUpload(
       // existing row, and skipMediaFiles (avatars, contacts) never inserts one.
       // Checked before any provider so a full quota does not store bytes.
       if (!replaceRow && !skipMediaFiles) {
-        const blocked = await mediaQuotaPreflight(dbAdmin, userId);
+        const blocked = await mediaQuotaPreflight(
+          dbAdmin as unknown as Parameters<typeof mediaQuotaPreflight>[0],
+          userId,
+        );
         if (blocked) {
           await logUploadRefusal(userId, "Daily upload limit reached", { reason: "media_quota" });
           return new Response(JSON.stringify(mediaQuotaBody(blocked.limit)), {
@@ -862,7 +897,7 @@ export async function handleCloudinaryUpload(
 
             // Upload already-fetched bytes for externalUrl so Cloudinary never issues a second unguarded GET.
             const formData = new FormData();
-            if (externalUrl && payloadBytes !== null) {
+            if (hasExternalUrl && payloadBytes !== null) {
               const uploadFileName = `${uniquePublicId}.${objectExt}`;
               formData.append(
                 "file",

@@ -324,6 +324,24 @@ function effectivePort(url: URL): number {
 const MAX_RESPONSE_HEADER_BYTES = 64 * 1024;
 const PINNED_USER_AGENT = "PostoraMediaFetch/1.0";
 const PINNED_READ_CHUNK_BYTES = 16 * 1024;
+const LATIN1_DECODE_CHUNK_BYTES = 4096;
+const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9a-z]+$/;
+const HTTP_OWS_EDGE_RE = /^[ \t]+|[ \t]+$/g;
+
+/**
+ * Decodes HTTP wire bytes 1-to-1 as ISO-8859-1 code units (`0x00..0xFF`).
+ * `TextDecoder("latin1")` maps via windows-1252 (`0x80` -> `U+20AC`), which crashes
+ * `Headers.append`'s WebIDL `ByteString` check.
+ */
+function decodeLatin1Bytes(bytes: Uint8Array): string {
+  if (bytes.byteLength === 0) return "";
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i += LATIN1_DECODE_CHUNK_BYTES) {
+    const end = Math.min(i + LATIN1_DECODE_CHUNK_BYTES, bytes.byteLength);
+    out += String.fromCharCode(...bytes.subarray(i, end));
+  }
+  return out;
+}
 
 /** Production transport: a plain TCP socket to the validated IP, TLS-upgraded per hop. */
 const defaultPinnedDialer: PinnedDialer = {
@@ -399,11 +417,10 @@ class PinnedByteSource {
 
   /** One CRLF-terminated line without its terminator; `null` on a clean EOF. */
   async readLine(signal: AbortSignal): Promise<string | null> {
-    const decoder = new TextDecoder();
     for (;;) {
       const idx = indexOfCrlf(this.pending);
       if (idx >= 0) {
-        const line = decoder.decode(this.pending.subarray(0, idx));
+        const line = decodeLatin1Bytes(this.pending.subarray(0, idx));
         this.pending = this.pending.subarray(idx + 2);
         return line;
       }
@@ -477,7 +494,7 @@ async function readResponseHead(
     throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL closed before sending a response");
   }
   const match = /^HTTP\/1\.[01] (\d{3})(?:[ \t](.*))?$/.exec(statusLine);
-  if (!match) {
+  if (!match || statusLine.includes("\0")) {
     throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL returned a malformed status line");
   }
 
@@ -502,11 +519,19 @@ async function readResponseHead(
     if (colon <= 0) {
       throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL returned a malformed response header");
     }
-    const name = line.slice(0, colon).trim().toLowerCase();
-    const value = line.slice(colon + 1).trim();
+    const name = line.slice(0, colon).toLowerCase();
+    const rawValue = line.slice(colon + 1);
+    if (!HTTP_TOKEN_RE.test(name) || rawValue.includes("\0")) {
+      throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL returned a malformed response header");
+    }
+    const value = rawValue.replace(HTTP_OWS_EDGE_RE, "");
     if (name === "content-length") contentLengthValues.push(value);
     if (name === "transfer-encoding") transferEncodingValues.push(value);
-    headers.append(name, value);
+    try {
+      headers.append(name, value);
+    } catch {
+      throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL returned a malformed response header");
+    }
   }
 
   return {
@@ -736,7 +761,12 @@ function applyContentEncoding(
   decodedHeaders.delete("content-encoding");
   decodedHeaders.delete("content-length");
   return {
-    body: body.pipeThrough(decompressor as unknown as ReadableWritablePair<Uint8Array, Uint8Array>),
+    body: body.pipeThrough(
+      decompressor as unknown as {
+        readable: ReadableStream<Uint8Array>;
+        writable: WritableStream<Uint8Array>;
+      },
+    ),
     headers: decodedHeaders,
   };
 }
@@ -788,6 +818,42 @@ export interface PinnedFetchResult {
 }
 
 /**
+ * Races an un-abortable socket setup call (`Deno.connect` / `Deno.startTls`) against
+ * `signal`. Any socket that settles after abort is closed quietly so no FD leaks.
+ */
+async function raceSocketStepWithAbort<T extends PinnedSocket>(
+  step: () => Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) {
+    throw abortReasonError(signal);
+  }
+  const pending = Promise.resolve().then(step);
+  let abandoned = false;
+  pending.then(
+    (sock) => {
+      if (abandoned) closeSocketQuietly(sock);
+    },
+    () => {},
+  );
+
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      abandoned = true;
+      reject(abortReasonError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  try {
+    return await Promise.race([pending, abortPromise]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
  * Executes a single HTTP hop bound to the DNS-validated IP(s).
  *
  * With no injected `fetcher` the connection is dialed straight at a validated IP and,
@@ -828,9 +894,19 @@ export async function fetchWithPinnedDestination(
     const onAbort = () => closeSocketQuietly(socket);
     request.signal.addEventListener("abort", onAbort, { once: true });
     try {
-      socket = await dialer.connectTcp({ hostname: ip, port });
+      const tcpSocket = await raceSocketStepWithAbort(
+        () => dialer.connectTcp({ hostname: ip, port }),
+        request.signal,
+      );
+      socket = tcpSocket;
       if (isHttps) {
-        socket = await dialer.startTls(socket, { hostname: sniHostname, alpnProtocols: ["http/1.1"] });
+        socket = await raceSocketStepWithAbort(
+          () => dialer.startTls(tcpSocket, { hostname: sniHostname, alpnProtocols: ["http/1.1"] }),
+          request.signal,
+        );
+      }
+      if (request.signal.aborted) {
+        throw abortReasonError(request.signal);
       }
       const response = await pinnedHttpExchange(socket, request);
       handedOff = true;

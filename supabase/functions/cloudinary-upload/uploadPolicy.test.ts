@@ -296,4 +296,44 @@ Deno.test("external URL ingestion never lets a conflicting video/mp4 Content-Typ
   if (truncatedResolved.ok) {
     assertEquals(truncatedResolved.upload.entry.kind, "video");
   }
+
+  // Unknown-size Segment (01 FF..FF) with complete audio-only Tracks + Cluster must be rejected
+  // even when inspected as a streamed URL prefix.
+  const webmUnknownSegAudioWithCluster = new Uint8Array([
+    0x1a, 0x45, 0xdf, 0xa3, 0x87, 0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d,
+    0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x16, 0x54, 0xae, 0x6b, 0x85, 0xae, 0x83, 0x83, 0x81, 0x02,
+    0x1f, 0x43, 0xb6, 0x75, 0x81, 0x00,
+  ]);
+  assertEquals(
+    resolveUpload({
+      fileName: "clip.mp4",
+      fileType: "video",
+      bytes: webmUnknownSegAudioWithCluster,
+      contentType: "video/mp4",
+      isExternalUrl: true,
+      isPrefixBytes: true,
+    }).ok,
+    false,
+  );
+
+  // A 4096-byte prefix truncated inside Cluster after complete audio-only Tracks must also fail.
+  const prefix4k = new Uint8Array(4096);
+  prefix4k.set([
+    0x1a, 0x45, 0xdf, 0xa3, 0x87, 0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d,
+    0x18, 0x53, 0x80, 0x67, 0x4f, 0xff,
+    0x16, 0x54, 0xae, 0x6b, 0x85, 0xae, 0x83, 0x83, 0x81, 0x02,
+    0x1f, 0x43, 0xb6, 0x75, 0x4f, 0xff,
+  ]);
+  assertEquals(
+    resolveUpload({
+      fileName: "clip.webm",
+      fileType: "video",
+      bytes: prefix4k,
+      contentType: "video/webm",
+      isExternalUrl: true,
+      isPrefixBytes: true,
+    }).ok,
+    false,
+  );
 });

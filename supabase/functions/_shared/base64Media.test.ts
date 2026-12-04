@@ -481,3 +481,45 @@ Deno.test("a video container too large to inspect fails closed instead of bypass
   assertEquals(normalizeBase64Media(payload), { ok: false, reason: "mime_mismatch" });
   assertEquals(isDataUrlMimeCompatible(`data:video/mp4;base64,${payload}`), false);
 });
+
+Deno.test("EBML unknown-size Segment and prefix-truncated Cluster still settle a complete audio-only Tracks table", () => {
+  const docBytes = asciiBytes("webm");
+  const docTypeElem = new Uint8Array([0x42, 0x82, 0x80 | docBytes.length, ...docBytes]);
+  const ebml = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x80 | docTypeElem.length, ...docTypeElem]);
+  const audioEntry = new Uint8Array([0xae, 0x83, 0x83, 0x81, 0x02]);
+  const tracks = new Uint8Array([0x16, 0x54, 0xae, 0x6b, 0x80 | audioEntry.length, ...audioEntry]);
+  const unknownSizeSegment = new Uint8Array([
+    0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  ]);
+  const cluster = new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x81, 0x00]);
+
+  // Unknown-size Segment + complete audio-only Tracks + Cluster -> proven no_video
+  const unknownSegWithCluster = concatBytes(ebml, unknownSizeSegment, tracks, cluster);
+  assertEquals(inspectVideoContainerTrack(unknownSegWithCluster), "no_video");
+  assertEquals(inspectVideoContainerTrack(unknownSegWithCluster, { isPrefix: true }), "no_video");
+  const unknownSegB64 = toB64(unknownSegWithCluster);
+  assertEquals(normalizeBase64Media(unknownSegB64), { ok: false, reason: "mime_mismatch" });
+  assertEquals(normalizeBase64Media(`data:video/webm;base64,${unknownSegB64}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+
+  // 4096-byte prefix of finite Segment truncated inside Cluster after complete Tracks -> no_video
+  const largeClusterHeader = new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x4f, 0xff]);
+  const largeSegmentHeader = new Uint8Array([0x18, 0x53, 0x80, 0x67, 0x4f, 0xff]);
+  const prefix4k = new Uint8Array(4096);
+  const head = concatBytes(ebml, largeSegmentHeader, tracks, largeClusterHeader);
+  prefix4k.set(head, 0);
+  assertEquals(inspectVideoContainerTrack(prefix4k, { isPrefix: true }), "no_video");
+
+  // Unknown-size Segment with complete audio-only Tracks but NO Cluster yet -> unknown
+  const unknownSegNoCluster = concatBytes(ebml, unknownSizeSegment, tracks);
+  assertEquals(inspectVideoContainerTrack(unknownSegNoCluster), "unknown");
+
+  // Unknown-size Segment whose Tracks itself is truncated -> unknown
+  const truncatedTracks = new Uint8Array([0x16, 0x54, 0xae, 0x6b, 0x9f, 0xae, 0x83, 0x83, 0x81, 0x02]);
+  assertEquals(
+    inspectVideoContainerTrack(concatBytes(ebml, unknownSizeSegment, truncatedTracks)),
+    "unknown",
+  );
+});

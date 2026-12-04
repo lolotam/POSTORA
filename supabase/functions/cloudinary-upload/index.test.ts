@@ -854,6 +854,43 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
     assertEquals(adoptedStreamCanceled, true, "the unused origin stream must be cancelled");
     assertEquals(adoptedStreamAborted, true, "the origin connection must be aborted on adoption");
 
+    // 14. Supplying both fileData and externalUrl is refused up front with 400 + refusal log,
+    //     zero external fetch calls, and zero media_files inserts (nj2K).
+    const conflictSourceState = {
+      systemLogs: [] as Array<Record<string, unknown>>,
+      insertedMedia: [] as Array<Record<string, unknown>>,
+    };
+    const conflictSourceSupabase = createSupabaseFetchHandler(conflictSourceState);
+    let conflictSourceExternalFetches = 0;
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin === SUPABASE_ORIGIN) return await conflictSourceSupabase(request, url);
+      conflictSourceExternalFetches++;
+      return await baseMockFetch(request);
+    };
+    const bothSourcesRes = await call(
+      new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+        body: JSON.stringify({
+          userId: USER_ID,
+          fileData: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+          externalUrl: "https://cdn.example.com/other.png",
+          fileName: "both.png",
+          fileType: "image",
+        }),
+      }),
+    );
+    assertEquals(bothSourcesRes.status, 400);
+    assertEquals(conflictSourceExternalFetches, 0, "ambiguous sources must not open externalUrl");
+    assertEquals(conflictSourceState.insertedMedia.length, 0);
+    assertEquals(conflictSourceState.systemLogs.length, 1);
+    assertEquals(
+      (conflictSourceState.systemLogs[0].metadata as Record<string, unknown>).reason,
+      "conflicting_upload_sources",
+    );
+
     patchReturnRows = false;
   } finally {
     globalThis.fetch = prevFetch;
