@@ -10,10 +10,12 @@ import {
 } from "./offerEligibility.ts";
 import {
   checkUserSubscriptionStatus,
+  CUSTOMER_SUBSCRIPTION_CONCURRENCY,
   maskEmail,
   MAX_STRIPE_CUSTOMERS_PER_EMAIL,
   MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER,
   pickBestActiveSubscription,
+  resolveSubscriptionPlanSlug,
   type CheckSubscriptionStripeClient,
   type CheckSubscriptionStripeSub,
 } from "./subscriptionStatusCheck.ts";
@@ -69,13 +71,20 @@ function makeHistoryClient(
 }
 
 interface FakeStripeConfig {
-  customerPages?: Array<{ data: Array<{ id: string }>; has_more: boolean }>;
+  customerPages?: Array<{
+    data: Array<{ id: string; metadata?: Record<string, string | null | undefined> | null }>;
+    has_more: boolean;
+  }>;
   onCustomersList?: (startingAfter?: string) => void;
   subscriptionsByCustomer?: Record<string, CheckSubscriptionStripeSub[]>;
   subscriptionPagesByCustomer?: Record<
     string,
     Array<{ data: CheckSubscriptionStripeSub[]; has_more: boolean }>
   >;
+  subscriptionListErrorsByCustomer?: Record<string, unknown>;
+  onSubscriptionsList?: (customer?: string, startingAfter?: string) => Promise<void> | void;
+  subscriptionsById?: Record<string, CheckSubscriptionStripeSub>;
+  subscriptionRetrieveErrorsById?: Record<string, unknown>;
   globalActiveCount?: number;
 }
 
@@ -100,8 +109,11 @@ function makeFakeStripe(config: FakeStripeConfig): CheckSubscriptionStripeClient
       },
     },
     subscriptions: {
-      // deno-lint-ignore require-await
       list: async ({ customer, status, starting_after }) => {
+        if (config.onSubscriptionsList) {
+          await config.onSubscriptionsList(customer, starting_after);
+        }
+
         if (!customer && status === "active") {
           const count = config.globalActiveCount ?? 0;
           return {
@@ -110,6 +122,10 @@ function makeFakeStripe(config: FakeStripeConfig): CheckSubscriptionStripeClient
             ),
             has_more: false,
           };
+        }
+
+        if (customer && config.subscriptionListErrorsByCustomer?.[customer]) {
+          throw config.subscriptionListErrorsByCustomer[customer];
         }
 
         if (customer && config.subscriptionPagesByCustomer?.[customer]) {
@@ -128,6 +144,17 @@ function makeFakeStripe(config: FakeStripeConfig): CheckSubscriptionStripeClient
           ? all.filter((sub) => sub.status === "active")
           : all;
         return { data: filtered, has_more: false };
+      },
+      // deno-lint-ignore require-await
+      retrieve: async (id: string) => {
+        if (config.subscriptionRetrieveErrorsById?.[id]) {
+          throw config.subscriptionRetrieveErrorsById[id];
+        }
+        const sub = config.subscriptionsById?.[id];
+        if (!sub) {
+          throw { statusCode: 404, code: "resource_missing", message: `No such subscription: ${id}` };
+        }
+        return sub;
       },
     },
   };
@@ -167,6 +194,7 @@ Deno.test("#573 regression: finds active subscription on 2nd Stripe customer for
     subscribed: true,
     product_id: "prod_pro_123",
     price_id: PRICE_PRO_MONTHLY,
+    plan_slug: "pro",
     subscription_end: new Date(1_800_000_000 * 1000).toISOString(),
     cancel_at_period_end: true,
     first_month_offer_eligible: false,
@@ -583,4 +611,314 @@ Deno.test("masks emails and never passes full email PII into logs", async () => 
   const combinedLogs = logEntries.join("\n");
   assertEquals(combinedLogs.includes(secretEmail), false);
   assertStringIncludes(combinedLogs, "Active subscription found");
+});
+
+Deno.test("excludes foreign-owned email customers and foreign-owned subscriptions from entitlement and offer checks", async () => {
+  resetOfferEligibilityCache();
+  const queriedCustomers: string[] = [];
+
+  const stripe = makeFakeStripe({
+    customerPages: [
+      {
+        data: [
+          { id: "cus_foreign_supa", metadata: { supabase_user_id: "other-user" } },
+          { id: "cus_foreign_uid", metadata: { user_id: "other-user-2" } },
+          { id: "cus_owned", metadata: { supabase_user_id: "user-1" } },
+          { id: "cus_unowned", metadata: null },
+        ],
+        has_more: false,
+      },
+    ],
+    onSubscriptionsList: (customer) => {
+      if (customer) queriedCustomers.push(customer);
+    },
+    subscriptionsByCustomer: {
+      cus_foreign_supa: [
+        makeSubscription({ id: "sub_foreign_active", status: "active", customer: "cus_foreign_supa" }),
+      ],
+      cus_foreign_uid: [
+        makeSubscription({ id: "sub_foreign_canceled", status: "canceled", customer: "cus_foreign_uid" }),
+      ],
+      cus_stored: [
+        makeSubscription({
+          id: "sub_stored_foreign",
+          status: "active",
+          customer: "cus_stored",
+          metadata: { supabase_user_id: "other-user" },
+        }),
+      ],
+      cus_owned: [
+        makeSubscription({
+          id: "sub_owned_foreign_meta",
+          status: "canceled",
+          customer: "cus_owned",
+          metadata: { user_id: "other-user" },
+        }),
+      ],
+      cus_unowned: [],
+    },
+    globalActiveCount: 3,
+  });
+
+  const result = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([
+      { stripe_customer_id: "cus_stored", stripe_subscription_id: null },
+    ]),
+    stripe,
+    userId: "user-1",
+    userEmail: "shared@example.com",
+    includeOfferEligibility: true,
+    nowMs: 1_000,
+  });
+
+  // Foreign email customers are never queried; foreign-owned subscriptions are ignored
+  assertEquals(queriedCustomers.includes("cus_foreign_supa"), false);
+  assertEquals(queriedCustomers.includes("cus_foreign_uid"), false);
+  assertEquals(result, {
+    subscribed: false,
+    product_id: null,
+    price_id: null,
+    plan_slug: null,
+    subscription_end: null,
+    cancel_at_period_end: false,
+    first_month_offer_eligible: true,
+    promo_remaining_slots: 97,
+  });
+});
+
+Deno.test("skips 404 stored customer without re-querying and falls back to stored stripe_subscription_id", async () => {
+  resetOfferEligibilityCache();
+  const queriedCustomers: string[] = [];
+  const logs: string[] = [];
+
+  // Case 1: Stored customer 404s, stored subscription retrieve finds active owned sub before email search
+  const retrieveFallbackStripe = makeFakeStripe({
+    onCustomersList: () => {
+      throw new Error("email search should not run when stored subscription retrieve succeeds");
+    },
+    onSubscriptionsList: (customer) => {
+      if (customer) queriedCustomers.push(customer);
+    },
+    subscriptionListErrorsByCustomer: {
+      cus_deleted: { statusCode: 404, code: "resource_missing", message: "No such customer" },
+    },
+    subscriptionsById: {
+      sub_stored_live: makeSubscription({
+        id: "sub_stored_live",
+        status: "active",
+        customer: "cus_new_live",
+        priceId: PRICE_BUSINESS_MONTHLY,
+        productId: "prod_biz_live",
+        metadata: { user_id: "user-1" },
+      }),
+    },
+  });
+
+  const retrievedRes = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([
+      { stripe_customer_id: "cus_deleted", stripe_subscription_id: "sub_stored_live" },
+    ]),
+    stripe: retrieveFallbackStripe,
+    userId: "user-1",
+    userEmail: "user@example.com",
+    includeOfferEligibility: false,
+    logStep: (step) => logs.push(step),
+  });
+  assertEquals(retrievedRes.subscribed, true);
+  assertEquals(retrievedRes.plan_slug, "business");
+  assertEquals(retrievedRes.product_id, "prod_biz_live");
+  assertEquals(logs.includes("Stored Stripe customer not found, skipping"), true);
+
+  // Case 2: Stored customer & stored sub both 404 (with no stripe_subscription_id on offer row):
+  // deleted customer is omitted from allCustomerIds and not re-queried in email loop or offer check
+  queriedCustomers.length = 0;
+  const offerAfter404Stripe = makeFakeStripe({
+    customerPages: [{ data: [{ id: "cus_deleted" }, { id: "cus_clean" }], has_more: false }],
+    onSubscriptionsList: (customer) => {
+      if (customer) queriedCustomers.push(customer);
+    },
+    subscriptionListErrorsByCustomer: {
+      cus_deleted: { statusCode: 404, code: "resource_missing" },
+    },
+    subscriptionsByCustomer: {
+      cus_clean: [],
+    },
+    globalActiveCount: 5,
+  });
+
+  const offerRes = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([
+      { stripe_customer_id: "cus_deleted", stripe_subscription_id: null },
+    ]),
+    stripe: offerAfter404Stripe,
+    userId: "user-1",
+    userEmail: "user@example.com",
+    includeOfferEligibility: true,
+    nowMs: 1_000,
+  });
+  assertEquals(queriedCustomers, ["cus_deleted", "cus_clean"]);
+  assertEquals(offerRes.subscribed, false);
+  assertEquals(offerRes.first_month_offer_eligible, true);
+  assertEquals(offerRes.promo_remaining_slots, 95);
+
+  // Case 3: Foreign-owned stored subscription is skipped on retrieve, and non-404 customer error rethrows
+  const foreignSubStripe = makeFakeStripe({
+    subscriptionListErrorsByCustomer: {
+      cus_deleted: { statusCode: 404, code: "resource_missing" },
+    },
+    subscriptionsById: {
+      sub_foreign: makeSubscription({
+        id: "sub_foreign",
+        status: "active",
+        metadata: { supabase_user_id: "someone-else" },
+      }),
+    },
+  });
+  const foreignRes = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([
+      { stripe_customer_id: "cus_deleted", stripe_subscription_id: "sub_foreign" },
+    ]),
+    stripe: foreignSubStripe,
+    userId: "user-1",
+    userEmail: "user@example.com",
+    includeOfferEligibility: false,
+  });
+  assertEquals(foreignRes.subscribed, false);
+
+  const serverErrStripe = makeFakeStripe({
+    subscriptionListErrorsByCustomer: {
+      cus_broken: { statusCode: 500, message: "Stripe internal error" },
+    },
+  });
+  await assertRejects(
+    () =>
+      checkUserSubscriptionStatus({
+        supabaseClient: makeHistoryClient([
+          { stripe_customer_id: "cus_broken", stripe_subscription_id: null },
+        ]),
+        stripe: serverErrStripe,
+        userId: "user-1",
+        userEmail: "user@example.com",
+        includeOfferEligibility: false,
+      }),
+  );
+});
+
+Deno.test("resolves plan_slug from canonical priceToPlanSlug catalog before static map and metadata", async () => {
+  resetOfferEligibilityCache();
+  const customPriceId = "price_dynamic_enterprise_2027";
+  const dynamicSub = makeSubscription({
+    id: "sub_dynamic",
+    status: "active",
+    customer: "cus_1",
+    priceId: customPriceId,
+    productId: "prod_ent",
+    metadata: { plan_slug: "pro" },
+  });
+  const staticBizSub = makeSubscription({
+    id: "sub_static_biz",
+    status: "active",
+    customer: "cus_1",
+    priceId: PRICE_BUSINESS_MONTHLY,
+    periodEndSec: 1_900_000_000,
+  });
+
+  const catalog = { [customPriceId]: "enterprise" };
+  assertEquals(resolveSubscriptionPlanSlug(dynamicSub, catalog), "enterprise");
+  assertEquals(
+    resolveSubscriptionPlanSlug(
+      makeSubscription({
+        id: "sub_bad_meta",
+        status: "active",
+        priceId: "price_unknown",
+        metadata: { plan_slug: "not_a_real_plan" },
+      }),
+    ),
+    null,
+  );
+
+  // Catalog enterprise outranks static Business subscription
+  const picked = pickBestActiveSubscription([staticBizSub, dynamicSub], catalog);
+  assertEquals(picked?.id, "sub_dynamic");
+
+  const res = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([]),
+    stripe: makeFakeStripe({
+      customerPages: [{ data: [{ id: "cus_1" }], has_more: false }],
+      subscriptionsByCustomer: { cus_1: [staticBizSub, dynamicSub] },
+    }),
+    userId: "user-1",
+    userEmail: "user@example.com",
+    includeOfferEligibility: false,
+    priceToPlanSlug: catalog,
+  });
+  assertEquals(res.plan_slug, "enterprise");
+  assertEquals(res.price_id, customPriceId);
+});
+
+Deno.test("processes email-matched customers in bounded batches of 5 and fails closed on request budget timeout", async () => {
+  resetOfferEligibilityCache();
+  const customerIds = Array.from({ length: 12 }, (_, i) => `cus_batch_${i}`);
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const batchedStripe = makeFakeStripe({
+    customerPages: [{ data: customerIds.map((id) => ({ id })), has_more: false }],
+    onSubscriptionsList: async (customer) => {
+      if (!customer) return;
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight -= 1;
+    },
+    subscriptionsByCustomer: Object.fromEntries(
+      customerIds.map((id) => [
+        id,
+        id === "cus_batch_11"
+          ? [makeSubscription({ id: "sub_last", status: "active", customer: id })]
+          : [],
+      ]),
+    ),
+  });
+
+  const res = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([]),
+    stripe: batchedStripe,
+    userId: "user-1",
+    userEmail: "user@example.com",
+    includeOfferEligibility: false,
+  });
+  assertEquals(res.subscribed, true);
+  assertEquals(maxInFlight, CUSTOMER_SUBSCRIPTION_CONCURRENCY);
+
+  // Request-wide deadline exceeded between batches fails closed with timeout error
+  let fakeClockMs = 1_000;
+  let batchesStarted = 0;
+  const timeoutStripe = makeFakeStripe({
+    customerPages: [{ data: customerIds.map((id) => ({ id })), has_more: false }],
+    onSubscriptionsList: (customer) => {
+      if (customer) {
+        batchesStarted += 1;
+        if (batchesStarted === 5) {
+          fakeClockMs += 10_000;
+        }
+      }
+    },
+  });
+
+  await assertRejects(
+    () =>
+      checkUserSubscriptionStatus({
+        supabaseClient: makeHistoryClient([]),
+        stripe: timeoutStripe,
+        userId: "user-1",
+        userEmail: "user@example.com",
+        includeOfferEligibility: false,
+        requestBudgetMs: 10_000,
+        getNowMs: () => fakeClockMs,
+      }),
+    Error,
+    "timeout",
+  );
+  assertEquals(batchesStarted, 5);
 });

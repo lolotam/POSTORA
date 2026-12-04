@@ -1,4 +1,8 @@
 import {
+  extractMetadataUserId,
+  MAX_STRIPE_CUSTOMERS_PER_EMAIL,
+} from "../stripe-webhook/subscriptionSelection.ts";
+import {
   checkFirstMonthOfferEligibility,
   ensureFirstMonthCoupon,
   getRemainingEarlyBirdSlots,
@@ -56,11 +60,7 @@ export interface CheckoutSessionCreateParams {
 }
 
 export interface StripeCheckoutClient extends StripePromoClient {
-  customers: {
-    list(params: {
-      email: string;
-      limit: number;
-    }): Promise<{ data: Array<{ id: string }>; has_more?: boolean }>;
+  customers: StripePromoClient["customers"] & {
     create(params: {
       email?: string;
       name?: string;
@@ -141,24 +141,65 @@ function uniqueStrings(values: Array<string | null | undefined>): string[] {
   return out;
 }
 
+async function paginateCustomersForEmail(
+  stripe: StripeCheckoutClient,
+  email: string,
+  expectedUserId?: string,
+): Promise<{ customerIds: string[]; hasMoreCustomers: boolean }> {
+  const customerIds: string[] = [];
+  let startingAfter: string | undefined;
+  let fetchedForEmail = 0;
+
+  while (true) {
+    const page = await stripe.customers.list({
+      email,
+      limit: 100,
+      ...(startingAfter ? { starting_after: startingAfter } : {}),
+    });
+    fetchedForEmail += page.data.length;
+
+    for (const customer of page.data) {
+      const customerOwner = expectedUserId
+        ? extractMetadataUserId(customer.metadata)
+        : null;
+      if (!expectedUserId || !customerOwner || customerOwner === expectedUserId) {
+        customerIds.push(customer.id);
+      }
+    }
+
+    if (!page.has_more) return { customerIds, hasMoreCustomers: false };
+    if (page.data.length === 0 || fetchedForEmail >= MAX_STRIPE_CUSTOMERS_PER_EMAIL) {
+      return { customerIds, hasMoreCustomers: true };
+    }
+    const nextCursor = page.data[page.data.length - 1].id;
+    if (nextCursor === startingAfter) {
+      return { customerIds, hasMoreCustomers: true };
+    }
+    startingAfter = nextCursor;
+  }
+}
+
 async function resolveUserStripeCustomers(params: {
   stripe: StripeCheckoutClient;
   emails: readonly string[];
   dbCustomerIds: readonly string[];
+  expectedUserId?: string;
 }): Promise<{ customerIds: string[]; hasMoreCustomers: boolean }> {
   const customerIds = [...params.dbCustomerIds];
   const seen = new Set(customerIds);
   let hasMoreCustomers = false;
 
   for (const email of params.emails) {
-    const customers = await params.stripe.customers.list({ email, limit: 100 });
-    if (customers.has_more) {
-      hasMoreCustomers = true;
-    }
-    for (const customer of customers.data) {
-      if (!seen.has(customer.id)) {
-        seen.add(customer.id);
-        customerIds.push(customer.id);
+    const pageResult = await paginateCustomersForEmail(
+      params.stripe,
+      email,
+      params.expectedUserId,
+    );
+    if (pageResult.hasMoreCustomers) hasMoreCustomers = true;
+    for (const id of pageResult.customerIds) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        customerIds.push(id);
       }
     }
   }
@@ -353,6 +394,7 @@ export async function handleCheckoutRequest(
     stripe: deps.stripe,
     emails: candidateEmails,
     dbCustomerIds,
+    expectedUserId: params.user.id,
   });
 
   await assertNoNonTerminalSubscription(deps.stripe, customerIds, deps.logStep);

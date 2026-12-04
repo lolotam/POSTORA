@@ -10,6 +10,9 @@ import {
 } from "../stripe-webhook/metadata.ts";
 import {
   collectStripePages,
+  extractMetadataUserId,
+  isStripeNotFoundError,
+  MAX_STRIPE_CUSTOMERS_PER_EMAIL,
   type StripeCustomerLike,
   type StripeListPage,
 } from "../stripe-webhook/subscriptionSelection.ts";
@@ -23,17 +26,23 @@ import {
   type UserSubscriptionHistoryRow,
 } from "./offerEligibility.ts";
 
-/**
- * Maximum number of Stripe customers fetched when paginating by email.
- * Prevents unbounded pagination loops and fails closed if exceeded.
- */
-export const MAX_STRIPE_CUSTOMERS_PER_EMAIL = 200;
+export { MAX_STRIPE_CUSTOMERS_PER_EMAIL };
 
 /**
  * Maximum number of subscriptions fetched per Stripe customer.
  * Prevents unbounded pagination loops and fails closed if exceeded.
  */
 export const MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER = 1000;
+
+/**
+ * Maximum number of concurrent Stripe customer subscription lookups.
+ */
+export const CUSTOMER_SUBSCRIPTION_CONCURRENCY = 5;
+
+/**
+ * Default request-wide time budget (in ms) for Stripe API pagination and batches.
+ */
+export const DEFAULT_STRIPE_REQUEST_BUDGET_MS = 10_000;
 
 /**
  * Known Stripe price ID -> Postora plan slug mapping.
@@ -84,6 +93,7 @@ export interface CheckSubscriptionStripeClient {
       limit: number;
       starting_after?: string;
     }): Promise<StripeListPage<CheckSubscriptionStripeSub>>;
+    retrieve?(id: string): Promise<CheckSubscriptionStripeSub>;
   };
 }
 
@@ -93,6 +103,9 @@ export interface CheckSubscriptionInput {
   userId: string;
   userEmail: string;
   includeOfferEligibility: boolean;
+  priceToPlanSlug?: Readonly<Record<string, string>>;
+  requestBudgetMs?: number;
+  getNowMs?: () => number;
   nowMs?: number;
   logStep?: (step: string, details?: unknown) => void;
 }
@@ -101,6 +114,7 @@ export interface CheckSubscriptionResponse {
   subscribed: boolean;
   product_id: string | null;
   price_id: string | null;
+  plan_slug: string | null;
   subscription_end: string | null;
   cancel_at_period_end: boolean;
   first_month_offer_eligible?: boolean;
@@ -134,6 +148,35 @@ function uniqueNonEmptyStrings(values: ReadonlyArray<string | null | undefined>)
   return out;
 }
 
+function isOwnedOrUnownedByUser(
+  metadata: Record<string, string | null | undefined> | null | undefined,
+  userId: string,
+): boolean {
+  const ownerId = extractMetadataUserId(metadata);
+  return ownerId === null || ownerId === userId;
+}
+
+function filterOwnedSubscriptionsForUser(
+  subs: readonly CheckSubscriptionStripeSub[],
+  userId: string,
+): CheckSubscriptionStripeSub[] {
+  return subs.filter((sub) => isOwnedOrUnownedByUser(sub.metadata, userId));
+}
+
+function deduplicateSubsById(
+  subs: readonly CheckSubscriptionStripeSub[],
+): CheckSubscriptionStripeSub[] {
+  const seen = new Set<string>();
+  const out: CheckSubscriptionStripeSub[] = [];
+  for (const sub of subs) {
+    if (!seen.has(sub.id)) {
+      seen.add(sub.id);
+      out.push(sub);
+    }
+  }
+  return out;
+}
+
 function getStatusTierRank(stripeStatus: string): number {
   const mapped = mapStripeSubscriptionStatus(stripeStatus);
   if (mapped === "active") return 2;
@@ -142,18 +185,43 @@ function getStatusTierRank(stripeStatus: string): number {
 }
 
 /**
+ * Resolves the canonical Postora plan slug for a Stripe subscription.
+ * Prefers the DB-backed `priceToPlanSlug` map, then static `PRICE_TO_PLAN_SLUG`,
+ * and finally a recognized `subscription.metadata.plan_slug`.
+ */
+export function resolveSubscriptionPlanSlug(
+  subscription: CheckSubscriptionStripeSub,
+  priceToPlanSlug?: Readonly<Record<string, string>>,
+): string | null {
+  const priceId = firstPriceId(subscription);
+  const rawFromPrice = priceId
+    ? (priceToPlanSlug?.[priceId] ?? PRICE_TO_PLAN_SLUG[priceId])
+    : undefined;
+  const slugFromPrice = typeof rawFromPrice === "string"
+    ? rawFromPrice.trim().toLowerCase()
+    : "";
+  if (slugFromPrice) return slugFromPrice;
+
+  const slugFromMetadata = typeof subscription.metadata?.plan_slug === "string"
+    ? subscription.metadata.plan_slug.trim().toLowerCase()
+    : "";
+  return slugFromMetadata && Object.hasOwn(PLAN_TIER_RANK, slugFromMetadata)
+    ? slugFromMetadata
+    : null;
+}
+
+/**
  * Resolves a numeric plan tier rank (`enterprise` > `business` > `pro` > `free` > unknown)
  * from the first item's Stripe price ID or `subscription.metadata.plan_slug`.
  */
-export function getSubscriptionPlanRank(subscription: CheckSubscriptionStripeSub): number {
-  const priceId = firstPriceId(subscription);
-  const slugFromPrice = priceId ? PRICE_TO_PLAN_SLUG[priceId] : undefined;
-  const slugFromMetadata =
-    typeof subscription.metadata?.plan_slug === "string"
-      ? subscription.metadata.plan_slug.trim().toLowerCase()
-      : undefined;
-  const planSlug = slugFromPrice ?? slugFromMetadata;
-  return planSlug ? (PLAN_TIER_RANK[planSlug] ?? 0) : 0;
+export function getSubscriptionPlanRank(
+  subscription: CheckSubscriptionStripeSub,
+  priceToPlanSlug?: Readonly<Record<string, string>>,
+): number {
+  const planSlug = resolveSubscriptionPlanSlug(subscription, priceToPlanSlug);
+  return planSlug && Object.hasOwn(PLAN_TIER_RANK, planSlug)
+    ? PLAN_TIER_RANK[planSlug]
+    : 0;
 }
 
 function getPeriodEndMs(subscription: CheckSubscriptionStripeSub): number {
@@ -174,14 +242,14 @@ function getPeriodEndMs(subscription: CheckSubscriptionStripeSub): number {
  * 1. Status tier: `active` / `trialing` (rank 2) over other entitling statuses
  *    (`past_due` / `unpaid`, rank 1).
  * 2. Plan tier: higher plan wins (`enterprise` > `business` > `pro` > `free` > unknown),
- *    resolved from the first subscription item's price ID (`PRICE_TO_PLAN_SLUG`) or
- *    `subscription.metadata.plan_slug`.
+ *    resolved via `resolveSubscriptionPlanSlug`.
  * 3. Latest period end: later `current_period_end` timestamp wins (read from
  *    `items.data[0].current_period_end` with fallback to top-level `current_period_end`).
  * 4. Tie-breaker: `subscription.id` descending (lexicographical) for determinism.
  */
 export function pickBestActiveSubscription(
   subs: readonly CheckSubscriptionStripeSub[],
+  priceToPlanSlug?: Readonly<Record<string, string>>,
 ): CheckSubscriptionStripeSub | null {
   const eligible = subs.filter((sub) => getStatusTierRank(sub.status) > 0);
   if (eligible.length === 0) return null;
@@ -190,7 +258,9 @@ export function pickBestActiveSubscription(
     const statusDiff = getStatusTierRank(b.status) - getStatusTierRank(a.status);
     if (statusDiff !== 0) return statusDiff;
 
-    const planDiff = getSubscriptionPlanRank(b) - getSubscriptionPlanRank(a);
+    const planDiff =
+      getSubscriptionPlanRank(b, priceToPlanSlug) -
+      getSubscriptionPlanRank(a, priceToPlanSlug);
     if (planDiff !== 0) return planDiff;
 
     const periodDiff = getPeriodEndMs(b) - getPeriodEndMs(a);
@@ -206,8 +276,10 @@ async function paginateWithHardCap<T extends { id: string }>(
   fetchPage: (startingAfter?: string) => Promise<StripeListPage<T>>,
   maxItems: number,
   label: string,
+  beforePage?: () => void,
 ): Promise<T[]> {
   const items = await collectStripePages(async (startingAfter) => {
+    beforePage?.();
     const page = await fetchPage(startingAfter);
     if (page.has_more && page.data.length === 0) {
       throw new Error(`${label} returned has_more=true with an empty page`);
@@ -224,6 +296,7 @@ async function paginateWithHardCap<T extends { id: string }>(
 async function listCustomerSubscriptionsCapped(
   stripe: CheckSubscriptionStripeClient,
   customerId: string,
+  beforePage?: () => void,
 ): Promise<CheckSubscriptionStripeSub[]> {
   return await paginateWithHardCap(
     (startingAfter) =>
@@ -235,12 +308,14 @@ async function listCustomerSubscriptionsCapped(
       }),
     MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER,
     "Stripe subscription list",
+    beforePage,
   );
 }
 
 async function listEmailCustomersCapped(
   stripe: CheckSubscriptionStripeClient,
   email: string,
+  beforePage?: () => void,
 ): Promise<StripeCustomerLike[]> {
   return await paginateWithHardCap(
     (startingAfter) =>
@@ -251,7 +326,21 @@ async function listEmailCustomersCapped(
       }),
     MAX_STRIPE_CUSTOMERS_PER_EMAIL,
     "Stripe customer list",
+    beforePage,
   );
+}
+
+async function runInBoundedBatches<T>(
+  items: readonly T[],
+  concurrency: number,
+  checkBudget: () => void,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  for (let i = 0; i < items.length; i += concurrency) {
+    checkBudget();
+    const batch = items.slice(i, i + concurrency);
+    await Promise.all(batch.map(worker));
+  }
 }
 
 async function fetchStoredUserSubscriptions(
@@ -272,12 +361,14 @@ async function fetchStoredUserSubscriptions(
 function buildSubscribedResponse(
   subscription: CheckSubscriptionStripeSub,
   includeOfferEligibility: boolean,
+  priceToPlanSlug?: Readonly<Record<string, string>>,
   logStep?: (step: string, details?: unknown) => void,
 ): CheckSubscriptionResponse {
   const subscriptionEnd = resolveSubscriptionPeriod(subscription).end;
   const cancelAtPeriodEnd = Boolean(subscription.cancel_at_period_end);
   const priceId = firstPriceId(subscription);
   const productId = extractStripeId(subscription.items?.data?.[0]?.price?.product);
+  const planSlug = resolveSubscriptionPlanSlug(subscription, priceToPlanSlug);
 
   logStep?.("Active subscription found", {
     subscriptionId: subscription.id,
@@ -286,12 +377,14 @@ function buildSubscribedResponse(
     cancelAtPeriodEnd,
     productId,
     priceId,
+    planSlug,
   });
 
   return {
     subscribed: true,
     product_id: productId,
     price_id: priceId,
+    plan_slug: planSlug,
     subscription_end: subscriptionEnd,
     cancel_at_period_end: cancelAtPeriodEnd,
     ...(includeOfferEligibility
@@ -300,41 +393,166 @@ function buildSubscribedResponse(
   };
 }
 
+async function fetchStoredCustomerSubscriptions(params: {
+  stripe: CheckSubscriptionStripeClient;
+  storedCustomerIds: readonly string[];
+  userId: string;
+  checkedSubsByCustomer: Map<string, CheckSubscriptionStripeSub[]>;
+  missingStoredCustomerIds: Set<string>;
+  checkBudget: () => void;
+  logStep?: (step: string, details?: unknown) => void;
+}): Promise<void> {
+  await runInBoundedBatches(
+    params.storedCustomerIds,
+    CUSTOMER_SUBSCRIPTION_CONCURRENCY,
+    params.checkBudget,
+    async (customerId) => {
+      try {
+        const subs = await listCustomerSubscriptionsCapped(
+          params.stripe,
+          customerId,
+          params.checkBudget,
+        );
+        params.checkedSubsByCustomer.set(
+          customerId,
+          filterOwnedSubscriptionsForUser(subs, params.userId),
+        );
+      } catch (error) {
+        if (isStripeNotFoundError(error)) {
+          params.logStep?.("Stored Stripe customer not found, skipping", { customerId });
+          params.missingStoredCustomerIds.add(customerId);
+        } else {
+          throw error;
+        }
+      }
+    },
+  );
+}
+
+async function retrieveStoredFallbackSubscriptions(params: {
+  stripe: CheckSubscriptionStripeClient;
+  storedSubscriptionIds: readonly string[];
+  seenSubIds: ReadonlySet<string>;
+  userId: string;
+  checkBudget: () => void;
+  logStep?: (step: string, details?: unknown) => void;
+}): Promise<CheckSubscriptionStripeSub[]> {
+  const retrieveSub = params.stripe.subscriptions.retrieve;
+  if (!retrieveSub) return [];
+
+  const unseenIds = params.storedSubscriptionIds.filter((id) => !params.seenSubIds.has(id));
+  const retrieved: CheckSubscriptionStripeSub[] = [];
+
+  await runInBoundedBatches(
+    unseenIds,
+    CUSTOMER_SUBSCRIPTION_CONCURRENCY,
+    params.checkBudget,
+    async (subId) => {
+      try {
+        const sub = await retrieveSub(subId);
+        if (isOwnedOrUnownedByUser(sub.metadata, params.userId)) {
+          retrieved.push(sub);
+        }
+      } catch (error) {
+        if (isStripeNotFoundError(error)) {
+          params.logStep?.("Stored Stripe subscription not found, skipping", {
+            subscriptionId: subId,
+          });
+        } else {
+          throw error;
+        }
+      }
+    },
+  );
+
+  return retrieved;
+}
+
 /**
  * Resolves a user's live Stripe subscription status and optional first-month offer eligibility.
  *
  * Customer resolution order:
- * 1. Prefer any `stripe_customer_id` stored on the user's `user_subscriptions` row before
- *    searching Stripe by email. If an entitling subscription exists there, return it directly.
+ * 1. Prefer any `stripe_customer_id` stored on `user_subscriptions` (skipping deleted
+ *    404 customers) and fall back to retrieving stored `stripe_subscription_id` rows
+ *    before searching Stripe by email.
  * 2. Otherwise, paginate ALL Stripe customers matching `userEmail` up to
- *    `MAX_STRIPE_CUSTOMERS_PER_EMAIL` (failing closed if exceeded), inspect every customer,
- *    and select the single best entitling subscription using `pickBestActiveSubscription`.
+ *    `MAX_STRIPE_CUSTOMERS_PER_EMAIL`, exclude customers/subscriptions explicitly
+ *    owned by another `user_id`, fetch remaining customers in bounded batches of 5 under
+ *    a request-wide time budget, and pick the best subscription via `pickBestActiveSubscription`.
  * 3. When no entitling subscription exists and `includeOfferEligibility` is true, evaluate
- *    offer eligibility across the full combined customer set (stored + email-matched).
+ *    offer eligibility across the filtered owned/unowned candidate set.
  */
 export async function checkUserSubscriptionStatus(
   input: CheckSubscriptionInput,
 ): Promise<CheckSubscriptionResponse> {
+  const getNowMs = input.getNowMs ?? (() => Date.now());
+  const budgetMs = input.requestBudgetMs ?? DEFAULT_STRIPE_REQUEST_BUDGET_MS;
+  const startMs = getNowMs();
+  const checkBudget = () => {
+    if (getNowMs() - startMs >= budgetMs) {
+      throw new Error(`Stripe subscription check timeout: exceeded ${budgetMs}ms request budget`);
+    }
+  };
+
   const dbRows = await fetchStoredUserSubscriptions(input.supabaseClient, input.userId);
   const storedCustomerIds = uniqueNonEmptyStrings(dbRows.map((row) => row.stripe_customer_id));
+  const storedSubscriptionIds = uniqueNonEmptyStrings(
+    dbRows.map((row) => row.stripe_subscription_id),
+  );
   const checkedSubsByCustomer = new Map<string, CheckSubscriptionStripeSub[]>();
+  const missingStoredCustomerIds = new Set<string>();
 
-  for (const customerId of storedCustomerIds) {
-    const subs = await listCustomerSubscriptionsCapped(input.stripe, customerId);
-    checkedSubsByCustomer.set(customerId, subs);
-  }
+  await fetchStoredCustomerSubscriptions({
+    stripe: input.stripe,
+    storedCustomerIds,
+    userId: input.userId,
+    checkedSubsByCustomer,
+    missingStoredCustomerIds,
+    checkBudget,
+    logStep: input.logStep,
+  });
+
+  const storedCustomerSubs = Array.from(checkedSubsByCustomer.values()).flat();
+  const retrievedStoredSubs = pickBestActiveSubscription(storedCustomerSubs, input.priceToPlanSlug)
+    ? []
+    : await retrieveStoredFallbackSubscriptions({
+      stripe: input.stripe,
+      storedSubscriptionIds,
+      seenSubIds: new Set(storedCustomerSubs.map((sub) => sub.id)),
+      userId: input.userId,
+      checkBudget,
+      logStep: input.logStep,
+    });
 
   const bestStoredSub = pickBestActiveSubscription(
-    Array.from(checkedSubsByCustomer.values()).flat(),
+    deduplicateSubsById([...storedCustomerSubs, ...retrievedStoredSubs]),
+    input.priceToPlanSlug,
   );
   if (bestStoredSub) {
-    return buildSubscribedResponse(bestStoredSub, input.includeOfferEligibility, input.logStep);
+    return buildSubscribedResponse(
+      bestStoredSub,
+      input.includeOfferEligibility,
+      input.priceToPlanSlug,
+      input.logStep,
+    );
   }
 
-  const emailCustomers = await listEmailCustomersCapped(input.stripe, input.userEmail);
+  const emailCustomers = await listEmailCustomersCapped(
+    input.stripe,
+    input.userEmail,
+    checkBudget,
+  );
+  const ownedEmailCustomers = emailCustomers.filter(
+    (customer) =>
+      !missingStoredCustomerIds.has(customer.id) &&
+      isOwnedOrUnownedByUser(customer.metadata, input.userId),
+  );
+  const validStoredCustomerIds = storedCustomerIds.filter(
+    (id) => !missingStoredCustomerIds.has(id),
+  );
   const allCustomerIds = uniqueNonEmptyStrings([
-    ...storedCustomerIds,
-    ...emailCustomers.map((customer) => customer.id),
+    ...validStoredCustomerIds,
+    ...ownedEmailCustomers.map((customer) => customer.id),
   ]);
 
   if (allCustomerIds.length > 0) {
@@ -343,17 +561,36 @@ export async function checkUserSubscriptionStatus(
     input.logStep?.("No Stripe customer found, returning unsubscribed");
   }
 
-  for (const customerId of allCustomerIds) {
-    if (!checkedSubsByCustomer.has(customerId)) {
-      const subs = await listCustomerSubscriptionsCapped(input.stripe, customerId);
-      checkedSubsByCustomer.set(customerId, subs);
-    }
-  }
+  const pendingCustomerIds = allCustomerIds.filter((id) => !checkedSubsByCustomer.has(id));
+  await runInBoundedBatches(
+    pendingCustomerIds,
+    CUSTOMER_SUBSCRIPTION_CONCURRENCY,
+    checkBudget,
+    async (customerId) => {
+      const subs = await listCustomerSubscriptionsCapped(
+        input.stripe,
+        customerId,
+        checkBudget,
+      );
+      checkedSubsByCustomer.set(
+        customerId,
+        filterOwnedSubscriptionsForUser(subs, input.userId),
+      );
+    },
+  );
 
-  const allSubs = Array.from(checkedSubsByCustomer.values()).flat();
-  const bestSub = pickBestActiveSubscription(allSubs);
+  const allSubs = deduplicateSubsById([
+    ...Array.from(checkedSubsByCustomer.values()).flat(),
+    ...retrievedStoredSubs,
+  ]);
+  const bestSub = pickBestActiveSubscription(allSubs, input.priceToPlanSlug);
   if (bestSub) {
-    return buildSubscribedResponse(bestSub, input.includeOfferEligibility, input.logStep);
+    return buildSubscribedResponse(
+      bestSub,
+      input.includeOfferEligibility,
+      input.priceToPlanSlug,
+      input.logStep,
+    );
   }
 
   input.logStep?.("No active subscription found");
@@ -366,9 +603,12 @@ export async function checkUserSubscriptionStatus(
       customerIds: allCustomerIds,
       hasUncheckedCustomerPages: false,
       prefetchedUserSubscriptions: dbRows,
-      checkedCustomerIds: allCustomerIds,
+      checkedCustomerIds: uniqueNonEmptyStrings([
+        ...allCustomerIds,
+        ...Array.from(missingStoredCustomerIds),
+      ]),
       hasPriorStripeSubscription: allSubs.length > 0,
-      nowMs: input.nowMs,
+      nowMs: input.nowMs ?? getNowMs(),
       logStep: input.logStep,
     })
     : {};
@@ -377,6 +617,7 @@ export async function checkUserSubscriptionStatus(
     subscribed: false,
     product_id: null,
     price_id: null,
+    plan_slug: null,
     subscription_end: null,
     cancel_at_period_end: false,
     ...offerStatus,

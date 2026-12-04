@@ -54,7 +54,14 @@ export interface StripePromoClient {
     list(params: {
       email: string;
       limit: number;
-    }): Promise<{ data: Array<{ id: string }>; has_more?: boolean }>;
+      starting_after?: string;
+    }): Promise<{
+      data: Array<{
+        id: string;
+        metadata?: Record<string, string | null | undefined> | null;
+      }>;
+      has_more?: boolean;
+    }>;
   };
   subscriptions: {
     list(params: {

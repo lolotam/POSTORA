@@ -1,6 +1,11 @@
 import { emptyToNull, extractStripeId, type StripeSubscriptionLike } from "./metadata.ts";
 import { mapStripeSubscriptionStatus, resolveSubscriptionPeriod } from "./subscriptionStatus.ts";
 
+/**
+ * Maximum number of Stripe customers fetched when paginating by email.
+ */
+export const MAX_STRIPE_CUSTOMERS_PER_EMAIL = 200;
+
 export interface StripeListPage<T extends { id: string }> {
   data: T[];
   has_more?: boolean;
@@ -116,7 +121,7 @@ export async function resolveExclusiveStripeCustomerId(
         limit: 100,
         ...(startingAfter ? { starting_after: startingAfter } : {}),
       }),
-    200,
+    MAX_STRIPE_CUSTOMERS_PER_EMAIL,
   );
 
   if (customers.length === 0) return null;

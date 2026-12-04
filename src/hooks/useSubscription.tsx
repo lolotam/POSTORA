@@ -15,6 +15,8 @@ const PRICE_TO_PLAN: Record<string, string> = {
   "price_1TMF1b07RNvknHFckI9I49oD": "pro",     // Pro Yearly Promo (live)
 };
 
+const VALID_STRIPE_PLAN_SLUGS = new Set(["free", "pro", "business", "enterprise"]);
+
 export interface UserSubscription {
   id: string;
   user_id: string;
@@ -43,6 +45,7 @@ interface SubscriptionResult {
   stripeData: {
     subscribed: boolean;
     price_id: string | null;
+    plan_slug?: string | null;
     subscription_end: string | null;
     cancel_at_period_end: boolean;
     first_month_offer_eligible?: boolean;
@@ -187,12 +190,19 @@ export function useSubscription(options: UseSubscriptionOptions = {}) {
   const isSubscribedViaRole = isSubscriber || isAdmin;
   const isSubscribed = isSubscribedViaStripe || isSubscribedViaDb || isSubscribedViaRole;
 
-  // Determine plan from Stripe price_id or database
+  // Determine plan from Stripe price_id, Stripe-resolved plan_slug, or database
   let planSlug = "free";
   let planName = "Free";
-  
+  const normalizedStripePlanSlug =
+    typeof stripeData?.plan_slug === "string"
+      ? stripeData.plan_slug.trim().toLowerCase()
+      : "";
+
   if (stripeData?.price_id && PRICE_TO_PLAN[stripeData.price_id]) {
     planSlug = PRICE_TO_PLAN[stripeData.price_id];
+    planName = planSlug.charAt(0).toUpperCase() + planSlug.slice(1);
+  } else if (normalizedStripePlanSlug && VALID_STRIPE_PLAN_SLUGS.has(normalizedStripePlanSlug)) {
+    planSlug = normalizedStripePlanSlug;
     planName = planSlug.charAt(0).toUpperCase() + planSlug.slice(1);
   } else if (dbSubscription?.plan?.slug) {
     planSlug = dbSubscription.plan.slug;
