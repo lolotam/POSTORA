@@ -4,6 +4,7 @@ import {
   assertRejects,
 } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
+  listTemplatesPage,
   sendTemplate,
   WhatsAppOpError,
 } from "./whatsappPartnerOps.ts";
@@ -407,4 +408,42 @@ Deno.test("sendTemplate's auto-registration retry re-posts the SAME correlator (
   // for a takeover (the 3.3 trap).
   assertEquals(first.biz_opaque_callback_data, "44444444-4444-4444-8444-444444444444");
   assertEquals(second.biz_opaque_callback_data, "44444444-4444-4444-8444-444444444444");
+});
+
+Deno.test("listTemplatesPage validates wabaId, forwards limit/after, returns nextCursor, and rejects malformed paging", async () => {
+  const captured = { rows: [] as unknown[] };
+  await assertRejects(
+    () => listTemplatesPage(ctx(captured), "../bad", {}, () => Promise.resolve(new Response("{}"))),
+    WhatsAppOpError,
+  );
+
+  let requestedUrl = "";
+  const fetcher = (url: string | URL | Request) => {
+    requestedUrl = String(url);
+    return Promise.resolve(
+      Response.json({
+        data: [{ name: "welcome", language: "en_US", status: "APPROVED", category: "UTILITY", components: [] }],
+        paging: { next: "https://graph.facebook.com/v22.0/w1/message_templates?after=cur2", cursors: { after: "cur2" } },
+      }),
+    );
+  };
+  const page = await listTemplatesPage(ctx(captured), "w1", { limit: 25, after: "cur1" }, fetcher);
+  const parsedUrl = new URL(requestedUrl);
+  assertEquals(parsedUrl.pathname, "/v22.0/w1/message_templates");
+  assertEquals(parsedUrl.searchParams.get("limit"), "25");
+  assertEquals(parsedUrl.searchParams.get("after"), "cur1");
+  assertEquals(page.templates.length, 1);
+  assertEquals(page.nextCursor, "cur2");
+
+  await assertRejects(
+    () =>
+      listTemplatesPage(
+        ctx(captured),
+        "w1",
+        {},
+        () => Promise.resolve(Response.json({ data: [], paging: { next: "" } })),
+      ),
+    WhatsAppOpError,
+    "Invalid Meta templates paging.next",
+  );
 });

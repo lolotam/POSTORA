@@ -1,6 +1,8 @@
 import {
+  applyOwnedWorkspaceFilter,
   errorRead,
   fetchAllPaged,
+  loadOwnedWorkspaceIdsForOwner,
   okRead,
   parseBoundedPagination,
   refuseRead,
@@ -49,11 +51,19 @@ export async function listBrandProfilesForOwner(
     return errorRead(500, "INTERNAL_ERROR", "Failed to list brand profiles.");
   }
 
+  const wsRes = await loadOwnedWorkspaceIdsForOwner(supabase, userId);
+  if (!wsRes.ok) {
+    console.error("[n8n-api] list profile workspaces failed:", wsRes.error.message);
+    return errorRead(500, "INTERNAL_ERROR", "Failed to verify workspace ownership.");
+  }
+
   const { rows: accountsData, error: accountsError } = await fetchAllPaged(() => {
     let accountsQuery = supabase
       .from("social_accounts")
       .select("id, platform, is_active, needs_reauth, connected_at, social_profile_id")
       .eq("user_id", userId);
+
+    accountsQuery = applyOwnedWorkspaceFilter(accountsQuery, wsRes.ids);
 
     if (!includeInactive) {
       accountsQuery = accountsQuery.eq("is_active", true);

@@ -1616,7 +1616,7 @@ export const TOOL_REGISTRY = {
       social_account_id: z.string().uuid().optional().describe(
         "Optional Pinterest social account UUID (from list_accounts). Required when multiple Pinterest accounts are connected.",
       ),
-      bookmark: z.string().trim().min(1).max(512).optional().describe(
+      bookmark: z.string().regex(/^\S{1,2048}$/).optional().describe(
         "Optional Pinterest pagination bookmark cursor (next_bookmark) from a previous call.",
       ),
     }),
@@ -1642,7 +1642,7 @@ export const TOOL_REGISTRY = {
       social_account_id: "owner_authored",
       "boards[].id": "owner_authored",
       "boards[].name": "owner_authored",
-      "boards[].privacy": "owner_authored",
+      "boards[].privacy": "postora_generated",
       "boards[].pin_count": "owner_authored",
       next_bookmark: "postora_generated",
     },
@@ -1676,8 +1676,6 @@ export const TOOL_REGISTRY = {
     outputProvenance: {
       success: "postora_generated",
       social_account_id: "owner_authored",
-      creator_username: "owner_authored",
-      creator_nickname: "owner_authored",
       "privacy_level_options[]": "postora_generated",
       comment_disabled: "owner_authored",
       duet_disabled: "owner_authored",
@@ -1993,12 +1991,14 @@ export const TOOL_REGISTRY = {
     inputSchema: z.object({
       platform: z.enum(["whatsapp", "facebook", "instagram", "threads", "youtube"]).describe("Target platform"),
       account_id: z.string().uuid().optional().describe(
-        "Optional owned social account UUID (required for away/keyword rules when multiple accounts exist on the platform).",
+        "Optional owned social account UUID filter. When omitted on multi-account platforms, away/keyword rules use the owner's deterministic anchor account while comment_workflow rules cover all owned accounts on the platform.",
       ),
       rule_kind: z.enum(["all", "auto_reply", "comment_workflow"]).optional().describe(
         "Filter by rule family (default all). auto_reply supports whatsapp/facebook/instagram; comment_workflow supports facebook/instagram/threads/youtube; all returns the families supported on the target platform.",
       ),
-      limit: z.number().int().min(1).max(100).optional().describe("Page size (1-100, default 20)"),
+      limit: z.number().int().min(1).max(100).optional().describe(
+        "Page size per rule family (1-100, default 20). When rule_kind is 'all', up to limit auto_reply_rules and up to limit comment_workflow_rules (up to 2 * limit total) may be returned.",
+      ),
       cursor: z.string().trim().min(1).max(2048).optional().describe("Pagination cursor from a previous call"),
     }),
     kind: "read",
@@ -2137,6 +2137,12 @@ export const TOOL_REGISTRY = {
       social_account_id: z.string().uuid().optional().describe(
         "Optional WhatsApp social account UUID. Required when multiple WhatsApp accounts are connected.",
       ),
+      limit: z.number().int().min(1).max(100).optional().describe(
+        "Maximum templates to return per page (1-100, default 100).",
+      ),
+      after: z.string().regex(/^\S{1,512}$/).optional().describe(
+        "Optional templates pagination cursor (next_cursor) from a previous call.",
+      ),
     }),
     kind: "read",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
@@ -2146,6 +2152,7 @@ export const TOOL_REGISTRY = {
     backend: { method: "GET", path: "/api/v1/whatsapp/templates" },
     errorCodes: [
       ...COMMON_MCP_ERRORS,
+      "INVALID_REQUEST",
       "INVALID_ACCOUNT_ID",
       "ACCOUNT_NOT_FOUND",
       "AMBIGUOUS_ACCOUNT",
@@ -2162,14 +2169,15 @@ export const TOOL_REGISTRY = {
       "templates[].name": "owner_authored",
       "templates[].language": "owner_authored",
       "templates[].status": "postora_generated",
-      "templates[].category": "owner_authored",
-      "templates[].components[].type": "owner_authored",
-      "templates[].components[].format": "owner_authored",
+      "templates[].category": "postora_generated",
+      "templates[].components[].type": "postora_generated",
+      "templates[].components[].format": "postora_generated",
       "templates[].components[].text": "owner_authored",
-      "templates[].components[].buttons[].type": "owner_authored",
+      "templates[].components[].buttons[].type": "postora_generated",
       "templates[].components[].buttons[].text": "owner_authored",
       "templates[].components[].buttons[].url": "owner_authored",
       "templates[].components[].buttons[].phone_number": "owner_authored",
+      next_cursor: "postora_generated",
     },
   }),
 
@@ -2181,7 +2189,9 @@ export const TOOL_REGISTRY = {
       social_account_id: z.string().uuid().optional().describe(
         "Optional WhatsApp social account UUID. Required when multiple WhatsApp accounts are connected.",
       ),
-      days: z.number().int().min(1).max(90).optional().describe("Number of daily records to return (1-90, default 30)"),
+      days: z.number().int().min(1).max(90).optional().describe(
+        "UTC lookback window in days including today (1-90, default 30)",
+      ),
     }),
     kind: "read",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
@@ -2195,7 +2205,6 @@ export const TOOL_REGISTRY = {
       "INVALID_ACCOUNT_ID",
       "ACCOUNT_NOT_FOUND",
       "AMBIGUOUS_ACCOUNT",
-      "ACCOUNT_REAUTH_REQUIRED",
       "INTERNAL_ERROR",
     ],
     platforms: ["whatsapp"],
@@ -2260,11 +2269,9 @@ export const TOOL_REGISTRY = {
       "catalogs[].name": "owner_authored",
       "products[].id": "owner_authored",
       "products[].retailer_id": "owner_authored",
-      "products[].name": "owner_authored",
-      "products[].description": "owner_authored",
       "products[].price": "owner_authored",
-      "products[].currency": "owner_authored",
-      "products[].availability": "owner_authored",
+      "products[].currency": "postora_generated",
+      "products[].availability": "postora_generated",
       next_cursor: "postora_generated",
     },
   }),

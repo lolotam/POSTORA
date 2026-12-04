@@ -1383,8 +1383,7 @@
       "bookmark": {
         "description": "Optional Pinterest pagination bookmark cursor (next_bookmark) from a previous call.",
         "type": "string",
-        "minLength": 1,
-        "maxLength": 512
+        "pattern": "^\\S{1,2048}$"
       }
     },
     "additionalProperties": false
@@ -1615,7 +1614,7 @@
         ]
       },
       "account_id": {
-        "description": "Optional owned social account UUID (required for away/keyword rules when multiple accounts exist on the platform).",
+        "description": "Optional owned social account UUID filter. When omitted on multi-account platforms, away/keyword rules use the owner's deterministic anchor account while comment_workflow rules cover all owned accounts on the platform.",
         "type": "string",
         "format": "uuid",
         "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
@@ -1630,7 +1629,7 @@
         ]
       },
       "limit": {
-        "description": "Page size (1-100, default 20)",
+        "description": "Page size per rule family (1-100, default 20). When rule_kind is 'all', up to limit auto_reply_rules and up to limit comment_workflow_rules (up to 2 * limit total) may be returned.",
         "type": "integer",
         "minimum": 1,
         "maximum": 100
@@ -1718,6 +1717,17 @@
         "type": "string",
         "format": "uuid",
         "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      },
+      "limit": {
+        "description": "Maximum templates to return per page (1-100, default 100).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      },
+      "after": {
+        "description": "Optional templates pagination cursor (next_cursor) from a previous call.",
+        "type": "string",
+        "pattern": "^\\S{1,512}$"
       }
     },
     "additionalProperties": false
@@ -1733,7 +1743,7 @@
         "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
       },
       "days": {
-        "description": "Number of daily records to return (1-90, default 30)",
+        "description": "UTC lookback window in days including today (1-90, default 30)",
         "type": "integer",
         "minimum": 1,
         "maximum": 90

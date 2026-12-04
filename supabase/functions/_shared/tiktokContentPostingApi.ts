@@ -167,6 +167,7 @@ export async function queryCreatorInfo(
     return status === 401 ? { kind: "token_invalid" } : { kind: "unavailable" };
   }
 
+  const is2xx = status >= 200 && status < 300;
   const errorCode = parsed.data.error?.code;
   const capabilities = creatorCapabilitiesFromTikTok(parsed.data.data ?? null);
   const rawRow = isRecord(parsed.data.data) ? parsed.data.data : null;
@@ -175,13 +176,14 @@ export async function queryCreatorInfo(
     if (TOKEN_INVALID_CODES.has(errorCode)) return { kind: "token_invalid" };
     const reason = POSTING_BLOCKED_REASONS[errorCode];
     if (reason) {
+      const exposedCapabilities = is2xx ? capabilities : null;
       return {
         kind: "blocked",
-        capabilities,
-        interactionFlagsKnown,
+        capabilities: exposedCapabilities,
+        interactionFlagsKnown: is2xx ? interactionFlagsKnown : undefined,
         creator: creatorFromData(
-          parsed.data.data,
-          capabilities,
+          is2xx ? parsed.data.data : null,
+          exposedCapabilities,
           true,
           reason,
           fallbackUsername,
@@ -191,7 +193,8 @@ export async function queryCreatorInfo(
     }
     return status === 401 ? { kind: "token_invalid" } : { kind: "unavailable" };
   }
-  if (!capabilities) return status === 401 ? { kind: "token_invalid" } : { kind: "unavailable" };
+  if (status === 401) return { kind: "token_invalid" };
+  if (!is2xx || !capabilities) return { kind: "unavailable" };
   return {
     kind: "ok",
     capabilities,
@@ -232,6 +235,12 @@ export async function fetchPublishStatus(
       kind: "unavailable",
       code: TOKEN_INVALID_CODES.has(errorCode) ? "TOKEN_INVALID" : "PROVIDER_UNAVAILABLE",
     };
+  }
+  if (status === 401) {
+    return { kind: "unavailable", code: "TOKEN_INVALID" };
+  }
+  if (status < 200 || status >= 300) {
+    return { kind: "unavailable", code: "PROVIDER_UNAVAILABLE" };
   }
   const data = parsed.data.data;
   if (!data) return { kind: "unavailable", code: "PROVIDER_UNAVAILABLE" };

@@ -72,6 +72,7 @@ export interface ListConversationModesOptions {
   activeOnly?: boolean;
   workspaceIds?: readonly string[];
   ownerUserId?: string;
+  allowNullWorkspace?: boolean;
 }
 
 /** Keyset on the cache, not on mode.updated_at: removing orphaned mode rows
@@ -86,14 +87,43 @@ export async function listConversationModes(
   const data: ReturnType<typeof presentMode>[] = [];
   if (!accountIds.length) return { data, next_cursor: null };
   const workspaceIds = options?.workspaceIds ?? (ctx.workspaceId ? [ctx.workspaceId] : []);
-  if (!workspaceIds.length) return { data, next_cursor: null };
+  // Only enable NULL-workspace scanning alongside explicit owner scope so
+  // partner-api callers without ownerUserId are never widened.
+  const allowNullWorkspace = Boolean(
+    options?.allowNullWorkspace &&
+    options?.ownerUserId &&
+    ctx.platform &&
+    accountIds.length > 0,
+  );
+  if (!workspaceIds.length && !allowNullWorkspace) return { data, next_cursor: null };
   let cursor = page.cursor;
   let lastIncluded = cursor;
   for (let scanned = 0; scanned < SCAN_BUDGET; scanned += SCAN_BATCH) {
     let query = ctx.admin.from("messaging_cache").select(CACHE_COLUMNS);
-    query = workspaceIds.length === 1
-      ? query.eq("workspace_id", workspaceIds[0])
-      : query.in("workspace_id", workspaceIds);
+    if (allowNullWorkspace && workspaceIds.length === 0) {
+      query = query.is("workspace_id", null);
+    } else if (allowNullWorkspace) {
+      const wsClause = workspaceIds.length === 1
+        ? `workspace_id.eq.${workspaceIds[0]}`
+        : `workspace_id.in.(${workspaceIds.join(",")})`;
+      if (cursor) {
+        // PostgREST `.or()` replaces any earlier `.or()` on the same builder, so
+        // mixed-workspace filtering and keyset continuation must live in one `.or()`.
+        const combinedOr = [
+          `and(${wsClause},last_message_at.lt.${cursor.timestamp})`,
+          `and(${wsClause},last_message_at.eq.${cursor.timestamp},id.lt.${cursor.id})`,
+          `and(workspace_id.is.null,last_message_at.lt.${cursor.timestamp})`,
+          `and(workspace_id.is.null,last_message_at.eq.${cursor.timestamp},id.lt.${cursor.id})`,
+        ].join(",");
+        query = query.or(combinedOr);
+      } else {
+        query = query.or(`${wsClause},workspace_id.is.null`);
+      }
+    } else {
+      query = workspaceIds.length === 1
+        ? query.eq("workspace_id", workspaceIds[0])
+        : query.in("workspace_id", workspaceIds);
+    }
     if (options?.ownerUserId) {
       query = query.eq("user_id", options.ownerUserId);
     }
@@ -104,7 +134,9 @@ export async function listConversationModes(
       .order("last_message_at", { ascending: false })
       .order("id", { ascending: false })
       .limit(SCAN_BATCH);
-    if (cursor) query = query.or(keysetFilter("last_message_at", cursor));
+    if (cursor && !(allowNullWorkspace && workspaceIds.length > 0)) {
+      query = query.or(keysetFilter("last_message_at", cursor));
+    }
     const { data: rows, error } = await query;
     if (error) throw new AgentConfigOpError("internal_error", "Unable to read conversations");
     const conversations = (rows ?? []) as ModeConversation[];

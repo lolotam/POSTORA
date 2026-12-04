@@ -15,7 +15,13 @@ import { restrictedCorsHeaders } from "../_shared/cors.ts";
 import { fetchWithTimeout } from "../_shared/request-timeout.ts";
 import { isValidUuid } from "./requestGuards.ts";
 import { recordApiRefusal } from "./refusalLog.ts";
-import { fetchAllPaged, type ReadSupabaseClient } from "./readRouteHelpers.ts";
+import {
+  applyOwnedWorkspaceFilter,
+  asReadSupabase,
+  fetchAllPaged,
+  loadOwnedWorkspaceIdsForOwner,
+  type ReadSupabaseClient,
+} from "./readRouteHelpers.ts";
 import {
   deletePublishedPost,
   readJsonWithin,
@@ -1155,11 +1161,20 @@ export async function checkAllAccountsHealth(
     );
   }
 
+  const readSupabase = asReadSupabase(deps.supabase);
+  const wsRes = await loadOwnedWorkspaceIdsForOwner(readSupabase, userId);
+  if (!wsRes.ok) {
+    console.error(`[n8n-api] ${route}: reading owned workspaces failed: ${wsRes.error.message}`);
+    return error(500, "INTERNAL_ERROR", "Reading social accounts failed. Please try again.");
+  }
+
   const { rows, error: readError } = await fetchAllPaged(() => {
-    let query = (deps.supabase as ReadSupabaseClient)
+    let query = readSupabase
       .from("social_accounts")
       .select("id, platform, is_active, needs_reauth, failure_count, last_refresh_error, token_expires_at")
       .eq("user_id", userId);
+
+    query = applyOwnedWorkspaceFilter(query, wsRes.ids);
 
     if (platform) {
       query = query.eq("platform", platform);

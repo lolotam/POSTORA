@@ -1,4 +1,8 @@
-import { fetchPinterestBoards } from "../_shared/pinterestBoards.ts";
+import {
+  fetchPinterestBoards,
+  PINTEREST_BOOKMARK_MAX_LENGTH,
+  PINTEREST_BOOKMARK_RE,
+} from "../_shared/pinterestBoards.ts";
 import { fetchTextWithDeadline } from "../_shared/request-timeout.ts";
 import { fetchNormalizedTikTokCreatorInfo } from "../_shared/tiktokCreatorInfo.ts";
 import { TIKTOK_PRIVACY_VALUES } from "../_shared/tiktokPublishOptions.ts";
@@ -24,13 +28,7 @@ export interface PlatformLookupDeps {
 async function resolveVerifiedPinterestUsername(
   fetcher: typeof fetch,
   accessToken: string,
-  storedUsername: string | null,
 ): Promise<{ ok: true; username: string } | { ok: false; status: number }> {
-  const trimmed = typeof storedUsername === "string" ? storedUsername.trim() : "";
-  if (trimmed.length > 0 && !/^\d+$/.test(trimmed)) {
-    return { ok: true, username: trimmed.toLowerCase() };
-  }
-
   let response: Response;
   let text: string;
   try {
@@ -77,16 +75,19 @@ export async function listPinterestBoardsForOwner(
   const rawBookmark = url.searchParams.get("bookmark");
   let requestedBookmark: string | null = null;
   if (rawBookmark !== null) {
-    const trimmed = rawBookmark.trim();
-    if (!trimmed || trimmed.length > 512) {
+    if (!PINTEREST_BOOKMARK_RE.test(rawBookmark)) {
       return await refuseRead(
         deps.supabase,
         route,
         { userId },
-        errorRead(400, "INVALID_REQUEST", "bookmark must be a non-empty string up to 512 characters."),
+        errorRead(
+          400,
+          "INVALID_REQUEST",
+          `bookmark must be 1-${PINTEREST_BOOKMARK_MAX_LENGTH} non-whitespace characters.`,
+        ),
       );
     }
-    requestedBookmark = trimmed;
+    requestedBookmark = rawBookmark;
   }
 
   const resolved = await resolveOwnedSingleAccount(
@@ -104,7 +105,6 @@ export async function listPinterestBoardsForOwner(
   const ownerIdentity = await resolveVerifiedPinterestUsername(
     fetcher,
     account.access_token!,
-    account.platform_username,
   );
   if (!ownerIdentity.ok) {
     return await refuseRead(
@@ -231,8 +231,6 @@ export async function getTikTokCreatorInfoForOwner(
 
   return okRead({
     social_account_id: account.id,
-    creator_username: creator.username,
-    creator_nickname: creator.nickname,
     privacy_level_options: filteredPrivacy,
     comment_disabled: known?.comment === true ? creator.commentDisabled : null,
     duet_disabled: known?.duet === true ? creator.duetDisabled : null,

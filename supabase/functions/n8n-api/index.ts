@@ -58,6 +58,7 @@ import {
   handleGetWhatsAppCatalog,
   handleListWhatsAppTemplates,
 } from "./whatsappReadRoutes.ts";
+import { asReadSupabase } from "./readRouteHelpers.ts";
 import { MEDIA_QUOTA_CODE, invokeErrorPayload, isMediaQuotaMessage, mediaQuotaHumanMessage, mediaQuotaPreflight, type QuotaRpc } from "../_shared/mediaQuotaError.ts";
 import {
   fetchGlobalSetting,
@@ -3467,36 +3468,36 @@ export async function handleRequest(req: Request): Promise<Response> {
       const webhookId = path.replace('/api/v1/webhooks/', '');
       response = await handleDeleteWebhook(req, supabaseAdmin, userId, webhookId);
     } else if (path === '/api/v1/media' && req.method === 'GET') {
-      response = await handleListMedia(req, supabaseAdmin, userId, url);
+      response = await handleListMedia(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path.match(/^\/api\/v1\/media\/[^/]+$/) && req.method === 'GET') {
       const mediaId = path.replace('/api/v1/media/', '');
       response = await handleGetMediaById(req, supabaseAdmin, userId, mediaId);
     } else if (path === '/api/v1/pinterest/boards' && req.method === 'GET') {
-      response = await handleListPinterestBoards(req, supabaseAdmin, userId, url);
+      response = await handleListPinterestBoards(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/tiktok/creator-info' && req.method === 'GET') {
-      response = await handleGetTikTokCreatorInfo(req, supabaseAdmin, userId, url);
+      response = await handleGetTikTokCreatorInfo(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/profiles' && req.method === 'GET') {
-      response = await handleListBrandProfiles(req, supabaseAdmin, userId, url);
+      response = await handleListBrandProfiles(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/templates' && req.method === 'GET') {
-      response = await handleListPostTemplates(req, supabaseAdmin, userId, url);
+      response = await handleListPostTemplates(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/automation/agent' && req.method === 'GET') {
-      response = await handleGetAgentConfig(req, supabaseAdmin, userId, url);
+      response = await handleGetAgentConfig(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/automation/tools' && req.method === 'GET') {
-      response = await handleListAgentTools(req, supabaseAdmin, userId, url);
+      response = await handleListAgentTools(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/automation/conversation-modes' && req.method === 'GET') {
-      response = await handleListConversationModes(req, supabaseAdmin, userId, url);
+      response = await handleListConversationModes(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/automation/auto-replies' && req.method === 'GET') {
-      response = await handleListAutoReplyRules(req, supabaseAdmin, userId, url);
+      response = await handleListAutoReplyRules(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/automation/handlers' && req.method === 'GET') {
-      response = await handleGetAutomationHandlers(req, supabaseAdmin, userId, url);
+      response = await handleGetAutomationHandlers(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/automation/knowledge-sources' && req.method === 'GET') {
-      response = await handleListKnowledgeSources(req, supabaseAdmin, userId, url);
+      response = await handleListKnowledgeSources(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/whatsapp/templates' && req.method === 'GET') {
-      response = await handleListWhatsAppTemplates(req, supabaseAdmin, userId, url);
+      response = await handleListWhatsAppTemplates(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/whatsapp/analytics' && req.method === 'GET') {
-      response = await handleGetWhatsAppAnalytics(req, supabaseAdmin, userId, url);
+      response = await handleGetWhatsAppAnalytics(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/whatsapp/catalog' && req.method === 'GET') {
-      response = await handleGetWhatsAppCatalog(req, supabaseAdmin, userId, url);
+      response = await handleGetWhatsAppCatalog(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/messages/reply' && req.method === 'POST') {
       const body = await parseRequestBody(req);
       response = await handleMessageReply(req, supabaseAdmin, userId, body);
@@ -3515,7 +3516,7 @@ export async function handleRequest(req: Request): Promise<Response> {
     } else if (path === '/api/v1/posts/delete' && req.method === 'POST') {
       response = await handleDeletePost(req, supabaseAdmin, userId, () => parseRequestBody(req));
     } else if (path === '/api/v1/accounts/health/all' && req.method === 'GET') {
-      response = await handleCheckAllAccountsHealth(req, supabaseAdmin, userId, url);
+      response = await handleCheckAllAccountsHealth(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/accounts/health' && req.method === 'GET') {
       response = await handleCheckAccountHealth(req, supabaseAdmin, userId, url);
     } else if (path === '/api/v1/best-times' && req.method === 'POST') {

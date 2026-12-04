@@ -537,6 +537,7 @@ export async function listConversationModesForOwner(
         activeOnly: true,
         ownerUserId: userId,
         workspaceIds: authority.accountWorkspaceIds,
+        allowNullWorkspace: authority.hasNullWorkspace,
       },
     );
     return okRead({
@@ -624,7 +625,7 @@ export async function listAutoReplyRulesForOwner(
   );
   if (!authority.ok) return authority.result;
 
-  if (authority.ctx.accountIds.length === 0) {
+  if (authority.ctx.accountIds.length === 0 || !authority.anchorAccount) {
     return okRead({
       auto_reply_rules: [],
       comment_workflow_rules: [],
@@ -637,8 +638,8 @@ export async function listAutoReplyRulesForOwner(
   if (cursorState.runAr) {
     try {
       const autoReplyRes = await listAutoReplies(
-        authority.ctx,
-        authority.requestedAccountId,
+        authority.anchorAccount.ctx,
+        authority.anchorAccount.id,
         { limit: pageLimit, cursor: cursorState.arCursor },
       );
       autoReplyRules = autoReplyRes.data;
@@ -853,6 +854,7 @@ export async function listKnowledgeSourcesForOwner(
     const batchSize = 500;
     const maxPages = 250;
     let from = 0;
+    let reachedEnd = false;
 
     for (let page = 0; page < maxPages && matched.length < targetCount; page++) {
       const { data, error } = await buildBaseQuery()
@@ -866,7 +868,10 @@ export async function listKnowledgeSourcesForOwner(
       }
 
       const batch = Array.isArray(data) ? data : [];
-      if (batch.length === 0) break;
+      if (batch.length === 0) {
+        reachedEnd = true;
+        break;
+      }
       from += batch.length;
 
       for (const row of batch) {
@@ -874,6 +879,22 @@ export async function listKnowledgeSourcesForOwner(
           matched.push(row);
           if (matched.length >= targetCount) break;
         }
+      }
+    }
+
+    if (matched.length < targetCount && !reachedEnd) {
+      const { data: probeData, error: probeError } = await buildBaseQuery()
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
+        .range(from, from);
+
+      if (probeError) {
+        console.error("[n8n-api] list knowledge sources probe failed:", probeError.message);
+        return errorRead(500, "INTERNAL_ERROR", "Failed to list knowledge sources.");
+      }
+      if (Array.isArray(probeData) && probeData.length > 0) {
+        console.error("[n8n-api] list knowledge sources exceeded scan budget");
+        return errorRead(500, "INTERNAL_ERROR", "Failed to list knowledge sources.");
       }
     }
 

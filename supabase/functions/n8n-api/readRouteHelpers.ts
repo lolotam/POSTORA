@@ -50,6 +50,13 @@ export interface ReadSupabaseClient {
   from(table: string): ReadTableClient;
 }
 
+/** Adapts the generated Supabase admin client to the structural read seam once at the boundary. */
+export function asReadSupabase(
+  client: { from: (...args: never[]) => unknown },
+): ReadSupabaseClient {
+  return client as unknown as ReadSupabaseClient;
+}
+
 export interface ReadResult {
   status: number;
   body: Record<string, unknown>;
@@ -152,6 +159,7 @@ export async function fetchAllPaged(
 ): Promise<{ rows: Array<Record<string, unknown>>; error: ReadQueryError | null }> {
   const rows: Array<Record<string, unknown>> = [];
   let offset = 0;
+  let reachedEnd = false;
 
   for (let page = 0; page < maxPages; page++) {
     const { data, error } = await buildQuery().range(offset, offset + pageSize - 1);
@@ -160,13 +168,66 @@ export async function fetchAllPaged(
     }
     const batch = Array.isArray(data) ? data : [];
     if (batch.length === 0) {
+      reachedEnd = true;
       break;
     }
     rows.push(...batch);
     offset += batch.length;
   }
 
+  if (!reachedEnd) {
+    const { data: probeData, error: probeError } = await buildQuery().range(offset, offset);
+    if (probeError) {
+      return { rows: [], error: probeError };
+    }
+    if (Array.isArray(probeData) && probeData.length > 0) {
+      return {
+        rows: [],
+        error: {
+          message: "Query exceeded maximum scan budget.",
+          code: "SCAN_BUDGET_EXCEEDED",
+        },
+      };
+    }
+  }
+
   return { rows, error: null };
+}
+
+export async function loadOwnedWorkspaceIdsForOwner(
+  supabase: ReadSupabaseClient,
+  userId: string,
+): Promise<{ ok: true; ids: string[] } | { ok: false; error: ReadQueryError }> {
+  const { rows, error } = await fetchAllPaged(() =>
+    supabase
+      .from("workspaces")
+      .select("id")
+      .eq("owner_id", userId)
+      .order("is_personal", { ascending: false })
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+  );
+  if (error) {
+    return { ok: false, error };
+  }
+  const ids = [
+    ...new Set(
+      rows
+        .map((row) => row.id)
+        .filter((id): id is string => typeof id === "string" && /^[A-Za-z0-9-]+$/.test(id)),
+    ),
+  ];
+  return { ok: true, ids };
+}
+
+export function applyOwnedWorkspaceFilter(
+  query: ReadQueryBuilder,
+  ownedWorkspaceIds: readonly string[],
+): ReadQueryBuilder {
+  if (ownedWorkspaceIds.length === 0) {
+    return query.is("workspace_id", null);
+  }
+  return query.or(`workspace_id.in.(${ownedWorkspaceIds.join(",")}),workspace_id.is.null`);
 }
 
 export interface OwnedPlatformAccount {
@@ -184,6 +245,23 @@ export interface OwnedPlatformAccount {
   account_metadata?: Record<string, unknown> | null;
 }
 
+export function accountNeedsReauth(
+  account: OwnedPlatformAccount,
+  options: { requireToken?: boolean; checkExpiry?: boolean; checkNeedsReauth?: boolean } = {},
+): boolean {
+  const requireToken = options.requireToken ?? true;
+  const checkExpiry = options.checkExpiry ?? false;
+  const checkNeedsReauth = options.checkNeedsReauth ?? requireToken;
+  const tokenExpired = checkExpiry &&
+    typeof account.token_expires_at === "string" &&
+    Number.isFinite(Date.parse(account.token_expires_at)) &&
+    Date.parse(account.token_expires_at) <= Date.now();
+
+  return (checkNeedsReauth && account.needs_reauth === true) ||
+    tokenExpired ||
+    (requireToken && !account.access_token);
+}
+
 /**
  * Resolves a single active social account owned directly by `userId` on
  * `platform`. Foreign owners, foreign workspaces, inactive accounts,
@@ -196,11 +274,9 @@ export async function resolveOwnedSingleAccount(
   route: string,
   platform: string,
   rawAccountId: string | null,
-  options: { requireToken?: boolean; checkExpiry?: boolean } = {},
+  options: { requireToken?: boolean; checkExpiry?: boolean; checkNeedsReauth?: boolean } = {},
 ): Promise<{ ok: true; account: OwnedPlatformAccount } | { ok: false; result: ReadResult }> {
-  const requireToken = options.requireToken ?? true;
-  const checkExpiry = options.checkExpiry ?? false;
-  const trimmed = typeof rawAccountId === "string" ? rawAccountId.trim() : "";
+  const trimmed = typeof rawAccountId === "string" ? rawAccountId.trim().toLowerCase() : "";
 
   if (rawAccountId !== null) {
     if (!trimmed || !isValidUuid(trimmed)) {
@@ -264,25 +340,15 @@ export async function resolveOwnedSingleAccount(
   );
   let ownedWorkspaceIds = new Set<string>();
   if (needsWorkspaceCheck) {
-    const wsRes = await fetchAllPaged(() =>
-      supabase
-        .from("workspaces")
-        .select("id")
-        .eq("owner_id", userId)
-        .order("id", { ascending: true })
-    );
-    if (wsRes.error) {
+    const wsRes = await loadOwnedWorkspaceIdsForOwner(supabase, userId);
+    if (!wsRes.ok) {
       console.error(`[n8n-api] ${route}: workspace ownership lookup failed:`, wsRes.error.message);
       return {
         ok: false,
         result: errorRead(500, "INTERNAL_ERROR", "Failed to verify account workspace ownership."),
       };
     }
-    ownedWorkspaceIds = new Set(
-      wsRes.rows
-        .map((row) => row.id)
-        .filter((id): id is string => typeof id === "string" && id.length > 0),
-    );
+    ownedWorkspaceIds = new Set(wsRes.ids);
   }
 
   const ownedRows = rows.filter((row) => {
@@ -324,12 +390,7 @@ export async function resolveOwnedSingleAccount(
   }
 
   const account = ownedRows[0];
-  const tokenExpired = checkExpiry &&
-    typeof account.token_expires_at === "string" &&
-    Number.isFinite(Date.parse(account.token_expires_at)) &&
-    Date.parse(account.token_expires_at) <= Date.now();
-
-  if (account.needs_reauth === true || tokenExpired || (requireToken && !account.access_token)) {
+  if (accountNeedsReauth(account, options)) {
     return {
       ok: false,
       result: await refuseRead(

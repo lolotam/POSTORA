@@ -656,19 +656,105 @@ export async function upsertOutboundConversation(
   return true;
 }
 
-export async function listTemplates(
+export const GRAPH_OBJECT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+export const GRAPH_CURSOR_MAX_LENGTH = 512;
+export const GRAPH_CURSOR_RE = /^\S{1,512}$/;
+
+export interface ListTemplatesPageOptions {
+  limit?: number;
+  after?: string | null;
+}
+
+export interface ListTemplatesPageResult {
+  templates: TemplateSummary[];
+  nextCursor: string | null;
+}
+
+export function extractGraphNextCursor(
+  paging: unknown,
+  currentCursor?: string | null,
+  seenCursors?: Set<string>,
+): { ok: true; nextCursor: string | null } | { ok: false; reason: "paging_type" | "paging_next" | "cursor" } {
+  if (paging === undefined || paging === null) {
+    return { ok: true, nextCursor: null };
+  }
+  if (typeof paging !== "object" || Array.isArray(paging)) {
+    return { ok: false, reason: "paging_type" };
+  }
+  const pagingObj = paging as Record<string, unknown>;
+  if (pagingObj.next === undefined || pagingObj.next === null) {
+    return { ok: true, nextCursor: null };
+  }
+  if (typeof pagingObj.next !== "string" || pagingObj.next.trim().length === 0) {
+    return { ok: false, reason: "paging_next" };
+  }
+  const cursors = pagingObj.cursors && typeof pagingObj.cursors === "object" && !Array.isArray(pagingObj.cursors)
+    ? (pagingObj.cursors as Record<string, unknown>)
+    : null;
+  const afterRaw = cursors?.after;
+  if (
+    typeof afterRaw !== "string" ||
+    !GRAPH_CURSOR_RE.test(afterRaw) ||
+    seenCursors?.has(afterRaw) ||
+    (currentCursor && afterRaw === currentCursor)
+  ) {
+    return { ok: false, reason: "cursor" };
+  }
+  seenCursors?.add(afterRaw);
+  return { ok: true, nextCursor: afterRaw };
+}
+
+function extractTemplatesNextCursor(
+  paging: unknown,
+  requestedAfter: string | null,
+): string | null {
+  const res = extractGraphNextCursor(paging, requestedAfter);
+  if (!res.ok) {
+    const message = res.reason === "paging_type"
+      ? "Invalid Meta templates paging"
+      : res.reason === "paging_next"
+      ? "Invalid Meta templates paging.next"
+      : "Invalid Meta templates continuation cursor";
+    throw new WhatsAppOpError(message, "meta_error", 502);
+  }
+  return res.nextCursor;
+}
+
+export async function listTemplatesPage(
   ctx: WhatsAppOpsContext,
   wabaId: string,
+  options: ListTemplatesPageOptions = {},
   fetcher: Fetcher = fetch,
-): Promise<TemplateSummary[]> {
+): Promise<ListTemplatesPageResult> {
+  if (!GRAPH_OBJECT_ID_RE.test(wabaId)) {
+    throw new WhatsAppOpError("Invalid WhatsApp Business Account ID", "invalid_request", 400);
+  }
+  const limit = options.limit ?? 100;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new WhatsAppOpError("limit must be an integer between 1 and 100", "invalid_request", 400);
+  }
+  let after: string | null = null;
+  if (options.after !== undefined && options.after !== null) {
+    if (!GRAPH_CURSOR_RE.test(options.after)) {
+      throw new WhatsAppOpError("after must be 1-512 non-whitespace characters", "invalid_request", 400);
+    }
+    after = options.after;
+  }
+
+  const endpoint = new URL(`${GRAPH_API}/${encodeURIComponent(wabaId)}/message_templates`);
+  endpoint.searchParams.set("fields", "name,status,category,language,components");
+  endpoint.searchParams.set("limit", String(limit));
+  if (after) {
+    endpoint.searchParams.set("after", after);
+  }
+
   // Keep the explicit field selection the current handler uses
   // (messaging-api/index.ts:1025); without `fields=` Meta omits `components`,
   // which the template UI renders.
   // Single deadline spanning headers and body streaming, rejecting malformed or
   // non-object responses instead of coercing them to an empty list.
   const { response, text } = await fetchTextWithDeadline(
-    `${GRAPH_API}/${wabaId}/message_templates` +
-      `?fields=name,status,category,language,components&limit=100`,
+    endpoint.toString(),
     {
       headers: { Authorization: `Bearer ${ctx.accessToken}` },
     },
@@ -723,7 +809,8 @@ export async function listTemplates(
     throw new WhatsAppOpError("Invalid Meta templates response", "meta_error", 502);
   }
 
-  return body.data
+  const nextCursor = extractTemplatesNextCursor(body.paging, after);
+  const templates = body.data
     .filter((entry): entry is Record<string, unknown> =>
       Boolean(entry && typeof entry === "object" && !Array.isArray(entry))
     )
@@ -734,4 +821,15 @@ export async function listTemplates(
       category: typeof t.category === "string" ? t.category : String(t.category ?? ""),
       components: Array.isArray(t.components) ? t.components : [],
     }));
+
+  return { templates, nextCursor };
+}
+
+export async function listTemplates(
+  ctx: WhatsAppOpsContext,
+  wabaId: string,
+  fetcher: Fetcher = fetch,
+): Promise<TemplateSummary[]> {
+  const page = await listTemplatesPage(ctx, wabaId, { limit: 100 }, fetcher);
+  return page.templates;
 }

@@ -1,6 +1,7 @@
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { fetchPinterestBoards } from "../_shared/pinterestBoards.ts";
 import { fetchTextWithDeadline } from "../_shared/request-timeout.ts";
+import { fetchPublishStatus, queryCreatorInfo } from "../_shared/tiktokContentPostingApi.ts";
 import { fetchTikTokOAuthCreatorInfo } from "../_shared/tiktokCreatorInfo.ts";
 import { listConversationModes } from "../partner-api/v1/conversationModes.ts";
 import { encodeCursor } from "../partner-api/v1/pagination.ts";
@@ -12,15 +13,25 @@ import {
   listConversationModesForOwner,
   listKnowledgeSourcesForOwner,
 } from "./automationReadRoutes.ts";
+import { verifyOwnedActiveAccountId } from "./automationAuthority.ts";
 import { listMediaForOwner } from "./mediaRoutes.ts";
 import { getTikTokCreatorInfoForOwner, listPinterestBoardsForOwner } from "./platformLookups.ts";
 import { checkAllAccountsHealth, handleCheckAllAccountsHealth, type PostActionDeps } from "./postActions.ts";
 import { listBrandProfilesForOwner, listPostTemplatesForOwner } from "./profileRoutes.ts";
 import {
+  fetchAllPaged,
+  type ReadQueryBuilder,
+  type ReadQueryResult,
+  type ReadSupabaseClient,
+  type ReadTableClient,
+} from "./readRouteHelpers.ts";
+import {
   getWhatsAppAnalyticsForOwner,
   getWhatsAppCatalogForOwner,
   listWhatsAppTemplatesForOwner,
 } from "./whatsappReadRoutes.ts";
+
+const fakeTok = (s: string) => ["tok", s].join("-");
 
 const OWNER = "11111111-1111-4111-8111-111111111111";
 const OTHER_USER = "22222222-2222-4222-8222-222222222222";
@@ -107,20 +118,22 @@ function matchesOrClause(row: Record<string, unknown>, clause: string): boolean 
   return false;
 }
 
-class MemorySupabase {
+class MemorySupabase implements ReadSupabaseClient {
   tables: Record<string, Array<Record<string, unknown>>>;
   reads: Array<{ table: string; filters: Filter[] }> = [];
   rowCap: number | null;
+  failOnRead?: (table: string, readIndexForTable: number) => boolean;
 
   constructor(
     tables: Record<string, Array<Record<string, unknown>>>,
-    options: { rowCap?: number } = {},
+    options: { rowCap?: number; failOnRead?: (table: string, readIndexForTable: number) => boolean } = {},
   ) {
     this.tables = tables;
     this.rowCap = options.rowCap ?? null;
+    this.failOnRead = options.failOnRead;
   }
 
-  from(table: string) {
+  from(table: string): ReadTableClient {
     const filters: Filter[] = [];
     const orderBys: Array<{ col: string; ascending: boolean }> = [];
     let rangeBounds: [number, number] | null = null;
@@ -128,8 +141,12 @@ class MemorySupabase {
     let selectedCols = "*";
     let selectOpts: { count?: "exact" | "planned" | "estimated"; head?: boolean } | undefined;
 
-    const runQuery = (): { data: Array<Record<string, unknown>>; error: null; count?: number | null } => {
+    const runQuery = (): ReadQueryResult => {
+      const readIdxForTable = this.reads.filter((r) => r.table === table).length;
       this.reads.push({ table, filters: [...filters] });
+      if (this.failOnRead?.(table, readIdxForTable)) {
+        return { data: null, error: { message: `Simulated ${table} read failure` } };
+      }
       let rows = (this.tables[table] ?? []).map((r) => ({ ...r }));
 
       for (const f of filters) {
@@ -222,7 +239,7 @@ class MemorySupabase {
         : { data: rows, error: null };
     };
 
-    const builder = {
+    const builder: ReadQueryBuilder & ReadTableClient = {
       select: (
         cols = "*",
         opts?: { count?: "exact" | "planned" | "estimated"; head?: boolean },
@@ -260,7 +277,12 @@ class MemorySupabase {
         return builder;
       },
       or: (expr: string) => {
-        filters.push({ op: "or", val: expr });
+        const idx = filters.findIndex((f) => f.op === "or");
+        if (idx >= 0) {
+          filters[idx] = { op: "or", val: expr };
+        } else {
+          filters.push({ op: "or", val: expr });
+        }
         return builder;
       },
       contains: (col: string, val: readonly unknown[]) => {
@@ -287,11 +309,15 @@ class MemorySupabase {
       },
       maybeSingle: () => {
         const res = runQuery();
-        return Promise.resolve({ data: res.data[0] ?? null, error: null });
+        if (res.error) {
+          return Promise.resolve({ data: null, error: res.error });
+        }
+        return Promise.resolve({ data: res.data?.[0] ?? null, error: null });
       },
-      then: (
-        onfulfilled?: (v: { data: Array<Record<string, unknown>>; error: null; count?: number | null }) => unknown,
-      ) => Promise.resolve(runQuery()).then(onfulfilled),
+      then: <TResult1 = ReadQueryResult, TResult2 = never>(
+        onfulfilled?: ((value: ReadQueryResult) => TResult1 | PromiseLike<TResult1>) | null,
+        onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+      ): Promise<TResult1 | TResult2> => Promise.resolve(runQuery()).then(onfulfilled, onrejected),
     };
 
     return builder;
@@ -721,10 +747,14 @@ Deno.test("Pinterest boards: shared helper + route pagination, owner isolation, 
   const okRes = await listPinterestBoardsForOwner(
     {
       supabase: db,
-      fetcher: (() =>
-        Promise.resolve(Response.json({
+      fetcher: ((input: RequestInfo | URL) => {
+        if (String(input).includes("/v5/user_account")) {
+          return Promise.resolve(Response.json({ username: "pin_owner" }));
+        }
+        return Promise.resolve(Response.json({
           items: [{ id: "b1", name: "My Board", privacy: "PUBLIC", pin_count: 7, owner: { username: "pin_owner" } }],
-        }))) as typeof fetch,
+        }));
+      }) as typeof fetch,
     },
     OWNER,
     new URL(`https://api.example/api/v1/pinterest/boards?social_account_id=${ACC_PIN}`),
@@ -755,7 +785,12 @@ Deno.test("Pinterest boards: shared helper + route pagination, owner isolation, 
   const downRes = await listPinterestBoardsForOwner(
     {
       supabase: db,
-      fetcher: (() => Promise.resolve(new Response("RAW_PROVIDER_ERR", { status: 500 }))) as typeof fetch,
+      fetcher: ((input: RequestInfo | URL) => {
+        if (String(input).includes("/v5/user_account")) {
+          return Promise.resolve(Response.json({ username: "pin_owner" }));
+        }
+        return Promise.resolve(new Response("RAW_PROVIDER_ERR", { status: 500 }));
+      }) as typeof fetch,
     },
     OWNER,
     new URL(`https://api.example/api/v1/pinterest/boards?social_account_id=${ACC_PIN}`),
@@ -803,11 +838,13 @@ Deno.test("TikTok creator info: shared helper preserves tiktok-oauth UI shape wh
   );
   assertEquals(routeRes.status, 200);
   assertEquals("creator_avatar_url" in routeRes.body, false);
+  assertEquals("creator_username" in routeRes.body, false);
+  assertEquals("creator_nickname" in routeRes.body, false);
   assertEquals(routeRes.body.privacy_level_options, ["PUBLIC_TO_EVERYONE", "SELF_ONLY"]);
   assertEquals(routeRes.body.duet_disabled, true);
 });
 
-Deno.test("check_all_accounts_health: summarizes health, filters unhealthy, and scrubs raw error/username/tokens", async () => {
+Deno.test("check_all_accounts_health: summarizes health, excludes foreign-workspace accounts, filters unhealthy, and scrubs raw error/username/tokens", async () => {
   const db = new MemorySupabase(baseTables());
   const deps: PostActionDeps = {
     supabase: db,
@@ -825,12 +862,13 @@ Deno.test("check_all_accounts_health: summarizes health, filters unhealthy, and 
   assertEquals(serialized.includes("tt_owner"), false);
   assertEquals(serialized.includes("last_refresh_error"), false);
   assertEquals(serialized.includes("platform_username"), false);
-  assertEquals(allRes.body.summary, { total: 7, healthy: 4, unhealthy: 2, indeterminate: 1 });
+  assertEquals(serialized.includes(ACC_WA_FOREIGN_WS), false);
+  assertEquals(allRes.body.summary, { total: 6, healthy: 3, unhealthy: 2, indeterminate: 1 });
 
   const unhealthyRes = await checkAllAccountsHealth(deps, OWNER, { onlyUnhealthy: true });
   assertEquals(unhealthyRes.status, 200);
   assertEquals((unhealthyRes.body.accounts as unknown[]).length, 2);
-  assertEquals(unhealthyRes.body.summary, { total: 7, healthy: 4, unhealthy: 2, indeterminate: 1 });
+  assertEquals(unhealthyRes.body.summary, { total: 6, healthy: 3, unhealthy: 2, indeterminate: 1 });
 });
 
 Deno.test("list_media, list_brand_profiles, list_post_templates: owner isolation, pagination bounds, no secrets/signed URLs", async () => {
@@ -1156,8 +1194,12 @@ Deno.test("Round 2 Stage A: handleCheckAllAccountsHealth refusal log, rowCap pag
 
   const pagedRes = await checkAllAccountsHealth(deps, OWNER, {});
   assertEquals(pagedRes.status, 200);
-  // 7 active base accounts (including ACC_WA_FOREIGN_WS because health/all scopes by user_id) + 5 pushed = 12
-  assertEquals((pagedRes.body.summary as { total: number }).total, 12);
+  // 6 owned-workspace active base accounts (ACC_WA_FOREIGN_WS excluded) + 5 pushed = 11
+  assertEquals((pagedRes.body.summary as { total: number }).total, 11);
+  assertEquals(
+    (pagedRes.body.accounts as Array<{ id: string }>).some((a) => a.id === ACC_WA_FOREIGN_WS),
+    false,
+  );
   const byId = new Map(
     (pagedRes.body.accounts as Array<{ id: string; refresh_error_code: string | null }>).map((a) => [
       a.id,
@@ -1426,7 +1468,7 @@ Deno.test("Round 2 Stage A: automationAuthority multi-workspace, workspace_id=nu
 
   // Default Partner API listConversationModes preserves expired rows for backward compatibility
   const partnerModes = await listConversationModes(
-    { admin: db, workspaceId: WS_OWNED, platform: "whatsapp", accountIds: [ACC_WA] },
+    { admin: db, workspaceId: WS_OWNED, platform: "whatsapp", accountIds: [ACC_WA], requestId: "req-partner-1" },
     [ACC_WA],
     { limit: 20, cursor: null },
   );
@@ -1728,7 +1770,7 @@ Deno.test("Round 2 Stage B/C: composite and legacy cursors on listAutoReplyRules
   assertEquals(badKsOffset.status, 400);
 });
 
-Deno.test("Round 2 Stage B/C: TikTok allowlist & null flags, Pinterest owner.username & numeric fallback, malformed JSON & stalled body timeout", async () => {
+Deno.test("Round 2 Stage B/C: TikTok allowlist & null flags, Pinterest owner.username & live handle lookup, malformed JSON & stalled body timeout", async () => {
   const tables = baseTables();
   const ACC_PIN_NUM = "a5555555-5555-4555-8555-111111111119";
   tables.social_accounts.push({
@@ -1737,7 +1779,7 @@ Deno.test("Round 2 Stage B/C: TikTok allowlist & null flags, Pinterest owner.use
     workspace_id: WS_OWNED,
     platform: "pinterest",
     platform_username: "987654321",
-    access_token: "tok-pn-num",
+    access_token: fakeTok("pn-num"),
     token_expires_at: "2099-01-01T00:00:00Z",
     is_active: true,
     account_metadata: {},
@@ -1816,15 +1858,19 @@ Deno.test("Round 2 Stage B/C: TikTok allowlist & null flags, Pinterest owner.use
   const pinFiltered = await listPinterestBoardsForOwner(
     {
       supabase: db,
-      fetcher: (() =>
-        Promise.resolve(Response.json({
+      fetcher: ((input: RequestInfo | URL) => {
+        if (String(input).includes("/v5/user_account")) {
+          return Promise.resolve(Response.json({ username: "pin_owner" }));
+        }
+        return Promise.resolve(Response.json({
           items: [
             { id: "b-own", name: "Own", owner: { username: "PIN_OWNER" } },
             { id: "b-other", name: "Other", owner: { username: "someone_else" } },
             { id: "b-none", name: "MissingOwner" },
           ],
           bookmark: "cur-2",
-        }))) as typeof fetch,
+        }));
+      }) as typeof fetch,
     },
     OWNER,
     new URL(`https://api.example/api/v1/pinterest/boards?social_account_id=${ACC_PIN}`),
@@ -1873,7 +1919,12 @@ Deno.test("Round 2 Stage B/C: TikTok allowlist & null flags, Pinterest owner.use
     const pinBad = await listPinterestBoardsForOwner(
       {
         supabase: db,
-        fetcher: (() => Promise.resolve(new Response(badJson, { status: 200 }))) as typeof fetch,
+        fetcher: ((input: RequestInfo | URL) => {
+          if (String(input).includes("/v5/user_account")) {
+            return Promise.resolve(Response.json({ username: "pin_owner" }));
+          }
+          return Promise.resolve(new Response(badJson, { status: 200 }));
+        }) as typeof fetch,
       },
       OWNER,
       new URL(`https://api.example/api/v1/pinterest/boards?social_account_id=${ACC_PIN}`),
@@ -1913,19 +1964,21 @@ Deno.test("Round 2 Stage B/C: TikTok allowlist & null flags, Pinterest owner.use
 
 Deno.test("Round 2 Stage B/C: WABA multi-page catalogs, analytics rowCap & UTC date window, knowledge sources >100 links", async () => {
   const tables = baseTables();
-  // 5 messaging_cache rows (total_unread = 7) tested under rowCap: 2
+  // 6 messaging_cache rows with 3 unread rows (total_unread = 12) tested under rowCap: 2
   tables.messaging_cache = [
     { id: "00000000-0000-4000-8000-000000000001", user_id: OWNER, workspace_id: WS_OWNED, social_account_id: ACC_WA, platform: "whatsapp", unread_count: 3 },
     { id: "00000000-0000-4000-8000-000000000002", user_id: OWNER, workspace_id: WS_OWNED, social_account_id: ACC_WA, platform: "whatsapp", unread_count: 0 },
     { id: "00000000-0000-4000-8000-000000000003", user_id: OWNER, workspace_id: WS_OWNED, social_account_id: ACC_WA, platform: "whatsapp", unread_count: 4 },
     { id: "00000000-0000-4000-8000-000000000004", user_id: OWNER, workspace_id: WS_OWNED, social_account_id: ACC_WA, platform: "whatsapp", unread_count: 0 },
-    { id: "00000000-0000-4000-8000-000000000005", user_id: OWNER, workspace_id: WS_OWNED, social_account_id: ACC_WA, platform: "whatsapp", unread_count: 0 },
+    { id: "00000000-0000-4000-8000-000000000005", user_id: OWNER, workspace_id: WS_OWNED, social_account_id: ACC_WA, platform: "whatsapp", unread_count: 5 },
+    { id: "00000000-0000-4000-8000-000000000006", user_id: OWNER, workspace_id: WS_OWNED, social_account_id: ACC_WA, platform: "whatsapp", unread_count: 0 },
   ];
   tables.whatsapp_message_analytics = [
-    { user_id: OWNER, social_account_id: ACC_WA, date: "2026-10-01", conversations_opened: 99, messages_sent: 1, messages_received: 1, templates_sent: 0, avg_response_time_minutes: 1 },
-    { user_id: OWNER, social_account_id: ACC_WA, date: "2026-11-28", conversations_opened: 2, messages_sent: 5, messages_received: 6, templates_sent: 1, avg_response_time_minutes: 2 },
-    { user_id: OWNER, social_account_id: ACC_WA, date: "2026-12-04", conversations_opened: 4, messages_sent: 8, messages_received: 9, templates_sent: 2, avg_response_time_minutes: 3 },
-    { user_id: OWNER, social_account_id: ACC_WA, date: "2026-12-05", conversations_opened: 88, messages_sent: 1, messages_received: 1, templates_sent: 0, avg_response_time_minutes: 1 },
+    { id: "an-1", user_id: OWNER, social_account_id: ACC_WA, date: "2026-10-01", conversations_opened: 99, messages_sent: 1, messages_received: 1, templates_sent: 0, avg_response_time_minutes: 1 },
+    { id: "an-2", user_id: OWNER, social_account_id: ACC_WA, date: "2026-11-28", conversations_opened: 2, messages_sent: 5, messages_received: 6, templates_sent: 1, avg_response_time_minutes: 2 },
+    { id: "an-3", user_id: OWNER, social_account_id: ACC_WA, date: "2026-12-01", conversations_opened: 3, messages_sent: 6, messages_received: 7, templates_sent: 1, avg_response_time_minutes: 2 },
+    { id: "an-4", user_id: OWNER, social_account_id: ACC_WA, date: "2026-12-04", conversations_opened: 4, messages_sent: 8, messages_received: 9, templates_sent: 2, avg_response_time_minutes: 3 },
+    { id: "an-5", user_id: OWNER, social_account_id: ACC_WA, date: "2026-12-05", conversations_opened: 88, messages_sent: 1, messages_received: 1, templates_sent: 0, avg_response_time_minutes: 1 },
   ];
   const analyticsDb = new MemorySupabase(tables, { rowCap: 2 });
   const analyticsRes = await getWhatsAppAnalyticsForOwner(
@@ -1934,10 +1987,10 @@ Deno.test("Round 2 Stage B/C: WABA multi-page catalogs, analytics rowCap & UTC d
     new URL(`https://api.example/api/v1/whatsapp/analytics?social_account_id=${ACC_WA}&days=7`),
   );
   assertEquals(analyticsRes.status, 200);
-  assertEquals(analyticsRes.body.summary, { total_conversations: 5, total_unread: 7 });
+  assertEquals(analyticsRes.body.summary, { total_conversations: 6, total_unread: 12 });
   assertEquals(
     (analyticsRes.body.analytics as Array<{ date: string }>).map((r) => r.date),
-    ["2026-12-04", "2026-11-28"],
+    ["2026-12-04", "2026-12-01", "2026-11-28"],
   );
 
   // WABA multi-page catalog lookup stops on page 2 when target found, and passes products limit/after/next_cursor
@@ -2044,4 +2097,557 @@ Deno.test("Round 2 Stage B/C: WABA multi-page catalogs, analytics rowCap & UTC d
   assertEquals(ksPage.status, 200);
   assertEquals((ksPage.body.sources as unknown[]).length, 5);
   assertEquals(ksPage.body.has_more, false);
+});
+
+Deno.test("Round 3: workspace tenancy on profiles/health, sole & mixed null-workspace, multi-account auto-replies, uppercase UUIDs", async () => {
+  // 1. Foreign-workspace account assigned to an owned profile is excluded from listBrandProfilesForOwner,
+  // and workspaces read failure returns 500 on both health and profiles.
+  const profTables = baseTables();
+  profTables.social_accounts.push({
+    id: "a2222222-2222-4222-8222-999999999999",
+    user_id: OWNER,
+    workspace_id: WS_FOREIGN,
+    platform: "facebook",
+    platform_username: "fb_foreign",
+    access_token: fakeTok("fw2"),
+    is_active: true,
+    connected_at: "2026-01-09T00:00:00Z",
+    social_profile_id: "prof-1",
+    account_metadata: {},
+  });
+  const profDb = new MemorySupabase(profTables);
+  const profRes = await listBrandProfilesForOwner(profDb, OWNER, new URL("https://api.example/api/v1/profiles"));
+  assertEquals(profRes.status, 200);
+  assertEquals((profRes.body.profiles as Array<{ account_count: number }>)[0].account_count, 3);
+  assertEquals(JSON.stringify(profRes.body).includes("a2222222-2222-4222-8222-999999999999"), false);
+  assertEquals(JSON.stringify(profRes.body).includes(ACC_WA_FOREIGN_WS), false);
+
+  const wsFailDb = new MemorySupabase(baseTables(), {
+    failOnRead: (table) => table === "workspaces",
+  });
+  const wsFailProf = await listBrandProfilesForOwner(wsFailDb, OWNER, new URL("https://api.example/api/v1/profiles"));
+  assertEquals(wsFailProf.status, 500);
+  const wsFailHealth = await checkAllAccountsHealth(
+    {
+      supabase: wsFailDb,
+      fetcher: fetch,
+      now: () => new Date("2026-12-04T00:00:00Z"),
+      supabaseUrl: "https://api-fixture.invalid",
+      serviceRoleKey: "srk-1",
+    },
+    OWNER,
+    {},
+  );
+  assertEquals(wsFailHealth.status, 500);
+
+  // 2. Sole owned legacy account (workspace_id = null) even when owner has a personal workspace
+  const legacyTables = baseTables();
+  const ACC_LEGACY_IG = "a7777777-7777-4777-8777-555555555555";
+  legacyTables.social_accounts = [
+    {
+      id: ACC_LEGACY_IG,
+      user_id: OWNER,
+      workspace_id: null,
+      platform: "instagram",
+      platform_username: "legacy_ig",
+      access_token: fakeTok("legacy"),
+      is_active: true,
+      account_metadata: { automation_handler: "internal" },
+    },
+  ];
+  legacyTables.ai_agent_configs = [
+    {
+      id: "cfg-legacy",
+      social_account_id: ACC_LEGACY_IG,
+      platform: "instagram",
+      is_enabled: true,
+      default_mode: "ai_first",
+      admin_phone_numbers: [],
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z",
+    },
+  ];
+  legacyTables.messaging_cache = [
+    {
+      id: "11111111-1111-4111-8111-111111111301",
+      user_id: OWNER,
+      workspace_id: null,
+      social_account_id: ACC_LEGACY_IG,
+      platform: "instagram",
+      conversation_id: "ig_legacy_1",
+      last_message_at: "2026-12-03T10:00:00Z",
+    },
+  ];
+  legacyTables.ai_conversation_modes = [
+    {
+      user_id: OWNER,
+      platform: "instagram",
+      conversation_id: "ig_legacy_1",
+      mode: "human_first",
+      updated_at: "2026-12-03T10:00:00Z",
+      expires_at: null,
+    },
+  ];
+  const legacyDb = new MemorySupabase(legacyTables);
+  const legacyCfg = await getAgentConfigForOwner(
+    legacyDb,
+    OWNER,
+    new URL("https://api.example/api/v1/automation/agent?platform=instagram"),
+  );
+  assertEquals(legacyCfg.status, 200);
+  assertEquals(legacyCfg.body.account_id, ACC_LEGACY_IG);
+  const legacyModes = await listConversationModesForOwner(
+    legacyDb,
+    OWNER,
+    new URL("https://api.example/api/v1/automation/conversation-modes?platform=instagram"),
+  );
+  assertEquals(legacyModes.status, 200);
+  assertEquals((legacyModes.body.modes as unknown[]).length, 1);
+
+  // Partner caller without ownerUserId must NOT be widened to NULL workspace even if allowNullWorkspace is passed
+  const partnerNullRefused = await listConversationModes(
+    { admin: legacyDb, workspaceId: "", platform: "instagram", accountIds: [ACC_LEGACY_IG], requestId: "req-partner-2" },
+    [ACC_LEGACY_IG],
+    { limit: 20, cursor: null },
+    { allowNullWorkspace: true, workspaceIds: [] },
+  );
+  assertEquals(partnerNullRefused.data.length, 0);
+
+  // 3. Mixed workspaces (WS_OWNED + WS_SECOND + workspace_id=null) + keyset cursor continuation together
+  const mixedTables = baseTables();
+  const ACC_IG_2 = "a7777777-7777-4777-8777-666666666666";
+  const ACC_IG_NULL = "a7777777-7777-4777-8777-777777777770";
+  const ACC_IG_FOR = "a7777777-7777-4777-8777-888888888888";
+  mixedTables.workspaces.push({ id: WS_SECOND, owner_id: OWNER, is_personal: false, created_at: "2026-01-02T00:00:00Z" });
+  mixedTables.social_accounts.push(
+    { id: ACC_IG_2, user_id: OWNER, workspace_id: WS_SECOND, platform: "instagram", is_active: true, account_metadata: {} },
+    { id: ACC_IG_NULL, user_id: OWNER, workspace_id: null, platform: "instagram", is_active: true, account_metadata: {} },
+    { id: ACC_IG_FOR, user_id: OWNER, workspace_id: WS_FOREIGN, platform: "instagram", is_active: true, account_metadata: {} },
+  );
+  mixedTables.messaging_cache = [
+    {
+      id: "11111111-1111-4111-8111-000000000003",
+      user_id: OWNER,
+      workspace_id: WS_SECOND,
+      social_account_id: ACC_IG_2,
+      platform: "instagram",
+      conversation_id: "ig_c3",
+      last_message_at: "2026-12-03T12:00:00Z",
+    },
+    {
+      id: "11111111-1111-4111-8111-000000000002",
+      user_id: OWNER,
+      workspace_id: null,
+      social_account_id: ACC_IG_NULL,
+      platform: "instagram",
+      conversation_id: "ig_c2",
+      last_message_at: "2026-12-03T12:00:00Z",
+    },
+    {
+      id: "11111111-1111-4111-8111-000000000001",
+      user_id: OWNER,
+      workspace_id: WS_OWNED,
+      social_account_id: ACC_IG,
+      platform: "instagram",
+      conversation_id: "ig_c1",
+      last_message_at: "2026-12-03T11:00:00Z",
+    },
+    {
+      id: "11111111-1111-4111-8111-000000000099",
+      user_id: OWNER,
+      workspace_id: WS_FOREIGN,
+      social_account_id: ACC_IG_FOR,
+      platform: "instagram",
+      conversation_id: "ig_c_for",
+      last_message_at: "2026-12-03T13:00:00Z",
+    },
+  ];
+  mixedTables.ai_conversation_modes = [
+    { user_id: OWNER, platform: "instagram", conversation_id: "ig_c3", mode: "human_first", updated_at: "2026-12-03T12:00:00Z", expires_at: null },
+    { user_id: OWNER, platform: "instagram", conversation_id: "ig_c2", mode: "human_then_ai", updated_at: "2026-12-03T12:00:00Z", expires_at: null },
+    { user_id: OWNER, platform: "instagram", conversation_id: "ig_c1", mode: "ai_first", updated_at: "2026-12-03T11:00:00Z", expires_at: null },
+    { user_id: OWNER, platform: "instagram", conversation_id: "ig_c_for", mode: "human_first", updated_at: "2026-12-03T13:00:00Z", expires_at: null },
+  ];
+  const mixedDb = new MemorySupabase(mixedTables);
+  const m1 = await listConversationModesForOwner(
+    mixedDb,
+    OWNER,
+    new URL("https://api.example/api/v1/automation/conversation-modes?platform=instagram&limit=1"),
+  );
+  assertEquals(m1.status, 200);
+  assertEquals((m1.body.modes as Array<{ id: string }>).map((m) => m.id), ["conv_11111111-1111-4111-8111-000000000003"]);
+  const m2 = await listConversationModesForOwner(
+    mixedDb,
+    OWNER,
+    new URL(
+      `https://api.example/api/v1/automation/conversation-modes?platform=instagram&limit=1&cursor=${encodeURIComponent(String(m1.body.next_cursor))}`,
+    ),
+  );
+  assertEquals(m2.status, 200);
+  assertEquals((m2.body.modes as Array<{ id: string }>).map((m) => m.id), ["conv_11111111-1111-4111-8111-000000000002"]);
+  const m3 = await listConversationModesForOwner(
+    mixedDb,
+    OWNER,
+    new URL(
+      `https://api.example/api/v1/automation/conversation-modes?platform=instagram&limit=1&cursor=${encodeURIComponent(String(m2.body.next_cursor))}`,
+    ),
+  );
+  assertEquals(m3.status, 200);
+  assertEquals((m3.body.modes as Array<{ id: string }>).map((m) => m.id), ["conv_11111111-1111-4111-8111-000000000001"]);
+  assertEquals(m3.body.next_cursor, null);
+
+  // 4. Multi-account auto-replies with omitted account_id (rule_kind=all) succeeds
+  const multiRules = await listAutoReplyRulesForOwner(
+    mixedDb,
+    OWNER,
+    new URL("https://api.example/api/v1/automation/auto-replies?platform=instagram&rule_kind=all"),
+  );
+  assertEquals(multiRules.status, 200);
+  assertEquals((multiRules.body.auto_reply_rules as unknown[]).length, 1);
+  assertEquals((multiRules.body.comment_workflow_rules as unknown[]).length, 1);
+
+  // 5. Uppercase UUID canonicalization across automation & single-account routes
+  const upperCfg = await getAgentConfigForOwner(
+    mixedDb,
+    OWNER,
+    new URL(`https://api.example/api/v1/automation/agent?platform=whatsapp&account_id=${ACC_WA.toUpperCase()}`),
+  );
+  assertEquals(upperCfg.status, 200);
+  assertEquals(upperCfg.body.account_id, ACC_WA);
+  const upperVerify = await verifyOwnedActiveAccountId(
+    mixedDb,
+    OWNER,
+    "/api/v1/automation/knowledge-sources",
+    ACC_WA.toUpperCase(),
+  );
+  assertEquals(upperVerify, { ok: true, accountId: ACC_WA });
+  const upperWa = await getWhatsAppAnalyticsForOwner(
+    { supabase: mixedDb, now: () => new Date("2026-12-04T00:00:00Z") },
+    OWNER,
+    new URL(`https://api.example/api/v1/whatsapp/analytics?social_account_id=${ACC_WA.toUpperCase()}`),
+  );
+  assertEquals(upperWa.status, 200);
+  assertEquals(upperWa.body.social_account_id, ACC_WA);
+});
+
+Deno.test("Round 3: TikTok non-2xx/401, Pinterest rename/bookmark/privacy, WhatsApp QR/WABA/paging/catalog omission, scan exhaustion", async () => {
+  const db = new MemorySupabase(baseTables());
+
+  // 1. TikTok non-2xx fake success and 401 schema-valid JSON body
+  const tt401Creator = await queryCreatorInfo(
+    (() => Promise.resolve(Response.json({ message: "Unauthorized" }, { status: 401 }))) as typeof fetch,
+    fakeTok("tt"),
+    null,
+    null,
+  );
+  assertEquals(tt401Creator.kind, "token_invalid");
+
+  const tt500FakeOk = await queryCreatorInfo(
+    (() =>
+      Promise.resolve(Response.json({
+        data: { privacy_level_options: ["SELF_ONLY"], max_video_post_duration_sec: 60 },
+        error: { code: "ok" },
+      }, { status: 500 }))) as typeof fetch,
+    fakeTok("tt"),
+    null,
+    null,
+  );
+  assertEquals(tt500FakeOk.kind, "unavailable");
+
+  const tt429Blocked = await queryCreatorInfo(
+    (() =>
+      Promise.resolve(Response.json({
+        data: { privacy_level_options: ["SELF_ONLY"], max_video_post_duration_sec: 60 },
+        error: { code: "spam_risk_too_many_posts" },
+      }, { status: 429 }))) as typeof fetch,
+    fakeTok("tt"),
+    null,
+    null,
+  );
+  assertEquals(tt429Blocked.kind, "blocked");
+  if (tt429Blocked.kind === "blocked") {
+    assertEquals(tt429Blocked.capabilities, null);
+  }
+
+  const tt401Status = await fetchPublishStatus(
+    (() => Promise.resolve(Response.json({ message: "Unauthorized" }, { status: 401 }))) as typeof fetch,
+    fakeTok("tt"),
+    "pub-1",
+  );
+  assertEquals(tt401Status, { kind: "unavailable", code: "TOKEN_INVALID" });
+
+  const tt500Complete = await fetchPublishStatus(
+    (() => Promise.resolve(Response.json({ data: { status: "PUBLISH_COMPLETE" } }, { status: 500 }))) as typeof fetch,
+    fakeTok("tt"),
+    "pub-1",
+  );
+  assertEquals(tt500Complete, { kind: "unavailable", code: "PROVIDER_UNAVAILABLE" });
+
+  // 2. Pinterest: renamed handle uses live /v5/user_account, privacy allowlist, bookmark boundaries
+  const pinRenamed = await listPinterestBoardsForOwner(
+    {
+      supabase: db,
+      fetcher: ((input: RequestInfo | URL) => {
+        if (String(input).includes("/v5/user_account")) {
+          return Promise.resolve(Response.json({ username: "renamed_pin_handle" }));
+        }
+        return Promise.resolve(Response.json({
+          items: [
+            { id: "b-new", name: "Renamed", privacy: "WEIRD_LABEL", pin_count: 2, owner: { username: "renamed_pin_handle" } },
+            { id: "b-sec", name: "Secret", privacy: "SECRET", pin_count: 1, owner: { username: "renamed_pin_handle" } },
+          ],
+        }));
+      }) as typeof fetch,
+    },
+    OWNER,
+    new URL(`https://api.example/api/v1/pinterest/boards?social_account_id=${ACC_PIN}&bookmark=${"b".repeat(2048)}`),
+  );
+  assertEquals(pinRenamed.status, 200);
+  assertEquals((pinRenamed.body.boards as Array<{ privacy: string | null }>)[0].privacy, null);
+  assertEquals((pinRenamed.body.boards as Array<{ privacy: string | null }>)[1].privacy, "SECRET");
+
+  const pinTooLongBm = await listPinterestBoardsForOwner(
+    { supabase: db },
+    OWNER,
+    new URL(`https://api.example/api/v1/pinterest/boards?social_account_id=${ACC_PIN}&bookmark=${"b".repeat(2049)}`),
+  );
+  assertEquals(pinTooLongBm.status, 400);
+
+  const pinUpstreamBadBm = await listPinterestBoardsForOwner(
+    {
+      supabase: db,
+      fetcher: ((input: RequestInfo | URL) => {
+        if (String(input).includes("/v5/user_account")) {
+          return Promise.resolve(Response.json({ username: "pin_owner" }));
+        }
+        return Promise.resolve(Response.json({ items: [], bookmark: "bad bookmark" }));
+      }) as typeof fetch,
+    },
+    OWNER,
+    new URL(`https://api.example/api/v1/pinterest/boards?social_account_id=${ACC_PIN}`),
+  );
+  assertEquals(pinUpstreamBadBm.status, 502);
+
+  // 3. WhatsApp: QR without token -> 400; bad WABA -> 409; analytics with needs_reauth -> 200
+  const waEdgeTables = baseTables();
+  const qrAcc = waEdgeTables.social_accounts.find((a) => a.id === ACC_WA_QR)!;
+  qrAcc.access_token = null;
+  qrAcc.needs_reauth = true;
+  const ACC_WA_BAD_WABA = "a1111111-1111-4111-8111-999999999991";
+  waEdgeTables.social_accounts.push({
+    id: ACC_WA_BAD_WABA,
+    user_id: OWNER,
+    workspace_id: WS_OWNED,
+    platform: "whatsapp",
+    access_token: null,
+    needs_reauth: true,
+    is_active: true,
+    connection_mode: "cloud_api",
+    account_metadata: { waba_id: "../evil" },
+  });
+  const waMain = waEdgeTables.social_accounts.find((a) => a.id === ACC_WA)!;
+  waMain.needs_reauth = true;
+  waMain.access_token = null;
+
+  const waEdgeDb = new MemorySupabase(waEdgeTables);
+  let waFetchCalls = 0;
+  const spyWaFetch = (() => {
+    waFetchCalls++;
+    return Promise.resolve(Response.json({ data: [] }));
+  }) as typeof fetch;
+
+  const qrTpl = await listWhatsAppTemplatesForOwner(
+    { supabase: waEdgeDb, fetcher: spyWaFetch },
+    OWNER,
+    new URL(`https://api.example/api/v1/whatsapp/templates?social_account_id=${ACC_WA_QR}`),
+  );
+  assertEquals(qrTpl.status, 400);
+  assertEquals((qrTpl.body.error as { code: string }).code, "UNSUPPORTED_CONNECTION_MODE");
+
+  const qrCat = await getWhatsAppCatalogForOwner(
+    { supabase: waEdgeDb, fetcher: spyWaFetch },
+    OWNER,
+    new URL(`https://api.example/api/v1/whatsapp/catalog?social_account_id=${ACC_WA_QR}`),
+  );
+  assertEquals(qrCat.status, 400);
+  assertEquals((qrCat.body.error as { code: string }).code, "UNSUPPORTED_CONNECTION_MODE");
+
+  const badWabaTpl = await listWhatsAppTemplatesForOwner(
+    { supabase: waEdgeDb, fetcher: spyWaFetch },
+    OWNER,
+    new URL(`https://api.example/api/v1/whatsapp/templates?social_account_id=${ACC_WA_BAD_WABA}`),
+  );
+  assertEquals(badWabaTpl.status, 409);
+  assertEquals((badWabaTpl.body.error as { code: string }).code, "ACCOUNT_NOT_CONNECTED");
+  assertEquals(waFetchCalls, 0);
+
+  const localAnalyticsReauth = await getWhatsAppAnalyticsForOwner(
+    { supabase: waEdgeDb, now: () => new Date("2026-12-04T00:00:00Z") },
+    OWNER,
+    new URL(`https://api.example/api/v1/whatsapp/analytics?social_account_id=${ACC_WA}&days=7`),
+  );
+  assertEquals(localAnalyticsReauth.status, 200);
+
+  // 4. Templates pagination + closed allowlists + malformed paging.next -> 502
+  const tplPaged = await listWhatsAppTemplatesForOwner(
+    {
+      supabase: db,
+      fetcher: ((input: RequestInfo | URL) => {
+        const u = new URL(String(input));
+        assertEquals(u.searchParams.get("limit"), "1");
+        assertEquals(u.searchParams.get("after"), "cur_0");
+        return Promise.resolve(Response.json({
+          data: [{
+            name: "t1",
+            language: "en",
+            status: "BOGUS_STATUS",
+            category: "BOGUS_CAT",
+            components: [
+              { type: "UNKNOWN_COMP", text: "drop" },
+              { type: "HEADER", format: "BOGUS_FMT", text: "Head" },
+              { type: "BUTTONS", buttons: [{ type: "UNKNOWN_BTN", text: "drop" }, { type: "URL", text: "Go", url: "https://x.test" }] },
+            ],
+          }],
+          paging: { next: "https://graph.facebook.com/v22.0/waba-1/message_templates?after=cur_1", cursors: { after: "cur_1" } },
+        }));
+      }) as typeof fetch,
+    },
+    OWNER,
+    new URL(`https://api.example/api/v1/whatsapp/templates?social_account_id=${ACC_WA}&limit=1&after=cur_0`),
+  );
+  assertEquals(tplPaged.status, 200);
+  assertEquals(tplPaged.body.next_cursor, "cur_1");
+  const tpl0 = (tplPaged.body.templates as Array<Record<string, unknown>>)[0];
+  assertEquals(tpl0.status, null);
+  assertEquals(tpl0.category, null);
+  assertEquals(tpl0.components, [
+    { type: "HEADER", text: "Head" },
+    { type: "BUTTONS", buttons: [{ type: "URL", text: "Go", url: "https://x.test" }] },
+  ]);
+
+  const tplBadPaging = await listWhatsAppTemplatesForOwner(
+    {
+      supabase: db,
+      fetcher: (() => Promise.resolve(Response.json({ data: [], paging: { next: "" } }))) as typeof fetch,
+    },
+    OWNER,
+    new URL(`https://api.example/api/v1/whatsapp/templates?social_account_id=${ACC_WA}`),
+  );
+  assertEquals(tplBadPaging.status, 502);
+
+  // 5. Catalog omits product name & description, normalizes currency & availability, rejects malformed paging.next
+  const catalogCalls: string[] = [];
+  const catRes = await getWhatsAppCatalogForOwner(
+    {
+      supabase: db,
+      fetcher: ((input: RequestInfo | URL) => {
+        const u = String(input);
+        catalogCalls.push(u);
+        if (u.includes("product_catalogs")) {
+          return Promise.resolve(Response.json({ data: [{ id: "cat_1", name: "Store" }] }));
+        }
+        return Promise.resolve(Response.json({
+          data: [{
+            id: "p1",
+            retailer_id: "sku-1",
+            name: "Leaked Name",
+            description: "Leaked Desc",
+            price: "12.00",
+            currency: "FAKE_CCY",
+            availability: "bogus_avail",
+          }],
+        }));
+      }) as typeof fetch,
+    },
+    OWNER,
+    new URL(`https://api.example/api/v1/whatsapp/catalog?social_account_id=${ACC_WA}&catalog_id=cat_1`),
+  );
+  assertEquals(catRes.status, 200);
+  const prodCall = catalogCalls.find((u) => u.includes("/products")) ?? "";
+  assertEquals(prodCall.includes("name"), false);
+  assertEquals(prodCall.includes("description"), false);
+  const prod0 = (catRes.body.products as Array<Record<string, unknown>>)[0];
+  assertEquals("name" in prod0, false);
+  assertEquals("description" in prod0, false);
+  assertEquals(prod0.currency, null);
+  assertEquals(prod0.availability, null);
+
+  const catBadPaging = await getWhatsAppCatalogForOwner(
+    {
+      supabase: db,
+      fetcher: (() => Promise.resolve(Response.json({ data: [{ id: "cat_1", name: "Store" }], paging: { next: 123 } }))) as typeof fetch,
+    },
+    OWNER,
+    new URL(`https://api.example/api/v1/whatsapp/catalog?social_account_id=${ACC_WA}`),
+  );
+  assertEquals(catBadPaging.status, 502);
+
+  // 6. Scan budget exact exhaustion vs overflow vs probe failure (fetchAllPaged + WhatsApp unread scan)
+  const scanTables = baseTables();
+  scanTables.post_templates = [1, 2, 3, 4].map((n) => ({
+    id: `t-${n}`,
+    user_id: OWNER,
+    name: `T${n}`,
+  }));
+  const exactDb = new MemorySupabase(scanTables);
+  const exactPaged = await fetchAllPaged(
+    () => exactDb.from("post_templates").select("id").eq("user_id", OWNER).order("id", { ascending: true }),
+    2,
+    2,
+  );
+  assertEquals(exactPaged.error, null);
+  assertEquals(exactPaged.rows.length, 4);
+
+  scanTables.post_templates.push({ id: "t-5", user_id: OWNER, name: "T5" });
+  const overflowPaged = await fetchAllPaged(
+    () => exactDb.from("post_templates").select("id").eq("user_id", OWNER).order("id", { ascending: true }),
+    2,
+    2,
+  );
+  assertEquals(overflowPaged.error?.code, "SCAN_BUDGET_EXCEEDED");
+
+  const probeFailDb = new MemorySupabase(scanTables, {
+    failOnRead: (table, idx) => table === "post_templates" && idx === 2,
+  });
+  const probeFailed = await fetchAllPaged(
+    () => probeFailDb.from("post_templates").select("id").eq("user_id", OWNER).order("id", { ascending: true }),
+    2,
+    2,
+  );
+  assertEquals(probeFailed.error?.message, "Simulated post_templates read failure");
+
+  const unreadTables = baseTables();
+  unreadTables.messaging_cache = Array.from({ length: 100 }, (_, i) => ({
+    id: `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`,
+    user_id: OWNER,
+    workspace_id: WS_OWNED,
+    social_account_id: ACC_WA,
+    platform: "whatsapp",
+    unread_count: 1,
+  }));
+  const unreadExactDb = new MemorySupabase(unreadTables, { rowCap: 1 });
+  const unreadExactRes = await getWhatsAppAnalyticsForOwner(
+    { supabase: unreadExactDb, now: () => new Date("2026-12-04T00:00:00Z") },
+    OWNER,
+    new URL(`https://api.example/api/v1/whatsapp/analytics?social_account_id=${ACC_WA}`),
+  );
+  assertEquals(unreadExactRes.status, 200);
+  assertEquals((unreadExactRes.body.summary as { total_unread: number }).total_unread, 100);
+
+  unreadTables.messaging_cache.push({
+    id: "00000000-0000-4000-8000-000000000101",
+    user_id: OWNER,
+    workspace_id: WS_OWNED,
+    social_account_id: ACC_WA,
+    platform: "whatsapp",
+    unread_count: 1,
+  });
+  const unreadOverDb = new MemorySupabase(unreadTables, { rowCap: 1 });
+  const unreadOverRes = await getWhatsAppAnalyticsForOwner(
+    { supabase: unreadOverDb, now: () => new Date("2026-12-04T00:00:00Z") },
+    OWNER,
+    new URL(`https://api.example/api/v1/whatsapp/analytics?social_account_id=${ACC_WA}`),
+  );
+  assertEquals(unreadOverRes.status, 500);
+  assertEquals(unreadOverDb.tables.system_logs.length, 1);
 });

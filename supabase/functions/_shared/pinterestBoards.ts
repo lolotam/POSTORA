@@ -5,6 +5,10 @@
 
 import { fetchTextWithDeadline } from "./request-timeout.ts";
 
+export const PINTEREST_BOOKMARK_MAX_LENGTH = 2048;
+export const PINTEREST_BOOKMARK_RE = /^\S{1,2048}$/;
+export const PINTEREST_BOARD_PRIVACIES = new Set(["PUBLIC", "PROTECTED", "SECRET"]);
+
 export interface PinterestBoardItem {
   id: string;
   name: string;
@@ -39,7 +43,9 @@ function normalizeBoardItem(raw: unknown): PinterestBoardItem | null {
   return {
     id: row.id,
     name: typeof row.name === "string" ? row.name : "",
-    privacy: typeof row.privacy === "string" ? row.privacy : null,
+    privacy: typeof row.privacy === "string" && PINTEREST_BOARD_PRIVACIES.has(row.privacy)
+      ? row.privacy
+      : null,
     pin_count: typeof row.pin_count === "number" && Number.isFinite(row.pin_count)
       ? row.pin_count
       : null,
@@ -60,10 +66,13 @@ export async function fetchPinterestBoards(
   const boards: PinterestBoardItem[] = [];
   const maxPages = options.maxPages ?? 20;
   const deadlineMs = options.deadlineMs ?? Date.now() + 15_000;
-  let bookmark: string | null =
-    typeof options.bookmark === "string" && options.bookmark.trim().length > 0
-      ? options.bookmark.trim()
-      : null;
+  let bookmark: string | null = null;
+  if (typeof options.bookmark === "string" && options.bookmark.length > 0) {
+    if (!PINTEREST_BOOKMARK_RE.test(options.bookmark)) {
+      return { ok: false, status: 400 };
+    }
+    bookmark = options.bookmark;
+  }
   const seenBookmarks = new Set<string>(bookmark ? [bookmark] : []);
 
   for (let page = 0; page < maxPages; page++) {
@@ -113,10 +122,18 @@ export async function fetchPinterestBoards(
       if (normalized) boards.push(normalized);
     }
 
-    const nextBookmark =
-      typeof data.bookmark === "string" && data.bookmark.trim().length > 0
-        ? data.bookmark.trim()
-        : null;
+    let nextBookmark: string | null = null;
+    if (data.bookmark !== undefined && data.bookmark !== null) {
+      if (typeof data.bookmark !== "string") {
+        return { ok: false };
+      }
+      if (data.bookmark.length > 0) {
+        if (!PINTEREST_BOOKMARK_RE.test(data.bookmark)) {
+          return { ok: false };
+        }
+        nextBookmark = data.bookmark;
+      }
+    }
     if (nextBookmark && seenBookmarks.has(nextBookmark)) {
       return { ok: false };
     }

@@ -267,8 +267,6 @@ Deno.test("MCP Phase 2: all 15 read tools enforce scopes, endpoint split, input 
       response: {
         success: true,
         social_account_id: accountId,
-        creator_username: "creator",
-        creator_nickname: "Creator",
         privacy_level_options: ["PUBLIC_TO_EVERYONE", "SELF_ONLY"],
         comment_disabled: false,
         duet_disabled: false,
@@ -545,9 +543,9 @@ Deno.test("MCP Phase 2: all 15 read tools enforce scopes, endpoint split, input 
     },
     {
       tool: "list_whatsapp_templates",
-      args: { social_account_id: accountId },
+      args: { social_account_id: accountId, limit: 50, after: "tpl_cur_1" },
       expectedPath: "/functions/v1/n8n-api/api/v1/whatsapp/templates",
-      expectedQuery: { social_account_id: accountId },
+      expectedQuery: { social_account_id: accountId, limit: "50", after: "tpl_cur_1" },
       oauthAllowedWithBasic: false,
       response: {
         success: true,
@@ -563,6 +561,7 @@ Deno.test("MCP Phase 2: all 15 read tools enforce scopes, endpoint split, input 
             { type: "BUTTONS", buttons: [{ type: "URL", text: "Open", url: "https://example.com" }] },
           ],
         }],
+        next_cursor: "tpl_cur_2",
       },
     },
     {
@@ -600,8 +599,6 @@ Deno.test("MCP Phase 2: all 15 read tools enforce scopes, endpoint split, input 
         products: [{
           id: "prod_1",
           retailer_id: "sku-1",
-          name: "Widget",
-          description: "A fine widget",
           price: "19.99",
           currency: "USD",
           availability: "in stock",
@@ -680,6 +677,22 @@ Deno.test("MCP Phase 2: all 15 read tools enforce scopes, endpoint split, input 
       bookmark: "   ",
     });
     assertEquals(badBookmark.isError, true);
+    const badBookmarkSpace = await callMcpTool(app, "/mcp", ownerApiKey, "list_pinterest_boards", {
+      bookmark: "bm 1",
+    });
+    assertEquals(badBookmarkSpace.isError, true);
+    const badBookmarkLen = await callMcpTool(app, "/mcp", ownerApiKey, "list_pinterest_boards", {
+      bookmark: "b".repeat(2049),
+    });
+    assertEquals(badBookmarkLen.isError, true);
+    const badTemplatesLimit = await callMcpTool(app, "/mcp", ownerApiKey, "list_whatsapp_templates", {
+      limit: 101,
+    });
+    assertEquals(badTemplatesLimit.isError, true);
+    const badTemplatesAfter = await callMcpTool(app, "/mcp", ownerApiKey, "list_whatsapp_templates", {
+      after: "   ",
+    });
+    assertEquals(badTemplatesAfter.isError, true);
     const badToolsCursor = await callMcpTool(app, "/mcp", ownerApiKey, "list_agent_tools", {
       platform: "whatsapp",
       cursor: "   ",
@@ -1038,6 +1051,7 @@ Deno.test("MCP Phase 2 (D1): all 15 real backend handlers satisfy strict outputP
       social_account_id: accWa,
       platform: "whatsapp",
       conversation_id: "wa_d1_conv",
+      last_message_at: "2026-12-03T00:00:00Z",
       unread_count: 2,
     }],
     ai_conversation_modes: [{
@@ -1116,6 +1130,9 @@ Deno.test("MCP Phase 2 (D1): all 15 real backend handlers satisfy strict outputP
 
   const upstreamFetcher = ((input: RequestInfo | URL) => {
     const u = String(input);
+    if (u.includes("pinterest.com/v5/user_account")) {
+      return Promise.resolve(Response.json({ username: "pin_d1" }));
+    }
     if (u.includes("pinterest.com")) {
       return Promise.resolve(Response.json({
         items: [{ id: "b-1", name: "Lookbook", privacy: "PUBLIC", pin_count: 4, owner: { username: "pin_d1" } }],
@@ -1255,6 +1272,19 @@ Deno.test("MCP Phase 2 (D1): all 15 real backend handlers satisfy strict outputP
       const serialized = JSON.stringify(res.parsed);
       assertEquals(serialized.includes("strip_me"), false, `${c.tool} leaked unprojected nested value`);
       assertEquals(serialized.includes("header_handle"), false, `${c.tool} leaked header_handle`);
+      if (c.tool === "list_conversation_modes") {
+        assertEquals((res.parsed.modes as unknown[]).length, 1);
+      }
+      if (c.tool === "get_tiktok_creator_info") {
+        assertEquals("creator_username" in res.parsed, false);
+        assertEquals("creator_nickname" in res.parsed, false);
+      }
+      if (c.tool === "get_whatsapp_catalog") {
+        const products = res.parsed.products as Array<Record<string, unknown>>;
+        assertEquals(products.length, 1);
+        assertEquals("name" in products[0], false);
+        assertEquals("description" in products[0], false);
+      }
     }
   } finally {
     globalThis.fetch = origFetch;

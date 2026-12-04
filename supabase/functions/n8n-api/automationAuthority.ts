@@ -2,6 +2,7 @@ import type { AgentConfigContext } from "../_shared/agentConfigOps.ts";
 import {
   errorRead,
   fetchAllPaged,
+  loadOwnedWorkspaceIdsForOwner,
   refuseRead,
   type ReadResult,
   type ReadSupabaseClient,
@@ -14,30 +15,10 @@ export type AutomationAuthorityOutcome =
     ctx: AgentConfigContext;
     requestedAccountId: string | null;
     accountWorkspaceIds: string[];
+    hasNullWorkspace: boolean;
+    anchorAccount: { id: string; ctx: AgentConfigContext } | null;
   }
   | { ok: false; result: ReadResult };
-
-async function loadOwnedWorkspaceIds(
-  supabase: ReadSupabaseClient,
-  userId: string,
-): Promise<{ ok: true; ids: Set<string>; ordered: string[] } | { ok: false; message: string }> {
-  const { rows, error } = await fetchAllPaged(() =>
-    supabase
-      .from("workspaces")
-      .select("id")
-      .eq("owner_id", userId)
-      .order("is_personal", { ascending: false })
-      .order("created_at", { ascending: true })
-      .order("id", { ascending: true })
-  );
-  if (error) {
-    return { ok: false, message: error.message };
-  }
-  const ordered = rows
-    .map((row) => row.id)
-    .filter((id): id is string => typeof id === "string" && id.length > 0);
-  return { ok: true, ids: new Set(ordered), ordered };
-}
 
 function isOwnedWorkspaceValue(workspaceId: unknown, ownedIds: ReadonlySet<string>): boolean {
   if (workspaceId === null || workspaceId === undefined || workspaceId === "") return true;
@@ -62,7 +43,7 @@ export async function resolveOwnedAutomationContext(
   platform: string,
   rawAccountId: string | null,
 ): Promise<AutomationAuthorityOutcome> {
-  const requestedAccountId = rawAccountId === null ? null : rawAccountId.trim();
+  const requestedAccountId = rawAccountId === null ? null : rawAccountId.trim().toLowerCase();
   if (rawAccountId !== null && (!requestedAccountId || !isValidUuid(requestedAccountId))) {
     return {
       ok: false,
@@ -75,14 +56,15 @@ export async function resolveOwnedAutomationContext(
     };
   }
 
-  const workspacesRes = await loadOwnedWorkspaceIds(supabase, userId);
+  const workspacesRes = await loadOwnedWorkspaceIdsForOwner(supabase, userId);
   if (!workspacesRes.ok) {
-    console.error(`[n8n-api] ${route}: workspace lookup failed:`, workspacesRes.message);
+    console.error(`[n8n-api] ${route}: workspace lookup failed:`, workspacesRes.error.message);
     return {
       ok: false,
       result: errorRead(500, "INTERNAL_ERROR", "Unable to resolve workspace authority."),
     };
   }
+  const ownedWorkspaceSet = new Set(workspacesRes.ids);
 
   const accountsRes = await fetchAllPaged(() =>
     supabase
@@ -106,7 +88,7 @@ export async function resolveOwnedAutomationContext(
     .filter((row) =>
       typeof row.id === "string" &&
       row.id.length > 0 &&
-      isOwnedWorkspaceValue(row.workspace_id, workspacesRes.ids)
+      isOwnedWorkspaceValue(row.workspace_id, ownedWorkspaceSet)
     )
     .map((row) => ({
       id: String(row.id),
@@ -116,7 +98,7 @@ export async function resolveOwnedAutomationContext(
     }));
 
   if (requestedAccountId) {
-    const matched = ownedAccounts.find((account) => account.id === requestedAccountId);
+    const matched = ownedAccounts.find((account) => account.id.toLowerCase() === requestedAccountId);
     if (!matched) {
       return {
         ok: false,
@@ -131,18 +113,21 @@ export async function resolveOwnedAutomationContext(
 
     const wsId = matched.workspaceId ?? "";
     const allowNull = matched.workspaceId === null;
+    const ctx: AgentConfigContext = {
+      admin: supabase,
+      workspaceId: wsId,
+      accountIds: [matched.id],
+      requestId: crypto.randomUUID(),
+      platform,
+      ...(allowNull ? { allowNullWorkspace: true } : {}),
+    };
     return {
       ok: true,
-      requestedAccountId,
+      requestedAccountId: matched.id,
       accountWorkspaceIds: matched.workspaceId ? [matched.workspaceId] : [],
-      ctx: {
-        admin: supabase,
-        workspaceId: wsId,
-        accountIds: [matched.id],
-        requestId: crypto.randomUUID(),
-        platform,
-        ...(allowNull ? { allowNullWorkspace: true } : {}),
-      },
+      hasNullWorkspace: allowNull,
+      anchorAccount: { id: matched.id, ctx },
+      ctx,
     };
   }
 
@@ -155,23 +140,43 @@ export async function resolveOwnedAutomationContext(
     ),
   ];
   const hasNullWorkspace = ownedAccounts.some((account) => account.workspaceId === null);
-  const primaryWorkspaceId = accountWorkspaceIds.length === 1 && !hasNullWorkspace
-    ? accountWorkspaceIds[0]
-    : (accountWorkspaceIds[0] ?? workspacesRes.ordered[0] ?? "");
+  const singleAccount = ownedAccounts.length === 1 ? ownedAccounts[0] : null;
+  const primaryWorkspaceId = singleAccount
+    ? (singleAccount.workspaceId ?? "")
+    : (accountWorkspaceIds[0] ?? workspacesRes.ids[0] ?? "");
+
+  const anchor = ownedAccounts[0] ?? null;
+  const anchorAccount = anchor
+    ? {
+      id: anchor.id,
+      ctx: {
+        admin: supabase,
+        workspaceId: anchor.workspaceId ?? "",
+        accountIds: [anchor.id],
+        requestId: crypto.randomUUID(),
+        platform,
+        ...(anchor.workspaceId === null ? { allowNullWorkspace: true } : {}),
+      },
+    }
+    : null;
 
   return {
     ok: true,
     requestedAccountId: null,
     accountWorkspaceIds,
+    hasNullWorkspace,
+    anchorAccount,
     ctx: {
       admin: supabase,
       workspaceId: primaryWorkspaceId,
       accountIds,
       requestId: crypto.randomUUID(),
       platform,
-      ...(ownedAccounts.length > 1 || hasNullWorkspace
-        ? { workspaceIds: accountWorkspaceIds, allowNullWorkspace: hasNullWorkspace }
-        : {}),
+      ...(singleAccount
+        ? (singleAccount.workspaceId === null ? { allowNullWorkspace: true } : {})
+        : (ownedAccounts.length > 1 || hasNullWorkspace
+          ? { workspaceIds: accountWorkspaceIds, allowNullWorkspace: hasNullWorkspace }
+          : {})),
     },
   };
 }
@@ -186,7 +191,7 @@ export async function verifyOwnedActiveAccountId(
   route: string,
   rawAccountId: string,
 ): Promise<{ ok: true; accountId: string } | { ok: false; result: ReadResult }> {
-  const accountId = rawAccountId.trim();
+  const accountId = rawAccountId.trim().toLowerCase();
   if (!accountId || !isValidUuid(accountId)) {
     return {
       ok: false,
@@ -199,14 +204,15 @@ export async function verifyOwnedActiveAccountId(
     };
   }
 
-  const workspacesRes = await loadOwnedWorkspaceIds(supabase, userId);
+  const workspacesRes = await loadOwnedWorkspaceIdsForOwner(supabase, userId);
   if (!workspacesRes.ok) {
-    console.error(`[n8n-api] ${route}: workspace lookup failed:`, workspacesRes.message);
+    console.error(`[n8n-api] ${route}: workspace lookup failed:`, workspacesRes.error.message);
     return {
       ok: false,
       result: errorRead(500, "INTERNAL_ERROR", "Unable to resolve workspace authority."),
     };
   }
+  const ownedWorkspaceSet = new Set(workspacesRes.ids);
 
   const { data: account, error: accountError } = await supabase
     .from("social_accounts")
@@ -224,7 +230,7 @@ export async function verifyOwnedActiveAccountId(
     };
   }
 
-  if (!account || !isOwnedWorkspaceValue(account.workspace_id, workspacesRes.ids)) {
+  if (!account || !isOwnedWorkspaceValue(account.workspace_id, ownedWorkspaceSet)) {
     return {
       ok: false,
       result: await refuseRead(
@@ -236,5 +242,8 @@ export async function verifyOwnedActiveAccountId(
     };
   }
 
-  return { ok: true, accountId };
+  return {
+    ok: true,
+    accountId: typeof account.id === "string" && account.id.length > 0 ? account.id : accountId,
+  };
 }

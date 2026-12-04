@@ -1,7 +1,17 @@
 import { fetchTextWithDeadline } from "../_shared/request-timeout.ts";
-import { listTemplates, WhatsAppOpError, type WhatsAppOpsContext } from "../_shared/whatsappPartnerOps.ts";
 import {
+  extractGraphNextCursor,
+  GRAPH_CURSOR_MAX_LENGTH,
+  GRAPH_CURSOR_RE,
+  GRAPH_OBJECT_ID_RE,
+  listTemplatesPage,
+  WhatsAppOpError,
+  type WhatsAppOpsContext,
+} from "../_shared/whatsappPartnerOps.ts";
+import {
+  accountNeedsReauth,
   errorRead,
+  fetchAllPaged,
   okRead,
   refuseRead,
   resolveOwnedSingleAccount,
@@ -16,9 +26,68 @@ const CATALOG_TIMEOUT_MS = 20_000;
 const MAX_CATALOG_PAGES = 20;
 const CATALOG_PRODUCTS_DEFAULT_LIMIT = 100;
 const CATALOG_PRODUCTS_MAX_LIMIT = 100;
-const CURSOR_MAX_LENGTH = 512;
-const CATALOG_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const TEMPLATES_DEFAULT_LIMIT = 100;
+const TEMPLATES_MAX_LIMIT = 100;
+const CURSOR_MAX_LENGTH = GRAPH_CURSOR_MAX_LENGTH;
+const CURSOR_RE = GRAPH_CURSOR_RE;
+const CATALOG_ID_RE = GRAPH_OBJECT_ID_RE;
+const WABA_ID_RE = GRAPH_OBJECT_ID_RE;
 const UNREAD_PAGE_SIZE = 500;
+const MAX_UNREAD_PAGES = 100;
+
+const ALLOWED_TEMPLATE_STATUSES = new Set([
+  "APPROVED",
+  "PENDING",
+  "REJECTED",
+  "PAUSED",
+  "DISABLED",
+  "IN_APPEAL",
+  "PENDING_DELETION",
+  "DELETED",
+  "LIMIT_EXCEEDED",
+  "ARCHIVED",
+]);
+const ALLOWED_TEMPLATE_CATEGORIES = new Set([
+  "AUTHENTICATION",
+  "MARKETING",
+  "UTILITY",
+]);
+const ALLOWED_TEMPLATE_COMPONENT_TYPES = new Set([
+  "HEADER",
+  "BODY",
+  "FOOTER",
+  "BUTTONS",
+  "CAROUSEL",
+  "LIMITED_TIME_OFFER",
+]);
+const ALLOWED_TEMPLATE_HEADER_FORMATS = new Set([
+  "TEXT",
+  "IMAGE",
+  "VIDEO",
+  "DOCUMENT",
+  "LOCATION",
+]);
+const ALLOWED_TEMPLATE_BUTTON_TYPES = new Set([
+  "QUICK_REPLY",
+  "URL",
+  "PHONE_NUMBER",
+  "COPY_CODE",
+  "OTP",
+  "FLOW",
+  "MPM",
+  "CATALOG",
+  "VOICE_CALL",
+]);
+const ALLOWED_CATALOG_AVAILABILITIES = new Set([
+  "in stock",
+  "out of stock",
+  "preorder",
+  "available for order",
+  "discontinued",
+  "pending",
+  "mark_as_sold",
+]);
+const ALLOWED_CATALOG_CURRENCIES = new Set(Intl.supportedValuesOf("currency"));
 
 export interface WhatsAppReadDeps {
   supabase: ReadSupabaseClient;
@@ -40,15 +109,34 @@ interface ProjectedTemplateComponent {
   buttons?: ProjectedTemplateButton[];
 }
 
+function normalizeAllowedUpper(value: unknown, allowed: ReadonlySet<string>): string | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toUpperCase();
+  return allowed.has(normalized) ? normalized : null;
+}
+
+function normalizeCatalogCurrency(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toUpperCase();
+  return ALLOWED_CATALOG_CURRENCIES.has(normalized) ? normalized : null;
+}
+
+function normalizeCatalogAvailability(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase();
+  return ALLOWED_CATALOG_AVAILABILITIES.has(normalized) ? normalized : null;
+}
+
 function projectTemplateButtons(rawButtons: unknown): ProjectedTemplateButton[] {
   if (!Array.isArray(rawButtons)) return [];
   const buttons: ProjectedTemplateButton[] = [];
   for (const item of rawButtons) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const raw = item as Record<string, unknown>;
-    if (typeof raw.type !== "string" || typeof raw.text !== "string") continue;
+    const type = normalizeAllowedUpper(raw.type, ALLOWED_TEMPLATE_BUTTON_TYPES);
+    if (!type || typeof raw.text !== "string") continue;
     const projected: ProjectedTemplateButton = {
-      type: raw.type,
+      type,
       text: raw.text,
     };
     if (typeof raw.url === "string") projected.url = raw.url;
@@ -64,9 +152,11 @@ function projectTemplateComponents(rawComponents: unknown): ProjectedTemplateCom
   for (const item of rawComponents) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const raw = item as Record<string, unknown>;
-    if (typeof raw.type !== "string" || raw.type.length === 0) continue;
-    const projected: ProjectedTemplateComponent = { type: raw.type };
-    if (typeof raw.format === "string") projected.format = raw.format;
+    const type = normalizeAllowedUpper(raw.type, ALLOWED_TEMPLATE_COMPONENT_TYPES);
+    if (!type) continue;
+    const projected: ProjectedTemplateComponent = { type };
+    const format = normalizeAllowedUpper(raw.format, ALLOWED_TEMPLATE_HEADER_FORMATS);
+    if (format) projected.format = format;
     if (typeof raw.text === "string") projected.text = raw.text;
     const buttons = projectTemplateButtons(raw.buttons);
     if (buttons.length > 0) projected.buttons = buttons;
@@ -77,7 +167,9 @@ function projectTemplateComponents(rawComponents: unknown): ProjectedTemplateCom
 
 function wabaIdOf(account: OwnedPlatformAccount): string | null {
   const raw = account.account_metadata?.waba_id;
-  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return WABA_ID_RE.test(trimmed) ? trimmed : null;
 }
 
 function mapWhatsAppOpError(err: WhatsAppOpError): ReadResult {
@@ -106,19 +198,75 @@ function resolveWhatsAppOpsContext(
   };
 }
 
+function parsePositiveLimit(
+  url: URL,
+  defaultLimit: number,
+  maxLimit: number,
+): { ok: true; limit: number } | { ok: false; result: ReadResult } {
+  let limit = defaultLimit;
+  const rawLimit = url.searchParams.get("limit");
+  if (rawLimit !== null) {
+    const parsed = Number(rawLimit);
+    if (
+      rawLimit.trim() === "" ||
+      !Number.isInteger(parsed) ||
+      parsed < 1 ||
+      parsed > maxLimit
+    ) {
+      return {
+        ok: false,
+        result: errorRead(400, "INVALID_REQUEST", `limit must be an integer between 1 and ${maxLimit}.`),
+      };
+    }
+    limit = parsed;
+  }
+  return { ok: true, limit };
+}
+
+function parseCursorAfter(
+  url: URL,
+): { ok: true; after: string | null } | { ok: false; result: ReadResult } {
+  const rawAfter = url.searchParams.get("after");
+  if (rawAfter === null) {
+    return { ok: true, after: null };
+  }
+  if (!CURSOR_RE.test(rawAfter)) {
+    return {
+      ok: false,
+      result: errorRead(
+        400,
+        "INVALID_REQUEST",
+        `after must be 1-${CURSOR_MAX_LENGTH} non-whitespace characters.`,
+      ),
+    };
+  }
+  return { ok: true, after: rawAfter };
+}
+
 export async function listWhatsAppTemplatesForOwner(
   deps: WhatsAppReadDeps,
   userId: string,
   url: URL,
 ): Promise<ReadResult> {
   const route = "/api/v1/whatsapp/templates";
+  const limitRes = parsePositiveLimit(url, TEMPLATES_DEFAULT_LIMIT, TEMPLATES_MAX_LIMIT);
+  if (!limitRes.ok) {
+    return await refuseRead(deps.supabase, route, { userId }, limitRes.result);
+  }
+  const afterRes = parseCursorAfter(url);
+  if (!afterRes.ok) {
+    return await refuseRead(deps.supabase, route, { userId }, afterRes.result);
+  }
+
+  // Ownership check runs first without credential gating so Direct QR and missing-WABA
+  // accounts receive deterministic 400/409 errors before 401 token checks.
   const resolved = await resolveOwnedSingleAccount(
     deps.supabase,
     userId,
     route,
     "whatsapp",
     url.searchParams.get("social_account_id"),
-    { requireToken: true, checkExpiry: true },
+    { requireToken: false, checkExpiry: false, checkNeedsReauth: false },
   );
   if (!resolved.ok) return resolved.result;
 
@@ -142,21 +290,32 @@ export async function listWhatsAppTemplatesForOwner(
     );
   }
 
+  if (accountNeedsReauth(account, { requireToken: true, checkExpiry: true, checkNeedsReauth: true })) {
+    return await refuseRead(
+      deps.supabase,
+      route,
+      { userId, accountId: account.id },
+      errorRead(401, "ACCOUNT_REAUTH_REQUIRED", "Your whatsapp connection needs to be re-authenticated in Postora."),
+    );
+  }
+
   try {
-    const templates = await listTemplates(
+    const page = await listTemplatesPage(
       resolveWhatsAppOpsContext(deps.supabase, account),
       wabaId,
+      { limit: limitRes.limit, after: afterRes.after },
       deps.fetcher ?? fetch,
     );
     return okRead({
       social_account_id: account.id,
-      templates: templates.map((tpl) => ({
+      templates: page.templates.map((tpl) => ({
         name: tpl.name,
         language: tpl.language,
-        status: tpl.status,
-        category: tpl.category,
+        status: normalizeAllowedUpper(tpl.status, ALLOWED_TEMPLATE_STATUSES),
+        category: normalizeAllowedUpper(tpl.category, ALLOWED_TEMPLATE_CATEGORIES),
         components: projectTemplateComponents(tpl.components),
       })),
+      next_cursor: page.nextCursor,
     });
   } catch (err) {
     if (err instanceof WhatsAppOpError) {
@@ -192,13 +351,14 @@ export async function getWhatsAppAnalyticsForOwner(
     days = parsed;
   }
 
+  // Local analytics reads Postgres tables only and must succeed even when Graph needs_reauth is true.
   const resolved = await resolveOwnedSingleAccount(
     deps.supabase,
     userId,
     route,
     "whatsapp",
     url.searchParams.get("social_account_id"),
-    { requireToken: false, checkExpiry: false },
+    { requireToken: false, checkExpiry: false, checkNeedsReauth: false },
   );
   if (!resolved.ok) return resolved.result;
 
@@ -218,9 +378,7 @@ export async function getWhatsAppAnalyticsForOwner(
     return errorRead(500, "INTERNAL_ERROR", "Failed to read WhatsApp conversation summary.");
   }
 
-  let totalUnread = 0;
-  let lastUnreadId = "";
-  while (true) {
+  const buildUnreadQuery = (afterId: string, limit: number) => {
     let unreadQuery = deps.supabase
       .from("messaging_cache")
       .select("id, unread_count")
@@ -229,19 +387,28 @@ export async function getWhatsAppAnalyticsForOwner(
       .eq("platform", "whatsapp")
       .gt("unread_count", 0)
       .order("id", { ascending: true })
-      .limit(UNREAD_PAGE_SIZE);
-    if (lastUnreadId) {
-      unreadQuery = unreadQuery.gt("id", lastUnreadId);
+      .limit(limit);
+    if (afterId) {
+      unreadQuery = unreadQuery.gt("id", afterId);
     }
+    return unreadQuery;
+  };
 
-    const { data: unreadRows, error: unreadError } = await unreadQuery;
+  let totalUnread = 0;
+  let lastUnreadId = "";
+  let reachedUnreadEnd = false;
+  for (let page = 0; page < MAX_UNREAD_PAGES; page++) {
+    const { data: unreadRows, error: unreadError } = await buildUnreadQuery(lastUnreadId, UNREAD_PAGE_SIZE);
     if (unreadError) {
       console.error("[n8n-api] whatsapp/analytics unread read failed:", unreadError.message);
       return errorRead(500, "INTERNAL_ERROR", "Failed to read WhatsApp conversation summary.");
     }
 
     const rows = Array.isArray(unreadRows) ? unreadRows : [];
-    if (rows.length === 0) break;
+    if (rows.length === 0) {
+      reachedUnreadEnd = true;
+      break;
+    }
 
     for (const row of rows) {
       totalUnread += Number(row.unread_count) || 0;
@@ -250,8 +417,29 @@ export async function getWhatsAppAnalyticsForOwner(
     const nextLastId = typeof rows[rows.length - 1]?.id === "string"
       ? String(rows[rows.length - 1].id)
       : "";
-    if (!nextLastId || nextLastId === lastUnreadId) break;
+    if (!nextLastId || nextLastId === lastUnreadId) {
+      console.error("[n8n-api] whatsapp/analytics unread cursor failed to advance");
+      return await refuseRead(
+        deps.supabase,
+        route,
+        { userId, accountId: account.id },
+        errorRead(500, "INTERNAL_ERROR", "Failed to read WhatsApp conversation summary."),
+      );
+    }
     lastUnreadId = nextLastId;
+  }
+
+  if (!reachedUnreadEnd) {
+    const { data: probeRows, error: probeError } = await buildUnreadQuery(lastUnreadId, 1);
+    if (probeError || (Array.isArray(probeRows) && probeRows.length > 0)) {
+      console.error("[n8n-api] whatsapp/analytics unread scan budget exceeded or probe failed");
+      return await refuseRead(
+        deps.supabase,
+        route,
+        { userId, accountId: account.id },
+        errorRead(500, "INTERNAL_ERROR", "Failed to read WhatsApp conversation summary."),
+      );
+    }
   }
 
   const now = (deps.now ?? (() => new Date()))();
@@ -260,22 +448,24 @@ export async function getWhatsAppAnalyticsForOwner(
     Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - (days - 1)),
   ).toISOString().slice(0, 10);
 
-  const { data: analyticsRows, error: analyticsError } = await deps.supabase
-    .from("whatsapp_message_analytics")
-    .select("date, conversations_opened, messages_sent, messages_received, templates_sent, avg_response_time_minutes")
-    .eq("social_account_id", account.id)
-    .eq("user_id", userId)
-    .gte("date", sinceDate)
-    .lte("date", maxDate)
-    .order("date", { ascending: false })
-    .limit(days);
+  const { rows: analyticsRows, error: analyticsError } = await fetchAllPaged(() =>
+    deps.supabase
+      .from("whatsapp_message_analytics")
+      .select("date, conversations_opened, messages_sent, messages_received, templates_sent, avg_response_time_minutes")
+      .eq("social_account_id", account.id)
+      .eq("user_id", userId)
+      .gte("date", sinceDate)
+      .lte("date", maxDate)
+      .order("date", { ascending: false })
+      .order("id", { ascending: false })
+  );
 
   if (analyticsError) {
     console.error("[n8n-api] whatsapp/analytics read failed:", analyticsError.message);
     return errorRead(500, "INTERNAL_ERROR", "Failed to read WhatsApp analytics.");
   }
 
-  const analytics = (Array.isArray(analyticsRows) ? analyticsRows : []).map((row: Record<string, unknown>) => ({
+  const analytics = analyticsRows.map((row: Record<string, unknown>) => ({
     date: String(row.date ?? ""),
     conversations_opened: Number(row.conversations_opened ?? 0),
     messages_sent: Number(row.messages_sent ?? 0),
@@ -351,33 +541,8 @@ function extractGraphPaging(
   seenCursors?: Set<string>,
   currentCursor?: string | null,
 ): { ok: true; nextCursor: string | null } | { ok: false } {
-  const paging = body.paging;
-  if (paging === undefined || paging === null) {
-    return { ok: true, nextCursor: null };
-  }
-  if (typeof paging !== "object" || Array.isArray(paging)) {
-    return { ok: false };
-  }
-  const pagingObj = paging as Record<string, unknown>;
-  if (pagingObj.next === undefined || pagingObj.next === null) {
-    return { ok: true, nextCursor: null };
-  }
-  if (typeof pagingObj.next !== "string" || pagingObj.next.trim().length === 0) {
-    return { ok: true, nextCursor: null };
-  }
-  const cursors = pagingObj.cursors;
-  const afterRaw = cursors && typeof cursors === "object" && !Array.isArray(cursors)
-    ? (cursors as Record<string, unknown>).after
-    : undefined;
-  const after = typeof afterRaw === "string" && afterRaw.trim().length > 0 ? afterRaw.trim() : null;
-  if (!after || !/^\S{1,512}$/.test(after)) {
-    return { ok: false };
-  }
-  if (seenCursors?.has(after) || (currentCursor && after === currentCursor)) {
-    return { ok: false };
-  }
-  seenCursors?.add(after);
-  return { ok: true, nextCursor: after };
+  const res = extractGraphNextCursor(body.paging, currentCursor, seenCursors);
+  return res.ok ? { ok: true, nextCursor: res.nextCursor } : { ok: false };
 }
 
 export async function getWhatsAppCatalogForOwner(
@@ -397,40 +562,17 @@ export async function getWhatsAppCatalogForOwner(
     );
   }
 
-  let limit = CATALOG_PRODUCTS_DEFAULT_LIMIT;
-  const rawLimit = url.searchParams.get("limit");
-  if (rawLimit !== null) {
-    const parsed = Number(rawLimit);
-    if (
-      rawLimit.trim() === "" ||
-      !Number.isInteger(parsed) ||
-      parsed < 1 ||
-      parsed > CATALOG_PRODUCTS_MAX_LIMIT
-    ) {
-      return await refuseRead(
-        deps.supabase,
-        route,
-        { userId },
-        errorRead(400, "INVALID_REQUEST", `limit must be an integer between 1 and ${CATALOG_PRODUCTS_MAX_LIMIT}.`),
-      );
-    }
-    limit = parsed;
+  const limitRes = parsePositiveLimit(url, CATALOG_PRODUCTS_DEFAULT_LIMIT, CATALOG_PRODUCTS_MAX_LIMIT);
+  if (!limitRes.ok) {
+    return await refuseRead(deps.supabase, route, { userId }, limitRes.result);
   }
+  const limit = limitRes.limit;
 
-  const rawAfter = url.searchParams.get("after");
-  let after: string | null = null;
-  if (rawAfter !== null) {
-    const trimmedAfter = rawAfter.trim();
-    if (!trimmedAfter || trimmedAfter !== rawAfter || trimmedAfter.length > CURSOR_MAX_LENGTH || !/^\S+$/.test(trimmedAfter)) {
-      return await refuseRead(
-        deps.supabase,
-        route,
-        { userId },
-        errorRead(400, "INVALID_REQUEST", "after must be a valid non-empty cursor without spaces."),
-      );
-    }
-    after = trimmedAfter;
+  const afterRes = parseCursorAfter(url);
+  if (!afterRes.ok) {
+    return await refuseRead(deps.supabase, route, { userId }, afterRes.result);
   }
+  const after = afterRes.after;
 
   if (after && !requestedCatalogId) {
     return await refuseRead(
@@ -441,13 +583,15 @@ export async function getWhatsAppCatalogForOwner(
     );
   }
 
+  // Ownership check runs first without credential gating so Direct QR and missing-WABA
+  // accounts receive deterministic 400/409 errors before 401 token checks.
   const resolved = await resolveOwnedSingleAccount(
     deps.supabase,
     userId,
     route,
     "whatsapp",
     url.searchParams.get("social_account_id"),
-    { requireToken: true, checkExpiry: true },
+    { requireToken: false, checkExpiry: false, checkNeedsReauth: false },
   );
   if (!resolved.ok) return resolved.result;
 
@@ -468,6 +612,15 @@ export async function getWhatsAppCatalogForOwner(
       route,
       { userId, accountId: account.id },
       errorRead(409, "ACCOUNT_NOT_CONNECTED", "No WhatsApp Business Account ID is recorded for this account."),
+    );
+  }
+
+  if (accountNeedsReauth(account, { requireToken: true, checkExpiry: true, checkNeedsReauth: true })) {
+    return await refuseRead(
+      deps.supabase,
+      route,
+      { userId, accountId: account.id },
+      errorRead(401, "ACCOUNT_REAUTH_REQUIRED", "Your whatsapp connection needs to be re-authenticated in Postora."),
     );
   }
 
@@ -552,7 +705,7 @@ export async function getWhatsAppCatalogForOwner(
     }
 
     const productsUrl = `${GRAPH_API}/${encodeURIComponent(requestedCatalogId)}/products` +
-      `?fields=id,name,description,price,currency,retailer_id,availability&limit=${limit}` +
+      `?fields=id,price,currency,retailer_id,availability&limit=${limit}` +
       (after ? `&after=${encodeURIComponent(after)}` : "");
     const productsResp = await fetchCatalogGraphJson(
       fetcher,
@@ -589,11 +742,9 @@ export async function getWhatsAppCatalogForOwner(
       .map((entry) => ({
         id: String(entry.id),
         retailer_id: typeof entry.retailer_id === "string" ? entry.retailer_id : null,
-        name: typeof entry.name === "string" ? entry.name : "",
-        description: typeof entry.description === "string" ? entry.description : null,
         price: typeof entry.price === "string" ? entry.price : null,
-        currency: typeof entry.currency === "string" ? entry.currency : null,
-        availability: typeof entry.availability === "string" ? entry.availability : null,
+        currency: normalizeCatalogCurrency(entry.currency),
+        availability: normalizeCatalogAvailability(entry.availability),
       }));
 
     return okRead({
