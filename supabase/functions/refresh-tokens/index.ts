@@ -2589,6 +2589,7 @@ interface ClassifiedHealthEntry {
 interface FleetHealthPolicy {
   includeProtected: boolean;
   cadenceDataComplete: boolean;
+  protectedScanComplete: boolean;
   bindingsComplete: boolean;
   cadenceCheckedAccountIds?: ReadonlySet<string>;
   refusedAccountIds: ReadonlySet<string>;
@@ -2615,8 +2616,10 @@ function classifyFleetInclusion(
     !policy.cadenceDataComplete &&
     (entry.account.token_expires_at ?? null) === null &&
     entry.account.needs_reauth !== true &&
-    (!policy.bindingsComplete ||
-      (entry.eligible && !policy.cadenceCheckedAccountIds?.has(entry.account.id)))
+    !(policy.protectedScanComplete &&
+      entry.eligible &&
+      policy.cadenceCheckedAccountIds?.has(entry.account.id)) &&
+    (!policy.bindingsComplete || entry.eligible)
   ) {
     return 'exclude_incomplete_cadence';
   }
@@ -3536,8 +3539,8 @@ async function reportAccountHealth(input: {
     cadenceHealthDataComplete ||
     (!protectedAccountScanTruncated &&
       !protectedAccountScanFailed &&
-      bindingsComplete &&
-      (!entry.eligible || rowsRead.checkedAccountIds.has(entry.account.id)));
+      ((entry.eligible && rowsRead.checkedAccountIds.has(entry.account.id)) ||
+        (bindingsComplete && !entry.eligible)));
   const protectedStaleCount = protectedReportingEnabled
     ? protectedAccounts.filter((entry) =>
       isProtectedEntryCadenceResolved(entry) && entry.classification.protectedStale
@@ -3579,6 +3582,7 @@ async function reportAccountHealth(input: {
   const fleetPolicy: FleetHealthPolicy = {
     includeProtected: protectedContext.cadence.mode === 'on',
     cadenceDataComplete: cadenceHealthDataComplete,
+    protectedScanComplete: !protectedAccountScanTruncated && !protectedAccountScanFailed,
     bindingsComplete: !protectedAccountScanTruncated && !protectedAccountScanFailed && bindingsComplete,
     cadenceCheckedAccountIds: rowsRead.checkedAccountIds,
     refusedAccountIds: input.refusedAccountIds,

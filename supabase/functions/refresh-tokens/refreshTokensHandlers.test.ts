@@ -7796,6 +7796,7 @@ routeTest("non-truncated sweep retains completed cadence chunk 1 when chunk 2 st
       `0f1f2000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
     );
     const chunk1StaleId = metaIds[0];
+    const chunk1HealthyOldBindingId = metaIds[1];
     const chunk2StaleId = metaIds[200];
     const events: string[] = [];
     let healthAdvanced = false;
@@ -7823,14 +7824,26 @@ routeTest("non-truncated sweep retains completed cadence chunk 1 when chunk 2 st
       bindings: metaIds.map((id, index) => ({
         ...cadenceBinding(id),
         credential_id: index === 0 ? CREDENTIAL_ID : healthyCredId,
-        created_at: id === chunk1StaleId || id === chunk2StaleId ? staleAt : recentAt,
-        updated_at: id === chunk1StaleId || id === chunk2StaleId ? staleAt : recentAt,
+        // Give chunk1HealthyOldBindingId an old binding past the activation grace so
+        // it stays healthy ONLY if its recent cadence row is actually retained.
+        created_at: id === chunk1StaleId || id === chunk1HealthyOldBindingId || id === chunk2StaleId
+          ? staleAt
+          : recentAt,
+        updated_at: id === chunk1StaleId || id === chunk1HealthyOldBindingId || id === chunk2StaleId
+          ? staleAt
+          : recentAt,
       })),
       cadenceRows: [
         {
           social_account_id: chunk1StaleId,
           last_success_at: staleAt,
           last_outcome_at: staleAt,
+          created_at: staleAt,
+        },
+        {
+          social_account_id: chunk1HealthyOldBindingId,
+          last_success_at: recentAt,
+          last_outcome_at: recentAt,
           created_at: staleAt,
         },
         {
@@ -7908,7 +7921,9 @@ routeTest("truncated sweep retains completed cadence batch when later chunk stal
   await runWithVirtualClock(async (clock) => {
     const baseNowMs = clock.nowMs();
     const fixture = round3TruncatedFixture(baseNowMs);
+    const recentAt = new Date(baseNowMs - 2 * 24 * 60 * 60 * 1000).toISOString();
     const chunk1StaleId = fixture.metaIds[0];
+    const chunk1HealthyOldBindingId = fixture.metaIds[1];
     const events: string[] = [];
     let healthAdvanced = false;
     let grantAlertElapsedMs: number | null = null;
@@ -7921,10 +7936,12 @@ routeTest("truncated sweep retains completed cadence batch when later chunk stal
       bindings: fixture.bindings.map((binding, index) => ({
         ...binding,
         credential_id: index === 0 ? CREDENTIAL_ID : fixture.healthyCredId,
-        created_at: index === 0 || fixture.metaIds[index] === fixture.batch1StaleId
+        // Give chunk1HealthyOldBindingId an old binding past the activation grace so
+        // it stays healthy ONLY if its recent cadence row is actually retained.
+        created_at: index === 0 || index === 1 || fixture.metaIds[index] === fixture.batch1StaleId
           ? fixture.staleAt
           : binding.created_at,
-        updated_at: index === 0 || fixture.metaIds[index] === fixture.batch1StaleId
+        updated_at: index === 0 || index === 1 || fixture.metaIds[index] === fixture.batch1StaleId
           ? fixture.staleAt
           : binding.updated_at,
       })),
@@ -7933,6 +7950,12 @@ routeTest("truncated sweep retains completed cadence batch when later chunk stal
           social_account_id: chunk1StaleId,
           last_success_at: fixture.staleAt,
           last_outcome_at: fixture.staleAt,
+          created_at: fixture.staleAt,
+        },
+        {
+          social_account_id: chunk1HealthyOldBindingId,
+          last_success_at: recentAt,
+          last_outcome_at: recentAt,
           created_at: fixture.staleAt,
         },
         {
@@ -7996,6 +8019,87 @@ routeTest("truncated sweep retains completed cadence batch when later chunk stal
     // = 20,400 total; the stalled 200-account chunk containing batch1StaleId is excluded.
     assertEquals(body.healthAlert.totalAccounts, 20400);
     assertEquals(body.healthAlert.healthyCount, 6399);
+    assertEquals(body.healthAlert.protectedStaleCount, 1);
+    assertEquals(body.healthAlert.cadenceDataIncomplete, true);
+
+    await clock.flush();
+  });
+});
+
+routeTest("truncated sweep with partial binding coverage still scores settled cadence chunks", async () => {
+  await runWithVirtualClock(async (clock) => {
+    const baseNowMs = clock.nowMs();
+    const fixture = round3TruncatedFixture(baseNowMs);
+    const recentAt = new Date(baseNowMs - 2 * 24 * 60 * 60 * 1000).toISOString();
+    const chunk1StaleId = fixture.metaIds[0];
+    const chunk1HealthyOldBindingId = fixture.metaIds[1];
+    const chunk2StalledId = fixture.metaIds[200];
+    let healthAdvanced = false;
+
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(baseNowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: fixture.accounts,
+      bindings: fixture.bindings.map((binding, index) => ({
+        ...binding,
+        credential_id: index === 0 ? CREDENTIAL_ID : fixture.healthyCredId,
+        created_at: index === 0 || index === 1 ? fixture.staleAt : binding.created_at,
+        updated_at: index === 0 || index === 1 ? fixture.staleAt : binding.updated_at,
+      })),
+      cadenceRows: [
+        {
+          social_account_id: chunk1StaleId,
+          last_success_at: fixture.staleAt,
+          last_outcome_at: fixture.staleAt,
+          created_at: fixture.staleAt,
+        },
+        {
+          social_account_id: chunk1HealthyOldBindingId,
+          last_success_at: recentAt,
+          last_outcome_at: recentAt,
+          created_at: fixture.staleAt,
+        },
+      ],
+      grantExpiries: [
+        { id: fixture.healthyCredId, token_expires_at: new Date(baseNowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+        { id: CREDENTIAL_ID, token_expires_at: new Date(baseNowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      // Batch 0 bindings (calls 1..4 -> metaIds[0..799]) succeed; Batch 1 fails on call 5
+      // so global `bindingsComplete` is false. Meanwhile Batch 0's cadence chunk containing
+      // metaIds[200..399] stalls past the wait cap, leaving 600 settled Meta accounts.
+      failBindingReadCall: 5,
+      cadenceRowChunkDelayMs: (chunkIds) => {
+        if (chunkIds.includes(chunk2StalledId)) {
+          return 2_500;
+        }
+        return undefined;
+      },
+      onAppSettingRead: (key) => {
+        if (!healthAdvanced && key === "credential_facebook_user_mode") {
+          healthAdvanced = true;
+          clock.advanceBy(49_000);
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    const healthAlerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+    assertEquals(healthAlerts.length, 1);
+    const body = JSON.parse(healthAlerts[0].body ?? "{}") as {
+      healthAlert: {
+        totalAccounts: number;
+        healthyCount: number;
+        protectedStaleCount: number;
+        cadenceDataIncomplete?: boolean;
+      };
+    };
+    // 600 settled Batch-0 Meta accounts (599 healthy including chunk1HealthyOldBindingId,
+    // 1 stale) + 19,000 TikTok (5,000 healthy) = 19,600 total; stalled chunk 2 and
+    // failed-binding Batch 1 remain excluded, and cadenceDataIncomplete stays true.
+    assertEquals(body.healthAlert.totalAccounts, 19600);
+    assertEquals(body.healthAlert.healthyCount, 5599);
     assertEquals(body.healthAlert.protectedStaleCount, 1);
     assertEquals(body.healthAlert.cadenceDataIncomplete, true);
 
