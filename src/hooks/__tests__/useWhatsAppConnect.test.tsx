@@ -253,3 +253,44 @@ it("a disconnect cancels the QR reconnect list's in-flight first fetch so the nu
 
   unsubscribe();
 });
+
+it("a disconnect invokes onAccountEvicted right after evicting the account from social_accounts and before refetching", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: 5 * 60 * 1000 } },
+  });
+  const socialKey = ["social_accounts", "user-1"];
+  client.setQueryData(socialKey, [{ id: "acc-1" }, { id: "acc-2" }]);
+  const events: string[] = [];
+  const queryFn = vi.fn().mockImplementation(async () => {
+    events.push("refetch");
+    return [{ id: "acc-2" }];
+  });
+  const observer = new QueryObserver(client, { queryKey: socialKey, queryFn });
+  const unsubscribe = observer.subscribe(() => {});
+  mocks.invoke.mockResolvedValue({ data: { success: true }, error: null });
+
+  const { result } = renderHook(
+    () =>
+      useWhatsAppDisconnect({
+        onBeforeRefresh: (id) => {
+          events.push(`beforeRefresh:${id}`);
+          expect(client.getQueryData(socialKey)).toEqual([{ id: "acc-1" }, { id: "acc-2" }]);
+        },
+        onAccountEvicted: (id) => {
+          events.push(`evicted:${id}`);
+          expect(client.getQueryData(socialKey)).toEqual([{ id: "acc-2" }]);
+          expect(client.getQueryState(socialKey)?.isInvalidated).toBe(false);
+        },
+      }),
+    { wrapper: wrapperFor(client) },
+  );
+
+  await act(() => result.current.mutateAsync("acc-1"));
+
+  expect(events.slice(0, 3)).toEqual([
+    "beforeRefresh:acc-1",
+    "evicted:acc-1",
+    "refetch",
+  ]);
+  unsubscribe();
+});

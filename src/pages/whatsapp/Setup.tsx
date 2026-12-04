@@ -1,4 +1,5 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Loader2, Settings2 } from "lucide-react";
 import {
   Link,
@@ -110,6 +111,52 @@ function isDataRouterBusy(dataContext: React.ContextType<typeof UNSAFE_DataRoute
   return hasActiveBlocker(blockers);
 }
 
+type CachedSocialAccount = {
+  id?: string;
+  platform?: string;
+  is_active?: boolean;
+};
+
+type AccountsSnapshot = {
+  accounts: readonly MessagingAccount[];
+  isLoading: boolean;
+  isError: boolean;
+};
+
+/** Reads the freshest non-error, non-loading accounts list, preferring live QueryClient data. */
+function readLatestSocialAccountsSnapshot(
+  queryClient: QueryClient | undefined,
+  fallback: AccountsSnapshot,
+): readonly CachedSocialAccount[] | null {
+  const activeQueries = queryClient
+    ?.getQueryCache()
+    .findAll({ queryKey: ["social_accounts"] })
+    .filter(
+      (query) =>
+        query.getObserversCount() > 0 &&
+        (query.state.status !== "pending" || query.state.fetchStatus !== "idle"),
+    );
+
+  if (activeQueries && activeQueries.length > 0) {
+    const isBusyOrErrored = activeQueries.some(
+      (query) =>
+        query.state.status === "error" ||
+        (query.state.status === "pending" && query.state.fetchStatus === "fetching"),
+    );
+    if (isBusyOrErrored) return null;
+
+    const synced: CachedSocialAccount[] = [];
+    for (const query of activeQueries) {
+      if (query.state.status === "success" && Array.isArray(query.state.data)) {
+        synced.push(...(query.state.data as CachedSocialAccount[]));
+      }
+    }
+    return synced;
+  }
+
+  return fallback.isLoading || fallback.isError ? null : fallback.accounts;
+}
+
 /** Millis since the account was last (re)connected, 0 when the row carries no dates. */
 function lastConnectedMs(account: MessagingAccount): number {
   const connected = Date.parse(account.connected_at ?? "");
@@ -131,17 +178,24 @@ export default function Setup() {
   const navigationContext = useContext(UNSAFE_NavigationContext);
   const dataRouterContext = useContext(UNSAFE_DataRouterContext);
   const dataRouterState = useContext(UNSAFE_DataRouterStateContext);
+  const queryClient = useContext(QueryClientContext);
   const [searchParams] = useSearchParams();
   const isMountedRef = useRef(true);
   // Disconnected ids whose `?account=` cleanup could not be written yet because the Data
   // Router was busy. They are flushed once it settles instead of being dropped.
   const pendingDisconnectedIdsRef = useRef<Set<string>>(new Set());
-  // Tracks which queued disconnect ids have actually been observed absent from active
-  // `accounts`, so an in-flight microtask before cache eviction never looks like a reconnect.
+  // Tracks which queued disconnect ids have been evicted from active `accounts`, so an
+  // in-flight microtask before cache eviction never looks like a reconnect.
   const observedDisconnectedInAccountsRef = useRef<Set<string>>(new Set());
   const [disconnectedSwitchIds, setDisconnectedSwitchIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const disconnectedSwitchIdsRef = useRef<ReadonlySet<string>>(disconnectedSwitchIds);
+  const accountsSnapshotRef = useRef<AccountsSnapshot>({
+    accounts,
+    isLoading: accountsLoading,
+    isError: accountsError,
+  });
   // Owned above <Tabs> so an in-flight reconnect_qr lock survives Connect-tab unmount/remount
   // as well as setupScopeKey changes.
   const qrReconnectLockRef = useRef<string | null>(null);
@@ -171,8 +225,18 @@ export default function Setup() {
       return next;
     });
   }, []);
+  const markDisconnectedAccountEvicted = useCallback((accountId: string) => {
+    if (!isMountedRef.current) return;
+    if (
+      pendingDisconnectedIdsRef.current.has(accountId) ||
+      disconnectedSwitchIdsRef.current.has(accountId)
+    ) {
+      observedDisconnectedInAccountsRef.current.add(accountId);
+    }
+  }, []);
   const { mutateAsync: disconnectForSwitch } = useWhatsAppDisconnect({
     onBeforeRefresh: registerPendingDisconnect,
+    onAccountEvicted: markDisconnectedAccountEvicted,
   });
   const setupPathnameRef = useRef(location.pathname);
   const locationRef = useRef<LiveRouterLocation>({
@@ -207,6 +271,12 @@ export default function Setup() {
     navigateRef.current = navigate;
     navigationContextRef.current = navigationContext;
     dataRouterContextRef.current = dataRouterContext;
+    disconnectedSwitchIdsRef.current = disconnectedSwitchIds;
+    accountsSnapshotRef.current = {
+      accounts,
+      isLoading: accountsLoading,
+      isError: accountsError,
+    };
   });
 
   useEffect(() => {
@@ -287,7 +357,63 @@ export default function Setup() {
     return asSetupLocation(rawLocation, basename, setupPathname);
   }, []);
 
+  const reconcileReactivatedDisconnects = useCallback(
+    (override?: AccountsSnapshot & { trackedIds?: ReadonlySet<string> }) => {
+      if (!isMountedRef.current) return;
+      const queuedIds = pendingDisconnectedIdsRef.current;
+      const observedDisconnectedIds = observedDisconnectedInAccountsRef.current;
+      const trackedIds = override?.trackedIds ?? disconnectedSwitchIdsRef.current;
+      if (queuedIds.size === 0 && trackedIds.size === 0) {
+        observedDisconnectedIds.clear();
+        return;
+      }
+
+      const snapshot = readLatestSocialAccountsSnapshot(
+        queryClient,
+        override ?? accountsSnapshotRef.current,
+      );
+      if (!snapshot) return;
+
+      const activeWhatsAppIds = new Set(
+        snapshot
+          .filter((account) => account?.platform === "whatsapp" && account?.is_active !== false)
+          .map((account) => account.id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0),
+      );
+      const reactivatedIds: string[] = [];
+
+      for (const id of new Set([...queuedIds, ...trackedIds])) {
+        if (!activeWhatsAppIds.has(id)) {
+          observedDisconnectedIds.add(id);
+        } else if (observedDisconnectedIds.has(id)) {
+          reactivatedIds.push(id);
+        }
+      }
+
+      if (reactivatedIds.length === 0) return;
+
+      for (const id of reactivatedIds) {
+        queuedIds.delete(id);
+        observedDisconnectedIds.delete(id);
+        if (blockedCleanupTokenRef.current?.endsWith(`:${id}`)) {
+          blockedCleanupTokenRef.current = null;
+        }
+      }
+
+      setDisconnectedSwitchIds((prev) => {
+        const next = new Set(prev);
+        let changed = false;
+        for (const id of reactivatedIds) {
+          if (next.delete(id)) changed = true;
+        }
+        return changed ? next : prev;
+      });
+    },
+    [queryClient],
+  );
+
   const flushPendingDisconnectCleanup = useCallback(() => {
+    reconcileReactivatedDisconnects();
     const queuedIds = pendingDisconnectedIdsRef.current;
     if (!isMountedRef.current || queuedIds.size === 0) {
       blockedCleanupTokenRef.current = null;
@@ -335,7 +461,12 @@ export default function Setup() {
     if (hasActiveBlocker(dataRouterContextRef.current?.router.state.blockers)) {
       blockedCleanupTokenRef.current = cleanupToken;
     }
-  }, [readCommittedSetupLocation, replaceLiveLocationSearch, resolveSetupLocation]);
+  }, [
+    readCommittedSetupLocation,
+    reconcileReactivatedDisconnects,
+    replaceLiveLocationSearch,
+    resolveSetupLocation,
+  ]);
 
   /** True while the navigation still in flight is one this page's tab control wrote. */
   const isOwnTabNavigationInFlight = useCallback((): boolean => {
@@ -347,6 +478,7 @@ export default function Setup() {
 
   const writeTabSelection = useCallback(
     (tab: string) => {
+      reconcileReactivatedDisconnects();
       // A tab click is an explicit action on this page, so the newest one supersedes a
       // same-page loader still in flight instead of being dropped.
       const liveLocation = resolveSetupLocation({ allowPendingSamePage: true });
@@ -375,10 +507,11 @@ export default function Setup() {
           ? pendingNav.location.key
           : null;
     },
-    [replaceLiveLocationSearch, resolveSetupLocation],
+    [reconcileReactivatedDisconnects, replaceLiveLocationSearch, resolveSetupLocation],
   );
 
   const applyQueuedTab = useCallback(() => {
+    reconcileReactivatedDisconnects();
     const queuedTab = queuedTabRef.current;
     if (queuedTab === null || !isMountedRef.current) return;
     if (isDataRouterBusy(dataRouterContextRef.current)) return;
@@ -388,7 +521,16 @@ export default function Setup() {
     }
     queuedTabRef.current = null;
     writeTabSelection(queuedTab);
-  }, [readCommittedSetupLocation, writeTabSelection]);
+  }, [readCommittedSetupLocation, reconcileReactivatedDisconnects, writeTabSelection]);
+
+  useEffect(() => {
+    reconcileReactivatedDisconnects({
+      accounts,
+      isLoading: accountsLoading,
+      isError: accountsError,
+      trackedIds: disconnectedSwitchIds,
+    });
+  }, [accounts, accountsLoading, accountsError, disconnectedSwitchIds, reconcileReactivatedDisconnects]);
 
   useEffect(() => {
     flushPendingDisconnectCleanup();
@@ -458,48 +600,6 @@ export default function Setup() {
     disconnectedSwitchIds,
     rawRequestedAccountId,
   ]);
-
-  useEffect(() => {
-    if (accountsLoading || accountsError) return;
-    const queuedIds = pendingDisconnectedIdsRef.current;
-    const observedDisconnectedIds = observedDisconnectedInAccountsRef.current;
-    if (queuedIds.size === 0 && disconnectedSwitchIds.size === 0) {
-      observedDisconnectedIds.clear();
-      return;
-    }
-
-    const activeWhatsAppIds = new Set(
-      accounts.filter((account) => account.platform === "whatsapp").map((account) => account.id),
-    );
-    const reactivatedIds: string[] = [];
-
-    for (const id of new Set([...queuedIds, ...disconnectedSwitchIds])) {
-      if (!activeWhatsAppIds.has(id)) {
-        observedDisconnectedIds.add(id);
-      } else if (observedDisconnectedIds.has(id)) {
-        reactivatedIds.push(id);
-      }
-    }
-
-    if (reactivatedIds.length === 0) return;
-
-    for (const id of reactivatedIds) {
-      queuedIds.delete(id);
-      observedDisconnectedIds.delete(id);
-      if (blockedCleanupTokenRef.current?.endsWith(`:${id}`)) {
-        blockedCleanupTokenRef.current = null;
-      }
-    }
-
-    setDisconnectedSwitchIds((prev) => {
-      const next = new Set(prev);
-      let changed = false;
-      for (const id of reactivatedIds) {
-        if (next.delete(id)) changed = true;
-      }
-      return changed ? next : new Set(prev);
-    });
-  }, [accounts, accountsLoading, accountsError, disconnectedSwitchIds]);
 
   const hasAccountParam = rawHasAccountParam && !isPendingSwitchCleanup;
   const requestedAccountId = hasAccountParam ? rawRequestedAccountId : null;

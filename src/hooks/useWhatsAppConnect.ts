@@ -232,6 +232,8 @@ export function useDiscardPendingWhatsAppQr() {
 export interface UseWhatsAppDisconnectOptions {
   /** Called after server disconnect succeeds and before query caches are refreshed. */
   onBeforeRefresh?: (socialAccountId: string) => void;
+  /** Called right after the disconnected account is evicted from cached social_accounts. */
+  onAccountEvicted?: (socialAccountId: string) => void;
 }
 
 export function useWhatsAppDisconnect(options?: UseWhatsAppDisconnectOptions) {
@@ -262,13 +264,20 @@ export function useWhatsAppDisconnect(options?: UseWhatsAppDisconnectOptions) {
       // Remove the confirmed-disconnected row from cached social_accounts right after
       // cancelling in-flight queries so URL cleanup never re-selects it from stale cache.
       await refreshWhatsAppAccountQueries(queryClient, DISCONNECT_REFRESH_KEYS, () => {
+        let evicted = false;
         queryClient.setQueriesData<Array<{ id?: string }>>(
           { queryKey: ["social_accounts"] },
-          (current) =>
-            Array.isArray(current) && current.some((account) => account?.id === socialAccountId)
-              ? current.filter((account) => account?.id !== socialAccountId)
-              : current,
+          (current) => {
+            if (Array.isArray(current) && current.some((account) => account?.id === socialAccountId)) {
+              evicted = true;
+              return current.filter((account) => account?.id !== socialAccountId);
+            }
+            return current;
+          },
         );
+        if (evicted) {
+          options?.onAccountEvicted?.(socialAccountId);
+        }
       });
     },
     onError: (err: Error) => {
