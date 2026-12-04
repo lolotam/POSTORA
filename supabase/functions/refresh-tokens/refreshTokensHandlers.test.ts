@@ -233,6 +233,8 @@ interface Probe {
   onAppSettingRead?: (key: string, current: Probe) => void;
   /** Real wall-time delays (ms) before resolving specific app_settings keys. */
   appSettingDelaysMs?: Record<string, number>;
+  /** When true, admin_email_token_health_alerts reads hang until aborted. */
+  hangHealthAlertToggleRead?: boolean;
   /** Optional hook invoked before reading instagram_story_jobs. */
   onStoryJobRead?: (current: Probe) => void;
   /** Optional hook invoked on each paged social_accounts read. */
@@ -726,6 +728,10 @@ function installClient(current: Probe) {
             current.grantScanCursorReadMode === "hang" &&
             this.table === "app_settings" &&
             this.filters.key === "protected_meta_grant_scan_cursor";
+          const shouldHangHealthAlertToggleRead =
+            current.hangHealthAlertToggleRead === true &&
+            this.table === "app_settings" &&
+            this.filters.key === "admin_email_token_health_alerts";
           const shouldHangBindingRead =
             current.hangBindingReadCall !== undefined &&
             this.table === "facebook_user_credential_bindings" &&
@@ -755,6 +761,7 @@ function installClient(current: Probe) {
             shouldHangStoryMarker ||
             shouldHangCadenceRowRead ||
             shouldHangGrantCursorRead ||
+            shouldHangHealthAlertToggleRead ||
             shouldHangBindingRead
           ) {
             const hangStartedAt = performance.now();
@@ -7520,5 +7527,174 @@ routeTest("a slow Batch-0 grant lookup exceeding its early sub-deadline still co
     assertEquals(current.grantScanCursor, fixture.metaIds[799]);
   } finally {
     Date.now = realDateNow;
+  }
+});
+
+// --- PR #626 round 2: Sol 6.2 review fixes ---------------------------------
+
+// PRRT_kwDOTBx00c6_sBDW: On the truncated scan path, `readCadenceRows` must
+// start BEFORE `resolveGrantAlertDeliverable` is awaited so a stalled cooldown
+// read does not burn the 750ms `CADENCE_ROWS_RESERVE_MS` and starve fleet
+// scoring when `readCadenceRows` itself completes quickly.
+routeTest("a truncated scan with a stalled grant-alert cooldown read still scores verified cadence accounts", async () => {
+  const realDateNow = Date.now;
+  let offsetMs = 0;
+  Date.now = () => realDateNow() + offsetMs;
+  try {
+    const baseNowMs = Date.now();
+    const fixture = round3TruncatedFixture(baseNowMs);
+    let grantReads = 0;
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(baseNowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: fixture.accounts,
+      bindings: fixture.bindings,
+      cadenceRows: [{
+        social_account_id: fixture.batch1StaleId,
+        last_success_at: fixture.staleAt,
+        last_outcome_at: fixture.staleAt,
+        created_at: fixture.staleAt,
+      }],
+      grantExpiries: [
+        { id: fixture.healthyCredId, token_expires_at: new Date(baseNowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+        { id: CREDENTIAL_ID, token_expires_at: new Date(baseNowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      // Cooldown read stalls past GRANT_ELIGIBILITY_IO_BUDGET_MS (750ms), while
+      // `readCadenceRows` itself completes quickly.
+      appSettingDelaysMs: {
+        protected_grant_alert_last_sent_at: 2_000,
+      },
+      onGrantRead: () => {
+        grantReads += 1;
+        // Leave only the 750ms CADENCE_ROWS_RESERVE_MS before grantDeadlineMs.
+        if (grantReads === 2) {
+          offsetMs += 3_250;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // Cooldown read timed out so no grant alert leaves, while fleet scoring
+    // still includes all 1600 cadence accounts and detects the stale one.
+    assertEquals(
+      current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert")).length,
+      0,
+    );
+    const healthAlerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+    assertEquals(healthAlerts.length, 1);
+    const body = JSON.parse(healthAlerts[0].body ?? "{}") as {
+      healthAlert: {
+        totalAccounts: number;
+        protectedStaleCount: number;
+        cadenceDataIncomplete?: boolean;
+      };
+    };
+    assertEquals(body.healthAlert.totalAccounts, 20600);
+    assertEquals(body.healthAlert.protectedStaleCount, 1);
+    assertEquals(body.healthAlert.cadenceDataIncomplete, undefined);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+// PRRT_kwDOTBx00c6_sBDb: On an unhealthy early sweep with no cached toggle, a
+// stalled `admin_email_token_health_alerts` read must time out after ~2,000ms
+// instead of burning until +57s, so fail-open alert delivery still launches
+// promptly with remaining delivery budget.
+routeTest("a stalled fleet-health alert toggle read times out in ~2s and launches the alert POST promptly", async () => {
+  const realDateNow = Date.now;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let nowMs = realDateNow();
+  const sweepStartedAtMs = nowMs;
+  let alertPostedElapsedMs: number | null = null;
+  const pendingTimers = new Map<number, { fireAt: number; fn: () => void }>();
+  let nextTimerId = 1;
+  let pumpScheduled = false;
+
+  const schedulePump = () => {
+    if (pumpScheduled || pendingTimers.size === 0) return;
+    pumpScheduled = true;
+    realSetTimeout(() => {
+      pumpScheduled = false;
+      if (pendingTimers.size === 0) return;
+      let earliestId: number | null = null;
+      let earliestFireAt = Number.POSITIVE_INFINITY;
+      for (const [id, entry] of pendingTimers.entries()) {
+        if (entry.fireAt < earliestFireAt) {
+          earliestFireAt = entry.fireAt;
+          earliestId = id;
+        }
+      }
+      if (earliestId === null) return;
+      const entry = pendingTimers.get(earliestId);
+      pendingTimers.delete(earliestId);
+      if (!entry) return;
+      if (entry.fireAt > nowMs) {
+        nowMs = entry.fireAt;
+      }
+      entry.fn();
+      schedulePump();
+    }, 0);
+  };
+
+  try {
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      accounts: [
+        account({
+          id: TIKTOK_ACCOUNT_ID,
+          platform: "tiktok",
+          platform_user_id: "tt-sbd",
+          platform_username: "tt_sbd",
+          access_token: TIKTOK_TOKEN,
+          refresh_token: TIKTOK_REFRESH,
+          ig_auth_type: null,
+          token_expires_at: "2020-01-01T00:00:00.000Z",
+        }),
+      ],
+      hangHealthAlertToggleRead: true,
+      onAlertPost: (body) => {
+        if ((body ?? "").includes("healthAlert")) {
+          alertPostedElapsedMs = Date.now() - sweepStartedAtMs;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+
+    Date.now = () => nowMs;
+    globalThis.setTimeout = ((cb: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      const id = nextTimerId++;
+      const ms = Math.max(0, Number(delay ?? 0));
+      pendingTimers.set(id, {
+        fireAt: nowMs + ms,
+        fn: () => {
+          if (typeof cb === "function") cb(...args);
+        },
+      });
+      schedulePump();
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+      if (typeof id === "number") {
+        pendingTimers.delete(id);
+      }
+    }) as typeof clearTimeout;
+
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    const healthAlerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+    assertEquals(healthAlerts.length, 1);
+    assertEquals(alertPostedElapsedMs !== null, true);
+    assertEquals((alertPostedElapsedMs ?? Number.POSITIVE_INFINITY) <= 2_500, true);
+    assertEquals((alertPostedElapsedMs ?? 0) >= 2_000, true);
+  } finally {
+    pendingTimers.clear();
+    Date.now = realDateNow;
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
   }
 });

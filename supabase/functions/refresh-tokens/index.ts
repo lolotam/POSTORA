@@ -73,6 +73,7 @@ import {
   computeGrantCandidateDeadlineMs,
   computeGrantMetadataDeadlineMs,
   computeGrantSliceDeadlineMs,
+  computeHealthAlertToggleDeadlineMs,
   computeHealthPrefixDeadlineMs,
   computeHealthScanDeadlineMs,
   computeHealthTailDeadlineMs,
@@ -3265,6 +3266,24 @@ async function reportAccountHealth(input: {
       )
       .map((account) => account.id);
 
+  const awaitCadenceRowsAfterGrantGate = async (
+    cadenceReadPromise: Promise<{ rows: Map<string, CadenceRowView>; complete: boolean; budgetExhausted: boolean }>,
+    cadenceDeadlineMs: number,
+  ): Promise<{ rows: Map<string, CadenceRowView>; complete: boolean; budgetExhausted: boolean }> => {
+    const cadenceRead = await awaitSettledWithin(
+      cadenceReadPromise,
+      computeCadenceRowsWaitDeadlineMs(
+        Date.now(),
+        cadenceDeadlineMs,
+        grantAlertDeliverable,
+        grantDeliveryDeadlineMs,
+      ),
+    );
+    return cadenceRead.available
+      ? cadenceRead.value
+      : { rows: new Map<string, CadenceRowView>(), complete: false, budgetExhausted: true };
+  };
+
   if (protectedReportingEnabled && accountRead.truncated) {
     if (!protectedAccountScanFailed && !metaScanEmptyOnBudget) {
       // Reserve a slice of the grant metadata deadline for `readCadenceRows`.
@@ -3310,20 +3329,18 @@ async function reportAccountHealth(input: {
     if (!canPersistGrantCursor) {
       nextGrantCursorToSave = undefined;
     }
+    // Start `readCadenceRows` before awaiting `resolveGrantAlertDeliverable` so
+    // a stalled cooldown read cannot burn the 750ms `CADENCE_ROWS_RESERVE_MS`
+    // and starve cadence scoring even when `readCadenceRows` settles quickly.
+    const cadenceReadPromise = readCadenceRows(
+      supabaseAdmin,
+      cadenceEligibleIdsFor(bindingsCheckedProtectedRows),
+      { deadlineMs: grantDeadlineMs },
+    );
     grantAlertDeliverable = await resolveGrantAlertDeliverable(
       isGrantDataComplete() && hasVerifiedExpiringGrant(checkedGrantProtectedRows),
     );
-    const cadenceWaitDeadlineMs = computeCadenceRowsWaitDeadlineMs(
-      Date.now(),
-      grantDeadlineMs,
-      grantAlertDeliverable,
-      grantDeliveryDeadlineMs,
-    );
-    rowsRead = await readCadenceRows(
-      supabaseAdmin,
-      cadenceEligibleIdsFor(bindingsCheckedProtectedRows),
-      { deadlineMs: cadenceWaitDeadlineMs },
-    );
+    rowsRead = await awaitCadenceRowsAfterGrantGate(cadenceReadPromise, grantDeadlineMs);
   } else if (protectedReportingEnabled && protectedRows.length > 0) {
     const bindingsRead = await readProtectedBindings(
       supabaseAdmin,
@@ -3370,18 +3387,7 @@ async function reportAccountHealth(input: {
     grantAlertDeliverable = await resolveGrantAlertDeliverable(
       hasExpiringGrants && protectedReportingEnabled,
     );
-    const cadenceRead = await awaitSettledWithin(
-      cadenceReadPromise,
-      computeCadenceRowsWaitDeadlineMs(
-        Date.now(),
-        healthDeadlineMs,
-        grantAlertDeliverable,
-        grantDeliveryDeadlineMs,
-      ),
-    );
-    rowsRead = cadenceRead.available
-      ? cadenceRead.value
-      : { rows: new Map<string, CadenceRowView>(), complete: false, budgetExhausted: true };
+    rowsRead = await awaitCadenceRowsAfterGrantGate(cadenceReadPromise, healthDeadlineMs);
   }
 
   const rows = rowsRead.rows;
@@ -3627,15 +3633,16 @@ async function reportAccountHealth(input: {
       ? Math.max(lastPartialHealthAlertSentAt.getTime(), lastHealthAlertSentAt.getTime())
       : (lastPartialHealthAlertSentAt ?? lastHealthAlertSentAt)?.getTime() ?? null)
     : lastHealthAlertSentAt?.getTime() ?? null;
-  // The DB toggle is consulted with the worker HEALTH deadline, not the +52s
-  // grant delivery cutoff: a sweep with no expiring grants that finishes fleet
-  // scoring between +52s and +57s has nothing to reserve for grant delivery, and
-  // reading the toggle with the cutoff turned a readable
-  // `health_alerts_enabled = false` into an unreadable one, which defaults to
-  // ENABLED and posts to `send-token-failure-alert` anyway.
+  // Bound the DB toggle read to a short independent I/O window capped by
+  // `workerHealthDeadlineMs` (NOT the +52s grant delivery cutoff and NOT raw
+  // +57s): a late sweep past +52s still retries/honours `false`, while a
+  // stalled read on an early sweep fails open in ~2s instead of burning until
+  // +57s and leaving ~3s for the alert POST.
   const shouldSendHealthAlert = healthPercentage < HEALTH_THRESHOLD_PERCENT &&
     (healthAlertCooldownTs === null || (healthNow.getTime() - healthAlertCooldownTs) > HEALTH_ALERT_COOLDOWN_MS) &&
-    await checkHealthAlertsEnabled(workerHealthDeadlineMs);
+    await checkHealthAlertsEnabled(
+      computeHealthAlertToggleDeadlineMs(Date.now(), workerHealthDeadlineMs),
+    );
 
   if (shouldSendHealthAlert) {
     console.log(`[health-alert] Health ${healthPercentage}% is below threshold ${HEALTH_THRESHOLD_PERCENT}%, sending admin alert`);

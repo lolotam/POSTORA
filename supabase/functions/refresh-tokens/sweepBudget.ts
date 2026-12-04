@@ -151,6 +151,29 @@ export const GRANT_ALERT_CADENCE_WAIT_MS = 1_500;
 export const GRANT_ELIGIBILITY_IO_BUDGET_MS = 750;
 
 /**
+ * Wall time a standalone fleet-health `admin_email_token_health_alerts` read
+ * may take before failing open to alert delivery.
+ *
+ * Without an independent short bound, a stalled settings read on an unhealthy
+ * early sweep with no cached toggle burns until `WORKER_HEALTH_DEADLINE_MS`
+ * (+57s), leaving ~3s before the 60s edge worker ceiling for the alert POST.
+ * Must stay larger than `GRANT_ELIGIBILITY_IO_BUDGET_MS` (750ms) so a toggle
+ * read that timed out during grant eligibility can still complete on retry.
+ */
+export const HEALTH_ALERT_TOGGLE_IO_BUDGET_MS = 2_000;
+
+/**
+ * Bounds the fleet-health alert-toggle lookup to a short I/O window capped
+ * by `workerHealthDeadlineMs`.
+ */
+export function computeHealthAlertToggleDeadlineMs(
+  nowMs: number,
+  workerHealthDeadlineMs: number,
+): number {
+  return Math.min(nowMs + HEALTH_ALERT_TOGGLE_IO_BUDGET_MS, workerHealthDeadlineMs);
+}
+
+/**
  * Caps how long `readCadenceRows` may still delay grant alert delivery.
  *
  * A sweep with no deliverable grant alert keeps the full health deadline so
