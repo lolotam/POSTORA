@@ -13,6 +13,7 @@ export const SWEEP_BUDGET_MS = 45_000;
  */
 export const HEALTH_REPORT_BUDGET_MS = 12_000;
 export const GRANT_SCAN_BUDGET_MS = 4_000;
+export const GRANT_METADATA_RESERVE_MS = 2_000;
 export const WORKER_HEALTH_DEADLINE_MS = 57_000;
 
 /**
@@ -65,4 +66,29 @@ export function computeHealthPrefixDeadlineMs(
   const remainingMs = Math.max(0, healthDeadlineMs - healthStartedAtMs);
   const reserveMs = Math.min(GRANT_SCAN_BUDGET_MS, Math.floor(remainingMs / 2));
   return healthDeadlineMs - reserveMs;
+}
+
+/**
+ * Reserves part of the grant scan slice for binding and grant-expiry lookups
+ * so Meta account pagination never starves metadata checks.
+ */
+export function computeGrantCandidateDeadlineMs(
+  grantStartedAtMs: number,
+  grantDeadlineMs: number,
+): number {
+  const remainingMs = Math.max(0, grantDeadlineMs - grantStartedAtMs);
+  const reserveMs = Math.min(GRANT_METADATA_RESERVE_MS, Math.floor(remainingMs / 2));
+  return grantDeadlineMs - reserveMs;
+}
+
+/**
+ * Reserves half of the remaining grant metadata slice for credential expiry
+ * lookups after binding lookups so bindings cannot starve expiry reads.
+ */
+export function computeGrantBindingsDeadlineMs(
+  metadataStartedAtMs: number,
+  grantDeadlineMs: number,
+): number {
+  const remainingMs = Math.max(0, grantDeadlineMs - metadataStartedAtMs);
+  return grantDeadlineMs - Math.floor(remainingMs / 2);
 }

@@ -1,10 +1,15 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
   ACCOUNT_WORST_CASE_MS,
+  computeGrantBindingsDeadlineMs,
+  computeGrantCandidateDeadlineMs,
   computeHealthPrefixDeadlineMs,
+  computeHealthScanDeadlineMs,
+  GRANT_METADATA_RESERVE_MS,
   GRANT_SCAN_BUDGET_MS,
   HEALTH_REPORT_BUDGET_MS,
   SWEEP_BUDGET_MS,
+  WORKER_HEALTH_DEADLINE_MS,
   mayStartAnotherAccount,
 } from "./sweepBudget.ts";
 
@@ -51,4 +56,26 @@ Deno.test("health prefix deadline reserves grant-scan budget only when protected
   // Under a tight remaining window, reserve is bounded to half of remaining budget.
   const tightDeadline = start + 2_000;
   assertEquals(computeHealthPrefixDeadlineMs(start, tightDeadline, true), start + 1_000);
+});
+
+Deno.test("grant candidate and bindings deadlines always reserve metadata budget", () => {
+  const start = 1_700_000_000_000;
+  const grantDeadline = start + GRANT_SCAN_BUDGET_MS;
+  assertEquals(
+    computeGrantCandidateDeadlineMs(start, grantDeadline),
+    grantDeadline - GRANT_METADATA_RESERVE_MS,
+  );
+  assertEquals(
+    computeGrantCandidateDeadlineMs(start, start + 1_000),
+    start + 500,
+  );
+  assertEquals(
+    computeGrantBindingsDeadlineMs(start + 2_000, grantDeadline),
+    start + 3_000,
+  );
+  // Health deadline never exceeds worker lifetime even after slow request setup.
+  assertEquals(
+    computeHealthScanDeadlineMs(start, start + 50_000),
+    start + WORKER_HEALTH_DEADLINE_MS,
+  );
 });

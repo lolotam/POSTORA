@@ -10,6 +10,7 @@ import {
   isStoryGuardOnlyRow,
   oldestDueDays,
   parseProtectedCadenceSettings,
+  parseStoryDeferralMarkers,
   PROTECTED_CADENCE_DEFAULT_INTERVAL_DAYS,
   PROTECTED_CADENCE_DEFAULT_MAX_PER_RUN,
   PROTECTED_CADENCE_GRANT_WARNING_DAYS,
@@ -20,6 +21,8 @@ import {
   PROTECTED_CADENCE_STORY_DEFERRAL_REASON,
   sanitizeCadenceReason,
   scopeCadenceRowToBinding,
+  serializeStoryDeferralMarkers,
+  storyDeferralRetryTimestamps,
   type CadenceAccountView,
   type CadenceRowView,
 } from "./protectedRefreshCadence.ts";
@@ -1024,4 +1027,79 @@ Deno.test("a row that records only the Story guard is recognised exactly", () =>
     isStoryGuardOnlyRow({ last_success_at: null, last_outcome: null, last_reason: null }),
     false,
   );
+});
+
+Deno.test("story deferral retry markers rotate guarded accounts and clear on relink", () => {
+  const recentDeferral = new Date(NOW - 2 * 60 * 60 * 1000).toISOString();
+  const expiredBackoffDeferral = new Date(NOW - 2 * DAY_MS).toISOString();
+  const staleFailureAt = new Date(NOW - 10 * DAY_MS).toISOString();
+  const olderFailureAt = new Date(NOW - 5 * DAY_MS).toISOString();
+  const bindingAnchor = new Date(NOW - 20 * DAY_MS).toISOString();
+  const relinkAnchor = new Date(NOW - 60 * 1000).toISOString();
+
+  // Parser ignores malformed entries and preserves valid markers; serializer prunes expired ones.
+  const parsed = parseStoryDeferralMarkers({
+    bad: { deferred_at: "not-a-date" },
+    wrongAnchorType: { deferred_at: recentDeferral, binding_anchor: 42 },
+    expired: {
+      deferred_at: new Date(NOW - 40 * DAY_MS).toISOString(),
+      binding_anchor: bindingAnchor,
+    },
+    acct_recent: { deferred_at: recentDeferral, binding_anchor: bindingAnchor },
+    acct_rotated: { deferred_at: expiredBackoffDeferral, binding_anchor: bindingAnchor },
+    acct_relinked: { deferred_at: recentDeferral, binding_anchor: bindingAnchor },
+  });
+  assertEquals(parsed.has("bad"), false);
+  assertEquals(parsed.has("wrongAnchorType"), false);
+  const serialized = serializeStoryDeferralMarkers(parsed, NOW, 30);
+  assertEquals("expired" in serialized, false);
+  assertEquals("acct_recent" in serialized, true);
+
+  const retryTimestamps = storyDeferralRetryTimestamps(
+    parsed,
+    new Map([
+      ["acct_recent", bindingAnchor],
+      ["acct_rotated", bindingAnchor],
+      ["acct_relinked", relinkAnchor],
+    ]),
+  );
+  assertEquals(retryTimestamps.get("acct_recent"), recentDeferral);
+  assertEquals(retryTimestamps.get("acct_rotated"), expiredBackoffDeferral);
+  // Relinking clears pre-relink Story-guard backoff immediately.
+  assertEquals(retryTimestamps.has("acct_relinked"), false);
+
+  const due = dueCadenceAccounts({
+    accounts: [
+      account({ id: "acct_recent" }),
+      account({ id: "acct_rotated" }),
+      account({ id: "acct_older" }),
+      account({ id: "acct_relinked" }),
+    ],
+    rows: [
+      cadenceRow("acct_recent", {
+        last_success_at: null,
+        last_outcome: "committed_failure",
+        last_outcome_at: staleFailureAt,
+      }),
+      cadenceRow("acct_rotated", {
+        last_success_at: null,
+        last_outcome: "committed_failure",
+        last_outcome_at: staleFailureAt,
+      }),
+      cadenceRow("acct_older", {
+        last_success_at: null,
+        last_outcome: "committed_failure",
+        last_outcome_at: olderFailureAt,
+      }),
+    ],
+    grantExpiries: new Map(),
+    storyDeferralMarkers: retryTimestamps,
+    intervalDays: 7,
+    nowMs: NOW,
+    isProtected: () => true,
+  });
+
+  // acct_recent is held out by 1d retry backoff; acct_relinked has no row and goes first;
+  // acct_older (5d ago) runs ahead of acct_rotated (stale 10d failure but deferred 2d ago).
+  assertEquals(due.map((entry) => entry.id), ["acct_relinked", "acct_older", "acct_rotated"]);
 });

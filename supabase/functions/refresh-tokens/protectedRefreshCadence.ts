@@ -252,6 +252,88 @@ export interface CadenceRowView {
 export const PROTECTED_CADENCE_STORY_DEFERRAL_REASON = "story_job_in_flight";
 
 /**
+ * `app_settings` key holding per-account Story-guard retry markers when the
+ * unfenced cadence RPC must be skipped to preserve failure or pre-relink
+ * evidence. Keeps queue rotation separate from attempt evidence.
+ */
+export const PROTECTED_CADENCE_STORY_DEFERRAL_MARKERS_KEY =
+  "protected_cadence_story_deferral_markers";
+
+const MAX_STORY_DEFERRAL_MARKERS = 1000;
+
+export interface StoryDeferralMarker {
+  deferredAt: string;
+  bindingAnchor: string | null;
+}
+
+/** Parses stored Story-guard retry markers, ignoring malformed entries. */
+export function parseStoryDeferralMarkers(raw: unknown): Map<string, StoryDeferralMarker> {
+  const markers = new Map<string, StoryDeferralMarker>();
+  if (!isPlainRecord(raw)) return markers;
+  for (const [accountId, entry] of Object.entries(raw)) {
+    if (!accountId || !isPlainRecord(entry)) continue;
+    const deferredAt = entry.deferred_at;
+    if (typeof deferredAt !== "string" || parseTimestamp(deferredAt) === null) continue;
+    const rawAnchor = entry.binding_anchor;
+    if (rawAnchor !== undefined && rawAnchor !== null && typeof rawAnchor !== "string") continue;
+    markers.set(accountId, {
+      deferredAt,
+      bindingAnchor: typeof rawAnchor === "string" && rawAnchor.length > 0 ? rawAnchor : null,
+    });
+  }
+  return markers;
+}
+
+/**
+ * Serializes Story-guard retry markers with bounded retention and size so the
+ * `app_settings` document cannot grow without bound.
+ */
+export function serializeStoryDeferralMarkers(
+  markers: ReadonlyMap<string, StoryDeferralMarker>,
+  nowMs: number,
+  retentionDays: number,
+): Record<string, { deferred_at: string; binding_anchor: string | null }> {
+  const maxAgeMs = Math.max(1, retentionDays) * DAY_MS;
+  const fresh: Array<{ accountId: string; marker: StoryDeferralMarker; deferredMs: number }> = [];
+  for (const [accountId, marker] of markers.entries()) {
+    const deferredMs = parseTimestamp(marker.deferredAt);
+    if (deferredMs === null || nowMs - deferredMs > maxAgeMs) continue;
+    fresh.push({ accountId, marker, deferredMs });
+  }
+  fresh.sort((left, right) => right.deferredMs - left.deferredMs);
+  const out: Record<string, { deferred_at: string; binding_anchor: string | null }> = {};
+  for (const entry of fresh.slice(0, MAX_STORY_DEFERRAL_MARKERS)) {
+    out[entry.accountId] = {
+      deferred_at: entry.marker.deferredAt,
+      binding_anchor: entry.marker.bindingAnchor,
+    };
+  }
+  return out;
+}
+
+/**
+ * Resolves effective Story-guard retry timestamps scoped to each account's
+ * current Page binding so relinking immediately clears pre-relink backoff.
+ */
+export function storyDeferralRetryTimestamps(
+  markers: ReadonlyMap<string, StoryDeferralMarker>,
+  bindingCreatedAt: ReadonlyMap<string, string | null>,
+): Map<string, string> {
+  const retryAt = new Map<string, string>();
+  for (const [accountId, marker] of markers.entries()) {
+    if (bindingCreatedAt.has(accountId)) {
+      const currentAnchor = bindingCreatedAt.get(accountId) ?? null;
+      if (marker.bindingAnchor !== currentAnchor) continue;
+      const anchorMs = parseTimestamp(currentAnchor);
+      const deferredMs = parseTimestamp(marker.deferredAt);
+      if (anchorMs !== null && deferredMs !== null && deferredMs < anchorMs) continue;
+    }
+    retryAt.set(accountId, marker.deferredAt);
+  }
+  return retryAt;
+}
+
+/**
  * Whether the row records ONLY a Story-guard deferral.
  *
  * A row that has never held a successful reconciliation and whose last
@@ -298,6 +380,12 @@ function parseTimestamp(value: string | null | undefined): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+function maxTimestamp(left: number | null, right: number | null): number | null {
+  if (left === null) return right;
+  if (right === null) return left;
+  return Math.max(left, right);
+}
+
 /**
  * Whether the account is due.
  *
@@ -306,25 +394,29 @@ function parseTimestamp(value: string | null | undefined): number | null {
  * attempted and never succeeded, so it has to stay due.
  *
  * The retry backoff is a second gate on top: an account that was attempted
- * recently waits, so a permanently deferring account cannot hold the single
- * cadence slot on every run.
+ * or Story-deferred recently waits, so a permanently deferring account cannot
+ * hold the single cadence slot on every run.
  */
 export function isCadenceAccountDue(input: {
   lastSuccessAt: string | null;
   hasRow: boolean;
   lastOutcomeAt: string | null;
+  storyDeferredAt?: string | null;
   intervalDays: number;
   nowMs: number;
 }): boolean {
-  if (!input.hasRow) return true;
-
-  const lastOutcomeMs = parseTimestamp(input.lastOutcomeAt);
+  const effectiveOutcomeMs = maxTimestamp(
+    parseTimestamp(input.lastOutcomeAt),
+    parseTimestamp(input.storyDeferredAt),
+  );
   if (
-    lastOutcomeMs !== null &&
-    input.nowMs - lastOutcomeMs < PROTECTED_CADENCE_RETRY_BACKOFF_DAYS * DAY_MS
+    effectiveOutcomeMs !== null &&
+    input.nowMs - effectiveOutcomeMs < PROTECTED_CADENCE_RETRY_BACKOFF_DAYS * DAY_MS
   ) {
     return false;
   }
+
+  if (!input.hasRow) return true;
 
   const lastSuccessMs = parseTimestamp(input.lastSuccessAt);
   if (lastSuccessMs === null) return true;
@@ -334,10 +426,11 @@ export function isCadenceAccountDue(input: {
 /**
  * The due accounts, in the order they are worked through.
  *
- * Never recorded first, then the OLDEST LAST OUTCOME. The rotation key is
- * the last outcome, not the last success: an account whose reconciliation
- * keeps deferring has a recent outcome, so it goes to the back of the queue
- * and the accounts behind it get their turn.
+ * Never recorded first, then the OLDEST LAST OUTCOME (or Story retry marker).
+ * The rotation key is the last outcome/deferral, not the last success: an
+ * account whose reconciliation keeps deferring has a recent outcome or retry
+ * marker, so it goes to the back of the queue and the accounts behind it get
+ * their turn.
  *
  * The order matters: the sweep starts at most `maxPerRun` of them per run,
  * so a stable order is what keeps the tail from starving.
@@ -351,6 +444,7 @@ export function dueCadenceAccounts(input: {
   accounts: readonly CadenceAccountView[];
   rows: readonly CadenceRowView[];
   grantExpiries: ReadonlyMap<string, string | null>;
+  storyDeferralMarkers?: ReadonlyMap<string, string>;
   intervalDays: number;
   nowMs: number;
   isProtected: (account: CadenceAccountView) => boolean;
@@ -373,6 +467,7 @@ export function dueCadenceAccounts(input: {
       lastSuccessAt: row?.last_success_at ?? null,
       hasRow: row !== undefined,
       lastOutcomeAt: row?.last_outcome_at ?? null,
+      storyDeferredAt: input.storyDeferralMarkers?.get(account.id) ?? null,
       intervalDays: input.intervalDays,
       nowMs: input.nowMs,
     });
@@ -381,12 +476,18 @@ export function dueCadenceAccounts(input: {
   return due.sort((left, right) => {
     const leftRow = rowsByAccount.get(left.id);
     const rightRow = rowsByAccount.get(right.id);
-    const leftRecorded = leftRow !== undefined;
-    const rightRecorded = rightRow !== undefined;
+    const leftMs = maxTimestamp(
+      parseTimestamp(leftRow?.last_outcome_at ?? null),
+      parseTimestamp(input.storyDeferralMarkers?.get(left.id) ?? null),
+    );
+    const rightMs = maxTimestamp(
+      parseTimestamp(rightRow?.last_outcome_at ?? null),
+      parseTimestamp(input.storyDeferralMarkers?.get(right.id) ?? null),
+    );
+    const leftRecorded = leftRow !== undefined || leftMs !== null;
+    const rightRecorded = rightRow !== undefined || rightMs !== null;
     if (leftRecorded !== rightRecorded) return leftRecorded ? 1 : -1;
 
-    const leftMs = parseTimestamp(leftRow?.last_outcome_at ?? null);
-    const rightMs = parseTimestamp(rightRow?.last_outcome_at ?? null);
     if (leftMs === null && rightMs === null) return 0;
     if (leftMs === null) return -1;
     if (rightMs === null) return 1;
