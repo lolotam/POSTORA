@@ -734,10 +734,11 @@ Not part of this work: the usage ledger (issue #652), and bringing `mcp_reschedu
 
 MergePilot raised these on `4edefeff` after the three-round cap; the manager added them here; none was verified against code in the plan; the implementation PR for the phase named must verify each one and either satisfy it or rebut it with evidence.
 
-Two rules apply to every item in this appendix.
+Three rules apply to every item in this appendix.
 
-1. **Precedence.** Where an item conflicts with an earlier section, an acceptance test or a test number of this plan, the item wins. The implementation PR amends the conflicting section or test in the same PR, and its description lists each plan section and test it changed and why.
-2. **Gate before production.** The implementation PR must resolve or rebut each of its items, with evidence in the PR description, before its migration or switch is applied to production. The owner card for that PR lists every item with its status (satisfied, rebutted with evidence, or deferred to a named issue). The owner approves a PR only when no HIGH item is open. PR 3a and PR 3b also require every item assigned to PR 1 and PR 2 to be closed.
+1. **Precedence.** Where an item conflicts with an earlier section, an acceptance test or a test number of this plan, the item wins, unless the implementation PR rebuts that item with evidence in its description; a rebutted item changes nothing and the earlier section or test stays in force. When an item wins, the implementation PR amends the conflicting section or test in the same PR, and its description lists each plan section and test it changed and why.
+2. **Gate before production.** The implementation PR must resolve or rebut each of its items, with evidence in the PR description, before it is deployed to production: before its migration or switch is applied, and, for a PR that has no migration, before its merge to `main`, because merging deploys edge functions and the frontend. The owner card for that PR lists every item with its status: satisfied, rebutted with evidence, or deferred to a named issue. The owner approves a PR only when no HIGH item is open. PR 3a and PR 3b also require every item assigned to PR 1 and PR 2 to be closed.
+3. **Deferral.** Only a MEDIUM item may be deferred, and only to a named GitHub issue linked on the owner card. A deferred item counts as closed for the gate, and the owner approves each deferral on the card. A HIGH item cannot be deferred: it is satisfied or rebutted.
 
 | Item | Severity | Implementation PR | Thread |
 |---|---|---|---|
