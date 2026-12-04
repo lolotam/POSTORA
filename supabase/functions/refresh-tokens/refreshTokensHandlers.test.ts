@@ -213,6 +213,8 @@ interface Probe {
   hangCadenceRowRead?: boolean;
   /** Real wall time a meta_protected_refresh_cadence read takes before it settles. */
   cadenceRowDelayMs?: number;
+  /** Optional per-chunk delay resolver (ms) for meta_protected_refresh_cadence chunk reads. */
+  cadenceRowChunkDelayMs?: (chunkIds: readonly unknown[], current: Probe) => number | undefined;
   /** Real wall time the given 1-based facebook_user_credentials read takes before it settles. */
   grantReadDelayMs?: number;
   /** Which 1-based facebook_user_credentials read `grantReadDelayMs` applies to (default 1). */
@@ -693,7 +695,8 @@ function installClient(current: Probe) {
             ? this.filters.key
             : undefined;
           const slowMs = this.table === "meta_protected_refresh_cadence"
-            ? current.cadenceRowDelayMs
+            ? (current.cadenceRowChunkDelayMs?.(this.inFilter?.values ?? [], current) ??
+              current.cadenceRowDelayMs)
             // `grantReadCalls` is incremented inside `execute()`, which runs
             // after this delay, so the read about to happen is the NEXT index.
             : this.table === "facebook_user_credentials" &&
@@ -7697,4 +7700,409 @@ routeTest("a stalled fleet-health alert toggle read times out in ~2s and launche
     globalThis.setTimeout = realSetTimeout;
     globalThis.clearTimeout = realClearTimeout;
   }
+});
+
+// --- Issue #635: retain completed cadence batches when wait cap expires -----
+
+async function runWithVirtualClock(
+  fn: (clock: { nowMs: () => number; advanceBy: (ms: number) => void; flush: () => Promise<void> }) => Promise<void>,
+): Promise<void> {
+  const realDateNow = Date.now;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let currentNowMs = realDateNow();
+  const pendingTimers = new Map<number, { fireAt: number; fn: () => void }>();
+  let nextTimerId = 1;
+  let pumpScheduled = false;
+
+  const schedulePump = () => {
+    if (pumpScheduled || pendingTimers.size === 0) return;
+    pumpScheduled = true;
+    realSetTimeout(() => {
+      pumpScheduled = false;
+      if (pendingTimers.size === 0) return;
+      let earliestId: number | null = null;
+      let earliestFireAt = Number.POSITIVE_INFINITY;
+      for (const [id, entry] of pendingTimers.entries()) {
+        if (entry.fireAt < earliestFireAt) {
+          earliestFireAt = entry.fireAt;
+          earliestId = id;
+        }
+      }
+      if (earliestId === null) return;
+      const entry = pendingTimers.get(earliestId);
+      pendingTimers.delete(earliestId);
+      if (!entry) return;
+      if (entry.fireAt > currentNowMs) {
+        currentNowMs = entry.fireAt;
+      }
+      entry.fn();
+      schedulePump();
+    }, 0);
+  };
+
+  try {
+    Date.now = () => currentNowMs;
+    globalThis.setTimeout = ((cb: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      const id = nextTimerId++;
+      const ms = Math.max(0, Number(delay ?? 0));
+      pendingTimers.set(id, {
+        fireAt: currentNowMs + ms,
+        fn: () => {
+          if (typeof cb === "function") cb(...args);
+        },
+      });
+      schedulePump();
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+      if (typeof id === "number") {
+        pendingTimers.delete(id);
+      }
+    }) as typeof clearTimeout;
+
+    await fn({
+      nowMs: () => currentNowMs,
+      advanceBy: (ms: number) => {
+        currentNowMs += ms;
+      },
+      flush: async () => {
+        for (let i = 0; i < 10 && pendingTimers.size > 0; i++) {
+          await new Promise((resolve) => realSetTimeout(resolve, 5));
+        }
+      },
+    });
+  } finally {
+    pendingTimers.clear();
+    Date.now = realDateNow;
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
+}
+
+routeTest("non-truncated sweep retains completed cadence chunk 1 when chunk 2 stalls past wait cap", async () => {
+  await runWithVirtualClock(async (clock) => {
+    const baseNowMs = clock.nowMs();
+    const healthyCredId = "9a2c0001-0000-4000-8000-000000000099";
+    const staleAt = new Date(baseNowMs - 20 * 24 * 60 * 60 * 1000).toISOString();
+    const recentAt = new Date(baseNowMs - 2 * 24 * 60 * 60 * 1000).toISOString();
+    // 250 cadence-eligible Meta accounts -> 2 chunks (chunk 1 = 200, chunk 2 = 50)
+    // inside the same concurrent batch, plus 100 expired TikTok accounts so
+    // fleet health is below threshold and emits healthAlert.
+    const metaIds = Array.from({ length: 250 }, (_, index) =>
+      `0f1f1000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const tiktokIds = Array.from({ length: 100 }, (_, index) =>
+      `0f1f2000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const chunk1StaleId = metaIds[0];
+    const chunk1HealthyOldBindingId = metaIds[1];
+    const chunk2StaleId = metaIds[200];
+    const events: string[] = [];
+    let healthAdvanced = false;
+    let grantAlertElapsedMs: number | null = null;
+    let chunk2Settled = false;
+
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(baseNowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: [
+        ...metaIds.map((id, index) => cadenceAccount({ id, platform_username: `ig_635_nt_${index}` })),
+        ...tiktokIds.map((id, index) =>
+          account({
+            id,
+            platform: "tiktok",
+            platform_user_id: `tt-635-nt-${index}`,
+            platform_username: `tt_635_nt_${index}`,
+            access_token: "tk-1",
+            refresh_token: "rt-1",
+            ig_auth_type: null,
+            token_expires_at: "2020-01-01T00:00:00.000Z",
+          })
+        ),
+      ],
+      bindings: metaIds.map((id, index) => ({
+        ...cadenceBinding(id),
+        credential_id: index === 0 ? CREDENTIAL_ID : healthyCredId,
+        // Give chunk1HealthyOldBindingId an old binding past the activation grace so
+        // it stays healthy ONLY if its recent cadence row is actually retained.
+        created_at: id === chunk1StaleId || id === chunk1HealthyOldBindingId || id === chunk2StaleId
+          ? staleAt
+          : recentAt,
+        updated_at: id === chunk1StaleId || id === chunk1HealthyOldBindingId || id === chunk2StaleId
+          ? staleAt
+          : recentAt,
+      })),
+      cadenceRows: [
+        {
+          social_account_id: chunk1StaleId,
+          last_success_at: staleAt,
+          last_outcome_at: staleAt,
+          created_at: staleAt,
+        },
+        {
+          social_account_id: chunk1HealthyOldBindingId,
+          last_success_at: recentAt,
+          last_outcome_at: recentAt,
+          created_at: staleAt,
+        },
+        {
+          social_account_id: chunk2StaleId,
+          last_success_at: staleAt,
+          last_outcome_at: staleAt,
+          created_at: staleAt,
+        },
+      ],
+      grantExpiries: [
+        { id: healthyCredId, token_expires_at: new Date(baseNowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+        { id: CREDENTIAL_ID, token_expires_at: new Date(baseNowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      cadenceRowChunkDelayMs: (chunkIds) => {
+        if (chunkIds.includes(chunk2StaleId)) {
+          return 2_500;
+        }
+        return undefined;
+      },
+      onAfterCadenceRowRead: () => {
+        if (events.includes("chunk-1-settled")) {
+          chunk2Settled = true;
+          events.push("chunk-2-settled");
+        } else {
+          events.push("chunk-1-settled");
+        }
+      },
+      onAlertPost: (body) => {
+        if ((body ?? "").includes("protectedGrantAlert")) {
+          grantAlertElapsedMs = clock.nowMs() - baseNowMs;
+          events.push("grant-alert");
+          assertEquals(chunk2Settled, false);
+        }
+      },
+      onAppSettingRead: (key) => {
+        if (!healthAdvanced && key === "credential_facebook_user_mode") {
+          healthAdvanced = true;
+          clock.advanceBy(49_000);
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    assertEquals(events.includes("chunk-1-settled"), true);
+    assertEquals(events.includes("grant-alert"), true);
+    // Grant alert waited at most GRANT_ALERT_CADENCE_WAIT_MS (1,500ms) from +49,000ms
+    // (capped at +50,500ms < +52,000ms delivery deadline), never waiting for chunk 2's 2,500ms.
+    assertEquals(grantAlertElapsedMs !== null, true);
+    assertEquals((grantAlertElapsedMs ?? Number.POSITIVE_INFINITY) <= 50_600, true);
+
+    const healthAlerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+    assertEquals(healthAlerts.length, 1);
+    const body = JSON.parse(healthAlerts[0].body ?? "{}") as {
+      healthAlert: {
+        totalAccounts: number;
+        healthyCount: number;
+        protectedStaleCount: number;
+        cadenceDataIncomplete?: boolean;
+      };
+    };
+    // Chunk 1's 200 cadence accounts ARE scored (199 healthy + 1 stale) + 100 expired TikTok = 300 total.
+    // Chunk 2's 50 stalled accounts are excluded and cadenceDataIncomplete stays true.
+    assertEquals(body.healthAlert.totalAccounts, 300);
+    assertEquals(body.healthAlert.healthyCount, 199);
+    assertEquals(body.healthAlert.protectedStaleCount, 1);
+    assertEquals(body.healthAlert.cadenceDataIncomplete, true);
+
+    await clock.flush();
+  });
+});
+
+routeTest("truncated sweep retains completed cadence batch when later chunk stalls past wait cap", async () => {
+  await runWithVirtualClock(async (clock) => {
+    const baseNowMs = clock.nowMs();
+    const fixture = round3TruncatedFixture(baseNowMs);
+    const recentAt = new Date(baseNowMs - 2 * 24 * 60 * 60 * 1000).toISOString();
+    const chunk1StaleId = fixture.metaIds[0];
+    const chunk1HealthyOldBindingId = fixture.metaIds[1];
+    const events: string[] = [];
+    let healthAdvanced = false;
+    let grantAlertElapsedMs: number | null = null;
+    let laterBatchSettled = false;
+
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(baseNowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: fixture.accounts,
+      bindings: fixture.bindings.map((binding, index) => ({
+        ...binding,
+        credential_id: index === 0 ? CREDENTIAL_ID : fixture.healthyCredId,
+        // Give chunk1HealthyOldBindingId an old binding past the activation grace so
+        // it stays healthy ONLY if its recent cadence row is actually retained.
+        created_at: index === 0 || index === 1 || fixture.metaIds[index] === fixture.batch1StaleId
+          ? fixture.staleAt
+          : binding.created_at,
+        updated_at: index === 0 || index === 1 || fixture.metaIds[index] === fixture.batch1StaleId
+          ? fixture.staleAt
+          : binding.updated_at,
+      })),
+      cadenceRows: [
+        {
+          social_account_id: chunk1StaleId,
+          last_success_at: fixture.staleAt,
+          last_outcome_at: fixture.staleAt,
+          created_at: fixture.staleAt,
+        },
+        {
+          social_account_id: chunk1HealthyOldBindingId,
+          last_success_at: recentAt,
+          last_outcome_at: recentAt,
+          created_at: fixture.staleAt,
+        },
+        {
+          social_account_id: fixture.batch1StaleId,
+          last_success_at: fixture.staleAt,
+          last_outcome_at: fixture.staleAt,
+          created_at: fixture.staleAt,
+        },
+      ],
+      grantExpiries: [
+        { id: fixture.healthyCredId, token_expires_at: new Date(baseNowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+        { id: CREDENTIAL_ID, token_expires_at: new Date(baseNowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      // Batch 0 (metaIds[0..799]) settles immediately; Batch 1's chunk containing
+      // batch1StaleId (metaIds[800..999]) stalls past the 1,500ms cadence wait cap.
+      cadenceRowChunkDelayMs: (chunkIds) => {
+        if (chunkIds.includes(fixture.batch1StaleId)) {
+          return 2_500;
+        }
+        return undefined;
+      },
+      onAfterCadenceRowRead: () => {
+        if (events.includes("grant-alert")) {
+          laterBatchSettled = true;
+        }
+      },
+      onAlertPost: (body) => {
+        if ((body ?? "").includes("protectedGrantAlert")) {
+          grantAlertElapsedMs = clock.nowMs() - baseNowMs;
+          events.push("grant-alert");
+          assertEquals(laterBatchSettled, false);
+        }
+      },
+      onAppSettingRead: (key) => {
+        if (!healthAdvanced && key === "credential_facebook_user_mode") {
+          healthAdvanced = true;
+          clock.advanceBy(49_000);
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    assertEquals(events.includes("grant-alert"), true);
+    assertEquals(grantAlertElapsedMs !== null, true);
+    assertEquals((grantAlertElapsedMs ?? Number.POSITIVE_INFINITY) <= 50_600, true);
+
+    const healthAlerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+    assertEquals(healthAlerts.length, 1);
+    const body = JSON.parse(healthAlerts[0].body ?? "{}") as {
+      healthAlert: {
+        totalAccounts: number;
+        healthyCount: number;
+        protectedStaleCount: number;
+        cadenceDataIncomplete?: boolean;
+      };
+    };
+    // Batch 0 (800 Meta accounts) + the other 3 chunks in Batch 1 (600 Meta accounts)
+    // settled cleanly (1,400 Meta accounts, 1 stale) + 19,000 TikTok (5,000 healthy)
+    // = 20,400 total; the stalled 200-account chunk containing batch1StaleId is excluded.
+    assertEquals(body.healthAlert.totalAccounts, 20400);
+    assertEquals(body.healthAlert.healthyCount, 6399);
+    assertEquals(body.healthAlert.protectedStaleCount, 1);
+    assertEquals(body.healthAlert.cadenceDataIncomplete, true);
+
+    await clock.flush();
+  });
+});
+
+routeTest("truncated sweep with partial binding coverage still scores settled cadence chunks", async () => {
+  await runWithVirtualClock(async (clock) => {
+    const baseNowMs = clock.nowMs();
+    const fixture = round3TruncatedFixture(baseNowMs);
+    const recentAt = new Date(baseNowMs - 2 * 24 * 60 * 60 * 1000).toISOString();
+    const chunk1StaleId = fixture.metaIds[0];
+    const chunk1HealthyOldBindingId = fixture.metaIds[1];
+    const chunk2StalledId = fixture.metaIds[200];
+    let healthAdvanced = false;
+
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(baseNowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: fixture.accounts,
+      bindings: fixture.bindings.map((binding, index) => ({
+        ...binding,
+        credential_id: index === 0 ? CREDENTIAL_ID : fixture.healthyCredId,
+        created_at: index === 0 || index === 1 ? fixture.staleAt : binding.created_at,
+        updated_at: index === 0 || index === 1 ? fixture.staleAt : binding.updated_at,
+      })),
+      cadenceRows: [
+        {
+          social_account_id: chunk1StaleId,
+          last_success_at: fixture.staleAt,
+          last_outcome_at: fixture.staleAt,
+          created_at: fixture.staleAt,
+        },
+        {
+          social_account_id: chunk1HealthyOldBindingId,
+          last_success_at: recentAt,
+          last_outcome_at: recentAt,
+          created_at: fixture.staleAt,
+        },
+      ],
+      grantExpiries: [
+        { id: fixture.healthyCredId, token_expires_at: new Date(baseNowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+        { id: CREDENTIAL_ID, token_expires_at: new Date(baseNowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      // Batch 0 bindings (calls 1..4 -> metaIds[0..799]) succeed; Batch 1 fails on call 5
+      // so global `bindingsComplete` is false. Meanwhile Batch 0's cadence chunk containing
+      // metaIds[200..399] stalls past the wait cap, leaving 600 settled Meta accounts.
+      failBindingReadCall: 5,
+      cadenceRowChunkDelayMs: (chunkIds) => {
+        if (chunkIds.includes(chunk2StalledId)) {
+          return 2_500;
+        }
+        return undefined;
+      },
+      onAppSettingRead: (key) => {
+        if (!healthAdvanced && key === "credential_facebook_user_mode") {
+          healthAdvanced = true;
+          clock.advanceBy(49_000);
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    const healthAlerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+    assertEquals(healthAlerts.length, 1);
+    const body = JSON.parse(healthAlerts[0].body ?? "{}") as {
+      healthAlert: {
+        totalAccounts: number;
+        healthyCount: number;
+        protectedStaleCount: number;
+        cadenceDataIncomplete?: boolean;
+      };
+    };
+    // 600 settled Batch-0 Meta accounts (599 healthy including chunk1HealthyOldBindingId,
+    // 1 stale) + 19,000 TikTok (5,000 healthy) = 19,600 total; stalled chunk 2 and
+    // failed-binding Batch 1 remain excluded, and cadenceDataIncomplete stays true.
+    assertEquals(body.healthAlert.totalAccounts, 19600);
+    assertEquals(body.healthAlert.healthyCount, 5599);
+    assertEquals(body.healthAlert.protectedStaleCount, 1);
+    assertEquals(body.healthAlert.cadenceDataIncomplete, true);
+
+    await clock.flush();
+  });
 });
