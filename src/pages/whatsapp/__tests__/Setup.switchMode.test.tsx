@@ -9,6 +9,7 @@ import {
   RouterProvider,
   Routes,
   createMemoryRouter,
+  useBlocker,
   useLocation,
   useNavigate,
 } from "react-router-dom";
@@ -60,12 +61,47 @@ vi.mock("@/hooks/useMessaging", () => ({
   }),
 }));
 
-vi.mock("@/hooks/useReconnectableWhatsApp", () => ({
-  useReconnectableWhatsApp: () => ({ data: [], isLoading: false }),
+const launchSignupMock = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/whatsappEmbeddedSignup", () => ({
+  launchWhatsAppSignup: launchSignupMock,
+  clearWhatsAppSignupConfigCache: vi.fn(),
 }));
-vi.mock("@/hooks/useReconnectableQrAccounts", () => ({
-  useReconnectableQrAccounts: () => ({ data: [], isLoading: false, isError: false, refetch: vi.fn() }),
+
+type ReconnectableRow = {
+  id: string;
+  platform_user_id: string;
+  platform_username: string | null;
+  connection_mode: string | null;
+  updated_at: string;
+};
+
+const reconnectableState = vi.hoisted(() => ({
+  meta: [] as ReconnectableRow[],
+  qr: [] as ReconnectableRow[],
 }));
+
+// Backed by real TanStack Query under the real query keys, so a 5-minute staleTime caches an
+// empty list exactly the way production does and only an explicit invalidation refreshes it.
+vi.mock("@/hooks/useReconnectableWhatsApp", async () => {
+  const { useQuery } = await import("@tanstack/react-query");
+  return {
+    useReconnectableWhatsApp: () =>
+      useQuery({
+        queryKey: ["whatsapp-reconnectable", "user-1"],
+        queryFn: () => Promise.resolve(reconnectableState.meta),
+      }),
+  };
+});
+vi.mock("@/hooks/useReconnectableQrAccounts", async () => {
+  const { useQuery } = await import("@tanstack/react-query");
+  return {
+    useReconnectableQrAccounts: () =>
+      useQuery({
+        queryKey: ["whatsapp-reconnectable-qr", "user-1"],
+        queryFn: () => Promise.resolve(reconnectableState.qr),
+      }),
+  };
+});
 vi.mock("@/hooks/useDeleteDisconnectedWhatsApp", () => ({
   DELETE_ACCOUNT_BUSY: "account_busy",
   DELETE_BLOCKED_BY_RECORDS: "blocked_by_records",
@@ -206,6 +242,8 @@ describe("WhatsApp Setup mode-switch disconnect cleanup (Issue #570 Item #5)", (
     vi.clearAllMocks();
     messagingState.isLoading = false;
     messagingState.isError = false;
+    reconnectableState.meta = [];
+    reconnectableState.qr = [];
     messagingState.accounts = [
       {
         id: "acc-wa-1",
@@ -624,5 +662,407 @@ describe("WhatsApp Setup mode-switch disconnect cleanup (Issue #570 Item #5)", (
       loaderDeferred.resolve("cleanup");
       disconnectDeferred.resolve({ data: { success: true }, error: null });
     }
+  });
+});
+
+/**
+ * Blocks only the tab click that still carries `?account=`. The deferred cleanup write drops
+ * `?account=`, so it must be allowed through or the test would be measuring the blocker.
+ */
+function NavigationBlocker() {
+  const blocker = useBlocker(({ nextLocation }) => {
+    const params = new URLSearchParams(nextLocation.search);
+    return params.get("tab") === "diagnostics" && params.has("account");
+  });
+
+  return (
+    <div>
+      <span data-testid="blocker-state">{blocker.state}</span>
+      {blocker.state === "blocked" && (
+        <>
+          <button type="button" onClick={() => blocker.reset()}>
+            Cancel navigation
+          </button>
+          <button type="button" onClick={() => blocker.proceed()}>
+            Proceed with navigation
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+
+async function renderDataRouterSetup(options: {
+  initialEntry: string;
+  loader?: (args: { request: Request }) => unknown;
+  controls?: React.ReactNode;
+  staleTime?: number;
+}) {
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, staleTime: options.staleTime ?? 0 },
+      mutations: { retry: false },
+    },
+  });
+
+  const router = createMemoryRouter(
+    [
+      {
+        path: "/messaging/whatsapp/setup",
+        loader: options.loader,
+        element: (
+          <>
+            {options.controls}
+            <Setup />
+          </>
+        ),
+      },
+      { path: "/dashboard", element: <div data-testid="data-dashboard">Dashboard</div> },
+    ],
+    { initialEntries: [options.initialEntry] },
+  );
+
+  const view = render(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+
+  // A route loader makes RouterProvider render nothing until the initial load settles.
+  await waitFor(() => {
+    expect(router.state.initialized).toBe(true);
+  });
+
+  return { ...view, router, client };
+}
+
+describe("WhatsApp Setup disconnect cleanup under a Data Router (Issue #570 Items #5 and #7)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    messagingState.isLoading = false;
+    messagingState.isError = false;
+    reconnectableState.meta = [];
+    reconnectableState.qr = [];
+    messagingState.accounts = [
+      {
+        id: "acc-wa-1",
+        platform: "whatsapp",
+        platform_user_id: "wa-phone-1",
+        platform_username: "Cloud Line",
+        avatar_url: null,
+        connection_mode: "cloud_api",
+        connected_at: "2026-02-01T00:00:00Z",
+      },
+      {
+        id: "acc-wa-2",
+        platform: "whatsapp",
+        platform_user_id: "wa-phone-2",
+        platform_username: "Coex Line",
+        avatar_url: null,
+        connection_mode: "coexistence",
+        connected_at: "2026-03-01T00:00:00Z",
+      },
+    ];
+  });
+
+  it("defers ?account= cleanup until a same-page loader settles, without flashing the unavailable card", async () => {
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    const tabLoaderDeferred = makeDeferred<null>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      loader: ({ request }) => {
+        const params = new URL(request.url).searchParams;
+        return params.get("tab") === "diagnostics" && params.has("account")
+          ? tabLoaderDeferred.promise
+          : null;
+      },
+    });
+
+    await startModeSwitchDisconnect();
+    await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+
+    expect(router.state.navigation.state).toBe("loading");
+    expect(router.state.navigation.location?.search).toBe("?account=acc-wa-1&tab=diagnostics");
+
+    // The disconnect settles while the tab loader is still running, and the refetch has
+    // already dropped the row.
+    messagingState.accounts = messagingState.accounts.filter((a) => a.id !== "acc-wa-1");
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    // The in-flight loader is not cancelled, nothing is written, and the destructive
+    // unavailable-account card never flashes.
+    expect(router.state.navigation.state).toBe("loading");
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    // The remaining number must not be silently targeted while the cleanup waits.
+    expect(screen.queryByText("Coex Line")).not.toBeInTheDocument();
+
+    await act(async () => {
+      tabLoaderDeferred.resolve(null);
+      await tabLoaderDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(router.state.navigation.state).toBe("idle");
+      expect(router.state.location.search).toBe("?tab=diagnostics");
+    });
+    expect(router.state.historyAction).toBe("REPLACE");
+    expect(screen.getByTestId("wa-diagnostics")).toHaveTextContent("acc-wa-2");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    tabLoaderDeferred.resolve(null);
+  });
+
+  it("keeps the latest tab click while a same-page loader is still in flight", async () => {
+    const pendingLoaders: Array<(value: null) => void> = [];
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      loader: ({ request }) => {
+        const params = new URL(request.url).searchParams;
+        if (!params.has("tab")) return null;
+        return new Promise<null>((resolve) => {
+          pendingLoaders.push(resolve);
+        });
+      },
+    });
+
+    await userEvent.click(screen.getByRole("tab", { name: "Webhooks" }));
+    expect(router.state.navigation.state).toBe("loading");
+    expect(router.state.navigation.location?.search).toBe("?account=acc-wa-1&tab=webhooks");
+
+    // The second click must supersede the first instead of being dropped.
+    await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+    expect(router.state.navigation.location?.search).toBe("?account=acc-wa-1&tab=diagnostics");
+
+    await act(async () => {
+      pendingLoaders.splice(0).forEach((resolve) => resolve(null));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(router.state.navigation.state).toBe("idle");
+      expect(router.state.location.search).toBe("?account=acc-wa-1&tab=diagnostics");
+    });
+    expect(screen.getByTestId("wa-diagnostics")).toHaveTextContent("acc-wa-1");
+  });
+
+  it("waits out a blocked navigation and cleans ?account= once the blocker is cancelled", async () => {
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <NavigationBlocker />,
+    });
+
+    await startModeSwitchDisconnect();
+    await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+
+    expect(screen.getByTestId("blocker-state")).toHaveTextContent("blocked");
+    expect(router.state.navigation.state).toBe("idle");
+
+    messagingState.accounts = messagingState.accounts.filter((a) => a.id !== "acc-wa-1");
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    // A replace under a blocker would reset it and throw away the user's answer.
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Cancel navigation" }));
+
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("");
+    });
+    expect(screen.getByTestId("blocker-state")).toHaveTextContent("unblocked");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("waits out a proceeding blocker and cleans ?account= after the navigation commits", async () => {
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    const tabLoaderDeferred = makeDeferred<null>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <NavigationBlocker />,
+      loader: ({ request }) => {
+        const params = new URL(request.url).searchParams;
+        return params.has("tab") ? tabLoaderDeferred.promise : null;
+      },
+    });
+
+    await startModeSwitchDisconnect();
+    await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+    expect(screen.getByTestId("blocker-state")).toHaveTextContent("blocked");
+
+    await userEvent.click(screen.getByRole("button", { name: "Proceed with navigation" }));
+    expect(screen.getByTestId("blocker-state")).toHaveTextContent("proceeding");
+    expect(router.state.navigation.state).toBe("loading");
+
+    messagingState.accounts = messagingState.accounts.filter((a) => a.id !== "acc-wa-1");
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await act(async () => {
+      tabLoaderDeferred.resolve(null);
+      await tabLoaderDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(router.state.navigation.state).toBe("idle");
+      expect(router.state.location.search).toBe("?tab=diagnostics");
+    });
+    expect(screen.getByTestId("wa-diagnostics")).toHaveTextContent("acc-wa-2");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    tabLoaderDeferred.resolve(null);
+  });
+
+  it("drops the queued cleanup when ?account= moves to another number while a loader is in flight", async () => {
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    const tabLoaderDeferred = makeDeferred<null>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <NavControls />,
+      loader: ({ request }) => {
+        const params = new URL(request.url).searchParams;
+        return params.has("tab") ? tabLoaderDeferred.promise : null;
+      },
+    });
+
+    await startModeSwitchDisconnect();
+    await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+    expect(router.state.navigation.state).toBe("loading");
+
+    // A different number is requested before the disconnect settles.
+    await userEvent.click(screen.getByRole("button", { name: "Switch account param" }));
+
+    await waitFor(() => {
+      expect(router.state.navigation.state).toBe("idle");
+      expect(router.state.location.search).toBe("?account=acc-wa-2");
+    });
+
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    expect(router.state.location.search).toBe("?account=acc-wa-2");
+    expect(screen.getByText("Coex Line")).toBeInTheDocument();
+
+    tabLoaderDeferred.resolve(null);
+  });
+
+  it("drops the queued cleanup when the router leaves Setup during the disconnect", async () => {
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <NavControls />,
+    });
+
+    await startModeSwitchDisconnect();
+    await userEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+    expect(await screen.findByTestId("data-dashboard")).toBeInTheDocument();
+
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    expect(router.state.location.pathname).toBe("/dashboard");
+    expect(router.state.location.search).toBe("");
+    expect(router.state.historyAction).toBe("PUSH");
+  });
+
+  it("refreshes both Previously connected lists despite the warm 5-minute cache, and drops the Meta row on connect", async () => {
+    messagingState.accounts = [messagingState.accounts[0]];
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+
+    const { router, client } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      staleTime: 5 * 60 * 1000,
+    });
+
+    // Both lists fetch once and cache an empty result as fresh for five minutes.
+    await waitFor(() => {
+      expect(client.getQueryState(["whatsapp-reconnectable", "user-1"])?.status).toBe("success");
+      expect(client.getQueryState(["whatsapp-reconnectable-qr", "user-1"])?.status).toBe("success");
+    });
+    expect(screen.queryByTestId("reconnectable-account")).not.toBeInTheDocument();
+
+    await startModeSwitchDisconnect();
+    await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+
+    // The server moves the row into both reconnectable lists and out of the active list.
+    reconnectableState.meta = [
+      {
+        id: "acc-wa-1",
+        platform_user_id: "wa-phone-1",
+        platform_username: "Cloud Line",
+        connection_mode: "cloud_api",
+        updated_at: "2026-04-01T00:00:00Z",
+      },
+    ];
+    reconnectableState.qr = [
+      {
+        id: "acc-wa-3",
+        platform_user_id: "wa-phone-3",
+        platform_username: "QR Line",
+        connection_mode: "evolution_qr",
+        updated_at: "2026-04-01T00:00:00Z",
+      },
+    ];
+    messagingState.accounts = [];
+
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?tab=diagnostics");
+    });
+
+    await userEvent.click(screen.getByRole("tab", { name: "Connect" }));
+
+    // A warm cache alone would have kept the empty result for five more minutes.
+    expect(await screen.findByText("Previously connected")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getAllByTestId("reconnectable-account")).toHaveLength(2);
+    });
+    expect(screen.getByText("Cloud Line")).toBeInTheDocument();
+    expect(screen.getByText("QR Line")).toBeInTheDocument();
+
+    // Step 3 reactivates the Meta row, so it has to leave the Meta list again.
+    reconnectableState.meta = [];
+    launchSignupMock.mockResolvedValue({ code: "test-code", mode: "coexistence" });
+    invokeMock.mockResolvedValue({ data: {}, error: null });
+
+    await userEvent.click(screen.getByRole("button", { name: "Connect with Coexistence" }));
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("reconnectable-account")).toHaveLength(1);
+    });
+    expect(screen.queryByText("Cloud Line")).not.toBeInTheDocument();
+    expect(screen.getByText("QR Line")).toBeInTheDocument();
   });
 });

@@ -1,8 +1,9 @@
-import { useCallback, useContext, useEffect, useLayoutEffect, useRef } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, Loader2, Settings2 } from "lucide-react";
 import {
   Link,
   UNSAFE_DataRouterContext,
+  UNSAFE_DataRouterStateContext,
   UNSAFE_NavigationContext,
   useLocation,
   useNavigate,
@@ -71,6 +72,41 @@ function readNavigatorLocation(navigator: unknown): LiveRouterLocation | null {
   };
 }
 
+/** The router location narrowed to Setup, or null when it sits on another route. */
+function asSetupLocation(
+  location: LiveRouterLocation,
+  basename: string,
+  setupPathname: string,
+): LiveRouterLocation | null {
+  const pathname = stripRouterBasename(location.pathname, basename);
+  if (pathname === null || pathname !== setupPathname) return null;
+  return {
+    pathname,
+    search: location.search,
+    hash: location.hash,
+    state: location.state,
+  };
+}
+
+/**
+ * A blocker that is `"blocked"` or `"proceeding"` is as busy as a running loader: a replace
+ * written while one is active would reset the blocker and discard the user's answer.
+ */
+function hasActiveBlocker(blockers: ReadonlyMap<string, { state: string }> | undefined): boolean {
+  if (!blockers) return false;
+  for (const blocker of blockers.values()) {
+    if (blocker.state === "blocked" || blocker.state === "proceeding") return true;
+  }
+  return false;
+}
+
+function isDataRouterBusy(dataContext: React.ContextType<typeof UNSAFE_DataRouterContext>): boolean {
+  if (!dataContext) return false;
+  const { navigation, blockers } = dataContext.router.state;
+  if (navigation.state === "loading" || navigation.state === "submitting") return true;
+  return hasActiveBlocker(blockers);
+}
+
 /** Millis since the account was last (re)connected, 0 when the row carries no dates. */
 function lastConnectedMs(account: MessagingAccount): number {
   const connected = Date.parse(account.connected_at ?? "");
@@ -91,9 +127,16 @@ export default function Setup() {
   const navigate = useNavigate();
   const navigationContext = useContext(UNSAFE_NavigationContext);
   const dataRouterContext = useContext(UNSAFE_DataRouterContext);
+  const dataRouterState = useContext(UNSAFE_DataRouterStateContext);
   const [searchParams] = useSearchParams();
   const { mutateAsync: disconnectForSwitch } = useWhatsAppDisconnect();
   const isMountedRef = useRef(true);
+  // Disconnected ids whose `?account=` cleanup could not be written yet because the Data
+  // Router was busy. They are flushed once it settles instead of being dropped.
+  const pendingDisconnectedIdsRef = useRef<Set<string>>(new Set());
+  const [disconnectedSwitchIds, setDisconnectedSwitchIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const setupPathnameRef = useRef(location.pathname);
   const locationRef = useRef<LiveRouterLocation>({
     pathname: location.pathname,
@@ -120,38 +163,46 @@ export default function Setup() {
 
   useEffect(() => {
     isMountedRef.current = true;
+    // The ref object is never reassigned, so the queued ids captured here are the ones to drop.
+    const pendingDisconnectedIds = pendingDisconnectedIdsRef.current;
     return () => {
       isMountedRef.current = false;
+      pendingDisconnectedIds.clear();
     };
   }, []);
 
-  const readSetupLiveLocation = useCallback((): LiveRouterLocation | null => {
-    const dataContext = dataRouterContextRef.current;
-    if (dataContext) {
-      const navState = dataContext.router.state.navigation.state;
-      // Replacing while a Data Router navigation is active aborts loaders and turns PUSH into REPLACE.
-      if (navState === "loading" || navState === "submitting") return null;
-    }
+  const resolveSetupLocation = useCallback(
+    (options?: { allowPendingSamePage?: boolean }): LiveRouterLocation | null => {
+      const allowPendingSamePage = options?.allowPendingSamePage ?? false;
+      const dataContext = dataRouterContextRef.current;
+      const navContext = navigationContextRef.current;
+      const basename = dataContext?.basename || navContext?.basename || "/";
+      const setupPathname = setupPathnameRef.current;
 
-    const navContext = navigationContextRef.current;
-    const rawLocation = dataContext
-      ? dataContext.router.state.location
-      : readNavigatorLocation(navContext?.navigator);
-    if (!rawLocation) {
-      return locationRef.current.pathname === setupPathnameRef.current ? locationRef.current : null;
-    }
+      if (dataContext) {
+        const { navigation, blockers } = dataContext.router.state;
+        // A replace written under a blocker resets it and throws away the user's answer.
+        if (hasActiveBlocker(blockers)) return null;
+        // A submission is the user's own in-flight action; never write over it.
+        if (navigation.state === "submitting") return null;
+        if (navigation.state === "loading") {
+          // Only an explicit user action on this page may read the in-flight URL, and only
+          // when that navigation stays on Setup.
+          if (!allowPendingSamePage || !navigation.location) return null;
+          return asSetupLocation(navigation.location, basename, setupPathname);
+        }
+      }
 
-    const basename = dataContext?.basename || navContext?.basename || "/";
-    const strippedPathname = stripRouterBasename(rawLocation.pathname, basename);
-    if (strippedPathname === null || strippedPathname !== setupPathnameRef.current) return null;
-
-    return {
-      pathname: strippedPathname,
-      search: rawLocation.search,
-      hash: rawLocation.hash,
-      state: rawLocation.state,
-    };
-  }, []);
+      const rawLocation = dataContext
+        ? dataContext.router.state.location
+        : readNavigatorLocation(navContext?.navigator);
+      if (!rawLocation) {
+        return locationRef.current.pathname === setupPathname ? locationRef.current : null;
+      }
+      return asSetupLocation(rawLocation, basename, setupPathname);
+    },
+    [],
+  );
 
   const replaceLiveLocationSearch = useCallback((liveLocation: LiveRouterLocation, nextParams: URLSearchParams) => {
     const nextSearch = nextParams.toString();
@@ -165,6 +216,41 @@ export default function Setup() {
     );
   }, []);
 
+  const flushPendingDisconnectCleanup = useCallback(() => {
+    if (!isMountedRef.current || pendingDisconnectedIdsRef.current.size === 0) return;
+    if (isDataRouterBusy(dataRouterContextRef.current)) return;
+
+    // Idle and unblocked: evaluate once and clear the queue so stale ids never linger.
+    const idsToClean = new Set(pendingDisconnectedIdsRef.current);
+    pendingDisconnectedIdsRef.current.clear();
+
+    const liveLocation = resolveSetupLocation();
+    if (!liveLocation) return;
+
+    const liveParams = new URLSearchParams(liveLocation.search);
+    const currentAccount = liveParams.get("account")?.trim();
+    if (!currentAccount || !idsToClean.has(currentAccount)) return;
+
+    liveParams.delete("account");
+    replaceLiveLocationSearch(liveLocation, liveParams);
+  }, [replaceLiveLocationSearch, resolveSetupLocation]);
+
+  useEffect(() => {
+    flushPendingDisconnectCleanup();
+  }, [dataRouterState?.navigation.state, dataRouterState?.blockers, location, flushPendingDisconnectCleanup]);
+
+  useEffect(() => {
+    const router = dataRouterContext?.router;
+    if (!router) return;
+    // A microtask, not a synchronous call: React Router completes a navigation inside
+    // updateState, and a tab that suspends under <Suspense> only commits afterwards.
+    return router.subscribe((nextState) => {
+      if (nextState.navigation.state === "idle" && pendingDisconnectedIdsRef.current.size > 0) {
+        queueMicrotask(flushPendingDisconnectCleanup);
+      }
+    });
+  }, [dataRouterContext, flushPendingDisconnectCleanup]);
+
   const handleSwitchDisconnect = useCallback(
     async (accountId: string) => {
       try {
@@ -174,22 +260,35 @@ export default function Setup() {
         return;
       }
       if (!isMountedRef.current) return;
-      // Read live navigator/router location rather than committed useSearchParams() so a
-      // suspended React.startTransition navigation is never clobbered or overwritten.
-      const liveLocation = readSetupLiveLocation();
-      if (!liveLocation) return;
-
-      const liveParams = new URLSearchParams(liveLocation.search);
-      if (liveParams.get("account")?.trim() !== accountId) return;
-
-      liveParams.delete("account");
-      replaceLiveLocationSearch(liveLocation, liveParams);
+      pendingDisconnectedIdsRef.current.add(accountId);
+      setDisconnectedSwitchIds((prev) => {
+        if (prev.has(accountId)) return prev;
+        const next = new Set(prev);
+        next.add(accountId);
+        return next;
+      });
+      flushPendingDisconnectCleanup();
     },
-    [disconnectForSwitch, readSetupLiveLocation, replaceLiveLocationSearch],
+    [disconnectForSwitch, flushPendingDisconnectCleanup],
   );
   const whatsappAccounts = accounts.filter((account) => account.platform === "whatsapp");
-  const hasAccountParam = searchParams.has("account");
-  const requestedAccountId = hasAccountParam ? (searchParams.get("account")?.trim() ?? "") : null;
+  const rawHasAccountParam = searchParams.has("account");
+  const rawRequestedAccountId = rawHasAccountParam ? (searchParams.get("account")?.trim() ?? "") : null;
+  // The number was just disconnected and its ?account= cleanup is still waiting on the
+  // router, so the URL still names a row the refetch already dropped.
+  const isPendingSwitchCleanup = Boolean(
+    rawRequestedAccountId && disconnectedSwitchIds.has(rawRequestedAccountId),
+  );
+
+  useEffect(() => {
+    if (disconnectedSwitchIds.size === 0) return;
+    if (!rawRequestedAccountId || !disconnectedSwitchIds.has(rawRequestedAccountId)) {
+      setDisconnectedSwitchIds(new Set());
+    }
+  }, [disconnectedSwitchIds, rawRequestedAccountId]);
+
+  const hasAccountParam = rawHasAccountParam && !isPendingSwitchCleanup;
+  const requestedAccountId = hasAccountParam ? rawRequestedAccountId : null;
   const requestedAccount =
     hasAccountParam && requestedAccountId
       ? whatsappAccounts.find((account) => account.id === requestedAccountId)
@@ -204,11 +303,23 @@ export default function Setup() {
 
   // When an explicit ?account=<id> was requested, target ONLY that number and never fall back
   // silently to another active number. Defaults apply only when no ?account= param was passed.
-  const scopedAccounts = hasAccountParam && requestedAccount ? [requestedAccount] : whatsappAccounts;
-  const primaryAccount = hasAccountParam
-    ? requestedAccount
-    : [...whatsappAccounts].sort((a, b) => lastConnectedMs(b) - lastConnectedMs(a))[0];
-  const diagnosticsAccount = hasAccountParam ? requestedAccount : whatsappAccounts[0];
+  // While a just-disconnected id's cleanup is still pending the row is gone, so nothing is
+  // targeted at all rather than pointing the account tools at a different number.
+  const scopedAccounts = isPendingSwitchCleanup
+    ? []
+    : hasAccountParam && requestedAccount
+      ? [requestedAccount]
+      : whatsappAccounts;
+  const primaryAccount = isPendingSwitchCleanup
+    ? undefined
+    : hasAccountParam
+      ? requestedAccount
+      : [...whatsappAccounts].sort((a, b) => lastConnectedMs(b) - lastConnectedMs(a))[0];
+  const diagnosticsAccount = isPendingSwitchCleanup
+    ? undefined
+    : hasAccountParam
+      ? requestedAccount
+      : whatsappAccounts[0];
 
   // Kept in the URL so a tab stays linkable and survives a reload — the redirect from the
   // retired /webhooks route depends on it.
@@ -216,12 +327,22 @@ export default function Setup() {
   const activeTab: SetupTab = isSetupTab(requested) ? requested : "connect";
 
   const selectTab = (tab: string) => {
-    const liveLocation = readSetupLiveLocation();
+    // A tab click is an explicit action on this page, so the newest one supersedes a
+    // same-page loader still in flight instead of being dropped.
+    const liveLocation = resolveSetupLocation({ allowPendingSamePage: true });
     if (!liveLocation) return;
 
     const nextParams = new URLSearchParams(liveLocation.search);
     if (tab === "connect") nextParams.delete("tab");
     else nextParams.set("tab", tab);
+
+    // Fold a queued disconnect cleanup for this id into the same single replace.
+    const currentAccount = nextParams.get("account")?.trim();
+    if (currentAccount && pendingDisconnectedIdsRef.current.has(currentAccount)) {
+      nextParams.delete("account");
+      pendingDisconnectedIdsRef.current.delete(currentAccount);
+    }
+
     replaceLiveLocationSearch(liveLocation, nextParams);
   };
 

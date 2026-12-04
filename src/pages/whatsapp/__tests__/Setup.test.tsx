@@ -1,4 +1,4 @@
-import { MemoryRouter, useNavigate } from "react-router-dom";
+import { BrowserRouter, MemoryRouter, useNavigate } from "react-router-dom";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -215,5 +215,66 @@ describe("WhatsApp Setup ?account= targeting", () => {
     await userEvent.click(screen.getByRole("button", { name: "Switch to second number" }));
     expect(screen.getByTestId("wa-setup")).toHaveTextContent("acc-wa-2:acc-wa-2");
     expect(screen.queryByText("Confirmation open")).not.toBeInTheDocument();
+  });
+
+  it("strips ?account= with a replace under a plain BrowserRouter, preserving other params and the hash", async () => {
+    // No Data Router here at all, so every router read has to fall back to the navigator.
+    window.history.replaceState(null, "", "/messaging/whatsapp/setup?account=acc-wa-1&other=keep#h1");
+    const replaceStateSpy = vi.spyOn(window.history, "replaceState");
+    const pushStateSpy = vi.spyOn(window.history, "pushState");
+
+    try {
+      render(
+        <BrowserRouter>
+          <Setup />
+        </BrowserRouter>,
+      );
+
+      expect(screen.getByTestId("wa-setup")).toHaveTextContent("acc-wa-1:acc-wa-1");
+
+      await userEvent.click(screen.getByRole("button", { name: "Finish switch disconnect" }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("wa-setup")).toHaveTextContent("all:acc-wa-1,acc-wa-2");
+      });
+      expect(window.location.search).toBe("?other=keep");
+      expect(window.location.hash).toBe("#h1");
+      expect(replaceStateSpy).toHaveBeenCalled();
+      expect(pushStateSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+      window.history.replaceState(null, "", "/");
+    }
+  });
+
+  it("still shows the unavailable card when ?account= changes to an id that never existed", async () => {
+    function AccountSwitcher() {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate("/messaging/whatsapp/setup?account=acc-gone")}>
+          Switch to missing number
+        </button>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={["/messaging/whatsapp/setup?account=acc-wa-1"]}>
+        <AccountSwitcher />
+        <Setup />
+      </MemoryRouter>,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Finish switch disconnect" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("wa-setup")).toHaveTextContent("all:acc-wa-1,acc-wa-2");
+    });
+
+    // The just-disconnected id is no longer in the URL, so it must not keep suppressing the
+    // alert for a genuinely unknown number.
+    await userEvent.click(screen.getByRole("button", { name: "Switch to missing number" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "The requested WhatsApp number is unavailable or no longer active.",
+    );
+    expect(screen.queryByTestId("wa-setup")).not.toBeInTheDocument();
   });
 });
