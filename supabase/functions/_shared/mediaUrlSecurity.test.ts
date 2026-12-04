@@ -1,12 +1,14 @@
 import { assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import {
   assertPublicMediaUrl,
+  DEFAULT_MEDIA_PROBE_PREFIX_BYTES,
   type DnsResolver,
   MEDIA_URL_NOT_ALLOWED,
   MEDIA_URL_TIMEOUT,
   MEDIA_URL_TOO_LARGE,
   MediaUrlSecurityError,
   probeMediaUrl,
+  redactMediaUrlForDiagnostics,
   validateMediaUrlDestination,
 } from "./mediaUrlSecurity.ts";
 
@@ -301,4 +303,86 @@ Deno.test("probeMediaUrl enforces size cap on Content-Length and streamed bodies
     contentType: "video/mp4",
     finalUrl: "https://cdn.example.com/exact.mp4",
   });
+
+  // HEAD Content-Length also enforces maxBytes when enforceMaxBytes is enabled (dgnV)
+  const headTooLarge = await assertRejects(
+    () =>
+      probeMediaUrl("https://cdn.example.com/head-huge.mp4", {
+        resolveDns: publicDns,
+        maxBytes: 100,
+        fetcher: () =>
+          Promise.resolve(
+            new Response(null, { status: 200, headers: { "content-length": "101" } }),
+          ),
+      }),
+    MediaUrlSecurityError,
+  );
+  assertEquals(headTooLarge.code, MEDIA_URL_TOO_LARGE);
+});
+
+Deno.test("probeMediaUrl with enforceMaxBytes: false allows >10 MiB HEAD/GET and reads only a bounded prefix on GET", async () => {
+  const headLarge = await probeMediaUrl("https://cdn.example.com/large-video.mp4", {
+    resolveDns: publicDns,
+    enforceMaxBytes: false,
+    fetcher: () =>
+      Promise.resolve(
+        new Response(null, {
+          status: 200,
+          headers: { "content-type": "video/mp4", "content-length": String(50 * 1024 * 1024) },
+        }),
+      ),
+  });
+  assertEquals(headLarge, {
+    ok: true,
+    contentType: "video/mp4",
+    finalUrl: "https://cdn.example.com/large-video.mp4",
+  });
+
+  let chunksPulled = 0;
+  let canceledLargeStream = false;
+  const largeStream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      chunksPulled++;
+      controller.enqueue(new Uint8Array(32 * 1024));
+    },
+    cancel() {
+      canceledLargeStream = true;
+    },
+  });
+
+  const getLarge = await probeMediaUrl("https://cdn.example.com/large-stream.mp4", {
+    resolveDns: publicDns,
+    enforceMaxBytes: false,
+    fetcher: (_input, init) => {
+      if (init?.method === "HEAD") return Promise.resolve(new Response(null, { status: 405 }));
+      return Promise.resolve(
+        new Response(largeStream, {
+          status: 200,
+          headers: { "content-type": "video/mp4", "content-length": String(50 * 1024 * 1024) },
+        }),
+      );
+    },
+  });
+  assertEquals(getLarge, {
+    ok: true,
+    contentType: "video/mp4",
+    finalUrl: "https://cdn.example.com/large-stream.mp4",
+  });
+  assertEquals(canceledLargeStream, true);
+  assertEquals(
+    chunksPulled <= Math.ceil(DEFAULT_MEDIA_PROBE_PREFIX_BYTES / (32 * 1024)) + 1,
+    true,
+    `Expected bounded GET prefix reads, pulled ${chunksPulled} chunks`,
+  );
+});
+
+Deno.test("redactMediaUrlForDiagnostics strips query params, fragments, and embedded credentials", () => {
+  assertEquals(
+    redactMediaUrlForDiagnostics("https://user:secret@cdn.example.com/clip.mp4?token=abc#part1"),
+    "https://cdn.example.com/clip.mp4",
+  );
+  assertEquals(
+    redactMediaUrlForDiagnostics("https://token@bad host/clip.mp4?X-Amz-Signature=xyz#frag"),
+    "https://bad host/clip.mp4",
+  );
 });

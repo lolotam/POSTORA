@@ -8,6 +8,7 @@ export const INVALID_MEDIA_URL = "INVALID_MEDIA_URL";
 export const DEFAULT_MEDIA_PROBE_TIMEOUT_MS = 10_000;
 export const DEFAULT_MEDIA_MAX_REDIRECTS = 5;
 export const DEFAULT_MEDIA_PROBE_MAX_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_MEDIA_PROBE_PREFIX_BYTES = 64 * 1024;
 
 export type MediaUrlErrorCode =
   | typeof MEDIA_URL_NOT_ALLOWED
@@ -39,6 +40,14 @@ export interface ProbeMediaUrlOptions {
   timeoutMs?: number;
   maxRedirects?: number;
   maxBytes?: number;
+  /**
+   * When true, enforces `maxBytes` against `Content-Length` (on both `HEAD`
+   * and `GET`) and streamed `GET` bytes. When false, leaves upload size limits
+   * to the downstream uploader and only reads a bounded `64 KiB` prefix on
+   * `GET` fallback to confirm stream reachability.
+   * Defaults to `options.maxBytes !== undefined`.
+   */
+  enforceMaxBytes?: boolean;
 }
 
 export type ProbeMediaUrlResult =
@@ -366,28 +375,69 @@ async function fetchValidatedRedirects(
   throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL redirect limit exceeded");
 }
 
-async function drainCappedBody(
-  response: Response,
+/**
+ * Strips query parameters, fragments, and embedded credentials from a media URL
+ * before logging or formatting diagnostic messages.
+ */
+export function redactMediaUrlForDiagnostics(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return trimmed
+      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/?#@\s]+@/i, "$1")
+      .replace(/[?#].*$/, "")
+      .slice(0, 120);
+  }
+}
+
+/** Redacts any URL substrings embedded inside an error or diagnostic message. */
+export function redactUrlsInMessage(message: string): string {
+  return message.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s)"'<>]+/gi, (match) =>
+    redactMediaUrlForDiagnostics(match)
+  );
+}
+
+function isDeclaredContentLengthWithinLimit(
+  contentLengthHeader: string | null,
   maxBytes: number,
-  deadline: number,
+): boolean {
+  if (contentLengthHeader === null || contentLengthHeader.trim() === "") return true;
+  const declared = Number(contentLengthHeader);
+  return !Number.isFinite(declared) || declared <= maxBytes;
+}
+
+async function probeResponseBody(
+  response: Response,
+  options: {
+    enforceMaxBytes: boolean;
+    maxBytes: number;
+    prefixBytes: number;
+    deadline: number;
+  },
 ): Promise<void> {
-  const contentLengthHeader = response.headers.get("content-length");
-  if (contentLengthHeader !== null) {
-    const declared = Number(contentLengthHeader);
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      await response.body?.cancel().catch(() => {});
-      throw new MediaUrlSecurityError(
-        MEDIA_URL_TOO_LARGE,
-        `Media URL response exceeds ${maxBytes} bytes`,
-      );
-    }
+  if (
+    options.enforceMaxBytes &&
+    !isDeclaredContentLengthWithinLimit(response.headers.get("content-length"), options.maxBytes)
+  ) {
+    await response.body?.cancel().catch(() => {});
+    throw new MediaUrlSecurityError(
+      MEDIA_URL_TOO_LARGE,
+      `Media URL response exceeds ${options.maxBytes} bytes`,
+    );
   }
   if (!response.body) return;
   const reader = response.body.getReader();
   let total = 0;
   try {
     for (;;) {
-      const remainingMs = deadline - Date.now();
+      const remainingMs = options.deadline - Date.now();
       if (remainingMs <= 0) {
         throw new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Media URL probe timed out");
       }
@@ -406,11 +456,16 @@ async function drainCappedBody(
       if (done) break;
       if (value) {
         total += value.byteLength;
-        if (total > maxBytes) {
-          throw new MediaUrlSecurityError(
-            MEDIA_URL_TOO_LARGE,
-            `Media URL response exceeds ${maxBytes} bytes`,
-          );
+        if (options.enforceMaxBytes) {
+          if (total > options.maxBytes) {
+            throw new MediaUrlSecurityError(
+              MEDIA_URL_TOO_LARGE,
+              `Media URL response exceeds ${options.maxBytes} bytes`,
+            );
+          }
+        } else if (total >= options.prefixBytes) {
+          // Stream reachability confirmed; leave large-file size enforcement to the uploader.
+          break;
         }
       }
     }
@@ -422,7 +477,7 @@ async function drainCappedBody(
 /**
  * Safely probes a caller-supplied media URL (`HEAD` with `GET` fallback),
  * validating scheme, credentials, public IP / DNS, every redirect hop, timeout,
- * and response size cap before connecting and reading.
+ * and optional size cap or bounded GET prefix before returning.
  */
 export async function probeMediaUrl(
   rawUrl: string,
@@ -432,6 +487,7 @@ export async function probeMediaUrl(
   const timeoutMs = options.timeoutMs ?? DEFAULT_MEDIA_PROBE_TIMEOUT_MS;
   const maxRedirects = options.maxRedirects ?? DEFAULT_MEDIA_MAX_REDIRECTS;
   const maxBytes = options.maxBytes ?? DEFAULT_MEDIA_PROBE_MAX_BYTES;
+  const enforceMaxBytes = options.enforceMaxBytes ?? (options.maxBytes !== undefined);
   const deadline = Date.now() + timeoutMs;
 
   const head = await fetchValidatedRedirects(rawUrl, {
@@ -442,9 +498,16 @@ export async function probeMediaUrl(
     maxRedirects,
   });
   const headType = head.response.headers.get("content-type");
+  const headContentLength = head.response.headers.get("content-length");
   await head.response.body?.cancel().catch(() => {});
 
   if (head.response.ok) {
+    if (enforceMaxBytes && !isDeclaredContentLengthWithinLimit(headContentLength, maxBytes)) {
+      throw new MediaUrlSecurityError(
+        MEDIA_URL_TOO_LARGE,
+        `Media URL response exceeds ${maxBytes} bytes`,
+      );
+    }
     return { ok: true, contentType: headType, finalUrl: head.finalUrl };
   }
 
@@ -465,6 +528,11 @@ export async function probeMediaUrl(
     };
   }
 
-  await drainCappedBody(get.response, maxBytes, deadline);
+  await probeResponseBody(get.response, {
+    enforceMaxBytes,
+    maxBytes,
+    prefixBytes: DEFAULT_MEDIA_PROBE_PREFIX_BYTES,
+    deadline,
+  });
   return { ok: true, contentType: getType, finalUrl: get.finalUrl };
 }

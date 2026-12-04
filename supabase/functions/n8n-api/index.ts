@@ -20,7 +20,6 @@ import { n8nWhatsAppSendRefusal } from "./optOutGate.ts";
 import { describeMessagingAccount } from "../_shared/n8nMessagingDispatch.ts";
 import { type CommentActionResult, deleteComment, hideComment, replyToComment } from "../_shared/commentActions.ts";
 import { parseSubscriptionFilters } from "./webhookFilters.ts";
-import { describeBase64Failure, normalizeBase64Media } from "../_shared/base64Media.ts";
 import { clientIpFromHeaders, isValidUuid } from "./requestGuards.ts";
 import { INVALID_JSON_MESSAGE, InvalidRequestBodyError, looksLikeJson, parseFormArray, parseJsonText, readJsonBody } from "./requestBody.ts";
 import { recordApiRefusal, recordRateLimitRefusal } from "./refusalLog.ts";
@@ -29,11 +28,19 @@ import {
   MediaUrlSecurityError,
   MEDIA_URL_NOT_ALLOWED,
   probeMediaUrl,
+  redactMediaUrlForDiagnostics,
+  redactUrlsInMessage,
 } from "../_shared/mediaUrlSecurity.ts";
 import {
+  FACEBOOK_REELS_MEDIA_REQUIRED,
+  isUploadedMediaVideo,
+  isVideoMimeType,
   parseStrictMediaBase64,
   parseStrictMediaUrls,
   preflightFacebookReelMedia,
+  probeMediaUrlBatch,
+  type ProbedMediaUrlItem,
+  validateBase64MediaBatch,
 } from "./mediaIntake.ts";
 import { handleCancelScheduledPost, handleCheckAccountHealth, handleDeletePost, handleReschedulePost, handleRetryFailedPost, handleSuggestBestTimes } from "./postActions.ts";
 import { MEDIA_QUOTA_CODE, invokeErrorText, isMediaQuotaMessage, mediaQuotaHumanMessage, mediaQuotaPreflight, quotaOnlyMessage, type QuotaRpc } from "../_shared/mediaQuotaError.ts";
@@ -278,7 +285,11 @@ function createPostError(
   );
 }
 
-function mediaQuotaFailureResponse(corsHeaders: Record<string, string>, errors: unknown[]): Response | null {
+function mediaQuotaFailureResponse(
+  corsHeaders: Record<string, string>,
+  errors: unknown[],
+  extra: Record<string, unknown> = {},
+): Response | null {
   const texts = errors.map((entry) => {
     if (typeof entry === "string") return entry;
     if (entry && typeof entry === "object" && typeof (entry as { error?: unknown }).error === "string") {
@@ -293,6 +304,7 @@ function mediaQuotaFailureResponse(corsHeaders: Record<string, string>, errors: 
     code: MEDIA_QUOTA_CODE,
     details: errors,
     error_details: { errors },
+    ...extra,
   });
 }
 
@@ -335,40 +347,54 @@ async function uploadToCloudinary(supabase: any, userId: string, payload: any): 
   return { ...mediaFile, public_url: result.url };
 }
 
-type MediaDownloadResult = { id: string; error?: string; errorCode?: string; fileType?: string };
+type MediaDownloadResult = {
+  id: string;
+  mediaFile?: Record<string, unknown>;
+  probedContentType?: string | null;
+  error?: string;
+  errorCode?: string;
+  fileType?: string;
+};
 
 // Helper function to download and upload media from URL
 async function downloadAndUploadMedia(
   supabase: Parameters<typeof uploadToCloudinary>[0],
   userId: string,
   mediaUrl: string,
+  precomputedProbe?: { contentType: string | null; finalUrl: string },
 ): Promise<MediaDownloadResult> {
-  console.log('Processing media from URL:', mediaUrl);
+  console.log('Processing media from URL:', redactMediaUrlForDiagnostics(mediaUrl));
 
   try {
     // Preflight: validate destination + redirects and verify URL is accessible before sending to Cloudinary
-    let probedType: string | null = null;
-    let finalUrl = mediaUrl;
-    try {
-      const probe = await probeMediaUrl(mediaUrl);
-      if (!probe.ok) {
-        return { id: '', error: probe.error, errorCode: 'MEDIA_UPLOAD_FAILED' };
+    let probedType: string | null = precomputedProbe?.contentType ?? null;
+    let finalUrl = precomputedProbe?.finalUrl ?? mediaUrl;
+    if (!precomputedProbe) {
+      try {
+        const probe = await probeMediaUrl(mediaUrl, { enforceMaxBytes: false });
+        if (!probe.ok) {
+          return { id: '', error: redactUrlsInMessage(probe.error), errorCode: 'MEDIA_UPLOAD_FAILED' };
+        }
+        probedType = probe.contentType;
+        finalUrl = probe.finalUrl;
+      } catch (fetchErr: unknown) {
+        if (fetchErr instanceof MediaUrlSecurityError) {
+          return { id: '', error: redactUrlsInMessage(fetchErr.message), errorCode: fetchErr.code };
+        }
+        const message = fetchErr instanceof Error ? redactUrlsInMessage(fetchErr.message) : 'network error';
+        return {
+          id: '',
+          error: `Cannot reach URL: ${redactMediaUrlForDiagnostics(mediaUrl).substring(0, 100)} — ${message}`,
+          errorCode: 'MEDIA_UPLOAD_FAILED',
+        };
       }
-      probedType = probe.contentType;
-      finalUrl = probe.finalUrl;
-    } catch (fetchErr: unknown) {
-      if (fetchErr instanceof MediaUrlSecurityError) {
-        return { id: '', error: fetchErr.message, errorCode: fetchErr.code };
-      }
-      const message = fetchErr instanceof Error ? fetchErr.message : 'network error';
-      return { id: '', error: `Cannot reach URL: ${mediaUrl.substring(0, 100)} — ${message}`, errorCode: 'MEDIA_UPLOAD_FAILED' };
     }
 
     const target = relayUploadTarget(finalUrl, probedType, crypto.randomUUID());
 
-    // Delegate to cloudinary-upload
+    // Pass the caller's original validated URL rather than a HEAD-specific redirect target.
     const mediaFile = await uploadToCloudinary(supabase, userId, {
-      externalUrl: finalUrl,
+      externalUrl: mediaUrl,
       fileName: target.fileName,
       fileType: target.fileType,
       platforms: [], // Will be updated by the main flow if needed
@@ -376,28 +402,47 @@ async function downloadAndUploadMedia(
     });
 
     console.log('Media uploaded successfully via Cloudinary:', mediaFile.id);
-    return { id: mediaFile.id, fileType: mediaFile.file_type || target.fileType };
+    return {
+      id: mediaFile.id,
+      mediaFile,
+      probedContentType: probedType,
+      fileType: mediaFile.file_type || target.fileType,
+    };
   } catch (error: any) {
-    console.error('Error in downloadAndUploadMedia:', error);
+    console.error(
+      'Error in downloadAndUploadMedia:',
+      error instanceof Error ? redactUrlsInMessage(error.message) : error,
+    );
     // Preserve the actual error message instead of sanitizing it away
-    const errorMsg = error?.message || 'Unknown upload error';
+    const errorMsg = error?.message ? redactUrlsInMessage(String(error.message)) : 'Unknown upload error';
     return { id: '', error: errorMsg, errorCode: 'MEDIA_UPLOAD_FAILED' };
   }
 }
 
 // Helper function to upload a single file from URL
-async function uploadFileFromUrl(supabase: any, userId: string, mediaUrl: string): Promise<any> {
-  console.log('Uploading file from URL via Cloudinary:', mediaUrl);
+async function uploadFileFromUrl(
+  supabase: any,
+  userId: string,
+  mediaUrl: string,
+  precomputedProbe?: { contentType: string | null; finalUrl: string },
+): Promise<any> {
+  console.log('Uploading file from URL via Cloudinary:', redactMediaUrlForDiagnostics(mediaUrl));
 
-  const probe = await probeMediaUrl(mediaUrl);
-  if (!probe.ok) {
-    throw new Error(probe.error);
+  let finalUrl = precomputedProbe?.finalUrl;
+  let contentType = precomputedProbe?.contentType;
+  if (!precomputedProbe) {
+    const probe = await probeMediaUrl(mediaUrl, { enforceMaxBytes: false });
+    if (!probe.ok) {
+      throw new Error(redactUrlsInMessage(probe.error));
+    }
+    finalUrl = probe.finalUrl;
+    contentType = probe.contentType;
   }
 
-  // Determine file details
-  const target = relayUploadTarget(probe.finalUrl, probe.contentType, crypto.randomUUID());
+  // Determine file details from probed metadata while sending the original validated URL.
+  const target = relayUploadTarget(finalUrl || mediaUrl, contentType, crypto.randomUUID());
   return await uploadToCloudinary(supabase, userId, {
-    externalUrl: probe.finalUrl,
+    externalUrl: mediaUrl,
     fileName: target.fileName,
     fileType: target.fileType,
   });
@@ -774,7 +819,7 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
       );
     }
   }
-  const finalMediaFileIds: string[] = rawMediaFileIds.map((id: string) => id.trim());
+  const finalMediaFileIds: string[] = rawMediaFileIds.map((id: string) => id.trim().toLowerCase());
 
   // Validate account_ids if provided BEFORE downloading/uploading any remote or base64 media.
   // Supports internal UUID 'id', 'platform_user_id', and 'user_identifier'.
@@ -1345,18 +1390,15 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
         hasPendingBase64: mediaBase64Array.length > 0,
       });
       if (!reelPreflight.ok) {
-        if (reelPreflight.status === 400) {
-          return await refusePost(
-            supabase,
-            userId,
-            corsHeaders,
-            400,
-            reelPreflight.errorCode,
-            reelPreflight.error,
-            reelPreflight.details ? { error_details: reelPreflight.details } : {},
-          );
-        }
-        return createPostError(corsHeaders, reelPreflight.status, reelPreflight.errorCode, reelPreflight.error);
+        return await refusePost(
+          supabase,
+          userId,
+          corsHeaders,
+          reelPreflight.status,
+          reelPreflight.errorCode,
+          reelPreflight.error,
+          reelPreflight.details ? { error_details: reelPreflight.details } : {},
+        );
       }
       reelHasVideoFromIds = reelPreflight.hasVideoFromIds;
     }
@@ -1750,92 +1792,160 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
   console.log('Built metadata fields:', Object.keys(metadata));
 
   // Now that all request options, accounts, and platform preflight checks succeeded,
-  // download media_urls and upload media_base64 (TKGz: never spend media quota on invalid requests).
-  console.log('Media URLs to process:', mediaUrlsArray);
-  const uploadedMediaTypes: string[] = [];
-
-  if (mediaUrlsArray.length > 0) {
-    console.log('Processing', mediaUrlsArray.length, 'media URLs...');
-    const uploadErrors: string[] = [];
-    let urlFailureCode: string | null = null;
-
-    for (const url of mediaUrlsArray) {
-      const result = await downloadAndUploadMedia(supabase, userId, url);
-      if (result.id) {
-        finalMediaFileIds.push(result.id);
-        if (result.fileType) uploadedMediaTypes.push(result.fileType);
-      } else if (result.error) {
-        uploadErrors.push(`${url}: ${result.error}`);
-        if (result.errorCode === MEDIA_URL_NOT_ALLOWED || !urlFailureCode) {
-          urlFailureCode = result.errorCode ?? 'MEDIA_UPLOAD_FAILED';
-        }
-      }
-    }
-
-    if (uploadErrors.length > 0) {
-      const quota = mediaQuotaFailureResponse(corsHeaders, uploadErrors);
-      if (quota) return quota;
-      const code = urlFailureCode ?? 'MEDIA_UPLOAD_FAILED';
-      return await refusePost(
-        supabase,
-        userId,
-        corsHeaders,
-        400,
-        code,
-        code === MEDIA_URL_NOT_ALLOWED
-          ? 'One or more media URLs are not allowed'
-          : 'Failed to upload media from URLs',
-        {
-          details: uploadErrors,
-          error_details: { errors: uploadErrors },
-          hint: 'Ensure all media URLs are publicly accessible direct links to image/video files',
-        },
-      );
-    }
-
-    console.log('Final media_file_ids after URL processing:', finalMediaFileIds);
-  }
-
-  if (mediaBase64Array.length > 0) {
-    console.log('Processing', mediaBase64Array.length, 'base64 media items...');
-    const uploadErrors: string[] = [];
-
-    for (let i = 0; i < mediaBase64Array.length; i++) {
-      const base64Data = mediaBase64Array[i];
-      const normalized = normalizeBase64Media(typeof base64Data === 'string' ? base64Data : '', undefined);
-      if (!normalized.ok) {
-        uploadErrors.push(`base64[${i}]: ${describeBase64Failure(normalized.reason)}`);
-        continue;
-      }
-      try {
-        const mediaFile = await uploadFileFromBase64(supabase, userId, normalized.dataUrl);
-        if (mediaFile?.id) {
-          finalMediaFileIds.push(mediaFile.id);
-          if (typeof mediaFile.file_type === 'string') uploadedMediaTypes.push(mediaFile.file_type);
-        }
-      } catch (err: unknown) {
-        uploadErrors.push(`base64[${i}]: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-
-    if (uploadErrors.length > 0) {
-      const quota = mediaQuotaFailureResponse(corsHeaders, uploadErrors);
-      if (quota) return quota;
-      return await refusePost(supabase, userId, corsHeaders, 400, 'MEDIA_UPLOAD_FAILED', 'None of the supplied base64 media could be uploaded.', {
-        details: uploadErrors,
-        error_details: { errors: uploadErrors },
-      });
-    }
-  }
-
-  if (isReelRequest && !reelHasVideoFromIds && !uploadedMediaTypes.includes('video')) {
+  // validate all base64/URL media inputs up front before spending upload quota or persisting any item.
+  console.log('Media URLs to process:', mediaUrlsArray.map(redactMediaUrlForDiagnostics));
+  const base64Validation = validateBase64MediaBatch(mediaBase64Array);
+  if (!base64Validation.ok) {
+    const detailErrors = base64Validation.errors.map((e) => `base64[${e.index}]: ${e.error}`);
     return await refusePost(
       supabase,
       userId,
       corsHeaders,
       400,
-      'FACEBOOK_REELS_MEDIA_REQUIRED',
+      'INVALID_MEDIA_BASE64',
+      'Invalid base64 media payload.',
+      { details: detailErrors, error_details: { errors: detailErrors } },
+    );
+  }
+
+  let probedUrlItems: ProbedMediaUrlItem[] = [];
+  if (mediaUrlsArray.length > 0) {
+    console.log('Probing', mediaUrlsArray.length, 'media URLs...');
+    const probeBatch = await probeMediaUrlBatch(mediaUrlsArray);
+    if (!probeBatch.ok) {
+      const detailErrors = probeBatch.errors.map((e) => `${e.url}: ${e.error}`);
+      return await refusePost(
+        supabase,
+        userId,
+        corsHeaders,
+        400,
+        probeBatch.errorCode,
+        probeBatch.errorCode === MEDIA_URL_NOT_ALLOWED
+          ? 'One or more media URLs are not allowed'
+          : 'Failed to validate media URLs',
+        {
+          details: detailErrors,
+          error_details: { errors: detailErrors },
+          hint: 'Ensure all media URLs are publicly accessible direct links to image/video files',
+        },
+      );
+    }
+    probedUrlItems = probeBatch.probed;
+  }
+
+  if (
+    isReelRequest &&
+    !reelHasVideoFromIds &&
+    probedUrlItems.length === 0 &&
+    base64Validation.items.length > 0 &&
+    !base64Validation.items.some((item) => isVideoMimeType(item.mimeType))
+  ) {
+    return await refusePost(
+      supabase,
+      userId,
+      corsHeaders,
+      400,
+      FACEBOOK_REELS_MEDIA_REQUIRED,
       'Facebook Reels require at least one video file; image-only media is not supported.',
+    );
+  }
+
+  const uploadedMediaFiles: any[] = [];
+  const uploadedMediaIds: string[] = [];
+  const uploadErrors: string[] = [];
+  const rawUploaderErrors: string[] = [];
+  let urlFailureCode: string | null = null;
+  let uploadedHasVideo = false;
+
+  if (probedUrlItems.length > 0) {
+    console.log('Processing', probedUrlItems.length, 'media URLs...');
+    for (const item of probedUrlItems) {
+      const result = await downloadAndUploadMedia(supabase, userId, item.url, {
+        finalUrl: item.finalUrl,
+        contentType: item.contentType,
+      });
+      if (result.id) {
+        finalMediaFileIds.push(result.id);
+        uploadedMediaIds.push(result.id);
+        if (result.mediaFile) uploadedMediaFiles.push(result.mediaFile);
+        if (
+          isUploadedMediaVideo(
+            result.mediaFile ?? { file_type: undefined, mime_type: undefined },
+            result.probedContentType,
+          )
+        ) {
+          uploadedHasVideo = true;
+        }
+      } else if (result.error) {
+        const cleanErr = redactUrlsInMessage(result.error);
+        uploadErrors.push(`${redactMediaUrlForDiagnostics(item.url)}: ${cleanErr}`);
+        rawUploaderErrors.push(cleanErr);
+        if (result.errorCode === MEDIA_URL_NOT_ALLOWED || !urlFailureCode) {
+          urlFailureCode = result.errorCode ?? 'MEDIA_UPLOAD_FAILED';
+        }
+      }
+    }
+  }
+
+  if (base64Validation.items.length > 0) {
+    console.log('Processing', base64Validation.items.length, 'base64 media items...');
+    for (let i = 0; i < base64Validation.items.length; i++) {
+      const item = base64Validation.items[i];
+      try {
+        const mediaFile = await uploadFileFromBase64(supabase, userId, item.dataUrl);
+        if (mediaFile?.id) {
+          finalMediaFileIds.push(mediaFile.id);
+          uploadedMediaIds.push(mediaFile.id);
+          uploadedMediaFiles.push(mediaFile);
+          if (isUploadedMediaVideo(mediaFile, item.mimeType)) {
+            uploadedHasVideo = true;
+          }
+        }
+      } catch (err: unknown) {
+        const cleanErr = redactUrlsInMessage(err instanceof Error ? err.message : String(err));
+        uploadErrors.push(`base64[${i}]: ${cleanErr}`);
+        rawUploaderErrors.push(cleanErr);
+      }
+    }
+  }
+
+  if (uploadErrors.length > 0) {
+    const committedExtra = uploadedMediaIds.length > 0
+      ? { uploaded_media_file_ids: uploadedMediaIds, media_files: uploadedMediaFiles }
+      : {};
+    const quota = mediaQuotaFailureResponse(corsHeaders, rawUploaderErrors, committedExtra);
+    if (quota) return quota;
+    const code = urlFailureCode ?? 'MEDIA_UPLOAD_FAILED';
+    return await refusePost(
+      supabase,
+      userId,
+      corsHeaders,
+      400,
+      code,
+      code === MEDIA_URL_NOT_ALLOWED
+        ? 'One or more media URLs are not allowed'
+        : 'Failed to upload media',
+      {
+        details: uploadErrors,
+        error_details: { errors: uploadErrors, ...committedExtra },
+        ...committedExtra,
+        hint: 'Ensure all media inputs are valid and publicly accessible',
+      },
+    );
+  }
+
+  if (isReelRequest && !reelHasVideoFromIds && !uploadedHasVideo) {
+    const committedExtra = uploadedMediaIds.length > 0
+      ? { uploaded_media_file_ids: uploadedMediaIds, media_files: uploadedMediaFiles }
+      : {};
+    return await refusePost(
+      supabase,
+      userId,
+      corsHeaders,
+      400,
+      FACEBOOK_REELS_MEDIA_REQUIRED,
+      'Facebook Reels require at least one video file; image-only media is not supported.',
+      committedExtra,
     );
   }
 
@@ -2049,74 +2159,83 @@ async function handleUploadMedia(supabase: any, userId: string, request: Request
       );
     }
     const urls = parsedUrls.urls;
-    let urlSecurityCode: string | null = null;
-    for (let i = 0; i < urls.length; i++) {
-      try {
-        const mediaFile = await uploadFileFromUrl(supabase, userId, urls[i]);
-        uploadedFiles.push(mediaFile);
-      } catch (error: any) {
-        if (error instanceof MediaUrlSecurityError && (!urlSecurityCode || error.code === MEDIA_URL_NOT_ALLOWED)) {
-          urlSecurityCode = error.code;
-        }
-        errors.push({ index: i, url: urls[i], error: error.message });
-      }
-    }
 
-    // Handle single or multiple base64 data. Every one of these fields may arrive as a
-    // bare string or as an array -- POST /api/v1/post declares media_base64 as an array
-    // and the MCP create_post schema copies that, so a client reusing the shape it already
-    // knows sends one here. Wrapping an array in another array made normalizeBase64Media
-    // call .trim() on it, which threw out of the loop as a 500.
     const asList = (value: unknown): unknown[] =>
       Array.isArray(value) ? value : (value === undefined || value === null ? [] : [value]);
     const dataItems = [...asList(files_data), ...asList(file_data), ...parseStrictMediaBase64(media_base64)];
     const names = [...asList(file_names), ...asList(file_name), ...asList(filename)];
-    for (let i = 0; i < dataItems.length; i++) {
-      // The uploader wants a data URL; clients send raw base64 just as often, and the
-      // tool description promises both.
-      const normalized = normalizeBase64Media(
-        typeof dataItems[i] === 'string' ? dataItems[i] as string : '',
-        typeof mime_type === 'string' ? mime_type : undefined,
-      );
-      if (!normalized.ok) {
-        errors.push({ index: i, error: describeBase64Failure(normalized.reason) });
-        continue;
-      }
-      try {
-        const mediaFile = await uploadFileFromBase64(
-          supabase, userId, normalized.dataUrl,
-          typeof names[i] === 'string' ? names[i] as string : undefined,
-        );
-        uploadedFiles.push(mediaFile);
-      } catch (error: any) {
-        errors.push({ index: i, error: error.message });
-      }
-    }
 
-    if (uploadedFiles.length === 0 && errors.length === 0) {
+    if (urls.length === 0 && dataItems.length === 0) {
       await recordApiRefusal(supabase, { userId, route: '/api/v1/upload-media', code: 'INVALID_REQUEST', status: 400 });
       return new Response(
         JSON.stringify({ error: 'No media provided. Use media_url, media_urls, file_data, or files_data', error_code: 'INVALID_REQUEST' }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
       );
+    }
+
+    // Pre-validate all base64 items and probe all URLs before uploading any item.
+    const base64Validation = validateBase64MediaBatch(
+      dataItems,
+      names,
+      typeof mime_type === 'string' ? mime_type : undefined,
+    );
+    if (!base64Validation.ok) {
+      await recordApiRefusal(supabase, { userId, route: '/api/v1/upload-media', code: 'INVALID_MEDIA_BASE64', status: 400 });
+      return new Response(
+        JSON.stringify({
+          success: false,
+          error: 'Invalid base64 media payload.',
+          error_code: 'INVALID_MEDIA_BASE64',
+          errors: base64Validation.errors,
+        }),
+        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+      );
+    }
+
+    const probeBatch = urls.length > 0 ? await probeMediaUrlBatch(urls) : { ok: true as const, probed: [] };
+    if (!probeBatch.ok) {
+      await recordApiRefusal(supabase, { userId, route: '/api/v1/upload-media', code: probeBatch.errorCode, status: 400 });
+      return new Response(
+        JSON.stringify({
+          success: false,
+          error: probeBatch.errorCode === MEDIA_URL_NOT_ALLOWED
+            ? 'One or more media URLs are not allowed'
+            : 'Failed to validate media URLs',
+          error_code: probeBatch.errorCode,
+          errors: probeBatch.errors,
+        }),
+        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+      );
+    }
+
+    for (let i = 0; i < probeBatch.probed.length; i++) {
+      const item = probeBatch.probed[i];
+      try {
+        const mediaFile = await uploadFileFromUrl(supabase, userId, item.url, {
+          finalUrl: item.finalUrl,
+          contentType: item.contentType,
+        });
+        uploadedFiles.push(mediaFile);
+      } catch (error: any) {
+        const cleanErr = error instanceof Error ? redactUrlsInMessage(error.message) : String(error);
+        errors.push({ index: i, url: redactMediaUrlForDiagnostics(item.url), error: cleanErr });
+      }
+    }
+
+    for (let i = 0; i < base64Validation.items.length; i++) {
+      const item = base64Validation.items[i];
+      try {
+        const mediaFile = await uploadFileFromBase64(supabase, userId, item.dataUrl, item.fileName);
+        uploadedFiles.push(mediaFile);
+      } catch (error: any) {
+        const cleanErr = error instanceof Error ? redactUrlsInMessage(error.message) : String(error);
+        errors.push({ index: i, error: cleanErr });
+      }
     }
 
     if (uploadedFiles.length === 0) {
       const quota = mediaQuotaFailureResponse(corsHeaders, errors);
       if (quota) return quota;
-    }
-
-    if (urlSecurityCode) {
-      await recordApiRefusal(supabase, { userId, route: '/api/v1/upload-media', code: urlSecurityCode, status: 400 });
-      return new Response(
-        JSON.stringify({
-          success: false,
-          error: 'One or more media URLs are not allowed',
-          error_code: urlSecurityCode,
-          errors,
-        }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
     }
 
     const uploadFailureCode = errors.length > 0 && uploadedFiles.length === 0 ? 'MEDIA_UPLOAD_FAILED' : undefined;

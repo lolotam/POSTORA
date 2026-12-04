@@ -1743,7 +1743,7 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
         `Expected YouTube playlistItems insert call, got ${JSON.stringify(ytPlaylistCalls)}`,
       );
 
-      // Malformed/blank media_base64 entries must reach base64 validation and return 400 MEDIA_UPLOAD_FAILED (r4791246847)
+      // Malformed/blank media_base64 entries must reach base64 pre-validation and return 400 INVALID_MEDIA_BASE64
       for (const badBase64 of [["   "], [123]]) {
         const badBase64Res = await callCreatePost({
           platforms: ["facebook"],
@@ -1752,7 +1752,7 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
           media_base64: badBase64,
         });
         assertEquals(badBase64Res.status, 400, JSON.stringify(badBase64));
-        assertEquals((await badBase64Res.json()).error_code, "MEDIA_UPLOAD_FAILED");
+        assertEquals((await badBase64Res.json()).error_code, "INVALID_MEDIA_BASE64");
       }
 
       const badTikTokBoolForm = new FormData();

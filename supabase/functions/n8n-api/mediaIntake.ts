@@ -1,9 +1,17 @@
 import {
   INVALID_MEDIA_URL,
+  MEDIA_URL_NOT_ALLOWED,
+  MediaUrlSecurityError,
+  probeMediaUrl,
+  type ProbeMediaUrlOptions,
+  redactMediaUrlForDiagnostics,
+  redactUrlsInMessage,
   validateMediaUrlDestination,
 } from "../_shared/mediaUrlSecurity.ts";
+import { describeBase64Failure, normalizeBase64Media } from "../_shared/base64Media.ts";
 
 export const FACEBOOK_REELS_MEDIA_REQUIRED = "FACEBOOK_REELS_MEDIA_REQUIRED";
+const DATA_URL_MIME_RE = /^data:([^;,]+);base64,/i;
 
 export type StrictMediaUrlsResult =
   | { ok: true; urls: string[] }
@@ -34,11 +42,12 @@ function validateSingleMediaUrlEntry(rawEntry: unknown): StrictMediaUrlsResult {
     };
   }
   const trimmed = rawEntry.trim();
+  const safeDisplay = redactMediaUrlForDiagnostics(trimmed).slice(0, 120);
   if (/\s/.test(trimmed)) {
     return {
       ok: false,
       errorCode: INVALID_MEDIA_URL,
-      error: `Invalid media URL: "${trimmed.slice(0, 120)}".`,
+      error: `Invalid media URL: "${safeDisplay}".`,
     };
   }
   try {
@@ -47,7 +56,7 @@ function validateSingleMediaUrlEntry(rawEntry: unknown): StrictMediaUrlsResult {
     return {
       ok: false,
       errorCode: INVALID_MEDIA_URL,
-      error: `Invalid media URL: "${trimmed.slice(0, 120)}".`,
+      error: `Invalid media URL: "${safeDisplay}".`,
     };
   }
   const destCheck = validateMediaUrlDestination(trimmed);
@@ -61,7 +70,11 @@ function validateSingleMediaUrlEntry(rawEntry: unknown): StrictMediaUrlsResult {
   return { ok: true, urls: [trimmed] };
 }
 
-function parseSingleUrlField(rawValue: unknown): StrictMediaUrlsResult {
+function parseSingleUrlField(
+  rawValue: unknown,
+  options: { allowCommaSplit?: boolean } = {},
+): StrictMediaUrlsResult {
+  const allowCommaSplit = options.allowCommaSplit ?? true;
   if (Array.isArray(rawValue)) {
     const urls: string[] = [];
     for (const entry of rawValue) {
@@ -114,13 +127,18 @@ function parseSingleUrlField(rawValue: unknown): StrictMediaUrlsResult {
         error: "media_urls JSON value must be an array.",
       };
     }
-    return parseSingleUrlField(parsed);
+    return parseSingleUrlField(parsed, { allowCommaSplit: true });
+  }
+
+  // Never split a singular `media_url` or any URL carrying query parameters (`?`).
+  if (!allowCommaSplit || trimmed.includes("?")) {
+    return validateSingleMediaUrlEntry(trimmed);
   }
 
   if (
     trimmed.startsWith(",") ||
     /,\s*,\s*(?=[a-z][a-z0-9+.-]*:\/\/)/i.test(trimmed) ||
-    (!trimmed.includes("?") && /,\s*$/.test(trimmed))
+    /,\s*$/.test(trimmed)
   ) {
     return {
       ok: false,
@@ -148,9 +166,13 @@ export function parseStrictMediaUrls(
   mediaUrl: unknown,
 ): StrictMediaUrlsResult {
   const urls: string[] = [];
-  for (const field of [mediaUrls, mediaUrl]) {
-    if (field === undefined || field === null) continue;
-    const parsed = parseSingleUrlField(field);
+  const fields: Array<{ value: unknown; allowCommaSplit: boolean }> = [
+    { value: mediaUrls, allowCommaSplit: true },
+    { value: mediaUrl, allowCommaSplit: false },
+  ];
+  for (const field of fields) {
+    if (field.value === undefined || field.value === null) continue;
+    const parsed = parseSingleUrlField(field.value, { allowCommaSplit: field.allowCommaSplit });
     if (!parsed.ok) return parsed;
     urls.push(...parsed.urls);
   }
@@ -196,10 +218,168 @@ export function isFacebookReelRequest(
   return postTypes.includes("reel") || mediaTypes.includes("REELS");
 }
 
+export function extractDataUrlMime(dataUrl: string): string | null {
+  const match = DATA_URL_MIME_RE.exec(dataUrl.trim());
+  return match ? match[1].trim().toLowerCase() : null;
+}
+
+export function isVideoMimeType(mimeType: string | null | undefined): boolean {
+  return typeof mimeType === "string" && mimeType.trim().toLowerCase().startsWith("video/");
+}
+
 export function isVideoMediaRow(row: { file_type?: unknown; mime_type?: unknown }): boolean {
   if (row.file_type === "video") return true;
   return typeof row.mime_type === "string" &&
     row.mime_type.trim().toLowerCase().startsWith("video/");
+}
+
+/**
+ * Determines whether a newly uploaded `media_files` row is a video using its
+ * persisted metadata, falling back to verified MIME / probed `Content-Type`
+ * only when the row omits both `file_type` and `mime_type` (never URL extension).
+ */
+export function isUploadedMediaVideo(
+  mediaFile: { file_type?: unknown; mime_type?: unknown },
+  fallbackMime?: string | null,
+): boolean {
+  if (isVideoMediaRow(mediaFile)) return true;
+  const hasRowMetadata =
+    (typeof mediaFile.file_type === "string" && mediaFile.file_type.trim() !== "") ||
+    (typeof mediaFile.mime_type === "string" && mediaFile.mime_type.trim() !== "");
+  if (hasRowMetadata) return false;
+  return isVideoMimeType(fallbackMime);
+}
+
+export interface ValidatedBase64MediaItem {
+  dataUrl: string;
+  mimeType: string | null;
+  fileName?: string;
+}
+
+export type Base64BatchValidationResult =
+  | { ok: true; items: ValidatedBase64MediaItem[] }
+  | { ok: false; errors: Array<{ index: number; error: string }> };
+
+/**
+ * Normalizes and validates all base64 media items up front before any upload
+ * starts so a malformed entry alongside valid media never creates orphan uploads.
+ */
+export function validateBase64MediaBatch(
+  items: unknown[],
+  names: unknown[] = [],
+  mimeHint?: string,
+): Base64BatchValidationResult {
+  const validated: ValidatedBase64MediaItem[] = [];
+  const errors: Array<{ index: number; error: string }> = [];
+
+  for (let i = 0; i < items.length; i++) {
+    const raw = items[i];
+    const normalized = normalizeBase64Media(
+      typeof raw === "string" ? raw : "",
+      mimeHint,
+    );
+    if (!normalized.ok) {
+      errors.push({ index: i, error: describeBase64Failure(normalized.reason) });
+    } else {
+      validated.push({
+        dataUrl: normalized.dataUrl,
+        mimeType: extractDataUrlMime(normalized.dataUrl),
+        fileName: typeof names[i] === "string" ? names[i] as string : undefined,
+      });
+    }
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+  return { ok: true, items: validated };
+}
+
+export interface ProbedMediaUrlItem {
+  url: string;
+  finalUrl: string;
+  contentType: string | null;
+}
+
+export type MediaUrlProbeBatchResult =
+  | { ok: true; probed: ProbedMediaUrlItem[] }
+  | { ok: false; errorCode: string; errors: Array<{ index: number; url: string; error: string }> };
+
+type SingleUrlProbeOutcome =
+  | { ok: true; item: ProbedMediaUrlItem }
+  | { ok: false; errorCode: string; error: string };
+
+async function probeSingleMediaUrl(
+  rawUrl: string,
+  options: ProbeMediaUrlOptions,
+): Promise<SingleUrlProbeOutcome> {
+  try {
+    const probe = await probeMediaUrl(rawUrl, { enforceMaxBytes: false, ...options });
+    if (!probe.ok) {
+      return {
+        ok: false,
+        errorCode: "MEDIA_UPLOAD_FAILED",
+        error: redactUrlsInMessage(probe.error),
+      };
+    }
+    return {
+      ok: true,
+      item: { url: rawUrl, finalUrl: probe.finalUrl, contentType: probe.contentType },
+    };
+  } catch (err: unknown) {
+    if (err instanceof MediaUrlSecurityError) {
+      return {
+        ok: false,
+        errorCode: err.code,
+        error: redactUrlsInMessage(err.message),
+      };
+    }
+    const message = err instanceof Error ? redactUrlsInMessage(err.message) : "network error";
+    const safeUrl = redactMediaUrlForDiagnostics(rawUrl).substring(0, 100);
+    return {
+      ok: false,
+      errorCode: "MEDIA_UPLOAD_FAILED",
+      error: `Cannot reach URL: ${safeUrl} — ${message}`,
+    };
+  }
+}
+
+/**
+ * Probes every URL in the batch before any upload begins so a late URL failure
+ * never leaves earlier items committed in storage.
+ */
+export async function probeMediaUrlBatch(
+  urls: string[],
+  options: ProbeMediaUrlOptions = {},
+): Promise<MediaUrlProbeBatchResult> {
+  const probed: ProbedMediaUrlItem[] = [];
+  const errors: Array<{ index: number; url: string; error: string }> = [];
+  let urlFailureCode: string | null = null;
+
+  for (let i = 0; i < urls.length; i++) {
+    const outcome = await probeSingleMediaUrl(urls[i], options);
+    if (outcome.ok) {
+      probed.push(outcome.item);
+    } else {
+      if (outcome.errorCode === MEDIA_URL_NOT_ALLOWED || !urlFailureCode) {
+        urlFailureCode = outcome.errorCode;
+      }
+      errors.push({
+        index: i,
+        url: redactMediaUrlForDiagnostics(urls[i]),
+        error: outcome.error,
+      });
+    }
+  }
+
+  if (errors.length > 0) {
+    return {
+      ok: false,
+      errorCode: urlFailureCode ?? "MEDIA_UPLOAD_FAILED",
+      errors,
+    };
+  }
+  return { ok: true, probed };
 }
 
 export interface ReelMediaLookupClient {
@@ -237,7 +417,7 @@ export async function preflightFacebookReelMedia(
 
   let hasVideoFromIds = false;
   if (mediaFileIds.length > 0) {
-    const uniqueIds = [...new Set(mediaFileIds)];
+    const uniqueIds = [...new Set(mediaFileIds.map((id) => id.trim().toLowerCase()))];
     const client = supabase as ReelMediaLookupClient;
     const { data, error } = await client
       .from("media_files")
@@ -246,6 +426,7 @@ export async function preflightFacebookReelMedia(
       .in("id", uniqueIds);
 
     if (error) {
+      console.error("preflightFacebookReelMedia lookup failed:", error.message || error);
       return {
         ok: false,
         status: 500,
@@ -255,7 +436,7 @@ export async function preflightFacebookReelMedia(
     }
 
     const rows = Array.isArray(data) ? data : [];
-    const foundIds = new Set(rows.map((row) => row.id));
+    const foundIds = new Set(rows.map((row) => String(row.id).trim().toLowerCase()));
     const missingIds = uniqueIds.filter((id) => !foundIds.has(id));
     if (missingIds.length > 0) {
       return {

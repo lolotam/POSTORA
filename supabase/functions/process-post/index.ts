@@ -4716,12 +4716,20 @@ async function postToFacebook(
       if (mediaUrls.length === 0) {
         throw new Error("FACEBOOK_REELS_MEDIA_REQUIRED: Facebook Reel requires at least one image or video.");
       }
+      const videoIndex = mediaFiles.findIndex(
+        (file) =>
+          file.file_type === "video" ||
+          file.mime_type?.trim().toLowerCase().startsWith("video/"),
+      );
+      const reelMediaUrl = (videoIndex >= 0 ? mediaUrls[videoIndex] : undefined) ??
+        mediaUrls.find(isVideoUrl) ??
+        mediaUrls[0];
       const reelResult = await postFacebookReel(
         pageId,
         accessToken,
         username,
         post.caption || "",
-        mediaUrls[0],
+        reelMediaUrl,
         metadata?.facebook_reel_description,
         post,
         observeReply
