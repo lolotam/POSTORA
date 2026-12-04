@@ -42,11 +42,16 @@ function compareSocialAccounts(
   return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
 }
 
+/** React Query key for a user's active social accounts list. */
+export function socialAccountsQueryKey(userId: string | undefined) {
+  return ["social_accounts", userId] as const;
+}
+
 export function useSocialAccounts() {
   const { user } = useAuth();
 
   return useQuery({
-    queryKey: ["social_accounts", user?.id],
+    queryKey: socialAccountsQueryKey(user?.id),
     queryFn: async () => {
       if (!user) return [];
 

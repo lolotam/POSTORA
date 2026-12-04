@@ -103,6 +103,7 @@ interface WhatsAppSetupProps {
   /** When set (e.g. via `?account=<id>`), limit setup display to that account. */
   focusedAccountId?: string | null;
   onSwitchDisconnect?: (accountId: string) => void;
+  onReconnected?: (accountId: string) => void;
   onConnectClick?: () => void;
   /** Parent-owned QR reconnect lock so in-flight state survives Connect-tab unmount/remount. */
   qrReconnectLock?: WhatsAppQrReconnectLock;
@@ -112,6 +113,7 @@ export function WhatsAppSetup({
   connectedAccounts,
   focusedAccountId,
   onSwitchDisconnect,
+  onReconnected,
   qrReconnectLock,
 }: WhatsAppSetupProps) {
   const { t } = useTranslation("whatsapp");
@@ -121,7 +123,7 @@ export function WhatsAppSetup({
   const hasConnected = whatsappAccounts.length > 0;
   const connect = useWhatsAppConnect();
   const disconnect = useWhatsAppDisconnect();
-  const reconnect = useWhatsAppReconnect();
+  const reconnect = useWhatsAppReconnect({ onReconnected });
   const discardPendingQr = useDiscardPendingWhatsAppQr();
   const deleteDisconnected = useDeleteDisconnectedWhatsApp();
   const { data: rawReconnectable = [] } = useReconnectableWhatsApp();

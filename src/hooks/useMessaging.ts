@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import { parseMessagingResponse, readMessagingErrorMessage } from "@/lib/messagingResponse";
 import { useAuth } from "./useAuth";
-import { useSocialAccounts } from "./useSocialAccounts";
+import { socialAccountsQueryKey, useSocialAccounts } from "./useSocialAccounts";
 import { useRealtimeQueryInvalidation } from "./useRealtimeQueryInvalidation";
 
 export interface MessagingAccount {
@@ -121,11 +121,18 @@ async function callMessagingApi(action: string, body: Record<string, unknown>) {
 }
 
 export function useMessagingAccounts() {
+  const { user } = useAuth();
   const { data: allAccounts = [], isLoading, isError = false, refetch } = useSocialAccounts();
   const accounts = allAccounts.filter(
     (a) => (a.platform === "facebook" || a.platform === "instagram" || a.platform === "whatsapp") && a.is_active
   ) as MessagingAccount[];
-  return { accounts, isLoading, isError, refetch };
+  return {
+    accounts,
+    isLoading,
+    isError,
+    refetch,
+    accountsQueryKey: socialAccountsQueryKey(user?.id),
+  };
 }
 
 /**
