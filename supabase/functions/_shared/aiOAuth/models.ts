@@ -474,10 +474,26 @@ export interface OAuthModelStatusDeps {
   errorCodeFrom?: (cause: unknown) => string;
 }
 
-function mapSyncedModelRows(rows: unknown): { models: ListedOAuthModel[]; hasRows: boolean; inactiveIds: string[] } {
-  if (!Array.isArray(rows)) return { models: [], hasRows: false, inactiveIds: [] };
-  const typedRows = rows as Array<{ model_id?: unknown; name?: unknown; context_limit?: unknown; is_active?: unknown }>;
+export interface SyncedOAuthModelRows {
+  models: ListedOAuthModel[];
+  hasRows: boolean;
+  inactiveIds: string[];
+  adminDisabledIds: string[];
+}
+
+function mapSyncedModelRows(rows: unknown): SyncedOAuthModelRows {
+  if (!Array.isArray(rows)) return { models: [], hasRows: false, inactiveIds: [], adminDisabledIds: [] };
+  const typedRows = rows as Array<{
+    model_id?: unknown;
+    name?: unknown;
+    context_limit?: unknown;
+    is_active?: unknown;
+    metadata?: unknown;
+  }>;
   const idOf = (r: { model_id?: unknown }): string => (typeof r.model_id === "string" ? r.model_id.trim() : "");
+  const isSyncDeactivated = (r: { metadata?: unknown }): boolean =>
+    isRecord(r.metadata) && r.metadata.sync_deactivated === true;
+  const inactiveRows = typedRows.filter((r) => r.is_active === false);
   return {
     models: typedRows
       .filter((r) => r.is_active !== false)
@@ -495,7 +511,11 @@ function mapSyncedModelRows(rows: unknown): { models: ListedOAuthModel[]; hasRow
     // Deactivated rows are the record of a decision an admin already made. They
     // must stay visible to every eligibility check so no discovery path can
     // resurrect them (permission-shaped state has to be monotonic).
-    inactiveIds: typedRows.filter((r) => r.is_active === false).map(idOf).filter((id) => id.length > 0),
+    inactiveIds: inactiveRows.map(idOf).filter((id) => id.length > 0),
+    adminDisabledIds: inactiveRows
+      .filter((r) => !isSyncDeactivated(r))
+      .map(idOf)
+      .filter((id) => id.length > 0),
   };
 }
 
@@ -518,7 +538,7 @@ async function fetchSyncedProviderId(
 function syncedOAuthRowsQuery(admin: SupabaseClient, providerId: string, signal?: AbortSignal) {
   const rowsQuery = admin
     .from("ai_models")
-    .select("model_id, name, context_limit, is_active")
+    .select("model_id, name, context_limit, is_active, metadata")
     .eq("provider_id", providerId)
     .eq("auth_method", "oauth");
   return signal && "abortSignal" in rowsQuery ? rowsQuery.abortSignal(signal) : rowsQuery;
@@ -528,9 +548,9 @@ export async function readSyncedOAuthModelRows(
   admin: SupabaseClient,
   provider: OAuthProviderId,
   signal?: AbortSignal,
-): Promise<{ models: ListedOAuthModel[]; hasRows: boolean; inactiveIds: string[] }> {
+): Promise<SyncedOAuthModelRows> {
   const providerId = await fetchSyncedProviderId(admin, OAUTH_PROVIDER_CODE[provider], signal);
-  if (!providerId) return { models: [], hasRows: false, inactiveIds: [] };
+  if (!providerId) return { models: [], hasRows: false, inactiveIds: [], adminDisabledIds: [] };
   const { data: rows, error: rowsErr } = await syncedOAuthRowsQuery(admin, providerId, signal);
   if (rowsErr) throw new Error(`OAuth model catalog read failed: ${rowsErr.message}`);
   return mapSyncedModelRows(rows);
@@ -540,10 +560,10 @@ export async function readSyncedOAuthModels(
   admin: SupabaseClient,
   provider: OAuthProviderId,
   signal?: AbortSignal,
-): Promise<{ models: ListedOAuthModel[]; syncedAt: string | null; hasRows: boolean; inactiveIds: string[] }> {
+): Promise<SyncedOAuthModelRows & { syncedAt: string | null }> {
   const providerCode = OAUTH_PROVIDER_CODE[provider];
   const providerId = await fetchSyncedProviderId(admin, providerCode, signal);
-  if (!providerId) return { models: [], syncedAt: null, hasRows: false, inactiveIds: [] };
+  if (!providerId) return { models: [], syncedAt: null, hasRows: false, inactiveIds: [], adminDisabledIds: [] };
 
   const stampQuery = admin
     .from("system_settings")
@@ -708,15 +728,26 @@ export async function listOAuthModelsWithStatus(
           error: live.error,
         };
       } catch (syncErr) {
-        const refreshed = await readSyncedOAuthModels(deps.admin, oauthProvider).catch(() => null);
-        const snapshot = refreshed ?? synced;
-        const snapshotInactive = new Set(snapshot.inactiveIds);
-        const visible = resolveAllowedOAuthModels(oauthProvider, snapshot)
+        let refreshed: Awaited<ReturnType<typeof readSyncedOAuthModels>>;
+        try {
+          refreshed = await readSyncedOAuthModels(deps.admin, oauthProvider);
+        } catch {
+          // A failed recovery reread cannot verify what committed before syncErr
+          // (for instance when ai_models wrote but the sync stamp failed), so
+          // fail closed instead of falling back to the pre-sync snapshot.
+          return {
+            models: [],
+            syncedAt: null,
+            error: "model_catalog_read_failed",
+          };
+        }
+        const snapshotInactive = new Set(refreshed.inactiveIds);
+        const visible = resolveAllowedOAuthModels(oauthProvider, refreshed)
           .map((m) => m.id)
           .filter((id) => !snapshotInactive.has(id));
         return {
           models: visible,
-          syncedAt: snapshot.syncedAt,
+          syncedAt: refreshed.syncedAt,
           error: syncFailureMessage(syncErr),
         };
       }

@@ -156,10 +156,24 @@ for (const category of ['caption', 'hashtags'] as const) {
           if (url.searchParams.get('key')?.includes('default_ai_model_')) return Response.json(rows.filter(row => url.searchParams.get('key')!.includes(row.key)));
           return Response.json(['feature_ai_text_auth_lists', 'feature_ai_provider_oauth', 'feature_ai_category_text_ladders'].map(key => ({ key, value: true })));
         }
-        if (table === 'ai_providers') return Response.json(['openai', 'claude'].map(provider_code => ({ id: provider_code, provider_code, name: provider_code, is_active: true })));
+        if (table === 'ai_providers') {
+          const providers = ['openai', 'claude'].map(provider_code => ({ id: provider_code, provider_code, name: provider_code, is_active: true }));
+          const eqCode = url.searchParams.get('provider_code')?.replace(/^eq\./, '');
+          return Response.json(eqCode ? providers.find(p => p.provider_code === eqCode) ?? null : providers);
+        }
         if (table === 'provider_api_keys') return Response.json({ api_key: crypto.randomUUID() });
         if (table === 'user_ai_model_overrides') return Response.json([]);
-        if (table === 'ai_models') return Response.json(Number(url.searchParams.get('offset')) === 0 ? [{ id: 'api', provider_id: 'openai', model_id: 'gpt-5.4', name: 'API', is_active: true, capabilities: ['chat'], auth_method: 'api_key' }] : []);
+        if (table === 'ai_models') {
+          const authFilter = url.searchParams.get('auth_method');
+          const providerFilter = url.searchParams.get('provider_id');
+          const rows = Number(url.searchParams.get('offset')) === 0
+            ? [{ id: 'api', provider_id: 'openai', model_id: 'gpt-5.4', name: 'API', is_active: true, capabilities: ['chat'], auth_method: 'api_key' }]
+            : [];
+          return Response.json(rows.filter(r =>
+            (!authFilter || authFilter === `eq.${r.auth_method}` || authFilter.startsWith('in.('))
+            && (!providerFilter || providerFilter === `eq.${r.provider_id}`)
+          ));
+        }
         if (table === 'get_ai_oauth_statuses') return Response.json(['claude', 'openai'].map(provider_code => ({ provider_code, status: 'connected' })));
         if (table === 'app_settings') return Response.json({ value: true });
         if (table === 'user_feature_overrides') return Response.json(null);

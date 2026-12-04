@@ -1,7 +1,7 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { redactProviderError, sanitizeErrorCode } from "../ai-routing-errors.ts";
 import { serviceClient } from "../providerEndpoint.ts";
-import { oauthProviderForCode } from "./clients.ts";
+import { oauthProviderForCode, type OAuthProviderId } from "./clients.ts";
 import { AiOAuthError } from "./errors.ts";
 import { defaultCredentialDeps, getFreshOAuthCredential, type CredentialDeps } from "./credentials.ts";
 import { isAiProviderOAuthEnabled } from "./flag.ts";
@@ -26,6 +26,41 @@ export type OAuthTierOutcome =
   | { response: Response }
   | { error: string; detail?: string; upstreamStatus?: number; upstreamCode?: string };
 
+/** Warm-isolate TTL for OAuth model eligibility checks (matches providerEndpoint.ts). */
+export const OAUTH_CATALOG_CACHE_TTL_MS = 60_000;
+const MAX_OAUTH_CATALOG_CACHE_ENTRIES = 16;
+
+type SyncedOAuthCatalog = Awaited<ReturnType<typeof readSyncedOAuthModels>>;
+const oauthCatalogCache = new Map<OAuthProviderId, { value: SyncedOAuthCatalog; at: number }>();
+
+/** Clears the in-isolate OAuth catalogue cache (used by tests between fixtures). */
+export function clearOAuthTierCatalogCache(): void {
+  oauthCatalogCache.clear();
+}
+
+async function readCachedSyncedOAuthModels(
+  admin: SupabaseClient,
+  oauthProvider: OAuthProviderId,
+  signal?: AbortSignal,
+): Promise<SyncedOAuthCatalog> {
+  signal?.throwIfAborted();
+  const hit = oauthCatalogCache.get(oauthProvider);
+  if (hit && Date.now() - hit.at < OAUTH_CATALOG_CACHE_TTL_MS) {
+    return hit.value;
+  }
+  const work = readSyncedOAuthModels(admin, oauthProvider, signal);
+  const synced = await (signal ? raceSignal(work, signal) : work);
+  signal?.throwIfAborted();
+  // Cache only successful reads; errors and timeouts never poison future calls
+  // or block unrelated providers.
+  if (!oauthCatalogCache.has(oauthProvider) && oauthCatalogCache.size >= MAX_OAUTH_CATALOG_CACHE_ENTRIES) {
+    const oldestKey = oauthCatalogCache.keys().next().value;
+    if (oldestKey !== undefined) oauthCatalogCache.delete(oldestKey);
+  }
+  oauthCatalogCache.set(oauthProvider, { value: synced, at: Date.now() });
+  return synced;
+}
+
 /**
  * True when a saved subscription tier names a known fallback/bundled model for the
  * subscription provider. For live-synced models stored in `ai_models`, prefer
@@ -37,28 +72,25 @@ export function isOAuthTierModel(providerCode: string, modelId: string): boolean
   return fallbackOAuthModels(oauthProvider).some((model) => model.id === modelId);
 }
 
-/** Checks known/bundled models first, then active `ai_models` rows with `auth_method='oauth'`. */
+/** Checks `ai_models` (`auth_method='oauth'`) monotonically, falling back to curated defaults only when unsynced. */
 export async function isActiveOAuthTierModel(
   admin: SupabaseClient | undefined,
   providerCode: string,
   modelId: string,
   signal?: AbortSignal,
 ): Promise<boolean> {
-  if (isOAuthTierModel(providerCode, modelId)) return true;
   const oauthProvider = oauthProviderForCode(providerCode);
   if (!oauthProvider || !admin) return false;
   signal?.throwIfAborted();
-  const baseQuery = admin
-    .from("ai_models")
-    .select("id, auth_method, ai_providers!inner(provider_code)")
-    .eq("auth_method", "oauth")
-    .eq("model_id", modelId)
-    .eq("is_active", true)
-    .eq("ai_providers.provider_code", providerCode);
-  const query = (signal && "abortSignal" in baseQuery ? baseQuery.abortSignal(signal) : baseQuery).maybeSingle();
-  const { data, error } = await (signal ? raceSignal(query, signal) : query);
-  if (error) throw new Error("AI model catalog read failed");
-  return (data as { auth_method?: unknown } | null)?.auth_method === "oauth";
+  let synced: SyncedOAuthCatalog;
+  try {
+    synced = await readCachedSyncedOAuthModels(admin, oauthProvider, signal);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new Error("AI model catalog read failed");
+  }
+  if (synced.inactiveIds.includes(modelId)) return false;
+  return resolveAllowedOAuthModels(oauthProvider, synced).some((model) => model.id === modelId);
 }
 
 /** The same switch that gates API-key tiers (loadOpenAiCompatibleBase). */
@@ -166,21 +198,18 @@ export async function callOAuthTier(
   if (preflight) return { error: UNSUPPORTED_CODES[preflight] ?? "oauth_request_unsupported" };
   let pi = injected?.pi;
   if (!pi) {
-    const basePi = defaultPiCallDeps();
-    if (basePi.getModel(oauthProvider, tier.model)) {
-      pi = basePi;
-    } else if (admin) {
+    if (admin) {
+      let synced: SyncedOAuthCatalog;
       try {
-        const synced = await raceSignal(readSyncedOAuthModels(admin, oauthProvider, signal), signal);
-        const allowed = resolveAllowedOAuthModels(oauthProvider, synced);
-        if (allowed.some((m) => m.id === tier.model)) {
-          pi = defaultPiCallDeps({ allowedModels: { [oauthProvider]: allowed } });
-        }
+        synced = await readCachedSyncedOAuthModels(admin, oauthProvider, signal);
       } catch {
         return { error: signal.aborted ? "oauth_request_timeout" : "oauth_configuration_read_failed" };
       }
+      const allowed = resolveAllowedOAuthModels(oauthProvider, synced);
+      pi = defaultPiCallDeps({ allowedModels: { [oauthProvider]: allowed } });
+    } else {
+      pi = defaultPiCallDeps();
     }
-    pi ??= basePi;
   }
   if (!pi.getModel(oauthProvider, tier.model)) return { error: "oauth_model_unsupported" };
   let toolsEnabled = false;
@@ -195,9 +224,14 @@ export async function callOAuthTier(
     if (!toolsEnabled) return { error: "oauth_tools_unsupported" };
   }
 
+  const remainingBeforeCreds = timeoutMs - (Date.now() - startedAt);
+  if (remainingBeforeCreds <= 0 || signal.aborted) return { error: "oauth_request_timeout" };
   let resolved: CredentialOutcome;
   try {
-    resolved = await raceSignal(withinDeadline(resolveTierCredential(admin, tier.provider, oauthProvider, injected, signal), timeoutMs), signal);
+    resolved = await raceSignal(
+      withinDeadline(resolveTierCredential(admin, tier.provider, oauthProvider, injected, signal), remainingBeforeCreds),
+      signal,
+    );
   } catch (cause) {
     if (signal.aborted) return { error: "refresh_timeout" };
     if (cause instanceof AiOAuthError) return { error: cause.code };
