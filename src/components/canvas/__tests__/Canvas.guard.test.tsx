@@ -1507,8 +1507,14 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     await userEvent.click(await screen.findByRole("menuitem", { name: /clear canvas/i }));
     expect(screen.getByText("0 nodes")).toBeInTheDocument();
 
-    // Clear canvas preserved its undo snapshot on Workflow B rather than wiping history
+    // Clear canvas records a two-entry transition so Undo restores all 3 pre-clear nodes and Redo clears again (gb9e)
     expect(screen.getByRole("button", { name: "Untitled Workflow" })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("3 nodes")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("3 nodes")).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "z", ctrlKey: true });
     expect(screen.getByText("2 nodes")).toBeInTheDocument();
   });
@@ -1763,5 +1769,141 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     });
     expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(2);
     expect(screen.getByText("Saved")).toBeInTheDocument();
+  });
+
+  it("undoes and redoes Clear canvas even when Clear is the very first history action after load (gb9e)", async () => {
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+    renameWorkflow("Edited Before Clear");
+
+    const moreTrigger = document.querySelector('button[aria-haspopup="menu"]');
+    await userEvent.click(moreTrigger as HTMLElement);
+    await userEvent.click(await screen.findByRole("menuitem", { name: /clear canvas/i }));
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+  });
+
+  it("closes an armed URL-load discard dialog and does not load wf-1 when ?id= is removed while dialog is open (gb9W)", async () => {
+    const firstView = renderCanvasWithShell("/canvas");
+    fireEvent.click(screen.getByRole("button", { name: "Untitled Workflow" }));
+    const input = screen.getByDisplayValue("Untitled Workflow");
+    fireEvent.change(input, { target: { value: "Unsaved Draft" } });
+    fireEvent.blur(input);
+
+    fireEvent.click(screen.getByRole("button", { name: "Navigate To ?id=wf-1" }));
+    expect(screen.getByText(/you have unsaved changes/i)).toBeInTheDocument();
+    expect(workflowMock.loadWorkflow).not.toHaveBeenCalled();
+
+    // Navigating back to /canvas removes ?id= and must dismiss the stale discard action
+    fireEvent.click(screen.getByRole("button", { name: "Navigate To /canvas", hidden: true }));
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+    expect(workflowMock.loadWorkflow).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Unsaved Draft" })).toBeInTheDocument();
+    firstView.unmount();
+
+    // Also verify a deferred URL load result waiting on confirmation is dismissed when ?id= is removed
+    let resolveLoadOne!: (wf: typeof workflowMock.loadedWorkflow | null) => void;
+    workflowMock.loadWorkflow.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLoadOne = resolve;
+        }),
+    );
+    renderCanvasWithShell("/canvas?id=wf-1");
+    fireEvent.click(screen.getByRole("button", { name: "Untitled Workflow" }));
+    const interimInput = screen.getByDisplayValue("Untitled Workflow");
+    fireEvent.change(interimInput, { target: { value: "Interim Draft" } });
+    fireEvent.blur(interimInput);
+
+    await act(async () => {
+      resolveLoadOne(workflowMock.loadedWorkflow);
+      await Promise.resolve();
+    });
+    expect(screen.getByText(/you have unsaved changes/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Navigate To /canvas", hidden: true }));
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Interim Draft" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Sample" })).not.toBeInTheDocument();
+  });
+
+  it("invokes the latest executeWorkflow when a loaded PlatformNode publishes after hook updates (gb9a)", async () => {
+    const initialExecute = vi.fn(async () => ({ status: "submitted" }));
+    const updatedExecute = vi.fn(async () => ({ status: "submitted" }));
+    workflowMock.executeWorkflow = initialExecute;
+    workflowMock.loadedWorkflow = {
+      id: "wf-1",
+      name: "Sample",
+      nodes: [{ id: "p1", type: "platform", position: { x: 0, y: 0 }, data: { enabledPlatforms: ["instagram"] } }],
+      edges: [],
+      viewport: { x: 0, y: 0, zoom: 1 },
+    };
+
+    const view = renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+
+    // Swap executeWorkflow reference without remounting Canvas (simulating auth/quota update)
+    workflowMock.executeWorkflow = updatedExecute;
+    view.rerender(
+      <MemoryRouter initialEntries={["/canvas"]}>
+        <ShellChromeProvider>
+          <FinderSimulator />
+          <NavigateToWorkflowOneButton />
+          <LocationSearchProbe />
+          <Routes>
+            <Route path="/canvas" element={<Canvas />} />
+            <Route path="/dashboard" element={<div>Dashboard destination</div>} />
+          </Routes>
+        </ShellChromeProvider>
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Invoke Platform Publish" }));
+      await Promise.resolve();
+    });
+    expect(initialExecute).not.toHaveBeenCalled();
+    expect(updatedExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not restart an active autosave retry backoff timer on node selection changes (gb9d)", async () => {
+    vi.useFakeTimers();
+    workflowMock.currentWorkflowId = "wf-1";
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+
+    workflowMock.lastSaveFailure = { message: "Service unavailable", permanent: false, status: 503 };
+    workflowMock.saveWorkflow.mockResolvedValue(null);
+
+    renameWorkflow("Backoff Edit");
+
+    // 1st attempt at 5s -> fails with 503, scheduling 10s backoff
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    // Advance 5s into the 10s backoff, then select a node (transient UI change only)
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Select Node" }));
+
+    // Remaining 5s must still fire at the original 10s mark without restarting backoff
+    act(() => {
+      vi.advanceTimersByTime(4999);
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(2);
   });
 });

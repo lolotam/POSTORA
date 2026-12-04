@@ -11,7 +11,7 @@ import { MediaLibraryPicker } from "@/components/post/MediaLibraryPicker";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
-import { deduplicateMediaFiles } from "@/lib/canvas/snapshot";
+import { createCanvasNodeId, deduplicateMediaFiles } from "@/lib/canvas/snapshot";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   AlertDialog,
@@ -203,7 +203,7 @@ function MediaNodeComponent({ id, data, selected }: NodeProps) {
     if (!currentNode) return;
     setNodes(nds => [...nds, {
       ...currentNode,
-      id: `media-${Date.now()}`,
+      id: createCanvasNodeId("media"),
       position: { x: currentNode.position.x + 50, y: currentNode.position.y + 50 },
       selected: false,
       data: { ...currentNode.data },

@@ -8,6 +8,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Badge } from "@/components/ui/badge";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
+import { createCanvasNodeId } from "@/lib/canvas/snapshot";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -117,7 +118,7 @@ function TextCaptionNodeComponent({ id, data, selected }: NodeProps) {
     if (!currentNode) return;
     const newNode = {
       ...currentNode,
-      id: `text_caption-${Date.now()}`,
+      id: createCanvasNodeId("text_caption"),
       position: { x: currentNode.position.x + 50, y: currentNode.position.y + 50 },
       selected: false,
       data: { ...currentNode.data },

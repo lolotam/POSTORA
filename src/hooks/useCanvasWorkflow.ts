@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
 import { Node, Edge, type Viewport } from "@xyflow/react";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
@@ -10,8 +10,6 @@ import { useQuotas } from "@/hooks/useQuotas";
 import { isMediaQuotaMessage, mediaQuotaHumanMessage } from "@/components/media/uploadErrors";
 import {
   parseValidViewport,
-  stripTransientEdgesState,
-  stripTransientNodesState,
   validateAndNormalizeLoadedGraph,
 } from "@/lib/canvas/snapshot";
 import { isPermanentSaveFailure, type SaveFailureInfo } from "@/lib/canvas/autosavePolicy";
@@ -70,15 +68,26 @@ export function useCanvasWorkflow() {
   // failing load does not invalidate an in-flight insert of the currently displayed draft.
   const sessionEpochRef = useRef(0);
   const loadEpochRef = useRef(0);
+  const isMountedRef = useRef(true);
   const savingRef = useRef(false);
   const executingRef = useRef(false);
   const lastSaveFailureRef = useRef<SaveFailureInfo | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      loadEpochRef.current += 1;
+    };
+  }, []);
 
   const getLastSaveFailure = useCallback(() => lastSaveFailureRef.current, []);
 
   const cancelPendingLoad = useCallback(() => {
     loadEpochRef.current += 1;
-    setIsLoading(false);
+    if (isMountedRef.current) {
+      setIsLoading(false);
+    }
   }, []);
 
   const commitLoadedWorkflowId = useCallback((workflowId: string) => {
@@ -112,8 +121,12 @@ export function useCanvasWorkflow() {
     const saveSession = sessionEpochRef.current;
     setIsSaving(true);
     try {
-      const cleanNodes = stripTransientNodesState(workflow.nodes);
-      const cleanEdges = stripTransientEdgesState(workflow.edges);
+      const normalized = validateAndNormalizeLoadedGraph(workflow.nodes, workflow.edges);
+      if (!normalized) {
+        throw new WorkflowSaveError("Invalid workflow graph data", true);
+      }
+      const cleanNodes = normalized.nodes;
+      const cleanEdges = normalized.edges;
       const workflowData = {
         user_id: user.id,
         name: workflow.name || "Untitled Workflow",
@@ -176,6 +189,9 @@ export function useCanvasWorkflow() {
   }, [user, currentWorkflowId, toast, queryClient]);
 
   const loadWorkflow = useCallback(async (workflowId: string): Promise<WorkflowData | null> => {
+    if (!isMountedRef.current) {
+      return null;
+    }
     if (!user) {
       toast({ title: "Login required", variant: "destructive" });
       return null;
@@ -191,7 +207,7 @@ export function useCanvasWorkflow() {
         .eq("user_id", user.id)
         .single();
 
-      if (loadEpochRef.current !== loadEpoch) {
+      if (!isMountedRef.current || loadEpochRef.current !== loadEpoch) {
         return null;
       }
       if (error) throw new Error(error.message);
@@ -210,14 +226,14 @@ export function useCanvasWorkflow() {
         viewport: parseValidViewport(data.viewport),
       };
     } catch (error: unknown) {
-      if (loadEpochRef.current !== loadEpoch) {
+      if (!isMountedRef.current || loadEpochRef.current !== loadEpoch) {
         return null;
       }
       console.error("Load workflow error:", error);
       toast({ title: "Load failed", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
       return null;
     } finally {
-      if (loadEpochRef.current === loadEpoch) {
+      if (isMountedRef.current && loadEpochRef.current === loadEpoch) {
         setIsLoading(false);
       }
     }

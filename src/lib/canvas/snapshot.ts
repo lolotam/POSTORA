@@ -1,7 +1,33 @@
 import type { Edge, Node, Viewport } from "@xyflow/react";
 
+let fallbackNodeIdCounter = 0;
+
+/** Generates a collision-resistant node ID even when multiple nodes are created in the same millisecond. */
+export function createCanvasNodeId(type: string): string {
+  const uniqueSuffix =
+    typeof globalThis.crypto?.randomUUID === "function"
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now()}-${++fallbackNodeIdCounter}`;
+  return `${type}-${uniqueSuffix}`;
+}
+
 function isPlainObjectEntry(entry: unknown): entry is Record<string, unknown> {
   return entry !== null && typeof entry === "object" && !Array.isArray(entry);
+}
+
+/** Returns true when `nodes` is an array of entries with unique, non-empty string IDs. */
+export function hasUniqueNodeIds(nodes: unknown): boolean {
+  if (!Array.isArray(nodes)) {
+    return false;
+  }
+  const nodeIds = new Set<string>();
+  for (const entry of nodes) {
+    if (!isPlainObjectEntry(entry) || !isNonEmptyString(entry.id) || nodeIds.has(entry.id)) {
+      return false;
+    }
+    nodeIds.add(entry.id);
+  }
+  return true;
 }
 
 /** Deterministically assigns unique IDs to duplicate `mediaFiles` entries without colliding with existing IDs. */
@@ -196,7 +222,7 @@ export function validateAndNormalizeLoadedGraph(
   rawNodes: unknown,
   rawEdges: unknown,
 ): { nodes: Node[]; edges: Edge[] } | null {
-  if (!Array.isArray(rawNodes) || !Array.isArray(rawEdges)) {
+  if (!hasUniqueNodeIds(rawNodes) || !Array.isArray(rawNodes) || !Array.isArray(rawEdges)) {
     return null;
   }
   const validNodes: Node[] = [];

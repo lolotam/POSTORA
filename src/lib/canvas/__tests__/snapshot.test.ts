@@ -1,7 +1,9 @@
 import type { Edge, Node } from "@xyflow/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  createCanvasNodeId,
   deduplicateMediaFiles,
+  hasUniqueNodeIds,
   parseValidViewport,
   serializeCanvasSnapshot,
   validateAndNormalizeLoadedGraph,
@@ -252,5 +254,39 @@ describe("parseValidViewport (fjvK, fjvi)", () => {
     { label: "valid viewport", raw: { x: 140, y: -60, zoom: 1.5 }, expected: { x: 140, y: -60, zoom: 1.5 } },
   ])("parses $label", ({ raw, expected }) => {
     expect(parseValidViewport(raw)).toEqual(expected);
+  });
+});
+
+describe("createCanvasNodeId and hasUniqueNodeIds (gb9n)", () => {
+  it("generates unique node IDs within the same millisecond with or without crypto.randomUUID", () => {
+    const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    try {
+      const idA = createCanvasNodeId("media");
+      const idB = createCanvasNodeId("media");
+      expect(idA.startsWith("media-")).toBe(true);
+      expect(idB.startsWith("media-")).toBe(true);
+      expect(idA).not.toBe(idB);
+
+      vi.stubGlobal("crypto", {});
+      const fallbackA = createCanvasNodeId("caption");
+      const fallbackB = createCanvasNodeId("caption");
+      expect(fallbackA.startsWith("caption-")).toBe(true);
+      expect(fallbackB.startsWith("caption-")).toBe(true);
+      expect(fallbackA).not.toBe(fallbackB);
+    } finally {
+      vi.unstubAllGlobals();
+      dateNowSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    { label: "empty array", nodes: [], expected: true },
+    { label: "unique nodes", nodes: [makeNode({ id: "n1" }), makeNode({ id: "n2" })], expected: true },
+    { label: "duplicate node IDs", nodes: [makeNode({ id: "dup" }), makeNode({ id: "dup" })], expected: false },
+    { label: "empty node ID", nodes: [makeNode({ id: "" })], expected: false },
+    { label: "null node entry", nodes: [null], expected: false },
+    { label: "non-array input", nodes: "bad", expected: false },
+  ])("validates node ID uniqueness for $label", ({ nodes, expected }) => {
+    expect(hasUniqueNodeIds(nodes)).toBe(expected);
   });
 });

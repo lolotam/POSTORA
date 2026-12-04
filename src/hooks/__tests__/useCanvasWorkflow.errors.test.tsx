@@ -621,4 +621,91 @@ describe("Canvas workflow save generation guard", () => {
     expect(loaded).not.toBeNull();
     expect(loaded?.viewport).toBeUndefined();
   });
+
+  it("ignores late loadWorkflow rejection after unmount without emitting toast or console.error (gb9j)", async () => {
+    let rejectLoad!: (reason?: unknown) => void;
+    const single = vi.fn(
+      () =>
+        new Promise((_, reject) => {
+          rejectLoad = reject;
+        }),
+    );
+    (supabase.from as Mock).mockReturnValue({
+      select: () => ({ eq: () => ({ eq: () => ({ single }) }) }),
+    });
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const client = new QueryClient();
+    const { result, unmount } = renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+
+    let pendingLoad!: ReturnType<typeof result.current.loadWorkflow>;
+    act(() => {
+      pendingLoad = result.current.loadWorkflow("wf-unmount");
+    });
+
+    unmount();
+
+    await act(async () => {
+      rejectLoad(new Error("network failed after unmount"));
+      expect(await pendingLoad).toBeNull();
+    });
+
+    expect(toast).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+
+  it.each([
+    {
+      label: "duplicate node IDs",
+      nodes: [
+        { id: "dup-1", type: "caption", position: { x: 0, y: 0 }, data: {} },
+        { id: "dup-1", type: "media", position: { x: 20, y: 20 }, data: {} },
+      ],
+      edges: [],
+    },
+    {
+      label: "invalid node entry",
+      nodes: [{ id: "", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+      edges: [],
+    },
+    {
+      label: "dangling edge endpoint",
+      nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+      edges: [{ id: "e1", source: "n1", target: "missing" }],
+    },
+  ])("fails closed without writing to DB when saveWorkflow receives $label (gb9n)", async ({ nodes, edges }) => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const client = new QueryClient();
+    const { result } = renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+
+    await act(async () => {
+      expect(
+        await result.current.saveWorkflow({
+          id: "wf-1",
+          name: "Invalid Graph",
+          nodes: nodes as never,
+          edges: edges as never,
+        }),
+      ).toBeNull();
+    });
+
+    expect(supabase.from).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Save failed",
+        description: "Invalid workflow graph data",
+        variant: "destructive",
+      }),
+    );
+    expect(result.current.getLastSaveFailure()).toMatchObject({
+      message: "Invalid workflow graph data",
+      permanent: true,
+    });
+    errorSpy.mockRestore();
+  });
 });
