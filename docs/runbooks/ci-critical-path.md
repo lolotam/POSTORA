@@ -46,11 +46,11 @@ When a suite under `supabase/functions/whatsapp-evolution-bridge` or `supabase/f
    gen_dir=$(mktemp -d)
    verify_dir=$(mktemp -d)
    rm -f scripts/ci/deno-bridge-partner-api.lock
-   DENO_DIR="$gen_dir" deno test --no-config --lock=scripts/ci/deno-bridge-partner-api.lock --frozen=false --reload --node-modules-dir=none --allow-env --allow-read $suites
+   DENO_DIR="$gen_dir" deno test --no-config --import-map=scripts/ci/deno-analytics.import-map.json --lock=scripts/ci/deno-bridge-partner-api.lock --frozen=false --reload --node-modules-dir=none --allow-env --allow-read $suites
    ```
 2. Verify cold-runner reproducibility in a second clean `DENO_DIR` with `--frozen` before committing both the code change and updated `scripts/ci/deno-bridge-partner-api.lock`:
    ```bash
-   DENO_DIR="$verify_dir" deno test --no-config --lock=scripts/ci/deno-bridge-partner-api.lock --frozen --node-modules-dir=none --allow-env --allow-read $suites
+   DENO_DIR="$verify_dir" deno test --no-config --import-map=scripts/ci/deno-analytics.import-map.json --lock=scripts/ci/deno-bridge-partner-api.lock --frozen --node-modules-dir=none --allow-env --allow-read $suites
    rm -rf "$gen_dir" "$verify_dir"
    ```
 
