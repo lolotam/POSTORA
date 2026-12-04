@@ -68,6 +68,7 @@ import {
 } from "../_shared/refreshEligibility.ts";
 import { nextFailureCount, shouldEscalateToReauth } from "./escalation.ts";
 import {
+  computeCadenceRowsWaitDeadlineMs,
   computeGrantBindingsDeadlineMs,
   computeGrantCandidateDeadlineMs,
   computeGrantMetadataDeadlineMs,
@@ -78,6 +79,7 @@ import {
   computeStoryMarkerDeadlineMs,
   isHealthBudgetExhausted,
   mayStartAnotherAccount,
+  WORKER_HEALTH_DEADLINE_MS,
 } from "./sweepBudget.ts";
 import { type MetaProviderError } from "../_shared/metaErrors.ts";
 import { readMaybeSingle } from "../_shared/metaOAuthProtectedBoundary.ts";
@@ -190,6 +192,16 @@ const GRANT_ALERT_MAX_ACCOUNTS = 1000;
 const GRANT_SCAN_CURSOR_KEY = 'protected_meta_grant_scan_cursor';
 const GRANT_SCAN_CURSOR_DESCRIPTION =
   'Keyset continuation cursor (last scanned social_account_id) for Meta grant scans when active accounts exceed the 20,000-row page cap.';
+/**
+ * The shape the persisted grant-scan cursor must have to be usable.
+ *
+ * `social_accounts.id` is a UUID, so the keyset filter can only be built from a
+ * UUID. A non-empty string of any other shape is rejected by PostgREST, which
+ * turns the sweep into a failed scan instead of a row-0 fallback — and a failed
+ * scan never clears the stored value, so the sweep stays broken until someone
+ * edits the row by hand.
+ */
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PROFILE_LOOKUP_CHUNK_SIZE = 200;
 const HEALTH_ALERTS_SETTING_KEY = 'admin_email_token_health_alerts';
 
@@ -1200,6 +1212,71 @@ async function awaitQueryWithDeadline<T extends { data?: unknown; error?: unknow
       clearTimeout(timerId);
     }
   }
+}
+
+/**
+ * Awaits an ALREADY STARTED read for at most until `deadlineMs`, without
+ * abandoning what it produced.
+ *
+ * Unlike `awaitQueryWithDeadline` this does not build or abort a query: it only
+ * stops WAITING for one that is already in flight, so an already-settled read
+ * is always taken — even when the deadline has passed by the time the caller
+ * gets here. A read that has not settled by then is reported as unavailable
+ * and keeps running in the background; its own query deadline still bounds it,
+ * and its rejection stays handled so it can never surface as an unhandled
+ * rejection.
+ */
+async function awaitSettledWithin<T>(
+  promise: Promise<T>,
+  deadlineMs: number,
+): Promise<{ available: true; value: T } | { available: false }> {
+  let outcome: { available: true; value: T } | null = null;
+  const tracked = promise.then(
+    (value) => {
+      outcome = { available: true as const, value };
+    },
+    () => {
+      outcome = null;
+    },
+  );
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<void>((resolve) => {
+    // A zero delay still yields to the microtask queue first, so a read that
+    // already settled is never reported as unavailable.
+    timerId = setTimeout(resolve, Math.max(0, deadlineMs - Date.now()));
+  });
+  try {
+    await Promise.race([tracked, expired]);
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
+  }
+  return outcome ?? { available: false };
+}
+
+/**
+ * One bounded `app_settings` value read, addressed by its key.
+ *
+ * Only the `value` column is selected. What an absent row, a returned error,
+ * or a spent deadline MEANS is the caller's decision: the same read decides
+ * "no cursor" for the grant scan and "alerts stay enabled" for the admin
+ * toggle, so this returns the raw outcome instead of an interpreted one.
+ */
+async function readAppSettingValue(
+  supabaseAdmin: AnySupabase,
+  key: string,
+  deadlineMs: number | undefined,
+): Promise<DeadlineQueryResult<{ data?: unknown; error?: unknown }>> {
+  return awaitQueryWithDeadline((signal) => {
+    const baseQuery = (supabaseAdmin.from('app_settings') as CadencePageTable)
+      .select('value')
+      .eq('key', key);
+    const boundedQuery = withOptionalAbortSignal(baseQuery, signal) as CadencePageQuery & {
+      maybeSingle(): PromiseLike<{ data?: unknown; error?: unknown }>;
+    };
+    return boundedQuery.maybeSingle();
+  }, deadlineMs);
 }
 
 /**
@@ -2610,16 +2687,9 @@ async function readGrantScanCursor(
   options?: { deadlineMs?: number },
 ): Promise<{ cursor: string | null; unreadable: boolean; budgetExhausted: boolean }> {
   try {
-    const queryResult = await awaitQueryWithDeadline(
-      (signal) => {
-        const baseQuery = (supabaseAdmin.from('app_settings') as CadencePageTable)
-          .select('value')
-          .eq('key', GRANT_SCAN_CURSOR_KEY);
-        const boundedQuery = withOptionalAbortSignal(baseQuery, signal) as CadencePageQuery & {
-          maybeSingle(): PromiseLike<{ data?: unknown; error?: unknown }>;
-        };
-        return boundedQuery.maybeSingle();
-      },
+    const queryResult = await readAppSettingValue(
+      supabaseAdmin,
+      GRANT_SCAN_CURSOR_KEY,
       options?.deadlineMs,
     );
     if (queryResult.aborted) {
@@ -2644,7 +2714,20 @@ async function readGrantScanCursor(
     }
     const value = (data as { value?: unknown }).value;
     if (typeof value === 'string' && value.trim().length > 0) {
-      return { cursor: value.trim(), unreadable: false, budgetExhausted: false };
+      const candidate = value.trim();
+      if (UUID_REGEX.test(candidate)) {
+        return { cursor: candidate, unreadable: false, budgetExhausted: false };
+      }
+      // A non-UUID string cannot build a keyset filter: PostgREST rejects it
+      // and the sweep takes the failed-scan path, which never clears the row.
+      // It is an unknown answer, not a continuation point — the same treatment
+      // a malformed value gets — so the sweep scans from row 0 and leaves the
+      // stored value alone.
+      console.error('[health-check] failed to read the Meta grant scan cursor', {
+        event: 'protected_grant_scan_cursor_read_failed',
+        reason: 'not_a_uuid',
+      });
+      return { cursor: null, unreadable: true, budgetExhausted: false };
     }
     if (value !== null && value !== undefined && typeof value !== 'string') {
       // A malformed stored value is an unknown answer, not "no cursor": treating
@@ -2860,7 +2943,9 @@ async function readGrantMetadataInBatches(input: {
     )].filter((id) => !grantCredentialExpiries.has(id));
     // When later batches still need their bindings verified, grant lookups get a
     // SUB-deadline: a Batch-0 grant hang must not spend the whole metadata slice
-    // and starve Batch 1's binding read along with it.
+    // and starve Batch 1's binding read along with it. The slice held back for
+    // the later batches is a FIXED bound, so a Batch-0 lookup that needs more
+    // than half of what remains still fits and the cursor advances past it.
     const hasLaterBatches = offset + batch.length < input.protectedRows.length;
     const batchGrantsDeadlineMs = hasLaterBatches
       ? computeGrantBindingsDeadlineMs(Date.now(), input.deadlineMs)
@@ -3123,27 +3208,43 @@ async function reportAccountHealth(input: {
         [...bindings.values()].map((binding) => binding.credentialId),
       )]
       : [];
-    const [cadenceRead, grantsRead] = await Promise.all([
-      readCadenceRows(
-        supabaseAdmin,
-        cadenceEligibleIdsFor(bindingsCheckedProtectedRows),
-        { deadlineMs: healthDeadlineMs },
-      ),
-      grantCredentialIds.length > 0
-        ? readGrantExpiries(supabaseAdmin, grantCredentialIds, { deadlineMs: healthDeadlineMs })
-        : Promise.resolve({
-          expiries: new Map<string, string | null>(),
-          complete: true,
-          budgetExhausted: false,
-        }),
-    ]);
-    rowsRead = cadenceRead;
+    const cadenceReadPromise = readCadenceRows(
+      supabaseAdmin,
+      cadenceEligibleIdsFor(bindingsCheckedProtectedRows),
+      { deadlineMs: healthDeadlineMs },
+    );
+    const grantsRead = await (grantCredentialIds.length > 0
+      ? readGrantExpiries(supabaseAdmin, grantCredentialIds, { deadlineMs: healthDeadlineMs })
+      : Promise.resolve({
+        expiries: new Map<string, string | null>(),
+        complete: true,
+        budgetExhausted: false,
+      }));
     grantsComplete = grantsRead.complete;
     grantExpiries = grantExpiriesForAccounts(
       bindings,
       grantsRead.expiries,
       protectedRows.map((account) => account.id),
     );
+    // The grant alert is only sent after the cadence read settles, so a hung
+    // cadence read would strand a VERIFIED expiring grant at the worker health
+    // deadline. Once the grant expiries are in, stop waiting for the cadence
+    // rows — they keep running and are still accounted for below — and score
+    // the fleet on whatever they produced.
+    const hasExpiringGrantsToDeliver = grantsRead.complete && protectedRows.some((account) =>
+      !input.refusedAccountIds.has(account.id) &&
+      isGrantExpiring({
+        grantExpiresAt: grantExpiries.get(account.id) ?? null,
+        nowMs: healthNow.getTime(),
+      })
+    );
+    const cadenceRead = await awaitSettledWithin(
+      cadenceReadPromise,
+      computeCadenceRowsWaitDeadlineMs(Date.now(), healthDeadlineMs, hasExpiringGrantsToDeliver),
+    );
+    rowsRead = cadenceRead.available
+      ? cadenceRead.value
+      : { rows: new Map<string, CadenceRowView>(), complete: false, budgetExhausted: true };
   }
 
   const rows = rowsRead.rows;
@@ -3291,13 +3392,49 @@ async function reportAccountHealth(input: {
     cadenceExcludedCount: 0,
   };
   accumulateHealthRows(activeRows, classifyEntry, fleetPolicy, fleetTotals);
-  // Hoisted above the tail scan: whether verified expiring grants still have to
-  // be delivered decides how much wall time the tail stream may consume.
+
+  // Lazy lookup of the admin health-alert toggle so sweeps with disabled
+  // alerts neither claim nor post to `send-token-failure-alert`, while
+  // healthy sweeps incur no extra settings read.
+  //
+  // Both delivery-phase settings reads are bounded by the WORKER health
+  // deadline, not by the health SCAN deadline: the scan may legitimately have
+  // spent its own budget by the time a verified grant alert is ready to leave,
+  // and a spent deadline would turn a readable cooldown into an active one and
+  // suppress the very alert this block exists to deliver.
+  const deliveryDeadlineMs = input.requestStartedAt + WORKER_HEALTH_DEADLINE_MS;
+  let cachedHealthAlertsEnabled: boolean | null = null;
+  const checkHealthAlertsEnabled = async (): Promise<boolean> => {
+    if (cachedHealthAlertsEnabled === null) {
+      cachedHealthAlertsEnabled = await areHealthAlertsEnabled(supabaseAdmin, {
+        deadlineMs: deliveryDeadlineMs,
+      });
+    }
+    return cachedHealthAlertsEnabled;
+  };
+
+  // Resolved ABOVE the tail scan: whether verified expiring grants still have to
+  // be DELIVERED decides how much wall time the tail stream may consume. A
+  // sweep that cannot send — alerts disabled by the admin, or the grant-alert
+  // cooldown still active — must not have its tail clipped 5s early for a
+  // delivery that will never happen.
   const mayAlertOnGrants = grantExpiring.length > 0 && protectedReportingEnabled;
+  // The cooldown is read only when this sweep could send: nothing is read
+  // for a sweep that has no expiring grant or runs with the cadence off.
+  const grantCooldown = mayAlertOnGrants
+    ? await readGrantAlertCooldown(supabaseAdmin, { deadlineMs: deliveryDeadlineMs })
+    : { readable: true, at: null };
+  // An UNREADABLE cooldown is an active one: the alert is skipped and a later
+  // sweep retries, so a store outage can never turn into repeated email.
+  const cooldownFree = grantCooldown.readable && (
+    grantCooldown.at === null ||
+    (healthNow.getTime() - grantCooldown.at) > HEALTH_ALERT_COOLDOWN_MS
+  );
+  const wantsToSendGrantAlert = mayAlertOnGrants && cooldownFree && await checkHealthAlertsEnabled();
   const tailDeadlineMs = computeHealthTailDeadlineMs(
     input.requestStartedAt,
     healthDeadlineMs,
-    mayAlertOnGrants,
+    wantsToSendGrantAlert,
   );
   let tailFailed = false;
   let tailBudgetExhausted = false;
@@ -3326,17 +3463,6 @@ async function reportAccountHealth(input: {
     }
   }
 
-  // Lazy lookup of the admin health-alert toggle so sweeps with disabled
-  // alerts neither claim nor post to `send-token-failure-alert`, while
-  // healthy sweeps incur no extra settings read.
-  let cachedHealthAlertsEnabled: boolean | null = null;
-  const checkHealthAlertsEnabled = async (): Promise<boolean> => {
-    if (cachedHealthAlertsEnabled === null) {
-      cachedHealthAlertsEnabled = await areHealthAlertsEnabled(supabaseAdmin);
-    }
-    return cachedHealthAlertsEnabled;
-  };
-
   // The protected grant alert. It has its OWN cooldown, persisted so a cold
   // start or another worker honours it, and it does NOT depend on the
   // overall health — neither on the percentage nor on the health email's
@@ -3350,21 +3476,12 @@ async function reportAccountHealth(input: {
   // Clean grant windows advance/clear the continuation cursor right away; when
   // expiring grants were found, keep the cursor pinned until delivery is confirmed
   // so cooldowns or failed sends never skip warning the admin on the next sweep.
+  //
+  // `wantsToSendGrantAlert` was resolved ABOVE the tail scan, because the tail
+  // reserve must only be held back for a delivery that can actually leave.
   if (grantDataComplete && !mayAlertOnGrants && nextGrantCursorToSave !== undefined) {
     await rememberGrantScanCursor(supabaseAdmin, nextGrantCursorToSave);
   }
-  // The cooldown is read only when this sweep could send: nothing is read
-  // for a sweep that has no expiring grant or runs with the cadence off.
-  const grantCooldown = mayAlertOnGrants
-    ? await readGrantAlertCooldown(supabaseAdmin)
-    : { readable: true, at: null };
-  // An UNREADABLE cooldown is an active one: the alert is skipped and a later
-  // sweep retries, so a store outage can never turn into repeated email.
-  const cooldownFree = grantCooldown.readable && (
-    grantCooldown.at === null ||
-    (healthNow.getTime() - grantCooldown.at) > HEALTH_ALERT_COOLDOWN_MS
-  );
-  const wantsToSendGrantAlert = mayAlertOnGrants && cooldownFree && await checkHealthAlertsEnabled();
   let claimed = false;
   if (wantsToSendGrantAlert) {
     claimed = await claimGrantAlertSend(supabaseAdmin, healthNow);
@@ -3490,15 +3607,22 @@ async function reportAccountHealth(input: {
  * settings read hiccup never suppresses a genuine health alert (the receiver
  * still enforces the authoritative check).
  */
-async function areHealthAlertsEnabled(supabaseAdmin: AnySupabase): Promise<boolean> {
+async function areHealthAlertsEnabled(
+  supabaseAdmin: AnySupabase,
+  options?: { deadlineMs?: number },
+): Promise<boolean> {
   try {
-    const { data, error } = await supabaseAdmin
-      .from('app_settings')
-      .select('value')
-      .eq('key', HEALTH_ALERTS_SETTING_KEY)
-      .maybeSingle();
+    const queryResult = await readAppSettingValue(
+      supabaseAdmin,
+      HEALTH_ALERTS_SETTING_KEY,
+      options?.deadlineMs,
+    );
+    // A settings read that ran out of budget is unreadable, and unreadable
+    // means ENABLED: a store hiccup must never suppress a genuine alert.
+    if (queryResult.aborted) return true;
+    const { data, error } = queryResult.value;
     if (error || !data) return true;
-    const raw = data.value;
+    const raw = (data as { value?: unknown }).value;
     if (raw === false || raw === 'false') return false;
     if (typeof raw === 'string') {
       try {
@@ -3523,6 +3647,7 @@ async function areHealthAlertsEnabled(supabaseAdmin: AnySupabase): Promise<boole
  */
 async function readGrantAlertCooldown(
   supabaseAdmin: AnySupabase,
+  options?: { deadlineMs?: number },
 ): Promise<{ readable: boolean; at: number | null }> {
   const unreadable = () => {
     console.error('[protected-grant-alert] the cooldown could not be read', {
@@ -3531,14 +3656,18 @@ async function readGrantAlertCooldown(
     return { readable: false, at: null };
   };
   try {
-    const { data, error } = await supabaseAdmin
-      .from('app_settings')
-      .select('value')
-      .eq('key', GRANT_ALERT_COOLDOWN_KEY)
-      .maybeSingle();
+    const queryResult = await readAppSettingValue(
+      supabaseAdmin,
+      GRANT_ALERT_COOLDOWN_KEY,
+      options?.deadlineMs,
+    );
+    // A cooldown read that ran out of budget is unreadable, and unreadable is
+    // an ACTIVE cooldown: a later sweep retries instead of sending twice.
+    if (queryResult.aborted) return unreadable();
+    const { data, error } = queryResult.value;
     if (error) return unreadable();
     if (!data) return { readable: true, at: null };
-    const at = parseStrictUtcIsoTimestamp(data.value);
+    const at = parseStrictUtcIsoTimestamp((data as { value?: unknown }).value);
     if (at === null) return unreadable();
     return { readable: true, at };
   } catch {

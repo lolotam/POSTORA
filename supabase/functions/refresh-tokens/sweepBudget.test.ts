@@ -1,7 +1,9 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
   ACCOUNT_WORST_CASE_MS,
+  BINDINGS_BATCH_RESERVE_MS,
   CADENCE_ROWS_RESERVE_MS,
+  computeCadenceRowsWaitDeadlineMs,
   computeGrantBindingsDeadlineMs,
   computeGrantCandidateDeadlineMs,
   computeGrantMetadataDeadlineMs,
@@ -10,6 +12,7 @@ import {
   computeHealthScanDeadlineMs,
   computeHealthTailDeadlineMs,
   computeStoryMarkerDeadlineMs,
+  GRANT_ALERT_CADENCE_WAIT_MS,
   GRANT_ALERT_DELIVERY_RESERVE_MS,
   GRANT_METADATA_RESERVE_MS,
   GRANT_SCAN_BUDGET_MS,
@@ -77,15 +80,70 @@ Deno.test("grant candidate and bindings deadlines always reserve metadata budget
     computeGrantCandidateDeadlineMs(start, start + 1_000),
     start + 500,
   );
+  // 2s left, so the bounded BINDINGS_BATCH_RESERVE_MS is held back rather than
+  // half of what remains: the batch keeps 1250ms of it.
   assertEquals(
     computeGrantBindingsDeadlineMs(start + 2_000, grantDeadline),
-    start + 3_000,
+    grantDeadline - BINDINGS_BATCH_RESERVE_MS,
   );
   // Health deadline never exceeds worker lifetime even after slow request setup.
   assertEquals(
     computeHealthScanDeadlineMs(start, start + 50_000),
     start + WORKER_HEALTH_DEADLINE_MS,
   );
+});
+
+// Regression guard (issue #613, thread nlJ_). Halving the remaining metadata
+// slice pinned the grant continuation cursor: a Batch-0 grant lookup that
+// always needs more than half of what remains — while still fitting the slice
+// itself — timed out on EVERY sweep and the cursor never advanced past Batch 0.
+Deno.test("a multi-batch grant lookup that needs more than half the slice still fits", () => {
+  const start = 1_700_000_000_000;
+  const grantDeadline = start + GRANT_SCAN_BUDGET_MS;
+  const bindingsDeadline = computeGrantBindingsDeadlineMs(start, grantDeadline);
+  const sliceMs = grantDeadline - start;
+
+  // Batch 0 is given strictly more than half of the remaining metadata slice.
+  assertEquals(bindingsDeadline - start > sliceMs / 2, true);
+  assertEquals(bindingsDeadline - start, sliceMs - BINDINGS_BATCH_RESERVE_MS);
+  // The reserve for the batches that still follow stays a real, bounded slice:
+  // it never exceeds BINDINGS_BATCH_RESERVE_MS, and never starves Batch 0.
+  assertEquals(grantDeadline - bindingsDeadline <= BINDINGS_BATCH_RESERVE_MS, true);
+  assertEquals(grantDeadline - bindingsDeadline > 0, true);
+});
+
+Deno.test("the bindings reserve is capped to half of a short remaining slice", () => {
+  const start = 1_700_000_000_000;
+  // 400ms left: min(750, floor(400 / 2) = 200) = 200ms reserved.
+  assertEquals(computeGrantBindingsDeadlineMs(start, start + 400), start + 200);
+  // An already-spent slice reserves nothing rather than going negative.
+  assertEquals(computeGrantBindingsDeadlineMs(start, start - 500), start - 500);
+});
+
+// Regression guard (issue #613, thread nlKG). Grant alert delivery waits on the
+// cadence-row read, so a hung cadence read stranded a verified grant alert at
+// the worker health deadline and left ~3s before the 60s edge worker kill.
+Deno.test("a cadence read may not strand grant alert delivery", () => {
+  const start = 1_700_000_000_000;
+  const healthDeadline = start + WORKER_HEALTH_DEADLINE_MS;
+  // No expiring grant to deliver: fleet scoring keeps the whole health budget.
+  assertEquals(computeCadenceRowsWaitDeadlineMs(start, healthDeadline, false), healthDeadline);
+  // Verified expiring grants: stop waiting after the bounded delivery window,
+  // long before the 57s worker health deadline.
+  const capped = computeCadenceRowsWaitDeadlineMs(start, healthDeadline, true);
+  assertEquals(capped, start + GRANT_ALERT_CADENCE_WAIT_MS);
+  assertEquals(capped < healthDeadline, true);
+  // The window must leave the delivery reserve intact before the 60s kill.
+  assertEquals(
+    WORKER_CEILING_MS - (capped - start) >= GRANT_ALERT_DELIVERY_RESERVE_MS,
+    true,
+  );
+});
+
+Deno.test("the cadence wait deadline never extends a fast sweep's own deadline", () => {
+  const start = 1_700_000_000_000;
+  const fastDeadline = start + 1_000;
+  assertEquals(computeCadenceRowsWaitDeadlineMs(start, fastDeadline, true), fastDeadline);
 });
 
 Deno.test("grant slice deadline reserves tail resume budget and respects grant cap", () => {

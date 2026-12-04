@@ -101,15 +101,60 @@ export function computeGrantCandidateDeadlineMs(
 }
 
 /**
- * Reserves half of the remaining grant metadata slice for credential expiry
- * lookups after binding lookups so bindings cannot starve expiry reads.
+ * Wall time held back from the grant metadata slice for the lookups of the
+ * batches that still follow.
+ *
+ * The reserve is a FIXED bound, not a share of what is left. Halving the
+ * remaining slice pinned the continuation cursor: a grant lookup that always
+ * needs more than half of what remains — while still fitting the slice itself
+ * — timed out on Batch 0 on EVERY sweep, so the cursor never advanced past it.
+ * The bound is still capped at half of a short remaining slice so the reserve
+ * never exceeds the slice it is taken from.
+ */
+export const BINDINGS_BATCH_RESERVE_MS = 750;
+
+/**
+ * Reserves a bounded part of the remaining grant metadata slice for the
+ * lookups of the batches that still follow, so a batch cannot spend the whole
+ * slice and starve the rest — without ever pinning a batch in a permanent
+ * timeout loop.
  */
 export function computeGrantBindingsDeadlineMs(
   metadataStartedAtMs: number,
   grantDeadlineMs: number,
 ): number {
   const remainingMs = Math.max(0, grantDeadlineMs - metadataStartedAtMs);
-  return grantDeadlineMs - Math.floor(remainingMs / 2);
+  const reserveMs = Math.min(BINDINGS_BATCH_RESERVE_MS, Math.floor(remainingMs / 2));
+  return grantDeadlineMs - reserveMs;
+}
+
+/**
+ * How long a cadence-row read may still hold the sweep back once verified
+ * expiring grants are known to need delivery.
+ *
+ * The cadence rows and the grant expiries are read CONCURRENTLY, but the grant
+ * alert is only sent after both settle. A hung cadence read would therefore
+ * strand a verified grant alert at the worker health deadline (57s), leaving
+ * ~3s before the 60s edge worker kill for the cooldown read, the claim, the
+ * profile reads, the alert POST and the cooldown/cursor writes.
+ */
+export const GRANT_ALERT_CADENCE_WAIT_MS = 1_500;
+
+/**
+ * Caps how long `readCadenceRows` may still delay grant alert delivery.
+ *
+ * A sweep with no expiring grant keeps the full health deadline so fleet
+ * scoring is never cut short for nothing; only a sweep that has a verified
+ * grant alert to deliver stops waiting and scores the fleet on what the
+ * cadence read has produced so far.
+ */
+export function computeCadenceRowsWaitDeadlineMs(
+  nowMs: number,
+  healthDeadlineMs: number,
+  hasExpiringGrants: boolean,
+): number {
+  if (!hasExpiringGrants) return healthDeadlineMs;
+  return Math.min(healthDeadlineMs, nowMs + GRANT_ALERT_CADENCE_WAIT_MS);
 }
 
 /**
