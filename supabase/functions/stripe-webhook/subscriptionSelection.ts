@@ -149,6 +149,85 @@ export async function validateStoredStripeCustomers(params: {
   );
 }
 
+/**
+ * Confirms whether a stored customer whose page-1 `subscriptions.list` failed
+ * with not-found is genuinely missing/deleted in Stripe.
+ * When `customers.retrieve` is unavailable, page-1 not-found on a stored customer
+ * is treated as missing; when available, `customers.retrieve` must confirm
+ * `deleted === true` or 404 before discarding the customer.
+ */
+export async function confirmStoredCustomerMissing(params: {
+  stripe: { customers: { retrieve?(id: string): Promise<StripeCustomerLike> } };
+  customerId: string;
+  runOperation?: <T>(op: () => Promise<T>) => Promise<T>;
+}): Promise<boolean> {
+  if (typeof params.stripe.customers.retrieve !== "function") {
+    return true;
+  }
+  const runOp = params.runOperation ?? (<T>(op: () => Promise<T>) => op());
+  try {
+    const retrieved = await runOp(() => {
+      if (typeof params.stripe.customers.retrieve !== "function") {
+        throw new Error("Stripe customers.retrieve is not available");
+      }
+      return params.stripe.customers.retrieve(params.customerId);
+    });
+    return retrieved.deleted === true;
+  } catch (error) {
+    if (isStripeNotFoundError(error)) {
+      return true;
+    }
+    throw error;
+  }
+}
+
+export async function isStripeCustomerForeignOrDeleted(params: {
+  stripe: { customers: { retrieve?(id: string): Promise<StripeCustomerLike> } };
+  customerId: string;
+  expectedUserId: string;
+  foreignCustomerIds: Set<string>;
+  knownCustomerIds: Set<string>;
+  runOperation?: <T>(op: () => Promise<T>) => Promise<T>;
+  checkBudget?: () => void;
+  onForeign?: (customerId: string) => void;
+}): Promise<boolean> {
+  if (params.foreignCustomerIds.has(params.customerId)) {
+    return true;
+  }
+  if (
+    params.knownCustomerIds.has(params.customerId) ||
+    typeof params.stripe.customers.retrieve !== "function"
+  ) {
+    return false;
+  }
+  const runOp = params.runOperation ?? (<T>(op: () => Promise<T>) => op());
+  try {
+    const customer = await runOp(() => {
+      if (typeof params.stripe.customers.retrieve !== "function") {
+        throw new Error("Stripe customers.retrieve is not available");
+      }
+      return params.stripe.customers.retrieve(params.customerId);
+    });
+    if (customer.deleted === true) {
+      return true;
+    }
+    const customerOwner = extractMetadataUserId(customer.metadata);
+    if (customerOwner !== null && customerOwner !== params.expectedUserId) {
+      params.foreignCustomerIds.add(params.customerId);
+      params.onForeign?.(params.customerId);
+      return true;
+    }
+    params.knownCustomerIds.add(params.customerId);
+    return false;
+  } catch (error) {
+    if (isStripeNotFoundError(error)) {
+      params.checkBudget?.();
+      return false;
+    }
+    throw error;
+  }
+}
+
 export async function collectStripePages<T extends { id: string }>(
   fetchPage: (startingAfter?: string) => Promise<StripeListPage<T>>,
   maxItems = MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER,
@@ -159,13 +238,22 @@ export async function collectStripePages<T extends { id: string }>(
   while (true) {
     const page = await fetchPage(startingAfter);
     items.push(...page.data);
+    if (items.length > maxItems) {
+      throw new Error(
+        `Stripe list pagination exceeded safety cap (${maxItems} items)`,
+      );
+    }
     if (!page.has_more || page.data.length === 0) break;
     if (items.length >= maxItems) {
       throw new Error(
         `Stripe list pagination exceeded safety cap (${maxItems} items) while has_more remained true`,
       );
     }
-    startingAfter = page.data[page.data.length - 1].id;
+    const nextCursor = page.data[page.data.length - 1].id;
+    if (nextCursor === startingAfter) {
+      throw new Error("Stripe list pagination returned a repeated cursor while has_more remained true");
+    }
+    startingAfter = nextCursor;
   }
 
   return items;

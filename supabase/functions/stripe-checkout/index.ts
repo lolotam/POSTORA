@@ -1,20 +1,15 @@
 import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import Stripe from "https://esm.sh/stripe@18.5.0";
+import { buildSafeErrorDiagnostics } from "../_shared/billingLogRedaction.ts";
 import {
-  handleCheckoutRequest,
   type CheckoutCoupon,
   type CheckoutPlan,
   type CheckoutProfile,
-  type CheckoutRequestBody,
   type CheckoutStore,
   type CheckoutUserSubscription,
   type StripeCheckoutClient,
 } from "./checkoutHandler.ts";
-
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-};
+import { handleStripeCheckoutHttpRequest } from "./requestHandler.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -27,6 +22,7 @@ const logStep = (step: string, details?: unknown) => {
 
 function createSupabaseCheckoutStore(
   supabase: SupabaseClient,
+  safeLogStep: (step: string, details?: unknown) => void,
 ): CheckoutStore {
   return {
     async findPlanById(planId: string): Promise<CheckoutPlan | null> {
@@ -36,7 +32,7 @@ function createSupabaseCheckoutStore(
         .eq("id", planId)
         .maybeSingle();
 
-      if (error) throw new Error(`Failed to load plan: ${error.message}`);
+      if (error) throw new Error("Failed to load plan");
       return (data as CheckoutPlan | null) ?? null;
     },
 
@@ -47,7 +43,7 @@ function createSupabaseCheckoutStore(
         .eq("id", userId)
         .maybeSingle();
 
-      if (error) throw new Error(`Failed to load profile: ${error.message}`);
+      if (error) throw new Error("Failed to load profile");
       return (data as CheckoutProfile | null) ?? null;
     },
 
@@ -57,7 +53,7 @@ function createSupabaseCheckoutStore(
         .select("stripe_customer_id, stripe_subscription_id")
         .eq("user_id", userId);
 
-      if (error) throw new Error(`Failed to load user subscriptions: ${error.message}`);
+      if (error) throw new Error("Failed to load user subscriptions");
       return (data as CheckoutUserSubscription[] | null) ?? [];
     },
 
@@ -69,7 +65,7 @@ function createSupabaseCheckoutStore(
         .eq("is_active", true)
         .maybeSingle();
 
-      if (error) throw new Error(`Coupon lookup failed: ${error.message}`);
+      if (error) throw new Error("Coupon lookup failed");
       return (data as CheckoutCoupon | null) ?? null;
     },
 
@@ -80,72 +76,29 @@ function createSupabaseCheckoutStore(
         .eq("id", couponId);
 
       if (error) {
-        logStep("Failed to increment coupon usage", { couponId, error: error.message });
+        safeLogStep("Failed to increment coupon usage", {
+          couponId,
+          ...buildSafeErrorDiagnostics(error),
+        });
       }
     },
   };
 }
 
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { headers: corsHeaders });
-  }
-
-  try {
-    logStep("Function started");
-
-    if (!STRIPE_SECRET_KEY) {
-      throw new Error("Stripe is not configured. Please add STRIPE_SECRET_KEY to your secrets.");
-    }
-
-    const stripe = new Stripe(STRIPE_SECRET_KEY, {
-      apiVersion: "2025-08-27.basil",
-    });
-
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader) {
-      throw new Error("No authorization header");
-    }
-
-    const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
-
-    const token = authHeader.replace("Bearer ", "");
-    const { data: { user }, error: userError } = await supabase.auth.getUser(token);
-
-    if (userError || !user) {
-      throw new Error("Invalid user token");
-    }
-
-    logStep("User authenticated", { userId: user.id, email: user.email });
-
-    const body = (await req.json()) as CheckoutRequestBody;
-    const origin = req.headers.get("origin") || "https://postora.cloud";
-
-    const result = await handleCheckoutRequest(
-      {
-        stripe: stripe as unknown as StripeCheckoutClient,
-        store: createSupabaseCheckoutStore(supabase),
-        logStep,
-      },
-      {
-        user: { id: user.id, email: user.email },
-        body,
-        origin,
-      },
-    );
-
-    return new Response(JSON.stringify(result), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : "Unknown error";
-    logStep("ERROR", { message: errorMessage });
-    return new Response(
-      JSON.stringify({ error: errorMessage }),
-      {
-        status: 400,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      },
-    );
-  }
+  const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
+  return await handleStripeCheckoutHttpRequest(req, {
+    hasStripeConfigured: Boolean(STRIPE_SECRET_KEY),
+    createStripeClient: () =>
+      new Stripe(STRIPE_SECRET_KEY!, {
+        apiVersion: "2025-08-27.basil",
+      }) as unknown as StripeCheckoutClient,
+    authenticateUser: async (token) => {
+      const { data: { user }, error } = await supabase.auth.getUser(token);
+      if (error || !user) return null;
+      return { id: user.id, email: user.email };
+    },
+    createStore: (safeLogStep) => createSupabaseCheckoutStore(supabase, safeLogStep),
+    logStep,
+  });
 });

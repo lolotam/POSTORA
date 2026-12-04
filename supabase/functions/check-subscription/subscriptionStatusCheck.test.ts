@@ -207,7 +207,13 @@ Deno.test("#573 regression: finds active subscription on 2nd Stripe customer for
 
   const stripe = makeFakeStripe({
     customerPages: [
-      { data: [{ id: "cus_first" }, { id: "cus_second" }], has_more: false },
+      {
+        data: [
+          { id: "cus_first" },
+          { id: "cus_second", metadata: { supabase_user_id: "user-1" } },
+        ],
+        has_more: false,
+      },
     ],
     subscriptionsByCustomer: {
       cus_first: [],
@@ -250,7 +256,7 @@ Deno.test("paginates customers and subscriptions with has_more cursors across pa
   const stripe = makeFakeStripe({
     customerPages: [
       { data: [{ id: "cus_page1" }], has_more: true },
-      { data: [{ id: "cus_page2" }], has_more: false },
+      { data: [{ id: "cus_page2", metadata: { supabase_user_id: "user-1" } }], has_more: false },
     ],
     onCustomersList: (startingAfter) => cursors.push(startingAfter),
     subscriptionPagesByCustomer: {
@@ -413,7 +419,13 @@ Deno.test("combines stored and email-matched customers for global comparison acr
   // vs email-matched active Enterprise (cancel_at_period_end: false, later period end) -> email-matched winner wins
   const emailEnterpriseStripe = makeFakeStripe({
     customerPages: [
-      { data: [{ id: "cus_stored_ent" }, { id: "cus_email_ent" }], has_more: false },
+      {
+        data: [
+          { id: "cus_stored_ent" },
+          { id: "cus_email_ent", metadata: { user_id: "user-1" } },
+        ],
+        has_more: false,
+      },
     ],
     subscriptionsByCustomer: {
       cus_stored_ent: [
@@ -465,7 +477,13 @@ Deno.test("combines stored and email-matched customers for global comparison acr
   let emailSearchCalls = 0;
   const fallbackStripe = makeFakeStripe({
     customerPages: [
-      { data: [{ id: "cus_stored" }, { id: "cus_recheckout" }], has_more: false },
+      {
+        data: [
+          { id: "cus_stored" },
+          { id: "cus_recheckout", metadata: { supabase_user_id: "user-1" } },
+        ],
+        has_more: false,
+      },
     ],
     onCustomersList: () => {
       emailSearchCalls += 1;
@@ -500,7 +518,13 @@ Deno.test("combines stored and email-matched customers for global comparison acr
   // Case 3: Stored customer has past_due Pro while email-matched customer has active Business -> picks active Business
   const pastDueVsActiveStripe = makeFakeStripe({
     customerPages: [
-      { data: [{ id: "cus_stored_past_due" }, { id: "cus_email_biz" }], has_more: false },
+      {
+        data: [
+          { id: "cus_stored_past_due" },
+          { id: "cus_email_biz", metadata: { user_id: "user-1" } },
+        ],
+        has_more: false,
+      },
     ],
     subscriptionsByCustomer: {
       cus_stored_past_due: [
@@ -759,7 +783,9 @@ Deno.test("masks emails and never passes full email PII into logs", async () => 
   const logEntries: string[] = [];
   const secretEmail = "sensitive.customer@example.org";
   const stripe = makeFakeStripe({
-    customerPages: [{ data: [{ id: "cus_1" }], has_more: false }],
+    customerPages: [
+      { data: [{ id: "cus_1", metadata: { supabase_user_id: "user-1" } }], has_more: false },
+    ],
     subscriptionsByCustomer: {
       cus_1: [makeSubscription({ id: "sub_1", status: "active", customer: "cus_1" })],
     },
@@ -1036,7 +1062,9 @@ Deno.test("resolves plan_slug from canonical priceToPlanSlug catalog before stat
   const res = await checkUserSubscriptionStatus({
     supabaseClient: makeHistoryClient([]),
     stripe: makeFakeStripe({
-      customerPages: [{ data: [{ id: "cus_1" }], has_more: false }],
+      customerPages: [
+        { data: [{ id: "cus_1", metadata: { supabase_user_id: "user-1" } }], has_more: false },
+      ],
       subscriptionsByCustomer: { cus_1: [staticBizSub, dynamicSub] },
     }),
     userId: "user-1",
@@ -1055,7 +1083,12 @@ Deno.test("processes email-matched customers in bounded batches of 5 and fails c
   let maxInFlight = 0;
 
   const batchedStripe = makeFakeStripe({
-    customerPages: [{ data: customerIds.map((id) => ({ id })), has_more: false }],
+    customerPages: [
+      {
+        data: customerIds.map((id) => ({ id, metadata: { supabase_user_id: "user-1" } })),
+        has_more: false,
+      },
+    ],
     onSubscriptionsList: async (customer) => {
       if (!customer) return;
       inFlight += 1;
@@ -1282,4 +1315,242 @@ Deno.test("rejects stored DB customer with foreign metadata.user_id and skips de
     first_month_offer_eligible: true,
     promo_remaining_slots: 96,
   });
+});
+
+Deno.test("geyA regression: unrecognized DB catalog slug falls back to static PRICE_TO_PLAN_SLUG and metadata", async () => {
+  resetOfferEligibilityCache();
+
+  const bizSub = makeSubscription({
+    id: "sub_biz_unrecognized_catalog",
+    status: "active",
+    customer: "cus_1",
+    priceId: PRICE_BUSINESS_MONTHLY,
+    productId: "prod_biz",
+    periodEndSec: 1_800_000_000,
+  });
+  const proSub = makeSubscription({
+    id: "sub_pro_later",
+    status: "active",
+    customer: "cus_1",
+    priceId: PRICE_PRO_MONTHLY,
+    productId: "prod_pro",
+    periodEndSec: 1_900_000_000,
+  });
+  const unmappedWithMeta = makeSubscription({
+    id: "sub_unmapped_with_meta",
+    status: "active",
+    customer: "cus_1",
+    priceId: "price_custom_unknown",
+    metadata: { plan_slug: "enterprise" },
+  });
+
+  const bogusCatalog = {
+    [PRICE_BUSINESS_MONTHLY]: "bogus_tier",
+    price_custom_unknown: "legacy_unknown_slug",
+  };
+
+  // Must ignore unrecognized catalog slug and resolve to static PRICE_TO_PLAN_SLUG ("business")
+  assertEquals(resolveSubscriptionPlanSlug(bizSub, bogusCatalog), "business");
+  // When price is not in static map either, unrecognized catalog slug falls back to recognized metadata
+  assertEquals(resolveSubscriptionPlanSlug(unmappedWithMeta, bogusCatalog), "enterprise");
+  // Tier ranking uses resolved "business" (rank 3 > "pro" rank 2) instead of 0
+  assertEquals(
+    pickBestActiveSubscription([proSub, bizSub], bogusCatalog)?.id,
+    "sub_biz_unrecognized_catalog",
+  );
+
+  const res = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([]),
+    stripe: makeFakeStripe({
+      customerPages: [
+        { data: [{ id: "cus_1", metadata: { supabase_user_id: "user-1" } }], has_more: false },
+      ],
+      subscriptionsByCustomer: { cus_1: [proSub, bizSub] },
+    }),
+    userId: "user-1",
+    userEmail: "user@example.com",
+    includeOfferEligibility: false,
+    priceToPlanSlug: bogusCatalog,
+  });
+  assertEquals(res.plan_slug, "business");
+  assertEquals(res.price_id, PRICE_BUSINESS_MONTHLY);
+});
+
+Deno.test("geyD regression: fails closed on later-page resource_missing during stored customer subscription pagination", async () => {
+  resetOfferEligibilityCache();
+
+  const stripe: CheckSubscriptionStripeClient = {
+    customers: {
+      // deno-lint-ignore require-await
+      list: async () => ({ data: [], has_more: false }),
+      // deno-lint-ignore require-await
+      retrieve: async (id) => ({ id, metadata: { user_id: "user-1" } }),
+    },
+    subscriptions: {
+      // deno-lint-ignore require-await
+      list: async ({ starting_after }) => {
+        if (!starting_after) {
+          return {
+            data: [
+              makeSubscription({
+                id: "sub_page1_canceled",
+                status: "canceled",
+                customer: "cus_stored_paged",
+              }),
+            ],
+            has_more: true,
+          };
+        }
+        throw {
+          statusCode: 404,
+          code: "resource_missing",
+          message: `No such subscription: ${starting_after}`,
+        };
+      },
+    },
+  };
+
+  await assertRejects(
+    () =>
+      checkUserSubscriptionStatus({
+        supabaseClient: makeHistoryClient([
+          { stripe_customer_id: "cus_stored_paged", stripe_subscription_id: null },
+        ]),
+        stripe,
+        userId: "user-1",
+        userEmail: "user@example.com",
+        includeOfferEligibility: true,
+      }),
+  );
+
+  // Page-1 resource_missing when customers.retrieve confirms customer exists also fails closed
+  const page1False404Stripe: CheckSubscriptionStripeClient = {
+    customers: {
+      // deno-lint-ignore require-await
+      list: async () => ({ data: [], has_more: false }),
+      // deno-lint-ignore require-await
+      retrieve: async (id) => ({ id, deleted: false, metadata: { user_id: "user-1" } }),
+    },
+    subscriptions: {
+      // deno-lint-ignore require-await
+      list: async () => {
+        throw { statusCode: 404, code: "resource_missing", message: "Unexpected 404" };
+      },
+    },
+  };
+
+  await assertRejects(
+    () =>
+      checkUserSubscriptionStatus({
+        supabaseClient: makeHistoryClient([
+          { stripe_customer_id: "cus_stored_exists", stripe_subscription_id: null },
+        ]),
+        stripe: page1False404Stripe,
+        userId: "user-1",
+        userEmail: "user@example.com",
+        includeOfferEligibility: false,
+      }),
+  );
+});
+
+Deno.test("gexz & gex1 regression: requires trusted ownership link for email matches and validates unseen fallback sub customer ownership", async () => {
+  resetOfferEligibilityCache();
+
+  // 1) Untagged email-only customer + untagged active subscription (no DB link) must NOT grant entitlement
+  const untaggedEmailOnly = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([]),
+    stripe: makeFakeStripe({
+      customerPages: [{ data: [{ id: "cus_untagged_legacy", metadata: null }], has_more: false }],
+      subscriptionsByCustomer: {
+        cus_untagged_legacy: [
+          makeSubscription({
+            id: "sub_untagged_legacy",
+            status: "active",
+            customer: "cus_untagged_legacy",
+            metadata: {},
+          }),
+        ],
+      },
+      globalActiveCount: 5,
+    }),
+    userId: "user-1",
+    userEmail: "recycled@example.com",
+    includeOfferEligibility: true,
+    nowMs: 1_000,
+  });
+  assertEquals(untaggedEmailOnly.subscribed, false);
+  assertEquals(untaggedEmailOnly.first_month_offer_eligible, false);
+
+  // 2) Untagged email-only customer WITH subscription metadata.user_id matching caller DOES grant entitlement
+  const subTaggedRes = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([]),
+    stripe: makeFakeStripe({
+      customerPages: [{ data: [{ id: "cus_untagged_cus", metadata: null }], has_more: false }],
+      subscriptionsByCustomer: {
+        cus_untagged_cus: [
+          makeSubscription({
+            id: "sub_owned_by_meta",
+            status: "active",
+            customer: "cus_untagged_cus",
+            metadata: { user_id: "user-1" },
+          }),
+        ],
+      },
+    }),
+    userId: "user-1",
+    userEmail: "user@example.com",
+    includeOfferEligibility: false,
+  });
+  assertEquals(subTaggedRes.subscribed, true);
+
+  // 3) DB-linked stripe_customer_id + untagged customer + untagged subscription grants entitlement
+  const dbLinkedRes = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([
+      { stripe_customer_id: "cus_db_untagged", stripe_subscription_id: null },
+    ]),
+    stripe: makeFakeStripe({
+      customerPages: [{ data: [{ id: "cus_db_untagged", metadata: null }], has_more: false }],
+      subscriptionsByCustomer: {
+        cus_db_untagged: [
+          makeSubscription({
+            id: "sub_untagged_on_db",
+            status: "active",
+            customer: "cus_db_untagged",
+            metadata: {},
+          }),
+        ],
+      },
+    }),
+    userId: "user-1",
+    userEmail: "user@example.com",
+    includeOfferEligibility: false,
+  });
+  assertEquals(dbLinkedRes.subscribed, true);
+
+  // 4) Unseen stored stripe_subscription_id whose customer is foreign-owned on retrieve is excluded
+  const foreignSubCusRes = await checkUserSubscriptionStatus({
+    supabaseClient: makeHistoryClient([
+      { stripe_customer_id: null, stripe_subscription_id: "sub_unseen_foreign_cus" },
+    ]),
+    stripe: makeFakeStripe({
+      subscriptionsById: {
+        sub_unseen_foreign_cus: makeSubscription({
+          id: "sub_unseen_foreign_cus",
+          status: "active",
+          customer: "cus_foreign_unseen",
+          metadata: {},
+        }),
+      },
+      customersById: {
+        cus_foreign_unseen: {
+          id: "cus_foreign_unseen",
+          metadata: { supabase_user_id: "other-user" },
+        },
+      },
+    }),
+    userId: "user-1",
+    userEmail: "user@example.com",
+    includeOfferEligibility: false,
+  });
+  assertEquals(foreignSubCusRes.subscribed, false);
 });

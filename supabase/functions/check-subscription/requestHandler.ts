@@ -1,11 +1,24 @@
+import {
+  buildSafeErrorDiagnostics,
+  createEmailScrubbedLogStep,
+  maskEmail,
+  scrubEmailsFromMessage,
+} from "../_shared/billingLogRedaction.ts";
+import {
+  createOperationBudget,
+  isRequestTimeoutError,
+  type OperationBudget,
+} from "../_shared/requestBudget.ts";
 import type { UserSubscriptionHistoryClient } from "./offerEligibility.ts";
 import {
   checkUserSubscriptionStatus,
   DEFAULT_STRIPE_REQUEST_BUDGET_MS,
-  maskEmail,
+  normalizeRecognizedPlanSlug,
   type CheckSubscriptionResponse,
   type CheckSubscriptionStripeClient,
 } from "./subscriptionStatusCheck.ts";
+
+export { scrubEmailsFromMessage };
 
 export const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -13,8 +26,6 @@ export const corsHeaders = {
 };
 
 export const PRICE_CATALOG_TIMEOUT_MS = 2_000;
-
-const EMAIL_PATTERN = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 
 export interface PriceCatalogRow {
   stripe_price_id?: string | null;
@@ -67,32 +78,6 @@ function jsonResponse(body: unknown, status: number): Response {
   });
 }
 
-function extractErrorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "string") return error;
-  if (typeof error === "object" && error !== null && "message" in error) {
-    const msg = (error as { message?: unknown }).message;
-    if (typeof msg === "string") return msg;
-  }
-  return String(error);
-}
-
-/**
- * Scrubs all email addresses (plus any known caller email regardless of format)
- * from an error message before logging or sanitizing for the client response.
- */
-export function scrubEmailsFromMessage(
-  message: string,
-  knownEmail?: string,
-): string {
-  let scrubbed = message.replace(EMAIL_PATTERN, (match) => maskEmail(match));
-  if (knownEmail) {
-    const escaped = knownEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    scrubbed = scrubbed.replace(new RegExp(escaped, "gi"), maskEmail(knownEmail));
-  }
-  return scrubbed;
-}
-
 class PriceCatalogTimeoutError extends Error {
   constructor(timeoutMs: number) {
     super(`Price catalog lookup timed out after ${timeoutMs}ms`);
@@ -100,42 +85,23 @@ class PriceCatalogTimeoutError extends Error {
   }
 }
 
-function isTimeoutError(error: unknown, message: string): boolean {
-  if (error && typeof error === "object") {
-    const err = error as { name?: unknown; code?: unknown };
-    if (err.name === "AbortError" || err.name === "TimeoutError") return true;
-    if (err.code === "57014" || err.code === "ETIMEDOUT" || err.code === "ECONNABORTED") {
-      return true;
+async function parseOptionalJsonBodyWithBudget(
+  req: Request,
+  budget: OperationBudget,
+): Promise<{ include_offer_eligibility?: unknown } | null> {
+  try {
+    return (await budget.run(() => req.json())) as { include_offer_eligibility?: unknown } | null;
+  } catch (error) {
+    // Only treat genuine empty/malformed JSON as null; deadline exhaustion must fail closed.
+    if (isRequestTimeoutError(error)) {
+      if (typeof req.body?.cancel === "function") {
+        void req.body.cancel().catch(() => {});
+      }
+      throw error;
     }
+    budget.checkBudget();
+    return null;
   }
-  return /\b(timeout|timed out|deadline)\b/i.test(message);
-}
-
-function buildSafeErrorDiagnostics(error: unknown): {
-  code?: string;
-  name?: string;
-  timedOut: boolean;
-} {
-  const code =
-    error &&
-    typeof error === "object" &&
-    "code" in error &&
-    typeof (error as { code?: unknown }).code === "string"
-      ? (error as { code: string }).code
-      : undefined;
-  const name = error instanceof Error
-    ? error.name
-    : error &&
-        typeof error === "object" &&
-        "name" in error &&
-        typeof (error as { name?: unknown }).name === "string"
-      ? (error as { name: string }).name
-      : undefined;
-  return {
-    ...(code ? { code } : {}),
-    ...(name ? { name } : {}),
-    timedOut: isTimeoutError(error, extractErrorMessage(error)),
-  };
 }
 
 /**
@@ -174,9 +140,10 @@ export async function loadPriceToPlanSlugCatalog(
     const { data, error } = await Promise.race([Promise.resolve(query), timeoutPromise]);
 
     if (error) {
-      logStep?.("Price catalog lookup failed, falling back to static map", {
-        error: error.message,
-      });
+      logStep?.(
+        "Price catalog lookup failed, falling back to static map",
+        buildSafeErrorDiagnostics(error),
+      );
       return undefined;
     }
 
@@ -186,7 +153,7 @@ export async function loadPriceToPlanSlugCatalog(
       const joined = Array.isArray(row.subscription_plans)
         ? row.subscription_plans[0]
         : row.subscription_plans;
-      const slug = typeof joined?.slug === "string" ? joined.slug.trim().toLowerCase() : "";
+      const slug = normalizeRecognizedPlanSlug(joined?.slug);
       if (priceId && slug) {
         mapping[priceId] = slug;
       }
@@ -198,9 +165,10 @@ export async function loadPriceToPlanSlugCatalog(
       logStep?.("Price catalog lookup timed out, falling back to static map", { timeoutMs });
       return undefined;
     }
-    logStep?.("Price catalog lookup threw, falling back to static map", {
-      error: extractErrorMessage(error),
-    });
+    logStep?.(
+      "Price catalog lookup threw, falling back to static map",
+      buildSafeErrorDiagnostics(error),
+    );
     return undefined;
   } finally {
     if (timerId !== undefined) {
@@ -218,32 +186,20 @@ export async function handleCheckSubscriptionRequest(
   }
 
   let userEmailForRedaction: string | undefined;
-  const safeLogStep = (step: string, details?: unknown) => {
-    const safeStep = scrubEmailsFromMessage(step, userEmailForRedaction);
-    if (details === undefined) {
-      deps.logStep(safeStep);
-      return;
-    }
-    try {
-      const serialized = JSON.stringify(details);
-      if (serialized === undefined) {
-        deps.logStep(safeStep);
-        return;
-      }
-      const scrubbed = scrubEmailsFromMessage(serialized, userEmailForRedaction);
-      try {
-        deps.logStep(safeStep, JSON.parse(scrubbed));
-      } catch {
-        deps.logStep(safeStep, scrubbed);
-      }
-    } catch {
-      deps.logStep(safeStep, scrubEmailsFromMessage(String(details), userEmailForRedaction));
-    }
-  };
+  const safeLogStep = createEmailScrubbedLogStep(
+    deps.logStep,
+    () => userEmailForRedaction,
+  );
 
   const getNowMs = deps.getNowMs ?? (() => Date.now());
   const requestBudgetMs = deps.requestBudgetMs ?? DEFAULT_STRIPE_REQUEST_BUDGET_MS;
   const requestStartMs = getNowMs();
+  const budget = createOperationBudget({
+    budgetMs: requestBudgetMs,
+    startMs: requestStartMs,
+    getNowMs,
+    timeoutMessage: `Stripe subscription check timeout: exceeded ${requestBudgetMs}ms request budget`,
+  });
 
   try {
     safeLogStep("Function started");
@@ -261,10 +217,12 @@ export async function handleCheckSubscriptionRequest(
     }
 
     const supabaseClient = deps.createUserClient(authHeader);
-    const { data: claimsData, error: claimsError } = await supabaseClient.auth.getClaims(token);
+    const { data: claimsData, error: claimsError } = await budget.run(() =>
+      supabaseClient.auth.getClaims(token)
+    );
 
     if (claimsError || !claimsData?.claims) {
-      safeLogStep("JWT validation failed", { error: claimsError?.message });
+      safeLogStep("JWT validation failed", buildSafeErrorDiagnostics(claimsError));
       return jsonResponse({ error: "Unauthorized: invalid token" }, 401);
     }
 
@@ -279,10 +237,11 @@ export async function handleCheckSubscriptionRequest(
     userEmailForRedaction = userEmail;
     safeLogStep("User authenticated", { userId, email: maskEmail(userEmail) });
 
-    const body = await req.json().catch(() => null);
+    const body = await parseOptionalJsonBodyWithBudget(req, budget);
     const includeOfferEligibility = body?.include_offer_eligibility === true;
 
     if (!deps.hasStripeConfigured) {
+      budget.checkBudget();
       safeLogStep("Stripe not configured, returning stripe_unavailable");
       return jsonResponse(
         {
@@ -296,11 +255,10 @@ export async function handleCheckSubscriptionRequest(
       );
     }
 
-    const elapsedBeforeCatalog = Math.max(0, getNowMs() - requestStartMs);
-    const remainingBeforeCatalog = Math.max(0, requestBudgetMs - elapsedBeforeCatalog);
+    budget.checkBudget();
     const catalogTimeoutMs = Math.min(
       deps.priceCatalogTimeoutMs ?? PRICE_CATALOG_TIMEOUT_MS,
-      remainingBeforeCatalog,
+      budget.remainingMs(),
     );
     const priceToPlanSlug = deps.createServiceRoleClient
       ? await loadPriceToPlanSlugCatalog(
@@ -310,11 +268,7 @@ export async function handleCheckSubscriptionRequest(
       )
       : undefined;
 
-    if (getNowMs() - requestStartMs >= requestBudgetMs) {
-      throw new Error(
-        `Stripe subscription check timeout: exceeded ${requestBudgetMs}ms request budget`,
-      );
-    }
+    budget.checkBudget();
 
     const runStatusCheck = deps.checkStatus ?? checkUserSubscriptionStatus;
     const result = await runStatusCheck({

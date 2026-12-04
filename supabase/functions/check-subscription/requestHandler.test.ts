@@ -88,7 +88,10 @@ Deno.test("handleCheckSubscriptionRequest wires DB price catalog and fails open 
   const stripe: CheckSubscriptionStripeClient = {
     customers: {
       // deno-lint-ignore require-await
-      list: async () => ({ data: [{ id: "cus_1" }], has_more: false }),
+      list: async () => ({
+        data: [{ id: "cus_1", metadata: { supabase_user_id: "user-1" } }],
+        has_more: false,
+      }),
     },
     subscriptions: {
       // deno-lint-ignore require-await
@@ -433,6 +436,124 @@ Deno.test("loadPriceToPlanSlugCatalog aborts on timeout and counts against reque
   );
   assertEquals(exhaustedRes.status, 500);
   assertEquals(await exhaustedRes.json(), {
+    error: "Subscription status check timed out. Please try again.",
+  });
+});
+
+Deno.test("gex8 regression: request deadline bounds getClaims, req.json(), and no-Stripe exit without swallowing timeout", async () => {
+  const dummyStripe: CheckSubscriptionStripeClient = {
+    customers: {
+      // deno-lint-ignore require-await
+      list: async () => ({ data: [], has_more: false }),
+    },
+    subscriptions: {
+      // deno-lint-ignore require-await
+      list: async () => ({ data: [], has_more: false }),
+    },
+  };
+
+  // 1) Hanging auth.getClaims times out within requestBudgetMs
+  const hangingAuthRes = await handleCheckSubscriptionRequest(
+    new Request("https://api.postora.cloud/functions/v1/check-subscription", {
+      method: "POST",
+      headers: { Authorization: "Bearer test-jwt" },
+    }),
+    {
+      createUserClient: () => ({
+        auth: {
+          getClaims: () => new Promise<never>(() => {}),
+        },
+        from: () => ({
+          select: () => ({
+            eq: () => Promise.resolve({ data: [], error: null }),
+          }),
+        }),
+      }),
+      hasStripeConfigured: true,
+      createStripeClient: () => dummyStripe,
+      requestBudgetMs: 20,
+      logStep: () => {},
+    },
+  );
+  assertEquals(hangingAuthRes.status, 500);
+  assertEquals(await hangingAuthRes.json(), {
+    error: "Subscription status check timed out. Please try again.",
+  });
+
+  // 2) Hanging req.json() is NOT swallowed to null; cancels body and fails closed with timeout 500
+  let bodyCanceled = false;
+  const hangingBodyReq = {
+    method: "POST",
+    headers: new Headers({ Authorization: "Bearer test-jwt", "Content-Type": "application/json" }),
+    body: {
+      // deno-lint-ignore require-await
+      cancel: async () => {
+        bodyCanceled = true;
+      },
+    },
+    json: () => new Promise<never>(() => {}),
+  } as unknown as Request;
+  const hangingBodyRes = await handleCheckSubscriptionRequest(
+    hangingBodyReq,
+    {
+      createUserClient: () => makeUserClient({}),
+      hasStripeConfigured: true,
+      createStripeClient: () => dummyStripe,
+      requestBudgetMs: 20,
+      logStep: () => {},
+    },
+  );
+  assertEquals(hangingBodyRes.status, 500);
+  assertEquals(bodyCanceled, true);
+  assertEquals(await hangingBodyRes.json(), {
+    error: "Subscription status check timed out. Please try again.",
+  });
+
+  // 3) Genuine malformed JSON within budget still falls back to null and returns 200
+  const malformedJsonRes = await handleCheckSubscriptionRequest(
+    new Request("https://api.postora.cloud/functions/v1/check-subscription", {
+      method: "POST",
+      headers: { Authorization: "Bearer test-jwt", "Content-Type": "application/json" },
+      body: "{not-json",
+    }),
+    {
+      createUserClient: () => makeUserClient({}),
+      hasStripeConfigured: false,
+      createStripeClient: () => dummyStripe,
+      requestBudgetMs: 5_000,
+      logStep: () => {},
+    },
+  );
+  assertEquals(malformedJsonRes.status, 200);
+  assertEquals(await malformedJsonRes.json(), {
+    subscribed: null,
+    stripe_unavailable: true,
+  });
+
+  // 4) No-Stripe exit fails closed if request deadline is already exhausted after auth/body read
+  let noStripeClockMs = 1_000;
+  const slowAuthUserClient = makeUserClient({});
+  const origGetClaims = slowAuthUserClient.auth.getClaims;
+  slowAuthUserClient.auth.getClaims = async (token) => {
+    noStripeClockMs += 10_000;
+    return await origGetClaims(token);
+  };
+  const noStripeExpiredRes = await handleCheckSubscriptionRequest(
+    new Request("https://api.postora.cloud/functions/v1/check-subscription", {
+      method: "POST",
+      headers: { Authorization: "Bearer test-jwt" },
+    }),
+    {
+      createUserClient: () => slowAuthUserClient,
+      hasStripeConfigured: false,
+      createStripeClient: () => dummyStripe,
+      getNowMs: () => noStripeClockMs,
+      requestBudgetMs: 10_000,
+      logStep: () => {},
+    },
+  );
+  assertEquals(noStripeExpiredRes.status, 500);
+  assertEquals(await noStripeExpiredRes.json(), {
     error: "Subscription status check timed out. Please try again.",
   });
 });

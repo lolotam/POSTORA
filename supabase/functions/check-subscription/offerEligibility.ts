@@ -1,3 +1,4 @@
+import { buildSafeErrorDiagnostics } from "../_shared/billingLogRedaction.ts";
 import {
   checkFirstMonthOfferEligibility,
   getRemainingEarlyBirdSlots,
@@ -76,9 +77,9 @@ export async function resolveFirstMonthOfferStatus(params: {
         .eq("user_id", params.userId);
 
       if (dbSubsError) {
-        params.logStep?.("DB subscription history lookup failed, failing closed on offer", {
-          error: dbSubsError.message,
-        });
+        params.logStep?.("DB subscription history lookup failed, failing closed on offer",
+          buildSafeErrorDiagnostics(dbSubsError),
+        );
         return { first_month_offer_eligible: false, promo_remaining_slots: 0 };
       }
       rows = dbSubs ?? [];
@@ -107,9 +108,10 @@ export async function resolveFirstMonthOfferStatus(params: {
       promo_remaining_slots: eligibility.remainingSlots,
     };
   } catch (err) {
-    params.logStep?.("First-month offer eligibility check failed, failing closed", {
-      error: err instanceof Error ? err.message : String(err),
-    });
+    params.logStep?.(
+      "First-month offer eligibility check failed, failing closed",
+      buildSafeErrorDiagnostics(err),
+    );
     return { first_month_offer_eligible: false, promo_remaining_slots: 0 };
   }
 }
