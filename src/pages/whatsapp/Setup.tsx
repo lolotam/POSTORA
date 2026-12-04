@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useRef } from "react";
 import { AlertTriangle, Loader2, Settings2 } from "lucide-react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
@@ -11,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useMessagingAccounts, type MessagingAccount } from "@/hooks/useMessaging";
+import { useWhatsAppDisconnect } from "@/hooks/useWhatsAppConnect";
 
 const TABS = ["connect", "webhooks", "diagnostics"] as const;
 type SetupTab = (typeof TABS)[number];
@@ -36,6 +38,44 @@ export default function Setup() {
     refetch: refetchAccounts,
   } = useMessagingAccounts();
   const [searchParams, setSearchParams] = useSearchParams();
+  const { mutateAsync: disconnectForSwitch } = useWhatsAppDisconnect();
+  const isMountedRef = useRef(true);
+  const searchParamsRef = useRef(searchParams);
+  const setSearchParamsRef = useRef(setSearchParams);
+  searchParamsRef.current = searchParams;
+  setSearchParamsRef.current = setSearchParams;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const handleSwitchDisconnect = useCallback(
+    async (accountId: string) => {
+      try {
+        await disconnectForSwitch(accountId);
+      } catch {
+        // useWhatsAppDisconnect's onError already surfaces the failure toast.
+        return;
+      }
+      if (!isMountedRef.current) return;
+      if (searchParamsRef.current.get("account")?.trim() !== accountId) return;
+      // Read setSearchParams through a ref: react-router's setter closes over the render's
+      // searchParams, so calling a pre-await reference would drop tab changes made in flight.
+      setSearchParamsRef.current(
+        (prev) => {
+          if (prev.get("account")?.trim() !== accountId) return prev;
+          const next = new URLSearchParams(prev);
+          next.delete("account");
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [disconnectForSwitch],
+  );
   const whatsappAccounts = accounts.filter((account) => account.platform === "whatsapp");
   const hasAccountParam = searchParams.has("account");
   const requestedAccountId = hasAccountParam ? (searchParams.get("account")?.trim() ?? "") : null;
@@ -151,15 +191,7 @@ export default function Setup() {
               key={hasAccountParam ? requestedAccountId : "all"}
               connectedAccounts={scopedAccounts}
               focusedAccountId={hasAccountParam ? (requestedAccount?.id ?? null) : null}
-              onSwitchDisconnected={
-                hasAccountParam
-                  ? () => {
-                      const next = new URLSearchParams(searchParams);
-                      next.delete("account");
-                      setSearchParams(next, { replace: true });
-                    }
-                  : undefined
-              }
+              onSwitchDisconnect={handleSwitchDisconnect}
             />
           </TabsContent>
 

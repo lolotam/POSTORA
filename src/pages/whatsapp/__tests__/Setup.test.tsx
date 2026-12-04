@@ -1,5 +1,5 @@
 import { MemoryRouter, useNavigate } from "react-router-dom";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import Setup from "@/pages/whatsapp/Setup";
@@ -35,6 +35,13 @@ vi.mock("@/hooks/useMessaging", () => ({
   }),
 }));
 
+vi.mock("@/hooks/useWhatsAppConnect", () => ({
+  useWhatsAppDisconnect: () => ({
+    mutateAsync: vi.fn().mockResolvedValue({ success: true }),
+    isPending: false,
+  }),
+}));
+
 vi.mock("@/components/messaging/WebhookManager", () => ({ WebhookManager: () => <div>Webhooks</div> }));
 vi.mock("@/components/messaging/WhatsAppSetup", async () => {
   const React = await import("react");
@@ -42,11 +49,11 @@ vi.mock("@/components/messaging/WhatsAppSetup", async () => {
     WhatsAppSetup: ({
       connectedAccounts,
       focusedAccountId,
-      onSwitchDisconnected,
+      onSwitchDisconnect,
     }: {
       connectedAccounts: Array<{ id: string }>;
       focusedAccountId?: string | null;
-      onSwitchDisconnected?: () => void;
+      onSwitchDisconnect?: (accountId: string) => void;
     }) => {
       const [dialogOpen, setDialogOpen] = React.useState(false);
       return (
@@ -56,8 +63,11 @@ vi.mock("@/components/messaging/WhatsAppSetup", async () => {
             Open confirmation
           </button>
           {dialogOpen && <span>Confirmation open</span>}
-          {onSwitchDisconnected && (
-            <button type="button" onClick={onSwitchDisconnected}>
+          {onSwitchDisconnect && (
+            <button
+              type="button"
+              onClick={() => onSwitchDisconnect(focusedAccountId ?? connectedAccounts[0]?.id ?? "")}
+            >
               Finish switch disconnect
             </button>
           )}
@@ -112,7 +122,9 @@ describe("WhatsApp Setup ?account= targeting", () => {
     // Switching mode clears ?account= on disconnect so the number stays accessible in reconnect list
     await userEvent.click(screen.getByRole("tab", { name: "Connect" }));
     await userEvent.click(screen.getByRole("button", { name: "Finish switch disconnect" }));
-    expect(screen.getByTestId("wa-setup")).toHaveTextContent("all:acc-wa-1,acc-wa-2");
+    await waitFor(() => {
+      expect(screen.getByTestId("wa-setup")).toHaveTextContent("all:acc-wa-1,acc-wa-2");
+    });
   });
 
   it.each(["acc-disconnected", "", "   "])(
