@@ -17,7 +17,11 @@ import { PlatformIcon } from "@/components/PlatformIcon";
 import { cn } from "@/lib/utils";
 import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
-import { useRegisterShellNavigationGuard } from "@/components/layout/shellChromeHooks";
+import {
+  normalizeGuardPathname,
+  parseShellDestination,
+  useRegisterShellNavigationGuard,
+} from "@/components/layout/shellChromeHooks";
 
 interface PlatformOption {
   id: AiAgentPlatform;
@@ -112,7 +116,6 @@ export default function UnifiedAgentSetupPage({ lockedPlatform }: UnifiedAgentSe
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const [agentDirty, setAgentDirty] = useState(false);
-  const { guard, pending, confirmDiscard, cancel } = useUnsavedChangesGuard(agentDirty);
   const { flags, isLoading: flagsLoading } = useFeatureFlags();
 
   const {
@@ -126,12 +129,19 @@ export default function UnifiedAgentSetupPage({ lockedPlatform }: UnifiedAgentSe
     editorKey,
   } = resolveAgentEditorState(searchParams, lockedPlatform);
 
+  const isFeatureDisabledRedirect = !flagsLoading && !flags[PLATFORM_FLAG[platform]];
+  const effectiveDirty = agentDirty && !isFeatureDisabledRedirect;
+  const { guard, pending, confirmDiscard, cancel } = useUnsavedChangesGuard(effectiveDirty);
+
   const handleShellNavigationGuard = useCallback(
     (proceed: () => void, destination?: string) => {
-      if (destination) {
-        const parsed = new URL(destination, "http://local");
-        const destPath = parsed.pathname.replace(/\/+$/, "").toLowerCase();
-        const currentPath = location.pathname.replace(/\/+$/, "").toLowerCase();
+      if (isFeatureDisabledRedirect) {
+        return false;
+      }
+      const parsed = parseShellDestination(destination);
+      if (parsed) {
+        const destPath = normalizeGuardPathname(parsed.pathname);
+        const currentPath = normalizeGuardPathname(location.pathname);
         // Only same-route navigation preserves the mounted editor; legacy aliases mount a
         // redirect component and unmount local state, so they must always go through the guard.
         if (
@@ -144,9 +154,9 @@ export default function UnifiedAgentSetupPage({ lockedPlatform }: UnifiedAgentSe
       guard(proceed);
       return true;
     },
-    [location.pathname, editorKey, guard, lockedPlatform],
+    [editorKey, guard, isFeatureDisabledRedirect, location.pathname, lockedPlatform],
   );
-  useRegisterShellNavigationGuard(agentDirty, handleShellNavigationGuard);
+  useRegisterShellNavigationGuard(effectiveDirty, handleShellNavigationGuard);
 
   if (flagsLoading) {
     return (
@@ -158,7 +168,7 @@ export default function UnifiedAgentSetupPage({ lockedPlatform }: UnifiedAgentSe
     );
   }
 
-  if (!flagsLoading && !flags[PLATFORM_FLAG[platform]]) {
+  if (isFeatureDisabledRedirect) {
     return <Navigate to="/dashboard" replace />;
   }
 
@@ -466,8 +476,7 @@ export default function UnifiedAgentSetupPage({ lockedPlatform }: UnifiedAgentSe
           open={pending}
           onCancel={cancel}
           onDiscard={() => {
-            setAgentDirty(false);
-            confirmDiscard();
+            confirmDiscard(() => setAgentDirty(false));
           }}
         />
       </div>

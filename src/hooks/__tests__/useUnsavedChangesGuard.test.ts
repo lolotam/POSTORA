@@ -58,4 +58,25 @@ describe("useUnsavedChangesGuard", () => {
     add.mockRestore();
     remove.mockRestore();
   });
+
+  it("preserves held editor-local transition when save completes and clears isDirty mid-prompt", () => {
+    const proceed = vi.fn();
+    const { result, rerender } = renderHook(({ dirty }) => useUnsavedChangesGuard(dirty), {
+      initialProps: { dirty: true },
+    });
+
+    act(() => result.current.guard(proceed));
+    expect(result.current.pending).toBe(true);
+    expect(proceed).not.toHaveBeenCalled();
+
+    // Save finishes while the editor-local discard prompt is open
+    rerender({ dirty: false });
+    expect(result.current.pending).toBe(true);
+    expect(proceed).not.toHaveBeenCalled();
+
+    // Confirming still completes the held editor switch instead of stranding the user
+    act(() => result.current.confirmDiscard());
+    expect(proceed).toHaveBeenCalledTimes(1);
+    expect(result.current.pending).toBe(false);
+  });
 });
