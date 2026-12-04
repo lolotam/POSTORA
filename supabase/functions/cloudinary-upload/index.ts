@@ -19,7 +19,7 @@ import { getCdnPolicy, orderWriteProviders } from "./providerPolicy.ts";
 import { getTodayFolder, mediaPublicId, sanitizeEmailForFolder } from "./objectNaming.ts";
 import { commitMediaReplace, parseReplaceMediaFileId, prepareMediaReplace, type ReplaceTargetRow, type ReplaceUploadFacts } from "./replace.ts";
 import { deleteJustUploaded, mediaQuotaPreflight, quotaInsertRefusal } from "./mediaQuota.ts";
-import { prefixedStream, readPrefix, safeFetchExternal, streamedSourceLength, streamFailureMessage, streamIngestCap, streamProviders } from "./urlIngest.ts";
+import { openExternalFetch, prefixedStream, readCappedBytes, readPrefix, streamedSourceLength, streamFailureMessage, streamIngestCap, streamProviders } from "./urlIngest.ts";
 import { assertPublicMediaUrl, MediaUrlSecurityError, redactUrlsInMessage } from "../_shared/mediaUrlSecurity.ts";
 
 const corsHeaders = {
@@ -77,35 +77,11 @@ async function logUploadRefusal(userId: string | undefined, message: string, met
   }
 }
 
-// SSRF hardening for externalUrl fetching (the Openinary path downloads bytes from
-// the edge runtime, unlike the Cloudinary path where Cloudinary's servers fetch).
+// SSRF hardening for externalUrl fetching: URLs are validated per hop and
+// downloaded once in this runtime before forwarding bytes to storage providers.
 // Known limit (same as the n8n node): DNS is validated per hop, but a rebinding
 // race between check and fetch is not eliminated.
 const MAX_EXTERNAL_BYTES = MEDIA_DECODED_BYTE_CAP;
-
-/** Stream-read a body, aborting as soon as the byte cap is exceeded. */
-async function readCappedBytes(response: Response, maxBytes: number): Promise<Uint8Array> {
-  const reader = response.body?.getReader();
-  if (!reader) return new Uint8Array(await response.arrayBuffer());
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      total += value.length;
-      if (total > maxBytes) throw new Error(`External file exceeds the ${maxBytes} byte limit`);
-    }
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return merged;
-}
 
 export async function handleCloudinaryUpload(req: Request): Promise<Response> {
   // Handle CORS preflight
@@ -299,13 +275,16 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
     }
 
     // SSRF gate: validate the external URL (scheme, host, DNS targets) before any
-    // provider touches it — the Openinary path downloads it from this runtime.
+    // download or storage provider touches it.
     if (externalUrl) {
       try {
         await assertPublicMediaUrl(externalUrl);
       } catch (e) {
         const reason = e instanceof Error ? redactUrlsInMessage(e.message) : "URL validation failed";
         const code = e instanceof MediaUrlSecurityError ? e.code : undefined;
+        await logUploadRefusal(userId, "Rejected external upload", {
+          reason: e instanceof MediaUrlSecurityError ? e.code : "invalid_external_url",
+        });
         return new Response(
           JSON.stringify({
             success: false,
@@ -363,33 +342,43 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
       }
     } else if (externalUrl) {
       try {
-        const res = await safeFetchExternal(externalUrl);
-        if (!res.ok) {
-          await res.body?.cancel().catch(() => {});
-          await logUploadRefusal(userId, "Rejected external upload", { reason: "external_fetch", status: res.status });
-          return new Response(
-            JSON.stringify({ success: false, error: "Could not fetch the external file" }),
-            { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
-          );
-        }
-        externalContentType = res.headers.get("content-type");
-        const streamedLength = streamedSourceLength(res.headers.get("content-length"));
-        if (streamedLength !== null && res.body) {
-          const limits = await readUploadLimits(dbAdmin);
-          if (!limits) {
-            await res.body.cancel().catch(() => {});
-            await logUploadRefusal(userId, "Rejected external upload", { reason: "limits_unavailable" });
+        const session = await openExternalFetch(externalUrl);
+        try {
+          const res = session.response;
+          if (!res.ok) {
+            await res.body?.cancel().catch(() => {});
+            await logUploadRefusal(userId, "Rejected external upload", { reason: "external_fetch", status: res.status });
             return new Response(
-              JSON.stringify({ success: false, error: "Uploads are temporarily unavailable. Please try again.", retryable: true }),
-              { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+              JSON.stringify({ success: false, error: "Could not fetch the external file" }),
+              { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
             );
           }
-          const reader = res.body.getReader();
-          externalStream = { prefix: await readPrefix(reader), reader, byteCount: streamedLength, limits };
-          incomingFileSize = streamedLength;
-        } else {
-          payloadBytes = await readCappedBytes(res, MAX_EXTERNAL_BYTES);
-          incomingFileSize = payloadBytes.length;
+          externalContentType = res.headers.get("content-type");
+          const streamedLength = streamedSourceLength(res.headers.get("content-length"));
+          if (streamedLength !== null && res.body) {
+            const limits = await readUploadLimits(dbAdmin);
+            if (!limits) {
+              await res.body.cancel().catch(() => {});
+              await logUploadRefusal(userId, "Rejected external upload", { reason: "limits_unavailable" });
+              return new Response(
+                JSON.stringify({ success: false, error: "Uploads are temporarily unavailable. Please try again.", retryable: true }),
+                { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+              );
+            }
+            const reader = res.body.getReader();
+            externalStream = {
+              prefix: await readPrefix(reader, undefined, session),
+              reader,
+              byteCount: streamedLength,
+              limits,
+            };
+            incomingFileSize = streamedLength;
+          } else {
+            payloadBytes = await readCappedBytes(res, MAX_EXTERNAL_BYTES, session);
+            incomingFileSize = payloadBytes.length;
+          }
+        } finally {
+          session.dispose();
         }
       } catch (fetchError) {
         const tooLarge = fetchError instanceof Error && fetchError.message.includes("byte limit");
@@ -414,7 +403,13 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
       }
     }
 
-    const resolved = resolveUpload({ fileName, fileType, bytes: payloadBytes ?? externalStream?.prefix, contentType: externalContentType });
+    const resolved = resolveUpload({
+      fileName,
+      fileType,
+      bytes: payloadBytes ?? externalStream?.prefix,
+      contentType: externalContentType,
+      isExternalUrl: Boolean(externalUrl),
+    });
     if (!resolved.ok) {
       await logUploadRefusal(userId, "Rejected upload type", { extension: resolved.extension, fileType });
       return new Response(
@@ -616,9 +611,18 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
           const resourceType = resolved.upload.entry.kind === "video" ? "video" : "image";
           const uploadUrl = `https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`;
 
-          // Prepare form data - Cloudinary accepts both base64 and URLs
+          // Upload already-fetched bytes for externalUrl so Cloudinary never issues a second unguarded GET.
           const formData = new FormData();
-          formData.append("file", uploadSource!);
+          if (externalUrl && payloadBytes !== null) {
+            const uploadFileName = `${uniquePublicId}.${objectExt}`;
+            formData.append(
+              "file",
+              new Blob([payloadBytes.slice().buffer as ArrayBuffer], { type: uploadMime }),
+              uploadFileName,
+            );
+          } else {
+            formData.append("file", uploadSource!);
+          }
           // Non-null: the cloudinary branch is only reached when cloudinaryUsable was true.
           formData.append("api_key", apiKey!);
           formData.append("timestamp", timestamp.toString());

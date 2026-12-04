@@ -125,8 +125,37 @@ Deno.test("refuses raw garbage even when a mime hint is supplied", () => {
 Deno.test("failure text tells the caller what to send instead", () => {
   assertEquals(describeBase64Failure("empty"), "Media payload was empty.");
   assertEquals(describeBase64Failure("undecodable"), "Media payload is not valid base64.");
+  assertEquals(describeBase64Failure("mime_mismatch"), "Declared media type does not match the payload bytes.");
   assertEquals(
     describeBase64Failure("unrecognised_type").includes("mime_type"),
     true,
   );
+});
+
+Deno.test("rejects declared image/video data URLs whose magic bytes do not match their category", () => {
+  const mp4 = btoa(String.fromCharCode(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d));
+  const mov = btoa(String.fromCharCode(0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74, 0x20, 0x20));
+  const webm = btoa(String.fromCharCode(0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81));
+  const ogg = btoa("OggS\x00\x02\x00\x00");
+
+  assertEquals(normalizeBase64Media(`data:video/mp4;base64,${PNG_1X1}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+  assertEquals(normalizeBase64Media(`data:image/png;base64,${mp4}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+  assertEquals(normalizeBase64Media("data:video/mp4;base64,AAAA"), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+  assertEquals(normalizeBase64Media(`data:image/png;base64,${btoa("not an image")}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+
+  assertEquals(normalizeBase64Media(`data:video/quicktime;base64,${mov}`).ok, true);
+  assertEquals(normalizeBase64Media(`data:video/webm;base64,${webm}`).ok, true);
+  assertEquals(normalizeBase64Media(`data:video/ogg;base64,${ogg}`).ok, true);
 });

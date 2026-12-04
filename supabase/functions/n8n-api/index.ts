@@ -398,14 +398,13 @@ async function downloadAndUploadMedia(
   supabase: Parameters<typeof uploadToCloudinary>[0],
   userId: string,
   mediaUrl: string,
-  precomputedProbe?: { contentType: string | null; finalUrl: string },
+  precomputedProbe?: { contentType: string | null },
 ): Promise<MediaDownloadResult> {
   console.log('Processing media from URL:', redactMediaUrlForDiagnostics(mediaUrl));
 
   try {
     // Preflight: validate destination + redirects and verify URL is accessible before sending to Cloudinary
     let probedType: string | null = precomputedProbe?.contentType ?? null;
-    let finalUrl = precomputedProbe?.finalUrl ?? mediaUrl;
     if (!precomputedProbe) {
       try {
         const probe = await probeMediaUrl(mediaUrl, { enforceMaxBytes: false });
@@ -413,7 +412,6 @@ async function downloadAndUploadMedia(
           return { id: '', error: redactUrlsInMessage(probe.error), errorCode: 'MEDIA_UPLOAD_FAILED' };
         }
         probedType = probe.contentType;
-        finalUrl = probe.finalUrl;
       } catch (fetchErr: unknown) {
         if (fetchErr instanceof MediaUrlSecurityError) {
           return { id: '', error: redactUrlsInMessage(fetchErr.message), errorCode: fetchErr.code };
@@ -427,7 +425,7 @@ async function downloadAndUploadMedia(
       }
     }
 
-    const target = relayUploadTarget(finalUrl, probedType, crypto.randomUUID(), { synthesizeExtension: false });
+    const target = relayUploadTarget(mediaUrl, probedType, crypto.randomUUID(), { synthesizeExtension: false });
 
     // Pass the caller's original validated URL rather than a HEAD-specific redirect target.
     const mediaFile = await uploadToCloudinary(supabase, userId, {
@@ -1886,7 +1884,6 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     console.log('Processing', probedUrlItems.length, 'media URLs...');
     for (const item of probedUrlItems) {
       const result = await downloadAndUploadMedia(supabase, userId, item.url, {
-        finalUrl: item.finalUrl,
         contentType: item.contentType,
       });
       if (result.id) {
@@ -1905,7 +1902,10 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
         const cleanErr = redactUrlsInMessage(result.error);
         uploadErrors.push(`${redactMediaUrlForDiagnostics(item.url)}: ${cleanErr}`);
         rawUploaderErrors.push({ error: cleanErr, code: result.errorCode });
-        if (result.errorCode === MEDIA_URL_NOT_ALLOWED || !urlFailureCode) {
+        if (
+          result.errorCode === MEDIA_URL_NOT_ALLOWED ||
+          (!urlFailureCode && result.errorCode !== MEDIA_QUOTA_CODE)
+        ) {
           urlFailureCode = result.errorCode ?? 'MEDIA_UPLOAD_FAILED';
         }
       }
@@ -1943,7 +1943,10 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
       : {};
     const quota = mediaQuotaFailureResponse(corsHeaders, rawUploaderErrors, committedExtra);
     if (quota) return quota;
-    const code = urlFailureCode ?? 'MEDIA_UPLOAD_FAILED';
+    const code =
+      urlFailureCode ??
+      rawUploaderErrors.find((e) => typeof e.code === 'string' && e.code !== MEDIA_QUOTA_CODE)?.code ??
+      'MEDIA_UPLOAD_FAILED';
     return await refusePost(
       supabase,
       userId,
@@ -2277,7 +2280,7 @@ async function handleUploadMedia(supabase: any, userId: string, request: Request
     const uploadFailureCode = errors.length > 0 && uploadedFiles.length === 0
       ? (errors.some((e) => e?.error_code === MEDIA_URL_NOT_ALLOWED)
         ? MEDIA_URL_NOT_ALLOWED
-        : (errors.find((e) => typeof e?.error_code === 'string')?.error_code || 'MEDIA_UPLOAD_FAILED'))
+        : (errors.find((e) => typeof e?.error_code === 'string' && e.error_code !== MEDIA_QUOTA_CODE)?.error_code || 'MEDIA_UPLOAD_FAILED'))
       : undefined;
     if (uploadFailureCode) {
       await recordApiRefusal(supabase, { userId, route: '/api/v1/upload-media', code: uploadFailureCode, status: 400 });

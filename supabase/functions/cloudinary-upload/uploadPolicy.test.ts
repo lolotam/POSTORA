@@ -84,3 +84,54 @@ Deno.test("dotted names without a real extension fall through to byte sniffing i
   const sevenZip = resolveUpload({ fileName: "backup.7z", fileType: "raw" });
   assertEquals(sevenZip.ok, true);
 });
+
+Deno.test("external URL ingestion prefers GET bytes and Content-Type over misleading URL suffixes or multi-dot stems", () => {
+  const mp4Bytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+  const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+
+  const misleadingJpg = resolveUpload({
+    fileName: "preview.jpg",
+    fileType: "image",
+    bytes: mp4Bytes,
+    contentType: "video/mp4",
+    isExternalUrl: true,
+  });
+  assertEquals(misleadingJpg.ok, true);
+  if (misleadingJpg.ok) {
+    assertEquals(misleadingJpg.upload.ext, "mp4");
+    assertEquals(misleadingJpg.upload.entry.storedFileType, "video");
+    assertEquals(misleadingJpg.upload.entry.mime, "video/mp4");
+  }
+
+  const headerOnlyMp4 = resolveUpload({
+    fileName: "preview.jpg",
+    fileType: "image",
+    bytes: new Uint8Array(0),
+    contentType: "video/mp4",
+    isExternalUrl: true,
+  });
+  assertEquals(headerOnlyMp4.ok, true);
+  if (headerOnlyMp4.ok) {
+    assertEquals(headerOnlyMp4.upload.ext, "mp4");
+    assertEquals(headerOnlyMp4.upload.entry.storedFileType, "video");
+  }
+
+  const multiDotBin = resolveUpload({
+    fileName: "asset.v1.bin",
+    fileType: "image",
+    bytes: jpegBytes,
+    contentType: "application/octet-stream",
+    isExternalUrl: true,
+  });
+  assertEquals(multiDotBin.ok, true);
+  if (multiDotBin.ok) {
+    assertEquals(multiDotBin.upload.ext, "jpg");
+    assertEquals(multiDotBin.upload.entry.storedFileType, "image");
+  }
+
+  // Direct non-URL uploads still reject misleading/unsupported explicit extensions.
+  assertEquals(
+    resolveUpload({ fileName: "asset.v1.bin", fileType: "image", bytes: jpegBytes }).ok,
+    false,
+  );
+});

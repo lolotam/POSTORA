@@ -186,6 +186,14 @@ Deno.test("parseStrictMediaUrls preserves Cloudinary path commas and query-beari
     parseStrictMediaUrls(undefined, "https://cdn.example.com/a.mp4,https://cdn.example.com/b.mp4"),
     { ok: true, urls: ["https://cdn.example.com/a.mp4,https://cdn.example.com/b.mp4"] },
   );
+  assertEquals(
+    parseStrictMediaUrls("https://example.com/a.jpg,missing-scheme", undefined),
+    {
+      ok: false,
+      errorCode: "INVALID_MEDIA_URL",
+      error: 'Invalid media URL: "[invalid-url]".',
+    },
+  );
   assertEquals(parseStrictMediaUrls([], undefined), { ok: true, urls: [] });
   assertEquals(parseStrictMediaUrls("[]", undefined), { ok: true, urls: [] });
 
@@ -584,6 +592,9 @@ Deno.test("handleCreatePost Reel preflight rejects stale/unowned/foreign media_f
       assertEquals(insertedPosts.length, 1);
     }
     {
+      const validMp4DataUrl = `data:video/mp4;base64,${
+        btoa(String.fromCharCode(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d))
+      }`;
       const { supabase, insertedPosts } = createFixtureSupabase({
         onCloudinaryUpload: () => ({ id: UPLOADED_VIDEO_ID, fileType: null, mimeType: null }),
       });
@@ -596,13 +607,37 @@ Deno.test("handleCreatePost Reel preflight rejects stale/unowned/foreign media_f
           account_ids: [ACCOUNT],
           caption: "Verified base64 video MIME Reel",
           facebook_post_type: "reel",
-          media_base64: ["data:video/mp4;base64,AAAA"],
+          media_base64: [validMp4DataUrl],
           scheduled_at: "2099-01-01T12:00:00Z",
         },
         "UTC",
       );
       assertEquals(res.status, 201);
       assertEquals(insertedPosts.length, 1);
+    }
+
+    // 3d. PNG bytes disguised as data:video/mp4 on a Reel request reject with 400 INVALID_MEDIA_BASE64 (F1)
+    {
+      const { supabase, refusals, insertedPosts, cloudinaryPayloads } = createFixtureSupabase();
+      const res = await handleCreatePost(
+        postRequest({}),
+        supabase,
+        OWNER,
+        {
+          platforms: ["facebook"],
+          account_ids: [ACCOUNT],
+          caption: "Disguised PNG as video/mp4 Reel",
+          facebook_post_type: "reel",
+          media_base64: ["data:video/mp4;base64,iVBORw0KGgo="],
+          scheduled_at: "2099-01-01T12:00:00Z",
+        },
+        "UTC",
+      );
+      assertEquals(res.status, 400);
+      assertEquals((await res.json()).error_code, "INVALID_MEDIA_BASE64");
+      assertEquals(cloudinaryPayloads.length, 0);
+      assertEquals(insertedPosts.length, 0);
+      assertEquals(refusals.length, 1);
     }
 
     // 4. DB lookup error fails closed (500) AND records a refusal log row (F7, dhEZ)
@@ -891,7 +926,7 @@ Deno.test("handleUploadMedia preserves single-use signed URLs (no pre-probe) and
     assertEquals(getCalls, 0);
     assertEquals(singleUse.cloudinaryPayloads.length, 1);
     assertEquals(singleUse.cloudinaryPayloads[0].externalUrl, singleUseUrl);
-    assertEquals(singleUse.cloudinaryPayloads[0].fileName, "single-use");
+    assertEquals(String(singleUse.cloudinaryPayloads[0].fileName).includes("."), false);
     // Now run the downstream fetch + classification step against the single-use server
     const downstreamRes = await safeFetchExternal(String(singleUse.cloudinaryPayloads[0].externalUrl), {
       fetcher: singleUseFetcher,
@@ -903,6 +938,7 @@ Deno.test("handleUploadMedia preserves single-use signed URLs (no pre-probe) and
       fileType: String(singleUse.cloudinaryPayloads[0].fileType),
       bytes: downstreamBytes,
       contentType: downstreamRes.headers.get("content-type"),
+      isExternalUrl: true,
     });
     if (resolvedSingle.ok) resolvedUploadExt = resolvedSingle.upload.ext;
     assertEquals(resolvedUploadExt, "png");
@@ -1000,13 +1036,19 @@ Deno.test("handleUploadMedia handles multiline base64 data URLs and structured M
   assertEquals((await quotaRes.json()).error_code, "MEDIA_QUOTA_DAILY_EXCEEDED");
 });
 
-Deno.test("handleCreatePost preserves extensionless filename when HEAD advertises image/jpeg", async () => {
+Deno.test("handleCreatePost uses extension-free fileName when HEAD redirects to /preview.jpg while GET returns MP4", async () => {
   const prevFetch = globalThis.fetch;
   const prevDns = Deno.resolveDns;
   Deno.resolveDns = ((_host: string, rt: Deno.RecordType) =>
     Promise.resolve(rt === "A" ? ["93.184.216.34"] : [])) as unknown as typeof Deno.resolveDns;
-  globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
     if (init?.method === "HEAD") {
+      if (url === "https://cdn.example.com/opaque-asset") {
+        return Promise.resolve(
+          new Response(null, { status: 302, headers: { location: "https://cdn.example.com/preview.jpg" } }),
+        );
+      }
       return Promise.resolve(new Response(null, { status: 200, headers: { "content-type": "image/jpeg" } }));
     }
     return Promise.resolve(new Response(null, { status: 200, headers: { "content-type": "video/mp4" } }));
@@ -1023,7 +1065,8 @@ Deno.test("handleCreatePost preserves extensionless filename when HEAD advertise
       {
         platforms: ["facebook"],
         account_ids: [ACCOUNT],
-        caption: "Extensionless URL",
+        caption: "Extensionless URL with HEAD redirect to preview.jpg",
+        facebook_post_type: "reel",
         scheduled_at: "2099-01-01T12:00:00Z",
         media_urls: ["https://cdn.example.com/opaque-asset"],
       },
@@ -1031,7 +1074,64 @@ Deno.test("handleCreatePost preserves extensionless filename when HEAD advertise
     );
     assertEquals(res.status, 201);
     assertEquals(fixture.cloudinaryPayloads.length, 1);
-    assertEquals(fixture.cloudinaryPayloads[0].fileName, "opaque-asset");
+    assertEquals(fixture.cloudinaryPayloads[0].externalUrl, "https://cdn.example.com/opaque-asset");
+    assertEquals(String(fixture.cloudinaryPayloads[0].fileName).includes("."), false);
+  } finally {
+    globalThis.fetch = prevFetch;
+    Deno.resolveDns = prevDns;
+  }
+});
+
+Deno.test("mixed quota and non-quota failures exclude MEDIA_QUOTA_DAILY_EXCEEDED from top-level 400 error_code", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevDns = Deno.resolveDns;
+  Deno.resolveDns = ((_host: string, rt: Deno.RecordType) =>
+    Promise.resolve(rt === "A" ? ["93.184.216.34"] : [])) as unknown as typeof Deno.resolveDns;
+  globalThis.fetch = (() =>
+    Promise.resolve(new Response(null, { status: 200, headers: { "content-type": "image/jpeg" } }))) as typeof fetch;
+
+  try {
+    const mixedPost = createFixtureSupabase({
+      onCloudinaryUpload: (_body, idx) =>
+        idx === 0
+          ? { id: "", fileType: null, code: "MEDIA_QUOTA_DAILY_EXCEEDED", error: "Quota reached" }
+          : { id: "", fileType: null, error: "Upstream storage 502" },
+    });
+    const postRes = await handleCreatePost(
+      postRequest({}),
+      mixedPost.supabase,
+      OWNER,
+      {
+        platforms: ["facebook"],
+        account_ids: [ACCOUNT],
+        caption: "Mixed quota + upload failure",
+        scheduled_at: "2099-01-01T12:00:00Z",
+        media_urls: ["https://cdn.example.com/a.jpg", "https://cdn.example.com/b.jpg"],
+      },
+      "UTC",
+    );
+    assertEquals(postRes.status, 400);
+    assertEquals((await postRes.json()).error_code, "MEDIA_UPLOAD_FAILED");
+
+    const mixedUpload = createFixtureSupabase({
+      onCloudinaryUpload: (_body, idx) =>
+        idx === 0
+          ? { id: "", fileType: null, code: "MEDIA_QUOTA_DAILY_EXCEEDED", error: "Quota reached" }
+          : { id: "", fileType: null, error: "Upstream storage 502" },
+    });
+    const uploadRes = await handleUploadMedia(
+      mixedUpload.supabase,
+      OWNER,
+      new Request(`${ORIGIN}/functions/v1/n8n-api/api/v1/upload-media`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          media_urls: ["https://cdn.example.com/a.jpg", "https://cdn.example.com/b.jpg"],
+        }),
+      }),
+    );
+    assertEquals(uploadRes.status, 400);
+    assertEquals((await uploadRes.json()).error_code, "MEDIA_UPLOAD_FAILED");
   } finally {
     globalThis.fetch = prevFetch;
     Deno.resolveDns = prevDns;
@@ -1103,5 +1203,27 @@ Deno.test("probeMediaUrlBatch shares one batch deadline and fails fast on timeou
   if (!sharedBatch.ok) {
     assertEquals(sharedBatch.errorCode, MEDIA_URL_TIMEOUT);
     assertEquals(sharedBatch.errors[0].index, 1);
+  }
+
+  // 4. MEDIA_URL_TIMEOUT overrides an earlier MEDIA_UPLOAD_FAILED (f1wO)
+  const overrideBatch = await probeMediaUrlBatch(
+    ["https://cdn.example.com/missing.jpg", "https://slow.example.com/two.mp4"],
+    {
+      resolveDns: publicDns,
+      timeoutMs: 25,
+      fetcher: (input, init) => {
+        if (String(input).includes("missing.jpg")) {
+          return Promise.resolve(new Response(null, { status: 404 }));
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        });
+      },
+    },
+  );
+  assertEquals(overrideBatch.ok, false);
+  if (!overrideBatch.ok) {
+    assertEquals(overrideBatch.errorCode, MEDIA_URL_TIMEOUT);
+    assertEquals(overrideBatch.errors.length, 2);
   }
 });

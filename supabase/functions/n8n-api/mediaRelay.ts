@@ -35,12 +35,18 @@ export function relayUploadTarget(
   const named = base ? mediaTypeForFileName(base) : null;
   if (named) return { fileName: base, fileType: relayFileType(named.kind, named.mime) };
 
+  const fromMime = mediaTypeForMime(contentType);
+  if (!synthesizeExtension) {
+    return {
+      fileName: idPart,
+      fileType: fromMime ? relayFileType(fromMime.entry.kind, fromMime.entry.mime) : "image",
+    };
+  }
   const explicit = extensionOfName(base);
   const stem = explicit ? base.slice(0, -(explicit.length + 1)) || idPart : (base || idPart);
-  const fromMime = mediaTypeForMime(contentType);
   if (fromMime) {
     return {
-      fileName: synthesizeExtension ? `${stem}.${fromMime.ext}` : stem,
+      fileName: `${stem}.${fromMime.ext}`,
       fileType: relayFileType(fromMime.entry.kind, fromMime.entry.mime),
     };
   }

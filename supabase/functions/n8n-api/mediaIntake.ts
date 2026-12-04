@@ -5,6 +5,7 @@ import {
   INVALID_MEDIA_URL,
   MEDIA_URL_NOT_ALLOWED,
   MEDIA_URL_TIMEOUT,
+  MEDIA_URL_TOO_LARGE,
   MediaUrlSecurityError,
   probeMediaUrl,
   type ProbeMediaUrlOptions,
@@ -12,7 +13,11 @@ import {
   redactUrlsInMessage,
   validateMediaUrlDestination,
 } from "../_shared/mediaUrlSecurity.ts";
-import { describeBase64Failure, normalizeBase64Media } from "../_shared/base64Media.ts";
+import {
+  describeBase64Failure,
+  isDataUrlMimeCompatible,
+  normalizeBase64Media,
+} from "../_shared/base64Media.ts";
 
 export const FACEBOOK_REELS_MEDIA_REQUIRED = "FACEBOOK_REELS_MEDIA_REQUIRED";
 const DATA_URL_MIME_RE = /^data:([^;,]+);base64,/i;
@@ -134,16 +139,37 @@ function parseSingleUrlField(
     return parseSingleUrlField(parsed, { allowCommaSplit: true });
   }
 
+const CLOUDINARY_TRANSFORM_PATH_RE =
+  /(\/(?:image|video|raw)\/(?:upload|fetch|private|authenticated)\/)((?:[a-z]{1,4}_[^/?#,\s]+(?:,[a-z]{1,4}_[^/?#,\s]+)+)(?:\/[a-z]{1,4}_[^/?#,\s]+(?:,[a-z]{1,4}_[^/?#,\s]+)+)*)(\/)/gi;
+
+function splitCommaSeparatedUrls(trimmed: string): string[] {
+  const protectedCommas = new Set<number>();
+  for (const match of trimmed.matchAll(CLOUDINARY_TRANSFORM_PATH_RE)) {
+    const start = (match.index ?? 0) + match[1].length;
+    const end = start + match[2].length;
+    for (let i = start; i < end; i++) {
+      if (trimmed[i] === ",") protectedCommas.add(i);
+    }
+  }
+  const parts: string[] = [];
+  let last = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === "," && !protectedCommas.has(i)) {
+      parts.push(trimmed.slice(last, i).trim());
+      last = i + 1;
+    }
+  }
+  parts.push(trimmed.slice(last).trim());
+  return parts;
+}
+
   // Never split a singular `media_url` or any URL carrying query parameters (`?`).
   if (!allowCommaSplit || trimmed.includes("?")) {
     return validateSingleMediaUrlEntry(trimmed);
   }
 
-  if (
-    trimmed.startsWith(",") ||
-    /,\s*,\s*(?=[a-z][a-z0-9+.-]*:\/\/)/i.test(trimmed) ||
-    /,\s*$/.test(trimmed)
-  ) {
+  const candidates = splitCommaSeparatedUrls(trimmed);
+  if (candidates.some((candidate) => candidate.length === 0)) {
     return {
       ok: false,
       errorCode: INVALID_MEDIA_URL,
@@ -151,7 +177,6 @@ function parseSingleUrlField(
     };
   }
 
-  const candidates = trimmed.split(/\s*,\s*(?=[a-z][a-z0-9+.-]*:\/\/)/i);
   const urls: string[] = [];
   for (const candidate of candidates) {
     const checked = validateSingleMediaUrlEntry(candidate);
@@ -284,6 +309,8 @@ export function validateBase64MediaBatch(
     );
     if (!normalized.ok) {
       errors.push({ index: i, error: describeBase64Failure(normalized.reason) });
+    } else if (!isDataUrlMimeCompatible(normalized.dataUrl)) {
+      errors.push({ index: i, error: describeBase64Failure("mime_mismatch") });
     } else {
       validated.push({
         dataUrl: normalized.dataUrl,
@@ -384,6 +411,20 @@ export async function assertPublicMediaUrlsBatch(
   return { ok: true, urls: [...urls] };
 }
 
+const PROBE_FAILURE_PRIORITY: Record<string, number> = {
+  [MEDIA_URL_NOT_ALLOWED]: 4,
+  [MEDIA_URL_TIMEOUT]: 3,
+  [MEDIA_URL_TOO_LARGE]: 2,
+  MEDIA_UPLOAD_FAILED: 1,
+};
+
+function pickHigherPriorityFailureCode(current: string | null, next: string): string {
+  if (!current) return next;
+  const currentRank = PROBE_FAILURE_PRIORITY[current] ?? 0;
+  const nextRank = PROBE_FAILURE_PRIORITY[next] ?? 0;
+  return nextRank > currentRank ? next : current;
+}
+
 /**
  * Probes every URL in the batch before any upload begins so a late URL failure
  * never leaves earlier items committed in storage. Shares one batch deadline
@@ -402,9 +443,7 @@ export async function probeMediaUrlBatch(
   for (let i = 0; i < urls.length; i++) {
     const remainingMs = deadlineMs - Date.now();
     if (remainingMs <= 0) {
-      if (urlFailureCode !== MEDIA_URL_NOT_ALLOWED) {
-        urlFailureCode = MEDIA_URL_TIMEOUT;
-      }
+      urlFailureCode = pickHigherPriorityFailureCode(urlFailureCode, MEDIA_URL_TIMEOUT);
       errors.push({
         index: i,
         url: redactMediaUrlForDiagnostics(urls[i]),
@@ -420,9 +459,7 @@ export async function probeMediaUrlBatch(
     if (outcome.ok) {
       probed.push(outcome.item);
     } else {
-      if (outcome.errorCode === MEDIA_URL_NOT_ALLOWED || !urlFailureCode) {
-        urlFailureCode = outcome.errorCode;
-      }
+      urlFailureCode = pickHigherPriorityFailureCode(urlFailureCode, outcome.errorCode);
       errors.push({
         index: i,
         url: redactMediaUrlForDiagnostics(urls[i]),

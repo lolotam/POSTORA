@@ -1,6 +1,6 @@
 import { assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
-import { prefixedStream, readPrefix, safeFetchExternal, streamedSourceLength, STREAM_INGEST_MAX_BYTES, streamFailureMessage, streamIngestCap, streamProviders } from "./urlIngest.ts";
-import { type DnsResolver, MEDIA_URL_NOT_ALLOWED, MediaUrlSecurityError } from "../_shared/mediaUrlSecurity.ts";
+import { openExternalFetch, prefixedStream, readCappedBytes, readPrefix, safeFetchExternal, streamedSourceLength, STREAM_INGEST_MAX_BYTES, streamFailureMessage, streamIngestCap, streamProviders } from "./urlIngest.ts";
+import { type DnsResolver, MEDIA_URL_NOT_ALLOWED, MEDIA_URL_TIMEOUT, MediaUrlSecurityError } from "../_shared/mediaUrlSecurity.ts";
 
 const MB = 1024 * 1024;
 
@@ -127,4 +127,50 @@ Deno.test("safeFetchExternal blocks hex IPv4-mapped, NAT64, 6to4, Teredo, and un
     "GET:https://public.example.com/redirect",
     "GET:https://cdn.example.com/final",
   ]);
+});
+
+Deno.test("openExternalFetch keeps deadline active across readCappedBytes and readPrefix when body stalls after 200 headers", async () => {
+  const publicDns: DnsResolver = (_host, rt) =>
+    Promise.resolve(rt === "A" ? ["93.184.216.34"] : []);
+
+  for (const mode of ["capped", "prefix"] as const) {
+    let bodyCanceled = false;
+    let signalAborted = false;
+    const stallingStream = new ReadableStream<Uint8Array>({
+      pull() {
+        return new Promise(() => {});
+      },
+      cancel() {
+        bodyCanceled = true;
+      },
+    });
+
+    const session = await openExternalFetch("https://public.example.com/stalled.mp4", {
+      timeoutMs: 30,
+      resolveDns: publicDns,
+      fetcher: (_input, init) => {
+        init?.signal?.addEventListener("abort", () => {
+          signalAborted = true;
+        });
+        return Promise.resolve(
+          new Response(stallingStream, { status: 200, headers: { "content-type": "video/mp4" } }),
+        );
+      },
+    });
+
+    try {
+      const err = await assertRejects(
+        () =>
+          mode === "capped"
+            ? readCappedBytes(session.response, 1024 * 1024, session)
+            : readPrefix(session.response.body!.getReader(), 4096, session),
+        MediaUrlSecurityError,
+      );
+      assertEquals(err.code, MEDIA_URL_TIMEOUT, mode);
+      assertEquals(bodyCanceled, true, mode);
+      assertEquals(signalAborted, true, mode);
+    } finally {
+      session.dispose();
+    }
+  }
 });

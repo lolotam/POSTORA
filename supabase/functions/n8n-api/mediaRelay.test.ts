@@ -31,7 +31,7 @@ Deno.test("extensionless URL whose HEAD reports image/jpeg and GET returns MP4 r
   if (!probe.ok) return;
 
   const target = relayUploadTarget(probe.finalUrl, probe.contentType, "id-1", { synthesizeExtension: false });
-  assertEquals(target.fileName, "opaque-asset");
+  assertEquals(target.fileName, "id-1");
 
   const getRes = await fetcher(url, { method: "GET" });
   const bytes = new Uint8Array(await getRes.arrayBuffer());
@@ -40,11 +40,33 @@ Deno.test("extensionless URL whose HEAD reports image/jpeg and GET returns MP4 r
     fileType: target.fileType,
     bytes,
     contentType: getRes.headers.get("content-type"),
+    isExternalUrl: true,
   });
   assertEquals(resolved.ok, true);
   if (resolved.ok) {
     assertEquals(resolved.upload.ext, "mp4");
     assertEquals(resolved.upload.entry.storedFileType, "video");
     assertEquals(resolved.upload.entry.mime, "video/mp4");
+  }
+});
+
+Deno.test("multi-dot unsupported URL /asset.v1.bin returns fallbackId and resolves valid GET bytes", () => {
+  const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+  const target = relayUploadTarget("https://cdn.example.com/asset.v1.bin", "application/octet-stream", "uuid-1", {
+    synthesizeExtension: false,
+  });
+  assertEquals(target.fileName, "uuid-1");
+
+  const resolved = resolveUpload({
+    fileName: target.fileName,
+    fileType: target.fileType,
+    bytes: jpegBytes,
+    contentType: "image/jpeg",
+    isExternalUrl: true,
+  });
+  assertEquals(resolved.ok, true);
+  if (resolved.ok) {
+    assertEquals(resolved.upload.ext, "jpg");
+    assertEquals(resolved.upload.entry.storedFileType, "image");
   }
 });
