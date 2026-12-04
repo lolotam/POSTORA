@@ -437,44 +437,57 @@ async function persistTerminalErrorOnPendingRow(
   errorMessage: string,
 ): Promise<void> {
   try {
-    const { data: latestRow, error: readError } = await supabase
-      .from("platform_posts")
-      .select("status, response_data")
-      .eq("id", platformPostId)
-      .maybeSingle();
-    if (readError) {
-      console.warn(`[process-post] could not re-read pending row ${platformPostId} before persisting terminal error: ${readError.message}`);
-      return;
-    }
-    if (latestRow?.status !== "pending") return;
+    const MAX_ATTEMPTS = 3;
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      const { data: latestRow, error: readError } = await supabase
+        .from("platform_posts")
+        .select("status, response_data")
+        .eq("id", platformPostId)
+        .maybeSingle();
+      if (readError) {
+        console.warn(`[process-post] could not re-read pending row ${platformPostId} before persisting terminal error: ${readError.message}`);
+        return;
+      }
+      if (latestRow?.status !== "pending") return;
 
-    const freshResponseData =
-      latestRow.response_data && typeof latestRow.response_data === "object"
-        ? latestRow.response_data as Record<string, unknown>
-        : fallbackResponseData;
-    const freshDeferred = freshResponseData && typeof freshResponseData === "object"
-      ? (freshResponseData as { deferred?: Record<string, unknown> }).deferred
-      : undefined;
+      const freshResponseData =
+        latestRow.response_data && typeof latestRow.response_data === "object"
+          ? latestRow.response_data as Record<string, unknown>
+          : fallbackResponseData;
+      const freshDeferred = freshResponseData && typeof freshResponseData === "object"
+        ? (freshResponseData as { deferred?: Record<string, unknown> }).deferred
+        : undefined;
+      if (freshDeferred?.terminal_error_message === errorMessage) return;
 
-    let updateQuery = supabase
-      .from("platform_posts")
-      .update({ response_data: withTerminalErrorMessage(freshResponseData, errorMessage) })
-      .eq("id", platformPostId)
-      .eq("status", "pending");
-    if (typeof freshDeferred?.claimed_until === "string") {
-      updateQuery = updateQuery.eq("response_data->deferred->>claimed_until", freshDeferred.claimed_until);
-    }
-    if (typeof freshDeferred?.next_check_at === "string") {
-      updateQuery = updateQuery.eq("response_data->deferred->>next_check_at", freshDeferred.next_check_at);
-    }
-    if (typeof freshDeferred?.attempts === "number") {
-      updateQuery = updateQuery.eq("response_data->deferred->>attempts", String(freshDeferred.attempts));
-    }
+      let updateQuery = supabase
+        .from("platform_posts")
+        .update({ response_data: withTerminalErrorMessage(freshResponseData, errorMessage) })
+        .eq("id", platformPostId)
+        .eq("status", "pending");
 
-    const { error: persistError } = await updateQuery;
-    if (persistError) {
-      console.warn(`[process-post] could not persist terminal error on pending row ${platformPostId}: ${persistError.message}`);
+      // Fence every mutable deferred field (including followups_started_at, which can change
+      // independently of claimed_until/next_check_at/attempts) so a concurrent claim is never clobbered.
+      const guardedKeys: Array<[string, string | null]> = [
+        ["container_id", typeof freshDeferred?.container_id === "string" ? freshDeferred.container_id : null],
+        ["claimed_until", typeof freshDeferred?.claimed_until === "string" ? freshDeferred.claimed_until : null],
+        ["next_check_at", typeof freshDeferred?.next_check_at === "string" ? freshDeferred.next_check_at : null],
+        ["attempts", typeof freshDeferred?.attempts === "number" ? String(freshDeferred.attempts) : null],
+        ["followups_started_at", typeof freshDeferred?.followups_started_at === "string" ? freshDeferred.followups_started_at : null],
+        ["terminal_error_message", typeof freshDeferred?.terminal_error_message === "string" ? freshDeferred.terminal_error_message : null],
+      ];
+      for (const [key, expected] of guardedKeys) {
+        const column = `response_data->deferred->>${key}`;
+        updateQuery = expected === null ? updateQuery.is(column, null) : updateQuery.eq(column, expected);
+      }
+
+      const { data: updatedRows, error: persistError } = await updateQuery.select("id");
+      if (persistError) {
+        console.warn(`[process-post] could not persist terminal error on pending row ${platformPostId}: ${persistError.message}`);
+        return;
+      }
+      if ((updatedRows ?? []).length > 0) return;
     }
+    console.warn(`[process-post] skipped persisting terminal error on pending row ${platformPostId} due to concurrent row updates`);
   } catch (persistThrown) {
     console.warn(`[process-post] could not persist terminal error on pending row ${platformPostId}:`, persistThrown);
   }
@@ -3802,8 +3815,13 @@ export async function handleProcessPostRequest(
         // If the handler already wrote its own rows (selfWroteRows flag on the error),
         // do not insert a duplicate failed row.
         const selfWrote = (error as { selfWroteRows?: boolean })?.selfWroteRows === true;
+        const rawErrorMessage = error instanceof Error ? error.message : "Unknown error";
+        // Prefer a previously confirmed terminal failure over an unconfirmed transient/auth error
+        // even when carried Story recovery succeeded earlier in this resume.
+        const errorMessage = !selfWrote && resume && !isTerminalContainerFailure(error)
+          ? (resume.deferral.terminal_error_message ?? rawErrorMessage)
+          : rawErrorMessage;
         if (!selfWrote) {
-          const errorMessage = error instanceof Error ? error.message : "Unknown error";
           const carriedStory = resume ? readUnrecordedStory(resumeResponseData ?? null) : null;
           const unrecordedCarriedStory = carriedStory && !stories.recorded.some((s) => s.id === carriedStory.id)
             ? carriedStory
@@ -3874,7 +3892,7 @@ export async function handleProcessPostRequest(
         platformResults.push({
           platform: account.platform,
           status: "failed",
-          error_message: error instanceof Error ? error.message : "Unknown error",
+          error_message: errorMessage,
         });
 
         hasFailed = true;
@@ -5816,6 +5834,22 @@ function resumedReelTerminalFailureMessage(reason: string): string {
   return `Instagram rejected the Reel after processing (${reason}). If the post has a cover image, retry without a cover.`;
 }
 
+/**
+ * Formats a confirmed terminal container failure for a resumed Reel carrying a cover,
+ * preserving `TerminalContainerFailureError` whether it came from polling or publish verification.
+ */
+function formatResumedReelTerminalFailure(error: unknown, carriedCover: boolean): unknown {
+  if (isTerminalContainerFailure(error) && carriedCover) {
+    const reason = terminalContainerFailureReason(error) ?? "ERROR";
+    return new TerminalContainerFailureError(
+      "instagram",
+      reason,
+      resumedReelTerminalFailureMessage(reason),
+    );
+  }
+  return error;
+}
+
 /** How long one container creation may take before it is given up. */
 const CREATE_REQUEST_TIMEOUT_MS = 20000;
 
@@ -6703,15 +6737,11 @@ export async function postToInstagram(
       // A resumed run never replaces the deferred container: it keeps Meta's
       // reason and adds the cover hint only when that container carried a cover.
       if (timing.resume) {
-        if (isTerminalContainerFailure(waitError) && containerCarriedCover) {
-          const reason = terminalContainerFailureReason(waitError) ?? "ERROR";
-          throw new TerminalContainerFailureError("instagram", reason, resumedReelTerminalFailureMessage(reason));
-        }
         if (waitError instanceof ContainerStillProcessing) {
           if (unrecordedStory) waitError.unrecordedStory = unrecordedStory;
           waitError.carriedCover = containerCarriedCover;
         }
-        throw waitError;
+        throw formatResumedReelTerminalFailure(waitError, containerCarriedCover);
       }
       // Meta can refuse the container while it processes it, and the cover is a
       // usual reason. The container was never published, so one coverless
@@ -6808,7 +6838,9 @@ export async function postToInstagram(
             ? containerCarriedCover
             : Boolean(reelsBody.cover_url);
         }
-        throw publishError;
+        throw timing.resume
+          ? formatResumedReelTerminalFailure(publishError, containerCarriedCover)
+          : publishError;
       }
     }
 
@@ -7715,14 +7747,10 @@ export async function postToInstagramBusinessLogin(
           // A resumed run never replaces the deferred container: it keeps Meta's
           // reason and adds the cover hint only when that container carried a cover.
           if (timing.resume) {
-            if (isTerminalContainerFailure(waitError) && containerCarriedCover) {
-              const reason = terminalContainerFailureReason(waitError) ?? "ERROR";
-              throw new TerminalContainerFailureError("instagram", reason, resumedReelTerminalFailureMessage(reason));
-            }
             if (waitError instanceof ContainerStillProcessing) {
               waitError.carriedCover = containerCarriedCover;
             }
-            throw waitError;
+            throw formatResumedReelTerminalFailure(waitError, containerCarriedCover);
           }
           // Meta can refuse the container while it processes it, and the cover is
           // a usual reason. The container was never published, so one coverless
@@ -7812,7 +7840,10 @@ export async function postToInstagramBusinessLogin(
         if (e.carriedCover === undefined) e.carriedCover = currentCarriedCover;
         throw e;
       }
-      const msg = e instanceof Error ? e.message : String(e);
+      const resolvedError = timing.resume
+        ? formatResumedReelTerminalFailure(e, currentCarriedCover)
+        : e;
+      const msg = resolvedError instanceof Error ? resolvedError.message : String(resolvedError);
       const subtype = wantReel ? "reel" : "feed";
       await insertIGRow(subtype, "failed", undefined, undefined, msg);
       subResults.push({ subtype, status: "failed", error: msg });

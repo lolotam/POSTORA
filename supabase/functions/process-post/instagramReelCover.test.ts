@@ -14,6 +14,7 @@ import {
   publishesAsReel,
   resolveReelCoverUrl,
 } from "../_shared/instagramReelCover.ts";
+import { isTerminalContainerFailure } from "../_shared/metaContainerStatus.ts";
 import {
   ContainerStillProcessing,
   FIRST_RUN_POLL_BUDGET_MS,
@@ -41,7 +42,7 @@ const loadedProcessPostCache = new Map<string, LoadedProcessPost>();
 
 /** The entrypoint, loaded with its serve stubbed. Static specifiers avoid --allow-read in CI. */
 async function loadProcessPost(
-  tag: "main" | "deadline" | "deferral" | "story-resume" = "main",
+  tag: "main" | "deadline" | "deferral" | "story-resume" | "publish-terminal" | "publish-terminal-resume" = "main",
 ): Promise<LoadedProcessPost> {
   const cached = loadedProcessPostCache.get(tag);
   if (cached) return cached;
@@ -66,6 +67,12 @@ async function loadProcessPost(
         break;
       case "story-resume":
         mod = (await import("./index.ts?instagram-reel-cover-story-resume")) as typeof import("./index.ts");
+        break;
+      case "publish-terminal":
+        mod = (await import("./index.ts?instagram-reel-cover-publish-terminal")) as typeof import("./index.ts");
+        break;
+      case "publish-terminal-resume":
+        mod = (await import("./index.ts?instagram-reel-cover-publish-terminal-resume")) as typeof import("./index.ts");
         break;
       default:
         mod = (await import("./index.ts?instagram-reel-cover")) as typeof import("./index.ts");
@@ -121,7 +128,9 @@ const REEL_MEDIA_FILES = [{
  * It answers the one read the cover policy makes (the configured CDN origin)
  * and the settlement write, and nothing else.
  */
-function serviceClient() {
+function serviceClient(
+  onRpc?: (fn: string, args: Record<string, unknown>) => void,
+) {
   return {
     from: (table: string) => ({
       select: () => ({
@@ -136,7 +145,10 @@ function serviceClient() {
       }),
       update: () => ({ eq: () => ({ select: () => ({ single: async () => ({ data: null, error: null }) }) }) }),
     }),
-    rpc: async () => ({ data: { platform_post_id: "row-1" }, error: null }),
+    rpc: async (fn: string, args: Record<string, unknown>) => {
+      onRpc?.(fn, args);
+      return { data: { platform_post_id: "row-1" }, error: null };
+    },
   } as never;
 }
 
@@ -1732,4 +1744,500 @@ Deno.test("image and carousel collaborator fallback requires request classificat
   } finally {
     globalThis.fetch = previousFetch;
   }
+});
+
+// ---- #602 follow-up regressions ----------------------------------------------------
+
+function matchesPlatformPostsFilters(
+  row: { id: string; status: string; response_data: Record<string, unknown> },
+  searchParams: URLSearchParams,
+): boolean {
+  const deferred = (row.response_data.deferred as Record<string, unknown> | undefined) ?? {};
+  for (const [key, filter] of searchParams.entries()) {
+    if (key === "select") continue;
+    let actual: unknown;
+    if (key === "id") actual = row.id;
+    else if (key === "status") actual = row.status;
+    else if (key.startsWith("response_data->deferred->>")) {
+      const field = key.slice("response_data->deferred->>".length);
+      actual = deferred[field] ?? null;
+    } else {
+      continue;
+    }
+    if (filter === "is.null") {
+      if (actual !== null && actual !== undefined) return false;
+    } else if (filter.startsWith("eq.")) {
+      const expected = filter.slice(3);
+      if (actual === null || actual === undefined || String(actual) !== expected) return false;
+    }
+  }
+  return true;
+}
+
+async function withStoryResumeEnv(
+  origin: string,
+  serviceKey: string,
+  fn: () => Promise<void>,
+): Promise<void> {
+  const previousEnv = {
+    url: Deno.env.get("SUPABASE_URL"),
+    anon: Deno.env.get("SUPABASE_ANON_KEY"),
+    service: Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"),
+  };
+  const previousFetch = globalThis.fetch;
+  Deno.env.set("SUPABASE_URL", origin);
+  Deno.env.set("SUPABASE_ANON_KEY", "anon");
+  Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", serviceKey);
+  try {
+    await fn();
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousEnv.url === undefined) Deno.env.delete("SUPABASE_URL");
+    else Deno.env.set("SUPABASE_URL", previousEnv.url);
+    if (previousEnv.anon === undefined) Deno.env.delete("SUPABASE_ANON_KEY");
+    else Deno.env.set("SUPABASE_ANON_KEY", previousEnv.anon);
+    if (previousEnv.service === undefined) Deno.env.delete("SUPABASE_SERVICE_ROLE_KEY");
+    else Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", previousEnv.service);
+  }
+}
+
+Deno.test("terminal checkpoint preserves concurrent followups_started_at claim between re-read and PATCH (issue #602)", async () => {
+  const ORIGIN = "https://reel-story-resume-fixture.invalid";
+  const SVC = "fixture-service";
+  const RESUME_ROW_ID = "00000000-0000-4000-8000-000000000601";
+  const CONCURRENT_FOLLOWUP_AT = "2026-12-04T05:00:00.000Z";
+  const EXPECTED_TERMINAL =
+    "Instagram rejected the Reel after processing (ERROR: The video could not be processed). If the post has a cover image, retry without a cover.";
+
+  await withStoryResumeEnv(ORIGIN, SVC, async () => {
+    let patchCount = 0;
+    let resumeRow: {
+      id: string;
+      post_id: string;
+      social_account_id: string;
+      platform: string;
+      status: string;
+      response_data: Record<string, unknown>;
+    } = {
+      id: RESUME_ROW_ID,
+      post_id: POST,
+      social_account_id: ACCOUNT,
+      platform: "instagram",
+      status: "pending",
+      response_data: {
+        deferred: {
+          kind: "ig_reel",
+          container_id: "container-1",
+          attempts: 1,
+          first_deferred_at: new Date(Date.now() - 60_000).toISOString(),
+          give_up_at: new Date(Date.now() + 10 * 60_000).toISOString(),
+          next_check_at: new Date().toISOString(),
+          carried_cover: true,
+        },
+        unrecorded_story: { id: "story-live-601", url: "https://www.instagram.com/stories/fixture/" },
+        account_username: "fixture",
+        account_metadata: {},
+      },
+    };
+
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.hostname === "graph.facebook.com" && url.searchParams.get("fields")?.includes("status_code")) {
+        return Response.json({ status_code: "ERROR", status: "The video could not be processed" });
+      }
+      if (url.origin !== ORIGIN) throw new Error(`Unexpected external fetch ${request.url}`);
+
+      const table = url.pathname.replace("/rest/v1/", "");
+      if (table === "platform_posts") {
+        if (request.method === "PATCH") {
+          patchCount += 1;
+          // Mutate followups_started_at concurrently AFTER persistTerminalErrorOnPendingRow's
+          // re-read and BEFORE this PATCH executes in Postgres.
+          if (patchCount === 1) {
+            resumeRow = {
+              ...resumeRow,
+              response_data: {
+                ...resumeRow.response_data,
+                deferred: {
+                  ...(resumeRow.response_data.deferred as Record<string, unknown>),
+                  followups_started_at: CONCURRENT_FOLLOWUP_AT,
+                },
+              },
+            };
+          }
+          if (!matchesPlatformPostsFilters(resumeRow, url.searchParams)) {
+            return Response.json([]);
+          }
+          const body = await request.json() as { response_data?: Record<string, unknown> };
+          if (body.response_data) {
+            resumeRow = { ...resumeRow, response_data: body.response_data };
+          }
+          return Response.json([resumeRow]);
+        }
+        if (url.searchParams.get("id") === `eq.${RESUME_ROW_ID}`) {
+          return Response.json(resumeRow);
+        }
+        return Response.json([]);
+      }
+      if (table === "posts") {
+        if (request.method === "PATCH") return Response.json([{ id: POST }]);
+        return Response.json({
+          id: POST,
+          user_id: OWNER,
+          caption: "A reel",
+          status: "processing",
+          platforms: ["instagram"],
+          created_at: new Date().toISOString(),
+          media_file_ids: ["media-1"],
+          metadata: { instagram_post_type: ["reel", "story"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] },
+        });
+      }
+      if (table === "social_accounts") return Response.json([{ ...instagramAccount(), access_token: "tok" }]);
+      if (table === "media_files") return Response.json([{ ...REEL_MEDIA_FILES[0], file_path: `${CDN_ORIGIN}/reel.mp4` }]);
+      if (table === "media_file_providers") return Response.json([]);
+      if (table === "app_settings") {
+        return Response.json(url.searchParams.get("key") === "eq.cdn_storage"
+          ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
+          : null);
+      }
+      if (table === "profiles") return Response.json({ id: OWNER, preferred_timezone: "UTC" });
+      if (table === "rpc/prepare_instagram_story") return Response.json(true);
+      if (table === "rpc/record_published_story") return Response.json({ message: "db write unavailable" }, { status: 500 });
+      if (table === "system_logs") return new Response(null, { status: 201 });
+      if (table === "api_logs") return request.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+      return Response.json([]);
+    };
+
+    const { handler: routeHandler } = await loadProcessPost("story-resume");
+    const response = await routeHandler(new Request(`${ORIGIN}/functions/v1/process-post`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+      body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+    }));
+
+    assertEquals(response.status, 503);
+    assertEquals(patchCount, 2, "First PATCH must fail CAS on followups_started_at, then retry safely after re-read");
+    const savedDeferred = resumeRow.response_data.deferred as Record<string, unknown>;
+    assertEquals(savedDeferred.followups_started_at, CONCURRENT_FOLLOWUP_AT, "Concurrent follow-up claim must never be erased");
+    assertEquals(savedDeferred.terminal_error_message, EXPECTED_TERMINAL, "Confirmed terminal error must still be persisted");
+  });
+});
+
+Deno.test("successful Story recovery before give_up_at preserves saved terminal_error_message on HTTP 401 poll (issue #602)", async () => {
+  const ORIGIN = "https://reel-story-resume-fixture.invalid";
+  const SVC = "fixture-service";
+  const RESUME_ROW_ID = "00000000-0000-4000-8000-000000000602";
+  const EXPECTED_TERMINAL =
+    "Instagram rejected the Reel after processing (ERROR: The video could not be processed). If the post has a cover image, retry without a cover.";
+
+  await withStoryResumeEnv(ORIGIN, SVC, async () => {
+    const settlements: Array<Record<string, unknown>> = [];
+    let storyRecorded = false;
+    const resumeRow = {
+      id: RESUME_ROW_ID,
+      post_id: POST,
+      social_account_id: ACCOUNT,
+      platform: "instagram",
+      status: "pending",
+      response_data: {
+        deferred: {
+          kind: "ig_reel",
+          container_id: "container-1",
+          attempts: 2,
+          first_deferred_at: new Date(Date.now() - 60_000).toISOString(),
+          give_up_at: new Date(Date.now() + 10 * 60_000).toISOString(),
+          next_check_at: new Date().toISOString(),
+          carried_cover: true,
+          terminal_error_message: EXPECTED_TERMINAL,
+        },
+        unrecorded_story: { id: "story-live-602", url: "https://www.instagram.com/stories/fixture/" },
+        account_username: "fixture",
+        account_metadata: {},
+      },
+    };
+
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.hostname === "graph.facebook.com" && url.searchParams.get("fields")?.includes("status_code")) {
+        return Response.json({ error: { code: 190, message: "Session expired" } }, { status: 401 });
+      }
+      if (url.origin !== ORIGIN) throw new Error(`Unexpected external fetch ${request.url}`);
+
+      const table = url.pathname.replace("/rest/v1/", "");
+      if (table === "platform_posts") {
+        if (url.searchParams.get("id") === `eq.${RESUME_ROW_ID}`) return Response.json(resumeRow);
+        return Response.json([]);
+      }
+      if (table === "posts") {
+        if (request.method === "PATCH") return Response.json([{ id: POST }]);
+        return Response.json({
+          id: POST,
+          user_id: OWNER,
+          caption: "A reel",
+          status: "processing",
+          platforms: ["instagram"],
+          created_at: new Date().toISOString(),
+          media_file_ids: ["media-1"],
+          metadata: { instagram_post_type: ["reel", "story"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] },
+        });
+      }
+      if (table === "social_accounts") return Response.json([{ ...instagramAccount(), access_token: "tok" }]);
+      if (table === "media_files") return Response.json([{ ...REEL_MEDIA_FILES[0], file_path: `${CDN_ORIGIN}/reel.mp4` }]);
+      if (table === "media_file_providers") return Response.json([]);
+      if (table === "app_settings") {
+        return Response.json(url.searchParams.get("key") === "eq.cdn_storage"
+          ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
+          : null);
+      }
+      if (table === "profiles") return Response.json({ id: OWNER, preferred_timezone: "UTC" });
+      if (table === "rpc/prepare_instagram_story") return Response.json(true);
+      if (table === "rpc/record_published_story") {
+        storyRecorded = true;
+        return Response.json({ platform_post_id: "pp-story-602" });
+      }
+      if (table === "rpc/partner_settle_platform_post") {
+        settlements.push(await request.json() as Record<string, unknown>);
+        return Response.json({ platform_post_id: RESUME_ROW_ID, recorded: true });
+      }
+      if (table === "system_logs") return new Response(null, { status: 201 });
+      if (table === "api_logs") return request.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+      return Response.json([]);
+    };
+
+    const { handler: routeHandler } = await loadProcessPost("story-resume");
+    const response = await routeHandler(new Request(`${ORIGIN}/functions/v1/process-post`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+      body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+    }));
+
+    assertEquals(response.status, 200);
+    assertEquals(storyRecorded, true, "Carried Story must be recorded on resume");
+    assertEquals(settlements.length, 1);
+    assertEquals(settlements[0].p_status, "failed");
+    assertEquals(
+      settlements[0].p_error_message,
+      EXPECTED_TERMINAL,
+      "Reel settlement must preserve saved terminal_error_message instead of the unconfirmed 401 error",
+    );
+    const settledData = (settlements[0].p_response_data as Record<string, unknown> | undefined) ?? {};
+    assertEquals("unrecorded_story" in settledData, false, "Recorded Story must be removed from carried data");
+  });
+});
+
+Deno.test("publish-time terminal container failures format cover hint for resumed Reels on Page Login and Business Login (issue #602)", async (test) => {
+  const previousFetch = globalThis.fetch;
+  let statusCalls = 0;
+  let followUpStatusAnswer: Record<string, unknown> = { status_code: "ERROR", status: "The video could not be processed" };
+
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (url.hostname === "graph.facebook.com" || url.hostname === "graph.instagram.com") {
+      if (url.pathname.endsWith("/media_publish")) {
+        throw new Error("Request timed out");
+      }
+      if (url.searchParams.get("fields")?.includes("status_code")) {
+        statusCalls += 1;
+        // Poll 1 sees FINISHED so execution proceeds to media_publish; Poll 2 (publish follow-up) sees ERROR/EXPIRED.
+        return Response.json(statusCalls === 1 ? { status_code: "FINISHED" } : followUpStatusAnswer);
+      }
+      throw new Error(`Unexpected Graph call ${request.method} ${url.pathname}`);
+    }
+    throw new Error(`Unexpected call ${request.method} ${url.hostname}`);
+  };
+
+  try {
+    // Load a fresh module isolate so WORKER_STARTED_AT_MS has not aged past the publish reserve
+    // after earlier tests in this file sleep through FINISHED_BUFFER_MS.
+    const { mod: { postToInstagram, postToInstagramBusinessLogin } } = await loadProcessPost("publish-terminal");
+    const baseTiming = (kind: "ig_reel" | "ig_business_reel", carriedCover: boolean) => ({
+      resume: {
+        platformPostId: "row-1",
+        deferral: {
+          kind,
+          container_id: "container-1",
+          attempts: 1,
+          first_deferred_at: new Date(Date.now() - 60_000).toISOString(),
+          give_up_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+          next_check_at: new Date().toISOString(),
+          followups_started_at: new Date(Date.now() - 30_000).toISOString(),
+          carried_cover: carriedCover,
+        },
+        unrecordedStory: null,
+      },
+      deadlineMs: Number.POSITIVE_INFINITY,
+    });
+
+    const cases = [
+      {
+        label: "ERROR with carried cover",
+        answer: { status_code: "ERROR", status: "The video could not be processed" },
+        carriedCover: true,
+        expected: "Instagram rejected the Reel after processing (ERROR: The video could not be processed). If the post has a cover image, retry without a cover.",
+      },
+      {
+        label: "EXPIRED with carried cover",
+        answer: { status_code: "EXPIRED" },
+        carriedCover: true,
+        expected: "Instagram rejected the Reel after processing (EXPIRED). If the post has a cover image, retry without a cover.",
+      },
+      {
+        label: "ERROR without carried cover",
+        answer: { status_code: "ERROR", status: "The video could not be processed" },
+        carriedCover: false,
+        expected: "Instagram could not process the media (ERROR: The video could not be processed)",
+      },
+    ];
+
+    for (const c of cases) {
+      await test.step(`Page Login: ${c.label}`, async () => {
+        statusCalls = 0;
+        followUpStatusAnswer = c.answer;
+        let threw: unknown = null;
+        try {
+          await postToInstagram(
+            instagramAccount() as never,
+            reelPost({ instagram_post_type: ["reel"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] }) as never,
+            [REEL_VIDEO],
+            REEL_MEDIA_FILES as never,
+            serviceClient(),
+            baseTiming("ig_reel", c.carriedCover) as never,
+          );
+        } catch (error) {
+          threw = error;
+        }
+        assertEquals(isTerminalContainerFailure(threw), true, "TerminalContainerFailureError must be preserved");
+        assertEquals((threw as Error).message, c.expected);
+      });
+
+      await test.step(`Business Login: ${c.label}`, async () => {
+        statusCalls = 0;
+        followUpStatusAnswer = c.answer;
+        const settledCalls: Array<Record<string, unknown>> = [];
+        const recordingClient = serviceClient((_fn, args) => settledCalls.push(args));
+
+        await assertRejects(() =>
+          postToInstagramBusinessLogin(
+            instagramAccount() as never,
+            reelPost({ instagram_post_type: ["reel"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] }) as never,
+            [REEL_VIDEO],
+            REEL_MEDIA_FILES as never,
+            recordingClient,
+            POST,
+            baseTiming("ig_business_reel", c.carriedCover) as never,
+          )
+        );
+        assertEquals(settledCalls.length, 1);
+        assertEquals(settledCalls[0].p_status, "failed");
+        assertEquals(settledCalls[0].p_error_message, c.expected);
+      });
+    }
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+Deno.test("Page Login publish-time terminal failure persists cover-hinted error when carried Story recording fails (issue #602)", async () => {
+  const ORIGIN = "https://reel-story-resume-fixture.invalid";
+  const SVC = "fixture-service";
+  const RESUME_ROW_ID = "00000000-0000-4000-8000-000000000603";
+  const EXPECTED_TERMINAL =
+    "Instagram rejected the Reel after processing (ERROR: The video could not be processed). If the post has a cover image, retry without a cover.";
+
+  await withStoryResumeEnv(ORIGIN, SVC, async () => {
+    let statusCalls = 0;
+    let resumeRow = {
+      id: RESUME_ROW_ID,
+      post_id: POST,
+      social_account_id: ACCOUNT,
+      platform: "instagram",
+      status: "pending",
+      response_data: {
+        deferred: {
+          kind: "ig_reel",
+          container_id: "container-1",
+          attempts: 1,
+          first_deferred_at: new Date(Date.now() - 60_000).toISOString(),
+          give_up_at: new Date(Date.now() + 10 * 60_000).toISOString(),
+          next_check_at: new Date().toISOString(),
+          carried_cover: true,
+        },
+        unrecorded_story: { id: "story-live-603", url: "https://www.instagram.com/stories/fixture/" },
+        account_username: "fixture",
+        account_metadata: {},
+      },
+    };
+
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.hostname === "graph.facebook.com") {
+        if (url.pathname.endsWith("/media_publish")) {
+          throw new Error("Request timed out");
+        }
+        if (url.searchParams.get("fields")?.includes("status_code")) {
+          statusCalls += 1;
+          return Response.json(
+            statusCalls === 1
+              ? { status_code: "FINISHED" }
+              : { status_code: "ERROR", status: "The video could not be processed" },
+          );
+        }
+      }
+      if (url.origin !== ORIGIN) throw new Error(`Unexpected external fetch ${request.url}`);
+
+      const table = url.pathname.replace("/rest/v1/", "");
+      if (table === "platform_posts") {
+        if (request.method === "PATCH") {
+          if (!matchesPlatformPostsFilters(resumeRow, url.searchParams)) return Response.json([]);
+          const body = await request.json() as { response_data?: typeof resumeRow.response_data };
+          if (body.response_data) resumeRow = { ...resumeRow, response_data: body.response_data };
+          return Response.json([resumeRow]);
+        }
+        if (url.searchParams.get("id") === `eq.${RESUME_ROW_ID}`) return Response.json(resumeRow);
+        return Response.json([]);
+      }
+      if (table === "posts") {
+        if (request.method === "PATCH") return Response.json([{ id: POST }]);
+        return Response.json({
+          id: POST,
+          user_id: OWNER,
+          caption: "A reel",
+          status: "processing",
+          platforms: ["instagram"],
+          created_at: new Date().toISOString(),
+          media_file_ids: ["media-1"],
+          metadata: { instagram_post_type: ["reel", "story"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] },
+        });
+      }
+      if (table === "social_accounts") return Response.json([{ ...instagramAccount(), access_token: "tok" }]);
+      if (table === "media_files") return Response.json([{ ...REEL_MEDIA_FILES[0], file_path: `${CDN_ORIGIN}/reel.mp4` }]);
+      if (table === "media_file_providers") return Response.json([]);
+      if (table === "app_settings") {
+        return Response.json(url.searchParams.get("key") === "eq.cdn_storage"
+          ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
+          : null);
+      }
+      if (table === "profiles") return Response.json({ id: OWNER, preferred_timezone: "UTC" });
+      if (table === "rpc/prepare_instagram_story") return Response.json(true);
+      if (table === "rpc/record_published_story") return Response.json({ message: "db write unavailable" }, { status: 500 });
+      if (table === "system_logs") return new Response(null, { status: 201 });
+      if (table === "api_logs") return request.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+      return Response.json([]);
+    };
+
+    const { handler: routeHandler } = await loadProcessPost("publish-terminal-resume");
+    const response = await routeHandler(new Request(`${ORIGIN}/functions/v1/process-post`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+      body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+    }));
+
+    assertEquals(response.status, 503);
+    const savedDeferred = resumeRow.response_data.deferred as Record<string, unknown>;
+    assertEquals(savedDeferred.terminal_error_message, EXPECTED_TERMINAL);
+  });
 });
