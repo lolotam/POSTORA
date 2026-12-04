@@ -412,12 +412,19 @@ export function capCadenceSelection<T extends CadenceAccountView>(
 /**
  * Scopes a cadence bookkeeping row to the current Page binding.
  *
- * A row whose recorded evidence predates the binding's creation belongs to an
- * earlier linkage and must not carry over after relinking. When a Story-guard
- * deferral updated `last_outcome_at` after relinking while preserving an older
- * `last_success_at` (or a pre-relink `refreshed` outcome), the stale success
- * timestamp is cleared and a pre-relink `refreshed` outcome is normalized to a
- * guard-only deferral so the newly relinked account keeps its activation grace.
+ * A row whose recorded evidence predates the binding's anchor timestamp
+ * (`created_at` / `updated_at`) belongs to an earlier linkage and must not
+ * carry over after relinking.
+ *
+ * NOTE (Story-guard deferral safety): `record_meta_protected_refresh_outcome`
+ * (see migration `20261201120000_meta_protected_refresh_cadence.sql`) does not
+ * accept a binding-version fence and intentionally preserves `c.last_outcome`
+ * when `p_is_guard_deferral = true`, while advancing `last_outcome_at =
+ * clock_timestamp()`. Consequently, no binding-scoped neutral guard backoff can
+ * be written safely through that RPC over a pre-relink row or across a
+ * concurrent relink — callers MUST skip any unfenced Story-guard RPC write
+ * whenever the binding changed after selection or the cadence row predates the
+ * current binding.
  */
 export function scopeCadenceRowToBinding(
   row: CadenceRowView | undefined,

@@ -1,6 +1,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { Resend } from "https://esm.sh/resend@2.0.0";
 import {
+  generateHealthAlertEmail,
   generateProtectedGrantEmail,
   isServiceRoleAuthorization,
   parseHealthAlert,
@@ -245,102 +246,7 @@ Deno.serve(async (req) => {
         );
       }
       console.log(`Processing health alert: ${parsedHealthAlert.healthPercentage}% health`);
-      
-      const healthEmailHtml = `
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        </head>
-        <body style="margin: 0; padding: 0; background-color: #f3f4f6; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;">
-          <table cellpadding="0" cellspacing="0" width="100%" style="max-width: 600px; margin: 0 auto; background-color: #ffffff;">
-            <tr>
-              <td style="padding: 32px 24px; background: linear-gradient(135deg, #dc2626 0%, #991b1b 100%);">
-                <h1 style="margin: 0; color: #ffffff; font-size: 24px; font-weight: 700;">
-                  🚨 Token Health Alert
-                </h1>
-                <p style="margin: 8px 0 0 0; color: rgba(255,255,255,0.9); font-size: 14px;">
-                  Overall health dropped below ${parsedHealthAlert.threshold}%
-                </p>
-              </td>
-            </tr>
-            <tr>
-              <td style="padding: 24px;">
-                <div style="text-align: center; margin-bottom: 24px;">
-                  <div style="display: inline-block; width: 120px; height: 120px; border-radius: 50%; background: conic-gradient(#22c55e ${parsedHealthAlert.healthPercentage}%, #ef4444 ${parsedHealthAlert.healthPercentage}%); position: relative;">
-                    <div style="position: absolute; top: 10px; left: 10px; right: 10px; bottom: 10px; background: white; border-radius: 50%; display: flex; align-items: center; justify-content: center;">
-                      <span style="font-size: 28px; font-weight: 700; color: ${parsedHealthAlert.healthPercentage < 50 ? '#dc2626' : '#f59e0b'};">${parsedHealthAlert.healthPercentage}%</span>
-                    </div>
-                  </div>
-                  <p style="margin: 12px 0 0 0; color: #6b7280; font-size: 14px;">Current Health</p>
-                </div>
-                
-                <table cellpadding="0" cellspacing="0" width="100%" style="border: 1px solid #e5e7eb; border-radius: 8px; overflow: hidden; margin-bottom: 24px;">
-                  <tr style="background-color: #f9fafb;">
-                    <th style="padding: 12px; text-align: left; font-size: 12px; text-transform: uppercase; color: #6b7280; font-weight: 600;">Metric</th>
-                    <th style="padding: 12px; text-align: right; font-size: 12px; text-transform: uppercase; color: #6b7280; font-weight: 600;">Count</th>
-                  </tr>
-                  <tr>
-                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb;">Total Accounts</td>
-                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600;">${parsedHealthAlert.totalAccounts}</td>
-                  </tr>
-                  <tr>
-                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #22c55e;">✅ Healthy</td>
-                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600; color: #22c55e;">${parsedHealthAlert.healthyCount}</td>
-                  </tr>
-                  <tr>
-                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #ef4444;">❌ Expired</td>
-                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600; color: #ef4444;">${parsedHealthAlert.expiredCount}</td>
-                  </tr>
-                  <tr>
-                    <td style="padding: 12px; color: #dc2626;">🔄 Needs Reconnect</td>
-                    <td style="padding: 12px; text-align: right; font-weight: 600; color: #dc2626;">${parsedHealthAlert.needsReauthCount}</td>
-                  </tr>
-                  ${typeof parsedHealthAlert.protectedStaleCount === 'number' ? `
-                  <tr>
-                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #f59e0b;">🕓 Protected, Not Reconciled</td>
-                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600; color: #f59e0b;">${parsedHealthAlert.protectedStaleCount}</td>
-                  </tr>` : ''}
-                  ${typeof parsedHealthAlert.grantExpiringCount === 'number' ? `
-                  <tr>
-                    <td style="padding: 12px; color: #f59e0b;">⏳ Protected Grant Expiring</td>
-                    <td style="padding: 12px; text-align: right; font-weight: 600; color: #f59e0b;">${parsedHealthAlert.grantExpiringCount}</td>
-                  </tr>` : ''}
-                </table>
-
-                ${typeof parsedHealthAlert.grantExpiringCount === 'number' && parsedHealthAlert.grantExpiringCount > 0 ? `
-                <div style="margin: 24px 0; padding: 16px; background-color: #fffbeb; border-radius: 8px; border-left: 4px solid #f59e0b;">
-                  <p style="margin: 0; color: #92400e; font-size: 14px;">
-                    <strong>${parsedHealthAlert.grantExpiringCount} protected account(s)</strong> hold a Facebook User grant that expires soon, or that has already expired.
-                    Their Page tokens keep publishing, but the grant can no longer be renewed automatically: the owner has to reconnect the account.
-                  </p>
-                </div>` : ''}
-                
-                <div style="margin: 24px 0; padding: 16px; background-color: #fef2f2; border-radius: 8px; border-left: 4px solid #dc2626;">
-                  <p style="margin: 0; color: #991b1b; font-size: 14px;">
-                    <strong>Immediate Action Required:</strong> Token health has dropped to ${parsedHealthAlert.healthPercentage}%, which is below the ${parsedHealthAlert.threshold}% threshold. This may affect post scheduling for multiple users.
-                  </p>
-                </div>
-                
-                <div style="margin-top: 24px; text-align: center;">
-                  <a href="https://postora.cloud/admin/token-health" style="display: inline-block; padding: 14px 32px; background-color: #dc2626; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 16px;">
-                    View Token Health Dashboard
-                  </a>
-                </div>
-              </td>
-            </tr>
-            <tr>
-              <td style="padding: 24px; background-color: #f9fafb; border-top: 1px solid #e5e7eb;">
-                <p style="margin: 0; color: #6b7280; font-size: 12px; text-align: center;">
-                  This alert is sent when overall token health drops below ${parsedHealthAlert.threshold}%. Next alert in 6 hours.
-                </p>
-              </td>
-            </tr>
-          </table>
-        </body>
-        </html>
-      `;
+      const healthEmailHtml = generateHealthAlertEmail(parsedHealthAlert);
 
       // Send to specific admin email
       const adminEmail = 'dr.vet.waleedtam@gmail.com';
@@ -349,7 +255,9 @@ Deno.serve(async (req) => {
         const sent = await resend.emails.send({
           from: 'Postora Alerts <admin@postora.cloud>',
           to: [adminEmail],
-          subject: `🚨 Token Health Alert: ${parsedHealthAlert.healthPercentage}% (Below ${parsedHealthAlert.threshold}% threshold)`,
+          subject: parsedHealthAlert.fleetScanTruncated
+            ? `🚨 Token Health Alert: ${parsedHealthAlert.healthPercentage}% (Partial scan — below ${parsedHealthAlert.threshold}% threshold)`
+            : `🚨 Token Health Alert: ${parsedHealthAlert.healthPercentage}% (Below ${parsedHealthAlert.threshold}% threshold)`,
           html: healthEmailHtml,
         });
         // resend@2 resolves with its own error envelope instead of throwing.

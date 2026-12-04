@@ -183,9 +183,18 @@ export interface HealthAlert {
   /**
    * The protected Meta accounts whose bound Facebook User grant expires
    * inside the warning window, or that has already expired. Optional: an
-   * older caller does not send it. A grant is REPORTED, never latched.
+   * older caller does not send it, and it is omitted when grant reads fail
+   * (`grantDataUnavailable: true`) so an outage is never misreported as `0`.
    */
   grantExpiringCount?: number;
+  /** True when protected grant metadata could not be read completely. */
+  grantDataUnavailable?: boolean;
+  /** True when the Meta grant scan was truncated/partial (`>= N` lower bound). */
+  grantScanTruncated?: boolean;
+  /** True when protected cadence metadata or fleet scan was incomplete. */
+  cadenceDataIncomplete?: boolean;
+  /** True when the fleet-wide health scan hit its worker time budget early. */
+  fleetScanTruncated?: boolean;
   timestamp: string;
 }
 
@@ -236,7 +245,203 @@ export function parseHealthAlert(raw: unknown): HealthAlert | null {
     if (!isNonNegativeInteger(candidate.grantExpiringCount)) return null;
     parsed.grantExpiringCount = candidate.grantExpiringCount;
   }
+  for (const boolKey of [
+    'grantDataUnavailable',
+    'grantScanTruncated',
+    'cadenceDataIncomplete',
+    'fleetScanTruncated',
+  ] as const) {
+    if (candidate[boolKey] !== undefined) {
+      if (typeof candidate[boolKey] !== 'boolean') return null;
+      parsed[boolKey] = candidate[boolKey] as boolean;
+    }
+  }
+  if (parsed.grantDataUnavailable === true && parsed.grantExpiringCount !== undefined) {
+    return null;
+  }
   return parsed;
+}
+
+function renderGrantMetricSection(alert: HealthAlert): { row: string; noticeBox: string } {
+  if (alert.grantDataUnavailable) {
+    return {
+      row: `
+                  <tr>
+                    <td style="padding: 12px; color: #b45309;">⏳ Protected Grant Expiring</td>
+                    <td style="padding: 12px; text-align: right; font-weight: 600; color: #b45309;">Unavailable (grant read failed)</td>
+                  </tr>`,
+      noticeBox: `
+                <div style="margin: 24px 0; padding: 16px; background-color: #fffbeb; border-radius: 8px; border-left: 4px solid #b45309;">
+                  <p style="margin: 0; color: #92400e; font-size: 14px;">
+                    <strong>Protected grant status unavailable:</strong> the grant-expiry read failed during this sweep, so the number of expiring Facebook User grants could not be verified.
+                  </p>
+                </div>`,
+    };
+  }
+  if (typeof alert.grantExpiringCount !== 'number') {
+    return { row: '', noticeBox: '' };
+  }
+  const grantDisplay = alert.grantScanTruncated
+    ? `≥ ${alert.grantExpiringCount} (partial scan)`
+    : `${alert.grantExpiringCount}`;
+  const row = `
+                  <tr>
+                    <td style="padding: 12px; color: #f59e0b;">⏳ Protected Grant Expiring</td>
+                    <td style="padding: 12px; text-align: right; font-weight: 600; color: #f59e0b;">${grantDisplay}</td>
+                  </tr>`;
+  let noticeBox = '';
+  if (alert.grantExpiringCount > 0) {
+    const countPhrase = alert.grantScanTruncated
+      ? `At least ${alert.grantExpiringCount} protected account(s) (partial scan)`
+      : `${alert.grantExpiringCount} protected account(s)`;
+    noticeBox = `
+                <div style="margin: 24px 0; padding: 16px; background-color: #fffbeb; border-radius: 8px; border-left: 4px solid #f59e0b;">
+                  <p style="margin: 0; color: #92400e; font-size: 14px;">
+                    <strong>${countPhrase}</strong> hold a Facebook User grant that expires soon, or that has already expired.
+                    Their Page tokens keep publishing, but the grant can no longer be renewed automatically: the owner has to reconnect the account.
+                  </p>
+                </div>`;
+  } else if (alert.grantScanTruncated) {
+    noticeBox = `
+                <div style="margin: 24px 0; padding: 16px; background-color: #fffbeb; border-radius: 8px; border-left: 4px solid #f59e0b;">
+                  <p style="margin: 0; color: #92400e; font-size: 14px;">
+                    <strong>Protected grant scan was truncated:</strong> no expiring grants were found in the scanned slice, but additional Meta accounts exist beyond this sweep&apos;s scan window.
+                  </p>
+                </div>`;
+  }
+  return { row, noticeBox };
+}
+
+function renderPartialScanNotice(alert: HealthAlert): string {
+  const notes: string[] = [];
+  if (alert.fleetScanTruncated) {
+    notes.push(
+      'Fleet tail scan stopped at the worker time budget; overall totals reflect accounts scanned before the deadline.',
+    );
+  }
+  if (alert.cadenceDataIncomplete) {
+    notes.push(
+      'Protected cadence metrics are incomplete because cadence metadata or the full fleet scan was unavailable.',
+    );
+  }
+  if (notes.length === 0) return '';
+  return `
+                <div style="margin: 24px 0; padding: 16px; background-color: #fffbeb; border-radius: 8px; border-left: 4px solid #d97706;">
+                  <p style="margin: 0; color: #92400e; font-size: 14px;">
+                    <strong>Partial Scan Notice:</strong> ${notes.map(escapeHtml).join(' ')}
+                  </p>
+                </div>`;
+}
+
+/**
+ * The admin email of the overall token health alert.
+ *
+ * Renders explicit unavailability and partial-scan lower bounds whenever grant,
+ * cadence, or fleet-tail reads were incomplete so an outage or cap is never
+ * misread as an authoritative zero.
+ */
+export function generateHealthAlertEmail(alert: HealthAlert): string {
+  const totalAccountsDisplay = alert.fleetScanTruncated
+    ? `≥ ${alert.totalAccounts} (partial scan)`
+    : `${alert.totalAccounts}`;
+
+  const protectedStaleRow = typeof alert.protectedStaleCount === 'number'
+    ? `
+                  <tr>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #f59e0b;">🕓 Protected, Not Reconciled</td>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600; color: #f59e0b;">${
+      alert.cadenceDataIncomplete
+        ? `${alert.protectedStaleCount} (partial — cadence data incomplete)`
+        : `${alert.protectedStaleCount}`
+    }</td>
+                  </tr>`
+    : '';
+
+  const { row: grantRow, noticeBox: grantNoticeBox } = renderGrantMetricSection(alert);
+  const partialBanner = renderPartialScanNotice(alert);
+
+  return `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        </head>
+        <body style="margin: 0; padding: 0; background-color: #f3f4f6; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;">
+          <table cellpadding="0" cellspacing="0" width="100%" style="max-width: 600px; margin: 0 auto; background-color: #ffffff;">
+            <tr>
+              <td style="padding: 32px 24px; background: linear-gradient(135deg, #dc2626 0%, #991b1b 100%);">
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px; font-weight: 700;">
+                  🚨 Token Health Alert
+                </h1>
+                <p style="margin: 8px 0 0 0; color: rgba(255,255,255,0.9); font-size: 14px;">
+                  Overall health dropped below ${alert.threshold}%${alert.fleetScanTruncated ? ' (partial scan)' : ''}
+                </p>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding: 24px;">
+                <div style="text-align: center; margin-bottom: 24px;">
+                  <div style="display: inline-block; width: 120px; height: 120px; border-radius: 50%; background: conic-gradient(#22c55e ${alert.healthPercentage}%, #ef4444 ${alert.healthPercentage}%); position: relative;">
+                    <div style="position: absolute; top: 10px; left: 10px; right: 10px; bottom: 10px; background: white; border-radius: 50%; display: flex; align-items: center; justify-content: center;">
+                      <span style="font-size: 28px; font-weight: 700; color: ${alert.healthPercentage < 50 ? '#dc2626' : '#f59e0b'};">${alert.healthPercentage}%</span>
+                    </div>
+                  </div>
+                  <p style="margin: 12px 0 0 0; color: #6b7280; font-size: 14px;">Current Health</p>
+                </div>
+                
+                <table cellpadding="0" cellspacing="0" width="100%" style="border: 1px solid #e5e7eb; border-radius: 8px; overflow: hidden; margin-bottom: 24px;">
+                  <tr style="background-color: #f9fafb;">
+                    <th style="padding: 12px; text-align: left; font-size: 12px; text-transform: uppercase; color: #6b7280; font-weight: 600;">Metric</th>
+                    <th style="padding: 12px; text-align: right; font-size: 12px; text-transform: uppercase; color: #6b7280; font-weight: 600;">Count</th>
+                  </tr>
+                  <tr>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb;">Total Accounts</td>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600;">${totalAccountsDisplay}</td>
+                  </tr>
+                  <tr>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #22c55e;">✅ Healthy</td>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600; color: #22c55e;">${alert.healthyCount}</td>
+                  </tr>
+                  <tr>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #ef4444;">❌ Expired</td>
+                    <td style="padding: 12px; border-bottom: 1px solid #e5e7eb; text-align: right; font-weight: 600; color: #ef4444;">${alert.expiredCount}</td>
+                  </tr>
+                  <tr>
+                    <td style="padding: 12px; color: #dc2626;">🔄 Needs Reconnect</td>
+                    <td style="padding: 12px; text-align: right; font-weight: 600; color: #dc2626;">${alert.needsReauthCount}</td>
+                  </tr>
+                  ${protectedStaleRow}
+                  ${grantRow}
+                </table>
+
+                ${grantNoticeBox}
+                ${partialBanner}
+                
+                <div style="margin: 24px 0; padding: 16px; background-color: #fef2f2; border-radius: 8px; border-left: 4px solid #dc2626;">
+                  <p style="margin: 0; color: #991b1b; font-size: 14px;">
+                    <strong>Immediate Action Required:</strong> Token health has dropped to ${alert.healthPercentage}%, which is below the ${alert.threshold}% threshold. This may affect post scheduling for multiple users.
+                  </p>
+                </div>
+                
+                <div style="margin-top: 24px; text-align: center;">
+                  <a href="https://postora.cloud/admin/token-health" style="display: inline-block; padding: 14px 32px; background-color: #dc2626; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600; font-size: 16px;">
+                    View Token Health Dashboard
+                  </a>
+                </div>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding: 24px; background-color: #f9fafb; border-top: 1px solid #e5e7eb;">
+                <p style="margin: 0; color: #6b7280; font-size: 12px; text-align: center;">
+                  This alert is sent when overall token health drops below ${alert.threshold}%. Next alert in 6 hours.
+                </p>
+              </td>
+            </tr>
+          </table>
+        </body>
+        </html>
+      `;
 }
 
 /**

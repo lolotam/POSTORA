@@ -7,6 +7,14 @@
 export const SWEEP_BUDGET_MS = 45_000;
 
 /**
+ * Maximum wall time allowed for the post-sweep fleet health scan, leaving at
+ * least 3s before the 60s edge worker ceiling to persist cursors/cooldowns and
+ * dispatch admin alerts.
+ */
+export const HEALTH_REPORT_BUDGET_MS = 12_000;
+export const WORKER_HEALTH_DEADLINE_MS = 57_000;
+
+/**
  * Worst case for a single account: the provider exchange, then the avatar fetch and the
  * avatar upload, each bounded at 8s by its own AbortSignal.
  */
@@ -22,4 +30,23 @@ export const ACCOUNT_WORST_CASE_MS = 24_000;
  */
 export function mayStartAnotherAccount(elapsedMs: number): boolean {
   return elapsedMs <= SWEEP_BUDGET_MS - ACCOUNT_WORST_CASE_MS;
+}
+
+/**
+ * Computes the absolute epoch deadline (ms) for post-sweep health scanning,
+ * bounded by both `HEALTH_REPORT_BUDGET_MS` and the worker lifetime margin.
+ */
+export function computeHealthScanDeadlineMs(
+  requestStartedAtMs: number,
+  healthStartedAtMs: number,
+): number {
+  return Math.min(
+    healthStartedAtMs + HEALTH_REPORT_BUDGET_MS,
+    requestStartedAtMs + WORKER_HEALTH_DEADLINE_MS,
+  );
+}
+
+/** Whether the health-scan deadline has been reached or passed. */
+export function isHealthBudgetExhausted(nowMs: number, deadlineMs: number): boolean {
+  return nowMs >= deadlineMs;
 }

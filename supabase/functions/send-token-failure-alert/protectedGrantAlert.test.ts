@@ -5,6 +5,7 @@
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import {
   escapeHtml,
+  generateHealthAlertEmail,
   generateProtectedGrantEmail,
   isServiceRoleAuthorization,
   parseHealthAlert,
@@ -246,4 +247,99 @@ Deno.test("parseHealthAlert refuses non-numeric or negative fields", () => {
 
 Deno.test("escapeHtml covers the markup-significant characters", () => {
   assertEquals(escapeHtml(`<a href="x">&'`), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
+});
+
+Deno.test("parseHealthAlert validates partial-scan flags and rejects grantDataUnavailable with numeric count", () => {
+  const base = {
+    healthPercentage: 42,
+    threshold: 70,
+    totalAccounts: 12,
+    healthyCount: 5,
+    expiredCount: 6,
+    needsReauthCount: 1,
+    timestamp: "2026-12-01T12:00:00.000Z",
+  };
+  const parsedUnavailable = parseHealthAlert({
+    ...base,
+    protectedStaleCount: 2,
+    grantDataUnavailable: true,
+    cadenceDataIncomplete: true,
+    fleetScanTruncated: true,
+  });
+  assertEquals(parsedUnavailable !== null, true);
+  assertEquals(parsedUnavailable!.grantDataUnavailable, true);
+  assertEquals(parsedUnavailable!.grantExpiringCount, undefined);
+  assertEquals(parsedUnavailable!.cadenceDataIncomplete, true);
+  assertEquals(parsedUnavailable!.fleetScanTruncated, true);
+
+  // Refuses grantDataUnavailable combined with a numeric grantExpiringCount,
+  // or non-boolean partial-scan flags.
+  assertEquals(
+    parseHealthAlert({ ...base, grantDataUnavailable: true, grantExpiringCount: 0 }),
+    null,
+  );
+  for (const override of [
+    { grantDataUnavailable: "yes" },
+    { grantScanTruncated: 1 },
+    { cadenceDataIncomplete: "true" },
+    { fleetScanTruncated: null },
+  ]) {
+    assertEquals(parseHealthAlert({ ...base, ...override }), null, JSON.stringify(override));
+  }
+});
+
+Deno.test("generateHealthAlertEmail renders unavailability and lower-bound notices cleanly", () => {
+  const unavailableHtml = generateHealthAlertEmail(
+    parseHealthAlert({
+      healthPercentage: 50,
+      threshold: 70,
+      totalAccounts: 10,
+      healthyCount: 5,
+      expiredCount: 5,
+      needsReauthCount: 0,
+      protectedStaleCount: 1,
+      grantDataUnavailable: true,
+      timestamp: "2026-12-01T12:00:00.000Z",
+    })!,
+  );
+  assertEquals(unavailableHtml.includes("Unavailable (grant read failed)"), true);
+  assertEquals(unavailableHtml.includes("Protected grant status unavailable:"), true);
+  assertEquals(unavailableHtml.includes("0 protected account(s)"), false);
+
+  const partialZeroHtml = generateHealthAlertEmail(
+    parseHealthAlert({
+      healthPercentage: 50,
+      threshold: 70,
+      totalAccounts: 20500,
+      healthyCount: 10250,
+      expiredCount: 10250,
+      needsReauthCount: 0,
+      protectedStaleCount: 0,
+      grantExpiringCount: 0,
+      grantScanTruncated: true,
+      cadenceDataIncomplete: true,
+      fleetScanTruncated: true,
+      timestamp: "2026-12-01T12:00:00.000Z",
+    })!,
+  );
+  assertEquals(partialZeroHtml.includes("≥ 0 (partial scan)"), true);
+  assertEquals(partialZeroHtml.includes("≥ 20500 (partial scan)"), true);
+  assertEquals(partialZeroHtml.includes("0 (partial — cadence data incomplete)"), true);
+  assertEquals(partialZeroHtml.includes("Partial Scan Notice:"), true);
+
+  const partialNonZeroHtml = generateHealthAlertEmail(
+    parseHealthAlert({
+      healthPercentage: 50,
+      threshold: 70,
+      totalAccounts: 20001,
+      healthyCount: 10000,
+      expiredCount: 10001,
+      needsReauthCount: 0,
+      grantExpiringCount: 3,
+      grantScanTruncated: true,
+      timestamp: "2026-12-01T12:00:00.000Z",
+    })!,
+  );
+  assertEquals(partialNonZeroHtml.includes("≥ 3 (partial scan)"), true);
+  assertEquals(partialNonZeroHtml.includes("At least 3 protected account(s) (partial scan)"), true);
 });
