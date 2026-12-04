@@ -7130,3 +7130,138 @@ routeTest("a grant-alert cooldown does not clip the tail of a slow sweep", async
     Date.now = realDateNow;
   }
 });
+
+// --- PR #617 round 2: MEDIUM regressions ------------------------------------
+
+// PRRT_kwDOTBx00c6_pVDw. The grant-alert eligibility reads were bounded by the
+// +52s DELIVERY cutoff, so a grant verified after it — at +53s, still inside the
+// +57s worker health deadline — read an already-spent deadline, reported the
+// readable cooldown as unreadable and suppressed the VERIFIED alert. The
+// cadence and tail waits must still stop at +52s.
+routeTest("a grant verified past the delivery cutoff still delivers and skips the cadence wait", async () => {
+  const realDateNow = Date.now;
+  let nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const settingsRead: string[] = [];
+    let healthAdvanced = false;
+    let grantAdvanced = false;
+    let cadenceSettled = false;
+    let alertSawCadenceSettled: boolean | null = null;
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: [cadenceAccount()],
+      bindings: [cadenceBinding(CADENCE_ACCOUNT_ID)],
+      // An expiring grant with a CLEAR cooldown: no persisted cooldown row.
+      grantExpiries: [
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      // `onCadenceRowRead` only fires once the slow read has settled, so the
+      // flag below is true only if the cadence wait was actually taken.
+      cadenceRowDelayMs: 2_000,
+      onCadenceRowRead: () => {
+        cadenceSettled = true;
+      },
+      onAlertPost: (body) => {
+        if ((body ?? "").includes("protectedGrantAlert")) {
+          alertSawCadenceSettled = cadenceSettled;
+        }
+      },
+      onAppSettingRead: (key) => {
+        settingsRead.push(key);
+        // The credential-mode read runs BEFORE the health report, so advancing
+        // there makes health start at ~+49s of worker time.
+        if (!healthAdvanced && key === "credential_facebook_user_mode") {
+          healthAdvanced = true;
+          nowMs += 49_000;
+        }
+      },
+      // The grant-expiry lookup is the read that VERIFIES the expiring grant,
+      // and it runs immediately before the eligibility decision: advancing here
+      // verifies the grant at +53s — past the +52s delivery cutoff, inside the
+      // +57s worker health deadline.
+      onGrantRead: () => {
+        if (!grantAdvanced) {
+          grantAdvanced = true;
+          nowMs += 4_000;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // The verified grant alert left: an unreadable cooldown would have
+    // suppressed it entirely.
+    const grantAlerts = current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert"));
+    assertEquals(grantAlerts.length, 1);
+    // Both eligibility reads really ran with budget of their own.
+    assertEquals(settingsRead.includes("protected_grant_alert_last_sent_at"), true);
+    assertEquals(settingsRead.includes("admin_email_token_health_alerts"), true);
+    // The cadence wait past +52s was skipped: the alert left while the slow
+    // cadence read was still in flight.
+    assertEquals(alertSawCadenceSettled, false);
+    // Let the in-flight cadence read settle so the suite leaves no pending read
+    // behind, and prove it really was still running when the alert left.
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    assertEquals(cadenceSettled, true);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+// PRRT_kwDOTBx00c6_pVD3. The fleet-health alert check consulted the DB toggle
+// with the +52s grant delivery cutoff, so a sweep with no expiring grants that
+// finished fleet scoring between +52s and +57s read an already-spent deadline,
+// defaulted the unreadable toggle to ENABLED and posted to
+// `send-token-failure-alert` even though `health_alerts_enabled` was false.
+routeTest("fleet scoring past the grant delivery cutoff still honours disabled health alerts", async () => {
+  const realDateNow = Date.now;
+  let nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    let healthAdvanced = false;
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      healthAlertsEnabled: false,
+      accounts: [
+        cadenceAccount(),
+        account({
+          id: TIKTOK_ACCOUNT_ID,
+          platform: "tiktok",
+          platform_user_id: "tt-1",
+          platform_username: "tt_1",
+          access_token: TIKTOK_TOKEN,
+          refresh_token: TIKTOK_REFRESH,
+          ig_auth_type: null,
+          token_expires_at: "2020-01-01T00:00:00.000Z",
+        }),
+      ],
+      // No bound grant expiries at all: nothing to reserve for grant delivery.
+      grantExpiries: [],
+      // The credential-mode read runs BEFORE the health report, so advancing
+      // there makes fleet scoring finish at ~+54s of worker time: past the +52s
+      // delivery cutoff, inside the +57s worker health deadline.
+      onAppSettingRead: (key) => {
+        if (!healthAdvanced && key === "credential_facebook_user_mode") {
+          healthAdvanced = true;
+          nowMs += 54_000;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // The admin disabled these alerts, so nothing is posted — not even on a
+    // sweep that scores the fleet after the grant delivery cutoff.
+    assertEquals(
+      current.http.filter((entry) => entry.url.includes("send-token-failure-alert")).length,
+      0,
+    );
+    assertEquals(grantClaimMutations(current).length, 0);
+  } finally {
+    Date.now = realDateNow;
+  }
+});

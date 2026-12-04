@@ -3166,9 +3166,18 @@ async function reportAccountHealth(input: {
     // deadline computed back then would already be spent — turning a readable
     // cooldown into an active one and suppressing the very alert this exists
     // to deliver.
+    //
+    // Capped by `healthDeadlineMs`, NOT by `grantDeliveryDeadlineMs`: the
+    // delivery cutoff (+52s) is the point by which delivery must START, so
+    // bounding these reads by it made a grant verified after it read an
+    // already-spent deadline, report the cooldown as unreadable and suppress a
+    // VERIFIED alert. A grant verified at +53s still has to reach the +57s
+    // worker health deadline, and these reads are cheap by construction
+    // (`GRANT_ELIGIBILITY_IO_BUDGET_MS`). The cadence and tail WAITS keep using
+    // `grantDeliveryDeadlineMs` below, so past +52s they stay skipped.
     const deadlineMs = Math.min(
       Date.now() + GRANT_ELIGIBILITY_IO_BUDGET_MS,
-      grantDeliveryDeadlineMs,
+      healthDeadlineMs,
     );
     const grantCooldown = await readGrantAlertCooldown(supabaseAdmin, { deadlineMs });
     const cooldownFree = grantCooldown.readable && (
@@ -3569,9 +3578,15 @@ async function reportAccountHealth(input: {
       ? Math.max(lastPartialHealthAlertSentAt.getTime(), lastHealthAlertSentAt.getTime())
       : (lastPartialHealthAlertSentAt ?? lastHealthAlertSentAt)?.getTime() ?? null)
     : lastHealthAlertSentAt?.getTime() ?? null;
+  // The DB toggle is consulted with the worker HEALTH deadline, not the +52s
+  // grant delivery cutoff: a sweep with no expiring grants that finishes fleet
+  // scoring between +52s and +57s has nothing to reserve for grant delivery, and
+  // reading the toggle with the cutoff turned a readable
+  // `health_alerts_enabled = false` into an unreadable one, which defaults to
+  // ENABLED and posts to `send-token-failure-alert` anyway.
   const shouldSendHealthAlert = healthPercentage < HEALTH_THRESHOLD_PERCENT &&
     (healthAlertCooldownTs === null || (healthNow.getTime() - healthAlertCooldownTs) > HEALTH_ALERT_COOLDOWN_MS) &&
-    await checkHealthAlertsEnabled(grantDeliveryDeadlineMs);
+    await checkHealthAlertsEnabled(healthDeadlineMs);
 
   if (shouldSendHealthAlert) {
     console.log(`[health-alert] Health ${healthPercentage}% is below threshold ${HEALTH_THRESHOLD_PERCENT}%, sending admin alert`);
