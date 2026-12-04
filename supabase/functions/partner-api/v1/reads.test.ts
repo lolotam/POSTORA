@@ -129,8 +129,15 @@ function queryFor(client: any, table: string): Query | undefined {
   return client.queries.find((q: Query) => q.table === table);
 }
 
-function filterArgs(query: Query, method: string, column: string): unknown[] | undefined {
-  return query.calls.find((c) => c[0] === method && c[1] === column)?.slice(2);
+/**
+ * The arguments a recorded builder call carried after its first one.
+ *
+ * `firstArg` matches `calls[i][1]`, which is whatever the chained method took
+ * first — a column name for `.eq`/`.in`, and the page size for `.limit(n)`.
+ * Typing it `string` rejected the `limit` case, which is T7's over-fetch.
+ */
+function filterArgs(query: Query, method: string, firstArg: unknown): unknown[] | undefined {
+  return query.calls.find((c) => c[0] === method && c[1] === firstArg)?.slice(2);
 }
 
 // --- T1 — the load-bearing one ---------------------------------------------
