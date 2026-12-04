@@ -262,6 +262,25 @@ Deno.test("defaultPiCallDeps resolves a real pi model and rejects unlisted ids w
   assertEquals(allowedDeps.getModel("zai-coding", "other-model"), undefined);
 });
 
+Deno.test("Issue #597 round 2: an explicit allowlist gates pi-ai's bundled models before any inference", async () => {
+  // Without an allowlist the bundled snapshot still resolves, as before.
+  assert(defaultPiCallDeps().getModel("anthropic", "claude-sonnet-4-5") !== undefined);
+
+  // An empty allowlist is an eligibility decision: the bundled model must not leak through.
+  const gated = defaultPiCallDeps({ allowedModels: { anthropic: [] } });
+  assertEquals(gated.getModel("anthropic", "claude-sonnet-4-5"), undefined);
+
+  const refused = await callPiOAuth(gated, "anthropic", "claude-sonnet-4-5", BODY, "key-1", 1000);
+  assertEquals(refused.status, 424);
+
+  // An allowlisted bundled model still resolves to the real pi-ai model.
+  const allowed = defaultPiCallDeps({ allowedModels: { anthropic: ["claude-sonnet-4-5"] } });
+  assert(allowed.getModel("anthropic", "claude-sonnet-4-5") !== undefined);
+
+  // A provider with no allowlist entry keeps the previous behaviour.
+  assert(gated.getModel("openai", "gpt-4o-mini") !== undefined);
+});
+
 Deno.test("piCall sanitizes Unicode header diagnostics, marks local 422s, and drops token-shaped upstream codes", async () => {
   const { deps: unicodeDeps } = captureDeps({
     errorMessage: "upstream failure 日本語 🚀 Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig_val",
