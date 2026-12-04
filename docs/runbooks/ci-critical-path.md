@@ -67,3 +67,46 @@ When a suite under `supabase/functions/whatsapp-evolution-bridge` or `supabase/f
 Record the rollout SHA/date and update the tracker due date. Use five successful first-attempt code PR runs on distinct branches with the same runner class and equivalent checks. Keep main and reruns separate. Keep path-filtered browser runs in the expanded cohort only and separate clearly different image/cache conditions. Record missing metadata and any timing differences that change which job is last. Include all observations, including errors, cancellations, timeouts, OOM signals and retries, in the reliability cohort separately from successful timing runs.
 
 After two weeks, report sample sizes, baseline and rollout medians, and rollout minus baseline in seconds/minutes and percent. Include the cost and reliability tradeoffs and any resource pressure you can substantiate. Report available samples and limitations if the window yields fewer than five comparable runs.
+
+## Two-week measurement report (2026-11-18 to 2026-12-02)
+
+- **Rollout**: [PR #439](https://github.com/lolotam/POSTORA/pull/439) merged commit `62d06f1ddd39ca72811505bb56d461b26ffca7da` at `2026-11-18T00:35:48Z` (`2026-11-18` Asia/Kuwait). Exact two-week observation window: `2026-11-18T00:35:48Z` through `2026-12-02T20:59:59Z` (`2026-12-02` Asia/Kuwait).
+- **Aggregate gate confirmation**: In `.github/workflows/ci.yml`, `npm run test` (`node-test`, `if: always()`) requires both `Vitest shard 1/2` and `Vitest shard 2/2` to succeed, and `Deno service proxy and MCP` (`deno-proxy-mcp`, `if: always()`) requires `Deno service and publishing suites`, `Deno analytics deadline suite`, and `Deno WhatsApp bridge and partner-api suites` (added `2026-11-30T19:30:18Z` in PR #541) to succeed.
+
+### Post-rollout timing cohort (`n=5` core, `n=5` browser-inclusive)
+
+Out of 89 distinct branches with successful attempt-1 PR CI runs in the window, the five newest qualifying attempt-1 code PR runs on distinct branches (`ubuntu-24.04`, all post-PR #541 and all with both browser checks passing on the same head SHA) are:
+
+| CI run | PR / branch | Core gate wall time | Core runner min (excl. bridge) | Browser run | Runner min incl. browser (excl. bridge) |
+| --- | --- | ---: | ---: | --- | ---: |
+| [46862877334](https://github.com/lolotam/POSTORA/actions/runs/46862877334) | #569 (`fix/stripe-webhook-562`) | 9m 56s | 32.18 (31.70) | [46862877304](https://github.com/lolotam/POSTORA/actions/runs/46862877304) | 41.47 (40.98) |
+| [46844507521](https://github.com/lolotam/POSTORA/actions/runs/46844507521) | #568 (`feat/nav-steps-4-7`) | 11m 00s | 32.07 (31.75) | [46844507588](https://github.com/lolotam/POSTORA/actions/runs/46844507588) | 40.87 (40.55) |
+| [46784585036](https://github.com/lolotam/POSTORA/actions/runs/46784585036) | #565 (`feat/ai-subscription-device-login`) | 10m 12s | 30.98 (30.55) | [46784585120](https://github.com/lolotam/POSTORA/actions/runs/46784585120) | 38.93 (38.50) |
+| [46778522972](https://github.com/lolotam/POSTORA/actions/runs/46778522972) | #566 (`feat/nav-steps-2-3`) | 10m 22s | 33.43 (32.93) | [46778523127](https://github.com/lolotam/POSTORA/actions/runs/46778523127) | 41.63 (41.13) |
+| [46756540437](https://github.com/lolotam/POSTORA/actions/runs/46756540437) | #563 (`feat/nav-tree-step1`) | 11m 00s | 30.77 (30.37) | [46756540397](https://github.com/lolotam/POSTORA/actions/runs/46756540397) | 39.27 (38.87) |
+
+| Cohort metric | Baseline median | Rollout median (`n=5`) | Rollout minus baseline |
+| --- | ---: | ---: | ---: |
+| Core gate wall time (`n=5` baseline) | 12m 20s (740 s) | 10m 22s (622 s) | -1m 58s (-118 s, -15.9%) |
+| Core runner minutes (`n=5` baseline, incl. bridge) | 31.45 min | 32.07 min | +0.62 min (+37 s, +2.0%) |
+| Core runner minutes (`n=5` baseline, excl. bridge) | 31.45 min | 31.70 min | +0.25 min (+15 s, +0.8%) |
+| Browser-inclusive wall time (`n=4` baseline) | 12m 35s (755 s) | 10m 22s (622 s) | -2m 13s (-133 s, -17.6%) |
+| Browser-inclusive runner minutes (`n=4` baseline, incl. bridge) | 41.75 min | 40.87 min | -0.88 min (-53 s, -2.1%) |
+| Browser-inclusive runner minutes (`n=4` baseline, excl. bridge) | 41.75 min | 40.55 min | -1.20 min (-72 s, -2.9%) |
+
+- **Critical-path shift**: `Deno service proxy and MCP` was the last core check in 5 of 5 runs (`596–660 s` from CI creation; `Deno service and publishing suites` ran `585–651 s` while `Deno analytics deadline suite` ran `298–303 s`, `Deno WhatsApp bridge and partner-api suites` ran `19–30 s`, `Vitest shard 1/2` ran `183–283 s`, and `Vitest shard 2/2` ran `160–176 s`). Browser checks finished `303–386 s` ahead of the core gate in all 5 runs (`246–293 s` from CI creation).
+
+### Reliability, main pushes, and reruns (separate from timing cohort)
+
+- **All CI runs (`n=541`)**: `341` successes, `42` failures (`57` failed jobs, zero `timed_out`), `158` cancellations (`534` attempt 1, `7` attempt 2).
+- **Pull-request CI runs (`n=328`)**: `172` successes (`168` attempt 1, `4` attempt 2), `27` failures (`26` attempt 1, `1` attempt 2), `129` cancellations (all attempt 1, concurrency-superseded). In the latest 30 PR runs of the window: `23` successes, `4` failures, `3` cancellations (`29` attempt 1, `1` attempt 2), vs. `22` / `4` / `4` at baseline.
+- **`main` push CI runs (`n=91`, all attempt 1)**: `87` successes, `2` failures ([45374604852](https://github.com/lolotam/POSTORA/actions/runs/45374604852) Deno lockfile remote integrity mismatch; [44646409690](https://github.com/lolotam/POSTORA/actions/runs/44646409690) Postgres `youtube_refresh_lease.sql` L9 race3 and contract checks), `2` cancellations. Feature-branch pushes (`n=122`): `82` successes, `13` failures, `27` cancellations.
+- **Reruns (`run_attempt = 2`, `n=7`)**: `6` passed on retry (`4` PR, `2` push) after attempt-1 failures in `Postgres baseline plus delta` (3), `Vitest shard 1/2` (2: [46523720398](https://github.com/lolotam/POSTORA/actions/runs/46523720398) test/loopback `ECONNREFUSED`, [46200192179](https://github.com/lolotam/POSTORA/actions/runs/46200192179) transient OpenSSL cipher failure in `npm ci`), and `Deno service and publishing suites` (1); `1` PR rerun ([44496628746](https://github.com/lolotam/POSTORA/actions/runs/44496628746)) failed again on `Lint/i18n: no regressions`.
+- **Browser workflow (`n=287` in window)**: `191` successes, `11` failures, `85` cancellations (`281` attempt 1, `6` attempt 2).
+- **Failure breakdown (`42` failed CI runs / `57` failed jobs)**: `Lint/i18n: no regressions` (23), `Deno service and publishing suites` (9, plus 9 `Deno service proxy and MCP`), `Postgres baseline plus delta` (6), `Vitest shard 2/2` (3) and `Vitest shard 1/2` (1, plus 4 `npm run test`; e.g. [46710197054](https://github.com/lolotam/POSTORA/actions/runs/46710197054) hit the `2026-12-01` date-sensitive reschedule test fixed in PR #559), and `npm run typecheck` (2).
+
+### Resource spot checks, tradeoffs, and limitations
+
+- **Vitest shard memory (`10` jobs across the `5` timing runs)**: On `ubuntu-24.04` runners (`15,701–15,983 MiB` RAM; `14,305–14,804 MiB` available pre-test via `free -m`), GNU `time` single-process peak RSS was `1,354,540–1,394,116 KB` (`1,322.8–1,361.4 MiB`, elapsed `2:40.22–4:12.67`) on `Vitest shard 1/2` (e.g. job [143033513009](https://github.com/lolotam/POSTORA/actions/runs/46756540437/job/143033513009)) and `521,780–561,656 KB` (`509.6–548.5 MiB`, elapsed `2:15.33–2:31.74`) on `Vitest shard 2/2` (e.g. job [143396478528](https://github.com/lolotam/POSTORA/actions/runs/46862877334/job/143396478528)). Zero OOMs occurred.
+- **Cost and reliability tradeoffs**: Splitting Vitest and Deno cut core wall time by `1m 58s` (`-15.9%`) while increasing core runner minutes by `+0.62 min` (`+2.0%`, or `+0.25 min` / `+0.8%` excluding the post-baseline `Deno WhatsApp bridge and partner-api suites` job) due to repeated `npm ci` / setup and the two 3–6 s aggregate gate jobs. Remaining wall time is bounded by `Deno service and publishing suites` (`9.75–10.85 min`), not Vitest (`2.67–4.72 min` per shard).
+- **Comparability limits**: All 5 rollout timing runs postdate PR #541 (2026-11-30), adding `19–30 s` (`0.32–0.50` min) of Deno bridge coverage not present at baseline (shown both ways above). Spot-checked `ubuntu-24.04` runner images spanned `20261122.23.1` (`3,071 MiB` swap) and `20261129.29.1` (`0` swap), and package-cache warmth remains unpinned. GNU `time` peak RSS measures the `npm`/`vitest` process rather than the full worker process tree. Additional post-checkpoint runs (`208` CI runs from `2026-12-02T21:00:00Z` through `2026-12-04T14:50:54Z`) were excluded to preserve the exact 14-day window.
