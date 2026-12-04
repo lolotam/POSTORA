@@ -136,6 +136,9 @@ export default function Setup() {
   // Disconnected ids whose `?account=` cleanup could not be written yet because the Data
   // Router was busy. They are flushed once it settles instead of being dropped.
   const pendingDisconnectedIdsRef = useRef<Set<string>>(new Set());
+  // Tracks which queued disconnect ids have actually been observed absent from active
+  // `accounts`, so an in-flight microtask before cache eviction never looks like a reconnect.
+  const observedDisconnectedInAccountsRef = useRef<Set<string>>(new Set());
   const [disconnectedSwitchIds, setDisconnectedSwitchIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -157,6 +160,9 @@ export default function Setup() {
   );
   const registerPendingDisconnect = useCallback((accountId: string) => {
     if (!isMountedRef.current) return;
+    if (!pendingDisconnectedIdsRef.current.has(accountId)) {
+      observedDisconnectedInAccountsRef.current.delete(accountId);
+    }
     pendingDisconnectedIdsRef.current.add(accountId);
     setDisconnectedSwitchIds((prev) => {
       if (prev.has(accountId)) return prev;
@@ -207,12 +213,14 @@ export default function Setup() {
     isMountedRef.current = true;
     // The ref objects are never reassigned, so the queued ids captured here are the ones to drop.
     const pendingDisconnectedIds = pendingDisconnectedIdsRef.current;
+    const observedDisconnectedInAccounts = observedDisconnectedInAccountsRef.current;
     const queuedTab = queuedTabRef;
     const tabNavigationKey = tabNavigationKeyRef;
     const blockedCleanupToken = blockedCleanupTokenRef;
     return () => {
       isMountedRef.current = false;
       pendingDisconnectedIds.clear();
+      observedDisconnectedInAccounts.clear();
       queuedTab.current = null;
       tabNavigationKey.current = null;
       blockedCleanupToken.current = null;
@@ -286,6 +294,11 @@ export default function Setup() {
       return;
     }
 
+    // A loader, a submission, or a blocker owns the next write. Wait until the Data Router
+    // settles before discarding queued ids or writing a cleanup navigation — an in-flight
+    // external navigation to `?account=<id>` leaves the committed URL unfiltered until commit.
+    if (isDataRouterBusy(dataRouterContextRef.current)) return;
+
     // The queue is only dropped once a *committed* location confirms the cleanup landed, or
     // that the owner moved to another number or route. An unblocked `useBlocker` evaluates
     // every new navigation, so it can block and cancel the cleanup replace itself — the id
@@ -296,6 +309,7 @@ export default function Setup() {
       : null;
     if (!committedAccountId || !queuedIds.has(committedAccountId)) {
       queuedIds.clear();
+      observedDisconnectedInAccountsRef.current.clear();
       blockedCleanupTokenRef.current = null;
       return;
     }
@@ -304,10 +318,6 @@ export default function Setup() {
     if (blockedCleanupTokenRef.current !== cleanupToken) {
       blockedCleanupTokenRef.current = null;
     }
-
-    // A loader, a submission, or a blocker owns the next write. This is also what stops a
-    // second replace while the cleanup navigation this call already started is pending.
-    if (isDataRouterBusy(dataRouterContextRef.current)) return;
 
     // A persistent blocker already rejected automatic cleanup for this (key, accountId); do not
     // re-prompt the user until they navigate or explicitly click a tab.
@@ -438,10 +448,58 @@ export default function Setup() {
 
   useEffect(() => {
     if (disconnectedSwitchIds.size === 0) return;
+    if (isDataRouterBusy(dataRouterContextRef.current)) return;
     if (!rawRequestedAccountId || !disconnectedSwitchIds.has(rawRequestedAccountId)) {
       setDisconnectedSwitchIds(new Set());
     }
-  }, [disconnectedSwitchIds, rawRequestedAccountId]);
+  }, [
+    dataRouterState?.navigation.state,
+    dataRouterState?.blockers,
+    disconnectedSwitchIds,
+    rawRequestedAccountId,
+  ]);
+
+  useEffect(() => {
+    if (accountsLoading || accountsError) return;
+    const queuedIds = pendingDisconnectedIdsRef.current;
+    const observedDisconnectedIds = observedDisconnectedInAccountsRef.current;
+    if (queuedIds.size === 0 && disconnectedSwitchIds.size === 0) {
+      observedDisconnectedIds.clear();
+      return;
+    }
+
+    const activeWhatsAppIds = new Set(
+      accounts.filter((account) => account.platform === "whatsapp").map((account) => account.id),
+    );
+    const reactivatedIds: string[] = [];
+
+    for (const id of new Set([...queuedIds, ...disconnectedSwitchIds])) {
+      if (!activeWhatsAppIds.has(id)) {
+        observedDisconnectedIds.add(id);
+      } else if (observedDisconnectedIds.has(id)) {
+        reactivatedIds.push(id);
+      }
+    }
+
+    if (reactivatedIds.length === 0) return;
+
+    for (const id of reactivatedIds) {
+      queuedIds.delete(id);
+      observedDisconnectedIds.delete(id);
+      if (blockedCleanupTokenRef.current?.endsWith(`:${id}`)) {
+        blockedCleanupTokenRef.current = null;
+      }
+    }
+
+    setDisconnectedSwitchIds((prev) => {
+      const next = new Set(prev);
+      let changed = false;
+      for (const id of reactivatedIds) {
+        if (next.delete(id)) changed = true;
+      }
+      return changed ? next : new Set(prev);
+    });
+  }, [accounts, accountsLoading, accountsError, disconnectedSwitchIds]);
 
   const hasAccountParam = rawHasAccountParam && !isPendingSwitchCleanup;
   const requestedAccountId = hasAccountParam ? rawRequestedAccountId : null;
