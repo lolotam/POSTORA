@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { useWhatsAppConnect, useWhatsAppDisconnect, useWhatsAppReconnect } from "../useWhatsAppConnect";
 
@@ -46,13 +46,16 @@ function makeDeferred<T>() {
  * invalidation's refetch the same in-flight retryer, so the pre-mutation result lands
  * afterwards and undoes the change.
  */
-function inFlightReconnectList(queryKey: string[]) {
+function inFlightReconnectList(
+  queryKey: string[],
+  freshResult: Array<{ id: string }> = [],
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const staleFirstFetch = makeDeferred<Array<{ id: string }>>();
   const queryFn = vi
     .fn()
     .mockImplementationOnce(() => staleFirstFetch.promise)
-    .mockImplementation(() => Promise.resolve([]));
+    .mockImplementation(() => Promise.resolve(freshResult));
   const observer = new QueryObserver(client, { queryKey, queryFn });
   const unsubscribe = observer.subscribe(() => {});
   expect(queryFn).toHaveBeenCalledTimes(1);
@@ -211,7 +214,9 @@ it("a signup cancels a reconnect list's in-flight first fetch so its stale resul
 
   // A genuine refetch ran instead of the pending first fetch being reused.
   expect(queryFn).toHaveBeenCalledTimes(2);
-  expect(client.getQueryData(queryKey)).toEqual([]);
+  await waitFor(() => {
+    expect(client.getQueryData(queryKey)).toEqual([]);
+  });
 
   // The cancelled first fetch answers late and must not overwrite the refreshed list.
   await act(async () => {
@@ -226,23 +231,25 @@ it("a signup cancels a reconnect list's in-flight first fetch so its stale resul
 it("a disconnect cancels the QR reconnect list's in-flight first fetch so the number is not lost", async () => {
   // The Direct QR list caches its empty first result for the app-wide 5-minute staleTime, so a
   // stale in-flight fetch landing after the disconnect would keep the number out of the list.
-  const { client, queryKey, staleFirstFetch, queryFn, unsubscribe } = inFlightReconnectList([
-    "whatsapp-reconnectable-qr",
-    "user-1",
-  ]);
+  const { client, queryKey, staleFirstFetch, queryFn, unsubscribe } = inFlightReconnectList(
+    ["whatsapp-reconnectable-qr", "user-1"],
+    [{ id: "acc-1" }],
+  );
   mocks.invoke.mockResolvedValue({ data: { success: true }, error: null });
   const { result } = renderHook(() => useWhatsAppDisconnect(), { wrapper: wrapperFor(client) });
 
   await act(() => result.current.mutateAsync("acc-1"));
 
   expect(queryFn).toHaveBeenCalledTimes(2);
-  expect(client.getQueryData(queryKey)).toEqual([]);
+  await waitFor(() => {
+    expect(client.getQueryData(queryKey)).toEqual([{ id: "acc-1" }]);
+  });
 
   await act(async () => {
-    staleFirstFetch.resolve([{ id: "acc-1" }]);
+    staleFirstFetch.resolve([]);
     await staleFirstFetch.promise;
   });
-  expect(client.getQueryData(queryKey)).toEqual([]);
+  expect(client.getQueryData(queryKey)).toEqual([{ id: "acc-1" }]);
 
   unsubscribe();
 });

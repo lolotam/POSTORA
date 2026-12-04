@@ -34,6 +34,7 @@ type LiveRouterLocation = {
   search: string;
   hash: string;
   state: unknown;
+  key?: string;
 };
 
 /** Strips a router basename prefix on path boundaries, returning null when outside it. */
@@ -69,6 +70,7 @@ function readNavigatorLocation(navigator: unknown): LiveRouterLocation | null {
     search: candidate.search,
     hash: candidate.hash,
     state: "state" in candidate ? candidate.state : null,
+    key: "key" in candidate && typeof candidate.key === "string" ? candidate.key : undefined,
   };
 }
 
@@ -85,6 +87,7 @@ function asSetupLocation(
     search: location.search,
     hash: location.hash,
     state: location.state,
+    key: location.key,
   };
 }
 
@@ -129,7 +132,6 @@ export default function Setup() {
   const dataRouterContext = useContext(UNSAFE_DataRouterContext);
   const dataRouterState = useContext(UNSAFE_DataRouterStateContext);
   const [searchParams] = useSearchParams();
-  const { mutateAsync: disconnectForSwitch } = useWhatsAppDisconnect();
   const isMountedRef = useRef(true);
   // Disconnected ids whose `?account=` cleanup could not be written yet because the Data
   // Router was busy. They are flushed once it settles instead of being dropped.
@@ -137,22 +139,39 @@ export default function Setup() {
   const [disconnectedSwitchIds, setDisconnectedSwitchIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const registerPendingDisconnect = useCallback((accountId: string) => {
+    if (!isMountedRef.current) return;
+    pendingDisconnectedIdsRef.current.add(accountId);
+    setDisconnectedSwitchIds((prev) => {
+      if (prev.has(accountId)) return prev;
+      const next = new Set(prev);
+      next.add(accountId);
+      return next;
+    });
+  }, []);
+  const { mutateAsync: disconnectForSwitch } = useWhatsAppDisconnect({
+    onBeforeRefresh: registerPendingDisconnect,
+  });
   const setupPathnameRef = useRef(location.pathname);
   const locationRef = useRef<LiveRouterLocation>({
     pathname: location.pathname,
     search: location.search,
     hash: location.hash,
     state: location.state,
+    key: location.key,
   });
   const navigateRef = useRef(navigate);
   const navigationContextRef = useRef(navigationContext);
   const dataRouterContextRef = useRef(dataRouterContext);
-  // The `search` of the navigation this page's tab control wrote, so a later tab click can
-  // tell its own in-flight navigation from one an external <Link> started.
-  const tabNavigationSearchRef = useRef<string | null>(null);
+  // The `location.key` of the pending navigation this page's tab control wrote, so a later
+  // tab click can tell its own in-flight navigation from an external one even at the same URL.
+  const tabNavigationKeyRef = useRef<string | null>(null);
   // A tab click that arrived while an external navigation was still loading. It is applied
   // once that navigation commits, because writing over it would clobber its history entry.
   const queuedTabRef = useRef<string | null>(null);
+  // Suppresses repeated automatic cleanup attempts for the same (location.key, accountId)
+  // when a persistent blocker rejects flushPendingDisconnectCleanup's own replace.
+  const blockedCleanupTokenRef = useRef<string | null>(null);
 
   useLayoutEffect(() => {
     setupPathnameRef.current = location.pathname;
@@ -161,6 +180,7 @@ export default function Setup() {
       search: location.search,
       hash: location.hash,
       state: location.state,
+      key: location.key,
     };
     navigateRef.current = navigate;
     navigationContextRef.current = navigationContext;
@@ -172,10 +192,14 @@ export default function Setup() {
     // The ref objects are never reassigned, so the queued ids captured here are the ones to drop.
     const pendingDisconnectedIds = pendingDisconnectedIdsRef.current;
     const queuedTab = queuedTabRef;
+    const tabNavigationKey = tabNavigationKeyRef;
+    const blockedCleanupToken = blockedCleanupTokenRef;
     return () => {
       isMountedRef.current = false;
       pendingDisconnectedIds.clear();
       queuedTab.current = null;
+      tabNavigationKey.current = null;
+      blockedCleanupToken.current = null;
     };
   }, []);
 
@@ -239,30 +263,39 @@ export default function Setup() {
     return asSetupLocation(rawLocation, basename, setupPathname);
   }, []);
 
-  /** The `?account=` id the *committed* URL names, or null when it names none or left Setup. */
-  const readCommittedAccountId = useCallback((): string | null => {
-    const committedLocation = readCommittedSetupLocation();
-    if (!committedLocation) return null;
-    return new URLSearchParams(committedLocation.search).get("account")?.trim() || null;
-  }, [readCommittedSetupLocation]);
-
   const flushPendingDisconnectCleanup = useCallback(() => {
     const queuedIds = pendingDisconnectedIdsRef.current;
-    if (!isMountedRef.current || queuedIds.size === 0) return;
+    if (!isMountedRef.current || queuedIds.size === 0) {
+      blockedCleanupTokenRef.current = null;
+      return;
+    }
 
     // The queue is only dropped once a *committed* location confirms the cleanup landed, or
     // that the owner moved to another number or route. An unblocked `useBlocker` evaluates
     // every new navigation, so it can block and cancel the cleanup replace itself — the id
     // has to survive that to be retried, or ?account= would strand the page forever.
-    const committedAccountId = readCommittedAccountId();
+    const committedLocation = readCommittedSetupLocation();
+    const committedAccountId = committedLocation
+      ? new URLSearchParams(committedLocation.search).get("account")?.trim() || null
+      : null;
     if (!committedAccountId || !queuedIds.has(committedAccountId)) {
       queuedIds.clear();
+      blockedCleanupTokenRef.current = null;
       return;
+    }
+
+    const cleanupToken = `${committedLocation?.key ?? ""}:${committedAccountId}`;
+    if (blockedCleanupTokenRef.current !== cleanupToken) {
+      blockedCleanupTokenRef.current = null;
     }
 
     // A loader, a submission, or a blocker owns the next write. This is also what stops a
     // second replace while the cleanup navigation this call already started is pending.
     if (isDataRouterBusy(dataRouterContextRef.current)) return;
+
+    // A persistent blocker already rejected automatic cleanup for this (key, accountId); do not
+    // re-prompt the user until they navigate or explicitly click a tab.
+    if (blockedCleanupTokenRef.current === cleanupToken) return;
 
     const liveLocation = resolveSetupLocation();
     if (!liveLocation) return;
@@ -273,14 +306,17 @@ export default function Setup() {
 
     liveParams.delete("account");
     replaceLiveLocationSearch(liveLocation, liveParams);
-  }, [readCommittedAccountId, replaceLiveLocationSearch, resolveSetupLocation]);
+    if (hasActiveBlocker(dataRouterContextRef.current?.router.state.blockers)) {
+      blockedCleanupTokenRef.current = cleanupToken;
+    }
+  }, [readCommittedSetupLocation, replaceLiveLocationSearch, resolveSetupLocation]);
 
   /** True while the navigation still in flight is one this page's tab control wrote. */
   const isOwnTabNavigationInFlight = useCallback((): boolean => {
     const navigation = dataRouterContextRef.current?.router.state.navigation;
     if (!navigation || navigation.state !== "loading" || !navigation.location) return false;
-    const ownSearch = tabNavigationSearchRef.current;
-    return ownSearch !== null && navigation.location.search === ownSearch;
+    const ownKey = tabNavigationKeyRef.current;
+    return ownKey !== null && navigation.location.key === ownKey;
   }, []);
 
   const writeTabSelection = useCallback(
@@ -302,22 +338,31 @@ export default function Setup() {
         nextParams.delete("account");
       }
 
-      // Mirrors the `search` replaceLiveLocationSearch writes, so a later click can recognise
-      // this navigation as its own.
-      const nextSearch = nextParams.toString();
-      tabNavigationSearchRef.current = nextSearch ? `?${nextSearch}` : "";
+      const dataContext = dataRouterContextRef.current;
+      const prevNavigationKey = dataContext?.router.state.navigation.location?.key ?? null;
       replaceLiveLocationSearch(liveLocation, nextParams);
+      const pendingNav = dataContext?.router.state.navigation;
+      tabNavigationKeyRef.current =
+        pendingNav?.state === "loading" &&
+        pendingNav.location?.key &&
+        pendingNav.location.key !== prevNavigationKey
+          ? pendingNav.location.key
+          : null;
     },
     [replaceLiveLocationSearch, resolveSetupLocation],
   );
 
   const applyQueuedTab = useCallback(() => {
     const queuedTab = queuedTabRef.current;
-    if (queuedTab === null) return;
+    if (queuedTab === null || !isMountedRef.current) return;
+    if (isDataRouterBusy(dataRouterContextRef.current)) return;
+    if (!readCommittedSetupLocation()) {
+      queuedTabRef.current = null;
+      return;
+    }
     queuedTabRef.current = null;
-    if (!isMountedRef.current) return;
     writeTabSelection(queuedTab);
-  }, [writeTabSelection]);
+  }, [readCommittedSetupLocation, writeTabSelection]);
 
   useEffect(() => {
     flushPendingDisconnectCleanup();
@@ -329,8 +374,14 @@ export default function Setup() {
     // A microtask, not a synchronous call: React Router completes a navigation inside
     // updateState, and a tab that suspends under <Suspense> only commits afterwards.
     return router.subscribe((nextState) => {
+      const nextNavKey = nextState.navigation.location?.key ?? null;
+      if (
+        nextState.navigation.state === "idle" ||
+        (tabNavigationKeyRef.current !== null && nextNavKey !== tabNavigationKeyRef.current)
+      ) {
+        tabNavigationKeyRef.current = null;
+      }
       if (nextState.navigation.state !== "idle") return;
-      tabNavigationSearchRef.current = null;
       queueMicrotask(() => {
         // The deferred tab goes first: it folds any queued cleanup into its own single write.
         applyQueuedTab();
@@ -348,24 +399,25 @@ export default function Setup() {
         return;
       }
       if (!isMountedRef.current) return;
-      pendingDisconnectedIdsRef.current.add(accountId);
-      setDisconnectedSwitchIds((prev) => {
-        if (prev.has(accountId)) return prev;
-        const next = new Set(prev);
-        next.add(accountId);
-        return next;
-      });
+      registerPendingDisconnect(accountId);
       flushPendingDisconnectCleanup();
     },
-    [disconnectForSwitch, flushPendingDisconnectCleanup],
+    [disconnectForSwitch, flushPendingDisconnectCleanup, registerPendingDisconnect],
   );
-  const whatsappAccounts = accounts.filter((account) => account.platform === "whatsapp");
+  const whatsappAccounts = accounts.filter(
+    (account) =>
+      account.platform === "whatsapp" &&
+      !disconnectedSwitchIds.has(account.id) &&
+      !pendingDisconnectedIdsRef.current.has(account.id),
+  );
   const rawHasAccountParam = searchParams.has("account");
   const rawRequestedAccountId = rawHasAccountParam ? (searchParams.get("account")?.trim() ?? "") : null;
   // The number was just disconnected and its ?account= cleanup is still waiting on the
   // router, so the URL still names a row the refetch already dropped.
   const isPendingSwitchCleanup = Boolean(
-    rawRequestedAccountId && disconnectedSwitchIds.has(rawRequestedAccountId),
+    rawRequestedAccountId &&
+      (disconnectedSwitchIds.has(rawRequestedAccountId) ||
+        pendingDisconnectedIdsRef.current.has(rawRequestedAccountId)),
   );
 
   useEffect(() => {
@@ -432,7 +484,7 @@ export default function Setup() {
     const navigation = dataRouterContextRef.current?.router.state.navigation;
     const hasInFlightNavigation =
       navigation?.state === "loading" || navigation?.state === "submitting";
-    if (!hasInFlightNavigation) tabNavigationSearchRef.current = null;
+    if (!hasInFlightNavigation) tabNavigationKeyRef.current = null;
     // A replace may only supersede a navigation this control started. Writing over a PUSH an
     // external <Link> began (an account switch from A to B) would turn that PUSH into a
     // REPLACE and clobber the history entry the owner just created, so that click waits for
@@ -442,6 +494,7 @@ export default function Setup() {
       return;
     }
 
+    queuedTabRef.current = null;
     writeTabSelection(tab);
   };
 

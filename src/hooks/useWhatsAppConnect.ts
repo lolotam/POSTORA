@@ -27,9 +27,15 @@ import {
 async function refreshWhatsAppAccountQueries(
   queryClient: QueryClient,
   queryKeys: readonly QueryKey[],
+  beforeInvalidate?: () => void,
 ): Promise<void> {
   await Promise.all(queryKeys.map((queryKey) => queryClient.cancelQueries({ queryKey })));
-  await Promise.all(queryKeys.map((queryKey) => queryClient.invalidateQueries({ queryKey })));
+  beforeInvalidate?.();
+  // Fire invalidations without awaiting refetch promises so slow lists (such as the QR
+  // reconnect list) cannot block callers from completing post-mutation cleanup.
+  for (const queryKey of queryKeys) {
+    void queryClient.invalidateQueries({ queryKey });
+  }
 }
 
 /** Lists that change when a number is connected or reconnected (the row reactivates). */
@@ -223,7 +229,12 @@ export function useDiscardPendingWhatsAppQr() {
   });
 }
 
-export function useWhatsAppDisconnect() {
+export interface UseWhatsAppDisconnectOptions {
+  /** Called after server disconnect succeeds and before query caches are refreshed. */
+  onBeforeRefresh?: (socialAccountId: string) => void;
+}
+
+export function useWhatsAppDisconnect(options?: UseWhatsAppDisconnectOptions) {
   const queryClient = useQueryClient();
 
   return useMutation({
@@ -235,7 +246,7 @@ export function useWhatsAppDisconnect() {
       if (data?.error) throw new Error(data.error);
       return data;
     },
-    onSuccess: async (data) => {
+    onSuccess: async (data, socialAccountId) => {
       const cleanupFailed = data?.teardown?.evolution === "failed";
       toast({
         title: cleanupFailed ? "WhatsApp disconnected locally" : "WhatsApp disconnected",
@@ -244,10 +255,21 @@ export function useWhatsAppDisconnect() {
           variant: "destructive" as const,
         } : {}),
       });
+      options?.onBeforeRefresh?.(socialAccountId);
       // A disconnect moves the row into "Previously connected". Both lists cache their
       // initial result as fresh for the app-wide 5-minute staleTime, so without these the
       // number stays missing from the reconnect list until the cache goes stale.
-      await refreshWhatsAppAccountQueries(queryClient, DISCONNECT_REFRESH_KEYS);
+      // Remove the confirmed-disconnected row from cached social_accounts right after
+      // cancelling in-flight queries so URL cleanup never re-selects it from stale cache.
+      await refreshWhatsAppAccountQueries(queryClient, DISCONNECT_REFRESH_KEYS, () => {
+        queryClient.setQueriesData<Array<{ id?: string }>>(
+          { queryKey: ["social_accounts"] },
+          (current) =>
+            Array.isArray(current) && current.some((account) => account?.id === socialAccountId)
+              ? current.filter((account) => account?.id !== socialAccountId)
+              : current,
+        );
+      });
     },
     onError: (err: Error) => {
       toast({ title: "Disconnect failed", description: err.message, variant: "destructive" });
