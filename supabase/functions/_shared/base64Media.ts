@@ -105,8 +105,10 @@ export function normalizeBase64Media(
 
   const asDataUrl = DATA_URL.exec(trimmed);
   if (asDataUrl) {
-    return isDecodableBase64(asDataUrl[2].replace(/\s+/g, ""))
-      ? { ok: true, dataUrl: trimmed }
+    const mime = asDataUrl[1].trim();
+    const normalizedPayload = asDataUrl[2].replace(/\s+/g, "");
+    return isDecodableBase64(normalizedPayload)
+      ? { ok: true, dataUrl: `data:${mime};base64,${normalizedPayload}` }
       : { ok: false, reason: "undecodable" };
   }
 

@@ -10,7 +10,7 @@ const SERVICE = "fixture-service";
 
 type Handler = (request: Request) => Response | Promise<Response>;
 
-Deno.test("Facebook Reel dispatch selects the first video media URL when [image, video] are attached", async () => {
+Deno.test("Facebook Reel dispatch selects the first video media URL when [image, video] are attached (metadata, mime_type, or video extension)", async () => {
   const previousFetch = globalThis.fetch;
   const previousServe = Deno.serve;
   const environment = new Map(
@@ -20,9 +20,31 @@ Deno.test("Facebook Reel dispatch selects the first video media URL when [image,
   Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", SERVICE);
   Deno.env.set("SUPABASE_ANON_KEY", "fixture-anon");
 
+  const videoVariants = [
+    {
+      name: "explicit file_type and mime_type without extension",
+      file_path: "https://media-fixture.invalid/reel-stream-asset",
+      file_type: "video",
+      mime_type: "video/mp4",
+    },
+    {
+      name: "mime_type video/* without file_type or extension",
+      file_path: "https://media-fixture.invalid/reel-mime-only",
+      file_type: null,
+      mime_type: "video/quicktime",
+    },
+    {
+      name: "legacy .ogv extension without file_type or mime_type",
+      file_path: "https://media-fixture.invalid/reel-legacy.ogv",
+      file_type: null,
+      mime_type: null,
+    },
+  ];
+
+  let currentVideoVariant = videoVariants[0];
   const downloadedUrls: string[] = [];
   const settledRows: Array<Record<string, unknown>> = [];
-  const post = {
+  let post = {
     id: POST,
     user_id: OWNER,
     caption: "Reel with cover image and video",
@@ -87,11 +109,10 @@ Deno.test("Facebook Reel dispatch selects the first video media URL when [image,
         {
           id: VIDEO_ID,
           user_id: OWNER,
-          // Intentionally omit a .mp4 suffix to prove selection relies on mediaFiles metadata first.
-          file_path: "https://media-fixture.invalid/reel-stream-asset",
-          file_type: "video",
+          file_path: currentVideoVariant.file_path,
+          file_type: currentVideoVariant.file_type,
           storage_bucket: "openinary",
-          mime_type: "video/mp4",
+          mime_type: currentVideoVariant.mime_type,
         },
       ]);
     }
@@ -110,7 +131,7 @@ Deno.test("Facebook Reel dispatch selects the first video media URL when [image,
         platform: "facebook",
         platform_user_id: "fb-page-1",
         platform_username: "fb_page",
-        access_token: "fixture-token",
+        access_token: "example-placeholder",
         is_active: true,
         auth_provider: "native",
         account_metadata: { type: "page" },
@@ -144,18 +165,34 @@ Deno.test("Facebook Reel dispatch selects the first video media URL when [image,
     Deno.serve = previousServe;
     assert(handler);
 
-    const response = await handler(
-      new Request(`${ORIGIN}/functions/v1/process-post`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE}` },
-        body: JSON.stringify({ post_id: POST }),
-      }),
-    );
+    for (const variant of videoVariants) {
+      currentVideoVariant = variant;
+      downloadedUrls.length = 0;
+      settledRows.length = 0;
+      post = {
+        id: POST,
+        user_id: OWNER,
+        caption: "Reel with cover image and video",
+        status: "pending",
+        platforms: ["facebook"],
+        created_at: new Date().toISOString(),
+        media_file_ids: [IMAGE_ID, VIDEO_ID],
+        metadata: { selected_account_ids: [ACCOUNT], facebook_post_type: "reel" },
+      };
 
-    assertEquals(response.status, 200, await response.clone().text());
-    assertEquals(downloadedUrls, ["https://media-fixture.invalid/reel-stream-asset"]);
-    assertEquals(settledRows.length, 1);
-    assertEquals(settledRows[0].p_status, "success");
+      const response = await handler(
+        new Request(`${ORIGIN}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE}` },
+          body: JSON.stringify({ post_id: POST }),
+        }),
+      );
+
+      assertEquals(response.status, 200, `${variant.name}: ${await response.clone().text()}`);
+      assertEquals(downloadedUrls, [variant.file_path], variant.name);
+      assertEquals(settledRows.length, 1, variant.name);
+      assertEquals(settledRows[0].p_status, "success", variant.name);
+    }
   } finally {
     globalThis.fetch = previousFetch;
     Deno.serve = previousServe;

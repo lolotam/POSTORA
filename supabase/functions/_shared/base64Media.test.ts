@@ -44,6 +44,14 @@ Deno.test("passes an existing data URL through untouched", () => {
   assertEquals(normalizeBase64Media(dataUrl), { ok: true, dataUrl });
 });
 
+Deno.test("canonicalizes multiline data URLs by stripping whitespace from the payload", () => {
+  const wrapped = `data:image/png;base64,${PNG_1X1.slice(0, 20)}\n  ${PNG_1X1.slice(20)}`;
+  assertEquals(normalizeBase64Media(wrapped), {
+    ok: true,
+    dataUrl: `data:image/png;base64,${PNG_1X1}`,
+  });
+});
+
 // The bug this module exists for: the MCP tool promises "data URL or raw base64", and a
 // raw payload was rejected with a format error that read like a corrupt image.
 Deno.test("promotes raw base64 to a data URL by sniffing it", () => {

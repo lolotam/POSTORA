@@ -1086,7 +1086,7 @@ async function downloadMediaAsArrayBuffer(url: string): Promise<{
  */
 function isVideoUrl(url: string): boolean {
   const cleanUrl = url.split("?")[0].toLowerCase();
-  if (/\.(mp4|mov|avi|wmv|webm|m4v|mkv|flv|3gp)$/.test(cleanUrl)) return true;
+  if (/\.(mp4|mov|avi|wmv|webm|m4v|mkv|flv|3gp|ogv)$/.test(cleanUrl)) return true;
   if (cleanUrl.includes("/video/upload/")) return true; // Cloudinary video URLs
   return false;
 }
@@ -4718,10 +4718,11 @@ async function postToFacebook(
       }
       const videoIndex = mediaFiles.findIndex(
         (file) =>
-          file.file_type === "video" ||
-          file.mime_type?.trim().toLowerCase().startsWith("video/"),
+          file.file_type?.trim().toLowerCase() === "video" ||
+          file.mime_type?.trim().toLowerCase().startsWith("video/") ||
+          (typeof file.file_path === "string" && isVideoUrl(file.file_path)),
       );
-      const reelMediaUrl = (videoIndex >= 0 ? mediaUrls[videoIndex] : undefined) ??
+      const reelMediaUrl = (videoIndex >= 0 && videoIndex < mediaUrls.length ? mediaUrls[videoIndex] : undefined) ??
         mediaUrls.find(isVideoUrl) ??
         mediaUrls[0];
       const reelResult = await postFacebookReel(

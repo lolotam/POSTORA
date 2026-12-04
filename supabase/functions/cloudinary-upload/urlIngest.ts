@@ -8,6 +8,15 @@
  */
 
 import { directUploadByteCap, MEDIA_DECODED_BYTE_CAP, type MediaKind, type UploadLimits } from "../_shared/mediaTypes.ts";
+import {
+  assertPublicMediaUrl,
+  DEFAULT_MEDIA_MAX_REDIRECTS,
+  type DnsResolver,
+  MEDIA_URL_NOT_ALLOWED,
+  MEDIA_URL_TIMEOUT,
+  type MediaFetcher,
+  MediaUrlSecurityError,
+} from "../_shared/mediaUrlSecurity.ts";
 
 /**
  * The most one streamed upload may carry while Openinary is behind Cloudflare, which
@@ -86,4 +95,66 @@ export function prefixedStream(prefix: Uint8Array, reader: ReadableStreamDefault
       return reader.cancel(reason);
     },
   });
+}
+
+export interface SafeFetchExternalOptions {
+  timeoutMs?: number;
+  maxRedirects?: number;
+  fetcher?: MediaFetcher;
+  resolveDns?: DnsResolver | null;
+}
+
+/**
+ * Fetches an external media URL via GET, validating the initial destination
+ * and every redirect hop with `assertPublicMediaUrl` before connecting.
+ */
+export async function safeFetchExternal(
+  rawUrl: string,
+  options: SafeFetchExternalOptions = {},
+): Promise<Response> {
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const maxRedirects = options.maxRedirects ?? DEFAULT_MEDIA_MAX_REDIRECTS;
+  const fetcher: MediaFetcher = options.fetcher ?? ((input, init) => fetch(input, init));
+  const deadline = Date.now() + timeoutMs;
+
+  let target = rawUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const current = await assertPublicMediaUrl(target, {
+      resolveDns: options.resolveDns,
+      deadline,
+    });
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Timed out fetching external URL");
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(1, remainingMs));
+    let response: Response;
+    try {
+      response = await fetcher(current, {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === "TimeoutError")) {
+        throw new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Timed out fetching external URL");
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location) return response;
+      await response.body?.cancel().catch(() => {});
+      if (hop >= maxRedirects) {
+        throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Too many redirects fetching external URL");
+      }
+      target = new URL(location, current).toString();
+      continue;
+    }
+    return response;
+  }
+  throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Too many redirects fetching external URL");
 }

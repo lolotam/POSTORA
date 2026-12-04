@@ -18,10 +18,18 @@ function relayFileType(kind: MediaKind, mime: string): RelayFileType {
 
 /**
  * Name the file the upload function will classify. A supported extension is
- * kept. Anything else is replaced from the content type, or dropped, so the
- * relay never invents `.bin` or another unknown suffix.
+ * kept. Anything else is replaced from the content type (when
+ * `synthesizeExtension` is true), or dropped, so the relay never invents
+ * `.bin` or another unknown suffix, and URL uploads without a path extension
+ * let `cloudinary-upload` classify from the actual GET bytes and headers.
  */
-export function relayUploadTarget(sourceName: string, contentType?: string | null, idPart = "file"): { fileName: string; fileType: RelayFileType } {
+export function relayUploadTarget(
+  sourceName: string,
+  contentType?: string | null,
+  idPart = "file",
+  options: { synthesizeExtension?: boolean } = {},
+): { fileName: string; fileType: RelayFileType } {
+  const synthesizeExtension = options.synthesizeExtension ?? true;
   const trimmed = sourceName.trim();
   const base = trimmed ? originalBasename(trimmed) : "";
   const named = base ? mediaTypeForFileName(base) : null;
@@ -31,7 +39,10 @@ export function relayUploadTarget(sourceName: string, contentType?: string | nul
   const stem = explicit ? base.slice(0, -(explicit.length + 1)) || idPart : (base || idPart);
   const fromMime = mediaTypeForMime(contentType);
   if (fromMime) {
-    return { fileName: `${stem}.${fromMime.ext}`, fileType: relayFileType(fromMime.entry.kind, fromMime.entry.mime) };
+    return {
+      fileName: synthesizeExtension ? `${stem}.${fromMime.ext}` : stem,
+      fileType: relayFileType(fromMime.entry.kind, fromMime.entry.mime),
+    };
   }
   return { fileName: stem, fileType: "image" };
 }

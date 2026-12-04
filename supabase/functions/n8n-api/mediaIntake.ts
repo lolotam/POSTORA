@@ -1,6 +1,10 @@
 import {
+  assertPublicMediaUrl,
+  DEFAULT_MEDIA_PROBE_TIMEOUT_MS,
+  type DnsResolver,
   INVALID_MEDIA_URL,
   MEDIA_URL_NOT_ALLOWED,
+  MEDIA_URL_TIMEOUT,
   MediaUrlSecurityError,
   probeMediaUrl,
   type ProbeMediaUrlOptions,
@@ -344,9 +348,46 @@ async function probeSingleMediaUrl(
   }
 }
 
+export type MediaUrlDestinationBatchResult =
+  | { ok: true; urls: string[] }
+  | { ok: false; errorCode: string; errors: Array<{ index: number; url: string; error: string }> };
+
+/**
+ * Validates syntax, scheme, credentials, and DNS resolution for every URL in a
+ * batch without issuing HTTP HEAD/GET requests (preserving single-use URLs).
+ */
+export async function assertPublicMediaUrlsBatch(
+  urls: string[],
+  options: { resolveDns?: DnsResolver | null; timeoutMs?: number } = {},
+): Promise<MediaUrlDestinationBatchResult> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_MEDIA_PROBE_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
+
+  for (let i = 0; i < urls.length; i++) {
+    const url = urls[i];
+    try {
+      await assertPublicMediaUrl(url, { resolveDns: options.resolveDns, deadline });
+    } catch (err: unknown) {
+      const errorCode = err instanceof MediaUrlSecurityError ? err.code : MEDIA_URL_NOT_ALLOWED;
+      const error = err instanceof Error ? redactUrlsInMessage(err.message) : "Media URL is not allowed";
+      return {
+        ok: false,
+        errorCode,
+        errors: [{
+          index: i,
+          url: redactMediaUrlForDiagnostics(url),
+          error,
+        }],
+      };
+    }
+  }
+  return { ok: true, urls: [...urls] };
+}
+
 /**
  * Probes every URL in the batch before any upload begins so a late URL failure
- * never leaves earlier items committed in storage.
+ * never leaves earlier items committed in storage. Shares one batch deadline
+ * and fails fast on SSRF or timeout errors.
  */
 export async function probeMediaUrlBatch(
   urls: string[],
@@ -355,9 +396,27 @@ export async function probeMediaUrlBatch(
   const probed: ProbedMediaUrlItem[] = [];
   const errors: Array<{ index: number; url: string; error: string }> = [];
   let urlFailureCode: string | null = null;
+  const batchTimeoutMs = options.timeoutMs ?? DEFAULT_MEDIA_PROBE_TIMEOUT_MS;
+  const deadlineMs = Date.now() + batchTimeoutMs;
 
   for (let i = 0; i < urls.length; i++) {
-    const outcome = await probeSingleMediaUrl(urls[i], options);
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      if (urlFailureCode !== MEDIA_URL_NOT_ALLOWED) {
+        urlFailureCode = MEDIA_URL_TIMEOUT;
+      }
+      errors.push({
+        index: i,
+        url: redactMediaUrlForDiagnostics(urls[i]),
+        error: "Media URL probe timed out",
+      });
+      break;
+    }
+
+    const outcome = await probeSingleMediaUrl(urls[i], {
+      ...options,
+      timeoutMs: remainingMs,
+    });
     if (outcome.ok) {
       probed.push(outcome.item);
     } else {
@@ -369,6 +428,9 @@ export async function probeMediaUrlBatch(
         url: redactMediaUrlForDiagnostics(urls[i]),
         error: outcome.error,
       });
+      if (outcome.errorCode === MEDIA_URL_TIMEOUT || outcome.errorCode === MEDIA_URL_NOT_ALLOWED) {
+        break;
+      }
     }
   }
 

@@ -1,6 +1,9 @@
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { handleCreatePost, handleUploadMedia } from "./index.ts";
-import { parseStrictMediaBase64, parseStrictMediaUrls } from "./mediaIntake.ts";
+import { parseStrictMediaBase64, parseStrictMediaUrls, probeMediaUrlBatch } from "./mediaIntake.ts";
+import { MEDIA_URL_NOT_ALLOWED, MEDIA_URL_TIMEOUT } from "../_shared/mediaUrlSecurity.ts";
+import { safeFetchExternal } from "../cloudinary-upload/urlIngest.ts";
+import { resolveUpload } from "../cloudinary-upload/uploadPolicy.ts";
 
 const ORIGIN = "https://postora-fixture.invalid";
 const OWNER = "a1000000-0000-4000-8000-000000000001";
@@ -27,7 +30,7 @@ function createFixtureSupabase(options: {
   onCloudinaryUpload?: (
     body: Record<string, unknown>,
     callIndex: number,
-  ) => { id: string; fileType: string | null; mimeType?: string | null; error?: string };
+  ) => { id: string; fileType: string | null; mimeType?: string | null; error?: string; code?: string };
 } = {}) {
   const refusals: Array<Record<string, unknown>> = [];
   const insertedPosts: Array<Record<string, unknown>> = [];
@@ -72,7 +75,7 @@ function createFixtureSupabase(options: {
           };
         if (uploaded.error) {
           return Promise.resolve({
-            data: { success: false, error: uploaded.error },
+            data: { success: false, error: uploaded.error, ...(uploaded.code ? { code: uploaded.code } : {}) },
             error: null,
           });
         }
@@ -825,5 +828,280 @@ Deno.test("handleUploadMedia pre-validates base64 and probes all URLs before upl
   } finally {
     globalThis.fetch = prevFetch;
     Deno.resolveDns = prevDns;
+  }
+});
+
+Deno.test("handleUploadMedia preserves single-use signed URLs (no pre-probe) and supports partial batch success while rejecting unsafe URLs", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevDns = Deno.resolveDns;
+  Deno.resolveDns = ((_host: string, rt: Deno.RecordType) =>
+    Promise.resolve(rt === "A" ? ["93.184.216.34"] : [])) as unknown as typeof Deno.resolveDns;
+
+  let headCalls = 0;
+  let getCalls = 0;
+  globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "HEAD") headCalls++;
+    else getCalls++;
+    throw new Error("handleUploadMedia must not pre-probe URLs before cloudinary-upload");
+  }) as typeof fetch;
+
+  try {
+    // 1. Single-use signed URL that rejects HEAD (405) and allows only 1 GET: succeeds with 1 GET total
+    let singleUseGetCount = 0;
+    const singleUseUrl = "https://signed.example.com/single-use?sig=one-time";
+    const singleUseFetcher: typeof fetch = (_input, init) => {
+      if (init?.method === "HEAD") {
+        headCalls++;
+        return Promise.resolve(new Response(null, { status: 405 }));
+      }
+      getCalls++;
+      singleUseGetCount++;
+      if (singleUseGetCount > 1) {
+        return Promise.resolve(new Response("Gone", { status: 410 }));
+      }
+      return Promise.resolve(
+        new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        }),
+      );
+    };
+    let resolvedUploadExt = "";
+    const singleUse = createFixtureSupabase({
+      onCloudinaryUpload: (body) => {
+        // Simulate cloudinary-upload fetching the external URL once via safeFetchExternal
+        return {
+          id: UPLOADED_IMAGE_ID,
+          fileType: String(body.fileType || "image"),
+          mimeType: "image/png",
+        };
+      },
+    });
+    const singleUseRes = await handleUploadMedia(
+      singleUse.supabase,
+      OWNER,
+      new Request(`${ORIGIN}/functions/v1/n8n-api/api/v1/upload-media`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ media_url: singleUseUrl }),
+      }),
+    );
+    assertEquals(singleUseRes.status, 201);
+    assertEquals(headCalls, 0);
+    assertEquals(getCalls, 0);
+    assertEquals(singleUse.cloudinaryPayloads.length, 1);
+    assertEquals(singleUse.cloudinaryPayloads[0].externalUrl, singleUseUrl);
+    assertEquals(singleUse.cloudinaryPayloads[0].fileName, "single-use");
+    // Now run the downstream fetch + classification step against the single-use server
+    const downstreamRes = await safeFetchExternal(String(singleUse.cloudinaryPayloads[0].externalUrl), {
+      fetcher: singleUseFetcher,
+    });
+    assertEquals(downstreamRes.status, 200);
+    const downstreamBytes = new Uint8Array(await downstreamRes.arrayBuffer());
+    const resolvedSingle = resolveUpload({
+      fileName: String(singleUse.cloudinaryPayloads[0].fileName),
+      fileType: String(singleUse.cloudinaryPayloads[0].fileType),
+      bytes: downstreamBytes,
+      contentType: downstreamRes.headers.get("content-type"),
+    });
+    if (resolvedSingle.ok) resolvedUploadExt = resolvedSingle.upload.ext;
+    assertEquals(resolvedUploadExt, "png");
+    assertEquals(headCalls, 0);
+    assertEquals(getCalls, 1);
+
+    // 2. 2-URL public batch where URL #1 succeeds and URL #2 returns 404 from uploader -> 201 partial success
+    const partialBatch = createFixtureSupabase({
+      onCloudinaryUpload: (body) =>
+        String(body.externalUrl).includes("missing.jpg")
+          ? { id: "", fileType: null, error: "Could not fetch the external file" }
+          : { id: UPLOADED_IMAGE_ID, fileType: "image" },
+    });
+    const partialRes = await handleUploadMedia(
+      partialBatch.supabase,
+      OWNER,
+      new Request(`${ORIGIN}/functions/v1/n8n-api/api/v1/upload-media`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          media_urls: ["https://cdn.example.com/ok.jpg", "https://cdn.example.com/missing.jpg"],
+        }),
+      }),
+    );
+    assertEquals(partialRes.status, 201);
+    const partialBody = await partialRes.json();
+    assertEquals(partialBody.success, true);
+    assertEquals(partialBody.total_uploaded, 1);
+    assertEquals(partialBody.total_failed, 1);
+    assertEquals(partialBody.media_file_ids, [UPLOADED_IMAGE_ID]);
+    assertEquals(partialBody.errors.length, 1);
+    assertEquals(partialBody.errors[0].index, 1);
+
+    // 3. Batch with public URL + loopback/metadata IP refuses upfront with 400 MEDIA_URL_NOT_ALLOWED
+    for (const badUrl of ["http://127.0.0.1/internal.jpg", "http://169.254.169.254/latest/meta-data/"]) {
+      const blocked = createFixtureSupabase();
+      const blockedRes = await handleUploadMedia(
+        blocked.supabase,
+        OWNER,
+        new Request(`${ORIGIN}/functions/v1/n8n-api/api/v1/upload-media`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            media_urls: ["https://cdn.example.com/ok.jpg", badUrl],
+          }),
+        }),
+      );
+      assertEquals(blockedRes.status, 400);
+      assertEquals((await blockedRes.json()).error_code, MEDIA_URL_NOT_ALLOWED);
+      assertEquals(blocked.cloudinaryPayloads.length, 0);
+      assertEquals(blocked.refusals.length, 1);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    Deno.resolveDns = prevDns;
+  }
+});
+
+Deno.test("handleUploadMedia handles multiline base64 data URLs and structured MEDIA_QUOTA_DAILY_EXCEEDED codes", async () => {
+  const pngPayload =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const multilineDataUrl = `data:image/png;base64,${pngPayload.slice(0, 24)}\n  ${pngPayload.slice(24)}`;
+  const multilineUpload = createFixtureSupabase();
+  const multilineRes = await handleUploadMedia(
+    multilineUpload.supabase,
+    OWNER,
+    new Request(`${ORIGIN}/functions/v1/n8n-api/api/v1/upload-media`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file_data: multilineDataUrl }),
+    }),
+  );
+  assertEquals(multilineRes.status, 201);
+  assertEquals(multilineUpload.cloudinaryPayloads.length, 1);
+  assertEquals(multilineUpload.cloudinaryPayloads[0].fileData, `data:image/png;base64,${pngPayload}`);
+
+  const quotaUpload = createFixtureSupabase({
+    onCloudinaryUpload: () => ({
+      id: "",
+      fileType: null,
+      code: "MEDIA_QUOTA_DAILY_EXCEEDED",
+      error: "Quota reached",
+    }),
+  });
+  const quotaRes = await handleUploadMedia(
+    quotaUpload.supabase,
+    OWNER,
+    new Request(`${ORIGIN}/functions/v1/n8n-api/api/v1/upload-media`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file_data: multilineDataUrl }),
+    }),
+  );
+  assertEquals(quotaRes.status, 429);
+  assertEquals((await quotaRes.json()).error_code, "MEDIA_QUOTA_DAILY_EXCEEDED");
+});
+
+Deno.test("handleCreatePost preserves extensionless filename when HEAD advertises image/jpeg", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevDns = Deno.resolveDns;
+  Deno.resolveDns = ((_host: string, rt: Deno.RecordType) =>
+    Promise.resolve(rt === "A" ? ["93.184.216.34"] : [])) as unknown as typeof Deno.resolveDns;
+  globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "HEAD") {
+      return Promise.resolve(new Response(null, { status: 200, headers: { "content-type": "image/jpeg" } }));
+    }
+    return Promise.resolve(new Response(null, { status: 200, headers: { "content-type": "video/mp4" } }));
+  }) as typeof fetch;
+
+  try {
+    const fixture = createFixtureSupabase({
+      onCloudinaryUpload: () => ({ id: UPLOADED_VIDEO_ID, fileType: "video", mimeType: "video/mp4" }),
+    });
+    const res = await handleCreatePost(
+      postRequest({}),
+      fixture.supabase,
+      OWNER,
+      {
+        platforms: ["facebook"],
+        account_ids: [ACCOUNT],
+        caption: "Extensionless URL",
+        scheduled_at: "2099-01-01T12:00:00Z",
+        media_urls: ["https://cdn.example.com/opaque-asset"],
+      },
+      "UTC",
+    );
+    assertEquals(res.status, 201);
+    assertEquals(fixture.cloudinaryPayloads.length, 1);
+    assertEquals(fixture.cloudinaryPayloads[0].fileName, "opaque-asset");
+  } finally {
+    globalThis.fetch = prevFetch;
+    Deno.resolveDns = prevDns;
+  }
+});
+
+Deno.test("probeMediaUrlBatch shares one batch deadline and fails fast on timeout or disallowed URL", async () => {
+  const publicDns = (_host: string, rt: "A" | "AAAA") =>
+    Promise.resolve(rt === "A" ? ["93.184.216.34"] : []);
+
+  // 1. Fails fast on SSRF without probing subsequent URLs
+  const ssrfCalls: string[] = [];
+  const ssrfBatch = await probeMediaUrlBatch(
+    ["http://127.0.0.1/secret.jpg", "https://cdn.example.com/second.jpg"],
+    {
+      resolveDns: publicDns,
+      fetcher: (input) => {
+        ssrfCalls.push(String(input));
+        return Promise.resolve(new Response(null, { status: 200 }));
+      },
+    },
+  );
+  assertEquals(ssrfBatch.ok, false);
+  if (!ssrfBatch.ok) {
+    assertEquals(ssrfBatch.errorCode, MEDIA_URL_NOT_ALLOWED);
+    assertEquals(ssrfBatch.errors.length, 1);
+  }
+  assertEquals(ssrfCalls, []);
+
+  // 2. Fails fast on timeout without probing subsequent URLs
+  const timeoutCalls: string[] = [];
+  const timeoutBatch = await probeMediaUrlBatch(
+    ["https://slow.example.com/one.mp4", "https://cdn.example.com/two.mp4"],
+    {
+      resolveDns: publicDns,
+      timeoutMs: 25,
+      fetcher: (input, init) => {
+        timeoutCalls.push(String(input));
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        });
+      },
+    },
+  );
+  assertEquals(timeoutBatch.ok, false);
+  if (!timeoutBatch.ok) {
+    assertEquals(timeoutBatch.errorCode, MEDIA_URL_TIMEOUT);
+    assertEquals(timeoutBatch.errors.length, 1);
+  }
+  assertEquals(timeoutCalls, ["https://slow.example.com/one.mp4"]);
+
+  // 3. Shared deadline bounds cumulative time across multiple URLs
+  const sharedBatch = await probeMediaUrlBatch(
+    ["https://cdn.example.com/first.mp4", "https://cdn.example.com/second.mp4"],
+    {
+      resolveDns: publicDns,
+      timeoutMs: 40,
+      fetcher: (_input, init) =>
+        new Promise<Response>((resolve, reject) => {
+          const t = setTimeout(() => resolve(new Response(null, { status: 200, headers: { "content-type": "video/mp4" } })), 28);
+          init?.signal?.addEventListener("abort", () => {
+            clearTimeout(t);
+            reject(init.signal?.reason);
+          });
+        }),
+    },
+  );
+  assertEquals(sharedBatch.ok, false);
+  if (!sharedBatch.ok) {
+    assertEquals(sharedBatch.errorCode, MEDIA_URL_TIMEOUT);
+    assertEquals(sharedBatch.errors[0].index, 1);
   }
 });

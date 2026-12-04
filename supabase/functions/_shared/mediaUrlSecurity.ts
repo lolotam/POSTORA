@@ -233,6 +233,20 @@ async function resolveDnsWithTimeout(
   }
 }
 
+function isDnsNotFoundError(err: unknown): boolean {
+  if (typeof Deno !== "undefined" && Deno.errors?.NotFound && err instanceof Deno.errors.NotFound) {
+    return true;
+  }
+  if (!err || typeof err !== "object") return false;
+  const record = err as { name?: unknown; code?: unknown; message?: unknown };
+  if (record.name === "NotFound") return true;
+  if (record.code === "ENOTFOUND" || record.code === "ENODATA") return true;
+  if (typeof record.message === "string") {
+    return /\b(NXDOMAIN|ENOTFOUND|ENODATA|NODATA)\b/i.test(record.message);
+  }
+  return false;
+}
+
 /**
  * Validates a media URL and resolves its hostname via DNS before any connection.
  * Throws `MediaUrlSecurityError` on blocked schemes, credentials, private/reserved
@@ -265,17 +279,17 @@ export async function assertPublicMediaUrl(
     resolveDnsWithTimeout(hostname, "AAAA", dnsResolver, deadline),
   ]);
 
-  if (
-    ipv4Result.status === "rejected" &&
-    ipv4Result.reason instanceof MediaUrlSecurityError
-  ) {
-    throw ipv4Result.reason;
-  }
-  if (
-    ipv6Result.status === "rejected" &&
-    ipv6Result.reason instanceof MediaUrlSecurityError
-  ) {
-    throw ipv6Result.reason;
+  for (const result of [ipv4Result, ipv6Result]) {
+    if (result.status !== "rejected") continue;
+    if (result.reason instanceof MediaUrlSecurityError) {
+      throw result.reason;
+    }
+    if (!isDnsNotFoundError(result.reason)) {
+      throw new MediaUrlSecurityError(
+        MEDIA_URL_NOT_ALLOWED,
+        "Unable to resolve media URL hostname",
+      );
+    }
   }
 
   const ips = [
@@ -390,10 +404,7 @@ export function redactMediaUrlForDiagnostics(rawUrl: string): string {
     parsed.hash = "";
     return parsed.toString();
   } catch {
-    return trimmed
-      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/?#@\s]+@/i, "$1")
-      .replace(/[?#].*$/, "")
-      .slice(0, 120);
+    return "[invalid-url]";
   }
 }
 

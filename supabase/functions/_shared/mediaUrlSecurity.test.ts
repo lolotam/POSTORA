@@ -106,6 +106,13 @@ Deno.test("assertPublicMediaUrl rejects hostnames resolving to private v4, v6, m
       name: "DNS failure",
       resolver: () => Promise.reject(new Error("NXDOMAIN")),
     },
+    {
+      name: "non-NotFound DNS error on AAAA alongside public A record fails closed",
+      resolver: (_h, rt) =>
+        rt === "A"
+          ? Promise.resolve(["93.184.216.34"])
+          : Promise.reject(new Error("SERVFAIL")),
+    },
   ];
 
   for (const c of cases) {
@@ -117,6 +124,15 @@ Deno.test("assertPublicMediaUrl rejects hostnames resolving to private v4, v6, m
     );
     assertEquals(err.code, MEDIA_URL_NOT_ALLOWED, c.name);
   }
+
+  // Missing AAAA (NotFound) when A resolves to a public IP must still succeed
+  const ipv4OnlyUrl = await assertPublicMediaUrl("https://media.example.com/video.mp4", {
+    resolveDns: (_h, rt) =>
+      rt === "A"
+        ? Promise.resolve(["93.184.216.34"])
+        : Promise.reject(new Deno.errors.NotFound("no AAAA record")),
+  });
+  assertEquals(ipv4OnlyUrl.hostname, "media.example.com");
 });
 
 Deno.test("probeMediaUrl blocks redirects to private IPs, credentials, non-http schemes, and redirect loops before fetching", async () => {
@@ -383,6 +399,14 @@ Deno.test("redactMediaUrlForDiagnostics strips query params, fragments, and embe
   );
   assertEquals(
     redactMediaUrlForDiagnostics("https://token@bad host/clip.mp4?X-Amz-Signature=xyz#frag"),
-    "https://bad host/clip.mp4",
+    "[invalid-url]",
+  );
+  assertEquals(
+    redactMediaUrlForDiagnostics("http://user:secret @example.com/path"),
+    "http://example.com/path",
+  );
+  assertEquals(
+    redactMediaUrlForDiagnostics("http://user:secret @bad host/path?token=1"),
+    "[invalid-url]",
   );
 });

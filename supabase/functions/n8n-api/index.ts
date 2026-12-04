@@ -32,6 +32,7 @@ import {
   redactUrlsInMessage,
 } from "../_shared/mediaUrlSecurity.ts";
 import {
+  assertPublicMediaUrlsBatch,
   FACEBOOK_REELS_MEDIA_REQUIRED,
   isUploadedMediaVideo,
   isVideoMimeType,
@@ -43,7 +44,7 @@ import {
   validateBase64MediaBatch,
 } from "./mediaIntake.ts";
 import { handleCancelScheduledPost, handleCheckAccountHealth, handleDeletePost, handleReschedulePost, handleRetryFailedPost, handleSuggestBestTimes } from "./postActions.ts";
-import { MEDIA_QUOTA_CODE, invokeErrorText, isMediaQuotaMessage, mediaQuotaHumanMessage, mediaQuotaPreflight, quotaOnlyMessage, type QuotaRpc } from "../_shared/mediaQuotaError.ts";
+import { MEDIA_QUOTA_CODE, invokeErrorPayload, isMediaQuotaMessage, mediaQuotaHumanMessage, mediaQuotaPreflight, type QuotaRpc } from "../_shared/mediaQuotaError.ts";
 import {
   fetchGlobalSetting,
   fetchPlanSlug,
@@ -285,20 +286,44 @@ function createPostError(
   );
 }
 
+interface MediaErrorEntry {
+  error?: unknown;
+  code?: unknown;
+  error_code?: unknown;
+}
+
+class MediaUploadError extends Error {
+  readonly code?: string;
+
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = "MediaUploadError";
+    this.code = code;
+  }
+}
+
 function mediaQuotaFailureResponse(
   corsHeaders: Record<string, string>,
   errors: unknown[],
   extra: Record<string, unknown> = {},
 ): Response | null {
-  const texts = errors.map((entry) => {
-    if (typeof entry === "string") return entry;
-    if (entry && typeof entry === "object" && typeof (entry as { error?: unknown }).error === "string") {
-      return (entry as { error: string }).error;
+  if (errors.length === 0) return null;
+  let firstText = "";
+  for (const entry of errors) {
+    const text = typeof entry === "string"
+      ? entry
+      : (entry && typeof entry === "object" && typeof (entry as MediaErrorEntry).error === "string")
+        ? String((entry as MediaErrorEntry).error)
+        : "";
+    const code = entry && typeof entry === "object"
+      ? ((entry as MediaErrorEntry).code ?? (entry as MediaErrorEntry).error_code)
+      : undefined;
+    if (code !== MEDIA_QUOTA_CODE && !isMediaQuotaMessage(text)) {
+      return null;
     }
-    return "";
-  });
-  const message = quotaOnlyMessage(texts);
-  if (!message) return null;
+    if (!firstText && text) firstText = text;
+  }
+  const message = mediaQuotaHumanMessage(firstText);
   return createPostError(corsHeaders, 429, MEDIA_QUOTA_CODE, message, {
     success: false,
     code: MEDIA_QUOTA_CODE,
@@ -321,16 +346,28 @@ async function uploadToCloudinary(supabase: any, userId: string, payload: any): 
 
   if (error || !result?.success) {
     const fromBody = typeof result?.error === "string" ? result.error : null;
-    const fromInvoke = error ? await invokeErrorText(error) : null;
-    const raw = fromBody || fromInvoke || "";
-    if (result?.code === MEDIA_QUOTA_CODE || isMediaQuotaMessage(raw)) {
-      throw new Error(mediaQuotaHumanMessage(raw));
+    const fromResultCode = typeof result?.code === "string"
+      ? result.code
+      : typeof result?.error_code === "string"
+        ? result.error_code
+        : null;
+    const invokePayload = error ? await invokeErrorPayload(error) : { error: null, code: null };
+    const raw = fromBody || invokePayload.error || "";
+    const errorCode = fromResultCode || invokePayload.code || null;
+    if (errorCode === MEDIA_QUOTA_CODE || isMediaQuotaMessage(raw)) {
+      throw new MediaUploadError(mediaQuotaHumanMessage(raw), MEDIA_QUOTA_CODE);
+    }
+    if (errorCode) {
+      throw new MediaUploadError(
+        raw || (error instanceof Error ? error.message : null) || "Media upload failed",
+        errorCode,
+      );
     }
     if (error) {
-      const detail = fromBody || error.message || "Unknown upload error";
-      throw new Error(`Media upload failed: ${detail}`);
+      const detail = raw || (error instanceof Error ? error.message : "") || "Unknown upload error";
+      throw new MediaUploadError(`Media upload failed: ${detail}`);
     }
-    throw new Error(result?.error || "Media upload failed");
+    throw new MediaUploadError(result?.error || "Media upload failed");
   }
 
   // Fetch the full media file record that was created by cloudinary-upload
@@ -390,7 +427,7 @@ async function downloadAndUploadMedia(
       }
     }
 
-    const target = relayUploadTarget(finalUrl, probedType, crypto.randomUUID());
+    const target = relayUploadTarget(finalUrl, probedType, crypto.randomUUID(), { synthesizeExtension: false });
 
     // Pass the caller's original validated URL rather than a HEAD-specific redirect target.
     const mediaFile = await uploadToCloudinary(supabase, userId, {
@@ -408,39 +445,27 @@ async function downloadAndUploadMedia(
       probedContentType: probedType,
       fileType: mediaFile.file_type || target.fileType,
     };
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error(
       'Error in downloadAndUploadMedia:',
       error instanceof Error ? redactUrlsInMessage(error.message) : error,
     );
     // Preserve the actual error message instead of sanitizing it away
-    const errorMsg = error?.message ? redactUrlsInMessage(String(error.message)) : 'Unknown upload error';
-    return { id: '', error: errorMsg, errorCode: 'MEDIA_UPLOAD_FAILED' };
+    const errorMsg = error instanceof Error && error.message ? redactUrlsInMessage(error.message) : 'Unknown upload error';
+    const errorCode = error instanceof MediaUploadError && error.code ? error.code : 'MEDIA_UPLOAD_FAILED';
+    return { id: '', error: errorMsg, errorCode };
   }
 }
 
-// Helper function to upload a single file from URL
+// Helper function to upload a single file from URL without pre-probing
 async function uploadFileFromUrl(
-  supabase: any,
+  supabase: Parameters<typeof uploadToCloudinary>[0],
   userId: string,
   mediaUrl: string,
-  precomputedProbe?: { contentType: string | null; finalUrl: string },
-): Promise<any> {
+): Promise<Record<string, unknown>> {
   console.log('Uploading file from URL via Cloudinary:', redactMediaUrlForDiagnostics(mediaUrl));
 
-  let finalUrl = precomputedProbe?.finalUrl;
-  let contentType = precomputedProbe?.contentType;
-  if (!precomputedProbe) {
-    const probe = await probeMediaUrl(mediaUrl, { enforceMaxBytes: false });
-    if (!probe.ok) {
-      throw new Error(redactUrlsInMessage(probe.error));
-    }
-    finalUrl = probe.finalUrl;
-    contentType = probe.contentType;
-  }
-
-  // Determine file details from probed metadata while sending the original validated URL.
-  const target = relayUploadTarget(finalUrl || mediaUrl, contentType, crypto.randomUUID());
+  const target = relayUploadTarget(mediaUrl, undefined, crypto.randomUUID(), { synthesizeExtension: false });
   return await uploadToCloudinary(supabase, userId, {
     externalUrl: mediaUrl,
     fileName: target.fileName,
@@ -1850,10 +1875,10 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
     );
   }
 
-  const uploadedMediaFiles: any[] = [];
+  const uploadedMediaFiles: Record<string, unknown>[] = [];
   const uploadedMediaIds: string[] = [];
   const uploadErrors: string[] = [];
-  const rawUploaderErrors: string[] = [];
+  const rawUploaderErrors: Array<{ error: string; code?: string }> = [];
   let urlFailureCode: string | null = null;
   let uploadedHasVideo = false;
 
@@ -1879,7 +1904,7 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
       } else if (result.error) {
         const cleanErr = redactUrlsInMessage(result.error);
         uploadErrors.push(`${redactMediaUrlForDiagnostics(item.url)}: ${cleanErr}`);
-        rawUploaderErrors.push(cleanErr);
+        rawUploaderErrors.push({ error: cleanErr, code: result.errorCode });
         if (result.errorCode === MEDIA_URL_NOT_ALLOWED || !urlFailureCode) {
           urlFailureCode = result.errorCode ?? 'MEDIA_UPLOAD_FAILED';
         }
@@ -1904,7 +1929,10 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
       } catch (err: unknown) {
         const cleanErr = redactUrlsInMessage(err instanceof Error ? err.message : String(err));
         uploadErrors.push(`base64[${i}]: ${cleanErr}`);
-        rawUploaderErrors.push(cleanErr);
+        rawUploaderErrors.push({
+          error: cleanErr,
+          code: err instanceof MediaUploadError ? err.code : undefined,
+        });
       }
     }
   }
@@ -2192,33 +2220,36 @@ async function handleUploadMedia(supabase: any, userId: string, request: Request
       );
     }
 
-    const probeBatch = urls.length > 0 ? await probeMediaUrlBatch(urls) : { ok: true as const, probed: [] };
-    if (!probeBatch.ok) {
-      await recordApiRefusal(supabase, { userId, route: '/api/v1/upload-media', code: probeBatch.errorCode, status: 400 });
+    const destinationCheck = urls.length > 0 ? await assertPublicMediaUrlsBatch(urls) : { ok: true as const, urls: [] as string[] };
+    if (!destinationCheck.ok) {
+      await recordApiRefusal(supabase, { userId, route: '/api/v1/upload-media', code: destinationCheck.errorCode, status: 400 });
       return new Response(
         JSON.stringify({
           success: false,
-          error: probeBatch.errorCode === MEDIA_URL_NOT_ALLOWED
+          error: destinationCheck.errorCode === MEDIA_URL_NOT_ALLOWED
             ? 'One or more media URLs are not allowed'
             : 'Failed to validate media URLs',
-          error_code: probeBatch.errorCode,
-          errors: probeBatch.errors,
+          error_code: destinationCheck.errorCode,
+          errors: destinationCheck.errors,
         }),
         { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
       );
     }
 
-    for (let i = 0; i < probeBatch.probed.length; i++) {
-      const item = probeBatch.probed[i];
+    for (let i = 0; i < destinationCheck.urls.length; i++) {
+      const url = destinationCheck.urls[i];
       try {
-        const mediaFile = await uploadFileFromUrl(supabase, userId, item.url, {
-          finalUrl: item.finalUrl,
-          contentType: item.contentType,
-        });
+        const mediaFile = await uploadFileFromUrl(supabase, userId, url);
         uploadedFiles.push(mediaFile);
-      } catch (error: any) {
+      } catch (error: unknown) {
         const cleanErr = error instanceof Error ? redactUrlsInMessage(error.message) : String(error);
-        errors.push({ index: i, url: redactMediaUrlForDiagnostics(item.url), error: cleanErr });
+        const errorCode = error instanceof MediaUploadError && error.code ? error.code : undefined;
+        errors.push({
+          index: i,
+          url: redactMediaUrlForDiagnostics(url),
+          error: cleanErr,
+          ...(errorCode ? { code: errorCode, error_code: errorCode } : {}),
+        });
       }
     }
 
@@ -2227,9 +2258,14 @@ async function handleUploadMedia(supabase: any, userId: string, request: Request
       try {
         const mediaFile = await uploadFileFromBase64(supabase, userId, item.dataUrl, item.fileName);
         uploadedFiles.push(mediaFile);
-      } catch (error: any) {
+      } catch (error: unknown) {
         const cleanErr = error instanceof Error ? redactUrlsInMessage(error.message) : String(error);
-        errors.push({ index: i, error: cleanErr });
+        const errorCode = error instanceof MediaUploadError && error.code ? error.code : undefined;
+        errors.push({
+          index: i,
+          error: cleanErr,
+          ...(errorCode ? { code: errorCode, error_code: errorCode } : {}),
+        });
       }
     }
 
@@ -2238,7 +2274,11 @@ async function handleUploadMedia(supabase: any, userId: string, request: Request
       if (quota) return quota;
     }
 
-    const uploadFailureCode = errors.length > 0 && uploadedFiles.length === 0 ? 'MEDIA_UPLOAD_FAILED' : undefined;
+    const uploadFailureCode = errors.length > 0 && uploadedFiles.length === 0
+      ? (errors.some((e) => e?.error_code === MEDIA_URL_NOT_ALLOWED)
+        ? MEDIA_URL_NOT_ALLOWED
+        : (errors.find((e) => typeof e?.error_code === 'string')?.error_code || 'MEDIA_UPLOAD_FAILED'))
+      : undefined;
     if (uploadFailureCode) {
       await recordApiRefusal(supabase, { userId, route: '/api/v1/upload-media', code: uploadFailureCode, status: 400 });
     }
