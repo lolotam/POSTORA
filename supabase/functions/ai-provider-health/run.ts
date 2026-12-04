@@ -56,7 +56,7 @@ export interface HealthRunPorts {
   syncOAuthCatalogue(
     target: HealthTarget,
     signal: AbortSignal,
-  ): Promise<{ added: number; updated: number; deactivated: number }>;
+  ): Promise<{ added: number | null; updated: number | null; deactivated: number | null }>;
   recordResult(result: HealthResult, runId: string, signal: AbortSignal): Promise<void>;
   /** Claims the providers whose alert is still pending; the token is the claim's identity. */
   claimAlerts(claimToken: string, signal: AbortSignal): Promise<DegradedProvider[]>;

@@ -10,7 +10,9 @@ export function buildAgentListPolicy(source: ChatPolicySnapshot): { groups: Chat
     const provider = source.providers.find(p => p.provider_code === group.provider_code);
     for (const model of group.models) {
       const row = source.models.find(m => m.provider_id === provider?.id && m.model_id === model.model_id && (m.auth_method ?? "api_key") === group.auth_method);
-      const toolCapable = row?.metadata?.tool_calling !== false && (group.auth_method === "oauth" ? source.toolRegistry?.[group.provider_code]?.includes(model.model_id) : row && supportsAgentApiTools(row));
+      const params = row?.metadata?.supported_parameters;
+      const paramsExcludeTools = Array.isArray(params) && !params.includes("tools");
+      const toolCapable = row?.metadata?.tool_calling !== false && !paramsExcludeTools && (group.auth_method === "oauth" ? source.toolRegistry?.[group.provider_code]?.includes(model.model_id) : row && supportsAgentApiTools(row));
       if (!model.reason && !toolCapable) model.reason = "tools_unsupported";
     }
     if (group.auth_method === "oauth") {

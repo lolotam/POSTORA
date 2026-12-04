@@ -410,3 +410,175 @@ Deno.test("deviceClients refresh and poll errors strip short opaque credentials 
   assertEquals(kimiPollErr.message.includes(shortCred), false);
   assert(kimiPollErr.message.includes("[REDACTED]"));
 });
+
+Deno.test("Codex 403/404 pending fallback does not mask structured OAuth outcomes", async () => {
+  const now = 1_700_000_000_000;
+  const attempt = {
+    kind: "device_code" as const,
+    provider: "openai-codex" as const,
+    intervalSec: 5,
+    nextPollAt: now,
+    expiresAtMs: now + 60_000,
+    verificationUri: "https://auth.openai.com/codex/device",
+    userCode: "WXYZ-1234",
+    deviceAuthId: "da_codex_1",
+  };
+
+  for (const [label, status, body, expectedStatus] of [
+    ["403 access_denied nested", 403, { error: { code: "access_denied" } }, "denied"],
+    ["404 expired_token string", 404, { error: "expired_token" }, "expired"],
+    ["403 slow_down nested", 403, { error: { code: "slow_down" } }, "slow_down"],
+    ["404 pending code", 404, { error: { code: "deviceauth_authorization_pending" } }, "pending"],
+    ["403 empty body fallback", 403, null, "pending"],
+    ["404 detail fallback", 404, { detail: "not ready" }, "pending"],
+  ] as const) {
+    const res = await pollDeviceAuthorization(
+      attempt,
+      async () => body === null ? new Response("", { status }) : Response.json(body, { status }),
+      now,
+    );
+    assertEquals(res.status, expectedStatus, label);
+    if (expectedStatus === "slow_down" && res.status === "slow_down") {
+      assertEquals(res.intervalSec, 10, label);
+    }
+  }
+});
+
+Deno.test("Z.ai ignores an empty default organization and selects a valid project in another organization", async () => {
+  const now = 1_700_000_000_000;
+  const requestedPaths: string[] = [];
+  const minted = await mintZaiProjectToken(
+    async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      requestedPaths.push(`${method} ${path}`);
+      if (path === "/api/auth/z/login") return Response.json({ data: { accessToken: "za-biz-1" } });
+      if (path === "/api/biz/customer/getCustomerInfo") {
+        return Response.json({
+          data: {
+            organizations: [
+              { organizationId: "org_empty", organizationName: "默认机构", projects: [] },
+              { organizationId: "org_malformed", organizationName: "malformed", projects: "not-an-array" },
+              { organizationId: "", organizationName: "invalid-org", projects: [{ projectId: "bad_proj" }] },
+              {
+                organizationId: "org_valid",
+                organizationName: 123,
+                projects: [
+                  { projectId: "", projectName: "默认项目" },
+                  { projectId: "proj_valid", projectName: { bad: true } },
+                ],
+              },
+            ],
+          },
+        });
+      }
+      if (path === "/api/biz/v1/organization/org_valid/projects/proj_valid/api_keys" && method === "GET") {
+        return Response.json({ data: [{ name: "postora-coding-plan", apiKey: "ak-1" }] });
+      }
+      if (path.endsWith("/access_tokens")) {
+        return Response.json({
+          data: { enable: true, tokenType: "Bearer", accessToken: "pk-1", expiresIn: 3600 },
+        });
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+    "za-oa-1",
+    now,
+  );
+
+  assertEquals(minted.credentials.location, {
+    organizationId: "org_valid",
+    projectId: "proj_valid",
+    apiKeyId: "ak-1",
+  });
+  assertEquals(minted.credentials.access, "pk-1");
+  assert(requestedPaths.includes("GET /api/biz/v1/organization/org_valid/projects/proj_valid/api_keys"));
+});
+
+Deno.test("Codex 403/404 body read abort, timeout, or stream failure propagates instead of falling back to pending", async () => {
+  const now = 1_700_000_000_000;
+  const attempt = {
+    kind: "device_code" as const,
+    provider: "openai-codex" as const,
+    intervalSec: 5,
+    nextPollAt: now,
+    expiresAtMs: now + 60_000,
+    verificationUri: "https://auth.openai.com/codex/device",
+    userCode: "WXYZ-1234",
+    deviceAuthId: "da_codex_1",
+  };
+
+  for (const status of [403, 404] as const) {
+    const controller = new AbortController();
+    const res = new Response("{}", { status });
+    Object.defineProperty(res, "text", {
+      value: () => {
+        controller.abort(new DOMException("aborted during body read", "AbortError"));
+        return Promise.reject(new DOMException("aborted during body read", "AbortError"));
+      },
+    });
+    await assertRejects(
+      () => pollDeviceAuthorization(attempt, async () => res, now, controller.signal),
+      AiOAuthError,
+    );
+
+    const timeoutRes = new Response("{}", { status });
+    Object.defineProperty(timeoutRes, "text", {
+      value: () => Promise.reject(new DOMException("body read timed out", "TimeoutError")),
+    });
+    await assertRejects(
+      () => pollDeviceAuthorization(attempt, async () => timeoutRes, now),
+      AiOAuthError,
+    );
+
+    const streamErrRes = new Response("{}", { status });
+    Object.defineProperty(streamErrRes, "text", {
+      value: () => Promise.reject(new TypeError("stream disconnected")),
+    });
+    const streamErr = await assertRejects(
+      () => pollDeviceAuthorization(attempt, async () => streamErrRes, now),
+      AiOAuthError,
+    );
+    assertEquals(streamErr.code, "exchange_failed");
+    assert(streamErr.message.includes("stream disconnected"));
+  }
+});
+
+Deno.test("definitive 400/401/403 token refresh rejections classify reauth_required even when body stream throws", async () => {
+  const now = 1_700_000_000_000;
+  const brokenResponse = (status: number) => {
+    const res = new Response("{}", { status });
+    Object.defineProperty(res, "text", {
+      value: () => Promise.reject(new TypeError("stream disconnected")),
+    });
+    return res;
+  };
+
+  for (const status of [400, 401, 403]) {
+    const mmErr = await assertRejects(
+      () => refreshMiniMaxCredentials(async () => brokenResponse(status), "mm-ref", now),
+      AiOAuthError,
+    );
+    assertEquals(mmErr.code, "reauth_required");
+
+    const kimiErr = await assertRejects(
+      () => refreshKimiCredentials(async () => brokenResponse(status), "km-ref", now),
+      AiOAuthError,
+    );
+    assertEquals(kimiErr.code, "reauth_required");
+  }
+
+  for (const status of [401, 403]) {
+    const zaiErr = await assertRejects(
+      () =>
+        mintZaiProjectToken(
+          async () => brokenResponse(status),
+          "za-ref",
+          now,
+          { errorCode: "refresh_failed" },
+        ),
+      AiOAuthError,
+    );
+    assertEquals(zaiErr.code, "reauth_required");
+  }
+});
