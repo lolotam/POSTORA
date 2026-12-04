@@ -186,6 +186,22 @@ function parseCompatibleModelsPayload(body: unknown): ListedOAuthModel[] {
     });
 }
 
+function parseValidatedCompatibleModels(body: unknown): { models: ListedOAuthModel[]; error: string | null } {
+  const payloadError = extractCompatiblePayloadError(body);
+  if (payloadError) return { models: [], error: payloadError };
+  const parsed = parseCompatibleModelsPayload(body);
+  const rawList = compatibleModelArray(body);
+  if (
+    rawList !== null &&
+    rawList.length > 0 &&
+    parsed.length === 0 &&
+    rawList.some((entry) => !isRecord(entry) || (!nonEmptyString(entry.id) && !nonEmptyString(entry.name)))
+  ) {
+    return { models: [], error: "Invalid model catalogue response" };
+  }
+  return { models: parsed, error: null };
+}
+
 function parseOpenRouterModelsPayload(body: unknown): ListedOAuthModel[] {
   const record = (body ?? {}) as { data?: unknown };
   const rawList = Array.isArray(record.data) ? record.data : [];
@@ -305,9 +321,9 @@ export async function listLiveOAuthModels(
         accessToken,
         options.signal,
       );
-      const payloadError = extractCompatiblePayloadError(body);
-      if (payloadError) throw new Error(payloadError);
-      return { models: parseCompatibleModelsPayload(body), source: "live", error: null };
+      const { models, error } = parseValidatedCompatibleModels(body);
+      if (error) throw new Error(error);
+      return { models, source: "live", error: null };
     }
 
     if (provider === "openrouter") {
@@ -335,17 +351,16 @@ export async function listLiveOAuthModels(
         accessToken,
         options.signal,
       );
-      const payloadError = extractCompatiblePayloadError(body);
-      if (payloadError) {
+      const { models, error } = parseValidatedCompatibleModels(body);
+      if (error) {
         return {
           models: fallbackOAuthModels(provider),
           source: "fallback",
-          error: redactProviderError(payloadError, accessToken, 200),
+          error: redactProviderError(error, accessToken, 200),
         };
       }
-      const parsed = parseCompatibleModelsPayload(body);
-      if (parsed.length > 0) {
-        return { models: parsed, source: "live", error: null };
+      if (models.length > 0) {
+        return { models, source: "live", error: null };
       }
       return { models: fallbackOAuthModels(provider), source: "fallback", error: null };
     } catch (err) {

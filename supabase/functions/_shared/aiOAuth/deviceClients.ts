@@ -158,21 +158,16 @@ function extractErrorDescription(body: unknown): string {
   return "";
 }
 
-function isAbortOrTimeoutError(err: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted) return true;
-  return (err instanceof DOMException || err instanceof Error) &&
-    (err.name === "AbortError" || err.name === "TimeoutError");
-}
-
 async function safeReadJson(response: Response, signal?: AbortSignal): Promise<unknown> {
   signal?.throwIfAborted();
+  const text = await response.text();
+  signal?.throwIfAborted();
+  if (!text.trim()) return null;
   try {
-    const parsed = (await response.json()) as unknown;
-    signal?.throwIfAborted();
-    return parsed;
+    return JSON.parse(text) as unknown;
   } catch (err) {
-    if (isAbortOrTimeoutError(err, signal)) throw err;
-    return null;
+    if (err instanceof SyntaxError) return null;
+    throw err;
   }
 }
 
@@ -807,8 +802,12 @@ export async function mintZaiProjectToken(
         ),
       }))
       .filter((o) => o.projects.length > 0);
-    const org = usableOrgs.find((o) => o.organizationName?.includes("默认机构")) ?? usableOrgs[0];
-    const project = org?.projects.find((p) => p.projectName?.includes("默认项目")) ?? org?.projects[0];
+    const org = usableOrgs.find(
+      (o) => typeof o.organizationName === "string" && o.organizationName.includes("默认机构"),
+    ) ?? usableOrgs[0];
+    const project = org?.projects.find(
+      (p) => typeof p.projectName === "string" && p.projectName.includes("默认项目"),
+    ) ?? org?.projects[0];
     if (!org || !project) {
       throw new AiOAuthError(errCode, "No Z.ai coding-plan project is available");
     }

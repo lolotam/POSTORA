@@ -452,7 +452,7 @@ Deno.test("Z.ai ignores an empty default organization and selects a valid projec
       const path = new URL(String(input)).pathname;
       const method = init?.method ?? "GET";
       requestedPaths.push(`${method} ${path}`);
-      if (path === "/api/auth/z/login") return Response.json({ data: { accessToken: "test-access-token" } });
+      if (path === "/api/auth/z/login") return Response.json({ data: { accessToken: "za-biz-1" } });
       if (path === "/api/biz/customer/getCustomerInfo") {
         return Response.json({
           data: {
@@ -462,10 +462,10 @@ Deno.test("Z.ai ignores an empty default organization and selects a valid projec
               { organizationId: "", organizationName: "invalid-org", projects: [{ projectId: "bad_proj" }] },
               {
                 organizationId: "org_valid",
-                organizationName: "Workspace",
+                organizationName: 123,
                 projects: [
                   { projectId: "", projectName: "默认项目" },
-                  { projectId: "proj_valid", projectName: "Coding" },
+                  { projectId: "proj_valid", projectName: { bad: true } },
                 ],
               },
             ],
@@ -473,29 +473,29 @@ Deno.test("Z.ai ignores an empty default organization and selects a valid projec
         });
       }
       if (path === "/api/biz/v1/organization/org_valid/projects/proj_valid/api_keys" && method === "GET") {
-        return Response.json({ data: [{ name: "postora-coding-plan", apiKey: "test-key-id" }] });
+        return Response.json({ data: [{ name: "postora-coding-plan", apiKey: "ak-1" }] });
       }
       if (path.endsWith("/access_tokens")) {
         return Response.json({
-          data: { enable: true, tokenType: "Bearer", accessToken: "test-project-token", expiresIn: 3600 },
+          data: { enable: true, tokenType: "Bearer", accessToken: "pk-1", expiresIn: 3600 },
         });
       }
       throw new Error(`unexpected ${method} ${path}`);
     },
-    "test-oauth-token",
+    "za-oa-1",
     now,
   );
 
   assertEquals(minted.credentials.location, {
     organizationId: "org_valid",
     projectId: "proj_valid",
-    apiKeyId: "test-key-id",
+    apiKeyId: "ak-1",
   });
-  assertEquals(minted.credentials.access, "test-project-token");
+  assertEquals(minted.credentials.access, "pk-1");
   assert(requestedPaths.includes("GET /api/biz/v1/organization/org_valid/projects/proj_valid/api_keys"));
 });
 
-Deno.test("Codex 403/404 body read abort or timeout propagates instead of falling back to pending", async () => {
+Deno.test("Codex 403/404 body read abort, timeout, or stream failure propagates instead of falling back to pending", async () => {
   const now = 1_700_000_000_000;
   const attempt = {
     kind: "device_code" as const,
@@ -511,7 +511,7 @@ Deno.test("Codex 403/404 body read abort or timeout propagates instead of fallin
   for (const status of [403, 404] as const) {
     const controller = new AbortController();
     const res = new Response("{}", { status });
-    Object.defineProperty(res, "json", {
+    Object.defineProperty(res, "text", {
       value: () => {
         controller.abort(new DOMException("aborted during body read", "AbortError"));
         return Promise.reject(new DOMException("aborted during body read", "AbortError"));
@@ -523,12 +523,23 @@ Deno.test("Codex 403/404 body read abort or timeout propagates instead of fallin
     );
 
     const timeoutRes = new Response("{}", { status });
-    Object.defineProperty(timeoutRes, "json", {
+    Object.defineProperty(timeoutRes, "text", {
       value: () => Promise.reject(new DOMException("body read timed out", "TimeoutError")),
     });
     await assertRejects(
       () => pollDeviceAuthorization(attempt, async () => timeoutRes, now),
       AiOAuthError,
     );
+
+    const streamErrRes = new Response("{}", { status });
+    Object.defineProperty(streamErrRes, "text", {
+      value: () => Promise.reject(new TypeError("stream disconnected")),
+    });
+    const streamErr = await assertRejects(
+      () => pollDeviceAuthorization(attempt, async () => streamErrRes, now),
+      AiOAuthError,
+    );
+    assertEquals(streamErr.code, "exchange_failed");
+    assert(streamErr.message.includes("stream disconnected"));
   }
 });

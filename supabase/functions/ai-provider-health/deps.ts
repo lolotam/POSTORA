@@ -126,13 +126,14 @@ export function createHealthRunPorts(
     const fallbackModels = fallbackOAuthModels(oauthProvider);
     let hasFallbackOrCache = fallbackModels.length > 0;
     if (!hasFallbackOrCache) {
-      let cached: { models: ListedOAuthModel[]; syncedAt: string | null };
       try {
-        cached = await readSyncedOAuthModels(admin as never, oauthProvider, signal);
-      } catch {
-        throw new ProviderReadError("OAuth model catalog read failed");
+        const cached = await readSyncedOAuthModels(admin as never, oauthProvider, signal);
+        hasFallbackOrCache = cached.models.length > 0;
+      } catch (error) {
+        if (signal.aborted) throw error;
+        // Transient cache/stamp read failure must not block live `/models` discovery.
+        hasFallbackOrCache = false;
       }
-      hasFallbackOrCache = cached.models.length > 0;
     }
 
     // Apply the sub-timeout only when cached/curated fallback models exist so a slow
@@ -418,7 +419,7 @@ export function createHealthRunPorts(
         } else if (live.source !== "live" && live.error !== null) {
           // Do not persist fallback models or write a sync stamp when discovery failed
           // (timeout/auth/outage), even on an unsynced first run.
-          return { added: 0, updated: 0, deactivated: 0 };
+          return { added: null, updated: null, deactivated: null };
         } else {
           let cached: { models: ListedOAuthModel[]; syncedAt: string | null };
           try {
