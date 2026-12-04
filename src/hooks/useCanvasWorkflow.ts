@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { enqueuePostPublish } from "@/features/publishing/infrastructure/enqueuePostPublish";
-import { useState, useCallback, useRef } from "react";
-import { Node, Edge } from "@xyflow/react";
+import { useState, useCallback, useRef, useEffect } from "react";
+import { Node, Edge, type Viewport } from "@xyflow/react";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
@@ -9,11 +9,28 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useQuotas } from "@/hooks/useQuotas";
 import { isMediaQuotaMessage, mediaQuotaHumanMessage } from "@/components/media/uploadErrors";
 import {
-  stripTransientEdgesState,
-  stripTransientNodesState,
+  parseValidViewport,
   validateAndNormalizeLoadedGraph,
 } from "@/lib/canvas/snapshot";
+import { isPermanentSaveFailure, type SaveFailureInfo } from "@/lib/canvas/autosavePolicy";
 import type { Json } from "@/integrations/supabase/types";
+
+export interface SaveWorkflowOptions {
+  isAutoSave?: boolean;
+}
+
+class WorkflowSaveError extends Error {
+  readonly permanent: boolean;
+  readonly status?: number;
+  readonly code?: string;
+
+  constructor(message: string, permanent: boolean, status?: number, code?: string) {
+    super(message);
+    this.permanent = permanent;
+    this.status = status;
+    this.code = code;
+  }
+}
 
 export interface WorkflowData {
   id?: string;
@@ -21,7 +38,7 @@ export interface WorkflowData {
   description?: string;
   nodes: Node[];
   edges: Edge[];
-  viewport?: { x: number; y: number; zoom: number };
+  viewport?: Viewport;
 }
 
 interface ExecutionResult {
@@ -51,10 +68,37 @@ export function useCanvasWorkflow() {
   // failing load does not invalidate an in-flight insert of the currently displayed draft.
   const sessionEpochRef = useRef(0);
   const loadEpochRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const wasUnmountedRef = useRef(false);
+  const savingRef = useRef(false);
+  const executingRef = useRef(false);
+  const lastSaveFailureRef = useRef<SaveFailureInfo | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    if (wasUnmountedRef.current) {
+      wasUnmountedRef.current = false;
+      setIsLoading(false);
+    }
+    return () => {
+      isMountedRef.current = false;
+      wasUnmountedRef.current = true;
+      loadEpochRef.current += 1;
+    };
+  }, []);
+
+  const getLastSaveFailure = useCallback(() => lastSaveFailureRef.current, []);
 
   const cancelPendingLoad = useCallback(() => {
     loadEpochRef.current += 1;
-    setIsLoading(false);
+    if (isMountedRef.current) {
+      setIsLoading(false);
+    }
+  }, []);
+
+  const commitLoadedWorkflowId = useCallback((workflowId: string) => {
+    sessionEpochRef.current += 1;
+    setCurrentWorkflowId(workflowId);
   }, []);
 
   const selectWorkflowId = useCallback((id: string | null) => {
@@ -63,17 +107,32 @@ export function useCanvasWorkflow() {
     setCurrentWorkflowId(id);
   }, [cancelPendingLoad]);
 
-  const saveWorkflow = useCallback(async (workflow: WorkflowData): Promise<string | null> => {
+  const saveWorkflow = useCallback(async (
+    workflow: WorkflowData,
+    options?: SaveWorkflowOptions,
+  ): Promise<string | null> => {
     if (!user) {
-      toast({ title: "Login required", variant: "destructive" });
+      lastSaveFailureRef.current = { message: "Login required", permanent: true, status: 401 };
+      if (!options?.isAutoSave) {
+        toast({ title: "Login required", variant: "destructive" });
+      }
+      return null;
+    }
+    if (savingRef.current) {
       return null;
     }
 
+    savingRef.current = true;
+    lastSaveFailureRef.current = null;
     const saveSession = sessionEpochRef.current;
     setIsSaving(true);
     try {
-      const cleanNodes = stripTransientNodesState(workflow.nodes);
-      const cleanEdges = stripTransientEdgesState(workflow.edges);
+      const normalized = validateAndNormalizeLoadedGraph(workflow.nodes, workflow.edges);
+      if (!normalized) {
+        throw new WorkflowSaveError("Invalid workflow graph data", true);
+      }
+      const cleanNodes = normalized.nodes;
+      const cleanEdges = normalized.edges;
       const workflowData = {
         user_id: user.id,
         name: workflow.name || "Untitled Workflow",
@@ -86,21 +145,25 @@ export function useCanvasWorkflow() {
 
       let result;
       if (workflow.id || currentWorkflowId) {
-        const { data, error } = await supabase
+        const { data, error, status } = await supabase
           .from("workflows")
           .update(workflowData)
           .eq("id", workflow.id || currentWorkflowId)
           .select("id")
           .single();
-        if (error) throw new Error(error.message);
+        if (error) {
+          throw new WorkflowSaveError(error.message, isPermanentSaveFailure(error, status), status, error.code);
+        }
         result = data;
       } else {
-        const { data, error } = await supabase
+        const { data, error, status } = await supabase
           .from("workflows")
           .insert(workflowData)
           .select("id")
           .single();
-        if (error) throw new Error(error.message);
+        if (error) {
+          throw new WorkflowSaveError(error.message, isPermanentSaveFailure(error, status), status, error.code);
+        }
         result = data;
         if (sessionEpochRef.current === saveSession) {
           setCurrentWorkflowId(result.id);
@@ -112,14 +175,29 @@ export function useCanvasWorkflow() {
       return result.id;
     } catch (error: unknown) {
       console.error("Save workflow error:", error);
-      toast({ title: "Save failed", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
+      const message = error instanceof Error ? error.message : String(error);
+      const permanent = error instanceof WorkflowSaveError ? error.permanent : isPermanentSaveFailure(error);
+      const status = error instanceof WorkflowSaveError ? error.status : undefined;
+      const code = error instanceof WorkflowSaveError ? error.code : undefined;
+      lastSaveFailureRef.current = { message, permanent, status, code };
+      if (!(options?.isAutoSave && permanent)) {
+        toast({
+          title: "Save failed",
+          description: message,
+          variant: "destructive",
+        });
+      }
       return null;
     } finally {
+      savingRef.current = false;
       setIsSaving(false);
     }
   }, [user, currentWorkflowId, toast, queryClient]);
 
   const loadWorkflow = useCallback(async (workflowId: string): Promise<WorkflowData | null> => {
+    if (!isMountedRef.current) {
+      return null;
+    }
     if (!user) {
       toast({ title: "Login required", variant: "destructive" });
       return null;
@@ -135,19 +213,15 @@ export function useCanvasWorkflow() {
         .eq("user_id", user.id)
         .single();
 
-      if (error) throw new Error(error.message);
-      if (loadEpochRef.current !== loadEpoch) {
+      if (!isMountedRef.current || loadEpochRef.current !== loadEpoch) {
         return null;
       }
+      if (error) throw new Error(error.message);
 
       const normalized = validateAndNormalizeLoadedGraph(data.nodes, data.edges);
       if (!normalized) {
         throw new Error("Invalid workflow graph data");
       }
-
-      // Bind workflow id and advance session epoch only after graph validation succeeds.
-      sessionEpochRef.current += 1;
-      setCurrentWorkflowId(data.id);
 
       return {
         id: data.id,
@@ -155,14 +229,17 @@ export function useCanvasWorkflow() {
         description: data.description || undefined,
         nodes: normalized.nodes,
         edges: normalized.edges,
-        viewport: (data.viewport as WorkflowData["viewport"]) || { x: 0, y: 0, zoom: 1 },
+        viewport: parseValidViewport(data.viewport),
       };
     } catch (error: unknown) {
+      if (!isMountedRef.current || loadEpochRef.current !== loadEpoch) {
+        return null;
+      }
       console.error("Load workflow error:", error);
       toast({ title: "Load failed", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
       return null;
     } finally {
-      if (loadEpochRef.current === loadEpoch) {
+      if (isMountedRef.current && loadEpochRef.current === loadEpoch) {
         setIsLoading(false);
       }
     }
@@ -193,20 +270,24 @@ export function useCanvasWorkflow() {
       toast({ title: "Login required", variant: "destructive" });
       return { status: "failed", errors: ["Not authenticated"] };
     }
-
-    const quotaCheck = await canCreatePost();
-    if (!quotaCheck.allowed) {
-      toast({
-        title: "Post limit reached",
-        description: quotaCheck.message || "You've reached your post quota.",
-        variant: "destructive",
-      });
-      return { status: "failed", errors: [quotaCheck.message || "Post quota exceeded"] };
+    if (executingRef.current) {
+      return { status: "failed", errors: [] };
     }
 
+    executingRef.current = true;
     setIsExecuting(true);
 
     try {
+      const quotaCheck = await canCreatePost();
+      if (!quotaCheck.allowed) {
+        toast({
+          title: "Post limit reached",
+          description: quotaCheck.message || "You've reached your post quota.",
+          variant: "destructive",
+        });
+        return { status: "failed", errors: [quotaCheck.message || "Post quota exceeded"] };
+      }
+
       // Find nodes - support both text_caption and caption (image gen) as caption source
       const textCaptionNode = nodes.find(n => n.type === "text_caption");
       const captionNode = nodes.find(n => n.type === "caption"); // image gen node
@@ -315,6 +396,7 @@ export function useCanvasWorkflow() {
       toast({ title: "Execution failed", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
       return { status: "failed", errors: [error instanceof Error ? error.message : String(error)] };
     } finally {
+      executingRef.current = false;
       setIsExecuting(false);
     }
   }, [user, toast, queryClient, canCreatePost, t]);
@@ -354,7 +436,9 @@ export function useCanvasWorkflow() {
     isExecuting,
     currentWorkflowId,
     saveWorkflow,
+    getLastSaveFailure,
     loadWorkflow,
+    commitLoadedWorkflowId,
     cancelPendingLoad,
     listWorkflows,
     executeWorkflow,

@@ -40,10 +40,19 @@ interface WorkflowListDrawerProps {
   onLoad: (workflowId: string) => void;
   onNew: () => void;
   currentWorkflowId: string | null;
+  savingWorkflowId?: string | null;
   isSaving?: boolean;
 }
 
-export function WorkflowListDrawer({ open, onOpenChange, onLoad, onNew, currentWorkflowId, isSaving = false }: WorkflowListDrawerProps) {
+export function WorkflowListDrawer({
+  open,
+  onOpenChange,
+  onLoad,
+  onNew,
+  currentWorkflowId,
+  savingWorkflowId,
+  isSaving = false,
+}: WorkflowListDrawerProps) {
   const { user } = useAuth();
   const { toast } = useToast();
   const [workflows, setWorkflows] = useState<WorkflowListItem[]>([]);
@@ -113,45 +122,53 @@ export function WorkflowListDrawer({ open, onOpenChange, onLoad, onNew, currentW
             ) : (
               <div className="space-y-2">
                 {workflows.map((wf, idx) => {
-                  const isCurrentReloadDisabled = isSaving && wf.id === currentWorkflowId;
+                  const activeSaveTargetId = savingWorkflowId === undefined ? currentWorkflowId : savingWorkflowId;
+                  const isCurrentReloadDisabled = isSaving && activeSaveTargetId !== null && wf.id === activeSaveTargetId;
+                  const isSelected = wf.id === currentWorkflowId;
                   return (
                     <Reveal key={wf.id} delay={idx * 40}>
                       <div
-                        aria-disabled={isCurrentReloadDisabled || undefined}
-                        className={`group p-3 rounded-xl ring-1 transition-all duration-300 ${
+                        className={`group flex items-start justify-between gap-2 p-3 rounded-xl ring-1 transition-all duration-300 ${
                           isCurrentReloadDisabled
-                            ? "cursor-not-allowed opacity-60 ring-violet-400/60 bg-violet-500/10"
-                            : `cursor-pointer hover:-translate-y-0.5 hover:shadow-lg ${
-                                wf.id === currentWorkflowId
+                            ? "opacity-60 ring-violet-400/60 bg-violet-500/10"
+                            : `hover:-translate-y-0.5 hover:shadow-lg ${
+                                isSelected
                                   ? "ring-violet-400/60 bg-violet-500/10"
                                   : "ring-white/10 bg-white/[0.03] hover:bg-white/[0.06] hover:ring-violet-400/40"
                               }`
                         }`}
-                        onClick={() => {
-                          if (isCurrentReloadDisabled) return;
-                          onLoad(wf.id);
-                          onOpenChange(false);
-                        }}
                       >
-                        <div className="flex items-start justify-between">
-                          <div className="min-w-0 flex-1">
-                            <p className="font-medium text-sm truncate">{wf.name}</p>
-                            {wf.description && (
-                              <p className="text-xs text-muted-foreground truncate mt-0.5">{wf.description}</p>
-                            )}
-                            <p className="text-[10px] text-muted-foreground mt-1">
-                              Updated {format(new Date(wf.updated_at), "MMM d, yyyy h:mm a")}
-                            </p>
-                          </div>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity shrink-0"
-                            onClick={(e) => { e.stopPropagation(); setDeleteId(wf.id); }}
-                          >
-                            <Trash2 className="h-3.5 w-3.5 text-destructive" />
-                          </Button>
-                        </div>
+                        <button
+                          type="button"
+                          disabled={isCurrentReloadDisabled}
+                          aria-disabled={isCurrentReloadDisabled || undefined}
+                          className={`min-w-0 flex-1 text-start ${
+                            isCurrentReloadDisabled ? "cursor-not-allowed" : "cursor-pointer"
+                          }`}
+                          onClick={() => {
+                            if (isCurrentReloadDisabled) return;
+                            onLoad(wf.id);
+                            onOpenChange(false);
+                          }}
+                        >
+                          <p className="font-medium text-sm truncate">{wf.name}</p>
+                          {wf.description && (
+                            <p className="text-xs text-muted-foreground truncate mt-0.5">{wf.description}</p>
+                          )}
+                          <p className="text-[10px] text-muted-foreground mt-1">
+                            Updated {format(new Date(wf.updated_at), "MMM d, yyyy h:mm a")}
+                          </p>
+                        </button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          aria-label={`Delete ${wf.name}`}
+                          className="h-7 w-7 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100 transition-opacity shrink-0"
+                          onClick={() => setDeleteId(wf.id)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                        </Button>
                       </div>
                     </Reveal>
                   );

@@ -19,6 +19,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Calendar as CalendarComponent } from "@/components/ui/calendar";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { useSocialAccounts } from "@/hooks/useSocialAccounts";
+import { useDeleteCanvasNode } from "./useDeleteCanvasNode";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -326,6 +327,7 @@ function PlatformSettingsContent({ platformId, settings, onChange }: { platformI
 function PlatformNodeComponent({ id, data, selected }: NodeProps) {
   const nodeData = data as PlatformNodeData;
   const { setNodes } = useReactFlow();
+  const handleDeleteNode = useDeleteCanvasNode(id);
   const { data: socialAccounts } = useSocialAccounts();
   
   const [selectedAccountIds, setSelectedAccountIds] = useState<Set<string>>(
@@ -441,7 +443,7 @@ function PlatformNodeComponent({ id, data, selected }: NodeProps) {
             <button className="h-7 w-7 rounded-lg flex items-center justify-center hover:bg-muted transition-colors" onClick={() => setExpandedPlatform(expandedPlatform ? null : availablePlatforms[0] || null)}>
               <Settings2 className="h-3.5 w-3.5" />
             </button>
-            <button className="h-7 w-7 rounded-lg flex items-center justify-center hover:bg-destructive/20 hover:text-destructive transition-colors" onClick={() => setShowDeleteConfirm(true)}>
+            <button aria-label="Delete node" className="h-7 w-7 rounded-lg flex items-center justify-center hover:bg-destructive/20 hover:text-destructive transition-colors" onClick={() => setShowDeleteConfirm(true)}>
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
@@ -477,7 +479,7 @@ function PlatformNodeComponent({ id, data, selected }: NodeProps) {
             </AlertDialogHeader>
             <AlertDialogFooter>
               <AlertDialogCancel>Cancel</AlertDialogCancel>
-              <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={() => setNodes(nodes => nodes.filter(n => n.id !== id))}>
+              <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={handleDeleteNode}>
                 Delete
               </AlertDialogAction>
             </AlertDialogFooter>
