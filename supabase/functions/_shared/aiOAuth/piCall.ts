@@ -271,6 +271,13 @@ function findAllowedModel(
 export function defaultPiCallDeps(options?: DefaultPiCallOptions): PiCallDeps {
   return {
     getModel: (provider, modelId) => {
+      const explicitAllowed = options?.allowedModels?.[provider as OAuthProviderId];
+      const allowed = findAllowedModel(explicitAllowed, modelId);
+      // When the caller supplies an explicit allowlist for this provider, that
+      // allowlist is the eligibility decision. pi-ai's bundled snapshot must not
+      // resolve an id the catalogue has dropped, so eligibility is checked before
+      // the built-in lookup rather than after it.
+      if (explicitAllowed !== undefined && !allowed) return undefined;
       try {
         const direct = getModel(provider as never, modelId as never);
         if (direct) return direct;
@@ -278,7 +285,6 @@ export function defaultPiCallDeps(options?: DefaultPiCallOptions): PiCallDeps {
         // Fall through to allowed OAuth live/synced models.
       }
       if (!isOAuthProviderId(provider)) return undefined;
-      const allowed = findAllowedModel(options?.allowedModels?.[provider], modelId);
       return allowed ? resolveOAuthModelTemplate(provider, modelId, allowed) : undefined;
     },
     complete: async (model, context, options) => {

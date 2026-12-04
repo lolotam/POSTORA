@@ -110,7 +110,11 @@ export function createHealthRunPorts(
   let higgsfieldClient: HiggsfieldMcpClient | undefined;
   const discoveryResults = new Map<
     OAuthProviderId,
-    { models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null }
+    { models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null; partial?: boolean }
+  >();
+  const preflightCachedRows = new Map<
+    OAuthProviderId,
+    { models: ListedOAuthModel[]; hasRows: boolean; inactiveIds: string[] } | "timed_out" | "failed"
   >();
   const apiKeyByProvider = new Map<OAuthProviderId, string>();
   const discoveryTimeoutMs = Math.max(
@@ -119,35 +123,78 @@ export function createHealthRunPorts(
   );
   const preflightTimeoutMs = Math.min(OAUTH_CACHE_PREFLIGHT_TIMEOUT_MS, discoveryTimeoutMs);
 
+  async function readBoundedCachedModels(
+    oauthProvider: OAuthProviderId,
+    signal: AbortSignal,
+  ): Promise<{ models: ListedOAuthModel[]; hasRows: boolean; inactiveIds: string[] } | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new DOMException("Model cache read timed out", "TimeoutError")),
+      preflightTimeoutMs,
+    );
+    const boundedSignal = AbortSignal.any([signal, controller.signal]);
+    try {
+      const cached = await withSignal(
+        readSyncedOAuthModelRows(admin as never, oauthProvider, boundedSignal),
+        boundedSignal,
+      );
+      preflightCachedRows.set(oauthProvider, cached);
+      return cached;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      if (controller.signal.aborted) {
+        // Only the internal bound may be remembered as "timed out"; an outer
+        // cancellation is not a statement about this provider's catalogue.
+        preflightCachedRows.set(oauthProvider, "timed_out");
+        return null;
+      }
+      preflightCachedRows.set(oauthProvider, "failed");
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function resolveProbeCachedModels(
+    oauthProvider: OAuthProviderId,
+    signal: AbortSignal,
+  ): Promise<{ models: ListedOAuthModel[]; hasRows: boolean; inactiveIds: string[] }> {
+    const preflight = preflightCachedRows.get(oauthProvider);
+    if (preflight === "timed_out" || preflight === "failed") {
+      throw new ProviderReadError("OAuth model catalog read failed");
+    }
+    if (preflight !== undefined) return preflight;
+    let cached: { models: ListedOAuthModel[]; hasRows: boolean; inactiveIds: string[] } | null;
+    try {
+      cached = await readBoundedCachedModels(oauthProvider, signal);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      throw new ProviderReadError("OAuth model catalog read failed");
+    }
+    if (cached === null) {
+      throw new ProviderReadError("OAuth model catalog read failed");
+    }
+    return cached;
+  }
+
   async function discoverOAuthModels(
     oauthProvider: OAuthProviderId,
     apiKey: string,
     signal: AbortSignal,
-  ): Promise<{ models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null }> {
+  ): Promise<{ models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null; partial?: boolean }> {
     const existing = discoveryResults.get(oauthProvider);
     if (existing) return existing;
 
     const fallbackModels = fallbackOAuthModels(oauthProvider);
     let hasFallbackOrCache = fallbackModels.length > 0;
     if (!hasFallbackOrCache) {
-      const preflightController = new AbortController();
-      const preflightTimer = setTimeout(
-        () => preflightController.abort(new DOMException("Model cache preflight timed out", "TimeoutError")),
-        preflightTimeoutMs,
-      );
-      const preflightSignal = AbortSignal.any([signal, preflightController.signal]);
       try {
-        const cached = await withSignal(
-          readSyncedOAuthModelRows(admin as never, oauthProvider, preflightSignal),
-          preflightSignal,
-        );
-        hasFallbackOrCache = cached.models.length > 0;
+        const cached = await readBoundedCachedModels(oauthProvider, signal);
+        hasFallbackOrCache = cached !== null && cached.models.length > 0;
       } catch (error) {
         if (signal.aborted) throw error;
         // Transient/slow cache read must not block live `/models` discovery.
         hasFallbackOrCache = false;
-      } finally {
-        clearTimeout(preflightTimer);
       }
     }
 
@@ -330,33 +377,18 @@ export function createHealthRunPorts(
 
       let modelId: string;
       let allowedForProbe: ListedOAuthModel[] = [];
+      let enforceAllowlist = false;
       if (customRegistry) {
         modelId = firstOAuthModel(oauthProvider, registry);
       } else {
         const live = await discoverOAuthModels(oauthProvider, apiKey, signal);
-        if (live.source === "live" && live.models.length > 0) {
-          allowedForProbe = live.models;
-          modelId = live.models[0].id;
-        } else {
-          let cached: { models: ListedOAuthModel[] };
-          try {
-            cached = await readSyncedOAuthModelRows(admin as never, oauthProvider, signal);
-          } catch {
-            throw new ProviderReadError("OAuth model catalog read failed");
-          }
-          if (cached.models.length > 0) {
-            allowedForProbe = cached.models;
-            modelId = cached.models[0].id;
-          } else {
-            const fallback = live.models.length > 0 ? live.models : fallbackOAuthModels(oauthProvider);
-            if (fallback.length > 0) {
-              allowedForProbe = fallback;
-              modelId = fallback[0].id;
-            } else {
-              modelId = firstOAuthModel(oauthProvider, registry);
-            }
-          }
-        }
+        const cached = await resolveProbeCachedModels(oauthProvider, signal);
+        ({ modelId, allowedForProbe, enforceAllowlist } = selectOAuthProbeModel(
+          oauthProvider,
+          live,
+          cached,
+          registry,
+        ));
       }
 
       const piDeps = customRegistry
@@ -370,7 +402,11 @@ export function createHealthRunPorts(
             }
           },
         }
-        : defaultPiCallDeps({ allowedModels: { [oauthProvider]: allowedForProbe } });
+        // An explicit allowlist is an eligibility decision, so it is passed whenever
+        // live/partial/cached models or persisted deactivated rows exist (`[]`).
+        : enforceAllowlist
+        ? defaultPiCallDeps({ allowedModels: { [oauthProvider]: allowedForProbe } })
+        : defaultPiCallDeps();
       const response = await withSignal(
         callPiOAuth(
           piDeps,
@@ -436,13 +472,13 @@ export function createHealthRunPorts(
           // (timeout/auth/outage), even on an unsynced first run.
           return { added: null, updated: null, deactivated: null };
         } else {
-          let cached: { models: ListedOAuthModel[]; syncedAt: string | null };
+          let cached: { models: ListedOAuthModel[]; syncedAt: string | null; hasRows: boolean };
           try {
             cached = await readSyncedOAuthModels(admin as never, oauthProvider, signal);
           } catch {
             throw new ProviderReadError("OAuth model catalog read failed");
           }
-          if (cached.models.length > 0 || cached.syncedAt !== null) {
+          if (cached.hasRows || cached.models.length > 0 || cached.syncedAt !== null) {
             // Never overwrite an existing synced catalogue with a fallback list.
             return { added: 0, updated: 0, deactivated: 0 };
           }
@@ -521,6 +557,47 @@ function firstOAuthModel(oauthProvider: OAuthProviderId, registry: OAuthModelReg
   const id = models.map((m) => String(m.id ?? "")).find((value) => value.length > 0);
   if (!id) throw new ProviderConfigurationError("No subscription probe model is available");
   return id;
+}
+
+/**
+ * Selects the probe model and allowlist after a successful `ai_models` read.
+ * Never overrides admin-deactivated rows and only falls back to curated defaults
+ * when `!cached.hasRows`.
+ */
+function selectOAuthProbeModel(
+  oauthProvider: OAuthProviderId,
+  live: { models: ListedOAuthModel[]; source: "live" | "fallback"; partial?: boolean },
+  cached: { models: ListedOAuthModel[]; hasRows: boolean; inactiveIds: string[] },
+  registry: OAuthModelRegistry,
+): { modelId: string; allowedForProbe: ListedOAuthModel[]; enforceAllowlist: boolean } {
+  const inactiveSet = new Set(cached.inactiveIds);
+  const liveCandidates = (live.source === "live" || live.partial === true)
+    ? live.models.filter((m) => !inactiveSet.has(m.id))
+    : [];
+  if (liveCandidates.length > 0) {
+    return { modelId: liveCandidates[0].id, allowedForProbe: liveCandidates, enforceAllowlist: true };
+  }
+  if (cached.models.length > 0) {
+    return { modelId: cached.models[0].id, allowedForProbe: cached.models, enforceAllowlist: true };
+  }
+  const curatedFallback = fallbackOAuthModels(oauthProvider);
+  if (!cached.hasRows && curatedFallback.length > 0) {
+    return { modelId: curatedFallback[0].id, allowedForProbe: curatedFallback, enforceAllowlist: true };
+  }
+  if (cached.hasRows) {
+    // Every persisted row was deactivated by the admin: enforce `[]` so
+    // bundled/curated models are refused locally (424) with zero upstream I/O.
+    return {
+      modelId: cached.inactiveIds[0] ?? firstOAuthModel(oauthProvider, registry),
+      allowedForProbe: [],
+      enforceAllowlist: true,
+    };
+  }
+  return {
+    modelId: firstOAuthModel(oauthProvider, registry),
+    allowedForProbe: [],
+    enforceAllowlist: false,
+  };
 }
 
 /**

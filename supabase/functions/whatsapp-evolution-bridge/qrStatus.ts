@@ -145,16 +145,29 @@ export function buildQrStatusDeps(
   };
 }
 
+/**
+ * Where the code in an answer came from.
+ *
+ * `stored` is the code already in the pairing row, which nobody can scan any more once
+ * the provider has moved on. `issued` is the code `connect()` returned for this request:
+ * it is the only one the owner can scan, whether or not the fenced save could store it.
+ */
+type QrSource = "stored" | "issued";
+
 /** The refresh: a fresh QR from the provider, written through the fenced save.
  *
  * The stored QR is returned when the refresh could not take the claim, and the
  * caller learns it through `skipped`: the scanner polls every two seconds and
- * must never see an error for losing a race it did not start. */
+ * must never see an error for losing a race it did not start.
+ *
+ * `skipped` alone does not say which of the two codes the answer carries, and the
+ * scanner used to guess by comparing the code with the stored one — a guess that is
+ * wrong when it has no stored code to compare against. `source` states it. */
 async function refreshTheStoredQr(
   deps: QrStatusDeps,
   account: QrStatusAccount,
   instance: QrStatusInstance,
-): Promise<{ qr: string | null; skipped: boolean }> {
+): Promise<{ qr: string | null; skipped: boolean; source: QrSource }> {
   const acquired = await deps.claim.acquire({
     accountId: account.id,
     operation: "pairing",
@@ -165,7 +178,7 @@ async function refreshTheStoredQr(
       console.log(
         `[whatsapp-evolution-bridge] account ${account.id}: the QR refresh was skipped, another operation holds the claim`,
       );
-      return { qr: instance.last_qr, skipped: true };
+      return { qr: instance.last_qr, skipped: true, source: "stored" };
     }
     if (acquired.reason === "account_not_found") {
       throw new QrStatusError("WhatsApp Direct QR account not found", 404);
@@ -180,7 +193,7 @@ async function refreshTheStoredQr(
     // The fenced save: it writes the QR only while this request still holds
     // the claim, and it releases the claim in the same transaction.
     const saved = await deps.claim.savePairing(handle, qr, null);
-    if (saved.ok) return { qr, skipped: false };
+    if (saved.ok) return { qr, skipped: false, source: "issued" };
     if (saved.reason === "account_not_found") {
       // The row was deleted during this request, so the instance is orphaned.
       await deleteInstanceBestEffort(deps, account.id, instance.instance_name);
@@ -193,7 +206,7 @@ async function refreshTheStoredQr(
     console.error(
       `[whatsapp-evolution-bridge] account ${account.id}: the QR refresh was not stored (${saved.reason})`,
     );
-    return { qr, skipped: true };
+    return { qr, skipped: true, source: "issued" };
   } finally {
     await deps.claim.release(handle);
   }
@@ -211,8 +224,13 @@ export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput
     ? await refreshTheStoredQr(deps, account, instance)
     : null;
   const qr = refreshed ? refreshed.qr : instance.last_qr;
-  // The flag travels with the answer: the scanner keeps its own countdown.
-  const refreshFlag = refreshed?.skipped === true ? { qr_refresh_skipped: true } : {};
+  // The flags travel with the answer: the scanner keeps its own countdown. `qr_source`
+  // is what tells the two skipped answers apart, so the scanner never has to guess
+  // which code it is holding. A refresh that stored its code answers without either
+  // flag, exactly as before.
+  const refreshFlag = refreshed?.skipped === true
+    ? { qr_refresh_skipped: true, qr_source: refreshed.source }
+    : {};
   const state = extractState(await deps.api.connectionState(instance.instance_name));
   if (state) {
     // The reconciler deactivates the account when the remote session closed; it must

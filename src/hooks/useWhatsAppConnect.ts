@@ -53,6 +53,9 @@ export function useWhatsAppConnect() {
             ? "Your number is now active in Postora and your mobile WhatsApp Business app."
             : "Your number is now connected via Cloud API.",
       });
+      // exchange_signup reactivates the row, so it leaves "Previously connected"; until that
+      // list refetches it would still offer a permanent delete that can only fail.
+      queryClient.invalidateQueries({ queryKey: ["whatsapp-reconnectable"] });
       queryClient.invalidateQueries({ queryKey: ["social_accounts"] });
       queryClient.invalidateQueries({ queryKey: ["messaging_accounts"] });
       queryClient.invalidateQueries({ queryKey: ["accounts-needing-reauth"] });
@@ -211,6 +214,11 @@ export function useWhatsAppDisconnect() {
           variant: "destructive" as const,
         } : {}),
       });
+      // A disconnect moves the row into "Previously connected". Both lists cache their
+      // initial result as fresh for the app-wide 5-minute staleTime, so without these the
+      // number stays missing from the reconnect list until the cache goes stale.
+      queryClient.invalidateQueries({ queryKey: ["whatsapp-reconnectable"] });
+      queryClient.invalidateQueries({ queryKey: ["whatsapp-reconnectable-qr"] });
       queryClient.invalidateQueries({ queryKey: ["social_accounts"] });
       queryClient.invalidateQueries({ queryKey: ["messaging_accounts"] });
       queryClient.invalidateQueries({ queryKey: ["accounts-needing-reauth"] });

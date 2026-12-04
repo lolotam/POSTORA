@@ -48,8 +48,15 @@ interface KnownCodes {
 interface PinnedCode {
   /** The code the server issued. */
   qr: string;
-  /** The stored code this one replaced. */
-  storedQr: string;
+  /**
+   * The stored code this one replaced.
+   *
+   * Null when no stored code was known when the pin was made — the first answer of a
+   * session, or a bridge that never reported one. The first stored code a later poll
+   * reports becomes the baseline, because the stored code is older than the pin
+   * whatever it turns out to be.
+   */
+  storedQr: string | null;
 }
 
 /** What an answer means for the code on screen. */
@@ -64,6 +71,14 @@ interface AnswerMeaning {
   pinned: PinnedCode | null;
 }
 
+/** What the bridge answers a status poll with. */
+interface QrStatusAnswer {
+  qr?: string | null;
+  qr_refresh_skipped?: boolean;
+  /** Where the code came from; absent on a bridge that predates the field. */
+  qr_source?: "stored" | "issued";
+}
+
 /**
  * Reads a status answer.
  *
@@ -71,37 +86,54 @@ interface AnswerMeaning {
  * it answers either with the stored code (the claim was held, so the code on screen is
  * the dead one) or with a fresh code the save lost, which is the only code the owner can
  * scan. An ordinary poll always answers with the stored code.
- *
- * The limit: the two renewal answers are told apart by comparing them with the stored
- * code. Without a stored code — no poll has answered yet — the renewal counts as
- * skipped, which is the safe side: the code is shown, but the clock is not restarted
- * and the renewal is retried until one succeeds. The retry cap is the backstop.
  */
-function readAnswer(
-  answer: { qr?: string | null; qr_refresh_skipped?: boolean },
-  renewal: boolean,
-  known: KnownCodes,
-): AnswerMeaning {
+function readAnswer(answer: QrStatusAnswer, renewal: boolean, known: KnownCodes): AnswerMeaning {
   const nextQr = answer.qr || null;
-  if (!renewal) {
-    // An ordinary poll answers with the stored code. A pinned code is newer than the
-    // stored one, so the poll must not replace it — unless the stored code itself
-    // changed, which means another tab renewed the session with a newer one.
-    if (known.pinned && nextQr !== known.pinned.storedQr) {
-      return { shownQr: nextQr, fresh: false, storedQr: nextQr, pinned: null };
-    }
-    return {
-      shownQr: known.pinned ? known.pinned.qr : nextQr,
-      fresh: false,
-      storedQr: nextQr,
-      pinned: known.pinned,
-    };
+  return renewal ? readRenewalAnswer(answer, nextQr, known) : readPollAnswer(nextQr, known);
+}
+
+/**
+ * What an ordinary poll means for the code on screen.
+ *
+ * A pinned code is newer than the stored one, so the poll must not replace it — unless
+ * the stored code itself changed, which means another tab renewed the session with a
+ * newer one.
+ */
+function readPollAnswer(nextQr: string | null, known: KnownCodes): AnswerMeaning {
+  const pinned = known.pinned;
+  if (!pinned) return { shownQr: nextQr, fresh: false, storedQr: nextQr, pinned: null };
+  if (pinned.storedQr === null) {
+    // The pin was made without a stored code to compare against. This stored code is
+    // older than the pin whatever it is, so it becomes the baseline instead of
+    // replacing the only code the owner can scan.
+    return { shownQr: pinned.qr, fresh: false, storedQr: nextQr, pinned: { qr: pinned.qr, storedQr: nextQr } };
   }
+  if (nextQr !== pinned.storedQr) return { shownQr: nextQr, fresh: false, storedQr: nextQr, pinned: null };
+  return { shownQr: pinned.qr, fresh: false, storedQr: nextQr, pinned };
+}
+
+/**
+ * Whether a renewal answered with a code the provider issued.
+ *
+ * `qr_source` states it, so a code issued on the first load of a session is recognised
+ * even when there is no stored code to compare it with — the comparison used to read a
+ * scannable code as a dead one. A bridge that predates the field is still handled by
+ * comparing the codes, which is the safe side: without a stored code the renewal counts
+ * as skipped and is retried until one succeeds.
+ */
+function isIssuedCode(answer: QrStatusAnswer, nextQr: string | null, known: KnownCodes): boolean {
+  if (nextQr === null) return false;
+  if (answer.qr_source !== undefined) return answer.qr_source === "issued";
+  return known.storedQr !== null && nextQr !== known.storedQr;
+}
+
+/** What a renewal means for the code on screen. */
+function readRenewalAnswer(answer: QrStatusAnswer, nextQr: string | null, known: KnownCodes): AnswerMeaning {
   if (!answer.qr_refresh_skipped) {
     // The server stored the code it issued: it is fresh, and it is the stored one now.
     return { shownQr: nextQr, fresh: true, storedQr: nextQr, pinned: null };
   }
-  if (nextQr !== null && known.storedQr !== null && nextQr !== known.storedQr) {
+  if (isIssuedCode(answer, nextQr, known)) {
     // The server issued a code and could not store it: it is the only one the owner can
     // scan, so it is pinned and the ordinary polls must not downgrade it.
     return {
