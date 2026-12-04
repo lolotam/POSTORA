@@ -40,12 +40,63 @@ rm /etc/dokploy/postora-edge-deploy.failed    # allow the next tick to retry
 
 The reconciler compares the volume against `origin/main` on **every** tick, not only when a new
 commit lands. Anything you write straight into `$VOL` that is not in git — the classic
-server-only hotfix — is overwritten or deleted within two minutes. Park the schedule first:
+server-only hotfix — is overwritten or deleted within two minutes. Park the schedule first **under
+the scheduler's own `/tmp/postora-deploy.lock` inside the Dokploy container** (the same filesystem
+and lock `scripts/deploy/postora-edge-deploy.sh` uses), using the same ownership-stamp and inode
+protocol as [`instagram-capability-backfill.md`](instagram-capability-backfill.md):
 
 ```bash
-touch /etc/dokploy/postora-edge-deploy.paused   # ticks now exit without touching the volume
-# ... apply the hotfix, verify it ...
-rm /etc/dokploy/postora-edge-deploy.paused      # resume; the next tick reconciles to origin/main
+# Run inside the Dokploy container so /tmp/postora-deploy.lock matches the scheduler's lock.
+exec 200>/tmp/postora-deploy.lock
+flock -w 180 200 || { echo "ERROR: could not acquire /tmp/postora-deploy.lock; DO NOT PROCEED" >&2; exit 1; }
+if [ -e /etc/dokploy/postora-edge-deploy.paused ]; then
+  echo "EXISTING PAUSE MARKER: coordinate handoff or wait for current owner; DO NOT overwrite or delete" >&2
+  cat /etc/dokploy/postora-edge-deploy.paused >&2 || true
+  flock -u 200
+  exit 2
+fi
+MARKER_STAMP="owner=hotfix window=<incident-or-ticket-id> created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+if ! printf '%s\n' "$MARKER_STAMP" > /etc/dokploy/postora-edge-deploy.paused; then
+  echo "ERROR: failed to write pause marker; DO NOT PROCEED" >&2
+  flock -u 200
+  exit 1
+fi
+if ! MARKER_INODE="$(stat -c '%i' /etc/dokploy/postora-edge-deploy.paused)" || [ -z "$MARKER_INODE" ]; then
+  echo "ERROR: failed to capture pause marker inode; DO NOT PROCEED" >&2
+  rm -f /etc/dokploy/postora-edge-deploy.paused 2>/dev/null || true
+  flock -u 200
+  exit 1
+fi
+printf 'stamp=%s\ninode=%s\n' "$MARKER_STAMP" "$MARKER_INODE"
+flock -u 200
+```
+
+Record the printed `stamp` and `inode`. **If a marker already exists**, do **not** `touch`,
+overwrite, or delete it: exit and coordinate with its current owner — either wait until that owner
+finishes and removes their marker (then re-acquire your own marker under `/tmp/postora-deploy.lock`),
+or obtain that owner's explicit agreement to hold their marker in place through your hotfix window
+(leaving removal to that owner).
+
+Once your fix is merged and you are ready to resume (and **only** if you created the marker):
+
+```bash
+exec 200>/tmp/postora-deploy.lock
+flock -w 180 200 || { echo "ERROR: could not acquire /tmp/postora-deploy.lock; DO NOT PROCEED" >&2; exit 1; }
+if [ ! -f /etc/dokploy/postora-edge-deploy.paused ] \
+   || ! CURRENT_STAMP="$(cat /etc/dokploy/postora-edge-deploy.paused)" \
+   || ! CURRENT_INODE="$(stat -c '%i' /etc/dokploy/postora-edge-deploy.paused)" \
+   || [ "$CURRENT_STAMP" != "$MARKER_STAMP" ] \
+   || [ "$CURRENT_INODE" != "$MARKER_INODE" ]; then
+  echo "PAUSE MARKER NOT OURS OR UNREADABLE: do not delete; coordinate with current owner and DO NOT PROCEED" >&2
+  flock -u 200
+  exit 2
+fi
+if ! rm /etc/dokploy/postora-edge-deploy.paused; then
+  echo "ERROR: failed to remove pause marker; DO NOT PROCEED or assume deploys resumed" >&2
+  flock -u 200
+  exit 1
+fi
+flock -u 200
 ```
 
 **Removing the pause reverts the hotfix.** A pause buys time to land the same fix in git, it does
