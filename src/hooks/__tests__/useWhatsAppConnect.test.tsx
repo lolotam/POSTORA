@@ -64,6 +64,42 @@ it("a successful Meta reconnect refreshes Previously connected, so the row stops
   expect(client.getQueryState(listKey)?.isInvalidated).toBe(true);
 });
 
+it("a disconnect refreshes both Previously connected lists under the app's 5-minute staleTime", async () => {
+  // Both reconnectable queries cache their initial empty result as fresh for 5 minutes, so
+  // without an explicit invalidation the disconnected number stays missing from the list.
+  const client = new QueryClient({
+    defaultOptions: { queries: { staleTime: 5 * 60 * 1000, retry: false } },
+  });
+  const metaKey = ["whatsapp-reconnectable", "user-1"];
+  const qrKey = ["whatsapp-reconnectable-qr", "user-1"];
+  client.setQueryData(metaKey, []);
+  client.setQueryData(qrKey, []);
+  mocks.invoke.mockResolvedValue({ data: { success: true }, error: null });
+  const { result } = renderHook(() => useWhatsAppDisconnect(), { wrapper: wrapperFor(client) });
+
+  await act(() => result.current.mutateAsync("acc-1"));
+
+  expect(client.getQueryState(metaKey)?.isInvalidated).toBe(true);
+  expect(client.getQueryState(qrKey)?.isInvalidated).toBe(true);
+});
+
+it("a connect clears the reactivated row out of Previously connected under the 5-minute staleTime", async () => {
+  // exchange_signup reactivates the row the disconnect just moved into the reconnect list,
+  // so that list has to refetch or it keeps offering a delete that can only fail.
+  const client = new QueryClient({
+    defaultOptions: { queries: { staleTime: 5 * 60 * 1000, retry: false } },
+  });
+  const metaKey = ["whatsapp-reconnectable", "user-1"];
+  client.setQueryData(metaKey, [{ id: "acc-1" }]);
+  mocks.signup.mockResolvedValue({ code: "test-code" });
+  mocks.invoke.mockResolvedValue({ data: {}, error: null });
+  const { result } = renderHook(() => useWhatsAppConnect(), { wrapper: wrapperFor(client) });
+
+  await act(() => result.current.mutateAsync("coexistence"));
+
+  expect(client.getQueryState(metaKey)?.isInvalidated).toBe(true);
+});
+
 it.each([
   ["disconnect", useWhatsAppDisconnect],
   ["reconnect", useWhatsAppReconnect],

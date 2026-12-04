@@ -113,6 +113,16 @@ function baseModel(row: Row, capabilities: Capability[]): CatalogModel {
   };
 }
 
+function applySupportedParameters(metadata: Row, rawParameters: unknown[]): void {
+  const parameters = rawParameters.filter((p): p is string => typeof p === "string");
+  metadata.supported_parameters = parameters;
+  const supportsTools = parameters.includes("tools");
+  metadata.tool_calling = supportsTools;
+  // Distinguish catalogue-derived negatives from verified/admin refusals so later
+  // syncs bearing `tool-use` tags can re-enable tool calling cleanly.
+  if (!supportsTools) metadata.tool_calling_source = "catalog";
+}
+
 export function mapVercelCatalog(data: unknown[]): MappedCatalog {
   const models: CatalogModel[] = [];
   const skippedByType: Record<string, number> = {};
@@ -131,8 +141,7 @@ export function mapVercelCatalog(data: unknown[]): MappedCatalog {
     model.cost_per_1m_output_tokens = perMillion(pricing.output);
     if (Array.isArray(row.tags) && row.tags.length) model.metadata.tags = row.tags;
     if (capability === "chat") {
-      if (Array.isArray(row.supported_parameters)) model.metadata.supported_parameters = row.supported_parameters.filter(p => typeof p === "string");
-      if (Array.isArray(row.supported_parameters)) model.metadata.tool_calling = row.supported_parameters.includes("tools");
+      if (Array.isArray(row.supported_parameters)) applySupportedParameters(model.metadata, row.supported_parameters);
       else if (Array.isArray(row.tags) && row.tags.includes("tool-use")) model.metadata.tool_calling = true;
     }
     const width = EMBEDDING_WIDTHS[model.model_id];
@@ -200,8 +209,7 @@ export function mapOpenRouterCatalog(data: unknown[]): MappedCatalog {
     model.cost_per_1m_input_tokens = perMillion(pricing.prompt);
     model.cost_per_1m_output_tokens = perMillion(pricing.completion);
     if (capabilities.includes("chat") && Array.isArray(row.supported_parameters)) {
-      model.metadata.supported_parameters = row.supported_parameters.filter(p => typeof p === "string");
-      model.metadata.tool_calling = row.supported_parameters.includes("tools");
+      applySupportedParameters(model.metadata, row.supported_parameters);
     }
     const width = OPENROUTER_EMBEDDING_WIDTHS[model.model_id];
     if (capabilities.includes("embedding") && width) model.metadata.embedding_dimensions = width;
@@ -253,27 +261,33 @@ function isUnchanged(row: ExistingModelRow, next: ModelUpdate): boolean {
 }
 
 /** Shared by every provider: a stored admin/verified refusal wins over catalogue
- * evidence. Explicit catalogue refusals beat positive evidence; absent evidence
- * preserves the stored value. Missing optional tags are not a refusal. */
+ * evidence. Catalogue-derived negatives can be overturned by later positive
+ * evidence; absent evidence preserves the stored value. */
 function mergeCatalogMetadata(stored: Row | null, incoming: Row): Row {
   const metadata = { ...(stored ?? {}), ...incoming };
-  if (stored?.tool_calling === false) {
+  if (stored?.tool_calling === false && stored?.tool_calling_source !== "catalog") {
     metadata.tool_calling = false;
+    delete metadata.tool_calling_source;
+    return metadata;
+  }
+  if (incoming.tool_calling === true) {
+    delete metadata.tool_calling_source;
+    if (
+      !Array.isArray(incoming.supported_parameters) &&
+      Array.isArray(metadata.supported_parameters) &&
+      !metadata.supported_parameters.includes("tools")
+    ) {
+      delete metadata.supported_parameters;
+    }
     return metadata;
   }
   if (
-    incoming.tool_calling === true &&
-    !Array.isArray(incoming.supported_parameters) &&
-    Array.isArray(metadata.supported_parameters) &&
-    !metadata.supported_parameters.includes("tools")
-  ) {
-    delete metadata.supported_parameters;
-  } else if (
     Array.isArray(incoming.supported_parameters) &&
     !incoming.supported_parameters.includes("tools") &&
     incoming.tool_calling === undefined
   ) {
     delete metadata.tool_calling;
+    delete metadata.tool_calling_source;
   }
   return metadata;
 }

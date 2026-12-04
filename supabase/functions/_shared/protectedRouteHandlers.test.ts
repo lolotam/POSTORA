@@ -1238,7 +1238,8 @@ routeTest("a budget-deferred protected account does not send the global health a
   let reads = 0;
   Date.now = () => {
     reads += 1;
-    return reads <= 2 ? start : start + 30_000;
+    // Read 1: requestStartedAt at handler entry, Read 2: sweepStartedAt, Read 3: first account budget check.
+    return reads <= 3 ? start : start + 30_000;
   };
   const result = await callJson(handler, "https://synthetic.invalid/functions/v1/refresh-tokens", {});
   assertEquals(result.body.results.map((row: { id: string; status: string; error?: string }) => [
