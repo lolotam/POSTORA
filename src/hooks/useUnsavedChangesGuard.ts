@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
+import { ShellChromeStateContext } from "@/components/layout/shellChromeHooks";
 
 /**
  * Intercepts a transition while a form has unsaved edits.
@@ -10,6 +11,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 export function useUnsavedChangesGuard(isDirty: boolean) {
   const [pending, setPending] = useState(false);
   const heldTransition = useRef<(() => void) | null>(null);
+  const shellChrome = useContext(ShellChromeStateContext);
+  const allowNextNavigation = shellChrome?.allowNextNavigation;
+  const resetBlockedNavigation = shellChrome?.resetBlockedNavigation;
 
   const guard = useCallback(
     (proceed: () => void) => {
@@ -27,13 +31,23 @@ export function useUnsavedChangesGuard(isDirty: boolean) {
     const proceed = heldTransition.current;
     heldTransition.current = null;
     setPending(false);
+    // An approved discard may trigger navigate()/setSearchParams() before React commits isDirty=false.
+    allowNextNavigation?.();
     proceed?.();
-  }, []);
+  }, [allowNextNavigation]);
 
   const cancel = useCallback(() => {
     heldTransition.current = null;
     setPending(false);
-  }, []);
+    resetBlockedNavigation?.();
+  }, [resetBlockedNavigation]);
+
+  useEffect(() => {
+    if (!isDirty && pending) {
+      heldTransition.current = null;
+      setPending(false);
+    }
+  }, [isDirty, pending]);
 
   useEffect(() => {
     if (!isDirty) return;

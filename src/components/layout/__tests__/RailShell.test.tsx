@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, RouterProvider, Routes, createMemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { useRegisterShellNavigationGuard } from "@/components/layout/shellChromeHooks";
@@ -593,5 +593,50 @@ describe("RailShell", () => {
     expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /discard changes/i }));
     expect(await screen.findByText("Create post view")).toBeInTheDocument();
+  });
+
+  it("enforces unsaved-changes guard on browser Back and prompts once on panel links under Data Router (#570 item 4)", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createMemoryRouter(
+      [
+        {
+          element: <DashboardLayout />,
+          children: [
+            { path: "/dashboard", element: <div>Dashboard view</div> },
+            { path: "/post", element: <div>Create post view</div> },
+            { path: "/guarded", element: <GuardedTestRoute /> },
+          ],
+        },
+      ],
+      { initialEntries: ["/dashboard", "/guarded"] },
+    );
+
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByText("Guarded view")).toBeInTheDocument();
+
+    // Browser Back prompts before leaving /guarded
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/guarded");
+
+    // Keep editing resets the blocker and stays on /guarded
+    await userEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/guarded");
+
+    // Panel link click prompts ONCE and navigates to /post on Discard without double prompting
+    const panel = screen.getByRole("navigation", { name: "All" });
+    await userEvent.click(within(panel).getByRole("link", { name: "Create Post" }));
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    expect(await screen.findByText("Create post view")).toBeInTheDocument();
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
   });
 });

@@ -4,6 +4,7 @@ import {
   useContext,
   useLayoutEffect,
   type MouseEvent,
+  type MutableRefObject,
 } from "react";
 import { useLocation } from "react-router-dom";
 
@@ -21,7 +22,11 @@ export interface ShellChromeRegistration {
 export interface ShellNavigationGuard {
   ownerPathname: string;
   isDirty: boolean;
-  requestDiscard: (proceed: () => void, destination?: string) => boolean | void;
+  requestDiscard: (
+    proceed: () => void,
+    destination?: string,
+    cancel?: () => void,
+  ) => boolean | void;
 }
 
 export interface ShellChromeContextValue {
@@ -29,6 +34,11 @@ export interface ShellChromeContextValue {
   setRegistration: (next: ShellChromeRegistration | null) => void;
   navigationGuard: ShellNavigationGuard | null;
   setNavigationGuard: (next: ShellNavigationGuard | null) => void;
+  navigationGuardRef?: MutableRefObject<ShellNavigationGuard | null>;
+  allowNextNavigation?: () => void;
+  consumeNavigationBypass?: () => boolean;
+  registerBlockerReset?: (reset: (() => void) | null) => void;
+  resetBlockedNavigation?: () => void;
 }
 
 export const ShellChromeStateContext = createContext<ShellChromeContextValue | null>(null);
@@ -77,21 +87,35 @@ export function useShellLayoutOptions({
  */
 export function useRegisterShellNavigationGuard(
   isDirty: boolean,
-  requestDiscard: (proceed: () => void, destination?: string) => boolean | void,
+  requestDiscard: (
+    proceed: () => void,
+    destination?: string,
+    cancel?: () => void,
+  ) => boolean | void,
 ) {
   const { pathname } = useLocation();
   const ctx = useContext(ShellChromeStateContext);
   const setNavigationGuard = ctx?.setNavigationGuard;
+  const navigationGuardRef = ctx?.navigationGuardRef;
 
   useLayoutEffect(() => {
     if (!setNavigationGuard) return;
-    setNavigationGuard({
+    const nextGuard: ShellNavigationGuard = {
       ownerPathname: pathname,
       isDirty,
       requestDiscard,
-    });
-    return () => setNavigationGuard(null);
-  }, [setNavigationGuard, pathname, isDirty, requestDiscard]);
+    };
+    if (navigationGuardRef) {
+      navigationGuardRef.current = nextGuard;
+    }
+    setNavigationGuard(nextGuard);
+    return () => {
+      if (navigationGuardRef) {
+        navigationGuardRef.current = null;
+      }
+      setNavigationGuard(null);
+    };
+  }, [setNavigationGuard, navigationGuardRef, pathname, isDirty, requestDiscard]);
 }
 
 function isModifiedClick(event: MouseEvent): boolean {
@@ -111,16 +135,28 @@ function isModifiedClick(event: MouseEvent): boolean {
  */
 export function useShellNavigationGuard() {
   const { pathname } = useLocation();
-  const navigationGuard = useContext(ShellChromeStateContext)?.navigationGuard ?? null;
+  const ctx = useContext(ShellChromeStateContext);
+  const navigationGuard = ctx?.navigationGuard ?? null;
+  const allowNextNavigation = ctx?.allowNextNavigation;
 
   const interceptNavigation = useCallback(
     (proceed: () => void, destination?: string): boolean => {
       if (!navigationGuard || navigationGuard.ownerPathname !== pathname || !navigationGuard.isDirty) {
         return false;
       }
-      return navigationGuard.requestDiscard(proceed, destination) !== false;
+      const approvedProceed = () => {
+        allowNextNavigation?.();
+        proceed();
+      };
+      const shouldBlock = navigationGuard.requestDiscard(approvedProceed, destination) !== false;
+      if (!shouldBlock) {
+        // An unblocked in-shell navigation (e.g. same-editor tab link) proceeds via
+        // Link/navigate right after this returns; bypass the Data Router blocker for it.
+        allowNextNavigation?.();
+      }
+      return shouldBlock;
     },
-    [navigationGuard, pathname],
+    [allowNextNavigation, navigationGuard, pathname],
   );
 
   const guardLinkClick = useCallback(
