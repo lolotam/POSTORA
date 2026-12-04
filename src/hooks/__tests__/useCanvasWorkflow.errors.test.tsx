@@ -62,7 +62,8 @@ describe("Canvas workflow database errors", () => {
           expect(await result.current.loadWorkflow("workflow-1")).toBeNull();
         } else if (operation === "publish") {
           const outcome = await result.current.executeWorkflow([
-            { id: "platform-1", type: "platform", position: { x: 0, y: 0 }, data: { enabledPlatforms: ["facebook"] } },
+            { id: "tc-1", type: "text_caption", position: { x: 0, y: 0 }, data: { caption: "Publish me" } },
+            { id: "platform-1", type: "platform", position: { x: 200, y: 0 }, data: { enabledPlatforms: ["facebook"] } },
           ], []);
           expect(outcome).toEqual({ status: "failed", errors: [message] });
         } else {
@@ -82,7 +83,10 @@ describe("Canvas workflow database errors", () => {
 
 
 describe("Canvas publish submission", () => {
-  const nodes = [{ id: "platform-1", type: "platform", position: { x: 0, y: 0 }, data: { enabledPlatforms: ["facebook"], selectedAccountIds: ["account-1"] } }];
+  const nodes = [
+    { id: "tc-1", type: "text_caption", position: { x: 0, y: 0 }, data: { caption: "Ready to post" } },
+    { id: "platform-1", type: "platform", position: { x: 200, y: 0 }, data: { enabledPlatforms: ["facebook"], selectedAccountIds: ["account-1"] } },
+  ];
   const insert = vi.fn();
 
   beforeEach(() => {
@@ -170,21 +174,37 @@ describe("Canvas publish submission", () => {
     const { result } = renderWorkflow();
     const multiPlatformNodes = [
       {
+        id: "tc-1",
+        type: "text_caption",
+        position: { x: 0, y: 0 },
+        data: { caption: "Branch 1 caption" },
+      },
+      {
         id: "platform-1",
         type: "platform",
-        position: { x: 0, y: 0 },
+        position: { x: 0, y: 120 },
         data: { enabledPlatforms: ["facebook"], selectedAccountIds: ["fb-acc-1"] },
+      },
+      {
+        id: "tc-2",
+        type: "text_caption",
+        position: { x: 300, y: 0 },
+        data: { caption: "Branch 2 caption" },
       },
       {
         id: "platform-2",
         type: "platform",
-        position: { x: 300, y: 0 },
+        position: { x: 300, y: 120 },
         data: { enabledPlatforms: ["instagram"], selectedAccountIds: ["ig-acc-2"] },
       },
     ];
+    const multiPlatformEdges = [
+      { id: "e1", source: "tc-1", target: "platform-1", sourceHandle: "caption", targetHandle: "caption" },
+      { id: "e2", source: "tc-2", target: "platform-2", sourceHandle: "caption", targetHandle: "caption" },
+    ];
 
     await act(async () => {
-      expect(await result.current.executeWorkflow(multiPlatformNodes, [], undefined, "platform-2")).toEqual({
+      expect(await result.current.executeWorkflow(multiPlatformNodes, multiPlatformEdges, undefined, "platform-2")).toEqual({
         status: "submitted",
         postId: "post-1",
       });
@@ -299,24 +319,28 @@ describe("Canvas publish submission", () => {
       metadata: expect.objectContaining({ selected_account_ids: ["ig-acc-2"] }),
     });
 
-    // 3) Unconnected p-2 on multi-platform graph receives neither Branch A caption nor media
+    // 3) Unconnected p-2 on multi-platform graph fails validation with zero DB inserts and no cross-branch fallback (qf7H)
     mediaInserts.length = 0;
     postInserts.length = 0;
+    (supabase.functions.invoke as Mock).mockClear();
+    toast.mockClear();
     const disconnectedTargetEdges = branchEdges.filter((edge) => edge.target !== "p-2");
     await act(async () => {
       expect(await result.current.executeWorkflow(branchNodes, disconnectedTargetEdges, undefined, "p-2")).toEqual({
-        status: "submitted",
-        postId: "post-1",
+        status: "failed",
+        errors: ["Add a caption or media to publish."],
       });
     });
     expect(mediaInserts).toHaveLength(0);
-    expect(postInserts[0]).toMatchObject({
-      user_id: "user-1",
-      caption: "",
-      platforms: ["instagram"],
-      media_file_ids: null,
-      metadata: expect.objectContaining({ selected_account_ids: ["ig-acc-2"] }),
-    });
+    expect(postInserts).toHaveLength(0);
+    expect(supabase.functions.invoke).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Execution failed",
+        description: "Add a caption or media to publish.",
+        variant: "destructive",
+      }),
+    );
 
     // 4) Single-platform zero-edge legacy fallback keeps array-order content resolution
     mediaInserts.length = 0;
@@ -341,6 +365,25 @@ describe("Canvas publish submission", () => {
       media_file_ids: ["media-row-2"],
       metadata: expect.objectContaining({ selected_account_ids: ["fb-acc-1"] }),
     });
+
+    // 5) Whitespace-only caption without media is also rejected before DB inserts (qf7H)
+    mediaInserts.length = 0;
+    postInserts.length = 0;
+    (supabase.functions.invoke as Mock).mockClear();
+    toast.mockClear();
+    const whitespaceNodes = [
+      { id: "tc-blank", type: "text_caption", position: { x: 0, y: 0 }, data: { caption: "   \n\t  " } },
+      { id: "p-blank", type: "platform", position: { x: 200, y: 0 }, data: { enabledPlatforms: ["facebook"], selectedAccountIds: ["fb-acc-1"] } },
+    ];
+    await act(async () => {
+      expect(await result.current.executeWorkflow(whitespaceNodes, [])).toEqual({
+        status: "failed",
+        errors: ["Add a caption or media to publish."],
+      });
+    });
+    expect(mediaInserts).toHaveLength(0);
+    expect(postInserts).toHaveLength(0);
+    expect(supabase.functions.invoke).not.toHaveBeenCalled();
   });
 });
 

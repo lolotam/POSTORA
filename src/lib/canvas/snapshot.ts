@@ -1,4 +1,5 @@
 import type { Edge, Node, Viewport } from "@xyflow/react";
+import { getNodeTypeDefinition, VALID_CONNECTIONS } from "@/lib/canvas/nodeTypes";
 
 let fallbackNodeIdCounter = 0;
 
@@ -359,31 +360,44 @@ export interface PlatformExecutionScope {
   edges: Edge[];
 }
 
-const EXPECTED_PLATFORM_HANDLES: Readonly<
-  Record<string, { source: string; target: string }>
-> = {
-  text_caption: { source: "caption", target: "caption" },
-  media: { source: "media", target: "media" },
-  caption: { source: "image-out", target: "media" },
-};
+function isValidCanvasGraphEdge(
+  sourceType: string | undefined,
+  targetType: string | undefined,
+  edge: Edge,
+): boolean {
+  if (!sourceType || !targetType) {
+    return false;
+  }
+  const sourceDef = getNodeTypeDefinition(sourceType);
+  const targetDef = getNodeTypeDefinition(targetType);
+  if (!sourceDef || !targetDef || sourceDef.outputs.length === 0 || targetDef.inputs.length === 0) {
+    return false;
+  }
 
-function isValidDirectPlatformEdge(sourceType: string | undefined, edge: Edge): boolean {
-  if (!sourceType || sourceType === "platform") {
+  const candidateOutputs =
+    edge.sourceHandle != null && edge.sourceHandle !== ""
+      ? sourceDef.outputs.filter((port) => port.id === edge.sourceHandle)
+      : sourceDef.outputs;
+  const candidateInputs =
+    edge.targetHandle != null && edge.targetHandle !== ""
+      ? targetDef.inputs.filter((port) => port.id === edge.targetHandle)
+      : targetDef.inputs;
+
+  if (candidateOutputs.length === 0 || candidateInputs.length === 0) {
     return false;
   }
-  const expected = EXPECTED_PLATFORM_HANDLES[sourceType];
-  if (!expected) {
-    return false;
-  }
-  const sourceOk =
-    edge.sourceHandle == null || edge.sourceHandle === "" || edge.sourceHandle === expected.source;
-  const targetOk =
-    edge.targetHandle == null || edge.targetHandle === "" || edge.targetHandle === expected.target;
-  return sourceOk && targetOk;
+
+  return candidateOutputs.some((outPort) => {
+    const allowedTargets = VALID_CONNECTIONS[outPort.id];
+    if (!allowedTargets || allowedTargets.length === 0) {
+      return false;
+    }
+    return candidateInputs.some((inPort) => allowedTargets.includes(inPort.id));
+  });
 }
 
 function collectUpstreamContentNodeIds(
-  platformNodeId: string,
+  platformNode: Node,
   nodeById: ReadonlyMap<string, Node>,
   validEdges: readonly Edge[],
 ): Set<string> {
@@ -391,9 +405,10 @@ function collectUpstreamContentNodeIds(
   const queue: string[] = [];
 
   for (const edge of validEdges) {
-    if (edge.target !== platformNodeId) continue;
+    if (edge.target !== platformNode.id) continue;
     const sourceNode = nodeById.get(edge.source);
-    if (!sourceNode || !isValidDirectPlatformEdge(sourceNode.type, edge)) continue;
+    if (!sourceNode || sourceNode.type === "platform") continue;
+    if (!isValidCanvasGraphEdge(sourceNode.type, platformNode.type, edge)) continue;
     if (!upstreamIds.has(sourceNode.id)) {
       upstreamIds.add(sourceNode.id);
       queue.push(sourceNode.id);
@@ -402,11 +417,14 @@ function collectUpstreamContentNodeIds(
 
   for (let i = 0; i < queue.length; i += 1) {
     const currentId = queue[i];
+    const currentNode = nodeById.get(currentId);
+    if (!currentNode) continue;
     for (const edge of validEdges) {
       if (edge.target !== currentId) continue;
       const ancestor = nodeById.get(edge.source);
-      // Never traverse across another platform branch.
+      // Never traverse across another platform branch or through undeclared ports.
       if (!ancestor || ancestor.type === "platform" || upstreamIds.has(ancestor.id)) continue;
+      if (!isValidCanvasGraphEdge(ancestor.type, currentNode.type, edge)) continue;
       upstreamIds.add(ancestor.id);
       queue.push(ancestor.id);
     }
@@ -437,7 +455,7 @@ export function resolvePlatformExecutionScope(
   const validEdges = edges.filter(
     (edge) => edge.source !== edge.target && nodeById.has(edge.source) && nodeById.has(edge.target),
   );
-  const upstreamIds = collectUpstreamContentNodeIds(platformNode.id, nodeById, validEdges);
+  const upstreamIds = collectUpstreamContentNodeIds(platformNode, nodeById, validEdges);
 
   const allowLegacyFallback =
     upstreamIds.size === 0 && platformNodes.length === 1 && validEdges.length === 0;
@@ -448,7 +466,10 @@ export function resolvePlatformExecutionScope(
   const scopedNodeIds = new Set<string>([...contentNodes.map((node) => node.id), platformNode.id]);
   const scopedNodes = nodes.filter((node) => scopedNodeIds.has(node.id));
   const scopedEdges = validEdges.filter(
-    (edge) => scopedNodeIds.has(edge.source) && scopedNodeIds.has(edge.target),
+    (edge) =>
+      scopedNodeIds.has(edge.source) &&
+      scopedNodeIds.has(edge.target) &&
+      isValidCanvasGraphEdge(nodeById.get(edge.source)?.type, nodeById.get(edge.target)?.type, edge),
   );
 
   return {

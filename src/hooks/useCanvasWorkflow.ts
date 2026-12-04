@@ -320,6 +320,10 @@ export function useCanvasWorkflow() {
         // Could add generated image to media
       }
 
+      if (!caption.trim() && mediaFiles.length === 0) {
+        throw new Error("Add a caption or media to publish.");
+      }
+
       const platforms = enabledPlatforms.length > 0 ? enabledPlatforms : [...new Set(selectedAccountIds.map(() => 'unknown'))];
 
       // Create media file records

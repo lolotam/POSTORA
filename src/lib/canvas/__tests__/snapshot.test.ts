@@ -392,4 +392,30 @@ describe("resolvePlatformExecutionScope (mRf6)", () => {
     expect(invalidEdgeScope?.textCaptionNode).toBeUndefined();
     expect(invalidEdgeScope?.mediaNode).toBeUndefined();
   });
+
+  it("ignores bogus loaded edges targeting portless content nodes so another branch cannot leak (qf7N)", () => {
+    const tc1 = makeNode({ id: "tc1", type: "text_caption", data: { caption: "Branch 1" } });
+    const m1 = makeNode({ id: "m1", type: "media", data: { mediaFiles: [{ id: "1", url: "https://example.com/1.png", type: "image" }] } });
+    const c1 = makeNode({ id: "c1", type: "caption", data: { caption: "Prompt 1", generatedImage: "https://example.com/gen.png" } });
+    const p1 = makeNode({ id: "p1", type: "platform", data: { enabledPlatforms: ["facebook"] } });
+    const tc2 = makeNode({ id: "tc2", type: "text_caption", data: { caption: "Branch 2" } });
+    const p2 = makeNode({ id: "p2", type: "platform", data: { enabledPlatforms: ["instagram"] } });
+    const edges = [
+      makeEdge({ id: "e1", source: "tc1", target: "p1", sourceHandle: "caption", targetHandle: "caption" }),
+      makeEdge({ id: "e2", source: "m1", target: "p1", sourceHandle: "media", targetHandle: "media" }),
+      makeEdge({ id: "e3", source: "tc2", target: "p2", sourceHandle: "caption", targetHandle: "caption" }),
+      // Bogus loaded edges targeting portless content nodes (text_caption / caption / media have inputs: [])
+      makeEdge({ id: "e-bogus-media-to-tc", source: "m1", target: "tc2", sourceHandle: "media", targetHandle: "caption" }),
+      makeEdge({ id: "e-bogus-cap-to-tc", source: "c1", target: "tc2", sourceHandle: "image-out", targetHandle: "caption" }),
+      makeEdge({ id: "e-bogus-tc-to-media", source: "tc1", target: "m1", sourceHandle: "caption", targetHandle: "media" }),
+    ];
+
+    const scope = resolvePlatformExecutionScope([tc1, m1, c1, p1, tc2, p2], edges, "p2");
+    expect(scope?.platformNode.id).toBe("p2");
+    expect(scope?.textCaptionNode?.id).toBe("tc2");
+    expect(scope?.mediaNode).toBeUndefined();
+    expect(scope?.captionNode).toBeUndefined();
+    expect(scope?.nodes.map((n) => n.id)).toEqual(["tc2", "p2"]);
+    expect(scope?.edges.map((e) => e.id)).toEqual(["e3"]);
+  });
 });

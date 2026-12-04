@@ -102,6 +102,7 @@ interface CanvasHistoryEntry {
   viewport?: Viewport;
   hasExplicitViewport?: boolean;
   isClearedBlank?: boolean;
+  draftSessionEpoch?: number;
 }
 
 function getWorkflowBaselineKey(userId: string | undefined, workflowId: string): string {
@@ -110,29 +111,28 @@ function getWorkflowBaselineKey(userId: string | undefined, workflowId: string):
 
 function backfillDraftHistoryWorkflowId(
   prevHistory: readonly CanvasHistoryEntry[],
-  activeIndex: number,
+  originDraftEpoch: number,
   savedId: string,
 ): CanvasHistoryEntry[] {
-  if (activeIndex < 0 || activeIndex >= prevHistory.length || prevHistory[activeIndex]?.isClearedBlank) {
-    return prevHistory as CanvasHistoryEntry[];
-  }
-  let start = activeIndex;
-  while (start > 0 && !prevHistory[start - 1].isClearedBlank) {
-    start -= 1;
-  }
-  let end = activeIndex;
-  while (end + 1 < prevHistory.length && !prevHistory[end + 1].isClearedBlank) {
-    end += 1;
-  }
   let changed = false;
-  const updated = prevHistory.map((entry, index) => {
-    if (index < start || index > end) return entry;
+  const updated = prevHistory.map((entry) => {
+    if (entry.isClearedBlank || entry.draftSessionEpoch !== originDraftEpoch) {
+      return entry;
+    }
     if (entry.workflowId === savedId) return entry;
     if (entry.workflowId !== undefined && entry.workflowId !== null) return entry;
     changed = true;
     return { ...entry, workflowId: savedId };
   });
   return changed ? updated : (prevHistory as CanvasHistoryEntry[]);
+}
+
+function areHistoryEntriesEquivalent(a: CanvasHistoryEntry, b: CanvasHistoryEntry): boolean {
+  if (a.workflowId !== b.workflowId) return false;
+  return (
+    serializeCanvasSnapshot(a.nodes, a.edges, a.workflowName ?? "") ===
+    serializeCanvasSnapshot(b.nodes, b.edges, b.workflowName ?? "")
+  );
 }
 
 function CanvasInner() {
@@ -188,6 +188,7 @@ function CanvasInner() {
   // Keep active canvas session identity separate from load ordering so a failed load never
   // invalidates an in-flight save of the currently open workflow.
   const canvasSessionRef = useRef(0);
+  const draftSessionEpochRef = useRef(1);
   const loadRequestRef = useRef(0);
   const {
     guard: guardNavigation,
@@ -252,6 +253,11 @@ function CanvasInner() {
 
   const [graphRenderKey, setGraphRenderKey] = useState(0);
   const [hasExplicitViewport, setHasExplicitViewport] = useState(false);
+  const hasExplicitViewportRef = useRef(false);
+  const updateHasExplicitViewport = useCallback((next: boolean) => {
+    hasExplicitViewportRef.current = next;
+    setHasExplicitViewport(next);
+  }, []);
   const pendingViewportRef = useRef<Viewport | null>(null);
 
   const [isSavePending, setIsSavePending] = useState(false);
@@ -324,11 +330,34 @@ function CanvasInner() {
   useEffect(() => { workflowNameRef.current = workflowName; }, [workflowName]);
 
   const [history, setHistory] = useState<CanvasHistoryEntry[]>([]);
+  const historyRef = useRef<CanvasHistoryEntry[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
   const historyIndexRef = useRef(-1);
   useEffect(() => {
+    historyRef.current = history;
+  }, [history]);
+  useEffect(() => {
     historyIndexRef.current = historyIndex;
   }, [historyIndex]);
+  const clearHistory = useCallback(() => {
+    historyRef.current = [];
+    historyIndexRef.current = -1;
+    setHistory([]);
+    setHistoryIndex(-1);
+  }, []);
+  const captureLiveHistoryEntry = useCallback((): CanvasHistoryEntry => {
+    const currentViewport = parseValidViewport(pendingViewportRef.current ?? getViewport());
+    return {
+      nodes: [...nodesRef.current],
+      edges: [...edgesRef.current],
+      workflowId: currentWorkflowIdRef.current,
+      workflowName: workflowNameRef.current,
+      baselineSnapshot: baselineSnapshotRef.current,
+      hasExplicitViewport: Boolean(currentViewport) || hasExplicitViewportRef.current,
+      ...(currentViewport ? { viewport: currentViewport } : {}),
+      draftSessionEpoch: draftSessionEpochRef.current,
+    };
+  }, [getViewport]);
   const runningRef = useRef(false);
   
   // Delete confirmation dialog state
@@ -401,6 +430,7 @@ function CanvasInner() {
   const applyWorkflowData = useCallback(
     (data: { id?: string; name: string; nodes: Node[]; edges: Edge[]; viewport?: Viewport }) => {
       canvasSessionRef.current += 1;
+      draftSessionEpochRef.current += 1;
       resetDeleteConfirmation();
       if (data.id) {
         commitLoadedWorkflowId(data.id);
@@ -418,16 +448,14 @@ function CanvasInner() {
       setNodes(cleanNodes);
       setEdges(cleanEdges);
       setWorkflowName(data.name);
-      historyIndexRef.current = -1;
-      setHistory([]);
-      setHistoryIndex(-1);
+      clearHistory();
       const validViewport = parseValidViewport(data.viewport);
       if (validViewport) {
-        setHasExplicitViewport(true);
+        updateHasExplicitViewport(true);
         pendingViewportRef.current = validViewport;
         void setViewport(validViewport);
       } else {
-        setHasExplicitViewport(false);
+        updateHasExplicitViewport(false);
         pendingViewportRef.current = null;
       }
       setGraphRenderKey((key) => key + 1);
@@ -448,6 +476,8 @@ function CanvasInner() {
       resetDeleteConfirmation,
       setNodes,
       setEdges,
+      clearHistory,
+      updateHasExplicitViewport,
       setViewport,
       commitLoadedWorkflowId,
       createPlatformCallbacks,
@@ -495,6 +525,7 @@ function CanvasInner() {
       saveInFlightRef.current = true;
       invalidatePendingLoad();
       const saveSession = canvasSessionRef.current;
+      const originDraftEpoch = draftSessionEpochRef.current;
       const saveUserId = userIdRef.current;
       const targetWorkflowId = workflowId ?? null;
       savingWorkflowIdRef.current = targetWorkflowId;
@@ -520,17 +551,23 @@ function CanvasInner() {
             getWorkflowBaselineKey(saveUserId, savedId),
             savedSnapshot,
           );
+          if (targetWorkflowId === null) {
+            const updatedHistory = backfillDraftHistoryWorkflowId(
+              historyRef.current,
+              originDraftEpoch,
+              savedId,
+            );
+            if (updatedHistory !== historyRef.current) {
+              historyRef.current = updatedHistory;
+              setHistory(updatedHistory);
+            }
+          }
           if (canvasSessionRef.current === saveSession) {
             currentWorkflowIdRef.current = savedId;
             updateBaselineSnapshot(savedSnapshot);
             hasUnsavedChangesRef.current = isDraggingNodeRef.current || getLiveSnapshot() !== savedSnapshot;
             setAutoSaveFailureCount(0);
             setAutoSaveStopped(false);
-            if (targetWorkflowId === null && historyIndexRef.current >= 0) {
-              setHistory((prevHistory) =>
-                backfillDraftHistoryWorkflowId(prevHistory, historyIndexRef.current, savedId),
-              );
-            }
           } else if (currentWorkflowIdRef.current === savedId && saveUserId === userIdRef.current) {
             updateBaselineSnapshot(savedSnapshot);
             hasUnsavedChangesRef.current = isDraggingNodeRef.current || getLiveSnapshot() !== savedSnapshot;
@@ -687,13 +724,25 @@ function CanvasInner() {
   ]);
 
   const saveToHistory = useCallback(() => {
-    const newHistory = history.slice(0, historyIndex + 1);
-    newHistory.push({ nodes: [...nodes], edges: [...edges] });
+    const currentHistory = historyRef.current;
+    const currentIndex = historyIndexRef.current;
+    const truncated = currentHistory.slice(0, currentIndex + 1);
+    const liveEntry = captureLiveHistoryEntry();
+    const tipEntry = currentIndex >= 0 ? truncated[currentIndex] : undefined;
+    if (tipEntry && areHistoryEntriesEquivalent(liveEntry, tipEntry)) {
+      if (truncated.length !== currentHistory.length) {
+        historyRef.current = truncated;
+        setHistory(truncated);
+      }
+      return;
+    }
+    const newHistory = [...truncated, liveEntry];
     const nextIndex = newHistory.length - 1;
+    historyRef.current = newHistory;
     historyIndexRef.current = nextIndex;
     setHistory(newHistory);
     setHistoryIndex(nextIndex);
-  }, [nodes, edges, history, historyIndex]);
+  }, [captureLiveHistoryEntry]);
 
   // Connection validation
   const isValidConnection = useCallback((connection: Connection) => {
@@ -825,9 +874,10 @@ function CanvasInner() {
     (options?: { preserveSearchParam?: boolean }) => {
       debouncedAutoSaveRef.current?.cancel();
       canvasSessionRef.current += 1;
+      draftSessionEpochRef.current += 1;
       invalidatePendingLoad();
       resetDeleteConfirmation();
-      setHasExplicitViewport(false);
+      updateHasExplicitViewport(false);
       pendingViewportRef.current = null;
       setGraphRenderKey((key) => key + 1);
       setAutoSaveFailureCount(0);
@@ -862,6 +912,7 @@ function CanvasInner() {
     [
       invalidatePendingLoad,
       resetDeleteConfirmation,
+      updateHasExplicitViewport,
       setNodes,
       setEdges,
       setCurrentWorkflowId,
@@ -873,11 +924,9 @@ function CanvasInner() {
   const resetToBlankCanvas = useCallback(
     (options?: { preserveSearchParam?: boolean }) => {
       applyBlankCanvasState(options);
-      historyIndexRef.current = -1;
-      setHistory([]);
-      setHistoryIndex(-1);
+      clearHistory();
     },
-    [applyBlankCanvasState],
+    [applyBlankCanvasState, clearHistory],
   );
 
   // Sync loaded workflow whenever the URL `?id=` param changes (including initial load,
@@ -957,9 +1006,7 @@ function CanvasInner() {
         }
         if (isUrlWorkflowSwitch) {
           applyBlankCanvasState({ preserveSearchParam: true });
-          historyIndexRef.current = -1;
-          setHistory([]);
-          setHistoryIndex(-1);
+          clearHistory();
         }
         void startWorkflowLoad(workflowId, "url", { lockEditing: isUrlWorkflowSwitch });
       });
@@ -975,6 +1022,7 @@ function CanvasInner() {
     dismissPendingUrlDiscard,
     resetToBlankCanvas,
     applyBlankCanvasState,
+    clearHistory,
     startWorkflowLoad,
   ]);
 
@@ -1026,9 +1074,12 @@ function CanvasInner() {
       edgesRef.current = entry.edges;
       setNodes(entry.nodes);
       setEdges(entry.edges);
-      if (entry.workflowId !== undefined) {
+      if (entry.workflowId !== undefined && entry.workflowId !== currentWorkflowIdRef.current) {
         setCurrentWorkflowId(entry.workflowId);
         currentWorkflowIdRef.current = entry.workflowId;
+      }
+      if (entry.draftSessionEpoch !== undefined) {
+        draftSessionEpochRef.current = entry.draftSessionEpoch;
       }
       const nextName =
         entry.workflowName !== undefined ? entry.workflowName : workflowNameRef.current;
@@ -1052,11 +1103,11 @@ function CanvasInner() {
           ? parseValidViewport(entry.viewport)
           : undefined;
         if (validViewport) {
-          setHasExplicitViewport(true);
+          updateHasExplicitViewport(true);
           pendingViewportRef.current = null;
           void setViewport(validViewport);
         } else {
-          setHasExplicitViewport(false);
+          updateHasExplicitViewport(false);
           pendingViewportRef.current = null;
           if (entry.isClearedBlank) {
             void setViewport({ x: 0, y: 0, zoom: 1 });
@@ -1078,61 +1129,78 @@ function CanvasInner() {
       setEdges,
       setCurrentWorkflowId,
       updateBaselineSnapshot,
+      updateHasExplicitViewport,
       setViewport,
     ],
   );
 
   const handleUndo = useCallback(() => {
     if (historyLoadPendingRef.current) return;
-    if (historyIndex > 0) {
-      const nextIndex = historyIndex - 1;
+    const currentHistory = historyRef.current;
+    const currentIndex = historyIndexRef.current;
+    if (currentIndex < 0 || currentIndex >= currentHistory.length) return;
+
+    if (currentIndex === currentHistory.length - 1) {
+      const liveEntry = captureLiveHistoryEntry();
+      if (!areHistoryEntriesEquivalent(liveEntry, currentHistory[currentIndex])) {
+        const nextHistory = [...currentHistory, liveEntry];
+        historyRef.current = nextHistory;
+        historyIndexRef.current = currentIndex;
+        setHistory(nextHistory);
+        applyHistoryEntry(currentHistory[currentIndex], liveEntry);
+        setHistoryIndex(currentIndex);
+        return;
+      }
+    }
+
+    if (currentIndex > 0) {
+      const nextIndex = currentIndex - 1;
       historyIndexRef.current = nextIndex;
-      applyHistoryEntry(history[nextIndex], history[historyIndex]);
+      applyHistoryEntry(currentHistory[nextIndex], currentHistory[currentIndex]);
       setHistoryIndex(nextIndex);
     }
-  }, [history, historyIndex, applyHistoryEntry]);
+  }, [captureLiveHistoryEntry, applyHistoryEntry]);
 
   const handleRedo = useCallback(() => {
     if (historyLoadPendingRef.current) return;
-    if (historyIndex < history.length - 1) {
-      const nextIndex = historyIndex + 1;
+    const currentHistory = historyRef.current;
+    const currentIndex = historyIndexRef.current;
+    if (currentIndex < currentHistory.length - 1) {
+      const nextIndex = currentIndex + 1;
       historyIndexRef.current = nextIndex;
-      applyHistoryEntry(history[nextIndex], history[historyIndex]);
+      applyHistoryEntry(currentHistory[nextIndex], currentHistory[currentIndex]);
       setHistoryIndex(nextIndex);
     }
-  }, [history, historyIndex, applyHistoryEntry]);
+  }, [applyHistoryEntry]);
 
   const handleClear = useCallback(() => {
     if (historyLoadPendingRef.current) return;
-    const currentViewport = parseValidViewport(pendingViewportRef.current ?? getViewport());
-    const newHistory = history.slice(0, historyIndex + 1);
-    newHistory.push(
-      {
-        nodes: [...nodes],
-        edges: [...edges],
-        workflowId: currentWorkflowIdRef.current,
-        workflowName: workflowNameRef.current,
-        baselineSnapshot: baselineSnapshotRef.current,
-        hasExplicitViewport: Boolean(currentViewport) || hasExplicitViewport,
-        ...(currentViewport ? { viewport: currentViewport } : {}),
-      },
-      {
-        nodes: [],
-        edges: [],
-        workflowId: null,
-        workflowName: "Untitled Workflow",
-        baselineSnapshot: EMPTY_CANVAS_SNAPSHOT,
-        hasExplicitViewport: false,
-        isClearedBlank: true,
-      },
-    );
+    const currentHistory = historyRef.current;
+    const currentIndex = historyIndexRef.current;
+    const preClearEntry = captureLiveHistoryEntry();
+    applyBlankCanvasState();
+    const clearedBlankEntry: CanvasHistoryEntry = {
+      nodes: [],
+      edges: [],
+      workflowId: null,
+      workflowName: "Untitled Workflow",
+      baselineSnapshot: EMPTY_CANVAS_SNAPSHOT,
+      hasExplicitViewport: false,
+      isClearedBlank: true,
+      draftSessionEpoch: draftSessionEpochRef.current,
+    };
+    const newHistory = [
+      ...currentHistory.slice(0, currentIndex + 1),
+      preClearEntry,
+      clearedBlankEntry,
+    ];
     const nextIndex = newHistory.length - 1;
+    historyRef.current = newHistory;
     historyIndexRef.current = nextIndex;
     setHistory(newHistory);
     setHistoryIndex(nextIndex);
-    applyBlankCanvasState();
     toast({ title: "Canvas cleared" });
-  }, [history, historyIndex, nodes, edges, getViewport, hasExplicitViewport, applyBlankCanvasState, toast]);
+  }, [captureLiveHistoryEntry, applyBlankCanvasState, toast]);
 
   // Handle delete with confirmation
   const requestDeleteNodes = useCallback((nodeIds: string[]) => {
@@ -1188,6 +1256,23 @@ function CanvasInner() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [handleSave, handleUndo, handleRedo, nodes, requestDeleteNodes]);
+
+  const hasLiveTipChanges = useMemo(() => {
+    if (historyIndex < 0 || historyIndex !== history.length - 1) {
+      return false;
+    }
+    const tipEntry = history[historyIndex];
+    if (!tipEntry) return false;
+    if (currentWorkflowId !== tipEntry.workflowId) return true;
+    const tipSnapshot = serializeCanvasSnapshot(
+      tipEntry.nodes,
+      tipEntry.edges,
+      tipEntry.workflowName ?? "",
+    );
+    return currentSnapshot !== tipSnapshot;
+  }, [history, historyIndex, currentWorkflowId, currentSnapshot]);
+
+  const canUndo = historyIndex > 0 || hasLiveTipChanges;
 
   const viewport = getViewport();
 
@@ -1312,7 +1397,7 @@ function CanvasInner() {
             onClear={handleClear}
             onShowWorkflows={() => setShowWorkflowList(true)}
             onShowShortcuts={() => setShowShortcuts(true)}
-            canUndo={historyIndex > 0}
+            canUndo={canUndo}
             canRedo={historyIndex < history.length - 1}
             zoom={viewport.zoom}
             nodeCount={nodes.length}
