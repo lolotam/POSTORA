@@ -4798,11 +4798,13 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
               story: story1,
             });
             let mutatedAfterStart = false;
+            let polledMeta = false;
 
             globalThis.fetch = async (input, init) => {
               const req = new Request(input, init);
               const url = new URL(req.url);
               if (url.hostname === "graph.facebook.com" && url.searchParams.get("fields")?.includes("status_code")) {
+                polledMeta = true;
                 nowMs += STORY_RECOVERY_GRACE_MS + 60_000;
                 return Response.json(
                   pathKind === "container_still_processing"
@@ -4847,7 +4849,7 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
                   id: POST,
                   user_id: OWNER,
                   caption: "A reel",
-                  status: carryCase === "terminal_winner" ? "completed" : "processing",
+                  status: carryCase === "terminal_winner" && mutatedAfterStart ? "completed" : "processing",
                   platforms: ["instagram"],
                   created_at: new Date(nowMs).toISOString(),
                   media_file_ids: ["media-1"],
@@ -4890,6 +4892,7 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
               { now: () => nowMs },
             );
             assertEquals(res.status, 200, `${pathKind}/${carryCase}`);
+            assertEquals(polledMeta, pathKind !== "pre_loop_abandon", `${pathKind}/${carryCase}: Step 4 paths must poll Meta`);
             if (carryCase === "terminal_winner") {
               assertEquals(settlements.length, 0);
             } else if (carryCase === "replaced_story2") {
@@ -5133,6 +5136,7 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
             const webhooks: Array<Record<string, unknown>> = [];
             const enrichmentCalls: string[] = [];
             let settleCalls = 0;
+            let pollCalls = 0;
             let terminalReadCallsAfterSettle = 0;
             let settledAlreadyTerminal = false;
             const postMetadata: Record<string, unknown> = {
@@ -5145,19 +5149,20 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
 
             let resumeRow = makePendingRow({
               nowMs,
-              pastGiveUpAtStart: isPreLoop || site === "container_still_processing",
+              pastGiveUpAtStart: isPreLoop,
               pastGraceAtStart: false,
               story: isStoryOnReel ? { id: "story-term-1", url: "https://www.instagram.com/stories/fixture/term/" } : null,
             });
             if (site === "container_still_processing") {
-              // Give up during poll so recordStillProcessing enters giveUpLegacyDeferredRow
-              (resumeRow.response_data.deferred as Record<string, unknown>).give_up_at = new Date(nowMs - 1_000).toISOString();
+              // Keep give_up_at in the future at start; poll IN_PROGRESS advances nowMs past give_up_at into ContainerStillProcessing.
+              (resumeRow.response_data.deferred as Record<string, unknown>).give_up_at = new Date(nowMs + 1_000).toISOString();
             }
+            const attemptStartedAt = new Date(nowMs - 60_000).toISOString();
             if (isFallback) {
               // Business Login image/video fallback path where resume uses settlePlatformPost directly (e.g. Threads IMAGE)
               (resumeRow.response_data.deferred as Record<string, unknown>).kind = "threads";
               (resumeRow.response_data.deferred as Record<string, unknown>).media_type = "IMAGE";
-              (resumeRow.response_data.deferred as Record<string, unknown>).attempt_started_at = new Date(nowMs - 60_000).toISOString();
+              (resumeRow.response_data.deferred as Record<string, unknown>).attempt_started_at = attemptStartedAt;
               (resumeRow.response_data.deferred as Record<string, unknown>).execution_id = "exec-term";
               (resumeRow.response_data.deferred as Record<string, unknown>).execution_claimed_until = new Date(nowMs + 120_000).toISOString();
             }
@@ -5178,9 +5183,13 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
                 }
                 if (url.hostname === "graph.instagram.com" || url.hostname === "graph.facebook.com") {
                   if (url.searchParams.get("fields")?.includes("status_code")) {
+                    pollCalls += 1;
                     if (isStoryOnReel) nowMs += STORY_RECOVERY_GRACE_MS + 60_000;
                     if (isBL) return Response.json({ status_code: "FINISHED" });
-                    if (site === "container_still_processing") return Response.json({ status_code: "IN_PROGRESS" });
+                    if (site === "container_still_processing") {
+                      nowMs += 2_000;
+                      return Response.json({ status_code: "IN_PROGRESS" });
+                    }
                     return Response.json({ status_code: "ERROR", status: "Meta failed" });
                   }
                   if (url.pathname.endsWith("/media_publish")) return Response.json({ id: "ig-pub-1" });
@@ -5190,6 +5199,7 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
                   }
                 }
                 if (url.hostname === "graph.threads.net") {
+                  pollCalls += 1;
                   return Response.json({ status: "ERROR", error_message: "Threads image error" });
                 }
                 if (url.origin !== ORIGIN) throw new Error(`Unexpected fetch ${req.url}`);
@@ -5244,6 +5254,7 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
                     created_at: new Date(nowMs).toISOString(),
                     media_file_ids: ["media-1"],
                     metadata: postMetadata,
+                    ...(isFallback ? { processing_started_at: attemptStartedAt } : {}),
                   });
                 }
                 if (table === "social_accounts") {
@@ -5314,6 +5325,7 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
               }
 
               assertEquals(res.status, 503, `${site}/${parentScenario}: must return 503 after finalization`);
+              assertEquals(pollCalls > 0, !isPreLoop, `${site}/${parentScenario}: Step 4 sites must poll container`);
               assertEquals(terminalReadCallsAfterSettle, 3, `${site}/${parentScenario}: must exhaust 3 terminal reads`);
               assertEquals(settleCalls, 1, `${site}/${parentScenario}: must not attempt a second settlement`);
               assertEquals(enrichmentCalls, [], `${site}/${parentScenario}: must not run enrichment`);
@@ -5349,6 +5361,154 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
               } else {
                 delete (globalThis as { EdgeRuntime?: unknown }).EdgeRuntime;
               }
+            }
+          }
+        }
+      });
+
+      await test.step("PRRT_kwDOTBx00c6_wtqW: already_terminal and unconfirmed_terminal abandon recovery notify when post.status already rolled up", async () => {
+        for (
+          const scenario of [
+            { name: "ig_reel_already_terminal", isImage: false, unconfirmed: false },
+            { name: "ig_reel_unconfirmed_terminal", isImage: false, unconfirmed: true },
+            { name: "threads_image_already_terminal", isImage: true, unconfirmed: false },
+            { name: "threads_image_unconfirmed_terminal", isImage: true, unconfirmed: true },
+          ] as const
+        ) {
+          const nowMs = Date.now();
+          const webhooks: Array<Record<string, unknown>> = [];
+          let terminalReadCallsAfterSettle = 0;
+          let settledAlreadyTerminal = false;
+          const postMetadata: Record<string, unknown> = {
+            selected_account_ids: [ACCOUNT],
+            webhook_url: WEBHOOK_URL,
+          };
+
+          let resumeRow = makePendingRow({
+            nowMs,
+            pastGiveUpAtStart: false,
+            pastGraceAtStart: false,
+          });
+          if (scenario.isImage) {
+            resumeRow.platform = "threads";
+            Object.assign(resumeRow.response_data.deferred as Record<string, unknown>, {
+              kind: "threads",
+              media_type: "IMAGE",
+              attempt_started_at: new Date(nowMs - 60_000).toISOString(),
+              execution_id: "exec-rolled-up",
+              execution_claimed_until: new Date(nowMs + 120_000).toISOString(),
+            });
+          }
+
+          const previousWaitUntil = (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime?.waitUntil;
+          const waitUntilPromises: Promise<unknown>[] = [];
+          (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime = {
+            waitUntil: (p: Promise<unknown>) => { waitUntilPromises.push(p); },
+          };
+
+          try {
+            globalThis.fetch = async (input, init) => {
+              const req = new Request(input, init);
+              const url = new URL(req.url);
+              if (url.origin === "https://webhook.fixture.invalid") {
+                webhooks.push(await req.json() as Record<string, unknown>);
+                return new Response("ok", { status: 200 });
+              }
+              if (url.origin !== ORIGIN) throw new Error(`Unexpected fetch ${req.url}`);
+              const table = url.pathname.replace("/rest/v1/", "");
+              if (table === "platform_posts") {
+                if (req.method === "PATCH") {
+                  if (!matchesPlatformPostsFilters(resumeRow, url.searchParams)) return Response.json([]);
+                  const body = await req.json() as { response_data?: Record<string, unknown> };
+                  if (body.response_data) resumeRow = { ...resumeRow, response_data: body.response_data };
+                  return Response.json([resumeRow]);
+                }
+                if (url.searchParams.get("id") === `eq.${RESUME_ROW_ID}`) {
+                  if (scenario.unconfirmed && settledAlreadyTerminal && terminalReadCallsAfterSettle < 3) {
+                    terminalReadCallsAfterSettle += 1;
+                    return Response.json({ message: "terminal read timeout" }, { status: 500 });
+                  }
+                  return Response.json(resumeRow);
+                }
+                return Response.json([{
+                  ...resumeRow,
+                  status: "success",
+                  platform_post_url: scenario.isImage
+                    ? "https://www.threads.com/@th_user/post/final"
+                    : "https://www.instagram.com/reel/final/",
+                }]);
+              }
+              if (table === "posts") {
+                if (req.method === "PATCH") {
+                  const body = await req.json() as { metadata?: Record<string, unknown> };
+                  if (url.searchParams.get("metadata->>final_notification_sent") === "is.null" &&
+                      postMetadata.final_notification_sent != null) {
+                    return Response.json([]);
+                  }
+                  if (body.metadata) Object.assign(postMetadata, body.metadata);
+                  return Response.json([{ id: POST }]);
+                }
+                return Response.json({
+                  id: POST,
+                  user_id: OWNER,
+                  caption: "Rolled up before abandon",
+                  status: "completed",
+                  platforms: [scenario.isImage ? "threads" : "instagram"],
+                  created_at: new Date(nowMs).toISOString(),
+                  media_file_ids: ["media-1"],
+                  metadata: postMetadata,
+                });
+              }
+              if (table === "rpc/claim_threads_image_execution") return Response.json(true);
+              if (table === "rpc/partner_settle_platform_post") {
+                settledAlreadyTerminal = true;
+                resumeRow = {
+                  ...resumeRow,
+                  status: "success",
+                  platform_post_url: scenario.isImage
+                    ? "https://www.threads.com/@th_user/post/final"
+                    : "https://www.instagram.com/reel/final/",
+                };
+                return Response.json({ platform_post_id: RESUME_ROW_ID, settled: false, reason: "already terminal" });
+              }
+              if (table === "system_logs") return new Response(null, { status: 201 });
+              if (table === "api_logs") return req.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+              return Response.json([]);
+            };
+
+            const res = await handleProcessPostRequest(
+              new Request(`${ORIGIN}/functions/v1/process-post`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+                body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+              }),
+              { now: () => nowMs },
+            );
+            await Promise.allSettled(waitUntilPromises);
+            for (let i = 0; i < 20 && webhooks.length === 0; i++) {
+              await new Promise((r) => setTimeout(r, 10));
+            }
+
+            if (scenario.unconfirmed) {
+              assertEquals(res.status, 503, `${scenario.name}: unconfirmed terminal read returns 503`);
+              assertEquals(terminalReadCallsAfterSettle, 3, `${scenario.name}: must exhaust 3 terminal reads`);
+            } else {
+              assertEquals(res.status, 200, `${scenario.name}: already_terminal returns 200`);
+              const body = await res.json() as { notified: boolean; post_status: string; status: string };
+              assertEquals(body.status, "success");
+              assertEquals(body.post_status, "completed");
+              assertEquals(body.notified, true, `${scenario.name}: must deliver unclaimed notification`);
+            }
+            assertEquals(
+              webhooks.filter((w) => w.event === "post.completed").length,
+              1,
+              `${scenario.name}: must deliver unclaimed post.completed webhook even when post.status !== processing`,
+            );
+          } finally {
+            if (previousWaitUntil) {
+              (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime = { waitUntil: previousWaitUntil };
+            } else {
+              delete (globalThis as { EdgeRuntime?: unknown }).EdgeRuntime;
             }
           }
         }

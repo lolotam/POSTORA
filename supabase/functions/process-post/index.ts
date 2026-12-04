@@ -3118,24 +3118,20 @@ export async function handleProcessPostRequest(
           });
           if (recovery.kind === "error_response") return recovery.response;
           if (recovery.kind === "unconfirmed_terminal") {
-            if (post.status === "processing") {
-              await finishDeferredPost(supabase, post, row.id, {
-                results: recordedStoryResults(carried.recorded),
-                hasSuccess: carried.recorded.length > 0,
-                hasFailed: false,
-              });
-            }
+            await finishDeferredPost(supabase, post, row.id, {
+              results: recordedStoryResults(carried.recorded),
+              hasSuccess: carried.recorded.length > 0,
+              hasFailed: false,
+            });
             return recovery.errorResponse;
           }
           if (recovery.kind === "already_terminal") {
             const { stored, storedSummary } = recovery;
-            const finished = post.status === "processing"
-              ? await finishDeferredPost(supabase, post, row.id, {
-                results: [...storedSummary.results, ...recordedStoryResults(carried.recorded)],
-                hasSuccess: storedSummary.hasSuccess || carried.recorded.length > 0,
-                hasFailed: storedSummary.hasFailed,
-              })
-              : { finalStatus: post.status as string, notified: false };
+            const finished = await finishDeferredPost(supabase, post, row.id, {
+              results: [...storedSummary.results, ...recordedStoryResults(carried.recorded)],
+              hasSuccess: storedSummary.hasSuccess || carried.recorded.length > 0,
+              hasFailed: storedSummary.hasFailed,
+            });
             return createJsonResponse({
               success: true,
               status: stored.status,
@@ -3210,23 +3206,19 @@ export async function handleProcessPostRequest(
             platform: row.platform,
           });
           if ("errorResponse" in resolved) {
-            if (post.status === "processing") {
-              await finishDeferredPost(supabase, post, row.id, {
-                results: recordedStoryResults(carried.recorded),
-                hasSuccess: carried.recorded.length > 0,
-                hasFailed: false,
-              }, imageAttemptFence(deferral, row.response_data));
-            }
+            await finishDeferredPost(supabase, post, row.id, {
+              results: recordedStoryResults(carried.recorded),
+              hasSuccess: carried.recorded.length > 0,
+              hasFailed: false,
+            }, imageAttemptFence(deferral, row.response_data));
             return resolved.errorResponse;
           }
           const { stored, summary: storedSummary } = resolved;
-          const finished = post.status === "processing"
-            ? await finishDeferredPost(supabase, post, row.id, {
-              results: [...storedSummary.results, ...recordedStoryResults(carried.recorded)],
-              hasSuccess: storedSummary.hasSuccess || carried.recorded.length > 0,
-              hasFailed: storedSummary.hasFailed,
-            }, imageAttemptFence(deferral, row.response_data))
-            : { finalStatus: post.status as string, notified: false };
+          const finished = await finishDeferredPost(supabase, post, row.id, {
+            results: [...storedSummary.results, ...recordedStoryResults(carried.recorded)],
+            hasSuccess: storedSummary.hasSuccess || carried.recorded.length > 0,
+            hasFailed: storedSummary.hasFailed,
+          }, imageAttemptFence(deferral, row.response_data));
           return createJsonResponse({
             success: true,
             status: stored.status,
@@ -3253,9 +3245,11 @@ export async function handleProcessPostRequest(
         checkpointContainer: async (next) => {
           const previous = resume?.deferral.container_id;
           if (!previous) throw new Error("Missing deferred container checkpoint");
+          const mergedDeferred = mergeDeferredFields(resumeResponseData, next as unknown as Record<string, unknown>);
+          if (next.carousel_children === undefined) delete mergedDeferred.carousel_children;
           const responseData = {
             ...resumeResponseData,
-            deferred: mergeDeferredFields(resumeResponseData, next as unknown as Record<string, unknown>),
+            deferred: mergedDeferred,
           };
           const { data: changed, error: checkpointError } = await supabase
             .from("platform_posts")
