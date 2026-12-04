@@ -12,6 +12,7 @@ export const SWEEP_BUDGET_MS = 45_000;
  * dispatch admin alerts.
  */
 export const HEALTH_REPORT_BUDGET_MS = 12_000;
+export const GRANT_SCAN_BUDGET_MS = 4_000;
 export const WORKER_HEALTH_DEADLINE_MS = 57_000;
 
 /**
@@ -49,4 +50,19 @@ export function computeHealthScanDeadlineMs(
 /** Whether the health-scan deadline has been reached or passed. */
 export function isHealthBudgetExhausted(nowMs: number, deadlineMs: number): boolean {
   return nowMs >= deadlineMs;
+}
+
+/**
+ * Reserves a dedicated slice of the health scan budget for grant continuation
+ * so a slow fleet prefix scan never starves `readMetaGrantScanCandidates`.
+ */
+export function computeHealthPrefixDeadlineMs(
+  healthStartedAtMs: number,
+  healthDeadlineMs: number,
+  reserveGrantScan: boolean,
+): number {
+  if (!reserveGrantScan) return healthDeadlineMs;
+  const remainingMs = Math.max(0, healthDeadlineMs - healthStartedAtMs);
+  const reserveMs = Math.min(GRANT_SCAN_BUDGET_MS, Math.floor(remainingMs / 2));
+  return healthDeadlineMs - reserveMs;
 }

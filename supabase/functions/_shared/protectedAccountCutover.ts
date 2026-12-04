@@ -116,11 +116,10 @@ export async function readProtectedAuthorities(
   if (accountIds && accountIds.length === 0) return { has: () => false };
 
   for (const table of AUTHORITY_TABLES) {
-    let query = (client.from(table) as AuthorityTable).select("social_account_id, user_id");
-    if (accountIds) query = query.in("social_account_id", [...accountIds]);
-
     let response: { data?: unknown; error?: unknown };
     try {
+      let query = (client.from(table) as AuthorityTable).select("social_account_id, user_id");
+      if (accountIds) query = query.in("social_account_id", [...accountIds]);
       response = await query;
     } catch {
       logAuthorityReadFailure(table);
@@ -163,12 +162,11 @@ async function readUserAuthorityTable(
   table: string,
   owner: string,
 ): Promise<AuthorityTableReadResult> {
-  const query = (client.from(table) as AuthorityTable)
-    .select("social_account_id, user_id")
-    .eq("user_id", owner);
-
   let response: { data?: unknown; error?: unknown };
   try {
+    const query = (client.from(table) as AuthorityTable)
+      .select("social_account_id, user_id")
+      .eq("user_id", owner);
     response = await query;
   } catch {
     return { ok: false };

@@ -1,6 +1,9 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
   ACCOUNT_WORST_CASE_MS,
+  computeHealthPrefixDeadlineMs,
+  GRANT_SCAN_BUDGET_MS,
+  HEALTH_REPORT_BUDGET_MS,
   SWEEP_BUDGET_MS,
   mayStartAnotherAccount,
 } from "./sweepBudget.ts";
@@ -32,4 +35,20 @@ Deno.test("the reserve leaves headroom to persist results after the last account
 
 Deno.test("a sweep that has only just started may proceed", () => {
   assertEquals(mayStartAnotherAccount(0), true);
+});
+
+Deno.test("health prefix deadline reserves grant-scan budget only when protected reporting is active", () => {
+  const start = 1_700_000_000_000;
+  const fullDeadline = start + HEALTH_REPORT_BUDGET_MS;
+  assertEquals(
+    computeHealthPrefixDeadlineMs(start, fullDeadline, true),
+    fullDeadline - GRANT_SCAN_BUDGET_MS,
+  );
+  assertEquals(
+    computeHealthPrefixDeadlineMs(start, fullDeadline, false),
+    fullDeadline,
+  );
+  // Under a tight remaining window, reserve is bounded to half of remaining budget.
+  const tightDeadline = start + 2_000;
+  assertEquals(computeHealthPrefixDeadlineMs(start, tightDeadline, true), start + 1_000);
 });

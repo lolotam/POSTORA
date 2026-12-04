@@ -280,3 +280,49 @@ Deno.test("a transient single authority read failure recovers on retry", async (
   // Two tables, each failed once and succeeded on its single retry -> 4 reads.
   assertEquals(readCount, 4);
 });
+
+Deno.test("a synchronous authority query construction failure retries and fails closed when exhausted", async () => {
+  const createSyncThrowingClient = (failuresPerTable: number) => {
+    const attemptsByTable: Record<string, number> = {};
+    const client: AuthorityReaderClient = {
+      from(table: string) {
+        attemptsByTable[table] = (attemptsByTable[table] ?? 0) + 1;
+        if (attemptsByTable[table] <= failuresPerTable) {
+          throw new Error("sync client construction failure");
+        }
+        const eqValues: Array<{ column: string; value: unknown }> = [];
+        const query = {
+          select(_columns: string) {
+            return query;
+          },
+          eq(column: string, value: unknown) {
+            eqValues.push({ column, value });
+            return query;
+          },
+          then(ok: (value: unknown) => unknown, bad?: (reason: unknown) => unknown) {
+            const data = (ROWS[table] ?? []).filter((row) =>
+              eqValues.every((filter) => row[filter.column] === filter.value)
+            );
+            return Promise.resolve({ data, error: null }).then(ok, bad);
+          },
+        };
+        return query;
+      },
+    };
+    return { client, attemptsByTable };
+  };
+
+  // Synchronous throw on attempt 1 recovers on retry 2.
+  {
+    const { client, attemptsByTable } = createSyncThrowingClient(1);
+    assertEquals(await userOwnsProtectedAuthority(client, OWNER), { status: "owns" });
+    assertEquals(attemptsByTable.facebook_user_credential_bindings, 2);
+  }
+
+  // Synchronous throws across all attempts fail closed as unreadable.
+  {
+    const { client, attemptsByTable } = createSyncThrowingClient(2);
+    assertEquals(await userOwnsProtectedAuthority(client, OWNER), { status: "unreadable" });
+    assertEquals(attemptsByTable.facebook_user_credential_bindings, 2);
+  }
+});
