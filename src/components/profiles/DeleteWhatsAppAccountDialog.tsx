@@ -34,6 +34,51 @@ export interface DeleteWhatsAppAccountDialogProps {
   onConfirm: (accountId: string) => Promise<void>;
 }
 
+type OpeningStatus = "pending" | "failed" | "retrying" | "settled";
+
+interface OpeningState {
+  id: string | null;
+  status: OpeningStatus;
+  sawError: boolean;
+}
+
+/**
+ * Advances the per-opening verification state on account change or post-failure
+ * recovery refetches triggered while the dialog stays open.
+ */
+function nextOpeningState(
+  current: OpeningState,
+  openingId: string | null,
+  summary: {
+    data: unknown;
+    isFetching: boolean;
+    fetchStatus: string;
+    isError: boolean;
+  },
+): OpeningState | null {
+  if (current.id !== openingId) {
+    return { id: openingId, status: "pending", sawError: false };
+  }
+  const isFetching = summary.isFetching || summary.fetchStatus === "fetching";
+  const isSettledIdle =
+    !isFetching && summary.fetchStatus === "idle" && !summary.isError && Boolean(summary.data);
+
+  if (current.status === "failed") {
+    if (isFetching) return { ...current, status: "retrying" };
+    if (summary.isError && !current.sawError) return { ...current, sawError: true };
+    // Returning from error to idle with data indicates a recovery refetch succeeded.
+    if (current.sawError && isSettledIdle) return { ...current, status: "settled" };
+    return null;
+  }
+
+  if (current.status === "retrying" && !isFetching && summary.fetchStatus === "idle") {
+    if (isSettledIdle) return { ...current, status: "settled" };
+    return { ...current, status: "failed", sawError: summary.isError };
+  }
+
+  return null;
+}
+
 export function DeleteWhatsAppAccountDialog({
   account,
   onCancel,
@@ -60,33 +105,52 @@ export function DeleteWhatsAppAccountDialog({
   // belongs to and whether that opening's refetch has landed. A different id, or no
   // account at all, is unproven again from its very first render, which is why the
   // reset happens while rendering rather than in an effect.
-  const [opening, setOpening] = useState<{ id: string | null; settled: boolean }>({
+  const [opening, setOpening] = useState<OpeningState>({
     id: null,
-    settled: false,
+    status: "pending",
+    sawError: false,
   });
-  if (opening.id !== openingId) {
-    setOpening({ id: openingId, settled: false });
+  const openingUpdate = nextOpeningState(opening, openingId, summary);
+  if (openingUpdate) {
+    setOpening(openingUpdate);
   }
-  const openingRefetchSettled = opening.id === openingId && opening.settled;
+  const effectiveOpening = openingUpdate ?? opening;
+  const openingRefetchSettled =
+    effectiveOpening.id === openingId && effectiveOpening.status === "settled";
 
   useEffect(() => {
     if (!openingId) return;
+    let cancelled = false;
     void refetchSummary().then(
       (result) => {
+        if (cancelled) return;
         // A refetch that came back in error proves nothing about the count, so the
-        // opening stays unsettled. The failure is not lost: the query's own error state
-        // still shows the user why, and the guard below keeps Confirm locked.
-        if (result.isError) return;
-        // A late answer from a previous opening must not settle the current one.
-        setOpening((current) =>
-          current.id === openingId ? { ...current, settled: true } : current,
-        );
+        // opening stays unsettled; marking it failed lets a later retry refetch in
+        // this same opening settle it without closing and reopening the dialog.
+        setOpening((current) => {
+          if (current.id !== openingId) return current;
+          if (result.isError) {
+            return current.status === "pending"
+              ? { ...current, status: "failed" }
+              : current;
+          }
+          return { ...current, status: "settled" };
+        });
       },
       () => {
+        if (cancelled) return;
         // A rejected refetch leaves the opening unproven for the same reason, and must
         // not escape a fire-and-forget effect as an unhandled rejection.
+        setOpening((current) =>
+          current.id === openingId && current.status === "pending"
+            ? { ...current, status: "failed" }
+            : current,
+        );
       },
     );
+    return () => {
+      cancelled = true;
+    };
   }, [openingId, refetchSummary]);
 
   if (!account) return null;

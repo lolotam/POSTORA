@@ -124,14 +124,25 @@ async function enabledConfirmButton() {
  * refetch the test controls separately.
  */
 function deferredRefetch() {
-  let settle: (value: { isError: boolean }) => void = () => {};
-  const refetch = vi.fn();
-  refetch.mockReturnValue(
-    new Promise<{ isError: boolean }>((resolve) => {
-      settle = resolve;
-    }),
-  );
-  return { refetch, settle: (value: { isError: boolean }) => settle(value) };
+  const resolvers: Array<(value: { isError: boolean }) => void> = [];
+  let nextIndex = 0;
+  const refetch = vi.fn(
+    () =>
+      new Promise<{ isError: boolean }>((resolve) => {
+        resolvers.push(resolve);
+      }),
+  ) as unknown as ReturnType<typeof useWhatsAppSetupSummary>["refetch"];
+  return {
+    refetch,
+    settle: (value: { isError: boolean }) => {
+      const resolve = resolvers[nextIndex];
+      nextIndex += 1;
+      resolve?.(value);
+    },
+    settleCall: (callIndex: number, value: { isError: boolean }) => {
+      resolvers[callIndex]?.(value);
+    },
+  };
 }
 
 describe("DeleteWhatsAppAccountDialog", () => {
@@ -425,17 +436,31 @@ describe("DeleteWhatsAppAccountDialog", () => {
     expect(onConfirm).not.toHaveBeenCalled();
   });
 
-  it("disables confirm when opening refetch is paused with cached data, then enables once refetch completes", async () => {
+  it("disables confirm when a subsequent refetch is paused with cached data after opening settles, then enables once refetch completes", async () => {
     vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
       summaryResult(
         { ...mockSummaryData, connectors: 2 },
-        { isFetching: false, isError: false, fetchStatus: "paused" },
+        { isFetching: false, isError: false, fetchStatus: "idle" },
       ),
     );
 
     const onConfirm = vi.fn().mockResolvedValue(undefined);
 
     const { rerender } = renderDialog({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm,
+    });
+
+    await enabledConfirmButton();
+
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
+      summaryResult(
+        { ...mockSummaryData, connectors: 2 },
+        { isFetching: false, isError: false, fetchStatus: "paused" },
+      ),
+    );
+    rerender({
       account: sampleAccount,
       onCancel: vi.fn(),
       onConfirm,
@@ -565,6 +590,113 @@ describe("DeleteWhatsAppAccountDialog", () => {
 
     settle({ isError: false });
     await waitFor(() => expect(reopened).toBeEnabled());
+  });
+
+  it("recovers within the same opening when a retry refetch succeeds after the initial opening refetch failed", async () => {
+    const { refetch, settle } = deferredRefetch();
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
+      summaryResult({ ...mockSummaryData, connectors: 1 }, { refetch }),
+    );
+
+    const onConfirm = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = renderDialog({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm,
+    });
+
+    const confirmBtn = screen.getByRole("button", { name: /delete account/i });
+    expect(confirmBtn).toBeDisabled();
+
+    settle({ isError: true });
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
+      summaryResult(
+        { ...mockSummaryData, connectors: 1 },
+        { refetch, isError: true, isFetching: false, fetchStatus: "idle" },
+      ),
+    );
+    rerender({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm,
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(confirmBtn).toBeDisabled();
+
+    // A subsequent retry refetch starts and finishes successfully without closing/reopening.
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
+      summaryResult(
+        { ...mockSummaryData, connectors: 1 },
+        { refetch, isError: true, isFetching: true, fetchStatus: "fetching" },
+      ),
+    );
+    rerender({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm,
+    });
+    expect(confirmBtn).toBeDisabled();
+
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
+      summaryResult(
+        { ...mockSummaryData, connectors: 2 },
+        { refetch, isError: false, isFetching: false, fetchStatus: "idle" },
+      ),
+    );
+    rerender({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm,
+    });
+
+    const enabledBtn = await enabledConfirmButton();
+    fireEvent.click(enabledBtn);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(onConfirm).toHaveBeenCalledWith("wa-acc-123");
+  });
+
+  it("ignores a late resolution from an earlier opening after rapidly reopening the same account", async () => {
+    const { refetch, settleCall } = deferredRefetch();
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
+      summaryResult(mockSummaryData, { refetch }),
+    );
+
+    const onCancel = vi.fn();
+    const onConfirm = vi.fn().mockResolvedValue(undefined);
+
+    const { rerender } = renderDialog({
+      account: sampleAccount,
+      onCancel,
+      onConfirm,
+    });
+
+    expect(refetch).toHaveBeenCalledTimes(1);
+
+    // Close and immediately reopen the same account before the first refetch settles.
+    rerender({ account: null, onCancel, onConfirm });
+    rerender({ account: sampleAccount, onCancel, onConfirm });
+
+    expect(refetch).toHaveBeenCalledTimes(2);
+    const reopened = screen.getByRole("button", { name: /delete account/i });
+    expect(reopened).toBeDisabled();
+
+    // Resolving the first opening's promise must not settle the reopened dialog.
+    settleCall(0, { isError: false });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(reopened).toBeDisabled();
+    fireEvent.click(reopened);
+    expect(onConfirm).not.toHaveBeenCalled();
+
+    // Only the second opening's own refetch settles it.
+    settleCall(1, { isError: false });
+    await waitFor(() => expect(reopened).toBeEnabled());
+    fireEvent.click(reopened);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(onConfirm).toHaveBeenCalledWith("wa-acc-123");
   });
 
   it("disables confirm button and shows warning message when setup summary query fails", () => {
