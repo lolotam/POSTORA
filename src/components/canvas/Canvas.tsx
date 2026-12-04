@@ -113,6 +113,10 @@ function CanvasInner() {
     confirmDiscard,
     cancel: cancelDiscard,
   } = useUnsavedChangesGuard(hasUnsavedChanges);
+  const guardNavigationRef = useRef(guardNavigation);
+  useEffect(() => {
+    guardNavigationRef.current = guardNavigation;
+  }, [guardNavigation]);
   const pendingDiscardRef = useRef(pendingDiscard);
   useEffect(() => {
     pendingDiscardRef.current = pendingDiscard;
@@ -142,10 +146,13 @@ function CanvasInner() {
     saveWorkflow,
     getLastSaveFailure,
     loadWorkflow,
+    commitLoadedWorkflowId,
     cancelPendingLoad,
     executeWorkflow,
     setCurrentWorkflowId,
   } = useCanvasWorkflow();
+
+  const [graphRenderKey, setGraphRenderKey] = useState(0);
 
   const [isSavePending, setIsSavePending] = useState(false);
   const [isLoadPending, setIsLoadPending] = useState(false);
@@ -191,10 +198,64 @@ function CanvasInner() {
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [pendingDeleteIds, setPendingDeleteIds] = useState<string[]>([]);
 
+  // Execute workflow
+  const handleRun = useCallback(async () => {
+    const currentNodes = nodesRef.current;
+    const currentEdges = edgesRef.current;
+
+    if (currentNodes.length === 0) {
+      toast({ title: "Cannot run", description: "Add some nodes first.", variant: "destructive" });
+      return;
+    }
+
+    const platformNode = currentNodes.find(n => n.type === "platform");
+    if (!platformNode) {
+      toast({ 
+        title: "Missing Platform node", 
+        description: "Add a Platform node to publish your post.", 
+        variant: "destructive" 
+      });
+      return;
+    }
+
+    const platformData = platformNode.data as { scheduledAt?: string };
+    const scheduledAt = platformData?.scheduledAt ? new Date(platformData.scheduledAt) : undefined;
+
+    const result = await executeWorkflow(currentNodes, currentEdges, scheduledAt);
+
+    if (result.errors && result.errors.length > 0) {
+      toast({ 
+        title: "Some platforms failed", 
+        description: result.errors.join(", "),
+        variant: "destructive" 
+      });
+    }
+  }, [executeWorkflow, toast]);
+
+  const createPlatformCallbacks = useCallback(
+    () => ({
+      onPublish: () => handleRun(),
+      onSchedule: (date: Date) => {
+        toast({
+          title: "Schedule set",
+          description: `Post will be published on ${date.toLocaleDateString()} at ${date.toLocaleTimeString()}`,
+        });
+      },
+    }),
+    [handleRun, toast],
+  );
+
   const applyWorkflowData = useCallback(
-    (data: { name: string; nodes: Node[]; edges: Edge[]; viewport?: { x: number; y: number; zoom: number } }) => {
+    (data: { id?: string; name: string; nodes: Node[]; edges: Edge[]; viewport?: { x: number; y: number; zoom: number } }) => {
       canvasSessionRef.current += 1;
-      const cleanNodes = stripTransientNodesState(data.nodes);
+      if (data.id) {
+        commitLoadedWorkflowId(data.id);
+      }
+      const cleanNodes = stripTransientNodesState(data.nodes).map((node) =>
+        node.type === "platform"
+          ? { ...node, data: { ...node.data, ...createPlatformCallbacks() } }
+          : node,
+      );
       const cleanEdges = stripTransientEdgesState(data.edges);
       setNodes(cleanNodes);
       setEdges(cleanEdges);
@@ -202,11 +263,12 @@ function CanvasInner() {
       if (data.viewport) {
         setViewport(data.viewport);
       }
+      setGraphRenderKey((key) => key + 1);
       setAutoSaveFailureCount(0);
       setAutoSaveStopped(false);
       setBaselineSnapshot(serializeCanvasSnapshot(cleanNodes, cleanEdges, data.name));
     },
-    [setNodes, setEdges, setViewport],
+    [setNodes, setEdges, setViewport, commitLoadedWorkflowId, createPlatformCallbacks],
   );
 
   const commitWorkflowSave = useCallback(
@@ -247,6 +309,11 @@ function CanvasInner() {
           const failure = getLastSaveFailure?.();
           if (failure?.permanent) {
             setAutoSaveStopped(true);
+            toast({
+              title: "Autosave stopped",
+              description: failure.message,
+              variant: "destructive",
+            });
           } else {
             setAutoSaveFailureCount((count) => count + 1);
           }
@@ -258,7 +325,7 @@ function CanvasInner() {
         setIsSavePending(false);
       }
     },
-    [saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport],
+    [saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, toast],
   );
 
   const autoSaveDelay = getAutosaveDelayMs(autoSaveFailureCount);
@@ -279,13 +346,19 @@ function CanvasInner() {
   const startWorkflowLoad = useCallback(
     async (workflowId: string) => {
       debouncedAutoSaveRef.current?.cancel();
+      const snapshotAtLoadStart = lastSnapshotRef.current;
       const loadToken = ++loadRequestRef.current;
       setIsLoadPending(true);
       try {
         const data = await loadWorkflow(workflowId);
         if (loadRequestRef.current === loadToken) {
           if (data) {
-            applyWorkflowData(data);
+            if (lastSnapshotRef.current !== snapshotAtLoadStart) {
+              pendingDiscardKindRef.current = "load";
+              guardNavigationRef.current(() => applyWorkflowData(data));
+            } else {
+              applyWorkflowData(data);
+            }
           } else {
             setFailedLoadNonce((n) => n + 1);
           }
@@ -307,11 +380,18 @@ function CanvasInner() {
       attemptedUrlWorkflowIdRef.current = null;
       return;
     }
+    if (
+      saveInFlightRef.current &&
+      savingWorkflowIdRef.current !== null &&
+      workflowId === savingWorkflowIdRef.current
+    ) {
+      return;
+    }
     if (!currentWorkflowId && attemptedUrlWorkflowIdRef.current !== workflowId) {
       attemptedUrlWorkflowIdRef.current = workflowId;
       void startWorkflowLoad(workflowId);
     }
-  }, [searchParams, currentWorkflowId, startWorkflowLoad]);
+  }, [searchParams, currentWorkflowId, saveInFlight, startWorkflowLoad]);
 
   useEffect(() => {
     if (
@@ -409,24 +489,18 @@ function CanvasInner() {
         id: `${type}-${Date.now()}`,
         type: type,
         position,
-        data: { 
-          type, 
-          label: nodeDefinition.label, 
+        data: {
+          type,
+          label: nodeDefinition.label,
           config: {},
-          onPublish: () => handleRun(),
-          onSchedule: (date: Date) => {
-            toast({ 
-              title: "Schedule set", 
-              description: `Post will be published on ${date.toLocaleDateString()} at ${date.toLocaleTimeString()}` 
-            });
-          },
+          ...(type === "platform" ? createPlatformCallbacks() : {}),
         },
       };
 
       setNodes((nds) => [...nds, newNode]);
       toast({ title: "Node added", description: `${nodeDefinition.label} added to canvas` });
     },
-    [getViewport, setNodes, saveToHistory, toast]
+    [getViewport, setNodes, saveToHistory, toast, createPlatformCallbacks]
   );
 
   const onDragStart = useCallback((event: React.DragEvent, nodeType: string) => {
@@ -441,46 +515,13 @@ function CanvasInner() {
     await commitWorkflowSave(currentWorkflowIdRef.current || undefined, "manual");
   }, [commitWorkflowSave]);
 
-  // Execute workflow
-  const handleRun = useCallback(async () => {
-    const currentNodes = nodesRef.current;
-    const currentEdges = edgesRef.current;
-
-    if (currentNodes.length === 0) {
-      toast({ title: "Cannot run", description: "Add some nodes first.", variant: "destructive" });
-      return;
-    }
-
-    const platformNode = currentNodes.find(n => n.type === "platform");
-    if (!platformNode) {
-      toast({ 
-        title: "Missing Platform node", 
-        description: "Add a Platform node to publish your post.", 
-        variant: "destructive" 
-      });
-      return;
-    }
-
-    const platformData = platformNode.data as any;
-    const scheduledAt = platformData?.scheduledAt ? new Date(platformData.scheduledAt) : undefined;
-
-    const result = await executeWorkflow(currentNodes, currentEdges, scheduledAt);
-
-    if (result.errors && result.errors.length > 0) {
-      toast({ 
-        title: "Some platforms failed", 
-        description: result.errors.join(", "),
-        variant: "destructive" 
-      });
-    }
-  }, [executeWorkflow, toast]);
-
   const resetToBlankCanvas = useCallback(() => {
     debouncedAutoSaveRef.current?.cancel();
     loadRequestRef.current += 1;
     canvasSessionRef.current += 1;
     cancelPendingLoad();
     setIsLoadPending(false);
+    setGraphRenderKey((key) => key + 1);
     setAutoSaveFailureCount(0);
     setAutoSaveStopped(false);
     setNodes([]);
@@ -615,6 +656,7 @@ function CanvasInner() {
         <div ref={reactFlowWrapper} className="flex-1 relative">
           {/* Background halos for depth */}
           <ReactFlow
+            key={graphRenderKey}
             nodes={nodes}
             edges={edges}
             onNodesChange={onNodesChange}

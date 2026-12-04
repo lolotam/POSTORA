@@ -77,6 +77,7 @@ describe("WorkflowListDrawer reload disable & accessibility (#578)", () => {
     expect(deleteAButton).toBeEnabled();
     expect(deleteAButton).not.toHaveAttribute("aria-disabled");
     expect(deleteAButton.closest("[aria-disabled='true']")).toBeNull();
+    expect(deleteAButton).toHaveClass("focus-visible:opacity-100", "group-focus-within:opacity-100");
 
     fireEvent.click(loadAButton);
     expect(onLoad).not.toHaveBeenCalled();

@@ -59,6 +59,17 @@ describe("serializeCanvasSnapshot", () => {
     expect(withTransientUi).toBe(clean);
   });
 
+  it("strips non-callable stored onPublish and onSchedule fields from node data", () => {
+    const clean = serializeCanvasSnapshot([makeNode({ type: "platform", data: { enabledPlatforms: ["instagram"] } })], [], "Flow");
+    const withPersistedCallbacks = serializeCanvasSnapshot(
+      [makeNode({ type: "platform", data: { enabledPlatforms: ["instagram"], onPublish: true, onSchedule: "bad" } })],
+      [],
+      "Flow",
+    );
+
+    expect(withPersistedCallbacks).toBe(clean);
+  });
+
   it("detects node data, position, and workflow name changes", () => {
     const baseline = serializeCanvasSnapshot([makeNode()], [], "Flow");
     expect(serializeCanvasSnapshot([makeNode({ position: { x: 50, y: 20 } })], [], "Flow")).not.toBe(baseline);
@@ -84,6 +95,24 @@ describe("validateAndNormalizeLoadedGraph", () => {
     expect(result?.nodes[0]).not.toHaveProperty("resizing");
     expect(result?.nodes[0]).not.toHaveProperty("measured");
     expect(result?.edges[0]).not.toHaveProperty("selected");
+  });
+
+  it("strips stored onPublish and onSchedule keys from loaded node data", () => {
+    const result = validateAndNormalizeLoadedGraph(
+      [
+        makeNode({
+          id: "n1",
+          type: "platform",
+          data: { enabledPlatforms: ["instagram"], onPublish: true, onSchedule: { bad: 1 } },
+        }),
+      ],
+      [],
+    );
+
+    expect(result).not.toBeNull();
+    expect(result?.nodes[0].data).toEqual({ enabledPlatforms: ["instagram"] });
+    expect(result?.nodes[0].data).not.toHaveProperty("onPublish");
+    expect(result?.nodes[0].data).not.toHaveProperty("onSchedule");
   });
 
   it.each([
@@ -112,8 +141,32 @@ describe("validateAndNormalizeLoadedGraph", () => {
     { label: "caption non-string generatedImage (#578)", nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, data: { generatedImage: 123 } }], edges: [] },
     { label: "media non-array mediaFiles (#578)", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: "bad" } }], edges: [] },
     { label: "media invalid mediaFiles entry (#578)", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: [null] } }], edges: [] },
+    { label: "media entry missing id", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: [{ url: "https://example.com/a.png", type: "image" }] } }], edges: [] },
+    { label: "media entry empty id", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: [{ id: "", url: "https://example.com/a.png", type: "image" }] } }], edges: [] },
+    { label: "media entry non-finite width", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: [{ id: "m1", url: "https://example.com/a.png", type: "image", width: "100" }] } }], edges: [] },
+    { label: "media entry non-finite height", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: [{ id: "m1", url: "https://example.com/a.png", type: "image", height: Number.NaN }] } }], edges: [] },
+    {
+      label: "media duplicate mediaFiles ids",
+      nodes: [
+        {
+          id: "n1",
+          type: "media",
+          position: { x: 0, y: 0 },
+          data: {
+            mediaFiles: [
+              { id: "m1", url: "https://example.com/a.png", type: "image" },
+              { id: "m1", url: "https://example.com/b.png", type: "image" },
+            ],
+          },
+        },
+      ],
+      edges: [],
+    },
     { label: "platform non-array selectedAccountIds (#578)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { selectedAccountIds: "acc-1" } }], edges: [] },
     { label: "platform invalid scheduledAt (#578)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "not-a-date" } }], edges: [] },
+    { label: "platform date-only scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-12-01" } }], edges: [] },
+    { label: "platform rolled calendar date scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-02-30T10:00:00.000Z" } }], edges: [] },
+    { label: "platform non-leap Feb 29 scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-02-29T10:00:00.000Z" } }], edges: [] },
     { label: "platform non-object settings (#578)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: "bad" } }], edges: [] },
     { label: "duplicate node ids (#578)", nodes: [makeNode({ id: "dup" }), makeNode({ id: "dup", position: { x: 50, y: 50 } })], edges: [] },
     {

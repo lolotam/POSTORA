@@ -166,12 +166,17 @@ describe("Canvas workflow save generation guard", () => {
     });
     expect(result.current.currentWorkflowId).toBeNull();
 
-    // Scenario B: insert in flight, user loads another workflow -> currentWorkflowId stays "wf-loaded"
+    // Scenario B: insert in flight, user loads and commits another workflow -> currentWorkflowId stays "wf-loaded"
     act(() => {
       pendingSave = result.current.saveWorkflow({ name: "Draft B", nodes: [], edges: [] });
     });
     await act(async () => {
-      await result.current.loadWorkflow("wf-loaded");
+      const loaded = await result.current.loadWorkflow("wf-loaded");
+      expect(loaded?.id).toBe("wf-loaded");
+    });
+    expect(result.current.currentWorkflowId).toBeNull();
+    act(() => {
+      result.current.commitLoadedWorkflowId("wf-loaded");
     });
     expect(result.current.currentWorkflowId).toBe("wf-loaded");
 
@@ -226,7 +231,7 @@ describe("Canvas workflow save generation guard", () => {
     });
     expect(result.current.currentWorkflowId).toBeNull();
 
-    // Resolve winning Load B second: applies B's data and sets currentWorkflowId to "wf-b".
+    // Resolve winning Load B second: returns B's data without prematurely mutating currentWorkflowId.
     await act(async () => {
       resolveLoadB({
         data: {
@@ -246,6 +251,10 @@ describe("Canvas workflow save generation guard", () => {
       expect(loaded?.nodes[0]).not.toHaveProperty("dragging");
       expect(loaded?.nodes[0]).not.toHaveProperty("selected");
       expect(loaded?.edges[0]).not.toHaveProperty("selected");
+    });
+    expect(result.current.currentWorkflowId).toBeNull();
+    act(() => {
+      result.current.commitLoadedWorkflowId("wf-b");
     });
     expect(result.current.currentWorkflowId).toBe("wf-b");
   });
@@ -287,6 +296,9 @@ describe("Canvas workflow save generation guard", () => {
       await act(async () => {
         const valid = await result.current.loadWorkflow("wf-valid");
         expect(valid?.id).toBe("wf-valid");
+      });
+      act(() => {
+        result.current.commitLoadedWorkflowId("wf-valid");
       });
       expect(result.current.currentWorkflowId).toBe("wf-valid");
 
@@ -371,6 +383,9 @@ describe("Canvas workflow save generation guard", () => {
       expect(loadedB?.id).toBe("wf-b");
     });
     expect(result.current.isLoading).toBe(false);
+    act(() => {
+      result.current.commitLoadedWorkflowId("wf-b");
+    });
     expect(result.current.currentWorkflowId).toBe("wf-b");
   });
 
@@ -451,8 +466,13 @@ describe("Canvas workflow save generation guard", () => {
     errorSpy.mockRestore();
   });
 
-  it("classifies 4xx save errors as permanent with an Autosave stopped toast and 5xx as retryable (#577)", async () => {
+  it("suppresses Autosave stopped toast inside saveWorkflow for permanent autosave errors and classifies 5xx as retryable (#577)", async () => {
     const single = vi.fn()
+      .mockResolvedValueOnce({
+        data: null,
+        status: 403,
+        error: { message: "Forbidden", code: "42501" },
+      })
       .mockResolvedValueOnce({
         data: null,
         status: 403,
@@ -480,8 +500,15 @@ describe("Canvas workflow save generation guard", () => {
       ).toBeNull();
     });
     expect(result.current.getLastSaveFailure()).toMatchObject({ permanent: true, status: 403 });
+    expect(toast).not.toHaveBeenCalled();
+
+    await act(async () => {
+      expect(
+        await result.current.saveWorkflow({ id: "wf-1", name: "Flow", nodes: [], edges: [] }),
+      ).toBeNull();
+    });
     expect(toast).toHaveBeenCalledWith(
-      expect.objectContaining({ title: "Autosave stopped", description: "Forbidden", variant: "destructive" }),
+      expect.objectContaining({ title: "Save failed", description: "Forbidden", variant: "destructive" }),
     );
 
     await act(async () => {
@@ -490,5 +517,8 @@ describe("Canvas workflow save generation guard", () => {
       ).toBeNull();
     });
     expect(result.current.getLastSaveFailure()).toMatchObject({ permanent: false, status: 503 });
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Save failed", description: "Service unavailable", variant: "destructive" }),
+    );
   });
 });

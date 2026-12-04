@@ -49,13 +49,17 @@ export function isPermanentSaveFailure(error: unknown, httpStatus?: number | nul
   const errorRecord =
     error !== null && typeof error === "object" ? (error as Record<string, unknown>) : null;
   const status = extractHttpStatus(errorRecord, httpStatus);
-  if (status !== undefined && status >= 400 && status < 500) {
-    return true;
+  if (status !== undefined) {
+    return status >= 400 && status < 500 && status !== 408 && status !== 429;
   }
 
   const code = errorRecord && typeof errorRecord.code === "string" ? errorRecord.code : undefined;
   if (!code) {
     return false;
   }
-  return PERMANENT_PG_CODES.has(code) || /^4\d\d$/.test(code) || /^PGRST[123]\d\d$/.test(code);
+  return (
+    PERMANENT_PG_CODES.has(code) ||
+    (/^4\d\d$/.test(code) && code !== "408" && code !== "429") ||
+    /^PGRST[123]\d\d$/.test(code)
+  );
 }

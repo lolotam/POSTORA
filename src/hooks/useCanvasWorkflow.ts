@@ -79,6 +79,11 @@ export function useCanvasWorkflow() {
     setIsLoading(false);
   }, []);
 
+  const commitLoadedWorkflowId = useCallback((workflowId: string) => {
+    sessionEpochRef.current += 1;
+    setCurrentWorkflowId(workflowId);
+  }, []);
+
   const selectWorkflowId = useCallback((id: string | null) => {
     cancelPendingLoad();
     sessionEpochRef.current += 1;
@@ -152,11 +157,13 @@ export function useCanvasWorkflow() {
       const status = error instanceof WorkflowSaveError ? error.status : undefined;
       const code = error instanceof WorkflowSaveError ? error.code : undefined;
       lastSaveFailureRef.current = { message, permanent, status, code };
-      toast({
-        title: options?.isAutoSave && permanent ? "Autosave stopped" : "Save failed",
-        description: message,
-        variant: "destructive",
-      });
+      if (!(options?.isAutoSave && permanent)) {
+        toast({
+          title: "Save failed",
+          description: message,
+          variant: "destructive",
+        });
+      }
       return null;
     } finally {
       savingRef.current = false;
@@ -189,10 +196,6 @@ export function useCanvasWorkflow() {
       if (!normalized) {
         throw new Error("Invalid workflow graph data");
       }
-
-      // Bind workflow id and advance session epoch only after graph validation succeeds.
-      sessionEpochRef.current += 1;
-      setCurrentWorkflowId(data.id);
 
       return {
         id: data.id,
@@ -404,6 +407,7 @@ export function useCanvasWorkflow() {
     saveWorkflow,
     getLastSaveFailure,
     loadWorkflow,
+    commitLoadedWorkflowId,
     cancelPendingLoad,
     listWorkflows,
     executeWorkflow,

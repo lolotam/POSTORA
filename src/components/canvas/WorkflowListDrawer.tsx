@@ -164,7 +164,7 @@ export function WorkflowListDrawer({
                           variant="ghost"
                           size="icon"
                           aria-label={`Delete ${wf.name}`}
-                          className="h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity shrink-0"
+                          className="h-7 w-7 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100 transition-opacity shrink-0"
                           onClick={() => setDeleteId(wf.id)}
                         >
                           <Trash2 className="h-3.5 w-3.5 text-destructive" />

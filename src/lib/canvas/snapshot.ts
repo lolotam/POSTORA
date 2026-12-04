@@ -1,9 +1,18 @@
 import type { Edge, Node } from "@xyflow/react";
 
+function isPlainObjectEntry(entry: unknown): entry is Record<string, unknown> {
+  return entry !== null && typeof entry === "object" && !Array.isArray(entry);
+}
+
 function normalizeNodeForSnapshot(node: Node): Node {
-  // Strip ReactFlow-managed transient UI fields so selecting, dragging,
-  // or DOM measurement does not mark an unchanged workflow dirty or leak into saves.
+  // Strip ReactFlow-managed transient UI fields and runtime-only callbacks so selecting,
+  // dragging, DOM measurement, or non-callable stored callbacks do not mark an unchanged
+  // workflow dirty or leak into saves.
   const { selected: _selected, dragging: _dragging, measured: _measured, resizing: _resizing, ...rest } = node;
+  if (isPlainObjectEntry(rest.data) && ("onPublish" in rest.data || "onSchedule" in rest.data)) {
+    const { onPublish: _onPublish, onSchedule: _onSchedule, ...cleanData } = rest.data;
+    return { ...rest, data: cleanData } as Node;
+  }
   return rest as Node;
 }
 
@@ -22,10 +31,6 @@ export function stripTransientEdgesState(edges: readonly Edge[]): Edge[] {
   return edges.map(normalizeEdgeForSnapshot);
 }
 
-function isPlainObjectEntry(entry: unknown): entry is Record<string, unknown> {
-  return entry !== null && typeof entry === "object" && !Array.isArray(entry);
-}
-
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
@@ -42,14 +47,45 @@ function isOptionalStringArray(value: unknown): boolean {
   return value === undefined || (Array.isArray(value) && value.every((item) => typeof item === "string"));
 }
 
-function isValidMediaFileEntry(entry: unknown): boolean {
+const ISO_DATETIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function isValidIsoDatetime(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const match = ISO_DATETIME_RE.exec(value);
+  if (!match) return false;
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime())) return false;
+  return (
+    parsed.getUTCFullYear() === Number(match[1]) &&
+    parsed.getUTCMonth() + 1 === Number(match[2]) &&
+    parsed.getUTCDate() === Number(match[3])
+  );
+}
+
+function isValidMediaFileEntry(entry: unknown): entry is { id: string } {
   if (!isPlainObjectEntry(entry)) return false;
   return (
+    isNonEmptyString(entry.id) &&
     typeof entry.url === "string" &&
     typeof entry.type === "string" &&
-    isOptionalString(entry.id) &&
-    isOptionalString(entry.name)
+    isOptionalString(entry.name) &&
+    (entry.width === undefined || isFiniteNumber(entry.width)) &&
+    (entry.height === undefined || isFiniteNumber(entry.height))
   );
+}
+
+function isValidMediaFilesList(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!Array.isArray(value)) return false;
+  const seenIds = new Set<string>();
+  for (const entry of value) {
+    if (!isValidMediaFileEntry(entry) || seenIds.has(entry.id)) {
+      return false;
+    }
+    seenIds.add(entry.id);
+  }
+  return true;
 }
 
 function isValidPlatformSettings(value: unknown): boolean {
@@ -65,17 +101,12 @@ function isValidNodeDataForType(type: unknown, data: Record<string, unknown>): b
     case "caption":
       return isOptionalString(data.caption) && isOptionalString(data.generatedImage);
     case "media":
-      return (
-        isOptionalString(data.activeTab) &&
-        (data.mediaFiles === undefined ||
-          (Array.isArray(data.mediaFiles) && data.mediaFiles.every(isValidMediaFileEntry)))
-      );
+      return isOptionalString(data.activeTab) && isValidMediaFilesList(data.mediaFiles);
     case "platform":
       return (
         isOptionalStringArray(data.selectedAccountIds) &&
         isOptionalStringArray(data.enabledPlatforms) &&
-        (data.scheduledAt === undefined ||
-          (typeof data.scheduledAt === "string" && Number.isFinite(Date.parse(data.scheduledAt)))) &&
+        (data.scheduledAt === undefined || isValidIsoDatetime(data.scheduledAt)) &&
         isValidPlatformSettings(data.settings) &&
         (data.executionResults === undefined || isPlainObjectEntry(data.executionResults))
       );
