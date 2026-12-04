@@ -1086,7 +1086,7 @@ async function downloadMediaAsArrayBuffer(url: string): Promise<{
  */
 function isVideoUrl(url: string): boolean {
   const cleanUrl = url.split("?")[0].toLowerCase();
-  if (/\.(mp4|mov|avi|wmv|webm|m4v|mkv|flv|3gp)$/.test(cleanUrl)) return true;
+  if (/\.(mp4|mov|avi|wmv|webm|m4v|mkv|flv|3gp|ogv)$/.test(cleanUrl)) return true;
   if (cleanUrl.includes("/video/upload/")) return true; // Cloudinary video URLs
   return false;
 }
@@ -4716,12 +4716,28 @@ async function postToFacebook(
       if (mediaUrls.length === 0) {
         throw new Error("FACEBOOK_REELS_MEDIA_REQUIRED: Facebook Reel requires at least one image or video.");
       }
+      const explicitVideoIndex = mediaFiles.findIndex(
+        (file) =>
+          file.file_type?.trim().toLowerCase() === "video" ||
+          file.mime_type?.trim().toLowerCase().startsWith("video/"),
+      );
+      const videoIndex = explicitVideoIndex >= 0
+        ? explicitVideoIndex
+        : mediaFiles.findIndex((file) => {
+          const fileType = file.file_type?.trim().toLowerCase();
+          const mimeType = file.mime_type?.trim().toLowerCase();
+          const isImageRow = fileType === "image" || fileType === "gif" || Boolean(mimeType?.startsWith("image/"));
+          return !isImageRow && typeof file.file_path === "string" && isVideoUrl(file.file_path);
+        });
+      const reelMediaUrl = (videoIndex >= 0 && videoIndex < mediaUrls.length ? mediaUrls[videoIndex] : undefined) ??
+        mediaUrls.find(isVideoUrl) ??
+        mediaUrls[0];
       const reelResult = await postFacebookReel(
         pageId,
         accessToken,
         username,
         post.caption || "",
-        mediaUrls[0],
+        reelMediaUrl,
         metadata?.facebook_reel_description,
         post,
         observeReply
