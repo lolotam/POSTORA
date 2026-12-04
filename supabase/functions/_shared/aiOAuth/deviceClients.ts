@@ -171,6 +171,27 @@ async function safeReadJson(response: Response, signal?: AbortSignal): Promise<u
   }
 }
 
+async function readProviderJson(
+  response: Response,
+  context: {
+    errorCode: "device_start_failed" | "exchange_failed" | "refresh_failed";
+    label: string;
+    knownSecrets: string | readonly string[];
+    signal?: AbortSignal;
+  },
+): Promise<unknown> {
+  try {
+    return await safeReadJson(response, context.signal);
+  } catch (err) {
+    if (context.signal?.aborted) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new AiOAuthError(
+      context.errorCode,
+      redactProviderError(`${context.label} (${response.status}): ${msg}`, context.knownSecrets, 300),
+    );
+  }
+}
+
 async function boundedFetch(
   fetchImpl: typeof fetch,
   url: string,
@@ -186,7 +207,9 @@ async function boundedFetch(
 }
 
 function assertPlanEnvelopeOk(body: unknown, errorCode: "device_start_failed" | "exchange_failed" | "refresh_failed"): Record<string, unknown> {
-  if (!body || typeof body !== "object") {
+  // An array is a parsed JSON body that carries no envelope at all: treating it
+  // as an object would let `[]` reach the caller as a successful empty envelope.
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new AiOAuthError(errorCode, "invalid JSON response from provider");
   }
   const record = body as Record<string, unknown>;
@@ -526,18 +549,18 @@ export async function refreshKimiCredentials(
     const msg = err instanceof Error ? err.message : String(err);
     throw new AiOAuthError("refresh_failed", redactProviderError(`Kimi refresh failed: ${msg}`, refreshToken, 300));
   }
+  const json = await readProviderJson(response, {
+    errorCode: "refresh_failed",
+    label: "Kimi refresh failed",
+    knownSecrets: refreshToken,
+  });
   if (!response.ok) {
-    if (response.status === 400 || response.status === 401 || response.status === 403) {
-      throw new AiOAuthError("reauth_required", `Kimi refresh unauthorized (${response.status})`);
-    }
-    const json = await safeReadJson(response);
     const code = sanitizeErrorCode(extractOAuthErrorCode(json), refreshToken);
     if (code === "invalid_grant") {
       throw new AiOAuthError("reauth_required", `Kimi refresh unauthorized (${response.status})`);
     }
     throw new AiOAuthError("refresh_failed", `Kimi refresh failed (${response.status})`);
   }
-  const json = await safeReadJson(response);
   const parsed = parseKimiTokenCredentials(json, now, refreshToken, "refresh_failed");
   return { credentials: parsed.credentials, expiresAt: parsed.expiresAt };
 }
@@ -694,21 +717,40 @@ export async function refreshMiniMaxCredentials(
     const msg = err instanceof Error ? err.message : String(err);
     throw new AiOAuthError("refresh_failed", redactProviderError(`MiniMax refresh failed: ${msg}`, refreshToken, 300));
   }
+  const raw = await readProviderJson(response, {
+    errorCode: "refresh_failed",
+    label: "MiniMax refresh failed",
+    knownSecrets: refreshToken,
+  });
   if (!response.ok) {
-    if (response.status === 400 || response.status === 401 || response.status === 403) {
-      throw new AiOAuthError("reauth_required", `MiniMax refresh unauthorized (${response.status})`);
-    }
-    const raw = await safeReadJson(response);
     const code = sanitizeErrorCode(extractOAuthErrorCode(raw), refreshToken);
     if (code === "invalid_grant") {
       throw new AiOAuthError("reauth_required", `MiniMax refresh unauthorized (${response.status})`);
     }
     throw new AiOAuthError("refresh_failed", `MiniMax refresh failed (${response.status})`);
   }
-  const raw = await safeReadJson(response);
-  const body = assertPlanEnvelopeOk(raw, "refresh_failed");
-  if (body.status !== "success") {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new AiOAuthError("refresh_failed", "invalid JSON response from provider");
+  }
+  // A 2xx is not proof of a live grant, and MiniMax error envelopes can pair a
+  // failing `code` / `base_resp.status_code` with the revocation signal: check
+  // explicit revocation before generic envelope validation, then require
+  // `status === "success"` before parsing credentials.
+  const rawRecord = raw as Record<string, unknown>;
+  const oauthCode = sanitizeErrorCode(extractOAuthErrorCode(rawRecord), refreshToken);
+  const envelopeStatus = typeof rawRecord.status === "string" ? rawRecord.status : null;
+  const revoked =
+    oauthCode === "invalid_grant" ||
+    oauthCode === "expired_token" ||
+    envelopeStatus === "expired" ||
+    envelopeStatus === "denied" ||
+    envelopeStatus === "revoked";
+  if (revoked) {
     throw new AiOAuthError("reauth_required", "MiniMax refresh token is no longer active");
+  }
+  const body = assertPlanEnvelopeOk(rawRecord, "refresh_failed");
+  if (body.status !== "success") {
+    throw new AiOAuthError("refresh_failed", "MiniMax refresh response did not report success");
   }
   const parsed = parseMiniMaxTokenCredentials(body, now, refreshToken, "refresh_failed");
   return { credentials: parsed.credentials, expiresAt: parsed.expiresAt };
@@ -731,20 +773,44 @@ async function zaiJsonRequest(
     const msg = err instanceof Error ? err.message : String(err);
     throw new AiOAuthError(errorCode, redactProviderError(`Z.ai request failed: ${msg}`, knownSecrets, 300));
   }
+  const raw = await readProviderJson(response, {
+    errorCode,
+    label: "Z.ai request failed",
+    knownSecrets,
+    signal,
+  });
   if (!response.ok) {
     signal?.throwIfAborted();
-    if (errorCode === "refresh_failed" && (response.status === 401 || response.status === 403)) {
-      throw new AiOAuthError("reauth_required", `Z.ai authorization failed (${response.status})`);
-    }
-    const raw = await safeReadJson(response, signal);
     const code = extractOAuthErrorCode(raw);
     const safeCode = sanitizeErrorCode(code, knownSecrets);
-    if (safeCode === "invalid_grant" && errorCode === "refresh_failed") {
+    // Only /api/auth/z/login presents the stored OAuth token directly; downstream
+    // /api/biz/* 401/403s can be project-permission or transient business-token errors.
+    const isOAuthTokenLogin = url === `${ZAI_HOST}/api/auth/z/login`;
+    // A status-only 401 is only a revocation signal when `/api/auth/z/login`
+    // answered with a JSON object carrying no structured `error` field/code.
+    // Structured transient/client/server errors stay retryable unless an explicit
+    // token-revocation code is present.
+    const hasJsonObjectBody = raw !== null && typeof raw === "object" && !Array.isArray(raw);
+    const rawErrorField = hasJsonObjectBody ? (raw as Record<string, unknown>).error : undefined;
+    const hasStructuredError =
+      code !== null ||
+      (typeof rawErrorField === "string"
+        ? rawErrorField.trim().length > 0
+        : rawErrorField !== undefined && rawErrorField !== null);
+    const isExplicitLoginRevocationCode =
+      safeCode === "invalid_token" || safeCode === "expired_token" || safeCode === "token_expired";
+    if (
+      errorCode === "refresh_failed" &&
+      (safeCode === "invalid_grant" ||
+        (isOAuthTokenLogin &&
+          response.status === 401 &&
+          hasJsonObjectBody &&
+          (isExplicitLoginRevocationCode || !hasStructuredError)))
+    ) {
       throw new AiOAuthError("reauth_required", `Z.ai authorization failed (${response.status})`);
     }
     throw new AiOAuthError(errorCode, `Z.ai request failed (${response.status})${safeCode ? `: ${safeCode}` : ""}`);
   }
-  const raw = await safeReadJson(response, signal);
   return assertPlanEnvelopeOk(raw, errorCode);
 }
 
