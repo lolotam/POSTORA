@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { type MutableRefObject, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import "@/i18n";
 import { useQueryClient } from "@tanstack/react-query";
@@ -79,18 +79,40 @@ import { AccountSetupSummaryList } from "./AccountSetupSummaryList";
 import { useWhatsAppSetupSummary } from "@/hooks/useWhatsAppSetupSummary";
 import { supabase } from "@/integrations/supabase/client";
 
+export interface WhatsAppQrReconnectLock {
+  lockRef: MutableRefObject<string | null>;
+  reconnectingId: string | null;
+  onReconnectingIdChange: (accountId: string | null) => void;
+}
+
+/**
+ * Returns focus to the button that opened a dialog only when it is still mounted, enabled,
+ * and not the document body; otherwise lands on the always-present card title.
+ */
+function restoreOpenerFocus(opener: HTMLElement | null, fallback: HTMLElement | null) {
+  const canFocusOpener =
+    opener !== null &&
+    opener !== document.body &&
+    opener.isConnected &&
+    !(opener as HTMLButtonElement).disabled;
+  (canFocusOpener ? opener : fallback)?.focus();
+}
+
 interface WhatsAppSetupProps {
   connectedAccounts: MessagingAccount[];
   /** When set (e.g. via `?account=<id>`), limit setup display to that account. */
   focusedAccountId?: string | null;
   onSwitchDisconnect?: (accountId: string) => void;
   onConnectClick?: () => void;
+  /** Parent-owned QR reconnect lock so in-flight state survives Connect-tab unmount/remount. */
+  qrReconnectLock?: WhatsAppQrReconnectLock;
 }
 
 export function WhatsAppSetup({
   connectedAccounts,
   focusedAccountId,
   onSwitchDisconnect,
+  qrReconnectLock,
 }: WhatsAppSetupProps) {
   const { t } = useTranslation("whatsapp");
   const whatsappAccounts = connectedAccounts.filter(
@@ -129,8 +151,11 @@ export function WhatsAppSetup({
   const [switchTarget, setSwitchTarget] = useState<MessagingAccount | null>(null);
   const [disconnectTarget, setDisconnectTarget] = useState<MessagingAccount | null>(null);
   const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
-  const [qrReconnectingId, setQrReconnectingId] = useState<string | null>(null);
-  const qrReconnectLockRef = useRef<string | null>(null);
+  const [internalQrReconnectingId, setInternalQrReconnectingId] = useState<string | null>(null);
+  const internalQrReconnectLockRef = useRef<string | null>(null);
+  const qrReconnectLockRef = qrReconnectLock?.lockRef ?? internalQrReconnectLockRef;
+  const qrReconnectingId = qrReconnectLock ? qrReconnectLock.reconnectingId : internalQrReconnectingId;
+  const setQrReconnectingId = qrReconnectLock?.onReconnectingIdChange ?? setInternalQrReconnectingId;
   const [deleteTarget, setDeleteTarget] = useState<ReconnectableWhatsAppAccount | null>(null);
   const deleteOpenerRef = useRef<HTMLElement | null>(null);
   // The confirmation the delete belongs to. A request that settles after the owner closed
@@ -213,25 +238,26 @@ export function WhatsAppSetup({
     qrReconnectLockRef.current = accountId;
     setQrReconnectingId(accountId);
     try {
-      return await supabase.functions.invoke("whatsapp-evolution-bridge", {
+      const { data, error } = await supabase.functions.invoke("whatsapp-evolution-bridge", {
         body: { action: "reconnect_qr", social_account_id: accountId },
       });
+      // Decode any refusal body before releasing the lock so slow Response.clone().json()
+      // reads cannot unlock the row early or force callers to read the response body twice.
+      const refusalCode =
+        error || data?.error ? await readBridgeRefusalCode({ data, error }) : null;
+      return { data, error, refusalCode };
     } finally {
       qrReconnectLockRef.current = null;
       setQrReconnectingId(null);
     }
   };
 
-  const handleQrReconnect = async (accountId: string) => {
+  const handleQrReconnect = async (accountId: string, opener?: HTMLElement | null) => {
     const result = await invokeReconnectQr(accountId);
     if (!result) return;
-    const { data, error } = result;
+    const { data, error, refusalCode } = result;
     if (error || data?.error) {
-      // The bridge answers a refusal with the code as its message, so the code is read
-      // from the refused call: another operation holding the number is a case the owner
-      // can retry, not a broken connection.
-      const code = await readBridgeRefusalCode({ data, error });
-      if (code === WHATSAPP_OPERATION_IN_PROGRESS) {
+      if (refusalCode === WHATSAPP_OPERATION_IN_PROGRESS) {
         toast({
           platform: "whatsapp",
           title: t("setup.qrReconnectBusyTitle", "Couldn't start the reconnect"),
@@ -246,6 +272,7 @@ export function WhatsAppSetup({
       toast({ platform: "whatsapp", title: t("setup.qrReconnectFailed", "Couldn't start the reconnect. Try again in a minute."), variant: "destructive" });
       return;
     }
+    qrOpenerRef.current = opener ?? null;
     setQrAccountId(accountId);
   };
 
@@ -572,7 +599,7 @@ export function WhatsAppSetup({
                     reconnectLocked={qrReconnectingId !== null && qrReconnectingId !== account.id}
                     deletePending={isDeleting(account.id)}
                     deleteLocked={deleteDisconnected.isPending || qrReconnectingId !== null}
-                    onReconnect={() => void handleQrReconnect(account.id)}
+                    onReconnect={(event) => void handleQrReconnect(account.id, event.currentTarget)}
                     onDelete={(event) => openDeleteDialog(account, event.currentTarget)}
                   />
                 </div>
@@ -596,11 +623,17 @@ export function WhatsAppSetup({
         <DialogContent
           className="max-h-[92vh] max-w-lg overflow-y-auto"
           // The popup opens from a button that may re-render while it is open; focus goes back
-          // to the element that opened it, not to the top of the page.
-          onOpenAutoFocus={() => { qrOpenerRef.current = document.activeElement as HTMLElement | null; }}
+          // to the element that opened it when connected and enabled, otherwise to the card title.
+          onOpenAutoFocus={() => {
+            if (!qrOpenerRef.current) {
+              qrOpenerRef.current = document.activeElement as HTMLElement | null;
+            }
+          }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
-            qrOpenerRef.current?.focus();
+            const opener = qrOpenerRef.current;
+            qrOpenerRef.current = null;
+            restoreOpenerFocus(opener, cardTitleRef.current);
           }}
         >
           <DialogHeader className="sr-only">
@@ -1013,10 +1046,8 @@ export function WhatsAppSetup({
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             const opener = deleteOpenerRef.current;
-            const target = opener?.isConnected && !(opener as HTMLButtonElement).disabled
-              ? opener
-              : cardTitleRef.current;
-            target?.focus();
+            deleteOpenerRef.current = null;
+            restoreOpenerFocus(opener, cardTitleRef.current);
           }}
         >
           <AlertDialogHeader>

@@ -830,7 +830,9 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
 
     const qrRow1 = screen.getByText("Direct QR Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
     const qrRow2 = screen.getByText("Second QR").closest("[data-testid='reconnectable-account']") as HTMLElement;
-    fireEvent.click(within(qrRow1).getByRole("button", { name: "Reconnect" }));
+    const qr1ReconnectBtn = within(qrRow1).getByRole("button", { name: "Reconnect" });
+    qr1ReconnectBtn.focus();
+    fireEvent.click(qr1ReconnectBtn);
 
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(within(dialog).getByTestId("mock-retry-reconnect"));
@@ -838,6 +840,9 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     // Close the scanner while the mismatch retry is still pending.
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+    // The opener Reconnect button is disabled, so focus falls back to the card title immediately.
+    await waitFor(() => expect(screen.getByText("WhatsApp Business")).toHaveFocus());
 
     // The lock stays held across both QR rows and all delete icons until the retry settles.
     expect(within(qrRow1).getByRole("button", { name: "Reconnect" })).toBeDisabled();
@@ -858,6 +863,57 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     for (const deleteBtn of screen.getAllByRole("button", { name: "Delete permanently" })) {
       expect(deleteBtn).toBeEnabled();
     }
+  });
+
+  it("keeps Reconnect and Delete locked until a deferred Response.clone().json() refusal decode settles", async () => {
+    mockMetaAccounts.current = [];
+    let resolveJson!: (value: { error: string }) => void;
+    const jsonPromise = new Promise<{ error: string }>((resolve) => {
+      resolveJson = resolve;
+    });
+    const jsonSpy = vi.fn(() => jsonPromise);
+    const refusalResponse = new Response(null, { status: 409 });
+    const cloneSpy = vi.spyOn(refusalResponse, "clone").mockReturnValue({
+      json: jsonSpy,
+    } as unknown as Response);
+
+    invoke.mockResolvedValue({
+      data: null,
+      error: Object.assign(new Error("Edge Function returned a non-2xx status code"), {
+        context: refusalResponse,
+      }),
+    });
+
+    renderSetup();
+
+    const reconnectBtn = screen.getByRole("button", { name: "Reconnect" });
+    const deleteBtn = screen.getByRole("button", { name: "Delete permanently" });
+    fireEvent.click(reconnectBtn);
+
+    await waitFor(() => expect(jsonSpy).toHaveBeenCalledTimes(1));
+
+    // The HTTP call settled, but the refusal body is still decoding: controls must stay locked.
+    expect(reconnectBtn).toBeDisabled();
+    expect(deleteBtn).toBeDisabled();
+    expect(toastSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveJson({ error: "account_operation_in_progress" });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Couldn't start the reconnect",
+          description: "This number is busy with another action right now. Wait a minute and try again.",
+          variant: "destructive",
+        }),
+      );
+    });
+    expect(cloneSpy).toHaveBeenCalledTimes(1);
+    expect(reconnectBtn).toBeEnabled();
+    expect(deleteBtn).toBeEnabled();
   });
 
   it("disables delete icons on both lists while a deferred QR reconnect response is pending", async () => {

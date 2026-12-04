@@ -14,6 +14,8 @@ import {
 export interface QrReconnectResponse {
   data: { qr?: string | null; state?: string | null; error?: string } | null;
   error: { message?: string; context?: unknown } | null;
+  /** Pre-decoded refusal code when the parent already inspected the response body under its lock. */
+  refusalCode?: string | null;
 }
 
 interface WhatsAppQrScannerProps {
@@ -442,8 +444,14 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       if (invokeError || data?.error) {
         // The bridge answers a refusal with the code as its message, so the code is read
         // from the refused call: another operation holding the number is a case the owner
-        // can retry, not a broken connection.
-        const code = await readBridgeRefusalCode({ data, error: invokeError });
+        // can retry, not a broken connection. Reuse a pre-decoded refusalCode when provided
+        // so the response stream is never read twice.
+        const predecodedCode =
+          "refusalCode" in invokeResult ? invokeResult.refusalCode : undefined;
+        const code =
+          predecodedCode !== undefined
+            ? predecodedCode
+            : await readBridgeRefusalCode({ data, error: invokeError });
         if (!isMounted.current) return;
         if (code === WHATSAPP_OPERATION_IN_PROGRESS) {
           const message = t(

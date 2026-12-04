@@ -1602,3 +1602,103 @@ describe("WhatsApp Setup round-3 P2 follow-ups (Issue #614)", () => {
     unsubscribe();
   });
 });
+
+describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    invokeMock.mockReset();
+    messagingState.isLoading = false;
+    messagingState.isError = false;
+    messagingState.fetchAccounts = null;
+    messagingState.accounts = [];
+    reconnectableState.meta = [];
+    reconnectableState.fetchQr = null;
+    reconnectableState.qr = [
+      {
+        id: "qr-acc-1",
+        platform_user_id: "96597950350",
+        platform_username: "Direct QR Support",
+        connection_mode: "evolution_qr",
+        updated_at: "2026-10-01T12:00:00Z",
+      },
+    ];
+  });
+
+  it("preserves the reconnect lock when switching away from Connect and back while a scanner mismatch retry is pending", async () => {
+    const deferredRetry = makeDeferred<{
+      data: { success: boolean; qr: string; state: string };
+      error: null;
+    }>();
+    let reconnectCalls = 0;
+
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      const action = options?.body?.action;
+      if (action === "reconnect_qr") {
+        reconnectCalls += 1;
+        if (reconnectCalls === 1) {
+          return Promise.resolve({
+            data: { success: true, social_account_id: "qr-acc-1", qr: "initial-qr", state: "connecting" },
+            error: null,
+          });
+        }
+        return deferredRetry.promise;
+      }
+      if (action === "get_qr_status") {
+        return Promise.resolve({
+          data: {
+            success: true,
+            social_account_id: "qr-acc-1",
+            qr: null,
+            state: "number_mismatch",
+            expected_last4: "0350",
+          },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    renderSetupFlow("/messaging/whatsapp/setup");
+
+    const initialRow = await screen.findByTestId("reconnectable-account");
+    await userEvent.click(within(initialRow).getByRole("button", { name: "Reconnect" }));
+
+    const dialog = await screen.findByRole("dialog");
+    const retryBtn = await within(dialog).findByRole("button", { name: "Scan the right phone" });
+    await userEvent.click(retryBtn);
+    expect(reconnectCalls).toBe(2);
+
+    // Close the scanner while the mismatch retry is still in flight.
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+    // Switch away from Connect (unmounting WhatsAppSetup) and back (remounting WhatsAppSetup).
+    await userEvent.click(screen.getByRole("tab", { name: "Webhooks" }));
+    expect(screen.getByTestId("webhooks-manager")).toBeInTheDocument();
+    expect(screen.queryByTestId("reconnectable-account")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("tab", { name: "Connect" }));
+    const remountedRow = await screen.findByTestId("reconnectable-account");
+    const remountedReconnectBtn = within(remountedRow).getByRole("button", { name: "Reconnect" });
+    const remountedDeleteBtn = within(remountedRow).getByRole("button", { name: "Delete permanently" });
+
+    expect(remountedReconnectBtn).toBeDisabled();
+    expect(remountedDeleteBtn).toBeDisabled();
+
+    // Attempting to click Reconnect again cannot dispatch another reconnect_qr call.
+    await userEvent.click(remountedReconnectBtn);
+    expect(reconnectCalls).toBe(2);
+
+    await act(async () => {
+      deferredRetry.resolve({
+        data: { success: true, qr: "retried-qr", state: "connecting" },
+        error: null,
+      });
+      await deferredRetry.promise;
+    });
+
+    await waitFor(() => expect(remountedReconnectBtn).toBeEnabled());
+    expect(remountedDeleteBtn).toBeEnabled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});

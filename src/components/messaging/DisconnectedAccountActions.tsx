@@ -14,7 +14,7 @@ interface DisconnectedAccountActionsProps {
   deleteLocked: boolean;
   /** A reconnect of ANOTHER row is running: one at a time, so its lock is not lost. */
   reconnectLocked?: boolean;
-  onReconnect: () => void;
+  onReconnect: (event: React.MouseEvent<HTMLButtonElement>) => void;
   onDelete: (event: React.MouseEvent<HTMLButtonElement>) => void;
 }
 
