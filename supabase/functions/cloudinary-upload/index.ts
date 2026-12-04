@@ -20,7 +20,8 @@ import { getTodayFolder, mediaPublicId, sanitizeEmailForFolder } from "./objectN
 import { commitMediaReplace, parseReplaceMediaFileId, prepareMediaReplace, type ReplaceTargetRow, type ReplaceUploadFacts } from "./replace.ts";
 import { deleteJustUploaded, mediaQuotaPreflight, quotaInsertRefusal } from "./mediaQuota.ts";
 import { type ExternalFetchSession, openExternalFetch, prefixedStream, readCappedBytes, readPrefix, streamedSourceLength, streamFailureMessage, streamIngestCap, streamProviders } from "./urlIngest.ts";
-import { assertPublicMediaUrl, MediaUrlSecurityError, redactUrlsInMessage } from "../_shared/mediaUrlSecurity.ts";
+import { cancelStreamBestEffort, MediaUrlSecurityError, redactUrlsInMessage } from "../_shared/mediaUrlSecurity.ts";
+import { mergeDuplicateAssociations } from "./dedupeMerge.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -38,6 +39,12 @@ interface UploadRequest {
   subfolder?: string; // Override daily folder with a custom subfolder
   skipMediaFiles?: boolean; // Skip media_files DB insert (for non-media assets like avatars)
   replaceMediaFileId?: string; // Swap this owned media_files row instead of inserting one
+  idempotencyKey?: string; // Optional deduplication key for retries and streamed URLs
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes.slice().buffer as ArrayBuffer);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 interface UploadResponse {
@@ -77,10 +84,9 @@ async function logUploadRefusal(userId: string | undefined, message: string, met
   }
 }
 
-// SSRF hardening for externalUrl fetching: URLs are validated per hop and
-// downloaded once in this runtime before forwarding bytes to storage providers.
-// Known limit (same as the n8n node): DNS is validated per hop, but a rebinding
-// race between check and fetch is not eliminated.
+// SSRF hardening for externalUrl fetching: URLs are validated per hop, bound to
+// their resolved public IP(s) on the transport, and downloaded once in this runtime
+// before forwarding bytes to storage providers.
 const MAX_EXTERNAL_BYTES = MEDIA_DECODED_BYTE_CAP;
 
 export async function handleCloudinaryUpload(req: Request): Promise<Response> {
@@ -254,6 +260,10 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
       }
     }
     const { fileData, externalUrl, fileName, fileType, platforms = [], socialAccountIds = [], subfolder, skipMediaFiles = false }: UploadRequest = parsedBody;
+    const rawIdempotencyKey = typeof parsedBody.idempotencyKey === "string"
+      ? parsedBody.idempotencyKey
+      : req.headers.get("Idempotency-Key") ?? "";
+    const idempotencyKey = rawIdempotencyKey.trim() || null;
     const replaceRequest = parseReplaceMediaFileId(parsedBody);
     if (replaceRequest.error) {
       await logUploadRefusal(userId, "Rejected replace", { reason: "replace_invalid_id" });
@@ -274,27 +284,8 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
       );
     }
 
-    // SSRF gate: validate the external URL (scheme, host, DNS targets) before any
-    // download or storage provider touches it.
-    if (externalUrl) {
-      try {
-        await assertPublicMediaUrl(externalUrl);
-      } catch (e) {
-        const reason = e instanceof Error ? redactUrlsInMessage(e.message) : "URL validation failed";
-        const code = e instanceof MediaUrlSecurityError ? e.code : undefined;
-        await logUploadRefusal(userId, "Rejected external upload", {
-          reason: e instanceof MediaUrlSecurityError ? e.code : "invalid_external_url",
-        });
-        return new Response(
-          JSON.stringify({
-            success: false,
-            error: `External URL rejected: ${reason}`,
-            ...(code ? { code } : {}),
-          }),
-          { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-        );
-      }
-    }
+    // External URL validation and DNS resolution run once inside openExternalFetch below
+    // so every hop shares one DNS lookup, connection-bound IP pin, and timeout budget.
 
     const folder = subfolder
       ? `media/${userFolder}/${subfolder}`
@@ -312,6 +303,7 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
     let externalContentType: string | null = null;
     let uploadSource = externalUrl || "";
     let incomingFileSize: number | null = null;
+    let contentSha256: string | null = null;
     let externalSession: ExternalFetchSession | null = null;
     let unconsumedReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     let externalStreamConsumed = false;
@@ -375,7 +367,7 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
           externalSession = session;
           const res = session.response;
           if (!res.ok) {
-            await res.body?.cancel().catch(() => {});
+            await cancelStreamBestEffort(() => res.body?.cancel());
             await logUploadRefusal(userId, "Rejected external upload", { reason: "external_fetch", status: res.status });
             return new Response(
               JSON.stringify({ success: false, error: "Could not fetch the external file" }),
@@ -387,7 +379,7 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
           if (streamedLength !== null && res.body) {
             const limits = await readUploadLimits(dbAdmin);
             if (!limits) {
-              await res.body.cancel().catch(() => {});
+              await cancelStreamBestEffort(() => res.body?.cancel());
               await logUploadRefusal(userId, "Rejected external upload", { reason: "limits_unavailable" });
               return new Response(
                 JSON.stringify({ success: false, error: "Uploads are temporarily unavailable. Please try again.", retryable: true }),
@@ -485,6 +477,7 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
         }
         replaceRow = prepared.row;
       }
+      contentSha256 = payloadBytes ? await sha256Hex(payloadBytes) : null;
       let existingFile: {
         id: string;
         file_path: string | null;
@@ -494,12 +487,18 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
         mime_type?: string | null;
         platforms?: unknown;
         social_account_ids?: unknown;
+        metadata?: { content_sha256?: unknown; idempotency_key?: unknown } | null;
       } | null = null;
-      if (!replaceRow && dedupeEligible(resolved.upload.entry.kind) && incomingFileSize !== null) {
+      if (
+        !replaceRow &&
+        dedupeEligible(resolved.upload.entry.kind) &&
+        incomingFileSize !== null &&
+        (contentSha256 !== null || idempotencyKey !== null)
+      ) {
         const dedupeWindowStart = new Date(Date.now() - 5 * 60 * 1000).toISOString();
         const { data: recentCandidates, error: dedupeError } = await dbClient
           .from("media_files")
-          .select("id, file_path, cloudinary_public_id, file_size, file_type, mime_type, platforms, social_account_ids")
+          .select("id, file_path, cloudinary_public_id, file_size, file_type, mime_type, platforms, social_account_ids, metadata")
           .eq("user_id", userId)
           .eq("metadata->>original_filename", originalFilename)
           .eq("file_type", resolved.upload.entry.storedFileType)
@@ -516,6 +515,8 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
               size: incomingFileSize,
               mimeType: resolved.upload.entry.mime,
               storedFileType: resolved.upload.entry.storedFileType,
+              contentSha256,
+              idempotencyKey,
             },
             recentCandidates || [],
           );
@@ -525,22 +526,24 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
 
       if (existingFile) {
         console.log(`Found matching recent file (size=${incomingFileSize}), reusing: ${existingFile.id}`);
-        
-        // Update platforms and social_account_ids if new ones provided
-        const existingPlatforms = (existingFile.platforms as string[]) || [];
-        const existingSocialAccountIds = (existingFile.social_account_ids as string[]) || [];
-        
-        const mergedPlatforms = [...new Set([...existingPlatforms, ...platforms])];
-        const mergedSocialAccountIds = [...new Set([...existingSocialAccountIds, ...socialAccountIds])];
-        
-        // Update the record with merged data
-        await dbClient
-          .from("media_files")
-          .update({
-            platforms: mergedPlatforms,
-            social_account_ids: mergedSocialAccountIds,
-          })
-          .eq("id", existingFile.id);
+
+        const mergeOutcome = await mergeDuplicateAssociations(
+          dbClient,
+          userId,
+          existingFile,
+          platforms,
+          socialAccountIds,
+        );
+        if (!mergeOutcome.ok) {
+          await logUploadRefusal(userId, "Failed to merge duplicate media associations", {
+            reason: "dedupe_merge_conflict",
+            status: mergeOutcome.status,
+          });
+          return new Response(
+            JSON.stringify({ success: false, error: mergeOutcome.error }),
+            { status: mergeOutcome.status, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
+        }
 
         const response: UploadResponse = {
           success: true,
@@ -616,8 +619,6 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
             if (payloadBytes) {
               openResult = await uploadBytesToOpeninary(openinaryConfig, payloadBytes, target.folder, openinaryBaseName, objectExt, uploadMime, payloadBytes.length);
             } else {
-              externalStreamConsumed = true;
-              unconsumedReader = null;
               openResult = await uploadStreamToOpeninary(openinaryConfig, prefixedStream(externalStream!.prefix, externalStream!.reader), {
                 folder: target.folder,
                 baseName: openinaryBaseName,
@@ -627,6 +628,10 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
               });
             }
             if (openResult.success && openResult.path) {
+              if (externalStream) {
+                externalStreamConsumed = true;
+                unconsumedReader = null;
+              }
               openinaryPath = openResult.path;
               openinaryUrl = openResult.url || openinaryDeliveryUrl(openinaryConfig, openResult.path);
               storedIn.push("openinary");
@@ -706,11 +711,11 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
       }
     } finally {
       if (unconsumedReader) {
-        await unconsumedReader.cancel().catch(() => {});
         externalSession?.abort?.();
+        await cancelStreamBestEffort(() => unconsumedReader!.cancel());
       } else if (externalStream && !externalStreamConsumed) {
-        await externalStream.reader.cancel().catch(() => {});
         externalSession?.abort?.();
+        await cancelStreamBestEffort(() => externalStream!.reader.cancel());
       }
       externalSession?.dispose();
     }
@@ -768,6 +773,8 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
             duration: cloudinaryResult?.duration || null,
             original_filename: originalFilename,
             kind: resolved.upload.entry.kind,
+            ...(contentSha256 ? { content_sha256: contentSha256 } : {}),
+            ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
           },
         })
         .select("id")

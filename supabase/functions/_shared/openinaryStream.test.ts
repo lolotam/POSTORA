@@ -70,3 +70,28 @@ Deno.test("a collision rename and an upload error both count as failures", async
   const down = (() => Promise.reject(new Error("timed out"))) as typeof fetch;
   assertEquals(await uploadStreamToOpeninary(CONFIG, source("abcdef"), TARGET, { fetcher: down, lister: () => Promise.resolve([]) }), { success: false, error: "timed out" });
 });
+
+Deno.test("uploadStreamToOpeninary cancels the locked source stream when Openinary rejects or throws", async () => {
+  for (const mode of ["http_error", "throw"] as const) {
+    let sourceCanceled = false;
+    const unconsumedSource = new ReadableStream<Uint8Array>({
+      pull() {
+        return new Promise(() => {});
+      },
+      cancel() {
+        sourceCanceled = true;
+      },
+    });
+    const fetcher = ((_url: string, _init: RequestInit) =>
+      mode === "http_error"
+        ? Promise.resolve(Response.json({ success: false, error: "bad request" }, { status: 400 }))
+        : Promise.reject(new Error("network drop"))) as typeof fetch;
+
+    const result = await uploadStreamToOpeninary(CONFIG, unconsumedSource, TARGET, {
+      fetcher,
+      lister: () => Promise.resolve([]),
+    });
+    assertEquals(result.success, false, mode);
+    assertEquals(sourceCanceled, true, mode);
+  }
+});

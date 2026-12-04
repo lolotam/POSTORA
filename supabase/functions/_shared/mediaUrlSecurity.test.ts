@@ -1,14 +1,18 @@
 import { assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import {
   assertPublicMediaUrl,
+  DEFAULT_MEDIA_PROBE_MAX_BYTES,
   DEFAULT_MEDIA_PROBE_PREFIX_BYTES,
   type DnsResolver,
+  type HttpClientFactory,
   MEDIA_URL_NOT_ALLOWED,
   MEDIA_URL_TIMEOUT,
   MEDIA_URL_TOO_LARGE,
   MediaUrlSecurityError,
   probeMediaUrl,
   redactMediaUrlForDiagnostics,
+  redactUrlsInMessage,
+  resolvePublicMediaUrl,
   validateMediaUrlDestination,
 } from "./mediaUrlSecurity.ts";
 
@@ -28,23 +32,35 @@ Deno.test("validateMediaUrlDestination rejects private, reserved, mapped IPv6, i
     "http://224.0.0.1/clip.mp4",
     "http://2130706433/clip.mp4",
     "http://0x7f000001/clip.mp4",
-    // Private & reserved IPv6
+    // Private, reserved, benchmarking, documentation, and transition IPv6
     "http://[::1]/clip.mp4",
     "http://[::]/clip.mp4",
+    "https://[100::1]/clip.mp4",
     "https://[fc00::1]/clip.mp4",
     "https://[fd12:3456::1]/clip.mp4",
     "https://[fe80::1]/clip.mp4",
     "https://[fec0::1]/clip.mp4",
     "https://[ff02::1]/clip.mp4",
+    "https://[5f00::1]/clip.mp4",
+    "https://[2001::1]/clip.mp4",
+    "https://[2001:2::1]/clip.mp4",
+    "https://[2001:10::1]/clip.mp4",
+    "https://[2001:20::1]/clip.mp4",
     "https://[2001:db8::1]/clip.mp4",
     "https://[2002:7f00:0001::1]/clip.mp4",
+    "https://[2002:5db8:d822::1]/clip.mp4",
+    "https://[2620:4f:8000::1]/clip.mp4",
+    "https://[3fff::1]/clip.mp4",
+    "https://[3fff:0fff::1]/clip.mp4",
     // IPv4-mapped / compatible / translated / NAT64 IPv6
     "http://[::ffff:127.0.0.1]/clip.mp4",
     "http://[::ffff:7f00:1]/clip.mp4",
+    "https://[::ffff:93.184.216.34]/clip.mp4",
     "https://[::ffff:10.0.0.1]/clip.mp4",
     "http://[::ffff:169.254.169.254]/clip.mp4",
     "http://[::127.0.0.1]/clip.mp4",
     "https://[64:ff9b::127.0.0.1]/clip.mp4",
+    "https://[64:ff9b::93.184.216.34]/clip.mp4",
     // Internal hostnames
     "http://localhost/clip.mp4",
     "https://api.localhost/clip.mp4",
@@ -75,7 +91,8 @@ Deno.test("validateMediaUrlDestination rejects private, reserved, mapped IPv6, i
     "https://cdn.example.com/@creator/clip.mp4",
     "https://93.184.216.34/clip.mp4",
     "https://[2606:2800:220:1:248:1893:25c8:1946]/clip.mp4",
-    "https://[::ffff:93.184.216.34]/clip.mp4",
+    "https://[2001:4860:4860::8888]/clip.mp4",
+    "https://[3fff:1000::1]/clip.mp4",
   ];
 
   for (const url of allowedUrls) {
@@ -97,6 +114,18 @@ Deno.test("assertPublicMediaUrl rejects hostnames resolving to private v4, v6, m
     {
       name: "IPv4-mapped private IPv6",
       resolver: (_h, rt) => Promise.resolve(rt === "AAAA" ? ["::ffff:192.168.1.50"] : []),
+    },
+    {
+      name: "benchmarking IPv6 (2001:2::/48)",
+      resolver: (_h, rt) => Promise.resolve(rt === "AAAA" ? ["2001:2::1"] : []),
+    },
+    {
+      name: "newer documentation IPv6 (3fff::/20)",
+      resolver: (_h, rt) => Promise.resolve(rt === "AAAA" ? ["3fff::1"] : []),
+    },
+    {
+      name: "SRv6 non-global IPv6 (5f00::/16)",
+      resolver: (_h, rt) => Promise.resolve(rt === "AAAA" ? ["5f00::1"] : []),
     },
     {
       name: "empty DNS answers",
@@ -392,21 +421,127 @@ Deno.test("probeMediaUrl with enforceMaxBytes: false allows >10 MiB HEAD/GET and
   );
 });
 
-Deno.test("redactMediaUrlForDiagnostics strips query params, fragments, and embedded credentials", () => {
+Deno.test("redactMediaUrlForDiagnostics and redactUrlsInMessage strip paths, queries, fragments, and credentials", () => {
   assertEquals(
-    redactMediaUrlForDiagnostics("https://user:secret@cdn.example.com/clip.mp4?token=abc#part1"),
-    "https://cdn.example.com/clip.mp4",
+    redactMediaUrlForDiagnostics("https://user:secret@cdn.example.com/signed/secret-token/clip.mp4?token=abc#part1"),
+    "https://cdn.example.com",
   );
   assertEquals(
     redactMediaUrlForDiagnostics("https://token@bad host/clip.mp4?X-Amz-Signature=xyz#frag"),
     "[invalid-url]",
   );
   assertEquals(
-    redactMediaUrlForDiagnostics("http://user:secret @example.com/path"),
-    "http://example.com/path",
+    redactMediaUrlForDiagnostics("http://user:secret @example.com:8080/path/secret"),
+    "http://example.com:8080",
+  );
+  assertEquals(
+    redactMediaUrlForDiagnostics("ftp://user:pass@files.example.com/private/key.pem"),
+    "ftp://files.example.com",
   );
   assertEquals(
     redactMediaUrlForDiagnostics("http://user:secret @bad host/path?token=1"),
     "[invalid-url]",
   );
+  assertEquals(
+    redactUrlsInMessage("Failed fetching https://cdn.example.com/p/secret-sig/video.mp4?sig=1 from upstream"),
+    "Failed fetching https://cdn.example.com from upstream",
+  );
+});
+
+Deno.test("probeMediaUrl enforces default 10 MiB cap on HEAD and GET when maxBytes is omitted", async () => {
+  const overLimit = String(DEFAULT_MEDIA_PROBE_MAX_BYTES + 1);
+  const headErr = await assertRejects(
+    () =>
+      probeMediaUrl("https://cdn.example.com/huge-default.mp4", {
+        resolveDns: publicDns,
+        fetcher: () =>
+          Promise.resolve(
+            new Response(null, { status: 200, headers: { "content-length": overLimit } }),
+          ),
+      }),
+    MediaUrlSecurityError,
+  );
+  assertEquals(headErr.code, MEDIA_URL_TOO_LARGE);
+
+  const getHeaderErr = await assertRejects(
+    () =>
+      probeMediaUrl("https://cdn.example.com/huge-default-get.mp4", {
+        resolveDns: publicDns,
+        fetcher: (_input, init) => {
+          if (init?.method === "HEAD") return Promise.resolve(new Response(null, { status: 405 }));
+          return Promise.resolve(
+            new Response(new Uint8Array(16), { status: 200, headers: { "content-length": overLimit } }),
+          );
+        },
+      }),
+    MediaUrlSecurityError,
+  );
+  assertEquals(getHeaderErr.code, MEDIA_URL_TOO_LARGE);
+});
+
+Deno.test("probeMediaUrl binds resolved public IPs onto a TCP-pinned HttpClient per hop and closes clients", async () => {
+  const createdProxies: Array<{ hostname: string; port: number }> = [];
+  let closedCount = 0;
+  const passedClients: unknown[] = [];
+
+  const createHttpClient: HttpClientFactory = (opts) => {
+    createdProxies.push({ hostname: opts.proxy.hostname, port: opts.proxy.port });
+    const handle = {
+      close() {
+        closedCount++;
+      },
+    };
+    return handle;
+  };
+
+  const resolver: DnsResolver = (host, rt) => {
+    if (host === "short.example.com") {
+      return Promise.resolve(rt === "A" ? ["93.184.216.34"] : []);
+    }
+    return Promise.resolve(rt === "AAAA" ? ["2606:2800:220:1:248:1893:25c8:1946"] : []);
+  };
+
+  const resolved = await resolvePublicMediaUrl("https://cdn.example.com/clip.mp4", {
+    resolveDns: resolver,
+  });
+  assertEquals(resolved.resolvedIps, ["2606:2800:220:1:248:1893:25c8:1946"]);
+
+  const res = await probeMediaUrl("https://short.example.com/start", {
+    resolveDns: resolver,
+    createHttpClient,
+    fetcher: (input, init) => {
+      passedClients.push(init?.client);
+      if (String(input) === "https://short.example.com/start") {
+        return Promise.resolve(
+          new Response(null, { status: 302, headers: { location: "https://cdn.example.com:8443/clip.mp4" } }),
+        );
+      }
+      return Promise.resolve(new Response(null, { status: 200, headers: { "content-type": "video/mp4" } }));
+    },
+  });
+
+  assertEquals(res.ok, true);
+  assertEquals(createdProxies, [
+    { hostname: "93.184.216.34", port: 443 },
+    { hostname: "[2606:2800:220:1:248:1893:25c8:1946]", port: 8443 },
+  ]);
+  assertEquals(passedClients.length, 2);
+  assertEquals(passedClients.every((c) => c !== undefined && c !== null), true);
+  assertEquals(closedCount, 2);
+});
+
+Deno.test("probeMediaUrl rejects malformed redirect Locations with MEDIA_URL_NOT_ALLOWED without leaking raw header", async () => {
+  const err = await assertRejects(
+    () =>
+      probeMediaUrl("https://cdn.example.com/start", {
+        resolveDns: publicDns,
+        fetcher: () =>
+          Promise.resolve(
+            new Response(null, { status: 302, headers: { location: "http://[::bad-secret-redirect" } }),
+          ),
+      }),
+    MediaUrlSecurityError,
+  );
+  assertEquals(err.code, MEDIA_URL_NOT_ALLOWED);
+  assertEquals(err.message.includes("bad-secret-redirect"), false);
 });

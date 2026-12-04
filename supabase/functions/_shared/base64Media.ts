@@ -8,6 +8,10 @@
 
 /** Longest prefix we decode for magic-number and container-header sniffing. */
 const SNIFF_BYTES = 64;
+/** Bounded ceiling when decoding a base64 payload to inspect container track tables. */
+const MAX_CONTAINER_INSPECT_BASE64_CHARS = 20 * 1024 * 1024;
+const MAX_CONTAINER_ELEMENTS = 4096;
+const MAX_CONTAINER_DEPTH = 12;
 
 export type MediaByteCategory = "image" | "video" | "audio" | "ogg";
 
@@ -18,6 +22,8 @@ export interface SniffedMediaSignature {
   /** True when the container brand (e.g. ISO-BMFF mif1/msf1) spans multiple image subtypes. */
   ambiguousBrand?: boolean;
 }
+
+export type ContainerTrackInspection = "video" | "no_video" | "unknown";
 
 interface Signature {
   mimeType: string;
@@ -72,7 +78,42 @@ const OGG_AUDIO_CODEC_MAGICS: number[][] = [
   [0x53, 0x70, 0x65, 0x65, 0x78, 0x20, 0x20, 0x20], // Speex   
 ];
 
+const MIME_ALIASES: Readonly<Record<string, string>> = {
+  "image/jpg": "image/jpeg",
+  "image/pjpeg": "image/jpeg",
+  "image/x-png": "image/png",
+  "image/x-webp": "image/webp",
+  "image/x-photoshop": "image/vnd.adobe.photoshop",
+  "image/photoshop": "image/vnd.adobe.photoshop",
+  "image/psd": "image/vnd.adobe.photoshop",
+  "video/x-msvideo": "video/x-msvideo",
+  "video/avi": "video/x-msvideo",
+  "video/msvideo": "video/x-msvideo",
+  "video/x-matroska": "video/x-matroska",
+  "video/matroska": "video/x-matroska",
+  "video/x-m4v": "video/mp4",
+  "audio/mp3": "audio/mpeg",
+  "audio/mpeg3": "audio/mpeg",
+  "audio/x-mpeg": "audio/mpeg",
+  "audio/x-mp3": "audio/mpeg",
+  "audio/x-wav": "audio/wav",
+  "audio/wave": "audio/wav",
+  "audio/vnd.wave": "audio/wav",
+  "audio/x-m4a": "audio/mp4",
+  "audio/m4a": "audio/mp4",
+  "audio/x-ogg": "audio/ogg",
+  "audio/x-matroska": "audio/x-matroska",
+  "audio/matroska": "audio/x-matroska",
+};
+
+const OGG_AUDIO_MIMES = new Set(["audio/ogg", "audio/opus", "audio/vorbis"]);
+const GENERIC_HEIF_MIMES = new Set(["image/heif", "image/heic", "image/avif"]);
 const DATA_URL = /^data:([^;,]+);base64,(.+)$/s;
+
+function canonicalizeMime(rawMime: string): string {
+  const bare = rawMime.split(";")[0].trim().toLowerCase();
+  return MIME_ALIASES[bare] ?? bare;
+}
 
 /**
  * Decodes the WHOLE payload, not just the sniffing prefix.
@@ -103,9 +144,31 @@ function decodePrefix(payload: string): Uint8Array | null {
   }
 }
 
+function decodePayloadBytes(payload: string): Uint8Array | null {
+  if (payload.length > MAX_CONTAINER_INSPECT_BASE64_CHARS) return null;
+  try {
+    const binary = atob(payload);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 function matches(bytes: Uint8Array, magic: (number | null)[], offset = 0): boolean {
   if (bytes.length < offset + magic.length) return false;
   return magic.every((byte, i) => byte === null || bytes[offset + i] === byte);
+}
+
+function readAscii(bytes: Uint8Array, offset: number, length: number): string {
+  let out = "";
+  for (let i = 0; i < length; i++) {
+    out += String.fromCharCode(bytes[offset + i]);
+  }
+  return out;
 }
 
 function isOggAudioOnlyStream(bytes: Uint8Array): boolean {
@@ -113,6 +176,233 @@ function isOggAudioOnlyStream(bytes: Uint8Array): boolean {
   const payloadOffset = 27 + bytes[26];
   if (bytes.length < payloadOffset + 5) return false;
   return OGG_AUDIO_CODEC_MAGICS.some((magic) => matches(bytes, magic, payloadOffset));
+}
+
+function readEbmlVintWidth(firstByte: number, maxWidth: number): number {
+  if (firstByte === 0) return 0;
+  for (let i = 0; i < maxWidth; i++) {
+    if ((firstByte & (0x80 >> i)) !== 0) return i + 1;
+  }
+  return 0;
+}
+
+function readEbmlElementId(
+  bytes: Uint8Array,
+  offset: number,
+  end: number,
+): { id: number; nextOffset: number } | null {
+  if (offset >= end) return null;
+  const width = readEbmlVintWidth(bytes[offset], 4);
+  if (!width || offset + width > end) return null;
+  let id = 0;
+  for (let i = 0; i < width; i++) {
+    id = id * 256 + bytes[offset + i];
+  }
+  return { id, nextOffset: offset + width };
+}
+
+function readEbmlDataSize(
+  bytes: Uint8Array,
+  offset: number,
+  end: number,
+): { size: number | null; nextOffset: number } | null {
+  if (offset >= end) return null;
+  const width = readEbmlVintWidth(bytes[offset], 8);
+  if (!width || offset + width > end) return null;
+  const firstMask = (1 << (8 - width)) - 1;
+  const firstVal = bytes[offset] & firstMask;
+  let allOnes = firstVal === firstMask;
+  let size = firstVal;
+  for (let i = 1; i < width; i++) {
+    const b = bytes[offset + i];
+    if (b !== 0xff) allOnes = false;
+    size = size * 256 + b;
+    if (!Number.isSafeInteger(size)) return null;
+  }
+  return { size: allOnes ? null : size, nextOffset: offset + width };
+}
+
+function readEbmlDocType(bytes: Uint8Array): string | null {
+  if (!matches(bytes, [0x1a, 0x45, 0xdf, 0xa3])) return null;
+  const headerId = readEbmlElementId(bytes, 0, bytes.length);
+  const headerSize = headerId ? readEbmlDataSize(bytes, headerId.nextOffset, bytes.length) : null;
+  if (!headerSize) return null;
+  const headerEnd = headerSize.size === null
+    ? bytes.length
+    : Math.min(bytes.length, headerSize.nextOffset + headerSize.size);
+  let pos = headerSize.nextOffset;
+  let count = 0;
+  while (pos < headerEnd && count++ < 64) {
+    const id = readEbmlElementId(bytes, pos, headerEnd);
+    if (!id) break;
+    const sz = readEbmlDataSize(bytes, id.nextOffset, headerEnd);
+    if (!sz || sz.size === null) break;
+    const dataEnd = Math.min(headerEnd, sz.nextOffset + sz.size);
+    if (id.id === 0x4282 && dataEnd > sz.nextOffset) {
+      return readAscii(bytes, sz.nextOffset, dataEnd - sz.nextOffset).replace(/\0+$/, "").toLowerCase();
+    }
+    pos = dataEnd;
+  }
+  return null;
+}
+
+function inspectEbmlTracks(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  state: { sawTracks: boolean; sawVideo: boolean; budget: number },
+  depth: number,
+): void {
+  if (depth > MAX_CONTAINER_DEPTH || state.sawVideo) return;
+  let pos = start;
+  while (pos < end && state.budget > 0 && !state.sawVideo) {
+    state.budget--;
+    const id = readEbmlElementId(bytes, pos, end);
+    if (!id) break;
+    const sz = readEbmlDataSize(bytes, id.nextOffset, end);
+    if (!sz) break;
+    const elemEnd = sz.size === null ? end : Math.min(end, sz.nextOffset + sz.size);
+    if (id.id === 0x18538067 || id.id === 0x1654ae6b || id.id === 0xae) {
+      if (id.id === 0x1654ae6b) state.sawTracks = true;
+      inspectEbmlTracks(bytes, sz.nextOffset, elemEnd, state, depth + 1);
+    } else if (id.id === 0x83 && depth > 0 && elemEnd > sz.nextOffset) {
+      let trackType = 0;
+      for (let i = sz.nextOffset; i < elemEnd; i++) {
+        trackType = trackType * 256 + bytes[i];
+      }
+      if (trackType === 1) {
+        state.sawVideo = true;
+        return;
+      }
+    }
+    if (sz.size === null || elemEnd <= pos) break;
+    pos = elemEnd;
+  }
+}
+
+function inspectIsoBmffTracks(
+  bytes: Uint8Array,
+  view: DataView,
+  start: number,
+  end: number,
+  state: { sawMoov: boolean; sawVideo: boolean; budget: number },
+  depth: number,
+): void {
+  if (depth > MAX_CONTAINER_DEPTH || state.sawVideo) return;
+  let pos = start;
+  while (pos + 8 <= end && state.budget > 0 && !state.sawVideo) {
+    state.budget--;
+    const size32 = view.getUint32(pos, false);
+    const type = readAscii(bytes, pos + 4, 4);
+    let headerSize = 8;
+    let boxSize: number;
+    if (size32 === 0) {
+      boxSize = end - pos;
+    } else if (size32 === 1) {
+      if (pos + 16 > end) break;
+      const large = Number(view.getBigUint64(pos + 8, false));
+      if (!Number.isSafeInteger(large) || large < 16) break;
+      headerSize = 16;
+      boxSize = large;
+    } else if (size32 < 8) {
+      break;
+    } else {
+      boxSize = size32;
+    }
+
+    const boxEnd = Math.min(end, pos + boxSize);
+    const payloadStart = pos + headerSize;
+    if (boxEnd <= pos || payloadStart > boxEnd) break;
+
+    if (type === "moov" || type === "trak" || type === "mdia") {
+      if (type === "moov") state.sawMoov = true;
+      inspectIsoBmffTracks(bytes, view, payloadStart, boxEnd, state, depth + 1);
+    } else if (type === "hdlr" && payloadStart + 12 <= boxEnd) {
+      // FullBox (4 bytes version/flags) + pre_defined (4 bytes) + handler_type (4 bytes).
+      const handlerType = readAscii(bytes, payloadStart + 8, 4);
+      if (handlerType === "vide") {
+        state.sawVideo = true;
+        return;
+      }
+    }
+    pos = boxEnd;
+  }
+}
+
+function inspectRiffAviTracks(bytes: Uint8Array): ContainerTrackInspection {
+  if (bytes.length < 12) return "unknown";
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let sawHdrl = false;
+  let sawVideo = false;
+  let budget = MAX_CONTAINER_ELEMENTS;
+
+  const walkList = (start: number, end: number, depth: number) => {
+    if (depth > MAX_CONTAINER_DEPTH || sawVideo) return;
+    let pos = start;
+    while (pos + 8 <= end && budget > 0 && !sawVideo) {
+      budget--;
+      const id = readAscii(bytes, pos, 4);
+      const size = view.getUint32(pos + 4, true);
+      const payloadStart = pos + 8;
+      const chunkEnd = Math.min(end, payloadStart + size);
+      if (id === "LIST" && payloadStart + 4 <= chunkEnd) {
+        const listType = readAscii(bytes, payloadStart, 4);
+        if (listType === "hdrl") sawHdrl = true;
+        if (listType === "hdrl" || listType === "strl") {
+          walkList(payloadStart + 4, chunkEnd, depth + 1);
+        }
+      } else if (id === "strh" && payloadStart + 4 <= chunkEnd) {
+        if (readAscii(bytes, payloadStart, 4) === "vids") {
+          sawVideo = true;
+          return;
+        }
+      }
+      const paddedNext = payloadStart + size + (size & 1);
+      if (paddedNext <= pos) break;
+      pos = paddedNext;
+    }
+  };
+
+  walkList(12, bytes.length, 0);
+  if (sawVideo) return "video";
+  return sawHdrl ? "no_video" : "unknown";
+}
+
+/**
+ * Inspects container track metadata within `bytes` using a bounded parser for
+ * ISO-BMFF (MP4/MOV), EBML (WebM/Matroska), and RIFF AVI containers.
+ */
+export function inspectVideoContainerTrack(bytes: Uint8Array): ContainerTrackInspection {
+  const sniffed = sniffMediaBytes(bytes);
+  if (!sniffed || sniffed.category !== "video") return "no_video";
+
+  if (matches(bytes, FTYP_MAGIC, 4)) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const state = { sawMoov: false, sawVideo: false, budget: MAX_CONTAINER_ELEMENTS };
+    inspectIsoBmffTracks(bytes, view, 0, bytes.length, state, 0);
+    if (state.sawVideo) return "video";
+    return state.sawMoov ? "no_video" : "unknown";
+  }
+
+  if (matches(bytes, [0x1a, 0x45, 0xdf, 0xa3])) {
+    const state = { sawTracks: false, sawVideo: false, budget: MAX_CONTAINER_ELEMENTS };
+    inspectEbmlTracks(bytes, 0, bytes.length, state, 0);
+    if (state.sawVideo) return "video";
+    return state.sawTracks ? "no_video" : "unknown";
+  }
+
+  if (sniffed.mimeType === "video/x-msvideo") {
+    return inspectRiffAviTracks(bytes);
+  }
+
+  return "unknown";
+}
+
+/**
+ * True only when `bytes` contain a parsed video track in a supported video container.
+ */
+export function hasConfirmedVideoTrack(bytes: Uint8Array): boolean {
+  return inspectVideoContainerTrack(bytes) === "video";
 }
 
 /** Sniffs image/video/container magic bytes from a raw byte prefix. */
@@ -140,27 +430,77 @@ export function sniffMediaBytes(bytes: Uint8Array): SniffedMediaSignature | null
   return null;
 }
 
+function isCompatibleImageMime(canonical: string, sniffed: SniffedMediaSignature): boolean {
+  if (sniffed.category !== "image") return false;
+  if (sniffed.ambiguousBrand) return GENERIC_HEIF_MIMES.has(canonical);
+  if (sniffed.mimeType === "image/heic") {
+    return canonical === "image/heic" || canonical === "image/heif" || canonical === "image/heic-sequence";
+  }
+  return canonical === sniffed.mimeType;
+}
+
+function isCompatibleVideoMime(
+  canonical: string,
+  sniffed: SniffedMediaSignature,
+  bytes: Uint8Array,
+): boolean {
+  if (sniffed.category === "ogg") {
+    return canonical === "video/ogg" && !isOggAudioOnlyStream(bytes);
+  }
+  if (sniffed.category !== "video") return false;
+  if (inspectVideoContainerTrack(bytes) === "no_video") return false;
+
+  if (sniffed.mimeType === "video/webm") {
+    const docType = readEbmlDocType(bytes);
+    if (docType === "webm") return canonical === "video/webm";
+    if (docType === "matroska") return canonical === "video/x-matroska";
+    return canonical === "video/webm" || canonical === "video/x-matroska";
+  }
+
+  if (sniffed.mimeType === "video/mp4" && matches(bytes, FTYP_MAGIC, 4) && bytes.length >= 12) {
+    const brand = readAscii(bytes, 8, 4);
+    if (brand.startsWith("3gp")) return canonical === "video/3gpp" || canonical === "video/mp4";
+    if (brand.startsWith("3g2")) return canonical === "video/3gpp2" || canonical === "video/mp4";
+  }
+
+  return canonical === sniffed.mimeType;
+}
+
+function isCompatibleAudioMime(
+  canonical: string,
+  sniffed: SniffedMediaSignature | null,
+  bytes: Uint8Array,
+): boolean {
+  if (!sniffed) return true;
+  if (sniffed.category === "ogg") return OGG_AUDIO_MIMES.has(canonical);
+  if (sniffed.mimeType === "video/webm") {
+    const docType = readEbmlDocType(bytes);
+    if (docType === "webm") return canonical === "audio/webm";
+    if (docType === "matroska") return canonical === "audio/x-matroska";
+    return canonical === "audio/webm" || canonical === "audio/x-matroska";
+  }
+  if (sniffed.category !== "audio") return false;
+  if (sniffed.mimeType === "audio/mp4") {
+    return canonical === "audio/mp4" || canonical === "audio/aac";
+  }
+  return canonical === sniffed.mimeType;
+}
+
 /** Checks whether a declared MIME type is compatible with the sniffed magic bytes. */
 export function isDeclaredMimeCompatibleWithBytes(
   declaredMime: string,
   bytes: Uint8Array | null,
 ): boolean {
-  const bare = declaredMime.split(";")[0].trim().toLowerCase();
-  const isImage = bare.startsWith("image/");
-  const isVideo = bare.startsWith("video/");
-  const isAudio = bare.startsWith("audio/");
+  const canonical = canonicalizeMime(declaredMime);
+  const isImage = canonical.startsWith("image/");
+  const isVideo = canonical.startsWith("video/");
+  const isAudio = canonical.startsWith("audio/");
   if (!isImage && !isVideo && !isAudio) return true;
   if (!bytes) return false;
   const sniffed = sniffMediaBytes(bytes);
-  if (isImage) return sniffed?.category === "image";
-  if (isVideo) {
-    if (sniffed?.category === "video") return true;
-    // OggS is a multi-purpose container: only video/ogg may declare it as video,
-    // and explicit audio-only Ogg codecs are still refused.
-    return bare === "video/ogg" && sniffed?.category === "ogg" && !isOggAudioOnlyStream(bytes);
-  }
-  const oggAudioMime = bare === "audio/ogg" || bare === "audio/opus" || bare === "audio/vorbis" || bare === "audio/x-ogg";
-  return sniffed === null || sniffed.category === "audio" || (oggAudioMime && sniffed.category === "ogg");
+  if (isImage) return sniffed !== null && isCompatibleImageMime(canonical, sniffed);
+  if (isVideo) return sniffed !== null && isCompatibleVideoMime(canonical, sniffed, bytes);
+  return isCompatibleAudioMime(canonical, sniffed, bytes);
 }
 
 /** Checks whether a normalized `data:` URL's declared MIME matches its magic bytes. */
@@ -169,19 +509,36 @@ export function isDataUrlMimeCompatible(dataUrl: string): boolean {
   if (!asDataUrl) return false;
   const mime = asDataUrl[1].trim();
   const payload = asDataUrl[2].replace(/\s+/g, "");
-  return isDeclaredMimeCompatibleWithBytes(mime, decodePrefix(payload));
+  return isDeclaredMimeCompatibleWithBytes(mime, decodePayloadBytes(payload) ?? decodePrefix(payload));
 }
 
 /**
- * True only when a `data:` URL decodes to confirmed video magic bytes (`category === "video"`),
- * excluding ambiguous containers such as `OggS` without confirmed video-track evidence.
+ * True only when a `data:` URL decodes to a confirmed video container whose parsed
+ * track table contains an actual video track (`vide` in ISO-BMFF, `TrackType=1` in WebM/MKV,
+ * or `vids` in AVI). Rejects audio-only and header-only containers alike.
+ */
+export function hasConfirmedVideoTrackDataUrlBytes(dataUrl: string): boolean {
+  const asDataUrl = DATA_URL.exec(dataUrl.trim());
+  if (!asDataUrl) return false;
+  const bytes = decodePayloadBytes(asDataUrl[2].replace(/\s+/g, ""));
+  if (!bytes) return false;
+  return hasConfirmedVideoTrack(bytes);
+}
+
+/**
+ * Checks whether a `data:` URL carries video bytes, rejecting non-video containers
+ * (`OggS`) and containers whose track table has only audio/non-video tracks.
+ * (Header-only truncated MP4 stubs without any `moov` box remain accepted here for
+ * backward compatibility with existing callers; new callers should prefer
+ * `hasConfirmedVideoTrackDataUrlBytes`.)
  */
 export function hasConfirmedVideoDataUrlBytes(dataUrl: string): boolean {
   const asDataUrl = DATA_URL.exec(dataUrl.trim());
   if (!asDataUrl) return false;
-  const bytes = decodePrefix(asDataUrl[2].replace(/\s+/g, ""));
+  const bytes = decodePayloadBytes(asDataUrl[2].replace(/\s+/g, ""));
   if (!bytes) return false;
-  return sniffMediaBytes(bytes)?.category === "video";
+  if (sniffMediaBytes(bytes)?.category !== "video") return false;
+  return inspectVideoContainerTrack(bytes) !== "no_video";
 }
 
 /** The media type a raw base64 payload actually is, or null when we do not recognise it. */
@@ -200,8 +557,8 @@ export type Base64MediaOutcome =
 /**
  * Normalises one client-supplied media payload to a data URL.
  *
- * A declared `data:` URL must have valid base64 bytes whose magic-number category agrees
- * with its declared `image/*` or `video/*` MIME type. A raw payload is sniffed, and
+ * A declared `data:` URL must have valid base64 bytes whose canonical MIME type
+ * matches its sniffed signature/container. A raw payload is sniffed, and
  * `mimeHint` is consulted only when sniffing fails.
  */
 export function normalizeBase64Media(
@@ -218,8 +575,8 @@ export function normalizeBase64Media(
     if (!isDecodableBase64(normalizedPayload)) {
       return { ok: false, reason: "undecodable" };
     }
-    const prefixBytes = decodePrefix(normalizedPayload);
-    if (!isDeclaredMimeCompatibleWithBytes(mime, prefixBytes)) {
+    const decodedBytes = decodePayloadBytes(normalizedPayload) ?? decodePrefix(normalizedPayload);
+    if (!isDeclaredMimeCompatibleWithBytes(mime, decodedBytes)) {
       return { ok: false, reason: "mime_mismatch" };
     }
     return { ok: true, dataUrl: `data:${mime};base64,${normalizedPayload}` };

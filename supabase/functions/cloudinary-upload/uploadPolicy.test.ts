@@ -43,18 +43,41 @@ Deno.test("a URL query is stripped before the file is classified", () => {
   }
 });
 
-Deno.test("two same-size documents are not treated as one upload, and duplicates require matching file_type and mime_type", () => {
+Deno.test("two same-size documents are not treated as one upload, and duplicates require matching digest or idempotency key", () => {
   const candidates = [
-    { id: "a", file_size: 100, file_type: "image", mime_type: "image/png" },
-    { id: "b", file_size: 100, file_type: "video", mime_type: "video/mp4" },
+    {
+      id: "a",
+      file_size: 100,
+      file_type: "image",
+      mime_type: "image/png",
+      metadata: { content_sha256: "hash-a" },
+    },
+    {
+      id: "b",
+      file_size: 100,
+      file_type: "video",
+      mime_type: "video/mp4",
+      metadata: { content_sha256: "hash-b", idempotency_key: "idem-b" },
+    },
+    {
+      id: "legacy-no-digest",
+      file_size: 100,
+      file_type: "image",
+      mime_type: "image/png",
+      metadata: {},
+    },
   ];
-  assertEquals(matchingDuplicateId({ kind: "document", size: 100, mimeType: "application/pdf" }, candidates), null);
-  assertEquals(matchingDuplicateId({ kind: "audio", size: 100, mimeType: "audio/mpeg" }, candidates), null);
-  assertEquals(matchingDuplicateId({ kind: "archive", size: 100, mimeType: "application/zip" }, candidates), null);
-  assertEquals(matchingDuplicateId({ kind: "image", size: 100, mimeType: "image/png" }, candidates), "a");
-  assertEquals(matchingDuplicateId({ kind: "image", size: 100, mimeType: "image/jpeg" }, candidates), null);
-  assertEquals(matchingDuplicateId({ kind: "video", size: 100, mimeType: "video/mp4" }, candidates), "b");
-  assertEquals(matchingDuplicateId({ kind: "video", size: 100, mimeType: "video/quicktime" }, candidates), null);
+  assertEquals(matchingDuplicateId({ kind: "document", size: 100, mimeType: "application/pdf", contentSha256: "hash-a" }, candidates), null);
+  assertEquals(matchingDuplicateId({ kind: "audio", size: 100, mimeType: "audio/mpeg", contentSha256: "hash-a" }, candidates), null);
+  assertEquals(matchingDuplicateId({ kind: "archive", size: 100, mimeType: "application/zip", contentSha256: "hash-a" }, candidates), null);
+  assertEquals(matchingDuplicateId({ kind: "image", size: 100, mimeType: "image/png", contentSha256: "hash-a" }, candidates), "a");
+  assertEquals(matchingDuplicateId({ kind: "image", size: 100, mimeType: "image/png", contentSha256: "different-hash" }, candidates), null);
+  assertEquals(matchingDuplicateId({ kind: "image", size: 100, mimeType: "image/png" }, candidates), null);
+  assertEquals(matchingDuplicateId({ kind: "image", size: 100, mimeType: "image/jpeg", contentSha256: "hash-a" }, candidates), null);
+  assertEquals(matchingDuplicateId({ kind: "video", size: 100, mimeType: "video/mp4", contentSha256: "hash-b" }, candidates), "b");
+  assertEquals(matchingDuplicateId({ kind: "video", size: 100, mimeType: "video/mp4", idempotencyKey: "idem-b" }, candidates), "b");
+  assertEquals(matchingDuplicateId({ kind: "video", size: 100, mimeType: "video/mp4", contentSha256: "wrong", idempotencyKey: "idem-b" }, candidates), null);
+  assertEquals(matchingDuplicateId({ kind: "video", size: 100, mimeType: "video/quicktime", contentSha256: "hash-b" }, candidates), null);
 });
 
 Deno.test("documents are sent only to Openinary", () => {
@@ -193,4 +216,61 @@ Deno.test("generic HEIF brands mif1/msf1 preserve compatible image/heif types in
     assertEquals(psdResolved.upload.ext, "psd");
     assertEquals(psdResolved.upload.entry.mime, "image/vnd.adobe.photoshop");
   }
+});
+
+Deno.test("external URL ingestion never lets a conflicting video/mp4 Content-Type override recognized audio, document, or audio-only container bytes", () => {
+  const wavBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]);
+  const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0, 0, 0, 0, 0, 0]);
+  const oggBytes = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00]);
+  const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+  const m4aBytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20]);
+
+  for (
+    const testCase of [
+      { bytes: wavBytes, fileName: "fake.mp4", expectedExt: "wav", expectedKind: "audio" },
+      { bytes: mp3Bytes, fileName: "fake.mp4", expectedExt: "mp3", expectedKind: "audio" },
+      { bytes: oggBytes, fileName: "fake.mp4", expectedExt: "ogg", expectedKind: "audio" },
+      { bytes: pdfBytes, fileName: "fake.mp4", expectedExt: "pdf", expectedKind: "document" },
+    ]
+  ) {
+    const resolved = resolveUpload({
+      fileName: testCase.fileName,
+      fileType: "video",
+      bytes: testCase.bytes,
+      contentType: "video/mp4",
+      isExternalUrl: true,
+    });
+    assertEquals(resolved.ok, true, testCase.expectedExt);
+    if (resolved.ok) {
+      assertEquals(resolved.upload.ext, testCase.expectedExt);
+      assertEquals(resolved.upload.entry.kind, testCase.expectedKind);
+    }
+  }
+
+  const m4aResolved = resolveUpload({
+    fileName: "audio.mp4",
+    fileType: "video",
+    bytes: m4aBytes,
+    contentType: "video/mp4",
+    isExternalUrl: true,
+  });
+  assertEquals(m4aResolved.ok, false);
+
+  // Audio-only WebM (TrackType = 2) must not be accepted as video/mp4 or video/webm.
+  const webmAudioOnly = new Uint8Array([
+    0x1a, 0x45, 0xdf, 0xa3, 0x87, 0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d,
+    0x18, 0x53, 0x80, 0x67, 0x8c,
+    0x16, 0x54, 0xae, 0x6b, 0x85,
+    0xae, 0x83, 0x83, 0x81, 0x02,
+  ]);
+  assertEquals(
+    resolveUpload({
+      fileName: "clip.mp4",
+      fileType: "video",
+      bytes: webmAudioOnly,
+      contentType: "video/mp4",
+      isExternalUrl: true,
+    }).ok,
+    false,
+  );
 });

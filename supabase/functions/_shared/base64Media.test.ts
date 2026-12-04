@@ -2,6 +2,7 @@ import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
   describeBase64Failure,
   hasConfirmedVideoDataUrlBytes,
+  hasConfirmedVideoTrackDataUrlBytes,
   normalizeBase64Media,
   sniffBase64MimeType,
   sniffMediaBytes,
@@ -206,4 +207,121 @@ Deno.test("sniffs Photoshop PSD as image/vnd.adobe.photoshop and distinguishes g
     extension: "heic",
     category: "image",
   });
+});
+
+function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((sum, p) => sum + p.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+function asciiBytes(text: string): Uint8Array {
+  return Uint8Array.from(text, (c) => c.charCodeAt(0));
+}
+
+function isoBox(type: string, payload: Uint8Array): Uint8Array {
+  const size = 8 + payload.length;
+  const header = new Uint8Array([
+    (size >>> 24) & 0xff,
+    (size >>> 16) & 0xff,
+    (size >>> 8) & 0xff,
+    size & 0xff,
+    ...asciiBytes(type),
+  ]);
+  return concatBytes(header, payload);
+}
+
+function buildIsoMp4WithTracks(handlers: string[]): Uint8Array {
+  const ftyp = isoBox("ftyp", concatBytes(asciiBytes("isom"), new Uint8Array([0, 0, 2, 0]), asciiBytes("isom")));
+  const traks = handlers.map((handler) => {
+    const hdlr = isoBox("hdlr", concatBytes(new Uint8Array(8), asciiBytes(handler), new Uint8Array(4)));
+    return isoBox("trak", isoBox("mdia", hdlr));
+  });
+  const moov = isoBox("moov", concatBytes(...traks));
+  return concatBytes(ftyp, moov);
+}
+
+function buildWebmWithTracks(docType: string, trackTypes: number[]): Uint8Array {
+  const docBytes = asciiBytes(docType);
+  const docTypeElem = new Uint8Array([0x42, 0x82, 0x80 | docBytes.length, ...docBytes]);
+  const ebml = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x80 | docTypeElem.length, ...docTypeElem]);
+  const trackEntries = trackTypes.map((t) => new Uint8Array([0xae, 0x83, 0x83, 0x81, t]));
+  const tracksBody = concatBytes(...trackEntries);
+  const tracks = new Uint8Array([0x16, 0x54, 0xae, 0x6b, 0x80 | tracksBody.length, ...tracksBody]);
+  const segment = new Uint8Array([0x18, 0x53, 0x80, 0x67, 0x80 | tracks.length, ...tracks]);
+  return concatBytes(ebml, segment);
+}
+
+function toB64(bytes: Uint8Array): string {
+  return btoa(String.fromCharCode(...bytes));
+}
+
+Deno.test("container track inspection rejects audio-only MP4/WebM and header-only blobs while accepting real video tracks", () => {
+  const mp4VideoB64 = toB64(buildIsoMp4WithTracks(["soun", "vide"]));
+  const mp4AudioOnlyB64 = toB64(buildIsoMp4WithTracks(["soun"]));
+  const webmVideoB64 = toB64(buildWebmWithTracks("webm", [2, 1]));
+  const webmAudioOnlyB64 = toB64(buildWebmWithTracks("webm", [2]));
+  const headerOnlyMp4 = btoa(String.fromCharCode(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d));
+  const headerOnlyWebm = btoa(String.fromCharCode(0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81));
+
+  assertEquals(hasConfirmedVideoTrackDataUrlBytes(`data:video/mp4;base64,${mp4VideoB64}`), true);
+  assertEquals(hasConfirmedVideoTrackDataUrlBytes(`data:video/webm;base64,${webmVideoB64}`), true);
+  assertEquals(hasConfirmedVideoDataUrlBytes(`data:video/mp4;base64,${mp4VideoB64}`), true);
+  assertEquals(hasConfirmedVideoDataUrlBytes(`data:video/webm;base64,${webmVideoB64}`), true);
+
+  assertEquals(hasConfirmedVideoTrackDataUrlBytes(`data:video/mp4;base64,${mp4AudioOnlyB64}`), false);
+  assertEquals(hasConfirmedVideoTrackDataUrlBytes(`data:video/webm;base64,${webmAudioOnlyB64}`), false);
+  assertEquals(hasConfirmedVideoDataUrlBytes(`data:video/mp4;base64,${mp4AudioOnlyB64}`), false);
+  assertEquals(hasConfirmedVideoDataUrlBytes(`data:video/webm;base64,${webmAudioOnlyB64}`), false);
+
+  assertEquals(hasConfirmedVideoTrackDataUrlBytes(`data:video/mp4;base64,${headerOnlyMp4}`), false);
+  assertEquals(hasConfirmedVideoTrackDataUrlBytes(`data:video/webm;base64,${headerOnlyWebm}`), false);
+
+  assertEquals(normalizeBase64Media(`data:video/mp4;base64,${mp4AudioOnlyB64}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+  assertEquals(normalizeBase64Media(`data:video/webm;base64,${webmAudioOnlyB64}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+});
+
+Deno.test("MIME validation rejects contradictory subtypes while honoring canonical aliases and ambiguous containers", () => {
+  const webmVideoB64 = toB64(buildWebmWithTracks("webm", [1]));
+  const mkvVideoB64 = toB64(buildWebmWithTracks("matroska", [1]));
+  const wavB64 = toB64(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]));
+  const mp3B64 = toB64(new Uint8Array([0x49, 0x44, 0x33, 0x03, 0, 0, 0, 0, 0, 0]));
+
+  assertEquals(normalizeBase64Media(`data:image/jpeg;base64,${PNG_1X1}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+  assertEquals(normalizeBase64Media(`data:image/png;base64,${JPEG_HEAD}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+  assertEquals(normalizeBase64Media(`data:video/mp4;base64,${webmVideoB64}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+  assertEquals(normalizeBase64Media(`data:video/webm;base64,${mkvVideoB64}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+  assertEquals(normalizeBase64Media(`data:audio/mpeg;base64,${wavB64}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+
+  // Known aliases still match their canonical signature.
+  assertEquals(normalizeBase64Media(`data:image/jpg;base64,${JPEG_HEAD}`).ok, true);
+  assertEquals(normalizeBase64Media(`data:audio/mp3;base64,${mp3B64}`).ok, true);
+  assertEquals(normalizeBase64Media(`data:audio/x-wav;base64,${wavB64}`).ok, true);
+  assertEquals(normalizeBase64Media(`data:video/x-matroska;base64,${mkvVideoB64}`).ok, true);
 });

@@ -1,128 +1,15 @@
+import {
+  isInternalHostname,
+  isIpLiteral,
+  isPublicIpAddress,
+  normalizeHostname,
+} from "./publicIpPolicy.ts";
+
 export const UNSAFE_WEBHOOK_URL = "webhook_url must be a public HTTPS URL";
 export const WEBHOOK_REDIRECT_BLOCKED =
   "Webhook redirects are only allowed within the same origin";
 export const WEBHOOK_REDIRECT_LIMIT = "Webhook redirect limit exceeded";
 export const WEBHOOK_DNS_UNAVAILABLE = "Unable to resolve webhook hostname";
-
-function isUnsafeIpv4(hostname: string): boolean {
-  const octets = hostname.split(".").map(Number);
-  if (
-    octets.length !== 4 ||
-    octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)
-  ) {
-    return false;
-  }
-
-  const [first, second, third] = octets;
-  return first === 0 || first === 10 || first === 127 || first >= 224 ||
-    (first === 100 && second >= 64 && second <= 127) ||
-    (first === 169 && second === 254) ||
-    (first === 172 && second >= 16 && second <= 31) ||
-    (first === 192 &&
-      (second === 0 || second === 168 ||
-        (second === 31 && third === 196) ||
-        (second === 52 && third === 193) ||
-        (second === 88 && third === 99) ||
-        (second === 175 && third === 48))) ||
-    (first === 198 &&
-      (second === 18 || second === 19 || (second === 51 && third === 100))) ||
-    (first === 203 && second === 0 && third === 113);
-}
-
-function expandMixedIpv6(address: string): string {
-  const lastColon = address.lastIndexOf(":");
-  if (lastColon === -1) return address;
-  const tail = address.slice(lastColon + 1);
-  if (!tail.includes(".")) return address;
-  const octets = tail.split(".").map(Number);
-  if (
-    octets.length !== 4 ||
-    octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)
-  ) {
-    return address;
-  }
-  const hi = ((octets[0] << 8) | octets[1]).toString(16);
-  const lo = ((octets[2] << 8) | octets[3]).toString(16);
-  return `${address.slice(0, lastColon + 1)}${hi}:${lo}`;
-}
-
-function embeddedIpv4IsUnsafe(hiWord: number, loWord: number): boolean {
-  return isUnsafeIpv4(
-    `${hiWord >> 8}.${hiWord & 255}.${loWord >> 8}.${loWord & 255}`,
-  );
-}
-
-function isUnsafeIpv6(hostname: string): boolean {
-  const address = expandMixedIpv6(hostname.replace(/^\[|\]$/g, ""));
-  if (!address.includes(":")) return false;
-
-  const [before, after] = address.split("::");
-  const left = before ? before.split(":") : [];
-  const right = after ? after.split(":") : [];
-  if (
-    address.split("::").length > 2 ||
-    left.concat(right).some((part) => !/^[\da-f]{1,4}$/i.test(part))
-  ) {
-    // Colon-containing literal that failed parsing (e.g. zone ID like %eth0): fail closed
-    return true;
-  }
-
-  const missing = 8 - left.length - right.length;
-  const groups = address.includes("::")
-    ? [...left, ...Array(missing).fill("0"), ...right]
-    : left;
-  if (groups.length !== 8) return true;
-
-  const values = groups.map((group) => Number.parseInt(group, 16));
-  const ipv4Compatible = values.slice(0, 6).every((value) => value === 0);
-  const ipv4Mapped = values.slice(0, 6).every((value, index) =>
-    value === (index === 5 ? 0xffff : 0)
-  );
-  const ipv4Translated = values.slice(0, 4).every((value) => value === 0) &&
-    values[4] === 0xffff && values[5] === 0;
-  const nat64WellKnown = values[0] === 0x0064 && values[1] === 0xff9b &&
-    values.slice(2, 6).every((value) => value === 0);
-  if (ipv4Compatible || ipv4Mapped || ipv4Translated || nat64WellKnown) {
-    return embeddedIpv4IsUnsafe(values[6], values[7]);
-  }
-  if (values[0] === 0x2002) {
-    // 6to4 embeds IPv4 in words 1..2; always treat as unsafe if embedded IPv4 is unsafe (or block 6to4 outright for private/relay safety)
-    return embeddedIpv4IsUnsafe(values[1], values[2]);
-  }
-  return values.every((value) => value === 0) ||
-    (values.slice(0, 7).every((value) => value === 0) && values[7] === 1) ||
-    (values[0] & 0xfe00) === 0xfc00 ||
-    (values[0] & 0xffc0) === 0xfe80 ||
-    (values[0] & 0xffc0) === 0xfec0 ||
-    (values[0] & 0xff00) === 0xff00 ||
-    (values[0] === 0x0100 && values[1] === 0 && values[2] === 0 && values[3] === 0) ||
-    (values[0] === 0x0064 && values[1] === 0xff9b && values[2] === 0x0001) ||
-    (values[0] === 0x2001 && (values[1] === 0x0db8 || values[1] === 0x0000));
-}
-
-function isInternalHostname(hostname: string): boolean {
-  if (hostname.replace(/^\[|\]$/g, "").includes(":")) return false;
-  return !hostname.includes(".") || hostname === "localhost" ||
-    hostname.endsWith(".localhost") ||
-    hostname.endsWith(".local") || hostname.endsWith(".internal") ||
-    hostname.endsWith(".lan") ||
-    hostname.endsWith(".home") || hostname.endsWith(".corp");
-}
-
-function normalizeHostname(rawHostname: string): string {
-  return rawHostname.toLowerCase().replace(/\.+$/, "");
-}
-
-function isIpLiteral(hostname: string): boolean {
-  const unbracketed = hostname.replace(/^\[|\]$/g, "");
-  if (unbracketed.includes(":")) return true;
-  const parts = unbracketed.split(".");
-  return parts.length === 4 &&
-    parts.every((part) => {
-      const n = Number(part);
-      return part.length > 0 && Number.isInteger(n) && n >= 0 && n <= 255;
-    });
-}
 
 export function validateWebhookTarget(webhookUrl: string): string | null {
   let url: URL;
@@ -138,8 +25,9 @@ export function validateWebhookTarget(webhookUrl: string): string | null {
 
   const hostname = normalizeHostname(url.hostname);
   if (
-    url.protocol !== "https:" || isInternalHostname(hostname) ||
-    isUnsafeIpv4(hostname) || isUnsafeIpv6(hostname)
+    url.protocol !== "https:" ||
+    isInternalHostname(hostname) ||
+    (isIpLiteral(hostname) && !isPublicIpAddress(hostname))
   ) {
     return UNSAFE_WEBHOOK_URL;
   }
@@ -254,8 +142,7 @@ async function assertResolvedHostIsPublic(
   if (ipv6Result.status === "fulfilled") ips.push(...ipv6Result.value);
 
   for (const ip of ips) {
-    const clean = normalizeHostname(ip);
-    if (isUnsafeIpv4(clean) || isUnsafeIpv6(clean)) {
+    if (!isPublicIpAddress(ip)) {
       throw new Error(UNSAFE_WEBHOOK_URL);
     }
   }
