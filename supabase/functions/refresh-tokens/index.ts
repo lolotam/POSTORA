@@ -1077,6 +1077,7 @@ function toCadenceAccountView(account: CadenceAccountRow): CadenceAccountView {
  */
 const READ_PAGE_SIZE = 500;
 const READ_MAX_PAGES = 40;
+const METADATA_BATCH_CHUNK_SIZE = 200;
 
 /**
  * One query of a bounded page read, the way the clients build it.
@@ -1199,7 +1200,46 @@ interface ProtectedBindingView {
 }
 
 /**
- * Reads the Page linkage of every protected account.
+ * Reads rows matching a bounded set of IDs in fixed-size `.in()` chunks so
+ * large unrelated tables never hit the global 20,000-row scan cap.
+ */
+async function readRowsInIdChunks(input: {
+  supabaseAdmin: AnySupabase;
+  table: string;
+  columns: string;
+  keyColumn: string;
+  ids: readonly string[];
+  event: string;
+}): Promise<{ rows: Array<Record<string, unknown>>; complete: boolean }> {
+  const uniqueIds = [...new Set(input.ids.filter((id) => id.length > 0))];
+  if (uniqueIds.length === 0) return { rows: [], complete: true };
+
+  const rows: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < uniqueIds.length; i += METADATA_BATCH_CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + METADATA_BATCH_CHUNK_SIZE);
+    try {
+      const { data, error } = await (input.supabaseAdmin.from(input.table) as CadencePageTable)
+        .select(input.columns)
+        .in(input.keyColumn, chunk);
+      if (error || !Array.isArray(data)) {
+        console.error('[refresh-tokens] protected cadence read failed', {
+          event: input.event,
+        });
+        return { rows, complete: false };
+      }
+      rows.push(...(data as Array<Record<string, unknown>>));
+    } catch {
+      console.error('[refresh-tokens] protected cadence read failed', {
+        event: input.event,
+      });
+      return { rows, complete: false };
+    }
+  }
+  return { rows, complete: true };
+}
+
+/**
+ * Reads the Page linkage of the given protected accounts.
  *
  * The binding table carries identifiers only. It IS the Page linkage: a
  * Facebook Page and a Page-linked Instagram account hold one, and a direct
@@ -1207,17 +1247,18 @@ interface ProtectedBindingView {
  */
 async function readProtectedBindings(
   supabaseAdmin: AnySupabase,
+  accountIds: readonly string[],
 ): Promise<{ bindings: Map<string, ProtectedBindingView>; complete: boolean }> {
   const bindings = new Map<string, ProtectedBindingView>();
-  const read = await readRowsInPages({
+  const read = await readRowsInIdChunks({
     supabaseAdmin,
     table: 'facebook_user_credential_bindings',
     columns: 'social_account_id, user_id, credential_id, created_at',
-    orderBy: 'social_account_id',
-    filter: (query: CadencePageQuery) => query,
+    keyColumn: 'social_account_id',
+    ids: accountIds,
     event: 'protected_cadence_binding_read_failed',
   });
-  for (const row of read.rows as Array<Record<string, unknown>>) {
+  for (const row of read.rows) {
     const accountId = String(row?.social_account_id ?? '');
     const userId = String(row?.user_id ?? '');
     const credentialId = String(row?.credential_id ?? '');
@@ -1233,7 +1274,7 @@ async function readProtectedBindings(
 }
 
 /**
- * Reads the User grant expiry of every credential.
+ * Reads the User grant expiry of the given credentials.
  *
  * The read is COLUMN LEVEL and never selects the token: the credential read
  * asks for the expiry and nothing else. A grant that expires soon, or that
@@ -1242,17 +1283,18 @@ async function readProtectedBindings(
  */
 async function readGrantExpiries(
   supabaseAdmin: AnySupabase,
+  credentialIds: readonly string[],
 ): Promise<{ expiries: Map<string, string | null>; complete: boolean }> {
   const expiries = new Map<string, string | null>();
-  const read = await readRowsInPages({
+  const read = await readRowsInIdChunks({
     supabaseAdmin,
     table: 'facebook_user_credentials',
     columns: 'id, token_expires_at',
-    orderBy: 'id',
-    filter: (query: CadencePageQuery) => query,
+    keyColumn: 'id',
+    ids: credentialIds,
     event: 'protected_cadence_grant_read_failed',
   });
-  for (const row of read.rows as Array<Record<string, unknown>>) {
+  for (const row of read.rows) {
     const id = String(row?.id ?? '');
     if (!id) continue;
     const expiry = row?.token_expires_at;
@@ -1324,16 +1366,19 @@ async function readCadencePopulation(input: {
   });
   if (!accountRead.complete) return empty;
 
-  const bindingsRead = await readProtectedBindings(input.supabaseAdmin);
-  const grantsRead = await readGrantExpiries(input.supabaseAdmin);
-  // An incomplete Page-linkage or grant read is an unknown answer: the
-  // population cannot claim to know which accounts are Page-linked, so the
-  // selection starts nothing this run.
-  const complete = bindingsRead.complete && grantsRead.complete;
+  const candidateAccounts = (accountRead.rows as CadenceAccountRow[]).filter((account) =>
+    input.protectedContext.accountMode(account) === 'protected' &&
+    isProtectedMetaRefreshPlatform(account.platform)
+  );
+  if (candidateAccounts.length === 0) {
+    return { ...empty, complete: true };
+  }
 
-  const protectedAccounts = (accountRead.rows as CadenceAccountRow[]).filter((account) => {
-    if (input.protectedContext.accountMode(account) !== 'protected') return false;
-    if (!isProtectedMetaRefreshPlatform(account.platform)) return false;
+  const bindingsRead = await readProtectedBindings(
+    input.supabaseAdmin,
+    candidateAccounts.map((account) => account.id),
+  );
+  const protectedAccounts = candidateAccounts.filter((account) => {
     const binding = bindingsRead.bindings.get(account.id);
     // The binding must belong to the same owner: a cross-owner row is not
     // this account's Page linkage.
@@ -1341,14 +1386,19 @@ async function readCadencePopulation(input: {
   });
   if (protectedAccounts.length === 0) {
     return {
-      accounts: [],
-      rows: new Map(),
-      grantExpiries: new Map(),
-      bindingCreatedAt: new Map(),
-      staleBindingRowIds: new Set(),
-      complete,
+      ...empty,
+      complete: bindingsRead.complete,
     };
   }
+
+  const credentialIds = protectedAccounts
+    .map((account) => bindingsRead.bindings.get(account.id)?.credentialId ?? '')
+    .filter((id) => id.length > 0);
+  const grantsRead = await readGrantExpiries(input.supabaseAdmin, credentialIds);
+  // An incomplete Page-linkage or grant read is an unknown answer: the
+  // population cannot claim to know which accounts are Page-linked, so the
+  // selection starts nothing this run.
+  const complete = bindingsRead.complete && grantsRead.complete;
 
   const rowsRead = await readCadenceRows(input.supabaseAdmin);
   const bindingCreatedAt = new Map<string, string | null>();
@@ -1530,7 +1580,7 @@ async function accountsWithStoryJobsInFlight(
   const read = await readRowsInPages({
     supabaseAdmin,
     table: 'instagram_story_jobs',
-    columns: 'social_account_id, phase, give_up_at',
+    columns: 'id, social_account_id, phase, give_up_at',
     orderBy: 'id',
     filter: (query: CadencePageQuery) =>
       query
@@ -1757,33 +1807,45 @@ async function selectCadenceAccounts(input: {
 
 /**
  * Re-checks whether a cadence row still predates the current Page binding
- * right before a Story deferral would overwrite its attempt evidence.
+ * right before a Story deferral would write to it.
  *
- * If another worker already settled an outcome on the current binding (or the
- * re-read fails/finds no row), returns false so the deferral keeps
- * `isGuardDeferral: true` and never erases settled evidence.
+ * Returns `'preserve'` only when the re-read confirms another worker already
+ * settled an outcome on the current binding (`evidenceMs >= bindingMs`), so
+ * Story deferrals always preserve settled attempt evidence (`isGuardDeferral: true`).
+ * Returns `'skip'` when the row is missing, still predates the binding, has
+ * unreadable timestamps, or the re-read fails, so a pre-relink failure is never
+ * promoted and a concurrent worker's outcome is never overwritten.
  */
-async function shouldOverwriteStaleCadenceRow(input: {
+async function resolveStaleCadenceDeferralAction(input: {
   supabaseAdmin: AnySupabase;
   accountId: string;
   bindingCreatedAt: string | null | undefined;
-}): Promise<boolean> {
+}): Promise<'preserve' | 'skip'> {
   const bindingMs = parseIsoTimestamp(input.bindingCreatedAt);
-  if (bindingMs === null) return false;
+  if (bindingMs === null) return 'skip';
   try {
     const { data, error } = await input.supabaseAdmin
       .from('meta_protected_refresh_cadence')
       .select('last_outcome_at, created_at')
       .eq('social_account_id', input.accountId)
       .maybeSingle();
-    if (error || !data) return false;
+    if (error) {
+      console.error('[protected-cadence] stale cadence row re-read failed', {
+        event: 'protected_cadence_row_read_failed',
+      });
+      return 'skip';
+    }
+    if (!data) return 'skip';
     const row = data as { last_outcome_at?: string | null; created_at?: string | null };
     const evidenceMs =
       parseIsoTimestamp(row.last_outcome_at ?? null) ??
       parseIsoTimestamp(row.created_at ?? null);
-    return evidenceMs !== null && evidenceMs < bindingMs;
+    return evidenceMs !== null && evidenceMs >= bindingMs ? 'preserve' : 'skip';
   } catch {
-    return false;
+    console.error('[protected-cadence] stale cadence row re-read failed', {
+      event: 'protected_cadence_row_read_failed',
+    });
+    return 'skip';
   }
 }
 
@@ -1861,15 +1923,20 @@ async function runCadenceAccounts(input: {
     if (story.guarded.has(account.id)) {
       defer('Deferred: an Instagram Story job is in flight');
       // Keep attempt evidence of a settled reconciliation on the SAME
-      // binding; only replace a row whose latest evidence still predates a
-      // relink after re-reading so a concurrent settled outcome is preserved.
-      const overwriteStaleRow = cadence.staleBindingRowIds.has(account.id)
-        ? await shouldOverwriteStaleCadenceRow({
+      // binding; skip the write when a stale pre-relink row is missing,
+      // still predates the current binding, or cannot be verified on re-read
+      // so a pre-relink failure is never promoted and a concurrent outcome
+      // is never overwritten.
+      if (cadence.staleBindingRowIds.has(account.id)) {
+        const staleAction = await resolveStaleCadenceDeferralAction({
           supabaseAdmin: input.supabaseAdmin,
           accountId: account.id,
           bindingCreatedAt: cadence.bindingCreatedAt.get(account.id),
-        })
-        : false;
+        });
+        if (staleAction === 'skip') {
+          continue;
+        }
+      }
       // The deferral is recorded, so the rotation clock holds this account
       // behind the retry backoff and the next due account takes the slot.
       // A deferral that is not recorded would leave the account at the head
@@ -1882,7 +1949,7 @@ async function runCadenceAccounts(input: {
           kind: 'deferred',
           reason: PROTECTED_CADENCE_STORY_DEFERRAL_REASON,
         },
-        isGuardDeferral: !overwriteStaleRow,
+        isGuardDeferral: true,
       });
       continue;
     }
@@ -1918,6 +1985,108 @@ async function runCadenceAccounts(input: {
   }
 
   return startedIds;
+}
+
+interface ClassifiedHealthEntry {
+  account: HealthAccountRow;
+  isProtected: boolean;
+  eligible: boolean;
+  scopedRow: CadenceRowView | undefined;
+  classification: ReturnType<typeof classifyAccountHealth>;
+}
+
+interface FleetHealthPolicy {
+  includeProtected: boolean;
+  protectedDataComplete: boolean;
+  bindingsComplete: boolean;
+  refusedAccountIds: ReadonlySet<string>;
+}
+
+interface FleetHealthTotals {
+  totalAccounts: number;
+  healthyCount: number;
+  expiredCount: number;
+  needsReauthCount: number;
+  protectedStaleCount: number;
+}
+
+function shouldIncludeInFleetHealth(
+  entry: ClassifiedHealthEntry,
+  policy: FleetHealthPolicy,
+): boolean {
+  if (policy.refusedAccountIds.has(entry.account.id)) return false;
+  if (!policy.includeProtected && entry.isProtected) return false;
+  if (
+    policy.includeProtected &&
+    entry.isProtected &&
+    !policy.protectedDataComplete &&
+    (entry.account.token_expires_at ?? null) === null &&
+    entry.account.needs_reauth !== true &&
+    (!policy.bindingsComplete || entry.eligible)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function accumulateHealthRows(
+  rows: readonly HealthAccountRow[],
+  classifyEntry: (account: HealthAccountRow) => ClassifiedHealthEntry,
+  policy: FleetHealthPolicy,
+  totals: FleetHealthTotals,
+): void {
+  for (const account of rows) {
+    if (policy.refusedAccountIds.has(account.id)) continue;
+    const entry = classifyEntry(account);
+    if (!shouldIncludeInFleetHealth(entry, policy)) continue;
+    totals.totalAccounts += 1;
+    if (entry.classification.healthy) totals.healthyCount += 1;
+    if (entry.classification.expired) totals.expiredCount += 1;
+    if (entry.classification.needsReauth) totals.needsReauthCount += 1;
+    if (entry.classification.protectedStale) totals.protectedStaleCount += 1;
+  }
+}
+
+/**
+ * Streams active `social_accounts` pages past the 20,000-row cap without
+ * retaining tail rows in memory so fleet health scoring covers the full fleet.
+ */
+async function streamHealthAccountTail(input: {
+  supabaseAdmin: AnySupabase;
+  afterId: string;
+  onPage: (rows: HealthAccountRow[]) => void;
+}): Promise<boolean> {
+  let lastKey: string | number = input.afterId;
+  while (true) {
+    const { data, error } = await (input.supabaseAdmin.from('social_accounts') as CadencePageTable)
+      .select('id, user_id, platform, platform_username, token_expires_at, needs_reauth, is_active')
+      .eq('is_active', true)
+      .gt('id', lastKey)
+      .order('id', { ascending: true })
+      .limit(READ_PAGE_SIZE);
+    if (error || !Array.isArray(data)) {
+      console.error('[health-check] the active account tail scan failed', {
+        event: 'protected_health_data_unavailable',
+      });
+      return false;
+    }
+    if (data.length === 0) return true;
+    input.onPage(data as HealthAccountRow[]);
+    if (data.length < READ_PAGE_SIZE) return true;
+    const tail = data[data.length - 1] as Record<string, unknown> | null;
+    const nextKey = tail?.id;
+    if (
+      (typeof nextKey !== 'string' && typeof nextKey !== 'number') ||
+      nextKey === '' ||
+      nextKey === lastKey
+    ) {
+      console.error('[health-check] the active account tail scan returned an invalid cursor', {
+        event: 'protected_health_data_unavailable',
+      });
+      return false;
+    }
+    lastKey = nextKey;
+  }
 }
 
 /**
@@ -1972,7 +2141,7 @@ async function reportAccountHealth(input: {
     return;
   }
   if (accountRead.truncated) {
-    console.error('[health-check] the active account scan reached the page cap; fleet health threshold scoring skipped', {
+    console.error('[health-check] the active account scan reached the page cap; protected classification truncated and tail streamed for fleet health', {
       event: 'protected_health_account_scan_truncated',
     });
   }
@@ -2014,10 +2183,16 @@ async function reportAccountHealth(input: {
     isProtectedMetaRefreshPlatform(account.platform)
   );
   const bindingsRead = protectedReportingEnabled && protectedRows.length > 0
-    ? await readProtectedBindings(supabaseAdmin)
+    ? await readProtectedBindings(
+      supabaseAdmin,
+      protectedRows.map((account) => account.id),
+    )
     : { bindings: new Map<string, ProtectedBindingView>(), complete: true };
-  const grantsRead = protectedReportingEnabled && protectedRows.length > 0
-    ? await readGrantExpiries(supabaseAdmin)
+  const grantCredentialIds = [...new Set(
+    [...bindingsRead.bindings.values()].map((binding) => binding.credentialId),
+  )];
+  const grantsRead = protectedReportingEnabled && grantCredentialIds.length > 0
+    ? await readGrantExpiries(supabaseAdmin, grantCredentialIds)
     : { expiries: new Map<string, string | null>(), complete: true };
   const grantExpiries = protectedReportingEnabled
     ? grantExpiriesForAccounts(
@@ -2044,6 +2219,7 @@ async function reportAccountHealth(input: {
     grantsRead.complete;
   const rowsComplete = protectedReportingEnabled && rowsRead.complete;
   const protectedDataComplete =
+    !accountRead.truncated &&
     !protectedAccountScanTruncated &&
     !protectedAccountScanFailed &&
     grantDataComplete &&
@@ -2202,10 +2378,6 @@ async function reportAccountHealth(input: {
     }
   }
 
-  // Never compute fleet health percentages or send threshold health alerts
-  // from a truncated 20,000-row prefix.
-  if (accountRead.truncated) return;
-
   // The population that DRIVES the percentage.
   //
   // While the rollout is `off` or `report`, the protected Meta accounts stay
@@ -2221,35 +2393,42 @@ async function reportAccountHealth(input: {
   // classification DEPENDS on those reads (the null-expiry, non-reauth,
   // binding-dependent ones) leave the denominator: a known-expiry,
   // reconnect-required, or definitively unbound/cross-owner account
-  // (`!entry.eligible` when `bindingsRead.complete` is true) does not depend
+  // (`!entry.eligible` when bindings were completely resolved) does not depend
   // on `rowsRead` or `grantsRead`, so an outage there must not hide it.
-  const classified = activeRows.map(classifyEntry);
-  const includeProtected = protectedContext.cadence.mode === 'on';
-  const healthAccounts = classified.filter((entry) => {
-    if (input.refusedAccountIds.has(entry.account.id)) return false;
-    if (!includeProtected && entry.isProtected) return false;
-    if (
-      includeProtected &&
-      entry.isProtected &&
-      !protectedDataComplete &&
-      (entry.account.token_expires_at ?? null) === null &&
-      entry.account.needs_reauth !== true &&
-      (!bindingsRead.complete || entry.eligible)
-    ) {
-      return false;
-    }
-    return true;
-  });
+  const fleetPolicy: FleetHealthPolicy = {
+    includeProtected: protectedContext.cadence.mode === 'on',
+    protectedDataComplete,
+    bindingsComplete: !protectedAccountScanTruncated && !protectedAccountScanFailed && bindingsRead.complete,
+    refusedAccountIds: input.refusedAccountIds,
+  };
+  const fleetTotals: FleetHealthTotals = {
+    totalAccounts: 0,
+    healthyCount: 0,
+    expiredCount: 0,
+    needsReauthCount: 0,
+    protectedStaleCount: 0,
+  };
+  accumulateHealthRows(activeRows, classifyEntry, fleetPolicy, fleetTotals);
+  if (accountRead.truncated) {
+    const tailComplete = await streamHealthAccountTail({
+      supabaseAdmin,
+      afterId: activeRows[activeRows.length - 1].id,
+      onPage: (page) => accumulateHealthRows(page, classifyEntry, fleetPolicy, fleetTotals),
+    });
+    if (!tailComplete) return;
+  }
 
   // An empty denominator means there is nothing to score this run: the
   // percentage and the threshold alert are skipped, but the protected
   // reporting and the grant alert above already ran.
-  if (healthAccounts.length === 0) return;
+  if (fleetTotals.totalAccounts === 0) return;
 
   // Calculate health: healthy = not expired and not needs_reauth
-  const healthyCount = healthAccounts.filter((entry) => entry.classification.healthy).length;
-  const totalAccounts = healthAccounts.length;
+  const { healthyCount, totalAccounts, expiredCount, needsReauthCount } = fleetTotals;
   const healthPercentage = Math.round((healthyCount / totalAccounts) * 100);
+  const reportedProtectedStaleCount = protectedDataComplete
+    ? protectedStaleCount
+    : fleetTotals.protectedStaleCount;
 
   console.log(`[health-check] Overall health: ${healthPercentage}% (${healthyCount}/${totalAccounts})`);
 
@@ -2260,15 +2439,6 @@ async function reportAccountHealth(input: {
 
   if (shouldSendHealthAlert) {
     console.log(`[health-alert] Health ${healthPercentage}% is below threshold ${HEALTH_THRESHOLD_PERCENT}%, sending admin alert`);
-
-    // Group unhealthy accounts by status
-    const expiredCount = healthAccounts.filter(
-      (entry) => entry.classification.expired,
-    ).length;
-
-    const needsReauthCount = healthAccounts.filter(
-      (entry) => entry.classification.needsReauth,
-    ).length;
 
     // The health alert's own delivery must not block anything else: a
     // transport failure here is contained in this branch.
@@ -2292,7 +2462,7 @@ async function reportAccountHealth(input: {
               needsReauthCount,
               ...(protectedReportingEnabled
                 ? {
-                  protectedStaleCount,
+                  protectedStaleCount: reportedProtectedStaleCount,
                   protectedUnreconciledCount,
                   grantExpiringCount: grantExpiring.length,
                 }
@@ -2376,7 +2546,7 @@ async function readGrantAlertCooldown(
       .maybeSingle();
     if (error) return unreadable();
     if (!data) return { readable: true, at: null };
-    const at = parseIsoTimestamp(typeof data.value === 'string' ? data.value : null);
+    const at = parseStrictUtcIsoTimestamp(data.value);
     if (at === null) return unreadable();
     return { readable: true, at };
   } catch {
@@ -2475,6 +2645,26 @@ function parseIsoTimestamp(value: string | null | undefined): number | null {
   if (typeof value !== 'string' || value === '') return null;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+const STRICT_UTC_ISO_TIMESTAMP_PATTERN =
+  /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d{1,6})?Z$/;
+
+/**
+ * Strictly parses a UTC ISO-8601 timestamp and rejects non-existent calendar
+ * dates (such as `"2026-02-30"`) that `Date.parse` would otherwise normalize.
+ */
+function parseStrictUtcIsoTimestamp(value: unknown): number | null {
+  if (typeof value !== 'string') return null;
+  const match = STRICT_UTC_ISO_TIMESTAMP_PATTERN.exec(value);
+  if (!match) return null;
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return null;
+  const [, datePart, timePart] = match;
+  if (!new Date(parsed).toISOString().startsWith(`${datePart}T${timePart}`)) {
+    return null;
+  }
+  return parsed;
 }
 
 /**
