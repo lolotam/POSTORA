@@ -139,6 +139,7 @@ export function createHealthRunPorts(
         readSyncedOAuthModelRows(admin as never, oauthProvider, boundedSignal),
         boundedSignal,
       );
+      signal.throwIfAborted();
       preflightCachedRows.set(oauthProvider, cached);
       return cached;
     } catch (error) {
@@ -187,27 +188,26 @@ export function createHealthRunPorts(
     if (existing) return existing;
 
     const fallbackModels = fallbackOAuthModels(oauthProvider);
-    let hasFallbackOrCache = fallbackModels.length > 0;
-    if (!hasFallbackOrCache) {
-      const preflight = preflightCachedRows.get(oauthProvider);
-      if (preflight !== undefined) {
-        hasFallbackOrCache = preflight !== "timed_out" && preflight !== "failed" && preflight.models.length > 0;
-      } else {
-        try {
-          const cached = await readBoundedCachedModels(oauthProvider, signal);
-          hasFallbackOrCache = cached !== null && cached.models.length > 0;
-        } catch (error) {
-          if (signal.aborted) throw error;
-          // Transient/slow cache read must not block live `/models` discovery.
-          hasFallbackOrCache = false;
-        }
+    let preflight = preflightCachedRows.get(oauthProvider);
+    if (preflight === undefined) {
+      try {
+        const cached = await readBoundedCachedModels(oauthProvider, signal);
+        preflight = cached ?? "timed_out";
+      } catch (error) {
+        if (signal.aborted) throw error;
+        // Transient/slow cache read must not block live `/models` discovery.
+        preflight = "failed";
       }
     }
+    const useDiscoverySubTimeout =
+      preflight !== "timed_out" &&
+      preflight !== "failed" &&
+      (preflight.models.length > 0 || (!preflight.hasRows && fallbackModels.length > 0));
 
-    // Apply the sub-timeout only when cached/curated fallback models exist so a slow
-    // first-run `/models` response for providers without fallbacks (e.g. kimi-coding)
-    // can still finish within the outer target deadline.
-    const discoveryController = hasFallbackOrCache ? new AbortController() : undefined;
+    // Apply the sub-timeout only when preflight succeeded and active cached or unsynced
+    // curated fallback models exist, so a slow `/models` response for providers without
+    // active models (or with all rows sync_deactivated) can finish within the outer deadline.
+    const discoveryController = useDiscoverySubTimeout ? new AbortController() : undefined;
     const timer = discoveryController
       ? setTimeout(
         () => discoveryController.abort(new DOMException("Model discovery timed out", "TimeoutError")),
@@ -578,12 +578,14 @@ function selectOAuthProbeModel(
   cached: SyncedOAuthModelRows,
   registry: OAuthModelRegistry,
 ): { modelId: string; allowedForProbe: ListedOAuthModel[]; enforceAllowlist: boolean } {
-  // Only admin-disabled rows (is_active === false without sync_deactivated === true)
-  // are excluded monotonically; sync-deactivated rows that reappear upstream can
-  // be probed and reactivated by the post-probe catalogue sync.
-  const adminDisabledSet = new Set(cached.adminDisabledIds);
+  // Full live discovery excludes only admin-disabled rows so restored
+  // sync_deactivated models can probe and reactivate in sync; partial discovery
+  // carries an error and skips sync writes, so it must exclude all inactiveIds.
+  const excludedIds = live.source === "live" && live.partial !== true
+    ? new Set(cached.adminDisabledIds)
+    : new Set(cached.inactiveIds);
   const liveCandidates = (live.source === "live" || live.partial === true)
-    ? live.models.filter((m) => !adminDisabledSet.has(m.id))
+    ? live.models.filter((m) => !excludedIds.has(m.id))
     : [];
   if (liveCandidates.length > 0) {
     return { modelId: liveCandidates[0].id, allowedForProbe: liveCandidates, enforceAllowlist: true };

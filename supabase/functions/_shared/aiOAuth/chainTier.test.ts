@@ -1,10 +1,15 @@
 import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { FakeTime } from "https://deno.land/std@0.208.0/testing/time.ts";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { fetchCategoryAiSettings } from "../ai-fallback.ts";
+import { runUserOverrideAction } from "../../ai-config/userOverrideActions.ts";
 import {
   callOAuthTier,
   clearOAuthTierCatalogCache,
   isActiveOAuthTierModel,
   isOAuthTierModel,
   OAUTH_CATALOG_CACHE_TTL_MS,
+  OAUTH_CATALOG_READ_TIMEOUT_MS,
 } from "./chainTier.ts";
 import { defaultCredentialDeps, type CredentialDeps } from "./credentials.ts";
 import { defaultPiCallDeps, type PiCallDeps } from "./piCall.ts";
@@ -183,7 +188,7 @@ Deno.test("callOAuthTier returns oauth_model_unsupported for unlisted models and
             eq: () => {
               const q = {
                 abortSignal: () => q,
-                maybeSingle: async () => ({ data: { value: { at: "2026-12-01T00:00:00.000Z" } }, error: null }),
+                maybeSingle: async () => ({ data: { value: { at: new Date(Date.now()).toISOString() } }, error: null }),
               };
               return q;
             },
@@ -485,7 +490,7 @@ Deno.test("Issue #615 (Note 5b): isActiveOAuthTierModel and callOAuthTier enforc
       rowsByProvider: {
         [provider]: [{ model_id: model, is_active: false }],
       },
-      syncedAtByProvider: { [provider]: "2026-12-01T00:00:00.000Z" },
+      syncedAtByProvider: { [provider]: new Date(Date.now()).toISOString() },
     });
 
     assertEquals(await isActiveOAuthTierModel(deactivatedAdmin as never, provider, model), false);
@@ -510,7 +515,7 @@ Deno.test("Issue #615 (Note 5b): isActiveOAuthTierModel and callOAuthTier enforc
       rowsByProvider: {
         [provider]: [{ model_id: model, is_active: true }],
       },
-      syncedAtByProvider: { [provider]: "2026-12-01T00:00:00.000Z" },
+      syncedAtByProvider: { [provider]: new Date(Date.now()).toISOString() },
     });
     assertEquals(await isActiveOAuthTierModel(activeAdmin as never, provider, model), true);
     const activeOutcome = await callOAuthTier(
@@ -542,7 +547,7 @@ Deno.test("Issue #615 (Note 5b): OAuth catalogue cache is TTL-bounded, respects 
       onModelRead: (providerCode) => {
         readsByProvider[providerCode] = (readsByProvider[providerCode] ?? 0) + 1;
       },
-      syncedAtByProvider: { claude: "2026-12-01T00:00:00.000Z" },
+      syncedAtByProvider: { claude: new Date(Date.now()).toISOString() },
     });
 
     // 1. First read populates Claude cache; second read within TTL reuses cache without hitting DB.
@@ -592,5 +597,581 @@ Deno.test("Issue #615 (Note 5b): OAuth catalogue cache is TTL-bounded, respects 
   } finally {
     Date.now = realNow;
     clearOAuthTierCatalogCache();
+  }
+});
+
+async function flushMicrotasks(): Promise<void> {
+  for (let index = 0; index < 40; index++) await Promise.resolve();
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/**
+ * Builds a catalogue mock admin where `readSyncedOAuthModels` can ignore AbortSignal
+ * (to prove `withDeadline` enforces the local cap even on unabortable adapters),
+ * resolve/reject on demand, or fail with a DB error.
+ */
+function controllableCatalogAdmin(
+  onModelsQuery: (
+    providerCode: string,
+    callIndex: number,
+  ) => Promise<{ data: MockOAuthRow[] | null; error: { message: string } | null }>,
+  options: {
+    onProviderQuery?: (providerCode: string) => Promise<{ data: { id: string } | null; error: { message: string } | null }> | null;
+    onStampQuery?: (providerCode: string) => Promise<{ data: { value: { at: string } } | null; error: { message: string } | null }> | null;
+  } = {},
+) {
+  let callIndex = 0;
+  return {
+    from(table: string) {
+      const eqFilters: Record<string, string> = {};
+      if (table === "ai_providers") {
+        const q = {
+          select: () => q,
+          eq: (col: string, val: string) => {
+            eqFilters[col] = val;
+            return q;
+          },
+          abortSignal: () => q,
+          maybeSingle: () => {
+            const custom = options.onProviderQuery?.(eqFilters.provider_code ?? "");
+            return custom ?? Promise.resolve({
+              data: { id: `prov-${eqFilters.provider_code ?? "unknown"}` },
+              error: null,
+            });
+          },
+        };
+        return q;
+      }
+      if (table === "ai_models") {
+        const q = {
+          select: () => q,
+          eq: (col: string, val: string) => {
+            eqFilters[col] = val;
+            return q;
+          },
+          // Intentionally ignore abortSignal so tests verify withDeadline local timeout enforcement.
+          abortSignal: () => q,
+          then: (
+            resolve: (v: { data: MockOAuthRow[] | null; error: { message: string } | null }) => void,
+            reject?: (reason?: unknown) => void,
+          ) => {
+            const providerCode = String(eqFilters.provider_id ?? "").replace(/^prov-/, "");
+            return onModelsQuery(providerCode, ++callIndex).then(resolve, reject);
+          },
+        };
+        return q;
+      }
+      if (table === "system_settings") {
+        const q = {
+          select: () => q,
+          eq: (col: string, val: string) => {
+            eqFilters[col] = val;
+            return q;
+          },
+          abortSignal: () => q,
+          maybeSingle: () => {
+            const match = /^model_catalog_synced_at_(.+)_oauth$/.exec(eqFilters.key ?? "");
+            const providerCode = match?.[1] ?? "";
+            const custom = options.onStampQuery?.(providerCode);
+            return custom ?? Promise.resolve({
+              data: { value: { at: new Date(Date.now()).toISOString() } },
+              error: null,
+            });
+          },
+        };
+        return q;
+      }
+      throw new Error(`unexpected table ${table}`);
+    },
+  };
+}
+
+Deno.test("PRRT_kwDOTBx00c6_rhg9: FakeTime bounds readSyncedOAuthModels at 2_500ms with and without parent signal and across success, DB error, and abort", async () => {
+  clearOAuthTierCatalogCache();
+
+  for (const hasParentSignal of [false, true]) {
+    const time = new FakeTime();
+    try {
+      clearOAuthTierCatalogCache();
+      const parent = hasParentSignal ? new AbortController() : undefined;
+      let settled = false;
+      const stalledAdmin = controllableCatalogAdmin(() => new Promise(() => {}));
+      const checkPromise = isActiveOAuthTierModel(
+        stalledAdmin as never,
+        "moonshot",
+        "kimi-k2-live",
+        parent?.signal,
+      ).then(
+        () => ({ ok: true as const }),
+        (error) => ({ ok: false as const, error }),
+      ).finally(() => {
+        settled = true;
+      });
+
+      await flushMicrotasks();
+      time.tick(OAUTH_CATALOG_READ_TIMEOUT_MS - 1);
+      await flushMicrotasks();
+      assertEquals(settled, false, `must stay pending before ${OAUTH_CATALOG_READ_TIMEOUT_MS}ms (hasParent=${hasParentSignal})`);
+
+      time.tick(1);
+      await flushMicrotasks();
+      const outcome = await checkPromise;
+      assertEquals(outcome.ok, false);
+      if (!outcome.ok) {
+        assertEquals((outcome.error as Error).message, "AI model catalog read failed");
+      }
+    } finally {
+      clearOAuthTierCatalogCache();
+      time.restore();
+    }
+  }
+
+  // Provider and sync stamp stalls are also bounded by the 2_500ms local deadline.
+  for (const stalledStep of ["provider", "stamp"] as const) {
+    const time = new FakeTime();
+    try {
+      clearOAuthTierCatalogCache();
+      const admin = controllableCatalogAdmin(
+        async () => ({ data: [{ model_id: "kimi-k2-live", is_active: true }], error: null }),
+        {
+          onProviderQuery: stalledStep === "provider" ? () => new Promise(() => {}) : undefined,
+          onStampQuery: stalledStep === "stamp" ? () => new Promise(() => {}) : undefined,
+        },
+      );
+      const pending = isActiveOAuthTierModel(admin as never, "moonshot", "kimi-k2-live").catch((e) => e);
+      await flushMicrotasks();
+      time.tick(OAUTH_CATALOG_READ_TIMEOUT_MS);
+      const result = await pending;
+      assert(result instanceof Error && result.message === "AI model catalog read failed", `${stalledStep} stall must fail at 2_500ms`);
+    } finally {
+      clearOAuthTierCatalogCache();
+      time.restore();
+    }
+  }
+
+  // FakeTime coverage for success, DB error, and early parent abort + recovery after non-cached failure.
+  const time = new FakeTime();
+  try {
+    clearOAuthTierCatalogCache();
+    let mode: "error" | "abort" | "success" = "error";
+    const dynamicAdmin = controllableCatalogAdmin(() => {
+      if (mode === "error") return Promise.resolve({ data: null, error: { message: "db outage" } });
+      if (mode === "abort") return new Promise(() => {});
+      return Promise.resolve({ data: [{ model_id: "kimi-k2-live", is_active: true }], error: null });
+    });
+
+    await assertRejects(
+      () => isActiveOAuthTierModel(dynamicAdmin as never, "moonshot", "kimi-k2-live"),
+      Error,
+      "AI model catalog read failed",
+    );
+
+    mode = "abort";
+    const parentController = new AbortController();
+    const abortReason = new DOMException("Caller cancelled early", "AbortError");
+    const abortedPromise = isActiveOAuthTierModel(
+      dynamicAdmin as never,
+      "moonshot",
+      "kimi-k2-live",
+      parentController.signal,
+    );
+    await flushMicrotasks();
+    time.tick(200);
+    parentController.abort(abortReason);
+    const caught = await abortedPromise.catch((err) => err);
+    assertEquals(caught, abortReason, "early parent abort must preserve cancellation reason");
+
+    // Non-cached failures must allow an immediate fresh successful read.
+    mode = "success";
+    assertEquals(await isActiveOAuthTierModel(dynamicAdmin as never, "moonshot", "kimi-k2-live"), true);
+  } finally {
+    clearOAuthTierCatalogCache();
+    time.restore();
+  }
+});
+
+Deno.test("PRRT_kwDOTBx00c6_rhg9: callOAuthTier distinguishes local 2_500ms read failure, parent abort, 15ms tier cap, and subtracts read time from tier budget", async () => {
+  clearOAuthTierCatalogCache();
+
+  // 1. Existing 15ms tier deadline stays bounded by 15ms (real clock) and returns oauth_request_timeout.
+  const stalledAdmin = controllableCatalogAdmin(() => new Promise(() => {}));
+  const started = Date.now();
+  const shortOutcome = await callOAuthTier(
+    stalledAdmin as never,
+    { provider: "moonshot", model: "kimi-k2-live" },
+    { messages: [{ role: "user", content: "hi" }] },
+    15,
+    { enabled: async () => true, providerActive: async () => true },
+  );
+  assertEquals(shortOutcome, { error: "oauth_request_timeout" });
+  assert(Date.now() - started < 500, "15ms tier deadline must not wait for 2_500ms catalog cap");
+
+  // 2. Under FakeTime with explicit parent AbortController, verify 2_500ms local cap vs early parent abort.
+  const time = new FakeTime();
+  try {
+    clearOAuthTierCatalogCache();
+    const parentForCap = new AbortController();
+    const localCapPromise = callOAuthTier(
+      stalledAdmin as never,
+      { provider: "moonshot", model: "kimi-k2-live" },
+      { messages: [{ role: "user", content: "hi" }] },
+      5_000,
+      { enabled: async () => true, providerActive: async () => true },
+      parentForCap.signal,
+    );
+    await flushMicrotasks();
+    time.tick(OAUTH_CATALOG_READ_TIMEOUT_MS);
+    assertEquals(await localCapPromise, { error: "oauth_configuration_read_failed" });
+
+    // Early parent abort before 2_500ms returns oauth_request_timeout.
+    const parentForAbort = new AbortController();
+    const abortPromise = callOAuthTier(
+      stalledAdmin as never,
+      { provider: "moonshot", model: "kimi-k2-live" },
+      { messages: [{ role: "user", content: "hi" }] },
+      5_000,
+      { enabled: async () => true, providerActive: async () => true },
+      parentForAbort.signal,
+    );
+    await flushMicrotasks();
+    time.tick(300);
+    parentForAbort.abort(new DOMException("Client disconnected", "AbortError"));
+    assertEquals(await abortPromise, { error: "oauth_request_timeout" });
+
+    // 3. Catalogue read duration is subtracted from the same tier budget for credential resolution.
+    clearOAuthTierCatalogCache();
+    const slowCatalogAdmin = controllableCatalogAdmin(() =>
+      new Promise((resolve) => {
+        setTimeout(() => resolve({ data: [{ model_id: "kimi-k2-live", is_active: true }], error: null }), 1_200);
+      })
+    );
+    let credTimeoutSettled = false;
+    const budgetParent = new AbortController();
+    const budgetPromise = callOAuthTier(
+      slowCatalogAdmin as never,
+      { provider: "moonshot", model: "kimi-k2-live" },
+      { messages: [{ role: "user", content: "hi" }] },
+      3_000,
+      {
+        enabled: () => new Promise(() => {}),
+        providerActive: async () => true,
+      },
+      budgetParent.signal,
+    ).finally(() => {
+      credTimeoutSettled = true;
+    });
+    await flushMicrotasks();
+    time.tick(1_200);
+    await flushMicrotasks();
+    // Remaining budget after 1_200ms catalogue read is 1_800ms.
+    time.tick(1_799);
+    await flushMicrotasks();
+    assertEquals(credTimeoutSettled, false);
+    time.tick(1);
+    assertEquals(await budgetPromise, { error: "refresh_timeout" });
+  } finally {
+    clearOAuthTierCatalogCache();
+    time.restore();
+  }
+});
+
+Deno.test("PRRT_kwDOTBx00c6_rhg9: fetchCategoryAiSettings and runUserOverrideAction fall back to hardcoded floor at 2_500ms while HTTP cancellation aborts without CAS write", async () => {
+  clearOAuthTierCatalogCache();
+  const previousGoogleEnv = Deno.env.get("GOOGLE_AI_STUDIO_KEY");
+  Deno.env.delete("GOOGLE_AI_STUDIO_KEY");
+  const time = new FakeTime();
+  try {
+    const actor = "55555555-5555-4555-8555-555555555551";
+    const userId = "55555555-5555-4555-8555-555555555552";
+    const settingsRows = [
+      { key: "default_ai_model_chat", value: { provider_code: "claude", model_id: "claude-sonnet-4-5" } },
+      { key: "default_ai_model_caption", value: { provider_code: "openai", model_id: "gpt-5.4", auth_method: "oauth" } },
+      { key: "default_ai_model_caption_fallback", value: { provider_code: "openai", model_id: "gpt-5.4", auth_method: "oauth" } },
+      { key: "default_ai_model_caption_fallback_2", value: { provider_code: "zai", model_id: "glm-live-only", auth_method: "oauth" } },
+      { key: "default_ai_model_hashtags", value: { provider_code: "claude", model_id: "claude-sonnet-4-5", auth_method: "oauth" } },
+    ];
+    const stalledCatalogAdmin = controllableCatalogAdmin(() => new Promise(() => {}));
+    const categoryPromise = fetchCategoryAiSettings(stalledCatalogAdmin as never, "caption", settingsRows);
+    await flushMicrotasks();
+    time.tick(OAUTH_CATALOG_READ_TIMEOUT_MS);
+    const categorySettings = await categoryPromise;
+    assertEquals(categorySettings.lastResortProvider, "google");
+    assertEquals(categorySettings.lastResortModel, "gemini-3-flash-preview");
+    assertEquals(categorySettings.lastResortAuthMethod, undefined);
+
+    // End-to-end runUserOverrideAction: stalled OAuth third-tier catalogue hits 2_500ms local cap,
+    // keeps hardcoded floor for supportsOutputCap, and completes CAS write when floor is available.
+    const makeOverrideAdmin = (floorAvailable: boolean, onWrite: () => void) => {
+      const pendingAbortSignals: Array<() => void> = [];
+      let reachedZaiCatalog = false;
+      const admin = createClient("https://fixture.invalid", crypto.randomUUID(), {
+        global: {
+          fetch: (async (input, init) => {
+            const url = new URL(String(input));
+            const table = url.pathname.split("/").at(-1);
+            if (table === "user_roles") return Response.json({ role: "admin" });
+            if (table === "system_logs") return Response.json(null);
+            if (table === "write_ai_model_override") {
+              onWrite();
+              return Response.json(true);
+            }
+            if (table === "system_settings") {
+              if (url.searchParams.get("select") === "value") return Response.json({ value: true });
+              if (url.searchParams.has("or")) return Response.json(settingsRows.filter((r) => r.key.includes("chat")));
+              const keyFilter = url.searchParams.get("key") ?? "";
+              if (keyFilter.includes("default_ai_model_")) {
+                return Response.json(settingsRows.filter((r) => keyFilter.includes(r.key)));
+              }
+              return Response.json([
+                "feature_ai_text_auth_lists",
+                "feature_ai_provider_oauth",
+                "feature_ai_category_text_ladders",
+              ].map((key) => ({ key, value: true })));
+            }
+            if (table === "ai_providers") {
+              const providers = [
+                { id: "claude", provider_code: "claude", name: "Claude", is_active: true },
+                { id: "openai", provider_code: "openai", name: "OpenAI", is_active: true },
+                { id: "google", provider_code: "google", name: "Google", is_active: true },
+                { id: "zai", provider_code: "zai", name: "Z.ai", is_active: true },
+              ];
+              const eqCode = url.searchParams.get("provider_code")?.replace(/^eq\./, "");
+              return Response.json(eqCode ? providers.find((p) => p.provider_code === eqCode) ?? null : providers);
+            }
+            if (table === "provider_api_keys") {
+              return Response.json(
+                !floorAvailable && url.searchParams.get("provider_code") === "eq.gemini"
+                  ? null
+                  : { api_key: crypto.randomUUID() },
+              );
+            }
+            if (table === "user_ai_model_overrides") return Response.json([]);
+            if (table === "user_ai_routing_preferences") return Response.json([]);
+            if (table === "app_settings") return Response.json({ value: false });
+            if (table === "user_feature_overrides") return Response.json(null);
+            if (table === "get_ai_oauth_statuses") {
+              return Response.json([
+                { provider_code: "claude", status: "connected" },
+                { provider_code: "openai", status: "connected" },
+                { provider_code: "zai", status: "connected" },
+              ]);
+            }
+            if (table === "ai_models") {
+              if (url.searchParams.get("provider_id") === "eq.zai") {
+                reachedZaiCatalog = true;
+                return new Promise((_resolve, reject) => {
+                  const rejectOnAbort = () => reject(init?.signal?.reason ?? new Error("aborted"));
+                  pendingAbortSignals.push(rejectOnAbort);
+                  init?.signal?.addEventListener("abort", rejectOnAbort, { once: true });
+                });
+              }
+              return Response.json(
+                Number(url.searchParams.get("offset")) === 0
+                  ? [
+                    { id: "m-claude", provider_id: "claude", model_id: "claude-sonnet-4-5", name: "Claude", is_active: true, capabilities: ["chat"], auth_method: "oauth" },
+                    { id: "m-openai", provider_id: "openai", model_id: "gpt-5.4", name: "OpenAI", is_active: true, capabilities: ["chat"], auth_method: "oauth" },
+                    { id: "m-floor", provider_id: "google", model_id: "gemini-3-flash-preview", name: "Floor", is_active: true, capabilities: ["chat"], auth_method: "api_key" },
+                  ]
+                  : [],
+              );
+            }
+            throw new Error(`unexpected table ${table}`);
+          }) as typeof fetch,
+        },
+      });
+      return {
+        admin,
+        hasReachedZaiCatalog: () => reachedZaiCatalog,
+        settlePending: () => pendingAbortSignals.forEach((fn) => fn()),
+      };
+    };
+
+    const waitUntilReached = async (check: () => boolean) => {
+      for (let i = 0; i < 500 && !check(); i++) await Promise.resolve();
+      assert(check(), "expected runUserOverrideAction to reach zai OAuth catalogue read");
+    };
+
+    // With caption=[openai oauth, openai oauth, zai oauth(stalled)] and an expired override,
+    // supportsOutputCap relies specifically on the hardcoded Google floor recovered after 2_500ms.
+    const overrideValue = {
+      provider_code: "openai",
+      model_id: "gpt-5.4",
+      auth_method: "oauth" as const,
+      expires_at: "2000-01-01T00:00:00Z",
+      reason: null,
+    };
+    for (const floorAvailable of [true, false]) {
+      clearOAuthTierCatalogCache();
+      let writes = 0;
+      const { admin: overrideAdmin, hasReachedZaiCatalog, settlePending } = makeOverrideAdmin(floorAvailable, () => { writes++; });
+      const reqController = new AbortController();
+      const overridePromise = runUserOverrideAction({ user_id: userId, expected: null, value: overrideValue }, overrideAdmin, actor, reqController.signal);
+      await waitUntilReached(hasReachedZaiCatalog);
+      await flushMicrotasks();
+      time.tick(OAUTH_CATALOG_READ_TIMEOUT_MS);
+      const res = await overridePromise;
+      settlePending();
+      assertEquals(res.status, floorAvailable ? 200 : 409);
+      assertEquals(await res.json(), floorAvailable ? { success: true } : { error: "ai_output_cap_unsupported" });
+      assertEquals(writes, floorAvailable ? 1 : 0);
+    }
+
+    // HTTP cancellation before 2_500ms stops validation and skips write_ai_model_override.
+    clearOAuthTierCatalogCache();
+    let cancelledWrites = 0;
+    const { admin: cancelAdmin, hasReachedZaiCatalog: reachedCancel, settlePending: settleCancel } = makeOverrideAdmin(true, () => { cancelledWrites++; });
+    const httpController = new AbortController();
+    const cancelPromise = runUserOverrideAction({ user_id: userId, expected: null, value: overrideValue }, cancelAdmin, actor, httpController.signal);
+    await waitUntilReached(reachedCancel);
+    await flushMicrotasks();
+    time.tick(500);
+    httpController.abort(new DOMException("HTTP connection closed", "AbortError"));
+    const cancelRes = await cancelPromise;
+    settleCancel();
+    assertEquals(cancelRes.status, 503);
+    assertEquals(await cancelRes.json(), { error: "configuration_read_or_write_failed" });
+    assertEquals(cancelledWrites, 0);
+  } finally {
+    if (previousGoogleEnv !== undefined) Deno.env.set("GOOGLE_AI_STUDIO_KEY", previousGoogleEnv);
+    clearOAuthTierCatalogCache();
+    time.restore();
+  }
+});
+
+Deno.test("PRRT_kwDOTBx00c6_rhhC: readSeq fences stale active reads, clear-in-flight, TTL expiry, independent caller aborts, and newer-read failures", async () => {
+  clearOAuthTierCatalogCache();
+
+  // 1. Older active read vs newer inactive read finishing first: both see inactive and cache stays inactive.
+  {
+    clearOAuthTierCatalogCache();
+    const older = deferred<{ data: MockOAuthRow[]; error: null }>();
+    const newer = deferred<{ data: MockOAuthRow[]; error: null }>();
+    let reads = 0;
+    const admin = controllableCatalogAdmin((_code, idx) => {
+      reads = idx;
+      return idx === 1 ? older.promise : newer.promise;
+    });
+
+    const olderCall = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5");
+    await flushMicrotasks();
+    const newerCall = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5");
+    await flushMicrotasks();
+
+    newer.resolve({ data: [{ model_id: "claude-sonnet-4-5", is_active: false }], error: null });
+    assertEquals(await newerCall, false);
+
+    older.resolve({ data: [{ model_id: "claude-sonnet-4-5", is_active: true }], error: null });
+    assertEquals(await olderCall, false);
+    assertEquals(await isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5"), false);
+    assertEquals(reads, 2, "subsequent call must hit inactive cache without a third DB read");
+  }
+
+  // 2. clearOAuthTierCatalogCache() while reading: pre-clear snapshot fails as read error and never populates cache.
+  {
+    clearOAuthTierCatalogCache();
+    const inFlight = deferred<{ data: MockOAuthRow[]; error: null }>();
+    let reads = 0;
+    const admin = controllableCatalogAdmin((_code, idx) => {
+      reads = idx;
+      return idx === 1
+        ? inFlight.promise
+        : Promise.resolve({ data: [{ model_id: "claude-sonnet-4-5", is_active: false }], error: null });
+    });
+
+    const preClearCall = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5");
+    await flushMicrotasks();
+    clearOAuthTierCatalogCache();
+    assertEquals(await isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5"), false);
+
+    inFlight.resolve({ data: [{ model_id: "claude-sonnet-4-5", is_active: true }], error: null });
+    await assertRejects(() => preClearCall, Error, "AI model catalog read failed");
+    assertEquals(await isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5"), false);
+    assertEquals(reads, 2);
+  }
+
+  // 3. Expired TTL when older read finishes: fails as read error and does not resurrect stale active snapshot.
+  {
+    clearOAuthTierCatalogCache();
+    const time = new FakeTime();
+    try {
+      const older = deferred<{ data: MockOAuthRow[]; error: null }>();
+      const newer = deferred<{ data: MockOAuthRow[]; error: null }>();
+      let reads = 0;
+      const admin = controllableCatalogAdmin((_code, idx) => {
+        reads = idx;
+        return idx === 1 ? older.promise : newer.promise;
+      });
+
+      const olderCall = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5");
+      await flushMicrotasks();
+      const newerCall = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5");
+      await flushMicrotasks();
+
+      newer.resolve({ data: [{ model_id: "claude-sonnet-4-5", is_active: false }], error: null });
+      assertEquals(await newerCall, false);
+
+      time.tick(OAUTH_CATALOG_CACHE_TTL_MS);
+      older.resolve({ data: [{ model_id: "claude-sonnet-4-5", is_active: true }], error: null });
+      await assertRejects(() => olderCall, Error, "AI model catalog read failed");
+      assertEquals(reads, 2);
+    } finally {
+      clearOAuthTierCatalogCache();
+      time.restore();
+    }
+  }
+
+  // 4. Independent caller signals: one caller aborting does not cancel its peer.
+  {
+    clearOAuthTierCatalogCache();
+    const first = deferred<{ data: MockOAuthRow[]; error: null }>();
+    const second = deferred<{ data: MockOAuthRow[]; error: null }>();
+    const admin = controllableCatalogAdmin((_code, idx) => (idx === 1 ? first.promise : second.promise));
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+
+    const call1 = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5", c1.signal);
+    const call2 = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5", c2.signal);
+    await flushMicrotasks();
+
+    c1.abort(new DOMException("First caller aborted", "AbortError"));
+    await assertRejects(() => call1, DOMException, "First caller aborted");
+
+    second.resolve({ data: [{ model_id: "claude-sonnet-4-5", is_active: true }], error: null });
+    assertEquals(await call2, true);
+    first.resolve({ data: [{ model_id: "claude-sonnet-4-5", is_active: true }], error: null });
+  }
+
+  // 5. Newer read failing while older succeeds: failed read does not block or taint older read.
+  {
+    clearOAuthTierCatalogCache();
+    const older = deferred<{ data: MockOAuthRow[]; error: null }>();
+    const newer = deferred<{ data: null; error: { message: string } }>();
+    let reads = 0;
+    const admin = controllableCatalogAdmin((_code, idx) => {
+      reads = idx;
+      return idx === 1 ? older.promise : newer.promise;
+    });
+
+    const olderCall = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5");
+    await flushMicrotasks();
+    const newerCall = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5");
+    await flushMicrotasks();
+
+    newer.resolve({ data: null, error: { message: "transient failure" } });
+    await assertRejects(() => newerCall, Error, "AI model catalog read failed");
+
+    older.resolve({ data: [{ model_id: "claude-sonnet-4-5", is_active: true }], error: null });
+    assertEquals(await olderCall, true);
+    assertEquals(await isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5"), true);
+    assertEquals(reads, 2);
   }
 });

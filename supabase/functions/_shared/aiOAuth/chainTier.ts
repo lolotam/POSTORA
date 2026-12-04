@@ -6,7 +6,8 @@ import { AiOAuthError } from "./errors.ts";
 import { defaultCredentialDeps, getFreshOAuthCredential, type CredentialDeps } from "./credentials.ts";
 import { isAiProviderOAuthEnabled } from "./flag.ts";
 import { fallbackOAuthModels, readSyncedOAuthModels, resolveAllowedOAuthModels } from "./models.ts";
-import { callPiOAuth, defaultPiCallDeps, preflightPiRequest, raceSignal, type PiCallDeps } from "./piCall.ts";
+import { raceSignal, withDeadline } from "../deadline.ts";
+import { callPiOAuth, defaultPiCallDeps, preflightPiRequest, type PiCallDeps } from "./piCall.ts";
 import { needsToolTransport, type OAuthContinuation } from "./toolTranscript.ts";
 import { readAiTextFlags } from "./textFlags.ts";
 
@@ -28,14 +29,21 @@ export type OAuthTierOutcome =
 
 /** Warm-isolate TTL for OAuth model eligibility checks (matches providerEndpoint.ts). */
 export const OAUTH_CATALOG_CACHE_TTL_MS = 60_000;
+/** Local ceiling for a single cache-miss OAuth catalogue read from Supabase. */
+export const OAUTH_CATALOG_READ_TIMEOUT_MS = 2_500;
 const MAX_OAUTH_CATALOG_CACHE_ENTRIES = 16;
 
 type SyncedOAuthCatalog = Awaited<ReturnType<typeof readSyncedOAuthModels>>;
 const oauthCatalogCache = new Map<OAuthProviderId, { value: SyncedOAuthCatalog; at: number }>();
+const latestCompletedSeq = new Map<OAuthProviderId, number>();
+let nextReadSeq = 0;
+let clearedAtSeq = 0;
 
 /** Clears the in-isolate OAuth catalogue cache (used by tests between fixtures). */
 export function clearOAuthTierCatalogCache(): void {
+  clearedAtSeq = nextReadSeq;
   oauthCatalogCache.clear();
+  latestCompletedSeq.clear();
 }
 
 async function readCachedSyncedOAuthModels(
@@ -48,9 +56,29 @@ async function readCachedSyncedOAuthModels(
   if (hit && Date.now() - hit.at < OAUTH_CATALOG_CACHE_TTL_MS) {
     return hit.value;
   }
-  const work = readSyncedOAuthModels(admin, oauthProvider, signal);
-  const synced = await (signal ? raceSignal(work, signal) : work);
+  const readSeq = ++nextReadSeq;
+  // Bound each caller's cache-miss read independently so AbortSignals never coalesce,
+  // and adapters that ignore abortSignal cannot hang past OAUTH_CATALOG_READ_TIMEOUT_MS.
+  const synced = await withDeadline(
+    OAUTH_CATALOG_READ_TIMEOUT_MS,
+    signal,
+    (child) => readSyncedOAuthModels(admin, oauthProvider, child),
+  );
   signal?.throwIfAborted();
+
+  if (readSeq <= clearedAtSeq) {
+    throw new Error("AI model catalog read failed");
+  }
+  const completedSeq = latestCompletedSeq.get(oauthProvider) ?? 0;
+  if (readSeq <= completedSeq) {
+    const newerHit = oauthCatalogCache.get(oauthProvider);
+    if (newerHit && Date.now() - newerHit.at < OAUTH_CATALOG_CACHE_TTL_MS) {
+      return newerHit.value;
+    }
+    throw new Error("AI model catalog read failed");
+  }
+
+  latestCompletedSeq.set(oauthProvider, readSeq);
   // Cache only successful reads; errors and timeouts never poison future calls
   // or block unrelated providers.
   if (!oauthCatalogCache.has(oauthProvider) && oauthCatalogCache.size >= MAX_OAUTH_CATALOG_CACHE_ENTRIES) {
