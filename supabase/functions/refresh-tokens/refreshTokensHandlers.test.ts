@@ -52,6 +52,8 @@ const INSTAGRAM_ID = "ig-page-7001";
 const CREDENTIAL_ID = "9a2c0001-0000-4000-8000-000000000021";
 const BINDING_CONNECTION_VERSION = 4;
 const PAGE_CAPTURE_ID = "726f97c3-305f-4674-a89d-79c4463b506a";
+/** The shape PostgREST accepts for a keyset filter on a uuid column. */
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const ENV: Record<string, string> = {
   CRON_SECRET,
@@ -209,6 +211,14 @@ interface Probe {
   rejectAccountReadCall?: number;
   /** When true, every meta_protected_refresh_cadence read hangs until aborted. */
   hangCadenceRowRead?: boolean;
+  /** Real wall time a meta_protected_refresh_cadence read takes before it settles. */
+  cadenceRowDelayMs?: number;
+  /** Real wall time the given 1-based facebook_user_credentials read takes before it settles. */
+  grantReadDelayMs?: number;
+  /** Which 1-based facebook_user_credentials read `grantReadDelayMs` applies to (default 1). */
+  grantReadDelayCall?: number;
+  /** Optional hook invoked for every alert POST, with the request body. */
+  onAlertPost?: (body: string | undefined, current: Probe) => void;
   /** Read outcome of the persisted Meta grant scan continuation cursor. */
   grantScanCursorReadMode?: "ok" | "error" | "malformed" | "hang";
   /** Counter for facebook_user_credential_bindings reads. */
@@ -659,7 +669,39 @@ function installClient(current: Probe) {
     }
     then(ok: (value: unknown) => unknown, bad?: (reason: unknown) => unknown) {
       return Promise.resolve()
-        .then(() => {
+        .then(async () => {
+          // PostgREST rejects a keyset filter whose value is not a valid uuid:
+          // `social_accounts.id` is a uuid, so a malformed continuation cursor
+          // is a query ERROR, not an empty page.
+          if (
+            this.table === "social_accounts" &&
+            this.gtFilters.some((filter) =>
+              filter.column === "id" &&
+              typeof filter.value === "string" &&
+              !UUID_SHAPE.test(filter.value)
+            )
+          ) {
+            return { data: null, error: { code: "22P02", message: "invalid input syntax for type uuid" } };
+          }
+          // A SLOW read that still honours its AbortSignal, as opposed to the
+          // `hang*` probes that never resolve at all.
+          const slowMs = this.table === "meta_protected_refresh_cadence"
+            ? current.cadenceRowDelayMs
+            // `grantReadCalls` is incremented inside `execute()`, which runs
+            // after this delay, so the read about to happen is the NEXT index.
+            : this.table === "facebook_user_credentials" &&
+                (current.grantReadCalls ?? 0) + 1 === (current.grantReadDelayCall ?? 1)
+              ? current.grantReadDelayMs
+              : undefined;
+          if (slowMs !== undefined) {
+            await new Promise<void>((resolve, reject) => {
+              const timer = setTimeout(resolve, slowMs);
+              this.signal?.addEventListener("abort", () => {
+                clearTimeout(timer);
+                reject(new DOMException("Aborted", "AbortError"));
+              }, { once: true });
+            });
+          }
           const result = this.execute();
           const shouldHangAccountPage =
             current.hangAccountPageReadCall !== undefined &&
@@ -1514,6 +1556,7 @@ async function loadHandler(current: Probe) {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const body = typeof init?.body === "string" ? init.body : undefined;
     current.http.push({ url, body });
+    current.onAlertPost?.(body, current);
     if (current.providerMode === "slow-expired" && url.includes("graph.instagram.com")) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
       return new Response(
@@ -6854,6 +6897,370 @@ routeTest("a delayed marker from a superseded binding never replaces the replace
     assertEquals(stored[acctA].connection_version, 5);
     assertEquals(stored[acctA].binding_anchor, v5Created);
     assertEquals(stored[acctA].deferred_at, concurrentV5);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+// --- Issue #613: round-3 P2 follow-ups from PR #606 -------------------------
+
+// Thread nlJ7. A non-empty cursor string that is not a uuid cannot build a
+// keyset filter: PostgREST rejects it, the sweep takes the failed-scan path,
+// and a failed scan never clears the stored value — so the sweep stays broken
+// until someone edits the row by hand.
+routeTest("a non-uuid grant cursor falls back to a row-0 scan and is never overwritten", async () => {
+  const realDateNow = Date.now;
+  const nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const healthyCredId = "9a2c0001-0000-4000-8000-000000000099";
+    const metaIds = Array.from({ length: 100 }, (_, index) =>
+      `0f1d2000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const tiktokIds = Array.from({ length: 20000 }, (_, index) =>
+      `0f1d2500-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const current = cadenceProbe({
+      cadenceSetting: "report",
+      accounts: [
+        ...metaIds.map((id, index) => cadenceAccount({ id, platform_username: `ig_uuid_${index}` })),
+        ...tiktokIds.map((id, index) =>
+          account({
+            id,
+            platform: "tiktok",
+            platform_user_id: `tt-uuid-${index}`,
+            platform_username: `tt_uuid_${index}`,
+            access_token: "tk-1",
+            refresh_token: "rt-1",
+            ig_auth_type: null,
+            token_expires_at: "2020-01-01T00:00:00.000Z",
+          })
+        ),
+      ],
+      bindings: metaIds.map((id, index) => ({
+        ...cadenceBinding(id),
+        credential_id: index === 0 ? CREDENTIAL_ID : healthyCredId,
+      })),
+      grantExpiries: [
+        { id: healthyCredId, token_expires_at: new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      // A non-empty string that is NOT a uuid: PostgREST rejects the keyset
+      // filter, which is exactly what the cursor validation has to prevent.
+      grantScanCursor: "not-a-uuid-continuation-cursor",
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // The Meta fleet was rescanned from row 0, so its expiring grant is found
+    // instead of the sweep dying on the rejected keyset filter.
+    const grantAlerts = current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert"));
+    assertEquals(grantAlerts.length, 1);
+    // The unusable stored value is an unknown answer, not "no cursor": it must
+    // never be overwritten, not even after a confirmed delivery.
+    assertEquals(current.grantScanCursorWrites, undefined);
+    assertEquals(current.grantScanCursor, "not-a-uuid-continuation-cursor");
+    assertEquals(
+      current.logs.some((line) => line.includes("protected_grant_scan_cursor_read_failed")),
+      true,
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+// Thread nlJ_. Halving the remaining metadata slice pinned the cursor: a
+// Batch-0 grant lookup that always needs more than half of what remains — while
+// still fitting the slice itself — timed out on every sweep and never advanced.
+routeTest("a Batch-0 grant lookup needing over half the metadata slice still completes", async () => {
+  const realDateNow = Date.now;
+  const nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const fixture = round3TruncatedFixture(nowMs);
+    const current = cadenceProbe({
+      cadenceSetting: "report",
+      accounts: fixture.accounts,
+      bindings: fixture.bindings,
+      grantExpiries: [
+        { id: fixture.healthyCredId, token_expires_at: new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      // 2s of real wall time: more than HALF of the ~3.25s metadata slice the
+      // old sub-deadline handed Batch 0, and less than the slice itself.
+      grantReadDelayMs: 2_000,
+      grantReadDelayCall: 1,
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // Batch 0's grant lookup completed, so its expiring grant is verified and
+    // the alert leaves instead of the sweep timing out on the same batch again.
+    const grantAlerts = current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert"));
+    assertEquals(grantAlerts.length, 1);
+    assertEquals(current.grantReadCalls, 2);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+// Thread nlKG. The cadence rows and the grant expiries are read concurrently,
+// but the grant alert is only sent after BOTH settle — so a slow cadence read
+// stranded a verified grant alert at the worker health deadline.
+routeTest("a slow cadence-row read does not strand the verified grant alert", async () => {
+  const realDateNow = Date.now;
+  let nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const events: string[] = [];
+    let healthAdvanced = false;
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: [cadenceAccount()],
+      bindings: [cadenceBinding(CADENCE_ACCOUNT_ID)],
+      grantExpiries: [
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      cadenceRowDelayMs: 4_000,
+      onCadenceRowRead: () => events.push("cadence-rows"),
+      onAlertPost: (body) => {
+        if ((body ?? "").includes("protectedGrantAlert")) events.push("grant-alert");
+      },
+      // The credential-mode read runs BEFORE the health report, so advancing
+      // there makes health start at ~+49s of worker time: its deadline is the
+      // 57s worker deadline and the cadence read would hold delivery back for
+      // its whole 4s.
+      onAppSettingRead: (key) => {
+        if (!healthAdvanced && key === "credential_facebook_user_mode") {
+          healthAdvanced = true;
+          nowMs += 49_000;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    assertEquals(events.includes("grant-alert"), true);
+    // `onCadenceRowRead` only fires once the slow read has settled, so the
+    // grant alert must have left while it was still in flight — never after it.
+    const cadenceSettledAt = events.indexOf("cadence-rows") === -1
+      ? Number.POSITIVE_INFINITY
+      : events.indexOf("cadence-rows");
+    assertEquals(events.indexOf("grant-alert") < cadenceSettledAt, true);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+// Thread nlKM. The 5s tail reserve was taken whenever expiring grants existed,
+// even when the cooldown was active or the admin had disabled alerts — clipping
+// a late sweep for a delivery that could never leave.
+routeTest("a grant-alert cooldown does not clip the tail of a slow sweep", async () => {
+  const realDateNow = Date.now;
+  let nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const healthyCredId = "9a2c0001-0000-4000-8000-000000000099";
+    const metaIds = Array.from({ length: 100 }, (_, index) =>
+      `0f1d3000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const tiktokIds = Array.from({ length: 20000 }, (_, index) =>
+      `0f1d3500-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    let tailHungMs = 0;
+    let healthAdvanced = false;
+    const current = cadenceProbe({
+      cadenceSetting: "report",
+      accounts: [
+        ...metaIds.map((id, index) => cadenceAccount({ id, platform_username: `ig_cd_${index}` })),
+        ...tiktokIds.map((id, index) =>
+          account({
+            id,
+            platform: "tiktok",
+            platform_user_id: `tt-cd-${index}`,
+            platform_username: `tt_cd_${index}`,
+            access_token: "tk-1",
+            refresh_token: "rt-1",
+            ig_auth_type: null,
+            token_expires_at: "2020-01-01T00:00:00.000Z",
+          })
+        ),
+      ],
+      bindings: metaIds.map((id, index) => ({
+        ...cadenceBinding(id),
+        credential_id: index === 0 ? CREDENTIAL_ID : healthyCredId,
+      })),
+      grantExpiries: [
+        { id: healthyCredId, token_expires_at: new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      // An expiring grant exists, but its 24-hour cooldown is still active:
+      // this sweep cannot send, so the tail must keep the full window.
+      grantAlertLastSentAt: new Date(nowMs - 60 * 60 * 1000).toISOString(),
+      grantAlertRowPresent: true,
+      hangAccountPageReadCall: 43,
+      advanceClockOnHungReadAbort: (elapsedMs) => {
+        tailHungMs += elapsedMs;
+        nowMs += elapsedMs;
+      },
+      onAppSettingRead: (key) => {
+        if (!healthAdvanced && key === "credential_facebook_user_mode") {
+          healthAdvanced = true;
+          nowMs += 49_000;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // The cooldown is honoured, so no grant alert leaves.
+    assertEquals(
+      current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert")).length,
+      0,
+    );
+    // No deliverable alert means no delivery reserve: the tail ran to the 57s
+    // worker deadline (~8s of hanging from a +49s health start), not to +52s.
+    assertEquals(tailHungMs > 5_000, true);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+// --- PR #617 round 2: MEDIUM regressions ------------------------------------
+
+// PRRT_kwDOTBx00c6_pVDw. The grant-alert eligibility reads were bounded by the
+// +52s DELIVERY cutoff, so a grant verified after it — at +53s, still inside the
+// +57s worker health deadline — read an already-spent deadline, reported the
+// readable cooldown as unreadable and suppressed the VERIFIED alert. The
+// cadence and tail waits must still stop at +52s.
+routeTest("a grant verified past the delivery cutoff still delivers and skips the cadence wait", async () => {
+  const realDateNow = Date.now;
+  let nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const settingsRead: string[] = [];
+    let healthAdvanced = false;
+    let grantAdvanced = false;
+    let cadenceSettled = false;
+    let alertSawCadenceSettled: boolean | null = null;
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: [cadenceAccount()],
+      bindings: [cadenceBinding(CADENCE_ACCOUNT_ID)],
+      // An expiring grant with a CLEAR cooldown: no persisted cooldown row.
+      grantExpiries: [
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      // `onCadenceRowRead` only fires once the slow read has settled, so the
+      // flag below is true only if the cadence wait was actually taken.
+      cadenceRowDelayMs: 2_000,
+      onCadenceRowRead: () => {
+        cadenceSettled = true;
+      },
+      onAlertPost: (body) => {
+        if ((body ?? "").includes("protectedGrantAlert")) {
+          alertSawCadenceSettled = cadenceSettled;
+        }
+      },
+      onAppSettingRead: (key) => {
+        settingsRead.push(key);
+        // The credential-mode read runs BEFORE the health report, so advancing
+        // there makes health start at ~+49s of worker time.
+        if (!healthAdvanced && key === "credential_facebook_user_mode") {
+          healthAdvanced = true;
+          nowMs += 49_000;
+        }
+      },
+      // The grant-expiry lookup is the read that VERIFIES the expiring grant,
+      // and it runs immediately before the eligibility decision: advancing here
+      // verifies the grant at +53s — past the +52s delivery cutoff, inside the
+      // +57s worker health deadline.
+      onGrantRead: () => {
+        if (!grantAdvanced) {
+          grantAdvanced = true;
+          nowMs += 4_000;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // The verified grant alert left: an unreadable cooldown would have
+    // suppressed it entirely.
+    const grantAlerts = current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert"));
+    assertEquals(grantAlerts.length, 1);
+    // Both eligibility reads really ran with budget of their own.
+    assertEquals(settingsRead.includes("protected_grant_alert_last_sent_at"), true);
+    assertEquals(settingsRead.includes("admin_email_token_health_alerts"), true);
+    // The cadence wait past +52s was skipped: the alert left while the slow
+    // cadence read was still in flight.
+    assertEquals(alertSawCadenceSettled, false);
+    // Let the in-flight cadence read settle so the suite leaves no pending read
+    // behind, and prove it really was still running when the alert left.
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    assertEquals(cadenceSettled, true);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+// PRRT_kwDOTBx00c6_pVD3. The fleet-health alert check consulted the DB toggle
+// with the +52s grant delivery cutoff, so a sweep with no expiring grants that
+// finished fleet scoring between +52s and +57s read an already-spent deadline,
+// defaulted the unreadable toggle to ENABLED and posted to
+// `send-token-failure-alert` even though `health_alerts_enabled` was false.
+routeTest("fleet scoring past the grant delivery cutoff still honours disabled health alerts", async () => {
+  const realDateNow = Date.now;
+  let nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    let healthAdvanced = false;
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      healthAlertsEnabled: false,
+      accounts: [
+        cadenceAccount(),
+        account({
+          id: TIKTOK_ACCOUNT_ID,
+          platform: "tiktok",
+          platform_user_id: "tt-1",
+          platform_username: "tt_1",
+          access_token: TIKTOK_TOKEN,
+          refresh_token: TIKTOK_REFRESH,
+          ig_auth_type: null,
+          token_expires_at: "2020-01-01T00:00:00.000Z",
+        }),
+      ],
+      // No bound grant expiries at all: nothing to reserve for grant delivery.
+      grantExpiries: [],
+      // The credential-mode read runs BEFORE the health report, so advancing
+      // there makes fleet scoring finish at ~+54s of worker time: past the +52s
+      // delivery cutoff, inside the +57s worker health deadline.
+      onAppSettingRead: (key) => {
+        if (!healthAdvanced && key === "credential_facebook_user_mode") {
+          healthAdvanced = true;
+          nowMs += 54_000;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // The admin disabled these alerts, so nothing is posted — not even on a
+    // sweep that scores the fleet after the grant delivery cutoff.
+    assertEquals(
+      current.http.filter((entry) => entry.url.includes("send-token-failure-alert")).length,
+      0,
+    );
+    assertEquals(grantClaimMutations(current).length, 0);
   } finally {
     Date.now = realDateNow;
   }
