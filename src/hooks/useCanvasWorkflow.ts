@@ -96,7 +96,9 @@ export function useCanvasWorkflow() {
   ): Promise<string | null> => {
     if (!user) {
       lastSaveFailureRef.current = { message: "Login required", permanent: true, status: 401 };
-      toast({ title: "Login required", variant: "destructive" });
+      if (!options?.isAutoSave) {
+        toast({ title: "Login required", variant: "destructive" });
+      }
       return null;
     }
     if (savingRef.current) {

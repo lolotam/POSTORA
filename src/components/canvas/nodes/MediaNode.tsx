@@ -11,6 +11,7 @@ import { MediaLibraryPicker } from "@/components/post/MediaLibraryPicker";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
+import { deduplicateMediaFiles } from "@/lib/canvas/snapshot";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   AlertDialog,
@@ -119,14 +120,23 @@ function MediaNodeComponent({ id, data, selected }: NodeProps) {
     disabled: isUploading,
   });
 
-  const handleLibrarySelect = useCallback((files: any[]) => {
-    const newFiles: MediaFile[] = files.map(f => ({
-      id: f.id,
+  const handleLibrarySelect = useCallback((files: Array<{
+    id?: string;
+    previewUrl?: string;
+    storageUrl?: string;
+    url?: string;
+    fileType?: string;
+    type?: string;
+    name?: string;
+    file?: { name?: string };
+  }>) => {
+    const newFiles: MediaFile[] = files.map((f, index) => ({
+      id: typeof f.id === "string" && f.id.length > 0 ? f.id : `media-file-${index}`,
       url: f.previewUrl || f.storageUrl || f.url || '',
       type: (f.fileType || f.type) === 'video' ? 'video' : 'image',
       name: f.name || f.file?.name || 'Media file',
     }));
-    setMediaFiles(prev => [...prev, ...newFiles]);
+    setMediaFiles(prev => deduplicateMediaFiles([...prev, ...newFiles]));
     setShowLibraryPicker(false);
     setShowUploadPanel(false);
     toast({ title: "Media added", description: `${files.length} file(s) added.` });

@@ -1,6 +1,6 @@
 import type { Edge, Node } from "@xyflow/react";
 import { describe, expect, it } from "vitest";
-import { serializeCanvasSnapshot, validateAndNormalizeLoadedGraph } from "@/lib/canvas/snapshot";
+import { deduplicateMediaFiles, serializeCanvasSnapshot, validateAndNormalizeLoadedGraph } from "@/lib/canvas/snapshot";
 
 function makeNode(overrides: Partial<Node> = {}): Node {
   return {
@@ -145,28 +145,14 @@ describe("validateAndNormalizeLoadedGraph", () => {
     { label: "media entry empty id", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: [{ id: "", url: "https://example.com/a.png", type: "image" }] } }], edges: [] },
     { label: "media entry non-finite width", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: [{ id: "m1", url: "https://example.com/a.png", type: "image", width: "100" }] } }], edges: [] },
     { label: "media entry non-finite height", nodes: [{ id: "n1", type: "media", position: { x: 0, y: 0 }, data: { mediaFiles: [{ id: "m1", url: "https://example.com/a.png", type: "image", height: Number.NaN }] } }], edges: [] },
-    {
-      label: "media duplicate mediaFiles ids",
-      nodes: [
-        {
-          id: "n1",
-          type: "media",
-          position: { x: 0, y: 0 },
-          data: {
-            mediaFiles: [
-              { id: "m1", url: "https://example.com/a.png", type: "image" },
-              { id: "m1", url: "https://example.com/b.png", type: "image" },
-            ],
-          },
-        },
-      ],
-      edges: [],
-    },
     { label: "platform non-array selectedAccountIds (#578)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { selectedAccountIds: "acc-1" } }], edges: [] },
     { label: "platform invalid scheduledAt (#578)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "not-a-date" } }], edges: [] },
     { label: "platform date-only scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-12-01" } }], edges: [] },
     { label: "platform rolled calendar date scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-02-30T10:00:00.000Z" } }], edges: [] },
+    { label: "platform rolled calendar date with offset scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-02-30T10:00:00+02:00" } }], edges: [] },
     { label: "platform non-leap Feb 29 scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-02-29T10:00:00.000Z" } }], edges: [] },
+    { label: "platform out-of-range hour scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-12-01T24:00:00Z" } }], edges: [] },
+    { label: "platform out-of-range offset scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-12-01T10:00:00+24:00" } }], edges: [] },
     { label: "platform non-object settings (#578)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: "bad" } }], edges: [] },
     { label: "duplicate node ids (#578)", nodes: [makeNode({ id: "dup" }), makeNode({ id: "dup", position: { x: 50, y: 50 } })], edges: [] },
     {
@@ -200,5 +186,50 @@ describe("validateAndNormalizeLoadedGraph", () => {
     );
     expect(result).not.toBeNull();
     expect(result?.nodes).toHaveLength(4);
+  });
+
+  it("deduplicates repeated mediaFiles IDs on load without colliding with existing IDs (ezPd)", () => {
+    const result = validateAndNormalizeLoadedGraph(
+      [
+        {
+          id: "m-node",
+          type: "media",
+          position: { x: 0, y: 0 },
+          data: {
+            mediaFiles: [
+              { id: "m1", url: "https://example.com/a.png", type: "image" },
+              { id: "m1", url: "https://example.com/b.png", type: "image" },
+              { id: "m1__dup_1", url: "https://example.com/c.png", type: "image" },
+            ],
+          },
+        },
+      ],
+      [],
+    );
+
+    expect(result).not.toBeNull();
+    const files = result?.nodes[0].data.mediaFiles as Array<{ id: string; url: string }>;
+    expect(files.map((file) => file.id)).toEqual(["m1", "m1__dup_2", "m1__dup_1"]);
+    expect(new Set(files.map((file) => file.id)).size).toBe(3);
+    expect(deduplicateMediaFiles([{ id: "a" }, { id: "a" }]).map((file) => file.id)).toEqual(["a", "a__dup_1"]);
+  });
+
+  it.each([
+    "2026-12-01T00:30:00+02:00",
+    "2026-12-01T23:30-05:00",
+    "2024-02-29T00:15:00+02:00",
+  ])("accepts valid ISO datetime %s across UTC day boundaries (ezP1)", (scheduledAt) => {
+    const result = validateAndNormalizeLoadedGraph(
+      [
+        {
+          id: "p1",
+          type: "platform",
+          position: { x: 0, y: 0 },
+          data: { scheduledAt },
+        },
+      ],
+      [],
+    );
+    expect(result).not.toBeNull();
   });
 });

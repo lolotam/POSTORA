@@ -4,16 +4,53 @@ function isPlainObjectEntry(entry: unknown): entry is Record<string, unknown> {
   return entry !== null && typeof entry === "object" && !Array.isArray(entry);
 }
 
+/** Deterministically assigns unique IDs to duplicate `mediaFiles` entries without colliding with existing IDs. */
+export function deduplicateMediaFiles<T extends { id: string }>(entries: readonly T[]): T[] {
+  const existingIds = new Set<string>();
+  for (const entry of entries) {
+    if (isPlainObjectEntry(entry) && isNonEmptyString(entry.id)) {
+      existingIds.add(entry.id);
+    }
+  }
+  const seenIds = new Set<string>();
+  return entries.map((entry, index) => {
+    if (!isPlainObjectEntry(entry) || !isNonEmptyString(entry.id)) {
+      return entry;
+    }
+    if (!seenIds.has(entry.id)) {
+      seenIds.add(entry.id);
+      return entry;
+    }
+    let suffix = index;
+    let candidate = `${entry.id}__dup_${suffix}`;
+    while (existingIds.has(candidate) || seenIds.has(candidate)) {
+      suffix += 1;
+      candidate = `${entry.id}__dup_${suffix}`;
+    }
+    seenIds.add(candidate);
+    existingIds.add(candidate);
+    return { ...entry, id: candidate };
+  });
+}
+
 function normalizeNodeForSnapshot(node: Node): Node {
   // Strip ReactFlow-managed transient UI fields and runtime-only callbacks so selecting,
   // dragging, DOM measurement, or non-callable stored callbacks do not mark an unchanged
   // workflow dirty or leak into saves.
   const { selected: _selected, dragging: _dragging, measured: _measured, resizing: _resizing, ...rest } = node;
-  if (isPlainObjectEntry(rest.data) && ("onPublish" in rest.data || "onSchedule" in rest.data)) {
-    const { onPublish: _onPublish, onSchedule: _onSchedule, ...cleanData } = rest.data;
-    return { ...rest, data: cleanData } as Node;
+  if (!isPlainObjectEntry(rest.data)) {
+    return rest as Node;
   }
-  return rest as Node;
+  const hasRuntimeCallbacks = "onPublish" in rest.data || "onSchedule" in rest.data;
+  const hasMediaFiles = rest.type === "media" && Array.isArray(rest.data.mediaFiles);
+  if (!hasRuntimeCallbacks && !hasMediaFiles) {
+    return rest as Node;
+  }
+  const { onPublish: _onPublish, onSchedule: _onSchedule, ...cleanData } = rest.data;
+  if (hasMediaFiles) {
+    cleanData.mediaFiles = deduplicateMediaFiles(rest.data.mediaFiles as Array<{ id: string }>);
+  }
+  return { ...rest, data: cleanData } as Node;
 }
 
 function normalizeEdgeForSnapshot(edge: Edge): Edge {
@@ -48,19 +85,35 @@ function isOptionalStringArray(value: unknown): boolean {
 }
 
 const ISO_DATETIME_RE =
-  /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 
 function isValidIsoDatetime(value: unknown): boolean {
   if (typeof value !== "string") return false;
   const match = ISO_DATETIME_RE.exec(value);
   if (!match) return false;
-  const parsed = new Date(value);
-  if (!Number.isFinite(parsed.getTime())) return false;
-  return (
-    parsed.getUTCFullYear() === Number(match[1]) &&
-    parsed.getUTCMonth() + 1 === Number(match[2]) &&
-    parsed.getUTCDate() === Number(match[3])
-  );
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] === undefined ? 0 : Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return false;
+  if (match[7] !== undefined) {
+    const offsetHour = Number(match[8]);
+    const offsetMinute = Number(match[9]);
+    if (offsetHour < 0 || offsetHour > 23 || offsetMinute < 0 || offsetMinute > 59) return false;
+  }
+  // Validate the local calendar date before offset conversion so valid offsets crossing UTC midnight pass.
+  const calendarDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarDate.getUTCFullYear() !== year ||
+    calendarDate.getUTCMonth() + 1 !== month ||
+    calendarDate.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  return Number.isFinite(Date.parse(value));
 }
 
 function isValidMediaFileEntry(entry: unknown): entry is { id: string } {
@@ -78,14 +131,7 @@ function isValidMediaFileEntry(entry: unknown): entry is { id: string } {
 function isValidMediaFilesList(value: unknown): boolean {
   if (value === undefined) return true;
   if (!Array.isArray(value)) return false;
-  const seenIds = new Set<string>();
-  for (const entry of value) {
-    if (!isValidMediaFileEntry(entry) || seenIds.has(entry.id)) {
-      return false;
-    }
-    seenIds.add(entry.id);
-  }
-  return true;
+  return value.every((entry) => isValidMediaFileEntry(entry));
 }
 
 function isValidPlatformSettings(value: unknown): boolean {

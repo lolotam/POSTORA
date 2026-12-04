@@ -17,6 +17,8 @@ import {
   Panel,
   ConnectionLineType,
   MarkerType,
+  type ReactFlowInstance,
+  type Viewport,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 
@@ -92,6 +94,10 @@ function CanvasInner() {
   const [baselineSnapshot, setBaselineSnapshot] = useState(EMPTY_CANVAS_SNAPSHOT);
   // Skip expensive JSON serialization during 60fps node drags.
   const isDraggingNode = nodes.some((node) => node.dragging);
+  const isDraggingNodeRef = useRef(isDraggingNode);
+  useEffect(() => {
+    isDraggingNodeRef.current = isDraggingNode;
+  }, [isDraggingNode]);
   const lastSnapshotRef = useRef(EMPTY_CANVAS_SNAPSHOT);
   const currentSnapshot = useMemo(() => {
     if (isDraggingNode) {
@@ -102,7 +108,7 @@ function CanvasInner() {
   useEffect(() => {
     lastSnapshotRef.current = currentSnapshot;
   }, [currentSnapshot]);
-  const hasUnsavedChanges = currentSnapshot !== baselineSnapshot;
+  const hasUnsavedChanges = isDraggingNode || currentSnapshot !== baselineSnapshot;
   // Keep active canvas session identity separate from load ordering so a failed load never
   // invalidates an in-flight save of the currently open workflow.
   const canvasSessionRef = useRef(0);
@@ -153,6 +159,8 @@ function CanvasInner() {
   } = useCanvasWorkflow();
 
   const [graphRenderKey, setGraphRenderKey] = useState(0);
+  const [hasExplicitViewport, setHasExplicitViewport] = useState(false);
+  const pendingViewportRef = useRef<Viewport | null>(null);
 
   const [isSavePending, setIsSavePending] = useState(false);
   const [isLoadPending, setIsLoadPending] = useState(false);
@@ -185,11 +193,13 @@ function CanvasInner() {
     setAutoSaveStopped(false);
   }, [currentSnapshot]);
 
-  // Refs to always access current nodes/edges (avoids stale closures)
+  // Refs to always access current nodes/edges/name (avoids stale closures)
   const nodesRef = useRef<Node[]>(nodes);
   const edgesRef = useRef<Edge[]>(edges);
+  const workflowNameRef = useRef(workflowName);
   useEffect(() => { nodesRef.current = nodes; }, [nodes]);
   useEffect(() => { edgesRef.current = edges; }, [edges]);
+  useEffect(() => { workflowNameRef.current = workflowName; }, [workflowName]);
 
   const [history, setHistory] = useState<{ nodes: Node[]; edges: Edge[] }[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
@@ -246,7 +256,7 @@ function CanvasInner() {
   );
 
   const applyWorkflowData = useCallback(
-    (data: { id?: string; name: string; nodes: Node[]; edges: Edge[]; viewport?: { x: number; y: number; zoom: number } }) => {
+    (data: { id?: string; name: string; nodes: Node[]; edges: Edge[]; viewport?: Viewport }) => {
       canvasSessionRef.current += 1;
       if (data.id) {
         commitLoadedWorkflowId(data.id);
@@ -261,7 +271,12 @@ function CanvasInner() {
       setEdges(cleanEdges);
       setWorkflowName(data.name);
       if (data.viewport) {
-        setViewport(data.viewport);
+        setHasExplicitViewport(true);
+        pendingViewportRef.current = data.viewport;
+        void setViewport(data.viewport);
+      } else {
+        setHasExplicitViewport(false);
+        pendingViewportRef.current = null;
       }
       setGraphRenderKey((key) => key + 1);
       setAutoSaveFailureCount(0);
@@ -271,10 +286,20 @@ function CanvasInner() {
     [setNodes, setEdges, setViewport, commitLoadedWorkflowId, createPlatformCallbacks],
   );
 
+  const handleReactFlowInit = useCallback((instance: ReactFlowInstance) => {
+    const pendingViewport = pendingViewportRef.current;
+    if (!pendingViewport) return;
+    pendingViewportRef.current = null;
+    void instance.setViewport(pendingViewport);
+  }, []);
+
   const commitWorkflowSave = useCallback(
     async (workflowId: string | undefined, source: "manual" | "auto" = "manual") => {
       if (saveInFlightRef.current) return;
       saveInFlightRef.current = true;
+      loadRequestRef.current += 1;
+      cancelPendingLoad();
+      setIsLoadPending(false);
       const saveSession = canvasSessionRef.current;
       const targetWorkflowId = workflowId ?? null;
       savingWorkflowIdRef.current = targetWorkflowId;
@@ -325,7 +350,7 @@ function CanvasInner() {
         setIsSavePending(false);
       }
     },
-    [saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, toast],
+    [cancelPendingLoad, saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, toast],
   );
 
   const autoSaveDelay = getAutosaveDelayMs(autoSaveFailureCount);
@@ -353,7 +378,15 @@ function CanvasInner() {
         const data = await loadWorkflow(workflowId);
         if (loadRequestRef.current === loadToken) {
           if (data) {
-            if (lastSnapshotRef.current !== snapshotAtLoadStart) {
+            if (pendingDiscardRef.current) {
+              return;
+            }
+            const hasInterimEdits =
+              isDraggingNodeRef.current ||
+              lastSnapshotRef.current !== snapshotAtLoadStart ||
+              serializeCanvasSnapshot(nodesRef.current, edgesRef.current, workflowNameRef.current) !==
+                snapshotAtLoadStart;
+            if (hasInterimEdits) {
               pendingDiscardKindRef.current = "load";
               guardNavigationRef.current(() => applyWorkflowData(data));
             } else {
@@ -398,6 +431,7 @@ function CanvasInner() {
       pendingDiscard ||
       saveInFlight ||
       loadInFlight ||
+      isDraggingNode ||
       !currentWorkflowId ||
       !hasUnsavedChanges ||
       autoSaveStopped
@@ -416,6 +450,7 @@ function CanvasInner() {
     pendingDiscard,
     saveInFlight,
     loadInFlight,
+    isDraggingNode,
     failedLoadNonce,
     baselineSnapshot,
     autoSaveStopped,
@@ -521,6 +556,8 @@ function CanvasInner() {
     canvasSessionRef.current += 1;
     cancelPendingLoad();
     setIsLoadPending(false);
+    setHasExplicitViewport(false);
+    pendingViewportRef.current = null;
     setGraphRenderKey((key) => key + 1);
     setAutoSaveFailureCount(0);
     setAutoSaveStopped(false);
@@ -664,13 +701,14 @@ function CanvasInner() {
             onConnect={onConnect}
             onDrop={onDrop}
             onDragOver={onDragOver}
+            onInit={handleReactFlowInit}
             nodeTypes={nodeTypes}
             edgeTypes={edgeTypes}
             defaultEdgeOptions={defaultEdgeOptions}
             connectionLineType={ConnectionLineType.Bezier}
             connectionLineStyle={{ stroke: EDGE_COLOR, strokeWidth: 2 }}
             isValidConnection={isValidConnection}
-            fitView
+            fitView={!hasExplicitViewport}
             snapToGrid
             snapGrid={[24, 24]}
             className="!bg-[hsl(var(--canvas-bg,225_30%_4%))] relative z-[1]"
@@ -790,11 +828,15 @@ function CanvasInner() {
 
           <UnsavedChangesDialog
             open={pendingDiscard}
-            onCancel={cancelDiscard}
+            onCancel={() => {
+              pendingDiscardRef.current = false;
+              cancelDiscard();
+            }}
             discardDisabled={saveInFlight}
             onDiscard={() => {
               if (saveInFlightRef.current) return;
               debouncedAutoSave.cancel();
+              pendingDiscardRef.current = false;
               if (pendingDiscardKindRef.current === "navigate") {
                 setBaselineSnapshot(currentSnapshot);
               }

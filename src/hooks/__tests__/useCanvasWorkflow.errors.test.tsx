@@ -5,7 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vite
 import { supabase } from "@/integrations/supabase/client";
 import { useCanvasWorkflow } from "../useCanvasWorkflow";
 
-const { toast } = vi.hoisted(() => ({ toast: vi.fn() }));
+const { toast, authState } = vi.hoisted(() => ({
+  toast: vi.fn(),
+  authState: { user: { id: "user-1" } as { id: string } | null },
+}));
 
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: { from: vi.fn(), functions: { invoke: vi.fn() } },
@@ -14,7 +17,7 @@ vi.mock("@/integrations/supabase/client", () => ({
 // Supply the authenticated user, quota response and notification sink without
 // mounting the application providers or contacting their backing services.
 vi.mock("@/hooks/useAuth", () => ({
-  useAuth: () => ({ user: { id: "user-1" } }),
+  useAuth: () => ({ user: authState.user }),
 }));
 vi.mock("@/hooks/useQuotas", () => ({
   useQuotas: () => ({ canCreatePost: async () => ({ allowed: true }) }),
@@ -520,5 +523,39 @@ describe("Canvas workflow save generation guard", () => {
     expect(toast).toHaveBeenCalledWith(
       expect.objectContaining({ title: "Save failed", description: "Service unavailable", variant: "destructive" }),
     );
+  });
+
+  it("suppresses Login required toast on unauthenticated autosave while still toasting manual saves (ezP3)", async () => {
+    authState.user = null;
+    try {
+      const client = new QueryClient();
+      const { result } = renderHook(() => useCanvasWorkflow(), {
+        wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+      });
+
+      await act(async () => {
+        expect(
+          await result.current.saveWorkflow({ id: "wf-1", name: "Flow", nodes: [], edges: [] }, { isAutoSave: true }),
+        ).toBeNull();
+      });
+      expect(result.current.getLastSaveFailure()).toEqual({
+        message: "Login required",
+        permanent: true,
+        status: 401,
+      });
+      expect(toast).not.toHaveBeenCalled();
+
+      await act(async () => {
+        expect(
+          await result.current.saveWorkflow({ id: "wf-1", name: "Flow", nodes: [], edges: [] }),
+        ).toBeNull();
+      });
+      expect(toast).toHaveBeenCalledTimes(1);
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Login required", variant: "destructive" }),
+      );
+    } finally {
+      authState.user = { id: "user-1" };
+    }
   });
 });

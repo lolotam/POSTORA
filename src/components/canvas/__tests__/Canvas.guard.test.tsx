@@ -11,6 +11,7 @@ const workflowMock = vi.hoisted(() => ({
   currentWorkflowId: null as string | null,
   lastSaveFailure: null as { message: string; permanent: boolean; status?: number } | null,
   toast: vi.fn(),
+  setViewport: vi.fn(),
   executeWorkflow: vi.fn(async () => ({ status: "submitted" })),
   loadedWorkflow: {
     id: "wf-1",
@@ -34,15 +35,22 @@ vi.mock("@xyflow/react", async () => {
       children,
       nodes = [],
       onNodesChange,
+      fitView,
+      onInit,
     }: {
       children?: React.ReactNode;
       nodes?: Array<{ type?: string; data?: { onPublish?: () => void; onSchedule?: (date: Date) => void } }>;
       onNodesChange?: (changes: unknown[]) => void;
+      fitView?: boolean;
+      onInit?: (instance: { setViewport: typeof workflowMock.setViewport }) => void;
     }) => {
       const [localDraft, setLocalDraft] = React.useState("clean");
       const platformNode = nodes.find((n) => n.type === "platform");
+      React.useEffect(() => {
+        onInit?.({ setViewport: workflowMock.setViewport });
+      }, [onInit]);
       return (
-        <div>
+        <div data-testid="react-flow-mock" data-fit-view={String(Boolean(fitView))}>
           <span data-testid="rf-local-state">{localDraft}</span>
           <button type="button" onClick={() => setLocalDraft("dirty-local")}>
             Mutate Local Node State
@@ -119,7 +127,7 @@ vi.mock("@xyflow/react", async () => {
       fitView: vi.fn(),
       zoomIn: vi.fn(),
       zoomOut: vi.fn(),
-      setViewport: vi.fn(),
+      setViewport: workflowMock.setViewport,
     }),
     addEdge: vi.fn((_params, eds) => eds),
   };
@@ -318,6 +326,7 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     workflowMock.currentWorkflowId = null;
     workflowMock.lastSaveFailure = null;
     workflowMock.toast.mockReset();
+    workflowMock.setViewport.mockReset();
     workflowMock.executeWorkflow.mockReset();
     workflowMock.executeWorkflow.mockResolvedValue({ status: "submitted" });
     workflowMock.loadedWorkflow = {
@@ -1278,5 +1287,137 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
       { isAutoSave: true },
     );
     expect(screen.getByText("Saved")).toBeInTheDocument();
+  });
+
+  it("preserves a loaded viewport across ReactFlow remount and resets fitView on New Workflow (ezPw)", async () => {
+    const savedViewport = { x: 140, y: -60, zoom: 1.5 };
+    workflowMock.loadedWorkflow = {
+      id: "wf-1",
+      name: "Sample",
+      nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+      edges: [],
+      viewport: savedViewport,
+    };
+
+    renderCanvasWithShell();
+    expect(screen.getByTestId("react-flow-mock")).toHaveAttribute("data-fit-view", "true");
+
+    await loadSampleWorkflowAndVerifyClean();
+
+    expect(screen.getByTestId("react-flow-mock")).toHaveAttribute("data-fit-view", "false");
+    expect(workflowMock.setViewport).toHaveBeenCalledWith(savedViewport);
+
+    fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
+    fireEvent.click(screen.getByRole("button", { name: "New Workflow" }));
+    expect(screen.getByTestId("react-flow-mock")).toHaveAttribute("data-fit-view", "true");
+  });
+
+  it("invalidates a pending workflow load when a save starts so stale load data never overwrites saved work (ezPq)", async () => {
+    let resolvePendingLoad!: (wf: typeof workflowMock.loadedWorkflow | null) => void;
+    workflowMock.loadWorkflow.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePendingLoad = resolve;
+        }),
+    );
+
+    renderCanvasWithShell();
+    fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Load Sample Workflow" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Untitled Workflow" }));
+    const draftInput = screen.getByDisplayValue("Untitled Workflow");
+    fireEvent.change(draftInput, { target: { value: "Fresh Saved Draft" } });
+    fireEvent.blur(draftInput);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolvePendingLoad({
+        id: "wf-1",
+        name: "Stale Loaded Workflow",
+        nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+        edges: [],
+        viewport: { x: 0, y: 0, zoom: 1 },
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("button", { name: "Fresh Saved Draft" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Stale Loaded Workflow" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+  });
+
+  it("does not overwrite an already-open discard confirmation dialog when a pending load resolves (ezPl)", async () => {
+    let resolveLoadB!: (wf: typeof workflowMock.loadedWorkflow | null) => void;
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+
+    workflowMock.loadWorkflow.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLoadB = resolve;
+        }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Load Second Workflow" }));
+
+    renameWorkflow("Edited Before Home");
+    fireEvent.click(screen.getByRole("link", { name: "Home" }));
+    expect(screen.getByText(/you have unsaved changes/i)).toBeInTheDocument();
+
+    await act(async () => {
+      resolveLoadB({
+        id: "wf-2",
+        name: "Workflow B",
+        nodes: [{ id: "nb1", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+        edges: [],
+        viewport: { x: 0, y: 0, zoom: 1 },
+      });
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    expect(await screen.findByText("Dashboard destination")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Workflow B" })).not.toBeInTheDocument();
+  });
+
+  it("prompts before overwriting an in-progress node drag when a pending load finishes (ezPg)", async () => {
+    let resolveLoadB!: (wf: typeof workflowMock.loadedWorkflow | null) => void;
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+
+    workflowMock.loadWorkflow.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLoadB = resolve;
+        }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Load Second Workflow" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Drag Frame" }));
+
+    await act(async () => {
+      resolveLoadB({
+        id: "wf-2",
+        name: "Workflow B",
+        nodes: [{ id: "nb1", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+        edges: [],
+        viewport: { x: 0, y: 0, zoom: 1 },
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText(/you have unsaved changes/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Workflow B" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    expect(screen.getByRole("button", { name: "Sample" })).toBeInTheDocument();
   });
 });
