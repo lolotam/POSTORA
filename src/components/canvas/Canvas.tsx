@@ -1066,7 +1066,7 @@ function CanvasInner() {
                 role="status"
                 aria-live="polite"
                 data-testid="canvas-loading-overlay"
-                className="absolute inset-0 z-20 flex items-center justify-center bg-background/60 backdrop-blur-[1px]"
+                className="absolute inset-0 z-20 flex items-center justify-center bg-background/80"
               >
                 <div className="rounded-xl border border-border bg-card px-4 py-2.5 text-sm font-medium text-foreground shadow-lg">
                   Loading workflow...
