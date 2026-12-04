@@ -18,6 +18,7 @@ import { isTerminalContainerFailure } from "../_shared/metaContainerStatus.ts";
 import {
   ContainerStillProcessing,
   FIRST_RUN_POLL_BUDGET_MS,
+  GIVE_UP_LEASE_MS,
   pollDeadline,
   RECORD_RESERVE_MS,
   STORY_RECOVERY_GRACE_MS,
@@ -52,7 +53,8 @@ async function loadProcessPost(
     | "business-login-resume"
     | "followup-cas"
     | "round3-regressions"
-    | "issue-623" = "main",
+    | "issue-623"
+    | "pr634-round2" = "main",
 ): Promise<LoadedProcessPost> {
   const cached = loadedProcessPostCache.get(tag);
   if (cached) return cached;
@@ -95,6 +97,9 @@ async function loadProcessPost(
         break;
       case "issue-623":
         mod = (await import("./index.ts?instagram-reel-cover-issue-623")) as typeof import("./index.ts");
+        break;
+      case "pr634-round2":
+        mod = (await import("./index.ts?instagram-reel-cover-pr634-round2")) as typeof import("./index.ts");
         break;
       default:
         mod = (await import("./index.ts?instagram-reel-cover")) as typeof import("./index.ts");
@@ -1148,6 +1153,29 @@ Deno.test("a terminal Reel failure on Page Login resume never strands a carried 
   let statusPolls = 0;
   let giveUpAt = new Date(Date.now() + 10 * 60_000).toISOString();
   let settleError: string | null = null;
+  const RESUME_ROW_ID = "00000000-0000-4000-8000-000000000099";
+  const makeResumeRow = (nextGiveUpAt: string) => ({
+    id: RESUME_ROW_ID,
+    post_id: POST,
+    social_account_id: ACCOUNT,
+    platform: "instagram",
+    status: "pending",
+    response_data: {
+      deferred: {
+        kind: "ig_reel",
+        container_id: "container-1",
+        attempts: 1,
+        first_deferred_at: new Date(Date.now() - 60_000).toISOString(),
+        give_up_at: nextGiveUpAt,
+        next_check_at: new Date().toISOString(),
+        carried_cover: true,
+      },
+      unrecorded_story: { id: "story-live-1", url: "https://www.instagram.com/stories/fixture/" },
+      account_username: "fixture",
+      account_metadata: {},
+    } as Record<string, unknown>,
+  });
+  let resumeRow = makeResumeRow(giveUpAt);
 
   globalThis.fetch = async (input, init) => {
     const request = new Request(input, init);
@@ -1159,37 +1187,15 @@ Deno.test("a terminal Reel failure on Page Login resume never strands a carried 
     if (url.origin !== ORIGIN) throw new Error(`Unexpected external fetch ${request.url}`);
 
     const table = url.pathname.replace("/rest/v1/", "");
-    const RESUME_ROW_ID = "00000000-0000-4000-8000-000000000099";
-    const resumeRow = {
-      id: RESUME_ROW_ID,
-      post_id: POST,
-      social_account_id: ACCOUNT,
-      platform: "instagram",
-      status: "pending",
-      response_data: {
-        deferred: {
-          kind: "ig_reel",
-          container_id: "container-1",
-          attempts: 1,
-          first_deferred_at: new Date(Date.now() - 60_000).toISOString(),
-          give_up_at: giveUpAt,
-          next_check_at: new Date().toISOString(),
-          carried_cover: true,
-        },
-        unrecorded_story: { id: "story-live-1", url: "https://www.instagram.com/stories/fixture/" },
-        account_username: "fixture",
-        account_metadata: {},
-      },
-    };
     if (table === "platform_posts") {
+      if (request.method === "PATCH") {
+        if (!matchesPlatformPostsFilters(resumeRow, url.searchParams)) return Response.json([]);
+        const body = await request.json() as { response_data?: Record<string, unknown> };
+        if (body.response_data) resumeRow = { ...resumeRow, response_data: body.response_data };
+        return Response.json([resumeRow]);
+      }
       if (url.searchParams.get("id") === `eq.${RESUME_ROW_ID}`) {
-        return Response.json({
-          ...resumeRow,
-          response_data: {
-            ...resumeRow.response_data,
-            deferred: { ...resumeRow.response_data.deferred, give_up_at: giveUpAt },
-          },
-        });
+        return Response.json(resumeRow);
       }
       return Response.json([]);
     }
@@ -1249,6 +1255,7 @@ Deno.test("a terminal Reel failure on Page Login resume never strands a carried 
       systemLogs.length = 0;
       statusPolls = 0;
       giveUpAt = new Date(Date.now() + 10 * 60_000).toISOString();
+      resumeRow = makeResumeRow(giveUpAt);
       const response = await invokeResume();
       assertEquals(response.status, 503);
       assertEquals(statusPolls, 1, "must poll the deferred Reel container before terminal failure");
@@ -1261,6 +1268,7 @@ Deno.test("a terminal Reel failure on Page Login resume never strands a carried 
       systemLogs.length = 0;
       settleError = null;
       giveUpAt = new Date(Date.now() - STORY_RECOVERY_GRACE_MS - 60_000).toISOString();
+      resumeRow = makeResumeRow(giveUpAt);
       const response = await invokeResume();
       assertEquals(response.status, 200);
       assertEquals(settlements.length, 1);
@@ -1274,6 +1282,7 @@ Deno.test("a terminal Reel failure on Page Login resume never strands a carried 
       systemLogs.length = 0;
       settleError = "settlement db unavailable";
       giveUpAt = new Date(Date.now() - STORY_RECOVERY_GRACE_MS - 60_000).toISOString();
+      resumeRow = makeResumeRow(giveUpAt);
       try {
         const response = await invokeResume();
         assertEquals(response.status, 503);
@@ -1824,6 +1833,19 @@ function matchesPlatformPostsFilters(
     }
     if (key === "status") {
       if (isNullFilter || row.status !== expected) return false;
+      continue;
+    }
+    if (key === "response_data") {
+      if (isNullFilter) {
+        if (row.response_data !== undefined && row.response_data !== null) return false;
+      } else {
+        if (row.response_data === undefined || row.response_data === null) return false;
+        try {
+          if (!deepJsonEqual(row.response_data, JSON.parse(expected!))) return false;
+        } catch {
+          return false;
+        }
+      }
       continue;
     }
     if (!key.startsWith("response_data->")) continue;
@@ -3759,7 +3781,8 @@ Deno.test("round-3 resume settlement, terminal persistence, and login-switch reg
         carouselSettlements[0].p_error_message,
         "Instagram could not process the media (ERROR: Carousel child expired)",
       );
-      assertEquals("unrecorded_story" in (carouselSettlements[0].p_response_data as Record<string, unknown>), false);
+      assertEquals(carouselSettlements[0].p_response_data, null);
+      assertEquals("unrecorded_story" in carouselRow.response_data, false);
     });
   });
 });
@@ -4136,9 +4159,9 @@ Deno.test("issue #623 follow-ups: transient terminal reads, legacy terminal resu
           assertEquals(res.status, 200);
           assertEquals(settlements.length, 1);
           assertEquals(settlements[0].p_error_message, "Earlier confirmed BL error");
-          const settledData = settlements[0].p_response_data as Record<string, unknown>;
-          assertEquals("unrecorded_story" in settledData, false);
-          assertEquals(settledData.live_audit, "preserve-me");
+          assertEquals(settlements[0].p_response_data, null);
+          assertEquals("unrecorded_story" in resumeRow.response_data, false);
+          assertEquals(resumeRow.response_data.live_audit, "preserve-me");
         }
       }
     });
@@ -4150,8 +4173,11 @@ Deno.test("issue #623 follow-ups: transient terminal reads, legacy terminal resu
 
       for (const pathMode of ["settle_failed_4064", "story_within_grace_580", "story_past_grace_settle_fail_614"] as const) {
         let patchCallsAfterTakeover = 0;
+        let patchCallsBeforeSettle = 0;
+        let polledContainer = false;
         let takeoverApplied = false;
         const pastGrace = pathMode === "story_past_grace_settle_fail_614";
+        let currentNowMs = Date.now();
         let resumeRow = {
           id: RESUME_ROW_ID,
           post_id: POST,
@@ -4164,11 +4190,11 @@ Deno.test("issue #623 follow-ups: transient terminal reads, legacy terminal resu
               container_id: "container-rkhg",
               attempts: 1,
               claimed_until: lease1,
-              first_deferred_at: new Date(Date.now() - 40 * 60_000).toISOString(),
+              first_deferred_at: new Date(currentNowMs - 40 * 60_000).toISOString(),
               give_up_at: pastGrace
-                ? new Date(Date.now() - STORY_RECOVERY_GRACE_MS - 60_000).toISOString()
-                : new Date(Date.now() + 10 * 60_000).toISOString(),
-              next_check_at: new Date().toISOString(),
+                ? new Date(currentNowMs + 1_000).toISOString()
+                : new Date(currentNowMs + 10 * 60_000).toISOString(),
+              next_check_at: new Date(currentNowMs).toISOString(),
               carried_cover: true,
             },
             ...(pathMode !== "settle_failed_4064"
@@ -4199,12 +4225,17 @@ Deno.test("issue #623 follow-ups: transient terminal reads, legacy terminal resu
           const request = new Request(input, init);
           const url = new URL(request.url);
           if (url.hostname === "graph.facebook.com" && url.searchParams.get("fields")?.includes("status_code")) {
+            polledContainer = true;
+            if (pastGrace) {
+              currentNowMs += STORY_RECOVERY_GRACE_MS + 60_000;
+            }
             return Response.json({ status_code: "ERROR", status: "The video could not be processed" });
           }
           if (url.origin !== ORIGIN) throw new Error(`Unexpected external fetch ${request.url}`);
           const table = url.pathname.replace("/rest/v1/", "");
           if (table === "platform_posts") {
             if (request.method === "PATCH") {
+              if (!takeoverApplied) patchCallsBeforeSettle += 1;
               if (takeoverApplied) patchCallsAfterTakeover += 1;
               if (!matchesPlatformPostsFilters(resumeRow, url.searchParams)) return Response.json([]);
               const body = await request.json() as { response_data?: Record<string, unknown> };
@@ -4253,13 +4284,20 @@ Deno.test("issue #623 follow-ups: transient terminal reads, legacy terminal resu
           return Response.json([]);
         };
 
-        const res = await handleProcessPostRequest(new Request(`${ORIGIN}/functions/v1/process-post`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
-          body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
-        }));
+        const res = await handleProcessPostRequest(
+          new Request(`${ORIGIN}/functions/v1/process-post`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+            body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+          }),
+          { now: () => currentNowMs },
+        );
 
         assertEquals(res.status, 503);
+        assertEquals(polledContainer, true, `${pathMode}: must poll Meta container`);
+        if (pastGrace) {
+          assertEquals(patchCallsBeforeSettle, 1, "story_past_grace_settle_fail_614: Story path must renew lease via PATCH before settlement RPC");
+        }
         assertEquals(patchCallsAfterTakeover, 0, `${pathMode}: must abort before PATCH when lease/attempts changed`);
         const savedDeferred = resumeRow.response_data.deferred as Record<string, unknown>;
         assertEquals(savedDeferred.terminal_error_message, NEWER_CHECKPOINT);
@@ -4426,5 +4464,897 @@ Deno.test("issue #623 follow-ups: transient terminal reads, legacy terminal resu
         }
       }
     });
+  });
+});
+
+Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, ownership_lost logs, and exhausted terminal read finalization", async (test) => {
+  const ORIGIN = "https://pr634-r2-fixture.invalid";
+  const SVC = "fixture-service";
+  const RESUME_ROW_ID = "00000000-0000-4000-8000-000000000634";
+  const WEBHOOK_URL = "https://webhook.fixture.invalid/pr634";
+
+  await withStoryResumeEnv(ORIGIN, SVC, async () => {
+    const previousResolveDns = Deno.resolveDns;
+    Deno.resolveDns = ((_query: string, recordType: Deno.RecordType) =>
+      Promise.resolve(recordType === "A" ? ["93.184.216.34"] : []) as Promise<never>) as typeof Deno.resolveDns;
+
+    try {
+      const { mod: { handleProcessPostRequest } } = await loadProcessPost("pr634-round2");
+
+      type PathKind = "pre_loop_abandon" | "container_still_processing" | "resumed_failure_recovery";
+
+      const makePendingRow = (opts: {
+        nowMs: number;
+        pastGiveUpAtStart: boolean;
+        pastGraceAtStart?: boolean;
+        claimedUntil?: string;
+        story?: { id: string; url: string } | null;
+        extraDeferred?: Record<string, unknown>;
+      }) => ({
+        id: RESUME_ROW_ID,
+        post_id: POST,
+        social_account_id: ACCOUNT,
+        platform: "instagram",
+        status: "pending",
+        platform_post_url: null as string | null,
+        error_message: null as string | null,
+        response_data: {
+          deferred: {
+            kind: "ig_reel",
+            container_id: "container-pr634",
+            attempts: 1,
+            claimed_until: opts.claimedUntil ?? new Date(opts.nowMs + 120_000).toISOString(),
+            first_deferred_at: new Date(opts.nowMs - 45 * 60_000).toISOString(),
+            give_up_at: opts.pastGiveUpAtStart
+              ? new Date(opts.nowMs - (opts.pastGraceAtStart ? STORY_RECOVERY_GRACE_MS + 60_000 : 10_000)).toISOString()
+              : new Date(opts.nowMs + 1_000).toISOString(),
+            next_check_at: new Date(opts.nowMs).toISOString(),
+            carried_cover: false,
+            ...(opts.extraDeferred ?? {}),
+          },
+          ...(opts.story ? { unrecorded_story: opts.story } : {}),
+          account_username: "fixture",
+          account_metadata: {},
+        } as Record<string, unknown>,
+      });
+
+      await test.step("unified fenced Story recovery & pre-loop abandon handle CAS retries, 3 misses, read/PATCH errors, lease expiry, carry states, and settle failures", async () => {
+        const story1 = { id: "story-r2-1", url: "https://www.instagram.com/stories/fixture/r2-1/" };
+        const story2 = { id: "story-r2-2", url: "https://www.instagram.com/stories/fixture/r2-2/" };
+        const paths: PathKind[] = ["pre_loop_abandon", "container_still_processing", "resumed_failure_recovery"];
+
+        for (const pathKind of paths) {
+          // (a) CAS miss -> retry success with concurrent terminal_error_message & unknown nested deferred key
+          {
+            let nowMs = Date.now();
+            let patchCalls = 0;
+            let readCalls = 0;
+            const settlements: Array<Record<string, unknown>> = [];
+            const webhooks: Array<Record<string, unknown>> = [];
+            let resumeRow = makePendingRow({
+              nowMs,
+              pastGiveUpAtStart: pathKind === "pre_loop_abandon",
+              pastGraceAtStart: pathKind === "pre_loop_abandon",
+              story: story1,
+              extraDeferred: { pre_existing_flag: "keep-me" },
+            });
+            let postStatus = "processing";
+            const postMetadata: Record<string, unknown> = {
+              instagram_post_type: ["reel", "story"],
+              selected_account_ids: [ACCOUNT],
+              webhook_url: WEBHOOK_URL,
+            };
+
+            globalThis.fetch = async (input, init) => {
+              const req = new Request(input, init);
+              const url = new URL(req.url);
+              if (url.origin === "https://webhook.fixture.invalid") {
+                webhooks.push(await req.json() as Record<string, unknown>);
+                return new Response("ok", { status: 200 });
+              }
+              if (url.hostname === "graph.facebook.com" && url.searchParams.get("fields")?.includes("status_code")) {
+                nowMs += STORY_RECOVERY_GRACE_MS + 60_000;
+                return Response.json(
+                  pathKind === "container_still_processing"
+                    ? { status_code: "IN_PROGRESS" }
+                    : { status_code: "ERROR", status: "Meta terminal error" },
+                );
+              }
+              if (url.origin !== ORIGIN) throw new Error(`Unexpected fetch ${req.url}`);
+              const table = url.pathname.replace("/rest/v1/", "");
+              if (table === "platform_posts") {
+                if (req.method === "PATCH") {
+                  patchCalls += 1;
+                  if (patchCalls === 1) {
+                    const deferred = resumeRow.response_data.deferred as Record<string, unknown>;
+                    deferred.terminal_error_message = "Concurrent confirmed error";
+                    deferred.concurrent_custom = { tag: "preserved" };
+                  }
+                  if (!matchesPlatformPostsFilters(resumeRow, url.searchParams)) return Response.json([]);
+                  const body = await req.json() as { response_data?: Record<string, unknown> };
+                  if (body.response_data) resumeRow = { ...resumeRow, response_data: body.response_data };
+                  return Response.json([resumeRow]);
+                }
+                if (url.searchParams.get("id") === `eq.${RESUME_ROW_ID}`) {
+                  readCalls += 1;
+                  return Response.json(resumeRow);
+                }
+                // Force degraded fallback on finishDeferredPost list read to verify Story + Reel dual fallback results
+                return Response.json({ message: "list read degraded" }, { status: 500 });
+              }
+              if (table === "posts") {
+                if (req.method === "PATCH") {
+                  const body = await req.json() as { metadata?: Record<string, unknown> };
+                  if (url.searchParams.get("metadata->>final_notification_sent") === "is.null" &&
+                      postMetadata.final_notification_sent != null) {
+                    return Response.json([]);
+                  }
+                  if (body.metadata) Object.assign(postMetadata, body.metadata);
+                  return Response.json([{ id: POST }]);
+                }
+                return Response.json({
+                  id: POST,
+                  user_id: OWNER,
+                  caption: "Story fallback reel",
+                  status: postStatus,
+                  platforms: ["instagram"],
+                  created_at: new Date(nowMs).toISOString(),
+                  media_file_ids: ["media-1"],
+                  metadata: postMetadata,
+                });
+              }
+              if (table === "social_accounts") return Response.json([{ ...instagramAccount(), access_token: "tok" }]);
+              if (table === "media_files") return Response.json([{ ...REEL_MEDIA_FILES[0], file_path: `${CDN_ORIGIN}/reel.mp4` }]);
+              if (table === "media_file_providers") return Response.json([]);
+              if (table === "app_settings") {
+                return Response.json(url.searchParams.get("key") === "eq.cdn_storage"
+                  ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
+                  : null);
+              }
+              if (table === "profiles") return Response.json({ id: OWNER, preferred_timezone: "UTC" });
+              if (table === "rpc/prepare_instagram_story") return Response.json(true);
+              if (table === "rpc/record_published_story") return Response.json({ message: "story rpc down" }, { status: 500 });
+              if (table === "rpc/partner_settle_platform_post") {
+                const payload = await req.json() as Record<string, unknown>;
+                settlements.push(payload);
+                postStatus = "completed";
+                resumeRow = {
+                  ...resumeRow,
+                  status: String(payload.p_status),
+                  platform_post_url: (payload.p_provider_post_url as string | null) ?? null,
+                  error_message: (payload.p_error_message as string | null) ?? null,
+                  response_data: (payload.p_response_data as Record<string, unknown>) ?? resumeRow.response_data,
+                };
+                return Response.json({ platform_post_id: RESUME_ROW_ID, settled: true });
+              }
+              if (table === "system_logs") return new Response(null, { status: 201 });
+              if (table === "api_logs") return req.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+              return Response.json([]);
+            };
+
+            const res = await handleProcessPostRequest(
+              new Request(`${ORIGIN}/functions/v1/process-post`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+                body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+              }),
+              { now: () => nowMs },
+            );
+            for (let i = 0; i < 30 && webhooks.length === 0; i++) {
+              await new Promise((r) => setTimeout(r, 10));
+            }
+            assertEquals(res.status, 200, `${pathKind} CAS retry should succeed`);
+            assertEquals(patchCalls, 2, `${pathKind} should retry once after CAS miss`);
+            assertEquals(readCalls >= 3, true);
+            assertEquals(settlements.length, 1);
+            assertEquals(settlements[0].p_status, "success");
+            assertEquals(settlements[0].p_provider_post_id, story1.id);
+            const settledResp = settlements[0].p_response_data as Record<string, unknown>;
+            assertEquals(settledResp.story_recorded_on_reel_row, true);
+            const expectedErrPrefix = pathKind === "resumed_failure_recovery"
+              ? "Instagram could not process the media (ERROR: Meta terminal error)"
+              : "Concurrent confirmed error";
+            assert((settlements[0].p_error_message as string).startsWith(expectedErrPrefix));
+            // Degraded fallback must include BOTH Story success and Reel failed (no duplicates)
+            const completedHook = webhooks.find((w) => w.event === "post.completed")?.data as Record<string, unknown> | undefined;
+            assert(completedHook, "Expected completed webhook");
+            assertEquals(completedHook.status, "completed");
+            const hookList = completedHook.platform_results_list as Array<{ platform: string; status: string; post_url: string | null; error_message: string | null }>;
+            assertEquals(hookList.length, 2, `${pathKind} degraded fallback must contain exactly 2 entries (story + reel)`);
+            assertEquals(
+              [...hookList].sort((a, b) => a.status.localeCompare(b.status)),
+              [
+                { platform: "instagram", status: "failed", post_url: null, error_message: expectedErrPrefix },
+                { platform: "instagram", status: "success", post_url: story1.url, error_message: null },
+              ],
+            );
+          }
+
+          // (b) 3 CAS misses, DB read error, PATCH error, lease expiration after PATCH & before RPC
+          for (const failMode of ["three_cas_misses", "read_error", "patch_error", "lease_expired_after_patch"] as const) {
+            let nowMs = Date.now();
+            let patchCalls = 0;
+            const settlements: Array<Record<string, unknown>> = [];
+            const systemLogs: Array<Record<string, unknown>> = [];
+            let resumeRow = makePendingRow({
+              nowMs,
+              pastGiveUpAtStart: pathKind === "pre_loop_abandon",
+              pastGraceAtStart: pathKind === "pre_loop_abandon",
+              story: story1,
+            });
+            let afterInitialRead = false;
+
+            globalThis.fetch = async (input, init) => {
+              const req = new Request(input, init);
+              const url = new URL(req.url);
+              if (url.hostname === "graph.facebook.com" && url.searchParams.get("fields")?.includes("status_code")) {
+                nowMs += STORY_RECOVERY_GRACE_MS + 60_000;
+                return Response.json(
+                  pathKind === "container_still_processing"
+                    ? { status_code: "IN_PROGRESS" }
+                    : { status_code: "ERROR", status: "Meta terminal error" },
+                );
+              }
+              if (url.origin !== ORIGIN) throw new Error(`Unexpected fetch ${req.url}`);
+              const table = url.pathname.replace("/rest/v1/", "");
+              if (table === "platform_posts") {
+                if (req.method === "PATCH") {
+                  patchCalls += 1;
+                  if (failMode === "patch_error") {
+                    return Response.json({ message: "patch timeout" }, { status: 500 });
+                  }
+                  if (failMode === "three_cas_misses") {
+                    (resumeRow.response_data.deferred as Record<string, unknown>).terminal_error_message = `miss-${patchCalls}`;
+                    return Response.json([]);
+                  }
+                  if (!matchesPlatformPostsFilters(resumeRow, url.searchParams)) return Response.json([]);
+                  const body = await req.json() as { response_data?: Record<string, unknown> };
+                  if (body.response_data) resumeRow = { ...resumeRow, response_data: body.response_data };
+                  if (failMode === "lease_expired_after_patch") {
+                    nowMs += GIVE_UP_LEASE_MS + 1_000;
+                  }
+                  return Response.json([resumeRow]);
+                }
+                if (url.searchParams.get("id") === `eq.${RESUME_ROW_ID}`) {
+                  if (failMode === "read_error" && afterInitialRead) {
+                    return Response.json({ message: "live read timeout" }, { status: 500 });
+                  }
+                  afterInitialRead = true;
+                  return Response.json(resumeRow);
+                }
+                return Response.json([]);
+              }
+              if (table === "posts") {
+                return Response.json({
+                  id: POST,
+                  user_id: OWNER,
+                  caption: "A reel",
+                  status: "processing",
+                  platforms: ["instagram"],
+                  created_at: new Date(nowMs).toISOString(),
+                  media_file_ids: ["media-1"],
+                  metadata: { instagram_post_type: ["reel", "story"], selected_account_ids: [ACCOUNT] },
+                });
+              }
+              if (table === "social_accounts") return Response.json([{ ...instagramAccount(), access_token: "tok" }]);
+              if (table === "media_files") return Response.json([{ ...REEL_MEDIA_FILES[0], file_path: `${CDN_ORIGIN}/reel.mp4` }]);
+              if (table === "media_file_providers") return Response.json([]);
+              if (table === "app_settings") {
+                return Response.json(url.searchParams.get("key") === "eq.cdn_storage"
+                  ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
+                  : null);
+              }
+              if (table === "profiles") return Response.json({ id: OWNER, preferred_timezone: "UTC" });
+              if (table === "rpc/prepare_instagram_story") return Response.json(true);
+              if (table === "rpc/record_published_story") {
+                afterInitialRead = true;
+                return Response.json({ message: "story rpc down" }, { status: 500 });
+              }
+              if (table === "rpc/partner_settle_platform_post") {
+                settlements.push(await req.json() as Record<string, unknown>);
+                return Response.json({ platform_post_id: RESUME_ROW_ID, settled: true });
+              }
+              if (table === "system_logs") {
+                systemLogs.push(await req.json() as Record<string, unknown>);
+                return new Response(null, { status: 201 });
+              }
+              if (table === "api_logs") return req.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+              return Response.json([]);
+            };
+
+            const res = await handleProcessPostRequest(
+              new Request(`${ORIGIN}/functions/v1/process-post`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+                body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+              }),
+              { now: () => nowMs },
+            );
+            assertEquals(res.status, 503, `${pathKind}/${failMode}`);
+            assertEquals(settlements.length, 0, `${pathKind}/${failMode}: 0 settlement RPC calls`);
+            if (failMode === "three_cas_misses") {
+              assertEquals(patchCalls, 3);
+              assertEquals(
+                systemLogs.some((l) => (l.metadata as Record<string, unknown>)?.event === "deferred_row_settle_failed"),
+                true,
+              );
+            } else if (failMode === "lease_expired_after_patch") {
+              assertEquals(patchCalls, 1);
+              assertEquals(
+                systemLogs.some((l) => (l.metadata as Record<string, unknown>)?.event === "deferred_settlement_ownership_lost"),
+                true,
+              );
+            }
+          }
+
+          // (c) Carry disappeared, carry recorded in this run, carry replaced concurrently, terminal winner
+          for (const carryCase of ["disappeared", "recorded_in_run", "replaced_story2", "terminal_winner"] as const) {
+            let nowMs = Date.now();
+            const settlements: Array<Record<string, unknown>> = [];
+            let resumeRow = makePendingRow({
+              nowMs,
+              pastGiveUpAtStart: pathKind === "pre_loop_abandon",
+              pastGraceAtStart: pathKind === "pre_loop_abandon",
+              story: story1,
+            });
+            let mutatedAfterStart = false;
+
+            globalThis.fetch = async (input, init) => {
+              const req = new Request(input, init);
+              const url = new URL(req.url);
+              if (url.hostname === "graph.facebook.com" && url.searchParams.get("fields")?.includes("status_code")) {
+                nowMs += STORY_RECOVERY_GRACE_MS + 60_000;
+                return Response.json(
+                  pathKind === "container_still_processing"
+                    ? { status_code: "IN_PROGRESS" }
+                    : { status_code: "ERROR", status: "Meta terminal error" },
+                );
+              }
+              if (url.origin !== ORIGIN) throw new Error(`Unexpected fetch ${req.url}`);
+              const table = url.pathname.replace("/rest/v1/", "");
+              if (table === "platform_posts") {
+                if (req.method === "PATCH") {
+                  if (!matchesPlatformPostsFilters(resumeRow, url.searchParams)) return Response.json([]);
+                  const body = await req.json() as { response_data?: Record<string, unknown> };
+                  if (body.response_data) resumeRow = { ...resumeRow, response_data: body.response_data };
+                  return Response.json([resumeRow]);
+                }
+                if (url.searchParams.get("id") === `eq.${RESUME_ROW_ID}`) {
+                  if (!mutatedAfterStart) {
+                    mutatedAfterStart = true;
+                    return Response.json(structuredClone(resumeRow));
+                  }
+                  if (carryCase === "disappeared") {
+                    const copy = structuredClone(resumeRow);
+                    delete copy.response_data.unrecorded_story;
+                    resumeRow = copy;
+                  } else if (carryCase === "replaced_story2") {
+                    resumeRow = { ...resumeRow, response_data: { ...resumeRow.response_data, unrecorded_story: story2 } };
+                  } else if (carryCase === "terminal_winner") {
+                    resumeRow = {
+                      ...resumeRow,
+                      status: "success",
+                      platform_post_url: "https://www.instagram.com/reel/winner-row/",
+                    };
+                  }
+                  return Response.json(resumeRow);
+                }
+                return Response.json([resumeRow]);
+              }
+              if (table === "posts") {
+                if (req.method === "PATCH") return Response.json([{ id: POST }]);
+                return Response.json({
+                  id: POST,
+                  user_id: OWNER,
+                  caption: "A reel",
+                  status: carryCase === "terminal_winner" ? "completed" : "processing",
+                  platforms: ["instagram"],
+                  created_at: new Date(nowMs).toISOString(),
+                  media_file_ids: ["media-1"],
+                  metadata: { instagram_post_type: ["reel", "story"], selected_account_ids: [ACCOUNT] },
+                });
+              }
+              if (table === "social_accounts") return Response.json([{ ...instagramAccount(), access_token: "tok" }]);
+              if (table === "media_files") return Response.json([{ ...REEL_MEDIA_FILES[0], file_path: `${CDN_ORIGIN}/reel.mp4` }]);
+              if (table === "media_file_providers") return Response.json([]);
+              if (table === "app_settings") {
+                return Response.json(url.searchParams.get("key") === "eq.cdn_storage"
+                  ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
+                  : null);
+              }
+              if (table === "profiles") return Response.json({ id: OWNER, preferred_timezone: "UTC" });
+              if (table === "rpc/prepare_instagram_story") return Response.json(true);
+              if (table === "rpc/record_published_story") {
+                if (carryCase === "recorded_in_run") {
+                  return Response.json({ platform_post_id: "pp-story-recorded" });
+                }
+                return Response.json({ message: "story rpc down" }, { status: 500 });
+              }
+              if (table === "rpc/partner_settle_platform_post") {
+                const payload = await req.json() as Record<string, unknown>;
+                settlements.push(payload);
+                resumeRow = { ...resumeRow, status: String(payload.p_status) };
+                return Response.json({ platform_post_id: RESUME_ROW_ID, settled: true });
+              }
+              if (table === "system_logs") return new Response(null, { status: 201 });
+              if (table === "api_logs") return req.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+              return Response.json([]);
+            };
+
+            const res = await handleProcessPostRequest(
+              new Request(`${ORIGIN}/functions/v1/process-post`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+                body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+              }),
+              { now: () => nowMs },
+            );
+            assertEquals(res.status, 200, `${pathKind}/${carryCase}`);
+            if (carryCase === "terminal_winner") {
+              assertEquals(settlements.length, 0);
+            } else if (carryCase === "replaced_story2") {
+              assertEquals(settlements.length, 1);
+              assertEquals(settlements[0].p_status, "success");
+              assertEquals(settlements[0].p_provider_post_id, story2.id);
+              assertEquals(settlements[0].p_provider_post_url, story2.url);
+            } else {
+              assertEquals(settlements.length, 1);
+              assertEquals(settlements[0].p_status, "failed");
+              assertEquals("unrecorded_story" in resumeRow.response_data, false);
+            }
+          }
+        }
+      });
+
+      await test.step("Item 6: ownership_lost writes deferred_settlement_ownership_lost system_logs row and sends 0 settlement RPCs across all 3 sites", async () => {
+        const story1 = { id: "story-own-1", url: "https://www.instagram.com/stories/fixture/own/" };
+        const sites = [
+          "settle_resumed_failure_4051",
+          "story_fallback_3933",
+          "story_fallback_4071",
+          "pre_loop_abandon_ordinary",
+          "pre_loop_abandon_story",
+        ] as const;
+
+        for (const site of sites) {
+          for (const mutation of ["claimed_until", "attempts", "followups_started_at"] as const) {
+            let nowMs = Date.now();
+            const settlements: Array<Record<string, unknown>> = [];
+            const systemLogs: Array<Record<string, unknown>> = [];
+            let patchCalls = 0;
+            const isPreLoop = site.startsWith("pre_loop_abandon");
+            const hasStory = site !== "settle_resumed_failure_4051" && site !== "pre_loop_abandon_ordinary";
+            const resumeRow = makePendingRow({
+              nowMs,
+              pastGiveUpAtStart: isPreLoop,
+              pastGraceAtStart: isPreLoop,
+              story: hasStory ? story1 : null,
+            });
+            let initialReadDone = false;
+
+            const mutateOwnership = () => {
+              const d = resumeRow.response_data.deferred as Record<string, unknown>;
+              if (mutation === "claimed_until") d.claimed_until = new Date(nowMs + 900_000).toISOString();
+              else if (mutation === "attempts") d.attempts = 9;
+              else d.followups_started_at = new Date(nowMs).toISOString();
+            };
+
+            globalThis.fetch = async (input, init) => {
+              const req = new Request(input, init);
+              const url = new URL(req.url);
+              if (url.hostname === "graph.facebook.com" && url.searchParams.get("fields")?.includes("status_code")) {
+                nowMs += STORY_RECOVERY_GRACE_MS + 60_000;
+                mutateOwnership();
+                return Response.json(
+                  site === "story_fallback_3933"
+                    ? { status_code: "IN_PROGRESS" }
+                    : { status_code: "ERROR", status: "Meta terminal error" },
+                );
+              }
+              if (url.origin !== ORIGIN) throw new Error(`Unexpected fetch ${req.url}`);
+              const table = url.pathname.replace("/rest/v1/", "");
+              if (table === "platform_posts") {
+                if (req.method === "PATCH") {
+                  patchCalls += 1;
+                  return Response.json([]);
+                }
+                if (url.searchParams.get("id") === `eq.${RESUME_ROW_ID}`) {
+                  if (!initialReadDone) {
+                    initialReadDone = true;
+                    const copy = structuredClone(resumeRow);
+                    if (isPreLoop && site === "pre_loop_abandon_ordinary") {
+                      // Pre-loop ordinary abandon has no recordCarriedStory RPC, so mutate right after initial read
+                      mutateOwnership();
+                    }
+                    return Response.json(copy);
+                  }
+                  return Response.json(resumeRow);
+                }
+                return Response.json([]);
+              }
+              if (table === "posts") {
+                return Response.json({
+                  id: POST,
+                  user_id: OWNER,
+                  caption: "Ownership test",
+                  status: "processing",
+                  platforms: ["instagram"],
+                  created_at: new Date(nowMs).toISOString(),
+                  media_file_ids: ["media-1"],
+                  metadata: { instagram_post_type: hasStory ? ["reel", "story"] : ["reel"], selected_account_ids: [ACCOUNT] },
+                });
+              }
+              if (table === "social_accounts") return Response.json([{ ...instagramAccount(), access_token: "tok" }]);
+              if (table === "media_files") return Response.json([{ ...REEL_MEDIA_FILES[0], file_path: `${CDN_ORIGIN}/reel.mp4` }]);
+              if (table === "media_file_providers") return Response.json([]);
+              if (table === "app_settings") {
+                return Response.json(url.searchParams.get("key") === "eq.cdn_storage"
+                  ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
+                  : null);
+              }
+              if (table === "profiles") return Response.json({ id: OWNER, preferred_timezone: "UTC" });
+              if (table === "rpc/prepare_instagram_story") return Response.json(true);
+              if (table === "rpc/record_published_story") {
+                if (site === "pre_loop_abandon_story") mutateOwnership();
+                return Response.json({ message: "story rpc down" }, { status: 500 });
+              }
+              if (table === "rpc/partner_settle_platform_post") {
+                settlements.push(await req.json() as Record<string, unknown>);
+                return Response.json({ platform_post_id: RESUME_ROW_ID, settled: true });
+              }
+              if (table === "system_logs") {
+                systemLogs.push(await req.json() as Record<string, unknown>);
+                return new Response(null, { status: 201 });
+              }
+              if (table === "api_logs") return req.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+              return Response.json([]);
+            };
+
+            const res = await handleProcessPostRequest(
+              new Request(`${ORIGIN}/functions/v1/process-post`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+                body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+              }),
+              { now: () => nowMs },
+            );
+            assertEquals(res.status, 503, `${site}/${mutation}`);
+            assertEquals(settlements.length, 0, `${site}/${mutation}: 0 settlement RPC calls`);
+            assertEquals(patchCalls, 0, `${site}/${mutation}: 0 PATCH calls`);
+            assertEquals(
+              systemLogs.some((l) =>
+                l.level === "warn" &&
+                (l.metadata as Record<string, unknown>)?.event === "deferred_settlement_ownership_lost" &&
+                (l.metadata as Record<string, unknown>)?.platform_post_id === RESUME_ROW_ID
+              ),
+              true,
+              `${site}/${mutation}: must write deferred_settlement_ownership_lost log`,
+            );
+          }
+        }
+      });
+
+      await test.step("Item 1/Item 5: settlement failure persists terminal_error_message onto renewed lease when still owning", async () => {
+        let nowMs = Date.now();
+        const story1 = { id: "story-persist-1", url: "https://www.instagram.com/stories/fixture/p1/" };
+        let resumeRow = makePendingRow({
+          nowMs,
+          pastGiveUpAtStart: false,
+          story: story1,
+        });
+        let patchCount = 0;
+
+        globalThis.fetch = async (input, init) => {
+          const req = new Request(input, init);
+          const url = new URL(req.url);
+          if (url.hostname === "graph.facebook.com" && url.searchParams.get("fields")?.includes("status_code")) {
+            nowMs += STORY_RECOVERY_GRACE_MS + 60_000;
+            return Response.json({ status_code: "ERROR", status: "Bad reel video" });
+          }
+          if (url.origin !== ORIGIN) throw new Error(`Unexpected fetch ${req.url}`);
+          const table = url.pathname.replace("/rest/v1/", "");
+          if (table === "platform_posts") {
+            if (req.method === "PATCH") {
+              patchCount += 1;
+              if (!matchesPlatformPostsFilters(resumeRow, url.searchParams)) return Response.json([]);
+              const body = await req.json() as { response_data?: Record<string, unknown> };
+              if (body.response_data) resumeRow = { ...resumeRow, response_data: body.response_data };
+              return Response.json([resumeRow]);
+            }
+            if (url.searchParams.get("id") === `eq.${RESUME_ROW_ID}`) return Response.json(resumeRow);
+            return Response.json([]);
+          }
+          if (table === "posts") {
+            return Response.json({
+              id: POST,
+              user_id: OWNER,
+              caption: "A reel",
+              status: "processing",
+              platforms: ["instagram"],
+              created_at: new Date(nowMs).toISOString(),
+              media_file_ids: ["media-1"],
+              metadata: { instagram_post_type: ["reel", "story"], selected_account_ids: [ACCOUNT] },
+            });
+          }
+          if (table === "social_accounts") return Response.json([{ ...instagramAccount(), access_token: "tok" }]);
+          if (table === "media_files") return Response.json([{ ...REEL_MEDIA_FILES[0], file_path: `${CDN_ORIGIN}/reel.mp4` }]);
+          if (table === "media_file_providers") return Response.json([]);
+          if (table === "app_settings") {
+            return Response.json(url.searchParams.get("key") === "eq.cdn_storage"
+              ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
+              : null);
+          }
+          if (table === "profiles") return Response.json({ id: OWNER, preferred_timezone: "UTC" });
+          if (table === "rpc/prepare_instagram_story") return Response.json(true);
+          if (table === "rpc/record_published_story") return Response.json({ message: "story rpc down" }, { status: 500 });
+          if (table === "rpc/partner_settle_platform_post") {
+            return Response.json({ message: "settle rpc timeout" }, { status: 500 });
+          }
+          if (table === "system_logs") return new Response(null, { status: 201 });
+          if (table === "api_logs") return req.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+          return Response.json([]);
+        };
+
+        const res = await handleProcessPostRequest(
+          new Request(`${ORIGIN}/functions/v1/process-post`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+            body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+          }),
+          { now: () => nowMs },
+        );
+        assertEquals(res.status, 503);
+        assertEquals(patchCount, 2, "1st PATCH renews lease, 2nd PATCH persists terminal_error_message on renewed lease");
+        const savedDef = resumeRow.response_data.deferred as Record<string, unknown>;
+        assertEquals(savedDef.terminal_error_message, "Instagram could not process the media (ERROR: Bad reel video)");
+      });
+
+      await test.step("Item 4: exhausted 3 terminal reads finalize via finishDeferredPost before returning 503 across all sites", async () => {
+        const terminalSites = [
+          "pre_loop_abandon",
+          "container_still_processing",
+          "settle_resumed_failure",
+          "story_on_reel_recovery",
+          "fallback_settle",
+          "business_login_insert_ig_row",
+        ] as const;
+
+        for (const site of terminalSites) {
+          for (const parentScenario of ["completed_rollup", "failed_with_failed_list_read", "still_processing"] as const) {
+            // Limit parent_failed/processing variants to representative sites plus BL to avoid redundant matrix bloat while covering every branch
+            if (parentScenario !== "completed_rollup" && site !== "business_login_insert_ig_row" && site !== "pre_loop_abandon") {
+              continue;
+            }
+            let nowMs = Date.now();
+            const isBL = site === "business_login_insert_ig_row";
+            const isPreLoop = site === "pre_loop_abandon";
+            const isFallback = site === "fallback_settle";
+            const isStoryOnReel = site === "story_on_reel_recovery";
+            const webhooks: Array<Record<string, unknown>> = [];
+            const enrichmentCalls: string[] = [];
+            let settleCalls = 0;
+            let terminalReadCallsAfterSettle = 0;
+            let settledAlreadyTerminal = false;
+            const postMetadata: Record<string, unknown> = {
+              instagram_post_type: isStoryOnReel ? ["reel", "story"] : ["reel"],
+              instagram_first_comment: "First!",
+              instagram_disable_comments: true,
+              selected_account_ids: [ACCOUNT],
+              webhook_url: WEBHOOK_URL,
+            };
+
+            let resumeRow = makePendingRow({
+              nowMs,
+              pastGiveUpAtStart: isPreLoop || site === "container_still_processing",
+              pastGraceAtStart: false,
+              story: isStoryOnReel ? { id: "story-term-1", url: "https://www.instagram.com/stories/fixture/term/" } : null,
+            });
+            if (site === "container_still_processing") {
+              // Give up during poll so recordStillProcessing enters giveUpLegacyDeferredRow
+              (resumeRow.response_data.deferred as Record<string, unknown>).give_up_at = new Date(nowMs - 1_000).toISOString();
+            }
+            if (isFallback) {
+              // Business Login image/video fallback path where resume uses settlePlatformPost directly (e.g. Threads IMAGE)
+              (resumeRow.response_data.deferred as Record<string, unknown>).kind = "threads";
+              (resumeRow.response_data.deferred as Record<string, unknown>).media_type = "IMAGE";
+              (resumeRow.response_data.deferred as Record<string, unknown>).attempt_started_at = new Date(nowMs - 60_000).toISOString();
+              (resumeRow.response_data.deferred as Record<string, unknown>).execution_id = "exec-term";
+              (resumeRow.response_data.deferred as Record<string, unknown>).execution_claimed_until = new Date(nowMs + 120_000).toISOString();
+            }
+
+            const previousWaitUntil = (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime?.waitUntil;
+            const waitUntilPromises: Promise<unknown>[] = [];
+            (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime = {
+              waitUntil: (p: Promise<unknown>) => { waitUntilPromises.push(p); },
+            };
+
+            try {
+              globalThis.fetch = async (input, init) => {
+                const req = new Request(input, init);
+                const url = new URL(req.url);
+                if (url.origin === "https://webhook.fixture.invalid") {
+                  webhooks.push(await req.json() as Record<string, unknown>);
+                  return new Response("ok", { status: 200 });
+                }
+                if (url.hostname === "graph.instagram.com" || url.hostname === "graph.facebook.com") {
+                  if (url.searchParams.get("fields")?.includes("status_code")) {
+                    if (isStoryOnReel) nowMs += STORY_RECOVERY_GRACE_MS + 60_000;
+                    if (isBL) return Response.json({ status_code: "FINISHED" });
+                    if (site === "container_still_processing") return Response.json({ status_code: "IN_PROGRESS" });
+                    return Response.json({ status_code: "ERROR", status: "Meta failed" });
+                  }
+                  if (url.pathname.endsWith("/media_publish")) return Response.json({ id: "ig-pub-1" });
+                  if (url.searchParams.get("fields")?.includes("permalink") || url.pathname.endsWith("/comments") || url.searchParams.has("comment_enabled")) {
+                    enrichmentCalls.push(`${req.method} ${url.pathname}`);
+                    return Response.json({ id: "unexpected", permalink: "https://instagram.com/p/unexpected/" });
+                  }
+                }
+                if (url.hostname === "graph.threads.net") {
+                  return Response.json({ status: "ERROR", error_message: "Threads image error" });
+                }
+                if (url.origin !== ORIGIN) throw new Error(`Unexpected fetch ${req.url}`);
+                const table = url.pathname.replace("/rest/v1/", "");
+                if (table === "platform_posts") {
+                  if (req.method === "PATCH") {
+                    if (!matchesPlatformPostsFilters(resumeRow, url.searchParams)) return Response.json([]);
+                    const body = await req.json() as { response_data?: Record<string, unknown> };
+                    if (body.response_data) resumeRow = { ...resumeRow, response_data: body.response_data };
+                    return Response.json([resumeRow]);
+                  }
+                  if (url.searchParams.get("id") === `eq.${RESUME_ROW_ID}`) {
+                    if (settledAlreadyTerminal && terminalReadCallsAfterSettle < 3) {
+                      terminalReadCallsAfterSettle += 1;
+                      return Response.json({ message: "terminal row read timeout" }, { status: 500 });
+                    }
+                    return Response.json(resumeRow);
+                  }
+                  // List read in finishDeferredPost:
+                  if (parentScenario === "failed_with_failed_list_read") {
+                    return Response.json({ message: "list read failed" }, { status: 500 });
+                  }
+                  return Response.json([{
+                    ...resumeRow,
+                    status: parentScenario === "completed_rollup" ? "success" : "pending",
+                    platform_post_url: parentScenario === "completed_rollup" ? "https://www.instagram.com/reel/final/" : null,
+                  }]);
+                }
+                if (table === "posts") {
+                  if (req.method === "PATCH") {
+                    const body = await req.json() as { metadata?: Record<string, unknown> };
+                    if (url.searchParams.get("metadata->>final_notification_sent") === "is.null" &&
+                        postMetadata.final_notification_sent != null) {
+                      return Response.json([]);
+                    }
+                    if (body.metadata) Object.assign(postMetadata, body.metadata);
+                    return Response.json([{ id: POST }]);
+                  }
+                  const resolvedStatus = !settledAlreadyTerminal
+                    ? "processing"
+                    : parentScenario === "completed_rollup"
+                    ? "completed"
+                    : parentScenario === "failed_with_failed_list_read"
+                    ? "failed"
+                    : "processing";
+                  return Response.json({
+                    id: POST,
+                    user_id: OWNER,
+                    caption: "Exhausted terminal read test",
+                    status: resolvedStatus,
+                    platforms: [isFallback ? "threads" : "instagram"],
+                    created_at: new Date(nowMs).toISOString(),
+                    media_file_ids: ["media-1"],
+                    metadata: postMetadata,
+                  });
+                }
+                if (table === "social_accounts") {
+                  if (isFallback) {
+                    return Response.json([{
+                      id: ACCOUNT,
+                      user_id: OWNER,
+                      platform: "threads",
+                      platform_user_id: "th-1",
+                      platform_username: "th_user",
+                      access_token: "tok",
+                      is_active: true,
+                      account_metadata: {},
+                    }]);
+                  }
+                  return Response.json([{
+                    ...instagramAccount(),
+                    access_token: "tok",
+                    ...(isBL ? { ig_auth_type: "business_login", account_metadata: { account_type: "business_login" } } : {}),
+                  }]);
+                }
+                if (table === "media_files") {
+                  return Response.json([{
+                    ...REEL_MEDIA_FILES[0],
+                    file_type: isFallback ? "image" : "video",
+                    mime_type: isFallback ? "image/jpeg" : "video/mp4",
+                    file_path: isFallback ? `${CDN_ORIGIN}/img.jpg` : `${CDN_ORIGIN}/reel.mp4`,
+                  }]);
+                }
+                if (table === "media_file_providers") return Response.json([]);
+                if (table === "app_settings") {
+                return Response.json(url.searchParams.get("key") === "eq.cdn_storage"
+                  ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
+                  : null);
+              }
+                if (table === "profiles") return Response.json({ id: OWNER, preferred_timezone: "UTC" });
+                if (table === "rpc/prepare_instagram_story") return Response.json(true);
+                if (table === "rpc/record_published_story") return Response.json({ message: "story rpc down" }, { status: 500 });
+                if (table === "rpc/claim_threads_image_execution") return Response.json(true);
+                if (table === "rpc/partner_settle_platform_post") {
+                  settleCalls += 1;
+                  settledAlreadyTerminal = true;
+                  const winnerStatus = parentScenario === "completed_rollup" ? "success" : "failed";
+                  resumeRow = {
+                    ...resumeRow,
+                    status: winnerStatus,
+                    platform_post_url: winnerStatus === "success" ? "https://www.instagram.com/reel/final/" : null,
+                    error_message: winnerStatus === "failed" ? "Winner failed" : null,
+                  };
+                  return Response.json({ platform_post_id: RESUME_ROW_ID, settled: false, reason: "already terminal" });
+                }
+                if (table === "system_logs") return new Response(null, { status: 201 });
+                if (table === "api_logs") return req.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+                return Response.json([]);
+              };
+
+              const res = await handleProcessPostRequest(
+                new Request(`${ORIGIN}/functions/v1/process-post`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+                  body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+                }),
+                { now: () => nowMs },
+              );
+              await Promise.allSettled(waitUntilPromises);
+              for (let i = 0; i < 20 && webhooks.length === 0 && parentScenario !== "still_processing"; i++) {
+                await new Promise((r) => setTimeout(r, 10));
+              }
+
+              assertEquals(res.status, 503, `${site}/${parentScenario}: must return 503 after finalization`);
+              assertEquals(terminalReadCallsAfterSettle, 3, `${site}/${parentScenario}: must exhaust 3 terminal reads`);
+              assertEquals(settleCalls, 1, `${site}/${parentScenario}: must not attempt a second settlement`);
+              assertEquals(enrichmentCalls, [], `${site}/${parentScenario}: must not run enrichment`);
+
+              if (parentScenario === "still_processing") {
+                assertEquals(webhooks.length, 0, `${site}: processing post must send 0 notifications`);
+              } else if (parentScenario === "completed_rollup") {
+                assertEquals(
+                  webhooks.filter((w) => w.event === "post.completed").length,
+                  1,
+                  `${site}: completed post must send single final webhook before 503`,
+                );
+                // Repeat resume on a fresh worker now succeeds reading terminal row and sends 0 duplicate notifications
+                const repeatRes = await handleProcessPostRequest(
+                  new Request(`${ORIGIN}/functions/v1/process-post`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+                    body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+                  }),
+                );
+                await Promise.allSettled(waitUntilPromises);
+                assertEquals(repeatRes.status, 200);
+                const repeatBody = await repeatRes.json() as { notified: boolean };
+                assertEquals(repeatBody.notified, false);
+                assertEquals(webhooks.filter((w) => w.event === "post.completed").length, 1);
+              } else {
+                const failedHooks = webhooks.filter((w) => w.event === "post.failed");
+                assertEquals(failedHooks.length, 1, `${site}: failed parent with failed list read must send post.failed webhook`);
+              }
+            } finally {
+              if (previousWaitUntil) {
+                (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime = { waitUntil: previousWaitUntil };
+              } else {
+                delete (globalThis as { EdgeRuntime?: unknown }).EdgeRuntime;
+              }
+            }
+          }
+        }
+      });
+    } finally {
+      Deno.resolveDns = previousResolveDns;
+    }
   });
 });
