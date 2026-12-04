@@ -36,6 +36,9 @@ A Pro customer (30 posts per day) prepared a month of content in one sitting and
 | MCP `create_post` | `supabase/functions/mcp/index.ts` via `callN8n` | same route as n8n-api |
 | Partner API | `partner_create_post()` in `20260902150000_partner_api_posts.sql:233` | **two-step**: inserts with `scheduled_at` NULL, then `UPDATE ... SET scheduled_at` |
 | TikTok review | RPC in `20261002150000_tiktok_review_lifecycle.sql:526` | inserts with the real `scheduled_at` |
+| AI agent admin tool | `supabase/functions/ai-agent-reply/admin-tools.ts:174` | service-role insert, `scheduled_at` set, `status: "pending"` |
+
+Opened and ruled out (they read `posts` or change other columns, they never insert a post or move `scheduled_at`): `enqueue-post-publish/index.ts`, `process-scheduled-posts/index.ts:129,141`, `src/pages/MediaLibrary.tsx:377`, `src/hooks/usePostForm.tsx:343`, the other two reads in `admin-tools.ts`. The implementer repeats this sweep on the implementation branch (`grep -rn "from(.posts.)"` and `INSERT INTO public.posts`), because `main` moves.
 
 **Writers of `posts.scheduled_at` on an existing row (reschedule)**
 
@@ -49,7 +52,11 @@ A Pro customer (30 posts per day) prepared a month of content in one sitting and
 
 Because the web app writes `posts` directly, reschedule cannot be enforced per caller. It has to live in the database.
 
-**Retry never creates a `posts` row.** n8n-api `/posts/retry`, MCP `retry_failed_post` (`postActions.ts:2014`) and the web retry (`src/hooks/history/usePostRetry.ts:54`, `enqueuePostPublish` mode `retry`) all republish the same row, which goes `failed → processing → completed|failed`. No Telegram-specific retry path inserts a post.
+**Retry never creates a `posts` row.** n8n-api `/posts/retry`, MCP `retry_failed_post` (`postActions.ts:2014`) and the web retry (`src/hooks/history/usePostRetry.ts:54`, `enqueuePostPublish` mode `retry`) all republish the same row, which goes `failed → processing → completed|failed`. The retry is requested through `request_post_retry()` (latest body `20261118190000_post_action_processing_claim.sql:138`), which stamps `posts.publish_requested_at` and leaves `scheduled_at` alone.
+
+**Telegram.** No file under `supabase/functions` mentions Telegram (case-insensitive search, 2026-12-04). A Telegram or n8n "retry failed platforms" flow therefore lives outside this repository and can only reach posts through the n8n-api routes above, so it inherits their behaviour: no new row.
+
+**"Publish Now" on a scheduled post.** `src/pages/ScheduledPosts.tsx:464` calls `enqueuePostPublish({ mode: "publish_now" })`, which goes through `request_immediate_publish()` (`20261106120000_publish_requests.sql:101`). It stamps `publish_requested_at` and does **not** change `scheduled_at`. `process-scheduled-posts/index.ts:139-146` then publishes the row because of the stamp. Under this plan such a post publishes today but keeps counting on its scheduled day. See §4.7 and D6.
 
 **String matching on the trigger message** (must keep working): `CreatePost.tsx:1134`, `BulkScheduler.tsx:222`, `n8n-api/index.ts:2057`, `partner-api/v1/posts.ts:362`, `tiktok-review/errors.ts:89`.
 
@@ -140,7 +147,7 @@ The browser entry point. Uses `auth.uid()`; raises when it is NULL. `p_exclude_p
 1. Admin → return. `NEW.status = 'failed'` → return (the row does not count).
 2. `NEW.scheduled_at IS NULL` (unschedule) → return. Removing a schedule releases the target day; the row falls back to its creation day and is never refused.
 3. **Past-day refusal:** if `NEW.status IN ('pending','scheduled')` and the local day of `NEW.scheduled_at` is before the customer's current local day → raise `POST_SCHEDULE_IN_PAST` (`23514`). Without this, moving a post to "yesterday 23:59" would publish it now while it counts on a day that is already over.
-4. Lock the `user_quotas` row `FOR UPDATE`.
+4. Ensure the `user_quotas` row exists (`INSERT ... ON CONFLICT (user_id) DO NOTHING`, as the insert trigger does) and lock it `FOR UPDATE`. Without the insert, a user with no row would lock nothing and two reschedules would not be serialised.
 5. Compare the old and new publish instants in the customer's timezone. If `OLD.scheduled_at IS NOT NULL` and the local day is unchanged, skip the daily scope; if the local month is unchanged, skip the monthly scope. If `OLD.scheduled_at IS NULL`, both scopes are always checked (first scheduling of a parked post).
 6. `post_quota_check(NEW.user_id, NEW.scheduled_at, NEW.id)` — **the row itself is excluded**, so a post on a day that is already at or over its limit can still be moved within that day, and a full day never blocks editing its own posts.
 
@@ -236,8 +243,9 @@ They are already documented as drifting ("real usage is source of truth"). New d
 | unschedule (partner) | target day freed, row counts on its creation day, never refused |
 | retry `failed → processing` | **re-occupies its original day without a check** (recommended, see Q2) |
 | retry `completed → processing` (partial) | already reserved, no change |
+| "Publish Now" on a scheduled post | publishes today, **keeps counting on its scheduled day** unless D6 is adopted |
 
-Retry: the row passed its check when it was created or scheduled, and decision 2 puts enforcement at create/schedule time, not publish time. Refusing a retry would mean raising inside the claim and close RPCs of `process-post`, which is the riskiest code in the system (ARCHITECTURE §41). The cost is bounded: a day can exceed its limit only by the number of posts that failed on it and were retried after the customer refilled the freed slots.
+Retry: the row passed its check when it was created or scheduled, and decision 2 puts enforcement at create/schedule time, not publish time. Refusing a retry would mean a new refusal inside `request_post_retry()` and its callers in the publish pipeline, which ARCHITECTURE §41 names legacy-critical and asks to change as little as possible, preserving its scheduling and result-persistence semantics. The cost is bounded: a day can exceed its limit only by the number of posts that failed on it and were retried after the customer refilled the freed slots.
 
 ### 4.8 Timezone
 
@@ -248,7 +256,7 @@ Retry: the row passed its check when it was created or scheduled, and decision 2
 
 ### 4.9 Edge functions
 
-New `supabase/functions/_shared/postQuota.ts` (pure parsing and formatting, plus one RPC call):
+New `supabase/functions/_shared/postQuotaContract.ts` (pure parsing and formatting, plus one RPC call). ARCHITECTURE §40 lists `billingQuotaLogic` as a bad shared module, so this file must stay on the right side of that rule: at least two functions use it (`n8n-api`, `partner-api`, `tiktok-review`), and it holds **no policy** — no limit, no counting, no decision. It only reads the jsonb contract of §4.2c and shapes responses. Every decision stays in SQL.
 - `checkPostQuota(client, userId, publishAt, excludePostId?)` → the jsonb, or `{ unavailable: true }` when the RPC is missing (`PGRST202`) or errors. Unavailable never blocks: the trigger is the backstop, which is today's behaviour on a preflight error.
 - `parsePostQuotaDbError(error)` → the jsonb from `error.details`, tolerating an old-format message with no details.
 - `postQuotaResponseFields(q)` → `{ message, quota }` for 4.3.
@@ -256,7 +264,7 @@ New `supabase/functions/_shared/postQuota.ts` (pure parsing and formatting, plus
 Callers:
 1. **`n8n-api/index.ts:2017-2065`** — preflight calls `checkPostQuota(userId, finalScheduledAt ?? now)`; both refusals use the shared fields. The hard-coded Free sentence is deleted.
 2. **`n8n-api/postActions.ts`** — `rescheduleRow` (`:867`) and `rescheduleRowOnAppClock` (`:943`): an error with SQLSTATE `23514` and a `POST_QUOTA_` message maps to `429 POST_QUOTA_EXCEEDED` with the quota object, instead of today's `500 INTERNAL_ERROR`. `POST_SCHEDULE_IN_PAST` maps to the existing `400 SCHEDULED_AT_IN_PAST`. Both are recorded through the existing `refuse` path.
-3. **`partner-api/v1/posts.ts`** — create (`:362`) keeps `quota_exceeded`, message from the new text. `/schedule` (`:473`): a `POST_QUOTA_` error answers `quota_exceeded` (429) instead of a 500; `POST_SCHEDULE_IN_PAST` answers the route's existing invalid-`scheduled_at` error. Check `contractConformance.test.ts:60` wording for `quota_exceeded` and extend it to the schedule action.
+3. **`partner-api/v1/posts.ts`** — create (`:362`) keeps `quota_exceeded`, message from the new text. `/schedule` (`:473`): a `POST_QUOTA_` error answers `quota_exceeded` (429) instead of a 500; `POST_SCHEDULE_IN_PAST` answers the route's existing invalid-`scheduled_at` error. The **create** route needs the same `POST_SCHEDULE_IN_PAST` mapping: `partner_create_post` sets the time through the update trigger, so a previous-day `scheduled_at` on create now raises inside the RPC (verify what `parseScheduledAt` at `:206` already rejects). Check `contractConformance.test.ts:60` wording for `quota_exceeded` and extend it to the schedule action.
 4. **`tiktok-review/errors.ts:89`** — already maps the prefix; pass the new message through.
 5. **`mcp/toolRegistry.ts`** — add `POST_QUOTA_EXCEEDED` to `reschedule_post` errors (`:1383`), describe the `quota` object on `create_post`, regenerate `__snapshots__/tools-list.*.json`.
 6. **API docs** — `src/components/api-docs/data/apiEndpoints.ts` and `src/pages/Documentation.tsx`: document the `quota` object on create and reschedule. Run `docs-guard`.
@@ -264,10 +272,13 @@ Callers:
 
 ### 4.10 Web app
 
-New slice `src/features/post-quota/` (ARCHITECTURE §3):
-- `domain/postQuota.ts` — the result type, `parsePostQuotaError(error)` (reads `details`, falls back to the message prefix), pure.
-- `infrastructure/postQuotaGateway.ts` — `supabase.rpc("post_quota_status", ...)`.
+New slice `src/features/post-quota/` (ARCHITECTURE §3; dependency direction of §4: `ui → application → domain`, `infrastructure → domain`):
+- `domain/postQuota.ts` — the result type, `parsePostQuotaError(error)` (reads `details`, falls back to the message prefix), pure, no Supabase import.
+- `infrastructure/postQuotaGateway.ts` — the only place that calls `supabase.rpc("post_quota_status", ...)` (§11: no new raw query in a page or component).
 - `ui/postQuotaMessage.ts` — `formatPostQuotaMessage(t, quota)`; dates formatted with `Intl.DateTimeFormat` in `quota.timezone`.
+- `tests/` and `index.ts` (public surface).
+
+`useQuotas` is a legacy hook that already mixes several concerns (§10). This change must not add to that: the hook calls the gateway and returns its answer, and the three reschedule sites call the slice's parser and formatter — they add no query of their own (the existing direct `update` calls in `ScheduledPosts.tsx` and `Calendar.tsx` are left where they are, per §35, no refactor during a fix).
 
 Changes:
 1. **`src/hooks/useQuotas.tsx`** — `canCreatePost(publishAt?: Date, excludePostId?: string)` asks `post_quota_status` and returns its verdict. The browser-local `created_at` recount (`:338-351`, `:449-462`) is removed from the decision; usage shown in `QuotaIndicators` comes from the same RPC for the current day and month. On RPC failure: allow and let the database decide — today the hook falls back to its own recount when the RPC errors, and that recount is the thing being removed; the trigger refusal is then shown through item 3. The F6 rule at `:224-232` (never decide while the limits are still the Free placeholder) stays. Public return shape stays compatible (`allowed`, `message`, `remaining`), plus `quota`.
@@ -309,14 +320,14 @@ English defaults are inline (`t(key, default)`); Arabic lives in `src/i18n/local
 11. Override: `user_quotas.max_posts_per_day = 100` wins, `limit_source = 'override'`; set back to NULL → plan limit, `limit_source = 'plan'`. `-1` unlimited. Admin bypass. `past_due` still entitled.
 12. Error contract: SQLSTATE `23514`, message prefix, `DETAIL` parses as jsonb with every field of 4.2c.
 13. `can_create_post(uuid)` wrapper equals `post_quota_check(..., now()).allowed`.
-14. `partner_create_post`: scheduled for a free day passes while today is full; scheduled for a full day is refused and leaves no `posts` or `partner_api_posts` row; unscheduled is checked against today; the deferral setting is off after the call.
+14. `partner_create_post`: scheduled for a free day passes while today is full; a previous-day `scheduled_at` raises `POST_SCHEDULE_IN_PAST` and leaves no row; scheduled for a full day is refused and leaves no `posts` or `partner_api_posts` row; unscheduled is checked against today; the deferral setting is off after the call.
 15. Grants: `anon` and `authenticated` cannot execute (a)-(c); `authenticated` can execute (d) and cannot read another user's quota through it; no function in `public` exposes `set_config` with a caller-chosen name.
 16. `EXPLAIN` of `post_quota_usage` uses `idx_posts_user_publish_instant`.
-17. Races: two inserts for the last slot of one day → exactly one commits; insert vs reschedule into the same last slot → exactly one commits; two reschedules of different posts into the last slot → one commits; none deadlocks.
+17. Races: two inserts for the last slot of one day → exactly one commits; two reschedules by a user who has no `user_quotas` row yet → exactly one commits; insert vs reschedule into the same last slot → exactly one commits; two reschedules of different posts into the last slot → one commits; none deadlocks.
 18. Applying the migration twice is a no-op.
 
 **Edge (Deno)**
-- `_shared/postQuota.test.ts`: parse details, old-format message, missing RPC → unavailable, response fields for plan / override / fallback / monthly.
+- `_shared/postQuotaContract.test.ts`: parse details, old-format message, missing RPC → unavailable, response fields for plan / override / fallback / monthly.
 - `n8n-api`: create preflight refusal carries the `quota` object and no "Free plans" text for a Pro user; trigger-mapped refusal yields the same object; preflight unavailable still inserts. Update the `can_create_post` stubs in `phase1Options.test.ts:447` and `instagramAutomation.test.ts:46`.
 - `n8n-api/postActions.test.ts`: reschedule quota refusal → 429 on the RPC path and on the app-clock fallback; in-past → 400.
 - `partner-api/v1/posts.test.ts`: `/schedule` quota refusal → `quota_exceeded` 429; extend C11.
@@ -342,13 +353,13 @@ Two PRs, so the migration is reviewed alone and the fix reaches customers with t
 4. Read-only pre-flight on production (via `supabase_postora_mcp`): row count of `posts`, `SHOW timezone`, distinct `preferred_timezone` values that Postgres rejects, customers whose scheduled days already exceed their limit under the new count (they are not blocked retroactively, but cannot add to those days — report the list to Waleed).
 
 **PR 2 — edge + web (after PR 1 is applied to production)**
-5. `_shared/postQuota.ts` and its tests.
+5. `_shared/postQuotaContract.ts` and its tests.
 6. n8n-api create, reschedule; partner-api; tiktok-review; MCP registry and snapshots.
 7. `src/features/post-quota/`, `useQuotas`, the four callers, the three reschedule sites.
 8. i18n keys, API docs, `docs-guard`.
 9. E2E scenario.
 
-PR 1 alone does not fix the customer: the API preflight (old code) and the web hook still check "today". It is safe on its own because `can_create_post(uuid)` keeps answering and the trigger is strictly more permissive for future days.
+PR 1 alone does not fix the customer: the API preflight (old code) and the web hook still check "today". `can_create_post(uuid)` keeps answering and creation becomes strictly more permissive for future days. It is **not** neutral for reschedule, though: between the two merges a reschedule onto a full day, which succeeds today, is refused by the database, and the old code shows it badly — `500 INTERNAL_ERROR` from n8n-api and MCP, a 500 from the partner `/schedule` route, and a raw English trigger message in the web toast. Keep the gap short (PR 2 ready and green before PR 1's migration is applied), or take D5's single-PR option.
 
 ## 7. Rollout
 
@@ -378,8 +389,9 @@ PR 1 alone does not fix the customer: the API preflight (old code) and the web h
 - **D1. The deferral setting (§4.4).** Alternative: make `trg_partner_post_scheduled` find the binding another way so `partner_create_post` can insert the real `scheduled_at` in one statement. Cleaner, but it touches the partner event contract.
 - **D2. Past-day refusal (§4.2g step 3).** Every writer of `scheduled_at` must be checked for a legitimate write of a previous-day instant onto a `pending`/`scheduled` row (the `process-post` deferred and TikTok review paths mention the column). If one exists, scope the refusal to `auth.role() = 'authenticated'`.
 - **D3. Counters (§4.6)** — keep the cheap partial write, or stop writing them and migrate the admin readers.
-- **D4. Direct-write holes under RLS.** An owner can update their own `posts` row from the browser. Rewriting `created_at` to free today's slots exists today. New with this change: setting a reserved post to `failed`, refilling the slot, and setting it back. Proposed guard, small enough to include: for `auth.role() = 'authenticated'`, the update trigger also fires on `status` and `created_at`, pins `created_at` to its old value, and runs the check (excluding self) when a row leaves `failed`. Confirm no browser path legitimately does either.
-- **D5. One PR or two (§6).**
+- **D4. Direct-write holes under RLS.** An owner can update their own `posts` row from the browser. Rewriting `created_at` to free today's slots exists today. So does inserting a row with a past `created_at` (the `GREATEST` in the publish instant covers a backdated `scheduled_at`, not a backdated `created_at`); the guard below should also pin `created_at` to `now()` on an insert from `authenticated`. New with this change: setting a reserved post to `failed`, refilling the slot, and setting it back. Proposed guard, small enough to include: for `auth.role() = 'authenticated'`, the update trigger also fires on `status` and `created_at`, pins `created_at` to its old value, and runs the check (excluding self) when a row leaves `failed`. Confirm no browser path legitimately does either.
+- **D5. One PR or two (§6).** Two PRs give the migration its own review; one PR removes the window in which reschedule refusals surface as 500s.
+- **D6. "Publish Now" on a scheduled post (§3, §4.7).** As planned, a customer can schedule posts on future days and publish them today with one click each, so today's limit is not applied to them (the monthly limit still is). Two ways to close it, both need `request_immediate_publish()` read in full first: (a) when the row has a future `scheduled_at`, the RPC sets `scheduled_at = now()` in the same statement that stamps the request, so the update trigger checks today excluding the row — verify the side effects on `trg_partner_post_scheduled` and on the TikTok consent comparison in `process-post`; (b) widen the publish instant to prefer a non-retry `publish_requested_at` — verify first that the stamp survives completion. Recommended: (a) if the side effects are clean, otherwise ship without and open an issue.
 
 ## 10. Open questions for the owner
 
