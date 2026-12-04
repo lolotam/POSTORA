@@ -981,7 +981,7 @@ function buildServer(
       const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "get_whatsapp_catalog", grant });
       if (scopeRefusal) return fail(403, scopeRefusal);
       const r = await callN8n(apiKey, "GET", "/api/v1/whatsapp/catalog", undefined, args);
-      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+      return r.status >= 400 ? fail(r.status, r.data) : okUntrusted(r.data);
     },
   });
 

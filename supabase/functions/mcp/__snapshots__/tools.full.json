@@ -1750,35 +1750,5 @@
       }
     },
     "additionalProperties": false
-  },
-  "get_whatsapp_catalog": {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "type": "object",
-    "properties": {
-      "social_account_id": {
-        "description": "Optional WhatsApp social account UUID. Required when multiple WhatsApp accounts are connected.",
-        "type": "string",
-        "format": "uuid",
-        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-      },
-      "catalog_id": {
-        "description": "Optional catalog ID owned by this WhatsApp Business Account; when passed, also lists products.",
-        "type": "string",
-        "pattern": "^[A-Za-z0-9_-]{1,64}$"
-      },
-      "limit": {
-        "description": "Maximum products to return when catalog_id is supplied (1-100, default 100).",
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 100
-      },
-      "after": {
-        "description": "Optional products pagination cursor (next_cursor) from a previous call; requires catalog_id.",
-        "type": "string",
-        "minLength": 1,
-        "maxLength": 512
-      }
-    },
-    "additionalProperties": false
   }
 }

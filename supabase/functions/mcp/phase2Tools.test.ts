@@ -58,15 +58,32 @@ function collectLeafPaths(value: unknown, prefix = ""): string[] {
   return paths;
 }
 
+const VALID_PROVENANCES = new Set(["owner_authored", "postora_generated", "third_party"]);
+
 function assertProvenanceCovered(toolName: RegisteredToolName, payload: unknown): void {
-  const provenance = TOOL_REGISTRY[toolName].outputProvenance as Record<string, string>;
-  const paths = collectLeafPaths(payload);
+  const entry = TOOL_REGISTRY[toolName];
+  const provenance = entry.outputProvenance as Record<string, string>;
+  let targetPayload: unknown = payload;
+  if (entry.kind === "untrusted_read") {
+    const wrapped = payload as Record<string, unknown>;
+    assertEquals(typeof wrapped.notice, "string", `${toolName}: missing untrusted-data notice`);
+    assertEquals(
+      (wrapped.notice as string).includes("untrusted"),
+      true,
+      `${toolName}: notice must warn about untrusted data`,
+    );
+    targetPayload = wrapped.content;
+  }
+  const paths = collectLeafPaths(targetPayload);
   for (const path of paths) {
     const resolved = provenance[path];
+    const allowed = entry.kind === "untrusted_read"
+      ? VALID_PROVENANCES.has(resolved)
+      : resolved === "owner_authored" || resolved === "postora_generated";
     assertEquals(
-      resolved === "owner_authored" || resolved === "postora_generated",
+      allowed,
       true,
-      `${toolName}: response field "${path}" is missing or not owner_authored/postora_generated in outputProvenance (got ${String(resolved)})`,
+      `${toolName}: response field "${path}" has unexpected provenance (got ${String(resolved)})`,
     );
   }
 }
@@ -610,13 +627,23 @@ Deno.test("MCP Phase 2: all 15 read tools enforce scopes, endpoint split, input 
 
   try {
     for (const c of cases) {
-      // 1. Offered on /mcp and /mcp/read; refused on /mcp/inbox
+      const isUntrusted = TOOL_REGISTRY[c.tool].kind === "untrusted_read";
+      const readOrPrimaryEndpoint = isUntrusted ? "/mcp/read" : "/mcp";
+
+      // 1. Offered on expected modes (/mcp/inbox never offers Phase 2 tools; untrusted_read is also refused on /mcp)
       const inboxRes = await callMcpTool(app, "/mcp/inbox", ownerApiKey, c.tool, c.args);
       assertEquals(inboxRes.isError, true, `${c.tool} must not run on /mcp/inbox`);
+      if (isUntrusted) {
+        n8nCalls.length = 0;
+        const fullRes = await callMcpTool(app, "/mcp", ownerApiKey, c.tool, c.args);
+        assertEquals(fullRes.isError, true, `${c.tool} must not be offered on /mcp`);
+        assertEquals(fullRes.parsed, inboxRes.parsed, `${c.tool} on /mcp must use the existing not-offered error`);
+        assertEquals(n8nCalls.length, 0);
+      }
 
       // 2. Empty OAuth grant is refused before hitting backend
       n8nCalls.length = 0;
-      const emptyOAuthRes = await callMcpTool(app, "/mcp", oauthEmptyToken, c.tool, c.args);
+      const emptyOAuthRes = await callMcpTool(app, readOrPrimaryEndpoint, oauthEmptyToken, c.tool, c.args);
       assertEquals(emptyOAuthRes.isError, true, `${c.tool} must refuse empty OAuth grant`);
       assertEquals(emptyOAuthRes.parsed.code, "SCOPE_NOT_GRANTED");
       assertEquals(n8nCalls.length, 0);
@@ -624,7 +651,7 @@ Deno.test("MCP Phase 2: all 15 read tools enforce scopes, endpoint split, input 
       // 3. Basic OAuth grant (accounts:read + posts:read) allowed iff tool uses existing read scope
       n8nCalls.length = 0;
       nextResponse = { status: 200, data: c.response };
-      const basicOAuthRes = await callMcpTool(app, "/mcp", oauthBasicToken, c.tool, c.args);
+      const basicOAuthRes = await callMcpTool(app, readOrPrimaryEndpoint, oauthBasicToken, c.tool, c.args);
       if (c.oauthAllowedWithBasic) {
         assertEquals(basicOAuthRes.isError, false, `${c.tool} should run with basic OAuth scopes`);
         assertEquals(n8nCalls.length, 1);
@@ -634,8 +661,9 @@ Deno.test("MCP Phase 2: all 15 read tools enforce scopes, endpoint split, input 
         assertEquals(n8nCalls.length, 0);
       }
 
-      // 4. API key on /mcp and /mcp/read forwards exact route & query and covers outputProvenance
-      for (const endpoint of ["/mcp", "/mcp/read"] as const) {
+      // 4. API key on allowed endpoints forwards exact route & query and covers outputProvenance
+      const allowedEndpoints = isUntrusted ? (["/mcp/read"] as const) : (["/mcp", "/mcp/read"] as const);
+      for (const endpoint of allowedEndpoints) {
         n8nCalls.length = 0;
         nextResponse = { status: 200, data: c.response };
         const res = await callMcpTool(app, endpoint, ownerApiKey, c.tool, c.args);
@@ -647,6 +675,11 @@ Deno.test("MCP Phase 2: all 15 read tools enforce scopes, endpoint split, input 
           assertEquals(n8nCalls[0].searchParams.get(k), v, `${c.tool} query param ${k}`);
         }
         assertProvenanceCovered(c.tool, res.parsed);
+        if (isUntrusted) {
+          assertEquals(typeof res.parsed.notice, "string");
+          assertEquals((res.parsed.notice as string).includes("untrusted"), true);
+          assertEquals(res.parsed.content, c.response);
+        }
       }
     }
 
@@ -660,15 +693,15 @@ Deno.test("MCP Phase 2: all 15 read tools enforce scopes, endpoint split, input 
     assertEquals(badTplOffset.isError, true);
     const badKsOffset = await callMcpTool(app, "/mcp", ownerApiKey, "list_knowledge_sources", { offset: 100_001 });
     assertEquals(badKsOffset.isError, true);
-    const badCatalog = await callMcpTool(app, "/mcp", ownerApiKey, "get_whatsapp_catalog", {
+    const badCatalog = await callMcpTool(app, "/mcp/read", ownerApiKey, "get_whatsapp_catalog", {
       catalog_id: "../evil",
     });
     assertEquals(badCatalog.isError, true);
-    const badCatalogLimit = await callMcpTool(app, "/mcp", ownerApiKey, "get_whatsapp_catalog", {
+    const badCatalogLimit = await callMcpTool(app, "/mcp/read", ownerApiKey, "get_whatsapp_catalog", {
       limit: 101,
     });
     assertEquals(badCatalogLimit.isError, true);
-    const badCatalogAfter = await callMcpTool(app, "/mcp", ownerApiKey, "get_whatsapp_catalog", {
+    const badCatalogAfter = await callMcpTool(app, "/mcp/read", ownerApiKey, "get_whatsapp_catalog", {
       catalog_id: "cat_123",
       after: "   ",
     });
@@ -1280,7 +1313,10 @@ Deno.test("MCP Phase 2 (D1): all 15 real backend handlers satisfy strict outputP
         assertEquals("creator_nickname" in res.parsed, false);
       }
       if (c.tool === "get_whatsapp_catalog") {
-        const products = res.parsed.products as Array<Record<string, unknown>>;
+        assertEquals(typeof res.parsed.notice, "string");
+        assertEquals((res.parsed.notice as string).includes("untrusted"), true);
+        const content = res.parsed.content as Record<string, unknown>;
+        const products = content.products as Array<Record<string, unknown>>;
         assertEquals(products.length, 1);
         assertEquals("name" in products[0], false);
         assertEquals("description" in products[0], false);
