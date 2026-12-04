@@ -1468,6 +1468,7 @@ async function readRowsInIdChunks(input: {
   ids: readonly string[];
   event: string;
   deadlineMs?: number;
+  onChunkSettled?: (chunkIds: readonly string[], chunkRows: readonly Record<string, unknown>[]) => void;
 }): Promise<{ rows: Array<Record<string, unknown>>; complete: boolean; budgetExhausted: boolean }> {
   const uniqueIds = [...new Set(input.ids.filter((id) => id.length > 0))];
   if (uniqueIds.length === 0) return { rows: [], complete: true, budgetExhausted: false };
@@ -1506,7 +1507,11 @@ async function readRowsInIdChunks(input: {
           if (error || !Array.isArray(data)) {
             return { aborted: false as const, ok: false as const, data: [] as Array<Record<string, unknown>> };
           }
-          return { aborted: false as const, ok: true as const, data: data as Array<Record<string, unknown>> };
+          const typedData = data as Array<Record<string, unknown>>;
+          // Emit each settled chunk immediately so an outer wait cutoff can
+          // still retain partial rows while a sibling chunk stays in flight.
+          input.onChunkSettled?.(chunk, typedData);
+          return { aborted: false as const, ok: true as const, data: typedData };
         } catch {
           return { aborted: false as const, ok: false as const, data: [] as Array<Record<string, unknown>> };
         }
@@ -1730,6 +1735,26 @@ async function readCadencePopulation(input: {
   };
 }
 
+interface CadenceRowsReadResult {
+  rows: Map<string, CadenceRowView>;
+  checkedAccountIds: Set<string>;
+  complete: boolean;
+  budgetExhausted: boolean;
+}
+
+function parseCadenceRowView(row: Record<string, unknown>): CadenceRowView | null {
+  const id = String(row?.social_account_id ?? '');
+  if (!id) return null;
+  return {
+    social_account_id: id,
+    last_success_at: typeof row.last_success_at === 'string' ? row.last_success_at : null,
+    last_outcome_at: typeof row.last_outcome_at === 'string' ? row.last_outcome_at : null,
+    created_at: typeof row.created_at === 'string' ? row.created_at : null,
+    last_outcome: typeof row.last_outcome === 'string' ? row.last_outcome : null,
+    last_reason: typeof row.last_reason === 'string' ? row.last_reason : null,
+  };
+}
+
 /**
  * Reads cadence bookkeeping rows strictly scoped to the given active/eligible
  * Meta `social_account_id`s in bounded `.in()` chunks, so deactivated accounts'
@@ -1741,9 +1766,14 @@ async function readCadencePopulation(input: {
 async function readCadenceRows(
   supabaseAdmin: AnySupabase,
   accountIds: readonly string[],
-  options?: { deadlineMs?: number },
-): Promise<{ rows: Map<string, CadenceRowView>; complete: boolean; budgetExhausted: boolean }> {
-  const rows = new Map<string, CadenceRowView>();
+  options?: {
+    deadlineMs?: number;
+    partialRows?: Map<string, CadenceRowView>;
+    partialCheckedAccountIds?: Set<string>;
+  },
+): Promise<CadenceRowsReadResult> {
+  const rows = options?.partialRows ?? new Map<string, CadenceRowView>();
+  const checkedAccountIds = options?.partialCheckedAccountIds ?? new Set<string>();
   const read = await readRowsInIdChunks({
     supabaseAdmin,
     table: 'meta_protected_refresh_cadence',
@@ -1753,20 +1783,23 @@ async function readCadenceRows(
     ids: accountIds,
     event: 'protected_cadence_row_read_failed',
     deadlineMs: options?.deadlineMs,
+    onChunkSettled: (chunkIds, chunkRows) => {
+      for (const row of chunkRows) {
+        const parsed = parseCadenceRowView(row);
+        if (!parsed || rows.has(parsed.social_account_id)) continue;
+        rows.set(parsed.social_account_id, parsed);
+      }
+      for (const accountId of chunkIds) {
+        checkedAccountIds.add(accountId);
+      }
+    },
   });
-  for (const row of read.rows) {
-    const id = String(row?.social_account_id ?? '');
-    if (!id || rows.has(id)) continue;
-    rows.set(id, {
-      social_account_id: id,
-      last_success_at: typeof row.last_success_at === 'string' ? row.last_success_at : null,
-      last_outcome_at: typeof row.last_outcome_at === 'string' ? row.last_outcome_at : null,
-      created_at: typeof row.created_at === 'string' ? row.created_at : null,
-      last_outcome: typeof row.last_outcome === 'string' ? row.last_outcome : null,
-      last_reason: typeof row.last_reason === 'string' ? row.last_reason : null,
-    });
-  }
-  return { rows, complete: read.complete, budgetExhausted: read.budgetExhausted };
+  return {
+    rows,
+    checkedAccountIds,
+    complete: read.complete,
+    budgetExhausted: read.budgetExhausted,
+  };
 }
 
 /**
@@ -2557,6 +2590,7 @@ interface FleetHealthPolicy {
   includeProtected: boolean;
   cadenceDataComplete: boolean;
   bindingsComplete: boolean;
+  cadenceCheckedAccountIds?: ReadonlySet<string>;
   refusedAccountIds: ReadonlySet<string>;
 }
 
@@ -2581,7 +2615,8 @@ function classifyFleetInclusion(
     !policy.cadenceDataComplete &&
     (entry.account.token_expires_at ?? null) === null &&
     entry.account.needs_reauth !== true &&
-    (!policy.bindingsComplete || entry.eligible)
+    (!policy.bindingsComplete ||
+      (entry.eligible && !policy.cadenceCheckedAccountIds?.has(entry.account.id)))
   ) {
     return 'exclude_incomplete_cadence';
   }
@@ -3175,8 +3210,9 @@ async function reportAccountHealth(input: {
   let bindingsCheckedProtectedRows = protectedRows;
   let checkedGrantProtectedRows = protectedRows;
   let grantAllChecked = true;
-  let rowsRead: { rows: Map<string, CadenceRowView>; complete: boolean; budgetExhausted: boolean } = {
+  let rowsRead: CadenceRowsReadResult = {
     rows: new Map<string, CadenceRowView>(),
+    checkedAccountIds: new Set<string>(),
     complete: true,
     budgetExhausted: false,
   };
@@ -3266,12 +3302,36 @@ async function reportAccountHealth(input: {
       )
       .map((account) => account.id);
 
-  const awaitCadenceRowsAfterGrantGate = async (
-    cadenceReadPromise: Promise<{ rows: Map<string, CadenceRowView>; complete: boolean; budgetExhausted: boolean }>,
+  interface InFlightCadenceRead {
+    promise: Promise<CadenceRowsReadResult>;
+    partialRows: Map<string, CadenceRowView>;
+    partialCheckedIds: Set<string>;
+  }
+
+  const startCadenceRowsRead = (
+    candidates: readonly HealthAccountRow[],
     cadenceDeadlineMs: number,
-  ): Promise<{ rows: Map<string, CadenceRowView>; complete: boolean; budgetExhausted: boolean }> => {
+  ): InFlightCadenceRead => {
+    const partialRows = new Map<string, CadenceRowView>();
+    const partialCheckedIds = new Set<string>();
+    const promise = readCadenceRows(
+      supabaseAdmin,
+      cadenceEligibleIdsFor(candidates),
+      {
+        deadlineMs: cadenceDeadlineMs,
+        partialRows,
+        partialCheckedAccountIds: partialCheckedIds,
+      },
+    );
+    return { promise, partialRows, partialCheckedIds };
+  };
+
+  const awaitCadenceRowsAfterGrantGate = async (
+    cadenceReadState: InFlightCadenceRead,
+    cadenceDeadlineMs: number,
+  ): Promise<CadenceRowsReadResult> => {
     const cadenceRead = await awaitSettledWithin(
-      cadenceReadPromise,
+      cadenceReadState.promise,
       computeCadenceRowsWaitDeadlineMs(
         Date.now(),
         cadenceDeadlineMs,
@@ -3281,7 +3341,12 @@ async function reportAccountHealth(input: {
     );
     return cadenceRead.available
       ? cadenceRead.value
-      : { rows: new Map<string, CadenceRowView>(), complete: false, budgetExhausted: true };
+      : {
+        rows: new Map(cadenceReadState.partialRows),
+        checkedAccountIds: new Set(cadenceReadState.partialCheckedIds),
+        complete: false,
+        budgetExhausted: true,
+      };
   };
 
   if (protectedReportingEnabled && accountRead.truncated) {
@@ -3332,15 +3397,11 @@ async function reportAccountHealth(input: {
     // Start `readCadenceRows` before awaiting `resolveGrantAlertDeliverable` so
     // a stalled cooldown read cannot burn the 750ms `CADENCE_ROWS_RESERVE_MS`
     // and starve cadence scoring even when `readCadenceRows` settles quickly.
-    const cadenceReadPromise = readCadenceRows(
-      supabaseAdmin,
-      cadenceEligibleIdsFor(bindingsCheckedProtectedRows),
-      { deadlineMs: grantDeadlineMs },
-    );
+    const cadenceReadState = startCadenceRowsRead(bindingsCheckedProtectedRows, grantDeadlineMs);
     grantAlertDeliverable = await resolveGrantAlertDeliverable(
       isGrantDataComplete() && hasVerifiedExpiringGrant(checkedGrantProtectedRows),
     );
-    rowsRead = await awaitCadenceRowsAfterGrantGate(cadenceReadPromise, grantDeadlineMs);
+    rowsRead = await awaitCadenceRowsAfterGrantGate(cadenceReadState, grantDeadlineMs);
   } else if (protectedReportingEnabled && protectedRows.length > 0) {
     const bindingsRead = await readProtectedBindings(
       supabaseAdmin,
@@ -3358,11 +3419,7 @@ async function reportAccountHealth(input: {
         [...bindings.values()].map((binding) => binding.credentialId),
       )]
       : [];
-    const cadenceReadPromise = readCadenceRows(
-      supabaseAdmin,
-      cadenceEligibleIdsFor(bindingsCheckedProtectedRows),
-      { deadlineMs: healthDeadlineMs },
-    );
+    const cadenceReadState = startCadenceRowsRead(bindingsCheckedProtectedRows, healthDeadlineMs);
     const grantsRead = await (grantCredentialIds.length > 0
       ? readGrantExpiries(supabaseAdmin, grantCredentialIds, { deadlineMs: healthDeadlineMs })
       : Promise.resolve({
@@ -3387,7 +3444,7 @@ async function reportAccountHealth(input: {
     grantAlertDeliverable = await resolveGrantAlertDeliverable(
       hasExpiringGrants && protectedReportingEnabled,
     );
-    rowsRead = await awaitCadenceRowsAfterGrantGate(cadenceReadPromise, healthDeadlineMs);
+    rowsRead = await awaitCadenceRowsAfterGrantGate(cadenceReadState, healthDeadlineMs);
   }
 
   const rows = rowsRead.rows;
@@ -3475,8 +3532,16 @@ async function reportAccountHealth(input: {
       .filter((account) => !input.refusedAccountIds.has(account.id))
       .map(classifyEntry)
     : [];
-  const protectedStaleCount = cadenceHealthDataComplete
-    ? protectedAccounts.filter((entry) => entry.classification.protectedStale).length
+  const isProtectedEntryCadenceResolved = (entry: ClassifiedHealthEntry): boolean =>
+    cadenceHealthDataComplete ||
+    (!protectedAccountScanTruncated &&
+      !protectedAccountScanFailed &&
+      bindingsComplete &&
+      (!entry.eligible || rowsRead.checkedAccountIds.has(entry.account.id)));
+  const protectedStaleCount = protectedReportingEnabled
+    ? protectedAccounts.filter((entry) =>
+      isProtectedEntryCadenceResolved(entry) && entry.classification.protectedStale
+    ).length
     : 0;
   // The unreconciled count is the QUEUE the grace measures: only the
   // cadence-eligible accounts.
@@ -3515,6 +3580,7 @@ async function reportAccountHealth(input: {
     includeProtected: protectedContext.cadence.mode === 'on',
     cadenceDataComplete: cadenceHealthDataComplete,
     bindingsComplete: !protectedAccountScanTruncated && !protectedAccountScanFailed && bindingsComplete,
+    cadenceCheckedAccountIds: rowsRead.checkedAccountIds,
     refusedAccountIds: input.refusedAccountIds,
   };
   const fleetTotals: FleetHealthTotals = {
@@ -3616,7 +3682,7 @@ async function reportAccountHealth(input: {
   // Calculate health: healthy = not expired and not needs_reauth
   const { healthyCount, totalAccounts, expiredCount, needsReauthCount } = fleetTotals;
   const healthPercentage = Math.round((healthyCount / totalAccounts) * 100);
-  const reportedProtectedStaleCount = cadenceHealthDataComplete
+  const reportedProtectedStaleCount = cadenceHealthDataComplete || !fleetPolicy.includeProtected
     ? protectedStaleCount
     : fleetTotals.protectedStaleCount;
   const cadenceDataIncomplete = protectedReportingEnabled &&
