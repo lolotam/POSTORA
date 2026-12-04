@@ -231,6 +231,8 @@ interface Probe {
   grantScanCursorWrites?: number;
   /** Optional hook invoked on every app_settings read, keyed by setting name. */
   onAppSettingRead?: (key: string, current: Probe) => void;
+  /** Real wall-time delays (ms) before resolving specific app_settings keys. */
+  appSettingDelaysMs?: Record<string, number>;
   /** Optional hook invoked before reading instagram_story_jobs. */
   onStoryJobRead?: (current: Probe) => void;
   /** Optional hook invoked on each paged social_accounts read. */
@@ -685,6 +687,9 @@ function installClient(current: Probe) {
           }
           // A SLOW read that still honours its AbortSignal, as opposed to the
           // `hang*` probes that never resolve at all.
+          const appSettingKey = this.table === "app_settings" && typeof this.filters.key === "string"
+            ? this.filters.key
+            : undefined;
           const slowMs = this.table === "meta_protected_refresh_cadence"
             ? current.cadenceRowDelayMs
             // `grantReadCalls` is incremented inside `execute()`, which runs
@@ -692,7 +697,9 @@ function installClient(current: Probe) {
             : this.table === "facebook_user_credentials" &&
                 (current.grantReadCalls ?? 0) + 1 === (current.grantReadDelayCall ?? 1)
               ? current.grantReadDelayMs
-              : undefined;
+              : appSettingKey !== undefined
+                ? current.appSettingDelaysMs?.[appSettingKey]
+                : undefined;
           if (slowMs !== undefined) {
             await new Promise<void>((resolve, reject) => {
               const timer = setTimeout(resolve, slowMs);
@@ -7261,6 +7268,256 @@ routeTest("fleet scoring past the grant delivery cutoff still honours disabled h
       0,
     );
     assertEquals(grantClaimMutations(current).length, 0);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+// --- Issue #620: round-3 P2 follow-ups from PR #617 -------------------------
+
+// qA5z (part 1): Cooldown and admin-toggle reads must run concurrently inside
+// GRANT_ELIGIBILITY_IO_BUDGET_MS (750ms) so a 500ms cooldown does not leave
+// only 250ms for a 500ms disabled toggle and cause a spurious grant alert.
+routeTest("grant eligibility reads cooldown and admin toggle concurrently inside the short I/O budget", async () => {
+  const nowMs = Date.now();
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    healthAlertsEnabled: false,
+    accounts: [cadenceAccount()],
+    bindings: [cadenceBinding(CADENCE_ACCOUNT_ID)],
+    grantExpiries: [
+      { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+    ],
+    appSettingDelaysMs: {
+      protected_grant_alert_last_sent_at: 500,
+      admin_email_token_health_alerts: 500,
+    },
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(
+    current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert")).length,
+    0,
+  );
+  assertEquals(grantClaimMutations(current).length, 0);
+});
+
+// qA5z (part 2): A timed-out admin-toggle read during grant eligibility must
+// not be cached as confirmed `enabled: true`; the fleet-health alert check
+// retries it under its later deadline and honours `false`.
+routeTest("a timed-out health-alert toggle check is retried under the fleet-health deadline instead of being cached as enabled", async () => {
+  const nowMs = Date.now();
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    healthAlertsEnabled: false,
+    accounts: [
+      cadenceAccount(),
+      account({
+        id: TIKTOK_ACCOUNT_ID,
+        platform: "tiktok",
+        platform_user_id: "tt-qa5z",
+        platform_username: "tt_qa5z",
+        access_token: TIKTOK_TOKEN,
+        refresh_token: TIKTOK_REFRESH,
+        ig_auth_type: null,
+        token_expires_at: "2020-01-01T00:00:00.000Z",
+      }),
+    ],
+    bindings: [cadenceBinding(CADENCE_ACCOUNT_ID)],
+    grantExpiries: [
+      { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+    ],
+    appSettingDelaysMs: {
+      admin_email_token_health_alerts: 900,
+    },
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(
+    current.http.filter((entry) => (entry.body ?? "").includes("healthAlert")).length,
+    0,
+  );
+});
+
+// qA53 (part 1): When an early health scan exhausts its 12s scan cap,
+// delivery-phase settings reads must use the worker deadline (+57s) instead of
+// the already-spent 12s health scan deadline.
+routeTest("fleet scoring after an early health scan exhausts its 12s budget still honours disabled health alerts", async () => {
+  const realDateNow = Date.now;
+  let nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    let scanExhausted = false;
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      healthAlertsEnabled: false,
+      accounts: [
+        cadenceAccount(),
+        account({
+          id: TIKTOK_ACCOUNT_ID,
+          platform: "tiktok",
+          platform_user_id: "tt-qa53",
+          platform_username: "tt_qa53",
+          access_token: TIKTOK_TOKEN,
+          refresh_token: TIKTOK_REFRESH,
+          ig_auth_type: null,
+          token_expires_at: "2020-01-01T00:00:00.000Z",
+        }),
+      ],
+      grantExpiries: [],
+      onAccountPageRead: (callIndex) => {
+        if (!scanExhausted && callIndex === 1) {
+          scanExhausted = true;
+          nowMs += 12_500;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    assertEquals(
+      current.http.filter((entry) => (entry.body ?? "").includes("healthAlert")).length,
+      0,
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+// qA53 (part 2): Grant-alert eligibility reads after an early health scan
+// exhausts its 12s scan cap still run against the worker health deadline.
+routeTest("grant eligibility reads after an early health scan exhausts its 12s budget still deliver verified grant alerts", async () => {
+  const realDateNow = Date.now;
+  let nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    let grantAdvanced = false;
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      accounts: [cadenceAccount()],
+      bindings: [cadenceBinding(CADENCE_ACCOUNT_ID)],
+      grantExpiries: [
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      onGrantRead: () => {
+        if (!grantAdvanced) {
+          grantAdvanced = true;
+          nowMs += 12_500;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    assertEquals(
+      current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert")).length,
+      1,
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+// qA6A: On the truncated scan path, grant-alert deliverability must be resolved
+// from the verified grant prefix before waiting on `readCadenceRows`, applying
+// the bounded cadence wait cap when deliverable.
+routeTest("a truncated scan with a deliverable grant alert caps the cadence-row wait before delivery", async () => {
+  const realDateNow = Date.now;
+  let nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const fixture = round3TruncatedFixture(nowMs);
+    const events: string[] = [];
+    let healthAdvanced = false;
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: fixture.accounts,
+      bindings: fixture.bindings.map((binding, index) => ({
+        ...binding,
+        credential_id: index === 0 ? CREDENTIAL_ID : fixture.healthyCredId,
+      })),
+      grantExpiries: [
+        { id: fixture.healthyCredId, token_expires_at: new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      cadenceRowDelayMs: 3_000,
+      onCadenceRowRead: () => events.push("cadence-rows"),
+      onAlertPost: (body) => {
+        if ((body ?? "").includes("protectedGrantAlert")) events.push("grant-alert");
+      },
+      onAppSettingRead: (key) => {
+        if (!healthAdvanced && key === "credential_facebook_user_mode") {
+          healthAdvanced = true;
+          nowMs += 49_000;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    assertEquals(events.includes("grant-alert"), true);
+    assertEquals(events.includes("cadence-rows"), false);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+// qA6H: When Batch 0 times out under its early sub-deadline, later batch
+// bindings are verified during the reserve and any remaining metadata slice is
+// allocated back to Batch 0 so slow single-batch lookups still advance the
+// grant cursor.
+routeTest("a slow Batch-0 grant lookup exceeding its early sub-deadline still completes after Batch-1 bindings verify and advances the cursor", async () => {
+  const realDateNow = Date.now;
+  const nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const fixture = round3TruncatedFixture(nowMs);
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: fixture.accounts,
+      bindings: fixture.bindings.map((binding, index) => ({
+        ...binding,
+        credential_id: index < 800 ? CREDENTIAL_ID : fixture.healthyCredId,
+      })),
+      cadenceRows: [{
+        social_account_id: fixture.batch1StaleId,
+        last_success_at: fixture.staleAt,
+        last_outcome_at: fixture.staleAt,
+        created_at: fixture.staleAt,
+      }],
+      grantExpiries: [
+        { id: fixture.healthyCredId, token_expires_at: new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      // 2.8s exceeds the ~2.5s early Batch-0 sub-deadline (3.25s - 750ms reserve)
+      // while fitting inside the ~3.25s metadata slice once Batch-1 bindings finish.
+      grantReadDelayMs: 2_800,
+      grantReadDelayCall: 1,
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    const grantAlerts = current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert"));
+    assertEquals(grantAlerts.length, 1);
+    const healthAlerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+    assertEquals(healthAlerts.length, 1);
+    const body = JSON.parse(healthAlerts[0].body ?? "{}") as {
+      healthAlert: { totalAccounts: number; protectedStaleCount: number };
+    };
+    assertEquals(body.healthAlert.totalAccounts, 20600);
+    assertEquals(body.healthAlert.protectedStaleCount, 1);
+    assertEquals(current.grantScanCursorWrites, 1);
+    assertEquals(current.grantScanCursor, fixture.metaIds[799]);
   } finally {
     Date.now = realDateNow;
   }

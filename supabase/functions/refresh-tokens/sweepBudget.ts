@@ -114,10 +114,10 @@ export function computeGrantCandidateDeadlineMs(
 export const BINDINGS_BATCH_RESERVE_MS = 750;
 
 /**
- * Reserves a bounded part of the remaining grant metadata slice for the
- * lookups of the batches that still follow, so a batch cannot spend the whole
- * slice and starve the rest — without ever pinning a batch in a permanent
- * timeout loop.
+ * Reserves a bounded part of the remaining grant metadata slice as an early
+ * sub-deadline so later batches can still verify their bindings during the
+ * reserve if an earlier batch's grant lookup stalls; any remaining slice is
+ * returned to that batch once the reserve work finishes.
  */
 export function computeGrantBindingsDeadlineMs(
   metadataStartedAtMs: number,
