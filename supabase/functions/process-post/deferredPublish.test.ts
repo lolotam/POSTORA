@@ -130,7 +130,14 @@ Deno.test("only a well-formed deferral is read off a row", () => {
   assertEquals(readDeferral(null), null);
 });
 
-function fakeDb(error: string | null = null, returnedId?: string, conditional = false, returnedData: unknown[] = [{ id: "pp-1" }]) {
+function fakeDb(
+  error: string | null = null,
+  returnedId?: string,
+  conditional = false,
+  returnedData: unknown[] = [{ id: "pp-1" }],
+  liveRow: { status: string; response_data: Record<string, unknown> } | null = null,
+  readError: string | null = null,
+) {
   const writes: { op: string; values: unknown; filters: [string, unknown][] }[] = [];
   const db = {
     rpc: (fn: string, args: unknown) => {
@@ -138,6 +145,14 @@ function fakeDb(error: string | null = null, returnedId?: string, conditional = 
       return Promise.resolve({ data: returnedId ?? null, error: error ? { message: error } : null });
     },
     from: () => ({
+      select: () => ({
+        eq: () => ({
+          maybeSingle: () => Promise.resolve({
+            data: readError ? null : liveRow,
+            error: readError ? { message: readError } : null,
+          }),
+        }),
+      }),
       update: (values: unknown) => {
         const write = { op: "update", values, filters: [] as [string, unknown][] };
         writes.push(write);
@@ -145,6 +160,10 @@ function fakeDb(error: string | null = null, returnedId?: string, conditional = 
           eq: (column: string, value: unknown) => {
             write.filters.push([column, value]);
             return !conditional && write.filters.length === 2 ? Promise.resolve({ error: error ? { message: error } : null }) : chain;
+          },
+          is: (column: string, value: unknown) => {
+            write.filters.push([column, value]);
+            return chain;
           },
           select: () => Promise.resolve({ data: returnedData, error: error ? { message: error } : null }),
         };
@@ -208,29 +227,46 @@ Deno.test("a cross-tenant refusal from the SQL function is an error, never a rec
 });
 
 Deno.test("a resumed run before the deadline moves the next check out and keeps the row's data", async () => {
-  const { db, writes } = fakeDb();
   const deferral = newDeferral("ig_reel", "c-9", NOW);
   const later = new Date(NOW.getTime() + 5 * 60 * 1000);
+  const rowData = { deferred: deferral, account_username: "shop" };
+  const { db, writes } = fakeDb(null, undefined, true, [{ id: "pp-1" }], {
+    status: "pending",
+    response_data: rowData,
+  });
   const result = await recordStillProcessing(db, noSettle, {
     postId: "post-1", account: ACCOUNT, signal: SIGNAL,
     resume: { platformPostId: "pp-1", deferral },
-    resumeResponseData: { deferred: deferral, account_username: "shop" },
+    resumeResponseData: rowData,
   }, later);
   assertEquals(result, { gaveUp: false, error: null });
-  assertEquals(writes[0].filters, [["id", "pp-1"], ["status", "pending"]]);
+  assertEquals(writes[0].filters, [
+    ["id", "pp-1"],
+    ["status", "pending"],
+    ["response_data->deferred->>container_id", "c-9"],
+    ["response_data->deferred->>claimed_until", null],
+    ["response_data->deferred->>next_check_at", deferral.next_check_at],
+    ["response_data->deferred->>attempts", "0"],
+    ["response_data->deferred->>followups_started_at", null],
+    ["response_data->deferred->>terminal_error_message", null],
+    ["response_data->unrecorded_story->>id", null],
+  ]);
   const values = writes[0].values as { response_data: Record<string, unknown> };
   assertEquals(values.response_data.account_username, "shop");
   assertEquals(values.response_data.deferred, nextDeferral(deferral, later));
 });
 
 Deno.test("a resumed run past the deadline settles the row failed instead", async () => {
-  const { db, writes } = fakeDb();
+  const deferral = newDeferral("threads", "c-9", NOW);
+  const { db, writes } = fakeDb(null, undefined, true, [{ id: "pp-1" }], {
+    status: "pending",
+    response_data: { deferred: deferral },
+  });
   const settled: unknown[] = [];
   const settle = (_db: unknown, args: unknown) => {
     settled.push(args);
     return Promise.resolve({ id: "pp-1", error: null });
   };
-  const deferral = newDeferral("threads", "c-9", NOW);
   const result = await recordStillProcessing(db, settle, {
     postId: "post-1", account: { ...ACCOUNT, platform: "threads" }, signal: SIGNAL,
     resume: { platformPostId: "pp-1", deferral }, resumeResponseData: null,
@@ -533,4 +569,214 @@ Deno.test("withTerminalErrorMessage preserves confirmed terminal failure across 
     abandonReason(updatedDeferral, "processing", new Date(NOW.getTime() + DEFERRAL_GIVE_UP_MS)),
     "Instagram rejected the Reel after processing (ERROR: bad cover). If the post has a cover image, retry without a cover.",
   );
+});
+
+function casRowDb(
+  initialRow: { id: string; status: string; response_data: Record<string, unknown> },
+  onBeforeUpdate?: (attempt: number, row: { id: string; status: string; response_data: Record<string, unknown> }) => void,
+) {
+  let row = structuredClone(initialRow);
+  let updateAttempt = 0;
+  let reads = 0;
+  const db = {
+    rpc: () => Promise.resolve({ data: null, error: null }),
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          maybeSingle: () => {
+            reads += 1;
+            return Promise.resolve({ data: structuredClone(row), error: null });
+          },
+        }),
+      }),
+      update: (values: { response_data?: Record<string, unknown> }) => {
+        const filters: Array<[string, string | null]> = [];
+        const chain = {
+          eq: (column: string, value: string) => {
+            filters.push([column, value]);
+            return chain;
+          },
+          is: (column: string, value: null) => {
+            filters.push([column, value]);
+            return chain;
+          },
+          select: () => {
+            updateAttempt += 1;
+            onBeforeUpdate?.(updateAttempt, row);
+            const deferred = (row.response_data.deferred as Record<string, unknown> | undefined) ?? {};
+            const story = row.response_data.unrecorded_story as Record<string, unknown> | undefined;
+            const matches = filters.every(([column, expected]) => {
+              let actual: unknown;
+              if (column === "id") actual = row.id;
+              else if (column === "status") actual = row.status;
+              else if (column.startsWith("response_data->deferred->>")) {
+                actual = deferred[column.slice("response_data->deferred->>".length)] ?? null;
+              } else if (column === "response_data->unrecorded_story->>id") {
+                actual = story && typeof story === "object" ? story.id ?? null : null;
+              }
+              return actual == null ? expected === null : String(actual) === expected;
+            });
+            if (!matches) return Promise.resolve({ data: [], error: null });
+            if (values.response_data) row = { ...row, response_data: structuredClone(values.response_data) };
+            return Promise.resolve({ data: [{ id: row.id }], error: null });
+          },
+        };
+        return chain;
+      },
+    }),
+  };
+  return {
+    db,
+    getRow: () => row,
+    getCounts: () => ({ reads, updateAttempt }),
+  };
+}
+
+Deno.test("legacy reschedule aborts without clobbering when claimed_until or attempts change concurrently", async () => {
+  const claimedAt = "2026-10-29T12:03:00.000Z";
+  const baseDeferral = { ...newDeferral("ig_reel", "c-9", NOW), claimed_until: claimedAt };
+  const later = new Date(NOW.getTime() + 2 * 60 * 1000);
+
+  for (const mutation of ["claimed_until", "attempts"] as const) {
+    const newerClaim = "2026-10-29T12:06:00.000Z";
+    const { db, getRow, getCounts } = casRowDb(
+      { id: "pp-1", status: "pending", response_data: { deferred: baseDeferral } },
+      (attempt, row) => {
+        if (attempt === 1) {
+          const cur = row.response_data.deferred as Record<string, unknown>;
+          if (mutation === "claimed_until") cur.claimed_until = newerClaim;
+          else cur.attempts = 2;
+        }
+      },
+    );
+    const result = await recordStillProcessing(db, noSettle, {
+      postId: "post-1",
+      account: ACCOUNT,
+      signal: SIGNAL,
+      resume: { platformPostId: "pp-1", deferral: baseDeferral },
+      resumeResponseData: { deferred: baseDeferral },
+    }, later);
+    assertEquals(result, { gaveUp: false, error: null });
+    assertEquals(getCounts(), { reads: 2, updateAttempt: 1 });
+    const saved = readDeferral(getRow().response_data);
+    assertEquals(saved?.claimed_until, mutation === "claimed_until" ? newerClaim : claimedAt);
+    assertEquals(saved?.attempts, mutation === "attempts" ? 2 : 0);
+  }
+});
+
+Deno.test("legacy reschedule retries CAS when terminal_error_message lands between read and write and preserves it", async () => {
+  const claimedAt = "2026-10-29T12:03:00.000Z";
+  const baseDeferral = { ...newDeferral("ig_reel", "c-9", NOW), claimed_until: claimedAt };
+  const later = new Date(NOW.getTime() + 2 * 60 * 1000);
+  const checkpointMsg = "Instagram rejected the Reel after processing (ERROR: bad cover).";
+
+  const { db, getRow, getCounts } = casRowDb(
+    {
+      id: "pp-1",
+      status: "pending",
+      response_data: {
+        deferred: baseDeferral,
+        unrecorded_story: { id: "story-1", url: "https://ig/s/1" },
+      },
+    },
+    (attempt, row) => {
+      if (attempt === 1) {
+        const cur = row.response_data.deferred as Record<string, unknown>;
+        cur.terminal_error_message = checkpointMsg;
+        cur.followups_started_at = "2026-10-29T12:01:30.000Z";
+      }
+    },
+  );
+
+  // Story was recorded during this execution so resumeResponseData no longer carries it.
+  const result = await recordStillProcessing(db, noSettle, {
+    postId: "post-1",
+    account: ACCOUNT,
+    signal: SIGNAL,
+    resume: {
+      platformPostId: "pp-1",
+      deferral: baseDeferral,
+      unrecordedStory: { id: "story-1", url: "https://ig/s/1" },
+    },
+    resumeResponseData: { deferred: baseDeferral },
+  }, later);
+
+  assertEquals(result, { gaveUp: false, error: null });
+  assertEquals(getCounts(), { reads: 2, updateAttempt: 2 });
+  const saved = readDeferral(getRow().response_data);
+  assertEquals(saved?.attempts, 1);
+  assertEquals(saved?.claimed_until, null);
+  assertEquals(saved?.terminal_error_message, checkpointMsg);
+  assertEquals(saved?.followups_started_at, "2026-10-29T12:01:30.000Z");
+  assertEquals("unrecorded_story" in getRow().response_data, false);
+});
+
+Deno.test("legacy reschedule preserves a malformed or non-matching unrecorded_story while fencing on its raw id", async () => {
+  const baseDeferral = newDeferral("ig_reel", "c-9", NOW);
+  const later = new Date(NOW.getTime() + 2 * 60 * 1000);
+  const malformedStory = { id: "story-legacy-no-url" };
+  const { db, getRow } = casRowDb({
+    id: "pp-1",
+    status: "pending",
+    response_data: { deferred: baseDeferral, unrecorded_story: malformedStory },
+  });
+
+  const result = await recordStillProcessing(db, noSettle, {
+    postId: "post-1",
+    account: ACCOUNT,
+    signal: SIGNAL,
+    resume: { platformPostId: "pp-1", deferral: baseDeferral },
+    resumeResponseData: { deferred: baseDeferral },
+  }, later);
+
+  assertEquals(result, { gaveUp: false, error: null });
+  assertEquals(getRow().response_data.unrecorded_story, malformedStory);
+});
+
+Deno.test("legacy giveUp branch hands off without settling failed when ownership was lost or DB read errors", async (test) => {
+  const claimedAt = "2026-10-29T12:03:00.000Z";
+  const baseDeferral = { ...newDeferral("ig_reel", "c-9", NOW), claimed_until: claimedAt };
+  const pastGiveUp = new Date(NOW.getTime() + DEFERRAL_GIVE_UP_MS);
+
+  await test.step("ownership lost (status/lease/attempt/container changed) hands off without settling", async () => {
+    const staleStates: Array<{ status: string; response_data: Record<string, unknown> }> = [
+      { status: "success", response_data: { deferred: baseDeferral } },
+      { status: "pending", response_data: { deferred: { ...baseDeferral, claimed_until: "2026-10-29T12:09:00.000Z" } } },
+      { status: "pending", response_data: { deferred: { ...baseDeferral, attempts: 1 } } },
+      { status: "pending", response_data: { deferred: { ...baseDeferral, container_id: "c-newer" } } },
+    ];
+    for (const liveRow of staleStates) {
+      let settleCalled = false;
+      const { db } = fakeDb(null, undefined, true, [{ id: "pp-1" }], liveRow);
+      const result = await recordStillProcessing(db, () => {
+        settleCalled = true;
+        return Promise.resolve({ id: "pp-1", error: null });
+      }, {
+        postId: "post-1",
+        account: ACCOUNT,
+        signal: SIGNAL,
+        resume: { platformPostId: "pp-1", deferral: baseDeferral },
+        resumeResponseData: { deferred: baseDeferral },
+      }, pastGiveUp);
+      assertEquals(settleCalled, false);
+      assertEquals(result, { gaveUp: false, error: null });
+    }
+  });
+
+  await test.step("DB read error returns retryable error without settling failed from stale snapshot", async () => {
+    let settleCalled = false;
+    const { db } = fakeDb(null, undefined, true, [{ id: "pp-1" }], null, "live row read timeout");
+    const result = await recordStillProcessing(db, () => {
+      settleCalled = true;
+      return Promise.resolve({ id: "pp-1", error: null });
+    }, {
+      postId: "post-1",
+      account: ACCOUNT,
+      signal: SIGNAL,
+      resume: { platformPostId: "pp-1", deferral: baseDeferral },
+      resumeResponseData: { deferred: baseDeferral },
+    }, pastGiveUp);
+    assertEquals(settleCalled, false);
+    assertEquals(result, { gaveUp: false, error: "live row read timeout" });
+  });
 });

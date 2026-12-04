@@ -127,7 +127,7 @@ function matchesPath(row: Row, path: string, expected: string): boolean {
     value = value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
   }
   const normalized = expected === "null" ? null : expected;
-  return (value ?? null) === normalized;
+  return value == null ? normalized === null : String(value) === normalized;
 }
 
 Deno.test("registered process-post durably completes single-image Threads containers", async (test) => {
