@@ -564,4 +564,221 @@ describe("WhatsAppQrScanner expiry", () => {
       );
     },
   );
+
+  it("replaces a first-load issued pin immediately when qr_stored was confirmed null and another tab saves a QR (issue #618 ourO/ovAt)", async () => {
+    let storedQr: string | null = null;
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => (
+      options.body.refresh_qr
+        ? { data: { qr: "fresh-qr", state: "connecting", qr_refresh_skipped: true, qr_source: "issued", qr_stored: null }, error: null }
+        : { data: { qr: storedQr, state: "connecting" }, error: null }
+    ));
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_LIFETIME_MS + 1500);
+    });
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,fresh-qr",
+    );
+
+    // Another tab or handleQrUpdate webhook persists a newer stored QR after issuance.
+    storedQr = "tab-b-newer-qr";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,tab-b-newer-qr",
+    );
+  });
+
+  it("uses the pre-issuance qr_stored snapshot as the pin baseline when an earlier poll was older (issue #618 ourO/ovAt)", async () => {
+    let storedQr: string | null = "older-poll-qr";
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => (
+      options.body.refresh_qr
+        ? {
+            data: {
+              qr: "fresh-qr",
+              state: "connecting",
+              qr_refresh_skipped: true,
+              qr_source: "issued",
+              qr_stored: "pre-issuance-qr",
+            },
+            error: null,
+          }
+        : { data: { qr: storedQr, state: "connecting" }, error: null }
+    ));
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_LIFETIME_MS + 1500);
+    });
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,fresh-qr",
+    );
+
+    // Next poll sees the pre-issuance stored QR: it predates the issued pin, so the pin stays.
+    storedQr = "pre-issuance-qr";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,fresh-qr",
+    );
+
+    // A later stored QR written after issuance replaces the pin.
+    storedQr = "post-issuance-qr";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,post-issuance-qr",
+    );
+  });
+
+  it("ignores slower out-of-order ordinary poll responses (issue #618 ourU)", async () => {
+    let resolveSlowPoll!: (value: { data: { qr: string | null; state: string }; error: null }) => void;
+    const slowPollPromise = new Promise<{ data: { qr: string | null; state: string }; error: null }>((resolve) => {
+      resolveSlowPoll = resolve;
+    });
+    let pollCount = 0;
+
+    invoke.mockImplementation((_name: string, options: { body: { action?: string } }) => {
+      if (options.body.action === "get_qr_status") {
+        pollCount += 1;
+        if (pollCount === 1) return slowPollPromise;
+        return Promise.resolve({ data: { qr: "newer-qr", state: "connecting" }, error: null });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(pollCount).toBe(2);
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,newer-qr",
+    );
+
+    // Slow first poll resolves after poll #2 already landed: must be ignored.
+    await act(async () => {
+      resolveSlowPoll({ data: { qr: "stale-qr", state: "connecting" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,newer-qr",
+    );
+  });
+
+  it("preserves an active issued pin when an intermediate connecting poll reports qr: null (issue #618 ourU)", async () => {
+    let storedQr: string | null = "old-qr";
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => (
+      options.body.refresh_qr
+        ? {
+            data: {
+              qr: "fresh-qr",
+              state: "connecting",
+              qr_refresh_skipped: true,
+              qr_source: "issued",
+              qr_stored: "old-qr",
+            },
+            error: null,
+          }
+        : { data: { qr: storedQr, state: "connecting" }, error: null }
+    ));
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_LIFETIME_MS + 1500);
+    });
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,fresh-qr",
+    );
+
+    // Intermediate connecting poll reports qr: null: active issued pin must remain.
+    storedQr = null;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,fresh-qr",
+    );
+
+    // Subsequent poll still reporting the old stored QR keeps the pin as well.
+    storedQr = "old-qr";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,fresh-qr",
+    );
+  });
+
+  it.each([
+    {
+      label: "invoke rejection",
+      failPoll: () => Promise.reject(new Error("poll network error")),
+      expectedError: "poll network error",
+    },
+    {
+      label: "invokeError",
+      failPoll: () => Promise.resolve({ data: null, error: { message: "edge invoke failure" } }),
+      expectedError: "edge invoke failure",
+    },
+    {
+      label: "data.error",
+      failPoll: () => Promise.resolve({ data: { error: "bridge payload failure" }, error: null }),
+      expectedError: "bridge payload failure",
+    },
+  ])(
+    "ignores a stale in-flight open poll after a newer poll fails with $label (issue #618)",
+    async ({ failPoll, expectedError }) => {
+      let resolveSlowPoll!: (value: { data: { qr: string | null; state: string }; error: null }) => void;
+      const slowPollPromise = new Promise<{ data: { qr: string | null; state: string }; error: null }>((resolve) => {
+        resolveSlowPoll = resolve;
+      });
+      let pollCount = 0;
+      const onComplete = vi.fn();
+
+      invoke.mockImplementation((_name: string, options: { body: { action?: string } }) => {
+        if (options.body.action === "get_qr_status") {
+          pollCount += 1;
+          if (pollCount === 1) return slowPollPromise;
+          return failPoll();
+        }
+        return Promise.resolve({ data: {}, error: null });
+      });
+
+      render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={onComplete} />);
+      // Poll #2 runs at 2000ms and fails while poll #1 is still in flight.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(pollCount).toBe(2);
+      expect(screen.getByText(expectedError)).toBeInTheDocument();
+
+      // Poll #1 resolves late with open: it must be ignored without firing onComplete.
+      await act(async () => {
+        resolveSlowPoll({ data: { qr: null, state: "open" }, error: null });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1600);
+      });
+
+      expect(screen.getByText(expectedError)).toBeInTheDocument();
+      expect(screen.queryByText("WhatsApp connected")).not.toBeInTheDocument();
+      expect(onComplete).toHaveBeenCalledTimes(0);
+    },
+  );
 });
