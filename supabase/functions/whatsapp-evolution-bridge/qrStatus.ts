@@ -48,6 +48,7 @@ export interface QrStatusDeps {
     /** Removes an instance whose account was deleted under the poll. */
     deleteInstance(instanceName: string): Promise<unknown>;
   };
+  readStoredQr(socialAccountId: string): Promise<{ found: boolean; lastQr: string | null }>;
   saveConnectionState(socialAccountId: string, state: string): Promise<void>;
   reconcile(input: {
     api: QrStatusDeps["api"];
@@ -66,12 +67,18 @@ export interface QrStatusInput {
   refreshQr: boolean;
 }
 
+interface QrStatusSelect {
+  eq(column: string, value: unknown): QrStatusSelect;
+  maybeSingle(): PromiseLike<{ data: unknown; error: unknown }>;
+}
+
 // The admin seam is the Supabase service client, spelled structurally like the other
 // seams in this file so the module neither takes an explicit-any nor imports its
 // callers' types.
 interface QrStatusAdmin {
   rpc(name: string, args: Record<string, unknown>): Promise<{ data: unknown; error: unknown }>;
   from(table: string): {
+    select(columns: string): QrStatusSelect;
     update(values: Record<string, unknown>): {
       eq(column: string, value: unknown): Promise<{ error: unknown }>;
     };
@@ -119,6 +126,20 @@ export function buildQrStatusDeps(
   return {
     api,
     claim,
+    readStoredQr: async (socialAccountId) => {
+      // Join social_accounts so the read stays owner- and platform-scoped under service role.
+      const { data, error } = await admin
+        .from("whatsapp_evolution_instances")
+        .select("last_qr, social_accounts!inner(user_id, platform)")
+        .eq("social_account_id", socialAccountId)
+        .eq("social_accounts.user_id", ctx.userId)
+        .eq("social_accounts.platform", "whatsapp")
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) return { found: false, lastQr: null };
+      const row = data as { last_qr?: string | null };
+      return { found: true, lastQr: row.last_qr ?? null };
+    },
     saveConnectionState: async (socialAccountId, state) => {
       const { data, error } = await admin.rpc("save_owned_evolution_state", {
         p_account_id: socialAccountId,
@@ -167,6 +188,14 @@ export type QrStatusResult =
       qr_stored?: string | null;
     };
 
+interface RefreshedQr {
+  qr: string | null;
+  skipped: boolean;
+  source: QrSource;
+  storedQr?: string | null;
+  refusalReason?: WhatsAppClaimSaveRefusalReason;
+}
+
 /** The refresh: a fresh QR from the provider, written through the fenced save.
  *
  * The stored QR is returned when the refresh could not take the claim, and the
@@ -180,12 +209,7 @@ async function refreshTheStoredQr(
   deps: QrStatusDeps,
   account: QrStatusAccount,
   instance: QrStatusInstance,
-): Promise<{
-  qr: string | null;
-  skipped: boolean;
-  source: QrSource;
-  refusalReason?: WhatsAppClaimSaveRefusalReason;
-}> {
+): Promise<RefreshedQr> {
   const acquired = await deps.claim.acquire({
     accountId: account.id,
     operation: "pairing",
@@ -206,12 +230,16 @@ async function refreshTheStoredQr(
   }
   const handle = acquired.handle;
   try {
+    // Re-read after acquiring the claim so qr_stored captures any write that landed
+    // between loading the request's initial snapshot and locking the account.
+    const current = await deps.readStoredQr(account.id);
+    const storedQr = current.found ? current.lastQr : (instance.last_qr ?? null);
     deps.claim.beforeProviderCall(handle);
     const qr = extractQr(await deps.api.connect(instance.instance_name));
     // The fenced save: it writes the QR only while this request still holds
     // the claim, and it releases the claim in the same transaction.
     const saved = await deps.claim.savePairing(handle, qr, null);
-    if (saved.ok) return { qr, skipped: false, source: "issued" };
+    if (saved.ok) return { qr, skipped: false, source: "issued", storedQr };
     if (saved.reason === "account_not_found") {
       // The row was deleted during this request, so the instance is orphaned.
       await deleteInstanceBestEffort(deps, account.id, instance.instance_name);
@@ -225,7 +253,7 @@ async function refreshTheStoredQr(
     console.error(
       `[whatsapp-evolution-bridge] account ${account.id}: the QR refresh was not stored (${saved.reason})`,
     );
-    return { qr, skipped: true, source: "issued", refusalReason: saved.reason };
+    return { qr, skipped: true, source: "issued", storedQr, refusalReason: saved.reason };
   } finally {
     await deps.claim.release(handle);
   }
@@ -250,9 +278,9 @@ export async function getQrStatusResult(
   // The flags travel with the answer: the scanner keeps its own countdown. `qr_source`
   // is what tells the two skipped answers apart, so the scanner never has to guess
   // which code it is holding. When an issued code was not stored, `qr_stored` carries
-  // the pre-issuance stored QR snapshot so the scanner distinguishes a confirmed null
-  // baseline from a newer stored code. A refresh that stored its code answers without
-  // any skip flags, exactly as before.
+  // the post-claim, pre-issuance stored QR snapshot so the scanner distinguishes a
+  // confirmed null baseline from a newer stored code. A refresh that stored its code
+  // answers without any skip flags, exactly as before.
   const refreshFlag: {
     qr_refresh_skipped?: boolean;
     qr_source?: QrSource;
@@ -261,10 +289,21 @@ export async function getQrStatusResult(
     ? {
         qr_refresh_skipped: true,
         qr_source: refreshed.source,
-        ...(refreshed.source === "issued" ? { qr_stored: instance.last_qr ?? null } : {}),
+        ...(refreshed.source === "issued" ? { qr_stored: refreshed.storedQr ?? null } : {}),
       }
     : {};
   const state = extractState(await deps.api.connectionState(instance.instance_name));
+  if (missingInstanceRow && state?.toLowerCase() === "open") {
+    // Without a pairing instance row, an open session cannot be activated or synced safely;
+    // keep the scanner in connecting state while still returning the issued QR.
+    return {
+      success: true,
+      social_account_id: account.id,
+      qr,
+      state: "connecting",
+      ...refreshFlag,
+    };
+  }
   if (state) {
     // The reconciler deactivates the account when the remote session closed; it must
     // run before the observed state is persisted, so a failed reconcile never stores a

@@ -723,4 +723,62 @@ describe("WhatsAppQrScanner expiry", () => {
       "data:image/png;base64,fresh-qr",
     );
   });
+
+  it.each([
+    {
+      label: "invoke rejection",
+      failPoll: () => Promise.reject(new Error("poll network error")),
+      expectedError: "poll network error",
+    },
+    {
+      label: "invokeError",
+      failPoll: () => Promise.resolve({ data: null, error: { message: "edge invoke failure" } }),
+      expectedError: "edge invoke failure",
+    },
+    {
+      label: "data.error",
+      failPoll: () => Promise.resolve({ data: { error: "bridge payload failure" }, error: null }),
+      expectedError: "bridge payload failure",
+    },
+  ])(
+    "ignores a stale in-flight open poll after a newer poll fails with $label (issue #618)",
+    async ({ failPoll, expectedError }) => {
+      let resolveSlowPoll!: (value: { data: { qr: string | null; state: string }; error: null }) => void;
+      const slowPollPromise = new Promise<{ data: { qr: string | null; state: string }; error: null }>((resolve) => {
+        resolveSlowPoll = resolve;
+      });
+      let pollCount = 0;
+      const onComplete = vi.fn();
+
+      invoke.mockImplementation((_name: string, options: { body: { action?: string } }) => {
+        if (options.body.action === "get_qr_status") {
+          pollCount += 1;
+          if (pollCount === 1) return slowPollPromise;
+          return failPoll();
+        }
+        return Promise.resolve({ data: {}, error: null });
+      });
+
+      render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={onComplete} />);
+      // Poll #2 runs at 2000ms and fails while poll #1 is still in flight.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(pollCount).toBe(2);
+      expect(screen.getByText(expectedError)).toBeInTheDocument();
+
+      // Poll #1 resolves late with open: it must be ignored without firing onComplete.
+      await act(async () => {
+        resolveSlowPoll({ data: { qr: null, state: "open" }, error: null });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1600);
+      });
+
+      expect(screen.getByText(expectedError)).toBeInTheDocument();
+      expect(screen.queryByText("WhatsApp connected")).not.toBeInTheDocument();
+      expect(onComplete).toHaveBeenCalledTimes(0);
+    },
+  );
 });

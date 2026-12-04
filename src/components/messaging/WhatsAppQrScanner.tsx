@@ -303,12 +303,13 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
       });
     } catch (err) {
       if (generation !== pollGeneration.current || sequence <= lastAppliedPollSequence.current) return null;
+      lastAppliedPollSequence.current = sequence;
       throw err;
     }
     if (generation !== pollGeneration.current || sequence <= lastAppliedPollSequence.current) return null;
+    lastAppliedPollSequence.current = sequence;
     const { data, error: invokeError } = invokeResult;
     if (invokeError || data?.error) throw new Error(invokeError?.message || data?.error || t("qr.statusFallback", "Unable to read QR status"));
-    lastAppliedPollSequence.current = sequence;
     const meaning = readAnswer(data, refreshQr, {
       storedQr: storedQrRef.current,
       pinned: pinnedQrRef.current,
