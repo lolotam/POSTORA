@@ -114,10 +114,10 @@ export function computeGrantCandidateDeadlineMs(
 export const BINDINGS_BATCH_RESERVE_MS = 750;
 
 /**
- * Reserves a bounded part of the remaining grant metadata slice for the
- * lookups of the batches that still follow, so a batch cannot spend the whole
- * slice and starve the rest — without ever pinning a batch in a permanent
- * timeout loop.
+ * Reserves a bounded part of the remaining grant metadata slice as an early
+ * sub-deadline so later batches can still verify their bindings during the
+ * reserve if an earlier batch's grant lookup stalls; any remaining slice is
+ * returned to that batch once the reserve work finishes.
  */
 export function computeGrantBindingsDeadlineMs(
   metadataStartedAtMs: number,
@@ -149,6 +149,29 @@ export const GRANT_ALERT_CADENCE_WAIT_MS = 1_500;
  * never eat the tail window it is only meant to size.
  */
 export const GRANT_ELIGIBILITY_IO_BUDGET_MS = 750;
+
+/**
+ * Wall time a standalone fleet-health `admin_email_token_health_alerts` read
+ * may take before failing open to alert delivery.
+ *
+ * Without an independent short bound, a stalled settings read on an unhealthy
+ * early sweep with no cached toggle burns until `WORKER_HEALTH_DEADLINE_MS`
+ * (+57s), leaving ~3s before the 60s edge worker ceiling for the alert POST.
+ * Must stay larger than `GRANT_ELIGIBILITY_IO_BUDGET_MS` (750ms) so a toggle
+ * read that timed out during grant eligibility can still complete on retry.
+ */
+export const HEALTH_ALERT_TOGGLE_IO_BUDGET_MS = 2_000;
+
+/**
+ * Bounds the fleet-health alert-toggle lookup to a short I/O window capped
+ * by `workerHealthDeadlineMs`.
+ */
+export function computeHealthAlertToggleDeadlineMs(
+  nowMs: number,
+  workerHealthDeadlineMs: number,
+): number {
+  return Math.min(nowMs + HEALTH_ALERT_TOGGLE_IO_BUDGET_MS, workerHealthDeadlineMs);
+}
 
 /**
  * Caps how long `readCadenceRows` may still delay grant alert delivery.
