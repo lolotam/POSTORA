@@ -177,11 +177,17 @@ export function DeleteWhatsAppAccountDialog({
           <AlertDialogCancel>{t("common:cancel", "Cancel")}</AlertDialogCancel>
           {/* The button waits for the connector count: until the refetch lands the dialog
               still shows the cached one, and nobody may confirm a delete against a count
-              that is already stale. A failed refetch is worse than a stale count: the
-              cached one is then unproven, so the delete stays locked too. */}
+              that is already stale. A paused refetch (offline) or failed refetch leaves
+              the cached count unproven, so the delete stays locked until fetchStatus is idle. */}
           <AlertDialogAction
             className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-            disabled={deleting || !summary.data || summary.isFetching || summary.isError}
+            disabled={
+              deleting ||
+              !summary.data ||
+              summary.isFetching ||
+              summary.fetchStatus !== "idle" ||
+              summary.isError
+            }
             onClick={(event) => {
               // Radix closes an AlertDialog on Action unless preventDefault is
               // called; the parent owns closing by clearing the account, and a

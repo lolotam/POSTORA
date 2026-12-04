@@ -42,12 +42,18 @@ const mockSummaryData = {
   automation_handlers: [],
 };
 
-function summaryResult(data: typeof mockSummaryData) {
+function summaryResult(
+  data: typeof mockSummaryData | undefined,
+  overrides: Partial<ReturnType<typeof useWhatsAppSetupSummary>> = {},
+) {
   return {
     data,
     isLoading: false,
     isFetching: false,
+    isError: false,
+    fetchStatus: "idle",
     refetch: vi.fn(),
+    ...overrides,
   } as unknown as ReturnType<typeof useWhatsAppSetupSummary>;
 }
 
@@ -100,12 +106,7 @@ function renderDialog(props: DeleteWhatsAppAccountDialogProps) {
 describe("DeleteWhatsAppAccountDialog", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(useWhatsAppSetupSummary).mockReturnValue({
-      data: mockSummaryData,
-      isLoading: false,
-      isFetching: false,
-      refetch: vi.fn(),
-    } as unknown as ReturnType<typeof useWhatsAppSetupSummary>);
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(summaryResult(mockSummaryData));
   });
 
   it("renders nothing when account is null", () => {
@@ -341,11 +342,9 @@ describe("DeleteWhatsAppAccountDialog", () => {
   });
 
   it("disables the confirm button while setup summary is loading and does not call onConfirm on click", () => {
-    vi.mocked(useWhatsAppSetupSummary).mockReturnValue({
-      data: undefined,
-      isLoading: true,
-      refetch: vi.fn(),
-    } as unknown as ReturnType<typeof useWhatsAppSetupSummary>);
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
+      summaryResult(undefined, { isLoading: true, fetchStatus: "fetching" }),
+    );
 
     const onConfirm = vi.fn().mockResolvedValue(undefined);
 
@@ -364,12 +363,7 @@ describe("DeleteWhatsAppAccountDialog", () => {
 
   it("refetches the connector count exactly once when the dialog opens", () => {
     const refetch = vi.fn();
-    vi.mocked(useWhatsAppSetupSummary).mockReturnValue({
-      data: mockSummaryData,
-      isLoading: false,
-      isFetching: false,
-      refetch,
-    } as unknown as ReturnType<typeof useWhatsAppSetupSummary>);
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(summaryResult(mockSummaryData, { refetch }));
 
     renderDialog({
       account: sampleAccount,
@@ -381,12 +375,9 @@ describe("DeleteWhatsAppAccountDialog", () => {
   });
 
   it("disables the confirm button while the connector count is being refetched", () => {
-    vi.mocked(useWhatsAppSetupSummary).mockReturnValue({
-      data: mockSummaryData,
-      isLoading: false,
-      isFetching: true,
-      refetch: vi.fn(),
-    } as unknown as ReturnType<typeof useWhatsAppSetupSummary>);
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
+      summaryResult(mockSummaryData, { isFetching: true, fetchStatus: "fetching" }),
+    );
 
     const onConfirm = vi.fn().mockResolvedValue(undefined);
 
@@ -403,13 +394,53 @@ describe("DeleteWhatsAppAccountDialog", () => {
     expect(onConfirm).not.toHaveBeenCalled();
   });
 
+  it("disables confirm when opening refetch is paused with cached data, then enables once refetch completes", () => {
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
+      summaryResult(
+        { ...mockSummaryData, connectors: 2 },
+        { isFetching: false, isError: false, fetchStatus: "paused" },
+      ),
+    );
+
+    const onConfirm = vi.fn().mockResolvedValue(undefined);
+
+    const { rerender } = renderDialog({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm,
+    });
+
+    const confirmBtn = screen.getByRole("button", { name: /delete account/i });
+    expect(confirmBtn).toBeDisabled();
+
+    fireEvent.click(confirmBtn);
+    expect(onConfirm).not.toHaveBeenCalled();
+
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
+      summaryResult(
+        { ...mockSummaryData, connectors: 3 },
+        { isFetching: false, isError: false, fetchStatus: "idle" },
+      ),
+    );
+    rerender({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm,
+    });
+
+    expect(
+      screen.getByText("The connectors attached to this account (3) are deleted with it."),
+    ).toBeInTheDocument();
+    const enabledBtn = screen.getByRole("button", { name: /delete account/i });
+    expect(enabledBtn).not.toBeDisabled();
+
+    fireEvent.click(enabledBtn);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(onConfirm).toHaveBeenCalledWith("wa-acc-123");
+  });
+
   it("disables confirm button and shows warning message when setup summary query fails", () => {
-    vi.mocked(useWhatsAppSetupSummary).mockReturnValue({
-      data: undefined,
-      isLoading: false,
-      isError: true,
-      refetch: vi.fn(),
-    } as unknown as ReturnType<typeof useWhatsAppSetupSummary>);
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(summaryResult(undefined, { isError: true }));
 
     const onConfirm = vi.fn().mockResolvedValue(undefined);
 
@@ -434,13 +465,9 @@ describe("DeleteWhatsAppAccountDialog", () => {
     // Cached data is still displayed, but the refetch that would prove it current
     // failed: the count the user reads is unproven, so nobody may confirm a delete
     // against it.
-    vi.mocked(useWhatsAppSetupSummary).mockReturnValue({
-      data: mockSummaryData,
-      isLoading: false,
-      isFetching: false,
-      isError: true,
-      refetch: vi.fn(),
-    } as unknown as ReturnType<typeof useWhatsAppSetupSummary>);
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
+      summaryResult(mockSummaryData, { isError: true }),
+    );
 
     const onConfirm = vi.fn().mockResolvedValue(undefined);
 
