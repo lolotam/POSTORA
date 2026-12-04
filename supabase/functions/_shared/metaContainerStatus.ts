@@ -57,8 +57,8 @@ export class TerminalContainerFailureError extends Error {
   readonly api: MetaContainerApi;
   readonly reason: string;
 
-  constructor(api: MetaContainerApi, reason: string) {
-    super(containerFailureMessage(api, reason));
+  constructor(api: MetaContainerApi, reason: string, message?: string) {
+    super(message ?? containerFailureMessage(api, reason));
     this.name = "TerminalContainerFailureError";
     this.api = api;
     this.reason = reason;

@@ -1280,13 +1280,17 @@ Deno.test("resumed Reel crossing give_up_at while polling IN_PROGRESS preserves 
   const settlements: Array<Record<string, unknown>> = [];
   const systemLogs: Array<Record<string, unknown>> = [];
   const RESUME_ROW_ID = "00000000-0000-4000-8000-000000000101";
+  let fakeNow = Date.now();
+  let statusPolls = 0;
+  const giveUpAtIso = new Date(fakeNow + 5_000).toISOString();
 
   globalThis.fetch = async (input, init) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
     if (url.hostname === "graph.facebook.com" && url.searchParams.get("fields")?.includes("status_code")) {
-      // Simulate poll time crossing give_up_at before IN_PROGRESS is returned.
-      await new Promise((resolve) => setTimeout(resolve, 90));
+      statusPolls += 1;
+      // Deterministically advance the injected clock past give_up_at while polling IN_PROGRESS.
+      fakeNow += 10_000;
       return Response.json({ status_code: "IN_PROGRESS" });
     }
     if (url.origin !== ORIGIN) throw new Error(`Unexpected external fetch ${request.url}`);
@@ -1305,9 +1309,9 @@ Deno.test("resumed Reel crossing give_up_at while polling IN_PROGRESS preserves 
               kind: "ig_reel",
               container_id: "container-1",
               attempts: 1,
-              first_deferred_at: new Date(Date.now() - 30 * 60_000).toISOString(),
-              give_up_at: new Date(Date.now() + 40).toISOString(),
-              next_check_at: new Date().toISOString(),
+              first_deferred_at: new Date(fakeNow - 30 * 60_000).toISOString(),
+              give_up_at: giveUpAtIso,
+              next_check_at: new Date(fakeNow).toISOString(),
               carried_cover: true,
             },
             unrecorded_story: { id: "story-live-poll-1", url: "https://www.instagram.com/stories/fixture/" },
@@ -1325,7 +1329,7 @@ Deno.test("resumed Reel crossing give_up_at while polling IN_PROGRESS preserves 
         caption: "A reel",
         status: "processing",
         platforms: ["instagram"],
-        created_at: new Date().toISOString(),
+        created_at: new Date(fakeNow).toISOString(),
         media_file_ids: ["media-1"],
         metadata: { instagram_post_type: ["reel", "story"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] },
       });
@@ -1354,13 +1358,17 @@ Deno.test("resumed Reel crossing give_up_at while polling IN_PROGRESS preserves 
   };
 
   try {
-    const { handler: routeHandler } = await loadProcessPost("story-resume");
-    const response = await routeHandler(new Request(`${ORIGIN}/functions/v1/process-post`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
-      body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
-    }));
+    const { mod: { handleProcessPostRequest } } = await loadProcessPost("story-resume");
+    const response = await handleProcessPostRequest(
+      new Request(`${ORIGIN}/functions/v1/process-post`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+        body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+      }),
+      { now: () => fakeNow },
+    );
     assertEquals(response.status, 503);
+    assertEquals(statusPolls >= 1, true, "status-poll mock must be called before give_up_at is crossed");
     assertEquals(settlements.length, 0, "Pending Reel must NOT be settled failed when give_up_at crosses during IN_PROGRESS poll");
     assertEquals(systemLogs.length, 1);
   } finally {
@@ -1392,6 +1400,10 @@ Deno.test("terminal Reel failure message survives 503 Story-recovery retries pas
     "Instagram rejected the Reel after processing (ERROR: The video could not be processed). If the post has a cover image, retry without a cover.";
   const settlements: Array<Record<string, unknown>> = [];
   let storyWriteShouldFail = true;
+  let statusReply: () => Response = () =>
+    Response.json({ status_code: "ERROR", status: "The video could not be processed" });
+  let mutateRowOnStatusPoll: (() => void) | null = null;
+  let patchCount = 0;
   let resumeRow: {
     id: string;
     post_id: string;
@@ -1425,13 +1437,15 @@ Deno.test("terminal Reel failure message survives 503 Story-recovery retries pas
     const request = new Request(input, init);
     const url = new URL(request.url);
     if (url.hostname === "graph.facebook.com" && url.searchParams.get("fields")?.includes("status_code")) {
-      return Response.json({ status_code: "ERROR", status: "The video could not be processed" });
+      mutateRowOnStatusPoll?.();
+      return statusReply();
     }
     if (url.origin !== ORIGIN) throw new Error(`Unexpected external fetch ${request.url}`);
 
     const table = url.pathname.replace("/rest/v1/", "");
     if (table === "platform_posts") {
       if (request.method === "PATCH" && url.searchParams.get("id") === `eq.${RESUME_ROW_ID}`) {
+        patchCount += 1;
         const body = await request.json() as { response_data?: Record<string, unknown> };
         if (body.response_data && resumeRow.status === "pending") {
           resumeRow = { ...resumeRow, response_data: body.response_data };
@@ -1490,17 +1504,59 @@ Deno.test("terminal Reel failure message survives 503 Story-recovery retries pas
         body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
       }));
 
-    await test.step("Run 1 persists terminal_error_message before returning 503 on Story failure", async () => {
+    await test.step("Run 1 persists terminal_error_message before returning 503 on Story failure without clobbering newer pending metadata", async () => {
       storyWriteShouldFail = true;
       settlements.length = 0;
+      patchCount = 0;
+      const newerClaimedUntil = new Date(Date.now() + 120_000).toISOString();
+      const newerNextCheckAt = new Date(Date.now() + 60_000).toISOString();
+      // Simulate concurrent reconciler/story updates landing in DB after the initial resume read.
+      mutateRowOnStatusPoll = () => {
+        mutateRowOnStatusPoll = null;
+        resumeRow = {
+          ...resumeRow,
+          response_data: {
+            ...resumeRow.response_data,
+            deferred: {
+              ...(resumeRow.response_data.deferred as Record<string, unknown>),
+              attempts: 2,
+              claimed_until: newerClaimedUntil,
+              next_check_at: newerNextCheckAt,
+            },
+            stories: [{ id: "story-receipt-1", status: "recorded" }],
+          },
+        };
+      };
       const response = await invokeResume();
       assertEquals(response.status, 503);
       assertEquals(settlements.length, 0);
+      assertEquals(patchCount, 1);
       const savedDeferred = resumeRow.response_data.deferred as Record<string, unknown>;
       assertEquals(savedDeferred.terminal_error_message, EXPECTED_TERMINAL);
+      assertEquals(savedDeferred.attempts, 2);
+      assertEquals(savedDeferred.claimed_until, newerClaimedUntil);
+      assertEquals(savedDeferred.next_check_at, newerNextCheckAt);
+      assertEquals(resumeRow.response_data.stories, [{ id: "story-receipt-1", status: "recorded" }]);
     });
 
     const patchedResponseData = structuredClone(resumeRow.response_data);
+
+    await test.step("Run 1b unconfirmed status-request error (HTTP 401) must NOT overwrite confirmed terminal_error_message", async () => {
+      storyWriteShouldFail = true;
+      settlements.length = 0;
+      patchCount = 0;
+      statusReply = () => Response.json({ error: { code: 190, message: "Session expired" } }, { status: 401 });
+      try {
+        const response = await invokeResume();
+        assertEquals(response.status, 503);
+        assertEquals(settlements.length, 0);
+        assertEquals(patchCount, 0, "unconfirmed status-request error must not patch terminal_error_message");
+        const savedDeferred = resumeRow.response_data.deferred as Record<string, unknown>;
+        assertEquals(savedDeferred.terminal_error_message, EXPECTED_TERMINAL);
+      } finally {
+        statusReply = () => Response.json({ status_code: "ERROR", status: "The video could not be processed" });
+      }
+    });
 
     await test.step("Run 2 past give_up_at where Story recovery succeeds preserves retry-without-cover error", async () => {
       storyWriteShouldFail = false;
@@ -1658,6 +1714,15 @@ Deno.test("image and carousel collaborator fallback requires request classificat
           parentCalls = [];
           parentReplyUsed = false;
           nextParentReply = { status: 403, body: { error: { message: "User not visible" } } };
+          await assertRejects(() => runMedia(login, kind));
+          assertEquals(parentCalls.length, 1);
+          assertEquals(parentCalls[0].collaborators, ["doctor_one"]);
+        });
+
+        await test.step(`${login} ${kind} refuses to strip collaborator on HTTP 401 with code 100 not visible`, async () => {
+          parentCalls = [];
+          parentReplyUsed = false;
+          nextParentReply = { status: 401, body: { error: { code: 100, message: "User not visible" } } };
           await assertRejects(() => runMedia(login, kind));
           assertEquals(parentCalls.length, 1);
           assertEquals(parentCalls[0].collaborators, ["doctor_one"]);

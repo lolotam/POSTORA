@@ -126,6 +126,8 @@ export function classifyMetaFailure(
   if (isPermanentMetaError(parsed) || (code !== undefined && META_AUTH_CODES.has(code))) return "auth";
   if (code !== undefined && META_RATE_LIMIT_CODES.has(code)) return "rate_limit";
   if (parsed.transient || (code !== undefined && META_TRANSIENT_CODES.has(code))) return "transient";
-  if ((status === 401 || status === 403) && code === undefined) return "auth";
+  // HTTP 401 is always an auth failure after rate-limit/transient checks, even when Meta
+  // attaches a non-auth Graph code such as 100; only HTTP 403 distinguishes structured request codes.
+  if (status === 401 || (status === 403 && code === undefined)) return "auth";
   return "request";
 }

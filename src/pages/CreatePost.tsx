@@ -21,6 +21,7 @@ import {
   normalizeStoredFingerprintCaptionSummary,
 } from "@/features/publishing/domain/submissionFingerprint";
 import * as mediaIntake from "@/features/publishing/domain/mediaIntake";
+import { hasSelectedConnectedAccount } from "@/features/publishing/domain/accountSelection";
 import {
   allowsReelCover,
   isStoryOnlyInstagramPost,
@@ -753,8 +754,13 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   const isInstagramEligible =
     isAdmin || (platformEligibility.find((e) => e.platform === "instagram")?.isEligible ?? true);
   const isInstagramVisible = !hiddenPlatforms.includes("instagram");
+  const hasSelectedConnectedInstagramAccount = hasSelectedConnectedAccount(
+    connectedAccounts,
+    selectedAccountIds,
+    "instagram",
+  );
   const canCarryInstagramReelCover =
-    selectedPlatforms.includes("instagram") &&
+    hasSelectedConnectedInstagramAccount &&
     isInstagramEligible &&
     isInstagramVisible &&
     publishesAsReel &&

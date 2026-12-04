@@ -17,6 +17,7 @@ const fixture = vi.hoisted(() => ({
   inserts: [] as Array<Record<string, unknown>>,
   post: null as Record<string, unknown> | null,
   mediaRows: [] as Array<Record<string, unknown>>,
+  accounts: [{ id: "account", platform: "instagram", platform_username: "fixture", is_active: true }] as Array<Record<string, unknown>>,
 }));
 
 vi.mock("@/hooks/useAuth", () => ({
@@ -24,7 +25,7 @@ vi.mock("@/hooks/useAuth", () => ({
 }));
 vi.mock("@/hooks/useSocialAccounts", () => ({
   useSocialAccounts: () => ({
-    data: [{ id: "account", platform: "instagram", platform_username: "fixture", is_active: true }],
+    data: fixture.accounts,
     isLoading: false,
   }),
 }));
@@ -47,7 +48,10 @@ vi.mock("@/components/post/CaptionSection", () => ({
 }));
 vi.mock("@/components/post/AccountSelectionSidebar", () => ({
   AccountSelectionSidebar: ({ onAccountToggle }: { onAccountToggle: (id: string, platform: string) => void }) => (
-    <button type="button" onClick={() => onAccountToggle("account", "instagram")}>Choose account</button>
+    <>
+      <button type="button" onClick={() => onAccountToggle("account", "instagram")}>Choose account</button>
+      <button type="button" onClick={() => onAccountToggle("fb-account", "facebook")}>Choose Facebook account</button>
+    </>
   ),
 }));
 vi.mock("@/components/post/SchedulingSection", () => ({ SchedulingSection: () => null }));
@@ -191,6 +195,7 @@ beforeEach(() => {
   fixture.inserts = [];
   fixture.post = null;
   fixture.mediaRows = [];
+  fixture.accounts = [{ id: "account", platform: "instagram", platform_username: "fixture", is_active: true }];
   fixture.enqueue.mockReset().mockResolvedValue({ accepted: true });
   fixture.invoke.mockReset();
   fixture.track.mockClear();
@@ -352,6 +357,37 @@ describe("the Reel cover in the composer", () => {
     await user.click(screen.getByRole("button", { name: "Start cover upload" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
     await user.click(screen.getByRole("button", { name: "Choose account" }));
+
+    await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
+    expect(lastEndResult).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(fixture.inserts).toHaveLength(1));
+  });
+
+  it("invalidates the pending cover upload when the last matching connected Instagram account is lost", async () => {
+    const user = userEvent.setup();
+    lastCoverOp = 0;
+    lastEndResult = null;
+    fixture.accounts = [
+      { id: "account", platform: "instagram", platform_username: "fixture", is_active: true },
+      { id: "fb-account", platform: "facebook", platform_username: "fb-fixture", is_active: true },
+    ];
+    const { rerender } = render(<CreatePost />, { wrapper: wrapper("/post") });
+    await user.type(screen.getByLabelText("Caption"), "Last Instagram account removed");
+    await user.click(screen.getByRole("button", { name: "Select Video A" }));
+    await chooseAccount(user);
+    await user.click(screen.getByRole("button", { name: "Choose Facebook account" }));
+
+    await user.click(screen.getByRole("button", { name: "Start cover upload" }));
+
+    // Removing the last matching connected Instagram account must invalidate the
+    // coordinator immediately using the connected-account + selected-ID predicate.
+    fixture.accounts = [
+      { id: "fb-account", platform: "facebook", platform_username: "fb-fixture", is_active: true },
+    ];
+    rerender(<CreatePost />);
 
     await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
     expect(lastEndResult).toBe(false);

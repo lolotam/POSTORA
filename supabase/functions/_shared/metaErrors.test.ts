@@ -124,3 +124,11 @@ Deno.test("structured non-auth Graph error codes under HTTP 403 classify as requ
   assertEquals(classifyMetaFailure({ code: 190 }, 403), "auth");
   assertEquals(classifyMetaFailure({ code: 210 }, 503), "transient");
 });
+
+Deno.test("HTTP 401 classifies as auth even when Meta attaches an unrecognized numeric Graph code", () => {
+  assertEquals(classifyMetaFailure({ code: 100 }, 401), "auth");
+  assertEquals(classifyMetaFailure({ code: 210 }, 401), "auth");
+  assertEquals(classifyMetaFailure({ code: 4 }, 401), "rate_limit");
+  assertEquals(classifyMetaFailure({ code: 2 }, 401), "transient");
+  assertEquals(classifyMetaFailure({ is_transient: true }, 401), "transient");
+});

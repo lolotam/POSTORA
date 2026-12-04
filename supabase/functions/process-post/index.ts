@@ -426,6 +426,61 @@ async function settlePlatformPost(supabase: any, args: {
 }
 
 /**
+ * Best-effort persistence of a confirmed terminal error on a pending row before a 503 retry.
+ * Re-reads the live row right before patching so concurrent reconciler/story updates to
+ * `response_data` are never clobbered by the start-of-run snapshot.
+ */
+async function persistTerminalErrorOnPendingRow(
+  supabase: SupabaseClient,
+  platformPostId: string,
+  fallbackResponseData: Record<string, unknown> | null,
+  errorMessage: string,
+): Promise<void> {
+  try {
+    const { data: latestRow, error: readError } = await supabase
+      .from("platform_posts")
+      .select("status, response_data")
+      .eq("id", platformPostId)
+      .maybeSingle();
+    if (readError) {
+      console.warn(`[process-post] could not re-read pending row ${platformPostId} before persisting terminal error: ${readError.message}`);
+      return;
+    }
+    if (latestRow?.status !== "pending") return;
+
+    const freshResponseData =
+      latestRow.response_data && typeof latestRow.response_data === "object"
+        ? latestRow.response_data as Record<string, unknown>
+        : fallbackResponseData;
+    const freshDeferred = freshResponseData && typeof freshResponseData === "object"
+      ? (freshResponseData as { deferred?: Record<string, unknown> }).deferred
+      : undefined;
+
+    let updateQuery = supabase
+      .from("platform_posts")
+      .update({ response_data: withTerminalErrorMessage(freshResponseData, errorMessage) })
+      .eq("id", platformPostId)
+      .eq("status", "pending");
+    if (typeof freshDeferred?.claimed_until === "string") {
+      updateQuery = updateQuery.eq("response_data->deferred->>claimed_until", freshDeferred.claimed_until);
+    }
+    if (typeof freshDeferred?.next_check_at === "string") {
+      updateQuery = updateQuery.eq("response_data->deferred->>next_check_at", freshDeferred.next_check_at);
+    }
+    if (typeof freshDeferred?.attempts === "number") {
+      updateQuery = updateQuery.eq("response_data->deferred->>attempts", String(freshDeferred.attempts));
+    }
+
+    const { error: persistError } = await updateQuery;
+    if (persistError) {
+      console.warn(`[process-post] could not persist terminal error on pending row ${platformPostId}: ${persistError.message}`);
+    }
+  } catch (persistThrown) {
+    console.warn(`[process-post] could not persist terminal error on pending row ${platformPostId}:`, persistThrown);
+  }
+}
+
+/**
  * Shared carried-Story recovery for a resumed deferred Instagram Reel/Carousel:
  * never settles the pending Reel row as failed while its live Story still has no row,
  * persists a confirmed terminal Reel error across 503 retries so later give-up
@@ -451,18 +506,12 @@ async function recoverUnrecordedCarriedStory(
   const now = args.now ?? new Date();
   if (!storyRecoveryExhausted(args.deferral, now)) {
     if (args.persistTerminalError && args.deferral.media_type !== "IMAGE") {
-      try {
-        const { error: persistError } = await supabase
-          .from("platform_posts")
-          .update({ response_data: withTerminalErrorMessage(args.responseData, args.errorMessage) })
-          .eq("id", args.platformPostId)
-          .eq("status", "pending");
-        if (persistError) {
-          console.warn(`[process-post] could not persist terminal error on pending row ${args.platformPostId}: ${persistError.message}`);
-        }
-      } catch (persistThrown) {
-        console.warn(`[process-post] could not persist terminal error on pending row ${args.platformPostId}:`, persistThrown);
-      }
+      await persistTerminalErrorOnPendingRow(
+        supabase,
+        args.platformPostId,
+        args.responseData,
+        args.errorMessage,
+      );
     }
     const logError = await writeLogRow(
       supabase,
@@ -476,6 +525,9 @@ async function recoverUnrecordedCarriedStory(
       ),
     };
   }
+  const settledErrorMessage = args.persistTerminalError
+    ? args.errorMessage
+    : (args.deferral.terminal_error_message ?? args.errorMessage);
   const settledStory = await settlePlatformPost(supabase, {
     platformPostId: args.platformPostId,
     postId: args.postId,
@@ -484,7 +536,7 @@ async function recoverUnrecordedCarriedStory(
     status: "success",
     providerPostId: args.unrecordedCarriedStory.id,
     providerPostUrl: args.unrecordedCarriedStory.url,
-    errorMessage: `${args.errorMessage} The Instagram Story from this post is live and is recorded on this row.`,
+    errorMessage: `${settledErrorMessage} The Instagram Story from this post is live and is recorded on this row.`,
     responseData: storyOnReelRowData(args.responseData),
   });
   if (settledStory.error) {
@@ -2201,14 +2253,19 @@ async function handleNotificationOnly(
 // SECTION 4: MAIN REQUEST HANDLER
 // ═══════════════════════════════════════════════════════════════════════════
 
-Deno.serve(async (req) => {
+export async function handleProcessPostRequest(
+  req: Request,
+  deps: { now?: () => number } = {},
+): Promise<Response> {
   // Handle CORS preflight
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
 
+  const nowMs = deps.now ?? Date.now;
+  const nowDate = () => new Date(nowMs());
   // Pollers that can defer a container stop waiting a fixed time after this.
-  const requestStartedAt = Date.now();
+  const requestStartedAt = nowMs();
   const metaReauthWrites = new Set<Promise<void>>();
 
   try {
@@ -2411,7 +2468,7 @@ Deno.serve(async (req) => {
 
     // A run its caller retries on its own is not started on a worker near its end: it would be
     // stopped between creating a container and recording it. Refused before any read or claim.
-    if (refuseOnSpentWorker({ resume: !!resumePlatformPostId, scheduled: typeof expectedScheduledAt === "string" || typeof expectedPublishRequestedAt === "string" }, WORKER_STARTED_AT_MS, Date.now())) {
+    if (refuseOnSpentWorker({ resume: !!resumePlatformPostId, scheduled: typeof expectedScheduledAt === "string" || typeof expectedPublishRequestedAt === "string" }, WORKER_STARTED_AT_MS, nowMs())) {
       console.warn(`[process-post] worker too old to start post ${post_id}; the caller retries on a fresh one`);
       const logError = await writeLogRow(supabase, {
         level: "info", category: "post", source: "process-post", message: "worker_admission_refused",
@@ -2532,7 +2589,7 @@ Deno.serve(async (req) => {
         await hashRequest(rowFence) !== await hashRequest(threadsImageContentFence(post));
       const attemptChanged = deferral.media_type === "IMAGE" &&
         post.processing_started_at !== deferral.attempt_started_at;
-      const abandon = abandonReason(deferral, contentChanged || attemptChanged ? "changed" : post.status, new Date());
+      const abandon = abandonReason(deferral, contentChanged || attemptChanged ? "changed" : post.status, nowDate());
       if (abandon) {
         // A live story the first run could not record is recorded before the reel is given up,
         // so the post rolls up with it and it is not lost with the abandoned row. If it still
@@ -2548,7 +2605,7 @@ Deno.serve(async (req) => {
         // reel's row instead: that row settles as the account's live story (with the reel's
         // give-up in its error), so the post rolls up from rows that show the story, and a write
         // that never succeeds cannot keep the post in `processing` forever.
-        const storyOnReelRow = carried.error !== null && storyRecoveryExhausted(deferral, new Date())
+        const storyOnReelRow = carried.error !== null && storyRecoveryExhausted(deferral, nowDate())
           ? readUnrecordedStory(row.response_data)
           : null;
         if (carried.error) {
@@ -3210,7 +3267,7 @@ Deno.serve(async (req) => {
       // (below); only the ones whose row was written may be dropped from a pending row's carry.
       const stories = newStoryLedger();
       let lastStoryRecordError: string | null = null;
-      const timingForAccount = accountTiming(timing, Date.now(), WORKER_STARTED_AT_MS);
+      const timingForAccount = accountTiming(timing, nowMs(), WORKER_STARTED_AT_MS);
       let imageExecution: ResumeContext | null = resume?.deferral.media_type === "IMAGE" ? resume : null;
       let imageResponseData: Record<string, unknown> | null = imageExecution ? resumeResponseData : null;
       let imageOutcomeAcknowledged = false;
@@ -3668,7 +3725,7 @@ Deno.serve(async (req) => {
         }
         let error = caught;
         if (error instanceof ContainerStillProcessing) {
-          const stillProcessingNow = new Date();
+          const stillProcessingNow = nowDate();
           const effectiveResume = imageExecution ?? resume;
           const cleanedResumeData = dropRecordedStory(imageExecution ? imageResponseData : resumeResponseData, stories.recorded);
           const unrecordedCarriedStory = effectiveResume ? readUnrecordedStory(cleanedResumeData ?? null) : null;
@@ -3763,7 +3820,8 @@ Deno.serve(async (req) => {
               unrecordedCarriedStory,
               errorMessage,
               storyErrorText: lastStoryRecordError ?? "carried live story could not be recorded on resume",
-              persistTerminalError: true,
+              persistTerminalError: isTerminalContainerFailure(error),
+              now: nowDate(),
             });
             if (recovery.response) return recovery.response;
             if (recovery.settledId) exactPlatformPostIds.push(recovery.settledId);
@@ -4090,7 +4148,9 @@ Deno.serve(async (req) => {
     // Join after all destinations finish, without reducing any provider's time budget.
     await Promise.allSettled(metaReauthWrites);
   }
-});
+}
+
+Deno.serve((req) => handleProcessPostRequest(req));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SECTION 5: PLATFORM HANDLERS (Alphabetical Order)
@@ -6628,7 +6688,8 @@ export async function postToInstagram(
       // reason and adds the cover hint only when that container carried a cover.
       if (timing.resume) {
         if (isTerminalContainerFailure(waitError) && containerCarriedCover) {
-          throw new Error(resumedReelTerminalFailureMessage(terminalContainerFailureReason(waitError) ?? "ERROR"));
+          const reason = terminalContainerFailureReason(waitError) ?? "ERROR";
+          throw new TerminalContainerFailureError("instagram", reason, resumedReelTerminalFailureMessage(reason));
         }
         if (waitError instanceof ContainerStillProcessing) {
           if (unrecordedStory) waitError.unrecordedStory = unrecordedStory;
@@ -7639,7 +7700,8 @@ export async function postToInstagramBusinessLogin(
           // reason and adds the cover hint only when that container carried a cover.
           if (timing.resume) {
             if (isTerminalContainerFailure(waitError) && containerCarriedCover) {
-              throw new Error(resumedReelTerminalFailureMessage(terminalContainerFailureReason(waitError) ?? "ERROR"));
+              const reason = terminalContainerFailureReason(waitError) ?? "ERROR";
+              throw new TerminalContainerFailureError("instagram", reason, resumedReelTerminalFailureMessage(reason));
             }
             if (waitError instanceof ContainerStillProcessing) {
               waitError.carriedCover = containerCarriedCover;
