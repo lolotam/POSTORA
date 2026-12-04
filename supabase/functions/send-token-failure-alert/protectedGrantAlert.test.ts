@@ -9,6 +9,7 @@ import {
   isServiceRoleAuthorization,
   parseHealthAlert,
   parseProtectedGrantAlert,
+  PROTECTED_GRANT_ALERT_MAX_ACCOUNTS,
   type ProtectedGrantAlert,
 } from "./protectedGrantAlert.ts";
 
@@ -51,10 +52,41 @@ Deno.test("a well-formed payload validates and derives its count", () => {
   });
   assertEquals(parsed !== null, true);
   // The count is DERIVED from the validated accounts, never taken from the
-  // caller.
+  // caller. When totalCount is omitted, it defaults to the validated count.
   assertEquals(parsed!.count, 2);
+  assertEquals(parsed!.totalCount, 2);
   assertEquals(parsed!.accounts.length, 2);
   assertEquals(parsed!.timestamp, "2026-12-01T12:00:00.000Z");
+});
+
+Deno.test("a capped payload preserves totalCount and refuses invalid counts or >1000 accounts", () => {
+  const cappedAccounts = Array.from({ length: PROTECTED_GRANT_ALERT_MAX_ACCOUNTS }, (_, index) =>
+    account({ accountId: `0f1a0001-0000-4000-8000-${String(index).padStart(12, "0")}` })
+  );
+  const parsed = parseProtectedGrantAlert({
+    count: PROTECTED_GRANT_ALERT_MAX_ACCOUNTS,
+    totalCount: 1250,
+    accounts: cappedAccounts,
+    timestamp: "2026-12-01T12:00:00.000Z",
+  });
+  assertEquals(parsed !== null, true);
+  assertEquals(parsed!.count, PROTECTED_GRANT_ALERT_MAX_ACCOUNTS);
+  assertEquals(parsed!.totalCount, 1250);
+
+  // Over the cap is refused, and totalCount smaller than accounts.length is refused.
+  assertEquals(
+    parseProtectedGrantAlert({ accounts: [...cappedAccounts, account({ accountId: "extra" })] }),
+    null,
+  );
+  for (const badTotal of [1, -1, 2.5, "10", null]) {
+    assertEquals(
+      parseProtectedGrantAlert({
+        accounts: [account(), account({ accountId: "0f1a0002-0000-4000-8000-000000000012" })],
+        totalCount: badTotal,
+      }),
+      null,
+    );
+  }
 });
 
 Deno.test("a malformed payload is refused whole", () => {
@@ -100,6 +132,17 @@ Deno.test("the email escapes every cell, including the platform label", () => {
   assertEquals(html.includes("&lt;script&gt;"), true);
   // The count in the prose comes from the validated accounts.
   assertEquals(html.includes("1 protected account(s)"), true);
+  assertEquals(html.includes("Showing the first"), false);
+});
+
+Deno.test("the email shows the total count and truncation notice when capped", () => {
+  const alert = parseProtectedGrantAlert({
+    accounts: [account(), account({ accountId: "0f1a0002-0000-4000-8000-000000000012" })],
+    totalCount: 1250,
+  })!;
+  const html = generateProtectedGrantEmail(alert);
+  assertEquals(html.includes("1250 protected account(s)"), true);
+  assertEquals(html.includes("Showing the first 2 of 1250 affected accounts."), true);
 });
 
 Deno.test("an unparseable grant expiry is shown as given, not as a crash", () => {

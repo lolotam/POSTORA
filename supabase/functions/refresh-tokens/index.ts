@@ -32,6 +32,7 @@ import {
   parseProtectedCadenceSettings,
   PROTECTED_CADENCE_SETTING_KEY,
   PROTECTED_CADENCE_STORY_DEFERRAL_REASON,
+  scopeCadenceRowToBinding,
   type CadenceAccountView,
   type CadenceRowView,
   type ProtectedCadenceSettings,
@@ -163,6 +164,9 @@ const GRANT_ALERT_CLAIM_KEY = 'protected_grant_alert_claim_until';
 const GRANT_ALERT_CLAIM_DESCRIPTION =
   'The send claim of the protected grant alert. The value is the lease end (UTC); the lease clock is the updated_at of this row.';
 const GRANT_ALERT_CLAIM_LEASE_MS = 5 * 60 * 1000;
+const GRANT_ALERT_MAX_ACCOUNTS = 1000;
+const PROFILE_LOOKUP_CHUNK_SIZE = 200;
+const HEALTH_ALERTS_SETTING_KEY = 'admin_email_token_health_alerts';
 
 // Max failures before marking as needs_reauth
 const MAX_FAILURES_BEFORE_REAUTH = 3;
@@ -1003,7 +1007,7 @@ function createProtectedPageDeps(supabaseAdmin: AnySupabase): ProtectedMetaPageD
 interface CadencePopulation {
   /** The protected Meta accounts whose token expiry is unknown. */
   accounts: CadenceAccountRow[];
-  /** The cadence rows, keyed by account id. */
+  /** The cadence rows scoped to the current binding, keyed by account id. */
   rows: Map<string, CadenceRowView>;
   /**
    * The bound User grant expiry, keyed by account id. A null value means the
@@ -1011,6 +1015,10 @@ interface CadencePopulation {
    * known expiry.
    */
   grantExpiries: Map<string, string | null>;
+  /** The creation timestamp of each account's current Page binding. */
+  bindingCreatedAt: Map<string, string | null>;
+  /** Accounts whose stored cadence row predates the current Page binding. */
+  staleBindingRowIds: Set<string>;
   /**
    * Whether every read behind this population came back whole. An INCOMPLETE
    * population is an unknown answer: the selection starts nothing and the
@@ -1078,28 +1086,33 @@ const READ_MAX_PAGES = 40;
  * cast at the call site, the same way `AuthorityTable` is in
  * `protectedAccountCutover.ts`.
  */
-interface CadencePageQuery {
+interface CadencePageQuery extends PromiseLike<{ data?: unknown; error?: unknown }> {
   eq(column: string, value: unknown): CadencePageQuery;
+  gt(column: string, value: unknown): CadencePageQuery;
   in(column: string, values: unknown[]): CadencePageQuery;
   is(column: string, value: unknown): CadencePageQuery;
   not(column: string, operator: string, value: string): CadencePageQuery;
   order(column: string, options?: { ascending?: boolean }): CadencePageQuery;
-  range(from: number, to: number): PromiseLike<{ data?: unknown; error?: unknown }>;
+  limit(count: number): CadencePageQuery;
 }
 
 interface CadencePageTable {
   select(columns: string): CadencePageQuery;
 }
 
+interface PagedReadResult {
+  rows: unknown[];
+  complete: boolean;
+  truncated: boolean;
+  failed: boolean;
+}
+
 /**
- * Reads every row of one table, in bounded pages.
+ * Reads every row of one table, in bounded keyset pages.
  *
- * The walk is DETERMINISTIC: every page is ordered by the table's unique key,
- * so two pages can neither duplicate nor skip a row while the pages are
- * walked. The walk ends when a page comes back short, which is the only
- * complete answer. A failed or exhausted walk reports `complete: false`, and
- * the caller treats an incomplete read as an unknown answer, never as an
- * empty one.
+ * Keyset pagination (`orderBy > lastKey`) avoids the silent row skipping that
+ * offset `.range()` suffers when earlier-page rows are deleted or deactivated
+ * between page requests.
  */
 async function readRowsInPages(input: {
   supabaseAdmin: AnySupabase;
@@ -1108,30 +1121,50 @@ async function readRowsInPages(input: {
   orderBy: string;
   filter: (query: CadencePageQuery) => CadencePageQuery;
   event: string;
-}): Promise<{ rows: unknown[]; complete: boolean }> {
+}): Promise<PagedReadResult> {
   const rows: unknown[] = [];
+  let lastKey: string | number | null = null;
   for (let page = 0; page < READ_MAX_PAGES; page += 1) {
     let query = (input.supabaseAdmin.from(input.table) as CadencePageTable)
       .select(input.columns);
-    query = input.filter(query)
-      .order(input.orderBy, { ascending: true });
-    const { data, error } = await query.range(
-      page * READ_PAGE_SIZE,
-      (page + 1) * READ_PAGE_SIZE - 1,
-    );
+    query = input.filter(query);
+    if (lastKey !== null) {
+      query = query.gt(input.orderBy, lastKey);
+    }
+    const { data, error } = await query
+      .order(input.orderBy, { ascending: true })
+      .limit(READ_PAGE_SIZE);
     if (error || !Array.isArray(data)) {
       console.error('[refresh-tokens] protected cadence read failed', {
         event: input.event,
       });
-      return { rows, complete: false };
+      return { rows, complete: false, truncated: false, failed: true };
+    }
+    if (data.length === 0) {
+      return { rows, complete: true, truncated: false, failed: false };
     }
     rows.push(...data);
-    if (data.length < READ_PAGE_SIZE) return { rows, complete: true };
+    if (data.length < READ_PAGE_SIZE) {
+      return { rows, complete: true, truncated: false, failed: false };
+    }
+    const tail = data[data.length - 1] as Record<string, unknown> | null;
+    const nextKey = tail?.[input.orderBy];
+    if (
+      (typeof nextKey !== 'string' && typeof nextKey !== 'number') ||
+      nextKey === '' ||
+      nextKey === lastKey
+    ) {
+      console.error('[refresh-tokens] protected cadence read invalid cursor', {
+        event: input.event,
+      });
+      return { rows, complete: false, truncated: false, failed: true };
+    }
+    lastKey = nextKey;
   }
   console.error('[refresh-tokens] protected cadence read truncated', {
     event: input.event,
   });
-  return { rows, complete: false };
+  return { rows, complete: false, truncated: true, failed: false };
 }
 
 /** The Page linkage of one account: the Facebook User credential it holds. */
@@ -1252,6 +1285,8 @@ async function readCadencePopulation(input: {
     accounts: [],
     rows: new Map<string, CadenceRowView>(),
     grantExpiries: new Map<string, string | null>(),
+    bindingCreatedAt: new Map<string, string | null>(),
+    staleBindingRowIds: new Set<string>(),
     complete: false,
   };
 
@@ -1285,10 +1320,32 @@ async function readCadencePopulation(input: {
     return binding !== undefined && binding.userId === account.user_id;
   });
   if (protectedAccounts.length === 0) {
-    return { accounts: [], rows: new Map(), grantExpiries: new Map(), complete };
+    return {
+      accounts: [],
+      rows: new Map(),
+      grantExpiries: new Map(),
+      bindingCreatedAt: new Map(),
+      staleBindingRowIds: new Set(),
+      complete,
+    };
   }
 
   const rowsRead = await readCadenceRows(input.supabaseAdmin);
+  const bindingCreatedAt = new Map<string, string | null>();
+  const scopedRows = new Map<string, CadenceRowView>();
+  const staleBindingRowIds = new Set<string>();
+  for (const account of protectedAccounts) {
+    const createdAt = bindingsRead.bindings.get(account.id)?.createdAt ?? null;
+    bindingCreatedAt.set(account.id, createdAt);
+    const rawRow = rowsRead.rows.get(account.id);
+    const scopedRow = scopeCadenceRowToBinding(rawRow, createdAt);
+    if (rawRow !== undefined && scopedRow === undefined) {
+      staleBindingRowIds.add(account.id);
+    }
+    if (scopedRow !== undefined) {
+      scopedRows.set(account.id, scopedRow);
+    }
+  }
   const grantExpiryMap = grantExpiriesForAccounts(
     bindingsRead.bindings,
     grantsRead.expiries,
@@ -1297,8 +1354,10 @@ async function readCadencePopulation(input: {
 
   return {
     accounts: protectedAccounts,
-    rows: rowsRead.rows,
+    rows: scopedRows,
     grantExpiries: grantExpiryMap,
+    bindingCreatedAt,
+    staleBindingRowIds,
     complete: complete && rowsRead.complete,
   };
 }
@@ -1551,6 +1610,8 @@ interface CadenceSelection {
   due: CadenceAccountRow[];
   /** The age of the oldest recorded success among the due accounts. */
   oldestDueDays: number;
+  /** Accounts whose stored cadence row predates their current Page binding. */
+  staleBindingRowIds: Set<string>;
 }
 
 /**
@@ -1598,6 +1659,7 @@ async function selectCadenceAccounts(input: {
     mode: input.settings.mode,
     due: [],
     oldestDueDays: 0,
+    staleBindingRowIds: new Set<string>(),
   };
   if (input.settings.mode === 'off') return empty;
 
@@ -1662,7 +1724,10 @@ async function selectCadenceAccounts(input: {
       due: dueViews,
       rows: [...population.rows.values()],
       nowMs: input.now.getTime(),
+      activatedAtMs: input.settings.activatedAt,
+      bindingCreatedAt: population.bindingCreatedAt,
     }),
+    staleBindingRowIds: population.staleBindingRowIds,
   };
 }
 
@@ -1725,8 +1790,9 @@ async function runCadenceAccounts(input: {
       break;
     }
     if (startedIds.length >= maxPerRun) {
-      defer('Deferred: the protected cadence cap is reached');
-      continue;
+      // Once the per-run cap is reached, the remaining due accounts stay in the
+      // cadence backlog without writing noisy "skipped" refresh_history rows.
+      break;
     }
 
     // The Story guard, read as late as possible: immediately before the
@@ -1750,10 +1816,9 @@ async function runCadenceAccounts(input: {
           kind: 'deferred',
           reason: PROTECTED_CADENCE_STORY_DEFERRAL_REASON,
         },
-        // The rotation only: the RPC keeps the attempt evidence of any
-        // settled reconciliation, so the health classifier can trust
-        // last_outcome/last_reason.
-        isGuardDeferral: true,
+        // Keep attempt evidence of a settled reconciliation on the SAME
+        // binding; if the stored row predates a relink, replace it instead.
+        isGuardDeferral: !cadence.staleBindingRowIds.has(account.id),
       });
       continue;
     }
@@ -1834,7 +1899,7 @@ async function reportAccountHealth(input: {
     filter: (query: CadencePageQuery) => query.eq('is_active', true),
     event: 'protected_health_account_read_failed',
   });
-  if (!accountRead.complete) {
+  if (accountRead.failed) {
     // The denominator itself is an unknown answer: nothing is classified and
     // no alert leaves from partial fleet data.
     console.error('[health-check] the active account scan is incomplete', {
@@ -1842,44 +1907,54 @@ async function reportAccountHealth(input: {
     });
     return;
   }
+  if (accountRead.truncated) {
+    console.error('[health-check] the active account scan reached the page cap; protected classification skipped', {
+      event: 'protected_health_account_scan_truncated',
+    });
+  }
   const activeRows = accountRead.rows as HealthAccountRow[];
   if (activeRows.length === 0) return;
 
   const healthNow = input.now;
+  const protectedReportingEnabled = protectedContext.cadence.mode !== 'off';
 
-  // The protected population and its reads. EVERY protected health account
-  // gets its grant expiry and its Page linkage read here — not only the
-  // null-expiry cadence candidates the selection read — so a known-expiry
-  // account never loses its grant warning.
+  // The protected population and its reads. When the cadence is `off`, skip
+  // protected metadata and bookkeeping reads on busy sweeps too.
   const protectedRows = activeRows.filter((account) =>
     protectedContext.accountMode(account) === 'protected' &&
     isProtectedMetaRefreshPlatform(account.platform)
   );
-  const bindingsRead = protectedRows.length > 0
+  const bindingsRead = protectedReportingEnabled && protectedRows.length > 0
     ? await readProtectedBindings(supabaseAdmin)
     : { bindings: new Map<string, ProtectedBindingView>(), complete: true };
-  const grantsRead = protectedRows.length > 0
+  const grantsRead = protectedReportingEnabled && protectedRows.length > 0
     ? await readGrantExpiries(supabaseAdmin)
     : { expiries: new Map<string, string | null>(), complete: true };
-  const grantExpiries = grantExpiriesForAccounts(
-    bindingsRead.bindings,
-    grantsRead.expiries,
-    protectedRows.map((account) => account.id),
-  );
+  const grantExpiries = protectedReportingEnabled
+    ? grantExpiriesForAccounts(
+      bindingsRead.bindings,
+      grantsRead.expiries,
+      protectedRows.map((account) => account.id),
+    )
+    : new Map<string, string | null>();
 
   // The bookkeeping, read after the sweep. An INCOMPLETE read is an unknown
   // answer: a missing row must never read as a confirmed absence, so the
   // protected classification is skipped for that run.
-  const rowsRead = await readCadenceRows(supabaseAdmin);
+  const rowsRead = protectedReportingEnabled
+    ? await readCadenceRows(supabaseAdmin)
+    : { rows: new Map<string, CadenceRowView>(), complete: true };
   const rows = rowsRead.rows;
   // The grant surface needs the linkage to resolve an expiry; the row
   // surface needs only the bookkeeping. Both are unknown answers when
   // incomplete, and the protected accounts leave the population rather than
-  // being judged from missing data.
-  const grantDataComplete = bindingsRead.complete && grantsRead.complete;
-  const rowsComplete = rowsRead.complete;
-  const protectedDataComplete = grantDataComplete && rowsComplete;
-  if (!protectedDataComplete && protectedRows.length > 0) {
+  // being judged from missing data. Active-account scan truncation at the
+  // page cap only marks the protected classification incomplete so the fleet
+  // health alert and grant warnings continue to operate.
+  const grantDataComplete = protectedReportingEnabled && bindingsRead.complete && grantsRead.complete;
+  const rowsComplete = protectedReportingEnabled && rowsRead.complete;
+  const protectedDataComplete = !accountRead.truncated && grantDataComplete && rowsComplete;
+  if (protectedReportingEnabled && (!grantDataComplete || !rowsComplete) && protectedRows.length > 0) {
     console.error('[health-check] the protected health data is incomplete', {
       event: 'protected_health_data_unavailable',
     });
@@ -1890,6 +1965,7 @@ async function reportAccountHealth(input: {
   // grace and the unreconciled count. A direct Instagram login and a
   // known-expiry account are never in the queue.
   const isCadenceEligible = (account: HealthAccountRow): boolean =>
+    protectedReportingEnabled &&
     (account.token_expires_at ?? null) === null &&
     bindingsRead.bindings.get(account.id)?.userId === account.user_id;
 
@@ -1904,51 +1980,51 @@ async function reportAccountHealth(input: {
     const isProtected =
       protectedContext.accountMode(account) === 'protected' &&
       isProtectedMetaRefreshPlatform(account.platform);
-    const row = rows.get(account.id);
-    let graceAnchorMs: number | null = null;
+    const binding = protectedReportingEnabled ? bindingsRead.bindings.get(account.id) : undefined;
     const eligible = isProtected && isCadenceEligible(account);
+    const scopedRow = eligible
+      ? scopeCadenceRowToBinding(rows.get(account.id), binding?.createdAt ?? null)
+      : undefined;
+    let graceAnchorMs: number | null = null;
     if (eligible && activatedAtMs !== null) {
-      const linkedMs = parseIsoTimestamp(bindingsRead.bindings.get(account.id)?.createdAt ?? null);
+      const linkedMs = parseIsoTimestamp(binding?.createdAt ?? null);
       graceAnchorMs = linkedMs !== null ? Math.max(activatedAtMs, linkedMs) : activatedAtMs;
     }
     return {
       account,
       isProtected,
       eligible,
+      scopedRow,
       classification: classifyAccountHealth({
         tokenExpiresAt: account.token_expires_at ?? null,
         needsReauth: account.needs_reauth === true,
         isProtected,
-        // The bookkeeping speaks only for the accounts the cadence is
-        // RESPONSIBLE for. A row that outlived its Page linkage (the binding
-        // was removed, the RPC's foreign key keeps the row) must not drive
-        // the classification of an account the cadence can no longer
-        // reconcile: it is judged by the no-row grace path instead.
-        hasCadenceRow: eligible && row !== undefined,
-        lastSuccessAt: eligible ? row?.last_success_at ?? null : null,
+        cadenceEligible: eligible,
+        hasCadenceRow: eligible && scopedRow !== undefined,
+        lastSuccessAt: eligible ? scopedRow?.last_success_at ?? null : null,
         intervalDays: protectedContext.cadence.intervalDays,
         nowMs: healthNow.getTime(),
         graceAnchorMs,
-        storyGuardOnly: eligible && isStoryGuardOnlyRow(row),
+        storyGuardOnly: eligible && isStoryGuardOnlyRow(scopedRow),
       }),
     };
   });
 
   // The protected accounts that are not refused. Their counts are reported
-  // to the admin in every mode: a protected account with no recent
-  // successful reconciliation is stale, and a bound User grant that expires
-  // soon, or that has already expired, needs a reconnect that only the owner
-  // can perform. Neither count latches anything.
-  const protectedAccounts = classified.filter((entry) =>
-    entry.isProtected && !input.refusedAccountIds.has(entry.account.id)
-  );
+  // to the admin in every mode (`report` and `on`): a protected account with
+  // no recent successful reconciliation is stale, and a bound User grant that
+  // expires soon, or that has already expired, needs a reconnect that only
+  // the owner can perform. Neither count latches anything.
+  const protectedAccounts = protectedReportingEnabled
+    ? classified.filter((entry) => entry.isProtected && !input.refusedAccountIds.has(entry.account.id))
+    : [];
   const protectedStaleCount = protectedDataComplete
     ? protectedAccounts.filter((entry) => entry.classification.protectedStale).length
     : 0;
   // The unreconciled count is the QUEUE the grace measures: only the
   // cadence-eligible accounts.
   const protectedUnreconciledCount = protectedDataComplete
-    ? protectedAccounts.filter((entry) => entry.eligible && !rows.has(entry.account.id)).length
+    ? protectedAccounts.filter((entry) => entry.eligible && entry.scopedRow === undefined).length
     : 0;
   const grantExpiring = grantDataComplete
     ? protectedAccounts.filter((entry) =>
@@ -1959,7 +2035,7 @@ async function reportAccountHealth(input: {
     )
     : [];
 
-  if (protectedAccounts.length > 0) {
+  if (protectedReportingEnabled && protectedAccounts.length > 0) {
     console.log('[health-check] protected Meta accounts', {
       event: 'protected_health_report',
       count: protectedAccounts.length,
@@ -1969,6 +2045,17 @@ async function reportAccountHealth(input: {
       data_complete: protectedDataComplete,
     });
   }
+
+  // Lazy lookup of the admin health-alert toggle so sweeps with disabled
+  // alerts neither claim nor post to `send-token-failure-alert`, while
+  // healthy sweeps incur no extra settings read.
+  let cachedHealthAlertsEnabled: boolean | null = null;
+  const checkHealthAlertsEnabled = async (): Promise<boolean> => {
+    if (cachedHealthAlertsEnabled === null) {
+      cachedHealthAlertsEnabled = await areHealthAlertsEnabled(supabaseAdmin);
+    }
+    return cachedHealthAlertsEnabled;
+  };
 
   // The protected grant alert. It has its OWN cooldown, persisted so a cold
   // start or another worker honours it, and it does NOT depend on the
@@ -1980,7 +2067,7 @@ async function reportAccountHealth(input: {
   // overlapping sweeps both read the same expired cooldown, but only ONE
   // wins the compare-and-set on the claim key, so only one sends. The claim
   // is taken ONLY when this sweep actually intends to send.
-  const mayAlertOnGrants = grantExpiring.length > 0 && protectedContext.cadence.mode !== 'off';
+  const mayAlertOnGrants = grantExpiring.length > 0 && protectedReportingEnabled;
   // The cooldown is read only when this sweep could send: nothing is read
   // for a sweep that has no expiring grant or runs with the cadence off.
   const grantCooldown = mayAlertOnGrants
@@ -1992,12 +2079,12 @@ async function reportAccountHealth(input: {
     grantCooldown.at === null ||
     (healthNow.getTime() - grantCooldown.at) > HEALTH_ALERT_COOLDOWN_MS
   );
-  const wantsToSend = mayAlertOnGrants && cooldownFree;
+  const wantsToSendGrantAlert = mayAlertOnGrants && cooldownFree && await checkHealthAlertsEnabled();
   let claimed = false;
-  if (wantsToSend) {
+  if (wantsToSendGrantAlert) {
     claimed = await claimGrantAlertSend(supabaseAdmin, healthNow);
   }
-  if (wantsToSend && claimed) {
+  if (wantsToSendGrantAlert && claimed) {
     console.log(`[protected-grant-alert] ${grantExpiring.length} protected grants expire or have expired, sending admin alert`);
     const delivered = await sendProtectedGrantAlert({
       supabaseAdmin,
@@ -2026,7 +2113,7 @@ async function reportAccountHealth(input: {
   // with the classification above.
   //
   // When the protected reads are incomplete, only the accounts whose
-  // classification DEPENDS on those reads (the null-expiry cadence ones)
+  // classification DEPENDS on those reads (the null-expiry, non-reauth ones)
   // leave the denominator: a known-expiry or reconnect-required account is
   // judged by the account row alone, and an outage in bookkeeping must not
   // make the fleet look healthier than it is.
@@ -2034,8 +2121,12 @@ async function reportAccountHealth(input: {
   const healthAccounts = classified.filter((entry) => {
     if (input.refusedAccountIds.has(entry.account.id)) return false;
     if (!includeProtected && entry.isProtected) return false;
-    if (includeProtected && entry.isProtected && !protectedDataComplete &&
-      (entry.account.token_expires_at ?? null) === null
+    if (
+      includeProtected &&
+      entry.isProtected &&
+      !protectedDataComplete &&
+      (entry.account.token_expires_at ?? null) === null &&
+      entry.account.needs_reauth !== true
     ) {
       return false;
     }
@@ -2056,7 +2147,8 @@ async function reportAccountHealth(input: {
 
   // Check if we should send a health alert
   const shouldSendHealthAlert = healthPercentage < HEALTH_THRESHOLD_PERCENT &&
-    (!lastHealthAlertSentAt || (healthNow.getTime() - lastHealthAlertSentAt.getTime()) > HEALTH_ALERT_COOLDOWN_MS);
+    (!lastHealthAlertSentAt || (healthNow.getTime() - lastHealthAlertSentAt.getTime()) > HEALTH_ALERT_COOLDOWN_MS) &&
+    await checkHealthAlertsEnabled();
 
   if (shouldSendHealthAlert) {
     console.log(`[health-alert] Health ${healthPercentage}% is below threshold ${HEALTH_THRESHOLD_PERCENT}%, sending admin alert`);
@@ -2090,9 +2182,13 @@ async function reportAccountHealth(input: {
               healthyCount,
               expiredCount,
               needsReauthCount,
-              protectedStaleCount,
-              protectedUnreconciledCount,
-              grantExpiringCount: grantExpiring.length,
+              ...(protectedReportingEnabled
+                ? {
+                  protectedStaleCount,
+                  protectedUnreconciledCount,
+                  grantExpiringCount: grantExpiring.length,
+                }
+                : {}),
               timestamp: healthNow.toISOString(),
             }
           }),
@@ -2118,11 +2214,42 @@ async function reportAccountHealth(input: {
 }
 
 /**
+ * Checks whether admin health/grant alerts are enabled before claiming or posting.
+ *
+ * Defaults to enabled when the setting row is absent or unreadable so a
+ * settings read hiccup never suppresses a genuine health alert (the receiver
+ * still enforces the authoritative check).
+ */
+async function areHealthAlertsEnabled(supabaseAdmin: AnySupabase): Promise<boolean> {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('app_settings')
+      .select('value')
+      .eq('key', HEALTH_ALERTS_SETTING_KEY)
+      .maybeSingle();
+    if (error || !data) return true;
+    const raw = data.value;
+    if (raw === false || raw === 'false') return false;
+    if (typeof raw === 'string') {
+      try {
+        return JSON.parse(raw) !== false;
+      } catch {
+        return true;
+      }
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+/**
  * The persisted 24-hour cooldown of the protected grant alert.
  *
- * `at` is null when no delivery was ever recorded. A read that fails, by a
- * returned error or a throw, is reported as NOT readable: the caller treats
- * it as an active cooldown. The driver text is never logged.
+ * `at` is null when no delivery was ever recorded. An existing row whose
+ * value is not a valid timestamp, or any read failure, is reported as NOT
+ * readable: the caller treats it as an active cooldown. The driver text is
+ * never logged.
  */
 async function readGrantAlertCooldown(
   supabaseAdmin: AnySupabase,
@@ -2140,7 +2267,10 @@ async function readGrantAlertCooldown(
       .eq('key', GRANT_ALERT_COOLDOWN_KEY)
       .maybeSingle();
     if (error) return unreadable();
-    return { readable: true, at: parseIsoTimestamp(typeof data?.value === 'string' ? data.value : null) };
+    if (!data) return { readable: true, at: null };
+    const at = parseIsoTimestamp(typeof data.value === 'string' ? data.value : null);
+    if (at === null) return unreadable();
+    return { readable: true, at };
   } catch {
     return unreadable();
   }
@@ -2186,10 +2316,11 @@ async function rememberGrantAlertSentAt(supabaseAdmin: AnySupabase, at: Date): P
 async function claimGrantAlertSend(supabaseAdmin: AnySupabase, now: Date): Promise<boolean> {
   const claimUntil = new Date(now.getTime() + GRANT_ALERT_CLAIM_LEASE_MS).toISOString();
   const leaseCutoff = new Date(now.getTime() - GRANT_ALERT_CLAIM_LEASE_MS).toISOString();
+  const updatedAt = now.toISOString();
   try {
     const { data: claimed, error } = await supabaseAdmin
       .from('app_settings')
-      .update({ value: claimUntil })
+      .update({ value: claimUntil, updated_at: updatedAt })
       .eq('key', GRANT_ALERT_CLAIM_KEY)
       .lt('updated_at', leaseCutoff)
       .select('key');
@@ -2201,6 +2332,7 @@ async function claimGrantAlertSend(supabaseAdmin: AnySupabase, now: Date): Promi
         key: GRANT_ALERT_CLAIM_KEY,
         value: claimUntil,
         description: GRANT_ALERT_CLAIM_DESCRIPTION,
+        updated_at: updatedAt,
       });
     // A unique violation means another sweep holds the claim.
     return !insertError;
@@ -2217,14 +2349,14 @@ async function claimGrantAlertSend(supabaseAdmin: AnySupabase, now: Date): Promi
 /**
  * Whether a successful alert response is a CONFIRMED delivery.
  *
- * An HTTP 200 can still be a SKIPPED alert (delivery disabled by admin): only
- * a body that does not say `delivered: false` counts as a send, and a body
- * that is not JSON is unconfirmed. A cooldown starts only on a confirmed send.
+ * Both alert receivers emit explicit `delivered: true` after provider
+ * acceptance and `delivered: false` when skipped; anything else is treated
+ * as unconfirmed so retries are not suppressed.
  */
 async function isConfirmedAlertDelivery(response: Response): Promise<boolean> {
   try {
     const result = await response.json() as { delivered?: boolean } | null;
-    return result?.delivered !== false;
+    return result?.delivered === true;
   } catch {
     return false;
   }
@@ -2254,16 +2386,22 @@ async function sendProtectedGrantAlert(input: {
   accounts: Array<{ account: HealthAccountRow; grantExpiresAt: string | null }>;
   now: Date;
 }): Promise<boolean> {
-  const userIds = [...new Set(input.accounts.map((entry) => entry.account.user_id))];
-  const { data: profiles } = await input.supabaseAdmin
-    .from('profiles')
-    .select('id, email')
-    .in('id', userIds);
-  const emailByUser = new Map(
-    (profiles ?? []).map((profile: { id: string; email: string }) => [profile.id, profile.email]),
-  );
+  const totalCount = input.accounts.length;
+  const capped = input.accounts.slice(0, GRANT_ALERT_MAX_ACCOUNTS);
+  const userIds = [...new Set(capped.map((entry) => entry.account.user_id))];
+  const emailByUser = new Map<string, string>();
+  for (let i = 0; i < userIds.length; i += PROFILE_LOOKUP_CHUNK_SIZE) {
+    const chunk = userIds.slice(i, i + PROFILE_LOOKUP_CHUNK_SIZE);
+    const { data: profiles } = await input.supabaseAdmin
+      .from('profiles')
+      .select('id, email')
+      .in('id', chunk);
+    for (const profile of (profiles ?? []) as Array<{ id: string; email: string }>) {
+      emailByUser.set(profile.id, profile.email);
+    }
+  }
 
-  const accounts = input.accounts.map((entry) => ({
+  const accounts = capped.map((entry) => ({
     accountId: entry.account.id,
     platform: entry.account.platform,
     username: entry.account.platform_username ?? null,
@@ -2284,6 +2422,7 @@ async function sendProtectedGrantAlert(input: {
         body: JSON.stringify({
           protectedGrantAlert: {
             count: accounts.length,
+            totalCount,
             accounts,
             timestamp: input.now.toISOString(),
           },
@@ -2295,10 +2434,10 @@ async function sendProtectedGrantAlert(input: {
       return false;
     }
     if (!await isConfirmedAlertDelivery(response)) {
-      console.log('[protected-grant-alert] The delivery is disabled by admin; nothing was sent');
+      console.log('[protected-grant-alert] The delivery is disabled or unconfirmed; nothing was sent');
       return false;
     }
-    console.log(`[protected-grant-alert] Alert sent for ${accounts.length} accounts`);
+    console.log(`[protected-grant-alert] Alert sent for ${accounts.length}/${totalCount} accounts`);
     return true;
   } catch (error) {
     console.error('[protected-grant-alert] Failed to send the alert:', error);

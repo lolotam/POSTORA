@@ -293,14 +293,39 @@ Deno.test("the protected grant branch keeps its own contract", async () => {
     assertEquals(result.status, 502);
     assertEquals(current.sent.length, 0);
   }
-  // A confirmed send reports delivered.
+  // A confirmed send reports explicit delivered: true.
   {
     const current = probe();
     const handler = await loadHandler(current);
     const result = await call(handler, { protectedGrantAlert: GRANT_ALERT }, SERVICE_ROLE_KEY);
     assertEquals(result.status, 200);
-    assertEquals(result.json.delivered !== false, true);
+    assertEquals(result.json.delivered, true);
     assertEquals(current.sent.length, 1);
+  }
+  // A capped 1000-account payload with totalCount uses totalCount in the subject.
+  {
+    const current = probe();
+    const handler = await loadHandler(current);
+    const cappedAccounts = Array.from({ length: 1000 }, (_, index) => ({
+      ...GRANT_ALERT.accounts[0],
+      accountId: `0f1a0001-0000-4000-8000-${String(index).padStart(12, "0")}`,
+    }));
+    const result = await call(
+      handler,
+      {
+        protectedGrantAlert: {
+          count: 1000,
+          totalCount: 1250,
+          accounts: cappedAccounts,
+          timestamp: GRANT_ALERT.timestamp,
+        },
+      },
+      SERVICE_ROLE_KEY,
+    );
+    assertEquals(result.status, 200);
+    assertEquals(result.json.delivered, true);
+    assertEquals(current.sent.length, 1);
+    assertEquals(current.sent[0].subject.includes("1250 protected account(s)"), true);
   }
 });
 

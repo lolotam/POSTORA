@@ -19,6 +19,7 @@ import {
   PROTECTED_CADENCE_RETRY_BACKOFF_DAYS,
   PROTECTED_CADENCE_STORY_DEFERRAL_REASON,
   sanitizeCadenceReason,
+  scopeCadenceRowToBinding,
   type CadenceAccountView,
   type CadenceRowView,
 } from "./protectedRefreshCadence.ts";
@@ -464,9 +465,63 @@ Deno.test("an account that was never reconciled successfully is measured from it
   assertEquals(oldestDueDays({ due, rows, nowMs: NOW }), 12);
 });
 
-Deno.test("an account with no row at all contributes nothing to the oldest age", () => {
+Deno.test("an account with no row at all contributes nothing when no anchor exists", () => {
   const due = [account({ id: "no_row" })];
   assertEquals(oldestDueDays({ due, rows: [], nowMs: NOW }), 0);
+});
+
+Deno.test("an account with no row measures age from the later of activatedAt and binding createdAt", () => {
+  const due = [account({ id: "pre_activation" }), account({ id: "post_activation" })];
+  const bindingCreatedAt = new Map<string, string | null>([
+    ["pre_activation", new Date(NOW - 20 * DAY_MS).toISOString()],
+    ["post_activation", new Date(NOW - 5 * DAY_MS).toISOString()],
+  ]);
+  // pre_activation was linked 20d ago, activated 10d ago -> waits 10d.
+  // post_activation was linked 5d ago, activated 10d ago -> waits 5d.
+  assertEquals(
+    oldestDueDays({
+      due,
+      rows: [],
+      nowMs: NOW,
+      activatedAtMs: NOW - 10 * DAY_MS,
+      bindingCreatedAt,
+    }),
+    10,
+  );
+  // Without activatedAt (report mode), binding createdAt still reports 20d.
+  assertEquals(
+    oldestDueDays({
+      due,
+      rows: [],
+      nowMs: NOW,
+      activatedAtMs: null,
+      bindingCreatedAt,
+    }),
+    20,
+  );
+});
+
+Deno.test("scopeCadenceRowToBinding discards pre-relink rows and pre-relink success clocks", () => {
+  const bindingCreatedAt = new Date(NOW - 5 * DAY_MS).toISOString();
+  // An old row whose last outcome predates the new binding is discarded whole.
+  const oldRow = cadenceRow("acct-1", {
+    last_success_at: new Date(NOW - 6 * DAY_MS).toISOString(),
+    last_outcome_at: new Date(NOW - 6 * DAY_MS).toISOString(),
+    last_outcome: "committed_failure",
+  });
+  assertEquals(scopeCadenceRowToBinding(oldRow, bindingCreatedAt), undefined);
+
+  // A Story guard deferral after relinking moved last_outcome_at, but the
+  // old last_success_at must still be cleared.
+  const storyAfterRelink = cadenceRow("acct-1", {
+    last_success_at: new Date(NOW - 10 * DAY_MS).toISOString(),
+    last_outcome_at: new Date(NOW - 1 * DAY_MS).toISOString(),
+    last_outcome: "deferred",
+    last_reason: "story_job_in_flight",
+  });
+  const scoped = scopeCadenceRowToBinding(storyAfterRelink, bindingCreatedAt);
+  assertEquals(scoped?.last_success_at, null);
+  assertEquals(scoped?.last_outcome, "deferred");
 });
 
 // ---------------------------------------------------------------------------
@@ -763,6 +818,24 @@ Deno.test("a protected account that needs a reconnect is never healthy", () => {
   assertEquals(classification.healthy, false);
   assertEquals(classification.needsReauth, true);
   assertEquals(classification.expired, false);
+});
+
+Deno.test("a non-cadence-eligible protected account with null expiry is classified as stale", () => {
+  const classification = classifyAccountHealth({
+    tokenExpiresAt: null,
+    needsReauth: false,
+    isProtected: true,
+    cadenceEligible: false,
+    hasCadenceRow: false,
+    lastSuccessAt: null,
+    intervalDays: 7,
+    nowMs: NOW,
+    graceAnchorMs: null,
+  });
+  assertEquals(classification.healthy, false);
+  assertEquals(classification.expired, false);
+  assertEquals(classification.needsReauth, false);
+  assertEquals(classification.protectedStale, true);
 });
 
 // ---------------------------------------------------------------------------

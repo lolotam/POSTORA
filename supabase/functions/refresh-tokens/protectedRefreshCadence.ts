@@ -410,17 +410,46 @@ export function capCadenceSelection<T extends CadenceAccountView>(
 }
 
 /**
+ * Scopes a cadence bookkeeping row to the current Page binding.
+ *
+ * A row whose recorded evidence predates the binding's creation belongs to an
+ * earlier linkage and must not carry over after relinking. When a Story-guard
+ * deferral updated `last_outcome_at` after relinking while preserving an older
+ * `last_success_at`, only the stale success timestamp is cleared.
+ */
+export function scopeCadenceRowToBinding(
+  row: CadenceRowView | undefined,
+  bindingCreatedAt: string | null | undefined,
+): CadenceRowView | undefined {
+  if (!row) return undefined;
+  const bindingMs = parseTimestamp(bindingCreatedAt);
+  if (bindingMs === null) return row;
+
+  const evidenceMs = parseTimestamp(row.last_outcome_at) ?? parseTimestamp(row.created_at);
+  if (evidenceMs !== null && evidenceMs < bindingMs) return undefined;
+
+  const successMs = parseTimestamp(row.last_success_at);
+  if (successMs !== null && successMs < bindingMs) {
+    return { ...row, last_success_at: null };
+  }
+  return row;
+}
+
+/**
  * The age of the oldest recorded success among the due accounts, in whole
  * days.
  *
  * An account that has never been reconciled successfully is measured from the
- * moment its bookkeeping row was created, so the accounts that have waited
- * longest are the ones the number reports.
+ * moment its bookkeeping row was created; an account with no row at all is
+ * measured from the later of the switch-on stamp and its binding's creation
+ * time, so never-reconciled accounts are not invisible in the metric.
  */
 export function oldestDueDays(input: {
   due: readonly CadenceAccountView[];
   rows: readonly CadenceRowView[];
   nowMs: number;
+  activatedAtMs?: number | null;
+  bindingCreatedAt?: ReadonlyMap<string, string | null>;
 }): number {
   const rowsByAccount = new Map<string, CadenceRowView>();
   for (const row of input.rows) rowsByAccount.set(row.social_account_id, row);
@@ -428,8 +457,15 @@ export function oldestDueDays(input: {
   let oldest = 0;
   for (const account of input.due) {
     const row = rowsByAccount.get(account.id);
-    const ageFrom =
+    let ageFrom =
       parseTimestamp(row?.last_success_at ?? null) ?? parseTimestamp(row?.created_at ?? null);
+    if (ageFrom === null && !row) {
+      const linkedMs = parseTimestamp(input.bindingCreatedAt?.get(account.id) ?? null);
+      const activatedMs = input.activatedAtMs ?? null;
+      ageFrom = activatedMs !== null && linkedMs !== null
+        ? Math.max(activatedMs, linkedMs)
+        : (activatedMs ?? linkedMs);
+    }
     if (ageFrom === null) continue;
     const ageDays = Math.floor((input.nowMs - ageFrom) / DAY_MS);
     if (ageDays > oldest) oldest = ageDays;
@@ -489,6 +525,14 @@ export function classifyAccountHealth(input: {
   intervalDays: number;
   nowMs: number;
   /**
+   * Whether the cadence is responsible for reconciling this account (null
+   * expiry with an owner-matched Page binding). A protected account with a
+   * null expiry that the cadence cannot reconcile (e.g. direct Instagram
+   * or an unbound/cross-owner account) is classified as stale rather than
+   * staying healthy forever.
+   */
+  cadenceEligible?: boolean;
+  /**
    * The per-account anchor of the no-row grace: the later of the switch-on
    * stamp and the moment the account became cadence-eligible. Null when the
    * account gets no grace at all.
@@ -512,6 +556,10 @@ export function classifyAccountHealth(input: {
 
   if (needsReauth) {
     return { healthy: false, expired: false, needsReauth, protectedStale: false };
+  }
+
+  if (input.cadenceEligible === false) {
+    return { healthy: false, expired: false, needsReauth, protectedStale: true };
   }
 
   if (!input.hasCadenceRow) {

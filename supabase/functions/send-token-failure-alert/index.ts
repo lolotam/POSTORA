@@ -193,7 +193,7 @@ Deno.serve(async (req) => {
         const sent = await resend.emails.send({
           from: 'Postora Alerts <admin@postora.cloud>',
           to: [adminEmail],
-          subject: `⏳ ${parsedGrantAlert.count} protected account(s) need a reconnect`,
+          subject: `⏳ ${parsedGrantAlert.totalCount} protected account(s) need a reconnect`,
           html: grantEmailHtml,
         });
         // resend@2 resolves with its own error envelope instead of throwing:
@@ -216,7 +216,7 @@ Deno.serve(async (req) => {
       }
 
       return new Response(
-        JSON.stringify({ success: true, message: `Protected grant alert sent to ${adminEmail}` }),
+        JSON.stringify({ success: true, delivered: true, message: `Protected grant alert sent to ${adminEmail}` }),
         { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }

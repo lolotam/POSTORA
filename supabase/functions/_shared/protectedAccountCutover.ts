@@ -154,6 +154,39 @@ export type ProtectedAuthorityOwnership =
   | { status: "none" }
   | { status: "unreadable" };
 
+type AuthorityTableReadResult =
+  | { ok: true; owns: boolean }
+  | { ok: false };
+
+async function readUserAuthorityTable(
+  client: AuthorityReaderClient,
+  table: string,
+  owner: string,
+): Promise<AuthorityTableReadResult> {
+  const query = (client.from(table) as AuthorityTable)
+    .select("social_account_id, user_id")
+    .eq("user_id", owner);
+
+  let response: { data?: unknown; error?: unknown };
+  try {
+    response = await query;
+  } catch {
+    return { ok: false };
+  }
+  if (!response || response.error || !Array.isArray(response.data)) {
+    return { ok: false };
+  }
+
+  for (const row of response.data as Array<Record<string, unknown>>) {
+    if (typeof row?.user_id !== "string") return { ok: false };
+    // The filter is applied by the database. The comparison here is the
+    // second half of the same check: a row that is not owned by this user
+    // is not this user's authority.
+    if (row.user_id.trim().toLowerCase() === owner) return { ok: true, owns: true };
+  }
+  return { ok: true, owns: false };
+}
+
 /**
  * Whether this USER already owns a protected Meta authority.
  *
@@ -165,10 +198,11 @@ export type ProtectedAuthorityOwnership =
  * The read is EXISTENCE ONLY, on the same two authority tables, and it never
  * selects a token. Only `social_account_id` and `user_id` are read.
  *
- * A failed or malformed read answers `unreadable`, not `none`. A confirmed
- * absence in both tables answers `none`. The difference matters: a user whose
- * authority cannot be read must not be downgraded to the legacy branch, which
- * does not renew the protected grant.
+ * Each table read retries once on a transient error so a single hiccup does
+ * not block legacy connects. If the retry also fails, it answers
+ * `unreadable`, not `none`: a user whose authority cannot be confirmed must
+ * not be downgraded to the legacy branch, which does not renew the
+ * protected grant.
  */
 export async function userOwnsProtectedAuthority(
   client: AuthorityReaderClient,
@@ -178,32 +212,15 @@ export async function userOwnsProtectedAuthority(
   if (!owner) return { status: "none" };
 
   for (const table of AUTHORITY_TABLES) {
-    const query = (client.from(table) as AuthorityTable)
-      .select("social_account_id, user_id")
-      .eq("user_id", owner);
-
-    let response: { data?: unknown; error?: unknown };
-    try {
-      response = await query;
-    } catch {
+    let attempt = await readUserAuthorityTable(client, table, owner);
+    if (!attempt.ok) {
+      attempt = await readUserAuthorityTable(client, table, owner);
+    }
+    if (!attempt.ok) {
       logAuthorityReadFailure(table);
       return { status: "unreadable" };
     }
-    if (!response || response.error || !Array.isArray(response.data)) {
-      logAuthorityReadFailure(table);
-      return { status: "unreadable" };
-    }
-
-    for (const row of response.data as Array<Record<string, unknown>>) {
-      if (typeof row?.user_id !== "string") {
-        logAuthorityReadFailure(table);
-        return { status: "unreadable" };
-      }
-      // The filter is applied by the database. The comparison here is the
-      // second half of the same check: a row that is not owned by this user
-      // is not this user's authority.
-      if (row.user_id.trim().toLowerCase() === owner) return { status: "owns" };
-    }
+    if (attempt.owns) return { status: "owns" };
   }
 
   return { status: "none" };

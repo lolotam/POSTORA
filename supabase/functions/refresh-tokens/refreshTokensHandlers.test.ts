@@ -165,9 +165,17 @@ interface Probe {
   /** The read outcome of the bound grant expiries. */
   grantReadMode: "ok" | "error";
   /** The persisted grant-alert cooldown, when the test plants one. */
-  grantAlertLastSentAt?: string | null;
+  grantAlertLastSentAt?: unknown;
+  /** Forces an explicit app_settings row even when grantAlertLastSentAt is null. */
+  grantAlertRowPresent?: boolean;
   /** The read outcome of the persisted grant-alert cooldown. */
   grantAlertReadMode?: "ok" | "error";
+  /** Whether admin health/grant email alerts are enabled in app_settings (default true). */
+  healthAlertsEnabled?: boolean;
+  /** Optional hook invoked on each paged social_accounts read. */
+  onAccountPageRead?: (pageCall: number, current: Probe) => void;
+  /** Internal counter for paged social_accounts reads. */
+  accountPageReadCalls?: number;
   /**
    * The `updated_at` of the persisted grant-alert claim row (its lease
    * clock), when the test plants one. Absent means no claim row exists.
@@ -489,8 +497,10 @@ function installClient(current: Probe) {
     inFilter: { column: string; values: unknown[] } | null = null;
     isFilters: Array<{ column: string; value: unknown }> = [];
     ltFilters: Array<{ column: string; value: unknown }> = [];
+    gtFilters: Array<{ column: string; value: unknown }> = [];
     notFilters: Array<{ column: string; operator: string; value: string }> = [];
     rangeFilter: { from: number; to: number } | null = null;
+    limitCount: number | null = null;
     orFilters: string[] = [];
     op = "select";
     one = false;
@@ -511,6 +521,10 @@ function installClient(current: Probe) {
     }
     lt(column: string, value: unknown) {
       this.ltFilters.push({ column, value });
+      return this;
+    }
+    gt(column: string, value: unknown) {
+      this.gtFilters.push({ column, value });
       return this;
     }
     or(filters: string) {
@@ -539,7 +553,8 @@ function installClient(current: Probe) {
       this.rangeFilter = { from, to };
       return this;
     }
-    limit() {
+    limit(count?: number) {
+      this.limitCount = typeof count === "number" ? count : null;
       return this;
     }
     single() {
@@ -591,7 +606,29 @@ function installClient(current: Probe) {
           !values.includes(String((row as Record<string, unknown>)?.[filter.column]))
         );
       }
+      for (const filter of this.gtFilters) {
+        filtered = filtered.filter((row) => {
+          const value = (row as Record<string, unknown>)?.[filter.column];
+          if (typeof value === "string" && typeof filter.value === "string") {
+            return value > filter.value;
+          }
+          if (typeof value === "number" && typeof filter.value === "number") {
+            return value > filter.value;
+          }
+          return false;
+        });
+      }
+      if (this.orderColumn === "id" || this.orderColumn === "social_account_id") {
+        const col = this.orderColumn;
+        filtered = [...filtered].sort((left, right) => {
+          const a = String((left as Record<string, unknown>)?.[col] ?? "");
+          const b = String((right as Record<string, unknown>)?.[col] ?? "");
+          if (a === b) return 0;
+          return this.orderAscending ? (a < b ? -1 : 1) : (a < b ? 1 : -1);
+        });
+      }
       if (this.rangeFilter) filtered = filtered.slice(this.rangeFilter.from, this.rangeFilter.to + 1);
+      if (this.limitCount !== null) filtered = filtered.slice(0, this.limitCount);
       return filtered;
     }
 
@@ -775,6 +812,11 @@ function installClient(current: Probe) {
         return { data: rows, error: null };
       }
 
+      if (this.limitCount !== null && current.onAccountPageRead) {
+        current.accountPageReadCalls = (current.accountPageReadCalls ?? 0) + 1;
+        current.onAccountPageRead(current.accountPageReadCalls, current);
+      }
+
       let rows = this.applyCommon(current.accounts.filter((row) => {
         if (this.filters.id !== undefined && row.id !== this.filters.id) return false;
         if (this.filters.user_id !== undefined && row.user_id !== this.filters.user_id) return false;
@@ -874,10 +916,19 @@ function settingsRow(current: Probe, key: string) {  if (current.setting === "th
     if (current.grantAlertReadMode === "error") {
       return { data: null, error: { message: "cooldown store outage" } };
     }
+    if (current.grantAlertRowPresent) {
+      return { data: { value: current.grantAlertLastSentAt ?? null }, error: null };
+    }
     return {
       data: current.grantAlertLastSentAt ? { value: current.grantAlertLastSentAt } : null,
       error: null,
     };
+  }
+  if (key === "admin_email_token_health_alerts") {
+    if (current.healthAlertsEnabled === false) {
+      return { data: { value: false }, error: null };
+    }
+    return { data: null, error: null };
   }
   if (current.setting === "absent" || key !== "credential_facebook_user_mode") {
     return { data: null, error: null };
@@ -1220,7 +1271,7 @@ function providerResponse(current: Probe, url: string): Response {
         headers: { "content-type": "application/json" },
       });
     }
-    return new Response(JSON.stringify({ success: true, userEmailsSent: 1 }), {
+    return new Response(JSON.stringify({ success: true, delivered: true, userEmailsSent: 1 }), {
       status: 200,
       headers: { "content-type": "application/json" },
     });
@@ -2800,17 +2851,18 @@ routeTest("a known-expiry protected account stays in the denominator when the re
   assertEquals(body.healthAlert.protectedStaleCount, 0);
 });
 
-routeTest("an account that outlived its Page linkage is not scored by the cadence", async () => {
-  // The binding is gone but the row survived: the cadence can no longer
-  // reconcile the account, so its bookkeeping must not drive staleness.
+routeTest("an account that outlived its Page linkage is not kept healthy by an old row", async () => {
+  // The binding is gone but a fresh row survived: the cadence can no longer
+  // reconcile the account, so its old success must not keep it healthy;
+  // without a binding or a known expiry it is classified as stale.
   const current = cadenceProbe({
     cadenceSetting: "on",
     cadenceActivatedAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
     cadenceRows: [{
       social_account_id: CADENCE_ACCOUNT_ID,
-      last_success_at: null,
-      last_outcome: "committed_failure",
-      last_reason: "provider_invalid_grant",
+      last_success_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      last_outcome: "refreshed",
+      last_reason: null,
       created_at: new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString(),
     }],
     bindings: [],
@@ -2819,10 +2871,13 @@ routeTest("an account that outlived its Page linkage is not scored by the cadenc
   const result = await callJson(handler, { platforms: ["tiktok"] }, cronHeaders());
 
   assertEquals(result.status, 200);
-  assertEquals(
-    current.http.filter((entry) => (entry.body ?? "").includes("healthAlert")).length,
-    0,
-  );
+  const alerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+  assertEquals(alerts.length, 1);
+  const body = JSON.parse(alerts[0].body ?? "{}") as {
+    healthAlert: { protectedStaleCount: number; protectedUnreconciledCount: number };
+  };
+  assertEquals(body.healthAlert.protectedStaleCount, 1);
+  assertEquals(body.healthAlert.protectedUnreconciledCount, 0);
 });
 
 routeTest("a settled failure survives a Story deferral", async () => {
@@ -3331,4 +3386,355 @@ routeTest("an unreconciled protected account goes stale after the switch-on grac
     freshProbe.http.filter((entry) => (entry.body ?? "").includes("healthAlert")).length,
     0,
   );
+});
+
+routeTest("grant alert caps payload at 1000 accounts and sends totalCount", async () => {
+  const accounts = Array.from({ length: 1005 }, (_, index) =>
+    cadenceAccount({
+      id: `0f1a9000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+      platform_username: `ig_grant_${index}`,
+    })
+  );
+  const bindings = accounts.map((entry) => cadenceBinding(entry.id));
+  const current = cadenceProbe({
+    cadenceSetting: "report",
+    accounts,
+    bindings,
+    grantExpiries: GRANT_EXPIRING_SOON(),
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, { platforms: ["tiktok"] }, cronHeaders());
+
+  assertEquals(result.status, 200);
+  const grantAlerts = current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert"));
+  assertEquals(grantAlerts.length, 1);
+  const payload = JSON.parse(grantAlerts[0].body ?? "{}") as {
+    protectedGrantAlert: { count: number; totalCount: number; accounts: unknown[] };
+  };
+  assertEquals(payload.protectedGrantAlert.count, 1000);
+  assertEquals(payload.protectedGrantAlert.accounts.length, 1000);
+  assertEquals(payload.protectedGrantAlert.totalCount, 1005);
+});
+
+routeTest("keyset pagination does not skip active accounts when an earlier row is deactivated", async () => {
+  const accounts = Array.from({ length: 502 }, (_, index) =>
+    account({
+      id: `0f1b0000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+      platform: "tiktok",
+      platform_user_id: `tt-${index}`,
+      platform_username: `tt_${index}`,
+      access_token: TIKTOK_TOKEN,
+      refresh_token: TIKTOK_REFRESH,
+      ig_auth_type: null,
+      // 301 healthy (0..300) + 201 expired (301..501) -> 60% healthy (< 70%).
+      // Deactivating #0 after page 1 returns 0..499 must not shift page 2
+      // past #500: keyset pagination still reads #500 and #501 (502 total,
+      // 201 expired), whereas offset pagination would skip #500 (501 / 200).
+      token_expires_at: index >= 301
+        ? "2020-01-01T00:00:00.000Z"
+        : new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
+    })
+  );
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    accounts,
+    bindings: [],
+    onAccountPageRead: (callIndex, probeState) => {
+      if (callIndex === 2) {
+        probeState.accounts[0].is_active = false;
+      }
+    },
+  });
+  const handler = await loadHandler(current);
+  // Skip expiry-driven refresh and cadence selection; exercise reportAccountHealth's scan.
+  const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+  assertEquals(result.status, 200);
+  const alerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+  assertEquals(alerts.length, 1);
+  const body = JSON.parse(alerts[0].body ?? "{}") as {
+    healthAlert: { totalAccounts: number; expiredCount: number };
+  };
+  assertEquals(body.healthAlert.totalAccounts, 502);
+  assertEquals(body.healthAlert.expiredCount, 201);
+});
+
+routeTest("health scan page cap truncates protected classification without disabling fleet alerts", async () => {
+  // 20,001 active accounts: 10,001 expired legacy accounts + 10,000 healthy
+  // accounts including one protected account with an expiring grant.
+  const accounts: AccountRow[] = [
+    cadenceAccount({
+      id: "0f1c0000-0000-4000-8000-000000000000",
+    }),
+    ...Array.from({ length: 20000 }, (_, index) =>
+      account({
+        id: `0f1c0000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
+        platform: "tiktok",
+        platform_user_id: `tt-${index}`,
+        platform_username: `tt_${index}`,
+        access_token: TIKTOK_TOKEN,
+        refresh_token: TIKTOK_REFRESH,
+        ig_auth_type: null,
+        token_expires_at: index < 10001
+          ? "2020-01-01T00:00:00.000Z"
+          : new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
+      })
+    ),
+  ];
+  const current = cadenceProbe({
+    cadenceSetting: "report",
+    accounts,
+    bindings: [cadenceBinding("0f1c0000-0000-4000-8000-000000000000")],
+    grantExpiries: GRANT_EXPIRING_SOON(),
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+  assertEquals(result.status, 200);
+  const healthAlerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+  assertEquals(healthAlerts.length, 1);
+  const healthBody = JSON.parse(healthAlerts[0].body ?? "{}") as {
+    healthAlert: { totalAccounts: number; protectedStaleCount: number; protectedUnreconciledCount: number };
+  };
+  assertEquals(healthBody.healthAlert.totalAccounts, 19999);
+  assertEquals(healthBody.healthAlert.protectedStaleCount, 0);
+  assertEquals(healthBody.healthAlert.protectedUnreconciledCount, 0);
+
+  const grantAlerts = current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert"));
+  assertEquals(grantAlerts.length, 1);
+  assertEquals(
+    current.logs.some((line) => line.includes("protected_health_account_scan_truncated")),
+    true,
+  );
+});
+
+routeTest("disabled health alerts in app_settings skip claims and posts for both alerts", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    healthAlertsEnabled: false,
+    accounts: [
+      cadenceAccount(),
+      account({
+        id: TIKTOK_ACCOUNT_ID,
+        platform: "tiktok",
+        platform_user_id: "tt-1",
+        platform_username: "tt_1",
+        access_token: TIKTOK_TOKEN,
+        refresh_token: TIKTOK_REFRESH,
+        ig_auth_type: null,
+        token_expires_at: "2020-01-01T00:00:00.000Z",
+      }),
+    ],
+    grantExpiries: GRANT_EXPIRING_SOON(),
+  });
+  const handler = await loadHandler(current);
+  await callJson(handler, {}, cronHeaders());
+  await callJson(handler, {}, cronHeaders());
+
+  assertEquals(
+    current.http.filter((entry) => entry.url.includes("send-token-failure-alert")).length,
+    0,
+  );
+  assertEquals(grantClaimMutations(current).length, 0);
+});
+
+routeTest("cadence-capped accounts do not write skipped history rows", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    accounts: [
+      cadenceAccount(),
+      cadenceAccount({ id: CADENCE_ACCOUNT_ID_2, platform_username: "ig_cadence_2" }),
+    ],
+    bindings: [cadenceBinding(CADENCE_ACCOUNT_ID), cadenceBinding(CADENCE_ACCOUNT_ID_2)],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(cadenceOf(result).due.length, 2);
+  assertEquals(cadenceOf(result).started.length, 1);
+  assertEquals(cadenceOf(result).backlog, 1);
+  assertEquals(current.history.length, 1);
+  assertEquals(current.history.some((row) => row.status === "skipped"), false);
+});
+
+routeTest("oldest_due_days measures no-row cadence accounts from activation or binding creation", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "report",
+    cadenceActivatedAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString(),
+    bindings: [{
+      ...cadenceBinding(CADENCE_ACCOUNT_ID),
+      created_at: new Date(Date.now() - 20 * 24 * 60 * 60 * 1000).toISOString(),
+    }],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  assertEquals(cadenceOf(result).oldest_due_days, 10);
+});
+
+routeTest("relinking clears prior cadence evidence and resets Story-guard deferral outcome", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    cadenceActivatedAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+    bindings: [{
+      ...cadenceBinding(CADENCE_ACCOUNT_ID),
+      created_at: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString(),
+    }],
+    cadenceRows: [{
+      social_account_id: CADENCE_ACCOUNT_ID,
+      last_success_at: new Date(Date.now() - 4 * 24 * 60 * 60 * 1000).toISOString(),
+      last_outcome_at: new Date(Date.now() - 4 * 24 * 60 * 60 * 1000).toISOString(),
+      last_outcome: "committed_failure",
+      last_reason: "provider_invalid_grant",
+      created_at: new Date(Date.now() - 25 * 24 * 60 * 60 * 1000).toISOString(),
+    }],
+    storyJobs: [{ social_account_id: CADENCE_ACCOUNT_ID, phase: "processing" }],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  // Pre-relink row is ignored for selection, so the relinked account is due.
+  assertEquals(cadenceOf(result).due, [CADENCE_ACCOUNT_ID]);
+  // Story guard ran, and because the stored row predates the current binding,
+  // it overwrites the old linkage's outcome instead of preserving it.
+  const records = current.rpcArgs.filter(
+    (entry) => entry.name === "record_meta_protected_refresh_outcome",
+  );
+  assertEquals(records.length, 1);
+  assertEquals((records[0].args as { p_is_guard_deferral: boolean }).p_is_guard_deferral, false);
+  // Health report treats the relinked account as inside its new 2d grace, not stale.
+  assertEquals(
+    current.http.filter((entry) => (entry.body ?? "").includes("healthAlert")).length,
+    0,
+  );
+});
+
+routeTest("metadata outages keep null-expiry needs_reauth protected accounts in health scoring", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    cadenceRowMode: "error",
+    accounts: [
+      cadenceAccount({ needs_reauth: true }),
+    ],
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, { platforms: ["tiktok"] }, cronHeaders());
+
+  assertEquals(result.status, 200);
+  const alerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+  assertEquals(alerts.length, 1);
+  const body = JSON.parse(alerts[0].body ?? "{}") as {
+    healthAlert: { totalAccounts: number; needsReauthCount: number };
+  };
+  assertEquals(body.healthAlert.totalAccounts, 1);
+  assertEquals(body.healthAlert.needsReauthCount, 1);
+});
+
+routeTest("claim lease takeover sets updated_at explicitly and unconfirmed 200 starts no cooldown", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "on",
+    alertMode: "unconfirmed",
+    grantClaimUpdatedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+    accounts: [
+      cadenceAccount(),
+      account({
+        id: TIKTOK_ACCOUNT_ID,
+        platform: "tiktok",
+        platform_user_id: "tt-1",
+        platform_username: "tt_1",
+        access_token: TIKTOK_TOKEN,
+        refresh_token: TIKTOK_REFRESH,
+        ig_auth_type: null,
+        token_expires_at: "2020-01-01T00:00:00.000Z",
+      }),
+    ],
+    grantExpiries: GRANT_EXPIRING_SOON(),
+  });
+  const handler = await loadHandler(current);
+  await callJson(handler, {}, cronHeaders());
+  await callJson(handler, {}, cronHeaders());
+
+  const claimUpdates = grantClaimMutations(current).filter((mutation) => mutation.op === "update");
+  assertEquals(claimUpdates.length >= 1, true);
+  assertEquals(
+    typeof (claimUpdates[0].payload as { updated_at?: unknown }).updated_at,
+    "string",
+  );
+  // HTTP 200 without `delivered: true` starts neither the grant cooldown nor
+  // the health-alert cooldown.
+  assertEquals(
+    current.mutations.some((mutation) =>
+      mutation.table === "app_settings" &&
+      appSettingsMutationKey(mutation) === "protected_grant_alert_last_sent_at"
+    ),
+    false,
+  );
+  const healthAlerts = current.http.filter((entry) =>
+    entry.url.includes("send-token-failure-alert") && (entry.body ?? "").includes("healthAlert")
+  );
+  assertEquals(healthAlerts.length, 2);
+});
+
+routeTest("malformed persisted grant cooldown values fail closed", async () => {
+  for (const badValue of [null, 123, "not-a-timestamp"]) {
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      grantAlertRowPresent: true,
+      grantAlertLastSentAt: badValue,
+      grantExpiries: GRANT_EXPIRING_SOON(),
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, {}, cronHeaders());
+
+    assertEquals(result.status, 200);
+    assertEquals(
+      current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert")).length,
+      0,
+    );
+    assertEquals(grantClaimMutations(current).length, 0);
+    assertEquals(
+      current.logs.some((line) => line.includes("protected_grant_alert_cooldown_read_failed")),
+      true,
+    );
+  }
+});
+
+routeTest("busy sweep in off mode skips protected reads and protected alert fields", async () => {
+  const current = cadenceProbe({
+    cadenceSetting: "off",
+    accounts: [
+      cadenceAccount(),
+      account({
+        id: TIKTOK_ACCOUNT_ID,
+        platform: "tiktok",
+        platform_user_id: "tt-1",
+        platform_username: "tt_1",
+        access_token: TIKTOK_TOKEN,
+        refresh_token: TIKTOK_REFRESH,
+        ig_auth_type: null,
+        token_expires_at: "2020-01-01T00:00:00.000Z",
+      }),
+    ],
+    grantExpiries: GRANT_EXPIRING_SOON(),
+  });
+  const handler = await loadHandler(current);
+  const result = await callJson(handler, {}, cronHeaders());
+
+  assertEquals(result.status, 200);
+  const tables = new Set(current.selects.map((select) => select.table));
+  assertEquals(tables.has("meta_protected_refresh_cadence"), false);
+  assertEquals(tables.has("facebook_user_credentials"), false);
+  assertEquals(tables.has("facebook_user_credential_bindings"), false);
+
+  const healthAlerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+  assertEquals(healthAlerts.length, 1);
+  const body = JSON.parse(healthAlerts[0].body ?? "{}") as {
+    healthAlert: Record<string, unknown>;
+  };
+  assertEquals("protectedStaleCount" in body.healthAlert, false);
+  assertEquals("protectedUnreconciledCount" in body.healthAlert, false);
+  assertEquals("grantExpiringCount" in body.healthAlert, false);
 });

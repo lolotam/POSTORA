@@ -30,13 +30,19 @@ export interface ProtectedGrantAlertAccount {
   grantExpiresAt?: string | null;
 }
 
+/** Maximum number of accounts included in a single grant alert payload. */
+export const PROTECTED_GRANT_ALERT_MAX_ACCOUNTS = 1000;
+
 /**
  * The validated protected grant alert.
  *
  * `count` is derived from `accounts`, never taken from the caller.
+ * `totalCount` records the full count of expiring accounts when the list is
+ * capped at `PROTECTED_GRANT_ALERT_MAX_ACCOUNTS`.
  */
 export interface ProtectedGrantAlert {
   count: number;
+  totalCount: number;
   accounts: ProtectedGrantAlertAccount[];
   timestamp: string;
 }
@@ -79,7 +85,7 @@ export function parseProtectedGrantAlert(raw: unknown): ProtectedGrantAlert | nu
   const candidate = raw as Record<string, unknown>;
   const accounts = candidate.accounts;
   if (!Array.isArray(accounts) || accounts.length === 0) return null;
-  if (accounts.length > 1000) return null;
+  if (accounts.length > PROTECTED_GRANT_ALERT_MAX_ACCOUNTS) return null;
 
   const parsed: ProtectedGrantAlertAccount[] = [];
   for (const entry of accounts) {
@@ -98,8 +104,17 @@ export function parseProtectedGrantAlert(raw: unknown): ProtectedGrantAlert | nu
     });
   }
 
+  let totalCount = parsed.length;
+  if (candidate.totalCount !== undefined) {
+    if (!isNonNegativeInteger(candidate.totalCount) || candidate.totalCount < parsed.length) {
+      return null;
+    }
+    totalCount = candidate.totalCount;
+  }
+
   return {
     count: parsed.length,
+    totalCount,
     accounts: parsed,
     timestamp: optionalString(candidate.timestamp) ?? new Date().toISOString(),
   };
@@ -241,6 +256,12 @@ export function generateProtectedGrantEmail(alert: ProtectedGrantAlert): string 
       </tr>`;
   }).join('');
 
+  const truncationNotice = alert.totalCount > alert.accounts.length
+    ? `<p style="margin: 0 0 16px 0; font-size: 13px; color: #6b7280;">
+              Showing the first ${alert.accounts.length} of ${alert.totalCount} affected accounts.
+            </p>`
+    : '';
+
   return `
     <!DOCTYPE html>
     <html>
@@ -254,10 +275,11 @@ export function generateProtectedGrantEmail(alert: ProtectedGrantAlert): string 
           <td style="padding: 24px;">
             <h1 style="margin: 0 0 16px 0; font-size: 20px; color: #111827;">Protected Meta accounts need a reconnect</h1>
             <p style="margin: 0 0 16px 0; font-size: 14px; color: #374151;">
-              ${alert.count} protected account(s) hold a Facebook User grant that has expired, or that expires soon.
+              ${alert.totalCount} protected account(s) hold a Facebook User grant that has expired, or that expires soon.
               Their Page token keeps publishing, but the grant can no longer be renewed automatically:
               the owner has to reconnect the account from the profiles page.
             </p>
+            ${truncationNotice}
             <table cellpadding="0" cellspacing="0" width="100%" style="border: 1px solid #e5e7eb; border-radius: 8px; overflow: hidden;">
               <tr style="background-color: #f9fafb;">
                 <th style="padding: 12px; text-align: left; font-size: 12px; text-transform: uppercase; color: #6b7280; font-weight: 600;">Platform</th>

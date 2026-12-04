@@ -243,3 +243,40 @@ Deno.test("an empty owner never reads the authority tables", async () => {
   assertEquals(await userOwnsProtectedAuthority(client, "  "), { status: "none" });
   assertEquals(reads.length, 0);
 });
+
+Deno.test("a transient single authority read failure recovers on retry", async () => {
+  const failuresByTable: Record<string, number> = {
+    facebook_user_credential_bindings: 1,
+    instagram_account_credentials: 1,
+  };
+  let readCount = 0;
+  const client: AuthorityReaderClient = {
+    from(table: string) {
+      const eqValues: Array<{ column: string; value: unknown }> = [];
+      const query = {
+        select(_columns: string) {
+          readCount += 1;
+          return query;
+        },
+        eq(column: string, value: unknown) {
+          eqValues.push({ column, value });
+          return query;
+        },
+        then(ok: (value: unknown) => unknown, bad?: (reason: unknown) => unknown) {
+          if (failuresByTable[table] > 0) {
+            failuresByTable[table] -= 1;
+            return Promise.resolve({ data: null, error: { message: "transient" } }).then(ok, bad);
+          }
+          const data = (ROWS[table] ?? []).filter((row) =>
+            eqValues.every((filter) => row[filter.column] === filter.value)
+          );
+          return Promise.resolve({ data, error: null }).then(ok, bad);
+        },
+      };
+      return query;
+    },
+  };
+  assertEquals(await userOwnsProtectedAuthority(client, OTHER), { status: "none" });
+  // Two tables, each failed once and succeeded on its single retry -> 4 reads.
+  assertEquals(readCount, 4);
+});
