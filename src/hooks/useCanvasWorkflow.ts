@@ -69,14 +69,20 @@ export function useCanvasWorkflow() {
   const sessionEpochRef = useRef(0);
   const loadEpochRef = useRef(0);
   const isMountedRef = useRef(true);
+  const wasUnmountedRef = useRef(false);
   const savingRef = useRef(false);
   const executingRef = useRef(false);
   const lastSaveFailureRef = useRef<SaveFailureInfo | null>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
+    if (wasUnmountedRef.current) {
+      wasUnmountedRef.current = false;
+      setIsLoading(false);
+    }
     return () => {
       isMountedRef.current = false;
+      wasUnmountedRef.current = true;
       loadEpochRef.current += 1;
     };
   }, []);

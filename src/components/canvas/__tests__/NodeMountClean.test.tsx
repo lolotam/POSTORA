@@ -10,6 +10,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 const mockState = vi.hoisted(() => ({
   toast: vi.fn(),
   latestNodes: [] as Node[],
+  latestEdges: [] as Array<{ id: string; source: string; target: string }>,
   setNodesCalls: 0,
 }));
 
@@ -17,6 +18,7 @@ vi.mock("@xyflow/react", async () => {
   const React = await import("react");
   const FlowContext = React.createContext<{
     setNodes: React.Dispatch<React.SetStateAction<Node[]>>;
+    setEdges: React.Dispatch<React.SetStateAction<Array<{ id: string; source: string; target: string }>>>;
     getNodes: () => Node[];
   } | null>(null);
 
@@ -37,13 +39,15 @@ vi.mock("@xyflow/react", async () => {
       children: React.ReactNode;
     }) => {
       const [nodes, setNodes] = useState<Node[]>(initialNodes);
+      const [edges, setEdges] = useState<Array<{ id: string; source: string; target: string }>>([]);
       mockState.latestNodes = nodes;
+      mockState.latestEdges = edges;
       const trackedSetNodes: React.Dispatch<React.SetStateAction<Node[]>> = (updater) => {
         mockState.setNodesCalls += 1;
         setNodes(updater);
       };
       return (
-        <FlowContext.Provider value={{ setNodes: trackedSetNodes, getNodes: () => mockState.latestNodes }}>
+        <FlowContext.Provider value={{ setNodes: trackedSetNodes, setEdges, getNodes: () => mockState.latestNodes }}>
           {children}
         </FlowContext.Provider>
       );

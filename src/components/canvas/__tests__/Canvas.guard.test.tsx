@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1905,5 +1906,129 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
       await Promise.resolve();
     });
     expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(2);
+  });
+
+  it("restarts an interrupted ?id= URL load under React.StrictMode and ignores the canceled mount response (hKWX)", async () => {
+    let resolveFirstMount!: (wf: typeof workflowMock.loadedWorkflow | null) => void;
+    let resolveSecondMount!: (wf: typeof workflowMock.loadedWorkflow | null) => void;
+    workflowMock.loadWorkflow
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirstMount = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecondMount = resolve;
+          }),
+      );
+
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={["/canvas?id=wf-1"]}>
+          <ShellChromeProvider>
+            <FinderSimulator />
+            <NavigateToWorkflowOneButton />
+            <LocationSearchProbe />
+            <Routes>
+              <Route path="/canvas" element={<Canvas />} />
+              <Route path="/dashboard" element={<div>Dashboard destination</div>} />
+            </Routes>
+          </ShellChromeProvider>
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    expect(workflowMock.loadWorkflow).toHaveBeenCalledTimes(2);
+    expect(workflowMock.loadWorkflow).toHaveBeenNthCalledWith(1, "wf-1");
+    expect(workflowMock.loadWorkflow).toHaveBeenNthCalledWith(2, "wf-1");
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+
+    // First StrictMode setup's late response is canceled and must not populate the canvas.
+    await act(async () => {
+      resolveFirstMount({
+        id: "wf-1",
+        name: "Stale First Mount",
+        nodes: [{ id: "n-stale", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+        edges: [],
+      });
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("button", { name: "Stale First Mount" })).not.toBeInTheDocument();
+
+    // Second StrictMode mount completes loading cleanly.
+    await act(async () => {
+      resolveSecondMount({
+        id: "wf-1",
+        name: "StrictMode Loaded",
+        nodes: [{ id: "n-live", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+        edges: [],
+        viewport: { x: 0, y: 0, zoom: 1 },
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("button", { name: "StrictMode Loaded" })).toBeInTheDocument();
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  });
+
+  it("restores workflowId and workflowName when undoing Clear canvas so Save updates the existing workflow (hKWZ)", async () => {
+    workflowMock.loadedWorkflow = {
+      id: "wf-1",
+      name: "Launch Plan",
+      nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+      edges: [],
+      viewport: { x: 0, y: 0, zoom: 1 },
+    };
+
+    renderCanvasWithShell();
+    fireEvent.click(screen.getByRole("button", { name: /Workflows/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Load Sample Workflow" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("button", { name: "Launch Plan" })).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBe("wf-1");
+
+    const moreTrigger = document.querySelector('button[aria-haspopup="menu"]');
+    await userEvent.click(moreTrigger as HTMLElement);
+    await userEvent.click(await screen.findByRole("menuitem", { name: /clear canvas/i }));
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Untitled Workflow" })).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBeNull();
+
+    // Undo Clear restores nodes, workflowId ('wf-1'), and workflowName ('Launch Plan')
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Launch Plan" })).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBe("wf-1");
+    expect(screen.getByText("Unsaved")).toBeInTheDocument();
+
+    // Saving after Undo Clear updates 'wf-1' rather than creating a duplicate
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "wf-1",
+        name: "Launch Plan",
+        nodes: [expect.objectContaining({ id: "n1" })],
+      }),
+      undefined,
+    );
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+
+    // Redoing Clear returns cleanly to Saved blank state with null workflowId
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Untitled Workflow" })).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBeNull();
+    expect(screen.getByText("Saved")).toBeInTheDocument();
   });
 });

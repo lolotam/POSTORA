@@ -36,6 +36,8 @@ import { getNodeTypeDefinition, VALID_CONNECTIONS } from "@/lib/canvas/nodeTypes
 import {
   EMPTY_CANVAS_SNAPSHOT,
   createCanvasNodeId,
+  filterDeletedNodes,
+  filterIncidentEdges,
   parseValidViewport,
   serializeCanvasSnapshot,
   stripTransientEdgesState,
@@ -83,6 +85,14 @@ const defaultEdgeOptions = {
     color: EDGE_COLOR,
   },
 };
+
+interface CanvasHistoryEntry {
+  nodes: Node[];
+  edges: Edge[];
+  workflowId?: string | null;
+  workflowName?: string;
+  isClearedBlank?: boolean;
+}
 
 function CanvasInner() {
   const reactFlowWrapper = useRef<HTMLDivElement>(null);
@@ -137,20 +147,15 @@ function CanvasInner() {
   }, [pendingDiscard]);
   const pendingDiscardKindRef = useRef<"navigate" | "new" | "load">("navigate");
   const pendingUrlLoadTargetRef = useRef<string | null>(null);
+  const activeUrlLoadIdRef = useRef<string | null>(null);
+  const attemptedUrlWorkflowIdRef = useRef<string | null>(null);
   const urlWorkflowId = searchParams.get("id");
   const urlWorkflowIdRef = useRef<string | null>(urlWorkflowId);
   useEffect(() => {
     urlWorkflowIdRef.current = urlWorkflowId;
   }, [urlWorkflowId]);
   const isMountedRef = useRef(true);
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-      loadRequestRef.current += 1;
-      pendingUrlLoadTargetRef.current = null;
-    };
-  }, []);
+  const wasUnmountedRef = useRef(false);
   const handleShellNavigationGuard = useCallback(
     (proceed: () => void, destination?: string) => {
       if (destination) {
@@ -209,6 +214,28 @@ function CanvasInner() {
     currentWorkflowIdRef.current = currentWorkflowId;
   }, [currentWorkflowId]);
 
+  useEffect(() => {
+    isMountedRef.current = true;
+    if (wasUnmountedRef.current) {
+      wasUnmountedRef.current = false;
+      setIsLoadPending(false);
+    }
+    return () => {
+      isMountedRef.current = false;
+      wasUnmountedRef.current = true;
+      loadRequestRef.current += 1;
+      // If unmount (including React StrictMode's simulated unmount) cancels an unfinished
+      // URL ?id= load, allow the remount to restart it instead of sticking as attempted.
+      if (activeUrlLoadIdRef.current !== null || pendingUrlLoadTargetRef.current !== null) {
+        attemptedUrlWorkflowIdRef.current = null;
+      }
+      activeUrlLoadIdRef.current = null;
+      loadInFlightRef.current = false;
+      pendingUrlLoadTargetRef.current = null;
+      cancelPendingLoad();
+    };
+  }, [cancelPendingLoad]);
+
   const lastEditSnapshotRef = useRef(currentSnapshot);
   useEffect(() => {
     if (currentSnapshot === lastEditSnapshotRef.current) return;
@@ -225,7 +252,7 @@ function CanvasInner() {
   useEffect(() => { edgesRef.current = edges; }, [edges]);
   useEffect(() => { workflowNameRef.current = workflowName; }, [workflowName]);
 
-  const [history, setHistory] = useState<{ nodes: Node[]; edges: Edge[] }[]>([]);
+  const [history, setHistory] = useState<CanvasHistoryEntry[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
   const runningRef = useRef(false);
   
@@ -331,8 +358,6 @@ function CanvasInner() {
     pendingViewportRef.current = null;
     void instance.setViewport(pendingViewport);
   }, []);
-
-  const activeUrlLoadIdRef = useRef<string | null>(null);
 
   const invalidatePendingLoad = useCallback(() => {
     loadRequestRef.current += 1;
@@ -494,7 +519,6 @@ function CanvasInner() {
   );
 
   // Load workflow from URL params once per ?id= value
-  const attemptedUrlWorkflowIdRef = useRef<string | null>(null);
   useEffect(() => {
     const workflowId = urlWorkflowId;
     urlWorkflowIdRef.current = workflowId;
@@ -719,29 +743,54 @@ function CanvasInner() {
     guardNavigation(resetToBlankCanvas);
   }, [guardNavigation, resetToBlankCanvas]);
 
+  const applyHistoryEntry = useCallback(
+    (entry: CanvasHistoryEntry) => {
+      setNodes(entry.nodes);
+      setEdges(entry.edges);
+      if (entry.workflowId !== undefined) {
+        setCurrentWorkflowId(entry.workflowId);
+        currentWorkflowIdRef.current = entry.workflowId;
+      }
+      if (entry.workflowName !== undefined) {
+        setWorkflowName(entry.workflowName);
+      }
+      if (entry.isClearedBlank) {
+        setBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
+      }
+    },
+    [setNodes, setEdges, setCurrentWorkflowId],
+  );
+
   const handleUndo = useCallback(() => {
     if (historyIndex > 0) {
-      const prevState = history[historyIndex - 1];
-      setNodes(prevState.nodes);
-      setEdges(prevState.edges);
+      applyHistoryEntry(history[historyIndex - 1]);
       setHistoryIndex(historyIndex - 1);
     }
-  }, [history, historyIndex, setNodes, setEdges]);
+  }, [history, historyIndex, applyHistoryEntry]);
 
   const handleRedo = useCallback(() => {
     if (historyIndex < history.length - 1) {
-      const nextState = history[historyIndex + 1];
-      setNodes(nextState.nodes);
-      setEdges(nextState.edges);
+      applyHistoryEntry(history[historyIndex + 1]);
       setHistoryIndex(historyIndex + 1);
     }
-  }, [history, historyIndex, setNodes, setEdges]);
+  }, [history, historyIndex, applyHistoryEntry]);
 
   const handleClear = useCallback(() => {
     const newHistory = history.slice(0, historyIndex + 1);
     newHistory.push(
-      { nodes: [...nodes], edges: [...edges] },
-      { nodes: [], edges: [] },
+      {
+        nodes: [...nodes],
+        edges: [...edges],
+        workflowId: currentWorkflowIdRef.current,
+        workflowName: workflowNameRef.current,
+      },
+      {
+        nodes: [],
+        edges: [],
+        workflowId: null,
+        workflowName: "Untitled Workflow",
+        isClearedBlank: true,
+      },
     );
     setHistory(newHistory);
     setHistoryIndex(newHistory.length - 1);
@@ -758,10 +807,8 @@ function CanvasInner() {
 
   const confirmDelete = useCallback(() => {
     saveToHistory();
-    setNodes((nodes) => nodes.filter((n) => !pendingDeleteIds.includes(n.id)));
-    setEdges((edges) => edges.filter(
-      (e) => !pendingDeleteIds.includes(e.source) && !pendingDeleteIds.includes(e.target)
-    ));
+    setNodes((nodes) => filterDeletedNodes(nodes, pendingDeleteIds));
+    setEdges((edges) => filterIncidentEdges(edges, pendingDeleteIds));
     setShowDeleteDialog(false);
     setPendingDeleteIds([]);
     toast({ 

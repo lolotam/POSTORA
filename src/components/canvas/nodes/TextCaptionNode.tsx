@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { createCanvasNodeId } from "@/lib/canvas/snapshot";
+import { useDeleteCanvasNode } from "./useDeleteCanvasNode";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -45,6 +46,7 @@ function TextCaptionNodeComponent({ id, data, selected }: NodeProps) {
   const nodeData = data as TextCaptionNodeData;
   const { toast } = useToast();
   const { setNodes, getNodes } = useReactFlow();
+  const handleDeleteNode = useDeleteCanvasNode(id);
   const [caption, setCaption] = useState(nodeData.caption || "");
   const [hashtags, setHashtags] = useState<string[]>(nodeData.hashtags || []);
   const [isGeneratingCaption, setIsGeneratingCaption] = useState(false);
@@ -332,7 +334,7 @@ function TextCaptionNodeComponent({ id, data, selected }: NodeProps) {
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={() => setNodes(nodes => nodes.filter(n => n.id !== id))}
+              onClick={handleDeleteNode}
             >Delete</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

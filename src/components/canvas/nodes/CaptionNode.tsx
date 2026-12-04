@@ -10,6 +10,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
+import { useDeleteCanvasNode } from "./useDeleteCanvasNode";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -45,6 +46,7 @@ function CaptionNodeComponent({ id, data, selected }: NodeProps) {
   const nodeData = data as CaptionNodeData;
   const { toast } = useToast();
   const { setNodes } = useReactFlow();
+  const handleDeleteNode = useDeleteCanvasNode(id);
   const [prompt, setPrompt] = useState(nodeData.caption || "");
   const [isGenerating, setIsGenerating] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -336,7 +338,7 @@ function CaptionNodeComponent({ id, data, selected }: NodeProps) {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={() => setNodes((nodes) => nodes.filter((n) => n.id !== id))}>
+            <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={handleDeleteNode}>
               Delete
             </AlertDialogAction>
           </AlertDialogFooter>

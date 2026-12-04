@@ -12,6 +12,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { createCanvasNodeId, deduplicateMediaFiles } from "@/lib/canvas/snapshot";
+import { useDeleteCanvasNode } from "./useDeleteCanvasNode";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   AlertDialog,
@@ -50,6 +51,7 @@ function MediaNodeComponent({ id, data, selected }: NodeProps) {
   const { user } = useAuth();
   const { toast } = useToast();
   const { setNodes, getNodes } = useReactFlow();
+  const handleDeleteNode = useDeleteCanvasNode(id);
   const [activeTab, setActiveTab] = useState<string>(nodeData.activeTab || 'upload');
   const [mediaFiles, setMediaFiles] = useState<MediaFile[]>(nodeData.mediaFiles || []);
   const [generatePrompt, setGeneratePrompt] = useState("");
@@ -266,7 +268,7 @@ function MediaNodeComponent({ id, data, selected }: NodeProps) {
             </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" className="h-7 w-7 rounded-lg hover:bg-destructive/20 hover:text-destructive" onClick={() => setShowDeleteConfirm(true)}>
+                <Button aria-label="Delete node" variant="ghost" size="icon" className="h-7 w-7 rounded-lg hover:bg-destructive/20 hover:text-destructive" onClick={() => setShowDeleteConfirm(true)}>
                   <Trash2 className="h-3.5 w-3.5" />
                 </Button>
               </TooltipTrigger>
@@ -421,7 +423,7 @@ function MediaNodeComponent({ id, data, selected }: NodeProps) {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={() => setNodes(nodes => nodes.filter(n => n.id !== id))}>Delete</AlertDialogAction>
+            <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={handleDeleteNode}>Delete</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

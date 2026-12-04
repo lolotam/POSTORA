@@ -94,6 +94,18 @@ export function stripTransientEdgesState(edges: readonly Edge[]): Edge[] {
   return edges.map(normalizeEdgeForSnapshot);
 }
 
+/** Filters out nodes whose IDs appear in `nodeIds`. */
+export function filterDeletedNodes(nodes: readonly Node[], nodeIds: readonly string[]): Node[] {
+  const deletedIdSet = new Set(nodeIds);
+  return nodes.filter((node) => !deletedIdSet.has(node.id));
+}
+
+/** Filters out edges whose source or target belongs to `nodeIds` so no dangling edges remain. */
+export function filterIncidentEdges(edges: readonly Edge[], nodeIds: readonly string[]): Edge[] {
+  const deletedIdSet = new Set(nodeIds);
+  return edges.filter((edge) => !deletedIdSet.has(edge.source) && !deletedIdSet.has(edge.target));
+}
+
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
