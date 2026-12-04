@@ -190,7 +190,7 @@ export function useSubscription(options: UseSubscriptionOptions = {}) {
   const isSubscribedViaRole = isSubscriber || isAdmin;
   const isSubscribed = isSubscribedViaStripe || isSubscribedViaDb || isSubscribedViaRole;
 
-  // Determine plan from Stripe price_id, Stripe-resolved plan_slug, or database
+  // Determine plan from Stripe-resolved plan_slug, Stripe price_id, or database
   let planSlug = "free";
   let planName = "Free";
   const normalizedStripePlanSlug =
@@ -198,11 +198,15 @@ export function useSubscription(options: UseSubscriptionOptions = {}) {
       ? stripeData.plan_slug.trim().toLowerCase()
       : "";
 
-  if (stripeData?.price_id && PRICE_TO_PLAN[stripeData.price_id]) {
-    planSlug = PRICE_TO_PLAN[stripeData.price_id];
-    planName = planSlug.charAt(0).toUpperCase() + planSlug.slice(1);
-  } else if (normalizedStripePlanSlug && VALID_STRIPE_PLAN_SLUGS.has(normalizedStripePlanSlug)) {
+  if (
+    isSubscribedViaStripe &&
+    normalizedStripePlanSlug &&
+    VALID_STRIPE_PLAN_SLUGS.has(normalizedStripePlanSlug)
+  ) {
     planSlug = normalizedStripePlanSlug;
+    planName = planSlug.charAt(0).toUpperCase() + planSlug.slice(1);
+  } else if (stripeData?.price_id && PRICE_TO_PLAN[stripeData.price_id]) {
+    planSlug = PRICE_TO_PLAN[stripeData.price_id];
     planName = planSlug.charAt(0).toUpperCase() + planSlug.slice(1);
   } else if (dbSubscription?.plan?.slug) {
     planSlug = dbSubscription.plan.slug;
@@ -215,8 +219,8 @@ export function useSubscription(options: UseSubscriptionOptions = {}) {
     planName = "Pro";
   }
 
-  const isPro = planSlug === "pro" || planSlug === "business";
-  const isBusiness = planSlug === "business";
+  const isPro = planSlug === "pro" || planSlug === "business" || planSlug === "enterprise";
+  const isBusiness = planSlug === "business" || planSlug === "enterprise";
   const isFree = !isSubscribed;
   const firstMonthOfferEligible =
     stripeData?.first_month_offer_eligible === true &&

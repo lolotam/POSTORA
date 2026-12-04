@@ -144,10 +144,11 @@ export async function checkFirstMonthOfferEligibility(params: {
   stripe: Pick<StripePromoClient, "subscriptions">;
   customerIds: readonly string[];
   hasDbStripeSubscription: boolean;
+  hasPriorStripeSubscription?: boolean;
   hasUncheckedCustomerPages?: boolean;
   getRemainingSlots?: () => Promise<number>;
 }): Promise<FirstMonthEligibilityResult> {
-  if (params.hasDbStripeSubscription) {
+  if (params.hasDbStripeSubscription || params.hasPriorStripeSubscription) {
     return { eligible: false, remainingSlots: 0, reason: "prior_subscription" };
   }
 
@@ -155,14 +156,16 @@ export async function checkFirstMonthOfferEligibility(params: {
     return { eligible: false, remainingSlots: 0, reason: "customer_history_incomplete" };
   }
 
-  for (const customerId of params.customerIds) {
-    const priorSubs = await params.stripe.subscriptions.list({
-      customer: customerId,
-      status: "all",
-      limit: 1,
-    });
-    if (priorSubs.data.length > 0) {
-      return { eligible: false, remainingSlots: 0, reason: "prior_subscription" };
+  if (params.hasPriorStripeSubscription === undefined) {
+    for (const customerId of params.customerIds) {
+      const priorSubs = await params.stripe.subscriptions.list({
+        customer: customerId,
+        status: "all",
+        limit: 1,
+      });
+      if (priorSubs.data.length > 0) {
+        return { eligible: false, remainingSlots: 0, reason: "prior_subscription" };
+      }
     }
   }
 

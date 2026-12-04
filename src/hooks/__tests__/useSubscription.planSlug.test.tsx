@@ -56,7 +56,7 @@ describe("useSubscription — plan_slug catalog fallback", () => {
   it.each([
     { slug: "pro", expectedName: "Pro", expectedIsPro: true, expectedIsBusiness: false },
     { slug: "business", expectedName: "Business", expectedIsPro: true, expectedIsBusiness: true },
-    { slug: "enterprise", expectedName: "Enterprise", expectedIsPro: false, expectedIsBusiness: false },
+    { slug: "enterprise", expectedName: "Enterprise", expectedIsPro: true, expectedIsBusiness: true },
     { slug: "free", expectedName: "Free", expectedIsPro: false, expectedIsBusiness: false },
   ])(
     "resolves $slug from stripeData.plan_slug when price_id is absent from static PRICE_TO_PLAN",
@@ -83,24 +83,45 @@ describe("useSubscription — plan_slug catalog fallback", () => {
     },
   );
 
-  it("prefers static PRICE_TO_PLAN over plan_slug and ignores unrecognized plan_slug values", async () => {
+  it("prefers canonical server plan_slug over static PRICE_TO_PLAN when subscribed, and falls back safely", async () => {
     mockedInvoke.mockResolvedValue({
       data: {
         subscribed: true,
         price_id: "price_1TMF1X07RNvknHFcCXqavjD7", // Business Monthly in PRICE_TO_PLAN
-        plan_slug: "pro",
+        plan_slug: "enterprise",
         subscription_end: "2027-01-01T00:00:00.000Z",
         cancel_at_period_end: false,
       },
       error: null,
     });
 
-    const { result: mappedResult } = renderHook(() => useSubscription(), {
+    const { result: serverPlanResult } = renderHook(() => useSubscription(), {
       wrapper: createWrapper(),
     });
-    await waitFor(() => expect(mappedResult.current.isLoading).toBe(false));
-    expect(mappedResult.current.planSlug).toBe("business");
+    await waitFor(() => expect(serverPlanResult.current.isLoading).toBe(false));
+    expect(serverPlanResult.current.planSlug).toBe("enterprise");
+    expect(serverPlanResult.current.isPro).toBe(true);
+    expect(serverPlanResult.current.isBusiness).toBe(true);
 
+    // Unrecognized plan_slug falls back to PRICE_TO_PLAN when price_id is mapped
+    mockedInvoke.mockResolvedValue({
+      data: {
+        subscribed: true,
+        price_id: "price_1TMF1X07RNvknHFcCXqavjD7",
+        plan_slug: "bogus_tier",
+        subscription_end: "2027-01-01T00:00:00.000Z",
+        cancel_at_period_end: false,
+      },
+      error: null,
+    });
+
+    const { result: fallbackMappedResult } = renderHook(() => useSubscription(), {
+      wrapper: createWrapper(),
+    });
+    await waitFor(() => expect(fallbackMappedResult.current.isLoading).toBe(false));
+    expect(fallbackMappedResult.current.planSlug).toBe("business");
+
+    // Unrecognized plan_slug with unmapped price_id resolves to free
     mockedInvoke.mockResolvedValue({
       data: {
         subscribed: true,

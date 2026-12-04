@@ -134,19 +134,41 @@ export async function handleCheckSubscriptionRequest(
   }
 
   let userEmailForRedaction: string | undefined;
+  const safeLogStep = (step: string, details?: unknown) => {
+    const safeStep = scrubEmailsFromMessage(step, userEmailForRedaction);
+    if (details === undefined) {
+      deps.logStep(safeStep);
+      return;
+    }
+    try {
+      const serialized = JSON.stringify(details);
+      if (serialized === undefined) {
+        deps.logStep(safeStep);
+        return;
+      }
+      const scrubbed = scrubEmailsFromMessage(serialized, userEmailForRedaction);
+      try {
+        deps.logStep(safeStep, JSON.parse(scrubbed));
+      } catch {
+        deps.logStep(safeStep, scrubbed);
+      }
+    } catch {
+      deps.logStep(safeStep, scrubEmailsFromMessage(String(details), userEmailForRedaction));
+    }
+  };
 
   try {
-    deps.logStep("Function started");
+    safeLogStep("Function started");
 
     const authHeader = req.headers.get("Authorization");
     if (!authHeader?.startsWith("Bearer ")) {
-      deps.logStep("Missing or invalid Authorization header");
+      safeLogStep("Missing or invalid Authorization header");
       return jsonResponse({ error: "Unauthorized: missing Authorization header" }, 401);
     }
 
     const token = authHeader.slice("Bearer ".length).trim();
     if (!token) {
-      deps.logStep("Missing bearer token");
+      safeLogStep("Missing bearer token");
       return jsonResponse({ error: "Unauthorized: missing bearer token" }, 401);
     }
 
@@ -154,7 +176,7 @@ export async function handleCheckSubscriptionRequest(
     const { data: claimsData, error: claimsError } = await supabaseClient.auth.getClaims(token);
 
     if (claimsError || !claimsData?.claims) {
-      deps.logStep("JWT validation failed", { error: claimsError?.message });
+      safeLogStep("JWT validation failed", { error: claimsError?.message });
       return jsonResponse({ error: "Unauthorized: invalid token" }, 401);
     }
 
@@ -162,18 +184,18 @@ export async function handleCheckSubscriptionRequest(
     const userEmail = claimsData.claims.email as string;
 
     if (!userEmail) {
-      deps.logStep("User email not found in claims", { userId });
+      safeLogStep("User email not found in claims", { userId });
       return jsonResponse({ error: "Unauthorized: user email not available" }, 401);
     }
 
     userEmailForRedaction = userEmail;
-    deps.logStep("User authenticated", { userId, email: maskEmail(userEmail) });
+    safeLogStep("User authenticated", { userId, email: maskEmail(userEmail) });
 
     const body = await req.json().catch(() => null);
     const includeOfferEligibility = body?.include_offer_eligibility === true;
 
     if (!deps.hasStripeConfigured) {
-      deps.logStep("Stripe not configured, returning stripe_unavailable");
+      safeLogStep("Stripe not configured, returning stripe_unavailable");
       return jsonResponse(
         {
           subscribed: null,
@@ -187,7 +209,7 @@ export async function handleCheckSubscriptionRequest(
     }
 
     const priceToPlanSlug = deps.createServiceRoleClient
-      ? await loadPriceToPlanSlugCatalog(deps.createServiceRoleClient(), deps.logStep)
+      ? await loadPriceToPlanSlugCatalog(deps.createServiceRoleClient(), safeLogStep)
       : undefined;
 
     const runStatusCheck = deps.checkStatus ?? checkUserSubscriptionStatus;
@@ -198,14 +220,14 @@ export async function handleCheckSubscriptionRequest(
       userEmail,
       includeOfferEligibility,
       priceToPlanSlug,
-      logStep: deps.logStep,
+      logStep: safeLogStep,
     });
 
     return jsonResponse(result, 200);
   } catch (error) {
     const rawMessage = extractErrorMessage(error);
     const safeMessage = scrubEmailsFromMessage(rawMessage, userEmailForRedaction);
-    deps.logStep("ERROR", { message: safeMessage });
+    safeLogStep("ERROR", { message: safeMessage });
     const scrubbedError = new Error(safeMessage);
     if (
       error &&

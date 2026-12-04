@@ -513,24 +513,24 @@ Deno.test("ineligible when 100 active subscriptions already exist", async () => 
   assertEquals(createdSessions[0].allow_promotion_codes, true);
 });
 
-Deno.test("fails closed on offer eligibility when customers.list has_more is true while keeping customer selection", async () => {
+Deno.test("rejects checkout with 0 sessions when customers.list has_more is true (incomplete history)", async () => {
   const { deps, createdSessions } = makeFakeDeps({
     stripeCustomers: [{ id: "cus_first_page" }],
     stripeCustomersHasMore: true,
     globalActiveSubCount: 5,
   });
 
-  const result = await handleCheckoutRequest(deps, {
-    user: { id: "user-1", email: "user@example.com" },
-    body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
-    origin: "https://postora.cloud",
-  });
-
-  assertEquals(result.first_month_offer_applied, false);
-  assertEquals(createdSessions[0].customer, "cus_first_page");
-  assertEquals(createdSessions[0].line_items, [{ price: REGULAR_PRICE_IDS.pro.monthly, quantity: 1 }]);
-  assertEquals(createdSessions[0].discounts, undefined);
-  assertEquals(createdSessions[0].allow_promotion_codes, true);
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(deps, {
+        user: { id: "user-1", email: "user@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    Error,
+    "Unable to verify existing subscription history",
+  );
+  assertEquals(createdSessions.length, 0);
 });
 
 Deno.test("blocks duplicate checkout for any non-terminal subscription status", async () => {
@@ -666,7 +666,7 @@ Deno.test("paginates Stripe customers up to 200 and enforces cap and metadata ow
   });
   assertEquals(eligibleRes.first_month_offer_applied, true);
 
-  // 3) has_more still true at 200-customer cap fails closed on offer eligibility
+  // 3) has_more still true at 200-customer cap fails closed and rejects checkout with 0 sessions created
   const cappedPages = makeFakeDeps({
     stripeCustomerPages: [
       { data: makeCustomers(0, 100), has_more: true },
@@ -675,13 +675,18 @@ Deno.test("paginates Stripe customers up to 200 and enforces cap and metadata ow
     ],
     globalActiveSubCount: 5,
   });
-  const cappedRes = await handleCheckoutRequest(cappedPages.deps, {
-    user: { id: "user-1", email: "user@example.com" },
-    body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
-    origin: "https://postora.cloud",
-  });
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(cappedPages.deps, {
+        user: { id: "user-1", email: "user@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    Error,
+    "Unable to verify existing subscription history",
+  );
   assertEquals(cappedPages.customerListCursors, [undefined, "cus_p_99"]);
-  assertEquals(cappedRes.first_month_offer_applied, false);
+  assertEquals(cappedPages.createdSessions.length, 0);
 
   // 4) Excludes customers explicitly owned by another user_id in metadata
   const foreignCustomer = makeFakeDeps({
@@ -701,4 +706,73 @@ Deno.test("paginates Stripe customers up to 200 and enforces cap and metadata ow
   });
   assertEquals(ownedRes.first_month_offer_applied, true);
   assertEquals(foreignCustomer.createdSessions[0].customer, "cus_mine");
+});
+
+Deno.test("prefers DB-linked customer, then metadata-tagged owner, then untagged email customer", async () => {
+  // Tagged owner beats untagged even when untagged appears first in Stripe email results
+  const taggedOverUntagged = makeFakeDeps({
+    stripeCustomers: [
+      { id: "cus_untagged", metadata: null },
+      { id: "cus_tagged", metadata: { supabase_user_id: "user-1" } },
+    ],
+    globalActiveSubCount: 5,
+  });
+  await handleCheckoutRequest(taggedOverUntagged.deps, {
+    user: { id: "user-1", email: "user@example.com" },
+    body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(taggedOverUntagged.createdSessions[0].customer, "cus_tagged");
+
+  // Authoritative DB-linked customer beats tagged email-matched customer
+  const dbOverTagged = makeFakeDeps({
+    userSubscriptions: [{ stripe_customer_id: "cus_db_auth", stripe_subscription_id: null }],
+    stripeCustomers: [
+      { id: "cus_tagged", metadata: { supabase_user_id: "user-1" } },
+    ],
+    globalActiveSubCount: 5,
+  });
+  await handleCheckoutRequest(dbOverTagged.deps, {
+    user: { id: "user-1", email: "user@example.com" },
+    body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(dbOverTagged.createdSessions[0].customer, "cus_db_auth");
+});
+
+Deno.test("assertNoNonTerminalSubscription scans customers in bounded batches of 5 and avoids duplicate subscription list calls", async () => {
+  const customers = Array.from({ length: 12 }, (_, idx) => ({ id: `cus_batch_${idx}` }));
+  const listCallsByCustomer = new Map<string, number>();
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const { deps, createdSessions } = makeFakeDeps({
+    stripeCustomers: customers,
+    globalActiveSubCount: 5,
+  });
+
+  const baseList = deps.stripe.subscriptions.list;
+  deps.stripe.subscriptions.list = async (params) => {
+    if (params.customer) {
+      listCallsByCustomer.set(params.customer, (listCallsByCustomer.get(params.customer) ?? 0) + 1);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight -= 1;
+    }
+    return await baseList(params);
+  };
+
+  const result = await handleCheckoutRequest(deps, {
+    user: { id: "user-1", email: "user@example.com" },
+    body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+    origin: "https://postora.cloud",
+  });
+
+  assertEquals(result.first_month_offer_applied, true);
+  assertEquals(createdSessions.length, 1);
+  assertEquals(maxInFlight, 5);
+  for (const customer of customers) {
+    assertEquals(listCallsByCustomer.get(customer.id), 1);
+  }
 });

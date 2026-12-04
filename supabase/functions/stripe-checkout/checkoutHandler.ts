@@ -141,12 +141,19 @@ function uniqueStrings(values: Array<string | null | undefined>): string[] {
   return out;
 }
 
+export const CUSTOMER_SUBSCRIPTION_CONCURRENCY = 5;
+
 async function paginateCustomersForEmail(
   stripe: StripeCheckoutClient,
   email: string,
   expectedUserId?: string,
-): Promise<{ customerIds: string[]; hasMoreCustomers: boolean }> {
-  const customerIds: string[] = [];
+): Promise<{
+  taggedCustomerIds: string[];
+  untaggedCustomerIds: string[];
+  hasMoreCustomers: boolean;
+}> {
+  const taggedCustomerIds: string[] = [];
+  const untaggedCustomerIds: string[] = [];
   let startingAfter: string | undefined;
   let fetchedForEmail = 0;
 
@@ -162,18 +169,25 @@ async function paginateCustomersForEmail(
       const customerOwner = expectedUserId
         ? extractMetadataUserId(customer.metadata)
         : null;
-      if (!expectedUserId || !customerOwner || customerOwner === expectedUserId) {
-        customerIds.push(customer.id);
+      if (expectedUserId && customerOwner && customerOwner !== expectedUserId) {
+        continue;
+      }
+      if (expectedUserId && customerOwner === expectedUserId) {
+        taggedCustomerIds.push(customer.id);
+      } else {
+        untaggedCustomerIds.push(customer.id);
       }
     }
 
-    if (!page.has_more) return { customerIds, hasMoreCustomers: false };
+    if (!page.has_more) {
+      return { taggedCustomerIds, untaggedCustomerIds, hasMoreCustomers: false };
+    }
     if (page.data.length === 0 || fetchedForEmail >= MAX_STRIPE_CUSTOMERS_PER_EMAIL) {
-      return { customerIds, hasMoreCustomers: true };
+      return { taggedCustomerIds, untaggedCustomerIds, hasMoreCustomers: true };
     }
     const nextCursor = page.data[page.data.length - 1].id;
     if (nextCursor === startingAfter) {
-      return { customerIds, hasMoreCustomers: true };
+      return { taggedCustomerIds, untaggedCustomerIds, hasMoreCustomers: true };
     }
     startingAfter = nextCursor;
   }
@@ -185,8 +199,8 @@ async function resolveUserStripeCustomers(params: {
   dbCustomerIds: readonly string[];
   expectedUserId?: string;
 }): Promise<{ customerIds: string[]; hasMoreCustomers: boolean }> {
-  const customerIds = [...params.dbCustomerIds];
-  const seen = new Set(customerIds);
+  const orderedTagged: string[] = [];
+  const orderedUntagged: string[] = [];
   let hasMoreCustomers = false;
 
   for (const email of params.emails) {
@@ -196,13 +210,16 @@ async function resolveUserStripeCustomers(params: {
       params.expectedUserId,
     );
     if (pageResult.hasMoreCustomers) hasMoreCustomers = true;
-    for (const id of pageResult.customerIds) {
-      if (!seen.has(id)) {
-        seen.add(id);
-        customerIds.push(id);
-      }
-    }
+    orderedTagged.push(...pageResult.taggedCustomerIds);
+    orderedUntagged.push(...pageResult.untaggedCustomerIds);
   }
+
+  // Ownership precedence: DB-linked customers first, then metadata-tagged owner, then untagged email matches.
+  const customerIds = uniqueStrings([
+    ...params.dbCustomerIds,
+    ...orderedTagged,
+    ...orderedUntagged,
+  ]);
 
   return { customerIds, hasMoreCustomers };
 }
@@ -211,31 +228,45 @@ async function assertNoNonTerminalSubscription(
   stripe: StripeCheckoutClient,
   customerIds: readonly string[],
   logStep: CheckoutDeps["logStep"],
-): Promise<void> {
-  for (const customerId of customerIds) {
-    let startingAfter: string | undefined;
-    while (true) {
-      const page = await stripe.subscriptions.list({
-        customer: customerId,
-        status: "all",
-        limit: 100,
-        ...(startingAfter ? { starting_after: startingAfter } : {}),
-      });
-      for (const sub of page.data) {
-        if (sub.status && NON_TERMINAL_SUBSCRIPTION_STATUSES.has(sub.status)) {
-          logStep("User already has non-terminal subscription", {
-            subscriptionId: sub.id,
-            status: sub.status,
+): Promise<{ hasPriorSubscription: boolean }> {
+  let hasPriorSubscription = false;
+
+  for (let i = 0; i < customerIds.length; i += CUSTOMER_SUBSCRIPTION_CONCURRENCY) {
+    const batch = customerIds.slice(i, i + CUSTOMER_SUBSCRIPTION_CONCURRENCY);
+    await Promise.all(
+      batch.map(async (customerId) => {
+        let startingAfter: string | undefined;
+        while (true) {
+          const page = await stripe.subscriptions.list({
+            customer: customerId,
+            status: "all",
+            limit: 100,
+            ...(startingAfter ? { starting_after: startingAfter } : {}),
           });
-          throw new Error(
-            "You already have an active subscription. Please manage your existing subscription from the billing portal.",
-          );
+          if (page.data.length > 0) {
+            hasPriorSubscription = true;
+          }
+          for (const sub of page.data) {
+            if (sub.status && NON_TERMINAL_SUBSCRIPTION_STATUSES.has(sub.status)) {
+              logStep("User already has non-terminal subscription", {
+                subscriptionId: sub.id,
+                status: sub.status,
+              });
+              throw new Error(
+                "You already have an active subscription. Please manage your existing subscription from the billing portal.",
+              );
+            }
+          }
+          if (!page.has_more || page.data.length === 0) break;
+          const nextCursor = page.data[page.data.length - 1].id;
+          if (nextCursor === startingAfter) break;
+          startingAfter = nextCursor;
         }
-      }
-      if (!page.has_more || page.data.length === 0) break;
-      startingAfter = page.data[page.data.length - 1].id;
-    }
+      }),
+    );
   }
+
+  return { hasPriorSubscription };
 }
 
 async function validateClientCoupon(
@@ -296,6 +327,7 @@ async function resolvePricingAndOffer(params: {
   priceType: "monthly" | "yearly";
   customerIds: readonly string[];
   hasDbStripeSubscription: boolean;
+  hasPriorStripeSubscription: boolean;
   hasUncheckedCustomerPages: boolean;
   logStep: CheckoutDeps["logStep"];
 }): Promise<{
@@ -315,6 +347,7 @@ async function resolvePricingAndOffer(params: {
       stripe: params.stripe,
       customerIds: params.customerIds,
       hasDbStripeSubscription: params.hasDbStripeSubscription,
+      hasPriorStripeSubscription: params.hasPriorStripeSubscription,
       hasUncheckedCustomerPages: params.hasUncheckedCustomerPages,
     });
     params.logStep("First-month offer eligibility checked", eligibility);
@@ -397,7 +430,20 @@ export async function handleCheckoutRequest(
     expectedUserId: params.user.id,
   });
 
-  await assertNoNonTerminalSubscription(deps.stripe, customerIds, deps.logStep);
+  if (hasMoreCustomers) {
+    deps.logStep("Customer pagination incomplete, rejecting checkout", {
+      customerCount: customerIds.length,
+    });
+    throw new Error(
+      "Unable to verify existing subscription history for this account. Please contact support.",
+    );
+  }
+
+  const { hasPriorSubscription } = await assertNoNonTerminalSubscription(
+    deps.stripe,
+    customerIds,
+    deps.logStep,
+  );
 
   const hasDbStripeSubscription = existingSubs.some((sub) => Boolean(sub.stripe_subscription_id));
   const { priceId, firstMonthOfferApplied, offerCouponId } = await resolvePricingAndOffer({
@@ -406,6 +452,7 @@ export async function handleCheckoutRequest(
     priceType,
     customerIds,
     hasDbStripeSubscription,
+    hasPriorStripeSubscription: hasPriorSubscription,
     hasUncheckedCustomerPages: hasMoreCustomers,
     logStep: deps.logStep,
   });

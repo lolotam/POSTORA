@@ -207,3 +207,55 @@ Deno.test("handleCheckSubscriptionRequest scrubs all email addresses in logs and
   assertEquals(String(body.error).toLowerCase().includes(thirdPartyEmail.toLowerCase()), false);
   assertEquals(body.error, "Invalid request for A***@Example.COM (cc o***@vendor.io)");
 });
+
+Deno.test("handleCheckSubscriptionRequest wraps logStep with safeLogStep across catalog and status check", async () => {
+  const callerEmail = "Secret.User@Example.COM";
+  const leakedEmail = "leaked.admin@vendor.org";
+  const logEntries: string[] = [];
+
+  const res = await handleCheckSubscriptionRequest(
+    new Request("https://api.postora.cloud/functions/v1/check-subscription", {
+      method: "POST",
+      headers: { Authorization: "Bearer test-jwt" },
+    }),
+    {
+      createUserClient: () => makeUserClient({ userEmail: callerEmail }),
+      createServiceRoleClient: () =>
+        makeCatalogClient(null, { message: `Catalog failed for ${callerEmail}` }),
+      hasStripeConfigured: true,
+      createStripeClient: () => ({
+        customers: {
+          // deno-lint-ignore require-await
+          list: async () => ({ data: [], has_more: false }),
+        },
+        subscriptions: {
+          // deno-lint-ignore require-await
+          list: async () => ({ data: [], has_more: false }),
+        },
+      }),
+      checkStatus: async (input) => {
+        input.logStep?.(`Status note for ${callerEmail}`, {
+          nested: { ownerEmail: leakedEmail, note: `Contact ${callerEmail}` },
+        });
+        return {
+          subscribed: false,
+          product_id: null,
+          price_id: null,
+          plan_slug: null,
+          subscription_end: null,
+          cancel_at_period_end: false,
+        };
+      },
+      logStep: (step, details) => {
+        logEntries.push(`${step}:${JSON.stringify(details ?? null)}`);
+      },
+    },
+  );
+
+  assertEquals(res.status, 200);
+  const combinedLogs = logEntries.join("\n");
+  assertEquals(combinedLogs.toLowerCase().includes(callerEmail.toLowerCase()), false);
+  assertEquals(combinedLogs.toLowerCase().includes(leakedEmail.toLowerCase()), false);
+  assertEquals(combinedLogs.includes("S***@Example.COM"), true);
+  assertEquals(combinedLogs.includes("l***@vendor.org"), true);
+});
