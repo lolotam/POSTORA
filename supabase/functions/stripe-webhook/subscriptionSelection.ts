@@ -6,6 +6,11 @@ import { mapStripeSubscriptionStatus, resolveSubscriptionPeriod } from "./subscr
  */
 export const MAX_STRIPE_CUSTOMERS_PER_EMAIL = 200;
 
+/**
+ * Maximum number of subscriptions fetched per Stripe customer.
+ */
+export const MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER = 1000;
+
 export interface StripeListPage<T extends { id: string }> {
   data: T[];
   has_more?: boolean;
@@ -13,6 +18,7 @@ export interface StripeListPage<T extends { id: string }> {
 
 export interface StripeCustomerLike {
   id: string;
+  deleted?: boolean;
   metadata?: Record<string, string | null | undefined> | null;
 }
 
@@ -23,6 +29,7 @@ export interface StripeClientLike {
       limit: number;
       starting_after?: string;
     }): Promise<StripeListPage<StripeCustomerLike>>;
+    retrieve?(id: string): Promise<StripeCustomerLike>;
   };
   subscriptions: {
     list(params: {
@@ -48,9 +55,103 @@ export function isStripeNotFoundError(error: unknown): boolean {
   return err.statusCode === 404 || err.code === "resource_missing";
 }
 
+async function inspectStoredCustomer(params: {
+  stripe: { customers: { retrieve?(id: string): Promise<StripeCustomerLike> } };
+  customerId: string;
+  userId: string;
+  foreignCustomerIds: Set<string>;
+  missingCustomerIds: Set<string>;
+  runOp: <T>(op: () => Promise<T>) => Promise<T>;
+  checkBudget?: () => void;
+  onMissing?: (customerId: string) => void;
+  onForeign?: (customerId: string) => void;
+}): Promise<void> {
+  try {
+    // Preserve the SDK `this` receiver by invoking retrieve on `params.stripe.customers`.
+    const retrieved = await params.runOp(() => {
+      if (typeof params.stripe.customers.retrieve !== "function") {
+        throw new Error("Stripe customers.retrieve is not available");
+      }
+      return params.stripe.customers.retrieve(params.customerId);
+    });
+    if (retrieved.deleted === true) {
+      params.missingCustomerIds.add(params.customerId);
+      params.onMissing?.(params.customerId);
+      return;
+    }
+    const ownerId = extractMetadataUserId(retrieved.metadata);
+    if (ownerId !== null && ownerId !== params.userId) {
+      params.foreignCustomerIds.add(params.customerId);
+      params.onForeign?.(params.customerId);
+    }
+  } catch (error) {
+    if (isStripeNotFoundError(error)) {
+      params.checkBudget?.();
+      params.missingCustomerIds.add(params.customerId);
+      params.onMissing?.(params.customerId);
+      return;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Validates DB-stored Stripe customer IDs not already seen in email lookup.
+ * Excludes deleted/404 customers and customers explicitly owned by another user.
+ */
+export async function validateStoredStripeCustomers(params: {
+  stripe: { customers: { retrieve?(id: string): Promise<StripeCustomerLike> } };
+  storedCustomerIds: readonly string[];
+  resolvedByEmailIds: ReadonlySet<string>;
+  foreignCustomerIds: Set<string>;
+  missingCustomerIds: Set<string>;
+  userId: string;
+  concurrency?: number;
+  runOperation?: <T>(op: () => Promise<T>) => Promise<T>;
+  checkBudget?: () => void;
+  onMissing?: (customerId: string) => void;
+  onForeign?: (customerId: string) => void;
+}): Promise<string[]> {
+  if (typeof params.stripe.customers.retrieve === "function") {
+    const unresolvedIds = params.storedCustomerIds.filter(
+      (id) =>
+        !params.resolvedByEmailIds.has(id) &&
+        !params.foreignCustomerIds.has(id) &&
+        !params.missingCustomerIds.has(id),
+    );
+    const batchSize = params.concurrency ?? 5;
+    const runOp = params.runOperation ?? (<T>(op: () => Promise<T>) => op());
+
+    for (let i = 0; i < unresolvedIds.length; i += batchSize) {
+      params.checkBudget?.();
+      const batch = unresolvedIds.slice(i, i + batchSize);
+      await Promise.all(
+        batch.map((customerId) =>
+          inspectStoredCustomer({
+            stripe: params.stripe,
+            customerId,
+            userId: params.userId,
+            foreignCustomerIds: params.foreignCustomerIds,
+            missingCustomerIds: params.missingCustomerIds,
+            runOp,
+            checkBudget: params.checkBudget,
+            onMissing: params.onMissing,
+            onForeign: params.onForeign,
+          })
+        ),
+      );
+      params.checkBudget?.();
+    }
+  }
+
+  return params.storedCustomerIds.filter(
+    (id) => !params.missingCustomerIds.has(id) && !params.foreignCustomerIds.has(id),
+  );
+}
+
 export async function collectStripePages<T extends { id: string }>(
   fetchPage: (startingAfter?: string) => Promise<StripeListPage<T>>,
-  maxItems = 1000,
+  maxItems = MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER,
 ): Promise<T[]> {
   const items: T[] = [];
   let startingAfter: string | undefined;

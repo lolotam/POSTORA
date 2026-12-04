@@ -245,8 +245,12 @@ export function useSubscription(options: UseSubscriptionOptions = {}) {
     isFree,
     firstMonthOfferEligible,
     promoRemainingSlots,
-    cancelAtPeriodEnd: stripeData?.cancel_at_period_end || dbSubscription?.cancel_at_period_end || false,
-    subscriptionEnd: stripeData?.subscription_end || dbSubscription?.current_period_end,
+    cancelAtPeriodEnd: isSubscribedViaStripe
+      ? Boolean(stripeData?.cancel_at_period_end)
+      : Boolean(dbSubscription?.cancel_at_period_end),
+    subscriptionEnd: isSubscribedViaStripe
+      ? (stripeData?.subscription_end ?? undefined)
+      : (dbSubscription?.current_period_end ?? undefined),
     refetch,
   };
 }

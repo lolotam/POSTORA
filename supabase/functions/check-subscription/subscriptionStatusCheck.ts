@@ -13,6 +13,8 @@ import {
   extractMetadataUserId,
   isStripeNotFoundError,
   MAX_STRIPE_CUSTOMERS_PER_EMAIL,
+  MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER,
+  validateStoredStripeCustomers,
   type StripeCustomerLike,
   type StripeListPage,
 } from "../stripe-webhook/subscriptionSelection.ts";
@@ -26,13 +28,7 @@ import {
   type UserSubscriptionHistoryRow,
 } from "./offerEligibility.ts";
 
-export { MAX_STRIPE_CUSTOMERS_PER_EMAIL };
-
-/**
- * Maximum number of subscriptions fetched per Stripe customer.
- * Prevents unbounded pagination loops and fails closed if exceeded.
- */
-export const MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER = 1000;
+export { MAX_STRIPE_CUSTOMERS_PER_EMAIL, MAX_STRIPE_SUBSCRIPTIONS_PER_CUSTOMER };
 
 /**
  * Maximum number of concurrent Stripe customer subscription lookups.
@@ -65,9 +61,6 @@ const PLAN_TIER_RANK: Readonly<Record<string, number>> = {
   enterprise: 4,
 };
 
-const TOP_STATUS_TIER_RANK = 2;
-const TOP_PLAN_TIER_RANK = Math.max(...Object.values(PLAN_TIER_RANK));
-
 type RunWithBudget = <T>(operation: () => Promise<T>) => Promise<T>;
 
 export interface CheckSubscriptionStripeSub extends StripeSubscriptionLike {
@@ -90,6 +83,7 @@ export interface CheckSubscriptionStripeClient {
       limit: number;
       starting_after?: string;
     }): Promise<StripeListPage<StripeCustomerLike>>;
+    retrieve?(id: string): Promise<StripeCustomerLike>;
   };
   subscriptions: {
     list(params: {
@@ -110,6 +104,7 @@ export interface CheckSubscriptionInput {
   includeOfferEligibility: boolean;
   priceToPlanSlug?: Readonly<Record<string, string>>;
   requestBudgetMs?: number;
+  requestStartMs?: number;
   getNowMs?: () => number;
   nowMs?: number;
   logStep?: (step: string, details?: unknown) => void;
@@ -400,52 +395,11 @@ function buildSubscribedResponse(
   };
 }
 
-async function fetchStoredCustomerSubscriptions(params: {
-  stripe: CheckSubscriptionStripeClient;
-  storedCustomerIds: readonly string[];
-  userId: string;
-  checkedSubsByCustomer: Map<string, CheckSubscriptionStripeSub[]>;
-  customersWithRawSubs: Set<string>;
-  missingStoredCustomerIds: Set<string>;
-  checkBudget: () => void;
-  runWithBudget: RunWithBudget;
-  logStep?: (step: string, details?: unknown) => void;
-}): Promise<void> {
-  await runInBoundedBatches(
-    params.storedCustomerIds,
-    CUSTOMER_SUBSCRIPTION_CONCURRENCY,
-    params.checkBudget,
-    async (customerId) => {
-      try {
-        const subs = await listCustomerSubscriptionsCapped(
-          params.stripe,
-          customerId,
-          params.runWithBudget,
-        );
-        if (subs.length > 0) {
-          params.customersWithRawSubs.add(customerId);
-        }
-        params.checkedSubsByCustomer.set(
-          customerId,
-          filterOwnedSubscriptionsForUser(subs, params.userId),
-        );
-      } catch (error) {
-        if (isStripeNotFoundError(error)) {
-          params.checkBudget();
-          params.logStep?.("Stored Stripe customer not found, skipping", { customerId });
-          params.missingStoredCustomerIds.add(customerId);
-        } else {
-          throw error;
-        }
-      }
-    },
-  );
-}
-
 async function retrieveStoredFallbackSubscriptions(params: {
   stripe: CheckSubscriptionStripeClient;
   storedSubscriptionIds: readonly string[];
   seenSubIds: ReadonlySet<string>;
+  foreignCustomerIds: ReadonlySet<string>;
   userId: string;
   checkBudget: () => void;
   runWithBudget: RunWithBudget;
@@ -469,7 +423,11 @@ async function retrieveStoredFallbackSubscriptions(params: {
           }
           return params.stripe.subscriptions.retrieve(subId);
         });
-        if (isOwnedOrUnownedByUser(sub.metadata, params.userId)) {
+        const subCustomerId = extractStripeId(sub.customer);
+        if (
+          isOwnedOrUnownedByUser(sub.metadata, params.userId) &&
+          (!subCustomerId || !params.foreignCustomerIds.has(subCustomerId))
+        ) {
           retrieved.push(sub);
         }
       } catch (error) {
@@ -492,23 +450,24 @@ async function retrieveStoredFallbackSubscriptions(params: {
  * Resolves a user's live Stripe subscription status and optional first-month offer eligibility.
  *
  * Customer resolution order:
- * 1. Check any `stripe_customer_id` stored on `user_subscriptions` (skipping deleted 404
- *    customers) and retrieve unseen stored `stripe_subscription_id` rows. Only short-circuit
- *    before email lookup when a stored subscription already holds top status and plan tier.
- * 2. Otherwise, paginate ALL Stripe customers matching `userEmail` up to
- *    `MAX_STRIPE_CUSTOMERS_PER_EMAIL`, exclude customers/subscriptions explicitly
- *    owned by another `user_id`, fetch remaining customers in bounded batches of 5 under
- *    a request-wide time budget, and pick the global best via `pickBestActiveSubscription`.
- * 3. When no entitling subscription exists and `includeOfferEligibility` is true, evaluate
+ * 1. Load stored `user_subscriptions` rows (`stripe_customer_id`, `stripe_subscription_id`)
+ *    and paginate ALL Stripe customers matching `userEmail` up to `MAX_STRIPE_CUSTOMERS_PER_EMAIL`,
+ *    excluding any customer explicitly owned by another `user_id` or marked deleted.
+ * 2. Validate any stored `stripe_customer_id` not seen in email pagination via `customers.retrieve`
+ *    (when available), skipping 404/deleted or foreign-owned customers.
+ * 3. Fetch subscriptions for all retained customers in bounded batches of 5 (plus unseen stored
+ *    `stripe_subscription_id` rows via `subscriptions.retrieve`) under a request-wide time budget,
+ *    and always select the global best via `pickBestActiveSubscription`.
+ * 4. When no entitling subscription exists and `includeOfferEligibility` is true, evaluate
  *    offer eligibility across all retained customers (counting raw prior subscriptions for
- *    checkout parity).
+ *    checkout parity, while excluding deleted or foreign-owned stored customers).
  */
 export async function checkUserSubscriptionStatus(
   input: CheckSubscriptionInput,
 ): Promise<CheckSubscriptionResponse> {
   const getNowMs = input.getNowMs ?? (() => Date.now());
   const budgetMs = input.requestBudgetMs ?? DEFAULT_STRIPE_REQUEST_BUDGET_MS;
-  const startMs = getNowMs();
+  const startMs = input.requestStartMs ?? getNowMs();
   const checkBudget = () => {
     if (getNowMs() - startMs >= budgetMs) {
       throw new Error(`Stripe subscription check timeout: exceeded ${budgetMs}ms request budget`);
@@ -543,100 +502,111 @@ export async function checkUserSubscriptionStatus(
     fetchStoredUserSubscriptions(input.supabaseClient, input.userId)
   );
   const storedCustomerIds = uniqueNonEmptyStrings(dbRows.map((row) => row.stripe_customer_id));
+  const storedCustomerIdSet = new Set(storedCustomerIds);
   const storedSubscriptionIds = uniqueNonEmptyStrings(
     dbRows.map((row) => row.stripe_subscription_id),
   );
-  const checkedSubsByCustomer = new Map<string, CheckSubscriptionStripeSub[]>();
-  const customersWithRawSubs = new Set<string>();
-  const missingStoredCustomerIds = new Set<string>();
-
-  await fetchStoredCustomerSubscriptions({
-    stripe: input.stripe,
-    storedCustomerIds,
-    userId: input.userId,
-    checkedSubsByCustomer,
-    customersWithRawSubs,
-    missingStoredCustomerIds,
-    checkBudget,
-    runWithBudget,
-    logStep: input.logStep,
-  });
-
-  const storedCustomerSubs = Array.from(checkedSubsByCustomer.values()).flat();
-  const retrievedStoredSubs = await retrieveStoredFallbackSubscriptions({
-    stripe: input.stripe,
-    storedSubscriptionIds,
-    seenSubIds: new Set(storedCustomerSubs.map((sub) => sub.id)),
-    userId: input.userId,
-    checkBudget,
-    runWithBudget,
-    logStep: input.logStep,
-  });
-
-  const bestStoredSub = pickBestActiveSubscription(
-    deduplicateSubsById([...storedCustomerSubs, ...retrievedStoredSubs]),
-    input.priceToPlanSlug,
-  );
-  if (
-    bestStoredSub &&
-    getStatusTierRank(bestStoredSub.status) >= TOP_STATUS_TIER_RANK &&
-    getSubscriptionPlanRank(bestStoredSub, input.priceToPlanSlug) >= TOP_PLAN_TIER_RANK
-  ) {
-    return buildSubscribedResponse(
-      bestStoredSub,
-      input.includeOfferEligibility,
-      input.priceToPlanSlug,
-      input.logStep,
-    );
-  }
 
   const emailCustomers = await listEmailCustomersCapped(
     input.stripe,
     input.userEmail,
     runWithBudget,
   );
-  const ownedEmailCustomers = emailCustomers.filter(
-    (customer) =>
-      !missingStoredCustomerIds.has(customer.id) &&
-      isOwnedOrUnownedByUser(customer.metadata, input.userId),
-  );
-  const validStoredCustomerIds = storedCustomerIds.filter(
-    (id) => !missingStoredCustomerIds.has(id),
-  );
-  const allCustomerIds = uniqueNonEmptyStrings([
-    ...validStoredCustomerIds,
-    ...ownedEmailCustomers.map((customer) => customer.id),
-  ]);
+  const resolvedByEmailIds = new Set<string>();
+  const foreignCustomerIds = new Set<string>();
+  const missingStoredCustomerIds = new Set<string>();
+  const ownedEmailCustomerIds: string[] = [];
 
+  for (const customer of emailCustomers) {
+    resolvedByEmailIds.add(customer.id);
+    if (customer.deleted === true) {
+      if (storedCustomerIdSet.has(customer.id)) {
+        missingStoredCustomerIds.add(customer.id);
+      }
+      continue;
+    }
+    const ownerId = extractMetadataUserId(customer.metadata);
+    if (ownerId !== null && ownerId !== input.userId) {
+      foreignCustomerIds.add(customer.id);
+      continue;
+    }
+    ownedEmailCustomerIds.push(customer.id);
+  }
+
+  const validStoredCustomerIds = await validateStoredStripeCustomers({
+    stripe: input.stripe,
+    storedCustomerIds,
+    resolvedByEmailIds,
+    foreignCustomerIds,
+    missingCustomerIds: missingStoredCustomerIds,
+    userId: input.userId,
+    concurrency: CUSTOMER_SUBSCRIPTION_CONCURRENCY,
+    runOperation: runWithBudget,
+    checkBudget,
+    onMissing: (customerId) =>
+      input.logStep?.("Stored Stripe customer not found, skipping", { customerId }),
+    onForeign: (customerId) =>
+      input.logStep?.("Stored Stripe customer belongs to another user, skipping", { customerId }),
+  });
+
+  const candidateCustomerIds = uniqueNonEmptyStrings([
+    ...validStoredCustomerIds,
+    ...ownedEmailCustomerIds,
+  ]);
+  const checkedSubsByCustomer = new Map<string, CheckSubscriptionStripeSub[]>();
+  const customersWithRawSubs = new Set<string>();
+
+  await runInBoundedBatches(
+    candidateCustomerIds,
+    CUSTOMER_SUBSCRIPTION_CONCURRENCY,
+    checkBudget,
+    async (customerId) => {
+      try {
+        const subs = await listCustomerSubscriptionsCapped(
+          input.stripe,
+          customerId,
+          runWithBudget,
+        );
+        if (subs.length > 0) {
+          customersWithRawSubs.add(customerId);
+        }
+        checkedSubsByCustomer.set(
+          customerId,
+          filterOwnedSubscriptionsForUser(subs, input.userId),
+        );
+      } catch (error) {
+        if (storedCustomerIdSet.has(customerId) && isStripeNotFoundError(error)) {
+          checkBudget();
+          input.logStep?.("Stored Stripe customer not found, skipping", { customerId });
+          missingStoredCustomerIds.add(customerId);
+        } else {
+          throw error;
+        }
+      }
+    },
+  );
+
+  const allCustomerIds = candidateCustomerIds.filter((id) => !missingStoredCustomerIds.has(id));
   if (allCustomerIds.length > 0) {
     input.logStep?.("Resolved Stripe customers", { customerCount: allCustomerIds.length });
   } else {
     input.logStep?.("No Stripe customer found, returning unsubscribed");
   }
 
-  const pendingCustomerIds = allCustomerIds.filter((id) => !checkedSubsByCustomer.has(id));
-  await runInBoundedBatches(
-    pendingCustomerIds,
-    CUSTOMER_SUBSCRIPTION_CONCURRENCY,
+  const storedCustomerSubs = Array.from(checkedSubsByCustomer.values()).flat();
+  const retrievedStoredSubs = await retrieveStoredFallbackSubscriptions({
+    stripe: input.stripe,
+    storedSubscriptionIds,
+    seenSubIds: new Set(storedCustomerSubs.map((sub) => sub.id)),
+    foreignCustomerIds,
+    userId: input.userId,
     checkBudget,
-    async (customerId) => {
-      const subs = await listCustomerSubscriptionsCapped(
-        input.stripe,
-        customerId,
-        runWithBudget,
-      );
-      if (subs.length > 0) {
-        customersWithRawSubs.add(customerId);
-      }
-      checkedSubsByCustomer.set(
-        customerId,
-        filterOwnedSubscriptionsForUser(subs, input.userId),
-      );
-    },
-  );
+    runWithBudget,
+    logStep: input.logStep,
+  });
 
   const allSubs = deduplicateSubsById([
-    ...Array.from(checkedSubsByCustomer.values()).flat(),
+    ...storedCustomerSubs,
     ...retrievedStoredSubs,
   ]);
   const bestSub = pickBestActiveSubscription(allSubs, input.priceToPlanSlug);
@@ -666,6 +636,7 @@ export async function checkUserSubscriptionStatus(
         checkedCustomerIds: uniqueNonEmptyStrings([
           ...allCustomerIds,
           ...Array.from(missingStoredCustomerIds),
+          ...Array.from(foreignCustomerIds),
         ]),
         hasPriorStripeSubscription,
         nowMs: input.nowMs ?? getNowMs(),

@@ -1,7 +1,7 @@
-import { sanitizeErrorMessage } from "../_shared/errorSanitizer.ts";
 import type { UserSubscriptionHistoryClient } from "./offerEligibility.ts";
 import {
   checkUserSubscriptionStatus,
+  DEFAULT_STRIPE_REQUEST_BUDGET_MS,
   maskEmail,
   type CheckSubscriptionResponse,
   type CheckSubscriptionStripeClient,
@@ -11,6 +11,8 @@ export const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
+
+export const PRICE_CATALOG_TIMEOUT_MS = 2_000;
 
 const EMAIL_PATTERN = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 
@@ -22,12 +24,16 @@ export interface PriceCatalogRow {
     | null;
 }
 
+export interface PriceCatalogQuery extends PromiseLike<{
+  data: PriceCatalogRow[] | null;
+  error: { message: string } | null;
+}> {
+  abortSignal?(signal: AbortSignal): PriceCatalogQuery;
+}
+
 export interface PriceCatalogClient {
   from(table: "subscription_plan_prices"): {
-    select(columns: string): PromiseLike<{
-      data: PriceCatalogRow[] | null;
-      error: { message: string } | null;
-    }>;
+    select(columns: string): PriceCatalogQuery;
   };
 }
 
@@ -49,6 +55,9 @@ export interface CheckSubscriptionHandlerDeps {
   checkStatus?: (
     input: Parameters<typeof checkUserSubscriptionStatus>[0],
   ) => Promise<CheckSubscriptionResponse>;
+  getNowMs?: () => number;
+  requestBudgetMs?: number;
+  priceCatalogTimeoutMs?: number;
 }
 
 function jsonResponse(body: unknown, status: number): Response {
@@ -84,18 +93,85 @@ export function scrubEmailsFromMessage(
   return scrubbed;
 }
 
+class PriceCatalogTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Price catalog lookup timed out after ${timeoutMs}ms`);
+    this.name = "PriceCatalogTimeoutError";
+  }
+}
+
+function isTimeoutError(error: unknown, message: string): boolean {
+  if (error && typeof error === "object") {
+    const err = error as { name?: unknown; code?: unknown };
+    if (err.name === "AbortError" || err.name === "TimeoutError") return true;
+    if (err.code === "57014" || err.code === "ETIMEDOUT" || err.code === "ECONNABORTED") {
+      return true;
+    }
+  }
+  return /\b(timeout|timed out|deadline)\b/i.test(message);
+}
+
+function buildSafeErrorDiagnostics(error: unknown): {
+  code?: string;
+  name?: string;
+  timedOut: boolean;
+} {
+  const code =
+    error &&
+    typeof error === "object" &&
+    "code" in error &&
+    typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : undefined;
+  const name = error instanceof Error
+    ? error.name
+    : error &&
+        typeof error === "object" &&
+        "name" in error &&
+        typeof (error as { name?: unknown }).name === "string"
+      ? (error as { name: string }).name
+      : undefined;
+  return {
+    ...(code ? { code } : {}),
+    ...(name ? { name } : {}),
+    timedOut: isTimeoutError(error, extractErrorMessage(error)),
+  };
+}
+
 /**
  * Loads the canonical `stripe_price_id -> plan_slug` catalog from `subscription_plan_prices`.
- * Fails open to `undefined` (falling back to static `PRICE_TO_PLAN_SLUG`) on any error.
+ * Bounded by `timeoutMs` via `AbortController` and fails open to `undefined`
+ * (falling back to static `PRICE_TO_PLAN_SLUG`) on timeout or any error.
  */
 export async function loadPriceToPlanSlugCatalog(
   serviceRoleClient: PriceCatalogClient,
   logStep?: (step: string, details?: unknown) => void,
+  timeoutMs = PRICE_CATALOG_TIMEOUT_MS,
 ): Promise<Readonly<Record<string, string>> | undefined> {
+  if (timeoutMs <= 0) {
+    logStep?.("Price catalog lookup timed out, falling back to static map", { timeoutMs });
+    return undefined;
+  }
+
+  const controller = new AbortController();
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+
   try {
-    const { data, error } = await serviceRoleClient
+    const baseQuery = serviceRoleClient
       .from("subscription_plan_prices")
       .select("stripe_price_id, subscription_plans(slug)");
+    const query = typeof baseQuery.abortSignal === "function"
+      ? baseQuery.abortSignal(controller.signal)
+      : baseQuery;
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timerId = setTimeout(() => {
+        controller.abort();
+        reject(new PriceCatalogTimeoutError(timeoutMs));
+      }, timeoutMs);
+    });
+
+    const { data, error } = await Promise.race([Promise.resolve(query), timeoutPromise]);
 
     if (error) {
       logStep?.("Price catalog lookup failed, falling back to static map", {
@@ -118,10 +194,18 @@ export async function loadPriceToPlanSlugCatalog(
 
     return Object.keys(mapping).length > 0 ? mapping : undefined;
   } catch (error) {
+    if (error instanceof PriceCatalogTimeoutError) {
+      logStep?.("Price catalog lookup timed out, falling back to static map", { timeoutMs });
+      return undefined;
+    }
     logStep?.("Price catalog lookup threw, falling back to static map", {
       error: extractErrorMessage(error),
     });
     return undefined;
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
   }
 }
 
@@ -156,6 +240,10 @@ export async function handleCheckSubscriptionRequest(
       deps.logStep(safeStep, scrubEmailsFromMessage(String(details), userEmailForRedaction));
     }
   };
+
+  const getNowMs = deps.getNowMs ?? (() => Date.now());
+  const requestBudgetMs = deps.requestBudgetMs ?? DEFAULT_STRIPE_REQUEST_BUDGET_MS;
+  const requestStartMs = getNowMs();
 
   try {
     safeLogStep("Function started");
@@ -208,9 +296,25 @@ export async function handleCheckSubscriptionRequest(
       );
     }
 
+    const elapsedBeforeCatalog = Math.max(0, getNowMs() - requestStartMs);
+    const remainingBeforeCatalog = Math.max(0, requestBudgetMs - elapsedBeforeCatalog);
+    const catalogTimeoutMs = Math.min(
+      deps.priceCatalogTimeoutMs ?? PRICE_CATALOG_TIMEOUT_MS,
+      remainingBeforeCatalog,
+    );
     const priceToPlanSlug = deps.createServiceRoleClient
-      ? await loadPriceToPlanSlugCatalog(deps.createServiceRoleClient(), safeLogStep)
+      ? await loadPriceToPlanSlugCatalog(
+        deps.createServiceRoleClient(),
+        safeLogStep,
+        catalogTimeoutMs,
+      )
       : undefined;
+
+    if (getNowMs() - requestStartMs >= requestBudgetMs) {
+      throw new Error(
+        `Stripe subscription check timeout: exceeded ${requestBudgetMs}ms request budget`,
+      );
+    }
 
     const runStatusCheck = deps.checkStatus ?? checkUserSubscriptionStatus;
     const result = await runStatusCheck({
@@ -220,23 +324,23 @@ export async function handleCheckSubscriptionRequest(
       userEmail,
       includeOfferEligibility,
       priceToPlanSlug,
+      requestBudgetMs,
+      requestStartMs,
+      getNowMs,
       logStep: safeLogStep,
     });
 
     return jsonResponse(result, 200);
   } catch (error) {
-    const rawMessage = extractErrorMessage(error);
-    const safeMessage = scrubEmailsFromMessage(rawMessage, userEmailForRedaction);
-    safeLogStep("ERROR", { message: safeMessage });
-    const scrubbedError = new Error(safeMessage);
-    if (
-      error &&
-      typeof error === "object" &&
-      "code" in error &&
-      typeof (error as { code?: unknown }).code === "string"
-    ) {
-      (scrubbedError as Error & { code?: string }).code = (error as { code: string }).code;
-    }
-    return jsonResponse({ error: sanitizeErrorMessage(scrubbedError) }, 500);
+    const diagnostics = buildSafeErrorDiagnostics(error);
+    safeLogStep("ERROR", diagnostics);
+    return jsonResponse(
+      {
+        error: diagnostics.timedOut
+          ? "Subscription status check timed out. Please try again."
+          : "Unable to verify subscription status. Please try again later.",
+      },
+      500,
+    );
   }
 }

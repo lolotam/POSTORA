@@ -28,17 +28,33 @@ interface FakeHarnessOptions {
   activeCoupon?: CheckoutCoupon | null;
   stripeCustomers?: Array<{
     id: string;
+    deleted?: boolean;
     metadata?: Record<string, string | null | undefined> | null;
   }>;
   stripeCustomerPages?: Array<{
     data: Array<{
       id: string;
+      deleted?: boolean;
       metadata?: Record<string, string | null | undefined> | null;
     }>;
     has_more: boolean;
   }>;
+  stripeCustomersById?: Record<
+    string,
+    {
+      id: string;
+      deleted?: boolean;
+      metadata?: Record<string, string | null | undefined> | null;
+    }
+  >;
+  stripeCustomerRetrieveErrorsById?: Record<string, unknown>;
   stripeCustomersHasMore?: boolean;
   priorStripeSubsByCustomer?: Record<string, Array<{ id: string; status?: string }>>;
+  priorStripeSubPagesByCustomer?: Record<
+    string,
+    Array<{ data: Array<{ id: string; status?: string }>; has_more?: boolean }>
+  >;
+  priorStripeSubListErrorsByCustomer?: Record<string, unknown>;
   globalActiveSubCount?: number;
   globalActiveHasMore?: boolean;
   existingCoupon?: StripeCouponLike | null;
@@ -54,6 +70,8 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
   const retrieveCalls: Array<{ id: string; params?: { expand?: string[] } }> = [];
   const incrementedCoupons: Array<{ id: string; nextUses: number }> = [];
   const customerListCursors: Array<string | undefined> = [];
+  const subListCursorsByCustomer = new Map<string, Array<string | undefined>>();
+  const subPageCallCountByCustomer = new Map<string, number>();
   let createdCustomerCount = 0;
 
   const resolvedProProductId =
@@ -69,6 +87,10 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
       applies_to: resolvedProProductId ? { products: [resolvedProProductId] } : undefined,
     }
     : opts.existingCoupon;
+
+  const hasCustomerRetrieve = Boolean(
+    opts.stripeCustomersById || opts.stripeCustomerRetrieveErrorsById,
+  );
 
   const stripe: StripeCheckoutClient = {
     customers: {
@@ -92,6 +114,25 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
           has_more: opts.stripeCustomersHasMore ?? false,
         };
       },
+      ...(hasCustomerRetrieve
+        ? {
+          // deno-lint-ignore require-await
+          retrieve: async (id: string) => {
+            if (opts.stripeCustomerRetrieveErrorsById?.[id]) {
+              throw opts.stripeCustomerRetrieveErrorsById[id];
+            }
+            const customer = opts.stripeCustomersById?.[id];
+            if (!customer) {
+              throw {
+                statusCode: 404,
+                code: "resource_missing",
+                message: `No such customer: ${id}`,
+              };
+            }
+            return customer;
+          },
+        }
+        : {}),
       // deno-lint-ignore require-await
       create: async () => {
         createdCustomerCount += 1;
@@ -100,7 +141,7 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
     },
     subscriptions: {
       // deno-lint-ignore require-await
-      list: async ({ customer, status }) => {
+      list: async ({ customer, status, starting_after }) => {
         if (!customer && status === "active") {
           if (opts.globalSubsListError) throw opts.globalSubsListError;
           const count = opts.globalActiveSubCount ?? 0;
@@ -110,6 +151,19 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
           };
         }
         if (customer && status === "all") {
+          const cursors = subListCursorsByCustomer.get(customer) ?? [];
+          cursors.push(starting_after);
+          subListCursorsByCustomer.set(customer, cursors);
+
+          if (opts.priorStripeSubListErrorsByCustomer?.[customer]) {
+            throw opts.priorStripeSubListErrorsByCustomer[customer];
+          }
+          if (opts.priorStripeSubPagesByCustomer?.[customer]) {
+            const callIdx = subPageCallCountByCustomer.get(customer) ?? 0;
+            subPageCallCountByCustomer.set(customer, callIdx + 1);
+            return opts.priorStripeSubPagesByCustomer[customer][callIdx] ??
+              { data: [], has_more: false };
+          }
           return { data: opts.priorStripeSubsByCustomer?.[customer] ?? [] };
         }
         return { data: [] };
@@ -184,6 +238,7 @@ function makeFakeDeps(opts: FakeHarnessOptions = {}) {
     retrieveCalls,
     incrementedCoupons,
     customerListCursors,
+    subListCursorsByCustomer,
   };
 }
 
@@ -775,4 +830,164 @@ Deno.test("assertNoNonTerminalSubscription scans customers in bounded batches of
   for (const customer of customers) {
     assertEquals(listCallsByCustomer.get(customer.id), 1);
   }
+});
+
+Deno.test("fails closed on incomplete subscription pagination and 201-customer boundary while allowing exact 200", async () => {
+  // 1) assertNoNonTerminalSubscription: has_more: true with empty page throws and creates 0 sessions
+  const emptySubPage = makeFakeDeps({
+    stripeCustomers: [{ id: "cus_empty_sub_page" }],
+    priorStripeSubPagesByCustomer: {
+      cus_empty_sub_page: [{ data: [], has_more: true }],
+    },
+  });
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(emptySubPage.deps, {
+        user: { id: "user-1", email: "user@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    Error,
+    "Unable to verify existing subscription history",
+  );
+  assertEquals(emptySubPage.createdSessions.length, 0);
+
+  // 2) assertNoNonTerminalSubscription: has_more: true with repeated cursor throws and creates 0 sessions
+  const repeatedCursorSubPage = makeFakeDeps({
+    stripeCustomers: [{ id: "cus_repeat_cursor" }],
+    priorStripeSubPagesByCustomer: {
+      cus_repeat_cursor: [
+        { data: [{ id: "sub_same", status: "canceled" }], has_more: true },
+        { data: [{ id: "sub_same", status: "canceled" }], has_more: true },
+      ],
+    },
+  });
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(repeatedCursorSubPage.deps, {
+        user: { id: "user-1", email: "user@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    Error,
+    "Unable to verify existing subscription history",
+  );
+  assertEquals(repeatedCursorSubPage.createdSessions.length, 0);
+
+  // 3) Customer pagination boundary: exact 200 with has_more: false succeeds; 201 with has_more: false fails closed
+  const makeCustomers = (start: number, count: number) =>
+    Array.from({ length: count }, (_, idx) => ({ id: `cus_bound_${start + idx}` }));
+
+  const exact200 = makeFakeDeps({
+    stripeCustomerPages: [
+      { data: makeCustomers(0, 100), has_more: true },
+      { data: makeCustomers(100, 100), has_more: false },
+    ],
+    globalActiveSubCount: 5,
+  });
+  const exact200Res = await handleCheckoutRequest(exact200.deps, {
+    user: { id: "user-1", email: "user@example.com" },
+    body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(exact200Res.first_month_offer_applied, true);
+  assertEquals(exact200.createdSessions.length, 1);
+
+  const over201 = makeFakeDeps({
+    stripeCustomerPages: [
+      { data: makeCustomers(0, 100), has_more: true },
+      { data: makeCustomers(100, 99), has_more: true },
+      { data: makeCustomers(199, 2), has_more: false },
+    ],
+    globalActiveSubCount: 5,
+  });
+  await assertRejects(
+    () =>
+      handleCheckoutRequest(over201.deps, {
+        user: { id: "user-1", email: "user@example.com" },
+        body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+        origin: "https://postora.cloud",
+      }),
+    Error,
+    "Unable to verify existing subscription history",
+  );
+  assertEquals(over201.createdSessions.length, 0);
+});
+
+Deno.test("rejects foreign-owned stored DB customer and skips deleted stored DB customers cleanly", async () => {
+  // 1) Stored DB customer owned by another user (both via retrieve and email) is excluded from scan and session creation
+  const foreignDb = makeFakeDeps({
+    userSubscriptions: [
+      { stripe_customer_id: "cus_db_foreign_retrieve", stripe_subscription_id: null },
+      { stripe_customer_id: "cus_db_foreign_email", stripe_subscription_id: null },
+    ],
+    stripeCustomers: [
+      { id: "cus_db_foreign_email", metadata: { user_id: "other-user-2" } },
+      { id: "cus_user_own", metadata: { supabase_user_id: "user-1" } },
+    ],
+    stripeCustomersById: {
+      cus_db_foreign_retrieve: {
+        id: "cus_db_foreign_retrieve",
+        metadata: { supabase_user_id: "other-user-1" },
+      },
+    },
+    priorStripeSubsByCustomer: {
+      cus_db_foreign_retrieve: [{ id: "sub_other_active", status: "active" }],
+      cus_db_foreign_email: [{ id: "sub_other_active_2", status: "active" }],
+      cus_user_own: [],
+    },
+    globalActiveSubCount: 5,
+  });
+
+  const foreignRes = await handleCheckoutRequest(foreignDb.deps, {
+    user: { id: "user-1", email: "user@example.com" },
+    body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(foreignRes.first_month_offer_applied, true);
+  assertEquals(foreignDb.createdSessions.length, 1);
+  assertEquals(foreignDb.createdSessions[0].customer, "cus_user_own");
+  assertEquals(foreignDb.subListCursorsByCustomer.has("cus_db_foreign_retrieve"), false);
+  assertEquals(foreignDb.subListCursorsByCustomer.has("cus_db_foreign_email"), false);
+
+  // 2) Deleted stored DB customer (404 from customers.retrieve + deleted: true) is skipped and creates a fresh customer
+  const deletedViaRetrieve = makeFakeDeps({
+    userSubscriptions: [
+      { stripe_customer_id: "cus_db_404", stripe_subscription_id: null },
+      { stripe_customer_id: "cus_db_deleted_flag", stripe_subscription_id: null },
+    ],
+    stripeCustomersById: {
+      cus_db_deleted_flag: { id: "cus_db_deleted_flag", deleted: true },
+    },
+    globalActiveSubCount: 5,
+  });
+
+  const deletedRetrieveRes = await handleCheckoutRequest(deletedViaRetrieve.deps, {
+    user: { id: "user-1", email: "user@example.com" },
+    body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(deletedRetrieveRes.first_month_offer_applied, true);
+  assertEquals(deletedViaRetrieve.createdSessions.length, 1);
+  assertEquals(deletedViaRetrieve.createdSessions[0].customer, "cus_new_1");
+
+  // 3) Stored DB customer returning 404 from subscriptions.list (when customers.retrieve is unavailable) is also skipped
+  const deletedViaSubsList = makeFakeDeps({
+    userSubscriptions: [
+      { stripe_customer_id: "cus_db_list_404", stripe_subscription_id: null },
+    ],
+    priorStripeSubListErrorsByCustomer: {
+      cus_db_list_404: { statusCode: 404, code: "resource_missing", message: "No such customer" },
+    },
+    globalActiveSubCount: 5,
+  });
+
+  const deletedListRes = await handleCheckoutRequest(deletedViaSubsList.deps, {
+    user: { id: "user-1", email: "user@example.com" },
+    body: { plan_id: PRO_PLAN.id, price_type: "monthly" },
+    origin: "https://postora.cloud",
+  });
+  assertEquals(deletedListRes.first_month_offer_applied, true);
+  assertEquals(deletedViaSubsList.createdSessions.length, 1);
+  assertEquals(deletedViaSubsList.createdSessions[0].customer, "cus_new_1");
 });

@@ -140,4 +140,99 @@ describe("useSubscription — plan_slug catalog fallback", () => {
     expect(unknownResult.current.planSlug).toBe("free");
     expect(unknownResult.current.planName).toBe("Free");
   });
+
+  it("reads cancelAtPeriodEnd and subscriptionEnd from live stripeData without inheriting stale dbSubscription values", async () => {
+    mockedFrom.mockImplementation((table: string) => {
+      if (table === "user_subscriptions") {
+        const chain = {
+          select: () => chain,
+          eq: () => chain,
+          in: () => chain,
+          order: () => chain,
+          limit: () => chain,
+          maybeSingle: () =>
+            Promise.resolve({
+              data: {
+                id: "sub-db-stale",
+                user_id: "user-1",
+                plan_id: "plan-pro",
+                status: "active",
+                stripe_customer_id: "cus_db",
+                stripe_subscription_id: "sub_db",
+                current_period_start: "2026-11-01T00:00:00.000Z",
+                current_period_end: "2026-12-01T00:00:00.000Z",
+                cancel_at_period_end: true,
+                created_at: "2026-11-01T00:00:00.000Z",
+                updated_at: "2026-11-01T00:00:00.000Z",
+              },
+              error: null,
+            }),
+        };
+        return chain;
+      }
+      if (table === "subscription_plans") {
+        const chain = {
+          select: () => chain,
+          eq: () => chain,
+          single: () =>
+            Promise.resolve({
+              data: {
+                id: "plan-pro",
+                name: "Pro",
+                slug: "pro",
+                price_monthly: 19.99,
+                price_yearly: 199.99,
+                profile_limit: 15,
+                features: [],
+              },
+              error: null,
+            }),
+        };
+        return chain;
+      }
+      throw new Error(`unexpected table ${table}`);
+    });
+
+    // Case 1: Live Stripe subscription has cancel_at_period_end: false and subscription_end: null
+    // -> must NOT inherit cancel_at_period_end: true or current_period_end from stale dbSubscription
+    mockedInvoke.mockResolvedValue({
+      data: {
+        subscribed: true,
+        price_id: "price_1TMF1X07RNvknHFcCXqavjD7",
+        plan_slug: "business",
+        subscription_end: null,
+        cancel_at_period_end: false,
+      },
+      error: null,
+    });
+
+    const { result: liveResult } = renderHook(() => useSubscription(), {
+      wrapper: createWrapper(),
+    });
+    await waitFor(() => expect(liveResult.current.isLoading).toBe(false));
+    expect(liveResult.current.isSubscribed).toBe(true);
+    expect(liveResult.current.planSlug).toBe("business");
+    expect(liveResult.current.cancelAtPeriodEnd).toBe(false);
+    expect(liveResult.current.subscriptionEnd).toBeUndefined();
+
+    // Case 2: Not subscribed via Stripe -> falls back to dbSubscription values
+    mockedInvoke.mockResolvedValue({
+      data: {
+        subscribed: false,
+        price_id: null,
+        plan_slug: null,
+        subscription_end: null,
+        cancel_at_period_end: false,
+      },
+      error: null,
+    });
+
+    const { result: dbFallbackResult } = renderHook(() => useSubscription(), {
+      wrapper: createWrapper(),
+    });
+    await waitFor(() => expect(dbFallbackResult.current.isLoading).toBe(false));
+    expect(dbFallbackResult.current.isSubscribed).toBe(true);
+    expect(dbFallbackResult.current.cancelAtPeriodEnd).toBe(true);
+    expect(dbFallbackResult.current.subscriptionEnd).toBe("2026-12-01T00:00:00.000Z");
+  });
 });

@@ -1,5 +1,8 @@
 import { extractStripeId } from "../stripe-webhook/metadata.ts";
-import { isStripeNotFoundError } from "../stripe-webhook/subscriptionSelection.ts";
+import {
+  isStripeNotFoundError,
+  type StripeCustomerLike,
+} from "../stripe-webhook/subscriptionSelection.ts";
 
 export const REGULAR_PRICE_IDS = {
   pro: {
@@ -56,10 +59,7 @@ export interface StripePromoClient {
       limit: number;
       starting_after?: string;
     }): Promise<{
-      data: Array<{
-        id: string;
-        metadata?: Record<string, string | null | undefined> | null;
-      }>;
+      data: StripeCustomerLike[];
       has_more?: boolean;
     }>;
   };
