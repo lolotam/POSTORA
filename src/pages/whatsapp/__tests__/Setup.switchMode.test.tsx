@@ -1,7 +1,17 @@
+import { Suspense } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import {
+  BrowserRouter,
+  MemoryRouter,
+  Route,
+  RouterProvider,
+  Routes,
+  createMemoryRouter,
+  useLocation,
+  useNavigate,
+} from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import Setup from "@/pages/whatsapp/Setup";
 import type { MessagingAccount } from "@/hooks/useMessaging";
@@ -78,10 +88,40 @@ vi.mock("@/hooks/useWhatsAppSetupSummary", () => ({
 vi.mock("@/components/messaging/WebhookManager", () => ({
   WebhookManager: () => <div data-testid="webhooks-manager">Webhooks</div>,
 }));
+const createSuspendGate = vi.hoisted(() => () => {
+  let pending: Promise<void> | null = null;
+  let resolvePending: (() => void) | null = null;
+  return {
+    arm() {
+      pending = new Promise<void>((res) => {
+        resolvePending = res;
+      });
+    },
+    async release() {
+      const current = pending;
+      pending = null;
+      const resolve = resolvePending;
+      resolvePending = null;
+      resolve?.();
+      if (current) {
+        await current;
+      }
+    },
+    waitIfArmed() {
+      if (pending) {
+        throw pending;
+      }
+    },
+  };
+});
+
+const diagnosticsGate = vi.hoisted(() => createSuspendGate());
+
 vi.mock("@/components/messaging/WhatsAppDiagnostics", () => ({
-  WhatsAppDiagnostics: ({ socialAccountId }: { socialAccountId: string }) => (
-    <div data-testid="wa-diagnostics">{socialAccountId}</div>
-  ),
+  WhatsAppDiagnostics: ({ socialAccountId }: { socialAccountId: string }) => {
+    diagnosticsGate.waitIfArmed();
+    return <div data-testid="wa-diagnostics">{socialAccountId}</div>;
+  },
 }));
 vi.mock("@/components/messaging/BringOverSetupBanner", () => ({ BringOverSetupBanner: () => null }));
 vi.mock("@/components/dashboard/UndeliveredStoreOrdersBanner", () => ({ UndeliveredStoreOrdersBanner: () => null }));
@@ -287,5 +327,302 @@ describe("WhatsApp Setup mode-switch disconnect cleanup (Issue #570 Item #5)", (
     expect(params.get("account")).toBe("acc-wa-1");
     expect(params.get("tab")).toBe("diagnostics");
     expect(toastSpy).toHaveBeenCalledWith(expect.objectContaining({ title: "Disconnect failed" }));
+  });
+
+  it("does not write history when disconnect settles while cross-route navigation is suspended in BrowserRouter", async () => {
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+    const destinationGate = createSuspendGate();
+    destinationGate.arm();
+
+    let committedDestinationLocation: {
+      pathname: string;
+      search: string;
+      hash: string;
+      state: unknown;
+    } | null = null;
+
+    function SuspendedDestination() {
+      destinationGate.waitIfArmed();
+      const loc = useLocation();
+      committedDestinationLocation = {
+        pathname: loc.pathname,
+        search: loc.search,
+        hash: loc.hash,
+        state: loc.state,
+      };
+      return <div data-testid="suspended-destination">Destination</div>;
+    }
+
+    function ExternalNavControl() {
+      const navigate = useNavigate();
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            navigate("/dashboard?account=acc-wa-1#dest", {
+              state: { from: "banner" },
+            })
+          }
+        >
+          Go to suspended destination
+        </button>
+      );
+    }
+
+    window.history.replaceState(null, "", "/messaging/whatsapp/setup?account=acc-wa-1");
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    try {
+      render(
+        <QueryClientProvider client={client}>
+          <BrowserRouter>
+            <Suspense fallback={<div data-testid="route-fallback">Loading</div>}>
+              <Routes>
+                <Route
+                  path="/messaging/whatsapp/setup"
+                  element={
+                    <>
+                      <ExternalNavControl />
+                      <Setup />
+                    </>
+                  }
+                />
+                <Route path="/dashboard" element={<SuspendedDestination />} />
+              </Routes>
+            </Suspense>
+          </BrowserRouter>
+        </QueryClientProvider>,
+      );
+
+      await startModeSwitchDisconnect();
+      await userEvent.click(screen.getByRole("button", { name: "Go to suspended destination" }));
+
+      // During React.startTransition + Suspense wait, Setup remains mounted/visible while history has already moved.
+      expect(screen.getByRole("button", { name: "Switch to Coexistence" })).toBeInTheDocument();
+      expect(screen.queryByTestId("suspended-destination")).not.toBeInTheDocument();
+      expect(window.location.pathname).toBe("/dashboard");
+      expect(window.location.search).toBe("?account=acc-wa-1");
+      expect(window.location.hash).toBe("#dest");
+      expect(window.history.state?.usr).toEqual({ from: "banner" });
+
+      const replaceStateSpy = vi.spyOn(window.history, "replaceState");
+      const pushStateSpy = vi.spyOn(window.history, "pushState");
+
+      await act(async () => {
+        disconnectDeferred.resolve({ data: { success: true }, error: null });
+        await disconnectDeferred.promise;
+      });
+
+      expect(replaceStateSpy).not.toHaveBeenCalled();
+      expect(pushStateSpy).not.toHaveBeenCalled();
+      expect(window.location.pathname).toBe("/dashboard");
+      expect(window.location.search).toBe("?account=acc-wa-1");
+      expect(window.location.hash).toBe("#dest");
+      expect(window.history.state?.usr).toEqual({ from: "banner" });
+
+      await act(async () => {
+        await destinationGate.release();
+      });
+
+      expect(await screen.findByTestId("suspended-destination")).toBeInTheDocument();
+      expect(committedDestinationLocation).toEqual({
+        pathname: "/dashboard",
+        search: "?account=acc-wa-1",
+        hash: "#dest",
+        state: { from: "banner" },
+      });
+    } finally {
+      vi.restoreAllMocks();
+      await destinationGate.release();
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      window.history.replaceState(null, "", "/");
+    }
+  });
+
+  it("strips ?account= via REPLACE and preserves tab, extra params, hash, and state during suspended tab switch in BrowserRouter", async () => {
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+    diagnosticsGate.arm();
+
+    let committedLocation: {
+      pathname: string;
+      search: string;
+      hash: string;
+      state: unknown;
+    } | null = null;
+
+    function FullLocationObserver() {
+      const loc = useLocation();
+      committedLocation = {
+        pathname: loc.pathname,
+        search: loc.search,
+        hash: loc.hash,
+        state: loc.state,
+      };
+      return null;
+    }
+
+    window.history.replaceState(
+      { usr: { stay: true }, key: "setup-initial", idx: 0 },
+      "",
+      "/messaging/whatsapp/setup?account=acc-wa-1&other=keep#h1",
+    );
+    const historyLengthBefore = window.history.length;
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    try {
+      render(
+        <QueryClientProvider client={client}>
+          <BrowserRouter>
+            <FullLocationObserver />
+            <Suspense fallback={<div data-testid="tab-fallback">Loading</div>}>
+              <Routes>
+                <Route path="/messaging/whatsapp/setup" element={<Setup />} />
+              </Routes>
+            </Suspense>
+          </BrowserRouter>
+        </QueryClientProvider>,
+      );
+
+      await startModeSwitchDisconnect();
+      await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+
+      // While Diagnostics suspends inside Suspense, Setup remains mounted and URL moved to tab=diagnostics.
+      expect(screen.getByTestId("tab-fallback")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Switch to Coexistence", hidden: true })).toBeInTheDocument();
+      expect(screen.queryByTestId("wa-diagnostics")).not.toBeInTheDocument();
+      const midParams = new URLSearchParams(window.location.search);
+      expect(midParams.get("account")).toBe("acc-wa-1");
+      expect(midParams.get("other")).toBe("keep");
+      expect(midParams.get("tab")).toBe("diagnostics");
+      expect(window.location.hash).toBe("#h1");
+      expect(window.history.state?.usr).toEqual({ stay: true });
+
+      const replaceStateSpy = vi.spyOn(window.history, "replaceState");
+      const pushStateSpy = vi.spyOn(window.history, "pushState");
+
+      messagingState.accounts = messagingState.accounts.filter((a) => a.id !== "acc-wa-1");
+      await act(async () => {
+        disconnectDeferred.resolve({ data: { success: true }, error: null });
+        await disconnectDeferred.promise;
+      });
+
+      expect(replaceStateSpy).toHaveBeenCalled();
+      expect(pushStateSpy).not.toHaveBeenCalled();
+      expect(window.history.length).toBe(historyLengthBefore);
+
+      const postParams = new URLSearchParams(window.location.search);
+      expect(postParams.has("account")).toBe(false);
+      expect(postParams.get("other")).toBe("keep");
+      expect(postParams.get("tab")).toBe("diagnostics");
+      expect(window.location.hash).toBe("#h1");
+      expect(window.history.state?.usr).toEqual({ stay: true });
+
+      await act(async () => {
+        await diagnosticsGate.release();
+      });
+
+      expect(await screen.findByTestId("wa-diagnostics")).toBeInTheDocument();
+      expect(committedLocation).toEqual({
+        pathname: "/messaging/whatsapp/setup",
+        search: "?other=keep&tab=diagnostics",
+        hash: "#h1",
+        state: { stay: true },
+      });
+    } finally {
+      vi.restoreAllMocks();
+      await diagnosticsGate.release();
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      window.history.replaceState(null, "", "/");
+    }
+  });
+
+  it("skips history replace when Data Router navigation is actively loading so PUSH and loader are preserved", async () => {
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    const loaderDeferred = makeDeferred<string>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+
+    function DataNavControl() {
+      const navigate = useNavigate();
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            navigate("/dashboard?account=acc-wa-1#dest", {
+              state: { from: "banner" },
+            })
+          }
+        >
+          Navigate to data route
+        </button>
+      );
+    }
+
+    const router = createMemoryRouter(
+      [
+        {
+          path: "/messaging/whatsapp/setup",
+          element: (
+            <>
+              <DataNavControl />
+              <Setup />
+            </>
+          ),
+        },
+        {
+          path: "/dashboard",
+          loader: () => loaderDeferred.promise,
+          element: <div data-testid="data-dashboard">Dashboard loaded</div>,
+        },
+      ],
+      { initialEntries: ["/messaging/whatsapp/setup?account=acc-wa-1"] },
+    );
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    try {
+      render(
+        <QueryClientProvider client={client}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>,
+      );
+
+      await startModeSwitchDisconnect();
+      await userEvent.click(screen.getByRole("button", { name: "Navigate to data route" }));
+
+      expect(router.state.navigation.state).toBe("loading");
+
+      await act(async () => {
+        disconnectDeferred.resolve({ data: { success: true }, error: null });
+        await disconnectDeferred.promise;
+      });
+
+      // Loader must remain in flight and not be cancelled by a stale replace.
+      expect(router.state.navigation.state).toBe("loading");
+
+      await act(async () => {
+        loaderDeferred.resolve("ok");
+        await loaderDeferred.promise;
+      });
+
+      expect(await screen.findByTestId("data-dashboard")).toBeInTheDocument();
+      expect(router.state.historyAction).toBe("PUSH");
+      expect(router.state.location.pathname).toBe("/dashboard");
+      expect(router.state.location.search).toBe("?account=acc-wa-1");
+      expect(router.state.location.hash).toBe("#dest");
+      expect(router.state.location.state).toEqual({ from: "banner" });
+    } finally {
+      loaderDeferred.resolve("cleanup");
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+    }
   });
 });
