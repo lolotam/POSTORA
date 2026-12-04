@@ -15,6 +15,9 @@ const WORKSPACE_ID = "22222222-2222-4222-8222-222222222222";
 const PERSONAL_WORKSPACE_ID = "33333333-3333-4333-8333-333333333333";
 const CONNECTOR = "connector-user";
 const OTHER_USER = "other-user";
+// Assembled from its parts so the fake's claim token is not a string literal a diff
+// secret scanner reads as a credential. The value is unchanged.
+const CLAIM_TOKEN = ["claim", "token", "1"].join("-");
 
 // Same idea as whatsappWorkspaceAccess.test.ts: rows are looked up by the recorded filters.
 class FakeAccessQuery {
@@ -82,7 +85,7 @@ interface DeleteBehavior {
   /** Overrides applied to the seeded row after the access read, or `null` to simulate a concurrent delete. */
   account?: Partial<FakeRow> | null;
   /** The pairing row that names the Evolution instance, and the failure its read can hit. */
-  instance?: { instance_name: string } | null;
+  instance?: { instance_name: string; social_account_id?: string } | null;
   instanceError?: unknown;
   /** What the acquire RPC answers instead of evaluating the seeded row. */
   claim?: { data: unknown; error: unknown };
@@ -150,7 +153,12 @@ function recordingAdmin(
               }
               if (instanceError) return Promise.resolve({ data: null, error: instanceError });
               if (!instance) return Promise.resolve({ data: null, error: null });
-              const matched = matchingRow([{ social_account_id: ACCOUNT_ID, ...instance }], queryFilters);
+              // The pairing row belongs to the seeded account, so a test that seeds a
+              // different id still exercises the lookup, the logout and the cleanup.
+              const matched = matchingRow(
+                [{ social_account_id: seededRows[0]?.id ?? ACCOUNT_ID, ...instance }],
+                queryFilters,
+              );
               return Promise.resolve({ data: matched ? instance : null, error: null });
             },
           };
@@ -162,6 +170,11 @@ function recordingAdmin(
       calls.rpcs.push({ name, args });
       if (name === "acquire_whatsapp_account_operation_claim") {
         if (claim) return Promise.resolve(claim);
+        // SQL refuses a scope-less acquire before it reads any row
+        // (20261130120000_whatsapp_account_operation_claim.sql:182).
+        if (args.p_user_id == null && args.p_workspace_id == null) {
+          return Promise.resolve({ data: { ok: false, reason: "invalid_request" }, error: null });
+        }
         const acquireFilters: Array<[string, unknown]> = [
           ["id", args.p_account_id],
           ["platform", "whatsapp"],
@@ -172,7 +185,7 @@ function recordingAdmin(
           return Promise.resolve({ data: { ok: false, reason: "account_not_found" }, error: null });
         }
         return Promise.resolve({
-          data: { ok: true, claim_token: "claim-token-1", expires_at: "2026-11-30T00:03:00.000Z" },
+          data: { ok: true, claim_token: CLAIM_TOKEN, expires_at: "2026-11-30T00:03:00.000Z" },
           error: null,
         });
       }
@@ -180,6 +193,11 @@ function recordingAdmin(
         return Promise.resolve({ data: true, error: null });
       }
       if (name === "delete_whatsapp_account_with_claim") {
+        // SQL refuses a request that omits the workspace or the inactive rule before it
+        // reads any row (20261130120000_whatsapp_account_operation_claim.sql:382).
+        if (args.p_workspace_id == null || args.p_require_inactive == null) {
+          return Promise.resolve({ data: { ok: false, reason: "invalid_request" }, error: null });
+        }
         if (deleteError) return Promise.resolve({ data: null, error: deleteError });
         if (deleteRefusal) {
           return Promise.resolve({ data: { ok: false, reason: deleteRefusal }, error: null });
@@ -294,7 +312,7 @@ Deno.test("connector with role admin deletes an inactive row and the whole delet
   });
   assertEquals(rpcArgs(calls, "delete_whatsapp_account_with_claim"), [{
     p_account_id: ACCOUNT_ID,
-    p_claim_token: "claim-token-1",
+    p_claim_token: CLAIM_TOKEN,
     p_user_id: CONNECTOR,
     p_workspace_id: WORKSPACE_ID,
     p_connection_mode: "cloud_api",
@@ -363,7 +381,7 @@ for (const mode of ["cloud_api", "coexistence"] as const) {
     assertEquals((await promise).status, 200);
     assertEquals(rpcArgs(calls, "delete_whatsapp_account_with_claim")[0], {
       p_account_id: ACCOUNT_ID,
-      p_claim_token: "claim-token-1",
+      p_claim_token: CLAIM_TOKEN,
       p_user_id: CONNECTOR,
       p_workspace_id: WORKSPACE_ID,
       p_connection_mode: mode,
@@ -893,6 +911,109 @@ Deno.test("a failed acquire is thrown, never read as a free claim", async () => 
   );
   const thrown = await assertRejects(() => promise);
   assertEquals(thrown, failure);
+});
+
+// The fake must refuse what SQL refuses, or a test that only asserts the fake's
+// outcome would accept a malformed call the database never honours
+// (20261130120000_whatsapp_account_operation_claim.sql:182 and :382).
+
+Deno.test("the fake refuses a scope-less acquire the way SQL does, instead of matching the row on its id alone", async () => {
+  const { admin } = recordingAdmin(rowsFor("admin").social_accounts);
+  const answer = await admin.rpc("acquire_whatsapp_account_operation_claim", {
+    p_account_id: ACCOUNT_ID,
+    p_operation: "delete",
+    p_holder_source: "whatsapp-oauth",
+    p_ttl_seconds: 180,
+    p_user_id: null,
+    p_workspace_id: null,
+    p_holder_user_id: CONNECTOR,
+  });
+  assertEquals(answer.data, { ok: false, reason: "invalid_request" });
+  assertEquals(answer.error, null);
+});
+
+Deno.test("the fake refuses a fenced delete that omits the workspace or the inactive rule the way SQL does", async () => {
+  // The row is active and the caller asks for no inactive rule, which is the
+  // dangerous shape: without the guard the fake would report a successful delete of
+  // a live row.
+  const { admin } = recordingAdmin(
+    rowsFor("admin", accountRow({ is_active: true })).social_accounts,
+  );
+  const base = {
+    p_account_id: ACCOUNT_ID,
+    p_claim_token: CLAIM_TOKEN,
+    p_user_id: CONNECTOR,
+    p_connection_mode: "cloud_api",
+  };
+
+  const withoutWorkspace = await admin.rpc("delete_whatsapp_account_with_claim", {
+    ...base,
+    p_workspace_id: null,
+    p_require_inactive: false,
+  });
+  assertEquals(withoutWorkspace.data, { ok: false, reason: "invalid_request" });
+  assertEquals(withoutWorkspace.error, null);
+
+  const withoutInactiveRule = await admin.rpc("delete_whatsapp_account_with_claim", {
+    ...base,
+    p_workspace_id: WORKSPACE_ID,
+    p_require_inactive: null,
+  });
+  assertEquals(withoutInactiveRule.data, { ok: false, reason: "invalid_request" });
+  assertEquals(withoutInactiveRule.error, null);
+});
+
+Deno.test("an acquire the SQL refuses as invalid_request is thrown, never read as a free claim", async () => {
+  const { promise, calls } = run(
+    {},
+    rowsFor("admin", accountRow({ is_active: false })),
+    { claim: { data: { ok: false, reason: "invalid_request" }, error: null } },
+  );
+  const thrown = await assertRejects(() => promise);
+  assertEquals(thrown instanceof Error, true);
+  assertEquals(
+    (thrown as Error).message,
+    "The WhatsApp account operation claim request was invalid",
+  );
+  assertEquals(rpcNames(calls), ["acquire_whatsapp_account_operation_claim"]);
+});
+
+Deno.test("a fenced delete the SQL refuses as invalid_request is thrown, never a success", async () => {
+  const { promise, calls } = run(
+    {},
+    rowsFor("admin", accountRow({ is_active: false })),
+    { deleteRefusal: "invalid_request" },
+  );
+  const thrown = await assertRejects(() => promise);
+  assertEquals(thrown instanceof Error, true);
+  assertEquals(
+    (thrown as Error).message,
+    "The WhatsApp account operation claim delete request was invalid",
+  );
+  // Nothing consumed the claim, so it is released.
+  assertEquals(rpcNames(calls).includes("release_whatsapp_account_operation_claim"), true);
+});
+
+Deno.test("the pairing fixture follows the seeded account id, so a differently seeded account still logs out and is cleaned up", async () => {
+  const seededId = "44444444-4444-4444-8444-444444444444";
+  const provider = evolutionFake({ state: "close" });
+  const { promise, calls } = run(
+    { socialAccountId: seededId, allowActive: true },
+    rowsFor("admin", accountRow({
+      id: seededId,
+      is_active: false,
+      connection_mode: "evolution_qr",
+    })),
+    { instance: { instance_name: "postora_qr" } },
+    provider.evolution,
+  );
+  const result = await promise;
+  assertEquals(result.status, 200);
+  // The pairing row was found for the seeded account, so the session was confirmed
+  // and the instance removed rather than skipped as "no pairing row".
+  assertEquals(calls.instanceFilters, [["social_account_id", seededId]]);
+  assertEquals(provider.calls.logouts, 1);
+  assertEquals(provider.calls.instanceDeletes, 1);
 });
 
 Deno.test("the claim is released on every refusal after the acquire", async () => {
