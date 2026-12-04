@@ -729,12 +729,16 @@ export async function refreshMiniMaxCredentials(
     }
     throw new AiOAuthError("refresh_failed", `MiniMax refresh failed (${response.status})`);
   }
-  const body = assertPlanEnvelopeOk(raw, "refresh_failed");
-  // A 2xx is not proof of a live grant: only an explicit revocation signal may
-  // classify reauth_required. A missing/unknown `status`, or a client/request
-  // error, stays retryable so a transient provider fault never forces a reconnect.
-  const oauthCode = sanitizeErrorCode(extractOAuthErrorCode(body), refreshToken);
-  const envelopeStatus = typeof body.status === "string" ? body.status : null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new AiOAuthError("refresh_failed", "invalid JSON response from provider");
+  }
+  // A 2xx is not proof of a live grant, and MiniMax error envelopes can pair a
+  // failing `code` / `base_resp.status_code` with the revocation signal: check
+  // explicit revocation before generic envelope validation, then require
+  // `status === "success"` before parsing credentials.
+  const rawRecord = raw as Record<string, unknown>;
+  const oauthCode = sanitizeErrorCode(extractOAuthErrorCode(rawRecord), refreshToken);
+  const envelopeStatus = typeof rawRecord.status === "string" ? rawRecord.status : null;
   const revoked =
     oauthCode === "invalid_grant" ||
     oauthCode === "expired_token" ||
@@ -743,6 +747,10 @@ export async function refreshMiniMaxCredentials(
     envelopeStatus === "revoked";
   if (revoked) {
     throw new AiOAuthError("reauth_required", "MiniMax refresh token is no longer active");
+  }
+  const body = assertPlanEnvelopeOk(rawRecord, "refresh_failed");
+  if (body.status !== "success") {
+    throw new AiOAuthError("refresh_failed", "MiniMax refresh response did not report success");
   }
   const parsed = parseMiniMaxTokenCredentials(body, now, refreshToken, "refresh_failed");
   return { credentials: parsed.credentials, expiresAt: parsed.expiresAt };
@@ -778,16 +786,26 @@ async function zaiJsonRequest(
     // Only /api/auth/z/login presents the stored OAuth token directly; downstream
     // /api/biz/* 401/403s can be project-permission or transient business-token errors.
     const isOAuthTokenLogin = url === `${ZAI_HOST}/api/auth/z/login`;
-    // A status-only 401 is only a revocation signal when the provider actually
-    // answered with a JSON object. An empty body, an HTML proxy page, or a
-    // truncated JSON body says nothing about the stored token and stays retryable.
+    // A status-only 401 is only a revocation signal when `/api/auth/z/login`
+    // answered with a JSON object carrying no structured `error` field/code.
+    // Structured transient/client/server errors stay retryable unless an explicit
+    // token-revocation code is present.
     const hasJsonObjectBody = raw !== null && typeof raw === "object" && !Array.isArray(raw);
-    const isClientOrRequestCode =
-      safeCode === "invalid_request" || safeCode === "invalid_client" || safeCode === "unauthorized_client";
+    const rawErrorField = hasJsonObjectBody ? (raw as Record<string, unknown>).error : undefined;
+    const hasStructuredError =
+      code !== null ||
+      (typeof rawErrorField === "string"
+        ? rawErrorField.trim().length > 0
+        : rawErrorField !== undefined && rawErrorField !== null);
+    const isExplicitLoginRevocationCode =
+      safeCode === "invalid_token" || safeCode === "expired_token" || safeCode === "token_expired";
     if (
       errorCode === "refresh_failed" &&
       (safeCode === "invalid_grant" ||
-        (isOAuthTokenLogin && response.status === 401 && hasJsonObjectBody && !isClientOrRequestCode))
+        (isOAuthTokenLogin &&
+          response.status === 401 &&
+          hasJsonObjectBody &&
+          (isExplicitLoginRevocationCode || !hasStructuredError)))
     ) {
       throw new AiOAuthError("reauth_required", `Z.ai authorization failed (${response.status})`);
     }

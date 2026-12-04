@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { defaultCredentialDeps, getFreshOAuthCredential } from "./credentials.ts";
 import { AiOAuthError } from "./errors.ts";
 import {
   mintZaiProjectToken,
@@ -719,4 +720,146 @@ Deno.test("Issue #597 round 2: a 2xx MiniMax refresh and a non-JSON Z.ai 401 cla
     AiOAuthError,
   );
   assertEquals(revoked.code, "reauth_required");
+});
+
+Deno.test("Issue #597 round 3: MiniMax 2xx revocation precedes envelope validation and non-success status never writes Vault", async () => {
+  const now = 1_700_000_000_000;
+
+  // Explicit revocation paired with failing MiniMax envelope codes must still classify reauth_required.
+  for (
+    const body of [
+      { error: "invalid_grant", base_resp: { status_code: 1004 } },
+      { status: "expired", code: 401 },
+      { status: "denied", base_resp: { status_code: 1001 } },
+      { status: "revoked", code: 403 },
+      { error: "expired_token", base_resp: { status_code: 1004 } },
+    ]
+  ) {
+    const err = await assertRejects(
+      () => refreshMiniMaxCredentials(async () => Response.json(body), "mm-ref", now),
+      AiOAuthError,
+    );
+    assertEquals(err.code, "reauth_required");
+  }
+
+  // Non-success 2xx bodies — even with access_token and valid future expired_in — must fail
+  // retryably and never overwrite Vault credentials via complete_ai_oauth_refresh.
+  const runCredentialRefresh = async (responseBody: Record<string, unknown>) => {
+    const rpcCalls: string[] = [];
+    const stored = { access: "mm-old", refresh: "mm-ref-old", expires: 1, status: "connected" };
+    let leaseToken: string | null = null;
+    const admin = {
+      rpc(name: string, args: Record<string, unknown>) {
+        rpcCalls.push(name);
+        const promise = (() => {
+          if (name === "get_ai_oauth_credentials") return Promise.resolve({ data: { ...stored }, error: null });
+          if (name === "claim_ai_oauth_refresh") {
+            leaseToken = "lease-1";
+            return Promise.resolve({ data: leaseToken, error: null });
+          }
+          if (name === "complete_ai_oauth_refresh") {
+            assertEquals(args.p_lease_token, leaseToken);
+            const creds = args.p_credentials as { access: string; refresh: string; expires: number };
+            stored.access = creds.access;
+            stored.refresh = creds.refresh;
+            stored.expires = creds.expires;
+            return Promise.resolve({ data: true, error: null });
+          }
+          if (name === "fail_ai_oauth_refresh") {
+            if (args.p_reauth === true) stored.status = "reauth_required";
+            return Promise.resolve({ data: true, error: null });
+          }
+          return Promise.resolve({ data: null, error: null });
+        })();
+        return Object.assign(promise, { abortSignal: () => promise });
+      },
+    };
+    const deps = defaultCredentialDeps(admin as never, async () => Response.json(responseBody));
+    return {
+      run: () => getFreshOAuthCredential(deps, "minimax-code"),
+      rpcCalls,
+      stored,
+    };
+  };
+
+  const futureExpiry = Date.now() + 3_600_000;
+  for (
+    const nonSuccessBody of [
+      { status: "pending", access_token: "mm-bad", expired_in: futureExpiry },
+      { status: "error", access_token: "mm-bad", expired_in: futureExpiry },
+      { access_token: "mm-bad", expired_in: futureExpiry },
+    ]
+  ) {
+    const harness = await runCredentialRefresh(nonSuccessBody);
+    const err = await assertRejects(harness.run, AiOAuthError);
+    assertEquals(err.code, "refresh_failed");
+    assertEquals(harness.rpcCalls.includes("complete_ai_oauth_refresh"), false);
+    assertEquals(harness.stored.access, "mm-old");
+    assertEquals(harness.stored.status, "connected");
+  }
+
+  const successHarness = await runCredentialRefresh({
+    status: "success",
+    access_token: "mm-fresh",
+    expired_in: futureExpiry,
+  });
+  const ok = await successHarness.run();
+  assertEquals(ok.apiKey, "mm-fresh");
+  assertEquals(successHarness.rpcCalls.includes("complete_ai_oauth_refresh"), true);
+  assertEquals(successHarness.stored.access, "mm-fresh");
+});
+
+Deno.test("Issue #597 round 3: Z.ai /api/auth/z/login 401 only revokes on explicit revocation or unstructured JSON", async () => {
+  const now = 1_700_000_000_000;
+  const zaiLogin = (response: Response) =>
+    mintZaiProjectToken(async () => response, "za-tok", now, { errorCode: "refresh_failed" });
+
+  // Structured transient/server errors on /api/auth/z/login 401 stay retryable.
+  for (
+    const body of [
+      { error: "temporarily_unavailable" },
+      { error: "server_error" },
+      { error: { message: "upstream timeout" } },
+      { error: "Service unavailable" },
+      { error: {} },
+      [],
+    ]
+  ) {
+    const err = await assertRejects(() => zaiLogin(Response.json(body, { status: 401 })), AiOAuthError);
+    assertEquals(err.code, "refresh_failed");
+  }
+
+  // Explicit login token-revocation codes and unstructured 401 JSON objects revoke.
+  for (
+    const body of [
+      { error: "invalid_grant" },
+      { error: "invalid_token" },
+      { error: "expired_token" },
+      { error: "token_expired" },
+      { code: 401, message: "Unauthorized", error: null },
+      { message: "Unauthorized" },
+    ]
+  ) {
+    const err = await assertRejects(() => zaiLogin(Response.json(body, { status: 401 })), AiOAuthError);
+    assertEquals(err.code, "reauth_required");
+  }
+
+  // Downstream /api/biz/* 401/403 stays retryable even with invalid_token (only invalid_grant revokes).
+  for (const status of [401, 403]) {
+    const bizErr = await assertRejects(
+      () =>
+        mintZaiProjectToken(
+          async (input) => {
+            const path = new URL(String(input)).pathname;
+            if (path === "/api/auth/z/login") return Response.json({ data: { accessToken: "biz-1" } });
+            return Response.json({ error: "invalid_token" }, { status });
+          },
+          "za-tok",
+          now,
+          { location: { organizationId: "o1", projectId: "p1", apiKeyId: "k1" }, errorCode: "refresh_failed" },
+        ),
+      AiOAuthError,
+    );
+    assertEquals(bizErr.code, "refresh_failed");
+  }
 });

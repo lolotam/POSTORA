@@ -650,18 +650,32 @@ export async function listOAuthModelsWithStatus(
   forceRefresh = false,
 ): Promise<ModelListSnapshot> {
   const now = deps.nowMs?.() ?? Date.now();
-  let cached: { models: string[]; syncedAt: string | null } = { models: [], syncedAt: null };
-  let cacheReadFailed = false;
+  let synced: Awaited<ReturnType<typeof readSyncedOAuthModels>>;
   try {
-    const synced = await readSyncedOAuthModels(deps.admin, oauthProvider);
-    cached = { models: synced.models.map((m) => m.id), syncedAt: synced.syncedAt };
+    synced = await readSyncedOAuthModels(deps.admin, oauthProvider);
   } catch {
-    cacheReadFailed = true;
+    // Never let a failed catalogue read look like an empty unsynced catalogue
+    // that re-advertises deactivated or curated fallback models.
+    return {
+      models: [],
+      syncedAt: null,
+      error: "model_catalog_read_failed",
+    };
   }
-  const fallback = fallbackOAuthModels(oauthProvider).map((m) => m.id);
+  const cached = {
+    models: synced.models.map((m) => m.id),
+    syncedAt: synced.syncedAt,
+    hasRows: synced.hasRows,
+    inactiveIds: synced.inactiveIds,
+  };
+  const inactiveSet = new Set(cached.inactiveIds);
+  const hasSyncedCatalogue = cached.hasRows || cached.models.length > 0 || cached.syncedAt !== null;
+  const baseAllowed = resolveAllowedOAuthModels(oauthProvider, synced)
+    .map((m) => m.id)
+    .filter((id) => !inactiveSet.has(id));
   if (!connected) {
     return {
-      models: cached.models.length > 0 ? cached.models : fallback,
+      models: baseAllowed,
       syncedAt: cached.syncedAt,
       error: null,
     };
@@ -673,25 +687,33 @@ export async function listOAuthModelsWithStatus(
   try {
     const apiKey = await deps.getAccessToken(oauthProvider);
     const live = await listLiveOAuthModels(oauthProvider, apiKey, deps.fetchImpl ?? globalThis.fetch);
-    const hasSyncedCatalogue = cacheReadFailed || cached.models.length > 0 || cached.syncedAt !== null;
     const syncAndReturn = async (models: ListedOAuthModel[]): Promise<ModelListSnapshot> => {
       try {
         const report = await syncOAuthModelsCatalog(deps.admin, oauthProvider, models, {
           fetchImpl: deps.fetchImpl,
         });
+        let postSync: Awaited<ReturnType<typeof readSyncedOAuthModels>>;
+        try {
+          postSync = await readSyncedOAuthModels(deps.admin, oauthProvider);
+        } catch {
+          return {
+            models: [],
+            syncedAt: report?.synced_at ?? new Date(now).toISOString(),
+            error: "model_catalog_read_failed",
+          };
+        }
         return {
-          models: models.map((m) => m.id),
-          syncedAt: report?.synced_at ?? new Date(now).toISOString(),
+          models: postSync.models.map((m) => m.id),
+          syncedAt: report?.synced_at ?? postSync.syncedAt ?? new Date(now).toISOString(),
           error: live.error,
         };
       } catch (syncErr) {
-        const refreshed = await readSyncedOAuthModels(deps.admin, oauthProvider)
-          .then((s) => ({ models: s.models.map((m) => m.id), syncedAt: s.syncedAt, hasRows: s.hasRows }))
-          .catch(() => null);
-        const snapshot = refreshed ?? { ...cached, hasRows: cached.models.length > 0 };
-        const visible = snapshot.models.length > 0
-          ? snapshot.models
-          : (snapshot.hasRows || snapshot.syncedAt !== null ? [] : fallback);
+        const refreshed = await readSyncedOAuthModels(deps.admin, oauthProvider).catch(() => null);
+        const snapshot = refreshed ?? synced;
+        const snapshotInactive = new Set(snapshot.inactiveIds);
+        const visible = resolveAllowedOAuthModels(oauthProvider, snapshot)
+          .map((m) => m.id)
+          .filter((id) => !snapshotInactive.has(id));
         return {
           models: visible,
           syncedAt: snapshot.syncedAt,
@@ -706,21 +728,26 @@ export async function listOAuthModelsWithStatus(
       // Only seed the fallback list as synced when no outage/auth error occurred;
       // otherwise leave syncedAt unset so the next refresh retries `/models`.
       if (!hasSyncedCatalogue && !live.error) return await syncAndReturn(live.models);
+      const visibleModels = cached.models.length > 0
+        ? cached.models
+        : live.partial === true
+        ? live.models.map((m) => m.id).filter((id) => !inactiveSet.has(id))
+        : baseAllowed;
       return {
-        models: cached.models.length > 0 ? cached.models : live.models.map((m) => m.id),
+        models: visibleModels,
         syncedAt: cached.syncedAt,
         error: live.error,
       };
     }
     return {
-      models: cached.models.length > 0 ? cached.models : fallback,
+      models: baseAllowed,
       syncedAt: cached.syncedAt,
       error: live.error ?? "No models returned by provider",
     };
   } catch (cause) {
     const errCode = deps.errorCodeFrom ? deps.errorCodeFrom(cause) : "model_list_failed";
     return {
-      models: cached.models.length > 0 ? cached.models : fallback,
+      models: baseAllowed,
       syncedAt: cached.syncedAt,
       error: errCode,
     };

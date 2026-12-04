@@ -141,14 +141,36 @@ Deno.test("resolveOAuthModelTemplate builds clean provider defaults without copy
 
 function fakeCatalogAdmin(initial: {
   providerId?: string;
-  models?: Array<{ model_id: string; name?: string; context_limit?: number | null; is_active?: boolean; auth_method?: string }>;
+  models?: Array<{
+    id?: string;
+    model_id: string;
+    name?: string;
+    capabilities?: string[];
+    context_limit?: number | null;
+    metadata?: Record<string, unknown> | null;
+    is_active?: boolean;
+    auth_method?: string;
+  }>;
   syncedAt?: string | null;
   upsertError?: { message: string; code?: string } | null;
+  failModelReadOnCall?: number;
 } = {}) {
   const providerId = initial.providerId ?? "prov-1";
-  const syncedModels = [...(initial.models ?? [])];
+  const syncedModels = (initial.models ?? []).map((m, idx) => ({
+    id: m.id ?? `row-${idx + 1}`,
+    name: m.name ?? m.model_id,
+    description: null as string | null,
+    capabilities: m.capabilities ?? ["chat"],
+    context_limit: m.context_limit ?? null,
+    cost_per_1m_input_tokens: null as number | null,
+    cost_per_1m_output_tokens: null as number | null,
+    metadata: m.metadata ?? ({} as Record<string, unknown>),
+    is_active: m.is_active ?? true,
+    ...m,
+  }));
   let syncedAt = initial.syncedAt ?? null;
   let syncWrites = 0;
+  let modelReadCalls = 0;
 
   function queryChain<T>(resolveValue: () => T) {
     const chain = {
@@ -170,16 +192,46 @@ function fakeCatalogAdmin(initial: {
       }
       if (table === "ai_models") {
         return {
-          select: () => queryChain(() => ({ data: [...syncedModels], error: null })),
-          upsert: (rows: Array<{ model_id: string; name?: string; is_active?: boolean }>) => {
+          select: () =>
+            queryChain(() => {
+              modelReadCalls++;
+              if (initial.failModelReadOnCall !== undefined && modelReadCalls >= initial.failModelReadOnCall) {
+                return { data: null, error: { message: "catalog read failed" } };
+              }
+              return { data: syncedModels.map((m) => ({ ...m })), error: null };
+            }),
+          upsert: (
+            rows: Array<{
+              id?: string;
+              model_id: string;
+              name?: string;
+              capabilities?: string[];
+              metadata?: Record<string, unknown> | null;
+              is_active?: boolean;
+            }>,
+          ) => {
             if (initial.upsertError) {
               return Promise.resolve({ error: initial.upsertError });
             }
             syncWrites++;
             for (const row of rows) {
               const idx = syncedModels.findIndex((m) => m.model_id === row.model_id);
-              if (idx >= 0) syncedModels[idx] = { ...syncedModels[idx], ...row };
-              else syncedModels.push(row);
+              if (idx >= 0) {
+                syncedModels[idx] = { ...syncedModels[idx], ...row };
+              } else {
+                syncedModels.push({
+                  id: row.id ?? `row-${syncedModels.length + 1}`,
+                  name: row.name ?? row.model_id,
+                  description: null,
+                  capabilities: row.capabilities ?? ["chat"],
+                  context_limit: null,
+                  cost_per_1m_input_tokens: null,
+                  cost_per_1m_output_tokens: null,
+                  metadata: row.metadata ?? {},
+                  is_active: row.is_active ?? true,
+                  ...row,
+                });
+              }
             }
             return Promise.resolve({ error: null });
           },
@@ -892,4 +944,120 @@ Deno.test("Issue #597 round 2: a deactivated catalogue row is never re-offered b
     "OAuth model catalog read failed",
   );
   assertEquals(fallbackDiscoveryCalls, 0);
+});
+
+Deno.test("Issue #597 round 3: listOAuthModelsWithStatus enforces monotonic inactive filtering and fails closed on catalogue read errors", async () => {
+  const nowMs = () => Date.parse("2026-12-01T00:00:00.000Z");
+
+  // 1. All-inactive rows (with and without syncedAt) never fall back to curated defaults on disconnected or outage/404 paths.
+  for (const syncedAt of ["2026-11-01T00:00:00.000Z", null]) {
+    const { admin, getSyncWrites } = fakeCatalogAdmin({
+      models: [{ model_id: "glm-4.7", is_active: false }],
+      syncedAt,
+    });
+    const disconnected = await listOAuthModelsWithStatus(
+      { admin: admin as never, getAccessToken: async () => "za-tok", nowMs },
+      "zai-coding",
+      false,
+    );
+    assertEquals(disconnected.models, []);
+    assertEquals(disconnected.error, null);
+
+    const outage = await listOAuthModelsWithStatus(
+      {
+        admin: admin as never,
+        getAccessToken: async () => "za-tok",
+        fetchImpl: async () => new Response("no", { status: 404 }),
+        nowMs,
+      },
+      "zai-coding",
+      true,
+      true,
+    );
+    assertEquals(outage.models, []);
+    assertEquals(getSyncWrites(), 0);
+  }
+
+  // 2. Partial live response excludes deactivated IDs and keeps active/unpersisted valid IDs.
+  const { admin: partialAdmin, getSyncWrites: getPartialWrites } = fakeCatalogAdmin({
+    models: [{ model_id: "glm-4.7", is_active: false }],
+    syncedAt: "2026-11-01T00:00:00.000Z",
+  });
+  const partialSnap = await listOAuthModelsWithStatus(
+    {
+      admin: partialAdmin as never,
+      getAccessToken: async () => "za-tok",
+      fetchImpl: async () =>
+        Response.json({ data: [{ id: "glm-4.7" }, { id: "glm-5-new" }, { display_name: "bad" }] }),
+      nowMs,
+    },
+    "zai-coding",
+    true,
+    true,
+  );
+  assertEquals(partialSnap.models, ["glm-5-new"]);
+  assertEquals(getPartialWrites(), 0);
+
+  // 3. Full live response keeps admin-deactivated rows hidden, while sync_deactivated rows reactivate.
+  const { admin: liveAdmin } = fakeCatalogAdmin({
+    models: [
+      { model_id: "glm-4.7", is_active: false, metadata: {} },
+      { model_id: "glm-4.5", is_active: false, metadata: { sync_deactivated: true } },
+    ],
+    syncedAt: "2026-11-01T00:00:00.000Z",
+  });
+  const liveSnap = await listOAuthModelsWithStatus(
+    {
+      admin: liveAdmin as never,
+      getAccessToken: async () => "za-tok",
+      fetchImpl: async () =>
+        Response.json({ data: [{ id: "glm-4.7" }, { id: "glm-4.5" }, { id: "glm-5-new" }] }),
+      nowMs,
+    },
+    "zai-coding",
+    true,
+    true,
+  );
+  assertEquals(liveSnap.models, ["glm-4.5", "glm-5-new"]);
+
+  // 4. Initial catalogue read failure fails closed without calling provider or curated fallback.
+  const { admin: initialFailAdmin } = fakeCatalogAdmin({ failModelReadOnCall: 1 });
+  let initialFailFetchCalls = 0;
+  const initialFailSnap = await listOAuthModelsWithStatus(
+    {
+      admin: initialFailAdmin as never,
+      getAccessToken: async () => "za-tok",
+      fetchImpl: async () => {
+        initialFailFetchCalls++;
+        return Response.json({ data: [{ id: "glm-4.7" }] });
+      },
+      nowMs,
+    },
+    "zai-coding",
+    true,
+    true,
+  );
+  assertEquals(initialFailSnap, { models: [], syncedAt: null, error: "model_catalog_read_failed" });
+  assertEquals(initialFailFetchCalls, 0);
+
+  // 5. Post-sync re-read failure never filters with a stale pre-sync inactiveSet snapshot.
+  const { admin: postSyncFailAdmin } = fakeCatalogAdmin({
+    models: [{ model_id: "glm-4.6", is_active: true }],
+    syncedAt: "2026-11-01T00:00:00.000Z",
+    failModelReadOnCall: 3, // 1: initial read, 2: runCatalogSync read, 3: post-sync re-read
+  });
+  const postSyncFailSnap = await listOAuthModelsWithStatus(
+    {
+      admin: postSyncFailAdmin as never,
+      getAccessToken: async () => "za-tok",
+      fetchImpl: async () => Response.json({ data: [{ id: "glm-4.7" }, { id: "glm-5-new" }] }),
+      nowMs,
+    },
+    "zai-coding",
+    true,
+    true,
+  );
+  assertEquals(postSyncFailSnap.models, []);
+  assertEquals(postSyncFailSnap.error, "model_catalog_read_failed");
+  assert(postSyncFailSnap.syncedAt !== null);
 });
