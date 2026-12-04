@@ -947,6 +947,7 @@ jobs:
           # configured.
           deno_flags=(
             --no-config
+            --import-map=scripts/ci/deno-analytics.import-map.json
             --lock=scripts/ci/deno-bridge-partner-api.lock
             --frozen
             --node-modules-dir=none
