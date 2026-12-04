@@ -112,7 +112,10 @@ export function createHealthRunPorts(
     OAuthProviderId,
     { models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null }
   >();
-  const preflightCachedRows = new Map<OAuthProviderId, { models: ListedOAuthModel[]; hasRows: boolean }>();
+  const preflightCachedRows = new Map<
+    OAuthProviderId,
+    { models: ListedOAuthModel[]; hasRows: boolean } | "timed_out"
+  >();
   const apiKeyByProvider = new Map<OAuthProviderId, string>();
   const discoveryTimeoutMs = Math.max(
     1,
@@ -139,7 +142,12 @@ export function createHealthRunPorts(
       return cached;
     } catch (error) {
       if (signal.aborted) throw error;
-      if (controller.signal.aborted) return null;
+      if (controller.signal.aborted) {
+        // Only the internal bound may be remembered as "timed out"; an outer
+        // cancellation is not a statement about this provider's catalogue.
+        preflightCachedRows.set(oauthProvider, "timed_out");
+        return null;
+      }
       throw error;
     } finally {
       clearTimeout(timer);
@@ -355,17 +363,21 @@ export function createHealthRunPorts(
           modelId = live.models[0].id;
         } else {
           const fallback = live.models.length > 0 ? live.models : fallbackOAuthModels(oauthProvider);
-          let cached = preflightCachedRows.get(oauthProvider) ?? null;
-          if (cached === null) {
+          // A preflight read that already timed out will time out again; a second
+          // 1,500ms attempt would only burn the probe's remaining budget.
+          const preflight = preflightCachedRows.get(oauthProvider);
+          let cached: { models: ListedOAuthModel[]; hasRows: boolean } | null =
+            preflight === undefined || preflight === "timed_out" ? null : preflight;
+          if (preflight === undefined) {
             try {
               cached = await readBoundedCachedModels(oauthProvider, signal);
             } catch (error) {
               if (signal.aborted) throw error;
               throw new ProviderReadError("OAuth model catalog read failed");
             }
-            if (cached === null && fallback.length === 0) {
-              throw new ProviderReadError("OAuth model catalog read failed");
-            }
+          }
+          if (cached === null && fallback.length === 0) {
+            throw new ProviderReadError("OAuth model catalog read failed");
           }
           if (cached && cached.models.length > 0) {
             allowedForProbe = cached.models;
@@ -390,7 +402,12 @@ export function createHealthRunPorts(
             }
           },
         }
-        : defaultPiCallDeps({ allowedModels: { [oauthProvider]: allowedForProbe } });
+        // An explicit allowlist is an eligibility decision, so it is only passed
+        // when the probe actually resolved one. With nothing resolved there is no
+        // catalogue to enforce, and the bundled registry model stays probeable.
+        : allowedForProbe.length > 0
+        ? defaultPiCallDeps({ allowedModels: { [oauthProvider]: allowedForProbe } })
+        : defaultPiCallDeps();
       const response = await withSignal(
         callPiOAuth(
           piDeps,

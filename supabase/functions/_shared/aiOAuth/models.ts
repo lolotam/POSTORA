@@ -474,14 +474,15 @@ export interface OAuthModelStatusDeps {
   errorCodeFrom?: (cause: unknown) => string;
 }
 
-function mapSyncedModelRows(rows: unknown): { models: ListedOAuthModel[]; hasRows: boolean } {
-  if (!Array.isArray(rows)) return { models: [], hasRows: false };
+function mapSyncedModelRows(rows: unknown): { models: ListedOAuthModel[]; hasRows: boolean; inactiveIds: string[] } {
+  if (!Array.isArray(rows)) return { models: [], hasRows: false, inactiveIds: [] };
   const typedRows = rows as Array<{ model_id?: unknown; name?: unknown; context_limit?: unknown; is_active?: unknown }>;
+  const idOf = (r: { model_id?: unknown }): string => (typeof r.model_id === "string" ? r.model_id.trim() : "");
   return {
     models: typedRows
       .filter((r) => r.is_active !== false)
       .map((r) => {
-        const id = typeof r.model_id === "string" ? r.model_id.trim() : "";
+        const id = idOf(r);
         return {
           id,
           name: typeof r.name === "string" && r.name.trim() ? r.name.trim() : id,
@@ -491,6 +492,10 @@ function mapSyncedModelRows(rows: unknown): { models: ListedOAuthModel[]; hasRow
       })
       .filter((m) => m.id.length > 0),
     hasRows: typedRows.length > 0,
+    // Deactivated rows are the record of a decision an admin already made. They
+    // must stay visible to every eligibility check so no discovery path can
+    // resurrect them (permission-shaped state has to be monotonic).
+    inactiveIds: typedRows.filter((r) => r.is_active === false).map(idOf).filter((id) => id.length > 0),
   };
 }
 
@@ -523,9 +528,9 @@ export async function readSyncedOAuthModelRows(
   admin: SupabaseClient,
   provider: OAuthProviderId,
   signal?: AbortSignal,
-): Promise<{ models: ListedOAuthModel[]; hasRows: boolean }> {
+): Promise<{ models: ListedOAuthModel[]; hasRows: boolean; inactiveIds: string[] }> {
   const providerId = await fetchSyncedProviderId(admin, OAUTH_PROVIDER_CODE[provider], signal);
-  if (!providerId) return { models: [], hasRows: false };
+  if (!providerId) return { models: [], hasRows: false, inactiveIds: [] };
   const { data: rows, error: rowsErr } = await syncedOAuthRowsQuery(admin, providerId, signal);
   if (rowsErr) throw new Error(`OAuth model catalog read failed: ${rowsErr.message}`);
   return mapSyncedModelRows(rows);
@@ -535,10 +540,10 @@ export async function readSyncedOAuthModels(
   admin: SupabaseClient,
   provider: OAuthProviderId,
   signal?: AbortSignal,
-): Promise<{ models: ListedOAuthModel[]; syncedAt: string | null; hasRows: boolean }> {
+): Promise<{ models: ListedOAuthModel[]; syncedAt: string | null; hasRows: boolean; inactiveIds: string[] }> {
   const providerCode = OAUTH_PROVIDER_CODE[provider];
   const providerId = await fetchSyncedProviderId(admin, providerCode, signal);
-  if (!providerId) return { models: [], syncedAt: null, hasRows: false };
+  if (!providerId) return { models: [], syncedAt: null, hasRows: false, inactiveIds: [] };
 
   const stampQuery = admin
     .from("system_settings")
@@ -577,6 +582,10 @@ export function resolveAllowedOAuthModels(
  * Resolves the Test-action allowlist: uses persisted/default models first, and
  * falls back to live or validated partial discovery models when the tested id
  * is not yet persisted (without treating partial discovery as authoritative).
+ *
+ * A failed catalogue read is never treated as an empty catalogue, and a
+ * deactivated row is never overridden by discovery: both would let `Test`
+ * infer on a model the catalogue no longer permits.
  */
 export async function resolveOAuthModelsForTest(
   admin: SupabaseClient,
@@ -584,23 +593,30 @@ export async function resolveOAuthModelsForTest(
   modelId: string,
   options: { apiKey: string; fetchImpl?: typeof fetch; signal?: AbortSignal },
 ): Promise<ListedOAuthModel[]> {
-  const synced = await readSyncedOAuthModels(admin, provider, options.signal).catch(() => ({
-    models: [],
-    syncedAt: null,
-    hasRows: false,
-  }));
+  // PostgREST errors and aborts propagate: a failed read must not look like an
+  // empty catalogue that then falls back to curated or live models.
+  const synced = await readSyncedOAuthModels(admin, provider, options.signal);
   const allowedModels = resolveAllowedOAuthModels(provider, synced);
-  if (allowedModels.some((m) => m.id === modelId)) {
+  const inactiveSet = new Set(synced.inactiveIds);
+  // A deactivated id is refused here, before discovery can re-offer it.
+  if (inactiveSet.has(modelId) || allowedModels.some((m) => m.id === modelId)) {
     return allowedModels;
   }
-  const live = await listLiveOAuthModels(
-    provider,
-    options.apiKey,
-    options.fetchImpl ?? globalThis.fetch,
-    { signal: options.signal },
-  ).catch(() => null);
+  let live: Awaited<ReturnType<typeof listLiveOAuthModels>> | null = null;
+  try {
+    live = await listLiveOAuthModels(
+      provider,
+      options.apiKey,
+      options.fetchImpl ?? globalThis.fetch,
+      { signal: options.signal },
+    );
+  } catch (error) {
+    // A caller cancellation is not a provider outage; never swallow it.
+    if (options.signal?.aborted) throw error;
+    live = null;
+  }
   if (live && (live.source === "live" || (live.partial === true && live.models.length > 0))) {
-    return live.models;
+    return live.models.filter((m) => !inactiveSet.has(m.id));
   }
   return allowedModels;
 }

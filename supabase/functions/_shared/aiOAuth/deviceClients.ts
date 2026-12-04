@@ -207,7 +207,9 @@ async function boundedFetch(
 }
 
 function assertPlanEnvelopeOk(body: unknown, errorCode: "device_start_failed" | "exchange_failed" | "refresh_failed"): Record<string, unknown> {
-  if (!body || typeof body !== "object") {
+  // An array is a parsed JSON body that carries no envelope at all: treating it
+  // as an object would let `[]` reach the caller as a successful empty envelope.
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new AiOAuthError(errorCode, "invalid JSON response from provider");
   }
   const record = body as Record<string, unknown>;
@@ -728,7 +730,18 @@ export async function refreshMiniMaxCredentials(
     throw new AiOAuthError("refresh_failed", `MiniMax refresh failed (${response.status})`);
   }
   const body = assertPlanEnvelopeOk(raw, "refresh_failed");
-  if (body.status !== "success") {
+  // A 2xx is not proof of a live grant: only an explicit revocation signal may
+  // classify reauth_required. A missing/unknown `status`, or a client/request
+  // error, stays retryable so a transient provider fault never forces a reconnect.
+  const oauthCode = sanitizeErrorCode(extractOAuthErrorCode(body), refreshToken);
+  const envelopeStatus = typeof body.status === "string" ? body.status : null;
+  const revoked =
+    oauthCode === "invalid_grant" ||
+    oauthCode === "expired_token" ||
+    envelopeStatus === "expired" ||
+    envelopeStatus === "denied" ||
+    envelopeStatus === "revoked";
+  if (revoked) {
     throw new AiOAuthError("reauth_required", "MiniMax refresh token is no longer active");
   }
   const parsed = parseMiniMaxTokenCredentials(body, now, refreshToken, "refresh_failed");
@@ -765,11 +778,16 @@ async function zaiJsonRequest(
     // Only /api/auth/z/login presents the stored OAuth token directly; downstream
     // /api/biz/* 401/403s can be project-permission or transient business-token errors.
     const isOAuthTokenLogin = url === `${ZAI_HOST}/api/auth/z/login`;
+    // A status-only 401 is only a revocation signal when the provider actually
+    // answered with a JSON object. An empty body, an HTML proxy page, or a
+    // truncated JSON body says nothing about the stored token and stays retryable.
+    const hasJsonObjectBody = raw !== null && typeof raw === "object" && !Array.isArray(raw);
     const isClientOrRequestCode =
       safeCode === "invalid_request" || safeCode === "invalid_client" || safeCode === "unauthorized_client";
     if (
       errorCode === "refresh_failed" &&
-      (safeCode === "invalid_grant" || (isOAuthTokenLogin && response.status === 401 && !isClientOrRequestCode))
+      (safeCode === "invalid_grant" ||
+        (isOAuthTokenLogin && response.status === 401 && hasJsonObjectBody && !isClientOrRequestCode))
     ) {
       throw new AiOAuthError("reauth_required", `Z.ai authorization failed (${response.status})`);
     }

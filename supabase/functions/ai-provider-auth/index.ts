@@ -138,6 +138,11 @@ Deno.serve(async (req) => {
           apiKey,
           fetchImpl: globalThis.fetch,
         });
+        // Eligibility is decided before any provider I/O: a model the catalogue
+        // no longer permits must never reach inference, not even to be refused there.
+        if (!allowedModels.some((m) => m.id === modelId)) {
+          return { ok: false, latency_ms: Date.now() - startedAt, error: "model_not_allowed" };
+        }
         const response = await callPiOAuth(
           defaultPiCallDeps({ allowedModels: { [provider]: allowedModels } }),
           provider,

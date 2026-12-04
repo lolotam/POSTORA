@@ -675,3 +675,48 @@ Deno.test("Issue #597: unreadable or non-revocation refresh responses stay retry
   );
   assertEquals(zaiProjectInvalidGrant.code, "reauth_required");
 });
+
+Deno.test("Issue #597 round 2: a 2xx MiniMax refresh and a non-JSON Z.ai 401 classify as retryable unless revocation is explicit", async () => {
+  const now = 1_700_000_000_000;
+
+  // A 200 is not proof of a live grant: only an explicit revocation signal may
+  // classify reauth_required. Everything else stays retryable.
+  const retryableBodies: unknown[] = [{}, [], { error: "invalid_client" }, { status: "error" }];
+  for (const body of retryableBodies) {
+    const err = await assertRejects(
+      () => refreshMiniMaxCredentials(async () => Response.json(body), "mm-ref", now),
+      AiOAuthError,
+    );
+    assertEquals(err.code, "refresh_failed");
+  }
+
+  for (const body of [{ error: "invalid_grant" }, { status: "expired" }]) {
+    const err = await assertRejects(
+      () => refreshMiniMaxCredentials(async () => Response.json(body), "mm-ref", now),
+      AiOAuthError,
+    );
+    assertEquals(err.code, "reauth_required");
+  }
+
+  // Z.ai /api/auth/z/login: a status-only 401 only revokes when the provider
+  // actually answered with a parsed JSON object.
+  const zaiLogin = (response: Response) =>
+    mintZaiProjectToken(async () => response, "za-tok", now, { errorCode: "refresh_failed" });
+
+  for (
+    const response of [
+      new Response("", { status: 401 }),
+      new Response("<html><body>proxy gateway</body></html>", { status: 401 }),
+      new Response('{"message":"Unauth', { status: 401 }),
+    ]
+  ) {
+    const err = await assertRejects(() => zaiLogin(response), AiOAuthError);
+    assertEquals(err.code, "refresh_failed");
+  }
+
+  const revoked = await assertRejects(
+    () => zaiLogin(Response.json({ message: "Unauthorized" }, { status: 401 })),
+    AiOAuthError,
+  );
+  assertEquals(revoked.code, "reauth_required");
+});

@@ -1,4 +1,4 @@
-import { assert, assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { planCatalogSync } from "../modelCatalogSync.ts";
 import { supportsAgentApiTools } from "../agentRecovery.ts";
 import {
@@ -805,4 +805,91 @@ Deno.test("Issue #597: Test allowlist accepts validated partial discovery models
     },
   );
   assertEquals(zaiOutageAllowed.map((m) => m.id), ["glm-4.6"]);
+});
+
+Deno.test("Issue #597 round 2: a deactivated catalogue row is never re-offered by Test, and a failed catalogue read rejects", async () => {
+  // 1. A deactivated dynamic model is refused before discovery can re-offer it.
+  const { admin: kimiAdmin } = fakeCatalogAdmin({
+    models: [{ model_id: "kimi-for-coding", is_active: false }],
+    syncedAt: "2026-12-01T00:00:00.000Z",
+  });
+  let kimiDiscoveryCalls = 0;
+  const kimiAllowed = await resolveOAuthModelsForTest(
+    kimiAdmin as never,
+    "kimi-coding",
+    "kimi-for-coding",
+    {
+      apiKey: "km-tok",
+      fetchImpl: async () => {
+        kimiDiscoveryCalls++;
+        return Response.json({ data: [{ id: "kimi-for-coding", type: "chat" }] });
+      },
+    },
+  );
+  assertEquals(kimiAllowed.map((m) => m.id), []);
+  assertEquals(kimiDiscoveryCalls, 0);
+
+  // 2. A deactivated built-in/curated model (Z.ai glm-4.7) is refused the same way.
+  const { admin: zaiAdmin } = fakeCatalogAdmin({
+    models: [{ model_id: "glm-4.7", is_active: false }],
+    syncedAt: "2026-12-01T00:00:00.000Z",
+  });
+  const zaiAllowed = await resolveOAuthModelsForTest(zaiAdmin as never, "zai-coding", "glm-4.7", {
+    apiKey: "za-tok",
+    fetchImpl: async () => Response.json({ data: [{ id: "glm-4.7" }] }),
+  });
+  assertEquals(zaiAllowed.map((m) => m.id), []);
+
+  // 3. Discovery for an unpersisted id never re-offers a deactivated id (partial path).
+  const partial = await resolveOAuthModelsForTest(zaiAdmin as never, "zai-coding", "glm-5-new", {
+    apiKey: "za-tok",
+    fetchImpl: async () =>
+      Response.json({ data: [{ id: "glm-5-new" }, { id: "glm-4.7" }, { display_name: "broken" }] }),
+  });
+  assertEquals(partial.map((m) => m.id), ["glm-5-new"]);
+
+  // 4. Same for a fully valid live listing (source: "live").
+  const { admin: kimiLiveAdmin } = fakeCatalogAdmin({
+    models: [{ model_id: "kimi-retired", is_active: false }],
+    syncedAt: "2026-12-01T00:00:00.000Z",
+  });
+  const live = await resolveOAuthModelsForTest(kimiLiveAdmin as never, "kimi-coding", "kimi-for-coding", {
+    apiKey: "km-tok",
+    fetchImpl: async () =>
+      Response.json({
+        data: [{ id: "kimi-for-coding", type: "chat" }, { id: "kimi-retired", type: "chat" }],
+      }),
+  });
+  assertEquals(live.map((m) => m.id), ["kimi-for-coding"]);
+
+  // 5. A failed catalogue read must not look like an empty one: it rejects and
+  // never falls back to curated or live models.
+  const failingAdmin = {
+    from(table: string) {
+      const value = table === "ai_providers"
+        ? { data: { id: "prov-1", provider_code: "moonshot" }, error: null }
+        : { data: null, error: { message: "catalog read failed" } };
+      const chain = {
+        eq: () => chain,
+        abortSignal: () => chain,
+        maybeSingle: async () => value,
+        then: (resolve: (v: typeof value) => void) => resolve(value),
+      };
+      return { select: () => chain };
+    },
+  };
+  let fallbackDiscoveryCalls = 0;
+  await assertRejects(
+    () =>
+      resolveOAuthModelsForTest(failingAdmin as never, "kimi-coding", "kimi-for-coding", {
+        apiKey: "km-tok",
+        fetchImpl: async () => {
+          fallbackDiscoveryCalls++;
+          return Response.json({ data: [{ id: "kimi-for-coding", type: "chat" }] });
+        },
+      }),
+    Error,
+    "OAuth model catalog read failed",
+  );
+  assertEquals(fallbackDiscoveryCalls, 0);
 });
