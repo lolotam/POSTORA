@@ -68,6 +68,11 @@ These never create a `posts` row. They are different transitions and the plan tr
 | n8n / MCP retry | `n8n-api/postActions.ts:2014-2046`: takes an action lease, then `claim_post_action_processing()` (`20261118190000…:305-411`) | `failed`/`completed` → **`processing`** directly (`:400-403`) |
 | Story retry | `retry_instagram_story()` (`20261108160000_instagram_story_jobs.sql:176-203`), from `enqueue-post-publish/index.ts:38-42` and `postActions.ts:2023-2036` | changes the story job and its `platform_posts` row; **the `posts` row is not written** |
 | Scheduler failure mark | `process-scheduled-posts/markScheduledFailed.ts:24-41` | `pending`/`scheduled` → `failed` before any claim |
+| Publisher claim | `_shared/postProcessingClaim.ts:39-62` | `pending`/`scheduled` → `processing` (service role) |
+| Publisher status writes | `process-post/index.ts:2966`, `:3023` (→ `failed`), `:3175-3177` and `:4296-4299` (keep or restore `processing`) | service role |
+| Settlement and recovery in SQL | status writes in `20261029180000_deferred_publishes.sql`, `20261108160000_instagram_story_jobs.sql`, `20261116120000_threads_image_durable_completion.sql`, `20261117120000_threads_image_inline_completion.sql`, `20261118120000_youtube_resumable_upload_sessions.sql`, `20261118173000_youtube_pending_handoff_guard.sql`, `20261118220000_post_action_claim_status_key.sql` | found by grep, **bodies not read in this rework**. All are `SECURITY DEFINER` functions or service-role callers. The implementer classifies each one (does it move a row out of `failed`, and to what) before writing the tests. |
+
+Callers that start `process-post`: `enqueue-post-publish`, `n8n-api` (the row it just created, and the retry action), `process-scheduled-posts`, `reconcile-deferred-publishes`, `tiktok-review/dispatch.ts`. None was found that publishes an existing `pending` row which has neither a due schedule nor a publish request; the parked-row decision of §4.3 depends on that, so the implementer confirms it for each caller.
 
 ### 3.4 Other facts the design depends on
 
@@ -115,6 +120,9 @@ These never create a `posts` row. They are different transitions and the plan tr
 | UPDATE, a new publish request on a `pending`/`scheduled` row (`publish_requested_at` set or changed), whatever happens to `scheduled_at` | `now()`. This covers `request_immediate_publish` (both columns move to `now()`), the composer edit that clears the schedule and requests a publish, and a browser stamp on a future-scheduled row. |
 | UPDATE, `scheduled_at` cleared with no publish request (partner unschedule) | `NULL`: the row is parked and releases its slot |
 | UPDATE, the row leaves `failed` or `completed` (a retry) | unchanged: the post goes back to the day it was reserved for |
+| Any other UPDATE | unchanged |
+
+**Precedence, first match wins.** (1) The old status is `failed` or `completed`: unchanged, whatever else the write stamps. `request_post_retry` leaves a terminal status and stamps a request in one write, and it must match this rule, not the publish-request rule. (2) A new publish request, which means `NEW.publish_requested_at` is non-null and distinct from the old value; a request that `trg_posts_drop_request_on_reschedule` set to NULL is not a new request. (3) A change of `scheduled_at`. (4) Unchanged. Rules 2 and 3 apply only while the old status is `pending` or `scheduled`; a row that is `processing` or terminal never moves its reservation.
 
 Because the compute trigger must see the final `publish_requested_at`, it is named to fire after `trg_posts_drop_request_on_reschedule` and `trg_posts_pin_publish_requested_at` (Postgres fires same-kind triggers in name order). The harness asserts the order.
 
@@ -144,7 +152,7 @@ Accepting a publish request and fixing its reservation are therefore **one row w
 
 Every shipped browser path stays inside these rules: the inventory in §3.1-§3.2 shows the browser only inserts `pending`/`scheduled` rows and only edits rows opened from the Scheduled page. For every other role, an insert keeps `COALESCE(NEW.created_at, now())` and an update keeps the old `created_at`; the reservation no longer depends on `created_at` at all.
 
-**How the retry exemption is bound.** A row can leave `failed` only through a role other than `authenticated`/`anon`, which today means exactly these: `request_post_retry` and `request_post_retry_with_media` (web retry, reached through `enqueue-post-publish/index.ts:66-73`), `claim_post_action_processing` (n8n and MCP), the publisher's own status writes, and the reconciler. The admission check (§4.5) treats "old status `failed`, new status counted, reservation unchanged" as exempt. Nothing in that rule reads `metadata.retry_request`, which the owner can write. The Story retry RPC does not write the `posts` row, so it needs no exemption and gets a test that proves it adds no reservation.
+**How the retry exemption is bound.** A row can leave `failed` only through a role other than `authenticated`/`anon`. The paths read in this rework are `request_post_retry` and `request_post_retry_with_media` (web retry, reached through `enqueue-post-publish/index.ts:66-73`) and `claim_post_action_processing` (n8n and MCP); the settlement and recovery functions listed in §3.3 are the remaining candidates and are classified by the implementer. The rule does not depend on that list being complete: whatever the path, it is a definer function or the service role, never the browser. The admission check (§4.5) treats "old status `failed`, new status counted, reservation unchanged" as exempt. Nothing in that rule reads `metadata.retry_request`, which the owner can write. The Story retry RPC does not write the `posts` row, so it needs no exemption and gets a test that proves it adds no reservation.
 
 `publish_requested_at` is protected in three layers: the existing pin trigger, the guard above (no change on a row that is not `pending`/`scheduled`), and the compute rule that turns any new request into a reservation for today.
 
@@ -218,7 +226,7 @@ All functions: `SET search_path = public, pg_temp`, no dynamic SQL. **Every** ne
 
 **What is counted.** For TikTok account `A` and local day `D`: the `posts` rows that count (§4.3), whose `tiktok_reserved_account_ids` contains `A`, and whose `reservation_at` falls on `D` in the post owner's timezone. Same reservation rules, same day bounds, same timezone as the plan quota. One post that targets two TikTok accounts takes one slot on each.
 
-**Source of the targets.** `post_tiktok_targets(user_id, platforms, metadata)` mirrors `process-post/index.ts:2971-3000`: empty when `tiktok` is not in `platforms`; otherwise the user's active TikTok accounts, narrowed to `metadata.selected_account_ids` when that is a non-empty array of uuids (a non-array is treated as absent, as `partner_post_scheduled_emit` does). The result is stored in `tiktok_reserved_account_ids` by the compute trigger on insert and whenever `platforms`, `metadata`, `user_id` or `reservation_at` changes. Storing it makes the count a simple containment test, keeps it out of reach of a direct write, and keeps it stable when an account is deactivated later. `platform_posts` cannot be the source: it has no rows until `process-post` runs.
+**Source of the targets.** `post_tiktok_targets(user_id, platforms, metadata)` mirrors `process-post/index.ts:2971-3000`: empty when `tiktok` is not in `platforms`; otherwise the user's active TikTok accounts, narrowed to `metadata.selected_account_ids` when that is a non-empty array of uuids (a non-array is treated as absent, as `partner_post_scheduled_emit` does). The result is stored in `tiktok_reserved_account_ids` by the compute trigger, and recomputed only in three cases: on insert; when `platforms` or `metadata->'selected_account_ids'` really changes; and when a parked row gains a reservation. **It is frozen once the status leaves `pending`/`scheduled`.** The retry RPC writes `metadata.retry_request` and the publisher writes metadata too; without the freeze, a retry or a settlement write would re-resolve "every active account", pick up an account connected since, and raise the cap in the middle of the publish pipeline. Storing the value makes the count a simple containment test, keeps it out of reach of a direct write, and keeps it stable when an account is deactivated or added later. `platform_posts` cannot be the source: it has no rows until `process-post` runs.
 
 **Where it is enforced.** In `posts_admit_reservations()` (§4.5), as a third scope next to day and month. It therefore covers inserts, reschedules, "Publish Now", a publish request on a parked post, and the Scheduled page edit that changes the platforms or the selected accounts (`ScheduledPosts.tsx:396-404`). Old and new (account, day) pairs are compared, so only a real addition is checked.
 
@@ -282,7 +290,7 @@ HTTP surface (n8n-api, and MCP through it): `429 POST_QUOTA_EXCEEDED` (unchanged
 | TikTok cap | off | on when `tiktok_daily_post_cap.enabled` |
 | `post_quota_status`, `can_create_post` | today's rule | reservation rule |
 
-The columns are maintained in both modes, so the data is correct before enforcement starts and the switch can go back and forth without a backfill. Only an admin can write `app_settings`; the two switches are changed by reviewed data-only migrations on an owner card (§6, §7).
+The columns are maintained in both modes, so the data is correct before enforcement starts and the switch can go back and forth without a backfill. Only an admin can write `app_settings`; the two switches are changed by reviewed data-only migrations, PR 3a and PR 3b, each on an owner card (§6, §7).
 
 ### 4.11 Counters and admin screens
 
@@ -382,6 +390,7 @@ English defaults inline (`t(key, default)`), Arabic in `src/i18n/locales/ar/`, i
 26. Unlimited plan and admin are still capped. Disabled setting: no cap. Malformed setting: limit 10.
 27. Edit that adds `tiktok` to `platforms`, or swaps the selected account, is checked; removing TikTok releases.
 28. Retry of a failed TikTok post on a full day passes (pending OQ2).
+28a. Freeze: connect a second TikTok account, then retry a `completed` post with no account selection on a day that is full for the new account; the retry passes and the stored targets are unchanged. A publisher metadata write on a `processing` row does not change them either.
 
 *Contract, grants, index*
 29. SQLSTATE and prefix of each refusal; `DETAIL` parses with every field of §4.9. Override and `-1` and admin bypass and `past_due`.
@@ -403,15 +412,16 @@ English defaults inline (`t(key, default)`), Arabic in `src/i18n/locales/ar/`, i
 
 Guards per CLAUDE.md, run by the implementer on each PR: `clean-code-guard`, `test-guard`, `waleed-security-reviewer`. The manager runs one final review per PR.
 
-## 6. Tasks: three PRs, one per rollout step
+## 6. Tasks: one PR per rollout step (the third step is two small PRs)
 
 | PR | Content | Migration | Merge |
 |---|---|---|---|
 | **PR 1 — preparatory SQL** | columns, backfill, legacy-row fix, functions and triggers of §4.7 in `creation_date` mode, index with its validity assertion, grants and revokes, `can_create_post` authorisation, `partner_create_post` restructure and the deferrable key, the two settings rows (`creation_date`, cap disabled), both SQL suites, regenerated types, down script under `supabase/manual-sql/` | **yes** | Waleed's card, after a database snapshot |
 | **PR 2 — consumers that work in both modes** | §4.12 edge, §4.13 web, §4.14 i18n, admin live reads, API docs, Deno and Vitest suites, E2E | **no** | manager merges when every gate is green (standing rule for HEAVY work without a migration) |
-| **PR 3 — enablement** | two data-only migrations: (a) `post_quota_rollout.mode = 'reservation'`, (b) `tiktok_daily_post_cap.enabled = true`; the verification record of §7 step 5 in the PR body | **yes** (data only) | Waleed's card for each of the two, applied separately |
+| **PR 3a — enable the plan quota** | one data-only migration: `post_quota_rollout.mode = 'reservation'`; the verification record of §7 step 3 in the PR body | **yes** (data only) | Waleed's card; applied to production, then merged |
+| **PR 3b — enable the TikTok cap** | one data-only migration: `tiktok_daily_post_cap.enabled = true` | **yes** (data only) | Waleed's card, at least one day after 3a; applied, then merged |
 
-PR 1 is behaviour-neutral for customers with two intended exceptions: `can_create_post` no longer answers `anon` or a foreign user id, and the partner create becomes a single insert with the same result. PR 2 alone changes messages and removes the n8n preflight; it does not fix the customer until PR 3(a) is applied.
+PR 1 is behaviour-neutral for customers with two intended exceptions: `can_create_post` no longer answers `anon` or a foreign user id, and the partner create becomes a single insert with the same result. PR 2 alone changes messages and removes the n8n preflight; it does not fix the customer until PR 3a is applied. Each of 3a and 3b is applied before its own merge, so `main` never claims a mode that production does not have.
 
 Before PR 1 is applied, a read-only preflight on production (through `supabase_postora_mcp`): row count of `posts`; `SHOW timezone`; rows with both dates NULL; distinct `preferred_timezone` values that the validator would reject; the name of the `partner_api_posts` foreign key; customers whose future days or current month already exceed their limit under the reservation count, and TikTok accounts with more than 10 reservations on a day (they are not blocked retroactively, they just cannot add to those buckets; the list goes to Waleed).
 
@@ -420,9 +430,9 @@ Before PR 1 is applied, a read-only preflight on production (through `supabase_p
 1. PR 1 green on its exact head commit. **Owner card** to apply the migration: snapshot first, receipt kept. Apply, then check: mode reads `creation_date`, the index assertion passed, the legacy-row inventory is empty, `post_quota_check` for the affected customer answers, a create and a partner create behave as before. **Owner card** to merge PR 1 (the migration is applied before the merge, because a merge to `main` syncs edge code within minutes).
 2. PR 2 merged on green. Edge functions deploy from the merge; verify SHA256 per `docs/runbooks/deploy-edge-function.md`. Frontend deploys from `main`.
 3. **Verify the deployed versions before enabling:** the SHA of `n8n-api/index.ts` on the server shows no `can_create_post` preflight (`index.ts:2017`); the live web bundle calls `post_quota_status` and no longer recounts by `created_at` (`useQuotas.tsx:448-462`); `enqueue-post-publish`, `partner-api`, `tiktok-review` and `mcp` match the merge commit. Run the old-client tests of §5 on staging in `reservation` mode.
-4. **Owner card**, PR 3(a): enable `reservation` mode in production.
+4. **Owner card**, PR 3a: enable `reservation` mode in production, then merge 3a.
 5. Verify live: API create for a future day with today full → 200; create for a full day → 429 with the `quota` object and the Pro plan named; web reschedule onto a full day → Arabic toast; Publish Now with today full → the limit text; a retry of a failed post on a full day → accepted.
-6. **Owner card**, PR 3(b): enable the TikTok cap, at least one day after step 4 so the two changes can be told apart. Verify: the eleventh post for one account is refused with its handle, a different account passes.
+6. **Owner card**, PR 3b: enable the TikTok cap, at least one day after step 4 so the two changes can be told apart, then merge 3b. Verify: the eleventh post for one account is refused with its handle, a different account passes.
 7. **Override clean-up (owner approval, production data write).** The customer `1870eed2-8353-4991-86d8-1d92c429dd3e` has `user_quotas.max_posts_per_day = 100` as a temporary measure. After step 5 passes for that customer, and after confirming none of their days holds more than the plan limit they fall back to (or telling Waleed which do):
 
    ```sql
@@ -456,7 +466,7 @@ In this order. Each step stands alone and the first one is enough to stop a prob
 | 8 | Document the status rules and test them | status table, failure mark, indeterminate result, partial success, reconciliation | §4.3, tests 6 and 16 |
 | 9 | D2 per operation type; no reliance on `auth.role()` | create rule (never refused, reserves today) and move rule (refused, one code) stated per operation for every channel; the move rule applies to every role. The n8n-api create route was found not to reject a past instant, so the single create rule needs no channel exception | §4.5, test 19 |
 | 10 | Timezone and DST | membership by local calendar value; coarse index range plus exact predicate; midnight-transition tests; empty string as NULL; names restricted to what `Intl` accepts; redistribution documented | §4.6, tests 20-22 |
-| 11 | D5: separate enabling from deploying | `app_settings` switch read by the triggers; three PRs for three steps; deployed versions verified before enabling; old-client tests; rollback starts by disabling | §4.10, §6, §7, §8 |
+| 11 | D5: separate enabling from deploying | `app_settings` switch read by the triggers; one PR per step (the enablement step is two small PRs); deployed versions verified before enabling; old-client tests; rollback starts by disabling | §4.10, §6, §7, §8 |
 | 12 | Index, validity, EXPLAIN and lock load, revokes, `can_create_post`, admin screens | index equals the count predicate; validity assertion; `EXPLAIN (ANALYZE, BUFFERS)` and lock timing; revoke on every new function; `can_create_post` limited to the owner or the service role and closed to `anon`; admin screens use live reads | §4.7, §4.11 |
 
 ## 10. MergePilot and Codex round-1 threads
