@@ -84,14 +84,14 @@ interface WhatsAppSetupProps {
   connectedAccounts: MessagingAccount[];
   /** When set (e.g. via `?account=<id>`), limit setup display to that account. */
   focusedAccountId?: string | null;
-  onSwitchDisconnected?: () => void;
+  onSwitchDisconnect?: (accountId: string) => void;
   onConnectClick?: () => void;
 }
 
 export function WhatsAppSetup({
   connectedAccounts,
   focusedAccountId,
-  onSwitchDisconnected,
+  onSwitchDisconnect,
 }: WhatsAppSetupProps) {
   const { t } = useTranslation("whatsapp");
   const whatsappAccounts = connectedAccounts.filter(
@@ -253,11 +253,14 @@ export function WhatsAppSetup({
 
   const handleConfirmSwitch = () => {
     if (!switchTarget) return;
-    disconnect.mutate(switchTarget.id, {
-      onSuccess: () => {
-        onSwitchDisconnected?.();
-      },
-    });
+    // When rendered inside Setup, the page owns the mode-switch disconnect so
+    // switching away from the Connect tab cannot unmount the mutation observer
+    // and drop ?account= cleanup.
+    if (onSwitchDisconnect) {
+      onSwitchDisconnect(switchTarget.id);
+    } else {
+      disconnect.mutate(switchTarget.id);
+    }
     setSwitchTarget(null);
   };
 
