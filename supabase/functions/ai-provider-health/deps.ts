@@ -123,12 +123,31 @@ export function createHealthRunPorts(
     const existing = discoveryResults.get(oauthProvider);
     if (existing) return existing;
 
-    const discoveryController = new AbortController();
-    const timer = setTimeout(
-      () => discoveryController.abort(new DOMException("Model discovery timed out", "TimeoutError")),
-      discoveryTimeoutMs,
-    );
-    const discoverySignal = AbortSignal.any([signal, discoveryController.signal]);
+    const fallbackModels = fallbackOAuthModels(oauthProvider);
+    let hasFallbackOrCache = fallbackModels.length > 0;
+    if (!hasFallbackOrCache) {
+      let cached: { models: ListedOAuthModel[]; syncedAt: string | null };
+      try {
+        cached = await readSyncedOAuthModels(admin as never, oauthProvider, signal);
+      } catch {
+        throw new ProviderReadError("OAuth model catalog read failed");
+      }
+      hasFallbackOrCache = cached.models.length > 0;
+    }
+
+    // Apply the sub-timeout only when cached/curated fallback models exist so a slow
+    // first-run `/models` response for providers without fallbacks (e.g. kimi-coding)
+    // can still finish within the outer target deadline.
+    const discoveryController = hasFallbackOrCache ? new AbortController() : undefined;
+    const timer = discoveryController
+      ? setTimeout(
+        () => discoveryController.abort(new DOMException("Model discovery timed out", "TimeoutError")),
+        discoveryTimeoutMs,
+      )
+      : undefined;
+    const discoverySignal = discoveryController
+      ? AbortSignal.any([signal, discoveryController.signal])
+      : signal;
     try {
       const discoveryWork = listLiveOAuthModels(
         oauthProvider,
@@ -143,14 +162,14 @@ export function createHealthRunPorts(
     } catch (error) {
       if (signal.aborted) throw error;
       const fallbackResult = {
-        models: fallbackOAuthModels(oauthProvider),
+        models: fallbackModels,
         source: "fallback" as const,
         error: "Model discovery timed out",
       };
       discoveryResults.set(oauthProvider, fallbackResult);
       return fallbackResult;
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
@@ -396,6 +415,10 @@ export function createHealthRunPorts(
         let models: ListedOAuthModel[];
         if (live.source === "live" && live.models.length > 0) {
           models = live.models;
+        } else if (live.source !== "live" && live.error !== null) {
+          // Do not persist fallback models or write a sync stamp when discovery failed
+          // (timeout/auth/outage), even on an unsynced first run.
+          return { added: 0, updated: 0, deactivated: 0 };
         } else {
           let cached: { models: ListedOAuthModel[]; syncedAt: string | null };
           try {

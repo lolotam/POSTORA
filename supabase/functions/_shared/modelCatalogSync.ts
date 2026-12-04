@@ -258,6 +258,13 @@ function isUnchanged(row: ExistingModelRow, next: ModelUpdate): boolean {
 function mergeCatalogMetadata(stored: Row | null, incoming: Row): Row {
   const metadata = { ...(stored ?? {}), ...incoming };
   if (stored?.tool_calling === false) metadata.tool_calling = false;
+  else if (
+    Array.isArray(incoming.supported_parameters) &&
+    !incoming.supported_parameters.includes("tools") &&
+    incoming.tool_calling === undefined
+  ) {
+    delete metadata.tool_calling;
+  }
   return metadata;
 }
 

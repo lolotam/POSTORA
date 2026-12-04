@@ -114,13 +114,45 @@ function parseAnthropicModelsPayload(body: unknown): ListedOAuthModel[] {
     .filter((m) => m.id.length > 0);
 }
 
+const nonEmptyString = (value: unknown): string | null =>
+  typeof value === "string" && value.trim() ? value.trim() : null;
+
+function compatibleModelArray(body: unknown): unknown[] | null {
+  if (Array.isArray(body)) return body;
+  if (!isRecord(body)) return null;
+  if (Array.isArray(body.data)) return body.data;
+  if (Array.isArray(body.models)) return body.models;
+  return null;
+}
+
+function extractCompatiblePayloadError(body: unknown): string | null {
+  if (!isRecord(body)) return Array.isArray(body) ? null : "Invalid model catalogue response";
+  if (isRecord(body.base_resp)) {
+    const code = body.base_resp.status_code;
+    if (code !== undefined && code !== null && code !== 0 && code !== "0") {
+      return nonEmptyString(body.base_resp.status_msg)
+        ? `${String(code)}: ${nonEmptyString(body.base_resp.status_msg)}`
+        : `Provider error (${String(code)})`;
+    }
+  }
+  if (body.error !== undefined && body.error !== null && body.error !== false) {
+    const errObj = isRecord(body.error) ? body.error : null;
+    const msg = nonEmptyString(body.error) ??
+      (errObj && (nonEmptyString(errObj.message) ?? nonEmptyString(errObj.msg) ?? nonEmptyString(errObj.code) ?? nonEmptyString(errObj.type)));
+    return msg ?? "Provider returned an error";
+  }
+  if (body.code !== undefined && body.code !== null && ![0, 200, "0", "200"].includes(body.code as string | number)) {
+    const msg = nonEmptyString(body.msg) ?? nonEmptyString(body.message);
+    return msg ? `${String(body.code)}: ${msg}` : `Provider error (${String(body.code)})`;
+  }
+  if (body.success === false) {
+    return nonEmptyString(body.msg) ?? nonEmptyString(body.message) ?? "Provider returned an error";
+  }
+  return compatibleModelArray(body) === null ? "Invalid model catalogue response" : null;
+}
+
 function parseCompatibleModelsPayload(body: unknown): ListedOAuthModel[] {
-  const record = (body ?? {}) as { data?: unknown; models?: unknown };
-  const rawList = Array.isArray(record.data)
-    ? record.data
-    : Array.isArray(record.models)
-      ? record.models
-      : [];
+  const rawList = compatibleModelArray(body) ?? [];
   return rawList
     .filter(isRecord)
     .map((m): Record<string, unknown> & { id: string } => {
@@ -273,6 +305,8 @@ export async function listLiveOAuthModels(
         accessToken,
         options.signal,
       );
+      const payloadError = extractCompatiblePayloadError(body);
+      if (payloadError) throw new Error(payloadError);
       return { models: parseCompatibleModelsPayload(body), source: "live", error: null };
     }
 
@@ -288,7 +322,8 @@ export async function listLiveOAuthModels(
     }
 
     // MiniMax & Z.ai: try live `/models`; suppress the error only when `/models`
-    // is unsupported or returns an empty list, so auth/outage failures remain visible.
+    // is unsupported or returns a genuine empty catalogue, so HTTP 200 error
+    // envelopes, non-catalogue payloads, and auth/outage failures remain visible.
     const probeUrl = provider === "minimax-code"
       ? "https://api.minimax.io/v1/models"
       : "https://api.z.ai/api/coding/paas/v4/models";
@@ -300,6 +335,14 @@ export async function listLiveOAuthModels(
         accessToken,
         options.signal,
       );
+      const payloadError = extractCompatiblePayloadError(body);
+      if (payloadError) {
+        return {
+          models: fallbackOAuthModels(provider),
+          source: "fallback",
+          error: redactProviderError(payloadError, accessToken, 200),
+        };
+      }
       const parsed = parseCompatibleModelsPayload(body);
       if (parsed.length > 0) {
         return { models: parsed, source: "live", error: null };
@@ -334,8 +377,10 @@ export function toMappedOAuthCatalog(models: ListedOAuthModel[]): MappedCatalog 
     if (src?.supportedParameters !== undefined) {
       metadata.supported_parameters = src.supportedParameters;
     }
-    if (src?.toolCalling !== undefined) {
-      metadata.tool_calling = src.toolCalling;
+    // Only record positive tool support; omitting `tool_calling: false` avoids
+    // locking the row as a permanent refusal if a later live sync adds `"tools"`.
+    if (src?.toolCalling === true) {
+      metadata.tool_calling = true;
     }
     return {
       ...cm,

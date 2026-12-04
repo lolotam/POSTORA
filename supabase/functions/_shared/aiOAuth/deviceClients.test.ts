@@ -452,12 +452,13 @@ Deno.test("Z.ai ignores an empty default organization and selects a valid projec
       const path = new URL(String(input)).pathname;
       const method = init?.method ?? "GET";
       requestedPaths.push(`${method} ${path}`);
-      if (path === "/api/auth/z/login") return Response.json({ data: { accessToken: "biz-tok" } });
+      if (path === "/api/auth/z/login") return Response.json({ data: { accessToken: "test-access-token" } });
       if (path === "/api/biz/customer/getCustomerInfo") {
         return Response.json({
           data: {
             organizations: [
               { organizationId: "org_empty", organizationName: "默认机构", projects: [] },
+              { organizationId: "org_malformed", organizationName: "malformed", projects: "not-an-array" },
               { organizationId: "", organizationName: "invalid-org", projects: [{ projectId: "bad_proj" }] },
               {
                 organizationId: "org_valid",
@@ -472,23 +473,62 @@ Deno.test("Z.ai ignores an empty default organization and selects a valid projec
         });
       }
       if (path === "/api/biz/v1/organization/org_valid/projects/proj_valid/api_keys" && method === "GET") {
-        return Response.json({ data: [{ name: "postora-coding-plan", apiKey: "key-valid" }] });
+        return Response.json({ data: [{ name: "postora-coding-plan", apiKey: "test-key-id" }] });
       }
       if (path.endsWith("/access_tokens")) {
         return Response.json({
-          data: { enable: true, tokenType: "Bearer", accessToken: "proj-tok-valid", expiresIn: 3600 },
+          data: { enable: true, tokenType: "Bearer", accessToken: "test-project-token", expiresIn: 3600 },
         });
       }
       throw new Error(`unexpected ${method} ${path}`);
     },
-    "z-oauth-tok",
+    "test-oauth-token",
     now,
   );
 
   assertEquals(minted.credentials.location, {
     organizationId: "org_valid",
     projectId: "proj_valid",
-    apiKeyId: "key-valid",
+    apiKeyId: "test-key-id",
   });
+  assertEquals(minted.credentials.access, "test-project-token");
   assert(requestedPaths.includes("GET /api/biz/v1/organization/org_valid/projects/proj_valid/api_keys"));
+});
+
+Deno.test("Codex 403/404 body read abort or timeout propagates instead of falling back to pending", async () => {
+  const now = 1_700_000_000_000;
+  const attempt = {
+    kind: "device_code" as const,
+    provider: "openai-codex" as const,
+    intervalSec: 5,
+    nextPollAt: now,
+    expiresAtMs: now + 60_000,
+    verificationUri: "https://auth.openai.com/codex/device",
+    userCode: "WXYZ-1234",
+    deviceAuthId: "da_codex_1",
+  };
+
+  for (const status of [403, 404] as const) {
+    const controller = new AbortController();
+    const res = new Response("{}", { status });
+    Object.defineProperty(res, "json", {
+      value: () => {
+        controller.abort(new DOMException("aborted during body read", "AbortError"));
+        return Promise.reject(new DOMException("aborted during body read", "AbortError"));
+      },
+    });
+    await assertRejects(
+      () => pollDeviceAuthorization(attempt, async () => res, now, controller.signal),
+      AiOAuthError,
+    );
+
+    const timeoutRes = new Response("{}", { status });
+    Object.defineProperty(timeoutRes, "json", {
+      value: () => Promise.reject(new DOMException("body read timed out", "TimeoutError")),
+    });
+    await assertRejects(
+      () => pollDeviceAuthorization(attempt, async () => timeoutRes, now),
+      AiOAuthError,
+    );
+  }
 });

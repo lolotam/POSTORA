@@ -158,10 +158,20 @@ function extractErrorDescription(body: unknown): string {
   return "";
 }
 
-async function safeReadJson(response: Response): Promise<unknown> {
+function isAbortOrTimeoutError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  return (err instanceof DOMException || err instanceof Error) &&
+    (err.name === "AbortError" || err.name === "TimeoutError");
+}
+
+async function safeReadJson(response: Response, signal?: AbortSignal): Promise<unknown> {
+  signal?.throwIfAborted();
   try {
-    return (await response.json()) as unknown;
-  } catch {
+    const parsed = (await response.json()) as unknown;
+    signal?.throwIfAborted();
+    return parsed;
+  } catch (err) {
+    if (isAbortOrTimeoutError(err, signal)) throw err;
     return null;
   }
 }
@@ -299,7 +309,7 @@ async function pollCodexDevice(
   }, signal);
 
   if (response.ok) {
-    const json = (await safeReadJson(response)) as Record<string, unknown> | null;
+    const json = (await safeReadJson(response, signal)) as Record<string, unknown> | null;
     const authorizationCode = requireText(json?.authorization_code, "exchange_failed", "authorization_code");
     const codeVerifier = requireText(json?.code_verifier, "exchange_failed", "code_verifier");
     const tokenRes = await boundedFetch(fetchImpl, CODEX_TOKEN_URL, {
@@ -324,12 +334,12 @@ async function pollCodexDevice(
         ),
       );
     }
-    const tokenJson = await safeReadJson(tokenRes);
+    const tokenJson = await safeReadJson(tokenRes, signal);
     const parsed = parseCodexTokenCredentials(tokenJson, now);
     return { status: "complete", ...parsed };
   }
 
-  const body = await safeReadJson(response);
+  const body = await safeReadJson(response, signal);
   const code = extractOAuthErrorCode(body);
   if (code === "deviceauth_authorization_pending" || code === "authorization_pending") {
     return { status: "pending", intervalSec: attempt.intervalSec };
@@ -468,7 +478,7 @@ async function pollKimiDevice(
   if (response.status >= 500) {
     throw new AiOAuthError("exchange_failed", `Kimi token poll failed (${response.status})`);
   }
-  const json = (await safeReadJson(response)) as Record<string, unknown> | null;
+  const json = (await safeReadJson(response, signal)) as Record<string, unknown> | null;
   if (response.ok && typeof json?.access_token === "string") {
     return { status: "complete", ...parseKimiTokenCredentials(json, now) };
   }
@@ -641,7 +651,7 @@ async function pollMiniMaxDevice(
       code_verifier: attempt.codeVerifier,
     }).toString(),
   }, signal);
-  const raw = await safeReadJson(response);
+  const raw = await safeReadJson(response, signal);
   if (!response.ok) {
     const code = extractOAuthErrorCode(raw);
     if (code === "authorization_pending") return { status: "pending", intervalSec: attempt.intervalSec };
@@ -718,7 +728,7 @@ async function zaiJsonRequest(
     const msg = err instanceof Error ? err.message : String(err);
     throw new AiOAuthError(errorCode, redactProviderError(`Z.ai request failed: ${msg}`, knownSecrets, 300));
   }
-  const raw = await safeReadJson(response);
+  const raw = await safeReadJson(response, signal);
   if (!response.ok) {
     const code = extractOAuthErrorCode(raw);
     const safeCode = sanitizeErrorCode(code, knownSecrets);
@@ -784,14 +794,14 @@ export async function mintZaiProjectToken(
         projects?: Array<{ projectId?: string; projectName?: string }>;
       }>;
     };
-    const orgs = customerData.organizations ?? [];
+    const orgs = Array.isArray(customerData.organizations) ? customerData.organizations : [];
     const usableOrgs = orgs
       .filter((o): o is typeof o & { organizationId: string } =>
         typeof o?.organizationId === "string" && o.organizationId.trim().length > 0
       )
       .map((o) => ({
         ...o,
-        projects: (o.projects ?? []).filter(
+        projects: (Array.isArray(o.projects) ? o.projects : []).filter(
           (p): p is typeof p & { projectId: string } =>
             typeof p?.projectId === "string" && p.projectId.trim().length > 0,
         ),

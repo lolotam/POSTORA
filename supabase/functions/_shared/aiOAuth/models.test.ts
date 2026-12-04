@@ -1,4 +1,6 @@
 import { assert, assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { planCatalogSync } from "../modelCatalogSync.ts";
+import { supportsAgentApiTools } from "../agentRecovery.ts";
 import {
   CODEX_CLIENT_VERSION,
   fallbackOAuthModels,
@@ -53,7 +55,7 @@ Deno.test("listLiveOAuthModels sends Claude Code headers and Bearer token", asyn
   let capturedHeaders = new Headers();
   const result = await listLiveOAuthModels(
     "anthropic",
-    "sk-ant-oat-secret",
+    "test-access-token",
     async (_input, init) => {
       capturedHeaders = new Headers(init?.headers);
       return Response.json({
@@ -65,7 +67,7 @@ Deno.test("listLiveOAuthModels sends Claude Code headers and Bearer token", asyn
     },
   );
 
-  assertEquals(capturedHeaders.get("authorization"), "Bearer sk-ant-oat-secret");
+  assertEquals(capturedHeaders.get("authorization"), "Bearer test-access-token");
   assertEquals(capturedHeaders.get("anthropic-version"), "2023-06-01");
   assertEquals(capturedHeaders.get("anthropic-beta"), "claude-code-20250219,oauth-2025-04-20");
   assertEquals(capturedHeaders.get("x-app"), "cli");
@@ -103,7 +105,7 @@ Deno.test("MiniMax and Z.ai fall back to curated models cleanly when /models rej
 });
 
 Deno.test("live listing failure redacts token and does not throw", async () => {
-  const token = "super-secret-oauth-tok";
+  const token = "test-oauth-value";
   const res = await listLiveOAuthModels(
     "anthropic",
     token,
@@ -452,29 +454,61 @@ Deno.test("listLiveOAuthModels keeps text-only chat models when supported_parame
   const catalog = toMappedOAuthCatalog(res.models);
   assertEquals(catalog.models[0].metadata, {
     supported_parameters: ["temperature", "max_tokens"],
-    tool_calling: false,
   });
   assertEquals(catalog.models[1].metadata, {
     supported_parameters: ["temperature", "tools"],
     tool_calling: true,
   });
+
+  // Text-only metadata must NOT lock `tool_calling: false`: routing sees no `"tools"`,
+  // and a later live sync that adds `"tools"` re-enables `tool_calling: true`.
+  const firstRow = {
+    ...catalog.models[0],
+    id: "row-kimi-text",
+    is_active: true,
+  };
+  assertEquals(supportsAgentApiTools(firstRow), false);
+
+  const upgradedCatalog = toMappedOAuthCatalog([
+    { id: "kimi-text-only", name: "kimi-text-only", description: null, contextWindow: null, supportedParameters: ["temperature", "tools"], toolCalling: true },
+  ]);
+  const upgradePlan = planCatalogSync([firstRow], upgradedCatalog, new Set());
+  assertEquals(upgradePlan.updates[0]?.metadata, {
+    supported_parameters: ["temperature", "tools"],
+    tool_calling: true,
+  });
+  assertEquals(supportsAgentApiTools(upgradePlan.updates[0]!), true);
+
+  // Removing `"tools"` in a later sync clears `tool_calling: true` without locking `false`.
+  const downgradedCatalog = toMappedOAuthCatalog([
+    { id: "kimi-text-only", name: "kimi-text-only", description: null, contextWindow: null, supportedParameters: ["temperature"], toolCalling: false },
+  ]);
+  const downgradePlan = planCatalogSync(
+    [{ ...upgradePlan.updates[0]!, id: "row-kimi-text", is_active: true }],
+    downgradedCatalog,
+    new Set(),
+  );
+  assertEquals(downgradePlan.updates[0]?.metadata, {
+    supported_parameters: ["temperature"],
+  });
+  assertEquals(supportsAgentApiTools(downgradePlan.updates[0]!), false);
 });
 
 Deno.test("MiniMax and Z.ai surface auth and outage errors while suppressing only unsupported /models statuses", async () => {
-  const mmSecret = "mm-secret-token";
+  const mmTestToken = "test-access-token";
   const mm401 = await listLiveOAuthModels(
     "minimax-code",
-    mmSecret,
-    async () => new Response(`unauthorized ${mmSecret}`, { status: 401 }),
+    mmTestToken,
+    async () => new Response(`unauthorized ${mmTestToken}`, { status: 401 }),
   );
   assertEquals(mm401.source, "fallback");
   assertEquals(mm401.models.map((m) => m.id), MINIMAX_FALLBACK_MODELS.map((m) => m.id));
   assert(mm401.error !== null && mm401.error.includes("401"));
-  assert(!mm401.error.includes(mmSecret));
+  assert(!mm401.error.includes(mmTestToken));
 
   const zai503 = await listLiveOAuthModels(
     "zai-coding",
-    "zai-tok",
+    "test-access-token",
     async () => new Response("service unavailable", { status: 503 }),
   );
   assertEquals(zai503.source, "fallback");
@@ -483,7 +517,7 @@ Deno.test("MiniMax and Z.ai surface auth and outage errors while suppressing onl
 
   const zaiTimeout = await listLiveOAuthModels(
     "zai-coding",
-    "zai-tok",
+    "test-access-token",
     async () => {
       throw new DOMException("The operation timed out", "TimeoutError");
     },
@@ -491,7 +525,7 @@ Deno.test("MiniMax and Z.ai surface auth and outage errors while suppressing onl
   assertEquals(zaiTimeout.source, "fallback");
   assert(zaiTimeout.error !== null && zaiTimeout.error.includes("timed out"));
 
-  const mm405 = await listLiveOAuthModels("minimax-code", "mm-tok", async () => new Response("no", { status: 405 }));
+  const mm405 = await listLiveOAuthModels("minimax-code", "test-access-token", async () => new Response("no", { status: 405 }));
   assertEquals(mm405.source, "fallback");
   assertEquals(mm405.error, null);
 
@@ -500,7 +534,7 @@ Deno.test("MiniMax and Z.ai surface auth and outage errors while suppressing onl
   const snap = await listOAuthModelsWithStatus(
     {
       admin: admin as never,
-      getAccessToken: async () => "zai-tok",
+      getAccessToken: async () => "test-access-token",
       fetchImpl: async () => new Response("invalid token", { status: 401 }),
       nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
     },
@@ -512,4 +546,39 @@ Deno.test("MiniMax and Z.ai surface auth and outage errors while suppressing onl
   assertEquals(snap.syncedAt, null);
   assert(snap.error !== null && snap.error.includes("401"));
   assertEquals(getSyncWrites(), 0);
+});
+
+Deno.test("listLiveOAuthModels distinguishes HTTP 200 error envelopes and non-catalogue bodies from genuine empty lists", async () => {
+  const mmBaseRespErr = await listLiveOAuthModels(
+    "minimax-code",
+    "test-access-token",
+    async () => Response.json({ base_resp: { status_code: 1004, status_msg: "unauthorized" } }),
+  );
+  assertEquals(mmBaseRespErr.source, "fallback");
+  assert(mmBaseRespErr.error !== null && mmBaseRespErr.error.includes("1004"));
+
+  const mmNonCatalogue = await listLiveOAuthModels(
+    "minimax-code",
+    "test-access-token",
+    async () => Response.json({ status: "unexpected" }),
+  );
+  assertEquals(mmNonCatalogue.source, "fallback");
+  assert(mmNonCatalogue.error !== null);
+
+  const zaiEmptyList = await listLiveOAuthModels(
+    "zai-coding",
+    "test-access-token",
+    async () => Response.json({ data: [] }),
+  );
+  assertEquals(zaiEmptyList.source, "fallback");
+  assertEquals(zaiEmptyList.error, null);
+
+  const kimiEnvelopeErr = await listLiveOAuthModels(
+    "kimi-coding",
+    "test-access-token",
+    async () => Response.json({ error: { message: "unauthorized" } }),
+  );
+  assertEquals(kimiEnvelopeErr.source, "fallback");
+  assertEquals(kimiEnvelopeErr.models, []);
+  assert(kimiEnvelopeErr.error !== null && kimiEnvelopeErr.error.includes("unauthorized"));
 });
