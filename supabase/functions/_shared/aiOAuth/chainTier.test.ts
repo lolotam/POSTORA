@@ -1175,3 +1175,129 @@ Deno.test("PRRT_kwDOTBx00c6_rhhC: readSeq fences stale active reads, clear-in-fl
     assertEquals(reads, 2);
   }
 });
+
+Deno.test("PRRT_kwDOTBx00c6_tDL2: cache sequencing orders on ai_models observation so stalled fetchSyncedProviderId cannot leak pre-disable snapshot", async () => {
+  clearOAuthTierCatalogCache();
+
+  // 1. Call A stalls in fetchSyncedProviderId (ai_providers); Call B overtakes it, observes
+  //    pre-disable ai_models (is_active: true), and stalls in system_settings.
+  //    Admin disables the model; Call A finishes ai_providers, observes post-disable ai_models
+  //    (is_active: false), and populates cache. When Call B finally settles with the pre-disable
+  //    snapshot, it must return false and never overwrite the post-disable cache.
+  {
+    clearOAuthTierCatalogCache();
+    const providerA = deferred<{ data: { id: string } | null; error: null }>();
+    const stampB = deferred<{ data: { value: { at: string } } | null; error: null }>();
+    let providerCalls = 0;
+    let stampCalls = 0;
+    let currentActive = true;
+
+    const admin = controllableCatalogAdmin(
+      async () => ({ data: [{ model_id: "claude-sonnet-4-5", is_active: currentActive }], error: null }),
+      {
+        onProviderQuery: () => {
+          providerCalls++;
+          return providerCalls === 1
+            ? providerA.promise
+            : Promise.resolve({ data: { id: "prov-claude" }, error: null });
+        },
+        onStampQuery: () => {
+          stampCalls++;
+          return stampCalls === 1
+            ? stampB.promise
+            : Promise.resolve({ data: { value: { at: new Date(Date.now()).toISOString() } }, error: null });
+        },
+      },
+    );
+
+    const callA = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5");
+    await flushMicrotasks();
+    const callB = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5");
+    await flushMicrotasks();
+
+    // Disable happens after Call B already observed ai_models=true, before Call A observes ai_models.
+    currentActive = false;
+    providerA.resolve({ data: { id: "prov-claude" }, error: null });
+    assertEquals(await callA, false, "post-disable observation must return false");
+
+    stampB.resolve({ data: { value: { at: new Date(Date.now()).toISOString() } }, error: null });
+    assertEquals(await callB, false, "pre-disable snapshot from overtaken Call B must see post-disable cache");
+    assertEquals(await isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5"), false);
+  }
+
+  // 2. If TTL expired or cache was invalidated before Call B settles, Call B rejects rather than returning pre-disable true.
+  {
+    clearOAuthTierCatalogCache();
+    const time = new FakeTime();
+    try {
+      const providerA = deferred<{ data: { id: string } | null; error: null }>();
+      const stampB = deferred<{ data: { value: { at: string } } | null; error: null }>();
+      let providerCalls = 0;
+      let stampCalls = 0;
+      let currentActive = true;
+
+      const admin = controllableCatalogAdmin(
+        async () => ({ data: [{ model_id: "claude-sonnet-4-5", is_active: currentActive }], error: null }),
+        {
+          onProviderQuery: () => {
+            providerCalls++;
+            return providerCalls === 1
+              ? providerA.promise
+              : Promise.resolve({ data: { id: "prov-claude" }, error: null });
+          },
+          onStampQuery: () => {
+            stampCalls++;
+            return stampCalls === 1
+              ? stampB.promise
+              : Promise.resolve({ data: { value: { at: new Date(Date.now()).toISOString() } }, error: null });
+          },
+        },
+      );
+
+      const callA = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5");
+      await flushMicrotasks();
+      const callB = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5");
+      await flushMicrotasks();
+
+      currentActive = false;
+      providerA.resolve({ data: { id: "prov-claude" }, error: null });
+      assertEquals(await callA, false);
+
+      time.tick(OAUTH_CATALOG_CACHE_TTL_MS);
+      stampB.resolve({ data: { value: { at: new Date(Date.now()).toISOString() } }, error: null });
+      await assertRejects(() => callB, Error, "AI model catalog read failed");
+    } finally {
+      clearOAuthTierCatalogCache();
+      time.restore();
+    }
+  }
+
+  // 3. Independent caller AbortSignals remain isolated when stalled in fetchSyncedProviderId.
+  {
+    clearOAuthTierCatalogCache();
+    const provider1 = deferred<{ data: { id: string } | null; error: null }>();
+    const provider2 = deferred<{ data: { id: string } | null; error: null }>();
+    let providerCalls = 0;
+    const admin = controllableCatalogAdmin(
+      async () => ({ data: [{ model_id: "claude-sonnet-4-5", is_active: true }], error: null }),
+      {
+        onProviderQuery: () => {
+          providerCalls++;
+          return providerCalls === 1 ? provider1.promise : provider2.promise;
+        },
+      },
+    );
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const call1 = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5", c1.signal);
+    const call2 = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5", c2.signal);
+    await flushMicrotasks();
+
+    c1.abort(new DOMException("Caller 1 cancelled", "AbortError"));
+    await assertRejects(() => call1, DOMException, "Caller 1 cancelled");
+
+    provider2.resolve({ data: { id: "prov-claude" }, error: null });
+    assertEquals(await call2, true);
+    provider1.resolve({ data: { id: "prov-claude" }, error: null });
+  }
+});

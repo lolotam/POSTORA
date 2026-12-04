@@ -56,13 +56,18 @@ async function readCachedSyncedOAuthModels(
   if (hit && Date.now() - hit.at < OAUTH_CATALOG_CACHE_TTL_MS) {
     return hit.value;
   }
-  const readSeq = ++nextReadSeq;
+  // Sequence the fill when `ai_models` observation starts (after
+  // `fetchSyncedProviderId`) so an earlier request stalled on `ai_providers`
+  // cannot supersede a fresher observation or resurrect a pre-disable snapshot.
+  let readSeq = 0;
   // Bound each caller's cache-miss read independently so AbortSignals never coalesce,
   // and adapters that ignore abortSignal cannot hang past OAUTH_CATALOG_READ_TIMEOUT_MS.
   const synced = await withDeadline(
     OAUTH_CATALOG_READ_TIMEOUT_MS,
     signal,
-    (child) => readSyncedOAuthModels(admin, oauthProvider, child),
+    (child) => readSyncedOAuthModels(admin, oauthProvider, child, () => {
+      readSeq = ++nextReadSeq;
+    }),
   );
   signal?.throwIfAborted();
 

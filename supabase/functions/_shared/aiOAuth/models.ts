@@ -63,22 +63,29 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function codexModelArray(body: unknown): unknown[] | null {
+  if (!isRecord(body)) return null;
+  if (Array.isArray(body.models)) return body.models;
+  if (Array.isArray(body.data)) return body.data;
+  return null;
+}
+
+function codexModelId(entry: Record<string, unknown>): string {
+  const raw = typeof entry.slug === "string"
+    ? entry.slug
+    : typeof entry.id === "string"
+      ? entry.id
+      : "";
+  return raw.trim();
+}
+
 function parseCodexModelsPayload(body: unknown): ListedOAuthModel[] {
-  const record = (body ?? {}) as { models?: unknown; data?: unknown };
-  const rawList = Array.isArray(record.models)
-    ? record.models
-    : Array.isArray(record.data)
-      ? record.data
-      : [];
+  const rawList = codexModelArray(body) ?? [];
   const items = rawList.filter(isRecord);
   const isHidden = (m: Record<string, unknown>) => m.visibility === "hide" || m.visibility === "none";
   return items
     .map((m) => {
-      const id = typeof m.slug === "string"
-        ? m.slug.trim()
-        : typeof m.id === "string"
-          ? m.id.trim()
-          : "";
+      const id = codexModelId(m);
       const hidden = isHidden(m);
       return {
         id,
@@ -98,12 +105,26 @@ function parseCodexModelsPayload(body: unknown): ListedOAuthModel[] {
     .map(({ priority: _p, hidden: _h, ...rest }) => rest);
 }
 
+function parseValidatedCodexModels(body: unknown): { models: ListedOAuthModel[]; error: string | null } {
+  const rawList = codexModelArray(body);
+  if (rawList === null) return { models: [], error: "Invalid model catalogue response" };
+  const models = parseCodexModelsPayload(body);
+  if (rawList.some((entry) => !isRecord(entry) || !codexModelId(entry))) {
+    return { models, error: "Invalid model catalogue response" };
+  }
+  return { models, error: null };
+}
+
+function anthropicModelId(entry: Record<string, unknown>): string {
+  return typeof entry.id === "string" ? entry.id.trim() : "";
+}
+
 function parseAnthropicModelsPayload(body: unknown): ListedOAuthModel[] {
   const record = (body ?? {}) as { data?: unknown };
   const rawList = Array.isArray(record.data) ? record.data.filter(isRecord) : [];
   return rawList
     .map((m) => {
-      const id = typeof m.id === "string" ? m.id.trim() : "";
+      const id = anthropicModelId(m);
       return {
         id,
         name: typeof m.display_name === "string" && m.display_name.trim() ? m.display_name.trim() : id,
@@ -112,6 +133,17 @@ function parseAnthropicModelsPayload(body: unknown): ListedOAuthModel[] {
       };
     })
     .filter((m) => m.id.length > 0);
+}
+
+function parseValidatedAnthropicModels(body: unknown): { models: ListedOAuthModel[]; error: string | null } {
+  if (!isRecord(body) || !Array.isArray(body.data)) {
+    return { models: [], error: "Invalid model catalogue response" };
+  }
+  const models = parseAnthropicModelsPayload(body);
+  if (body.data.some((entry) => !isRecord(entry) || !anthropicModelId(entry))) {
+    return { models, error: "Invalid model catalogue response" };
+  }
+  return { models, error: null };
 }
 
 const nonEmptyString = (value: unknown): string | null =>
@@ -287,6 +319,21 @@ async function fetchJsonModels(
   return parseModelCatalogueJson(text);
 }
 
+function validatedDiscoveryResult(
+  parsed: { models: ListedOAuthModel[]; error: string | null },
+  accessToken: string,
+): { models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null; partial?: boolean } {
+  if (parsed.error) {
+    return {
+      models: parsed.models,
+      source: "fallback",
+      error: redactProviderError(parsed.error, accessToken, 200),
+      ...(parsed.models.length > 0 ? { partial: true } : {}),
+    };
+  }
+  return { models: parsed.models, source: "live", error: null };
+}
+
 /**
  * Fetches the live model catalog from the provider using the subscription's
  * OAuth token. MiniMax and Z.ai fall back cleanly to curated lists if their
@@ -313,7 +360,7 @@ export async function listLiveOAuthModels(
         headers,
         { accessToken, signal: options.signal },
       );
-      return { models: parseCodexModelsPayload(body), source: "live", error: null };
+      return validatedDiscoveryResult(parseValidatedCodexModels(body), accessToken);
     }
 
     if (provider === "anthropic") {
@@ -328,7 +375,7 @@ export async function listLiveOAuthModels(
         },
         { accessToken, signal: options.signal },
       );
-      return { models: parseAnthropicModelsPayload(body), source: "live", error: null };
+      return validatedDiscoveryResult(parseValidatedAnthropicModels(body), accessToken);
     }
 
     if (provider === "kimi-coding") {
@@ -338,16 +385,7 @@ export async function listLiveOAuthModels(
         { Authorization: `Bearer ${accessToken}` },
         { accessToken, signal: options.signal },
       );
-      const { models, error } = parseValidatedCompatibleModels(body);
-      if (error) {
-        return {
-          models,
-          source: "fallback",
-          error: redactProviderError(error, accessToken, 200),
-          ...(models.length > 0 ? { partial: true } : {}),
-        };
-      }
-      return { models, source: "live", error: null };
+      return validatedDiscoveryResult(parseValidatedCompatibleModels(body), accessToken);
     }
 
     if (provider === "openrouter") {
@@ -560,9 +598,11 @@ export async function readSyncedOAuthModels(
   admin: SupabaseClient,
   provider: OAuthProviderId,
   signal?: AbortSignal,
+  onBeforeModelsRead?: () => void,
 ): Promise<SyncedOAuthModelRows & { syncedAt: string | null }> {
   const providerCode = OAUTH_PROVIDER_CODE[provider];
   const providerId = await fetchSyncedProviderId(admin, providerCode, signal);
+  onBeforeModelsRead?.();
   if (!providerId) return { models: [], syncedAt: null, hasRows: false, inactiveIds: [], adminDisabledIds: [] };
 
   const stampQuery = admin
@@ -752,7 +792,7 @@ export async function listOAuthModelsWithStatus(
         };
       }
     };
-    if (live.source === "live" && live.models.length > 0) {
+    if (live.source === "live" && live.partial !== true && live.models.length > 0) {
       return await syncAndReturn(live.models);
     }
     if (live.source === "fallback" && live.models.length > 0) {

@@ -32,7 +32,6 @@ Deno.test("listLiveOAuthModels sends Codex originator, client_version, and ChatG
       capturedHeaders = new Headers(init?.headers);
       return Response.json({
         models: [
-          null,
           { slug: "hidden-exp", display_name: "Hidden", visibility: "hide", priority: 1 },
           { slug: "hidden-none", display_name: "None", visibility: "none", priority: 1 },
           { slug: "gpt-5.4-codex", display_name: "GPT-5.4 Codex", visibility: "list", priority: 2, context_window: 272000 },
@@ -395,6 +394,9 @@ Deno.test("null entries are skipped without discarding valid models, boundary-sp
     async () => Response.json({ data: [null, { id: "claude-sonnet-4-6" }] }),
   );
   assertEquals(anthropicWithNull.models.map((m) => m.id), ["claude-sonnet-4-6"]);
+  assertEquals(anthropicWithNull.source, "fallback");
+  assertEquals(anthropicWithNull.partial, true);
+  assertEquals(anthropicWithNull.error, "Invalid model catalogue response");
 
   // Stamp write failure after ai_models commit must return the freshly persisted rows, not the deactivated old row.
   const syncedRows: Array<{
@@ -1164,4 +1166,72 @@ Deno.test("Issue #615 (nCb0): failed recovery reread after sync-stamp write fail
     syncedAt: null,
     error: "model_catalog_read_failed",
   });
+});
+
+Deno.test("PRRT_kwDOTBx00c6_tDMR: mixed malformed Codex and Anthropic payloads are flagged partial and suppress sync writes", async () => {
+  const codexToken = fakeJwt({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_42" } });
+  const cases = [
+    {
+      provider: "openai-codex" as const,
+      token: codexToken,
+      mixedPayload: { models: [null, { display_name: "missing slug" }, { slug: "gpt-5.4-codex", visibility: "list" }] },
+      allBadPayload: { models: [null, { slug: "   " }] },
+      validId: "gpt-5.4-codex",
+      existingId: "gpt-5.3-codex",
+      deactivatedId: "gpt-5.2-codex",
+    },
+    {
+      provider: "anthropic" as const,
+      token: "ant-tok",
+      mixedPayload: { data: ["bad", { display_name: "missing id" }, { id: "claude-sonnet-4-6" }] },
+      allBadPayload: { data: [null, { id: "   " }] },
+      validId: "claude-sonnet-4-6",
+      existingId: "claude-opus-4-6",
+      deactivatedId: "claude-haiku-4-5",
+    },
+  ];
+
+  for (const c of cases) {
+    const partialRes = await listLiveOAuthModels(c.provider, c.token, async () => Response.json(c.mixedPayload));
+    assertEquals(partialRes.source, "fallback", c.provider);
+    assertEquals(partialRes.partial, true, c.provider);
+    assertEquals(partialRes.error, "Invalid model catalogue response", c.provider);
+    assertEquals(partialRes.models.map((m) => m.id), [c.validId], c.provider);
+
+    const emptyPartial = await listLiveOAuthModels(c.provider, c.token, async () => Response.json(c.allBadPayload));
+    assertEquals(emptyPartial.source, "fallback", c.provider);
+    assertEquals(emptyPartial.partial, undefined, c.provider);
+    assertEquals(emptyPartial.error, "Invalid model catalogue response", c.provider);
+    assertEquals(emptyPartial.models, [], c.provider);
+
+    const { admin, getSyncWrites } = fakeCatalogAdmin({
+      models: [
+        { model_id: c.existingId, is_active: true },
+        { model_id: c.deactivatedId, is_active: false, metadata: { sync_deactivated: true } },
+      ],
+      syncedAt: "2026-11-01T00:00:00.000Z",
+    });
+    const snap = await listOAuthModelsWithStatus(
+      {
+        admin: admin as never,
+        getAccessToken: async () => c.token,
+        fetchImpl: async () => Response.json(c.mixedPayload),
+        nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+      },
+      c.provider,
+      true,
+      true,
+    );
+    assertEquals(snap.models, [c.existingId], `${c.provider}: preserves existing synced catalogue`);
+    assertEquals(snap.error, "Invalid model catalogue response", c.provider);
+    assertEquals(getSyncWrites(), 0, `${c.provider}: partial malformed payload must not write catalogue`);
+
+    const testAllowed = await resolveOAuthModelsForTest(
+      admin as never,
+      c.provider,
+      c.validId,
+      { apiKey: c.token, fetchImpl: async () => Response.json(c.mixedPayload) },
+    );
+    assertEquals(testAllowed.map((m) => m.id), [c.validId], `${c.provider}: Test allows usable partial model`);
+  }
 });

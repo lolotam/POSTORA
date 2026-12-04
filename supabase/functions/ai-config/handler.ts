@@ -16,6 +16,7 @@ import { assertProviderUrl } from '../_shared/providerUrlPolicy.ts';
 import { syncModels } from './syncModels.ts';
 import { chatActionDeps, runChatListAction } from './chatListActions.ts';
 import { runUserOverrideAction } from './userOverrideActions.ts';
+import { toggleAiModel } from './toggleModel.ts';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
@@ -318,9 +319,11 @@ async function respondToAiConfigRequest(req: Request, signal: AbortSignal): Prom
       }
 
       if (action === 'toggle-model') {
-        const { error } = await supabase.from('ai_models').update({ is_active: body.is_active }).eq('id', body.model_id);
-        if (error) throw new Error(error.message);
-        return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        const response = await toggleAiModel(supabase, body, signal);
+        return new Response(response.body, {
+          status: response.status,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
       }
 
       if (action === 'add-provider') {

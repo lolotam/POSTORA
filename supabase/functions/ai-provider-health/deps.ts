@@ -473,7 +473,7 @@ export function createHealthRunPorts(
         }
         const live = await discoverOAuthModels(oauthProvider, apiKey, signal);
         let models: ListedOAuthModel[];
-        if (live.source === "live" && live.models.length > 0) {
+        if (live.source === "live" && live.partial !== true && live.models.length > 0) {
           models = live.models;
         } else if (live.source !== "live" && live.error !== null) {
           // Do not persist fallback models or write a sync stamp when discovery failed
@@ -581,12 +581,19 @@ function selectOAuthProbeModel(
   // Full live discovery excludes only admin-disabled rows so restored
   // sync_deactivated models can probe and reactivate in sync; partial discovery
   // carries an error and skips sync writes, so it must exclude all inactiveIds.
+  const inactiveSet = new Set(cached.inactiveIds);
   const excludedIds = live.source === "live" && live.partial !== true
     ? new Set(cached.adminDisabledIds)
-    : new Set(cached.inactiveIds);
-  const liveCandidates = (live.source === "live" || live.partial === true)
+    : inactiveSet;
+  const filteredLive = (live.source === "live" || live.partial === true)
     ? live.models.filter((m) => !excludedIds.has(m.id))
     : [];
+  // Prefer ordinary active/live models before falling back to sync_deactivated
+  // recovery candidates so a healthy provider probes its active catalogue first.
+  const liveCandidates = [
+    ...filteredLive.filter((m) => !inactiveSet.has(m.id)),
+    ...filteredLive.filter((m) => inactiveSet.has(m.id)),
+  ];
   if (liveCandidates.length > 0) {
     return { modelId: liveCandidates[0].id, allowedForProbe: liveCandidates, enforceAllowlist: true };
   }
