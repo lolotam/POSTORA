@@ -17,6 +17,8 @@ import {
   Panel,
   ConnectionLineType,
   MarkerType,
+  type EdgeChange,
+  type NodeChange,
   type ReactFlowInstance,
   type Viewport,
 } from "@xyflow/react";
@@ -54,7 +56,11 @@ import { Icon3D } from "@/components/fx/Icon3D";
 import { Reveal } from "@/components/fx/Reveal";
 import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
-import { useRegisterShellNavigationGuard } from "@/components/layout/shellChromeHooks";
+import {
+  normalizeGuardPathname,
+  parseShellDestination,
+  useRegisterShellNavigationGuard,
+} from "@/components/layout/shellChromeHooks";
 
 // Custom node types mapping
 const nodeTypes = { 
@@ -149,6 +155,8 @@ function CanvasInner() {
   const pendingUrlLoadTargetRef = useRef<string | null>(null);
   const activeUrlLoadIdRef = useRef<string | null>(null);
   const attemptedUrlWorkflowIdRef = useRef<string | null>(null);
+  const prevUrlWorkflowIdRef = useRef<string | null | undefined>(undefined);
+  const clearingUrlIdRef = useRef(false);
   const urlWorkflowId = searchParams.get("id");
   const urlWorkflowIdRef = useRef<string | null>(urlWorkflowId);
   useEffect(() => {
@@ -158,11 +166,9 @@ function CanvasInner() {
   const wasUnmountedRef = useRef(false);
   const handleShellNavigationGuard = useCallback(
     (proceed: () => void, destination?: string) => {
-      if (destination) {
-        const destPath = new URL(destination, "http://local").pathname.replace(/\/+$/, "").toLowerCase();
-        if (destPath === "/canvas") {
-          return false;
-        }
+      const parsed = parseShellDestination(destination);
+      if (parsed && normalizeGuardPathname(parsed.pathname) === "/canvas") {
+        return false;
       }
       pendingDiscardKindRef.current = "navigate";
       pendingUrlLoadTargetRef.current = null;
@@ -193,6 +199,7 @@ function CanvasInner() {
 
   const [isSavePending, setIsSavePending] = useState(false);
   const [isLoadPending, setIsLoadPending] = useState(false);
+  const [isHistoryLoadPending, setIsHistoryLoadPending] = useState(false);
   const [savingWorkflowId, setSavingWorkflowId] = useState<string | null>(null);
   const [autoSaveFailureCount, setAutoSaveFailureCount] = useState(0);
   const [autoSaveStopped, setAutoSaveStopped] = useState(false);
@@ -202,6 +209,7 @@ function CanvasInner() {
   const loadInFlight = isLoading || isLoadPending;
   const saveInFlightRef = useRef(saveInFlight);
   const loadInFlightRef = useRef(loadInFlight);
+  const historyLoadPendingRef = useRef(isHistoryLoadPending);
   const savingWorkflowIdRef = useRef<string | null>(savingWorkflowId);
   const currentWorkflowIdRef = useRef(currentWorkflowId);
   useEffect(() => {
@@ -211,6 +219,9 @@ function CanvasInner() {
     loadInFlightRef.current = loadInFlight;
   }, [loadInFlight]);
   useEffect(() => {
+    historyLoadPendingRef.current = isHistoryLoadPending;
+  }, [isHistoryLoadPending]);
+  useEffect(() => {
     currentWorkflowIdRef.current = currentWorkflowId;
   }, [currentWorkflowId]);
 
@@ -219,6 +230,7 @@ function CanvasInner() {
     if (wasUnmountedRef.current) {
       wasUnmountedRef.current = false;
       setIsLoadPending(false);
+      setIsHistoryLoadPending(false);
     }
     return () => {
       isMountedRef.current = false;
@@ -228,9 +240,11 @@ function CanvasInner() {
       // URL ?id= load, allow the remount to restart it instead of sticking as attempted.
       if (activeUrlLoadIdRef.current !== null || pendingUrlLoadTargetRef.current !== null) {
         attemptedUrlWorkflowIdRef.current = null;
+        prevUrlWorkflowIdRef.current = undefined;
       }
       activeUrlLoadIdRef.current = null;
       loadInFlightRef.current = false;
+      historyLoadPendingRef.current = false;
       pendingUrlLoadTargetRef.current = null;
       cancelPendingLoad();
     };
@@ -364,8 +378,10 @@ function CanvasInner() {
     activeUrlLoadIdRef.current = null;
     cancelPendingLoad();
     loadInFlightRef.current = false;
+    historyLoadPendingRef.current = false;
     if (isMountedRef.current) {
       setIsLoadPending(false);
+      setIsHistoryLoadPending(false);
     }
   }, [cancelPendingLoad]);
 
@@ -459,16 +475,23 @@ function CanvasInner() {
   debouncedAutoSaveRef.current = debouncedAutoSave;
 
   const startWorkflowLoad = useCallback(
-    async (workflowId: string, source: "manual" | "url" = "manual") => {
+    async (
+      workflowId: string,
+      source: "manual" | "url" = "manual",
+      options?: { lockEditing?: boolean },
+    ) => {
       if (source === "url" && urlWorkflowIdRef.current !== workflowId) {
         return;
       }
       debouncedAutoSaveRef.current?.cancel();
       const snapshotAtLoadStart = lastSnapshotRef.current;
       const loadToken = ++loadRequestRef.current;
+      const lockEditing = Boolean(options?.lockEditing);
       activeUrlLoadIdRef.current = source === "url" ? workflowId : null;
       loadInFlightRef.current = true;
+      historyLoadPendingRef.current = lockEditing;
       setIsLoadPending(true);
+      setIsHistoryLoadPending(lockEditing);
       try {
         const data = await loadWorkflow(workflowId);
         if (isMountedRef.current && loadRequestRef.current === loadToken) {
@@ -480,10 +503,11 @@ function CanvasInner() {
               return;
             }
             const hasInterimEdits =
-              isDraggingNodeRef.current ||
-              lastSnapshotRef.current !== snapshotAtLoadStart ||
-              serializeCanvasSnapshot(nodesRef.current, edgesRef.current, workflowNameRef.current) !==
-                snapshotAtLoadStart;
+              !lockEditing &&
+              (isDraggingNodeRef.current ||
+                lastSnapshotRef.current !== snapshotAtLoadStart ||
+                serializeCanvasSnapshot(nodesRef.current, edgesRef.current, workflowNameRef.current) !==
+                  snapshotAtLoadStart);
             if (hasInterimEdits) {
               pendingDiscardKindRef.current = "load";
               pendingUrlLoadTargetRef.current = source === "url" ? workflowId : null;
@@ -508,7 +532,9 @@ function CanvasInner() {
       } finally {
         if (isMountedRef.current && loadRequestRef.current === loadToken) {
           loadInFlightRef.current = false;
+          historyLoadPendingRef.current = false;
           setIsLoadPending(false);
+          setIsHistoryLoadPending(false);
           if (activeUrlLoadIdRef.current === workflowId) {
             activeUrlLoadIdRef.current = null;
           }
@@ -517,47 +543,6 @@ function CanvasInner() {
     },
     [loadWorkflow, applyWorkflowData],
   );
-
-  // Load workflow from URL params once per ?id= value
-  useEffect(() => {
-    const workflowId = urlWorkflowId;
-    urlWorkflowIdRef.current = workflowId;
-    if (!workflowId) {
-      attemptedUrlWorkflowIdRef.current = null;
-      if (activeUrlLoadIdRef.current !== null) {
-        invalidatePendingLoad();
-      }
-      dismissPendingUrlDiscard(null);
-      return;
-    }
-    if (activeUrlLoadIdRef.current !== null && activeUrlLoadIdRef.current !== workflowId) {
-      invalidatePendingLoad();
-    }
-    dismissPendingUrlDiscard(workflowId);
-    if (!user) {
-      return;
-    }
-    if (
-      saveInFlightRef.current &&
-      savingWorkflowIdRef.current !== null &&
-      workflowId === savingWorkflowIdRef.current
-    ) {
-      return;
-    }
-    if (!currentWorkflowId && attemptedUrlWorkflowIdRef.current !== workflowId) {
-      attemptedUrlWorkflowIdRef.current = workflowId;
-      pendingDiscardKindRef.current = "load";
-      pendingUrlLoadTargetRef.current = workflowId;
-      pendingDiscardRef.current = hasUnsavedChangesRef.current;
-      guardNavigationRef.current(() => {
-        pendingUrlLoadTargetRef.current = null;
-        if (!isMountedRef.current || urlWorkflowIdRef.current !== workflowId) {
-          return;
-        }
-        void startWorkflowLoad(workflowId, "url");
-      });
-    }
-  }, [urlWorkflowId, currentWorkflowId, saveInFlight, user, invalidatePendingLoad, dismissPendingUrlDiscard, startWorkflowLoad]);
 
   useEffect(() => {
     if (
@@ -617,8 +602,30 @@ function CanvasInner() {
     return true;
   }, [edges]);
 
+  const handleWorkflowNameChange = useCallback((nextName: string) => {
+    if (historyLoadPendingRef.current) return;
+    setWorkflowName(nextName);
+  }, []);
+
+  const handleNodesChange = useCallback(
+    (changes: NodeChange[]) => {
+      if (historyLoadPendingRef.current) return;
+      onNodesChange(changes);
+    },
+    [onNodesChange],
+  );
+
+  const handleEdgesChange = useCallback(
+    (changes: EdgeChange[]) => {
+      if (historyLoadPendingRef.current) return;
+      onEdgesChange(changes);
+    },
+    [onEdgesChange],
+  );
+
   const onConnect = useCallback(
     (params: Connection) => {
+      if (historyLoadPendingRef.current) return;
       saveToHistory();
       setEdges((eds) => addEdge({ 
         ...params, 
@@ -630,12 +637,13 @@ function CanvasInner() {
 
   const onDragOver = useCallback((event: React.DragEvent) => {
     event.preventDefault();
-    event.dataTransfer.dropEffect = "move";
+    event.dataTransfer.dropEffect = historyLoadPendingRef.current ? "none" : "move";
   }, []);
 
   const onDrop = useCallback(
     (event: React.DragEvent) => {
       event.preventDefault();
+      if (historyLoadPendingRef.current) return;
       const type = event.dataTransfer.getData("application/reactflow");
       if (!type || !reactFlowWrapper.current) return;
 
@@ -670,6 +678,10 @@ function CanvasInner() {
   );
 
   const onDragStart = useCallback((event: React.DragEvent, nodeType: string) => {
+    if (historyLoadPendingRef.current) {
+      event.preventDefault();
+      return;
+    }
     event.dataTransfer.setData("application/reactflow", nodeType);
     event.dataTransfer.effectAllowed = "move";
   }, []);
@@ -679,6 +691,7 @@ function CanvasInner() {
     if (
       pendingDiscardRef.current ||
       saveInFlightRef.current ||
+      historyLoadPendingRef.current ||
       (!currentWorkflowIdRef.current && loadInFlightRef.current && !hasUnsavedChangesRef.current)
     ) {
       return;
@@ -687,36 +700,128 @@ function CanvasInner() {
     await commitWorkflowSave(currentWorkflowIdRef.current || undefined, "manual");
   }, [commitWorkflowSave]);
 
-  const applyBlankCanvasState = useCallback(() => {
-    debouncedAutoSaveRef.current?.cancel();
-    canvasSessionRef.current += 1;
-    invalidatePendingLoad();
-    setHasExplicitViewport(false);
-    pendingViewportRef.current = null;
-    setGraphRenderKey((key) => key + 1);
-    setAutoSaveFailureCount(0);
-    setAutoSaveStopped(false);
-    setNodes([]);
-    setEdges([]);
-    setCurrentWorkflowId(null);
-    setWorkflowName("Untitled Workflow");
-    setBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
-    setSearchParams(
-      (prev) => {
-        if (!prev.has("id")) return prev;
-        const next = new URLSearchParams(prev);
-        next.delete("id");
-        return next;
-      },
-      { replace: true },
-    );
-  }, [invalidatePendingLoad, setNodes, setEdges, setCurrentWorkflowId, setSearchParams]);
+  const applyBlankCanvasState = useCallback(
+    (options?: { preserveSearchParam?: boolean }) => {
+      debouncedAutoSaveRef.current?.cancel();
+      canvasSessionRef.current += 1;
+      invalidatePendingLoad();
+      setHasExplicitViewport(false);
+      pendingViewportRef.current = null;
+      setGraphRenderKey((key) => key + 1);
+      setAutoSaveFailureCount(0);
+      setAutoSaveStopped(false);
+      nodesRef.current = [];
+      edgesRef.current = [];
+      workflowNameRef.current = "Untitled Workflow";
+      currentWorkflowIdRef.current = null;
+      lastSnapshotRef.current = EMPTY_CANVAS_SNAPSHOT;
+      hasUnsavedChangesRef.current = false;
+      isDraggingNodeRef.current = false;
+      setNodes([]);
+      setEdges([]);
+      setCurrentWorkflowId(null);
+      setWorkflowName("Untitled Workflow");
+      setBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
+      if (!options?.preserveSearchParam) {
+        if (urlWorkflowIdRef.current !== null) {
+          clearingUrlIdRef.current = true;
+        }
+        setSearchParams(
+          (prev) => {
+            if (!prev.has("id")) return prev;
+            const next = new URLSearchParams(prev);
+            next.delete("id");
+            return next;
+          },
+          { replace: true },
+        );
+      }
+    },
+    [invalidatePendingLoad, setNodes, setEdges, setCurrentWorkflowId, setSearchParams],
+  );
 
-  const resetToBlankCanvas = useCallback(() => {
-    applyBlankCanvasState();
-    setHistory([]);
-    setHistoryIndex(-1);
-  }, [applyBlankCanvasState]);
+  const resetToBlankCanvas = useCallback(
+    (options?: { preserveSearchParam?: boolean }) => {
+      applyBlankCanvasState(options);
+      setHistory([]);
+      setHistoryIndex(-1);
+    },
+    [applyBlankCanvasState],
+  );
+
+  // Sync loaded workflow whenever the URL `?id=` param changes (including initial load,
+  // back/forward to another workflow, or clearing `?id=` back to /canvas).
+  useEffect(() => {
+    const workflowId = urlWorkflowId;
+    urlWorkflowIdRef.current = workflowId;
+    if (!workflowId) {
+      const prevUrlWorkflowId = prevUrlWorkflowIdRef.current;
+      prevUrlWorkflowIdRef.current = null;
+      attemptedUrlWorkflowIdRef.current = null;
+      if (activeUrlLoadIdRef.current !== null) {
+        invalidatePendingLoad();
+      }
+      dismissPendingUrlDiscard(null);
+      if (clearingUrlIdRef.current) {
+        clearingUrlIdRef.current = false;
+        return;
+      }
+      if (
+        prevUrlWorkflowId !== undefined &&
+        prevUrlWorkflowId !== null &&
+        (currentWorkflowIdRef.current !== null || !hasUnsavedChangesRef.current)
+      ) {
+        resetToBlankCanvas({ preserveSearchParam: true });
+      }
+      return;
+    }
+    if (activeUrlLoadIdRef.current !== null && activeUrlLoadIdRef.current !== workflowId) {
+      invalidatePendingLoad();
+    }
+    dismissPendingUrlDiscard(workflowId);
+    if (!user) {
+      return;
+    }
+    if (
+      saveInFlightRef.current &&
+      savingWorkflowIdRef.current !== null &&
+      workflowId === savingWorkflowIdRef.current
+    ) {
+      return;
+    }
+    const prevUrlWorkflowId = prevUrlWorkflowIdRef.current;
+    const isUrlWorkflowSwitch =
+      prevUrlWorkflowId !== undefined && prevUrlWorkflowId !== workflowId;
+    prevUrlWorkflowIdRef.current = workflowId;
+    if (isUrlWorkflowSwitch || (!currentWorkflowId && attemptedUrlWorkflowIdRef.current !== workflowId)) {
+      attemptedUrlWorkflowIdRef.current = workflowId;
+      pendingDiscardKindRef.current = "load";
+      pendingUrlLoadTargetRef.current = workflowId;
+      pendingDiscardRef.current = hasUnsavedChangesRef.current;
+      guardNavigationRef.current(() => {
+        pendingUrlLoadTargetRef.current = null;
+        if (!isMountedRef.current || urlWorkflowIdRef.current !== workflowId) {
+          return;
+        }
+        if (isUrlWorkflowSwitch) {
+          applyBlankCanvasState({ preserveSearchParam: true });
+          setHistory([]);
+          setHistoryIndex(-1);
+        }
+        void startWorkflowLoad(workflowId, "url", { lockEditing: isUrlWorkflowSwitch });
+      });
+    }
+  }, [
+    urlWorkflowId,
+    currentWorkflowId,
+    saveInFlight,
+    user,
+    invalidatePendingLoad,
+    dismissPendingUrlDiscard,
+    resetToBlankCanvas,
+    applyBlankCanvasState,
+    startWorkflowLoad,
+  ]);
 
   // Load a workflow
   const handleLoadWorkflow = useCallback(
@@ -762,6 +867,7 @@ function CanvasInner() {
   );
 
   const handleUndo = useCallback(() => {
+    if (historyLoadPendingRef.current) return;
     if (historyIndex > 0) {
       applyHistoryEntry(history[historyIndex - 1]);
       setHistoryIndex(historyIndex - 1);
@@ -769,6 +875,7 @@ function CanvasInner() {
   }, [history, historyIndex, applyHistoryEntry]);
 
   const handleRedo = useCallback(() => {
+    if (historyLoadPendingRef.current) return;
     if (historyIndex < history.length - 1) {
       applyHistoryEntry(history[historyIndex + 1]);
       setHistoryIndex(historyIndex + 1);
@@ -776,6 +883,7 @@ function CanvasInner() {
   }, [history, historyIndex, applyHistoryEntry]);
 
   const handleClear = useCallback(() => {
+    if (historyLoadPendingRef.current) return;
     const newHistory = history.slice(0, historyIndex + 1);
     newHistory.push(
       {
@@ -800,12 +908,13 @@ function CanvasInner() {
 
   // Handle delete with confirmation
   const requestDeleteNodes = useCallback((nodeIds: string[]) => {
-    if (nodeIds.length === 0) return;
+    if (historyLoadPendingRef.current || nodeIds.length === 0) return;
     setPendingDeleteIds(nodeIds);
     setShowDeleteDialog(true);
   }, []);
 
   const confirmDelete = useCallback(() => {
+    if (historyLoadPendingRef.current) return;
     saveToHistory();
     setNodes((nodes) => filterDeletedNodes(nodes, pendingDeleteIds));
     setEdges((edges) => filterIncidentEdges(edges, pendingDeleteIds));
@@ -829,10 +938,13 @@ function CanvasInner() {
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) {
         return;
       }
+      if (historyLoadPendingRef.current) {
+        return;
+      }
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        if (!pendingDiscardRef.current && !saveInFlightRef.current) {
+        if (!pendingDiscardRef.current && !saveInFlightRef.current && !loadInFlightRef.current) {
           handleSave();
         }
       }
@@ -868,8 +980,8 @@ function CanvasInner() {
             key={graphRenderKey}
             nodes={nodes}
             edges={edges}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
+            onNodesChange={handleNodesChange}
+            onEdgesChange={handleEdgesChange}
             onConnect={onConnect}
             onDrop={onDrop}
             onDragOver={onDragOver}
@@ -880,6 +992,9 @@ function CanvasInner() {
             connectionLineType={ConnectionLineType.Bezier}
             connectionLineStyle={{ stroke: EDGE_COLOR, strokeWidth: 2 }}
             isValidConnection={isValidConnection}
+            nodesDraggable={!isHistoryLoadPending}
+            nodesConnectable={!isHistoryLoadPending}
+            elementsSelectable={!isHistoryLoadPending}
             fitView={!hasExplicitViewport}
             snapToGrid
             snapGrid={[24, 24]}
@@ -909,7 +1024,7 @@ function CanvasInner() {
             />
             
             {/* Empty State */}
-            {nodes.length === 0 && (
+            {nodes.length === 0 && !isHistoryLoadPending && (
               <Panel position="top-center" className="mt-32">
                 <Reveal>
                   <div className="group relative max-w-md">
@@ -945,15 +1060,28 @@ function CanvasInner() {
                 </Reveal>
               </Panel>
             )}
+
+            {isHistoryLoadPending && (
+              <div
+                role="status"
+                aria-live="polite"
+                data-testid="canvas-loading-overlay"
+                className="absolute inset-0 z-20 flex items-center justify-center bg-background/80"
+              >
+                <div className="rounded-xl border border-border bg-card px-4 py-2.5 text-sm font-medium text-foreground shadow-lg">
+                  Loading workflow...
+                </div>
+              </div>
+            )}
           </ReactFlow>
 
           {/* Node Library */}
-          <NodeLibrary onDragStart={onDragStart} />
+          <NodeLibrary onDragStart={onDragStart} disabled={isHistoryLoadPending} />
 
           {/* Toolbar */}
           <CanvasToolbar
             workflowName={workflowName}
-            onWorkflowNameChange={setWorkflowName}
+            onWorkflowNameChange={handleWorkflowNameChange}
             onSave={handleSave}
             onRun={handleRun}
             onUndo={handleUndo}
@@ -971,7 +1099,8 @@ function CanvasInner() {
             isSaving={saveInFlight}
             isRunning={isExecuting}
             hasUnsavedChanges={hasUnsavedChanges}
-            saveDisabled={!currentWorkflowId && loadInFlight && !hasUnsavedChanges}
+            saveDisabled={isHistoryLoadPending || (!currentWorkflowId && loadInFlight && !hasUnsavedChanges)}
+            disableEditing={isHistoryLoadPending}
           />
 
           {/* Delete Confirmation Dialog */}
@@ -1009,13 +1138,17 @@ function CanvasInner() {
             discardDisabled={saveInFlight}
             onDiscard={() => {
               if (saveInFlightRef.current) return;
-              debouncedAutoSave.cancel();
-              pendingUrlLoadTargetRef.current = null;
-              pendingDiscardRef.current = false;
-              if (pendingDiscardKindRef.current === "navigate") {
-                setBaselineSnapshot(currentSnapshot);
+              const settled = confirmDiscard(() => {
+                debouncedAutoSave.cancel();
+                pendingUrlLoadTargetRef.current = null;
+                pendingDiscardRef.current = false;
+                if (pendingDiscardKindRef.current === "navigate") {
+                  setBaselineSnapshot(currentSnapshot);
+                }
+              });
+              if (!settled) {
+                pendingDiscardRef.current = false;
               }
-              confirmDiscard();
             }}
           />
         </div>

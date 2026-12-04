@@ -4,6 +4,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { ChevronDown } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Platform } from "@/lib/types";
+import { hasSelectedConnectedAccount } from "@/features/publishing/domain/accountSelection";
 import { PlatformChip } from "@/components/post/PlatformChip";
 import { LinkedInDestinationStack } from "@/components/post/LinkedInDestinationStack";
 import {
@@ -136,7 +137,7 @@ export function PlatformSettingsSection({
   const isPlatformEligible = (platform: Platform) => !ineligiblePlatforms.includes(platform);
   const isPlatformVisible = (platform: Platform) => !hiddenPlatforms.includes(platform);
   const hasPlatformSelected = (platform: Platform) =>
-    connectedAccounts.some(a => a.platform === platform && selectedAccountIds.includes(a.id));
+    hasSelectedConnectedAccount(connectedAccounts, selectedAccountIds, platform);
   const selectedTikTokAccounts = connectedAccounts.filter(
     a => a.platform === "tiktok" && selectedAccountIds.includes(a.id)
   );
