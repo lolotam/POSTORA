@@ -155,7 +155,7 @@ Reading the result:
   exclusion rests on a **stored, possibly stale** hint, not on a live read.
 - `publish_scope_hint` is null when the legacy connect recorded nothing. Those
   accounts stay in `bootstrap`: the live read decides.
-- Every `reconnect_*` value belongs in the reconnect report of §4.
+- Every `reconnect_*` value belongs in the reconnect report of §4. **An account whose linked Facebook Page is missing or unusable (`NOT page_row_usable`, or missing `page_id` on a `page_linked` account) MUST be classified as `reconnect_linked_page_unavailable` whether `attaches_shared_grant` is `true` or `false`.** Because `scripts/ops/instagram-capability-backfill-inventory.sql` on `main` currently still gates that branch on `NOT attaches_shared_grant`, until that script is updated in a separate ops/code PR the operator MUST manually check `page_row_usable = false` (and `login_kind = 'page_linked' AND NOT page_id_known`) across all rows — including `attaches_shared_grant = true` — and move any such account into `reconnect_linked_page_unavailable` in the reconnect report (never into a bootstrap allowlist).
 - **`reconnect_bootstrap_already_refused` is not final.** The dispatcher can
   take an account again whose inputs moved since its refusal: a job whose
   reason is `stored_user_credential_missing`, `linked_page_missing` or
@@ -194,33 +194,66 @@ Reading the result:
   prevent that. **For each operating window** (the canary, each fleet run with
   its refreshes), the marker is created and removed.
 
-  **The marker is created under the scheduler's own lock.** The scheduler takes
+  **The marker is created and removed under the scheduler's own lock.** The scheduler takes
   `flock` on `/tmp/postora-deploy.lock` and only after it holds that lock does
   it test for the pause marker. Confirming that no sync is in flight and then
   writing the marker are two separate steps, and a sync can start in between,
-  so the marker is written while that same lock is held:
+  so the marker is checked and written while that same lock is held:
 
   ```bash
   # Run this in the scheduler's own environment (the Dokploy container), so
   # the lock file is the same file the scheduler locks.
   exec 200>/tmp/postora-deploy.lock
   flock -w 180 200 || { echo "could not take the deploy lock"; exit 1; }
-  touch /etc/dokploy/postora-edge-deploy.paused
+  if [ -e /etc/dokploy/postora-edge-deploy.paused ]; then
+    echo "BORROWED PAUSE: marker already exists; do not overwrite"
+    flock -u 200
+    exit 2
+  fi
+  MARKER_STAMP="owner=ig-capability-backfill window=<window-id> created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  printf '%s\n' "$MARKER_STAMP" > /etc/dokploy/postora-edge-deploy.paused
+  stat -c 'inode=%i' /etc/dokploy/postora-edge-deploy.paused
   flock -u 200
   ```
 
+  Record `$MARKER_STAMP` and the marker's inode in the run notes (`postora-edge-deploy.sh`
+  tests only `[ -f "$PAUSE_MARKER" ]`, so writing this ownership stamp is safe).
   A sync that is already running holds the lock, so the operator waits for it
   and then takes the lock before writing the marker; a sync that starts
   afterwards finds the marker and exits without touching the volume. A marker
   written from a different filesystem is a different lock and does not make
   the pause atomic: in that case the operator does not run the window.
 
-  **A marker that already exists is not this plan's to remove.** If
+  **Before removing any pause marker that the backfill itself created**, acquire
+  the scheduler lock again in the Dokploy container and verify under that lock
+  that the marker is still the backfill's own marker (matching the recorded
+  stamp and inode) before deleting it:
+
+  ```bash
+  exec 200>/tmp/postora-deploy.lock
+  flock -w 180 200 || { echo "could not take the deploy lock"; exit 1; }
+  if [ ! -f /etc/dokploy/postora-edge-deploy.paused ] \
+     || [ "$(cat /etc/dokploy/postora-edge-deploy.paused)" != "$MARKER_STAMP" ] \
+     || [ "$(stat -c '%i' /etc/dokploy/postora-edge-deploy.paused)" != "<recorded-inode>" ]; then
+    echo "PAUSE MARKER NOT OURS: do not delete; coordinate with current owner"
+    flock -u 200
+    exit 2
+  fi
+  rm -f /etc/dokploy/postora-edge-deploy.paused
+  flock -u 200
+  ```
+
+  **Borrowed deploy pause (a marker that already exists is not this plan's to remove).** If
   `/etc/dokploy/postora-edge-deploy.paused` is already there when a window
-  opens, it belongs to another operator or to an incident. The operator
-  coordinates with its owner, records who owns it on the card, and does not
-  delete it at the end of the backfill. Only a marker this plan created is
-  removed when its window ends.
+  opens, it belongs to another owner or process ("borrowed pause"). The operator
+  MUST NOT overwrite or delete it. **Before the run proceeds**, that marker's owner
+  MUST explicitly agree to hold the marker in place through backfill/window close,
+  and the operator records both the owner and that commitment on the owner card
+  (and in run notes). If the existing owner cannot commit to holding the marker
+  through close, the run MUST NOT proceed until that owner finishes and removes
+  their marker so the backfill can take its own marker under the lock. Only a
+  marker this plan created—and verified under the scheduler lock as still
+  belonging to the backfill—is removed when its window ends.
 
   The pause is a server action, it is announced because it holds back
   everyone's merges, it is kept short, and it is listed on the card. The hash
@@ -438,7 +471,7 @@ No scope is ever marked authoritative for these accounts.
 |---|---|
 | `reconnect_direct_login` (bootstrap: `direct_verification_unsupported`) | the customer reconnects the Instagram account |
 | `reconnect_page_token_only` (bootstrap: `stored_user_credential_missing`) | the customer reconnects the Instagram account |
-| `reconnect_linked_page_unavailable` (bootstrap: `linked_page_unavailable`; `linked_page_missing` when the account has no Page id at all) | the customer reconnects the Facebook Page and the Instagram account |
+| `reconnect_linked_page_unavailable` (bootstrap: `linked_page_unavailable`; `linked_page_missing` when the account has no Page id at all; applies whenever the linked Page is missing or unusable **whether `attaches_shared_grant` is `true` or `false`**) | the customer reconnects the Facebook Page and the Instagram account |
 | `reconnect_token_unusable` (bootstrap: `token_invalid`) | the customer reconnects the Instagram account |
 | `reconnect_publish_scope_not_granted`, `bootstrap_no_story_gain`, or a bootstrap result whose row is `ok` without `instagram_content_publish` | the customer reconnects and grants the publish permission |
 | `reconnect_bootstrap_already_refused`, or a bootstrap result of `identity_mismatch`, `app_mismatch` or `account_identity_invalid` | support looks at the account first; then the customer reconnects |
@@ -478,13 +511,17 @@ Nothing in §6 or later runs before Waleed answers a card that states:
   the card asks two separate questions: whether a stored, possibly stale scope
   hint should keep them out of the Story backfill (the alternative is to move
   them to the `bootstrap` list, where the live read decides), and whether he
-  wants them installed for analytics;
+  wants them installed for analytics (noting that analytics-only approval waives
+  only the `instagram_content_publish` scope requirement and does **not** waive
+  the `account_type = 'BUSINESS'` requirement before supervised refresh);
 - the result of the `account_type` probe, and whether the Page-linked Story
   history item of §3.2.4 was conclusive;
-- the canary account with its `token_expires_at`, and **every publication the
-  canary makes on it: one real, public Reel, its Story, and a second ordinary
-  post after the supervised refresh.** If the canary is a customer account, the
-  customer's agreement must cover all three;
+- the canary account with its `token_expires_at`, the explicit **canary
+  rollback-window close deadline** (strictly before the earliest scheduled
+  `refresh-tokens` sweep that can refresh/rotate the canary), and **every
+  publication the canary makes on it: one real, public Reel, its Story, and a
+  second ordinary post after the supervised refresh.** If the canary is a customer
+  account, the customer's agreement must cover all three;
 - the exact settings statements of §6.2, and the baseline values;
 - any unapproved id found on the current allowlist;
 - the values of `collection_instagram_insights_enabled` and
@@ -496,10 +533,14 @@ Nothing in §6 or later runs before Waleed answers a card that states:
   undoes, and that the receipt id is recorded for every install of the run
   (§6.5);**
 - for every account that attaches to an existing protected grant, the other
-  accounts bound to that grant;
+  accounts bound to that grant, and confirmation that any grant with
+  `token_expires_at IS NULL` is excluded from the manual-coverage exception
+  until reconnected/verified with a known expiry (§7.5);
 - the deploy pause for each operating window, which holds back every merge
-  while it is in place, **and the owner of any pause marker that already
-  exists**;
+  while it is in place, **the owner of any borrowed pause marker that already
+  exists and that owner's explicit agreement to hold the marker in place through
+  backfill/window close**, and the lock-verified ownership check before removing
+  any backfill-created marker;
 - that the fleet is blocked on the refresh decision of §7.5, which is asked on
   a separate fleet card after the canary;
 - that the in-database calls place the cron secret, and for the probe and the
@@ -512,10 +553,13 @@ Nothing in §6 or later runs before Waleed answers a card that states:
 
 No fleet run starts before this card is answered. It shows the canary's
 result (its three publications, its refresh outcome, its generation and
-reason), the fleet's candidate list with each account's `token_expires_at`
-and its expiry-buffer date, the fleet blocker of §7.5 with the evidence for
-the accounts protected before 2026-11-15, and the names of the accounts that
-cannot be reverted.
+reason, and its rollback-window closure timestamp), the fleet's candidate list
+with each account's `token_expires_at` and its resolution cutoff date
+(`min(T + 14 days, token_expires_at - 8 days)`), the fleet blocker of §7.5
+with the evidence for the accounts protected before 2026-11-15, and the names
+of the accounts that cannot be reverted. It also states that analytics-only
+approval waives only the publish scope and never waives the `account_type =
+'BUSINESS'` requirement before supervised refresh.
 
 **The card also names who monitors the bound Facebook User grant's expiry**
 for the backfilled accounts, **when that person starts a protected
@@ -526,7 +570,10 @@ expiry passes even a faithfully executed manual refresh defers with
 `page_user_grant_expired` and only a reconnect repairs the account. The card
 therefore states the monitoring owner, the monitoring cadence, the reconnect
 deadline and the path that starts it, which is the protected reconnect of
-§7.4.
+§7.4. **Unknown grant expiry (`token_expires_at IS NULL`) is excluded from the
+manual-coverage exception until reconnected/verified with a known expiry**
+(§7.5): any account whose bound grant has `token_expires_at IS NULL` cannot
+use the manual-coverage exception and is held back until reconnected/verified.
 
 ### 5.3 Owner card 3 (before the `curemedkw` run)
 
@@ -560,12 +607,23 @@ revertible:
 
 - `has_binding = false`, no capability row at all
   (`capability_state = 'missing'`), and `attaches_shared_grant = false`;
-- its `token_expires_at` is recorded on the card and is **more than 8 days
-  away**: the hourly sweep refreshes an Instagram account only inside the 7
-  days before expiry, so the sweep cannot reach it before the supervised
-  refresh of §6.8 and close the revert window. If no candidate satisfies this,
-  choose another or have the owner accept on the card that this canary may
-  lose its revert;
+- its `token_expires_at` is non-null, is recorded on the card, and is **more
+  than 8 days away**: the hourly sweep (`refresh-social-tokens-hourly`, `0 * * * *`)
+  refreshes an Instagram account only inside the 7 days before expiry, so the
+  sweep cannot reach it before the supervised refresh of §6.8 and close the
+  revert window. If no candidate satisfies this, choose another or have the
+  owner explicitly approve on Card 1 a shorter-expiry canary run immediately
+  after a top-of-the-hour sweep whose rollback window MUST still be verified
+  and closed before the next scheduled sweep tick;
+- **canary rollback-window close requirement**: the canary's rollback (revert)
+  window MUST be verified and explicitly closed **before the scheduled
+  `refresh-tokens` sweep can refresh or rotate the canary account's token**
+  (strictly before `token_expires_at - 7 days`, and before the next `0 * * * *`
+  sweep tick if the >8-day margin was waived on Card 1). Within that window,
+  the operator closes the rollback window either by passing §6.5–§6.9
+  (confirming `credential_generation` has not moved and running the supervised
+  force refresh of §6.8 to pass the point of no return intentionally) or by
+  reverting the canary (§9) before the sweep can touch it;
 - it has no scheduled post in the next two hours;
 - it is never a `curemedkw` account.
 
@@ -688,10 +746,21 @@ runs before the request has been delivered therefore cancels the drain
 instead of ending it, and a canary or a fleet run would make no progress on a
 healthy worker.
 
-**Normal path.** Leave the run's policy enabled and wait for the drain's
-response for the recorded request id, up to the worker's own budget of 40 s.
-Only then shut down and reconcile. A response arriving is the signal that the
-worker read the settings this run wrote.
+**Normal path (clock offset and enqueue-to-response deadline).** Leave the run's
+policy enabled and wait for the drain's response for the recorded request id.
+**Clock offset:** the operator's wait begins at **enqueue** (when
+`net.http_post` commits), whereas the handler's 40 s budget
+(`supabase/functions/analytics-legacy-bootstrap/handler.ts:29`,
+`supabase/functions/analytics-legacy-bootstrap/worker.ts:134`) begins only when
+the handler actually starts executing after `pg_net` dequeues and delivers the
+request. Wait up to the end-to-end **enqueue-to-response deadline of 75 s**
+from enqueue — covering up to **30 s** of `pg_net` queue/delivery delay plus
+the full **45 s** transport timeout (`timeout_milliseconds := 45000` in
+`supabase/migrations/20261114160100_analytics_legacy_bootstrap_cron.sql:11`),
+which bounds the handler's 40 s execution budget from start of execution. Only
+after the response arrives (or the 75 s enqueue-to-response deadline elapses) do
+you shut down and reconcile. A response arriving is the signal that the worker
+read the settings this run wrote.
 
 ```sql
 SELECT id, status_code, timed_out, error_msg
@@ -699,10 +768,11 @@ SELECT id, status_code, timed_out, error_msg
  WHERE id = '<request-id>'::bigint;
 ```
 
-**Aborted path.** On a cancellation, a failed enqueue or a timeout, shut down
-immediately, exactly as the guarded shutdown below describes, and keep the
-no-reenable gate in place until the earlier request is resolved. The request is
-not reissued, and the worker is never left enabled with a temporary allowlist.
+**Aborted path.** On a cancellation, a failed enqueue or exceeding the 75 s
+enqueue-to-response deadline without a response row, shut down immediately,
+exactly as the guarded shutdown below describes, and keep the no-reenable gate
+in place until the earlier request is resolved. The request is not reissued,
+and the worker is never left enabled with a temporary allowlist.
 
 **Guarded shutdown.** One transaction that fails closed: it locks both rows,
 sets `analytics_legacy_bootstrap_enabled` to `false` **only where** the switch
@@ -938,10 +1008,14 @@ card.
 
 ### 6.10 Close the canary
 
-Stop if any of §6.5 to §6.9 fails. In every case, close the canary with the
-close transaction of §7.3, and report. Before a refresh has committed, the
-canary can be reverted (§9), naming the install receipt id that §6.4
-recorded.
+Stop if any of §6.5 to §6.9 fails. In every case, verify and close the canary's
+rollback window (either via §6.8's supervised refresh after passing checks, or
+via §9's revert) **before the scheduled `refresh-tokens` sweep
+(`refresh-social-tokens-hourly`, `0 * * * *`) can refresh or rotate the canary
+account's token**, close the canary with the close transaction of §7.3, and
+report (recording the rollback-window closure timestamp and outcome). Before a
+refresh has committed, the canary can be reverted (§9), naming the install
+receipt id that §6.4 recorded.
 
 ---
 
@@ -957,19 +1031,25 @@ recorded.
   still pending or its Story readiness is unknown. An account inside that
   window is held back, or installed only with the owner's explicit acceptance
   on the card that it may become irreversible before its readiness is known.
-  Every installed account must be resolved (Story-ready and refreshed, or
-  reverted) before its token comes within 8 days of expiry; that date is
-  recorded per account at install.
+  Every installed account must reach a verified terminal outcome (Story-ready
+  and refreshed, analytics-only approved with `BUSINESS` confirmed and
+  refreshed, or reverted/escalated) before its resolution deadline: **the
+  earlier of `T + 14 days` from install and `token_expires_at - 8 days`** (when
+  `token_expires_at` is known); both dates are recorded per account at install.
 - **Window.** Run in a low-activity window: no scheduled posts for the run's
   users in the next two hours, and outside the minutes around the top of the
   hour, when the token sweep runs. A publish or refresh that touches an
   account mid-run makes its job end `stale_capture`, which is harmless but
   wastes one of three daily attempts.
 
-**The cutoff action for an install that is still pending at the cutoff.** The
-8-day date is a deadline, and an install that reaches it while still
-`permission_pending` has no way to become ready in time. The action is fixed
-in advance, so the cutoff is not improvised under pressure:
+**The cutoff action for every unresolved install at the cutoff.** The
+resolution deadline (`min(T + 14 days, token_expires_at - 8 days)`) applies to
+**every unresolved install** (`installed = true` without a verified terminal
+outcome), **regardless of its `analytics_legacy_bootstrap_jobs.state`**
+(`permission_pending`, `ready`, `permissions_missing`, `needs_reconnect`,
+`blocked`, or any other job state — never limited to `permission_pending`).
+When any unresolved install reaches that cutoff, the action is fixed in
+advance, so the cutoff is not improvised under pressure:
 
 1. **Stop the retries.** The account leaves every allowlist. No further run
    touches it, and the retry budget is not spent on it again.
@@ -987,8 +1067,8 @@ in advance, so the cutoff is not improvised under pressure:
    automatic refresh (§7.5). The owner chooses on a card; the operator does
    not pick one on their own.
 4. **Report it.** The account is listed in the final report under the cutoff
-   outcome, with the date it reached the cutoff, what was done about it, and
-   the owner decision where there was one.
+   outcome, with its job state and reason at cutoff, the date it reached the
+   cutoff, what was done about it, and the owner decision where there was one.
 
 ### 7.2 The dispatch preflight (read-only, before any setting is changed)
 
@@ -1078,10 +1158,13 @@ ids (**at most 5, Instagram ids only, never a `curemedkw` account**) with
 `max_accounts_per_run` 5, the SQL ceiling, and enable the worker; then invoke
 once from inside the database and keep the request id.
 
-**The drain is waited for while the run's policy is still enabled**, and only
-then is the worker shut down; a cancellation, a failed enqueue or a timeout
-shuts the worker down immediately and keeps the no-reenable gate in place
-until the earlier request is resolved (§6.4).
+**The drain is waited for while the run's policy is still enabled** up to the
+**75 s enqueue-to-response deadline** (covering up to 30 s of `pg_net` queue
+delay plus the 45 s transport timeout of `20261114160100:11`, recognizing that
+the handler's 40 s budget starts only when execution begins), and only then is
+the worker shut down; a cancellation, a failed enqueue or exceeding the 75 s
+enqueue-to-response deadline shuts the worker down immediately and keeps the
+no-reenable gate in place until the earlier request is resolved (§6.4).
 
 **The request id of every force refresh in the run is recorded with its
 account**, and an account whose force refresh request is unresolved is blocked
@@ -1097,10 +1180,10 @@ classify **every id of the run** from its rows, not from the response:
 | No job change since the run start | not visited (the worker stopped early or ran out of time) | include in a later run |
 | Job `retry` with `retry_at`, `installed = false` | transient refusal before install | later run, after `retry_at` |
 | Job `needs_reconnect` or `blocked`, `installed = false` | terminal refusal, nothing installed | reconnect report |
-| `installed = true`, job `permission_pending` | **installed, permission read not completed.** The account is already protected | run again after `retry_at` until the read completes. No refresh yet |
-| `installed = true`, capability `ok` with the publish scope | installed, and the publish permission is granted. **This is not yet Story readiness** | not eligible for the supervised refresh until the per-account Business check below passes |
-| `installed = true`, capability `ok` without the publish scope | installed, will not gain Stories | no refresh under this plan. Revert it if it is revertible, unless the owner approved it for analytics on the card; then report for reconnect |
-| `installed = true`, job `needs_reconnect` (`token_invalid`) or `permissions_missing`, capability still `unknown` or `failed` | **installed, then the permission read ended in a terminal failure.** The account is protected and has no authoritative scopes | no refresh. Revert it if it is revertible, under its own card; otherwise the customer reconnects on the protected branch (§7.4). Reported as a separate outcome, "installed, not verified" |
+| `installed = true`, job `permission_pending` | **installed, permission read not completed (inconclusive capability read).** The account is already protected | retry after `retry_at` only until the resolution deadline (`min(T + 14 days, token_expires_at - 8 days)`). No refresh yet; if still unresolved at the deadline, follow the inconclusive-read terminal path below |
+| `installed = true`, capability `ok` with the publish scope | installed, and the publish permission is granted. **This is not yet Story readiness** | not eligible for the supervised refresh until the per-account Business check below returns `BUSINESS`. If non-Business or inconclusive, follow the terminal path below |
+| `installed = true`, capability `ok` without the publish scope | installed, will not gain Stories | no refresh unless the owner approved it for analytics on the card **and** the per-account Business check below returns `BUSINESS`. Otherwise revert if revertible, or report/escalate under the terminal path below |
+| `installed = true`, job `needs_reconnect` (`token_invalid`) or `permissions_missing`, capability still `unknown` or `failed` | **installed, then the permission read ended in a failure or inconclusive capability state.** The account is protected and has no authoritative scopes | no refresh. Follow the inconclusive-read terminal path below (revert if revertible under its own card; otherwise owner-approved protected reconnect or documented exception by the resolution deadline). Reported as a separate outcome, "installed, not verified" |
 | `installed = true`, job `blocked` | installed, then refused for identity or app reasons | no refresh. Stop the fleet; support looks at it before anything else |
 
 Then check isolation by bootstrap provenance, as in §6.4. Finally compare with
@@ -1144,30 +1227,67 @@ SELECT net.http_get(
 ```
 
 Only an exact `BUSINESS` admits the refresh, **for every account, including
-one the owner approved for analytics only**. A type Meta names as not
-Business, a missing value and an unrecognised value all mean the same thing
-here: **no refresh**, because the refresh is the point of no return and would
-leave the account with no Story capability. Such an account is reported as
-installed and not Story-ready and is handled by the reconciliation row above,
-not by a refresh.
+one the owner approved for analytics only**. Analytics-only approval waives
+the **publish scope** requirement of the reconciliation table above, and
+nothing else: it does **not** waive the `BUSINESS` account-type gate, so
+every refreshed account satisfies §11.5 with zero contradiction.
 
-An account the owner approved as analytics-only on the card still gets the
-read, so the card records what the account is. The approval waives the
-**publish scope** requirement of the reconciliation table above, and nothing
-else: it does not waive the Business gate, because §11.5 requires the
-Business check on record for every account that was refreshed.
+**Terminal outcomes, deadline, and owner-approved recovery/exception paths for
+confirmed non-Business accounts and inconclusive reads.** A type Meta names as
+not Business (`CREATOR`, `MEDIA_CREATOR`, `PERSONAL`), an inconclusive
+`account_type` read, and an inconclusive capability/permission read all mean
+**no refresh**:
 
-**Supervised refresh, only for Story-ready accounts.** The refresh is the point
-of no return, so it is not triggered on installation alone. An account is
-refreshed only when the table above says the publish permission is granted,
-the per-account Business check has returned `BUSINESS`, and the owner did not
-withhold approval. An account the owner approved as analytics-only on the
-card is refreshed under that approval, and the Business check applies to it
-exactly as it applies to every other account. An account in
-`permission_pending`, or without the publish scope and not approved, is
-resolved or reverted first. The refresh and its result table are those of
-§6.8; each one is a production write per account and is listed on the card.
-Nothing is published on customer accounts.
+- **(a) Confirmed non-Business account (`CREATOR`, `MEDIA_CREATOR`, `PERSONAL`):**
+  Never refreshed. Resolution deadline is immediate (or no later than
+  `min(T + 14 days, token_expires_at - 8 days)`). If revertible, **revert**
+  via `scripts/ops/revert-instagram-capability-bootstrap.sql` (§9) under its
+  own owner card (naming the install receipt id) → terminal outcome
+  **`reverted_non_business`** (customer/support informed that Stories require a
+  Business account). If not revertible (pre-existing binding, pre-existing
+  capability row, shared grant, or already refreshed), escalate on an owner
+  card for one of two explicit terminal choices:
+  1. **owner-approved recovery (`reconnect_protected_non_business`)** — customer
+     switches to Business if Stories are wanted and reconnects on the
+     protected branch (`credential_facebook_user_protected_pilot_user_ids` +
+     `/profiles`, §7.4 item 5); or
+  2. **owner-approved exception (`installed_non_business_exception`)** —
+     explicitly documented on the owner card that the account stays installed
+     in protected mode, not Story-ready and unrefreshed (with no automatic
+     refresh until covered).
+- **(b) Inconclusive reads (inconclusive capability/permission reads where
+  `installed = true` and `permission_read_state` remains `unknown` or `failed`,
+  and inconclusive `account_type` reads such as HTTP 200 without `account_type`,
+  unrecognised value, bare code 100 without field-invalidity diagnostic, 190,
+  429, or transport failure):** Never refreshed while inconclusive. Bounded
+  retry / re-read is allowed only up to the **resolution deadline
+  (`min(T + 14 days, token_expires_at - 8 days)`)** (and an HTTP 200 without
+  `account_type` or unrecognised value stops fleet refreshes and is reported to
+  the owner immediately). If still inconclusive at or before the deadline: stop
+  retries and remove from allowlists; if revertible, **revert** (§9) under an
+  owner card → terminal outcome **`reverted_inconclusive_read`**; if not
+  revertible, escalate on an owner card for one of two explicit terminal
+  choices:
+  1. **owner-approved recovery (`reconnect_protected_inconclusive`)** — add the
+     owner to `credential_facebook_user_protected_pilot_user_ids` under
+     owner-card approval and reconnect Page + Instagram on the protected
+     branch from `/profiles`; or
+  2. **owner-approved exception (`installed_inconclusive_exception`)** —
+     explicitly documented on the card that the account stays installed,
+     unverified/not Story-ready and unrefreshed, with monitoring owner and
+     next review date recorded.
+
+**Supervised refresh, only for Business-verified accounts.** The refresh is the
+point of no return, so it is not triggered on installation alone. An account is
+refreshed only when: (1) the reconciliation table above shows capability `ok`
+with `instagram_content_publish` (or the owner approved the account for
+analytics-only on the card), (2) the per-account Business check has returned
+exact `BUSINESS`, and (3) the owner did not withhold approval. An account in
+`permission_pending`, without the publish scope and not approved, confirmed
+non-Business, or with an inconclusive read is resolved, reverted, or escalated
+via the terminal paths above — never refreshed. The refresh and its result
+table are those of §6.8; each one is a production write per account and is
+listed on the card. Nothing is published on customer accounts.
 
 **Close of each run and of the fleet: one transaction.** The close is one
 transaction that locks both settings rows and does two things at once: it
@@ -1286,7 +1406,18 @@ The fleet and the `curemedkw` run are blocked until one of these is true:
    The card also names **who monitors the bound Facebook User grant's expiry**
    for the backfilled accounts and **when that person starts a protected
    reconnect**, with a deadline per account that falls before the bound
-   grant's `token_expires_at` (see §5.2).
+   grant's `token_expires_at` (see §5.2). **Unknown grant expiry
+   (`token_expires_at IS NULL`):** shared or bound Facebook User grants whose
+   `facebook_user_credentials.token_expires_at` is `NULL` are **excluded from
+   the manual-coverage exception until reconnected/verified with a known
+   expiry** (a `NULL` expiry is not infinite validity and cannot anchor a
+   `before token_expires_at` deadline). Any candidate attached to an existing
+   `NULL`-expiry grant is held out of the fleet run under this exception; if a
+   newly installed grant records `token_expires_at IS NULL` during a
+   manual-coverage run, it is not covered by the exception and must be reverted
+   (if revertible, under its card) or escalated to the owner on a card for an
+   immediate protected reconnect or a fixed, owner-approved calendar reconnect
+   deadline.
 
 ---
 
@@ -1484,7 +1615,15 @@ like the ones installed before 2026-11-15.
    change or audit row exists for an account that was never in a run; changes
    to other accounts without that provenance are ordinary traffic and are not
    counted against the backfill. Accounts that ended "installed, not verified"
-   are listed as their own outcome with what was done about each.
+   (inconclusive capability/permission read), confirmed non-Business (`CREATOR` /
+   `MEDIA_CREATOR` / `PERSONAL`), or with an inconclusive `account_type`
+   Business check are reconciled by the resolution deadline (`min(T + 14 days,
+   token_expires_at - 8 days)`) to one of the explicit terminal outcomes of §7.3
+   (`reverted_non_business`, `reverted_inconclusive_read`,
+   `reconnect_protected_non_business`, `reconnect_protected_inconclusive`,
+   `installed_non_business_exception`, or `installed_inconclusive_exception`),
+   with zero unresolved installs left open past the cutoff regardless of job
+   state.
 
    **A successful revert is itself a terminal outcome, and the account is not
    expected to have a job afterwards.** The revert deletes the job, so an
@@ -1498,20 +1637,25 @@ like the ones installed before 2026-11-15.
    which means no binding row, no credential row and no capability row for
    that account. Every reverted account is listed in the report with the
    receipt id, the date, and the reason it was reverted.
-4. The canary's Reel and Story are `published`, and its second ordinary post
-   succeeded after the forced refresh.
+4. The canary's Reel and Story are `published`, its second ordinary post
+   succeeded after the forced refresh, and the canary's rollback window was
+   verified and closed (either via §6.8's supervised refresh or via §9's revert)
+   **before** the scheduled `refresh-tokens` sweep could refresh or rotate its
+   token (closure timestamp and method recorded).
 5. The supervised force refresh committed for every account that was refreshed:
    `needs_reauth = false`, failure evidence cleared, generation advanced with
    reason `credential_refreshed`, permission state still `ok`.
    `social_accounts.token_expires_at` is NULL after a successful reconciliation
    and is not a criterion; the bound credential's `token_expires_at` is read
-   instead. Accounts installed but deliberately not refreshed (not Story-ready,
-   or deferred) are listed with their reason. Each refresh was a production
-   write and is listed in the report. **Every refreshed account also has the
-   per-account Business check on record**: the read of `account_type` for that
-   account returned exactly `BUSINESS` before the refresh was invoked, and an
-   account that was refreshed on an analytics-only approval is listed with
-   that approval.
+   instead. Accounts installed but deliberately not refreshed (confirmed
+   non-Business, inconclusive read, not Story-ready, or deferred) are listed
+   with their explicit terminal outcome or deadline and reason. Each refresh
+   was a production write and is listed in the report. **Every refreshed
+   account — including any account refreshed under an analytics-only approval —
+   has the per-account Business check on record showing `account_type`
+   returned exact `BUSINESS` before the refresh was invoked (§7.3)**, and any
+   analytics-only approved account is listed with that approval (analytics-only
+   approval waives only the publish scope, never `BUSINESS`).
 6. The log search of §6.7 found zero token-shaped strings.
 7. One previously refused `curemedkw` Story retried with their agreement and
    `published`.
@@ -1519,12 +1663,17 @@ like the ones installed before 2026-11-15.
    `analytics_legacy_bootstrap_enabled` is `false`, and the cron job is
    inactive. **The operator's attempt-budget exclusion list is empty of the
    accounts whose moment has passed, and every account still on it is listed
-   in the report with the moment it clears.**
+   in the report with the moment it clears.** Any backfill-created
+   `/etc/dokploy/postora-edge-deploy.paused` marker was removed only after
+   verifying under `/tmp/postora-deploy.lock` that it still belonged to the
+   backfill, and any borrowed marker was left untouched.
 9. Two weeks later: the after-query again; the backfilled accounts are
-   still `needs_reauth = false`, their bound credential has not expired, and a
-   refresh attempt has been recorded for them since the backfill; and a count
-   of active Instagram accounts connected since the backfill that have no row,
-   which measures the recurrence of the legacy connect branch.
+   still `needs_reauth = false`, their bound credential has not expired (with
+   zero `NULL`-expiry grants left under an unapproved manual-coverage
+   exception), and a refresh attempt has been recorded for them since the
+   backfill; and a count of active Instagram accounts connected since the
+   backfill that have no row, which measures the recurrence of the legacy
+   connect branch.
 
 ---
 
