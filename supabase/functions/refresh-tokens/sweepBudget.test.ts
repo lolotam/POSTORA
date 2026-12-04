@@ -8,14 +8,17 @@ import {
   computeGrantCandidateDeadlineMs,
   computeGrantMetadataDeadlineMs,
   computeGrantSliceDeadlineMs,
+  computeHealthAlertToggleDeadlineMs,
   computeHealthPrefixDeadlineMs,
   computeHealthScanDeadlineMs,
   computeHealthTailDeadlineMs,
   computeStoryMarkerDeadlineMs,
   GRANT_ALERT_CADENCE_WAIT_MS,
   GRANT_ALERT_DELIVERY_RESERVE_MS,
+  GRANT_ELIGIBILITY_IO_BUDGET_MS,
   GRANT_METADATA_RESERVE_MS,
   GRANT_SCAN_BUDGET_MS,
+  HEALTH_ALERT_TOGGLE_IO_BUDGET_MS,
   HEALTH_REPORT_BUDGET_MS,
   STORY_MARKER_IO_BUDGET_MS,
   SWEEP_BUDGET_MS,
@@ -256,4 +259,19 @@ Deno.test("health tail deadline never extends a fast sweep's own deadline", () =
     computeHealthTailDeadlineMs(requestStartedAt, fastDeadline, true),
     fastDeadline,
   );
+});
+
+Deno.test("fleet health alert toggle deadline uses a short independent bound capped by worker health deadline", () => {
+  const start = 1_700_000_000_000;
+  const workerDeadline = start + WORKER_HEALTH_DEADLINE_MS;
+  assertEquals(
+    computeHealthAlertToggleDeadlineMs(start + 1_000, workerDeadline),
+    start + 1_000 + HEALTH_ALERT_TOGGLE_IO_BUDGET_MS,
+  );
+  assertEquals(
+    computeHealthAlertToggleDeadlineMs(start + 56_000, workerDeadline),
+    workerDeadline,
+  );
+  // Leaves room to retry after a timed-out grant-eligibility toggle check (750ms).
+  assertEquals(HEALTH_ALERT_TOGGLE_IO_BUDGET_MS > GRANT_ELIGIBILITY_IO_BUDGET_MS, true);
 });

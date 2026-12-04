@@ -1061,3 +1061,107 @@ Deno.test("Issue #597 round 3: listOAuthModelsWithStatus enforces monotonic inac
   assertEquals(postSyncFailSnap.error, "model_catalog_read_failed");
   assert(postSyncFailSnap.syncedAt !== null);
 });
+
+Deno.test("Issue #615 (nCb0): failed recovery reread after sync-stamp write failure fails closed without serving pre-sync snapshot", async () => {
+  const syncedRows: Array<{
+    id?: string;
+    model_id: string;
+    name?: string;
+    description?: string | null;
+    capabilities?: string[];
+    context_limit?: number | null;
+    cost_per_1m_input_tokens?: number | null;
+    cost_per_1m_output_tokens?: number | null;
+    metadata?: Record<string, unknown> | null;
+    is_active?: boolean;
+  }> = [{
+    id: "m-old",
+    model_id: "old-kimi",
+    name: "old-kimi",
+    description: null,
+    capabilities: ["chat"],
+    context_limit: null,
+    cost_per_1m_input_tokens: null,
+    cost_per_1m_output_tokens: null,
+    metadata: {},
+    is_active: true,
+  }];
+  let modelReads = 0;
+  let modelWrites = 0;
+  const stampAndRereadFailAdmin = {
+    from(table: string) {
+      if (table === "ai_providers") {
+        return {
+          select: () => ({
+            eq: () => ({
+              maybeSingle: async () => ({ data: { id: "p-kimi", provider_code: "moonshot", api_key_env_var: "MOONSHOT_API_KEY" }, error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === "ai_models") {
+        return {
+          select: () => {
+            const chain = {
+              eq: () => chain,
+              abortSignal: () => chain,
+              then: (resolve: (v: { data: unknown[] | null; error: { message: string } | null }) => void) => {
+                modelReads++;
+                // 1: initial read, 2: runCatalogSync read, 3: recovery reread after stamp failure.
+                if (modelReads >= 3) {
+                  return resolve({ data: null, error: { message: "catalog reread failed" } });
+                }
+                return resolve({ data: [...syncedRows], error: null });
+              },
+            };
+            return chain;
+          },
+          upsert: (rows: Array<{ model_id: string; is_active?: boolean }>) => {
+            modelWrites++;
+            for (const row of rows) {
+              const idx = syncedRows.findIndex((m) => m.model_id === row.model_id);
+              if (idx >= 0) syncedRows[idx] = { ...syncedRows[idx], ...row };
+              else syncedRows.push(row);
+            }
+            return Promise.resolve({ error: null });
+          },
+        };
+      }
+      if (table === "system_settings") {
+        return {
+          select: () => {
+            const chain = {
+              eq: () => chain,
+              like: () => chain,
+              abortSignal: () => chain,
+              maybeSingle: async () => ({ data: { value: { at: "2026-11-01T00:00:00.000Z" } }, error: null }),
+              then: (resolve: (v: { data: unknown[]; error: null }) => void) => resolve({ data: [], error: null }),
+            };
+            return chain;
+          },
+          upsert: () => Promise.resolve({ error: { message: "stamp write failed" } }),
+        };
+      }
+      throw new Error(`unexpected ${table}`);
+    },
+  };
+
+  const snap = await listOAuthModelsWithStatus(
+    {
+      admin: stampAndRereadFailAdmin as never,
+      getAccessToken: async () => "kimi-tok",
+      fetchImpl: async () => Response.json({ data: [{ id: "new-kimi", type: "chat" }] }),
+      nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+    },
+    "kimi-coding",
+    true,
+    true,
+  );
+  assertEquals(modelWrites, 1);
+  assertEquals(modelReads, 3);
+  assertEquals(snap, {
+    models: [],
+    syncedAt: null,
+    error: "model_catalog_read_failed",
+  });
+});
