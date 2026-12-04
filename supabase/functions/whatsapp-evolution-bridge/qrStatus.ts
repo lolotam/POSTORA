@@ -14,6 +14,7 @@ import {
   createWhatsAppAccountOperationClaim,
   WHATSAPP_CLAIM_TTL_SECONDS,
   type WhatsAppAccountOperationClaim,
+  type WhatsAppClaimSaveRefusalReason,
 } from "../_shared/whatsappAccountOperationClaim.ts";
 
 export interface QrStatusAccount {
@@ -154,6 +155,18 @@ export function buildQrStatusDeps(
  */
 type QrSource = "stored" | "issued";
 
+export type QrStatusResult =
+  | NonNullable<ReturnType<typeof mismatchStatus>>
+  | {
+      success: true;
+      social_account_id: string;
+      qr: string | null;
+      state: string | null;
+      qr_refresh_skipped?: boolean;
+      qr_source?: QrSource;
+      qr_stored?: string | null;
+    };
+
 /** The refresh: a fresh QR from the provider, written through the fenced save.
  *
  * The stored QR is returned when the refresh could not take the claim, and the
@@ -167,7 +180,12 @@ async function refreshTheStoredQr(
   deps: QrStatusDeps,
   account: QrStatusAccount,
   instance: QrStatusInstance,
-): Promise<{ qr: string | null; skipped: boolean; source: QrSource }> {
+): Promise<{
+  qr: string | null;
+  skipped: boolean;
+  source: QrSource;
+  refusalReason?: WhatsAppClaimSaveRefusalReason;
+}> {
   const acquired = await deps.claim.acquire({
     accountId: account.id,
     operation: "pairing",
@@ -202,17 +220,21 @@ async function refreshTheStoredQr(
     // Another operation owns the account, or the pairing row is gone: the
     // refresh did not store a QR, and the next poll tries again. The FRESH QR
     // is returned: it is the code the provider issued, and it is the only one
-    // the owner can scan.
+    // the owner can scan. Preserve the refusal reason so callers can skip
+    // follow-up instance writes when the pairing row is absent.
     console.error(
       `[whatsapp-evolution-bridge] account ${account.id}: the QR refresh was not stored (${saved.reason})`,
     );
-    return { qr, skipped: true, source: "issued" };
+    return { qr, skipped: true, source: "issued", refusalReason: saved.reason };
   } finally {
     await deps.claim.release(handle);
   }
 }
 
-export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput) {
+export async function getQrStatusResult(
+  deps: QrStatusDeps,
+  input: QrStatusInput,
+): Promise<QrStatusResult> {
   const { account, instance } = input;
   // A durable mismatch from an earlier refusal is answered before any provider call:
   // the session was already logged out, so polling would only see a closed instance
@@ -224,12 +246,23 @@ export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput
     ? await refreshTheStoredQr(deps, account, instance)
     : null;
   const qr = refreshed ? refreshed.qr : instance.last_qr;
+  const missingInstanceRow = refreshed?.refusalReason === "instance_not_found";
   // The flags travel with the answer: the scanner keeps its own countdown. `qr_source`
   // is what tells the two skipped answers apart, so the scanner never has to guess
-  // which code it is holding. A refresh that stored its code answers without either
-  // flag, exactly as before.
-  const refreshFlag = refreshed?.skipped === true
-    ? { qr_refresh_skipped: true, qr_source: refreshed.source }
+  // which code it is holding. When an issued code was not stored, `qr_stored` carries
+  // the pre-issuance stored QR snapshot so the scanner distinguishes a confirmed null
+  // baseline from a newer stored code. A refresh that stored its code answers without
+  // any skip flags, exactly as before.
+  const refreshFlag: {
+    qr_refresh_skipped?: boolean;
+    qr_source?: QrSource;
+    qr_stored?: string | null;
+  } = refreshed?.skipped === true
+    ? {
+        qr_refresh_skipped: true,
+        qr_source: refreshed.source,
+        ...(refreshed.source === "issued" ? { qr_stored: instance.last_qr ?? null } : {}),
+      }
     : {};
   const state = extractState(await deps.api.connectionState(instance.instance_name));
   if (state) {
@@ -261,12 +294,15 @@ export async function getQrStatusResult(deps: QrStatusDeps, input: QrStatusInput
       // instance, so saving the observed provider state here would overwrite the very
       // flag that must reach the owner. This request's account snapshot predates that
       // flag, so the payload shape is rebuilt from it instead.
-      return mismatchStatus({
+      const mismatch = mismatchStatus({
         ...account,
         account_metadata: { ...account.account_metadata, number_mismatch: true },
       });
+      if (mismatch) return mismatch;
     }
-    await deps.saveConnectionState(account.id, state);
+    if (!missingInstanceRow) {
+      await deps.saveConnectionState(account.id, state);
+    }
     if (state.toLowerCase() === "open") {
       await deps.autoImport({ ...account, platform_user_id: result.ownerNumber }, instance);
     }
