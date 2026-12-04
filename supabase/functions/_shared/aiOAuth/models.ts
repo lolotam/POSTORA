@@ -12,6 +12,8 @@ export interface ListedOAuthModel {
   description: string | null;
   contextWindow: number | null;
   hidden?: boolean;
+  supportedParameters?: string[];
+  toolCalling?: boolean;
 }
 
 export interface LiveModelListResult {
@@ -134,15 +136,22 @@ function parseCompatibleModelsPayload(body: unknown): ListedOAuthModel[] {
       if (type && NON_CHAT_TYPES.has(type)) return false;
       if (NON_CHAT_ID.test(m.id)) return false;
       if (type === "evaluation" || /^jev-/.test(m.id)) return false;
-      if (Array.isArray(m.supported_parameters) && !m.supported_parameters.includes("tools")) return false;
       return true;
     })
-    .map((m) => ({
-      id: m.id,
-      name: typeof m.display_name === "string" && m.display_name.trim() ? m.display_name.trim() : m.id,
-      description: typeof m.description === "string" && m.description.trim() ? m.description.trim() : null,
-      contextWindow: typeof m.context_window === "number" && m.context_window > 0 ? m.context_window : null,
-    }));
+    .map((m) => {
+      const supportedParameters = Array.isArray(m.supported_parameters)
+        ? m.supported_parameters.filter((p): p is string => typeof p === "string")
+        : undefined;
+      return {
+        id: m.id,
+        name: typeof m.display_name === "string" && m.display_name.trim() ? m.display_name.trim() : m.id,
+        description: typeof m.description === "string" && m.description.trim() ? m.description.trim() : null,
+        contextWindow: typeof m.context_window === "number" && m.context_window > 0 ? m.context_window : null,
+        ...(supportedParameters !== undefined
+          ? { supportedParameters, toolCalling: supportedParameters.includes("tools") }
+          : {}),
+      };
+    });
 }
 
 function parseOpenRouterModelsPayload(body: unknown): ListedOAuthModel[] {
@@ -175,6 +184,15 @@ export function fallbackOAuthModels(provider: OAuthProviderId): ListedOAuthModel
   }
 }
 
+const UNSUPPORTED_MODEL_LIST_STATUSES = new Set([404, 405, 501]);
+
+class ModelListHttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "ModelListHttpError";
+  }
+}
+
 async function fetchJsonModels(
   fetchImpl: typeof fetch,
   url: string,
@@ -193,7 +211,8 @@ async function fetchJsonModels(
   });
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    throw new Error(
+    throw new ModelListHttpError(
+      res.status,
       redactProviderError(`HTTP ${res.status}${body ? `: ${body}` : ""}`, accessToken, 200),
     );
   }
@@ -268,7 +287,8 @@ export async function listLiveOAuthModels(
       return { models: parseOpenRouterModelsPayload(body), source: "live", error: null };
     }
 
-    // MiniMax & Z.ai: try live `/models`, fall back to curated list without error.
+    // MiniMax & Z.ai: try live `/models`; suppress the error only when `/models`
+    // is unsupported or returns an empty list, so auth/outage failures remain visible.
     const probeUrl = provider === "minimax-code"
       ? "https://api.minimax.io/v1/models"
       : "https://api.z.ai/api/coding/paas/v4/models";
@@ -284,10 +304,18 @@ export async function listLiveOAuthModels(
       if (parsed.length > 0) {
         return { models: parsed, source: "live", error: null };
       }
-    } catch {
-      // Curated fallback covers accounts where coding endpoints reject `/models`.
+      return { models: fallbackOAuthModels(provider), source: "fallback", error: null };
+    } catch (err) {
+      if (err instanceof ModelListHttpError && UNSUPPORTED_MODEL_LIST_STATUSES.has(err.status)) {
+        return { models: fallbackOAuthModels(provider), source: "fallback", error: null };
+      }
+      const safeMsg = redactProviderError(
+        err instanceof Error ? err.message : "Model listing failed",
+        accessToken,
+        200,
+      );
+      return { models: fallbackOAuthModels(provider), source: "fallback", error: safeMsg };
     }
-    return { models: fallbackOAuthModels(provider), source: "fallback", error: null };
   } catch (err) {
     const safeMsg = redactProviderError(
       err instanceof Error ? err.message : "Model listing failed",
@@ -302,11 +330,19 @@ export function toMappedOAuthCatalog(models: ListedOAuthModel[]): MappedCatalog 
   const base = mapIdOnlyChatCatalog(models.map((m) => ({ id: m.id, name: m.name })));
   const catalogModels: CatalogModel[] = base.models.map((cm, idx) => {
     const src = models[idx];
+    const metadata: Record<string, unknown> = { ...cm.metadata };
+    if (src?.supportedParameters !== undefined) {
+      metadata.supported_parameters = src.supportedParameters;
+    }
+    if (src?.toolCalling !== undefined) {
+      metadata.tool_calling = src.toolCalling;
+    }
     return {
       ...cm,
       name: src?.name ?? cm.name,
       description: src?.description ?? cm.description,
       context_limit: src?.contextWindow ?? cm.context_limit,
+      metadata,
     };
   });
   return {
@@ -505,7 +541,9 @@ export async function listOAuthModelsWithStatus(
       return await syncAndReturn(live.models);
     }
     if (live.source === "fallback" && live.models.length > 0) {
-      if (!hasSyncedCatalogue) return await syncAndReturn(live.models);
+      // Only seed the fallback list as synced when no outage/auth error occurred;
+      // otherwise leave syncedAt unset so the next refresh retries `/models`.
+      if (!hasSyncedCatalogue && !live.error) return await syncAndReturn(live.models);
       return {
         models: cached.models.length > 0 ? cached.models : fallback,
         syncedAt: cached.syncedAt,

@@ -88,13 +88,71 @@ function signalReader(admin: Admin, signal: AbortSignal): RowReader {
  * The service role is the only writer of ai_models, ai_provider_health and the alert
  * claim: the browser never writes them.
  */
+/** Sub-deadline for live OAuth `/models` discovery so a stall leaves budget for the inference probe. */
+export const OAUTH_MODEL_DISCOVERY_TIMEOUT_MS = 3_000;
+
 type OAuthModelRegistry = (provider: OAuthProviderId) => unknown[];
 const oauthModelRegistry: OAuthModelRegistry = provider => fallbackOAuthModels(provider);
 
-export function createHealthRunPorts(admin: Admin, leaseHolder?: string, registry: OAuthModelRegistry = oauthModelRegistry): HealthRunPorts {
+export interface HealthRunPortOptions {
+  discoveryTimeoutMs?: number;
+}
+
+export function createHealthRunPorts(
+  admin: Admin,
+  leaseHolder?: string,
+  registry: OAuthModelRegistry = oauthModelRegistry,
+  options: HealthRunPortOptions = {},
+): HealthRunPorts {
   let higgsfieldClient: HiggsfieldMcpClient | undefined;
-  const liveModelsByProvider = new Map<OAuthProviderId, ListedOAuthModel[]>();
+  const discoveryResults = new Map<
+    OAuthProviderId,
+    { models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null }
+  >();
   const apiKeyByProvider = new Map<OAuthProviderId, string>();
+  const discoveryTimeoutMs = Math.max(
+    1,
+    Math.min(options.discoveryTimeoutMs ?? OAUTH_MODEL_DISCOVERY_TIMEOUT_MS, HEALTH_TARGET_TIMEOUT_MS),
+  );
+
+  async function discoverOAuthModels(
+    oauthProvider: OAuthProviderId,
+    apiKey: string,
+    signal: AbortSignal,
+  ): Promise<{ models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null }> {
+    const existing = discoveryResults.get(oauthProvider);
+    if (existing) return existing;
+
+    const discoveryController = new AbortController();
+    const timer = setTimeout(
+      () => discoveryController.abort(new DOMException("Model discovery timed out", "TimeoutError")),
+      discoveryTimeoutMs,
+    );
+    const discoverySignal = AbortSignal.any([signal, discoveryController.signal]);
+    try {
+      const discoveryWork = listLiveOAuthModels(
+        oauthProvider,
+        apiKey,
+        boundedFetch(discoverySignal),
+        { signal: discoverySignal },
+      );
+      discoveryWork.catch(() => {});
+      const live = await withSignal(discoveryWork, discoverySignal);
+      discoveryResults.set(oauthProvider, live);
+      return live;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      const fallbackResult = {
+        models: fallbackOAuthModels(oauthProvider),
+        source: "fallback" as const,
+        error: "Model discovery timed out",
+      };
+      discoveryResults.set(oauthProvider, fallbackResult);
+      return fallbackResult;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   const mailer = createAdminMailer(admin);
 
@@ -240,12 +298,8 @@ export function createHealthRunPorts(admin: Admin, leaseHolder?: string, registr
       if (customRegistry) {
         modelId = firstOAuthModel(oauthProvider, registry);
       } else {
-        const live = await withSignal(
-          listLiveOAuthModels(oauthProvider, apiKey, boundedFetch(signal), { signal }),
-          signal,
-        );
+        const live = await discoverOAuthModels(oauthProvider, apiKey, signal);
         if (live.source === "live" && live.models.length > 0) {
-          liveModelsByProvider.set(oauthProvider, live.models);
           allowedForProbe = live.models;
           modelId = live.models[0].id;
         } else {
@@ -258,11 +312,14 @@ export function createHealthRunPorts(admin: Admin, leaseHolder?: string, registr
           if (cached.models.length > 0) {
             allowedForProbe = cached.models;
             modelId = cached.models[0].id;
-          } else if (live.models.length > 0) {
-            allowedForProbe = live.models;
-            modelId = live.models[0].id;
           } else {
-            modelId = firstOAuthModel(oauthProvider, registry);
+            const fallback = live.models.length > 0 ? live.models : fallbackOAuthModels(oauthProvider);
+            if (fallback.length > 0) {
+              allowedForProbe = fallback;
+              modelId = fallback[0].id;
+            } else {
+              modelId = firstOAuthModel(oauthProvider, registry);
+            }
           }
         }
       }
@@ -331,31 +388,26 @@ export function createHealthRunPorts(admin: Admin, leaseHolder?: string, registr
           managedCapabilities: ["chat"],
         };
       } else {
-        let models = liveModelsByProvider.get(oauthProvider) ?? [];
-        if (models.length === 0) {
-          let apiKey = apiKeyByProvider.get(oauthProvider);
-          if (!apiKey) {
-            apiKey = (await withSignal(getFreshOAuthCredential(defaultCredentialDeps(admin as never), oauthProvider, signal), signal)).apiKey;
+        let apiKey = apiKeyByProvider.get(oauthProvider);
+        if (!apiKey) {
+          apiKey = (await withSignal(getFreshOAuthCredential(defaultCredentialDeps(admin as never), oauthProvider, signal), signal)).apiKey;
+        }
+        const live = await discoverOAuthModels(oauthProvider, apiKey, signal);
+        let models: ListedOAuthModel[];
+        if (live.source === "live" && live.models.length > 0) {
+          models = live.models;
+        } else {
+          let cached: { models: ListedOAuthModel[]; syncedAt: string | null };
+          try {
+            cached = await readSyncedOAuthModels(admin as never, oauthProvider, signal);
+          } catch {
+            throw new ProviderReadError("OAuth model catalog read failed");
           }
-          const live = await withSignal(
-            listLiveOAuthModels(oauthProvider, apiKey, boundedFetch(signal), { signal }),
-            signal,
-          );
-          if (live.source === "live" && live.models.length > 0) {
-            models = live.models;
-          } else {
-            let cached: { models: ListedOAuthModel[]; syncedAt: string | null };
-            try {
-              cached = await readSyncedOAuthModels(admin as never, oauthProvider, signal);
-            } catch {
-              throw new ProviderReadError("OAuth model catalog read failed");
-            }
-            if (cached.models.length > 0 || cached.syncedAt !== null) {
-              // Never overwrite an existing synced catalogue with a fallback list.
-              return { added: 0, updated: 0, deactivated: 0 };
-            }
-            models = live.models.length > 0 ? live.models : fallbackOAuthModels(oauthProvider);
+          if (cached.models.length > 0 || cached.syncedAt !== null) {
+            // Never overwrite an existing synced catalogue with a fallback list.
+            return { added: 0, updated: 0, deactivated: 0 };
           }
+          models = live.models.length > 0 ? live.models : fallbackOAuthModels(oauthProvider);
         }
         if (models.length === 0) {
           throw new ProviderConfigurationError("No subscription models could be listed");

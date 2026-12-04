@@ -1,7 +1,8 @@
 import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { HEALTH_TARGET_TIMEOUT_MS } from '../_shared/aiProviderHealth.ts';
 import { ProviderReadError } from '../_shared/providerEndpoint.ts';
-import { createHealthHandlerPorts, createHealthRunPorts } from './deps.ts';
+import { createHealthHandlerPorts, createHealthRunPorts, OAUTH_MODEL_DISCOVERY_TIMEOUT_MS } from './deps.ts';
 
 Deno.test('cron-secret requests reach the in-handler authorizer through the gateway', async () => {
   const config = await Deno.readTextFile(new URL('../../config.toml', import.meta.url));
@@ -291,6 +292,113 @@ Deno.test('syncOAuthCatalogue never overwrites an existing synced catalogue when
     );
     assertEquals(report, { added: 0, updated: 0, deactivated: 0 });
     assertEquals(catalogWriteCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+Deno.test('probeOAuth budgets model discovery below the probe deadline and falls back to cached/curated models', async () => {
+  assert(OAUTH_MODEL_DISCOVERY_TIMEOUT_MS < HEALTH_TARGET_TIMEOUT_MS);
+
+  for (const hasCached of [true, false]) {
+    let modelListAborted = false;
+    let modelListCalls = 0;
+    let probedModel = '';
+    const admin = createClient('https://database.example.test', crypto.randomUUID(), {
+      global: {
+        fetch: (async (input) => {
+          const url = new URL(String(input));
+          const table = url.pathname.split('/').pop();
+          if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+            return Response.json({ access: 'zai-tok', refresh: 'zai-ref', expires: Date.now() + 3_600_000, status: 'connected' });
+          }
+          if (table === 'ai_providers') {
+            return Response.json({ id: 'prov-zai', provider_code: 'zai', is_active: true });
+          }
+          if (table === 'ai_models') {
+            return Response.json(
+              hasCached ? [{ model_id: 'glm-cached-model', name: 'GLM Cached', context_limit: 128000 }] : [],
+            );
+          }
+          if (table === 'system_settings') {
+            return Response.json(hasCached ? { value: { at: '2026-12-01T00:00:00.000Z' } } : null);
+          }
+          return Response.json([]);
+        }) as typeof fetch,
+      },
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = ((input, init) => {
+      const url = String(input);
+      if (url.includes('/models')) {
+        modelListCalls++;
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            modelListAborted = true;
+            reject(init.signal?.reason);
+          }, { once: true });
+        });
+      }
+      if (url.includes('/chat/completions')) {
+        const body = JSON.parse(String(init?.body)) as { model?: string };
+        probedModel = String(body.model ?? '');
+        return Promise.resolve(Response.json({
+          choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }));
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const ports = createHealthRunPorts(admin, undefined, undefined, { discoveryTimeoutMs: 40 });
+      const target = {
+        provider_code: 'zai',
+        auth_method: 'oauth' as const,
+        oauth_provider: 'zai-coding',
+        display_name: 'Z.ai',
+      };
+      // Probe deadline (600ms) is far longer than discovery budget (40ms): inference must still run.
+      await ports.probeOAuth(target, AbortSignal.timeout(600));
+      assert(modelListAborted, 'model discovery should abort at its sub-deadline');
+      assertEquals(probedModel, hasCached ? 'glm-cached-model' : 'glm-4.7');
+      if (hasCached) {
+        const syncReport = await ports.syncOAuthCatalogue(target, AbortSignal.timeout(600));
+        assertEquals(syncReport, { added: 0, updated: 0, deactivated: 0 });
+        assertEquals(modelListCalls, 1, 'syncOAuthCatalogue should reuse the bounded discovery outcome');
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+});
+
+Deno.test('probeOAuth still rejects when the outer probe deadline expires before discovery finishes', async () => {
+  const admin = createClient('https://database.example.test', crypto.randomUUID(), {
+    global: {
+      fetch: (async (input) => {
+        if (String(input).includes('/get_ai_oauth_credentials')) {
+          return Response.json({ access: 'zai-tok', refresh: 'zai-ref', expires: Date.now() + 3_600_000, status: 'connected' });
+        }
+        return Response.json([]);
+      }) as typeof fetch,
+    },
+  });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = ((_input, init) => new Promise((_resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+  })) as typeof fetch;
+  try {
+    const ports = createHealthRunPorts(admin, undefined, undefined, { discoveryTimeoutMs: 500 });
+    await assertRejects(
+      () => ports.probeOAuth({
+        provider_code: 'zai',
+        auth_method: 'oauth',
+        oauth_provider: 'zai-coding',
+        display_name: 'Z.ai',
+      }, AbortSignal.timeout(30)),
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }

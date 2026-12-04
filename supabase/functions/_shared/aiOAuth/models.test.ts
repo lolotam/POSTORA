@@ -6,6 +6,7 @@ import {
   listOAuthModelsWithStatus,
   MINIMAX_FALLBACK_MODELS,
   resolveOAuthModelTemplate,
+  toMappedOAuthCatalog,
   ZAI_FALLBACK_MODELS,
 } from "./models.ts";
 
@@ -428,4 +429,87 @@ Deno.test("null entries are skipped without discarding valid models, boundary-sp
   assertEquals(snap.models, ["new-kimi"]);
   assertEquals(snap.syncedAt, "2026-11-01T00:00:00.000Z");
   assert(snap.error !== null && snap.error.length > 0);
+});
+
+Deno.test("listLiveOAuthModels keeps text-only chat models when supported_parameters omits tools and records toolCalling metadata", async () => {
+  const res = await listLiveOAuthModels(
+    "kimi-coding",
+    "kimi-tok",
+    async () =>
+      Response.json({
+        data: [
+          { id: "kimi-text-only", type: "chat", supported_parameters: ["temperature", "max_tokens"] },
+          { id: "kimi-with-tools", type: "chat", supported_parameters: ["temperature", "tools"] },
+          { id: "kimi-embed", type: "embedding", supported_parameters: ["dimensions"] },
+        ],
+      }),
+  );
+  assertEquals(res.error, null);
+  assertEquals(res.models.map((m) => m.id), ["kimi-text-only", "kimi-with-tools"]);
+  assertEquals(res.models[0].toolCalling, false);
+  assertEquals(res.models[1].toolCalling, true);
+
+  const catalog = toMappedOAuthCatalog(res.models);
+  assertEquals(catalog.models[0].metadata, {
+    supported_parameters: ["temperature", "max_tokens"],
+    tool_calling: false,
+  });
+  assertEquals(catalog.models[1].metadata, {
+    supported_parameters: ["temperature", "tools"],
+    tool_calling: true,
+  });
+});
+
+Deno.test("MiniMax and Z.ai surface auth and outage errors while suppressing only unsupported /models statuses", async () => {
+  const mmSecret = "mm-secret-token";
+  const mm401 = await listLiveOAuthModels(
+    "minimax-code",
+    mmSecret,
+    async () => new Response(`unauthorized ${mmSecret}`, { status: 401 }),
+  );
+  assertEquals(mm401.source, "fallback");
+  assertEquals(mm401.models.map((m) => m.id), MINIMAX_FALLBACK_MODELS.map((m) => m.id));
+  assert(mm401.error !== null && mm401.error.includes("401"));
+  assert(!mm401.error.includes(mmSecret));
+
+  const zai503 = await listLiveOAuthModels(
+    "zai-coding",
+    "zai-tok",
+    async () => new Response("service unavailable", { status: 503 }),
+  );
+  assertEquals(zai503.source, "fallback");
+  assertEquals(zai503.models.map((m) => m.id), ZAI_FALLBACK_MODELS.map((m) => m.id));
+  assert(zai503.error !== null && zai503.error.includes("503"));
+
+  const zaiTimeout = await listLiveOAuthModels(
+    "zai-coding",
+    "zai-tok",
+    async () => {
+      throw new DOMException("The operation timed out", "TimeoutError");
+    },
+  );
+  assertEquals(zaiTimeout.source, "fallback");
+  assert(zaiTimeout.error !== null && zaiTimeout.error.includes("timed out"));
+
+  const mm405 = await listLiveOAuthModels("minimax-code", "mm-tok", async () => new Response("no", { status: 405 }));
+  assertEquals(mm405.source, "fallback");
+  assertEquals(mm405.error, null);
+
+  // On an unsynced catalogue, a 401 must surface the error and NOT stamp syncedAt.
+  const { admin, getSyncWrites } = fakeCatalogAdmin({ models: [], syncedAt: null });
+  const snap = await listOAuthModelsWithStatus(
+    {
+      admin: admin as never,
+      getAccessToken: async () => "zai-tok",
+      fetchImpl: async () => new Response("invalid token", { status: 401 }),
+      nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+    },
+    "zai-coding",
+    true,
+    false,
+  );
+  assertEquals(snap.models, ZAI_FALLBACK_MODELS.map((m) => m.id));
+  assertEquals(snap.syncedAt, null);
+  assert(snap.error !== null && snap.error.includes("401"));
+  assertEquals(getSyncWrites(), 0);
 });

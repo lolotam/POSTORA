@@ -410,3 +410,85 @@ Deno.test("deviceClients refresh and poll errors strip short opaque credentials 
   assertEquals(kimiPollErr.message.includes(shortCred), false);
   assert(kimiPollErr.message.includes("[REDACTED]"));
 });
+
+Deno.test("Codex 403/404 pending fallback does not mask structured OAuth outcomes", async () => {
+  const now = 1_700_000_000_000;
+  const attempt = {
+    kind: "device_code" as const,
+    provider: "openai-codex" as const,
+    intervalSec: 5,
+    nextPollAt: now,
+    expiresAtMs: now + 60_000,
+    verificationUri: "https://auth.openai.com/codex/device",
+    userCode: "WXYZ-1234",
+    deviceAuthId: "da_codex_1",
+  };
+
+  for (const [label, status, body, expectedStatus] of [
+    ["403 access_denied nested", 403, { error: { code: "access_denied" } }, "denied"],
+    ["404 expired_token string", 404, { error: "expired_token" }, "expired"],
+    ["403 slow_down nested", 403, { error: { code: "slow_down" } }, "slow_down"],
+    ["404 pending code", 404, { error: { code: "deviceauth_authorization_pending" } }, "pending"],
+    ["403 empty body fallback", 403, null, "pending"],
+    ["404 detail fallback", 404, { detail: "not ready" }, "pending"],
+  ] as const) {
+    const res = await pollDeviceAuthorization(
+      attempt,
+      async () => body === null ? new Response("", { status }) : Response.json(body, { status }),
+      now,
+    );
+    assertEquals(res.status, expectedStatus, label);
+    if (expectedStatus === "slow_down" && res.status === "slow_down") {
+      assertEquals(res.intervalSec, 10, label);
+    }
+  }
+});
+
+Deno.test("Z.ai ignores an empty default organization and selects a valid project in another organization", async () => {
+  const now = 1_700_000_000_000;
+  const requestedPaths: string[] = [];
+  const minted = await mintZaiProjectToken(
+    async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      const method = init?.method ?? "GET";
+      requestedPaths.push(`${method} ${path}`);
+      if (path === "/api/auth/z/login") return Response.json({ data: { accessToken: "biz-tok" } });
+      if (path === "/api/biz/customer/getCustomerInfo") {
+        return Response.json({
+          data: {
+            organizations: [
+              { organizationId: "org_empty", organizationName: "默认机构", projects: [] },
+              { organizationId: "", organizationName: "invalid-org", projects: [{ projectId: "bad_proj" }] },
+              {
+                organizationId: "org_valid",
+                organizationName: "Workspace",
+                projects: [
+                  { projectId: "", projectName: "默认项目" },
+                  { projectId: "proj_valid", projectName: "Coding" },
+                ],
+              },
+            ],
+          },
+        });
+      }
+      if (path === "/api/biz/v1/organization/org_valid/projects/proj_valid/api_keys" && method === "GET") {
+        return Response.json({ data: [{ name: "postora-coding-plan", apiKey: "key-valid" }] });
+      }
+      if (path.endsWith("/access_tokens")) {
+        return Response.json({
+          data: { enable: true, tokenType: "Bearer", accessToken: "proj-tok-valid", expiresIn: 3600 },
+        });
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+    "z-oauth-tok",
+    now,
+  );
+
+  assertEquals(minted.credentials.location, {
+    organizationId: "org_valid",
+    projectId: "proj_valid",
+    apiKeyId: "key-valid",
+  });
+  assert(requestedPaths.includes("GET /api/biz/v1/organization/org_valid/projects/proj_valid/api_keys"));
+});

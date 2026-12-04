@@ -329,23 +329,29 @@ async function pollCodexDevice(
     return { status: "complete", ...parsed };
   }
 
-  if (response.status === 403 || response.status === 404) {
-    return { status: "pending", intervalSec: attempt.intervalSec };
-  }
-
   const body = await safeReadJson(response);
   const code = extractOAuthErrorCode(body);
   if (code === "deviceauth_authorization_pending" || code === "authorization_pending") {
     return { status: "pending", intervalSec: attempt.intervalSec };
   }
   if (code === "slow_down") {
-    return slowDownOutcome(attempt.intervalSec + 5, attempt, now, "ChatGPT device code expired. Start sign-in again.");
+    const intervalSec = clampPollIntervalSec((body as Record<string, unknown> | null)?.interval, attempt.intervalSec + 5);
+    return slowDownOutcome(
+      Math.max(intervalSec, attempt.intervalSec + 5),
+      attempt,
+      now,
+      "ChatGPT device code expired. Start sign-in again.",
+    );
   }
   if (code === "expired_token") {
     return { status: "expired", message: "ChatGPT device code expired. Start sign-in again." };
   }
   if (code === "access_denied") {
     return { status: "denied", message: "ChatGPT sign-in was cancelled or denied." };
+  }
+  // Codex returns 403/404 with no structured OAuth code while authorization is still pending.
+  if (response.status === 403 || response.status === 404) {
+    return { status: "pending", intervalSec: attempt.intervalSec };
   }
   const detail = extractErrorDescription(body);
   throw new AiOAuthError(
@@ -779,12 +785,24 @@ export async function mintZaiProjectToken(
       }>;
     };
     const orgs = customerData.organizations ?? [];
-    const org = orgs.find((o) => o.organizationName?.includes("默认机构")) ?? orgs.find((o) => o.projects?.length);
-    const project = org?.projects?.find((p) => p.projectName?.includes("默认项目")) ?? org?.projects?.[0];
-    if (!org?.organizationId || !project?.projectId) {
+    const usableOrgs = orgs
+      .filter((o): o is typeof o & { organizationId: string } =>
+        typeof o?.organizationId === "string" && o.organizationId.trim().length > 0
+      )
+      .map((o) => ({
+        ...o,
+        projects: (o.projects ?? []).filter(
+          (p): p is typeof p & { projectId: string } =>
+            typeof p?.projectId === "string" && p.projectId.trim().length > 0,
+        ),
+      }))
+      .filter((o) => o.projects.length > 0);
+    const org = usableOrgs.find((o) => o.organizationName?.includes("默认机构")) ?? usableOrgs[0];
+    const project = org?.projects.find((p) => p.projectName?.includes("默认项目")) ?? org?.projects[0];
+    if (!org || !project) {
       throw new AiOAuthError(errCode, "No Z.ai coding-plan project is available");
     }
-    const baseLocation = { organizationId: org.organizationId, projectId: project.projectId };
+    const baseLocation = { organizationId: org.organizationId.trim(), projectId: project.projectId.trim() };
     const keysUrl = `${ZAI_HOST}/api/biz/v1/organization/${encodeURIComponent(baseLocation.organizationId)}/projects/${encodeURIComponent(baseLocation.projectId)}/api_keys`;
     const keysRes = await zaiJsonRequest(
       fetchImpl,
