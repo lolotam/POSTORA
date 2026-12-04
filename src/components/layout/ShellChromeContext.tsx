@@ -21,15 +21,17 @@ import {
 } from "@/components/layout/shellChromeHooks";
 
 interface BlockerAttemptController {
-  beginBlockerAttempt: () => number;
+  beginBlockerAttempt: (canProceed: () => boolean) => number;
   endBlockerAttempt: (attemptId: number) => void;
   dismissBlockerAttempt: (attemptId: number) => void;
+  registerHasBlockedBlocker: (hasBlocked: (() => boolean) | null) => void;
 }
 
 function ActiveDataRouterBlocker({
   beginBlockerAttempt,
   endBlockerAttempt,
   dismissBlockerAttempt,
+  registerHasBlockedBlocker,
 }: BlockerAttemptController) {
   const location = useLocation();
   const dataRouterContext = useContext(UNSAFE_DataRouterContext);
@@ -124,6 +126,27 @@ function ActiveDataRouterBlocker({
     [isCurrentLiveBlocker],
   );
 
+  const hasBlockedRouterBlocker = useCallback(() => {
+    const liveBlockers = dataRouterContext?.router?.state?.blockers;
+    if (liveBlockers) {
+      for (const liveBlocker of liveBlockers.values()) {
+        if (liveBlocker.state === "blocked" && liveBlocker !== settledBlockerRef.current) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return (
+      latestBlockerRef.current?.state === "blocked" &&
+      settledBlockerRef.current !== latestBlockerRef.current
+    );
+  }, [dataRouterContext]);
+
+  useEffect(() => {
+    registerHasBlockedBlocker(hasBlockedRouterBlocker);
+    return () => registerHasBlockedBlocker(null);
+  }, [hasBlockedRouterBlocker, registerHasBlockedBlocker]);
+
   const dismissStalePromptIfSuperseded = useCallback(() => {
     const active = activePromptRef.current;
     if (!active) return;
@@ -180,7 +203,7 @@ function ActiveDataRouterBlocker({
     dismissStalePromptIfSuperseded();
 
     const destination = resolveShellGuardDestination(location, blocker.location);
-    const attemptId = beginBlockerAttempt();
+    const attemptId = beginBlockerAttempt(() => isCurrentLiveBlocker(blocker, attemptSeq));
     activePromptRef.current = { blocker, attemptId };
 
     let blocked: boolean | void;
@@ -235,6 +258,8 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
   const nextAttemptIdRef = useRef(0);
   const dispatchingAttemptIdRef = useRef<number | null>(null);
   const attemptDismissMapRef = useRef<Map<number, () => void>>(new Map());
+  const attemptCanProceedMapRef = useRef<Map<number, () => boolean>>(new Map());
+  const hasBlockedBlockerRef = useRef<(() => boolean) | null>(null);
 
   const setNavigationGuard = useCallback((next: ShellNavigationGuard | null) => {
     navigationGuardRef.current = next;
@@ -266,15 +291,19 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
     blockerResetRef.current?.();
   }, []);
 
-  const beginBlockerAttempt = useCallback(() => {
+  const beginBlockerAttempt = useCallback((canProceed: () => boolean) => {
     const attemptId = ++nextAttemptIdRef.current;
     dispatchingAttemptIdRef.current = attemptId;
+    attemptCanProceedMapRef.current.set(attemptId, canProceed);
     return attemptId;
   }, []);
 
   const endBlockerAttempt = useCallback((attemptId: number) => {
     if (dispatchingAttemptIdRef.current === attemptId) {
       dispatchingAttemptIdRef.current = null;
+    }
+    if (!attemptDismissMapRef.current.has(attemptId)) {
+      attemptCanProceedMapRef.current.delete(attemptId);
     }
   }, []);
 
@@ -289,12 +318,25 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
 
   const clearBlockedDismiss = useCallback((attemptId: number) => {
     attemptDismissMapRef.current.delete(attemptId);
+    attemptCanProceedMapRef.current.delete(attemptId);
   }, []);
 
   const dismissBlockerAttempt = useCallback((attemptId: number) => {
     const dismiss = attemptDismissMapRef.current.get(attemptId);
     attemptDismissMapRef.current.delete(attemptId);
+    attemptCanProceedMapRef.current.delete(attemptId);
     dismiss?.();
+  }, []);
+
+  const registerHasBlockedBlocker = useCallback((hasBlocked: (() => boolean) | null) => {
+    hasBlockedBlockerRef.current = hasBlocked;
+  }, []);
+
+  const canProceedBlockedAttempt = useCallback((attemptId: number | null): boolean => {
+    if (attemptId !== null) {
+      return Boolean(attemptCanProceedMapRef.current.get(attemptId)?.());
+    }
+    return !(hasBlockedBlockerRef.current?.() ?? false);
   }, []);
 
   const value = useMemo(
@@ -310,6 +352,7 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
       resetBlockedNavigation,
       registerBlockedDismiss,
       clearBlockedDismiss,
+      canProceedBlockedAttempt,
     }),
     [
       registration,
@@ -321,6 +364,7 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
       resetBlockedNavigation,
       registerBlockedDismiss,
       clearBlockedDismiss,
+      canProceedBlockedAttempt,
     ],
   );
   return (
@@ -329,6 +373,7 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
         beginBlockerAttempt={beginBlockerAttempt}
         endBlockerAttempt={endBlockerAttempt}
         dismissBlockerAttempt={dismissBlockerAttempt}
+        registerHasBlockedBlocker={registerHasBlockedBlocker}
       />
       {children}
     </ShellChromeStateContext.Provider>

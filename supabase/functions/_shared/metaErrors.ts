@@ -44,13 +44,15 @@ const META_RATE_LIMIT_CODES = new Set([4, 17, 32, 613]);
 const META_TRANSIENT_CODES = new Set([1, 2]);
 
 /**
- * Meta's session and permission codes (10 permission denied, 102 API session, 190 token).
+ * Meta's session and permission codes (10 permission denied, 102 API session,
+ * 190 token, 200 Graph permission error).
  *
  * The `type` is deliberately not used here: Meta labels ordinary request refusals, such as
  * code 100 "Invalid parameter", as `OAuthException` too, so the type alone cannot tell an
- * auth failure from a refused field.
+ * auth failure from a refused field. Code 210 is intentionally excluded because Meta uses
+ * it for collaborator visibility refusals.
  */
-const META_AUTH_CODES = new Set([10, 102, 190]);
+const META_AUTH_CODES = new Set([10, 102, 190, 200]);
 
 /** HTTP statuses that mean "ask again later", not "this grant is dead". */
 export const META_RETRYABLE_STATUSES = new Set([408, 425, 429]);
@@ -124,5 +126,8 @@ export function classifyMetaFailure(
   if (isPermanentMetaError(parsed) || (code !== undefined && META_AUTH_CODES.has(code))) return "auth";
   if (code !== undefined && META_RATE_LIMIT_CODES.has(code)) return "rate_limit";
   if (parsed.transient || (code !== undefined && META_TRANSIENT_CODES.has(code))) return "transient";
+  // HTTP 401 is always an auth failure after rate-limit/transient checks, even when Meta
+  // attaches a non-auth Graph code such as 100; only HTTP 403 distinguishes structured request codes.
+  if (status === 401 || (status === 403 && code === undefined)) return "auth";
   return "request";
 }

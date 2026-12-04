@@ -1,5 +1,5 @@
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
-import { CHECK_ONCE_DEADLINE, classifyContainerStatus, containerFailureMessage, isTerminalContainerFailure, pollContainer, terminalContainerFailureReason } from "./metaContainerStatus.ts";
+import { CHECK_ONCE_DEADLINE, classifyContainerStatus, containerFailureMessage, isTerminalContainerFailure, pollContainer, TerminalContainerFailureError, terminalContainerFailureReason } from "./metaContainerStatus.ts";
 import { createMetaPublishReauthObserver, type MetaPublishReauthWriteRequest } from "../process-post/metaPublishReauth.ts";
 
 Deno.test("Instagram states come from status_code, the reason from status", () => {
@@ -28,17 +28,20 @@ Deno.test("the failure message names the platform and Meta's reason", () => {
   assertEquals(containerFailureMessage("instagram", "ERROR: code 2207026"), "Instagram could not process the media (ERROR: code 2207026)");
 });
 
-Deno.test("only Meta's confirmed ERROR is a terminal failure, never a wait that ran out of time", () => {
+Deno.test("only Meta's confirmed ERROR is a terminal failure, never a wait that ran out of time or a failed status request", () => {
   // What waitForInstagramContainer throws when the container itself reports ERROR/EXPIRED.
-  assertEquals(isTerminalContainerFailure(new Error(containerFailureMessage("instagram", "ERROR: The cover image could not be fetched"))), true);
-  assertEquals(isTerminalContainerFailure(new Error(containerFailureMessage("instagram", "EXPIRED"))), true);
-  // A wait that merely ran out of time says nothing about the container. The
-  // second shape is the message process-post's ContainerStillProcessing carries
-  // (this suite imports nothing from a function folder, so it is spelled out);
-  // the class is an Error, so the message is what the classifier sees.
+  assertEquals(isTerminalContainerFailure(new TerminalContainerFailureError("instagram", "ERROR: The cover image could not be fetched")), true);
+  assertEquals(isTerminalContainerFailure(new TerminalContainerFailureError("instagram", "EXPIRED")), true);
+  // A status-request failure carries the same outer message shape, so only the
+  // typed container failure class distinguishes a real ERROR/EXPIRED from a
+  // failed status request (like an expired token or HTTP 401).
+  assertEquals(isTerminalContainerFailure(new Error(containerFailureMessage("instagram", "Meta API error (code 190): Session expired"))), false);
+  assertEquals(isTerminalContainerFailure(new Error(containerFailureMessage("instagram", "ERROR: spoofed"))), false);
+  // A wait that merely ran out of time says nothing about the container.
   assertEquals(isTerminalContainerFailure(new Error("Instagram did not finish processing the media in time. Safe to retry.")), false);
   assertEquals(isTerminalContainerFailure(new Error("Meta is still processing container container-1")), false);
-  // Threads' failures do not answer an Instagram retry, and nothing but an Error is one.
+  // Threads' failures do not answer an Instagram retry, and nothing but a TerminalContainerFailureError is one.
+  assertEquals(isTerminalContainerFailure(new TerminalContainerFailureError("threads", "ERROR")), false);
   assertEquals(isTerminalContainerFailure(new Error(containerFailureMessage("threads", "ERROR"))), false);
   assertEquals(isTerminalContainerFailure("Instagram could not process the media (ERROR)"), false);
   assertEquals(isTerminalContainerFailure(null), false);
@@ -46,11 +49,12 @@ Deno.test("only Meta's confirmed ERROR is a terminal failure, never a wait that 
 
 Deno.test("a terminal failure's reason is Meta's sanitized reason, with its ERROR/EXPIRED marker", () => {
   assertEquals(
-    terminalContainerFailureReason(new Error(containerFailureMessage("instagram", "ERROR: The cover image could not be fetched"))),
+    terminalContainerFailureReason(new TerminalContainerFailureError("instagram", "ERROR: The cover image could not be fetched")),
     "ERROR: The cover image could not be fetched",
   );
-  assertEquals(terminalContainerFailureReason(new Error(containerFailureMessage("instagram", "EXPIRED"))), "EXPIRED");
-  // Anything that is not a terminal failure has no reason to give.
+  assertEquals(terminalContainerFailureReason(new TerminalContainerFailureError("instagram", "EXPIRED")), "EXPIRED");
+  // Anything that is not a terminal container failure has no reason to give.
+  assertEquals(terminalContainerFailureReason(new Error(containerFailureMessage("instagram", "Meta API error (code 190)"))), null);
   assertEquals(terminalContainerFailureReason(new Error("Instagram did not finish processing the media in time. Safe to retry.")), null);
   assertEquals(terminalContainerFailureReason(new Error("Meta is still processing container container-1")), null);
   assertEquals(terminalContainerFailureReason(null), null);
@@ -70,7 +74,7 @@ const noSleep = () => Promise.resolve();
 Deno.test("a Threads ERROR ends the wait at once with Meta's reason", async () => {
   const meta = answers({ status: "IN_PROGRESS" }, { status: "ERROR", error_message: "FAILED_DOWNLOADING_VIDEO" }, { status: "FINISHED" });
   const result = await pollContainer("threads", "https://graph.threads.net/c?fields=status,error_message", { maxAttempts: 15, intervalMs: 0, fetcher: meta.fetcher, sleep: noSleep });
-  assertEquals(result, { state: "failed", reason: "ERROR: FAILED_DOWNLOADING_VIDEO" });
+  assertEquals(result, { state: "failed", reason: "ERROR: FAILED_DOWNLOADING_VIDEO", kind: "container" });
   assertEquals(meta.calls.length, 2);
 });
 
@@ -228,7 +232,7 @@ Deno.test("an expired token fails with Meta's message instead of waiting", async
     maxAttempts: 10, intervalMs: 0, sleep: noSleep,
     fetcher: () => { calls++; return respond(400, { error: { message: "Error validating access token: Session has expired", code: 190 } })(); },
   });
-  assertEquals(result, { state: "failed", reason: "Meta API error (code 190): Error validating access token: Session has expired" });
+  assertEquals(result, { state: "failed", reason: "Meta API error (code 190): Error validating access token: Session has expired", kind: "status_request" });
   assertEquals(calls, 1);
 });
 
@@ -237,12 +241,12 @@ Deno.test("a Meta error object on a 200 answer fails too", async () => {
     maxAttempts: 10, intervalMs: 0, sleep: noSleep,
     fetcher: respond(200, { error: { message: "Unsupported get request", code: 100 } }),
   });
-  assertEquals(result, { state: "failed", reason: "Meta API error (code 100): Unsupported get request" });
+  assertEquals(result, { state: "failed", reason: "Meta API error (code 100): Unsupported get request", kind: "status_request" });
 });
 
 Deno.test("a client error with no readable body still fails, naming the status", async () => {
   const result = await pollContainer("instagram", "https://x", { maxAttempts: 10, intervalMs: 0, sleep: noSleep, fetcher: respond(401, "<html>denied</html>") });
-  assertEquals(result, { state: "failed", reason: "Meta API error (HTTP 401)" });
+  assertEquals(result, { state: "failed", reason: "Meta API error (HTTP 401)", kind: "status_request" });
 });
 
 Deno.test("server errors, rate limits and Meta's transient errors are retried", async () => {

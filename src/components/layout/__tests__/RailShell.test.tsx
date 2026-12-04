@@ -166,8 +166,7 @@ function GuardedTestRoute() {
         open={pending}
         onCancel={cancel}
         onDiscard={() => {
-          setDirty(false);
-          confirmDiscard();
+          confirmDiscard(() => setDirty(false));
         }}
       />
     </div>

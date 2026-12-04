@@ -1,5 +1,6 @@
-import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
-import { prefixedStream, readPrefix, streamedSourceLength, STREAM_INGEST_MAX_BYTES, streamFailureMessage, streamIngestCap, streamProviders } from "./urlIngest.ts";
+import { assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
+import { openExternalFetch, prefixedStream, readCappedBytes, readPrefix, safeFetchExternal, streamedSourceLength, STREAM_INGEST_MAX_BYTES, streamFailureMessage, streamIngestCap, streamProviders } from "./urlIngest.ts";
+import { type DnsResolver, MEDIA_URL_NOT_ALLOWED, MEDIA_URL_TIMEOUT, MediaUrlSecurityError } from "../_shared/mediaUrlSecurity.ts";
 
 const MB = 1024 * 1024;
 
@@ -60,4 +61,158 @@ Deno.test("the failure message says the stream failed and why", () => {
     "The file could not be streamed to storage (openinary: Source sent 5 of the 20 bytes it declared)",
   );
   assertEquals(streamFailureMessage([]), "The file could not be streamed to storage (unknown error)");
+});
+
+Deno.test("safeFetchExternal blocks hex IPv4-mapped, NAT64, 6to4, Teredo, and unsafe redirects before connecting", async () => {
+  const publicDns: DnsResolver = (_host, rt) =>
+    Promise.resolve(rt === "A" ? ["93.184.216.34"] : []);
+  const unsafeUrls = [
+    "http://[::ffff:7f00:1]/clip.mp4",
+    "https://[64:ff9b::127.0.0.1]/clip.mp4",
+    "https://[64:ff9b:1::1]/clip.mp4",
+    "https://[2002:7f00:0001::1]/clip.mp4",
+    "https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/clip.mp4",
+  ];
+
+  for (const url of unsafeUrls) {
+    const requested: string[] = [];
+    const err = await assertRejects(
+      () =>
+        safeFetchExternal(url, {
+          resolveDns: publicDns,
+          fetcher: (input) => {
+            requested.push(String(input));
+            return Promise.resolve(new Response(null, { status: 200 }));
+          },
+        }),
+      MediaUrlSecurityError,
+      undefined,
+      url,
+    );
+    assertEquals(err.code, MEDIA_URL_NOT_ALLOWED, url);
+    assertEquals(requested, [], `Must not fetch ${url}`);
+
+    const redirectRequested: string[] = [];
+    const redirectErr = await assertRejects(
+      () =>
+        safeFetchExternal("https://public.example.com/start.mp4", {
+          resolveDns: publicDns,
+          fetcher: (input) => {
+            redirectRequested.push(String(input));
+            return Promise.resolve(new Response(null, { status: 302, headers: { location: url } }));
+          },
+        }),
+      MediaUrlSecurityError,
+      undefined,
+      `redirect -> ${url}`,
+    );
+    assertEquals(redirectErr.code, MEDIA_URL_NOT_ALLOWED, `redirect -> ${url}`);
+    assertEquals(redirectRequested, ["https://public.example.com/start.mp4"], `Must not follow redirect to ${url}`);
+  }
+
+  const okCalls: string[] = [];
+  const res = await safeFetchExternal("https://public.example.com/redirect", {
+    resolveDns: publicDns,
+    fetcher: (input, init) => {
+      okCalls.push(`${init?.method}:${String(input)}`);
+      if (String(input) === "https://public.example.com/redirect") {
+        return Promise.resolve(new Response(null, { status: 302, headers: { location: "https://cdn.example.com/final" } }));
+      }
+      return Promise.resolve(new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "content-type": "video/mp4" } }));
+    },
+  });
+  assertEquals(res.status, 200);
+  await res.body?.cancel();
+  assertEquals(okCalls, [
+    "GET:https://public.example.com/redirect",
+    "GET:https://cdn.example.com/final",
+  ]);
+});
+
+Deno.test("openExternalFetch keeps deadline active across readCappedBytes and readPrefix when body stalls after 200 headers", async () => {
+  const publicDns: DnsResolver = (_host, rt) =>
+    Promise.resolve(rt === "A" ? ["93.184.216.34"] : []);
+
+  for (const mode of ["capped", "prefix"] as const) {
+    let bodyCanceled = false;
+    let signalAborted = false;
+    const stallingStream = new ReadableStream<Uint8Array>({
+      pull() {
+        return new Promise(() => {});
+      },
+      cancel() {
+        bodyCanceled = true;
+      },
+    });
+
+    const session = await openExternalFetch("https://public.example.com/stalled.mp4", {
+      timeoutMs: 30,
+      resolveDns: publicDns,
+      fetcher: (_input, init) => {
+        init?.signal?.addEventListener("abort", () => {
+          signalAborted = true;
+        });
+        return Promise.resolve(
+          new Response(stallingStream, { status: 200, headers: { "content-type": "video/mp4" } }),
+        );
+      },
+    });
+
+    try {
+      const err = await assertRejects(
+        () =>
+          mode === "capped"
+            ? readCappedBytes(session.response, 1024 * 1024, session)
+            : readPrefix(session.response.body!.getReader(), 4096, session),
+        MediaUrlSecurityError,
+      );
+      assertEquals(err.code, MEDIA_URL_TIMEOUT, mode);
+      assertEquals(bodyCanceled, true, mode);
+      assertEquals(signalAborted, true, mode);
+    } finally {
+      session.dispose();
+    }
+  }
+});
+
+Deno.test("readPrefix and readCappedBytes never leave an unhandled rejection when deadline has already expired or signal is aborted", async () => {
+  let readCalled = 0;
+  let canceled = false;
+  const rejectingReader = {
+    read() {
+      readCalled++;
+      return Promise.reject(new Error("boom after abort"));
+    },
+    cancel() {
+      canceled = true;
+      return Promise.resolve();
+    },
+  } as unknown as ReadableStreamDefaultReader<Uint8Array>;
+
+  const controller = new AbortController();
+  controller.abort();
+
+  const prefixErr = await assertRejects(
+    () => readPrefix(rejectingReader, 4096, { deadline: Date.now() - 10, signal: controller.signal }),
+    MediaUrlSecurityError,
+  );
+  assertEquals(prefixErr.code, MEDIA_URL_TIMEOUT);
+  assertEquals(readCalled, 0);
+  assertEquals(canceled, true);
+
+  let arrayBufferCalled = 0;
+  const fakeResponse = {
+    body: null,
+    arrayBuffer() {
+      arrayBufferCalled++;
+      return Promise.reject(new Error("boom arrayBuffer"));
+    },
+  } as unknown as Response;
+
+  const capErr = await assertRejects(
+    () => readCappedBytes(fakeResponse, 1024, { deadline: Date.now() - 10 }),
+    MediaUrlSecurityError,
+  );
+  assertEquals(capErr.code, MEDIA_URL_TIMEOUT);
+  assertEquals(arrayBufferCalled, 0);
 });

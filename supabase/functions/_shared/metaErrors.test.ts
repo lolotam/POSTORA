@@ -81,8 +81,8 @@ Deno.test("each failure code is classified by what retrying it can achieve", () 
   const expected: Array<[number, string]> = [
     [4, "rate_limit"], [17, "rate_limit"], [32, "rate_limit"], [613, "rate_limit"],
     [1, "transient"], [2, "transient"],
-    [10, "auth"], [102, "auth"], [190, "auth"],
-    [100, "request"], [9007, "request"],
+    [10, "auth"], [102, "auth"], [190, "auth"], [200, "auth"],
+    [100, "request"], [210, "request"], [9007, "request"],
   ];
   for (const [code, kind] of expected) {
     assertEquals(classifyMetaFailure({ code }), kind, `code ${code}`);
@@ -101,8 +101,34 @@ Deno.test("an ordinary refusal is a request failure even when Meta types it OAut
 Deno.test("the HTTP status turns an ordinary code into a transient failure, but never outranks structured evidence", () => {
   for (const status of [408, 425, 429, 500, 503]) {
     assertEquals(classifyMetaFailure({ code: 100 }, status), "transient", `status ${status}`);
+    assertEquals(classifyMetaFailure({}, status), "transient", `unclassified body status ${status}`);
   }
   assertEquals(classifyMetaFailure({ code: 100 }, 400), "request");
   assertEquals(classifyMetaFailure({ type: "OAuthException", code: 190 }, 500), "auth");
   assertEquals(classifyMetaFailure({ code: 4 }, 429), "rate_limit");
+});
+
+Deno.test("bare HTTP 401 and 403 classify as auth unless explicitly rate-limited or transient", () => {
+  for (const status of [401, 403]) {
+    assertEquals(classifyMetaFailure({}, status), "auth", `empty body HTTP ${status}`);
+    assertEquals(classifyMetaFailure({ is_transient: false }, status), "auth", `non-transient HTTP ${status}`);
+  }
+  assertEquals(classifyMetaFailure({ code: 4 }, 403), "rate_limit");
+  assertEquals(classifyMetaFailure({ code: 2 }, 403), "transient");
+  assertEquals(classifyMetaFailure({ is_transient: true }, 403), "transient");
+});
+
+Deno.test("structured non-auth Graph error codes under HTTP 403 classify as request failures", () => {
+  assertEquals(classifyMetaFailure({ code: 210 }, 403), "request");
+  assertEquals(classifyMetaFailure({ code: 100 }, 403), "request");
+  assertEquals(classifyMetaFailure({ code: 190 }, 403), "auth");
+  assertEquals(classifyMetaFailure({ code: 210 }, 503), "transient");
+});
+
+Deno.test("HTTP 401 classifies as auth even when Meta attaches an unrecognized numeric Graph code", () => {
+  assertEquals(classifyMetaFailure({ code: 100 }, 401), "auth");
+  assertEquals(classifyMetaFailure({ code: 210 }, 401), "auth");
+  assertEquals(classifyMetaFailure({ code: 4 }, 401), "rate_limit");
+  assertEquals(classifyMetaFailure({ code: 2 }, 401), "transient");
+  assertEquals(classifyMetaFailure({ is_transient: true }, 401), "transient");
 });

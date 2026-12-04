@@ -5,7 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vite
 import { supabase } from "@/integrations/supabase/client";
 import { useCanvasWorkflow } from "../useCanvasWorkflow";
 
-const { toast } = vi.hoisted(() => ({ toast: vi.fn() }));
+const { toast, authState, quotaState } = vi.hoisted(() => ({
+  toast: vi.fn(),
+  authState: { user: { id: "user-1" } as { id: string } | null },
+  quotaState: {
+    canCreatePost: vi.fn(async () => ({ allowed: true })),
+  },
+}));
 
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: { from: vi.fn(), functions: { invoke: vi.fn() } },
@@ -14,10 +20,10 @@ vi.mock("@/integrations/supabase/client", () => ({
 // Supply the authenticated user, quota response and notification sink without
 // mounting the application providers or contacting their backing services.
 vi.mock("@/hooks/useAuth", () => ({
-  useAuth: () => ({ user: { id: "user-1" } }),
+  useAuth: () => ({ user: authState.user }),
 }));
 vi.mock("@/hooks/useQuotas", () => ({
-  useQuotas: () => ({ canCreatePost: async () => ({ allowed: true }) }),
+  useQuotas: () => ({ canCreatePost: quotaState.canCreatePost }),
 }));
 vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
 
@@ -121,6 +127,40 @@ describe("Canvas publish submission", () => {
     expect(supabase.functions.invoke).not.toHaveBeenCalled();
     expect(supabase.from).not.toHaveBeenCalledWith("platform_posts");
   });
+
+  it("ignores concurrent executeWorkflow calls while quota check is still pending so only one post is created (F1)", async () => {
+    let resolveQuota!: (value: { allowed: boolean }) => void;
+    quotaState.canCreatePost.mockImplementationOnce(
+      () =>
+        new Promise<{ allowed: boolean }>((resolve) => {
+          resolveQuota = resolve;
+        }),
+    );
+    (supabase.functions.invoke as Mock).mockResolvedValue({
+      data: { accepted: true, post_id: "post-1", status: "processing" },
+      error: null,
+    });
+    const { result } = renderWorkflow();
+
+    let firstRun!: ReturnType<typeof result.current.executeWorkflow>;
+    let secondRun!: ReturnType<typeof result.current.executeWorkflow>;
+    act(() => {
+      firstRun = result.current.executeWorkflow(nodes, []);
+      secondRun = result.current.executeWorkflow(nodes, []);
+    });
+    expect(result.current.isExecuting).toBe(true);
+    expect(quotaState.canCreatePost).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveQuota({ allowed: true });
+      const [firstOutcome, secondOutcome] = await Promise.all([firstRun, secondRun]);
+      expect(firstOutcome).toEqual({ status: "submitted", postId: "post-1" });
+      expect(secondOutcome).toEqual({ status: "failed", errors: [] });
+    });
+
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(result.current.isExecuting).toBe(false);
+  });
 });
 
 describe("Canvas workflow save generation guard", () => {
@@ -166,12 +206,17 @@ describe("Canvas workflow save generation guard", () => {
     });
     expect(result.current.currentWorkflowId).toBeNull();
 
-    // Scenario B: insert in flight, user loads another workflow -> currentWorkflowId stays "wf-loaded"
+    // Scenario B: insert in flight, user loads and commits another workflow -> currentWorkflowId stays "wf-loaded"
     act(() => {
       pendingSave = result.current.saveWorkflow({ name: "Draft B", nodes: [], edges: [] });
     });
     await act(async () => {
-      await result.current.loadWorkflow("wf-loaded");
+      const loaded = await result.current.loadWorkflow("wf-loaded");
+      expect(loaded?.id).toBe("wf-loaded");
+    });
+    expect(result.current.currentWorkflowId).toBeNull();
+    act(() => {
+      result.current.commitLoadedWorkflowId("wf-loaded");
     });
     expect(result.current.currentWorkflowId).toBe("wf-loaded");
 
@@ -226,7 +271,7 @@ describe("Canvas workflow save generation guard", () => {
     });
     expect(result.current.currentWorkflowId).toBeNull();
 
-    // Resolve winning Load B second: applies B's data and sets currentWorkflowId to "wf-b".
+    // Resolve winning Load B second: returns B's data without prematurely mutating currentWorkflowId.
     await act(async () => {
       resolveLoadB({
         data: {
@@ -247,6 +292,10 @@ describe("Canvas workflow save generation guard", () => {
       expect(loaded?.nodes[0]).not.toHaveProperty("selected");
       expect(loaded?.edges[0]).not.toHaveProperty("selected");
     });
+    expect(result.current.currentWorkflowId).toBeNull();
+    act(() => {
+      result.current.commitLoadedWorkflowId("wf-b");
+    });
     expect(result.current.currentWorkflowId).toBe("wf-b");
   });
 
@@ -259,7 +308,7 @@ describe("Canvas workflow save generation guard", () => {
     { label: "node non-finite position (r4782966580)", nodes: [{ id: "n1", position: { x: Number.NaN, y: 0 } }], edges: [] },
     {
       label: "edge with dangling endpoint (r4782966580)",
-      nodes: [{ id: "n1", position: { x: 0, y: 0 } }],
+      nodes: [{ id: "n1", position: { x: 0, y: 0 }, data: {} }],
       edges: [{ id: "e1", source: "n1", target: "missing" }],
     },
   ])(
@@ -287,6 +336,9 @@ describe("Canvas workflow save generation guard", () => {
       await act(async () => {
         const valid = await result.current.loadWorkflow("wf-valid");
         expect(valid?.id).toBe("wf-valid");
+      });
+      act(() => {
+        result.current.commitLoadedWorkflowId("wf-valid");
       });
       expect(result.current.currentWorkflowId).toBe("wf-valid");
 
@@ -371,6 +423,289 @@ describe("Canvas workflow save generation guard", () => {
       expect(loadedB?.id).toBe("wf-b");
     });
     expect(result.current.isLoading).toBe(false);
+    act(() => {
+      result.current.commitLoadedWorkflowId("wf-b");
+    });
     expect(result.current.currentWorkflowId).toBe("wf-b");
+  });
+
+  it("suppresses error toasts and logs when a cancelled or superseded load fails (#578)", async () => {
+    let resolveLoadA!: (value: { data: null; error: { message: string } }) => void;
+    let rejectLoadB!: (reason?: unknown) => void;
+    let resolveLoadC!: (value: { data: Record<string, unknown>; error: null }) => void;
+
+    const single = vi.fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ data: null; error: { message: string } }>((resolve) => {
+            resolveLoadA = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectLoadB = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ data: Record<string, unknown>; error: null }>((resolve) => {
+            resolveLoadC = resolve;
+          }),
+      );
+
+    (supabase.from as Mock).mockReturnValue({
+      select: () => ({ eq: () => ({ eq: () => ({ single }) }) }),
+    });
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const client = new QueryClient();
+    const { result } = renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+
+    let promiseA!: ReturnType<typeof result.current.loadWorkflow>;
+    act(() => {
+      promiseA = result.current.loadWorkflow("wf-a");
+    });
+    act(() => {
+      result.current.cancelPendingLoad();
+    });
+
+    await act(async () => {
+      resolveLoadA({ data: null, error: { message: "cancelled request failed" } });
+      expect(await promiseA).toBeNull();
+    });
+    expect(toast).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+
+    let promiseB!: ReturnType<typeof result.current.loadWorkflow>;
+    let promiseC!: ReturnType<typeof result.current.loadWorkflow>;
+    act(() => {
+      promiseB = result.current.loadWorkflow("wf-b");
+      promiseC = result.current.loadWorkflow("wf-c");
+    });
+
+    await act(async () => {
+      rejectLoadB(new Error("superseded rejection"));
+      expect(await promiseB).toBeNull();
+    });
+    expect(result.current.isLoading).toBe(true);
+    expect(toast).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveLoadC({
+        data: { id: "wf-c", name: "C", nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } },
+        error: null,
+      });
+      const loadedC = await promiseC;
+      expect(loadedC?.id).toBe("wf-c");
+    });
+    expect(result.current.isLoading).toBe(false);
+    errorSpy.mockRestore();
+  });
+
+  it("suppresses Autosave stopped toast inside saveWorkflow for permanent autosave errors and classifies 5xx as retryable (#577)", async () => {
+    const single = vi.fn()
+      .mockResolvedValueOnce({
+        data: null,
+        status: 403,
+        error: { message: "Forbidden", code: "42501" },
+      })
+      .mockResolvedValueOnce({
+        data: null,
+        status: 403,
+        error: { message: "Forbidden", code: "42501" },
+      })
+      .mockResolvedValueOnce({
+        data: null,
+        status: 503,
+        error: { message: "Service unavailable" },
+      });
+
+    (supabase.from as Mock).mockReturnValue({
+      update: () => ({ eq: () => ({ select: () => ({ single }) }) }),
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const client = new QueryClient();
+    const { result } = renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+
+    await act(async () => {
+      expect(
+        await result.current.saveWorkflow({ id: "wf-1", name: "Flow", nodes: [], edges: [] }, { isAutoSave: true }),
+      ).toBeNull();
+    });
+    expect(result.current.getLastSaveFailure()).toMatchObject({ permanent: true, status: 403 });
+    expect(toast).not.toHaveBeenCalled();
+
+    await act(async () => {
+      expect(
+        await result.current.saveWorkflow({ id: "wf-1", name: "Flow", nodes: [], edges: [] }),
+      ).toBeNull();
+    });
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Save failed", description: "Forbidden", variant: "destructive" }),
+    );
+
+    await act(async () => {
+      expect(
+        await result.current.saveWorkflow({ id: "wf-1", name: "Flow", nodes: [], edges: [] }, { isAutoSave: true }),
+      ).toBeNull();
+    });
+    expect(result.current.getLastSaveFailure()).toMatchObject({ permanent: false, status: 503 });
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Save failed", description: "Service unavailable", variant: "destructive" }),
+    );
+  });
+
+  it("suppresses Login required toast on unauthenticated autosave while still toasting manual saves (ezP3)", async () => {
+    authState.user = null;
+    try {
+      const client = new QueryClient();
+      const { result } = renderHook(() => useCanvasWorkflow(), {
+        wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+      });
+
+      await act(async () => {
+        expect(
+          await result.current.saveWorkflow({ id: "wf-1", name: "Flow", nodes: [], edges: [] }, { isAutoSave: true }),
+        ).toBeNull();
+      });
+      expect(result.current.getLastSaveFailure()).toEqual({
+        message: "Login required",
+        permanent: true,
+        status: 401,
+      });
+      expect(toast).not.toHaveBeenCalled();
+
+      await act(async () => {
+        expect(
+          await result.current.saveWorkflow({ id: "wf-1", name: "Flow", nodes: [], edges: [] }),
+        ).toBeNull();
+      });
+      expect(toast).toHaveBeenCalledTimes(1);
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Login required", variant: "destructive" }),
+      );
+    } finally {
+      authState.user = { id: "user-1" };
+    }
+  });
+
+  it.each([
+    { label: "null viewport (fjvi)", viewport: null },
+    { label: "empty object viewport (fjvK)", viewport: {} },
+    { label: "zero zoom viewport (fjvK)", viewport: { x: 0, y: 0, zoom: 0 } },
+  ])("returns undefined viewport on load when stored viewport is $label", async ({ viewport }) => {
+    const single = vi.fn().mockResolvedValue({
+      data: { id: "wf-1", name: "Flow", nodes: [], edges: [], viewport },
+      error: null,
+    });
+    (supabase.from as Mock).mockReturnValue({
+      select: () => ({ eq: () => ({ eq: () => ({ single }) }) }),
+    });
+
+    const client = new QueryClient();
+    const { result } = renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+
+    let loaded!: Awaited<ReturnType<typeof result.current.loadWorkflow>>;
+    await act(async () => {
+      loaded = await result.current.loadWorkflow("wf-1");
+    });
+    expect(loaded).not.toBeNull();
+    expect(loaded?.viewport).toBeUndefined();
+  });
+
+  it("ignores late loadWorkflow rejection after unmount without emitting toast or console.error (gb9j)", async () => {
+    let rejectLoad!: (reason?: unknown) => void;
+    const single = vi.fn(
+      () =>
+        new Promise((_, reject) => {
+          rejectLoad = reject;
+        }),
+    );
+    (supabase.from as Mock).mockReturnValue({
+      select: () => ({ eq: () => ({ eq: () => ({ single }) }) }),
+    });
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const client = new QueryClient();
+    const { result, unmount } = renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+
+    let pendingLoad!: ReturnType<typeof result.current.loadWorkflow>;
+    act(() => {
+      pendingLoad = result.current.loadWorkflow("wf-unmount");
+    });
+
+    unmount();
+
+    await act(async () => {
+      rejectLoad(new Error("network failed after unmount"));
+      expect(await pendingLoad).toBeNull();
+    });
+
+    expect(toast).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+
+  it.each([
+    {
+      label: "duplicate node IDs",
+      nodes: [
+        { id: "dup-1", type: "caption", position: { x: 0, y: 0 }, data: {} },
+        { id: "dup-1", type: "media", position: { x: 20, y: 20 }, data: {} },
+      ],
+      edges: [],
+    },
+    {
+      label: "invalid node entry",
+      nodes: [{ id: "", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+      edges: [],
+    },
+    {
+      label: "dangling edge endpoint",
+      nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+      edges: [{ id: "e1", source: "n1", target: "missing" }],
+    },
+  ])("fails closed without writing to DB when saveWorkflow receives $label (gb9n)", async ({ nodes, edges }) => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const client = new QueryClient();
+    const { result } = renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+
+    await act(async () => {
+      expect(
+        await result.current.saveWorkflow({
+          id: "wf-1",
+          name: "Invalid Graph",
+          nodes: nodes as never,
+          edges: edges as never,
+        }),
+      ).toBeNull();
+    });
+
+    expect(supabase.from).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Save failed",
+        description: "Invalid workflow graph data",
+        variant: "destructive",
+      }),
+    );
+    expect(result.current.getLastSaveFailure()).toMatchObject({
+      message: "Invalid workflow graph data",
+      permanent: true,
+    });
+    errorSpy.mockRestore();
   });
 });

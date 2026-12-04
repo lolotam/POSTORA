@@ -18,6 +18,7 @@ export function useUnsavedChangesGuard(isDirty: boolean) {
   const resetBlockedNavigation = shellChrome?.resetBlockedNavigation;
   const registerBlockedDismiss = shellChrome?.registerBlockedDismiss;
   const clearBlockedDismiss = shellChrome?.clearBlockedDismiss;
+  const canProceedBlockedAttempt = shellChrome?.canProceedBlockedAttempt;
 
   const releaseActiveAttempt = useCallback(() => {
     const attemptId = activeAttemptIdRef.current;
@@ -55,14 +56,30 @@ export function useUnsavedChangesGuard(isDirty: boolean) {
     [isDirty, registerBlockedDismiss, releaseActiveAttempt],
   );
 
-  const confirmDiscard = useCallback(() => {
-    const proceed = heldTransition.current;
-    clearPendingState();
-    if (!proceed) return;
-    // An approved discard may trigger navigate()/setSearchParams() before React commits isDirty=false.
-    allowNextNavigation?.();
-    proceed();
-  }, [allowNextNavigation, clearPendingState]);
+  const confirmDiscard = useCallback(
+    (beforeProceed?: () => void): boolean => {
+      const proceed = heldTransition.current;
+      const attemptId = activeAttemptIdRef.current;
+      if (!proceed) {
+        clearPendingState();
+        return false;
+      }
+      if (canProceedBlockedAttempt && !canProceedBlockedAttempt(attemptId)) {
+        clearPendingState();
+        return false;
+      }
+      clearPendingState();
+      // Only non-router-owned transitions (links, Finder, editor-local setSearchParams)
+      // trigger a fresh router navigation that must bypass shouldBlock.
+      if (attemptId === null) {
+        allowNextNavigation?.();
+      }
+      beforeProceed?.();
+      proceed();
+      return true;
+    },
+    [allowNextNavigation, canProceedBlockedAttempt, clearPendingState],
+  );
 
   const cancel = useCallback(() => {
     clearPendingState();

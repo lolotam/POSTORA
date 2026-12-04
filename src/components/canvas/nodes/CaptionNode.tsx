@@ -1,5 +1,5 @@
 import { resolveAiImageResponse } from "@/lib/aiGenerationJobWatcher";
-import { memo, useState, useCallback, useEffect } from "react";
+import { memo, useState, useCallback, useEffect, useRef } from "react";
 import { Handle, Position, type NodeProps, NodeResizer, useReactFlow } from "@xyflow/react";
 import { Image as ImageIcon, Loader2, Wand2, Play, Maximize2, Copy, Trash2, Minus, Plus, ArrowRight, Upload, X } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -10,6 +10,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
+import { useDeleteCanvasNode } from "./useDeleteCanvasNode";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -45,6 +46,7 @@ function CaptionNodeComponent({ id, data, selected }: NodeProps) {
   const nodeData = data as CaptionNodeData;
   const { toast } = useToast();
   const { setNodes } = useReactFlow();
+  const handleDeleteNode = useDeleteCanvasNode(id);
   const [prompt, setPrompt] = useState(nodeData.caption || "");
   const [isGenerating, setIsGenerating] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -62,9 +64,18 @@ function CaptionNodeComponent({ id, data, selected }: NodeProps) {
     ));
   }, [id, setNodes]);
 
+  const lastSyncedRef = useRef({ prompt, generatedImage });
+
   useEffect(() => {
+    if (
+      lastSyncedRef.current.prompt === prompt &&
+      lastSyncedRef.current.generatedImage === generatedImage
+    ) {
+      return;
+    }
+    lastSyncedRef.current = { prompt, generatedImage };
     updateNodeData({ caption: prompt, generatedImage: generatedImage || undefined });
-  }, [prompt, generatedImage]);
+  }, [prompt, generatedImage, updateNodeData]);
 
   const handleReferenceUpload = useCallback((file: File) => {
     const reader = new FileReader();
@@ -327,7 +338,7 @@ function CaptionNodeComponent({ id, data, selected }: NodeProps) {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={() => setNodes((nodes) => nodes.filter((n) => n.id !== id))}>
+            <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={handleDeleteNode}>
               Delete
             </AlertDialogAction>
           </AlertDialogFooter>

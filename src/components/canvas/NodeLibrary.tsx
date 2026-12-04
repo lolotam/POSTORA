@@ -8,6 +8,7 @@ import { Reveal } from "@/components/fx/Reveal";
 
 interface NodeLibraryProps {
   onDragStart: (event: React.DragEvent, nodeType: string) => void;
+  disabled?: boolean;
 }
 
 const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
@@ -17,7 +18,7 @@ const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
   Wand2,
 };
 
-export function NodeLibrary({ onDragStart }: NodeLibraryProps) {
+export function NodeLibrary({ onDragStart, disabled = false }: NodeLibraryProps) {
   const [isCollapsed, setIsCollapsed] = useState(false);
 
   if (isCollapsed) {
@@ -43,12 +44,20 @@ export function NodeLibrary({ onDragStart }: NodeLibraryProps) {
               <Tooltip key={node.type}>
                 <TooltipTrigger asChild>
                   <button
-                    draggable
-                    onDragStart={(e) => onDragStart(e, node.type)}
+                    type="button"
+                    disabled={disabled}
+                    draggable={!disabled}
+                    onDragStart={(e) => {
+                      if (disabled) {
+                        e.preventDefault();
+                        return;
+                      }
+                      onDragStart(e, node.type);
+                    }}
                     className={cn(
-                      "w-10 h-10 rounded-xl flex items-center justify-center cursor-grab active:cursor-grabbing transition-all ring-1 ring-white/10",
+                      "w-10 h-10 rounded-xl flex items-center justify-center transition-all ring-1 ring-white/10",
+                      disabled ? "opacity-50 cursor-not-allowed" : "cursor-grab active:cursor-grabbing hover:scale-110 hover:shadow-lg hover:-translate-y-0.5",
                       categoryInfo.bgColor,
-                      "hover:scale-110 hover:shadow-lg hover:-translate-y-0.5"
                     )}
                   >
                     <Icon className={cn("h-5 w-5", categoryInfo.color)} />
@@ -108,11 +117,21 @@ export function NodeLibrary({ onDragStart }: NodeLibraryProps) {
                   return (
                     <div
                       key={node.type}
-                      draggable
-                      onDragStart={(e) => onDragStart(e, node.type)}
+                      draggable={!disabled}
+                      aria-disabled={disabled}
+                      onDragStart={(e) => {
+                        if (disabled) {
+                          e.preventDefault();
+                          return;
+                        }
+                        onDragStart(e, node.type);
+                      }}
                       className={cn(
-                        "group p-3 rounded-xl cursor-grab active:cursor-grabbing transition-all duration-300",
-                        "ring-1 ring-white/10 bg-white/[0.03] hover:bg-white/[0.06] hover:ring-current hover:-translate-y-0.5 hover:shadow-lg",
+                        "group p-3 rounded-xl transition-all duration-300",
+                        "ring-1 ring-white/10 bg-white/[0.03]",
+                        disabled
+                          ? "opacity-50 cursor-not-allowed"
+                          : "cursor-grab active:cursor-grabbing hover:bg-white/[0.06] hover:ring-current hover:-translate-y-0.5 hover:shadow-lg",
                         categoryInfo.color
                       )}
                     >

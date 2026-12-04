@@ -364,4 +364,60 @@ describe("UnifiedAgentSetupPage unsaved guard", () => {
       expect(blockers.every((b) => b.state === "unblocked")).toBe(true);
     });
   });
+
+  it("keeps agentDirty armed and prompts for superseding navigation when clicking Discard on a stale dialog (PRRT_kwDOTBx00c6_jCgD)", async () => {
+    function DataRouterShell() {
+      return (
+        <ShellChromeProvider>
+          <Outlet />
+        </ShellChromeProvider>
+      );
+    }
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <DataRouterShell />,
+          children: [
+            { path: "/dashboard", element: <div>Dashboard view</div> },
+            { path: "/automation", element: <UnifiedAgentSetupPage /> },
+            { path: "/settings", element: <div>Settings view</div> },
+          ],
+        },
+      ],
+      { initialEntries: ["/dashboard", "/automation?platform=instagram", "/settings"], initialIndex: 1 },
+    );
+
+    render(<RouterProvider router={router} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /make dirty/i }));
+
+    // Block Back to /dashboard
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+
+    // Supersede with /settings and click the actual Discard button on the stale dialog before React commits
+    act(() => {
+      void router.navigate("/settings");
+      fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    });
+
+    expect(router.state.location.pathname).toBe("/automation");
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+
+    // Cancel the active /settings prompt -> verify agentDirty remained armed by navigating again
+    fireEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+
+    await act(async () => {
+      await router.navigate("/settings");
+    });
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    expect(await screen.findByText("Settings view")).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/settings");
+  });
 });

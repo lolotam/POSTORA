@@ -5,6 +5,7 @@ const OWNER = "f1000000-0000-4000-8000-000000000001";
 const OTHER_OWNER = "f1000000-0000-4000-8000-000000000002";
 const POST_ID = "f3000000-0000-4000-8000-000000000001";
 const MEDIA_ID = "f4000000-0000-4000-8000-000000000001";
+const VIDEO_MEDIA_ID = "f4000000-0000-4000-8000-000000000002";
 const SERVICE_KEY = "fixture-service-role";
 const FIXTURE_CALLER = "postora-fixture-not-real";
 
@@ -572,11 +573,14 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       return Response.json(all);
     }
     if (table === "media_files") {
-      const isVideo = currentPost?.platforms.includes("tiktok") ||
+      const idFilter = url.searchParams.get("id") ?? "";
+      const isVideoId = idFilter.includes(VIDEO_MEDIA_ID);
+      const isVideo = isVideoId ||
+        currentPost?.platforms.includes("tiktok") ||
         currentPost?.platforms.includes("youtube") ||
         Boolean(currentPost?.metadata?.instagram_audio_name);
       const row = {
-        id: MEDIA_ID,
+        id: isVideoId ? VIDEO_MEDIA_ID : MEDIA_ID,
         user_id: OWNER,
         file_path: isVideo ? "https://media-fixture.invalid/clip.mp4" : "https://media-fixture.invalid/photo.jpg",
         file_type: isVideo ? "video" : "image",
@@ -1356,7 +1360,7 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
       const aliasForm = new FormData();
       aliasForm.set("platforms", JSON.stringify(["tiktok", "facebook"]));
       aliasForm.set("account_ids", JSON.stringify([ACCOUNTS.tiktok.id, ACCOUNTS.facebook.id]));
-      aliasForm.set("media_file_ids", JSON.stringify([MEDIA_ID]));
+      aliasForm.set("media_file_ids", JSON.stringify([VIDEO_MEDIA_ID]));
       aliasForm.set("caption", "Alias form");
       aliasForm.set("tiktok_privacy", "PUBLIC_TO_EVERYONE");
       aliasForm.set("tiktok_disable_comment", "true");
@@ -1739,7 +1743,7 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
         `Expected YouTube playlistItems insert call, got ${JSON.stringify(ytPlaylistCalls)}`,
       );
 
-      // Malformed/blank media_base64 entries must reach base64 validation and return 400 MEDIA_UPLOAD_FAILED (r4791246847)
+      // Malformed/blank media_base64 entries must reach base64 pre-validation and return 400 INVALID_MEDIA_BASE64
       for (const badBase64 of [["   "], [123]]) {
         const badBase64Res = await callCreatePost({
           platforms: ["facebook"],
@@ -1748,7 +1752,7 @@ Deno.test("Phase 1 end-to-end options, metadata persistence, publisher reads, D5
           media_base64: badBase64,
         });
         assertEquals(badBase64Res.status, 400, JSON.stringify(badBase64));
-        assertEquals((await badBase64Res.json()).error_code, "MEDIA_UPLOAD_FAILED");
+        assertEquals((await badBase64Res.json()).error_code, "INVALID_MEDIA_BASE64");
       }
 
       const badTikTokBoolForm = new FormData();

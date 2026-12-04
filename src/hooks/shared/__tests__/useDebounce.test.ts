@@ -42,4 +42,23 @@ describe("useDebouncedCallback", () => {
     expect(fn).toHaveBeenCalledTimes(1);
     expect(fn).toHaveBeenCalledWith("b");
   });
+
+  it("cancels a pending timer when the delay changes before it fires", () => {
+    const fn = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ delay }) => useDebouncedCallback(fn, delay),
+      { initialProps: { delay: 10000 } },
+    );
+
+    act(() => {
+      result.current("stale");
+      vi.advanceTimersByTime(4000);
+    });
+    rerender({ delay: 5000 });
+
+    act(() => {
+      vi.advanceTimersByTime(10000);
+    });
+    expect(fn).not.toHaveBeenCalled();
+  });
 });

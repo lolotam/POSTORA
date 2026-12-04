@@ -110,8 +110,7 @@ function GuardedHarness({
         open={pending}
         onCancel={cancel}
         onDiscard={() => {
-          setDirty(false);
-          confirmDiscard();
+          confirmDiscard(() => setDirty(false));
         }}
       />
     </div>
@@ -519,5 +518,36 @@ describe("ShellNavigationBlocker (#570 item 4)", () => {
     expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
     expect(router.state.location.search).toBe("?id=wf-1");
     expect(onRequestDiscard).toHaveBeenLastCalledWith(undefined);
+  });
+
+  it("does not clear dirty state or auto-proceed a superseding navigation when clicking Discard on a stale dialog (PRRT_kwDOTBx00c6_jCgD)", async () => {
+    const router = createGuardRouter(
+      ["/dashboard", "/guarded", "/settings"],
+      <GuardedHarness initialDirty />,
+      1,
+    );
+    render(<RouterProvider router={router} />);
+
+    // First Back to /dashboard is blocked and opens the discard dialog
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+
+    // A second navigation (/settings) supersedes the Back blocker before React commits the new prompt;
+    // clicking the actual Discard button on the stale dialog must NOT clear dirty state or proceed either route.
+    act(() => {
+      void router.navigate("/settings");
+      fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    });
+
+    expect(router.state.location.pathname).toBe("/guarded");
+    expect(screen.getByTestId("dirty-state")).toHaveTextContent("dirty");
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+
+    // Confirming the active /settings prompt completes /settings, never /dashboard
+    fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    expect(await screen.findByText("Settings view")).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/settings");
   });
 });

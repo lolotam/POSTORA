@@ -127,7 +127,7 @@ import { activeRetryRequest } from "../_shared/publishRequest.ts";
 import { mediaSendability } from "../_shared/partnerMediaStore.ts";
 import { prepareIndependentStory } from "./independentStory.ts";
 import { selectedLinkedInDestinationIds } from "../_shared/linkedinDestinations.ts";
-import { fetchJsonWithDeadline, fetchWithTimeout } from "../_shared/request-timeout.ts";
+import { fetchJsonWithDeadline, fetchTextWithDeadline, fetchWithTimeout } from "../_shared/request-timeout.ts";
 import { composioClientFromEnv } from "../_shared/composioClient.ts";
 import { publishYouTubeViaComposio } from "./youtubeComposio.ts";
 import { assertNativeYoutubeDeclarations } from "../_shared/youtubePublishSafety.ts";
@@ -154,7 +154,7 @@ import { prepareTikTokReviewPublish, recordReviewPublishId, requiredReviewSubmis
 import { queryCreatorInfo } from "../_shared/tiktokContentPostingApi.ts";
 import { validateTikTokCreatorCapabilities } from "../_shared/tiktokPublishOptions.ts";
 import { firstPublicPostId } from "../_shared/tiktokPublishOutcome.ts";
-import { CHECK_ONCE_DEADLINE, classifyContainerStatus, CONTAINER_STATUS_FIELDS, type ContainerState, containerFailureMessage, isTerminalContainerFailure, pollContainer, terminalContainerFailureReason } from "../_shared/metaContainerStatus.ts";
+import { CHECK_ONCE_DEADLINE, classifyContainerStatus, CONTAINER_STATUS_FIELDS, type ContainerState, containerFailureMessage, isTerminalContainerFailure, pollContainer, TerminalContainerFailureError, terminalContainerFailureReason } from "../_shared/metaContainerStatus.ts";
 import {
   abandonReason,
   accountTiming,
@@ -162,14 +162,18 @@ import {
   type ContainerWait,
   ContainerStillProcessing,
   claimFollowUps,
+  type Deferral,
   deferrableDeadline,
   type DeferredKind,
   deferralGiveUpMessage,
   giveUpMessage,
   hasUnresolvedThreadsPublish,
+  interactiveWorkerStartMs,
+  isPastGiveUp,
   newDeferral,
   threadsMediaType,
   withFollowUpsStarted,
+  withTerminalErrorMessage,
   withUnresolvedThreadsPublish,
   workerPublishDeadline,
   NO_DEFERRAL,
@@ -179,10 +183,12 @@ import {
   storyRecoveryExhausted,
   pollDeadline,
   readDeferral,
+  RECORD_RESERVE_MS,
   recordStillProcessing,
   type PublishTiming,
   type ResumeContext,
   unfinishedError,
+  WORKER_LIFETIME_MS,
 } from "./deferredPublish.ts";
 import { createCarouselChildren, threadsChildWait, waitForCarouselChildren } from "./carouselChildren.ts";
 import {
@@ -258,6 +264,7 @@ import {
 } from "./instagramStory.ts";
 import {
   buildWebhookResults,
+  deferredRowSettleFailedLog,
   type PlatformResultSummary,
   type PostReader,
   parentStatusForDestinations,
@@ -416,6 +423,138 @@ async function settlePlatformPost(supabase: any, args: {
     posted_at: args.status === "success" ? new Date().toISOString() : null,
   }).select("id").single();
   return { id: row?.id ?? null, error: insertError?.message ?? null };
+}
+
+/**
+ * Best-effort persistence of a confirmed terminal error on a pending row before a 503 retry.
+ * Re-reads the live row right before patching so concurrent reconciler/story updates to
+ * `response_data` are never clobbered by the start-of-run snapshot.
+ */
+async function persistTerminalErrorOnPendingRow(
+  supabase: SupabaseClient,
+  platformPostId: string,
+  fallbackResponseData: Record<string, unknown> | null,
+  errorMessage: string,
+): Promise<void> {
+  try {
+    const { data: latestRow, error: readError } = await supabase
+      .from("platform_posts")
+      .select("status, response_data")
+      .eq("id", platformPostId)
+      .maybeSingle();
+    if (readError) {
+      console.warn(`[process-post] could not re-read pending row ${platformPostId} before persisting terminal error: ${readError.message}`);
+      return;
+    }
+    if (latestRow?.status !== "pending") return;
+
+    const freshResponseData =
+      latestRow.response_data && typeof latestRow.response_data === "object"
+        ? latestRow.response_data as Record<string, unknown>
+        : fallbackResponseData;
+    const freshDeferred = freshResponseData && typeof freshResponseData === "object"
+      ? (freshResponseData as { deferred?: Record<string, unknown> }).deferred
+      : undefined;
+
+    let updateQuery = supabase
+      .from("platform_posts")
+      .update({ response_data: withTerminalErrorMessage(freshResponseData, errorMessage) })
+      .eq("id", platformPostId)
+      .eq("status", "pending");
+    if (typeof freshDeferred?.claimed_until === "string") {
+      updateQuery = updateQuery.eq("response_data->deferred->>claimed_until", freshDeferred.claimed_until);
+    }
+    if (typeof freshDeferred?.next_check_at === "string") {
+      updateQuery = updateQuery.eq("response_data->deferred->>next_check_at", freshDeferred.next_check_at);
+    }
+    if (typeof freshDeferred?.attempts === "number") {
+      updateQuery = updateQuery.eq("response_data->deferred->>attempts", String(freshDeferred.attempts));
+    }
+
+    const { error: persistError } = await updateQuery;
+    if (persistError) {
+      console.warn(`[process-post] could not persist terminal error on pending row ${platformPostId}: ${persistError.message}`);
+    }
+  } catch (persistThrown) {
+    console.warn(`[process-post] could not persist terminal error on pending row ${platformPostId}:`, persistThrown);
+  }
+}
+
+/**
+ * Shared carried-Story recovery for a resumed deferred Instagram Reel/Carousel:
+ * never settles the pending Reel row as failed while its live Story still has no row,
+ * persists a confirmed terminal Reel error across 503 retries so later give-up
+ * keeps it, and once the Story recovery grace window expires records the Story on
+ * the Reel's own row.
+ */
+async function recoverUnrecordedCarriedStory(
+  supabase: SupabaseClient,
+  args: {
+    postId: string;
+    userId: string;
+    account: { id: string; platform: string };
+    platformPostId: string;
+    deferral: Deferral;
+    responseData: Record<string, unknown> | null;
+    unrecordedCarriedStory: StoryRef;
+    errorMessage: string;
+    storyErrorText: string;
+    persistTerminalError?: boolean;
+    now?: Date;
+  },
+): Promise<{ response?: Response; settledId?: string | null }> {
+  const now = args.now ?? new Date();
+  if (!storyRecoveryExhausted(args.deferral, now)) {
+    if (args.persistTerminalError && args.deferral.media_type !== "IMAGE") {
+      await persistTerminalErrorOnPendingRow(
+        supabase,
+        args.platformPostId,
+        args.responseData,
+        args.errorMessage,
+      );
+    }
+    const logError = await writeLogRow(
+      supabase,
+      unrecordedStoryLog(args.userId, args.postId, args.platformPostId, args.storyErrorText),
+    );
+    if (logError) console.error("[process-post] could not log the refusal either:", logError);
+    return {
+      response: createErrorResponse(
+        `Could not record the live Instagram story, so the reel was not settled failed: ${args.storyErrorText}`,
+        503,
+      ),
+    };
+  }
+  const settledErrorMessage = args.persistTerminalError
+    ? args.errorMessage
+    : (args.deferral.terminal_error_message ?? args.errorMessage);
+  const settledStory = await settlePlatformPost(supabase, {
+    platformPostId: args.platformPostId,
+    postId: args.postId,
+    socialAccountId: args.account.id,
+    platform: args.account.platform,
+    status: "success",
+    providerPostId: args.unrecordedCarriedStory.id,
+    providerPostUrl: args.unrecordedCarriedStory.url,
+    errorMessage: `${settledErrorMessage} The Instagram Story from this post is live and is recorded on this row.`,
+    responseData: storyOnReelRowData(args.responseData),
+  });
+  if (settledStory.error) {
+    const logError = await writeLogRow(
+      supabase,
+      deferredRowSettleFailedLog(args.userId, args.postId, args.platformPostId, settledStory.error),
+    );
+    if (logError) console.error("[process-post] could not log the settle refusal:", logError);
+    return {
+      response: createErrorResponse(`Could not settle the deferred row: ${settledStory.error}`, 503),
+    };
+  }
+  const logError = await writeLogRow(
+    supabase,
+    storyRecordedOnReelRowLog(args.userId, args.postId, args.platformPostId, args.storyErrorText),
+  );
+  if (logError) console.error("[process-post] could not log the story recorded on the reel's row:", logError);
+  return { settledId: settledStory.id };
 }
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -1086,7 +1225,7 @@ async function downloadMediaAsArrayBuffer(url: string): Promise<{
  */
 function isVideoUrl(url: string): boolean {
   const cleanUrl = url.split("?")[0].toLowerCase();
-  if (/\.(mp4|mov|avi|wmv|webm|m4v|mkv|flv|3gp)$/.test(cleanUrl)) return true;
+  if (/\.(mp4|mov|avi|wmv|webm|m4v|mkv|flv|3gp|ogv)$/.test(cleanUrl)) return true;
   if (cleanUrl.includes("/video/upload/")) return true; // Cloudinary video URLs
   return false;
 }
@@ -2114,14 +2253,19 @@ async function handleNotificationOnly(
 // SECTION 4: MAIN REQUEST HANDLER
 // ═══════════════════════════════════════════════════════════════════════════
 
-Deno.serve(async (req) => {
+export async function handleProcessPostRequest(
+  req: Request,
+  deps: { now?: () => number } = {},
+): Promise<Response> {
   // Handle CORS preflight
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
 
+  const nowMs = deps.now ?? Date.now;
+  const nowDate = () => new Date(nowMs());
   // Pollers that can defer a container stop waiting a fixed time after this.
-  const requestStartedAt = Date.now();
+  const requestStartedAt = nowMs();
   const metaReauthWrites = new Set<Promise<void>>();
 
   try {
@@ -2324,7 +2468,7 @@ Deno.serve(async (req) => {
 
     // A run its caller retries on its own is not started on a worker near its end: it would be
     // stopped between creating a container and recording it. Refused before any read or claim.
-    if (refuseOnSpentWorker({ resume: !!resumePlatformPostId, scheduled: typeof expectedScheduledAt === "string" || typeof expectedPublishRequestedAt === "string" }, WORKER_STARTED_AT_MS, Date.now())) {
+    if (refuseOnSpentWorker({ resume: !!resumePlatformPostId, scheduled: typeof expectedScheduledAt === "string" || typeof expectedPublishRequestedAt === "string" }, WORKER_STARTED_AT_MS, nowMs())) {
       console.warn(`[process-post] worker too old to start post ${post_id}; the caller retries on a fresh one`);
       const logError = await writeLogRow(supabase, {
         level: "info", category: "post", source: "process-post", message: "worker_admission_refused",
@@ -2445,7 +2589,7 @@ Deno.serve(async (req) => {
         await hashRequest(rowFence) !== await hashRequest(threadsImageContentFence(post));
       const attemptChanged = deferral.media_type === "IMAGE" &&
         post.processing_started_at !== deferral.attempt_started_at;
-      const abandon = abandonReason(deferral, contentChanged || attemptChanged ? "changed" : post.status, new Date());
+      const abandon = abandonReason(deferral, contentChanged || attemptChanged ? "changed" : post.status, nowDate());
       if (abandon) {
         // A live story the first run could not record is recorded before the reel is given up,
         // so the post rolls up with it and it is not lost with the abandoned row. If it still
@@ -2461,7 +2605,7 @@ Deno.serve(async (req) => {
         // reel's row instead: that row settles as the account's live story (with the reel's
         // give-up in its error), so the post rolls up from rows that show the story, and a write
         // that never succeeds cannot keep the post in `processing` forever.
-        const storyOnReelRow = carried.error !== null && storyRecoveryExhausted(deferral, new Date())
+        const storyOnReelRow = carried.error !== null && storyRecoveryExhausted(deferral, nowDate())
           ? readUnrecordedStory(row.response_data)
           : null;
         if (carried.error) {
@@ -2495,7 +2639,11 @@ Deno.serve(async (req) => {
               ? { responseData: { ...((row.response_data as Record<string, unknown> | null) ?? {}), deferred: withUnresolvedThreadsPublish(deferral) } }
               : {}),
           });
-        if (settled.error) return createErrorResponse(`Could not settle the deferred row: ${settled.error}`, 503);
+        if (settled.error) {
+          const logError = await writeLogRow(supabase, deferredRowSettleFailedLog(post.user_id, post_id, row.id, settled.error));
+          if (logError) console.error("[process-post] could not log the settle refusal:", logError);
+          return createErrorResponse(`Could not settle the deferred row: ${settled.error}`, 503);
+        }
         if (storyOnReelRow && carried.error) {
           // Logged only once the reel's row really holds the story.
           const logError = await writeLogRow(supabase, storyRecordedOnReelRowLog(post.user_id, post_id, row.id, carried.error));
@@ -3118,7 +3266,8 @@ Deno.serve(async (req) => {
       // whether or not their row was written, so they count in the roll-up and the notifications
       // (below); only the ones whose row was written may be dropped from a pending row's carry.
       const stories = newStoryLedger();
-      const timingForAccount = accountTiming(timing, Date.now(), WORKER_STARTED_AT_MS);
+      let lastStoryRecordError: string | null = null;
+      const timingForAccount = accountTiming(timing, nowMs(), WORKER_STARTED_AT_MS);
       let imageExecution: ResumeContext | null = resume?.deferral.media_type === "IMAGE" ? resume : null;
       let imageResponseData: Record<string, unknown> | null = imageExecution ? resumeResponseData : null;
       let imageOutcomeAcknowledged = false;
@@ -3165,8 +3314,11 @@ Deno.serve(async (req) => {
                 else fanoutWriteFailed = true;
               }, observeMetaReply);
             } else {
-              result = await postToInstagram(account, primaryPost, mediaUrls, mediaFiles, supabase, timingForAccount, (story) =>
-                recordLiveStory(supabase, { postId: post_id, account, story, onRecorded: (id) => exactPlatformPostIds.push(id) }, stories), retry, async (error) => {
+              result = await postToInstagram(account, primaryPost, mediaUrls, mediaFiles, supabase, timingForAccount, async (story) => {
+                const recordError = await recordLiveStory(supabase, { postId: post_id, account, story, onRecorded: (id) => exactPlatformPostIds.push(id) }, stories);
+                if (recordError) lastStoryRecordError = recordError;
+                return recordError;
+              }, retry, async (error) => {
                 const settled = await settlePlatformPost(supabase, {
                   platformPostId: null,
                   postId: post_id,
@@ -3573,14 +3725,38 @@ Deno.serve(async (req) => {
         }
         let error = caught;
         if (error instanceof ContainerStillProcessing) {
+          const stillProcessingNow = nowDate();
+          const effectiveResume = imageExecution ?? resume;
+          const cleanedResumeData = dropRecordedStory(imageExecution ? imageResponseData : resumeResponseData, stories.recorded);
+          const unrecordedCarriedStory = effectiveResume ? readUnrecordedStory(cleanedResumeData ?? null) : null;
+          if (effectiveResume && unrecordedCarriedStory && isPastGiveUp(effectiveResume.deferral, stillProcessingNow)) {
+            const giveUpErrorMessage = deferralGiveUpMessage(effectiveResume.deferral);
+            const recovery = await recoverUnrecordedCarriedStory(supabase, {
+              postId: post_id,
+              userId: post.user_id,
+              account,
+              platformPostId: effectiveResume.platformPostId,
+              deferral: effectiveResume.deferral,
+              responseData: cleanedResumeData ?? null,
+              unrecordedCarriedStory,
+              errorMessage: giveUpErrorMessage,
+              storyErrorText: lastStoryRecordError ?? "carried live story could not be recorded on resume",
+              now: stillProcessingNow,
+            });
+            if (recovery.response) return recovery.response;
+            if (recovery.settledId) exactPlatformPostIds.push(recovery.settledId);
+            platformResults.push({ platform: account.platform, status: "failed", error_message: giveUpErrorMessage });
+            hasFailed = true;
+            continue;
+          }
           const recorded = await recordStillProcessing(supabase, settlePlatformPost, {
             postId: post_id,
             account,
             signal: error,
-            resume: imageExecution ?? resume,
+            resume: effectiveResume,
             // A story whose row this very run wrote must not be carried (and recorded) again.
-            resumeResponseData: dropRecordedStory(imageExecution ? imageResponseData : resumeResponseData, stories.recorded),
-          });
+            resumeResponseData: cleanedResumeData,
+          }, stillProcessingNow);
           if (recorded.platformPostId) exactPlatformPostIds.push(recorded.platformPostId);
           if (!recorded.error && !recorded.gaveUp) {
             console.log(`[${account.platform}] container ${error.containerId} still processing; left for the reconciler`);
@@ -3627,23 +3803,54 @@ Deno.serve(async (req) => {
         // do not insert a duplicate failed row.
         const selfWrote = (error as { selfWroteRows?: boolean })?.selfWroteRows === true;
         if (!selfWrote) {
+          const errorMessage = error instanceof Error ? error.message : "Unknown error";
+          const carriedStory = resume ? readUnrecordedStory(resumeResponseData ?? null) : null;
+          const unrecordedCarriedStory = carriedStory && !stories.recorded.some((s) => s.id === carriedStory.id)
+            ? carriedStory
+            : null;
+          if (resume && unrecordedCarriedStory) {
+            const cleanedCarryData = dropRecordedStory(resumeResponseData ?? null, stories.recorded);
+            const recovery = await recoverUnrecordedCarriedStory(supabase, {
+              postId: post_id,
+              userId: post.user_id,
+              account,
+              platformPostId: resume.platformPostId,
+              deferral: resume.deferral,
+              responseData: cleanedCarryData ?? null,
+              unrecordedCarriedStory,
+              errorMessage,
+              storyErrorText: lastStoryRecordError ?? "carried live story could not be recorded on resume",
+              persistTerminalError: isTerminalContainerFailure(error),
+              now: nowDate(),
+            });
+            if (recovery.response) return recovery.response;
+            if (recovery.settledId) exactPlatformPostIds.push(recovery.settledId);
+            platformResults.push({ platform: account.platform, status: "failed", error_message: errorMessage });
+            hasFailed = true;
+            continue;
+          }
           // An error that carries its own response data says what the row has
           // to hold: the uncertain marker of an upload that may already have
           // published. It wins over the deferred image data, which belongs to
           // another platform's rule and never travels with a YouTube failure.
           const ownedResponseData = (error as { responseData?: Record<string, unknown> })?.responseData ?? null;
+          const cleanedResumeData = !ownedResponseData && carriedStory
+            ? dropRecordedStory(resumeResponseData ?? null, stories.recorded)
+            : null;
           const settled = await settlePlatformPost(supabase, {
             platformPostId: imageExecution?.platformPostId ?? resume?.platformPostId ?? null,
             postId: post_id,
             socialAccountId: account.id,
             platform: account.platform,
             status: "failed",
-            errorMessage: error instanceof Error ? error.message : "Unknown error",
+            errorMessage,
             ...(ownedResponseData
               ? { responseData: ownedResponseData }
               : imageExecution?.deferral.media_type === "IMAGE"
                 ? { responseData: { ...imageResponseData, deferred: imageExecution.deferral } }
-                : {}),
+                : cleanedResumeData && cleanedResumeData !== resumeResponseData
+                  ? { responseData: cleanedResumeData }
+                  : {}),
           });
           if (settled.id) {
             exactPlatformPostIds.push(settled.id);
@@ -3941,7 +4148,9 @@ Deno.serve(async (req) => {
     // Join after all destinations finish, without reducing any provider's time budget.
     await Promise.allSettled(metaReauthWrites);
   }
-});
+}
+
+Deno.serve((req) => handleProcessPostRequest(req));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SECTION 5: PLATFORM HANDLERS (Alphabetical Order)
@@ -4716,12 +4925,28 @@ async function postToFacebook(
       if (mediaUrls.length === 0) {
         throw new Error("FACEBOOK_REELS_MEDIA_REQUIRED: Facebook Reel requires at least one image or video.");
       }
+      const explicitVideoIndex = mediaFiles.findIndex(
+        (file) =>
+          file.file_type?.trim().toLowerCase() === "video" ||
+          file.mime_type?.trim().toLowerCase().startsWith("video/"),
+      );
+      const videoIndex = explicitVideoIndex >= 0
+        ? explicitVideoIndex
+        : mediaFiles.findIndex((file) => {
+          const fileType = file.file_type?.trim().toLowerCase();
+          const mimeType = file.mime_type?.trim().toLowerCase();
+          const isImageRow = fileType === "image" || fileType === "gif" || Boolean(mimeType?.startsWith("image/"));
+          return !isImageRow && typeof file.file_path === "string" && isVideoUrl(file.file_path);
+        });
+      const reelMediaUrl = (videoIndex >= 0 && videoIndex < mediaUrls.length ? mediaUrls[videoIndex] : undefined) ??
+        mediaUrls.find(isVideoUrl) ??
+        mediaUrls[0];
       const reelResult = await postFacebookReel(
         pageId,
         accessToken,
         username,
         post.caption || "",
-        mediaUrls[0],
+        reelMediaUrl,
         metadata?.facebook_reel_description,
         post,
         observeReply
@@ -5374,6 +5599,9 @@ async function waitForInstagramContainer(
       return "FINISHED";
     }
     case "failed":
+      if (container.kind === "container") {
+        throw new TerminalContainerFailureError("instagram", container.reason);
+      }
       throw new Error(containerFailureMessage("instagram", container.reason));
     default:
       throw unfinishedError(wait, containerId, "Instagram");
@@ -5528,6 +5756,7 @@ function publishInstagramMedia(
   accessToken: string,
   deferKind?: DeferredKind,
   observeReply?: ObserveMetaReply,
+  deadlineMs = workerPublishDeadline(WORKER_STARTED_AT_MS),
 ): Promise<{ id: string }> {
   return publishContainer({
     publish: async (timeoutMs) => {
@@ -5552,7 +5781,7 @@ function publishInstagramMedia(
       accessToken,
       observeReply,
     ),
-  }, { creationId, deferKind, requestTimeoutMs: 20000, deadlineMs: workerPublishDeadline(WORKER_STARTED_AT_MS) });
+  }, { creationId, deferKind, requestTimeoutMs: 20000, deadlineMs });
 }
 
 /**
@@ -5584,14 +5813,110 @@ async function approvedReelCoverUrl(supabase: SupabaseClient, metadata: unknown)
  * cover problem even when the video itself was refused.
  */
 function resumedReelTerminalFailureMessage(reason: string): string {
-  return `انستجرام رفض الـ Reel بعد المعالجة (${reason}). لو المنشور فيه صورة غلاف، أعد المحاولة بدون غلاف`;
+  return `Instagram rejected the Reel after processing (${reason}). If the post has a cover image, retry without a cover.`;
 }
 
 /** How long one container creation may take before it is given up. */
 const CREATE_REQUEST_TIMEOUT_MS = 20000;
 
+/** Minimum remaining create budget required before starting a fallback/retry POST. */
+const MIN_CREATE_RETRY_BUDGET_MS = 1000;
+
 /** How long a transient create failure is left alone before the one retry. */
 const TRANSIENT_CREATE_RETRY_DELAY_MS = 1000;
+
+function hasCreateRetryBudget(deadlineMs?: number): boolean {
+  return deadlineMs === undefined || !Number.isFinite(deadlineMs) || deadlineMs - Date.now() >= MIN_CREATE_RETRY_BUDGET_MS;
+}
+
+export function resolveCreateDeadlineMs(
+  timing: PublishTiming,
+  workerStartedAtMs: number,
+  nowMs = Date.now(),
+): number {
+  if (timing.createDeadlineMs !== undefined) return timing.createDeadlineMs;
+  const workerStartMs = timing.resume
+    ? workerStartedAtMs
+    : interactiveWorkerStartMs(workerStartedAtMs, nowMs, timing.startedAtMs);
+  if (timing.deadlineMs === CHECK_ONCE_DEADLINE) {
+    return workerStartMs + WORKER_LIFETIME_MS - RECORD_RESERVE_MS;
+  }
+  return deferrableDeadline(timing.deadlineMs, workerStartMs);
+}
+
+function isCollaboratorError(error: { code?: number; message?: string }): boolean {
+  return error.code === 210 || error.message?.includes("not visible") === true;
+}
+
+function shouldRetryWithoutCollaborator(
+  data: GraphResponse,
+  body: Record<string, unknown>,
+  createDeadlineMs: number,
+): boolean {
+  return Boolean(
+    data.error &&
+    body.collaborators &&
+    hasCreateRetryBudget(createDeadlineMs) &&
+    classifyMetaFailure(data.error, data.httpStatus) === "request" &&
+    isCollaboratorError(data.error),
+  );
+}
+
+function isTransientCreateException(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return error.message === "Request timed out" || error.name === "TimeoutError" || error.name === "AbortError";
+}
+
+/**
+ * Shared Graph POST for Instagram container creation (`graph.facebook.com` and
+ * `graph.instagram.com`). Keeps the timeout controller active across both fetch
+ * and response body reads, bounded by `deadlineMs`, and synthesizes a structured
+ * error when an HTTP error reply has no JSON body.
+ */
+export async function postIgContainerCreate(
+  endpoint: string,
+  body: Record<string, unknown>,
+  observeReply?: ObserveMetaReply,
+  options: { deadlineMs?: number; requestTimeoutMs?: number } = {},
+): Promise<GraphResponse> {
+  const { deadlineMs, requestTimeoutMs = CREATE_REQUEST_TIMEOUT_MS } = options;
+  let timeoutMs = requestTimeoutMs;
+  if (deadlineMs !== undefined && Number.isFinite(deadlineMs)) {
+    const remainingBudgetMs = deadlineMs - Date.now();
+    if (remainingBudgetMs <= 0) {
+      throw new Error("Request timed out");
+    }
+    timeoutMs = Math.min(requestTimeoutMs, Math.max(1, remainingBudgetMs));
+  }
+  const { response: r, text } = await fetchTextWithDeadline(
+    endpoint,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    timeoutMs,
+  );
+  let reply: GraphResponse | null = null;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      reply = parsed as GraphResponse;
+    }
+  } catch {
+    // Non-JSON reply (e.g. HTML 502/503 gateway error): classify from HTTP status below.
+  }
+  await observeReply?.(r.status, reply);
+  if (!reply) {
+    if (!r.ok) return { error: { message: `Meta API HTTP ${r.status}` }, httpStatus: r.status };
+    throw new Error(`Instagram media create returned unreadable response (HTTP ${r.status})`);
+  }
+  if (!reply.error && !r.ok) {
+    reply.error = { message: `Meta API HTTP ${r.status}` };
+  }
+  reply.httpStatus = r.status;
+  return reply;
+}
 
 /**
  * The container Meta refused, with the reason this post can drop removed.
@@ -5601,16 +5926,11 @@ const TRANSIENT_CREATE_RETRY_DELAY_MS = 1000;
  * the container is asked again for each drop: at most two retries, and the Reel
  * still goes out.
  *
- * A failure that says nothing about the request's fields is never read as a
- * refused cover. A transient one (a timeout, a 5xx, Meta's code 1 or 2) is asked
- * again once with the cover kept, after a short pause, and is rethrown as it
- * came if it fails again. A rate limit or an auth failure is rethrown as it came
- * at once: asking again would only spend more of the limit or hit the same
- * credential. None of them drops the cover or warns about it.
- *
- * The transient retry only starts when the deadline leaves room for its pause and
- * one more creation request: a retry the worker would cut off mid-request could
- * leave a container Meta accepted that nothing ever recorded.
+ * Failure classification runs BEFORE either fallback: a transient failure
+ * (timeout, 5xx, 408/425/429, Meta code 1/2) is asked again once with the
+ * cover and collaborator kept when the deadline leaves room, and rethrown as it
+ * came if it fails again. A rate limit or an auth failure (including code 200)
+ * is rethrown at once without mutating collaborators or cover.
  */
 async function createReelContainer(args: {
   create: () => Promise<GraphResponse>;
@@ -5621,37 +5941,55 @@ async function createReelContainer(args: {
   onCollaboratorDropped: (username: string, error: { code?: number; message?: string }) => void;
   onCoverDropped: (error: { code?: number; message?: string }) => void;
 }): Promise<GraphResponse> {
-  let data = await args.create();
+  let retriedTransient = false;
+  const canRetryTransient = () =>
+    Boolean(args.body.cover_url) &&
+    !retriedTransient &&
+    args.deadlineMs - Date.now() >= TRANSIENT_CREATE_RETRY_DELAY_MS + CREATE_REQUEST_TIMEOUT_MS;
+  const runCreate = async (): Promise<GraphResponse> => {
+    while (true) {
+      try {
+        return await args.create();
+      } catch (error) {
+        if (isTransientCreateException(error) && canRetryTransient()) {
+          retriedTransient = true;
+          await new Promise((resolve) => setTimeout(resolve, TRANSIENT_CREATE_RETRY_DELAY_MS));
+          continue;
+        }
+        throw error;
+      }
+    }
+  };
+
+  let data = await runCreate();
   let droppedCollaborators = false;
   let droppedCover = false;
-  let retriedTransient = false;
   while (data.error) {
+    const failure = classifyMetaFailure(data.error, data.httpStatus);
+    if (failure === "transient" && canRetryTransient()) {
+      retriedTransient = true;
+      await new Promise((resolve) => setTimeout(resolve, TRANSIENT_CREATE_RETRY_DELAY_MS));
+      if (Number.isFinite(args.deadlineMs) && args.deadlineMs - Date.now() <= 0) break;
+      data = await runCreate();
+      continue;
+    }
+    if (failure !== "request") break;
+    if (!hasCreateRetryBudget(args.deadlineMs)) break;
     if (!droppedCollaborators && args.body.collaborators && args.isCollaboratorError(data.error)) {
       droppedCollaborators = true;
       const skipped = (args.body.collaborators as string[])[0];
       delete args.body.collaborators;
       args.onCollaboratorDropped(skipped, data.error);
-      data = await args.create();
+      data = await runCreate();
       continue;
     }
-    const failure = classifyMetaFailure(data.error, data.httpStatus);
-    const timeLeftMs = args.deadlineMs - Date.now();
-    if (
-      failure === "transient" && args.body.cover_url && !retriedTransient &&
-      timeLeftMs >= TRANSIENT_CREATE_RETRY_DELAY_MS + CREATE_REQUEST_TIMEOUT_MS
-    ) {
-      retriedTransient = true;
-      await new Promise((resolve) => setTimeout(resolve, TRANSIENT_CREATE_RETRY_DELAY_MS));
-      data = await args.create();
-      continue;
-    }
-    if (failure === "request" && !droppedCover && args.body.cover_url) {
+    if (!droppedCover && args.body.cover_url) {
       droppedCover = true;
       delete args.body.cover_url;
       // The frame the creator chose is still theirs: the cover only displaced it.
       if (args.thumbnailOffset > 0) args.body.thumb_offset = args.thumbnailOffset;
       args.onCoverDropped(data.error);
-      data = await args.create();
+      data = await runCreate();
       continue;
     }
     break;
@@ -5676,10 +6014,12 @@ async function reelWithoutCoverAfterFailure(args: {
   error: unknown;
   body: Record<string, unknown>;
   thumbnailOffset: number;
+  createDeadlineMs?: number;
   createContainer: () => Promise<string | null>;
   poll: (containerId: string) => Promise<string>;
 }): Promise<{ containerId: string; status: string } | null> {
   if (!args.body.cover_url || !isTerminalContainerFailure(args.error)) return null;
+  if (!hasCreateRetryBudget(args.createDeadlineMs)) return null;
   console.warn(
     "The Reel cover was refused while the container was processed, retrying without it:",
     args.error instanceof Error ? args.error.message : "unknown error",
@@ -5746,6 +6086,10 @@ export async function postToInstagram(
   // and a Threads post publish the video as it is. A missing or unusable cover is
   // not a failure — the Reel is published without it.
   const reelCoverUrl = await approvedReelCoverUrl(supabase, metadata);
+  const workerBudgetStartMs = timing.resume
+    ? WORKER_STARTED_AT_MS
+    : interactiveWorkerStartMs(WORKER_STARTED_AT_MS, Date.now(), timing.startedAtMs);
+  const createDeadlineMs = resolveCreateDeadlineMs(timing, workerBudgetStartMs);
   const warnings: string[] = [];
 
   // ── Location Debug Mode ────────────────────────────────────────────────
@@ -5885,17 +6229,8 @@ export async function postToInstagram(
       locationDebug.media_container_body_had_location_id = locationAttempted;
       locationDebug.media_container_location_id_sent = locationAttempted ? String(body.location_id) : null;
     }
-    const doFetch = async (b: Record<string, unknown>) => {
-      const r = await fetchWithTimeout(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(b),
-      }, CREATE_REQUEST_TIMEOUT_MS);
-      const reply = await r.json();
-      await observeReply?.(r.status, reply);
-      if (reply && typeof reply === "object") reply.httpStatus = r.status;
-      return reply;
-    };
+    const doFetch = (b: Record<string, unknown>) =>
+      postIgContainerCreate(endpoint, b, observeReply, { deadlineMs: createDeadlineMs });
     let data = await doFetch(body);
     if (locationDebug.meta_media_create_success === null) {
       locationDebug.meta_media_create_success = !data?.error;
@@ -5904,7 +6239,9 @@ export async function postToInstagram(
     if (
       locationAttempted &&
       data?.error &&
-      isIgLocationError(data.error as { message?: string; code?: number; error_subcode?: number })
+      classifyMetaFailure(data.error, data.httpStatus) === "request" &&
+      isIgLocationError(data.error as { message?: string; code?: number; error_subcode?: number }) &&
+      hasCreateRetryBudget(createDeadlineMs)
     ) {
       console.warn(
         `Instagram: location-related error on /media — retrying without location_id (code=${(data.error as { code?: number }).code})`
@@ -5942,7 +6279,7 @@ export async function postToInstagram(
     if (!LOCATION_DEBUG_MODE) return undefined;
 
     // Runs after the publish, so it gets only what is left of the worker; none left: not run.
-    const verifyTimeoutMs = Math.min(4000, followUpTimeoutMs(WORKER_STARTED_AT_MS, Date.now()));
+    const verifyTimeoutMs = Math.min(4000, followUpTimeoutMs(workerBudgetStartMs, Date.now()));
     if (publishedMediaId && verifyTimeoutMs > 0) {
       locationDebug.post_publish_verify_attempted = true;
       const data = await fetchJsonWithTimeout(
@@ -5997,7 +6334,7 @@ export async function postToInstagram(
   // so the live post is still recorded however slow Graph is. No time left, or the time runs
   // out: it throws, and the caller warns.
   const followUpGraph = async (url: string, init: RequestInit = {}): Promise<GraphResponse> => {
-    const timeoutMs = followUpTimeoutMs(WORKER_STARTED_AT_MS, Date.now());
+    const timeoutMs = followUpTimeoutMs(workerBudgetStartMs, Date.now());
     if (!timeoutMs) throw new Error("no time was left before the worker stopped");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -6082,10 +6419,17 @@ export async function postToInstagram(
       await pollContainerStatus(storyContainerId, accessToken, {
         deadlineMs: Math.min(
           ownContainerDeadline(timing.deadlineMs, timing.startedAtMs ?? Date.now()),
-          workerPublishDeadline(WORKER_STARTED_AT_MS),
+          workerPublishDeadline(workerBudgetStartMs),
         ),
       });
-      const story = await publishInstagramMedia(igUserId, storyContainerId, accessToken);
+      const story = await publishInstagramMedia(
+        igUserId,
+        storyContainerId,
+        accessToken,
+        undefined,
+        undefined,
+        workerPublishDeadline(workerBudgetStartMs),
+      );
       console.log("Instagram 'Also share to Story' published successfully");
       return { id: story.id, url: username ? `https://www.instagram.com/stories/${username}/` : "https://instagram.com" };
     } catch (e) {
@@ -6298,6 +6642,18 @@ export async function postToInstagram(
     }
 
     // A resumed run already has the container; creating another would publish twice.
+    const pageCollaboratorArgs = {
+      isCollaboratorError,
+      onCollaboratorDropped: (skippedCollaborator: string, error: { code?: number; message?: string }) => {
+        console.warn("Collaborator rejected by Instagram API, retrying without collaborator:", metaFailureSummary(error, accessToken));
+        warnings.push(`Collaborator @${skippedCollaborator} was skipped — their account must be a Business or Creator account to accept API collaboration invites`);
+      },
+      onCoverDropped: (error: { code?: number; message?: string }) => {
+        console.warn("The Reel cover was refused by Instagram, retrying without it:", metaFailureSummary(error, accessToken));
+        warnings.push("The Reel cover image was refused by Instagram, so the Reel was published without it.");
+      },
+    };
+    const containerCarriedCover = timing.resume?.deferral.carried_cover ?? Boolean(reelsBody.cover_url);
     let reelContainerId: string;
     if (timing.resume) {
       reelContainerId = timing.resume.deferral.container_id;
@@ -6319,18 +6675,10 @@ export async function postToInstagram(
       // A rejected cover or a rejected collaborator must not fail the Reel: Meta
       // refuses the whole container, and each of them is dropped once.
       const createData = await createReelContainer({
-        deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
+        deadlineMs: createDeadlineMs,
         body: reelsBody,
         thumbnailOffset: coverThumbnailOffset,
-        isCollaboratorError: (error) => error.code === 210 || error.message?.includes("not visible") === true,
-        onCollaboratorDropped: (skippedCollaborator, error) => {
-          console.warn("Collaborator rejected by Instagram API, retrying without collaborator:", metaFailureSummary(error, accessToken));
-          warnings.push(`Collaborator @${skippedCollaborator} was skipped — their account must be a Business or Creator account to accept API collaboration invites`);
-        },
-        onCoverDropped: (error) => {
-          console.warn("The Reel cover was refused by Instagram, retrying without it:", metaFailureSummary(error, accessToken));
-          warnings.push("The Reel cover image was refused by Instagram, so the Reel was published without it.");
-        },
+        ...pageCollaboratorArgs,
         create: () => igMediaCreateWithLocationRetry(
           `https://graph.facebook.com/v18.0/${igUserId}/media`,
           reelsBody,
@@ -6349,15 +6697,21 @@ export async function postToInstagram(
     try {
       reelStatus = await pollContainerStatus(reelContainerId, accessToken, {
         deferKind: "ig_reel",
-        deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
+        deadlineMs: deferrableDeadline(timing.deadlineMs, workerBudgetStartMs),
       }, 60, 2000, observeReply);
     } catch (waitError) {
-      // On a resumed run a confirmed terminal container failure is settled
-      // failed here. Meta's sanitized reason is kept, and the cover hint is
-      // added only when a cover was carried: the status itself does not prove
-      // the cover was the cause.
-      if (timing.resume && isTerminalContainerFailure(waitError) && reelsBody.cover_url) {
-        throw new Error(resumedReelTerminalFailureMessage(terminalContainerFailureReason(waitError) ?? "ERROR"));
+      // A resumed run never replaces the deferred container: it keeps Meta's
+      // reason and adds the cover hint only when that container carried a cover.
+      if (timing.resume) {
+        if (isTerminalContainerFailure(waitError) && containerCarriedCover) {
+          const reason = terminalContainerFailureReason(waitError) ?? "ERROR";
+          throw new TerminalContainerFailureError("instagram", reason, resumedReelTerminalFailureMessage(reason));
+        }
+        if (waitError instanceof ContainerStillProcessing) {
+          if (unrecordedStory) waitError.unrecordedStory = unrecordedStory;
+          waitError.carriedCover = containerCarriedCover;
+        }
+        throw waitError;
       }
       // Meta can refuse the container while it processes it, and the cover is a
       // usual reason. The container was never published, so one coverless
@@ -6369,11 +6723,18 @@ export async function postToInstagram(
           error: waitError,
           body: reelsBody,
           thumbnailOffset: coverThumbnailOffset,
+          createDeadlineMs,
           createContainer: async () => {
-            const retryData = await igMediaCreateWithLocationRetry(
-              `https://graph.facebook.com/v18.0/${igUserId}/media`,
-              reelsBody,
-            );
+            const retryData = await createReelContainer({
+              deadlineMs: createDeadlineMs,
+              body: reelsBody,
+              thumbnailOffset: coverThumbnailOffset,
+              ...pageCollaboratorArgs,
+              create: () => igMediaCreateWithLocationRetry(
+                `https://graph.facebook.com/v18.0/${igUserId}/media`,
+                reelsBody,
+              ),
+            });
             if (retryData.error) throw new Error(metaFailureSummary(retryData.error, accessToken));
             // A reply with neither an error nor an id is an error too: polling
             // "undefined" would invent a container Meta never created.
@@ -6381,18 +6742,24 @@ export async function postToInstagram(
           },
           poll: (containerId) => pollContainerStatus(containerId, accessToken, {
             deferKind: "ig_reel",
-            deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
+            deadlineMs: deferrableDeadline(timing.deadlineMs, workerBudgetStartMs),
           }, 60, 2000, observeReply),
         });
       } catch (fallbackError) {
         // The replacement's own deferral must carry the live story too, or a
         // later resume could publish the Story a second time.
-        if (fallbackError instanceof ContainerStillProcessing && unrecordedStory) fallbackError.unrecordedStory = unrecordedStory;
+        if (fallbackError instanceof ContainerStillProcessing) {
+          if (unrecordedStory) fallbackError.unrecordedStory = unrecordedStory;
+          fallbackError.carriedCover = Boolean(reelsBody.cover_url);
+        }
         throw fallbackError;
       }
       if (!recovered) {
         // The pending row carries a story that could not be recorded, or it would be lost here.
-        if (waitError instanceof ContainerStillProcessing && unrecordedStory) waitError.unrecordedStory = unrecordedStory;
+        if (waitError instanceof ContainerStillProcessing) {
+          if (unrecordedStory) waitError.unrecordedStory = unrecordedStory;
+          waitError.carriedCover = Boolean(reelsBody.cover_url);
+        }
         throw waitError;
       }
       reelContainerId = recovered.containerId;
@@ -6426,9 +6793,21 @@ export async function postToInstagram(
       // A publish Instagram did not confirm is left for the reconciler, carrying the unrecorded
       // story like the wait above.
       try {
-        publishData = await publishInstagramMedia(igUserId, reelContainerId, accessToken, "ig_reel", observeReply);
+        publishData = await publishInstagramMedia(
+          igUserId,
+          reelContainerId,
+          accessToken,
+          "ig_reel",
+          observeReply,
+          workerPublishDeadline(workerBudgetStartMs),
+        );
       } catch (publishError) {
-        if (publishError instanceof ContainerStillProcessing && unrecordedStory) publishError.unrecordedStory = unrecordedStory;
+        if (publishError instanceof ContainerStillProcessing) {
+          if (unrecordedStory) publishError.unrecordedStory = unrecordedStory;
+          publishError.carriedCover = timing.resume
+            ? containerCarriedCover
+            : Boolean(reelsBody.cover_url);
+        }
         throw publishError;
       }
     }
@@ -6508,7 +6887,7 @@ export async function postToInstagram(
     console.log("Instagram container creation response:", metaReplyDiagnostic(createData));
 
     // Retry without collaborator if "User not visible" error
-    if (createData.error && imageBody.collaborators && (createData.error.code === 210 || createData.error.message?.includes("not visible"))) {
+    if (shouldRetryWithoutCollaborator(createData, imageBody, createDeadlineMs)) {
       const skippedCollaborator = (imageBody.collaborators as string[])[0];
       console.warn("Collaborator rejected by Instagram API, retrying without collaborator:", metaFailureSummary(createData.error, accessToken));
       delete imageBody.collaborators;
@@ -6527,7 +6906,14 @@ export async function postToInstagram(
     await pollContainerStatus(containerId, accessToken, { deadlineMs: timing.deadlineMs }, 60, 2000, observeReply);
 
     // Publish the media with retry logic
-    const publishData = await publishInstagramMedia(igUserId, containerId, accessToken, undefined, observeReply);
+    const publishData = await publishInstagramMedia(
+      igUserId,
+      containerId,
+      accessToken,
+      undefined,
+      observeReply,
+      workerPublishDeadline(workerBudgetStartMs),
+    );
 
     // Post first comment
     await postInstagramFirstComment(publishData.id);
@@ -6602,7 +6988,7 @@ export async function postToInstagram(
         "instagram",
         containerIds,
         (id) => `https://graph.facebook.com/v18.0/${id}?fields=${CONTAINER_STATUS_FIELDS.instagram}&access_token=${accessToken}`,
-        { deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS), maxAttempts: 30, intervalMs: 2000, observeReply, formatProviderMessage: (message) => safeNativeMetaMessage(message, accessToken) },
+        { deadlineMs: deferrableDeadline(timing.deadlineMs, workerBudgetStartMs), maxAttempts: 30, intervalMs: 2000, observeReply, formatProviderMessage: (message) => safeNativeMetaMessage(message, accessToken) },
       );
       // Instagram refuses a carousel missing a child, so one failed child fails the carousel.
       if (children.dropped.length > 0) throw new Error(containerFailureMessage("instagram", children.dropped[0].reason));
@@ -6633,7 +7019,7 @@ export async function postToInstagram(
       );
 
       // Retry without collaborator if "User not visible" error
-      if (carouselData.error && carouselBody.collaborators && (carouselData.error.code === 210 || carouselData.error.message?.includes("not visible"))) {
+      if (shouldRetryWithoutCollaborator(carouselData, carouselBody, createDeadlineMs)) {
         const skippedCollaborator = (carouselBody.collaborators as string[])[0];
         console.warn("Collaborator rejected by Instagram API, retrying without collaborator:", metaFailureSummary(carouselData.error, accessToken));
         delete carouselBody.collaborators;
@@ -6653,7 +7039,7 @@ export async function postToInstagram(
     try {
       carouselStatus = await pollContainerStatus(carouselId, accessToken, {
         deferKind: "ig_carousel",
-        deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
+        deadlineMs: deferrableDeadline(timing.deadlineMs, workerBudgetStartMs),
       }, 60, 2000, observeReply);
     } catch (waitError) {
       // The pending row carries a story that could not be recorded, or it would be lost here.
@@ -6683,7 +7069,14 @@ export async function postToInstagram(
       // A publish Instagram did not confirm is left for the reconciler, carrying the unrecorded
       // story like the wait above.
       try {
-        publishData = await publishInstagramMedia(igUserId, carouselId, accessToken, "ig_carousel", observeReply);
+        publishData = await publishInstagramMedia(
+          igUserId,
+          carouselId,
+          accessToken,
+          "ig_carousel",
+          observeReply,
+          workerPublishDeadline(workerBudgetStartMs),
+        );
       } catch (publishError) {
         if (publishError instanceof ContainerStillProcessing && unrecordedStory) publishError.unrecordedStory = unrecordedStory;
         throw publishError;
@@ -6756,6 +7149,7 @@ function publishBusinessLoginMedia(
   accessToken: string,
   deferKind?: DeferredKind,
   observeReply?: ObserveMetaReply,
+  deadlineMs = workerPublishDeadline(WORKER_STARTED_AT_MS),
 ): Promise<{ id: string }> {
   return publishContainer({
     publish: async (timeoutMs) => {
@@ -6780,7 +7174,7 @@ function publishBusinessLoginMedia(
       accessToken,
       observeReply,
     ),
-  }, { creationId, deferKind, requestTimeoutMs: 30000, deadlineMs: workerPublishDeadline(WORKER_STARTED_AT_MS) });
+  }, { creationId, deferKind, requestTimeoutMs: 30000, deadlineMs });
 }
 
 /**
@@ -6827,6 +7221,10 @@ export async function postToInstagramBusinessLogin(
   // and a Threads post publish the video as it is. A missing or unusable cover is
   // not a failure — the Reel is published without it.
   const reelCoverUrl = await approvedReelCoverUrl(supabase, metadata);
+  const workerBudgetStartMs = timing.resume
+    ? WORKER_STARTED_AT_MS
+    : interactiveWorkerStartMs(WORKER_STARTED_AT_MS, Date.now(), timing.startedAtMs);
+  const createDeadlineMs = resolveCreateDeadlineMs(timing, workerBudgetStartMs);
   const warnings: string[] = [];
   const subResults: NonNullable<PlatformPostResult["subResults"]> = [];
 
@@ -6965,17 +7363,8 @@ export async function postToInstagramBusinessLogin(
       locationDebug.media_container_body_had_location_id = locationAttempted;
       locationDebug.media_container_location_id_sent = locationAttempted ? String(body.location_id) : null;
     }
-    const doFetch = async (b: Record<string, unknown>) => {
-      const r = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(b),
-      });
-      const reply = await r.json();
-      await observeReply?.(r.status, reply);
-      if (reply && typeof reply === "object") reply.httpStatus = r.status;
-      return reply;
-    };
+    const doFetch = (b: Record<string, unknown>) =>
+      postIgContainerCreate(endpoint, b, observeReply, { deadlineMs: createDeadlineMs });
     let data = await doFetch(body);
     if (locationDebug.meta_media_create_success === null) {
       locationDebug.meta_media_create_success = !data?.error;
@@ -6984,7 +7373,9 @@ export async function postToInstagramBusinessLogin(
     if (
       locationAttempted &&
       data?.error &&
-      isIgLocationError(data.error as { message?: string; code?: number; error_subcode?: number })
+      classifyMetaFailure(data.error, data.httpStatus) === "request" &&
+      isIgLocationError(data.error as { message?: string; code?: number; error_subcode?: number }) &&
+      hasCreateRetryBudget(createDeadlineMs)
     ) {
       console.warn(
         `Instagram (BL): location-related error on /media — retrying without location_id (code=${(data.error as { code?: number }).code})`
@@ -7254,6 +7645,7 @@ export async function postToInstagramBusinessLogin(
     if (wantFeed && !wantReel) {
       warnings.push("Instagram feed-video posts are published as Reels (Meta API requirement).");
     }
+    let currentCarriedCover = timing.resume?.deferral.carried_cover ?? Boolean(reelCoverUrl);
     try {
       const reelsBody: Record<string, unknown> = {
         media_type: "REELS",
@@ -7273,27 +7665,33 @@ export async function postToInstagramBusinessLogin(
       }
       if (await checkBLLocationEligibility()) reelsBody.location_id = instagramLocationId;
 
+      const blCollaboratorArgs = {
+        isCollaboratorError,
+        onCollaboratorDropped: (skipped: string, error: { code?: number; message?: string }) => {
+          console.warn("Collaborator rejected by Instagram API, retrying without collaborator:", metaFailureSummary(error, accessToken));
+          warnings.push(`Collaborator @${skipped} skipped — must be a Business or Creator account.`);
+        },
+        onCoverDropped: (error: { code?: number; message?: string }) => {
+          console.warn("The Reel cover was refused by Instagram, retrying without it:", metaFailureSummary(error, accessToken));
+          warnings.push("The Reel cover image was refused by Instagram, so the Reel was published without it.");
+        },
+      };
+      const containerCarriedCover = timing.resume?.deferral.carried_cover ?? Boolean(reelsBody.cover_url);
+      currentCarriedCover = containerCarriedCover;
       // A resumed run already has the container; creating another would publish twice.
       const createData: Awaited<ReturnType<typeof blMediaCreateWithLocationRetry>> = timing.resume
         ? { id: timing.resume.deferral.container_id }
         : await createReelContainer({
-          deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
+          deadlineMs: createDeadlineMs,
           body: reelsBody,
           thumbnailOffset: coverThumbnailOffset,
-          isCollaboratorError: (error) => error.code === 210 || error.message?.includes("not visible") === true,
-          onCollaboratorDropped: (skipped, error) => {
-            console.warn("Collaborator rejected by Instagram API, retrying without collaborator:", metaFailureSummary(error, accessToken));
-            warnings.push(`Collaborator @${skipped} skipped — must be a Business or Creator account.`);
-          },
-          onCoverDropped: (error) => {
-            console.warn("The Reel cover was refused by Instagram, retrying without it:", metaFailureSummary(error, accessToken));
-            warnings.push("The Reel cover image was refused by Instagram, so the Reel was published without it.");
-          },
+          ...blCollaboratorArgs,
           create: () => blMediaCreateWithLocationRetry(
             `https://graph.instagram.com/v22.0/${igUserId}/media`,
             reelsBody,
           ),
         });
+      if (!timing.resume) currentCarriedCover = Boolean(reelsBody.cover_url);
 
       if (createData.error) {
         let msg = metaFailureSummary(createData.error, accessToken);
@@ -7311,14 +7709,20 @@ export async function postToInstagramBusinessLogin(
         try {
           reelStatus = await pollBusinessLoginContainerStatus(containerId, accessToken, {
             deferKind: "ig_business_reel",
-            deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
+            deadlineMs: deferrableDeadline(timing.deadlineMs, workerBudgetStartMs),
           }, 30, 2000, observeReply);
         } catch (waitError) {
-          // On a resumed run a confirmed terminal container failure is settled
-          // failed here, with Meta's reason kept and the cover hint only when
-          // a cover was carried.
-          if (timing.resume && isTerminalContainerFailure(waitError) && reelsBody.cover_url) {
-            throw new Error(resumedReelTerminalFailureMessage(terminalContainerFailureReason(waitError) ?? "ERROR"));
+          // A resumed run never replaces the deferred container: it keeps Meta's
+          // reason and adds the cover hint only when that container carried a cover.
+          if (timing.resume) {
+            if (isTerminalContainerFailure(waitError) && containerCarriedCover) {
+              const reason = terminalContainerFailureReason(waitError) ?? "ERROR";
+              throw new TerminalContainerFailureError("instagram", reason, resumedReelTerminalFailureMessage(reason));
+            }
+            if (waitError instanceof ContainerStillProcessing) {
+              waitError.carriedCover = containerCarriedCover;
+            }
+            throw waitError;
           }
           // Meta can refuse the container while it processes it, and the cover is
           // a usual reason. The container was never published, so one coverless
@@ -7328,19 +7732,30 @@ export async function postToInstagramBusinessLogin(
             error: waitError,
             body: reelsBody,
             thumbnailOffset: coverThumbnailOffset,
+            createDeadlineMs,
             createContainer: async () => {
-              const retryData = await blMediaCreateWithLocationRetry(
-                `https://graph.instagram.com/v22.0/${igUserId}/media`,
-                reelsBody,
-              );
+              const retryData = await createReelContainer({
+                deadlineMs: createDeadlineMs,
+                body: reelsBody,
+                thumbnailOffset: coverThumbnailOffset,
+                ...blCollaboratorArgs,
+                create: () => blMediaCreateWithLocationRetry(
+                  `https://graph.instagram.com/v22.0/${igUserId}/media`,
+                  reelsBody,
+                ),
+              });
               if (retryData.error) throw new Error(metaFailureSummary(retryData.error, accessToken));
               // A reply with neither an error nor an id is an error too: polling
               // "undefined" would invent a container Meta never created.
-              return graphId(retryData, "Instagram coverless reel container");
+              const replacementId = graphId(retryData, "Instagram coverless reel container");
+              // Clear before polling so a ContainerStillProcessing deferral on the
+              // replacement records carried_cover = false.
+              currentCarriedCover = false;
+              return replacementId;
             },
             poll: (id) => pollBusinessLoginContainerStatus(id, accessToken, {
               deferKind: "ig_business_reel",
-              deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
+              deadlineMs: deferrableDeadline(timing.deadlineMs, workerBudgetStartMs),
             }, 30, 2000, observeReply),
           });
           if (!recovered) throw waitError;
@@ -7373,7 +7788,14 @@ export async function postToInstagramBusinessLogin(
             warnings.push(note);
           }
         } else {
-          const publishData = await publishBusinessLoginMedia(igUserId, containerId, accessToken, "ig_business_reel", observeReply);
+          const publishData = await publishBusinessLoginMedia(
+            igUserId,
+            containerId,
+            accessToken,
+            "ig_business_reel",
+            observeReply,
+            workerPublishDeadline(workerBudgetStartMs),
+          );
           const blDebug = await finalizeBLLocationDebug(publishData.id);
           const rowId = await insertIGRow(subtype, "success", publishData.id, fallbackUrl, undefined, {
             shared_to_feed: shareToFeed,
@@ -7386,7 +7808,10 @@ export async function postToInstagramBusinessLogin(
       }
     } catch (e) {
       // Not a failure: the main loop records the container for the reconciler to finish.
-      if (e instanceof ContainerStillProcessing) throw e;
+      if (e instanceof ContainerStillProcessing) {
+        if (e.carriedCover === undefined) e.carriedCover = currentCarriedCover;
+        throw e;
+      }
       const msg = e instanceof Error ? e.message : String(e);
       const subtype = wantReel ? "reel" : "feed";
       await insertIGRow(subtype, "failed", undefined, undefined, msg);
@@ -7415,7 +7840,7 @@ export async function postToInstagramBusinessLogin(
           imageBody,
         );
 
-        if (createData.error && imageBody.collaborators && (createData.error.code === 210 || createData.error.message?.includes("not visible"))) {
+        if (shouldRetryWithoutCollaborator(createData, imageBody, createDeadlineMs)) {
           const skipped = (imageBody.collaborators as string[])[0];
           delete imageBody.collaborators;
           warnings.push(`Collaborator @${skipped} skipped.`);
@@ -7432,7 +7857,14 @@ export async function postToInstagramBusinessLogin(
         } else {
           const containerId = graphId(createData, "Instagram feed container");
           await pollBusinessLoginContainerStatus(containerId, accessToken, { deadlineMs: timing.deadlineMs }, 30, 2000, observeReply);
-          const publishData = await publishBusinessLoginMedia(igUserId, containerId, accessToken, undefined, observeReply);
+          const publishData = await publishBusinessLoginMedia(
+            igUserId,
+            containerId,
+            accessToken,
+            undefined,
+            observeReply,
+            workerPublishDeadline(workerBudgetStartMs),
+          );
           const fallbackUrl = username ? `https://www.instagram.com/${username}/` : `https://instagram.com`;
           const blDebug = await finalizeBLLocationDebug(publishData.id);
           const rowId = await insertIGRow("feed", "success", publishData.id, fallbackUrl, undefined, blDebug ? { location_debug: blDebug } : undefined);
@@ -7465,7 +7897,7 @@ export async function postToInstagramBusinessLogin(
             "instagram",
             containerIds,
             (id) => `https://graph.instagram.com/v22.0/${id}?fields=${CONTAINER_STATUS_FIELDS.instagram}&access_token=${accessToken}`,
-            { deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS), maxAttempts: 30, intervalMs: 2000, observeReply, formatProviderMessage: (message) => safeNativeMetaMessage(message, accessToken) },
+            { deadlineMs: deferrableDeadline(timing.deadlineMs, workerBudgetStartMs), maxAttempts: 30, intervalMs: 2000, observeReply, formatProviderMessage: (message) => safeNativeMetaMessage(message, accessToken) },
           );
           // Instagram refuses a carousel missing a child, so one failed child fails the carousel.
           if (children.dropped.length > 0) throw new Error(containerFailureMessage("instagram", children.dropped[0].reason));
@@ -7487,7 +7919,7 @@ export async function postToInstagramBusinessLogin(
             carouselBody,
           );
 
-          if (carouselData.error && carouselBody.collaborators && (carouselData.error.code === 210 || carouselData.error.message?.includes("not visible"))) {
+          if (shouldRetryWithoutCollaborator(carouselData, carouselBody, createDeadlineMs)) {
             const skipped = (carouselBody.collaborators as string[])[0];
             delete carouselBody.collaborators;
             warnings.push(`Collaborator @${skipped} skipped.`);
@@ -7504,7 +7936,7 @@ export async function postToInstagramBusinessLogin(
         // The carousel can be finished later like a reel: the reconciler resumes a still-processing one.
         const carouselStatus = await pollBusinessLoginContainerStatus(carouselId, accessToken, {
           deferKind: "ig_carousel",
-          deadlineMs: deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS),
+          deadlineMs: deferrableDeadline(timing.deadlineMs, workerBudgetStartMs),
         }, 30, 2000, observeReply);
         const fallbackUrl = `https://instagram.com`;
         if (carouselStatus === "PUBLISHED") {
@@ -7530,7 +7962,14 @@ export async function postToInstagramBusinessLogin(
             warnings.push(note);
           }
         } else {
-          const publishData = await publishBusinessLoginMedia(igUserId, carouselId, accessToken, "ig_carousel", observeReply);
+          const publishData = await publishBusinessLoginMedia(
+            igUserId,
+            carouselId,
+            accessToken,
+            "ig_carousel",
+            observeReply,
+            workerPublishDeadline(workerBudgetStartMs),
+          );
           const blDebug = await finalizeBLLocationDebug(publishData.id);
           const rowId = await insertIGRow("feed", "success", publishData.id, fallbackUrl, undefined, blDebug ? { location_debug: blDebug } : undefined);
           subResults.push({ subtype: "feed", status: "success", id: publishData.id, url: fallbackUrl });

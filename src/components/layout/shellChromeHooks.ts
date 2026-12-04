@@ -41,6 +41,7 @@ export interface ShellChromeContextValue {
   resetBlockedNavigation?: () => void;
   registerBlockedDismiss?: (dismiss: () => void) => number | null;
   clearBlockedDismiss?: (attemptId: number) => void;
+  canProceedBlockedAttempt?: (attemptId: number | null) => boolean;
 }
 
 export interface ShellLocationParts {

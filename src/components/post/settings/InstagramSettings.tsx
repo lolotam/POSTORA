@@ -22,7 +22,7 @@ import {
 import { cn } from "@/lib/utils";
 import { getPlatformProfileUrl } from "@/lib/platformProfileUrls";
 import { InstagramReelCoverField, isStoryOnlyInstagramPost, type CoverUploadCoordinator } from "@/features/instagram-reel-cover";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { LocationAutocomplete } from "./LocationAutocomplete";
 import { SavedSuggestionsInput } from "./SavedSuggestionsInput";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
@@ -129,6 +129,15 @@ export function InstagramSettings({
   // Story-only post never reaches the Reel path. The Reel settings and the cover
   // are offered exactly where a Reel will really be published.
   const isReelPost = publishesAsReel && !hasStoryOnly;
+  const showCoverField = isReelPost && canHaveCover;
+  const prevShowCoverFieldRef = useRef(showCoverField);
+  useEffect(() => {
+    const wasShown = prevShowCoverFieldRef.current;
+    prevShowCoverFieldRef.current = showCoverField;
+    if (wasShown && !showCoverField) {
+      coverUploadCoordinator?.invalidate?.();
+    }
+  }, [showCoverField, coverUploadCoordinator]);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const { flags } = useFeatureFlags();
   const { t } = useTranslation("postsettings");

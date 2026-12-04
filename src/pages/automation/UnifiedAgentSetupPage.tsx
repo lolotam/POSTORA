@@ -476,8 +476,7 @@ export default function UnifiedAgentSetupPage({ lockedPlatform }: UnifiedAgentSe
           open={pending}
           onCancel={cancel}
           onDiscard={() => {
-            setAgentDirty(false);
-            confirmDiscard();
+            confirmDiscard(() => setAgentDirty(false));
           }}
         />
       </div>
