@@ -300,6 +300,127 @@ export function parseStoryDeferralMarkers(raw: unknown): Map<string, StoryDeferr
 }
 
 /**
+ * Whether two markers are the SAME stored marker.
+ *
+ * `connectionVersion` is compared through `?? null` so a legacy marker written
+ * before the fence version existed still matches an explicit `null`.
+ */
+export function storyDeferralMarkersMatch(
+  left: StoryDeferralMarker | undefined,
+  right: StoryDeferralMarker | undefined,
+): boolean {
+  if (!left || !right) return false;
+  return (
+    left.deferredAt === right.deferredAt &&
+    left.bindingAnchor === right.bindingAnchor &&
+    (left.connectionVersion ?? null) === (right.connectionVersion ?? null)
+  );
+}
+
+/** Whether two markers were stamped against the same binding identity. */
+function sameStoryDeferralBinding(
+  left: StoryDeferralMarker,
+  right: StoryDeferralMarker,
+): boolean {
+  return (
+    left.bindingAnchor === right.bindingAnchor &&
+    (left.connectionVersion ?? null) === (right.connectionVersion ?? null)
+  );
+}
+
+/**
+ * Orders two markers that belong to DIFFERENT bindings.
+ *
+ * `connection_version` is backed by the monotonic high-water fence, so when
+ * both markers carry one the HIGHER version is the current binding in BOTH
+ * directions: a marker stamped against a superseded binding loses even when its
+ * worker's clock ran ahead and its `deferredAt` is later. Legacy markers with
+ * no version fall back to `bindingAnchor` ordering. `null` means the order
+ * cannot be established at all.
+ */
+function compareStoryDeferralBindingOrder(
+  candidate: StoryDeferralMarker,
+  existing: StoryDeferralMarker,
+): -1 | 1 | null {
+  if (
+    typeof candidate.connectionVersion === "number" &&
+    typeof existing.connectionVersion === "number" &&
+    candidate.connectionVersion !== existing.connectionVersion
+  ) {
+    return candidate.connectionVersion < existing.connectionVersion ? -1 : 1;
+  }
+  const candidateAnchorMs = parseTimestamp(candidate.bindingAnchor);
+  const existingAnchorMs = parseTimestamp(existing.bindingAnchor);
+  if (
+    candidateAnchorMs !== null &&
+    existingAnchorMs !== null &&
+    candidateAnchorMs !== existingAnchorMs
+  ) {
+    return candidateAnchorMs < existingAnchorMs ? -1 : 1;
+  }
+  return null;
+}
+
+/**
+ * Merges this worker's pending Story-guard markers into the latest stored
+ * document, preserving concurrent writers' work.
+ *
+ * A worker can read a binding, be overtaken by a relink plus another worker's
+ * marker, and only then stamp its own marker — so timestamp order alone would
+ * let a marker verified against a SUPERSEDED binding overwrite the replacement
+ * binding's valid backoff. Binding identity decides first; timestamps only
+ * break ties inside one binding.
+ */
+export function mergeStoryDeferralMarkers(input: {
+  latestMarkers: ReadonlyMap<string, StoryDeferralMarker>;
+  pendingUpdates: ReadonlyMap<string, StoryDeferralMarker>;
+  clearedAccountIds: ReadonlySet<string>;
+  selectionMarkers: ReadonlyMap<string, StoryDeferralMarker>;
+}): Map<string, StoryDeferralMarker> {
+  const merged = new Map(input.latestMarkers);
+  for (const accountId of input.clearedAccountIds) {
+    if (
+      storyDeferralMarkersMatch(
+        input.selectionMarkers.get(accountId),
+        merged.get(accountId),
+      )
+    ) {
+      merged.delete(accountId);
+    }
+  }
+  for (const [accountId, marker] of input.pendingUpdates.entries()) {
+    const existing = merged.get(accountId);
+    if (!existing) {
+      merged.set(accountId, marker);
+      continue;
+    }
+    if (sameStoryDeferralBinding(existing, marker)) {
+      const existingMs = Date.parse(existing.deferredAt);
+      const nextMs = Date.parse(marker.deferredAt);
+      if (Number.isFinite(existingMs) && Number.isFinite(nextMs) && existingMs > nextMs) {
+        continue;
+      }
+      merged.set(accountId, marker);
+      continue;
+    }
+    const order = compareStoryDeferralBindingOrder(marker, existing);
+    if (order !== null) {
+      if (order < 0) continue;
+      merged.set(accountId, marker);
+      continue;
+    }
+    // Indeterminate binding order: keep a marker that appeared AFTER this
+    // worker's selection snapshot, so a concurrent writer's backoff is never
+    // clobbered by a blind overwrite.
+    if (!storyDeferralMarkersMatch(input.selectionMarkers.get(accountId), existing)) {
+      continue;
+    }
+    merged.set(accountId, marker);
+  }
+  return merged;
+}
+
+/**
  * Serializes Story-guard retry markers with bounded retention and size so the
  * `app_settings` document cannot grow without bound.
  */

@@ -1,12 +1,16 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
   ACCOUNT_WORST_CASE_MS,
+  CADENCE_ROWS_RESERVE_MS,
   computeGrantBindingsDeadlineMs,
   computeGrantCandidateDeadlineMs,
+  computeGrantMetadataDeadlineMs,
   computeGrantSliceDeadlineMs,
   computeHealthPrefixDeadlineMs,
   computeHealthScanDeadlineMs,
+  computeHealthTailDeadlineMs,
   computeStoryMarkerDeadlineMs,
+  GRANT_ALERT_DELIVERY_RESERVE_MS,
   GRANT_METADATA_RESERVE_MS,
   GRANT_SCAN_BUDGET_MS,
   HEALTH_REPORT_BUDGET_MS,
@@ -109,5 +113,67 @@ Deno.test("grant slice deadline reserves tail resume budget and respects grant c
   assertEquals(
     computeStoryMarkerDeadlineMs(start + 56_000, start),
     start + WORKER_HEALTH_DEADLINE_MS,
+  );
+});
+
+Deno.test("grant metadata deadline reserves cadence-row budget only when cadence candidates exist", () => {
+  const start = 1_700_000_000_000;
+  const grantDeadline = start + 4_000;
+  // No cadence candidates: the grant lookups keep the whole slice.
+  assertEquals(
+    computeGrantMetadataDeadlineMs(start, grantDeadline, false),
+    grantDeadline,
+  );
+  // With candidates, the full CADENCE_ROWS_RESERVE_MS is held back when a third
+  // of what remains is larger than the reserve.
+  assertEquals(
+    computeGrantMetadataDeadlineMs(start, grantDeadline, true),
+    grantDeadline - CADENCE_ROWS_RESERVE_MS,
+  );
+});
+
+Deno.test("grant metadata deadline caps the cadence reserve to a third of a short remaining slice", () => {
+  const start = 1_700_000_000_000;
+  // 900ms left: min(750, floor(900 / 3) = 300) = 300ms reserved.
+  assertEquals(
+    computeGrantMetadataDeadlineMs(start, start + 900, true),
+    start + 600,
+  );
+  // An already-expired slice reserves nothing rather than going negative.
+  assertEquals(
+    computeGrantMetadataDeadlineMs(start, start - 500, true),
+    start - 500,
+  );
+});
+
+Deno.test("health tail deadline keeps the full deadline when no expiring grant needs delivery", () => {
+  const requestStartedAt = 1_700_000_000_000;
+  const healthDeadline = requestStartedAt + 12_000;
+  assertEquals(
+    computeHealthTailDeadlineMs(requestStartedAt, healthDeadline, false),
+    healthDeadline,
+  );
+});
+
+Deno.test("health tail deadline leaves grant-alert delivery room on a slow sweep", () => {
+  const requestStartedAt = 1_700_000_000_000;
+  const capped = requestStartedAt + WORKER_HEALTH_DEADLINE_MS - GRANT_ALERT_DELIVERY_RESERVE_MS;
+  // Health started at +49s, so its own deadline is the worker deadline (57s).
+  const healthDeadline = requestStartedAt + WORKER_HEALTH_DEADLINE_MS;
+  assertEquals(
+    computeHealthTailDeadlineMs(requestStartedAt, healthDeadline, true),
+    capped,
+  );
+  // The reserve must leave real headroom before the 60s edge worker kill.
+  assertEquals(capped - requestStartedAt, 52_000);
+  assertEquals(WORKER_CEILING_MS - (capped - requestStartedAt) >= GRANT_ALERT_DELIVERY_RESERVE_MS, true);
+});
+
+Deno.test("health tail deadline never extends a fast sweep's own deadline", () => {
+  const requestStartedAt = 1_700_000_000_000;
+  const fastDeadline = requestStartedAt + 12_000;
+  assertEquals(
+    computeHealthTailDeadlineMs(requestStartedAt, fastDeadline, true),
+    fastDeadline,
   );
 });

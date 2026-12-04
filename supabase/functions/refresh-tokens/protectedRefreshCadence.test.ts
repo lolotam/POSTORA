@@ -8,6 +8,7 @@ import {
   isCadenceCandidate,
   isGrantExpiring,
   isStoryGuardOnlyRow,
+  mergeStoryDeferralMarkers,
   oldestDueDays,
   parseProtectedCadenceSettings,
   parseStoryDeferralMarkers,
@@ -22,9 +23,11 @@ import {
   sanitizeCadenceReason,
   scopeCadenceRowToBinding,
   serializeStoryDeferralMarkers,
+  storyDeferralMarkersMatch,
   storyDeferralRetryTimestamps,
   type CadenceAccountView,
   type CadenceRowView,
+  type StoryDeferralMarker,
 } from "./protectedRefreshCadence.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -1139,4 +1142,195 @@ Deno.test("story deferral markers ignore _version, require live binding, and cle
   assertEquals(retryTimestamps.has("acct_same_ms_relink"), false);
   // Unlinked account without a live binding does not keep backoff.
   assertEquals(retryTimestamps.has("acct_unlinked"), false);
+});
+
+const V4_ANCHOR = "2026-11-20T00:00:00.000Z";
+const V5_ANCHOR = "2026-11-25T00:00:00.000Z";
+
+Deno.test("a delayed marker from a superseded binding never replaces the replacement binding's backoff", () => {
+  // Worker 1 read binding v4, the owner relinked to v5, Worker 2 wrote a v5
+  // marker, and only THEN did Worker 1's response land with a LATER deferredAt.
+  const storedV5: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T10:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+    connectionVersion: 5,
+  };
+  const delayedV4: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T11:00:00.000Z",
+    bindingAnchor: V4_ANCHOR,
+    connectionVersion: 4,
+  };
+  const merged = mergeStoryDeferralMarkers({
+    latestMarkers: new Map([["acct-1", storedV5]]),
+    pendingUpdates: new Map([["acct-1", delayedV4]]),
+    clearedAccountIds: new Set(),
+    selectionMarkers: new Map(),
+  });
+  assertEquals(merged.get("acct-1"), storedV5);
+});
+
+Deno.test("a verified newer-binding marker replaces an older one even when the older marker is clock-skewed later", () => {
+  const storedV4Skewed: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T23:00:00.000Z",
+    bindingAnchor: V4_ANCHOR,
+    connectionVersion: 4,
+  };
+  const verifiedV5: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T12:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+    connectionVersion: 5,
+  };
+  const merged = mergeStoryDeferralMarkers({
+    latestMarkers: new Map([["acct-1", storedV4Skewed]]),
+    pendingUpdates: new Map([["acct-1", verifiedV5]]),
+    clearedAccountIds: new Set(),
+    selectionMarkers: new Map(),
+  });
+  assertEquals(merged.get("acct-1"), verifiedV5);
+});
+
+Deno.test("markers on the same binding are ordered by deferredAt", () => {
+  const earlier: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T10:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+    connectionVersion: 5,
+  };
+  const later: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T11:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+    connectionVersion: 5,
+  };
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", later]]),
+      pendingUpdates: new Map([["acct-1", earlier]]),
+      clearedAccountIds: new Set(),
+      selectionMarkers: new Map(),
+    }).get("acct-1"),
+    later,
+  );
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", earlier]]),
+      pendingUpdates: new Map([["acct-1", later]]),
+      clearedAccountIds: new Set(),
+      selectionMarkers: new Map(),
+    }).get("acct-1"),
+    later,
+  );
+});
+
+Deno.test("legacy markers with no connection version fall back to binding anchor order", () => {
+  const olderAnchor: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T12:00:00.000Z",
+    bindingAnchor: V4_ANCHOR,
+  };
+  const newerAnchor: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T10:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+  };
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", olderAnchor]]),
+      pendingUpdates: new Map([["acct-1", newerAnchor]]),
+      clearedAccountIds: new Set(),
+      selectionMarkers: new Map(),
+    }).get("acct-1"),
+    newerAnchor,
+  );
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", newerAnchor]]),
+      pendingUpdates: new Map([["acct-1", olderAnchor]]),
+      clearedAccountIds: new Set(),
+      selectionMarkers: new Map(),
+    }).get("acct-1"),
+    newerAnchor,
+  );
+});
+
+Deno.test("an indeterminate binding order keeps a marker written after this worker's selection", () => {
+  // Different binding identities that neither the fence version (one side is a
+  // legacy marker with no version) nor the anchor (both unanchored) can order.
+  const stored: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T10:00:00.000Z",
+    bindingAnchor: null,
+    connectionVersion: 5,
+  };
+  const pending: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T11:00:00.000Z",
+    bindingAnchor: null,
+    connectionVersion: null,
+  };
+  // The stored marker is NOT the one this worker selected: it appeared
+  // concurrently, so it survives.
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", stored]]),
+      pendingUpdates: new Map([["acct-1", pending]]),
+      clearedAccountIds: new Set(),
+      selectionMarkers: new Map(),
+    }).get("acct-1"),
+    stored,
+  );
+  // The stored marker IS the selected one: this worker still owns it.
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", stored]]),
+      pendingUpdates: new Map([["acct-1", pending]]),
+      clearedAccountIds: new Set(),
+      selectionMarkers: new Map([["acct-1", stored]]),
+    }).get("acct-1"),
+    pending,
+  );
+});
+
+Deno.test("a clear only removes a marker this worker actually selected", () => {
+  const selected: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T10:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+    connectionVersion: 5,
+  };
+  const concurrent: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T11:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+    connectionVersion: 5,
+  };
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", selected]]),
+      pendingUpdates: new Map(),
+      clearedAccountIds: new Set(["acct-1"]),
+      selectionMarkers: new Map([["acct-1", selected]]),
+    }).has("acct-1"),
+    false,
+  );
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", concurrent]]),
+      pendingUpdates: new Map(),
+      clearedAccountIds: new Set(["acct-1"]),
+      selectionMarkers: new Map([["acct-1", selected]]),
+    }).get("acct-1"),
+    concurrent,
+  );
+});
+
+Deno.test("storyDeferralMarkersMatch treats a missing connection version as null", () => {
+  const legacy: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T10:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+  };
+  const explicitNull: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T10:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+    connectionVersion: null,
+  };
+  assertEquals(storyDeferralMarkersMatch(legacy, explicitNull), true);
+  assertEquals(storyDeferralMarkersMatch(legacy, undefined), false);
+  assertEquals(storyDeferralMarkersMatch(undefined, undefined), false);
+  assertEquals(
+    storyDeferralMarkersMatch(explicitNull, { ...explicitNull, connectionVersion: 5 }),
+    false,
+  );
 });

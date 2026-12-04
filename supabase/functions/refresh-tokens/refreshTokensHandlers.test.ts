@@ -198,6 +198,29 @@ interface Probe {
   grantReadCalls?: number;
   /** Optional 1-based grant read call index on which to hang until aborted. */
   hangGrantReadCall?: number;
+  /**
+   * Advances the frozen test clock by the REAL wall time a hung read spent
+   * waiting for its abort, so a timeout lands `Date.now()` on the query's own
+   * deadline instead of leaving it behind. Without this a frozen clock makes
+   * every sub-deadline look unspent and the test passes for the wrong reason.
+   */
+  advanceClockOnHungReadAbort?: (elapsedMs: number, current: Probe) => void;
+  /** Optional 1-based paged social_accounts call index whose query REJECTS. */
+  rejectAccountReadCall?: number;
+  /** When true, every meta_protected_refresh_cadence read hangs until aborted. */
+  hangCadenceRowRead?: boolean;
+  /** Read outcome of the persisted Meta grant scan continuation cursor. */
+  grantScanCursorReadMode?: "ok" | "error" | "malformed" | "hang";
+  /** Counter for facebook_user_credential_bindings reads. */
+  bindingReadCalls?: number;
+  /** Optional 1-based binding read call index on which to return a DB error. */
+  failBindingReadCall?: number;
+  /** Optional 1-based binding read call index on which to hang until aborted. */
+  hangBindingReadCall?: number;
+  /** Counts upserts to the persisted Meta grant scan continuation cursor. */
+  grantScanCursorWrites?: number;
+  /** Optional hook invoked on every app_settings read, keyed by setting name. */
+  onAppSettingRead?: (key: string, current: Probe) => void;
   /** Optional hook invoked before reading instagram_story_jobs. */
   onStoryJobRead?: (current: Probe) => void;
   /** Optional hook invoked on each paged social_accounts read. */
@@ -647,6 +670,27 @@ function installClient(current: Probe) {
             current.hangGrantReadCall !== undefined &&
             this.table === "facebook_user_credentials" &&
             current.grantReadCalls === current.hangGrantReadCall;
+          const shouldHangCadenceRowRead =
+            current.hangCadenceRowRead === true &&
+            this.table === "meta_protected_refresh_cadence";
+          const shouldHangGrantCursorRead =
+            current.grantScanCursorReadMode === "hang" &&
+            this.table === "app_settings" &&
+            this.filters.key === "protected_meta_grant_scan_cursor";
+          const shouldHangBindingRead =
+            current.hangBindingReadCall !== undefined &&
+            this.table === "facebook_user_credential_bindings" &&
+            current.bindingReadCalls === current.hangBindingReadCall;
+          const shouldRejectAccountPage =
+            current.rejectAccountReadCall !== undefined &&
+            this.table === "social_accounts" &&
+            this.limitCount !== null &&
+            current.accountPageReadCalls === current.rejectAccountReadCall;
+          if (shouldRejectAccountPage) {
+            // A transport-level rejection, not a `{ error }` body: this is what
+            // `awaitQueryWithDeadline` rethrows when the deadline has not fired.
+            throw new Error("synthetic transport rejection");
+          }
           const isStoryMarkerQuery =
             this.table === "app_settings" &&
             (this.filters.key === "protected_cadence_story_deferral_markers" ||
@@ -656,14 +700,24 @@ function installClient(current: Probe) {
             isStoryMarkerQuery &&
             ((this.op === "select" && current.storyDeferralReadMode === "hang") ||
               (this.op !== "select" && current.storyDeferralWriteMode === "hang"));
-          if (shouldHangAccountPage || shouldHangGrantRead || shouldHangStoryMarker) {
+          if (
+            shouldHangAccountPage ||
+            shouldHangGrantRead ||
+            shouldHangStoryMarker ||
+            shouldHangCadenceRowRead ||
+            shouldHangGrantCursorRead ||
+            shouldHangBindingRead
+          ) {
+            const hangStartedAt = performance.now();
             return new Promise<{ data: unknown; error: unknown }>((_resolve, reject) => {
               if ((shouldHangAccountPage && current.ignoreAbortOnHungRead) || !this.signal) return;
               if (this.signal.aborted) {
+                current.advanceClockOnHungReadAbort?.(performance.now() - hangStartedAt, current);
                 reject(new DOMException("Aborted", "AbortError"));
                 return;
               }
               this.signal.addEventListener("abort", () => {
+                current.advanceClockOnHungReadAbort?.(performance.now() - hangStartedAt, current);
                 reject(new DOMException("Aborted", "AbortError"));
               }, { once: true });
             });
@@ -839,6 +893,7 @@ function installClient(current: Probe) {
           (this.filters.payload as { key?: string } | null)?.key === "protected_meta_grant_scan_cursor"
         ) {
           const val = (this.filters.payload as { value?: unknown } | null)?.value;
+          current.grantScanCursorWrites = (current.grantScanCursorWrites ?? 0) + 1;
           current.grantScanCursor = typeof val === "string" ? val : null;
         }
         if (
@@ -917,7 +972,11 @@ function installClient(current: Probe) {
       }
 
       if (this.table === "facebook_user_credential_bindings") {
+        current.bindingReadCalls = (current.bindingReadCalls ?? 0) + 1;
         current.onBindingRead?.(current, this.one);
+        if (current.bindingReadCalls === current.failBindingReadCall) {
+          return { data: null, error: { message: "binding chunk read failed" } };
+        }
         if (current.authorityMode === "error" && this.one) {
           return { data: null, error: { message: "binding read failed" } };
         }
@@ -1078,6 +1137,9 @@ function appSettingsMutationKey(
 }
 
 function settingsRow(current: Probe, key: string) {  if (current.setting === "throw") throw new Error(`settings read failed ${LEGACY_TOKEN}`);
+  // Fires on every app_settings read, including the credential-mode read that
+  // happens BEFORE the health report: the only reliable pre-health hook.
+  current.onAppSettingRead?.(key, current);
   if (current.setting === "driver-error") {
     return { data: null, error: { message: `settings outage ${LEGACY_TOKEN}` } };
   }
@@ -1134,6 +1196,14 @@ function settingsRow(current: Probe, key: string) {  if (current.setting === "th
     return { data: null, error: null };
   }
   if (key === "protected_meta_grant_scan_cursor") {
+    if (current.grantScanCursorReadMode === "error") {
+      return { data: null, error: { message: "grant scan cursor read outage" } };
+    }
+    if (current.grantScanCursorReadMode === "malformed") {
+      // A present row whose value is not a cursor string: an unknown answer, not
+      // "no cursor".
+      return { data: { value: { unexpected: "shape" } }, error: null };
+    }
     return {
       data: current.grantScanCursor ? { value: current.grantScanCursor } : null,
       error: null,
@@ -6083,6 +6153,12 @@ routeTest("grant timeout preserves verified bindings for cadence evaluation and 
         { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
       ],
       hangGrantReadCall: 2,
+      // Advance the frozen clock by the real time the hung read waited, so the
+      // abort lands `Date.now()` on the query's own deadline. Without this the
+      // clock stays behind and every sub-deadline looks unspent.
+      advanceClockOnHungReadAbort: (elapsedMs) => {
+        nowMs += elapsedMs;
+      },
       onAccountPageRead: () => {
         prefixReads += 1;
         // Prefix scan spends 8.5s on page 5, leaving 1.75s for grant slice and 1.75s reserved for tail.
@@ -6171,6 +6247,613 @@ routeTest("complete tail in on mode produces a full non-partial health score coo
     assertEquals(sweep2.status, 200);
     const alerts2 = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
     assertEquals(alerts2.length, 1);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Round 3 (PR #606): deadline isolation between the grant, cadence and tail
+// reads, cursor-read fallback, and rejection containment.
+// ---------------------------------------------------------------------------
+
+/**
+ * A truncated fleet whose Meta accounts all sit inside the prefix, with one
+ * stale cadence account in Batch 1. Shared by the grant-timeout isolation tests.
+ */
+function round3TruncatedFixture(nowMs: number) {
+  const healthyCredId = "9a2c0001-0000-4000-8000-000000000099";
+  const staleAt = new Date(nowMs - 20 * 24 * 60 * 60 * 1000).toISOString();
+  const metaIds = Array.from({ length: 1600 }, (_, index) =>
+    `0f1c9000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+  );
+  const batch1StaleId = metaIds[900];
+  const tiktokIds = Array.from({ length: 19000 }, (_, index) =>
+    `0f1c9500-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+  );
+  const accounts: AccountRow[] = [
+    ...metaIds.map((id, index) => cadenceAccount({ id, platform_username: `ig_r3_${index}` })),
+    ...tiktokIds.map((id, index) =>
+      account({
+        id,
+        platform: "tiktok",
+        platform_user_id: `tt-r3-${index}`,
+        platform_username: `tt_r3_${index}`,
+        access_token: "tk-1",
+        refresh_token: "rt-1",
+        ig_auth_type: null,
+        token_expires_at: index < 14000
+          ? "2020-01-01T00:00:00.000Z"
+          : new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString(),
+      })
+    ),
+  ];
+  const recentCreatedAt = new Date(nowMs - 2 * 24 * 60 * 60 * 1000).toISOString();
+  const bindings = metaIds.map((id, index) => ({
+    ...cadenceBinding(id),
+    credential_id: index < 800 ? healthyCredId : CREDENTIAL_ID,
+    created_at: id === batch1StaleId ? staleAt : recentCreatedAt,
+    updated_at: id === batch1StaleId ? staleAt : recentCreatedAt,
+  }));
+  return { healthyCredId, staleAt, metaIds, batch1StaleId, accounts, bindings };
+}
+
+routeTest("a Batch-0 grant timeout still verifies Batch-1 bindings and scores the fleet", async () => {
+  const realDateNow = Date.now;
+  let nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const fixture = round3TruncatedFixture(nowMs);
+    let prefixReads = 0;
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: fixture.accounts,
+      bindings: fixture.bindings,
+      cadenceRows: [{
+        social_account_id: fixture.batch1StaleId,
+        last_success_at: fixture.staleAt,
+        last_outcome_at: fixture.staleAt,
+        created_at: fixture.staleAt,
+      }],
+      grantExpiries: [
+        { id: fixture.healthyCredId, token_expires_at: new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      // Hang the FIRST grant read (Batch 0), while Batch 1 still needs bindings.
+      hangGrantReadCall: 1,
+      advanceClockOnHungReadAbort: (elapsedMs) => {
+        nowMs += elapsedMs;
+      },
+      onAccountPageRead: () => {
+        prefixReads += 1;
+        if (prefixReads === 5) {
+          nowMs += 8_500;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // Batch 1's bindings were still verified, so cadence rows were read and the
+    // full fleet was scored with its protected-stale account.
+    const healthAlerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+    assertEquals(healthAlerts.length, 1);
+    const body = JSON.parse(healthAlerts[0].body ?? "{}") as {
+      healthAlert: { totalAccounts: number; protectedStaleCount: number };
+    };
+    assertEquals(body.healthAlert.totalAccounts, 20600);
+    assertEquals(body.healthAlert.protectedStaleCount, 1);
+    // No grant was checked, so no grant alert may leave on partial data.
+    assertEquals(
+      current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert")).length,
+      0,
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+routeTest("a hung cadence-row read on a non-truncated fleet still delivers the grant alert", async () => {
+  const realDateNow = Date.now;
+  let nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: [cadenceAccount()],
+      bindings: [cadenceBinding(CADENCE_ACCOUNT_ID)],
+      grantExpiries: [
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      hangCadenceRowRead: true,
+      advanceClockOnHungReadAbort: (elapsedMs) => {
+        nowMs += elapsedMs;
+      },
+      // Burn most of the 12s health budget on the prefix read so the cadence
+      // hang lasts ~1s of real time while the concurrent grant read still fits.
+      onAccountPageRead: (callIndex) => {
+        if (callIndex === 1) {
+          nowMs += 11_000;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // Cadence rows and grant expiries read CONCURRENTLY: the cadence timeout must
+    // not starve the verified grant alert.
+    const grantAlerts = current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert"));
+    assertEquals(grantAlerts.length, 1);
+    assertEquals(current.grantReadCalls, 1);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+routeTest("a hung grant-expiry read on a non-truncated fleet still scores cadence health", async () => {
+  const realDateNow = Date.now;
+  let nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const staleAt = new Date(nowMs - 20 * 24 * 60 * 60 * 1000).toISOString();
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: [cadenceAccount()],
+      bindings: [{
+        ...cadenceBinding(CADENCE_ACCOUNT_ID),
+        created_at: staleAt,
+        updated_at: staleAt,
+      }],
+      cadenceRows: [{
+        social_account_id: CADENCE_ACCOUNT_ID,
+        last_success_at: staleAt,
+        last_outcome_at: staleAt,
+        created_at: staleAt,
+      }],
+      grantExpiries: [
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      hangGrantReadCall: 1,
+      advanceClockOnHungReadAbort: (elapsedMs) => {
+        nowMs += elapsedMs;
+      },
+      onAccountPageRead: (callIndex) => {
+        if (callIndex === 1) {
+          nowMs += 11_000;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // The inverse direction: a grant timeout must not drop cadence scoring.
+    const healthAlerts = current.http.filter((entry) => (entry.body ?? "").includes("healthAlert"));
+    assertEquals(healthAlerts.length, 1);
+    const body = JSON.parse(healthAlerts[0].body ?? "{}") as {
+      healthAlert: { protectedStaleCount: number };
+    };
+    assertEquals(body.healthAlert.protectedStaleCount, 1);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+routeTest("an incomplete binding read skips the credential lookup entirely", async () => {
+  const realDateNow = Date.now;
+  const nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    // 250 protected accounts exceed the 200-id chunk size, so the binding read
+    // has two chunks and the second one fails: partial bindings, incomplete read.
+    const ids = Array.from({ length: 250 }, (_, index) =>
+      `0f1ca000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: ids.map((id, index) => cadenceAccount({ id, platform_username: `ig_bind_${index}` })),
+      bindings: ids.map((id) => cadenceBinding(id)),
+      grantExpiries: [
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      failBindingReadCall: 2,
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // A doomed credential query at an already-spent deadline must not be issued.
+    assertEquals(current.grantReadCalls, undefined);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+routeTest("an unreadable grant cursor falls back to a row-0 scan and never overwrites the cursor", async () => {
+  const realDateNow = Date.now;
+  const nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const healthyCredId = "9a2c0001-0000-4000-8000-000000000099";
+    const metaIds = Array.from({ length: 400 }, (_, index) =>
+      `0f1cb000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const tiktokIds = Array.from({ length: 20000 }, (_, index) =>
+      `0f1cb500-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const accounts: AccountRow[] = [
+      ...metaIds.map((id, index) => cadenceAccount({ id, platform_username: `ig_cur_${index}` })),
+      ...tiktokIds.map((id, index) =>
+        account({
+          id,
+          platform: "tiktok",
+          platform_user_id: `tt-cur-${index}`,
+          platform_username: `tt_cur_${index}`,
+          access_token: "tk-1",
+          refresh_token: "rt-1",
+          ig_auth_type: null,
+          token_expires_at: "2020-01-01T00:00:00.000Z",
+        })
+      ),
+    ];
+    const current = cadenceProbe({
+      cadenceSetting: "report",
+      accounts,
+      bindings: metaIds.map((id, index) => ({
+        ...cadenceBinding(id),
+        credential_id: index === 0 ? CREDENTIAL_ID : healthyCredId,
+      })),
+      grantExpiries: [
+        { id: healthyCredId, token_expires_at: new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      grantScanCursor: "0f1cb000-0000-4000-8000-000000000400",
+      grantScanCursorReadMode: "error",
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // The Meta fleet was rescanned from row 0, so its expiring grant is found.
+    const grantAlerts = current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert"));
+    assertEquals(grantAlerts.length, 1);
+    // The unreadable cursor must never be overwritten, not even after delivery.
+    assertEquals(current.grantScanCursorWrites, undefined);
+    assertEquals(current.grantScanCursor, "0f1cb000-0000-4000-8000-000000000400");
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+routeTest("a malformed grant cursor value is treated as unreadable and is never overwritten", async () => {
+  const realDateNow = Date.now;
+  const nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const healthyCredId = "9a2c0001-0000-4000-8000-000000000099";
+    const metaIds = Array.from({ length: 100 }, (_, index) =>
+      `0f1cc000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const tiktokIds = Array.from({ length: 20000 }, (_, index) =>
+      `0f1cc500-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const current = cadenceProbe({
+      cadenceSetting: "report",
+      accounts: [
+        ...metaIds.map((id, index) => cadenceAccount({ id, platform_username: `ig_mal_${index}` })),
+        ...tiktokIds.map((id, index) =>
+          account({
+            id,
+            platform: "tiktok",
+            platform_user_id: `tt-mal-${index}`,
+            platform_username: `tt_mal_${index}`,
+            access_token: "tk-1",
+            refresh_token: "rt-1",
+            ig_auth_type: null,
+            token_expires_at: "2020-01-01T00:00:00.000Z",
+          })
+        ),
+      ],
+      bindings: metaIds.map((id) => ({ ...cadenceBinding(id), credential_id: healthyCredId })),
+      grantExpiries: [
+        { id: healthyCredId, token_expires_at: new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      grantScanCursorReadMode: "malformed",
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    assertEquals(current.grantScanCursorWrites, undefined);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+routeTest("a grant cursor read that times out with no budget left does not scan or write", async () => {
+  const realDateNow = Date.now;
+  let nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const metaIds = Array.from({ length: 100 }, (_, index) =>
+      `0f1cd000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const tiktokIds = Array.from({ length: 20000 }, (_, index) =>
+      `0f1cd500-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    let prefixReads = 0;
+    const current = cadenceProbe({
+      cadenceSetting: "report",
+      accounts: [
+        ...metaIds.map((id, index) => cadenceAccount({ id, platform_username: `ig_to_${index}` })),
+        ...tiktokIds.map((id, index) =>
+          account({
+            id,
+            platform: "tiktok",
+            platform_user_id: `tt-to-${index}`,
+            platform_username: `tt_to_${index}`,
+            access_token: "tk-1",
+            refresh_token: "rt-1",
+            ig_auth_type: null,
+            token_expires_at: "2020-01-01T00:00:00.000Z",
+          })
+        ),
+      ],
+      bindings: metaIds.map((id) => cadenceBinding(id)),
+      grantExpiries: [
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      grantScanCursorReadMode: "hang",
+      advanceClockOnHungReadAbort: (elapsedMs) => {
+        nowMs += elapsedMs;
+      },
+      onAccountPageRead: () => {
+        prefixReads += 1;
+        if (prefixReads === 5) {
+          nowMs += 8_500;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    assertEquals(current.grantScanCursorWrites, undefined);
+    assertEquals(
+      current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert")).length,
+      0,
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+routeTest("a rejected Meta-scan page fails the read closed instead of aborting the sweep", async () => {
+  const realDateNow = Date.now;
+  const nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const metaIds = Array.from({ length: 100 }, (_, index) =>
+      `0f1ce000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const tiktokIds = Array.from({ length: 20000 }, (_, index) =>
+      `0f1ce500-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const current = cadenceProbe({
+      cadenceSetting: "report",
+      accounts: [
+        ...metaIds.map((id, index) => cadenceAccount({ id, platform_username: `ig_rej_${index}` })),
+        ...tiktokIds.map((id, index) =>
+          account({
+            id,
+            platform: "tiktok",
+            platform_user_id: `tt-rej-${index}`,
+            platform_username: `tt_rej_${index}`,
+            access_token: "tk-1",
+            refresh_token: "rt-1",
+            ig_auth_type: null,
+            token_expires_at: "2020-01-01T00:00:00.000Z",
+          })
+        ),
+      ],
+      bindings: metaIds.map((id) => cadenceBinding(id)),
+      grantExpiries: [
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      // Calls 1..40 are the prefix pages, 41 the probe, 42 the Meta scan.
+      rejectAccountReadCall: 42,
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    // The rejection is contained: the route still answers.
+    assertEquals(result.status, 200);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+routeTest("a rejected tail query still delivers the grant alert and persists the cursor", async () => {
+  const realDateNow = Date.now;
+  const nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const healthyCredId = "9a2c0001-0000-4000-8000-000000000099";
+    const metaIds = Array.from({ length: 100 }, (_, index) =>
+      `0f1cf000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const tiktokIds = Array.from({ length: 20000 }, (_, index) =>
+      `0f1cf500-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const current = cadenceProbe({
+      cadenceSetting: "report",
+      accounts: [
+        ...metaIds.map((id, index) => cadenceAccount({ id, platform_username: `ig_tl_${index}` })),
+        ...tiktokIds.map((id, index) =>
+          account({
+            id,
+            platform: "tiktok",
+            platform_user_id: `tt-tl-${index}`,
+            platform_username: `tt_tl_${index}`,
+            access_token: "tk-1",
+            refresh_token: "rt-1",
+            ig_auth_type: null,
+            token_expires_at: "2020-01-01T00:00:00.000Z",
+          })
+        ),
+      ],
+      bindings: metaIds.map((id, index) => ({
+        ...cadenceBinding(id),
+        credential_id: index === metaIds.length - 1 ? CREDENTIAL_ID : healthyCredId,
+      })),
+      grantExpiries: [
+        { id: healthyCredId, token_expires_at: new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      // Resume mid-fleet so a completed window has a cursor to clear.
+      grantScanCursor: metaIds[49],
+      // Calls 1..40 prefix, 41 probe, 42 Meta scan, 43 the first tail page.
+      rejectAccountReadCall: 43,
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    const grantAlerts = current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert"));
+    assertEquals(grantAlerts.length, 1);
+    // No fleet health alert may leave on an incomplete denominator.
+    assertEquals(
+      current.http.filter((entry) => (entry.body ?? "").includes("healthAlert")).length,
+      0,
+    );
+    // Confirmed delivery still persisted the continuation cursor.
+    assertEquals(current.grantScanCursorWrites, 1);
+    assertEquals(current.grantScanCursor, null);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+routeTest("a slow sweep stops the tail at the grant-alert reserve and still delivers the alert", async () => {
+  const realDateNow = Date.now;
+  let nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const healthyCredId = "9a2c0001-0000-4000-8000-000000000099";
+    const metaIds = Array.from({ length: 100 }, (_, index) =>
+      `0f1d0000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    const tiktokIds = Array.from({ length: 20000 }, (_, index) =>
+      `0f1d0500-0000-4000-8000-${String(index + 1).padStart(12, "0")}`
+    );
+    let tailHungMs = 0;
+    let healthAdvanced = false;
+    const current = cadenceProbe({
+      cadenceSetting: "report",
+      accounts: [
+        ...metaIds.map((id, index) => cadenceAccount({ id, platform_username: `ig_slow_${index}` })),
+        ...tiktokIds.map((id, index) =>
+          account({
+            id,
+            platform: "tiktok",
+            platform_user_id: `tt-slow-${index}`,
+            platform_username: `tt_slow_${index}`,
+            access_token: "tk-1",
+            refresh_token: "rt-1",
+            ig_auth_type: null,
+            token_expires_at: "2020-01-01T00:00:00.000Z",
+          })
+        ),
+      ],
+      bindings: metaIds.map((id, index) => ({
+        ...cadenceBinding(id),
+        credential_id: index === 0 ? CREDENTIAL_ID : healthyCredId,
+      })),
+      grantExpiries: [
+        { id: healthyCredId, token_expires_at: new Date(nowMs + 90 * 24 * 60 * 60 * 1000).toISOString() },
+        { id: CREDENTIAL_ID, token_expires_at: new Date(nowMs + 5 * 24 * 60 * 60 * 1000).toISOString() },
+      ],
+      hangAccountPageReadCall: 43,
+      advanceClockOnHungReadAbort: (elapsedMs) => {
+        tailHungMs += elapsedMs;
+        nowMs += elapsedMs;
+      },
+      // The credential-mode read runs BEFORE the health report, so advancing
+      // there makes health start at ~+49s of worker time.
+      onAppSettingRead: (key) => {
+        if (!healthAdvanced && key === "credential_facebook_user_mode") {
+          healthAdvanced = true;
+          nowMs += 49_000;
+        }
+      },
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // The tail was cut at +52s (57s - 5s reserve), not at +57s: with health
+    // starting at ~49s that is at most ~3s of hanging, never ~8s.
+    assertEquals(tailHungMs > 0, true);
+    assertEquals(tailHungMs < 5_000, true);
+    const grantAlerts = current.http.filter((entry) => (entry.body ?? "").includes("protectedGrantAlert"));
+    assertEquals(grantAlerts.length, 1);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+routeTest("a delayed marker from a superseded binding never replaces the replacement binding's backoff", async () => {
+  const realDateNow = Date.now;
+  const nowMs = realDateNow();
+  Date.now = () => nowMs;
+  try {
+    const acctA = "0f1d1000-0000-4000-8000-000000000001";
+    const v4Created = new Date(nowMs - 10 * 24 * 60 * 60 * 1000).toISOString();
+    const v5Created = new Date(nowMs - 1 * 24 * 60 * 60 * 1000).toISOString();
+    // Worker 2 already wrote a marker verified against the replacement binding v5.
+    const concurrentV5 = new Date(nowMs - 30_000).toISOString();
+    const current = cadenceProbe({
+      cadenceSetting: "on",
+      cadenceActivatedAt: new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      accounts: [cadenceAccount({ id: acctA })],
+      // This worker only ever sees the SUPERSEDED binding v4.
+      bindings: [{
+        ...cadenceBinding(acctA),
+        connection_version: 4,
+        created_at: v4Created,
+        updated_at: v4Created,
+      }],
+      storyJobs: [{ social_account_id: acctA, phase: "processing" }],
+      storyDeferralMarkers: {
+        _version: "worker2-v1",
+        [acctA]: {
+          deferred_at: concurrentV5,
+          binding_anchor: v5Created,
+          connection_version: 5,
+        },
+      },
+      storyDeferralMarkersUpdatedAt: concurrentV5,
+    });
+    const handler = await loadHandler(current);
+    const result = await callJson(handler, { platforms: ["pinterest"] }, cronHeaders());
+
+    assertEquals(result.status, 200);
+    // The stored marker still describes the CURRENT binding v5, even though this
+    // worker's own v4 marker carried a later timestamp.
+    const stored = current.storyDeferralMarkers as Record<string, {
+      deferred_at: string;
+      binding_anchor: string | null;
+      connection_version?: number;
+    }>;
+    assertEquals(stored[acctA].connection_version, 5);
+    assertEquals(stored[acctA].binding_anchor, v5Created);
+    assertEquals(stored[acctA].deferred_at, concurrentV5);
   } finally {
     Date.now = realDateNow;
   }

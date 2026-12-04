@@ -19,6 +19,23 @@ export const STORY_MARKER_IO_BUDGET_MS = 2_000;
 export const WORKER_HEALTH_DEADLINE_MS = 57_000;
 
 /**
+ * Slice held back from the grant metadata deadline so `readCadenceRows` still
+ * gets a query of its own after grant-expiry lookups time out. Without it a
+ * grant timeout leaves `readCadenceRows` a deadline that is already spent, and
+ * every cadence-eligible account drops out of `on`-mode fleet scoring.
+ */
+export const CADENCE_ROWS_RESERVE_MS = 750;
+
+/**
+ * Wall time held back from the tail stream when verified expiring grants still
+ * have to be delivered. A hung tail scan may otherwise run to
+ * `WORKER_HEALTH_DEADLINE_MS` (57s), leaving ~3s before the 60s edge worker
+ * kill for cooldown read, claim, profile reads, the alert POST, and the
+ * cooldown/cursor writes.
+ */
+export const GRANT_ALERT_DELIVERY_RESERVE_MS = 5_000;
+
+/**
  * Worst case for a single account: the provider exchange, then the avatar fetch and the
  * avatar upload, each bounded at 8s by its own AbortSignal.
  */
@@ -93,6 +110,44 @@ export function computeGrantBindingsDeadlineMs(
 ): number {
   const remainingMs = Math.max(0, grantDeadlineMs - metadataStartedAtMs);
   return grantDeadlineMs - Math.floor(remainingMs / 2);
+}
+
+/**
+ * Reserves part of the remaining grant metadata slice for cadence row reads
+ * so a grant-expiry timeout cannot leave `readCadenceRows` a spent deadline.
+ *
+ * The reserve is capped at a third of what is left so a short remaining slice
+ * still leaves the grant lookups the majority of it.
+ */
+export function computeGrantMetadataDeadlineMs(
+  metadataStartedAtMs: number,
+  grantDeadlineMs: number,
+  reserveCadenceRows: boolean,
+): number {
+  if (!reserveCadenceRows) return grantDeadlineMs;
+  const remainingMs = Math.max(0, grantDeadlineMs - metadataStartedAtMs);
+  const reserveMs = Math.min(CADENCE_ROWS_RESERVE_MS, Math.floor(remainingMs / 3));
+  return grantDeadlineMs - reserveMs;
+}
+
+/**
+ * Caps tail streaming so a verified expiring-grant alert still has room to be
+ * delivered, claimed, and persisted before the 60s edge worker kill.
+ *
+ * A fast sweep keeps `healthDeadlineMs` (the cap is later than the sweep's own
+ * deadline); only a sweep that started health late gets pulled back to
+ * `requestStartedAt + WORKER_HEALTH_DEADLINE_MS - GRANT_ALERT_DELIVERY_RESERVE_MS`.
+ */
+export function computeHealthTailDeadlineMs(
+  requestStartedAtMs: number,
+  healthDeadlineMs: number,
+  hasExpiringGrants: boolean,
+): number {
+  if (!hasExpiringGrants) return healthDeadlineMs;
+  return Math.min(
+    healthDeadlineMs,
+    requestStartedAtMs + WORKER_HEALTH_DEADLINE_MS - GRANT_ALERT_DELIVERY_RESERVE_MS,
+  );
 }
 
 /**
