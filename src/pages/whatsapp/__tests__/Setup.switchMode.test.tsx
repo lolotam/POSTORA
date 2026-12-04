@@ -4,6 +4,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   BrowserRouter,
+  Link,
   MemoryRouter,
   Route,
   RouterProvider,
@@ -1064,5 +1065,227 @@ describe("WhatsApp Setup disconnect cleanup under a Data Router (Issue #570 Item
     });
     expect(screen.queryByText("Cloud Line")).not.toBeInTheDocument();
     expect(screen.getByText("QR Line")).toBeInTheDocument();
+  });
+});
+
+const cleanupBlockState = vi.hoisted(() => ({
+  cleanupAttempts: [] as string[],
+  blockFirstCleanup: true,
+}));
+
+/**
+ * Blocks only the first navigation that drops `?account=` — the cleanup replace itself. An
+ * unblocked `useBlocker` evaluates every new navigation, so this is what cancels a cleanup
+ * write that was already issued and cleared from the queue.
+ */
+function FirstCleanupBlocker() {
+  const blocker = useBlocker(({ nextLocation }) => {
+    const params = new URLSearchParams(nextLocation.search);
+    if (params.has("account")) return false;
+    cleanupBlockState.cleanupAttempts.push(nextLocation.search);
+    if (!cleanupBlockState.blockFirstCleanup) return false;
+    cleanupBlockState.blockFirstCleanup = false;
+    return true;
+  });
+
+  return (
+    <div>
+      <span data-testid="cleanup-blocker-state">{blocker.state}</span>
+      {blocker.state === "blocked" && (
+        <button type="button" onClick={() => blocker.reset()}>
+          Cancel cleanup navigation
+        </button>
+      )}
+    </div>
+  );
+}
+
+function ExternalAccountLink() {
+  return <Link to="/messaging/whatsapp/setup?account=acc-wa-2">Open second number</Link>;
+}
+
+describe("WhatsApp Setup round-3 P2 follow-ups (Issue #614)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    messagingState.isLoading = false;
+    messagingState.isError = false;
+    reconnectableState.meta = [];
+    reconnectableState.qr = [];
+    cleanupBlockState.cleanupAttempts = [];
+    cleanupBlockState.blockFirstCleanup = true;
+    messagingState.accounts = [
+      {
+        id: "acc-wa-1",
+        platform: "whatsapp",
+        platform_user_id: "wa-phone-1",
+        platform_username: "Cloud Line",
+        avatar_url: null,
+        connection_mode: "cloud_api",
+        connected_at: "2026-02-01T00:00:00Z",
+      },
+      {
+        id: "acc-wa-2",
+        platform: "whatsapp",
+        platform_user_id: "wa-phone-2",
+        platform_username: "Coex Line",
+        avatar_url: null,
+        connection_mode: "coexistence",
+        connected_at: "2026-03-01T00:00:00Z",
+      },
+    ];
+  });
+
+  it("retries the ?account= cleanup after a blocker cancels the first replace, without writing twice", async () => {
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <FirstCleanupBlocker />,
+    });
+
+    await startModeSwitchDisconnect();
+
+    messagingState.accounts = messagingState.accounts.filter((a) => a.id !== "acc-wa-1");
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    // The blocker cancels the cleanup replace itself, so ?account= is still committed.
+    await waitFor(() => {
+      expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+    });
+    expect(cleanupBlockState.cleanupAttempts).toEqual([""]);
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+
+    // The queued id survived the cancelled write, and nothing is written again while the
+    // blocked navigation is still pending.
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(cleanupBlockState.cleanupAttempts).toEqual([""]);
+
+    await userEvent.click(screen.getByRole("button", { name: "Cancel cleanup navigation" }));
+
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("");
+    });
+    expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("unblocked");
+    expect(cleanupBlockState.cleanupAttempts).toEqual(["", ""]);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("keeps WhatsAppSetup scoped to the disconnected number while ?account= cleanup is pending", async () => {
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+    // Unrelated numbers sit in both reconnect lists, each with a reconnect and a permanent
+    // delete control that an unscoped render would expose for the whole pending window.
+    reconnectableState.meta = [
+      {
+        id: "acc-wa-2",
+        platform_user_id: "wa-phone-2",
+        platform_username: "Coex Line",
+        connection_mode: "coexistence",
+        updated_at: "2026-04-01T00:00:00Z",
+      },
+    ];
+    reconnectableState.qr = [
+      {
+        id: "acc-wa-3",
+        platform_user_id: "wa-phone-3",
+        platform_username: "QR Line",
+        connection_mode: "evolution_qr",
+        updated_at: "2026-04-01T00:00:00Z",
+      },
+    ];
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <FirstCleanupBlocker />,
+    });
+
+    await startModeSwitchDisconnect();
+
+    messagingState.accounts = messagingState.accounts.filter((a) => a.id !== "acc-wa-1");
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+    });
+
+    // ?account= is still in the committed URL, so no unrelated number may be targeted.
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+    expect(screen.queryAllByTestId("reconnectable-account")).toHaveLength(0);
+    expect(screen.queryByText("Coex Line")).not.toBeInTheDocument();
+    expect(screen.queryByText("QR Line")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Cancel cleanup navigation" }));
+
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("");
+    });
+
+    // Once ?account= is really gone the page is unscoped again and both numbers come back.
+    await waitFor(() => {
+      expect(screen.getAllByTestId("reconnectable-account")).toHaveLength(2);
+    });
+    const reconnectRows = screen.getAllByTestId("reconnectable-account");
+    expect(within(reconnectRows[0]).getByText("Coex Line")).toBeInTheDocument();
+    expect(within(reconnectRows[1]).getByText("QR Line")).toBeInTheDocument();
+  });
+
+  it("does not turn an external account PUSH into a REPLACE when a tab is clicked while it loads", async () => {
+    const loaderDeferred = makeDeferred<null>();
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <ExternalAccountLink />,
+      loader: ({ request }) => {
+        const params = new URL(request.url).searchParams;
+        return params.get("account") === "acc-wa-2" ? loaderDeferred.promise : null;
+      },
+    });
+
+    const commits: Array<{ action: string; search: string }> = [];
+    const unsubscribe = router.subscribe((state) => {
+      if (state.navigation.state !== "idle") return;
+      commits.push({ action: state.historyAction, search: state.location.search });
+    });
+
+    await userEvent.click(screen.getByRole("link", { name: "Open second number" }));
+    expect(router.state.navigation.state).toBe("loading");
+    expect(router.state.navigation.location?.search).toBe("?account=acc-wa-2");
+
+    // The tab click arrives while that external PUSH is still loading.
+    await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+
+    // Nothing was written over it: the pending location is still the external one, the
+    // committed URL has not moved, and no account-B entry has been committed yet.
+    expect(router.state.navigation.state).toBe("loading");
+    expect(router.state.navigation.location?.search).toBe("?account=acc-wa-2");
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+    expect(commits.filter((commit) => commit.search.includes("acc-wa-2"))).toHaveLength(0);
+
+    await act(async () => {
+      loaderDeferred.resolve(null);
+      await loaderDeferred.promise;
+    });
+
+    // The external navigation commits as a PUSH, keeping its own history entry...
+    await waitFor(() => {
+      expect(commits).toContainEqual({ action: "PUSH", search: "?account=acc-wa-2" });
+    });
+
+    // ...and the deferred tab click is applied on top of it once it settled.
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?account=acc-wa-2&tab=diagnostics");
+    });
+
+    unsubscribe();
   });
 });

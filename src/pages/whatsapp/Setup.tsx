@@ -147,6 +147,12 @@ export default function Setup() {
   const navigateRef = useRef(navigate);
   const navigationContextRef = useRef(navigationContext);
   const dataRouterContextRef = useRef(dataRouterContext);
+  // The `search` of the navigation this page's tab control wrote, so a later tab click can
+  // tell its own in-flight navigation from one an external <Link> started.
+  const tabNavigationSearchRef = useRef<string | null>(null);
+  // A tab click that arrived while an external navigation was still loading. It is applied
+  // once that navigation commits, because writing over it would clobber its history entry.
+  const queuedTabRef = useRef<string | null>(null);
 
   useLayoutEffect(() => {
     setupPathnameRef.current = location.pathname;
@@ -163,11 +169,13 @@ export default function Setup() {
 
   useEffect(() => {
     isMountedRef.current = true;
-    // The ref object is never reassigned, so the queued ids captured here are the ones to drop.
+    // The ref objects are never reassigned, so the queued ids captured here are the ones to drop.
     const pendingDisconnectedIds = pendingDisconnectedIdsRef.current;
+    const queuedTab = queuedTabRef;
     return () => {
       isMountedRef.current = false;
       pendingDisconnectedIds.clear();
+      queuedTab.current = null;
     };
   }, []);
 
@@ -216,24 +224,100 @@ export default function Setup() {
     );
   }, []);
 
-  const flushPendingDisconnectCleanup = useCallback(() => {
-    if (!isMountedRef.current || pendingDisconnectedIdsRef.current.size === 0) return;
-    if (isDataRouterBusy(dataRouterContextRef.current)) return;
+  /** The committed Setup location, or null when the router currently sits on another route. */
+  const readCommittedSetupLocation = useCallback((): LiveRouterLocation | null => {
+    const dataContext = dataRouterContextRef.current;
+    const navContext = navigationContextRef.current;
+    const basename = dataContext?.basename || navContext?.basename || "/";
+    const setupPathname = setupPathnameRef.current;
+    const rawLocation = dataContext
+      ? dataContext.router.state.location
+      : readNavigatorLocation(navContext?.navigator);
+    if (!rawLocation) {
+      return locationRef.current.pathname === setupPathname ? locationRef.current : null;
+    }
+    return asSetupLocation(rawLocation, basename, setupPathname);
+  }, []);
 
-    // Idle and unblocked: evaluate once and clear the queue so stale ids never linger.
-    const idsToClean = new Set(pendingDisconnectedIdsRef.current);
-    pendingDisconnectedIdsRef.current.clear();
+  /** The `?account=` id the *committed* URL names, or null when it names none or left Setup. */
+  const readCommittedAccountId = useCallback((): string | null => {
+    const committedLocation = readCommittedSetupLocation();
+    if (!committedLocation) return null;
+    return new URLSearchParams(committedLocation.search).get("account")?.trim() || null;
+  }, [readCommittedSetupLocation]);
+
+  const flushPendingDisconnectCleanup = useCallback(() => {
+    const queuedIds = pendingDisconnectedIdsRef.current;
+    if (!isMountedRef.current || queuedIds.size === 0) return;
+
+    // The queue is only dropped once a *committed* location confirms the cleanup landed, or
+    // that the owner moved to another number or route. An unblocked `useBlocker` evaluates
+    // every new navigation, so it can block and cancel the cleanup replace itself — the id
+    // has to survive that to be retried, or ?account= would strand the page forever.
+    const committedAccountId = readCommittedAccountId();
+    if (!committedAccountId || !queuedIds.has(committedAccountId)) {
+      queuedIds.clear();
+      return;
+    }
+
+    // A loader, a submission, or a blocker owns the next write. This is also what stops a
+    // second replace while the cleanup navigation this call already started is pending.
+    if (isDataRouterBusy(dataRouterContextRef.current)) return;
 
     const liveLocation = resolveSetupLocation();
     if (!liveLocation) return;
 
     const liveParams = new URLSearchParams(liveLocation.search);
     const currentAccount = liveParams.get("account")?.trim();
-    if (!currentAccount || !idsToClean.has(currentAccount)) return;
+    if (!currentAccount || !queuedIds.has(currentAccount)) return;
 
     liveParams.delete("account");
     replaceLiveLocationSearch(liveLocation, liveParams);
-  }, [replaceLiveLocationSearch, resolveSetupLocation]);
+  }, [readCommittedAccountId, replaceLiveLocationSearch, resolveSetupLocation]);
+
+  /** True while the navigation still in flight is one this page's tab control wrote. */
+  const isOwnTabNavigationInFlight = useCallback((): boolean => {
+    const navigation = dataRouterContextRef.current?.router.state.navigation;
+    if (!navigation || navigation.state !== "loading" || !navigation.location) return false;
+    const ownSearch = tabNavigationSearchRef.current;
+    return ownSearch !== null && navigation.location.search === ownSearch;
+  }, []);
+
+  const writeTabSelection = useCallback(
+    (tab: string) => {
+      // A tab click is an explicit action on this page, so the newest one supersedes a
+      // same-page loader still in flight instead of being dropped.
+      const liveLocation = resolveSetupLocation({ allowPendingSamePage: true });
+      if (!liveLocation) return;
+
+      const nextParams = new URLSearchParams(liveLocation.search);
+      if (tab === "connect") nextParams.delete("tab");
+      else nextParams.set("tab", tab);
+
+      // Fold a queued disconnect cleanup for this id into the same single replace. The id stays
+      // queued until the committed location confirms ?account= is gone, so a blocker that
+      // cancels this write leaves the cleanup retryable.
+      const currentAccount = nextParams.get("account")?.trim();
+      if (currentAccount && pendingDisconnectedIdsRef.current.has(currentAccount)) {
+        nextParams.delete("account");
+      }
+
+      // Mirrors the `search` replaceLiveLocationSearch writes, so a later click can recognise
+      // this navigation as its own.
+      const nextSearch = nextParams.toString();
+      tabNavigationSearchRef.current = nextSearch ? `?${nextSearch}` : "";
+      replaceLiveLocationSearch(liveLocation, nextParams);
+    },
+    [replaceLiveLocationSearch, resolveSetupLocation],
+  );
+
+  const applyQueuedTab = useCallback(() => {
+    const queuedTab = queuedTabRef.current;
+    if (queuedTab === null) return;
+    queuedTabRef.current = null;
+    if (!isMountedRef.current) return;
+    writeTabSelection(queuedTab);
+  }, [writeTabSelection]);
 
   useEffect(() => {
     flushPendingDisconnectCleanup();
@@ -245,11 +329,15 @@ export default function Setup() {
     // A microtask, not a synchronous call: React Router completes a navigation inside
     // updateState, and a tab that suspends under <Suspense> only commits afterwards.
     return router.subscribe((nextState) => {
-      if (nextState.navigation.state === "idle" && pendingDisconnectedIdsRef.current.size > 0) {
-        queueMicrotask(flushPendingDisconnectCleanup);
-      }
+      if (nextState.navigation.state !== "idle") return;
+      tabNavigationSearchRef.current = null;
+      queueMicrotask(() => {
+        // The deferred tab goes first: it folds any queued cleanup into its own single write.
+        applyQueuedTab();
+        flushPendingDisconnectCleanup();
+      });
     });
-  }, [dataRouterContext, flushPendingDisconnectCleanup]);
+  }, [dataRouterContext, applyQueuedTab, flushPendingDisconnectCleanup]);
 
   const handleSwitchDisconnect = useCallback(
     async (accountId: string) => {
@@ -326,24 +414,35 @@ export default function Setup() {
   const requested = searchParams.get("tab");
   const activeTab: SetupTab = isSetupTab(requested) ? requested : "connect";
 
+  // While a just-disconnected id's cleanup is still waiting on the router, the URL still names
+  // that row. WhatsAppSetup must stay scoped to it: an unscoped render would expose the
+  // reconnect and permanent-delete controls of every unrelated number for the whole wait.
+  const focusedAccountId = isPendingSwitchCleanup
+    ? rawRequestedAccountId
+    : hasAccountParam
+      ? (requestedAccount?.id ?? null)
+      : null;
+  const setupScopeKey = isPendingSwitchCleanup
+    ? rawRequestedAccountId
+    : hasAccountParam
+      ? requestedAccountId
+      : "all";
+
   const selectTab = (tab: string) => {
-    // A tab click is an explicit action on this page, so the newest one supersedes a
-    // same-page loader still in flight instead of being dropped.
-    const liveLocation = resolveSetupLocation({ allowPendingSamePage: true });
-    if (!liveLocation) return;
-
-    const nextParams = new URLSearchParams(liveLocation.search);
-    if (tab === "connect") nextParams.delete("tab");
-    else nextParams.set("tab", tab);
-
-    // Fold a queued disconnect cleanup for this id into the same single replace.
-    const currentAccount = nextParams.get("account")?.trim();
-    if (currentAccount && pendingDisconnectedIdsRef.current.has(currentAccount)) {
-      nextParams.delete("account");
-      pendingDisconnectedIdsRef.current.delete(currentAccount);
+    const navigation = dataRouterContextRef.current?.router.state.navigation;
+    const hasInFlightNavigation =
+      navigation?.state === "loading" || navigation?.state === "submitting";
+    if (!hasInFlightNavigation) tabNavigationSearchRef.current = null;
+    // A replace may only supersede a navigation this control started. Writing over a PUSH an
+    // external <Link> began (an account switch from A to B) would turn that PUSH into a
+    // REPLACE and clobber the history entry the owner just created, so that click waits for
+    // the navigation to commit and is applied on top of it.
+    if (hasInFlightNavigation && !isOwnTabNavigationInFlight()) {
+      queuedTabRef.current = tab;
+      return;
     }
 
-    replaceLiveLocationSearch(liveLocation, nextParams);
+    writeTabSelection(tab);
   };
 
   return (
@@ -423,9 +522,9 @@ export default function Setup() {
               />
             )}
             <WhatsAppSetup
-              key={hasAccountParam ? requestedAccountId : "all"}
+              key={setupScopeKey}
               connectedAccounts={scopedAccounts}
-              focusedAccountId={hasAccountParam ? (requestedAccount?.id ?? null) : null}
+              focusedAccountId={focusedAccountId}
               onSwitchDisconnect={handleSwitchDisconnect}
             />
           </TabsContent>
