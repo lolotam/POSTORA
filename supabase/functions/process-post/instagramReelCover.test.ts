@@ -237,9 +237,13 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
 
   try {
     const { mod: { postToInstagram, postToInstagramBusinessLogin, postToThreads } } = await loadProcessPost();
+    const resetContainers = () => {
+      containers.length = 0;
+      containersById.clear();
+    };
 
     await test.step("the Reel container carries the cover and the Story container does not", async () => {
-      containers.length = 0;
+      resetContainers();
       await postToInstagram(
         instagramAccount() as never,
         reelPost({
@@ -263,7 +267,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
     });
 
     await test.step("a cover replaces the frame", async () => {
-      containers.length = 0;
+      resetContainers();
       await postToInstagram(
         instagramAccount() as never,
         reelPost({
@@ -284,7 +288,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
     });
 
     await test.step("a frame is still sent when there is no cover", async () => {
-      containers.length = 0;
+      resetContainers();
       await postToInstagram(
         instagramAccount() as never,
         reelPost({
@@ -304,7 +308,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
     });
 
     await test.step("a cover on a host of ours is the only one that is sent", async () => {
-      containers.length = 0;
+      resetContainers();
       await postToInstagram(
         instagramAccount() as never,
         reelPost({
@@ -324,7 +328,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
 
     await test.step("a post without a usable cover sends none and is still published", async () => {
       for (const cover of [null, "http://cdn.example.com/cover.jpg"]) {
-        containers.length = 0;
+        resetContainers();
         await postToInstagram(
           instagramAccount() as never,
           reelPost({
@@ -344,7 +348,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
     });
 
     await test.step("a refused cover does not fail the Reel (Page Login)", async () => {
-      containers.length = 0;
+      resetContainers();
       refuseCoverOnce = true;
       await postToInstagram(
         instagramAccount() as never,
@@ -365,7 +369,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
     });
 
     await test.step("a refused cover does not fail the Reel (Business Login)", async () => {
-      containers.length = 0;
+      resetContainers();
       refuseCoverOnce = true;
       await postToInstagramBusinessLogin(
         instagramAccount() as never,
@@ -407,11 +411,13 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
       { label: "a non-JSON HTTP 503 that clears on retry", replies: [{ nonJsonStatus: 503 }], recovers: true, containersCreated: 2 },
       { label: "a create timeout that clears on retry", replies: [{ throwError: new Error("Request timed out") }], recovers: true, containersCreated: 2 },
       { label: "a create timeout that does not clear", replies: [{ throwError: new Error("Request timed out") }, { throwError: new Error("Request timed out") }], recovers: false, containersCreated: 2 },
+      { label: "a non-JSON HTTP 401 auth failure", replies: [{ nonJsonStatus: 401, body: "Unauthorized" }], recovers: false, containersCreated: 1 },
+      { label: "a non-JSON HTTP 403 auth failure", replies: [{ nonJsonStatus: 403, body: "Forbidden" }], recovers: false, containersCreated: 1 },
     ];
     for (const { label, replies, recovers, containersCreated } of failuresThatKeepTheCover) {
       for (const login of ["Page Login", "Business Login"] as const) {
         await test.step(`${label} keeps the cover on every attempt (${login})`, async () => {
-          containers.length = 0;
+          resetContainers();
           failNextCreates = [...replies];
           try {
             const args = [
@@ -445,7 +451,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
     // transient failure with too little time left is rethrown without a second container.
     for (const login of ["Page Login", "Business Login"] as const) {
       await test.step(`a transient error near the deadline creates no second container (${login})`, async () => {
-        containers.length = 0;
+        resetContainers();
         failNextCreates = [{ error: { code: 2, message: "Service temporarily unavailable" } }];
         const nearDeadline = { resume: null, deadlineMs: Date.now() + 5000 };
         const account = instagramAccount() as never;
@@ -471,7 +477,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
     }
 
     await test.step("a rejected cover and a rejected collaborator are both recovered from", async () => {
-      containers.length = 0;
+      resetContainers();
       // The cover is refused first, the collaborator on the retry.
       let attempt = 0;
       const previousFetch = globalThis.fetch;
@@ -480,7 +486,9 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
         const url = new URL(request.url);
         if (url.hostname === "graph.facebook.com" && url.pathname.endsWith("/media") && request.method === "POST") {
           const body = await request.json() as Record<string, unknown>;
+          const id = `container-${containers.length + 1}`;
           containers.push(body);
+          containersById.set(id, body);
           attempt += 1;
           if (attempt === 1) {
             return Response.json({ error: { code: 9007, message: "The cover image could not be fetched" } });
@@ -488,7 +496,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
           if (body.collaborators) {
             return Response.json({ error: { code: 210, message: "The collaborator is not visible" } });
           }
-          return Response.json({ id: `container-${containers.length}` });
+          return Response.json({ id });
         }
         return previousFetch(input, init);
       };
@@ -519,7 +527,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
     });
 
     await test.step("a cover Meta refuses while processing the container does not fail the Reel (Page Login)", async () => {
-      containers.length = 0;
+      resetContainers();
       failProcessingWithCover = true;
       try {
         await postToInstagram(
@@ -546,7 +554,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
     });
 
     await test.step("a cover Meta refuses while processing the container does not fail the Reel (Business Login)", async () => {
-      containers.length = 0;
+      resetContainers();
       failProcessingWithCover = true;
       try {
         await postToInstagramBusinessLogin(
@@ -602,7 +610,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
 
     for (const login of ["Page Login", "Business Login"] as const) {
       await test.step(`a failed status request does not trigger a coverless recreate (${login})`, async () => {
-        containers.length = 0;
+        resetContainers();
         statusResponseOverride = () =>
           Response.json({ error: { code: 190, message: "Session expired" } }, { status: 400 });
         try {
@@ -628,20 +636,22 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
 
     for (const login of ["Page Login", "Business Login"] as const) {
       await test.step(`processing failure replacement drops a rejected collaborator (${login})`, async () => {
-        containers.length = 0;
+        resetContainers();
         const previousTestFetch = globalThis.fetch;
         globalThis.fetch = async (input, init) => {
           const request = new Request(input, init);
           const url = new URL(request.url);
           if ((url.hostname === "graph.facebook.com" || url.hostname === "graph.instagram.com") && url.pathname.endsWith("/media") && request.method === "POST") {
             const body = await request.json() as Record<string, unknown>;
+            const id = `container-${containers.length + 1}`;
             containers.push(body);
+            containersById.set(id, body);
             // First create (with cover + collaborator) is accepted, then fails processing.
             // Coverless replacement rejects the collaborator, then succeeds without collaborator.
             if (!body.cover_url && body.collaborators) {
               return Response.json({ error: { code: 210, message: "User not visible" } });
             }
-            return Response.json({ id: `container-${containers.length}` });
+            return Response.json({ id });
           }
           return previousTestFetch(input, init);
         };
@@ -686,7 +696,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
 
     for (const login of ["Page Login", "Business Login"] as const) {
       await test.step(`transient/auth errors are classified before location and collaborator fallbacks (${login})`, async () => {
-        containers.length = 0;
+        resetContainers();
         failNextCreates = [
           { error: { code: 210, is_transient: true, message: "User not visible" } },
           { error: { code: 210, is_transient: true, message: "User not visible" } },
@@ -727,7 +737,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
         assertEquals(reels[1].cover_url, COVER);
 
         // Location fallback is also skipped when Meta returns a transient or auth error mentioning location.
-        containers.length = 0;
+        resetContainers();
         failNextCreates = [
           { error: { code: 190, message: "location permission revoked" } },
         ];
@@ -764,7 +774,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
     }
 
     await test.step("createDeadlineMs allows a transient retry even when the 35s polling cutoff is tight", async () => {
-      containers.length = 0;
+      resetContainers();
       failNextCreates = [{ error: { code: 2, message: "Service temporarily unavailable" } }];
       const { mod: { postToInstagram: freshPostToInstagram } } = await loadProcessPost("deadline");
       const timing = {
@@ -793,41 +803,138 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
       assertEquals(reels[1].cover_url, COVER);
     });
 
-    await test.step("deferred coverless replacement carries carriedCover=false while covered deferral carries carriedCover=true", async () => {
-      const { mod: { postToInstagram: freshPostToInstagram } } = await loadProcessPost("deferral");
-      containers.length = 0;
-      statusResponseOverride = () => Response.json({ status_code: "IN_PROGRESS" });
-      try {
-        const err = await assertRejects(() => freshPostToInstagram(
-          instagramAccount() as never,
-          reelPost({ instagram_post_type: ["reel"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] }) as never,
-          [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(),
-          { resume: null, deadlineMs: Date.now() + 2_000, createDeadlineMs: Date.now() + 60_000 },
-        ), ContainerStillProcessing) as ContainerStillProcessing;
-        assertEquals(err.carriedCover, true);
-      } finally {
-        statusResponseOverride = null;
-      }
+    for (const login of ["Page Login", "Business Login"] as const) {
+      await test.step(`deferred coverless replacement carries carriedCover=false while covered deferral carries carriedCover=true (${login})`, async () => {
+        const { mod: { postToInstagram: freshPostToInstagram, postToInstagramBusinessLogin: freshPostToInstagramBL } } = await loadProcessPost("deferral");
+        const runFresh = (timing: { resume: null; deadlineMs: number; createDeadlineMs: number }) =>
+          login === "Page Login"
+            ? freshPostToInstagram(
+              instagramAccount() as never,
+              reelPost({ instagram_post_type: ["reel"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] }) as never,
+              [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(), timing,
+            )
+            : freshPostToInstagramBL(
+              instagramAccount() as never,
+              reelPost({ instagram_post_type: ["reel"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] }) as never,
+              [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(), POST, timing,
+            );
 
-      // Now cover fails processing -> coverless replacement is created -> coverless replacement is still IN_PROGRESS and defers.
-      containers.length = 0;
-      let statusCall = 0;
-      statusResponseOverride = () => {
-        statusCall += 1;
-        return statusCall === 1
-          ? Response.json({ status_code: "ERROR", status: "The cover image could not be fetched" })
-          : Response.json({ status_code: "IN_PROGRESS" });
+        resetContainers();
+        statusResponseOverride = () => Response.json({ status_code: "IN_PROGRESS" });
+        try {
+          const err = await assertRejects(
+            () => runFresh({ resume: null, deadlineMs: Date.now() + 2_000, createDeadlineMs: Date.now() + 60_000 }),
+            ContainerStillProcessing,
+          ) as ContainerStillProcessing;
+          assertEquals(err.carriedCover, true);
+        } finally {
+          statusResponseOverride = null;
+        }
+
+        // Now cover fails processing -> coverless replacement is created -> coverless replacement is still IN_PROGRESS and defers.
+        resetContainers();
+        let statusCall = 0;
+        statusResponseOverride = () => {
+          statusCall += 1;
+          return statusCall === 1
+            ? Response.json({ status_code: "ERROR", status: "The cover image could not be fetched" })
+            : Response.json({ status_code: "IN_PROGRESS" });
+        };
+        try {
+          const err = await assertRejects(
+            () => runFresh({ resume: null, deadlineMs: Date.now() + 2_000, createDeadlineMs: Date.now() + 60_000 }),
+            ContainerStillProcessing,
+          ) as ContainerStillProcessing;
+          assertEquals(err.carriedCover, false);
+        } finally {
+          statusResponseOverride = null;
+        }
+      });
+    }
+
+    for (const login of ["Page Login", "Business Login"] as const) {
+      await test.step(`location and coverless fallbacks skip cleanly when createDeadlineMs budget is exhausted (${login})`, async () => {
+        resetContainers();
+        const previousTestFetch = globalThis.fetch;
+        globalThis.fetch = async (input, init) => {
+          const request = new Request(input, init);
+          const url = new URL(request.url);
+          if ((url.hostname === "graph.facebook.com" || url.hostname === "graph.instagram.com") && url.pathname.endsWith("/media") && request.method === "POST") {
+            const body = await request.json() as Record<string, unknown>;
+            const id = `container-${containers.length + 1}`;
+            containers.push(body);
+            containersById.set(id, body);
+            return Response.json({ error: { code: 100, message: "Invalid location parameter" } });
+          }
+          return previousTestFetch(input, init);
+        };
+        try {
+          const run = () => login === "Page Login"
+            ? postToInstagram(
+              instagramAccount() as never,
+              reelPost({
+                instagram_post_type: ["reel"],
+                instagram_location_id: "loc-1",
+                instagram_cover_url: COVER,
+                selected_account_ids: [ACCOUNT],
+              }) as never,
+              [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(),
+              // Enough budget for the first POST, below MIN_CREATE_RETRY_BUDGET_MS for fallback POSTs.
+              { resume: null, deadlineMs: Date.now() + 500, createDeadlineMs: Date.now() + 500 },
+            )
+            : postToInstagramBusinessLogin(
+              instagramAccount() as never,
+              reelPost({
+                instagram_post_type: ["reel"],
+                instagram_location_id: "loc-1",
+                instagram_cover_url: COVER,
+                selected_account_ids: [ACCOUNT],
+              }) as never,
+              [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(), POST,
+              { resume: null, deadlineMs: Date.now() + 500, createDeadlineMs: Date.now() + 500 },
+            );
+          await assertRejects(run);
+        } finally {
+          globalThis.fetch = previousTestFetch;
+        }
+        const reels = containers.filter((body) => body.media_type === "REELS");
+        assertEquals(reels.length, 1, "Location fallback POST must be skipped when createDeadlineMs lacks budget");
+        assertEquals(reels[0].location_id, "loc-1");
+      });
+    }
+
+    await test.step("postIgContainerCreate aborts cleanly when headers arrive immediately but the body stalls past timeout", async () => {
+      const { mod: { postIgContainerCreate } } = await loadProcessPost();
+      const previousTestFetch = globalThis.fetch;
+      let bodyAborted = false;
+      globalThis.fetch = async (_input, init) => {
+        const signal = init?.signal;
+        const stream = new ReadableStream({
+          start(controller) {
+            signal?.addEventListener("abort", () => {
+              bodyAborted = true;
+              try {
+                controller.error(new DOMException("Aborted", "AbortError"));
+              } catch {
+                // Controller may already be closed.
+              }
+            });
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "Content-Type": "application/json" } });
       };
       try {
-        const err = await assertRejects(() => freshPostToInstagram(
-          instagramAccount() as never,
-          reelPost({ instagram_post_type: ["reel"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] }) as never,
-          [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(),
-          { resume: null, deadlineMs: Date.now() + 2_000, createDeadlineMs: Date.now() + 60_000 },
-        ), ContainerStillProcessing) as ContainerStillProcessing;
-        assertEquals(err.carriedCover, false);
+        await assertRejects(
+          () => postIgContainerCreate("https://graph.facebook.com/v18.0/123/media", { media_type: "REELS" }, undefined, {
+            deadlineMs: Date.now() + 5000,
+            requestTimeoutMs: 50,
+          }),
+          Error,
+          "Request timed out",
+        );
+        assertEquals(bodyAborted, true, "Timeout controller must stay alive past headers and abort stalled body reads");
       } finally {
-        statusResponseOverride = null;
+        globalThis.fetch = previousTestFetch;
       }
     });
   } finally {
@@ -999,6 +1106,7 @@ Deno.test("a terminal Reel failure on Page Login resume never strands a carried 
   const systemLogs: Array<Record<string, unknown>> = [];
   let statusPolls = 0;
   let giveUpAt = new Date(Date.now() + 10 * 60_000).toISOString();
+  let settleError: string | null = null;
 
   globalThis.fetch = async (input, init) => {
     const request = new Request(input, init);
@@ -1073,6 +1181,7 @@ Deno.test("a terminal Reel failure on Page Login resume never strands a carried 
       return Response.json({ message: "db write unavailable" }, { status: 500 });
     }
     if (table === "rpc/partner_settle_platform_post") {
+      if (settleError) return Response.json({ message: settleError }, { status: 500 });
       settlements.push(await request.json() as Record<string, unknown>);
       return Response.json({ platform_post_id: "pp-reel-1", recorded: true });
     }
@@ -1109,6 +1218,7 @@ Deno.test("a terminal Reel failure on Page Login resume never strands a carried 
     await test.step("once the grace window expires, records the live Story on the reel's row", async () => {
       settlements.length = 0;
       systemLogs.length = 0;
+      settleError = null;
       giveUpAt = new Date(Date.now() - STORY_RECOVERY_GRACE_MS - 60_000).toISOString();
       const response = await invokeResume();
       assertEquals(response.status, 200);
@@ -1116,6 +1226,25 @@ Deno.test("a terminal Reel failure on Page Login resume never strands a carried 
       assertEquals(settlements[0].p_status, "success");
       assertEquals(settlements[0].p_provider_post_id, "story-live-1");
       assertEquals((settlements[0].p_response_data as Record<string, unknown>)?.story_recorded_on_reel_row, true);
+    });
+
+    await test.step("logs an operational event before returning 503 when settling the carried Story row fails", async () => {
+      settlements.length = 0;
+      systemLogs.length = 0;
+      settleError = "settlement db unavailable";
+      giveUpAt = new Date(Date.now() - STORY_RECOVERY_GRACE_MS - 60_000).toISOString();
+      try {
+        const response = await invokeResume();
+        assertEquals(response.status, 503);
+        assertEquals(systemLogs.length, 1, "Must write an operational log row before returning 503");
+        const meta = systemLogs[0].metadata as Record<string, unknown>;
+        assertEquals(meta.event, "deferred_row_settle_failed");
+        assertEquals(meta.post_id, POST);
+        assertEquals(meta.platform_post_id, "00000000-0000-4000-8000-000000000099");
+        assertEquals(meta.error, "settlement db unavailable");
+      } finally {
+        settleError = null;
+      }
     });
   } finally {
     globalThis.fetch = previousFetch;

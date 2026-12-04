@@ -80,6 +80,8 @@ export function InstagramReelCoverField({
   const mountedRef = useRef(true);
   const coordinatorRef = useRef(coordinator);
   coordinatorRef.current = coordinator;
+  const onCoverUrlChangeRef = useRef(onCoverUrlChange);
+  onCoverUrlChangeRef.current = onCoverUrlChange;
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -99,8 +101,9 @@ export function InstagramReelCoverField({
   useEffect(() => {
     mountedRef.current = true;
     return () => {
+      // Only guard local state updates after unmount (e.g. Step 2 -> Step 3);
+      // the composer's coordinator owns the in-flight upload across step transitions.
       mountedRef.current = false;
-      invalidatePending();
     };
   }, []);
 
@@ -115,8 +118,9 @@ export function InstagramReelCoverField({
     event.target.value = "";
     if (!file) return;
 
+    const activeCoordinator = coordinatorRef.current;
     const localOp = ++operationRef.current;
-    const operation = coordinator?.start();
+    const operation = activeCoordinator?.start();
     activeExternalOpRef.current = operation ?? null;
     setError(null);
     setUploading(true);
@@ -141,14 +145,21 @@ export function InstagramReelCoverField({
       console.error(`[instagram] Reel cover upload failed: ${code}`);
       failureMessage = t("instagram.coverImageErrorUpload", "The cover image could not be uploaded.");
     }
-    // Only the operation that still owns the cover may commit it or clear uploading.
-    const externalCurrent = coordinator && operation !== undefined ? coordinator.end(operation) : true;
-    const isCurrent = mountedRef.current && operationRef.current === localOp && externalCurrent;
+    // Always settle the coordinator and local uploading flag when this is still the latest
+    // local operation so an external invalidation never leaves the input permanently disabled.
+    const externalCurrent =
+      activeCoordinator && operation !== undefined ? activeCoordinator.end(operation) : true;
+    const localCurrent = operationRef.current === localOp;
+    if (localCurrent) {
+      activeExternalOpRef.current = null;
+      if (mountedRef.current) setUploading(false);
+    }
+    // With a coordinator, an upload started before Step 2 -> Step 3 unmount may still
+    // commit its cover URL once it finishes; without one, unmount abandons it.
+    const isCurrent = (activeCoordinator ? externalCurrent : mountedRef.current) && localCurrent;
     if (!isCurrent) return;
-    activeExternalOpRef.current = null;
-    setUploading(false);
-    if (failureMessage) setError(failureMessage);
-    if (url) onCoverUrlChange(url);
+    if (mountedRef.current && failureMessage) setError(failureMessage);
+    if (url) onCoverUrlChangeRef.current(url);
   };
 
   const removeCover = () => {

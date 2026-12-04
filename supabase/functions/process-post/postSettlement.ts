@@ -246,6 +246,18 @@ export function storyRecordedOnReelRowLog(userId: string, postId: string, platfo
   };
 }
 
+/** The system_logs row when settling a deferred platform_posts row fails and the run returns 503. */
+export function deferredRowSettleFailedLog(userId: string, postId: string, platformPostId: string, error: string) {
+  return {
+    level: "error",
+    category: "post",
+    source: "process-post",
+    message: "Could not settle the deferred platform_posts row; returning 503 so reconciliation can retry",
+    user_id: userId,
+    metadata: { event: "deferred_row_settle_failed", post_id: postId, platform_post_id: platformPostId, error },
+  };
+}
+
 /** The system_logs row for a settled deferred account whose post could not be read afterwards. */
 export function unreadableOutcomeLog(userId: string, postId: string, platformPostId: string | null, error: string) {
   return {

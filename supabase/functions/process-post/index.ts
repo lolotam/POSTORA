@@ -127,7 +127,7 @@ import { activeRetryRequest } from "../_shared/publishRequest.ts";
 import { mediaSendability } from "../_shared/partnerMediaStore.ts";
 import { prepareIndependentStory } from "./independentStory.ts";
 import { selectedLinkedInDestinationIds } from "../_shared/linkedinDestinations.ts";
-import { fetchJsonWithDeadline, fetchWithTimeout } from "../_shared/request-timeout.ts";
+import { fetchJsonWithDeadline, fetchTextWithDeadline, fetchWithTimeout } from "../_shared/request-timeout.ts";
 import { composioClientFromEnv } from "../_shared/composioClient.ts";
 import { publishYouTubeViaComposio } from "./youtubeComposio.ts";
 import { assertNativeYoutubeDeclarations } from "../_shared/youtubePublishSafety.ts";
@@ -179,10 +179,12 @@ import {
   storyRecoveryExhausted,
   pollDeadline,
   readDeferral,
+  RECORD_RESERVE_MS,
   recordStillProcessing,
   type PublishTiming,
   type ResumeContext,
   unfinishedError,
+  WORKER_LIFETIME_MS,
 } from "./deferredPublish.ts";
 import { createCarouselChildren, threadsChildWait, waitForCarouselChildren } from "./carouselChildren.ts";
 import {
@@ -258,6 +260,7 @@ import {
 } from "./instagramStory.ts";
 import {
   buildWebhookResults,
+  deferredRowSettleFailedLog,
   type PlatformResultSummary,
   type PostReader,
   parentStatusForDestinations,
@@ -2495,7 +2498,11 @@ Deno.serve(async (req) => {
               ? { responseData: { ...((row.response_data as Record<string, unknown> | null) ?? {}), deferred: withUnresolvedThreadsPublish(deferral) } }
               : {}),
           });
-        if (settled.error) return createErrorResponse(`Could not settle the deferred row: ${settled.error}`, 503);
+        if (settled.error) {
+          const logError = await writeLogRow(supabase, deferredRowSettleFailedLog(post.user_id, post_id, row.id, settled.error));
+          if (logError) console.error("[process-post] could not log the settle refusal:", logError);
+          return createErrorResponse(`Could not settle the deferred row: ${settled.error}`, 503);
+        }
         if (storyOnReelRow && carried.error) {
           // Logged only once the reel's row really holds the story.
           const logError = await writeLogRow(supabase, storyRecordedOnReelRowLog(post.user_id, post_id, row.id, carried.error));
@@ -3657,7 +3664,11 @@ Deno.serve(async (req) => {
               errorMessage: `${errorMessage} The Instagram Story from this post is live and is recorded on this row.`,
               responseData: storyOnReelRowData(resumeResponseData ?? null),
             });
-            if (settledStory.error) return createErrorResponse(`Could not settle the deferred row: ${settledStory.error}`, 503);
+            if (settledStory.error) {
+              const logError = await writeLogRow(supabase, deferredRowSettleFailedLog(post.user_id, post_id, resume.platformPostId, settledStory.error));
+              if (logError) console.error("[process-post] could not log the settle refusal:", logError);
+              return createErrorResponse(`Could not settle the deferred row: ${settledStory.error}`, 503);
+            }
             if (settledStory.id) exactPlatformPostIds.push(settledStory.id);
             const logError = await writeLogRow(supabase, storyRecordedOnReelRowLog(post.user_id, post_id, resume.platformPostId, storyErrorText));
             if (logError) console.error("[process-post] could not log the story recorded on the reel's row:", logError);
@@ -5636,8 +5647,23 @@ function resumedReelTerminalFailureMessage(reason: string): string {
 /** How long one container creation may take before it is given up. */
 const CREATE_REQUEST_TIMEOUT_MS = 20000;
 
+/** Minimum remaining create budget required before starting a fallback/retry POST. */
+const MIN_CREATE_RETRY_BUDGET_MS = 1000;
+
 /** How long a transient create failure is left alone before the one retry. */
 const TRANSIENT_CREATE_RETRY_DELAY_MS = 1000;
+
+function hasCreateRetryBudget(deadlineMs?: number): boolean {
+  return deadlineMs === undefined || !Number.isFinite(deadlineMs) || deadlineMs - Date.now() >= MIN_CREATE_RETRY_BUDGET_MS;
+}
+
+function resolveCreateDeadlineMs(timing: PublishTiming, workerStartedAtMs: number): number {
+  if (timing.createDeadlineMs !== undefined) return timing.createDeadlineMs;
+  if (timing.deadlineMs === CHECK_ONCE_DEADLINE) {
+    return workerStartedAtMs + WORKER_LIFETIME_MS - RECORD_RESERVE_MS;
+  }
+  return deferrableDeadline(timing.deadlineMs, workerStartedAtMs);
+}
 
 function isTransientCreateException(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
@@ -5646,22 +5672,37 @@ function isTransientCreateException(error: unknown): boolean {
 
 /**
  * Shared Graph POST for Instagram container creation (`graph.facebook.com` and
- * `graph.instagram.com`). Synthesizes a structured error when an HTTP error
- * reply has no JSON body so status-based transient classification still runs.
+ * `graph.instagram.com`). Keeps the timeout controller active across both fetch
+ * and response body reads, bounded by `deadlineMs`, and synthesizes a structured
+ * error when an HTTP error reply has no JSON body.
  */
-async function postIgContainerCreate(
+export async function postIgContainerCreate(
   endpoint: string,
   body: Record<string, unknown>,
   observeReply?: ObserveMetaReply,
+  options: { deadlineMs?: number; requestTimeoutMs?: number } = {},
 ): Promise<GraphResponse> {
-  const r = await fetchWithTimeout(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  }, CREATE_REQUEST_TIMEOUT_MS);
+  const { deadlineMs, requestTimeoutMs = CREATE_REQUEST_TIMEOUT_MS } = options;
+  let timeoutMs = requestTimeoutMs;
+  if (deadlineMs !== undefined && Number.isFinite(deadlineMs)) {
+    const remainingBudgetMs = deadlineMs - Date.now();
+    if (remainingBudgetMs <= 0) {
+      throw new Error("Request timed out");
+    }
+    timeoutMs = Math.min(requestTimeoutMs, Math.max(1, remainingBudgetMs));
+  }
+  const { response: r, text } = await fetchTextWithDeadline(
+    endpoint,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    timeoutMs,
+  );
   let reply: GraphResponse | null = null;
   try {
-    const parsed = await r.json();
+    const parsed = JSON.parse(text);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       reply = parsed as GraphResponse;
     }
@@ -5731,10 +5772,12 @@ async function createReelContainer(args: {
     if (failure === "transient" && canRetryTransient()) {
       retriedTransient = true;
       await new Promise((resolve) => setTimeout(resolve, TRANSIENT_CREATE_RETRY_DELAY_MS));
+      if (Number.isFinite(args.deadlineMs) && args.deadlineMs - Date.now() <= 0) break;
       data = await runCreate();
       continue;
     }
     if (failure !== "request") break;
+    if (!hasCreateRetryBudget(args.deadlineMs)) break;
     if (!droppedCollaborators && args.body.collaborators && args.isCollaboratorError(data.error)) {
       droppedCollaborators = true;
       const skipped = (args.body.collaborators as string[])[0];
@@ -5774,10 +5817,12 @@ async function reelWithoutCoverAfterFailure(args: {
   error: unknown;
   body: Record<string, unknown>;
   thumbnailOffset: number;
+  createDeadlineMs?: number;
   createContainer: () => Promise<string | null>;
   poll: (containerId: string) => Promise<string>;
 }): Promise<{ containerId: string; status: string } | null> {
   if (!args.body.cover_url || !isTerminalContainerFailure(args.error)) return null;
+  if (!hasCreateRetryBudget(args.createDeadlineMs)) return null;
   console.warn(
     "The Reel cover was refused while the container was processed, retrying without it:",
     args.error instanceof Error ? args.error.message : "unknown error",
@@ -5844,6 +5889,7 @@ export async function postToInstagram(
   // and a Threads post publish the video as it is. A missing or unusable cover is
   // not a failure — the Reel is published without it.
   const reelCoverUrl = await approvedReelCoverUrl(supabase, metadata);
+  const createDeadlineMs = resolveCreateDeadlineMs(timing, WORKER_STARTED_AT_MS);
   const warnings: string[] = [];
 
   // ── Location Debug Mode ────────────────────────────────────────────────
@@ -5983,7 +6029,8 @@ export async function postToInstagram(
       locationDebug.media_container_body_had_location_id = locationAttempted;
       locationDebug.media_container_location_id_sent = locationAttempted ? String(body.location_id) : null;
     }
-    const doFetch = (b: Record<string, unknown>) => postIgContainerCreate(endpoint, b, observeReply);
+    const doFetch = (b: Record<string, unknown>) =>
+      postIgContainerCreate(endpoint, b, observeReply, { deadlineMs: createDeadlineMs });
     let data = await doFetch(body);
     if (locationDebug.meta_media_create_success === null) {
       locationDebug.meta_media_create_success = !data?.error;
@@ -5993,7 +6040,8 @@ export async function postToInstagram(
       locationAttempted &&
       data?.error &&
       classifyMetaFailure(data.error, data.httpStatus) === "request" &&
-      isIgLocationError(data.error as { message?: string; code?: number; error_subcode?: number })
+      isIgLocationError(data.error as { message?: string; code?: number; error_subcode?: number }) &&
+      hasCreateRetryBudget(createDeadlineMs)
     ) {
       console.warn(
         `Instagram: location-related error on /media — retrying without location_id (code=${(data.error as { code?: number }).code})`
@@ -6387,7 +6435,6 @@ export async function postToInstagram(
     }
 
     // A resumed run already has the container; creating another would publish twice.
-    const createDeadlineMs = timing.createDeadlineMs ?? deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS);
     const pageCollaboratorArgs = {
       isCollaboratorError: (error: { code?: number; message?: string }) =>
         error.code === 210 || error.message?.includes("not visible") === true,
@@ -6469,6 +6516,7 @@ export async function postToInstagram(
           error: waitError,
           body: reelsBody,
           thumbnailOffset: coverThumbnailOffset,
+          createDeadlineMs,
           createContainer: async () => {
             const retryData = await createReelContainer({
               deadlineMs: createDeadlineMs,
@@ -6625,7 +6673,7 @@ export async function postToInstagram(
     console.log("Instagram container creation response:", metaReplyDiagnostic(createData));
 
     // Retry without collaborator if "User not visible" error
-    if (createData.error && imageBody.collaborators && (createData.error.code === 210 || createData.error.message?.includes("not visible"))) {
+    if (createData.error && imageBody.collaborators && hasCreateRetryBudget(createDeadlineMs) && (createData.error.code === 210 || createData.error.message?.includes("not visible"))) {
       const skippedCollaborator = (imageBody.collaborators as string[])[0];
       console.warn("Collaborator rejected by Instagram API, retrying without collaborator:", metaFailureSummary(createData.error, accessToken));
       delete imageBody.collaborators;
@@ -6750,7 +6798,7 @@ export async function postToInstagram(
       );
 
       // Retry without collaborator if "User not visible" error
-      if (carouselData.error && carouselBody.collaborators && (carouselData.error.code === 210 || carouselData.error.message?.includes("not visible"))) {
+      if (carouselData.error && carouselBody.collaborators && hasCreateRetryBudget(createDeadlineMs) && (carouselData.error.code === 210 || carouselData.error.message?.includes("not visible"))) {
         const skippedCollaborator = (carouselBody.collaborators as string[])[0];
         console.warn("Collaborator rejected by Instagram API, retrying without collaborator:", metaFailureSummary(carouselData.error, accessToken));
         delete carouselBody.collaborators;
@@ -6944,6 +6992,7 @@ export async function postToInstagramBusinessLogin(
   // and a Threads post publish the video as it is. A missing or unusable cover is
   // not a failure — the Reel is published without it.
   const reelCoverUrl = await approvedReelCoverUrl(supabase, metadata);
+  const createDeadlineMs = resolveCreateDeadlineMs(timing, WORKER_STARTED_AT_MS);
   const warnings: string[] = [];
   const subResults: NonNullable<PlatformPostResult["subResults"]> = [];
 
@@ -7082,7 +7131,8 @@ export async function postToInstagramBusinessLogin(
       locationDebug.media_container_body_had_location_id = locationAttempted;
       locationDebug.media_container_location_id_sent = locationAttempted ? String(body.location_id) : null;
     }
-    const doFetch = (b: Record<string, unknown>) => postIgContainerCreate(endpoint, b, observeReply);
+    const doFetch = (b: Record<string, unknown>) =>
+      postIgContainerCreate(endpoint, b, observeReply, { deadlineMs: createDeadlineMs });
     let data = await doFetch(body);
     if (locationDebug.meta_media_create_success === null) {
       locationDebug.meta_media_create_success = !data?.error;
@@ -7092,7 +7142,8 @@ export async function postToInstagramBusinessLogin(
       locationAttempted &&
       data?.error &&
       classifyMetaFailure(data.error, data.httpStatus) === "request" &&
-      isIgLocationError(data.error as { message?: string; code?: number; error_subcode?: number })
+      isIgLocationError(data.error as { message?: string; code?: number; error_subcode?: number }) &&
+      hasCreateRetryBudget(createDeadlineMs)
     ) {
       console.warn(
         `Instagram (BL): location-related error on /media — retrying without location_id (code=${(data.error as { code?: number }).code})`
@@ -7382,7 +7433,6 @@ export async function postToInstagramBusinessLogin(
       }
       if (await checkBLLocationEligibility()) reelsBody.location_id = instagramLocationId;
 
-      const createDeadlineMs = timing.createDeadlineMs ?? deferrableDeadline(timing.deadlineMs, WORKER_STARTED_AT_MS);
       const blCollaboratorArgs = {
         isCollaboratorError: (error: { code?: number; message?: string }) =>
           error.code === 210 || error.message?.includes("not visible") === true,
@@ -7450,6 +7500,7 @@ export async function postToInstagramBusinessLogin(
             error: waitError,
             body: reelsBody,
             thumbnailOffset: coverThumbnailOffset,
+            createDeadlineMs,
             createContainer: async () => {
               const retryData = await createReelContainer({
                 deadlineMs: createDeadlineMs,
@@ -7464,7 +7515,11 @@ export async function postToInstagramBusinessLogin(
               if (retryData.error) throw new Error(metaFailureSummary(retryData.error, accessToken));
               // A reply with neither an error nor an id is an error too: polling
               // "undefined" would invent a container Meta never created.
-              return graphId(retryData, "Instagram coverless reel container");
+              const replacementId = graphId(retryData, "Instagram coverless reel container");
+              // Clear before polling so a ContainerStillProcessing deferral on the
+              // replacement records carried_cover = false.
+              currentCarriedCover = false;
+              return replacementId;
             },
             poll: (id) => pollBusinessLoginContainerStatus(id, accessToken, {
               deferKind: "ig_business_reel",
@@ -7472,7 +7527,6 @@ export async function postToInstagramBusinessLogin(
             }, 30, 2000, observeReply),
           });
           if (!recovered) throw waitError;
-          currentCarriedCover = false;
           containerId = recovered.containerId;
           reelStatus = recovered.status;
           warnings.push("The Reel cover image was refused by Instagram, so the Reel was published without it.");
@@ -7547,7 +7601,7 @@ export async function postToInstagramBusinessLogin(
           imageBody,
         );
 
-        if (createData.error && imageBody.collaborators && (createData.error.code === 210 || createData.error.message?.includes("not visible"))) {
+        if (createData.error && imageBody.collaborators && hasCreateRetryBudget(createDeadlineMs) && (createData.error.code === 210 || createData.error.message?.includes("not visible"))) {
           const skipped = (imageBody.collaborators as string[])[0];
           delete imageBody.collaborators;
           warnings.push(`Collaborator @${skipped} skipped.`);
@@ -7619,7 +7673,7 @@ export async function postToInstagramBusinessLogin(
             carouselBody,
           );
 
-          if (carouselData.error && carouselBody.collaborators && (carouselData.error.code === 210 || carouselData.error.message?.includes("not visible"))) {
+          if (carouselData.error && carouselBody.collaborators && hasCreateRetryBudget(createDeadlineMs) && (carouselData.error.code === 210 || carouselData.error.message?.includes("not visible"))) {
             const skipped = (carouselBody.collaborators as string[])[0];
             delete carouselBody.collaborators;
             warnings.push(`Collaborator @${skipped} skipped.`);

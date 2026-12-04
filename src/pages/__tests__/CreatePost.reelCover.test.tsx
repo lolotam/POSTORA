@@ -54,8 +54,10 @@ vi.mock("@/components/post/SchedulingSection", () => ({ SchedulingSection: () =>
 vi.mock("@/components/post/UploadMethodSelector", () => ({
   UploadMethodSelector: ({
     setFiles,
+    setUploadMethod,
   }: {
     setFiles: React.Dispatch<React.SetStateAction<Array<Record<string, unknown>>>>;
+    setUploadMethod?: (method: "local" | "url" | "text") => void;
   }) => (
     <>
       <button
@@ -91,6 +93,9 @@ vi.mock("@/components/post/UploadMethodSelector", () => ({
         }
       >
         Select Video B
+      </button>
+      <button type="button" onClick={() => setUploadMethod?.("url")}>
+        Switch to URL method
       </button>
     </>
   ),
@@ -295,5 +300,29 @@ describe("the Reel cover in the composer", () => {
     await waitFor(() =>
       expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg"),
     );
+  });
+
+  it("clears the cover and invalidates pending uploads when a URL image makes canHaveCover false", async () => {
+    const user = userEvent.setup();
+    lastCoverOp = 0;
+    lastEndResult = null;
+    render(<CreatePost />, { wrapper: wrapper("/post") });
+    await user.click(screen.getByRole("button", { name: "Select Video A" }));
+    await chooseAccount(user);
+
+    await user.click(screen.getByRole("button", { name: "Start cover upload" }));
+    await user.click(screen.getByRole("button", { name: "Set cover URL" }));
+    expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg");
+
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByRole("button", { name: "Switch to URL method" }));
+    const imageUrlsInput = screen.getByPlaceholderText(/Enter image URLs/i);
+    await user.type(imageUrlsInput, "https://cdn.example.com/extra.jpg");
+
+    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
+    await waitFor(() => expect(screen.getByTestId("cover-url")).toHaveTextContent(""));
+
+    await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
+    expect(lastEndResult).toBe(false);
   });
 });

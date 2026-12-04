@@ -107,3 +107,13 @@ Deno.test("the HTTP status turns an ordinary code into a transient failure, but 
   assertEquals(classifyMetaFailure({ type: "OAuthException", code: 190 }, 500), "auth");
   assertEquals(classifyMetaFailure({ code: 4 }, 429), "rate_limit");
 });
+
+Deno.test("bare HTTP 401 and 403 classify as auth unless explicitly rate-limited or transient", () => {
+  for (const status of [401, 403]) {
+    assertEquals(classifyMetaFailure({}, status), "auth", `empty body HTTP ${status}`);
+    assertEquals(classifyMetaFailure({ is_transient: false }, status), "auth", `non-transient HTTP ${status}`);
+  }
+  assertEquals(classifyMetaFailure({ code: 4 }, 403), "rate_limit");
+  assertEquals(classifyMetaFailure({ code: 2 }, 403), "transient");
+  assertEquals(classifyMetaFailure({ is_transient: true }, 403), "transient");
+});

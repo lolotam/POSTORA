@@ -212,6 +212,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   const publishesAsReel = publishesAsInstagramReel(effectiveMediaKinds);
   const canHaveCover = allowsReelCover(effectiveMediaKinds);
   const singleVideoIdentity = useMemo<string | null>(() => {
+    if (!canHaveCover) return null;
     if (files.length === 1 && files[0].fileType === "video") {
       return `file:${files[0].id}`;
     }
@@ -219,7 +220,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       return `url:${videoUrl.trim()}`;
     }
     return null;
-  }, [files, uploadMethod, urlMediaType, videoUrl]);
+  }, [canHaveCover, files, uploadMethod, urlMediaType, videoUrl]);
 
   // Platform settings hook
   // The worker decides by the first media file whether the post is an Instagram
@@ -780,10 +781,11 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     youtubeChangeRef.current(youtubeSettingsFromMetadata(editMetadata));
     // The cover belongs to the post that carries it: switching posts must not
     // leave the previous post's cover on this one.
+    coverUploadCoordinator.invalidate?.();
     setInstagramCoverUrl(
       typeof editMetadata.instagram_cover_url === "string" ? editMetadata.instagram_cover_url : "",
     );
-  }, [editMetadata, setInstagramCoverUrl, singleVideoIdentity]);
+  }, [editMetadata, setInstagramCoverUrl, singleVideoIdentity, coverUploadCoordinator]);
 
   // Validate and post
   const handlePost = async () => {
