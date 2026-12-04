@@ -142,8 +142,9 @@ function isValidIsoDatetime(value: unknown): boolean {
     const offsetMinute = Number(match[9]);
     if (offsetHour < 0 || offsetHour > 23 || offsetMinute < 0 || offsetMinute > 59) return false;
   }
-  // Validate the local calendar date before offset conversion so valid offsets crossing UTC midnight pass.
-  const calendarDate = new Date(Date.UTC(year, month - 1, day));
+  // Use setUTCFullYear rather than Date.UTC so 4-digit years 0000-0099 are not mapped to 1900-1999.
+  const calendarDate = new Date(0);
+  calendarDate.setUTCFullYear(year, month - 1, day);
   if (
     calendarDate.getUTCFullYear() !== year ||
     calendarDate.getUTCMonth() + 1 !== month ||
@@ -172,10 +173,70 @@ function isValidMediaFilesList(value: unknown): boolean {
   return value.every((entry) => isValidMediaFileEntry(entry));
 }
 
+type FieldValidator = (value: unknown) => boolean;
+
+const isOptionalBoolean: FieldValidator = (value) => value === undefined || typeof value === "boolean";
+
+const isOneOf =
+  (allowed: readonly string[]): FieldValidator =>
+  (value) =>
+    value === undefined || (typeof value === "string" && allowed.includes(value));
+
+const PLATFORM_SETTINGS_VALIDATORS: Readonly<Record<string, Readonly<Record<string, FieldValidator>>>> = {
+  instagram: {
+    postType: isOneOf(["feed", "reel", "story"]),
+    location: isOptionalString,
+    firstComment: isOptionalString,
+    shareToFeed: isOptionalBoolean,
+  },
+  facebook: {
+    postType: isOneOf(["feed", "reel", "story"]),
+    audience: isOneOf(["public", "friends", "only_me"]),
+    location: isOptionalString,
+  },
+  twitter: {
+    replySettings: isOneOf(["everyone", "following", "mentioned"]),
+    threadMode: isOptionalBoolean,
+  },
+  linkedin: {
+    visibility: isOneOf(["public", "connections"]),
+  },
+  tiktok: {
+    privacyLevel: isOneOf(["public", "friends", "private"]),
+    allowComments: isOptionalBoolean,
+    allowDuet: isOptionalBoolean,
+    allowStitch: isOptionalBoolean,
+  },
+  youtube: {
+    visibility: isOneOf(["public", "unlisted", "private"]),
+    videoType: isOneOf(["standard", "shorts"]),
+  },
+  threads: {
+    replyControl: isOneOf(["everyone", "following", "mentioned"]),
+  },
+};
+
 function isValidPlatformSettings(value: unknown): boolean {
   if (value === undefined) return true;
   if (!isPlainObjectEntry(value)) return false;
-  return Object.values(value).every((entry) => entry === undefined || isPlainObjectEntry(entry));
+  return Object.entries(value).every(([platform, entry]) => {
+    if (entry === undefined) return true;
+    if (!isPlainObjectEntry(entry)) return false;
+    const validators = PLATFORM_SETTINGS_VALIDATORS[platform];
+    if (!validators) return true;
+    return Object.entries(validators).every(([field, validate]) => validate(entry[field]));
+  });
+}
+
+function isValidExecutionResults(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isPlainObjectEntry(value)) return false;
+  return Object.values(value).every(
+    (entry) =>
+      isPlainObjectEntry(entry) &&
+      typeof entry.success === "boolean" &&
+      isOptionalString(entry.error),
+  );
 }
 
 function isValidNodeDataForType(type: unknown, data: Record<string, unknown>): boolean {
@@ -192,7 +253,7 @@ function isValidNodeDataForType(type: unknown, data: Record<string, unknown>): b
         isOptionalStringArray(data.enabledPlatforms) &&
         (data.scheduledAt === undefined || isValidIsoDatetime(data.scheduledAt)) &&
         isValidPlatformSettings(data.settings) &&
-        (data.executionResults === undefined || isPlainObjectEntry(data.executionResults))
+        isValidExecutionResults(data.executionResults)
       );
     default:
       return true;

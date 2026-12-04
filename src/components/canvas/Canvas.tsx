@@ -97,6 +97,9 @@ interface CanvasHistoryEntry {
   edges: Edge[];
   workflowId?: string | null;
   workflowName?: string;
+  baselineSnapshot?: string;
+  viewport?: Viewport;
+  hasExplicitViewport?: boolean;
   isClearedBlank?: boolean;
 }
 
@@ -112,6 +115,11 @@ function CanvasInner() {
   const [showWorkflowList, setShowWorkflowList] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [baselineSnapshot, setBaselineSnapshot] = useState(EMPTY_CANVAS_SNAPSHOT);
+  const baselineSnapshotRef = useRef(EMPTY_CANVAS_SNAPSHOT);
+  const updateBaselineSnapshot = useCallback((nextBaseline: string) => {
+    baselineSnapshotRef.current = nextBaseline;
+    setBaselineSnapshot(nextBaseline);
+  }, []);
   // Skip expensive JSON serialization during 60fps node drags.
   const isDraggingNode = nodes.some((node) => node.dragging);
   const isDraggingNodeRef = useRef(isDraggingNode);
@@ -119,6 +127,13 @@ function CanvasInner() {
     isDraggingNodeRef.current = isDraggingNode;
   }, [isDraggingNode]);
   const lastSnapshotRef = useRef(EMPTY_CANVAS_SNAPSHOT);
+  const getLiveSnapshot = useCallback(
+    () =>
+      isDraggingNodeRef.current
+        ? lastSnapshotRef.current
+        : serializeCanvasSnapshot(nodesRef.current, edgesRef.current, workflowNameRef.current),
+    [],
+  );
   const currentSnapshot = useMemo(() => {
     if (isDraggingNode) {
       return lastSnapshotRef.current;
@@ -139,14 +154,17 @@ function CanvasInner() {
   const loadRequestRef = useRef(0);
   const {
     guard: guardNavigation,
+    forceGuard: forceGuardNavigation,
     pending: pendingDiscard,
     confirmDiscard,
     cancel: cancelDiscard,
   } = useUnsavedChangesGuard(hasUnsavedChanges);
   const guardNavigationRef = useRef(guardNavigation);
+  const forceGuardNavigationRef = useRef(forceGuardNavigation);
   useEffect(() => {
     guardNavigationRef.current = guardNavigation;
-  }, [guardNavigation]);
+    forceGuardNavigationRef.current = forceGuardNavigation;
+  }, [guardNavigation, forceGuardNavigation]);
   const pendingDiscardRef = useRef(pendingDiscard);
   useEffect(() => {
     pendingDiscardRef.current = pendingDiscard;
@@ -172,6 +190,7 @@ function CanvasInner() {
       }
       pendingDiscardKindRef.current = "navigate";
       pendingUrlLoadTargetRef.current = null;
+      pendingDiscardRef.current = hasUnsavedChangesRef.current;
       guardNavigation(proceed);
       return true;
     },
@@ -273,9 +292,13 @@ function CanvasInner() {
   // Delete confirmation dialog state
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [pendingDeleteIds, setPendingDeleteIds] = useState<string[]>([]);
+  const resetDeleteConfirmation = useCallback(() => {
+    setShowDeleteDialog(false);
+    setPendingDeleteIds([]);
+  }, []);
 
   // Execute workflow
-  const handleRun = useCallback(async () => {
+  const handleRun = useCallback(async (targetPlatformNodeId?: string) => {
     if (runningRef.current) return;
     const currentNodes = nodesRef.current;
     const currentEdges = edgesRef.current;
@@ -285,7 +308,10 @@ function CanvasInner() {
       return;
     }
 
-    const platformNode = currentNodes.find(n => n.type === "platform");
+    const resolvedTargetId = typeof targetPlatformNodeId === "string" ? targetPlatformNodeId : undefined;
+    const platformNode = resolvedTargetId
+      ? currentNodes.find((n) => n.id === resolvedTargetId && n.type === "platform")
+      : currentNodes.find((n) => n.type === "platform");
     if (!platformNode) {
       toast({ 
         title: "Missing Platform node", 
@@ -297,10 +323,13 @@ function CanvasInner() {
 
     const platformData = platformNode.data as { scheduledAt?: string };
     const scheduledAt = platformData?.scheduledAt ? new Date(platformData.scheduledAt) : undefined;
+    const scopedNodes = resolvedTargetId
+      ? currentNodes.filter((n) => n.type !== "platform" || n.id === platformNode.id)
+      : currentNodes;
 
     runningRef.current = true;
     try {
-      const result = await executeWorkflow(currentNodes, currentEdges, scheduledAt);
+      const result = await executeWorkflow(scopedNodes, currentEdges, scheduledAt, platformNode.id);
 
       if (result.errors && result.errors.length > 0) {
         toast({ 
@@ -320,8 +349,8 @@ function CanvasInner() {
   }, [handleRun]);
 
   const createPlatformCallbacks = useCallback(
-    () => ({
-      onPublish: () => handleRunRef.current(),
+    (nodeId: string) => ({
+      onPublish: (clickedNodeId?: string) => handleRunRef.current(clickedNodeId ?? nodeId),
       onSchedule: (date: Date) => {
         toast({
           title: "Schedule set",
@@ -335,15 +364,20 @@ function CanvasInner() {
   const applyWorkflowData = useCallback(
     (data: { id?: string; name: string; nodes: Node[]; edges: Edge[]; viewport?: Viewport }) => {
       canvasSessionRef.current += 1;
+      resetDeleteConfirmation();
       if (data.id) {
         commitLoadedWorkflowId(data.id);
+        currentWorkflowIdRef.current = data.id;
       }
       const cleanNodes = stripTransientNodesState(data.nodes).map((node) =>
         node.type === "platform"
-          ? { ...node, data: { ...node.data, ...createPlatformCallbacks() } }
+          ? { ...node, data: { ...node.data, ...createPlatformCallbacks(node.id) } }
           : node,
       );
       const cleanEdges = stripTransientEdgesState(data.edges);
+      nodesRef.current = cleanNodes;
+      edgesRef.current = cleanEdges;
+      workflowNameRef.current = data.name;
       setNodes(cleanNodes);
       setEdges(cleanEdges);
       setWorkflowName(data.name);
@@ -361,9 +395,20 @@ function CanvasInner() {
       setGraphRenderKey((key) => key + 1);
       setAutoSaveFailureCount(0);
       setAutoSaveStopped(false);
-      setBaselineSnapshot(serializeCanvasSnapshot(cleanNodes, cleanEdges, data.name));
+      const nextSnapshot = serializeCanvasSnapshot(cleanNodes, cleanEdges, data.name);
+      lastSnapshotRef.current = nextSnapshot;
+      hasUnsavedChangesRef.current = false;
+      updateBaselineSnapshot(nextSnapshot);
     },
-    [setNodes, setEdges, setViewport, commitLoadedWorkflowId, createPlatformCallbacks],
+    [
+      resetDeleteConfirmation,
+      setNodes,
+      setEdges,
+      setViewport,
+      commitLoadedWorkflowId,
+      createPlatformCallbacks,
+      updateBaselineSnapshot,
+    ],
   );
 
   const handleReactFlowInit = useCallback((instance: ReactFlowInstance) => {
@@ -427,7 +472,8 @@ function CanvasInner() {
         );
         if (savedId !== null) {
           if (canvasSessionRef.current === saveSession) {
-            setBaselineSnapshot(savedSnapshot);
+            currentWorkflowIdRef.current = savedId;
+            updateBaselineSnapshot(savedSnapshot);
             setAutoSaveFailureCount(0);
             setAutoSaveStopped(false);
           }
@@ -456,7 +502,7 @@ function CanvasInner() {
         setIsSavePending(false);
       }
     },
-    [invalidatePendingLoad, saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, toast],
+    [invalidatePendingLoad, saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, toast, updateBaselineSnapshot],
   );
 
   const autoSaveDelay = getAutosaveDelayMs(autoSaveFailureCount);
@@ -484,7 +530,10 @@ function CanvasInner() {
         return;
       }
       debouncedAutoSaveRef.current?.cancel();
-      const snapshotAtLoadStart = lastSnapshotRef.current;
+      const snapshotAtLoadStart = getLiveSnapshot();
+      const baselineAtLoadStart = baselineSnapshotRef.current;
+      const wasDirtyAtLoadStart =
+        isDraggingNodeRef.current || snapshotAtLoadStart !== baselineAtLoadStart;
       const loadToken = ++loadRequestRef.current;
       const lockEditing = Boolean(options?.lockEditing);
       activeUrlLoadIdRef.current = source === "url" ? workflowId : null;
@@ -502,17 +551,22 @@ function CanvasInner() {
             if (pendingDiscardRef.current) {
               return;
             }
+            const liveSnapshot = getLiveSnapshot();
+            const isDirtyNow =
+              isDraggingNodeRef.current || liveSnapshot !== baselineSnapshotRef.current;
             const hasInterimEdits =
+              !lockEditing && (isDraggingNodeRef.current || liveSnapshot !== snapshotAtLoadStart);
+            const baselineAdvanced =
+              !lockEditing && baselineSnapshotRef.current !== baselineAtLoadStart;
+            const shouldReGuard =
               !lockEditing &&
-              (isDraggingNodeRef.current ||
-                lastSnapshotRef.current !== snapshotAtLoadStart ||
-                serializeCanvasSnapshot(nodesRef.current, edgesRef.current, workflowNameRef.current) !==
-                  snapshotAtLoadStart);
-            if (hasInterimEdits) {
+              isDirtyNow &&
+              (!wasDirtyAtLoadStart || hasInterimEdits || baselineAdvanced);
+            if (shouldReGuard) {
               pendingDiscardKindRef.current = "load";
               pendingUrlLoadTargetRef.current = source === "url" ? workflowId : null;
-              pendingDiscardRef.current = hasUnsavedChangesRef.current;
-              guardNavigationRef.current(() => {
+              pendingDiscardRef.current = true;
+              forceGuardNavigationRef.current(() => {
                 pendingUrlLoadTargetRef.current = null;
                 if (!isMountedRef.current) {
                   return;
@@ -541,7 +595,7 @@ function CanvasInner() {
         }
       }
     },
-    [loadWorkflow, applyWorkflowData],
+    [getLiveSnapshot, loadWorkflow, applyWorkflowData],
   );
 
   useEffect(() => {
@@ -604,6 +658,7 @@ function CanvasInner() {
 
   const handleWorkflowNameChange = useCallback((nextName: string) => {
     if (historyLoadPendingRef.current) return;
+    workflowNameRef.current = nextName;
     setWorkflowName(nextName);
   }, []);
 
@@ -659,15 +714,16 @@ function CanvasInner() {
 
       saveToHistory();
 
+      const newNodeId = createCanvasNodeId(type);
       const newNode: Node = {
-        id: createCanvasNodeId(type),
+        id: newNodeId,
         type: type,
         position,
         data: {
           type,
           label: nodeDefinition.label,
           config: {},
-          ...(type === "platform" ? createPlatformCallbacks() : {}),
+          ...(type === "platform" ? createPlatformCallbacks(newNodeId) : {}),
         },
       };
 
@@ -688,23 +744,29 @@ function CanvasInner() {
 
   // Save workflow
   const handleSave = useCallback(async () => {
+    const liveSnapshot = getLiveSnapshot();
+    const isDirtyNow =
+      hasUnsavedChangesRef.current ||
+      isDraggingNodeRef.current ||
+      liveSnapshot !== baselineSnapshotRef.current;
     if (
       pendingDiscardRef.current ||
       saveInFlightRef.current ||
       historyLoadPendingRef.current ||
-      (!currentWorkflowIdRef.current && loadInFlightRef.current && !hasUnsavedChangesRef.current)
+      (loadInFlightRef.current && !isDirtyNow)
     ) {
       return;
     }
     debouncedAutoSaveRef.current?.cancel();
     await commitWorkflowSave(currentWorkflowIdRef.current || undefined, "manual");
-  }, [commitWorkflowSave]);
+  }, [commitWorkflowSave, getLiveSnapshot]);
 
   const applyBlankCanvasState = useCallback(
     (options?: { preserveSearchParam?: boolean }) => {
       debouncedAutoSaveRef.current?.cancel();
       canvasSessionRef.current += 1;
       invalidatePendingLoad();
+      resetDeleteConfirmation();
       setHasExplicitViewport(false);
       pendingViewportRef.current = null;
       setGraphRenderKey((key) => key + 1);
@@ -721,7 +783,7 @@ function CanvasInner() {
       setEdges([]);
       setCurrentWorkflowId(null);
       setWorkflowName("Untitled Workflow");
-      setBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
+      updateBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
       if (!options?.preserveSearchParam) {
         if (urlWorkflowIdRef.current !== null) {
           clearingUrlIdRef.current = true;
@@ -737,7 +799,15 @@ function CanvasInner() {
         );
       }
     },
-    [invalidatePendingLoad, setNodes, setEdges, setCurrentWorkflowId, setSearchParams],
+    [
+      invalidatePendingLoad,
+      resetDeleteConfirmation,
+      setNodes,
+      setEdges,
+      setCurrentWorkflowId,
+      updateBaselineSnapshot,
+      setSearchParams,
+    ],
   );
 
   const resetToBlankCanvas = useCallback(
@@ -755,13 +825,16 @@ function CanvasInner() {
     const workflowId = urlWorkflowId;
     urlWorkflowIdRef.current = workflowId;
     if (!workflowId) {
-      const prevUrlWorkflowId = prevUrlWorkflowIdRef.current;
-      prevUrlWorkflowIdRef.current = null;
-      attemptedUrlWorkflowIdRef.current = null;
       if (activeUrlLoadIdRef.current !== null) {
         invalidatePendingLoad();
       }
       dismissPendingUrlDiscard(null);
+      if (pendingDiscardRef.current) {
+        return;
+      }
+      const prevUrlWorkflowId = prevUrlWorkflowIdRef.current;
+      prevUrlWorkflowIdRef.current = null;
+      attemptedUrlWorkflowIdRef.current = null;
       if (clearingUrlIdRef.current) {
         clearingUrlIdRef.current = false;
         return;
@@ -779,6 +852,9 @@ function CanvasInner() {
       invalidatePendingLoad();
     }
     dismissPendingUrlDiscard(workflowId);
+    if (pendingDiscardRef.current) {
+      return;
+    }
     if (!user) {
       return;
     }
@@ -815,6 +891,7 @@ function CanvasInner() {
     urlWorkflowId,
     currentWorkflowId,
     saveInFlight,
+    pendingDiscard,
     user,
     invalidatePendingLoad,
     dismissPendingUrlDiscard,
@@ -835,6 +912,7 @@ function CanvasInner() {
       }
       pendingDiscardKindRef.current = "load";
       pendingUrlLoadTargetRef.current = null;
+      pendingDiscardRef.current = hasUnsavedChangesRef.current;
       guardNavigation(() => {
         void startWorkflowLoad(workflowId);
       });
@@ -845,31 +923,82 @@ function CanvasInner() {
   const handleNewWorkflow = useCallback(() => {
     pendingDiscardKindRef.current = "new";
     pendingUrlLoadTargetRef.current = null;
+    pendingDiscardRef.current = hasUnsavedChangesRef.current;
     guardNavigation(resetToBlankCanvas);
   }, [guardNavigation, resetToBlankCanvas]);
 
   const applyHistoryEntry = useCallback(
-    (entry: CanvasHistoryEntry) => {
+    (entry: CanvasHistoryEntry, previousEntry?: CanvasHistoryEntry) => {
+      const prevWorkflowId = currentWorkflowIdRef.current;
+      const nextWorkflowId =
+        entry.workflowId !== undefined ? entry.workflowId : prevWorkflowId;
+      const identityChanged =
+        entry.workflowId !== undefined && nextWorkflowId !== prevWorkflowId;
+      const crossedClearBoundary = Boolean(
+        entry.isClearedBlank || previousEntry?.isClearedBlank,
+      );
+      if (identityChanged || crossedClearBoundary) {
+        canvasSessionRef.current += 1;
+        debouncedAutoSaveRef.current?.cancel();
+        invalidatePendingLoad();
+      }
+
+      resetDeleteConfirmation();
+      nodesRef.current = entry.nodes;
+      edgesRef.current = entry.edges;
       setNodes(entry.nodes);
       setEdges(entry.edges);
       if (entry.workflowId !== undefined) {
         setCurrentWorkflowId(entry.workflowId);
         currentWorkflowIdRef.current = entry.workflowId;
       }
+      const nextName =
+        entry.workflowName !== undefined ? entry.workflowName : workflowNameRef.current;
       if (entry.workflowName !== undefined) {
+        workflowNameRef.current = entry.workflowName;
         setWorkflowName(entry.workflowName);
       }
-      if (entry.isClearedBlank) {
-        setBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
+      if (entry.baselineSnapshot !== undefined) {
+        updateBaselineSnapshot(entry.baselineSnapshot);
+      } else if (entry.isClearedBlank) {
+        updateBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
       }
+      if (entry.hasExplicitViewport !== undefined) {
+        const validViewport = entry.hasExplicitViewport
+          ? parseValidViewport(entry.viewport)
+          : undefined;
+        if (validViewport) {
+          setHasExplicitViewport(true);
+          pendingViewportRef.current = validViewport;
+          void setViewport(validViewport);
+        } else {
+          setHasExplicitViewport(false);
+          pendingViewportRef.current = null;
+        }
+      }
+      if (identityChanged || crossedClearBoundary) {
+        setAutoSaveFailureCount(0);
+        setAutoSaveStopped(false);
+      }
+      const nextSnapshot = serializeCanvasSnapshot(entry.nodes, entry.edges, nextName);
+      lastSnapshotRef.current = nextSnapshot;
+      hasUnsavedChangesRef.current = nextSnapshot !== baselineSnapshotRef.current;
     },
-    [setNodes, setEdges, setCurrentWorkflowId],
+    [
+      invalidatePendingLoad,
+      resetDeleteConfirmation,
+      setNodes,
+      setEdges,
+      setCurrentWorkflowId,
+      updateBaselineSnapshot,
+      setViewport,
+    ],
   );
 
   const handleUndo = useCallback(() => {
     if (historyLoadPendingRef.current) return;
     if (historyIndex > 0) {
-      applyHistoryEntry(history[historyIndex - 1]);
+      applyHistoryEntry(history[historyIndex - 1], history[historyIndex]);
       setHistoryIndex(historyIndex - 1);
     }
   }, [history, historyIndex, applyHistoryEntry]);
@@ -877,13 +1006,14 @@ function CanvasInner() {
   const handleRedo = useCallback(() => {
     if (historyLoadPendingRef.current) return;
     if (historyIndex < history.length - 1) {
-      applyHistoryEntry(history[historyIndex + 1]);
+      applyHistoryEntry(history[historyIndex + 1], history[historyIndex]);
       setHistoryIndex(historyIndex + 1);
     }
   }, [history, historyIndex, applyHistoryEntry]);
 
   const handleClear = useCallback(() => {
     if (historyLoadPendingRef.current) return;
+    const currentViewport = parseValidViewport(pendingViewportRef.current ?? getViewport());
     const newHistory = history.slice(0, historyIndex + 1);
     newHistory.push(
       {
@@ -891,12 +1021,17 @@ function CanvasInner() {
         edges: [...edges],
         workflowId: currentWorkflowIdRef.current,
         workflowName: workflowNameRef.current,
+        baselineSnapshot: baselineSnapshotRef.current,
+        hasExplicitViewport,
+        ...(hasExplicitViewport && currentViewport ? { viewport: currentViewport } : {}),
       },
       {
         nodes: [],
         edges: [],
         workflowId: null,
         workflowName: "Untitled Workflow",
+        baselineSnapshot: EMPTY_CANVAS_SNAPSHOT,
+        hasExplicitViewport: false,
         isClearedBlank: true,
       },
     );
@@ -904,7 +1039,7 @@ function CanvasInner() {
     setHistoryIndex(newHistory.length - 1);
     applyBlankCanvasState();
     toast({ title: "Canvas cleared" });
-  }, [history, historyIndex, nodes, edges, applyBlankCanvasState, toast]);
+  }, [history, historyIndex, nodes, edges, getViewport, hasExplicitViewport, applyBlankCanvasState, toast]);
 
   // Handle delete with confirmation
   const requestDeleteNodes = useCallback((nodeIds: string[]) => {
@@ -918,18 +1053,12 @@ function CanvasInner() {
     saveToHistory();
     setNodes((nodes) => filterDeletedNodes(nodes, pendingDeleteIds));
     setEdges((edges) => filterIncidentEdges(edges, pendingDeleteIds));
-    setShowDeleteDialog(false);
-    setPendingDeleteIds([]);
+    resetDeleteConfirmation();
     toast({ 
       title: pendingDeleteIds.length > 1 ? "Nodes deleted" : "Node deleted",
       description: `${pendingDeleteIds.length} node${pendingDeleteIds.length > 1 ? 's' : ''} removed`
     });
-  }, [pendingDeleteIds, setNodes, setEdges, saveToHistory, toast]);
-
-  const cancelDelete = useCallback(() => {
-    setShowDeleteDialog(false);
-    setPendingDeleteIds([]);
-  }, []);
+  }, [pendingDeleteIds, setNodes, setEdges, saveToHistory, resetDeleteConfirmation, toast]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -944,9 +1073,7 @@ function CanvasInner() {
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        if (!pendingDiscardRef.current && !saveInFlightRef.current && !loadInFlightRef.current) {
-          handleSave();
-        }
+        void handleSave();
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
@@ -1083,7 +1210,7 @@ function CanvasInner() {
             workflowName={workflowName}
             onWorkflowNameChange={handleWorkflowNameChange}
             onSave={handleSave}
-            onRun={handleRun}
+            onRun={() => void handleRun()}
             onUndo={handleUndo}
             onRedo={handleRedo}
             onZoomIn={() => zoomIn()}
@@ -1099,7 +1226,7 @@ function CanvasInner() {
             isSaving={saveInFlight}
             isRunning={isExecuting}
             hasUnsavedChanges={hasUnsavedChanges}
-            saveDisabled={isHistoryLoadPending || (!currentWorkflowId && loadInFlight && !hasUnsavedChanges)}
+            saveDisabled={isHistoryLoadPending || (loadInFlight && !hasUnsavedChanges)}
             disableEditing={isHistoryLoadPending}
           />
 
@@ -1108,7 +1235,7 @@ function CanvasInner() {
             open={showDeleteDialog}
             nodeCount={pendingDeleteIds.length}
             onConfirm={confirmDelete}
-            onCancel={cancelDelete}
+            onCancel={resetDeleteConfirmation}
           />
 
           {/* Workflow List Drawer */}
@@ -1143,7 +1270,7 @@ function CanvasInner() {
                 pendingUrlLoadTargetRef.current = null;
                 pendingDiscardRef.current = false;
                 if (pendingDiscardKindRef.current === "navigate") {
-                  setBaselineSnapshot(currentSnapshot);
+                  updateBaselineSnapshot(currentSnapshot);
                 }
               });
               if (!settled) {

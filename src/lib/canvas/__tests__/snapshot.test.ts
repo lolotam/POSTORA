@@ -159,9 +159,20 @@ describe("validateAndNormalizeLoadedGraph", () => {
     { label: "platform rolled calendar date scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-02-30T10:00:00.000Z" } }], edges: [] },
     { label: "platform rolled calendar date with offset scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-02-30T10:00:00+02:00" } }], edges: [] },
     { label: "platform non-leap Feb 29 scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-02-29T10:00:00.000Z" } }], edges: [] },
+    { label: "platform non-leap pre-0100 Feb 29 scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "0001-02-29T10:00:00.000Z" } }], edges: [] },
     { label: "platform out-of-range hour scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-12-01T24:00:00Z" } }], edges: [] },
     { label: "platform out-of-range offset scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-12-01T10:00:00+24:00" } }], edges: [] },
     { label: "platform non-object settings (#578)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: "bad" } }], edges: [] },
+    { label: "platform invalid shareToFeed boolean (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: { instagram: { shareToFeed: "yes" } } } }], edges: [] },
+    { label: "platform invalid postType enum (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: { instagram: { postType: "bogus" } } } }], edges: [] },
+    { label: "platform invalid tiktok allowComments (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: { tiktok: { allowComments: 1 } } } }], edges: [] },
+    { label: "platform invalid twitter threadMode (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: { twitter: { threadMode: "true" } } } }], edges: [] },
+    { label: "platform invalid youtube videoType (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: { youtube: { videoType: "reel" } } } }], edges: [] },
+    { label: "platform invalid executionResults string (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { executionResults: "bad" } }], edges: [] },
+    { label: "platform invalid executionResults null entry (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { executionResults: { "acc-1": null } } }], edges: [] },
+    { label: "platform invalid executionResults string success (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { executionResults: { "acc-1": { success: "false" } } } }], edges: [] },
+    { label: "platform invalid executionResults missing success (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { executionResults: { "acc-1": { error: "oops" } } } }], edges: [] },
+    { label: "platform invalid executionResults non-string error (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { executionResults: { "acc-1": { success: false, error: 123 } } } }], edges: [] },
     { label: "duplicate node ids (#578)", nodes: [makeNode({ id: "dup" }), makeNode({ id: "dup", position: { x: 50, y: 50 } })], edges: [] },
     {
       label: "duplicate edge ids (#578)",
@@ -226,7 +237,9 @@ describe("validateAndNormalizeLoadedGraph", () => {
     "2026-12-01T00:30:00+02:00",
     "2026-12-01T23:30-05:00",
     "2024-02-29T00:15:00+02:00",
-  ])("accepts valid ISO datetime %s across UTC day boundaries (ezP1)", (scheduledAt) => {
+    "0050-05-01T10:00:00Z",
+    "0004-02-29T12:00:00Z",
+  ])("accepts valid ISO datetime %s including UTC day boundaries and pre-0100 years (ezP1, #599)", (scheduledAt) => {
     const result = validateAndNormalizeLoadedGraph(
       [
         {
@@ -234,6 +247,26 @@ describe("validateAndNormalizeLoadedGraph", () => {
           type: "platform",
           position: { x: 0, y: 0 },
           data: { scheduledAt },
+        },
+      ],
+      [],
+    );
+    expect(result).not.toBeNull();
+  });
+
+  it("accepts valid platform executionResults entries with boolean success (#599)", () => {
+    const result = validateAndNormalizeLoadedGraph(
+      [
+        {
+          id: "p1",
+          type: "platform",
+          position: { x: 0, y: 0 },
+          data: {
+            executionResults: {
+              "acc-1": { success: true },
+              "acc-2": { success: false, error: "Rate limited" },
+            },
+          },
         },
       ],
       [],

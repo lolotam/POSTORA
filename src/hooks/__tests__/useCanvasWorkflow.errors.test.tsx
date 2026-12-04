@@ -161,6 +161,44 @@ describe("Canvas publish submission", () => {
     expect(insert).toHaveBeenCalledTimes(1);
     expect(result.current.isExecuting).toBe(false);
   });
+
+  it("scopes execution to the targeted platform node when multiple platform nodes exist (#599 item 1)", async () => {
+    (supabase.functions.invoke as Mock).mockResolvedValue({
+      data: { accepted: true, post_id: "post-1", status: "processing" },
+      error: null,
+    });
+    const { result } = renderWorkflow();
+    const multiPlatformNodes = [
+      {
+        id: "platform-1",
+        type: "platform",
+        position: { x: 0, y: 0 },
+        data: { enabledPlatforms: ["facebook"], selectedAccountIds: ["fb-acc-1"] },
+      },
+      {
+        id: "platform-2",
+        type: "platform",
+        position: { x: 300, y: 0 },
+        data: { enabledPlatforms: ["instagram"], selectedAccountIds: ["ig-acc-2"] },
+      },
+    ];
+
+    await act(async () => {
+      expect(await result.current.executeWorkflow(multiPlatformNodes, [], undefined, "platform-2")).toEqual({
+        status: "submitted",
+        postId: "post-1",
+      });
+    });
+
+    expect(insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        platforms: ["instagram"],
+        metadata: expect.objectContaining({
+          selected_account_ids: ["ig-acc-2"],
+        }),
+      }),
+    );
+  });
 });
 
 describe("Canvas workflow save generation guard", () => {

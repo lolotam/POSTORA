@@ -264,7 +264,8 @@ export function useCanvasWorkflow() {
   const executeWorkflow = useCallback(async (
     nodes: Node[],
     edges: Edge[],
-    scheduledAt?: Date
+    scheduledAt?: Date,
+    targetPlatformNodeId?: string
   ): Promise<ExecutionResult> => {
     if (!user) {
       toast({ title: "Login required", variant: "destructive" });
@@ -292,7 +293,9 @@ export function useCanvasWorkflow() {
       const textCaptionNode = nodes.find(n => n.type === "text_caption");
       const captionNode = nodes.find(n => n.type === "caption"); // image gen node
       const mediaNode = nodes.find(n => n.type === "media");
-      const platformNode = nodes.find(n => n.type === "platform");
+      const platformNode = targetPlatformNodeId
+        ? nodes.find(n => n.id === targetPlatformNodeId && n.type === "platform")
+        : nodes.find(n => n.type === "platform");
 
       if (!platformNode) {
         throw new Error("No Platform node found. Add a Platform node to publish.");
