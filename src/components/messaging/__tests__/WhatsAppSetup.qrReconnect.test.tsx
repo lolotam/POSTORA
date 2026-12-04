@@ -117,10 +117,12 @@ vi.mock("../WhatsAppQrScanner", async () => {
       socialAccountId,
       onComplete,
       onConnectAsNew,
+      onReconnectQr,
     }: {
       socialAccountId: string;
       onComplete?: () => void;
       onConnectAsNew?: () => void;
+      onReconnectQr?: () => Promise<unknown>;
     }) => {
       React.useEffect(() => {
         scannerMounts.counts[socialAccountId] = (scannerMounts.counts[socialAccountId] ?? 0) + 1;
@@ -131,6 +133,11 @@ vi.mock("../WhatsAppQrScanner", async () => {
           {onConnectAsNew && (
             <button data-testid="mock-connect-as-new" onClick={onConnectAsNew}>
               Connect As New Mock
+            </button>
+          )}
+          {onReconnectQr && (
+            <button data-testid="mock-retry-reconnect" onClick={() => void onReconnectQr()}>
+              Retry Reconnect Mock
             </button>
           )}
           {onComplete && (
@@ -598,9 +605,9 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
   });
 
   it.each([
-    ["Direct QR", "Direct QR Support", "Direct QR Support (96597950350)", /Linked devices/],
-    ["Meta", "Meta Support", "Meta Support (15551234567)", /registered with Meta/],
-  ])("warns a %s owner about what deleting leaves behind, and that a message being sent is not canceled", (_mode, name, fullLabel, hint) => {
+    ["Direct QR", "Direct QR Support", "96597950350", /Linked devices/],
+    ["Meta", "Meta Support", "15551234567", /registered with Meta/],
+  ])("warns a %s owner about what deleting leaves behind, and that a message being sent is not canceled", (_mode, name, identifier, hint) => {
     renderSetup();
 
     const row = screen.getByText(name).closest("[data-testid='reconnectable-account']") as HTMLElement;
@@ -609,7 +616,8 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     const dialog = screen.getByRole("alertdialog");
     expect(within(dialog).getByText(hint)).toBeInTheDocument();
     expect(within(dialog).getByText("A message that is already being sent is not canceled.")).toBeInTheDocument();
-    expect(within(dialog).getByText(fullLabel)).toBeInTheDocument();
+    expect(within(dialog).getByText(name)).toBeInTheDocument();
+    expect(within(dialog).getByText(identifier)).toBeInTheDocument();
   });
 
   it("tells the owner a number with retained records cannot be deleted, instead of offering a retry", () => {
@@ -748,7 +756,8 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
 
     const dialog = screen.getByRole("alertdialog");
-    expect(within(dialog).getByText("<b>Boss</b><!-- x --> (96597950350)")).toBeInTheDocument();
+    expect(within(dialog).getByText("<b>Boss</b><!-- x -->")).toBeInTheDocument();
+    expect(within(dialog).getByText("96597950350")).toBeInTheDocument();
     expect(dialog.querySelector("b")).toBeNull();
   });
 
@@ -801,6 +810,196 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     expect(toastSpy).toHaveBeenCalledWith(
       expect.objectContaining({ title: "Couldn't delete the number", variant: "destructive" }),
     );
+  });
+
+  it("keeps the reconnect lock held until a scanner retry settles even if the owner closes the scanner", async () => {
+    mockQrAccounts.current = [qrAccount, { ...qrAccount, id: "qr-acc-2", platform_user_id: "96597950351", platform_username: "Second QR" }];
+    let resolveRetry!: (value: { data: { success: boolean; qr: string; state: string }; error: null }) => void;
+    const retryPromise = new Promise<{ data: { success: boolean; qr: string; state: string }; error: null }>((resolve) => {
+      resolveRetry = resolve;
+    });
+
+    invoke
+      .mockResolvedValueOnce({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "initial-qr", state: "connecting" },
+        error: null,
+      })
+      .mockReturnValueOnce(retryPromise);
+
+    renderSetup();
+
+    const qrRow1 = screen.getByText("Direct QR Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const qrRow2 = screen.getByText("Second QR").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const qr1ReconnectBtn = within(qrRow1).getByRole("button", { name: "Reconnect" });
+    qr1ReconnectBtn.focus();
+    fireEvent.click(qr1ReconnectBtn);
+
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByTestId("mock-retry-reconnect"));
+
+    // Close the scanner while the mismatch retry is still pending.
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+    // The opener Reconnect button is disabled, so focus falls back to the card title immediately.
+    await waitFor(() => expect(screen.getByText("WhatsApp Business")).toHaveFocus());
+
+    // The lock stays held across both QR rows and all delete icons until the retry settles.
+    expect(within(qrRow1).getByRole("button", { name: "Reconnect" })).toBeDisabled();
+    expect(within(qrRow2).getByRole("button", { name: "Reconnect" })).toBeDisabled();
+    for (const deleteBtn of screen.getAllByRole("button", { name: "Delete permanently" })) {
+      expect(deleteBtn).toBeDisabled();
+    }
+
+    await act(async () => {
+      resolveRetry({ data: { success: true, qr: "retried-qr", state: "connecting" }, error: null });
+      await Promise.resolve();
+    });
+
+    // Settling releases the lock without reopening the closed scanner.
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await waitFor(() => expect(within(qrRow1).getByRole("button", { name: "Reconnect" })).toBeEnabled());
+    expect(within(qrRow2).getByRole("button", { name: "Reconnect" })).toBeEnabled();
+    for (const deleteBtn of screen.getAllByRole("button", { name: "Delete permanently" })) {
+      expect(deleteBtn).toBeEnabled();
+    }
+  });
+
+  it("keeps Reconnect and Delete locked until a deferred Response.clone().json() refusal decode settles", async () => {
+    mockMetaAccounts.current = [];
+    let resolveJson!: (value: { error: string }) => void;
+    const jsonPromise = new Promise<{ error: string }>((resolve) => {
+      resolveJson = resolve;
+    });
+    const jsonSpy = vi.fn(() => jsonPromise);
+    const refusalResponse = new Response(null, { status: 409 });
+    const cloneSpy = vi.spyOn(refusalResponse, "clone").mockReturnValue({
+      json: jsonSpy,
+    } as unknown as Response);
+
+    invoke.mockResolvedValue({
+      data: null,
+      error: Object.assign(new Error("Edge Function returned a non-2xx status code"), {
+        context: refusalResponse,
+      }),
+    });
+
+    renderSetup();
+
+    const reconnectBtn = screen.getByRole("button", { name: "Reconnect" });
+    const deleteBtn = screen.getByRole("button", { name: "Delete permanently" });
+    fireEvent.click(reconnectBtn);
+
+    await waitFor(() => expect(jsonSpy).toHaveBeenCalledTimes(1));
+
+    // The HTTP call settled, but the refusal body is still decoding: controls must stay locked.
+    expect(reconnectBtn).toBeDisabled();
+    expect(deleteBtn).toBeDisabled();
+    expect(toastSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveJson({ error: "account_operation_in_progress" });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Couldn't start the reconnect",
+          description: "This number is busy with another action right now. Wait a minute and try again.",
+          variant: "destructive",
+        }),
+      );
+    });
+    expect(cloneSpy).toHaveBeenCalledTimes(1);
+    expect(reconnectBtn).toBeEnabled();
+    expect(deleteBtn).toBeEnabled();
+  });
+
+  it("disables delete icons on both lists while a deferred QR reconnect response is pending", async () => {
+    mockQrAccounts.current = [qrAccount, { ...qrAccount, id: "qr-acc-2", platform_user_id: "96597950351", platform_username: "Second QR" }];
+    mockMetaAccounts.current = [metaAccount];
+    let resolveReconnect!: (value: {
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }) => void;
+    invoke.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveReconnect = resolve;
+        }),
+    );
+
+    renderSetup();
+
+    const qrRow1 = screen.getByText("Direct QR Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const qrRow2 = screen.getByText("Second QR").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const metaRow = screen.getByText("Meta Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+
+    fireEvent.click(within(qrRow1).getByRole("button", { name: "Reconnect" }));
+
+    await waitFor(() => {
+      expect(within(qrRow1).getByRole("button", { name: "Delete permanently" })).toBeDisabled();
+    });
+    expect(within(qrRow2).getByRole("button", { name: "Delete permanently" })).toBeDisabled();
+    expect(within(metaRow).getByRole("button", { name: "Delete permanently" })).toBeDisabled();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveReconnect({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "qr-code", state: "connecting" },
+        error: null,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(screen.getByTestId("qr-scanner")).toBeInTheDocument());
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(within(metaRow).getByRole("button", { name: "Delete permanently" })).toBeEnabled();
+    expect(within(qrRow2).getByRole("button", { name: "Delete permanently" })).toBeEnabled();
+  });
+
+  it("restores focus to the clicked delete icon on Cancel and Escape even when pointer click did not focus it first", async () => {
+    renderSetup();
+
+    const reconnectIcon = screen.getAllByRole("button", { name: "Reconnect" })[0];
+    const deleteIcon = screen.getAllByRole("button", { name: "Delete permanently" })[0];
+
+    // Simulate a browser like Safari where clicking a button does not move document.activeElement.
+    reconnectIcon.focus();
+    expect(reconnectIcon).toHaveFocus();
+    fireEvent.click(deleteIcon);
+
+    const dialog = screen.getByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(deleteIcon).toHaveFocus());
+
+    // Verify Escape restores focus to the opener as well even when another control held focus.
+    reconnectIcon.focus();
+    expect(reconnectIcon).toHaveFocus();
+    fireEvent.click(deleteIcon);
+    fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" });
+    await waitFor(() => expect(deleteIcon).toHaveFocus());
+  });
+
+  it("isolates free-text account names and identifiers in the delete confirmation so bidi overrides cannot reverse digits", () => {
+    const bidiName = "\u202EEvil Name";
+    mockQrAccounts.current = [{ ...qrAccount, platform_username: bidiName, platform_user_id: "96597950350" }];
+    mockMetaAccounts.current = [];
+    renderSetup();
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+
+    const dialog = screen.getByRole("alertdialog");
+    const nameEl = within(dialog).getByText(bidiName);
+    const idEl = within(dialog).getByText("96597950350");
+
+    expect(nameEl.tagName.toLowerCase()).toBe("bdi");
+    expect(idEl).toHaveAttribute("dir", "ltr");
+    expect(idEl.style.unicodeBidi).toBe("isolate");
+    expect(nameEl.contains(idEl)).toBe(false);
+    expect(idEl.contains(nameEl)).toBe(false);
   });
 });
 

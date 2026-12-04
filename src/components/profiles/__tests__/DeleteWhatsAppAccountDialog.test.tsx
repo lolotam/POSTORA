@@ -622,6 +622,31 @@ describe("DeleteWhatsAppAccountDialog", () => {
       screen.queryByText("The account could not be deleted. Try again."),
     ).not.toBeInTheDocument();
   });
+
+  it("isolates free-text account names with bidi overrides from the LTR-isolated identifier", () => {
+    const bidiName = "\u202EEvil Name";
+    renderDialog({
+      account: {
+        id: "wa-acc-bidi",
+        platform_username: bidiName,
+        platform_user_id: "96597950350",
+      },
+      onCancel: vi.fn(),
+      onConfirm: vi.fn().mockResolvedValue(undefined),
+    });
+
+    const dialog = screen.getByRole("alertdialog");
+    const nameEl = dialog.querySelector("bdi");
+    const idEl = dialog.querySelector('[dir="ltr"]');
+
+    expect(nameEl).not.toBeNull();
+    expect(nameEl?.textContent).toBe(bidiName);
+    expect(idEl).not.toBeNull();
+    expect(idEl?.textContent).toBe("96597950350");
+    expect((idEl as HTMLElement).style.unicodeBidi).toBe("isolate");
+    expect(nameEl?.contains(idEl)).toBe(false);
+    expect(idEl?.contains(nameEl)).toBe(false);
+  });
 });
 
 describe("DeleteWhatsAppAccountDialog with real QueryClient", () => {
@@ -735,5 +760,75 @@ describe("DeleteWhatsAppAccountDialog with real QueryClient", () => {
     fireEvent.click(reopenedDeleteBtn);
     expect(onConfirm).toHaveBeenCalledTimes(1);
     expect(onConfirm).toHaveBeenCalledWith("wa-acc-123");
+  });
+
+  it("allocates a fresh openingKey across dialog unmount and remount with the same QueryClient", async () => {
+    let resolveSecondRpc!: (value: { data: typeof mockSummaryData | null; error: unknown }) => void;
+    const secondRpcPromise = new Promise<{ data: typeof mockSummaryData | null; error: unknown }>((resolve) => {
+      resolveSecondRpc = resolve;
+    });
+
+    rpcMock
+      .mockResolvedValueOnce({
+        data: { ...mockSummaryData, connectors: 1, knowledge_sources: 2 },
+        error: null,
+      })
+      .mockReturnValueOnce(secondRpcPromise);
+
+    const sharedClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: 5 * 60 * 1000 },
+        mutations: { retry: false },
+      },
+    });
+    const onConfirm = vi.fn().mockResolvedValue(undefined);
+
+    const firstMount = render(
+      <QueryClientProvider client={sharedClient}>
+        <MemoryRouter>
+          <DeleteWhatsAppAccountDialog
+            account={sampleAccount}
+            onCancel={vi.fn()}
+            onConfirm={onConfirm}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: /delete account/i })).toBeEnabled());
+    expect(screen.getByText("1 connector")).toBeInTheDocument();
+    firstMount.unmount();
+
+    // Remount for the same accountId within the 5-minute staleTime on the same QueryClient.
+    render(
+      <QueryClientProvider client={sharedClient}>
+        <MemoryRouter>
+          <DeleteWhatsAppAccountDialog
+            account={sampleAccount}
+            onCancel={vi.fn()}
+            onConfirm={onConfirm}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(rpcMock).toHaveBeenCalledTimes(2));
+    const remountedDeleteBtn = screen.getByRole("button", { name: /delete account/i });
+    expect(remountedDeleteBtn).toBeDisabled();
+    expect(screen.queryByText("1 connector")).not.toBeInTheDocument();
+    fireEvent.click(remountedDeleteBtn);
+    expect(onConfirm).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSecondRpc({
+        data: { ...mockSummaryData, connectors: 4, knowledge_sources: 9 },
+        error: null,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(remountedDeleteBtn).toBeEnabled());
+    expect(screen.getByText("4 connector")).toBeInTheDocument();
+    expect(screen.getByText("9 knowledge sources")).toBeInTheDocument();
   });
 });
