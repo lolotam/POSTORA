@@ -415,7 +415,9 @@ export function capCadenceSelection<T extends CadenceAccountView>(
  * A row whose recorded evidence predates the binding's creation belongs to an
  * earlier linkage and must not carry over after relinking. When a Story-guard
  * deferral updated `last_outcome_at` after relinking while preserving an older
- * `last_success_at`, only the stale success timestamp is cleared.
+ * `last_success_at` (or a pre-relink `refreshed` outcome), the stale success
+ * timestamp is cleared and a pre-relink `refreshed` outcome is normalized to a
+ * guard-only deferral so the newly relinked account keeps its activation grace.
  */
 export function scopeCadenceRowToBinding(
   row: CadenceRowView | undefined,
@@ -429,7 +431,16 @@ export function scopeCadenceRowToBinding(
   if (evidenceMs !== null && evidenceMs < bindingMs) return undefined;
 
   const successMs = parseTimestamp(row.last_success_at);
-  if (successMs !== null && successMs < bindingMs) {
+  const preRelinkSuccess = successMs !== null && successMs < bindingMs;
+  if (row.last_outcome === "refreshed" && (preRelinkSuccess || successMs === null)) {
+    return {
+      ...row,
+      last_success_at: null,
+      last_outcome: "deferred",
+      last_reason: PROTECTED_CADENCE_STORY_DEFERRAL_REASON,
+    };
+  }
+  if (preRelinkSuccess) {
     return { ...row, last_success_at: null };
   }
   return row;
@@ -440,9 +451,10 @@ export function scopeCadenceRowToBinding(
  * days.
  *
  * An account that has never been reconciled successfully is measured from the
- * moment its bookkeeping row was created; an account with no row at all is
- * measured from the later of the switch-on stamp and its binding's creation
- * time, so never-reconciled accounts are not invisible in the metric.
+ * moment its bookkeeping row was created (clamped to the current binding
+ * anchor if the row was created before a relink); an account with no row at
+ * all is measured from the later of the switch-on stamp and its binding's
+ * creation time, so never-reconciled accounts are not invisible in the metric.
  */
 export function oldestDueDays(input: {
   due: readonly CadenceAccountView[];
@@ -457,14 +469,24 @@ export function oldestDueDays(input: {
   let oldest = 0;
   for (const account of input.due) {
     const row = rowsByAccount.get(account.id);
-    let ageFrom =
-      parseTimestamp(row?.last_success_at ?? null) ?? parseTimestamp(row?.created_at ?? null);
-    if (ageFrom === null && !row) {
-      const linkedMs = parseTimestamp(input.bindingCreatedAt?.get(account.id) ?? null);
-      const activatedMs = input.activatedAtMs ?? null;
-      ageFrom = activatedMs !== null && linkedMs !== null
-        ? Math.max(activatedMs, linkedMs)
-        : (activatedMs ?? linkedMs);
+    const linkedMs = parseTimestamp(input.bindingCreatedAt?.get(account.id) ?? null);
+    const activatedMs = input.activatedAtMs ?? null;
+    const currentAnchorMs = activatedMs !== null && linkedMs !== null
+      ? Math.max(activatedMs, linkedMs)
+      : (activatedMs ?? linkedMs);
+
+    let ageFrom = parseTimestamp(row?.last_success_at ?? null);
+    if (ageFrom === null) {
+      if (row) {
+        const rowCreatedMs = parseTimestamp(row.created_at ?? null);
+        if (rowCreatedMs !== null) {
+          ageFrom = linkedMs !== null && rowCreatedMs < linkedMs
+            ? currentAnchorMs
+            : rowCreatedMs;
+        }
+      } else {
+        ageFrom = currentAnchorMs;
+      }
     }
     if (ageFrom === null) continue;
     const ageDays = Math.floor((input.nowMs - ageFrom) / DAY_MS);

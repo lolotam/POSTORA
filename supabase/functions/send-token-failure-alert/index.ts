@@ -193,7 +193,9 @@ Deno.serve(async (req) => {
         const sent = await resend.emails.send({
           from: 'Postora Alerts <admin@postora.cloud>',
           to: [adminEmail],
-          subject: `⏳ ${parsedGrantAlert.totalCount} protected account(s) need a reconnect`,
+          subject: parsedGrantAlert.scanTruncated
+            ? `⏳ At least ${parsedGrantAlert.totalCount} protected account(s) need a reconnect (partial scan)`
+            : `⏳ ${parsedGrantAlert.totalCount} protected account(s) need a reconnect`,
           html: grantEmailHtml,
         });
         // resend@2 resolves with its own error envelope instead of throwing:

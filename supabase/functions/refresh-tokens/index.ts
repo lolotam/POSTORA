@@ -1161,6 +1161,26 @@ async function readRowsInPages(input: {
     }
     lastKey = nextKey;
   }
+  // All READ_MAX_PAGES full pages were read (20,000 rows). Probe one row
+  // beyond `lastKey` so an exact 20,000-row table is reported complete.
+  let probeQuery = (input.supabaseAdmin.from(input.table) as CadencePageTable)
+    .select(input.orderBy);
+  probeQuery = input.filter(probeQuery);
+  if (lastKey !== null) {
+    probeQuery = probeQuery.gt(input.orderBy, lastKey);
+  }
+  const { data: probeData, error: probeError } = await probeQuery
+    .order(input.orderBy, { ascending: true })
+    .limit(1);
+  if (probeError || !Array.isArray(probeData)) {
+    console.error('[refresh-tokens] protected cadence read failed', {
+      event: input.event,
+    });
+    return { rows, complete: false, truncated: false, failed: true };
+  }
+  if (probeData.length === 0) {
+    return { rows, complete: true, truncated: false, failed: false };
+  }
   console.error('[refresh-tokens] protected cadence read truncated', {
     event: input.event,
   });
@@ -1612,6 +1632,8 @@ interface CadenceSelection {
   oldestDueDays: number;
   /** Accounts whose stored cadence row predates their current Page binding. */
   staleBindingRowIds: Set<string>;
+  /** The creation timestamp of each account's current Page binding. */
+  bindingCreatedAt: Map<string, string | null>;
 }
 
 /**
@@ -1660,6 +1682,7 @@ async function selectCadenceAccounts(input: {
     due: [],
     oldestDueDays: 0,
     staleBindingRowIds: new Set<string>(),
+    bindingCreatedAt: new Map<string, string | null>(),
   };
   if (input.settings.mode === 'off') return empty;
 
@@ -1728,7 +1751,40 @@ async function selectCadenceAccounts(input: {
       bindingCreatedAt: population.bindingCreatedAt,
     }),
     staleBindingRowIds: population.staleBindingRowIds,
+    bindingCreatedAt: population.bindingCreatedAt,
   };
+}
+
+/**
+ * Re-checks whether a cadence row still predates the current Page binding
+ * right before a Story deferral would overwrite its attempt evidence.
+ *
+ * If another worker already settled an outcome on the current binding (or the
+ * re-read fails/finds no row), returns false so the deferral keeps
+ * `isGuardDeferral: true` and never erases settled evidence.
+ */
+async function shouldOverwriteStaleCadenceRow(input: {
+  supabaseAdmin: AnySupabase;
+  accountId: string;
+  bindingCreatedAt: string | null | undefined;
+}): Promise<boolean> {
+  const bindingMs = parseIsoTimestamp(input.bindingCreatedAt);
+  if (bindingMs === null) return false;
+  try {
+    const { data, error } = await input.supabaseAdmin
+      .from('meta_protected_refresh_cadence')
+      .select('last_outcome_at, created_at')
+      .eq('social_account_id', input.accountId)
+      .maybeSingle();
+    if (error || !data) return false;
+    const row = data as { last_outcome_at?: string | null; created_at?: string | null };
+    const evidenceMs =
+      parseIsoTimestamp(row.last_outcome_at ?? null) ??
+      parseIsoTimestamp(row.created_at ?? null);
+    return evidenceMs !== null && evidenceMs < bindingMs;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1785,13 +1841,13 @@ async function runCadenceAccounts(input: {
       });
     };
 
-    if (!mayStartAnotherAccount(Date.now() - input.sweepStartedAt)) {
-      defer('Deferred: sweep budget spent');
-      break;
-    }
     if (startedIds.length >= maxPerRun) {
       // Once the per-run cap is reached, the remaining due accounts stay in the
       // cadence backlog without writing noisy "skipped" refresh_history rows.
+      break;
+    }
+    if (!mayStartAnotherAccount(Date.now() - input.sweepStartedAt)) {
+      defer('Deferred: sweep budget spent');
       break;
     }
 
@@ -1804,6 +1860,16 @@ async function runCadenceAccounts(input: {
     }
     if (story.guarded.has(account.id)) {
       defer('Deferred: an Instagram Story job is in flight');
+      // Keep attempt evidence of a settled reconciliation on the SAME
+      // binding; only replace a row whose latest evidence still predates a
+      // relink after re-reading so a concurrent settled outcome is preserved.
+      const overwriteStaleRow = cadence.staleBindingRowIds.has(account.id)
+        ? await shouldOverwriteStaleCadenceRow({
+          supabaseAdmin: input.supabaseAdmin,
+          accountId: account.id,
+          bindingCreatedAt: cadence.bindingCreatedAt.get(account.id),
+        })
+        : false;
       // The deferral is recorded, so the rotation clock holds this account
       // behind the retry backoff and the next due account takes the slot.
       // A deferral that is not recorded would leave the account at the head
@@ -1816,9 +1882,7 @@ async function runCadenceAccounts(input: {
           kind: 'deferred',
           reason: PROTECTED_CADENCE_STORY_DEFERRAL_REASON,
         },
-        // Keep attempt evidence of a settled reconciliation on the SAME
-        // binding; if the stored row predates a relink, replace it instead.
-        isGuardDeferral: !cadence.staleBindingRowIds.has(account.id),
+        isGuardDeferral: !overwriteStaleRow,
       });
       continue;
     }
@@ -1908,7 +1972,7 @@ async function reportAccountHealth(input: {
     return;
   }
   if (accountRead.truncated) {
-    console.error('[health-check] the active account scan reached the page cap; protected classification skipped', {
+    console.error('[health-check] the active account scan reached the page cap; fleet health threshold scoring skipped', {
       event: 'protected_health_account_scan_truncated',
     });
   }
@@ -1918,9 +1982,34 @@ async function reportAccountHealth(input: {
   const healthNow = input.now;
   const protectedReportingEnabled = protectedContext.cadence.mode !== 'off';
 
+  // When the fleet-wide scan truncated at the page cap, fetch active Meta
+  // accounts specifically so the protected grant alert can obtain complete
+  // affected counts (or detect Meta-only truncation explicitly).
+  let protectedCandidateRows: HealthAccountRow[] = activeRows;
+  let protectedAccountScanTruncated = accountRead.truncated;
+  let protectedAccountScanFailed = false;
+  if (accountRead.truncated && protectedReportingEnabled) {
+    const metaRead = await readRowsInPages({
+      supabaseAdmin,
+      table: 'social_accounts',
+      columns: 'id, user_id, platform, platform_username, token_expires_at, needs_reauth, is_active',
+      orderBy: 'id',
+      filter: (query: CadencePageQuery) =>
+        query.eq('is_active', true).in('platform', ['facebook', 'instagram']),
+      event: 'protected_health_account_read_failed',
+    });
+    if (metaRead.failed) {
+      protectedAccountScanFailed = true;
+      protectedCandidateRows = [];
+    } else {
+      protectedCandidateRows = metaRead.rows as HealthAccountRow[];
+      protectedAccountScanTruncated = metaRead.truncated;
+    }
+  }
+
   // The protected population and its reads. When the cadence is `off`, skip
   // protected metadata and bookkeeping reads on busy sweeps too.
-  const protectedRows = activeRows.filter((account) =>
+  const protectedRows = protectedCandidateRows.filter((account) =>
     protectedContext.accountMode(account) === 'protected' &&
     isProtectedMetaRefreshPlatform(account.platform)
   );
@@ -1948,13 +2037,22 @@ async function reportAccountHealth(input: {
   // The grant surface needs the linkage to resolve an expiry; the row
   // surface needs only the bookkeeping. Both are unknown answers when
   // incomplete, and the protected accounts leave the population rather than
-  // being judged from missing data. Active-account scan truncation at the
-  // page cap only marks the protected classification incomplete so the fleet
-  // health alert and grant warnings continue to operate.
-  const grantDataComplete = protectedReportingEnabled && bindingsRead.complete && grantsRead.complete;
+  // being judged from missing data.
+  const grantDataComplete = protectedReportingEnabled &&
+    !protectedAccountScanFailed &&
+    bindingsRead.complete &&
+    grantsRead.complete;
   const rowsComplete = protectedReportingEnabled && rowsRead.complete;
-  const protectedDataComplete = !accountRead.truncated && grantDataComplete && rowsComplete;
-  if (protectedReportingEnabled && (!grantDataComplete || !rowsComplete) && protectedRows.length > 0) {
+  const protectedDataComplete =
+    !protectedAccountScanTruncated &&
+    !protectedAccountScanFailed &&
+    grantDataComplete &&
+    rowsComplete;
+  if (
+    protectedReportingEnabled &&
+    (!grantDataComplete || !rowsComplete) &&
+    (protectedRows.length > 0 || protectedAccountScanFailed)
+  ) {
     console.error('[health-check] the protected health data is incomplete', {
       event: 'protected_health_data_unavailable',
     });
@@ -1976,7 +2074,7 @@ async function reportAccountHealth(input: {
   const activatedAtMs = protectedContext.cadence.mode === 'on'
     ? protectedContext.cadence.activatedAt
     : null;
-  const classified = activeRows.map((account) => {
+  const classifyEntry = (account: HealthAccountRow) => {
     const isProtected =
       protectedContext.accountMode(account) === 'protected' &&
       isProtectedMetaRefreshPlatform(account.platform);
@@ -2008,7 +2106,7 @@ async function reportAccountHealth(input: {
         storyGuardOnly: eligible && isStoryGuardOnlyRow(scopedRow),
       }),
     };
-  });
+  };
 
   // The protected accounts that are not refused. Their counts are reported
   // to the admin in every mode (`report` and `on`): a protected account with
@@ -2016,7 +2114,9 @@ async function reportAccountHealth(input: {
   // expires soon, or that has already expired, needs a reconnect that only
   // the owner can perform. Neither count latches anything.
   const protectedAccounts = protectedReportingEnabled
-    ? classified.filter((entry) => entry.isProtected && !input.refusedAccountIds.has(entry.account.id))
+    ? protectedRows
+      .filter((account) => !input.refusedAccountIds.has(account.id))
+      .map(classifyEntry)
     : [];
   const protectedStaleCount = protectedDataComplete
     ? protectedAccounts.filter((entry) => entry.classification.protectedStale).length
@@ -2092,6 +2192,7 @@ async function reportAccountHealth(input: {
         account: entry.account,
         grantExpiresAt: grantExpiries.get(entry.account.id) ?? null,
       })),
+      scanTruncated: protectedAccountScanTruncated,
       now: healthNow,
     });
     // Only a CONFIRMED delivery starts the cooldown: a failed email is retried
@@ -2100,6 +2201,10 @@ async function reportAccountHealth(input: {
       await rememberGrantAlertSentAt(supabaseAdmin, healthNow);
     }
   }
+
+  // Never compute fleet health percentages or send threshold health alerts
+  // from a truncated 20,000-row prefix.
+  if (accountRead.truncated) return;
 
   // The population that DRIVES the percentage.
   //
@@ -2113,10 +2218,12 @@ async function reportAccountHealth(input: {
   // with the classification above.
   //
   // When the protected reads are incomplete, only the accounts whose
-  // classification DEPENDS on those reads (the null-expiry, non-reauth ones)
-  // leave the denominator: a known-expiry or reconnect-required account is
-  // judged by the account row alone, and an outage in bookkeeping must not
-  // make the fleet look healthier than it is.
+  // classification DEPENDS on those reads (the null-expiry, non-reauth,
+  // binding-dependent ones) leave the denominator: a known-expiry,
+  // reconnect-required, or definitively unbound/cross-owner account
+  // (`!entry.eligible` when `bindingsRead.complete` is true) does not depend
+  // on `rowsRead` or `grantsRead`, so an outage there must not hide it.
+  const classified = activeRows.map(classifyEntry);
   const includeProtected = protectedContext.cadence.mode === 'on';
   const healthAccounts = classified.filter((entry) => {
     if (input.refusedAccountIds.has(entry.account.id)) return false;
@@ -2126,7 +2233,8 @@ async function reportAccountHealth(input: {
       entry.isProtected &&
       !protectedDataComplete &&
       (entry.account.token_expires_at ?? null) === null &&
-      entry.account.needs_reauth !== true
+      entry.account.needs_reauth !== true &&
+      (!bindingsRead.complete || entry.eligible)
     ) {
       return false;
     }
@@ -2384,6 +2492,7 @@ function parseIsoTimestamp(value: string | null | undefined): number | null {
 async function sendProtectedGrantAlert(input: {
   supabaseAdmin: AnySupabase;
   accounts: Array<{ account: HealthAccountRow; grantExpiresAt: string | null }>;
+  scanTruncated?: boolean;
   now: Date;
 }): Promise<boolean> {
   const totalCount = input.accounts.length;
@@ -2424,6 +2533,7 @@ async function sendProtectedGrantAlert(input: {
             count: accounts.length,
             totalCount,
             accounts,
+            ...(input.scanTruncated ? { scanTruncated: true } : {}),
             timestamp: input.now.toISOString(),
           },
         }),

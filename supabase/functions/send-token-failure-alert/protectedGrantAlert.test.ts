@@ -141,8 +141,28 @@ Deno.test("the email shows the total count and truncation notice when capped", (
     totalCount: 1250,
   })!;
   const html = generateProtectedGrantEmail(alert);
+  assertEquals(alert.scanTruncated, false);
   assertEquals(html.includes("1250 protected account(s)"), true);
   assertEquals(html.includes("Showing the first 2 of 1250 affected accounts."), true);
+  assertEquals(html.includes("Scan truncated:"), false);
+});
+
+Deno.test("the email makes scan truncation explicit and rejects non-boolean scanTruncated", () => {
+  assertEquals(
+    parseProtectedGrantAlert({
+      accounts: [account()],
+      scanTruncated: "yes",
+    }),
+    null,
+  );
+  const alert = parseProtectedGrantAlert({
+    accounts: [account()],
+    scanTruncated: true,
+  })!;
+  assertEquals(alert.scanTruncated, true);
+  const html = generateProtectedGrantEmail(alert);
+  assertEquals(html.includes("At least 1 protected account(s)"), true);
+  assertEquals(html.includes("Scan truncated:"), true);
 });
 
 Deno.test("an unparseable grant expiry is shown as given, not as a crash", () => {

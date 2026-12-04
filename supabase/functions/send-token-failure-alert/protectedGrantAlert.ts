@@ -44,6 +44,7 @@ export interface ProtectedGrantAlert {
   count: number;
   totalCount: number;
   accounts: ProtectedGrantAlertAccount[];
+  scanTruncated: boolean;
   timestamp: string;
 }
 
@@ -112,10 +113,16 @@ export function parseProtectedGrantAlert(raw: unknown): ProtectedGrantAlert | nu
     totalCount = candidate.totalCount;
   }
 
+  if (candidate.scanTruncated !== undefined && typeof candidate.scanTruncated !== 'boolean') {
+    return null;
+  }
+  const scanTruncated = candidate.scanTruncated === true;
+
   return {
     count: parsed.length,
     totalCount,
     accounts: parsed,
+    scanTruncated,
     timestamp: optionalString(candidate.timestamp) ?? new Date().toISOString(),
   };
 }
@@ -256,6 +263,16 @@ export function generateProtectedGrantEmail(alert: ProtectedGrantAlert): string 
       </tr>`;
   }).join('');
 
+  const countLabel = alert.scanTruncated
+    ? `At least ${alert.totalCount} protected account(s)`
+    : `${alert.totalCount} protected account(s)`;
+
+  const scanTruncationNotice = alert.scanTruncated
+    ? `<p style="margin: 0 0 16px 0; font-size: 13px; color: #b45309;">
+              Scan truncated: the active account scan reached the page cap, so additional affected accounts may exist beyond the scanned rows.
+            </p>`
+    : '';
+
   const truncationNotice = alert.totalCount > alert.accounts.length
     ? `<p style="margin: 0 0 16px 0; font-size: 13px; color: #6b7280;">
               Showing the first ${alert.accounts.length} of ${alert.totalCount} affected accounts.
@@ -275,10 +292,11 @@ export function generateProtectedGrantEmail(alert: ProtectedGrantAlert): string 
           <td style="padding: 24px;">
             <h1 style="margin: 0 0 16px 0; font-size: 20px; color: #111827;">Protected Meta accounts need a reconnect</h1>
             <p style="margin: 0 0 16px 0; font-size: 14px; color: #374151;">
-              ${alert.totalCount} protected account(s) hold a Facebook User grant that has expired, or that expires soon.
+              ${countLabel} hold a Facebook User grant that has expired, or that expires soon.
               Their Page token keeps publishing, but the grant can no longer be renewed automatically:
               the owner has to reconnect the account from the profiles page.
             </p>
+            ${scanTruncationNotice}
             ${truncationNotice}
             <table cellpadding="0" cellspacing="0" width="100%" style="border: 1px solid #e5e7eb; border-radius: 8px; overflow: hidden;">
               <tr style="background-color: #f9fafb;">
