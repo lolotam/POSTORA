@@ -1,8 +1,10 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
   describeBase64Failure,
+  hasConfirmedVideoDataUrlBytes,
   normalizeBase64Media,
   sniffBase64MimeType,
+  sniffMediaBytes,
 } from "./base64Media.ts";
 
 // Real 1x1 payloads, so the magic numbers under test are the ones a client actually sends.
@@ -158,4 +160,50 @@ Deno.test("rejects declared image/video data URLs whose magic bytes do not match
   assertEquals(normalizeBase64Media(`data:video/quicktime;base64,${mov}`).ok, true);
   assertEquals(normalizeBase64Media(`data:video/webm;base64,${webm}`).ok, true);
   assertEquals(normalizeBase64Media(`data:video/ogg;base64,${ogg}`).ok, true);
+  // OggS container must not satisfy non-Ogg video MIMEs or explicit audio-only Ogg codecs.
+  assertEquals(normalizeBase64Media(`data:video/mp4;base64,${ogg}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+  const oggVorbis = btoa(
+    "OggS\x00\x02" + "\x00".repeat(20) + "\x01\x1e" + "\x01vorbis",
+  );
+  assertEquals(normalizeBase64Media(`data:video/ogg;base64,${oggVorbis}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+  assertEquals(hasConfirmedVideoDataUrlBytes(`data:video/ogg;base64,${ogg}`), false);
+  assertEquals(hasConfirmedVideoDataUrlBytes(`data:video/mp4;base64,${mp4}`), true);
+});
+
+Deno.test("sniffs Photoshop PSD as image/vnd.adobe.photoshop and distinguishes generic HEIF brands from HEIC", () => {
+  const psdBytes = new Uint8Array([0x38, 0x42, 0x50, 0x53, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  const psdB64 = btoa(String.fromCharCode(...psdBytes));
+  assertEquals(sniffBase64MimeType(psdB64), "image/vnd.adobe.photoshop");
+  assertEquals(normalizeBase64Media(`data:image/vnd.adobe.photoshop;base64,${psdB64}`), {
+    ok: true,
+    dataUrl: `data:image/vnd.adobe.photoshop;base64,${psdB64}`,
+  });
+  assertEquals(normalizeBase64Media(psdB64, "image/vnd.adobe.photoshop"), {
+    ok: true,
+    dataUrl: `data:image/vnd.adobe.photoshop;base64,${psdB64}`,
+  });
+  assertEquals(normalizeBase64Media(`data:video/mp4;base64,${psdB64}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+
+  const mif1Bytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x69, 0x66, 0x31]);
+  const heicBytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63]);
+  assertEquals(sniffMediaBytes(mif1Bytes), {
+    mimeType: "image/heif",
+    extension: "heif",
+    category: "image",
+    ambiguousBrand: true,
+  });
+  assertEquals(sniffMediaBytes(heicBytes), {
+    mimeType: "image/heic",
+    extension: "heic",
+    category: "image",
+  });
 });

@@ -69,14 +69,14 @@ function normalizeDeadline(input?: number | BodyDeadline): BodyDeadline | undefi
   return typeof input === "number" ? { deadline: input } : input;
 }
 
-/** Races an async stream read against `deadline`, running `onTimeout` before throwing `MEDIA_URL_TIMEOUT`. */
+/** Races an async stream read against `deadline`, invoking `startWork` only if the deadline has not already expired. */
 async function raceWithDeadline<T>(
-  work: Promise<T>,
+  startWork: () => Promise<T>,
   deadlineInput: number | BodyDeadline | undefined,
   onTimeout: () => Promise<void> | void,
 ): Promise<T> {
   const opts = normalizeDeadline(deadlineInput);
-  if (!opts) return await work;
+  if (!opts) return await startWork();
   const { deadline, signal, abort } = opts;
   const remainingMs = deadline - Date.now();
   if (remainingMs <= 0 || signal?.aborted) {
@@ -86,6 +86,7 @@ async function raceWithDeadline<T>(
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
+  const work = startWork();
   work.catch(() => {});
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
     const fail = () =>
@@ -130,7 +131,7 @@ export async function readPrefix(
   let total = 0;
   while (total < bytes) {
     const { done, value } = await raceWithDeadline(
-      reader.read(),
+      () => reader.read(),
       deadline,
       () => reader.cancel().catch(() => {}),
     );
@@ -157,7 +158,7 @@ export async function readCappedBytes(
   const reader = response.body?.getReader();
   if (!reader) {
     const buffer = await raceWithDeadline(
-      response.arrayBuffer(),
+      () => response.arrayBuffer(),
       deadline,
       () => response.body?.cancel().catch(() => {}),
     );
@@ -171,7 +172,7 @@ export async function readCappedBytes(
   let total = 0;
   while (true) {
     const { done, value } = await raceWithDeadline(
-      reader.read(),
+      () => reader.read(),
       deadline,
       () => reader.cancel().catch(() => {}),
     );

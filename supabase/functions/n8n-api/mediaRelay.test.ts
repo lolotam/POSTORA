@@ -31,7 +31,7 @@ Deno.test("extensionless URL whose HEAD reports image/jpeg and GET returns MP4 r
   if (!probe.ok) return;
 
   const target = relayUploadTarget(probe.finalUrl, probe.contentType, "id-1", { synthesizeExtension: false });
-  assertEquals(target.fileName, "id-1");
+  assertEquals(target.fileName, "opaque-asset");
 
   const getRes = await fetcher(url, { method: "GET" });
   const bytes = new Uint8Array(await getRes.arrayBuffer());
@@ -50,16 +50,37 @@ Deno.test("extensionless URL whose HEAD reports image/jpeg and GET returns MP4 r
   }
 });
 
-Deno.test("multi-dot unsupported URL /asset.v1.bin returns fallbackId and resolves valid GET bytes", () => {
+Deno.test("multi-dot and extensionless URLs produce deterministic extension-free names across retries", () => {
   const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
-  const target = relayUploadTarget("https://cdn.example.com/asset.v1.bin", "application/octet-stream", "uuid-1", {
+  const firstMultiDot = relayUploadTarget("https://cdn.example.com/asset.v1.bin", "application/octet-stream", "fallback-1", {
     synthesizeExtension: false,
   });
-  assertEquals(target.fileName, "uuid-1");
+  const secondMultiDot = relayUploadTarget("https://cdn.example.com/asset.v1.bin", "application/octet-stream", "fallback-2", {
+    synthesizeExtension: false,
+  });
+  assertEquals(firstMultiDot.fileName, "asset_v1");
+  assertEquals(secondMultiDot.fileName, firstMultiDot.fileName);
+  assertEquals(firstMultiDot.fileName.includes("."), false);
+
+  const hero1 = relayUploadTarget("https://cdn.example.com/media/hero-banner", null, undefined, {
+    synthesizeExtension: false,
+  });
+  const hero2 = relayUploadTarget("https://cdn.example.com/media/hero-banner", null, undefined, {
+    synthesizeExtension: false,
+  });
+  assertEquals(hero1.fileName, "hero-banner");
+  assertEquals(hero2.fileName, "hero-banner");
+
+  const root1 = relayUploadTarget("https://cdn.example.com/", null, undefined, { synthesizeExtension: false });
+  const root2 = relayUploadTarget("https://cdn.example.com/", null, undefined, { synthesizeExtension: false });
+  const otherRoot = relayUploadTarget("https://other.example.com/", null, undefined, { synthesizeExtension: false });
+  assertEquals(root1.fileName, root2.fileName);
+  assertEquals(root1.fileName.includes("."), false);
+  assertEquals(root1.fileName === otherRoot.fileName, false);
 
   const resolved = resolveUpload({
-    fileName: target.fileName,
-    fileType: target.fileType,
+    fileName: firstMultiDot.fileName,
+    fileType: firstMultiDot.fileType,
     bytes: jpegBytes,
     contentType: "image/jpeg",
     isExternalUrl: true,

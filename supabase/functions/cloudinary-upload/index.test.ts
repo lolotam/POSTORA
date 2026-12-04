@@ -39,6 +39,10 @@ function setFixtureEnv() {
 function createSupabaseFetchHandler(state: {
   systemLogs: Array<Record<string, unknown>>;
   insertedMedia: Array<Record<string, unknown>>;
+  quotaRemaining?: number;
+  writeProviders?: string[];
+  recentCandidates?: Array<Record<string, unknown>>;
+  mediaSelectUrls?: string[];
 }) {
   return async (request: Request, url: URL): Promise<Response> => {
     const path = url.pathname;
@@ -52,8 +56,13 @@ function createSupabaseFetchHandler(state: {
     if (path === "/rest/v1/app_settings") {
       const keyFilter = url.searchParams.get("key");
       if (keyFilter === "eq.cdn_storage") {
+        const providers = state.writeProviders ?? ["cloudinary"];
         return Response.json({
-          value: { write_providers: ["cloudinary"], required_providers: ["cloudinary"], read_preference: "cloudinary" },
+          value: {
+            write_policy: { providers, required: providers },
+            read_preference: providers[0],
+            openinary: { enabled: providers.includes("openinary") },
+          },
         });
       }
       if (keyFilter === "eq.media_upload_limits") {
@@ -62,13 +71,22 @@ function createSupabaseFetchHandler(state: {
       return Response.json(null);
     }
     if (path === "/rest/v1/rpc/media_upload_quota_remaining") {
-      return Response.json(10);
+      return Response.json(state.quotaRemaining ?? 10);
+    }
+    if (path === "/rest/v1/rpc/effective_user_quotas") {
+      return Response.json({ max_media_uploads_per_day: 5 });
     }
     if (path === "/rest/v1/rpc/next_media_seq") {
       return Response.json(1);
     }
     if (path === "/rest/v1/media_files") {
-      if (request.method === "GET") return Response.json([]);
+      if (request.method === "GET") {
+        state.mediaSelectUrls?.push(url.search);
+        return Response.json(state.recentCandidates ?? []);
+      }
+      if (request.method === "PATCH") {
+        return new Response(null, { status: 204 });
+      }
       if (request.method === "POST") {
         state.insertedMedia.push(await request.json());
         return Response.json({ id: MEDIA_ID });
@@ -232,6 +250,118 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
     assertEquals(state.systemLogs[0].user_id, USER_ID);
     assertEquals((state.systemLogs[0].metadata as Record<string, unknown>).reason, MEDIA_URL_NOT_ALLOWED);
     assertEquals(JSON.stringify(state.systemLogs[0]).includes("dont-log-me"), false);
+
+    // 4. Deduplication rejects same filename + same size when resolved file_type/mime_type differ (ghHN)
+    const dedupeState = {
+      systemLogs: [] as Array<Record<string, unknown>>,
+      insertedMedia: [] as Array<Record<string, unknown>>,
+      mediaSelectUrls: [] as string[],
+      recentCandidates: [
+        {
+          id: "wrong-type-candidate",
+          file_path: "https://res.cloudinary.com/fixture-cloud/image/upload/v1/old",
+          cloudinary_public_id: "old_img",
+          file_size: mp4Bytes.length,
+          file_type: "image",
+          mime_type: "image/png",
+          platforms: [],
+          social_account_ids: [],
+        },
+      ],
+    };
+    const dedupeSupabase = createSupabaseFetchHandler(dedupeState);
+    const prevFetchForDedupe = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin === SUPABASE_ORIGIN) return await dedupeSupabase(request, url);
+      return await prevFetchForDedupe(request);
+    };
+    const nonMatchingRes = await handler(
+      new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${SERVICE_KEY}`,
+        },
+        body: JSON.stringify({
+          userId: USER_ID,
+          externalUrl: "https://cdn.example.com/asset.v1.bin",
+          fileName: "asset.v1.bin",
+          fileType: "image",
+        }),
+      }),
+    );
+    assertEquals(nonMatchingRes.status, 200);
+    const nonMatchingBody = await nonMatchingRes.json();
+    assertEquals(nonMatchingBody.isDuplicate, false);
+    assertEquals(dedupeState.insertedMedia.length, 1);
+    assertEquals(dedupeState.mediaSelectUrls.some((q) => q.includes("file_type=eq.video") && q.includes("mime_type=eq.video")), true);
+
+    // 5. Early post-prefix refusal on streamed externalUrl cancels reader and aborts fetch cleanly (ghHC)
+    Deno.env.set("OPENINARY_SERVER_URL", "https://openinary-fixture.invalid");
+    Deno.env.set("OPENINARY_API_KEY", "fixture-openinary-key");
+    let streamCanceled = false;
+    let fetchAborted = false;
+    let prefixSent = false;
+    const quotaState = {
+      systemLogs: [] as Array<Record<string, unknown>>,
+      insertedMedia: [] as Array<Record<string, unknown>>,
+      quotaRemaining: 0,
+      writeProviders: ["openinary", "cloudinary"],
+    };
+    const quotaSupabase = createSupabaseFetchHandler(quotaState);
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin === SUPABASE_ORIGIN) return await quotaSupabase(request, url);
+      if (url.hostname === "stream-refusal.example.com") {
+        init?.signal?.addEventListener("abort", () => {
+          fetchAborted = true;
+        });
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!prefixSent) {
+              prefixSent = true;
+              const prefix = new Uint8Array(4096);
+              prefix.set(mp4Bytes, 0);
+              controller.enqueue(prefix);
+              return;
+            }
+            return new Promise(() => {});
+          },
+          cancel() {
+            streamCanceled = true;
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: {
+            "content-type": "video/mp4",
+            "content-length": String(15 * 1024 * 1024),
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch during stream refusal: ${request.method} ${url.toString()}`);
+    };
+    const quotaStreamRes = await handler(
+      new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${SERVICE_KEY}`,
+        },
+        body: JSON.stringify({
+          userId: USER_ID,
+          externalUrl: "https://stream-refusal.example.com/huge.mp4",
+          fileName: "huge.mp4",
+          fileType: "video",
+        }),
+      }),
+    );
+    assertEquals(quotaStreamRes.status, 429);
+    assertEquals(streamCanceled, true);
+    assertEquals(fetchAborted, true);
   } finally {
     globalThis.fetch = prevFetch;
     Deno.serve = prevServe;

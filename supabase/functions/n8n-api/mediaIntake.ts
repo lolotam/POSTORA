@@ -15,6 +15,7 @@ import {
 } from "../_shared/mediaUrlSecurity.ts";
 import {
   describeBase64Failure,
+  hasConfirmedVideoDataUrlBytes,
   isDataUrlMimeCompatible,
   normalizeBase64Media,
 } from "../_shared/base64Media.ts";
@@ -79,6 +80,30 @@ function validateSingleMediaUrlEntry(rawEntry: unknown): StrictMediaUrlsResult {
   return { ok: true, urls: [trimmed] };
 }
 
+const CLOUDINARY_TRANSFORM_PATH_RE =
+  /(\/(?:image|video|raw)\/(?:upload|fetch|private|authenticated)\/(?:v\d+\/)?)((?:[a-z]{1,4}_[^/?#,\s]+(?:,[a-z]{1,4}_[^/?#,\s]+)*)(?:\/[a-z]{1,4}_[^/?#,\s]+(?:,[a-z]{1,4}_[^/?#,\s]+)*)*)(\/)/gi;
+
+function splitCommaSeparatedUrls(trimmed: string): string[] {
+  const protectedCommas = new Set<number>();
+  for (const match of trimmed.matchAll(CLOUDINARY_TRANSFORM_PATH_RE)) {
+    const start = (match.index ?? 0) + match[1].length;
+    const end = start + match[2].length;
+    for (let i = start; i < end; i++) {
+      if (trimmed[i] === ",") protectedCommas.add(i);
+    }
+  }
+  const parts: string[] = [];
+  let last = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === "," && !protectedCommas.has(i)) {
+      parts.push(trimmed.slice(last, i).trim());
+      last = i + 1;
+    }
+  }
+  parts.push(trimmed.slice(last).trim());
+  return parts;
+}
+
 function parseSingleUrlField(
   rawValue: unknown,
   options: { allowCommaSplit?: boolean } = {},
@@ -138,30 +163,6 @@ function parseSingleUrlField(
     }
     return parseSingleUrlField(parsed, { allowCommaSplit: true });
   }
-
-const CLOUDINARY_TRANSFORM_PATH_RE =
-  /(\/(?:image|video|raw)\/(?:upload|fetch|private|authenticated)\/)((?:[a-z]{1,4}_[^/?#,\s]+(?:,[a-z]{1,4}_[^/?#,\s]+)+)(?:\/[a-z]{1,4}_[^/?#,\s]+(?:,[a-z]{1,4}_[^/?#,\s]+)+)*)(\/)/gi;
-
-function splitCommaSeparatedUrls(trimmed: string): string[] {
-  const protectedCommas = new Set<number>();
-  for (const match of trimmed.matchAll(CLOUDINARY_TRANSFORM_PATH_RE)) {
-    const start = (match.index ?? 0) + match[1].length;
-    const end = start + match[2].length;
-    for (let i = start; i < end; i++) {
-      if (trimmed[i] === ",") protectedCommas.add(i);
-    }
-  }
-  const parts: string[] = [];
-  let last = 0;
-  for (let i = 0; i < trimmed.length; i++) {
-    if (trimmed[i] === "," && !protectedCommas.has(i)) {
-      parts.push(trimmed.slice(last, i).trim());
-      last = i + 1;
-    }
-  }
-  parts.push(trimmed.slice(last).trim());
-  return parts;
-}
 
   // Never split a singular `media_url` or any URL carrying query parameters (`?`).
   if (!allowCommaSplit || trimmed.includes("?")) {
@@ -252,30 +253,54 @@ export function extractDataUrlMime(dataUrl: string): string | null {
   return match ? match[1].trim().toLowerCase() : null;
 }
 
+const AMBIGUOUS_CONTAINER_VIDEO_MIMES = new Set([
+  "video/ogg",
+  "video/x-ogg",
+  "application/ogg",
+]);
+
 export function isVideoMimeType(mimeType: string | null | undefined): boolean {
-  return typeof mimeType === "string" && mimeType.trim().toLowerCase().startsWith("video/");
+  if (typeof mimeType !== "string") return false;
+  const bare = mimeType.split(";")[0].trim().toLowerCase();
+  return bare.startsWith("video/") && !AMBIGUOUS_CONTAINER_VIDEO_MIMES.has(bare);
 }
 
 export function isVideoMediaRow(row: { file_type?: unknown; mime_type?: unknown }): boolean {
-  if (row.file_type === "video") return true;
-  return typeof row.mime_type === "string" &&
-    row.mime_type.trim().toLowerCase().startsWith("video/");
+  if (typeof row.file_type === "string" && row.file_type.trim() !== "") {
+    return row.file_type.trim().toLowerCase() === "video";
+  }
+  return isVideoMimeType(typeof row.mime_type === "string" ? row.mime_type : null);
+}
+
+/**
+ * True only when both declared MIME and decoded magic bytes confirm a real
+ * video stream (never an ambiguous container such as `OggS`).
+ */
+export function isConfirmedBase64Video(
+  dataUrl: string,
+  mimeType: string | null | undefined,
+): boolean {
+  return isVideoMimeType(mimeType) && hasConfirmedVideoDataUrlBytes(dataUrl);
 }
 
 /**
  * Determines whether a newly uploaded `media_files` row is a video using its
- * persisted metadata, falling back to verified MIME / probed `Content-Type`
+ * persisted metadata, falling back to verified MIME / confirmed bytes
  * only when the row omits both `file_type` and `mime_type` (never URL extension).
  */
 export function isUploadedMediaVideo(
   mediaFile: { file_type?: unknown; mime_type?: unknown },
   fallbackMime?: string | null,
+  options?: { dataUrl?: string },
 ): boolean {
   if (isVideoMediaRow(mediaFile)) return true;
   const hasRowMetadata =
     (typeof mediaFile.file_type === "string" && mediaFile.file_type.trim() !== "") ||
     (typeof mediaFile.mime_type === "string" && mediaFile.mime_type.trim() !== "");
   if (hasRowMetadata) return false;
+  if (options?.dataUrl) {
+    return isConfirmedBase64Video(options.dataUrl, fallbackMime);
+  }
   return isVideoMimeType(fallbackMime);
 }
 
@@ -418,7 +443,7 @@ const PROBE_FAILURE_PRIORITY: Record<string, number> = {
   MEDIA_UPLOAD_FAILED: 1,
 };
 
-function pickHigherPriorityFailureCode(current: string | null, next: string): string {
+export function pickHigherPriorityFailureCode(current: string | null, next: string): string {
   if (!current) return next;
   const currentRank = PROBE_FAILURE_PRIORITY[current] ?? 0;
   const nextRank = PROBE_FAILURE_PRIORITY[next] ?? 0;

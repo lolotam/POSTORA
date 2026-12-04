@@ -174,3 +174,45 @@ Deno.test("openExternalFetch keeps deadline active across readCappedBytes and re
     }
   }
 });
+
+Deno.test("readPrefix and readCappedBytes never leave an unhandled rejection when deadline has already expired or signal is aborted", async () => {
+  let readCalled = 0;
+  let canceled = false;
+  const rejectingReader = {
+    read() {
+      readCalled++;
+      return Promise.reject(new Error("boom after abort"));
+    },
+    cancel() {
+      canceled = true;
+      return Promise.resolve();
+    },
+  } as unknown as ReadableStreamDefaultReader<Uint8Array>;
+
+  const controller = new AbortController();
+  controller.abort();
+
+  const prefixErr = await assertRejects(
+    () => readPrefix(rejectingReader, 4096, { deadline: Date.now() - 10, signal: controller.signal }),
+    MediaUrlSecurityError,
+  );
+  assertEquals(prefixErr.code, MEDIA_URL_TIMEOUT);
+  assertEquals(readCalled, 0);
+  assertEquals(canceled, true);
+
+  let arrayBufferCalled = 0;
+  const fakeResponse = {
+    body: null,
+    arrayBuffer() {
+      arrayBufferCalled++;
+      return Promise.reject(new Error("boom arrayBuffer"));
+    },
+  } as unknown as Response;
+
+  const capErr = await assertRejects(
+    () => readCappedBytes(fakeResponse, 1024, { deadline: Date.now() - 10 }),
+    MediaUrlSecurityError,
+  );
+  assertEquals(capErr.code, MEDIA_URL_TIMEOUT);
+  assertEquals(arrayBufferCalled, 0);
+});

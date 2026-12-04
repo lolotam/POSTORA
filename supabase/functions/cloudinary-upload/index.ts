@@ -19,7 +19,7 @@ import { getCdnPolicy, orderWriteProviders } from "./providerPolicy.ts";
 import { getTodayFolder, mediaPublicId, sanitizeEmailForFolder } from "./objectNaming.ts";
 import { commitMediaReplace, parseReplaceMediaFileId, prepareMediaReplace, type ReplaceTargetRow, type ReplaceUploadFacts } from "./replace.ts";
 import { deleteJustUploaded, mediaQuotaPreflight, quotaInsertRefusal } from "./mediaQuota.ts";
-import { openExternalFetch, prefixedStream, readCappedBytes, readPrefix, streamedSourceLength, streamFailureMessage, streamIngestCap, streamProviders } from "./urlIngest.ts";
+import { type ExternalFetchSession, openExternalFetch, prefixedStream, readCappedBytes, readPrefix, streamedSourceLength, streamFailureMessage, streamIngestCap, streamProviders } from "./urlIngest.ts";
 import { assertPublicMediaUrl, MediaUrlSecurityError, redactUrlsInMessage } from "../_shared/mediaUrlSecurity.ts";
 
 const corsHeaders = {
@@ -312,38 +312,67 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
     let externalContentType: string | null = null;
     let uploadSource = externalUrl || "";
     let incomingFileSize: number | null = null;
+    let externalSession: ExternalFetchSession | null = null;
+    let unconsumedReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let externalStreamConsumed = false;
+    let resolved: ReturnType<typeof resolveUpload>;
+    let originalFilename: string;
+    let replaceRow: ReplaceTargetRow | null = null;
+    let uniquePublicId: string;
+    let objectExt: string;
+    let uploadMime: string;
+    let effectiveProviders: string[];
+    let requiredProviders: string[];
+    let cdnPolicy: Awaited<ReturnType<typeof getCdnPolicy>>;
+    let openinaryConfig: ReturnType<typeof getOpeninaryConfig>;
+    let openinaryBaseName: string;
+    let openinaryFallbackKey: string;
+    const storedIn: string[] = [];
+    const errors: string[] = [];
+    let cloudinaryResult: {
+      secure_url?: string;
+      public_id?: string;
+      bytes?: number;
+      width?: number;
+      height?: number;
+      format?: string;
+      duration?: number;
+    } | null = null;
+    let openinaryPath: string | null = null;
+    let openinaryUrl: string | null = null;
 
-    if (fileData) {
-      if (estimateBase64DecodedBytes(fileData) > MEDIA_DECODED_BYTE_CAP) {
-        await logUploadRefusal(userId, "Rejected oversized upload", { reason: "encoded_length" });
-        return new Response(
-          JSON.stringify({ success: false, error: "File exceeds the 10 MB limit" }),
-          { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
-        );
-      }
-      const b64Part = fileData.includes(",") ? fileData.split(",")[1] : fileData;
-      uploadSource = fileData.startsWith("data:") ? fileData : `data:application/octet-stream;base64,${b64Part}`;
-      try {
-        payloadBytes = Uint8Array.from(atob(b64Part), (c) => c.charCodeAt(0));
-      } catch {
-        await logUploadRefusal(userId, "Rejected upload payload", { reason: "invalid_base64" });
-        return new Response(
-          JSON.stringify({ success: false, error: "Invalid file data" }),
-          { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
-        );
-      }
-      incomingFileSize = payloadBytes.length;
-      if (incomingFileSize > MEDIA_DECODED_BYTE_CAP) {
-        await logUploadRefusal(userId, "Rejected oversized upload", { reason: "decoded_length" });
-        return new Response(
-          JSON.stringify({ success: false, error: "File exceeds the 10 MB limit" }),
-          { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
-        );
-      }
-    } else if (externalUrl) {
-      try {
-        const session = await openExternalFetch(externalUrl);
+    try {
+      if (fileData) {
+        if (estimateBase64DecodedBytes(fileData) > MEDIA_DECODED_BYTE_CAP) {
+          await logUploadRefusal(userId, "Rejected oversized upload", { reason: "encoded_length" });
+          return new Response(
+            JSON.stringify({ success: false, error: "File exceeds the 10 MB limit" }),
+            { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
+        }
+        const b64Part = fileData.includes(",") ? fileData.split(",")[1] : fileData;
+        uploadSource = fileData.startsWith("data:") ? fileData : `data:application/octet-stream;base64,${b64Part}`;
         try {
+          payloadBytes = Uint8Array.from(atob(b64Part), (c) => c.charCodeAt(0));
+        } catch {
+          await logUploadRefusal(userId, "Rejected upload payload", { reason: "invalid_base64" });
+          return new Response(
+            JSON.stringify({ success: false, error: "Invalid file data" }),
+            { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
+        }
+        incomingFileSize = payloadBytes.length;
+        if (incomingFileSize > MEDIA_DECODED_BYTE_CAP) {
+          await logUploadRefusal(userId, "Rejected oversized upload", { reason: "decoded_length" });
+          return new Response(
+            JSON.stringify({ success: false, error: "File exceeds the 10 MB limit" }),
+            { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
+        }
+      } else if (externalUrl) {
+        try {
+          const session = await openExternalFetch(externalUrl);
+          externalSession = session;
           const res = session.response;
           if (!res.ok) {
             await res.body?.cancel().catch(() => {});
@@ -366,6 +395,7 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
               );
             }
             const reader = res.body.getReader();
+            unconsumedReader = reader;
             externalStream = {
               prefix: await readPrefix(reader, undefined, session),
               reader,
@@ -376,287 +406,313 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
           } else {
             payloadBytes = await readCappedBytes(res, MAX_EXTERNAL_BYTES, session);
             incomingFileSize = payloadBytes.length;
+            session.dispose();
+            externalSession = null;
           }
-        } finally {
-          session.dispose();
+        } catch (fetchError) {
+          const tooLarge = fetchError instanceof Error && fetchError.message.includes("byte limit");
+          const securityCode = fetchError instanceof MediaUrlSecurityError ? fetchError.code : undefined;
+          await logUploadRefusal(
+            userId,
+            tooLarge ? "Rejected oversized external upload" : "Rejected external upload",
+            { reason: tooLarge ? "external_length" : securityCode ?? "external_fetch" },
+          );
+          return new Response(
+            JSON.stringify({
+              success: false,
+              error: tooLarge
+                ? "File exceeds the 10 MB limit"
+                : fetchError instanceof MediaUrlSecurityError
+                  ? `External URL rejected: ${redactUrlsInMessage(fetchError.message)}`
+                  : "Could not fetch the external file",
+              ...(securityCode ? { code: securityCode } : {}),
+            }),
+            { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
         }
-      } catch (fetchError) {
-        const tooLarge = fetchError instanceof Error && fetchError.message.includes("byte limit");
-        const securityCode = fetchError instanceof MediaUrlSecurityError ? fetchError.code : undefined;
-        await logUploadRefusal(
-          userId,
-          tooLarge ? "Rejected oversized external upload" : "Rejected external upload",
-          { reason: tooLarge ? "external_length" : securityCode ?? "external_fetch" },
-        );
-        return new Response(
-          JSON.stringify({
-            success: false,
-            error: tooLarge
-              ? "File exceeds the 10 MB limit"
-              : fetchError instanceof MediaUrlSecurityError
-                ? `External URL rejected: ${redactUrlsInMessage(fetchError.message)}`
-                : "Could not fetch the external file",
-            ...(securityCode ? { code: securityCode } : {}),
-          }),
-          { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
-        );
       }
-    }
 
-    const resolved = resolveUpload({
-      fileName,
-      fileType,
-      bytes: payloadBytes ?? externalStream?.prefix,
-      contentType: externalContentType,
-      isExternalUrl: Boolean(externalUrl),
-    });
-    if (!resolved.ok) {
-      await logUploadRefusal(userId, "Rejected upload type", { extension: resolved.extension, fileType });
-      return new Response(
-        JSON.stringify({ success: false, error: resolved.error }),
-        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
-      );
-    }
-    if ((payloadBytes?.byteLength ?? 0) > resolved.upload.entry.maxBytes) {
-      await logUploadRefusal(userId, "Rejected oversized upload", { reason: "kind_cap", extension: resolved.upload.ext });
-      return new Response(
-        JSON.stringify({ success: false, error: "File exceeds the 10 MB limit" }),
-        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
-      );
-    }
-    if (externalStream) {
-      const cap = streamIngestCap(resolved.upload.entry.kind, externalStream.limits);
-      // Only Openinary takes a stream, and a streamed upload uses nothing else (streamProviders).
-      const openinaryWrites = orderWriteProviders(await getCdnPolicy(dbAdmin), {
-        cloudinary: cloudinaryUsable,
-        openinaryConfigured: !!getOpeninaryConfig(),
-      }).includes("openinary");
-      const refusal = cap === null
-        ? { reason: "kind_cap", error: "Only images and videos can be uploaded over 10 MB" }
-        : externalStream.byteCount > cap
-          ? { reason: "external_length", error: `File exceeds the ${formatUploadLimit(cap)} limit` }
-          : !openinaryWrites
-            ? { reason: "no_stream_provider", error: "Files over 10 MB need Openinary storage, which is not enabled" }
-            : null;
-      if (refusal) {
-        await externalStream.reader.cancel().catch(() => {});
-        await logUploadRefusal(userId, "Rejected oversized external upload", { reason: refusal.reason, bytes: externalStream.byteCount, extension: resolved.upload.ext });
-        return new Response(
-          JSON.stringify({ success: false, error: refusal.error }),
-          { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
-        );
-      }
-    }
-
-    const originalFilename = resolved.upload.originalFilename;
-    let replaceRow: ReplaceTargetRow | null = null;
-    if (replaceRequest.id) {
-      const prepared = await prepareMediaReplace(dbAdmin, replaceRequest.id, userId, resolved.upload.entry.kind);
-      if (!prepared.ok) {
-        if (prepared.refusal) await logUploadRefusal(userId, prepared.refusal.message, prepared.refusal.metadata);
-        return new Response(JSON.stringify(prepared.body), { status: prepared.status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
-      }
-      replaceRow = prepared.row;
-    }
-    let existingFile: any = null;
-    if (!replaceRow && dedupeEligible(resolved.upload.entry.kind) && incomingFileSize !== null) {
-      const dedupeWindowStart = new Date(Date.now() - 5 * 60 * 1000).toISOString();
-      const { data: recentCandidates, error: dedupeError } = await dbClient
-        .from("media_files")
-        .select("id, file_path, cloudinary_public_id, file_size, platforms, social_account_ids")
-        .eq("user_id", userId)
-        .eq("metadata->>original_filename", originalFilename)
-        .gt("created_at", dedupeWindowStart)
-        .order("created_at", { ascending: false })
-        .limit(5);
-      if (dedupeError) {
-        console.error("[cloudinary-upload] dedupe lookup failed");
-      } else {
-        const duplicateId = matchingDuplicateId(resolved.upload.entry.kind, incomingFileSize, recentCandidates || []);
-        existingFile = (recentCandidates || []).find((candidate: { id: string }) => candidate.id === duplicateId) || null;
-      }
-    }
-
-    if (existingFile) {
-      console.log(`Found matching recent file (size=${incomingFileSize}), reusing: ${existingFile.id}`);
-      
-      // Update platforms and social_account_ids if new ones provided
-      const existingPlatforms = (existingFile.platforms as string[]) || [];
-      const existingSocialAccountIds = (existingFile.social_account_ids as string[]) || [];
-      
-      const mergedPlatforms = [...new Set([...existingPlatforms, ...platforms])];
-      const mergedSocialAccountIds = [...new Set([...existingSocialAccountIds, ...socialAccountIds])];
-      
-      // Update the record with merged data
-      await dbClient
-        .from("media_files")
-        .update({
-          platforms: mergedPlatforms,
-          social_account_ids: mergedSocialAccountIds,
-        })
-        .eq("id", existingFile.id);
-
-      const response: UploadResponse = {
-        success: true,
-        url: existingFile.file_path,
-        publicId: existingFile.cloudinary_public_id,
-        cloudName: cloudName,
-        mediaFileId: existingFile.id,
-        isDuplicate: true,
-      };
-
-      return new Response(JSON.stringify(response), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      resolved = resolveUpload({
+        fileName,
+        fileType,
+        bytes: payloadBytes ?? externalStream?.prefix,
+        contentType: externalContentType,
+        isExternalUrl: Boolean(externalUrl),
       });
-    }
+      if (!resolved.ok) {
+        await logUploadRefusal(userId, "Rejected upload type", { extension: resolved.extension, fileType });
+        return new Response(
+          JSON.stringify({ success: false, error: resolved.error }),
+          { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+      if ((payloadBytes?.byteLength ?? 0) > resolved.upload.entry.maxBytes) {
+        await logUploadRefusal(userId, "Rejected oversized upload", { reason: "kind_cap", extension: resolved.upload.ext });
+        return new Response(
+          JSON.stringify({ success: false, error: "File exceeds the 10 MB limit" }),
+          { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+      if (externalStream) {
+        const cap = streamIngestCap(resolved.upload.entry.kind, externalStream.limits);
+        // Only Openinary takes a stream, and a streamed upload uses nothing else (streamProviders).
+        const openinaryWrites = orderWriteProviders(await getCdnPolicy(dbAdmin), {
+          cloudinary: cloudinaryUsable,
+          openinaryConfigured: !!getOpeninaryConfig(),
+        }).includes("openinary");
+        const refusal = cap === null
+          ? { reason: "kind_cap", error: "Only images and videos can be uploaded over 10 MB" }
+          : externalStream.byteCount > cap
+            ? { reason: "external_length", error: `File exceeds the ${formatUploadLimit(cap)} limit` }
+            : !openinaryWrites
+              ? { reason: "no_stream_provider", error: "Files over 10 MB need Openinary storage, which is not enabled" }
+              : null;
+        if (refusal) {
+          await logUploadRefusal(userId, "Rejected oversized external upload", { reason: refusal.reason, bytes: externalStream.byteCount, extension: resolved.upload.ext });
+          return new Response(
+            JSON.stringify({ success: false, error: refusal.error }),
+            { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
+        }
+      }
 
-    // A new library row is the only upload that counts. Replace updates the
-    // existing row, and skipMediaFiles (avatars, contacts) never inserts one.
-    // Checked before any provider so a full quota does not store bytes.
-    if (!replaceRow && !skipMediaFiles) {
-      const blocked = await mediaQuotaPreflight(dbAdmin, userId);
-      if (blocked) {
-        await logUploadRefusal(userId, "Daily upload limit reached", { reason: "media_quota" });
-        return new Response(JSON.stringify(mediaQuotaBody(blocked.limit)), {
-          status: 429,
+      originalFilename = resolved.upload.originalFilename;
+      if (replaceRequest.id) {
+        const prepared = await prepareMediaReplace(dbAdmin, replaceRequest.id, userId, resolved.upload.entry.kind);
+        if (!prepared.ok) {
+          if (prepared.refusal) await logUploadRefusal(userId, prepared.refusal.message, prepared.refusal.metadata);
+          return new Response(JSON.stringify(prepared.body), { status: prepared.status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+        }
+        replaceRow = prepared.row;
+      }
+      let existingFile: {
+        id: string;
+        file_path: string | null;
+        cloudinary_public_id: string | null;
+        file_size: number | null;
+        file_type?: string | null;
+        mime_type?: string | null;
+        platforms?: unknown;
+        social_account_ids?: unknown;
+      } | null = null;
+      if (!replaceRow && dedupeEligible(resolved.upload.entry.kind) && incomingFileSize !== null) {
+        const dedupeWindowStart = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+        const { data: recentCandidates, error: dedupeError } = await dbClient
+          .from("media_files")
+          .select("id, file_path, cloudinary_public_id, file_size, file_type, mime_type, platforms, social_account_ids")
+          .eq("user_id", userId)
+          .eq("metadata->>original_filename", originalFilename)
+          .eq("file_type", resolved.upload.entry.storedFileType)
+          .eq("mime_type", resolved.upload.entry.mime)
+          .gt("created_at", dedupeWindowStart)
+          .order("created_at", { ascending: false })
+          .limit(5);
+        if (dedupeError) {
+          console.error("[cloudinary-upload] dedupe lookup failed");
+        } else {
+          const duplicateId = matchingDuplicateId(
+            {
+              kind: resolved.upload.entry.kind,
+              size: incomingFileSize,
+              mimeType: resolved.upload.entry.mime,
+              storedFileType: resolved.upload.entry.storedFileType,
+            },
+            recentCandidates || [],
+          );
+          existingFile = (recentCandidates || []).find((candidate: { id: string }) => candidate.id === duplicateId) || null;
+        }
+      }
+
+      if (existingFile) {
+        console.log(`Found matching recent file (size=${incomingFileSize}), reusing: ${existingFile.id}`);
+        
+        // Update platforms and social_account_ids if new ones provided
+        const existingPlatforms = (existingFile.platforms as string[]) || [];
+        const existingSocialAccountIds = (existingFile.social_account_ids as string[]) || [];
+        
+        const mergedPlatforms = [...new Set([...existingPlatforms, ...platforms])];
+        const mergedSocialAccountIds = [...new Set([...existingSocialAccountIds, ...socialAccountIds])];
+        
+        // Update the record with merged data
+        await dbClient
+          .from("media_files")
+          .update({
+            platforms: mergedPlatforms,
+            social_account_ids: mergedSocialAccountIds,
+          })
+          .eq("id", existingFile.id);
+
+        const response: UploadResponse = {
+          success: true,
+          url: existingFile.file_path ?? undefined,
+          publicId: existingFile.cloudinary_public_id ?? undefined,
+          cloudName: cloudName,
+          mediaFileId: existingFile.id,
+          isDuplicate: true,
+        };
+
+        return new Response(JSON.stringify(response), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
-    }
 
-    // Postora naming convention: postora_<date>_<userId>_<seq>
-    // Sequence numbers are allocated atomically per user per day, so concurrent
-    // uploads never collide (and Cloudinary runs with overwrite=false, so one never replaces another).
-    const { data: seq, error: seqError } = await dbClient.rpc("next_media_seq", {
-      p_user_id: userId,
-      p_upload_date: todayDate,
-    });
-    if (seqError || seq == null) {
-      console.warn(`[cloudinary-upload] next_media_seq failed (${seqError?.message}); falling back to timestamp suffix`);
-    }
-    const sequencePart = seqError || seq == null ? Date.now() : seq;
-    const uniquePublicId = mediaPublicId(dailyFolder, userId, sequencePart);
-    const objectExt = resolved.upload.ext;
-    const uploadMime = resolved.upload.entry.mime;
-
-    // cdn_storage is admin-only under RLS. Read through the user client, a non-admin got an
-    // empty policy, Openinary counted as disabled, and every upload fell back to Cloudinary.
-    const cdnPolicy = await getCdnPolicy(dbAdmin);
-    const openinaryConfig = getOpeninaryConfig();
-    const orderedUnique = orderWriteProviders(cdnPolicy, { cloudinary: cloudinaryUsable, openinaryConfigured: !!openinaryConfig });
-    const kindProviders = limitProvidersForKind(resolved.upload.entry.kind, orderedUnique, cdnPolicy.required);
-    // A streamed URL goes to Openinary alone (see streamProviders): its failure fails the upload.
-    const limitedProviders = externalStream ? streamProviders(kindProviders) : kindProviders;
-    const effectiveProviders = limitedProviders.attempted;
-    const requiredProviders = limitedProviders.required;
-    if (effectiveProviders.length === 0) {
-      await logUploadRefusal(userId, "No provider for this file type", { extension: objectExt });
-      return new Response(
-        JSON.stringify({ success: false, error: "Storage temporarily unavailable", retryable: true }),
-        { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } },
-      );
-    }
-
-    console.log(`Uploading ${resolved.upload.entry.storedFileType}: .${objectExt} to folder: ${folder}/${uniquePublicId} via providers: [${effectiveProviders.join(", ")}]`);
-
-    const openinaryBaseName = uniquePublicId;
-    const openinaryFallbackKey = `${openinaryConfig?.folderPrefix || "postora.cloud"}/${folder}/${uniquePublicId}.${objectExt}`;
-
-    const storedIn: string[] = [];
-    const errors: string[] = [];
-    let cloudinaryResult: any = null;
-    let openinaryPath: string | null = null;
-    let openinaryUrl: string | null = null;
-
-    for (const provider of effectiveProviders) {
-      try {
-        if (provider === "openinary" && openinaryConfig && (payloadBytes || externalStream)) {
-          const target = openinaryTarget(`${folder}/${uniquePublicId}`, openinaryConfig.folderPrefix);
-          const openResult = payloadBytes
-            ? await uploadBytesToOpeninary(openinaryConfig, payloadBytes, target.folder, openinaryBaseName, objectExt, uploadMime, payloadBytes.length)
-            : await uploadStreamToOpeninary(openinaryConfig, prefixedStream(externalStream!.prefix, externalStream!.reader), {
-              folder: target.folder,
-              baseName: openinaryBaseName,
-              extension: objectExt,
-              mimeType: uploadMime,
-              byteCount: externalStream!.byteCount,
-            });
-          if (openResult.success && openResult.path) {
-            openinaryPath = openResult.path;
-            openinaryUrl = openResult.url || openinaryDeliveryUrl(openinaryConfig, openResult.path);
-            storedIn.push("openinary");
-            console.log(`Openinary upload successful: ${openinaryPath}`);
-          } else {
-            errors.push(`openinary: ${openResult.error || "unknown error"}`);
-            console.error("Openinary upload failed:", openResult.error);
-          }
-        } else if (provider === "cloudinary") {
-          // Signed with overwrite=false, as the browser-direct path is: an object already
-          // stored under this public id is kept, never replaced.
-          const signatureParams = [
-            `folder=${folder}`,
-            `overwrite=false`,
-            `public_id=${uniquePublicId}`,
-            `timestamp=${timestamp}`,
-          ].sort().join("&");
-
-          // Create SHA-1 signature
-          const encoder = new TextEncoder();
-          const data = encoder.encode(signatureParams + apiSecret);
-          const hashBuffer = await crypto.subtle.digest("SHA-1", data);
-          const hashArray = Array.from(new Uint8Array(hashBuffer));
-          const signature = hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
-
-          // Determine upload endpoint
-          const resourceType = resolved.upload.entry.kind === "video" ? "video" : "image";
-          const uploadUrl = `https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`;
-
-          // Upload already-fetched bytes for externalUrl so Cloudinary never issues a second unguarded GET.
-          const formData = new FormData();
-          if (externalUrl && payloadBytes !== null) {
-            const uploadFileName = `${uniquePublicId}.${objectExt}`;
-            formData.append(
-              "file",
-              new Blob([payloadBytes.slice().buffer as ArrayBuffer], { type: uploadMime }),
-              uploadFileName,
-            );
-          } else {
-            formData.append("file", uploadSource!);
-          }
-          // Non-null: the cloudinary branch is only reached when cloudinaryUsable was true.
-          formData.append("api_key", apiKey!);
-          formData.append("timestamp", timestamp.toString());
-          formData.append("signature", signature);
-          formData.append("folder", folder);
-          formData.append("public_id", uniquePublicId);
-          formData.append("overwrite", "false");
-
-          console.log(`Uploading to Cloudinary: ${uploadUrl}`);
-          // Bounded: Cloudinary fetches a URL source itself, and a stalled one must not
-          // run the worker out of time.
-          const uploadResponse = await fetch(uploadUrl, { method: "POST", body: formData, signal: AbortSignal.timeout(60_000) });
-          if (uploadResponse.ok) {
-            const uploaded = await uploadResponse.json();
-            // Every call allocates a fresh public id, so an existing object is a collision,
-            // not this upload: report it rather than register someone else's bytes.
-            if (uploaded?.existing === true) {
-              errors.push("cloudinary: an object with this name already exists");
-              console.error(`Cloudinary refused to overwrite ${uniquePublicId}`);
-              continue;
-            }
-            cloudinaryResult = uploaded;
-            storedIn.push("cloudinary");
-            console.log(`Cloudinary upload successful: ${cloudinaryResult.secure_url}`);
-          } else {
-            const errorText = await uploadResponse.text();
-            errors.push(`cloudinary: HTTP ${uploadResponse.status} ${errorText.slice(0, 200)}`);
-            console.error("Cloudinary upload failed:", errorText);
-          }
+      // A new library row is the only upload that counts. Replace updates the
+      // existing row, and skipMediaFiles (avatars, contacts) never inserts one.
+      // Checked before any provider so a full quota does not store bytes.
+      if (!replaceRow && !skipMediaFiles) {
+        const blocked = await mediaQuotaPreflight(dbAdmin, userId);
+        if (blocked) {
+          await logUploadRefusal(userId, "Daily upload limit reached", { reason: "media_quota" });
+          return new Response(JSON.stringify(mediaQuotaBody(blocked.limit)), {
+            status: 429,
+            headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
         }
-      } catch (e: any) {
-        errors.push(`${provider}: ${e?.message || String(e)}`);
-        console.error(`${provider} upload error:`, e);
       }
+
+      // Postora naming convention: postora_<date>_<userId>_<seq>
+      // Sequence numbers are allocated atomically per user per day, so concurrent
+      // uploads never collide (and Cloudinary runs with overwrite=false, so one never replaces another).
+      const { data: seq, error: seqError } = await dbClient.rpc("next_media_seq", {
+        p_user_id: userId,
+        p_upload_date: todayDate,
+      });
+      if (seqError || seq == null) {
+        console.warn(`[cloudinary-upload] next_media_seq failed (${seqError?.message}); falling back to timestamp suffix`);
+      }
+      const sequencePart = seqError || seq == null ? Date.now() : seq;
+      uniquePublicId = mediaPublicId(dailyFolder, userId, sequencePart);
+      objectExt = resolved.upload.ext;
+      uploadMime = resolved.upload.entry.mime;
+
+      // cdn_storage is admin-only under RLS. Read through the user client, a non-admin got an
+      // empty policy, Openinary counted as disabled, and every upload fell back to Cloudinary.
+      cdnPolicy = await getCdnPolicy(dbAdmin);
+      openinaryConfig = getOpeninaryConfig();
+      const orderedUnique = orderWriteProviders(cdnPolicy, { cloudinary: cloudinaryUsable, openinaryConfigured: !!openinaryConfig });
+      const kindProviders = limitProvidersForKind(resolved.upload.entry.kind, orderedUnique, cdnPolicy.required);
+      // A streamed URL goes to Openinary alone (see streamProviders): its failure fails the upload.
+      const limitedProviders = externalStream ? streamProviders(kindProviders) : kindProviders;
+      effectiveProviders = limitedProviders.attempted;
+      requiredProviders = limitedProviders.required;
+      if (effectiveProviders.length === 0) {
+        await logUploadRefusal(userId, "No provider for this file type", { extension: objectExt });
+        return new Response(
+          JSON.stringify({ success: false, error: "Storage temporarily unavailable", retryable: true }),
+          { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+
+      console.log(`Uploading ${resolved.upload.entry.storedFileType}: .${objectExt} to folder: ${folder}/${uniquePublicId} via providers: [${effectiveProviders.join(", ")}]`);
+
+      openinaryBaseName = uniquePublicId;
+      openinaryFallbackKey = `${openinaryConfig?.folderPrefix || "postora.cloud"}/${folder}/${uniquePublicId}.${objectExt}`;
+
+      for (const provider of effectiveProviders) {
+        try {
+          if (provider === "openinary" && openinaryConfig && (payloadBytes || externalStream)) {
+            const target = openinaryTarget(`${folder}/${uniquePublicId}`, openinaryConfig.folderPrefix);
+            let openResult;
+            if (payloadBytes) {
+              openResult = await uploadBytesToOpeninary(openinaryConfig, payloadBytes, target.folder, openinaryBaseName, objectExt, uploadMime, payloadBytes.length);
+            } else {
+              externalStreamConsumed = true;
+              unconsumedReader = null;
+              openResult = await uploadStreamToOpeninary(openinaryConfig, prefixedStream(externalStream!.prefix, externalStream!.reader), {
+                folder: target.folder,
+                baseName: openinaryBaseName,
+                extension: objectExt,
+                mimeType: uploadMime,
+                byteCount: externalStream!.byteCount,
+              });
+            }
+            if (openResult.success && openResult.path) {
+              openinaryPath = openResult.path;
+              openinaryUrl = openResult.url || openinaryDeliveryUrl(openinaryConfig, openResult.path);
+              storedIn.push("openinary");
+              console.log(`Openinary upload successful: ${openinaryPath}`);
+            } else {
+              errors.push(`openinary: ${openResult.error || "unknown error"}`);
+              console.error("Openinary upload failed:", openResult.error);
+            }
+          } else if (provider === "cloudinary") {
+            // Signed with overwrite=false, as the browser-direct path is: an object already
+            // stored under this public id is kept, never replaced.
+            const signatureParams = [
+              `folder=${folder}`,
+              `overwrite=false`,
+              `public_id=${uniquePublicId}`,
+              `timestamp=${timestamp}`,
+            ].sort().join("&");
+
+            // Create SHA-1 signature
+            const encoder = new TextEncoder();
+            const data = encoder.encode(signatureParams + apiSecret);
+            const hashBuffer = await crypto.subtle.digest("SHA-1", data);
+            const hashArray = Array.from(new Uint8Array(hashBuffer));
+            const signature = hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
+
+            // Determine upload endpoint
+            const resourceType = resolved.upload.entry.kind === "video" ? "video" : "image";
+            const uploadUrl = `https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`;
+
+            // Upload already-fetched bytes for externalUrl so Cloudinary never issues a second unguarded GET.
+            const formData = new FormData();
+            if (externalUrl && payloadBytes !== null) {
+              const uploadFileName = `${uniquePublicId}.${objectExt}`;
+              formData.append(
+                "file",
+                new Blob([payloadBytes.slice().buffer as ArrayBuffer], { type: uploadMime }),
+                uploadFileName,
+              );
+            } else {
+              formData.append("file", uploadSource!);
+            }
+            // Non-null: the cloudinary branch is only reached when cloudinaryUsable was true.
+            formData.append("api_key", apiKey!);
+            formData.append("timestamp", timestamp.toString());
+            formData.append("signature", signature);
+            formData.append("folder", folder);
+            formData.append("public_id", uniquePublicId);
+            formData.append("overwrite", "false");
+
+            console.log(`Uploading to Cloudinary: ${uploadUrl}`);
+            // Bounded: Cloudinary fetches a URL source itself, and a stalled one must not
+            // run the worker out of time.
+            const uploadResponse = await fetch(uploadUrl, { method: "POST", body: formData, signal: AbortSignal.timeout(60_000) });
+            if (uploadResponse.ok) {
+              const uploaded = await uploadResponse.json();
+              // Every call allocates a fresh public id, so an existing object is a collision,
+              // not this upload: report it rather than register someone else's bytes.
+              if (uploaded?.existing === true) {
+                errors.push("cloudinary: an object with this name already exists");
+                console.error(`Cloudinary refused to overwrite ${uniquePublicId}`);
+                continue;
+              }
+              cloudinaryResult = uploaded;
+              storedIn.push("cloudinary");
+              console.log(`Cloudinary upload successful: ${uploaded?.secure_url}`);
+            } else {
+              const errorText = await uploadResponse.text();
+              errors.push(`cloudinary: HTTP ${uploadResponse.status} ${errorText.slice(0, 200)}`);
+              console.error("Cloudinary upload failed:", errorText);
+            }
+          }
+        } catch (e: unknown) {
+          const msg = e instanceof Error ? e.message : String(e);
+          errors.push(`${provider}: ${msg}`);
+          console.error(`${provider} upload error:`, e);
+        }
+      }
+    } finally {
+      if (unconsumedReader) {
+        await unconsumedReader.cancel().catch(() => {});
+        externalSession?.abort?.();
+      } else if (externalStream && !externalStreamConsumed) {
+        await externalStream.reader.cancel().catch(() => {});
+        externalSession?.abort?.();
+      }
+      externalSession?.dispose();
     }
 
     // Resilient contract: success when at least one provider stored the bytes.
@@ -775,7 +831,7 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
     const requiredSatisfied = requiredProviders.every((provider) => storedIn.includes(provider));
     const response: UploadResponse = {
       success: true,
-      url: primaryUrl,
+      url: primaryUrl ?? undefined,
       publicId: primaryPublicId,
       cloudName: cloudName,
       mediaFileId: mediaFileId ?? undefined, // Database UUID (omitted if skipped)

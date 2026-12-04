@@ -92,7 +92,13 @@ function entryForExtension(extension: string): MediaTypeEntry | null {
   return MEDIA_TYPES[extension] ?? null;
 }
 
-function resolveFromSniffedBytes(bytes?: Uint8Array | null): UploadResolution | null {
+const GENERIC_HEIF_EXTENSIONS = new Set(["heif", "heic", "avif"]);
+
+type SniffResolution =
+  | { ok: true; upload: ResolvedUpload; ambiguousBrand?: boolean }
+  | { ok: false; error: string; extension: string };
+
+function resolveFromSniffedBytes(bytes?: Uint8Array | null): SniffResolution | null {
   if (!bytes) return null;
   const sniffedExt = extensionForBytes(bytes);
   if (sniffedExt) {
@@ -110,7 +116,11 @@ function resolveFromSniffedBytes(bytes?: Uint8Array | null): UploadResolution | 
   }
   const entry = entryForExtension(sniffedMedia.extension);
   if (!entry) return null;
-  return { ok: true, upload: { ext: sniffedMedia.extension, entry, originalFilename: "" } };
+  return {
+    ok: true,
+    upload: { ext: sniffedMedia.extension, entry, originalFilename: "" },
+    ambiguousBrand: sniffedMedia.ambiguousBrand,
+  };
 }
 
 function resolveFromContentType(contentType?: string | null): ResolvedUpload | null {
@@ -124,6 +134,22 @@ function resolveFromContentType(contentType?: string | null): ResolvedUpload | n
     return { ext: fromMime.ext, entry: fromMime.entry, originalFilename: "" };
   }
   return null;
+}
+
+function resolveGenericHeifExternal(
+  byBytes: { ext: string; entry: MediaTypeEntry },
+  originalFilename: string,
+  contentType?: string | null,
+): ResolvedUpload {
+  const byHeader = resolveFromContentType(contentType);
+  if (byHeader && GENERIC_HEIF_EXTENSIONS.has(byHeader.ext)) {
+    return { ...byHeader, originalFilename };
+  }
+  const explicit = extensionOfName(originalFilename);
+  if (explicit && GENERIC_HEIF_EXTENSIONS.has(explicit) && MEDIA_TYPES[explicit]) {
+    return { ext: explicit, entry: MEDIA_TYPES[explicit], originalFilename };
+  }
+  return { ...byBytes, originalFilename };
 }
 
 /**
@@ -145,6 +171,12 @@ export function resolveUpload(input: {
     const byBytes = resolveFromSniffedBytes(input.bytes);
     if (byBytes) {
       if (!byBytes.ok) return byBytes;
+      if (byBytes.ambiguousBrand) {
+        return {
+          ok: true,
+          upload: resolveGenericHeifExternal(byBytes.upload, originalFilename, input.contentType),
+        };
+      }
       if (byBytes.upload.entry.kind === "image" || byBytes.upload.entry.kind === "video") {
         return { ok: true, upload: { ...byBytes.upload, originalFilename } };
       }
@@ -166,6 +198,12 @@ export function resolveUpload(input: {
   const byBytes = resolveFromSniffedBytes(input.bytes);
   if (byBytes) {
     if (!byBytes.ok) return byBytes;
+    if (byBytes.ambiguousBrand) {
+      return {
+        ok: true,
+        upload: resolveGenericHeifExternal(byBytes.upload, originalFilename, input.contentType),
+      };
+    }
     return { ok: true, upload: { ...byBytes.upload, originalFilename } };
   }
 
@@ -193,11 +231,31 @@ export function limitProvidersForKind(kind: MediaKind, attempted: string[], requ
   };
 }
 
+export interface DuplicateMatchTarget {
+  kind: MediaKind;
+  size: number | null;
+  mimeType: string;
+  storedFileType?: string;
+}
+
+export interface DuplicateCandidate {
+  id: string;
+  file_size: number | null;
+  file_type?: string | null;
+  mime_type?: string | null;
+}
+
 export function matchingDuplicateId(
-  kind: MediaKind,
-  size: number | null,
-  candidates: { id: string; file_size: number | null }[],
+  target: DuplicateMatchTarget,
+  candidates: DuplicateCandidate[],
 ): string | null {
-  if (!dedupeEligible(kind) || size === null) return null;
-  return candidates.find((candidate) => candidate.file_size === size)?.id ?? null;
+  if (!dedupeEligible(target.kind) || target.size === null) return null;
+  const expectedType = target.storedFileType ?? target.kind;
+  const expectedMime = target.mimeType.trim().toLowerCase();
+  return candidates.find((candidate) =>
+    candidate.file_size === target.size &&
+    candidate.file_type === expectedType &&
+    typeof candidate.mime_type === "string" &&
+    candidate.mime_type.trim().toLowerCase() === expectedMime
+  )?.id ?? null;
 }
