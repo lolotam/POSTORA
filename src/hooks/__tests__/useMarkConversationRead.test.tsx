@@ -100,4 +100,33 @@ describe("useMarkConversationRead", () => {
     resolveRequest(new Response(JSON.stringify({ success: true }), { status: 200 }));
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
   });
+
+  it("restores the previous unread_count when mark-read returns 200 with success:false", async () => {
+    const listKey = ["messaging-conversations", "acct-1", "WHATSAPP", ""];
+    client.setQueryData(listKey, [conversation("c-1", 3), conversation("c-2", 1)]);
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useMarkConversationRead(), { wrapper });
+
+    act(() => {
+      result.current.mutate({ socialAccountId: "acct-1", conversationId: "c-1" });
+    });
+
+    await waitFor(() => {
+      expect(client.getQueryData<Conversation[]>(listKey)?.map((c) => c.unread_count)).toEqual([0, 1]);
+    });
+
+    resolveRequest(
+      new Response(JSON.stringify({ success: false, error: "Mark read failed" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(client.getQueryData<Conversation[]>(listKey)?.map((c) => c.unread_count)).toEqual([3, 1]);
+    expect(client.getQueryState(listKey)?.isInvalidated).toBe(true);
+  });
 });

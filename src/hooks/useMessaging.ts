@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
+import { parseMessagingResponse, readMessagingErrorMessage } from "@/lib/messagingResponse";
 import { useAuth } from "./useAuth";
 import { useSocialAccounts } from "./useSocialAccounts";
 import { useRealtimeQueryInvalidation } from "./useRealtimeQueryInvalidation";
@@ -94,8 +95,8 @@ async function callMessagingApi(action: string, body: Record<string, unknown>) {
   }
   if (!res) throw (lastErr instanceof Error ? lastErr : new Error("Network error"));
 
-  const data = await res.json().catch(() => ({ error: res!.statusText }));
-  
+  const data = await parseMessagingResponse(res);
+
   // Handle graceful error responses (returned as 200 with error field)
   if (data.error_type) {
     const msg = String(data.error || "");
@@ -106,12 +107,15 @@ async function callMessagingApi(action: string, body: Record<string, unknown>) {
       console.warn("Messaging API:", data.error_type, data.error);
     }
     const err = new Error(msg) as Error & { errorType?: string };
-    err.errorType = data.error_type;
+    err.errorType = String(data.error_type);
     throw err;
   }
-  
+
   if (!res.ok) {
-    throw new Error(data.error || `API error ${res.status}`);
+    throw new Error(readMessagingErrorMessage(data) || `API error ${res.status}`);
+  }
+  if (data.success === false) {
+    throw new Error(readMessagingErrorMessage(data) || "Request failed");
   }
   return data;
 }
@@ -183,7 +187,7 @@ export function useConversations(
 export function useMessages(conversationId: string | null, socialAccountId: string | null, platform?: string) {
   const { session } = useAuth();
   const query = useQuery({
-    queryKey: ["messaging-messages", conversationId],
+    queryKey: ["messaging-messages", socialAccountId, conversationId],
     queryFn: async () => {
       if (!conversationId || !socialAccountId) return [];
       // WhatsApp messages come from webhooks, not Graph API
@@ -201,7 +205,7 @@ export function useMessages(conversationId: string | null, socialAccountId: stri
     table: platform === "whatsapp" ? "whatsapp_messages" : "social_inbox_events",
     userId: session?.user?.id,
     socialAccountId,
-    queryKey: ["messaging-messages", conversationId],
+    queryKey: ["messaging-messages", socialAccountId, conversationId],
   });
   return query;
 }
@@ -239,8 +243,8 @@ export function useSendMessage(options?: {
       });
     },
     onSuccess: (_, vars) => {
-      qc.invalidateQueries({ queryKey: ["messaging-messages", vars.conversationId] });
-      qc.invalidateQueries({ queryKey: ["messaging-conversations"] });
+      qc.invalidateQueries({ queryKey: ["messaging-messages", vars.socialAccountId, vars.conversationId] });
+      qc.invalidateQueries({ queryKey: ["messaging-conversations", vars.socialAccountId] });
       if (options?.notifySuccess) {
         options.notifySuccess();
       } else {
@@ -278,8 +282,8 @@ export function useWhatsAppSendTemplate() {
         template_components: params.templateComponents || [],
       });
     },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["messaging-conversations"] });
+    onSuccess: (_, vars) => {
+      qc.invalidateQueries({ queryKey: ["messaging-conversations", vars.socialAccountId] });
     },
   });
 }
@@ -295,8 +299,8 @@ export function useSendMedia() {
         media_type: params.mediaType || "image",
       });
     },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["messaging-messages"] });
+    onSuccess: (_, vars) => {
+      qc.invalidateQueries({ queryKey: ["messaging-messages", vars.socialAccountId] });
     },
   });
 }
@@ -311,8 +315,8 @@ export function useDeleteMessage() {
         message_id: params.messageId,
       });
     },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["messaging-messages"] });
+    onSuccess: (_, vars) => {
+      qc.invalidateQueries({ queryKey: ["messaging-messages", vars.socialAccountId] });
       toast.success(t("conversation.messageDeleted", "Message deleted") || "Message deleted");
     },
     onError: (err) => {
@@ -335,6 +339,9 @@ export function useMarkConversationRead() {
     // a chat is selected instead of one server round-trip later; the refetch below settles it.
     onMutate: async (params) => {
       await qc.cancelQueries({ queryKey: ["messaging-conversations", params.socialAccountId] });
+      const previous = qc.getQueriesData<Conversation[]>({
+        queryKey: ["messaging-conversations", params.socialAccountId],
+      });
       qc.setQueriesData<Conversation[]>(
         { queryKey: ["messaging-conversations", params.socialAccountId] },
         (conversations) =>
@@ -344,9 +351,15 @@ export function useMarkConversationRead() {
               : conversation,
           ),
       );
+      return { previous };
     },
-    onSettled: () => {
-      qc.invalidateQueries({ queryKey: ["messaging-conversations"] });
+    onError: (_error, _params, context) => {
+      for (const [key, snapshot] of context?.previous ?? []) {
+        qc.setQueryData(key, snapshot);
+      }
+    },
+    onSettled: (_data, _error, params) => {
+      qc.invalidateQueries({ queryKey: ["messaging-conversations", params.socialAccountId] });
     },
   });
 }
