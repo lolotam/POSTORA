@@ -339,3 +339,30 @@ Deno.test("xAI ids split into chat, image and video by name", () => {
   assertEquals(byId(mapped), { "grok-4.3": ["chat"], "grok-imagine-image-pro": ["image"], "grok-imagine-video-1.5": ["video"], "grok-2-image-1212": ["image"] });
   assertEquals(mapped.managedCapabilities.sort(), ["chat", "image", "video"]);
 });
+
+Deno.test("mergeCatalogMetadata clears stale supported_parameters when fresh tool_calling is true without supported_parameters", () => {
+  const catalogue = mapVercelCatalog([{ id: "gateway/tools", type: "language", tags: ["tool-use"] }]);
+  const refreshedRow = existingRow({
+    id: "1",
+    model_id: "gateway/tools",
+    is_active: true,
+    capabilities: ["chat"],
+    metadata: { supported_parameters: ["max_tokens"] },
+  });
+  const blockedRow = existingRow({
+    id: "2",
+    model_id: "gateway/tools",
+    is_active: true,
+    capabilities: ["chat"],
+    metadata: { supported_parameters: ["max_tokens"], tool_calling: false },
+  });
+
+  const refreshedPlan = planCatalogSync([refreshedRow], catalogue, new Set());
+  assertEquals(refreshedPlan.updates.length, 1);
+  assertEquals(refreshedPlan.updates[0].metadata, { tags: ["tool-use"], tool_calling: true });
+  assertEquals(supportsAgentApiTools(refreshedPlan.updates[0]), true);
+
+  const blockedPlan = planCatalogSync([blockedRow], catalogue, new Set());
+  assertEquals(blockedPlan.updates[0].metadata.tool_calling, false);
+  assertEquals(supportsAgentApiTools(blockedPlan.updates[0]), false);
+});

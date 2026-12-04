@@ -623,3 +623,97 @@ Deno.test("listLiveOAuthModels distinguishes HTTP 200 error envelopes and non-ca
   assertEquals(kimiEnvelopeErr.models, []);
   assert(kimiEnvelopeErr.error !== null && kimiEnvelopeErr.error.includes("unauthorized"));
 });
+
+Deno.test("partial malformed compatible catalogues preserve usable models with error and suppress sync/deactivation", async () => {
+  const partialLive = await listLiveOAuthModels(
+    "zai-coding",
+    "za-tok",
+    async () => Response.json({ data: [{ id: "glm-4.7" }, { display_name: "GLM 4.6" }] }),
+  );
+  assertEquals(partialLive.source, "fallback");
+  assertEquals(partialLive.models.map((m) => m.id), ["glm-4.7"]);
+  assertEquals(partialLive.error, "Invalid model catalogue response");
+
+  const previousSyncedAt = "2026-11-01T00:00:00.000Z";
+  const { admin, getSyncWrites } = fakeCatalogAdmin({
+    models: [{ model_id: "glm-4.6" }],
+    syncedAt: previousSyncedAt,
+  });
+  const snap = await listOAuthModelsWithStatus(
+    {
+      admin: admin as never,
+      getAccessToken: async () => "za-tok",
+      fetchImpl: async () => Response.json({ data: [{ id: "glm-4.7" }, { display_name: "GLM 4.6" }] }),
+      nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+    },
+    "zai-coding",
+    true,
+    true,
+  );
+  assertEquals(snap.models, ["glm-4.6"]);
+  assertEquals(snap.syncedAt, previousSyncedAt);
+  assertEquals(snap.error, "Invalid model catalogue response");
+  assertEquals(getSyncWrites(), 0);
+});
+
+Deno.test("empty-normalized compatible IDs flag invalid catalogue instead of clean empty fallback", async () => {
+  for (const badEntry of [{ id: "models/" }, { id: "   ", name: "GLM 4.6" }]) {
+    const live = await listLiveOAuthModels(
+      "zai-coding",
+      "za-tok",
+      async () => Response.json({ data: [badEntry] }),
+    );
+    assertEquals(live.source, "fallback");
+    assertEquals(live.models.map((m) => m.id), ZAI_FALLBACK_MODELS.map((m) => m.id));
+    assertEquals(live.error, "Invalid model catalogue response");
+
+    const { admin, getSyncWrites } = fakeCatalogAdmin({ models: [], syncedAt: null });
+    const snap = await listOAuthModelsWithStatus(
+      {
+        admin: admin as never,
+        getAccessToken: async () => "za-tok",
+        fetchImpl: async () => Response.json({ data: [badEntry] }),
+        nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+      },
+      "zai-coding",
+      true,
+      false,
+    );
+    assertEquals(snap.syncedAt, null);
+    assertEquals(snap.error, "Invalid model catalogue response");
+    assertEquals(getSyncWrites(), 0);
+  }
+});
+
+Deno.test("fetchJsonModels handles 404 body read timeouts, empty 200 fallback, and safe invalid-JSON errors", async () => {
+  const timedOut404Res = new Response("not found", { status: 404 });
+  Object.defineProperty(timedOut404Res, "text", {
+    value: () => Promise.reject(new DOMException("The operation timed out", "TimeoutError")),
+  });
+  const timedOut404 = await listLiveOAuthModels(
+    "minimax-code",
+    "mm-tok",
+    async () => timedOut404Res,
+  );
+  assertEquals(timedOut404.source, "fallback");
+  assert(timedOut404.error !== null && timedOut404.error.includes("timed out"));
+
+  for (const emptyBody of ["", "   \n"]) {
+    const empty200 = await listLiveOAuthModels(
+      "zai-coding",
+      "za-tok",
+      async () => new Response(emptyBody, { status: 200 }),
+    );
+    assertEquals(empty200.source, "fallback");
+    assertEquals(empty200.error, null);
+    assertEquals(empty200.models.map((m) => m.id), ZAI_FALLBACK_MODELS.map((m) => m.id));
+  }
+
+  const malformed200 = await listLiveOAuthModels(
+    "minimax-code",
+    "mm-tok",
+    async () => new Response('{"secret":"mm-tok", broken', { status: 200 }),
+  );
+  assertEquals(malformed200.source, "fallback");
+  assertEquals(malformed200.error, "Invalid model catalogue JSON");
+});

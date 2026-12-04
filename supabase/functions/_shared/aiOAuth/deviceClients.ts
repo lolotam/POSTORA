@@ -526,16 +526,20 @@ export async function refreshKimiCredentials(
     const msg = err instanceof Error ? err.message : String(err);
     throw new AiOAuthError("refresh_failed", redactProviderError(`Kimi refresh failed: ${msg}`, refreshToken, 300));
   }
+  if (!response.ok) {
+    if (response.status === 400 || response.status === 401 || response.status === 403) {
+      throw new AiOAuthError("reauth_required", `Kimi refresh unauthorized (${response.status})`);
+    }
+    const json = await safeReadJson(response);
+    const code = sanitizeErrorCode(extractOAuthErrorCode(json), refreshToken);
+    if (code === "invalid_grant") {
+      throw new AiOAuthError("reauth_required", `Kimi refresh unauthorized (${response.status})`);
+    }
+    throw new AiOAuthError("refresh_failed", `Kimi refresh failed (${response.status})`);
+  }
   const json = await safeReadJson(response);
-  if (response.ok) {
-    const parsed = parseKimiTokenCredentials(json, now, refreshToken, "refresh_failed");
-    return { credentials: parsed.credentials, expiresAt: parsed.expiresAt };
-  }
-  const code = sanitizeErrorCode(extractOAuthErrorCode(json), refreshToken);
-  if (response.status === 400 || response.status === 401 || response.status === 403 || code === "invalid_grant") {
-    throw new AiOAuthError("reauth_required", `Kimi refresh unauthorized (${response.status})`);
-  }
-  throw new AiOAuthError("refresh_failed", `Kimi refresh failed (${response.status})`);
+  const parsed = parseKimiTokenCredentials(json, now, refreshToken, "refresh_failed");
+  return { credentials: parsed.credentials, expiresAt: parsed.expiresAt };
 }
 
 // --- MiniMax Code device auth ---
@@ -690,14 +694,18 @@ export async function refreshMiniMaxCredentials(
     const msg = err instanceof Error ? err.message : String(err);
     throw new AiOAuthError("refresh_failed", redactProviderError(`MiniMax refresh failed: ${msg}`, refreshToken, 300));
   }
-  const raw = await safeReadJson(response);
   if (!response.ok) {
+    if (response.status === 400 || response.status === 401 || response.status === 403) {
+      throw new AiOAuthError("reauth_required", `MiniMax refresh unauthorized (${response.status})`);
+    }
+    const raw = await safeReadJson(response);
     const code = sanitizeErrorCode(extractOAuthErrorCode(raw), refreshToken);
-    if (response.status === 400 || response.status === 401 || response.status === 403 || code === "invalid_grant") {
+    if (code === "invalid_grant") {
       throw new AiOAuthError("reauth_required", `MiniMax refresh unauthorized (${response.status})`);
     }
     throw new AiOAuthError("refresh_failed", `MiniMax refresh failed (${response.status})`);
   }
+  const raw = await safeReadJson(response);
   const body = assertPlanEnvelopeOk(raw, "refresh_failed");
   if (body.status !== "success") {
     throw new AiOAuthError("reauth_required", "MiniMax refresh token is no longer active");
@@ -723,17 +731,20 @@ async function zaiJsonRequest(
     const msg = err instanceof Error ? err.message : String(err);
     throw new AiOAuthError(errorCode, redactProviderError(`Z.ai request failed: ${msg}`, knownSecrets, 300));
   }
-  const raw = await safeReadJson(response, signal);
   if (!response.ok) {
+    signal?.throwIfAborted();
+    if (errorCode === "refresh_failed" && (response.status === 401 || response.status === 403)) {
+      throw new AiOAuthError("reauth_required", `Z.ai authorization failed (${response.status})`);
+    }
+    const raw = await safeReadJson(response, signal);
     const code = extractOAuthErrorCode(raw);
     const safeCode = sanitizeErrorCode(code, knownSecrets);
-    if (response.status === 401 || response.status === 403 || safeCode === "invalid_grant") {
-      if (errorCode === "refresh_failed") {
-        throw new AiOAuthError("reauth_required", `Z.ai authorization failed (${response.status})`);
-      }
+    if (safeCode === "invalid_grant" && errorCode === "refresh_failed") {
+      throw new AiOAuthError("reauth_required", `Z.ai authorization failed (${response.status})`);
     }
     throw new AiOAuthError(errorCode, `Z.ai request failed (${response.status})${safeCode ? `: ${safeCode}` : ""}`);
   }
+  const raw = await safeReadJson(response, signal);
   return assertPlanEnvelopeOk(raw, errorCode);
 }
 

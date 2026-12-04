@@ -25,6 +25,7 @@ import { ALL_OAUTH_PROVIDERS, type OAuthProviderId } from "../_shared/aiOAuth/cl
 import {
   fallbackOAuthModels,
   listLiveOAuthModels,
+  readSyncedOAuthModelRows,
   readSyncedOAuthModels,
   toMappedOAuthCatalog,
   type ListedOAuthModel,
@@ -90,6 +91,8 @@ function signalReader(admin: Admin, signal: AbortSignal): RowReader {
  */
 /** Sub-deadline for live OAuth `/models` discovery so a stall leaves budget for the inference probe. */
 export const OAUTH_MODEL_DISCOVERY_TIMEOUT_MS = 3_000;
+/** Sub-deadline for preflight OAuth cache checks so a stalled DB read cannot starve live discovery. */
+export const OAUTH_CACHE_PREFLIGHT_TIMEOUT_MS = 1_500;
 
 type OAuthModelRegistry = (provider: OAuthProviderId) => unknown[];
 const oauthModelRegistry: OAuthModelRegistry = provider => fallbackOAuthModels(provider);
@@ -114,6 +117,7 @@ export function createHealthRunPorts(
     1,
     Math.min(options.discoveryTimeoutMs ?? OAUTH_MODEL_DISCOVERY_TIMEOUT_MS, HEALTH_TARGET_TIMEOUT_MS),
   );
+  const preflightTimeoutMs = Math.min(OAUTH_CACHE_PREFLIGHT_TIMEOUT_MS, discoveryTimeoutMs);
 
   async function discoverOAuthModels(
     oauthProvider: OAuthProviderId,
@@ -126,13 +130,24 @@ export function createHealthRunPorts(
     const fallbackModels = fallbackOAuthModels(oauthProvider);
     let hasFallbackOrCache = fallbackModels.length > 0;
     if (!hasFallbackOrCache) {
+      const preflightController = new AbortController();
+      const preflightTimer = setTimeout(
+        () => preflightController.abort(new DOMException("Model cache preflight timed out", "TimeoutError")),
+        preflightTimeoutMs,
+      );
+      const preflightSignal = AbortSignal.any([signal, preflightController.signal]);
       try {
-        const cached = await readSyncedOAuthModels(admin as never, oauthProvider, signal);
+        const cached = await withSignal(
+          readSyncedOAuthModelRows(admin as never, oauthProvider, preflightSignal),
+          preflightSignal,
+        );
         hasFallbackOrCache = cached.models.length > 0;
       } catch (error) {
         if (signal.aborted) throw error;
-        // Transient cache/stamp read failure must not block live `/models` discovery.
+        // Transient/slow cache read must not block live `/models` discovery.
         hasFallbackOrCache = false;
+      } finally {
+        clearTimeout(preflightTimer);
       }
     }
 
@@ -323,9 +338,9 @@ export function createHealthRunPorts(
           allowedForProbe = live.models;
           modelId = live.models[0].id;
         } else {
-          let cached: { models: ListedOAuthModel[]; syncedAt: string | null };
+          let cached: { models: ListedOAuthModel[] };
           try {
-            cached = await readSyncedOAuthModels(admin as never, oauthProvider, signal);
+            cached = await readSyncedOAuthModelRows(admin as never, oauthProvider, signal);
           } catch {
             throw new ProviderReadError("OAuth model catalog read failed");
           }

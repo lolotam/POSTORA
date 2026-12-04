@@ -543,3 +543,42 @@ Deno.test("Codex 403/404 body read abort, timeout, or stream failure propagates 
     assert(streamErr.message.includes("stream disconnected"));
   }
 });
+
+Deno.test("definitive 400/401/403 token refresh rejections classify reauth_required even when body stream throws", async () => {
+  const now = 1_700_000_000_000;
+  const brokenResponse = (status: number) => {
+    const res = new Response("{}", { status });
+    Object.defineProperty(res, "text", {
+      value: () => Promise.reject(new TypeError("stream disconnected")),
+    });
+    return res;
+  };
+
+  for (const status of [400, 401, 403]) {
+    const mmErr = await assertRejects(
+      () => refreshMiniMaxCredentials(async () => brokenResponse(status), "mm-ref", now),
+      AiOAuthError,
+    );
+    assertEquals(mmErr.code, "reauth_required");
+
+    const kimiErr = await assertRejects(
+      () => refreshKimiCredentials(async () => brokenResponse(status), "km-ref", now),
+      AiOAuthError,
+    );
+    assertEquals(kimiErr.code, "reauth_required");
+  }
+
+  for (const status of [401, 403]) {
+    const zaiErr = await assertRejects(
+      () =>
+        mintZaiProjectToken(
+          async () => brokenResponse(status),
+          "za-ref",
+          now,
+          { errorCode: "refresh_failed" },
+        ),
+      AiOAuthError,
+    );
+    assertEquals(zaiErr.code, "reauth_required");
+  }
+});

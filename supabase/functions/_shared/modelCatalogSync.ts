@@ -257,8 +257,18 @@ function isUnchanged(row: ExistingModelRow, next: ModelUpdate): boolean {
  * preserves the stored value. Missing optional tags are not a refusal. */
 function mergeCatalogMetadata(stored: Row | null, incoming: Row): Row {
   const metadata = { ...(stored ?? {}), ...incoming };
-  if (stored?.tool_calling === false) metadata.tool_calling = false;
-  else if (
+  if (stored?.tool_calling === false) {
+    metadata.tool_calling = false;
+    return metadata;
+  }
+  if (
+    incoming.tool_calling === true &&
+    !Array.isArray(incoming.supported_parameters) &&
+    Array.isArray(metadata.supported_parameters) &&
+    !metadata.supported_parameters.includes("tools")
+  ) {
+    delete metadata.supported_parameters;
+  } else if (
     Array.isArray(incoming.supported_parameters) &&
     !incoming.supported_parameters.includes("tools") &&
     incoming.tool_calling === undefined

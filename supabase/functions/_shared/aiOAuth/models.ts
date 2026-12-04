@@ -151,17 +151,19 @@ function extractCompatiblePayloadError(body: unknown): string | null {
   return compatibleModelArray(body) === null ? "Invalid model catalogue response" : null;
 }
 
+function compatibleModelId(entry: Record<string, unknown>): string {
+  const rawId = typeof entry.id === "string" ? entry.id : typeof entry.name === "string" ? entry.name : "";
+  return rawId.trim().replace(/^models\//, "");
+}
+
 function parseCompatibleModelsPayload(body: unknown): ListedOAuthModel[] {
   const rawList = compatibleModelArray(body) ?? [];
   return rawList
     .filter(isRecord)
-    .map((m): Record<string, unknown> & { id: string } => {
-      const rawId = typeof m.id === "string" ? m.id : typeof m.name === "string" ? m.name : "";
-      return {
-        ...m,
-        id: rawId.trim().replace(/^models\//, ""),
-      };
-    })
+    .map((m): Record<string, unknown> & { id: string } => ({
+      ...m,
+      id: compatibleModelId(m),
+    }))
     .filter((m) => {
       if (!m.id) return false;
       const type = typeof m.type === "string" ? m.type : "";
@@ -191,13 +193,8 @@ function parseValidatedCompatibleModels(body: unknown): { models: ListedOAuthMod
   if (payloadError) return { models: [], error: payloadError };
   const parsed = parseCompatibleModelsPayload(body);
   const rawList = compatibleModelArray(body);
-  if (
-    rawList !== null &&
-    rawList.length > 0 &&
-    parsed.length === 0 &&
-    rawList.some((entry) => !isRecord(entry) || (!nonEmptyString(entry.id) && !nonEmptyString(entry.name)))
-  ) {
-    return { models: [], error: "Invalid model catalogue response" };
+  if (rawList !== null && rawList.some((entry) => !isRecord(entry) || !compatibleModelId(entry))) {
+    return { models: parsed, error: "Invalid model catalogue response" };
   }
   return { models: parsed, error: null };
 }
@@ -241,15 +238,14 @@ class ModelListHttpError extends Error {
   }
 }
 
-async function fetchJsonModels(
+async function fetchModelsText(
   fetchImpl: typeof fetch,
   url: string,
   headers: Record<string, string>,
-  accessToken: string,
-  signal?: AbortSignal,
-): Promise<unknown> {
-  const combined = signal
-    ? AbortSignal.any([signal, AbortSignal.timeout(MODEL_LIST_TIMEOUT_MS)])
+  options: { accessToken: string; signal?: AbortSignal },
+): Promise<string> {
+  const combined = options.signal
+    ? AbortSignal.any([options.signal, AbortSignal.timeout(MODEL_LIST_TIMEOUT_MS)])
     : AbortSignal.timeout(MODEL_LIST_TIMEOUT_MS);
   const res = await fetchImpl(url, {
     method: "GET",
@@ -258,13 +254,48 @@ async function fetchJsonModels(
     signal: combined,
   });
   if (!res.ok) {
-    const body = await res.text().catch(() => "");
+    let body = "";
+    try {
+      body = await res.text();
+    } catch (err) {
+      if (
+        combined.aborted ||
+        (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"))
+      ) {
+        throw err;
+      }
+      body = "";
+    }
+    combined.throwIfAborted();
     throw new ModelListHttpError(
       res.status,
-      redactProviderError(`HTTP ${res.status}${body ? `: ${body}` : ""}`, accessToken, 200),
+      redactProviderError(`HTTP ${res.status}${body ? `: ${body}` : ""}`, options.accessToken, 200),
     );
   }
-  return (await res.json()) as unknown;
+  const text = await res.text();
+  combined.throwIfAborted();
+  return text;
+}
+
+function parseModelCatalogueJson(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw new Error("Invalid model catalogue JSON");
+    }
+    throw err;
+  }
+}
+
+async function fetchJsonModels(
+  fetchImpl: typeof fetch,
+  url: string,
+  headers: Record<string, string>,
+  options: { accessToken: string; signal?: AbortSignal },
+): Promise<unknown> {
+  const text = await fetchModelsText(fetchImpl, url, headers, options);
+  return parseModelCatalogueJson(text);
 }
 
 /**
@@ -291,8 +322,7 @@ export async function listLiveOAuthModels(
         fetchImpl,
         `https://chatgpt.com/backend-api/codex/models?client_version=${CODEX_CLIENT_VERSION}`,
         headers,
-        accessToken,
-        options.signal,
+        { accessToken, signal: options.signal },
       );
       return { models: parseCodexModelsPayload(body), source: "live", error: null };
     }
@@ -307,8 +337,7 @@ export async function listLiveOAuthModels(
           "anthropic-beta": "claude-code-20250219,oauth-2025-04-20",
           "x-app": "cli",
         },
-        accessToken,
-        options.signal,
+        { accessToken, signal: options.signal },
       );
       return { models: parseAnthropicModelsPayload(body), source: "live", error: null };
     }
@@ -318,11 +347,16 @@ export async function listLiveOAuthModels(
         fetchImpl,
         "https://api.kimi.ai/coding/v1/models",
         { Authorization: `Bearer ${accessToken}` },
-        accessToken,
-        options.signal,
+        { accessToken, signal: options.signal },
       );
       const { models, error } = parseValidatedCompatibleModels(body);
-      if (error) throw new Error(error);
+      if (error) {
+        return {
+          models,
+          source: "fallback",
+          error: redactProviderError(error, accessToken, 200),
+        };
+      }
       return { models, source: "live", error: null };
     }
 
@@ -331,8 +365,7 @@ export async function listLiveOAuthModels(
         fetchImpl,
         "https://openrouter.ai/api/v1/models?output_modalities=all",
         { Authorization: `Bearer ${accessToken}` },
-        accessToken,
-        options.signal,
+        { accessToken, signal: options.signal },
       );
       return { models: parseOpenRouterModelsPayload(body), source: "live", error: null };
     }
@@ -344,17 +377,20 @@ export async function listLiveOAuthModels(
       ? "https://api.minimax.io/v1/models"
       : "https://api.z.ai/api/coding/paas/v4/models";
     try {
-      const body = await fetchJsonModels(
+      const text = await fetchModelsText(
         fetchImpl,
         probeUrl,
         { Authorization: `Bearer ${accessToken}` },
-        accessToken,
-        options.signal,
+        { accessToken, signal: options.signal },
       );
+      if (!text.trim()) {
+        return { models: fallbackOAuthModels(provider), source: "fallback", error: null };
+      }
+      const body = parseModelCatalogueJson(text);
       const { models, error } = parseValidatedCompatibleModels(body);
       if (error) {
         return {
-          models: fallbackOAuthModels(provider),
+          models: models.length > 0 ? models : fallbackOAuthModels(provider),
           source: "fallback",
           error: redactProviderError(error, accessToken, 200),
         };
@@ -447,44 +483,8 @@ export interface OAuthModelStatusDeps {
   errorCodeFrom?: (cause: unknown) => string;
 }
 
-export async function readSyncedOAuthModels(
-  admin: SupabaseClient,
-  provider: OAuthProviderId,
-  signal?: AbortSignal,
-): Promise<{ models: ListedOAuthModel[]; syncedAt: string | null; hasRows: boolean }> {
-  const providerCode = OAUTH_PROVIDER_CODE[provider];
-  const providerQuery = admin
-    .from("ai_providers")
-    .select("id")
-    .eq("provider_code", providerCode);
-  const { data: providerRow, error: providerErr } = await (
-    signal && "abortSignal" in providerQuery ? providerQuery.abortSignal(signal) : providerQuery
-  ).maybeSingle();
-  if (providerErr) throw new Error(`AI provider read failed: ${providerErr.message}`);
-  if (!providerRow) return { models: [], syncedAt: null, hasRows: false };
-
-  const providerId = (providerRow as { id: string }).id;
-  const rowsQuery = admin
-    .from("ai_models")
-    .select("model_id, name, context_limit, is_active")
-    .eq("provider_id", providerId)
-    .eq("auth_method", "oauth");
-  const stampQuery = admin
-    .from("system_settings")
-    .select("value")
-    .eq("key", `model_catalog_synced_at_${providerCode}_oauth`);
-
-  const [{ data: rows, error: rowsErr }, { data: stamp, error: stampErr }] = await Promise.all([
-    signal && "abortSignal" in rowsQuery ? rowsQuery.abortSignal(signal) : rowsQuery,
-    (signal && "abortSignal" in stampQuery ? stampQuery.abortSignal(signal) : stampQuery).maybeSingle(),
-  ]);
-  if (rowsErr) throw new Error(`OAuth model catalog read failed: ${rowsErr.message}`);
-  if (stampErr) throw new Error(`OAuth model sync stamp read failed: ${stampErr.message}`);
-
-  const syncedAt = typeof (stamp?.value as { at?: unknown } | undefined)?.at === "string"
-    ? ((stamp?.value as { at: string }).at)
-    : null;
-  if (!Array.isArray(rows)) return { models: [], syncedAt, hasRows: false };
+function mapSyncedModelRows(rows: unknown): { models: ListedOAuthModel[]; hasRows: boolean } {
+  if (!Array.isArray(rows)) return { models: [], hasRows: false };
   const typedRows = rows as Array<{ model_id?: unknown; name?: unknown; context_limit?: unknown; is_active?: unknown }>;
   return {
     models: typedRows
@@ -499,9 +499,72 @@ export async function readSyncedOAuthModels(
         };
       })
       .filter((m) => m.id.length > 0),
-    syncedAt,
     hasRows: typedRows.length > 0,
   };
+}
+
+async function fetchSyncedProviderId(
+  admin: SupabaseClient,
+  providerCode: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const providerQuery = admin
+    .from("ai_providers")
+    .select("id")
+    .eq("provider_code", providerCode);
+  const { data: providerRow, error: providerErr } = await (
+    signal && "abortSignal" in providerQuery ? providerQuery.abortSignal(signal) : providerQuery
+  ).maybeSingle();
+  if (providerErr) throw new Error(`AI provider read failed: ${providerErr.message}`);
+  return providerRow ? (providerRow as { id: string }).id : null;
+}
+
+function syncedOAuthRowsQuery(admin: SupabaseClient, providerId: string, signal?: AbortSignal) {
+  const rowsQuery = admin
+    .from("ai_models")
+    .select("model_id, name, context_limit, is_active")
+    .eq("provider_id", providerId)
+    .eq("auth_method", "oauth");
+  return signal && "abortSignal" in rowsQuery ? rowsQuery.abortSignal(signal) : rowsQuery;
+}
+
+export async function readSyncedOAuthModelRows(
+  admin: SupabaseClient,
+  provider: OAuthProviderId,
+  signal?: AbortSignal,
+): Promise<{ models: ListedOAuthModel[]; hasRows: boolean }> {
+  const providerId = await fetchSyncedProviderId(admin, OAUTH_PROVIDER_CODE[provider], signal);
+  if (!providerId) return { models: [], hasRows: false };
+  const { data: rows, error: rowsErr } = await syncedOAuthRowsQuery(admin, providerId, signal);
+  if (rowsErr) throw new Error(`OAuth model catalog read failed: ${rowsErr.message}`);
+  return mapSyncedModelRows(rows);
+}
+
+export async function readSyncedOAuthModels(
+  admin: SupabaseClient,
+  provider: OAuthProviderId,
+  signal?: AbortSignal,
+): Promise<{ models: ListedOAuthModel[]; syncedAt: string | null; hasRows: boolean }> {
+  const providerCode = OAUTH_PROVIDER_CODE[provider];
+  const providerId = await fetchSyncedProviderId(admin, providerCode, signal);
+  if (!providerId) return { models: [], syncedAt: null, hasRows: false };
+
+  const stampQuery = admin
+    .from("system_settings")
+    .select("value")
+    .eq("key", `model_catalog_synced_at_${providerCode}_oauth`);
+
+  const [{ data: rows, error: rowsErr }, { data: stamp, error: stampErr }] = await Promise.all([
+    syncedOAuthRowsQuery(admin, providerId, signal),
+    (signal && "abortSignal" in stampQuery ? stampQuery.abortSignal(signal) : stampQuery).maybeSingle(),
+  ]);
+  if (rowsErr) throw new Error(`OAuth model catalog read failed: ${rowsErr.message}`);
+  if (stampErr) throw new Error(`OAuth model sync stamp read failed: ${stampErr.message}`);
+
+  const syncedAt = typeof (stamp?.value as { at?: unknown } | undefined)?.at === "string"
+    ? ((stamp?.value as { at: string }).at)
+    : null;
+  return { ...mapSyncedModelRows(rows), syncedAt };
 }
 
 /**
@@ -605,7 +668,7 @@ export async function listOAuthModelsWithStatus(
       // otherwise leave syncedAt unset so the next refresh retries `/models`.
       if (!hasSyncedCatalogue && !live.error) return await syncAndReturn(live.models);
       return {
-        models: cached.models.length > 0 ? cached.models : fallback,
+        models: cached.models.length > 0 ? cached.models : live.models.map((m) => m.id),
         syncedAt: cached.syncedAt,
         error: live.error,
       };
