@@ -325,4 +325,39 @@ describe("the Reel cover in the composer", () => {
     await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
     expect(lastEndResult).toBe(false);
   });
+
+  it("invalidates the pending upload when Instagram is deselected while Step 2 -> Step 3 -> Step 2 preserves it", async () => {
+    const user = userEvent.setup();
+    lastCoverOp = 0;
+    lastEndResult = null;
+    render(<CreatePost />, { wrapper: wrapper("/post") });
+    await user.type(screen.getByLabelText("Caption"), "Account deselection vs step navigation");
+    await user.click(screen.getByRole("button", { name: "Select Video A" }));
+    await chooseAccount(user);
+
+    await user.click(screen.getByRole("button", { name: "Start cover upload" }));
+
+    // Ordinary Step 2 -> Step 3 -> Step 2 navigation must keep the in-flight upload alive.
+    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(fixture.inserts).toHaveLength(0));
+
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
+    expect(lastEndResult).toBe(true);
+
+    // Now start another cover upload and deselect the last Instagram account on Step 2:
+    // the composer invalidates it directly even though InstagramSettings unmounts.
+    lastEndResult = null;
+    await user.click(screen.getByRole("button", { name: "Start cover upload" }));
+    await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await user.click(screen.getByRole("button", { name: "Choose account" }));
+
+    await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
+    expect(lastEndResult).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(fixture.inserts).toHaveLength(1));
+  });
 });

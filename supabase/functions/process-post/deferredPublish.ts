@@ -16,7 +16,7 @@
 
 import { z } from "npm:zod@3.23.8";
 import { CHECK_ONCE_DEADLINE } from "../_shared/metaContainerStatus.ts";
-import { type StoryRef, UNRECORDED_STORY_KEY } from "./instagramStory.ts";
+import { type StoryRef, readUnrecordedStory, UNRECORDED_STORY_KEY } from "./instagramStory.ts";
 
 export type DeferredKind = "ig_reel" | "ig_business_reel" | "ig_carousel" | "threads" | "threads_carousel";
 export type ThreadsMediaType = "IMAGE" | "VIDEO" | "TEXT";
@@ -52,6 +52,8 @@ export const DeferralSchema = z.object({
   followups_started_at: z.string().nullish(),
   /** Whether the deferred Instagram Reel container actually carried a cover image. */
   carried_cover: z.boolean().optional(),
+  /** Confirmed terminal provider error persisted before a 503 Story-recovery retry so later give-up preserves it. */
+  terminal_error_message: z.string().optional(),
 });
 
 export type Deferral = z.infer<typeof DeferralSchema>;
@@ -191,9 +193,22 @@ export function giveUpMessage(kind: DeferredKind): string {
   return `Instagram did not finish processing the ${media} within 30 minutes. Safe to retry.`;
 }
 
+/** Attaches a confirmed terminal failure message to a pending row's deferral payload. */
+export function withTerminalErrorMessage(
+  responseData: unknown,
+  errorMessage: string,
+): Record<string, unknown> {
+  const data = responseData && typeof responseData === "object" ? responseData as Record<string, unknown> : {};
+  const deferred = data.deferred && typeof data.deferred === "object" ? data.deferred as Record<string, unknown> : {};
+  return { ...data, deferred: { ...deferred, terminal_error_message: errorMessage } };
+}
+
 export function deferralGiveUpMessage(deferral: Deferral): string {
   if (hasUnresolvedThreadsPublish(deferral)) {
     return "Threads publish outcome could not be confirmed within 30 minutes. Manual reconciliation is required; automatic retry is disabled.";
+  }
+  if (deferral.terminal_error_message) {
+    return deferral.terminal_error_message;
   }
   if (deferral.kind === "threads" && deferral.media_type === "IMAGE") {
     return "Threads did not finish processing the image within 30 minutes. Safe to retry.";
@@ -281,6 +296,22 @@ export function deferrableDeadline(deadlineMs: number, workerStartedAtMs: number
 }
 
 /**
+ * A warm worker isolate reused past WORKER_LIFETIME_MS has already outlived its
+ * module-load timestamp; anchor interactive runs to the current invocation instead
+ * of letting an expired isolate timestamp zero out the create and poll budgets.
+ */
+export function interactiveWorkerStartMs(
+  workerStartedAtMs: number,
+  nowMs: number,
+  requestStartedAtMs?: number,
+): number {
+  if (nowMs - workerStartedAtMs >= WORKER_LIFETIME_MS) {
+    return requestStartedAtMs ?? nowMs;
+  }
+  return workerStartedAtMs;
+}
+
+/**
  * The timing one account publishes with. Accounts publish one after another, so a single poll
  * budget counted from the request start is spent by the earlier ones: on 2026-11-06 an Instagram
  * feed image created after Threads, Pinterest and a story was failed before Meta was asked once.
@@ -292,10 +323,11 @@ export function deferrableDeadline(deadlineMs: number, workerStartedAtMs: number
  */
 export function accountTiming(timing: PublishTiming, accountStartedAtMs: number, workerStartedAtMs: number): PublishTiming {
   if (timing.resume || !Number.isFinite(timing.deadlineMs)) return timing;
+  const workerStartMs = interactiveWorkerStartMs(workerStartedAtMs, accountStartedAtMs, timing.startedAtMs);
   return {
     ...timing,
-    deadlineMs: deferrableDeadline(pollDeadline(accountStartedAtMs, false), workerStartedAtMs),
-    createDeadlineMs: workerStartedAtMs + WORKER_LIFETIME_MS - RECORD_RESERVE_MS,
+    deadlineMs: deferrableDeadline(pollDeadline(accountStartedAtMs, false), workerStartMs),
+    createDeadlineMs: workerStartMs + WORKER_LIFETIME_MS - RECORD_RESERVE_MS,
   };
 }
 
@@ -438,6 +470,9 @@ export async function recordStillProcessing(
   }
 
   if (isPastGiveUp(args.resume.deferral, now)) {
+    if (readUnrecordedStory(args.resumeResponseData)) {
+      return { gaveUp: true, error: "carried live story must be recovered before giving up" };
+    }
     const deferred = withUnresolvedThreadsPublish(args.resume.deferral);
     const settled = await settle(supabase, {
       platformPostId: args.resume.platformPostId,

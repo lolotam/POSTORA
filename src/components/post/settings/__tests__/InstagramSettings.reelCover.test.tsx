@@ -249,6 +249,7 @@ describe("the Instagram Reel cover", () => {
       end: (id: number) => id === op,
       invalidate: () => { op += 1; invalidate(); },
     };
+    const endSpy = vi.spyOn(coordinator, "end");
     const { onCoverUrlChange } = renderSettings({ coverUrl: COVER, coverUploadCoordinator: coordinator });
     const input = screen.getByLabelText("Cover Image (optional)");
 
@@ -260,7 +261,9 @@ describe("the Instagram Reel cover", () => {
     expect(invalidate).toHaveBeenCalledTimes(1);
 
     resolveUpload("https://cdn.example.com/stale-replacement.jpg");
-    await waitFor(() => expect(coordinator.end(1)).toBe(false));
+    await waitFor(() => expect(endSpy).toHaveBeenCalledWith(1));
+    await Promise.resolve();
+    expect(endSpy).toHaveReturnedWith(false);
     expect(onCoverUrlChange).toHaveBeenCalledTimes(1);
   });
 
@@ -274,6 +277,7 @@ describe("the Instagram Reel cover", () => {
       end: (id: number) => id === op,
       invalidate: () => { op += 1; },
     };
+    const endSpy = vi.spyOn(coordinator, "end");
 
     function ToggleHarness() {
       const [coverUrl, setCoverUrl] = useState(COVER);
@@ -317,7 +321,75 @@ describe("the Instagram Reel cover", () => {
     expect(screen.getByLabelText("Cover Image (optional)")).toBeInTheDocument();
 
     resolveUpload("https://cdn.example.com/stale-hidden.jpg");
-    await waitFor(() => expect(coordinator.end(1)).toBe(false));
+    await waitFor(() => expect(endSpy).toHaveBeenCalledWith(1));
+    await Promise.resolve();
+    expect(endSpy).toHaveReturnedWith(false);
     expect(onCoverUrlChange).not.toHaveBeenCalled();
+  });
+
+  it("invalidates a pending upload when Remove cover is clicked after unmount and remount", async () => {
+    let resolveUpload!: (url: string) => void;
+    uploadReelCoverImage.mockImplementation(() => new Promise<string>((resolve) => { resolveUpload = resolve; }));
+    const onCoverUrlChange = vi.fn();
+    let op = 0;
+    const coordinator = {
+      start: () => ++op,
+      end: (id: number) => id === op,
+      invalidate: () => { op += 1; },
+    };
+    const endSpy = vi.spyOn(coordinator, "end");
+    const invalidateSpy = vi.spyOn(coordinator, "invalidate");
+
+    function StepShell() {
+      const [coverUrl, setCoverUrl] = useState(COVER);
+      const [mounted, setMounted] = useState(true);
+      return (
+        <>
+          <button type="button" onClick={() => setMounted((v) => !v)}>Toggle step</button>
+          {mounted && (
+            <InstagramSettings
+              postTypes={["reel"]}
+              setPostTypes={vi.fn()}
+              location=""
+              setLocation={vi.fn()}
+              firstComment=""
+              setFirstComment={vi.fn()}
+              collaborator=""
+              setCollaborator={vi.fn()}
+              hasVideo
+              publishesAsReel
+              canHaveCover
+              coverUploadCoordinator={coordinator}
+              coverUrl={coverUrl}
+              setCoverUrl={(url) => {
+                setCoverUrl(url);
+                onCoverUrlChange(url);
+              }}
+            />
+          )}
+        </>
+      );
+    }
+
+    render(<StepShell />);
+    fireEvent.change(screen.getByLabelText("Cover Image (optional)"), {
+      target: { files: [imageFile("cover.jpg", "image/jpeg", JPEG_BYTES)] },
+    });
+    await waitFor(() => expect(uploadReelCoverImage).toHaveBeenCalledTimes(1));
+
+    // Leave Step 2 and return to Step 2 so the remounted field has no local activeExternalOpRef.
+    fireEvent.click(screen.getByRole("button", { name: "Toggle step" }));
+    expect(screen.queryByLabelText("Cover Image (optional)")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Toggle step" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove cover" }));
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    expect(onCoverUrlChange).toHaveBeenLastCalledWith("");
+
+    resolveUpload("https://cdn.example.com/stale-after-remount.jpg");
+    await waitFor(() => expect(endSpy).toHaveBeenCalledWith(1));
+    await Promise.resolve();
+    expect(endSpy).toHaveReturnedWith(false);
+    expect(onCoverUrlChange).toHaveBeenCalledTimes(1);
   });
 });

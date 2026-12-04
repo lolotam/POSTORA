@@ -87,14 +87,12 @@ export function InstagramReelCoverField({
 
   const invalidatePending = () => {
     operationRef.current += 1;
-    if (activeExternalOpRef.current !== null) {
-      const op = activeExternalOpRef.current;
-      activeExternalOpRef.current = null;
-      if (coordinatorRef.current?.invalidate) {
-        coordinatorRef.current.invalidate();
-      } else {
-        coordinatorRef.current?.end(op);
-      }
+    const op = activeExternalOpRef.current;
+    activeExternalOpRef.current = null;
+    if (coordinatorRef.current?.invalidate) {
+      coordinatorRef.current.invalidate();
+    } else if (op !== null) {
+      coordinatorRef.current?.end(op);
     }
   };
 

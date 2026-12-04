@@ -21,7 +21,12 @@ import {
   normalizeStoredFingerprintCaptionSummary,
 } from "@/features/publishing/domain/submissionFingerprint";
 import * as mediaIntake from "@/features/publishing/domain/mediaIntake";
-import { allowsReelCover, publishesAsInstagramReel, type CoverUploadCoordinator } from "@/features/instagram-reel-cover";
+import {
+  allowsReelCover,
+  isStoryOnlyInstagramPost,
+  publishesAsInstagramReel,
+  type CoverUploadCoordinator,
+} from "@/features/instagram-reel-cover";
 import { TikTokSettingsState } from "@/components/post/settings/TikTokSettings";
 import { YouTubeSettingsState } from "@/components/post/settings/YouTubeSettings";
 import { missingYoutubeDeclarations, youtubeDeclarationProofOf } from "@/lib/youtubePublishSafety";
@@ -740,6 +745,29 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       coverUploadCoordinator.invalidate?.();
     }
   }, [singleVideoIdentity, setInstagramCoverUrl, coverUploadCoordinator]);
+
+  // Deselecting the last Instagram account unmounts InstagramSettings before its
+  // own effect can observe showCoverField flipping false; invalidate here when
+  // Instagram loses eligibility/selection for a Reel cover while keeping ordinary
+  // Step 2 <-> Step 3 navigation alive.
+  const isInstagramEligible =
+    isAdmin || (platformEligibility.find((e) => e.platform === "instagram")?.isEligible ?? true);
+  const isInstagramVisible = !hiddenPlatforms.includes("instagram");
+  const canCarryInstagramReelCover =
+    selectedPlatforms.includes("instagram") &&
+    isInstagramEligible &&
+    isInstagramVisible &&
+    publishesAsReel &&
+    canHaveCover &&
+    !isStoryOnlyInstagramPost(platformSettings.instagramPostTypes);
+  const prevCanCarryInstagramReelCoverRef = useRef(canCarryInstagramReelCover);
+  useEffect(() => {
+    const wasEligible = prevCanCarryInstagramReelCoverRef.current;
+    prevCanCarryInstagramReelCoverRef.current = canCarryInstagramReelCover;
+    if (wasEligible && !canCarryInstagramReelCover) {
+      coverUploadCoordinator.invalidate?.();
+    }
+  }, [canCarryInstagramReelCover, coverUploadCoordinator]);
 
   useEffect(() => {
     if (!restoredIntent) return;

@@ -117,3 +117,10 @@ Deno.test("bare HTTP 401 and 403 classify as auth unless explicitly rate-limited
   assertEquals(classifyMetaFailure({ code: 2 }, 403), "transient");
   assertEquals(classifyMetaFailure({ is_transient: true }, 403), "transient");
 });
+
+Deno.test("structured non-auth Graph error codes under HTTP 403 classify as request failures", () => {
+  assertEquals(classifyMetaFailure({ code: 210 }, 403), "request");
+  assertEquals(classifyMetaFailure({ code: 100 }, 403), "request");
+  assertEquals(classifyMetaFailure({ code: 190 }, 403), "auth");
+  assertEquals(classifyMetaFailure({ code: 210 }, 503), "transient");
+});

@@ -126,6 +126,6 @@ export function classifyMetaFailure(
   if (isPermanentMetaError(parsed) || (code !== undefined && META_AUTH_CODES.has(code))) return "auth";
   if (code !== undefined && META_RATE_LIMIT_CODES.has(code)) return "rate_limit";
   if (parsed.transient || (code !== undefined && META_TRANSIENT_CODES.has(code))) return "transient";
-  if (status === 401 || status === 403) return "auth";
+  if ((status === 401 || status === 403) && code === undefined) return "auth";
   return "request";
 }

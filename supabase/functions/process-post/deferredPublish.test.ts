@@ -32,6 +32,7 @@ import {
   readDeferral,
   recordStillProcessing,
   unfinishedError,
+  withTerminalErrorMessage,
   withUnresolvedThreadsPublish,
 } from "./deferredPublish.ts";
 
@@ -475,4 +476,61 @@ Deno.test("accountTiming keeps the 35 s polling cutoff while granting create ret
   assertEquals(timing.createDeadlineMs, workerStart + WORKER_LIFETIME_MS - RECORD_RESERVE_MS);
   const resumed = accountTiming({ resume: { platformPostId: "pp-1", deferral: newDeferral("ig_reel", "c-1", NOW) }, deadlineMs: CHECK_ONCE_DEADLINE }, accountStart, workerStart);
   assertEquals(resumed.createDeadlineMs, undefined);
+});
+
+Deno.test("accountTiming gives an interactive run a fresh create and poll budget on a warm isolate past WORKER_LIFETIME_MS", () => {
+  const oldWorkerStart = 1_000_000;
+  const requestStart = oldWorkerStart + WORKER_LIFETIME_MS + 25_000;
+  const accountStart = requestStart + 5_000;
+  const timing = accountTiming(
+    { resume: null, deadlineMs: pollDeadline(requestStart, false), startedAtMs: requestStart },
+    accountStart,
+    oldWorkerStart,
+  );
+  assertEquals(timing.deadlineMs, accountStart + FIRST_RUN_POLL_BUDGET_MS);
+  assertEquals(timing.createDeadlineMs, requestStart + WORKER_LIFETIME_MS - RECORD_RESERVE_MS);
+  assertEquals(timing.createDeadlineMs! > accountStart, true);
+
+  // Without startedAtMs, interactive budget anchors cleanly to accountStart.
+  const withoutRequestStart = accountTiming(
+    { resume: null, deadlineMs: pollDeadline(accountStart, false) },
+    accountStart,
+    oldWorkerStart,
+  );
+  assertEquals(withoutRequestStart.createDeadlineMs, accountStart + WORKER_LIFETIME_MS - RECORD_RESERVE_MS);
+});
+
+Deno.test("recordStillProcessing refuses to settle failed past give_up_at when an unrecorded live story is carried", async () => {
+  const { db, writes } = fakeDb();
+  let settleCalled = false;
+  const settle = () => {
+    settleCalled = true;
+    return Promise.resolve({ id: "pp-1", error: null });
+  };
+  const deferral = newDeferral("ig_reel", "c-9", NOW);
+  const result = await recordStillProcessing(db, settle, {
+    postId: "post-1",
+    account: ACCOUNT,
+    signal: SIGNAL,
+    resume: { platformPostId: "pp-1", deferral },
+    resumeResponseData: { deferred: deferral, unrecorded_story: { id: "story-1", url: "https://ig/s/1" } },
+  }, new Date(NOW.getTime() + DEFERRAL_GIVE_UP_MS));
+  assertEquals(result.gaveUp, true);
+  assertEquals(result.error !== null, true);
+  assertEquals(settleCalled, false);
+  assertEquals(writes.length, 0);
+});
+
+Deno.test("withTerminalErrorMessage preserves confirmed terminal failure across abandonReason", () => {
+  const deferral = newDeferral("ig_reel", "c-9", NOW);
+  const payload = withTerminalErrorMessage(
+    { deferred: deferral, unrecorded_story: { id: "story-1", url: "https://ig/s/1" } },
+    "Instagram rejected the Reel after processing (ERROR: bad cover). If the post has a cover image, retry without a cover.",
+  );
+  const updatedDeferral = readDeferral(payload);
+  assert(updatedDeferral);
+  assertEquals(
+    abandonReason(updatedDeferral, "processing", new Date(NOW.getTime() + DEFERRAL_GIVE_UP_MS)),
+    "Instagram rejected the Reel after processing (ERROR: bad cover). If the post has a cover image, retry without a cover.",
+  );
 });
