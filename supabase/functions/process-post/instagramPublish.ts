@@ -17,7 +17,7 @@
  * stopped between a publish and its outcome being known.
  */
 
-import { type ContainerState, containerFailureMessage } from "../_shared/metaContainerStatus.ts";
+import { type ContainerState, TerminalContainerFailureError } from "../_shared/metaContainerStatus.ts";
 import { ContainerStillProcessing, type DeferredKind } from "./deferredPublish.ts";
 import type { GraphError, GraphResponse } from "./graphResponse.ts";
 
@@ -92,7 +92,7 @@ export async function publishContainer(ports: PublishPorts, options: PublishOpti
   };
   /** The outcome of a run in which some request went unanswered, from the container's state. */
   const unconfirmed = (container: ContainerState, error: Error): Error => {
-    if (container.state === "failed") return new Error(containerFailureMessage("instagram", container.reason));
+    if (container.state === "failed") return new TerminalContainerFailureError("instagram", container.reason);
     if (options.deferKind) return defer();
     if (container.state === "published") return new Error(PUBLISHED_UNCONFIRMED_MESSAGE);
     return error;

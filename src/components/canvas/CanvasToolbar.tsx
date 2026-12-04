@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { 
   Save, 
   Play, 
@@ -57,6 +57,7 @@ interface CanvasToolbarProps {
   isRunning?: boolean;
   hasUnsavedChanges?: boolean;
   saveDisabled?: boolean;
+  disableEditing?: boolean;
 }
 
 export function CanvasToolbar({
@@ -80,10 +81,17 @@ export function CanvasToolbar({
   isRunning = false,
   hasUnsavedChanges = false,
   saveDisabled = false,
+  disableEditing = false,
 }: CanvasToolbarProps) {
   const [isEditingName, setIsEditingName] = useState(false);
   const navigate = useNavigate();
   const { guardLinkClick } = useShellNavigationGuard();
+
+  useEffect(() => {
+    if (disableEditing) {
+      setIsEditingName(false);
+    }
+  }, [disableEditing]);
 
   return (
     <div className="relative h-14 bg-card flex items-center px-4 gap-3 ring-1 ring-white/10">
@@ -128,21 +136,25 @@ export function CanvasToolbar({
             <Workflow className="relative h-4 w-4 text-white drop-shadow" strokeWidth={2.4} />
           </div>
           <div className="flex items-center gap-2">
-            {isEditingName ? (
+            {isEditingName && !disableEditing ? (
               <Input
                 value={workflowName}
                 onChange={(e) => onWorkflowNameChange(e.target.value)}
                 onBlur={() => setIsEditingName(false)}
                 onKeyDown={(e) => { if (e.key === 'Enter') setIsEditingName(false); }}
+                disabled={disableEditing}
                 className="h-7 w-[180px] text-sm font-semibold"
                 autoFocus
               />
             ) : (
               <button
                 type="button"
-                onClick={() => setIsEditingName(true)}
-                title="Click to rename"
-                className="font-semibold text-sm hover:opacity-80 transition-opacity text-foreground"
+                disabled={disableEditing}
+                onClick={() => {
+                  if (!disableEditing) setIsEditingName(true);
+                }}
+                title={disableEditing ? "Loading workflow..." : "Click to rename"}
+                className="font-semibold text-sm hover:opacity-80 transition-opacity text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
               >
                 {workflowName}
               </button>
@@ -187,7 +199,7 @@ export function CanvasToolbar({
               variant="ghost"
               size="sm"
               onClick={onSave}
-              disabled={isSaving || saveDisabled}
+              disabled={isSaving || saveDisabled || disableEditing}
               className="h-8 gap-1.5 bg-white/5 ring-1 ring-violet-400/30 hover:ring-violet-400/60 hover:bg-white/10 text-foreground"
             >
               <Save className={cn("h-4 w-4", isSaving && "animate-pulse")} />
@@ -202,7 +214,7 @@ export function CanvasToolbar({
             <Button
               size="sm"
               onClick={onRun}
-              disabled={isRunning || nodeCount === 0}
+              disabled={isRunning || nodeCount === 0 || disableEditing}
               className="h-8 gap-1.5 text-white shadow-lg hover:brightness-110 border-0 bg-neutral-900 dark:bg-neutral-800"
             >
               <Play className={cn("h-4 w-4", isRunning && "animate-pulse")} />
@@ -219,7 +231,14 @@ export function CanvasToolbar({
       <div className="flex items-center gap-0.5 bg-white/5 ring-1 ring-white/10 rounded-xl p-0.5">
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button variant="ghost" size="icon" onClick={onUndo} disabled={!canUndo} className="h-7 w-7 hover:bg-white/10">
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="Undo"
+              onClick={onUndo}
+              disabled={!canUndo || disableEditing}
+              className="h-7 w-7 hover:bg-white/10"
+            >
               <Undo2 className="h-4 w-4" />
             </Button>
           </TooltipTrigger>
@@ -227,7 +246,14 @@ export function CanvasToolbar({
         </Tooltip>
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button variant="ghost" size="icon" onClick={onRedo} disabled={!canRedo} className="h-7 w-7 hover:bg-white/10">
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="Redo"
+              onClick={onRedo}
+              disabled={!canRedo || disableEditing}
+              className="h-7 w-7 hover:bg-white/10"
+            >
               <Redo2 className="h-4 w-4" />
             </Button>
           </TooltipTrigger>
@@ -279,7 +305,7 @@ export function CanvasToolbar({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
-          <DropdownMenuItem onClick={onClear} disabled={nodeCount === 0}>
+          <DropdownMenuItem onClick={onClear} disabled={nodeCount === 0 || disableEditing}>
             <Trash2 className="h-4 w-4 me-2 text-destructive" />
             Clear canvas
           </DropdownMenuItem>

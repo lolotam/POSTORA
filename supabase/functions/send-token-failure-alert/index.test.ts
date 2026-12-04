@@ -27,7 +27,7 @@ const BUNDLE_DIR = Deno.makeTempDirSync({ prefix: "postora-alert-handler-" });
 interface Probe {
   healthAlertsEnabled: boolean;
   resendMode: "ok" | "error" | "throw";
-  sent: Array<{ to: string[]; subject: string }>;
+  sent: Array<{ to: string[]; subject: string; html: string }>;
   /** Every read of the settings table the handler made. */
   settingsReads: number;
 }
@@ -98,7 +98,7 @@ function stubSource(): string {
             if (p.resendMode === "error") return { data: null, error: { message: "rejected" } };
             // Only a DELIVERED email is recorded: a rejected or failed send
             // never reached the admin.
-            p.sent.push({ to: input.to, subject: input.subject });
+            p.sent.push({ to: input.to, subject: input.subject, html: input.html });
             return { data: { id: "synthetic" }, error: null };
           },
         };
@@ -293,14 +293,87 @@ Deno.test("the protected grant branch keeps its own contract", async () => {
     assertEquals(result.status, 502);
     assertEquals(current.sent.length, 0);
   }
-  // A confirmed send reports delivered.
+  // A confirmed send reports explicit delivered: true.
   {
     const current = probe();
     const handler = await loadHandler(current);
     const result = await call(handler, { protectedGrantAlert: GRANT_ALERT }, SERVICE_ROLE_KEY);
     assertEquals(result.status, 200);
-    assertEquals(result.json.delivered !== false, true);
+    assertEquals(result.json.delivered, true);
     assertEquals(current.sent.length, 1);
+  }
+  // A capped 1000-account payload with totalCount uses totalCount in the subject.
+  {
+    const current = probe();
+    const handler = await loadHandler(current);
+    const cappedAccounts = Array.from({ length: 1000 }, (_, index) => ({
+      ...GRANT_ALERT.accounts[0],
+      accountId: `0f1a0001-0000-4000-8000-${String(index).padStart(12, "0")}`,
+    }));
+    const result = await call(
+      handler,
+      {
+        protectedGrantAlert: {
+          count: 1000,
+          totalCount: 1250,
+          accounts: cappedAccounts,
+          timestamp: GRANT_ALERT.timestamp,
+        },
+      },
+      SERVICE_ROLE_KEY,
+    );
+    assertEquals(result.status, 200);
+    assertEquals(result.json.delivered, true);
+    assertEquals(current.sent.length, 1);
+    assertEquals(current.sent[0].subject.includes("1250 protected account(s)"), true);
+  }
+});
+
+Deno.test("the health alert renders unavailable grants and partial scan notices end-to-end", async () => {
+  // Case 1: grantDataUnavailable omits numeric 0 and renders Unavailable.
+  {
+    const current = probe();
+    const handler = await loadHandler(current);
+    const result = await call(
+      handler,
+      {
+        healthAlert: {
+          ...HEALTH_ALERT,
+          protectedStaleCount: 1,
+          grantDataUnavailable: true,
+        },
+      },
+      SERVICE_ROLE_KEY,
+    );
+    assertEquals(result.status, 200);
+    assertEquals(current.sent.length, 1);
+    assertEquals(current.sent[0].html.includes("Unavailable (grant read failed)"), true);
+    assertEquals(current.sent[0].html.includes("0 protected account(s)"), false);
+  }
+
+  // Case 2: truncated grant + fleet + cadence scan renders lower-bound notices and Partial scan subject.
+  {
+    const current = probe();
+    const handler = await loadHandler(current);
+    const result = await call(
+      handler,
+      {
+        healthAlert: {
+          ...HEALTH_ALERT,
+          protectedStaleCount: 0,
+          grantExpiringCount: 0,
+          grantScanTruncated: true,
+          cadenceDataIncomplete: true,
+          fleetScanTruncated: true,
+        },
+      },
+      SERVICE_ROLE_KEY,
+    );
+    assertEquals(result.status, 200);
+    assertEquals(current.sent.length, 1);
+    assertEquals(current.sent[0].subject.includes("Partial scan"), true);
+    assertEquals(current.sent[0].html.includes("≥ 0 (partial scan)"), true);
+    assertEquals(current.sent[0].html.includes("0 (partial — cadence data incomplete)"), true);
   }
 });
 

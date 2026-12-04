@@ -62,6 +62,20 @@ export async function fetchJsonWithDeadline(
   return { response, data };
 }
 
+/** Keep the request's abort signal alive until the response body text is read. */
+export function fetchTextWithDeadline(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  fetcher: typeof fetch = fetch,
+): Promise<{ response: Response; text: string }> {
+  return requestWithTimeout(async (signal) => {
+    const response = await fetcher(url, { ...init, signal });
+    const text = await response.text();
+    return { response, text };
+  }, timeoutMs);
+}
+
 async function requestWithTimeout<T>(request: (signal: AbortSignal) => Promise<T>, timeoutMs: number): Promise<T> {
   const controller = new AbortController();
   let timeout: ReturnType<typeof setTimeout> | undefined;
