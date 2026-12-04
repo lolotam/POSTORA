@@ -106,6 +106,25 @@ describe("callMessagingApi error handling", () => {
     expect(client.getQueryState(["messaging-messages", "acct-1", "conv-1"])?.isInvalidated).toBe(false);
   });
 
+  it("shows error toast and not Message deleted when delete_message returns 200 with malformed JSON", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+      new Response("not-json{", { status: 200, headers: { "Content-Type": "text/html" } }),
+    ));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    client.setQueryData(["messaging-messages", "acct-1", "conv-1"], []);
+    const { result } = renderHook(() => useDeleteMessage(), { wrapper: wrapperFor(client) });
+
+    await expect(result.current.mutateAsync({
+      socialAccountId: "acct-1",
+      messageId: "mid-1",
+    })).rejects.toThrow("Invalid response from messaging service");
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(toastSpies.error).toHaveBeenCalledWith("Invalid response from messaging service");
+    expect(toastSpies.success).not.toHaveBeenCalled();
+    expect(client.getQueryState(["messaging-messages", "acct-1", "conv-1"])?.isInvalidated).toBe(false);
+  });
+
   it("shows error toast and not Message sent when send_message returns 200 with success:false", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ success: false, error: "Recipient unavailable" }), {

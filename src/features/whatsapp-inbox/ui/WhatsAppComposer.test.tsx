@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useMessaging";
+import { waLatestQueryKey } from "../application/useWhatsAppMessages";
 import type { WhatsAppInboxApi } from "../application/ports";
 import { WhatsAppInboxApiProvider } from "./WhatsAppInboxApiProvider";
 
@@ -184,6 +185,9 @@ describe("WhatsAppComposer outbound upload", () => {
     expect(getPublicUrl).not.toHaveBeenCalled();
     expect(queryClient.invalidateQueries).toHaveBeenCalledWith({
       queryKey: ["messaging-messages", "account-1", conversation.id],
+    });
+    expect(queryClient.invalidateQueries).toHaveBeenCalledWith({
+      queryKey: waLatestQueryKey("account-1", conversation.id),
     });
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:preview");
   });

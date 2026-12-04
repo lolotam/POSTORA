@@ -107,6 +107,7 @@ export function WhatsAppComposer({
       });
 
       await queryClient.invalidateQueries({ queryKey: ["messaging-messages", socialAccountId, conversation.id] });
+      await queryClient.invalidateQueries({ queryKey: waLatestQueryKey(socialAccountId, conversation.id) });
       toast.success("Media sent");
       clearPreview(mediaPreview);
       setMessageText("");

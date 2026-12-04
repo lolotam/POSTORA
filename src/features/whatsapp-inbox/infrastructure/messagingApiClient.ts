@@ -1,4 +1,5 @@
 import { supabase } from "@/integrations/supabase/client";
+import { parseMessagingResponse, readMessagingErrorMessage } from "@/lib/messagingResponse";
 
 const RETRYABLE_STATUSES = new Set([502, 503, 504]);
 const MAX_ATTEMPTS = 3;
@@ -41,13 +42,18 @@ export async function callMessagingApi<T = unknown>(
       signal,
     });
 
-    const payload = await response.json().catch(() => ({ error: response.statusText }));
+    const payload = await parseMessagingResponse(response);
 
     // A typed application error is final -- retrying it just delays the message the user needs.
-    if (payload?.error_type) throw new Error(payload.error);
-    if (response.ok) return payload as T;
+    if (payload.error_type) throw new Error(String(payload.error || ""));
+    if (response.ok) {
+      if (payload.success === false) {
+        throw new Error(readMessagingErrorMessage(payload) || "Request failed");
+      }
+      return payload as T;
+    }
 
-    lastError = new Error(payload?.error || `API error ${response.status}`);
+    lastError = new Error(readMessagingErrorMessage(payload) || `API error ${response.status}`);
     if (!RETRYABLE_STATUSES.has(response.status) || attempt === MAX_ATTEMPTS) throw lastError;
   }
   throw lastError;

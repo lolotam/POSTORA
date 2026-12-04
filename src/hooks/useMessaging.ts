@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
+import { parseMessagingResponse, readMessagingErrorMessage } from "@/lib/messagingResponse";
 import { useAuth } from "./useAuth";
 import { useSocialAccounts } from "./useSocialAccounts";
 import { useRealtimeQueryInvalidation } from "./useRealtimeQueryInvalidation";
@@ -58,22 +59,6 @@ export interface Message {
   }>;
 }
 
-function readMessagingErrorMessage(payload: unknown): string | undefined {
-  if (!payload || typeof payload !== "object") return undefined;
-  const root = payload as Record<string, unknown>;
-  for (const candidate of [root, root.data]) {
-    if (!candidate || typeof candidate !== "object") continue;
-    const obj = candidate as Record<string, unknown>;
-    if (typeof obj.error === "string" && obj.error) return obj.error;
-    if (obj.error && typeof obj.error === "object") {
-      const msg = (obj.error as Record<string, unknown>).message;
-      if (typeof msg === "string" && msg) return msg;
-    }
-    if (typeof obj.message === "string" && obj.message) return obj.message;
-  }
-  return undefined;
-}
-
 async function callMessagingApi(action: string, body: Record<string, unknown>) {
   // Always try to refresh session first to avoid stale tokens
   let { data: { session } } = await supabase.auth.getSession();
@@ -110,8 +95,8 @@ async function callMessagingApi(action: string, body: Record<string, unknown>) {
   }
   if (!res) throw (lastErr instanceof Error ? lastErr : new Error("Network error"));
 
-  const data = await res.json().catch(() => ({ error: res!.statusText }));
-  
+  const data = await parseMessagingResponse(res);
+
   // Handle graceful error responses (returned as 200 with error field)
   if (data.error_type) {
     const msg = String(data.error || "");
@@ -122,14 +107,14 @@ async function callMessagingApi(action: string, body: Record<string, unknown>) {
       console.warn("Messaging API:", data.error_type, data.error);
     }
     const err = new Error(msg) as Error & { errorType?: string };
-    err.errorType = data.error_type;
+    err.errorType = String(data.error_type);
     throw err;
   }
-  
+
   if (!res.ok) {
-    throw new Error(data.error || `API error ${res.status}`);
+    throw new Error(readMessagingErrorMessage(data) || `API error ${res.status}`);
   }
-  if (data && typeof data === "object" && data.success === false) {
+  if (data.success === false) {
     throw new Error(readMessagingErrorMessage(data) || "Request failed");
   }
   return data;
@@ -354,6 +339,9 @@ export function useMarkConversationRead() {
     // a chat is selected instead of one server round-trip later; the refetch below settles it.
     onMutate: async (params) => {
       await qc.cancelQueries({ queryKey: ["messaging-conversations", params.socialAccountId] });
+      const previous = qc.getQueriesData<Conversation[]>({
+        queryKey: ["messaging-conversations", params.socialAccountId],
+      });
       qc.setQueriesData<Conversation[]>(
         { queryKey: ["messaging-conversations", params.socialAccountId] },
         (conversations) =>
@@ -363,6 +351,12 @@ export function useMarkConversationRead() {
               : conversation,
           ),
       );
+      return { previous };
+    },
+    onError: (_error, _params, context) => {
+      for (const [key, snapshot] of context?.previous ?? []) {
+        qc.setQueryData(key, snapshot);
+      }
     },
     onSettled: (_data, _error, params) => {
       qc.invalidateQueries({ queryKey: ["messaging-conversations", params.socialAccountId] });
