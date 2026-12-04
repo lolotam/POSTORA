@@ -1103,3 +1103,40 @@ Deno.test("story deferral retry markers rotate guarded accounts and clear on rel
   // acct_older (5d ago) runs ahead of acct_rotated (stale 10d failure but deferred 2d ago).
   assertEquals(due.map((entry) => entry.id), ["acct_relinked", "acct_older", "acct_rotated"]);
 });
+
+Deno.test("story deferral markers ignore _version, require live binding, and clear on same-ms connection_version mismatch", () => {
+  const NOW = Date.parse("2026-11-20T12:00:00.000Z");
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const sameMsAnchor = new Date(NOW - 5 * DAY_MS).toISOString();
+  const recentDeferral = new Date(NOW - 2 * 60 * 60 * 1000).toISOString();
+
+  const parsed = parseStoryDeferralMarkers({
+    _version: "cas-v1",
+    badVersionType: { deferred_at: recentDeferral, binding_anchor: sameMsAnchor, connection_version: "4" },
+    acct_legacy: { deferred_at: recentDeferral, binding_anchor: sameMsAnchor },
+    acct_match: { deferred_at: recentDeferral, binding_anchor: sameMsAnchor, connection_version: 4 },
+    acct_same_ms_relink: { deferred_at: recentDeferral, binding_anchor: sameMsAnchor, connection_version: 4 },
+    acct_unlinked: { deferred_at: recentDeferral, binding_anchor: sameMsAnchor, connection_version: 4 },
+  });
+  assertEquals(parsed.has("_version"), false);
+  assertEquals(parsed.has("badVersionType"), false);
+
+  const serialized = serializeStoryDeferralMarkers(parsed, NOW, 30);
+  assertEquals(serialized.acct_match.connection_version, 4);
+  assertEquals("connection_version" in serialized.acct_legacy, false);
+
+  const retryTimestamps = storyDeferralRetryTimestamps(
+    parsed,
+    new Map([
+      ["acct_legacy", { bindingAnchor: sameMsAnchor, connectionVersion: 4 }],
+      ["acct_match", { bindingAnchor: sameMsAnchor, connectionVersion: 4 }],
+      ["acct_same_ms_relink", { bindingAnchor: sameMsAnchor, connectionVersion: 5 }],
+    ]),
+  );
+  assertEquals(retryTimestamps.get("acct_legacy"), recentDeferral);
+  assertEquals(retryTimestamps.get("acct_match"), recentDeferral);
+  // Same-millisecond relink (connection_version 4 -> 5) clears backoff immediately.
+  assertEquals(retryTimestamps.has("acct_same_ms_relink"), false);
+  // Unlinked account without a live binding does not keep backoff.
+  assertEquals(retryTimestamps.has("acct_unlinked"), false);
+});

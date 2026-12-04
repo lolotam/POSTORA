@@ -14,6 +14,8 @@ export const SWEEP_BUDGET_MS = 45_000;
 export const HEALTH_REPORT_BUDGET_MS = 12_000;
 export const GRANT_SCAN_BUDGET_MS = 4_000;
 export const GRANT_METADATA_RESERVE_MS = 2_000;
+export const TAIL_RESUME_RESERVE_MS = 2_000;
+export const STORY_MARKER_IO_BUDGET_MS = 2_000;
 export const WORKER_HEALTH_DEADLINE_MS = 57_000;
 
 /**
@@ -91,4 +93,32 @@ export function computeGrantBindingsDeadlineMs(
 ): number {
   const remainingMs = Math.max(0, grantDeadlineMs - metadataStartedAtMs);
   return grantDeadlineMs - Math.floor(remainingMs / 2);
+}
+
+/**
+ * Reserves part of the remaining health scan budget for `streamHealthAccountTail`
+ * on truncated fleet scans so grant and cadence metadata reads cannot starve
+ * tail streaming, while capping the grant slice to `GRANT_SCAN_BUDGET_MS`.
+ */
+export function computeGrantSliceDeadlineMs(
+  grantStartedAtMs: number,
+  healthDeadlineMs: number,
+): number {
+  const remainingMs = Math.max(0, healthDeadlineMs - grantStartedAtMs);
+  const reserveMs = Math.min(TAIL_RESUME_RESERVE_MS, Math.floor(remainingMs / 2));
+  return Math.min(grantStartedAtMs + GRANT_SCAN_BUDGET_MS, healthDeadlineMs - reserveMs);
+}
+
+/**
+ * Computes a bounded deadline for Story-guard deferral marker I/O, capped at
+ * the worker health deadline.
+ */
+export function computeStoryMarkerDeadlineMs(
+  ioStartedAtMs: number,
+  requestStartedAtMs: number,
+): number {
+  return Math.min(
+    ioStartedAtMs + STORY_MARKER_IO_BUDGET_MS,
+    requestStartedAtMs + WORKER_HEALTH_DEADLINE_MS,
+  );
 }

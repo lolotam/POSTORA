@@ -3,12 +3,16 @@ import {
   ACCOUNT_WORST_CASE_MS,
   computeGrantBindingsDeadlineMs,
   computeGrantCandidateDeadlineMs,
+  computeGrantSliceDeadlineMs,
   computeHealthPrefixDeadlineMs,
   computeHealthScanDeadlineMs,
+  computeStoryMarkerDeadlineMs,
   GRANT_METADATA_RESERVE_MS,
   GRANT_SCAN_BUDGET_MS,
   HEALTH_REPORT_BUDGET_MS,
+  STORY_MARKER_IO_BUDGET_MS,
   SWEEP_BUDGET_MS,
+  TAIL_RESUME_RESERVE_MS,
   WORKER_HEALTH_DEADLINE_MS,
   mayStartAnotherAccount,
 } from "./sweepBudget.ts";
@@ -76,6 +80,34 @@ Deno.test("grant candidate and bindings deadlines always reserve metadata budget
   // Health deadline never exceeds worker lifetime even after slow request setup.
   assertEquals(
     computeHealthScanDeadlineMs(start, start + 50_000),
+    start + WORKER_HEALTH_DEADLINE_MS,
+  );
+});
+
+Deno.test("grant slice deadline reserves tail resume budget and respects grant cap", () => {
+  const start = 1_700_000_000_000;
+  const healthDeadline = start + HEALTH_REPORT_BUDGET_MS;
+  assertEquals(
+    computeGrantSliceDeadlineMs(start, healthDeadline),
+    start + GRANT_SCAN_BUDGET_MS,
+  );
+  // After an 8.5s prefix scan, 3.5s remains: reserve floor(3500 / 2) = 1750ms for tail.
+  assertEquals(
+    computeGrantSliceDeadlineMs(start + 8_500, healthDeadline),
+    healthDeadline - 1_750,
+  );
+  // When 6s remains, reserve full TAIL_RESUME_RESERVE_MS (2s), leaving 4s (capped at GRANT_SCAN_BUDGET_MS).
+  assertEquals(
+    computeGrantSliceDeadlineMs(start + 6_000, healthDeadline),
+    healthDeadline - TAIL_RESUME_RESERVE_MS,
+  );
+  // Story marker I/O is bounded by STORY_MARKER_IO_BUDGET_MS and worker deadline.
+  assertEquals(
+    computeStoryMarkerDeadlineMs(start, start),
+    start + STORY_MARKER_IO_BUDGET_MS,
+  );
+  assertEquals(
+    computeStoryMarkerDeadlineMs(start + 56_000, start),
     start + WORKER_HEALTH_DEADLINE_MS,
   );
 });

@@ -131,7 +131,7 @@ export interface ProtectedCadenceParseResult {
   valid: boolean;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
@@ -264,6 +264,12 @@ const MAX_STORY_DEFERRAL_MARKERS = 1000;
 export interface StoryDeferralMarker {
   deferredAt: string;
   bindingAnchor: string | null;
+  connectionVersion?: number | null;
+}
+
+export interface StoryDeferralBindingIdentity {
+  bindingAnchor: string | null;
+  connectionVersion?: number | null;
 }
 
 /** Parses stored Story-guard retry markers, ignoring malformed entries. */
@@ -271,14 +277,23 @@ export function parseStoryDeferralMarkers(raw: unknown): Map<string, StoryDeferr
   const markers = new Map<string, StoryDeferralMarker>();
   if (!isPlainRecord(raw)) return markers;
   for (const [accountId, entry] of Object.entries(raw)) {
-    if (!accountId || !isPlainRecord(entry)) continue;
+    if (!accountId || accountId === "_version" || !isPlainRecord(entry)) continue;
     const deferredAt = entry.deferred_at;
     if (typeof deferredAt !== "string" || parseTimestamp(deferredAt) === null) continue;
     const rawAnchor = entry.binding_anchor;
     if (rawAnchor !== undefined && rawAnchor !== null && typeof rawAnchor !== "string") continue;
+    const rawVersion = entry.connection_version;
+    if (
+      rawVersion !== undefined &&
+      rawVersion !== null &&
+      (typeof rawVersion !== "number" || !Number.isSafeInteger(rawVersion))
+    ) {
+      continue;
+    }
     markers.set(accountId, {
       deferredAt,
       bindingAnchor: typeof rawAnchor === "string" && rawAnchor.length > 0 ? rawAnchor : null,
+      connectionVersion: typeof rawVersion === "number" ? rawVersion : null,
     });
   }
   return markers;
@@ -292,7 +307,10 @@ export function serializeStoryDeferralMarkers(
   markers: ReadonlyMap<string, StoryDeferralMarker>,
   nowMs: number,
   retentionDays: number,
-): Record<string, { deferred_at: string; binding_anchor: string | null }> {
+): Record<
+  string,
+  { deferred_at: string; binding_anchor: string | null; connection_version?: number }
+> {
   const maxAgeMs = Math.max(1, retentionDays) * DAY_MS;
   const fresh: Array<{ accountId: string; marker: StoryDeferralMarker; deferredMs: number }> = [];
   for (const [accountId, marker] of markers.entries()) {
@@ -301,11 +319,17 @@ export function serializeStoryDeferralMarkers(
     fresh.push({ accountId, marker, deferredMs });
   }
   fresh.sort((left, right) => right.deferredMs - left.deferredMs);
-  const out: Record<string, { deferred_at: string; binding_anchor: string | null }> = {};
+  const out: Record<
+    string,
+    { deferred_at: string; binding_anchor: string | null; connection_version?: number }
+  > = {};
   for (const entry of fresh.slice(0, MAX_STORY_DEFERRAL_MARKERS)) {
     out[entry.accountId] = {
       deferred_at: entry.marker.deferredAt,
       binding_anchor: entry.marker.bindingAnchor,
+      ...(typeof entry.marker.connectionVersion === "number"
+        ? { connection_version: entry.marker.connectionVersion }
+        : {}),
     };
   }
   return out;
@@ -313,21 +337,32 @@ export function serializeStoryDeferralMarkers(
 
 /**
  * Resolves effective Story-guard retry timestamps scoped to each account's
- * current Page binding so relinking immediately clears pre-relink backoff.
+ * current live Page binding (matching `binding_anchor`, plus
+ * `connection_version` when present on the marker) so relinking or unlinking
+ * immediately clears stale backoff.
  */
 export function storyDeferralRetryTimestamps(
   markers: ReadonlyMap<string, StoryDeferralMarker>,
-  bindingCreatedAt: ReadonlyMap<string, string | null>,
+  bindings: ReadonlyMap<string, string | null | StoryDeferralBindingIdentity>,
 ): Map<string, string> {
   const retryAt = new Map<string, string>();
   for (const [accountId, marker] of markers.entries()) {
-    if (bindingCreatedAt.has(accountId)) {
-      const currentAnchor = bindingCreatedAt.get(accountId) ?? null;
-      if (marker.bindingAnchor !== currentAnchor) continue;
-      const anchorMs = parseTimestamp(currentAnchor);
-      const deferredMs = parseTimestamp(marker.deferredAt);
-      if (anchorMs !== null && deferredMs !== null && deferredMs < anchorMs) continue;
+    if (!bindings.has(accountId)) continue;
+    const bindingEntry = bindings.get(accountId);
+    const hasIdentityObject =
+      typeof bindingEntry === "object" && bindingEntry !== null;
+    const currentAnchor = hasIdentityObject
+      ? bindingEntry.bindingAnchor
+      : (bindingEntry ?? null);
+    if (marker.bindingAnchor !== currentAnchor) continue;
+    if (marker.connectionVersion !== undefined && marker.connectionVersion !== null) {
+      if (hasIdentityObject && bindingEntry.connectionVersion !== undefined) {
+        if (marker.connectionVersion !== bindingEntry.connectionVersion) continue;
+      }
     }
+    const anchorMs = parseTimestamp(currentAnchor);
+    const deferredMs = parseTimestamp(marker.deferredAt);
+    if (anchorMs !== null && deferredMs !== null && deferredMs < anchorMs) continue;
     retryAt.set(accountId, marker.deferredAt);
   }
   return retryAt;
