@@ -1,6 +1,6 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { MemoryRouter, Outlet, Route, RouterProvider, Routes, createMemoryRouter, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Canvas } from "@/components/canvas/Canvas";
 import { ShellChromeProvider } from "@/components/layout/ShellChromeContext";
@@ -176,7 +176,11 @@ vi.mock("@/hooks/useCanvasWorkflow", async () => {
         const epoch = ++loadEpochRef.current;
         setIsLoading(true);
         try {
-          return await workflowMock.loadWorkflow(...args);
+          const result = await workflowMock.loadWorkflow(...args);
+          if (result && loadEpochRef.current === epoch) {
+            workflowMock.currentWorkflowId = result.id;
+          }
+          return result;
         } finally {
           if (loadEpochRef.current === epoch) {
             setIsLoading(false);
@@ -828,5 +832,117 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
       resolveSave("wf-1");
       await Promise.resolve();
     });
+  });
+
+  it("loads the target workflow (and resets on ?id= removal) after Discard switches the Canvas URL", async () => {
+    const workflowsById: Record<string, typeof workflowMock.loadedWorkflow> = {
+      "wf-a": {
+        id: "wf-a",
+        name: "Workflow A",
+        nodes: [{ id: "na1", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+        edges: [],
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+      "wf-b": {
+        id: "wf-b",
+        name: "Workflow B",
+        nodes: [
+          { id: "nb1", type: "caption", position: { x: 0, y: 0 }, data: {} },
+          { id: "nb2", type: "caption", position: { x: 20, y: 20 }, data: {} },
+        ],
+        edges: [],
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+    };
+    workflowMock.loadWorkflow.mockImplementation(async (id: unknown) => workflowsById[String(id)] ?? null);
+    workflowMock.saveWorkflow.mockImplementation(async (payload: unknown) => {
+      const id = (payload as { id?: string }).id ?? "wf-new";
+      workflowMock.currentWorkflowId = id;
+      return id;
+    });
+
+    function CanvasShellLayout() {
+      return (
+        <ShellChromeProvider>
+          <Outlet />
+        </ShellChromeProvider>
+      );
+    }
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <CanvasShellLayout />,
+          children: [{ path: "/canvas", element: <Canvas /> }],
+        },
+      ],
+      { initialEntries: ["/canvas", "/canvas?id=wf-b", "/canvas?id=wf-a"] },
+    );
+
+    render(<RouterProvider router={router} />);
+
+    // Wait for initial workflow A to load
+    expect(await screen.findByRole("button", { name: "Workflow A" })).toBeInTheDocument();
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+
+    // Dirty workflow A, then navigate Back to /canvas?id=wf-b
+    fireEvent.click(screen.getByRole("button", { name: "Workflow A" }));
+    const inputA = screen.getByDisplayValue("Workflow A");
+    fireEvent.change(inputA, { target: { value: "Workflow A Dirty" } });
+    fireEvent.blur(inputA);
+    expect(screen.getByText("Unsaved")).toBeInTheDocument();
+
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+    expect(router.state.location.search).toBe("?id=wf-a");
+
+    // Confirm Discard -> URL switches to ?id=wf-b AND Canvas loads Workflow B
+    fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    await waitFor(() => expect(router.state.location.search).toBe("?id=wf-b"));
+    expect(await screen.findByRole("button", { name: "Workflow B" })).toBeInTheDocument();
+    expect(screen.getByText("2 nodes")).toBeInTheDocument();
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+
+    // Saving after switching must target wf-b, not wf-a
+    fireEvent.click(screen.getByRole("button", { name: "Workflow B" }));
+    const inputB = screen.getByDisplayValue("Workflow B");
+    fireEvent.change(inputB, { target: { value: "Workflow B Edited" } });
+    fireEvent.blur(inputB);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "wf-b", name: "Workflow B Edited" }),
+    );
+
+    // Dirty Workflow B, then navigate Back to /canvas (no ?id=) -> prompts -> Discard resets to blank
+    fireEvent.click(screen.getByRole("button", { name: "Workflow B Edited" }));
+    const inputB2 = screen.getByDisplayValue("Workflow B Edited");
+    fireEvent.change(inputB2, { target: { value: "Workflow B Dirty Again" } });
+    fireEvent.blur(inputB2);
+
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    await waitFor(() => expect(router.state.location.search).toBe(""));
+    expect(await screen.findByRole("button", { name: "Untitled Workflow" })).toBeInTheDocument();
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+
+    // Saving the blank canvas must insert a new workflow (id: undefined), not overwrite wf-b
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: undefined, name: "Untitled Workflow" }),
+    );
   });
 });

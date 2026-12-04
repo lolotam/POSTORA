@@ -32,14 +32,19 @@ function ActiveDataRouterBlocker({
   dismissBlockerAttempt,
 }: BlockerAttemptController) {
   const location = useLocation();
+  const dataRouterContext = useContext(UNSAFE_DataRouterContext);
   const ctx = useContext(ShellChromeStateContext);
   const navigationGuard = ctx?.navigationGuard ?? null;
   const navigationGuardRef = ctx?.navigationGuardRef;
   const consumeNavigationBypass = ctx?.consumeNavigationBypass;
   const registerBlockerReset = ctx?.registerBlockerReset;
+  // Incremented on every router navigation check so an older blocked callback cannot
+  // replay after a new navigation begins (even before React commits the new state).
+  const navigationSeqRef = useRef(0);
 
   const shouldBlock = useCallback<BlockerFunction>(
     ({ currentLocation, nextLocation }) => {
+      navigationSeqRef.current += 1;
       if (consumeNavigationBypass?.()) {
         return false;
       }
@@ -63,6 +68,8 @@ function ActiveDataRouterBlocker({
   );
 
   const blocker = useBlocker(shouldBlock);
+  const latestBlockerRef = useRef<typeof blocker | null>(null);
+  latestBlockerRef.current = blocker;
   const lastHandledBlockerRef = useRef<typeof blocker | null>(null);
   // Tracks blockers already settled via proceed()/reset() so an urgent React render
   // (e.g. setDirty(false)) committing before RouterProvider's startTransition update
@@ -70,21 +77,52 @@ function ActiveDataRouterBlocker({
   const settledBlockerRef = useRef<typeof blocker | null>(null);
   const activePromptRef = useRef<{ blocker: typeof blocker; attemptId: number } | null>(null);
 
-  const proceedBlocker = useCallback((target: typeof blocker) => {
-    if (target.state !== "blocked" || settledBlockerRef.current === target) {
-      return;
-    }
-    settledBlockerRef.current = target;
-    target.proceed();
-  }, []);
+  const isCurrentLiveBlocker = useCallback(
+    (target: typeof blocker, expectedSeq?: number) => {
+      if (target.state !== "blocked" || settledBlockerRef.current === target) {
+        return false;
+      }
+      if (latestBlockerRef.current !== null && latestBlockerRef.current !== target) {
+        return false;
+      }
+      if (expectedSeq !== undefined && navigationSeqRef.current !== expectedSeq) {
+        return false;
+      }
+      const liveBlockers = dataRouterContext?.router?.state?.blockers;
+      if (liveBlockers) {
+        for (const liveBlocker of liveBlockers.values()) {
+          if (liveBlocker === target) {
+            return true;
+          }
+        }
+        return false;
+      }
+      return true;
+    },
+    [dataRouterContext],
+  );
 
-  const resetBlocker = useCallback((target: typeof blocker) => {
-    if (target.state !== "blocked" || settledBlockerRef.current === target) {
-      return;
-    }
-    settledBlockerRef.current = target;
-    target.reset();
-  }, []);
+  const proceedBlocker = useCallback(
+    (target: typeof blocker, expectedSeq?: number) => {
+      if (!isCurrentLiveBlocker(target, expectedSeq)) {
+        return;
+      }
+      settledBlockerRef.current = target;
+      target.proceed();
+    },
+    [isCurrentLiveBlocker],
+  );
+
+  const resetBlocker = useCallback(
+    (target: typeof blocker, expectedSeq?: number) => {
+      if (!isCurrentLiveBlocker(target, expectedSeq)) {
+        return;
+      }
+      settledBlockerRef.current = target;
+      target.reset();
+    },
+    [isCurrentLiveBlocker],
+  );
 
   const dismissStalePromptIfSuperseded = useCallback(() => {
     const active = activePromptRef.current;
@@ -111,18 +149,25 @@ function ActiveDataRouterBlocker({
       return;
     }
 
-    registerBlockerReset?.(() => resetBlocker(blocker));
+    if (!isCurrentLiveBlocker(blocker)) {
+      registerBlockerReset?.(null);
+      dismissStalePromptIfSuperseded();
+      return;
+    }
+
+    const attemptSeq = navigationSeqRef.current;
+    registerBlockerReset?.(() => resetBlocker(blocker, attemptSeq));
 
     const activeGuard = navigationGuardRef?.current ?? navigationGuard;
     if (!activeGuard || activeGuard.ownerPathname !== location.pathname) {
       dismissStalePromptIfSuperseded();
-      resetBlocker(blocker);
+      resetBlocker(blocker, attemptSeq);
       return;
     }
 
     if (!activeGuard.isDirty) {
       dismissStalePromptIfSuperseded();
-      proceedBlocker(blocker);
+      proceedBlocker(blocker, attemptSeq);
       return;
     }
 
@@ -134,17 +179,16 @@ function ActiveDataRouterBlocker({
     // Close any open discard prompt from an earlier blocked transition before evaluating the new one.
     dismissStalePromptIfSuperseded();
 
-    const rawDestination = `${blocker.location.pathname}${blocker.location.search}${blocker.location.hash}`;
-    const destination = resolveShellGuardDestination(location, rawDestination);
+    const destination = resolveShellGuardDestination(location, blocker.location);
     const attemptId = beginBlockerAttempt();
     activePromptRef.current = { blocker, attemptId };
 
     let blocked: boolean | void;
     try {
       blocked = activeGuard.requestDiscard(
-        () => proceedBlocker(blocker),
+        () => proceedBlocker(blocker, attemptSeq),
         destination,
-        () => resetBlocker(blocker),
+        () => resetBlocker(blocker, attemptSeq),
       );
     } finally {
       endBlockerAttempt(attemptId);
@@ -153,7 +197,7 @@ function ActiveDataRouterBlocker({
     if (blocked === false) {
       activePromptRef.current = null;
       dismissBlockerAttempt(attemptId);
-      proceedBlocker(blocker);
+      proceedBlocker(blocker, attemptSeq);
     }
   }, [
     beginBlockerAttempt,
@@ -161,6 +205,7 @@ function ActiveDataRouterBlocker({
     dismissBlockerAttempt,
     dismissStalePromptIfSuperseded,
     endBlockerAttempt,
+    isCurrentLiveBlocker,
     location,
     navigationGuard,
     navigationGuardRef,

@@ -6,7 +6,7 @@ import {
   type MouseEvent,
   type MutableRefObject,
 } from "react";
-import { useLocation } from "react-router-dom";
+import { parsePath, useLocation } from "react-router-dom";
 
 export interface ShellChromeOptions {
   noPadding?: boolean;
@@ -43,32 +43,84 @@ export interface ShellChromeContextValue {
   clearBlockedDismiss?: (attemptId: number) => void;
 }
 
-function normalizeGuardPathname(pathname: string): string {
+export interface ShellLocationParts {
+  pathname: string;
+  search?: string;
+  hash?: string;
+}
+
+export interface ParsedShellDestination {
+  pathname: string;
+  searchParams: URLSearchParams;
+  raw: string;
+}
+
+export function normalizeGuardPathname(pathname: string): string {
   return pathname.replace(/\/+$/, "").toLowerCase();
+}
+
+const EXPLICIT_URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z\d+\-.]*:/;
+
+/**
+ * Parses either structured router location parts or a destination string without
+ * letting leading `//` be misinterpreted as a protocol-relative authority.
+ */
+export function parseShellDestination(
+  destination?: string | ShellLocationParts,
+): ParsedShellDestination | null {
+  if (!destination) return null;
+  if (typeof destination !== "string") {
+    const search = destination.search ?? "";
+    const hash = destination.hash ?? "";
+    return {
+      pathname: destination.pathname,
+      searchParams: new URLSearchParams(search.startsWith("?") ? search.slice(1) : search),
+      raw: `${destination.pathname}${search}${hash}`,
+    };
+  }
+  if (EXPLICIT_URL_SCHEME_RE.test(destination)) {
+    try {
+      const parsed = new URL(destination);
+      return {
+        pathname: parsed.pathname,
+        searchParams: parsed.searchParams,
+        raw: destination,
+      };
+    } catch {
+      return null;
+    }
+  }
+  const parsed = parsePath(destination);
+  const search = parsed.search ?? "";
+  return {
+    pathname: parsed.pathname ?? "",
+    searchParams: new URLSearchParams(search.startsWith("?") ? search.slice(1) : search),
+    raw: destination,
+  };
 }
 
 /**
  * Omits the destination string when staying on `/canvas` switches to a different
- * non-empty workflow `id`, so Canvas's same-pathname bypass cannot discard unsaved
- * draft edits during Back/Forward or shell navigation without prompting first.
+ * workflow `id` (including clearing `?id=`), so Canvas's same-pathname bypass cannot
+ * discard unsaved draft edits during Back/Forward or shell navigation without prompting.
  */
 export function resolveShellGuardDestination(
   currentLocation: { pathname: string; search: string },
-  destination?: string,
+  destination?: string | ShellLocationParts,
 ): string | undefined {
-  if (!destination) return undefined;
-  const parsed = new URL(destination, "http://local");
+  const parsed = parseShellDestination(destination);
+  if (!parsed) return undefined;
   if (
     normalizeGuardPathname(currentLocation.pathname) === "/canvas" &&
     normalizeGuardPathname(parsed.pathname) === "/canvas"
   ) {
     const currentId = new URLSearchParams(currentLocation.search).get("id");
     const nextId = parsed.searchParams.get("id");
-    if (nextId && nextId !== currentId) {
+    if ((nextId ?? null) !== (currentId ?? null)) {
       return undefined;
     }
   }
-  return destination;
+  return parsed.raw;
 }
 
 export const ShellChromeStateContext = createContext<ShellChromeContextValue | null>(null);

@@ -46,7 +46,11 @@ import { Icon3D } from "@/components/fx/Icon3D";
 import { Reveal } from "@/components/fx/Reveal";
 import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
-import { useRegisterShellNavigationGuard } from "@/components/layout/shellChromeHooks";
+import {
+  normalizeGuardPathname,
+  parseShellDestination,
+  useRegisterShellNavigationGuard,
+} from "@/components/layout/shellChromeHooks";
 
 // Custom node types mapping
 const nodeTypes = { 
@@ -118,11 +122,9 @@ function CanvasInner() {
   }, [pendingDiscard]);
   const handleShellNavigationGuard = useCallback(
     (proceed: () => void, destination?: string) => {
-      if (destination) {
-        const destPath = new URL(destination, "http://local").pathname.replace(/\/+$/, "").toLowerCase();
-        if (destPath === "/canvas") {
-          return false;
-        }
+      const parsed = parseShellDestination(destination);
+      if (parsed && normalizeGuardPathname(parsed.pathname) === "/canvas") {
+        return false;
       }
       guardNavigation(proceed);
       return true;
@@ -253,14 +255,6 @@ function CanvasInner() {
     [debouncedAutoSave, loadWorkflow, applyWorkflowData],
   );
 
-  // Load workflow from URL params
-  useEffect(() => {
-    const workflowId = searchParams.get("id");
-    if (workflowId && !currentWorkflowId) {
-      void startWorkflowLoad(workflowId);
-    }
-  }, [searchParams, currentWorkflowId, startWorkflowLoad]);
-
   useEffect(() => {
     if (pendingDiscard || saveInFlight || loadInFlight || !currentWorkflowId || !hasUnsavedChanges) {
       debouncedAutoSave.cancel();
@@ -374,7 +368,7 @@ function CanvasInner() {
 
   // Save workflow
   const handleSave = useCallback(async () => {
-    if (pendingDiscardRef.current || saveInFlightRef.current) return;
+    if (pendingDiscardRef.current || saveInFlightRef.current || loadInFlightRef.current) return;
     debouncedAutoSave.cancel();
     await commitWorkflowSave(currentWorkflowId || undefined);
   }, [debouncedAutoSave, commitWorkflowSave, currentWorkflowId]);
@@ -443,6 +437,26 @@ function CanvasInner() {
 
   const handleNewWorkflow = resetToBlankCanvas;
 
+  // Sync loaded workflow whenever the URL `?id=` param changes (including back/forward to a different workflow or blank /canvas).
+  const urlWorkflowId = searchParams.get("id");
+  const prevUrlWorkflowIdRef = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    const prevUrlWorkflowId = prevUrlWorkflowIdRef.current;
+    if (prevUrlWorkflowId === urlWorkflowId) {
+      return;
+    }
+    prevUrlWorkflowIdRef.current = urlWorkflowId;
+
+    if (urlWorkflowId) {
+      if (prevUrlWorkflowId !== undefined) {
+        resetToBlankCanvas();
+      }
+      void startWorkflowLoad(urlWorkflowId);
+    } else if (prevUrlWorkflowId !== undefined) {
+      resetToBlankCanvas();
+    }
+  }, [urlWorkflowId, resetToBlankCanvas, startWorkflowLoad]);
+
   const handleUndo = useCallback(() => {
     if (historyIndex > 0) {
       const prevState = history[historyIndex - 1];
@@ -503,7 +517,7 @@ function CanvasInner() {
 
       if ((e.metaKey || e.ctrlKey) && e.key === "s") {
         e.preventDefault();
-        if (!pendingDiscardRef.current && !saveInFlightRef.current) {
+        if (!pendingDiscardRef.current && !saveInFlightRef.current && !loadInFlightRef.current) {
           handleSave();
         }
       }

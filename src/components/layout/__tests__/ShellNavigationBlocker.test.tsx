@@ -12,6 +12,8 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { ShellChromeProvider } from "@/components/layout/ShellChromeContext";
 import {
+  parseShellDestination,
+  resolveShellGuardDestination,
   useRegisterShellNavigationGuard,
   useShellNavigationGuard,
 } from "@/components/layout/shellChromeHooks";
@@ -54,8 +56,8 @@ function GuardedHarness({
     (proceed: () => void, destination?: string) => {
       onRequestDiscard?.(destination);
       if (sameEditorTabBypass && destination) {
-        const parsed = new URL(destination, "http://local");
-        if (parsed.pathname === sameEditorBypassPath) {
+        const parsed = parseShellDestination(destination);
+        if (parsed?.pathname === sameEditorBypassPath) {
           return false;
         }
       }
@@ -432,5 +434,90 @@ describe("ShellNavigationBlocker (#570 item 4)", () => {
       await router.navigate(-2);
     });
     expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+  });
+
+  it("does not replay a superseded blocked transition when a second navigation reaches the router before React commits", async () => {
+    let latestConfirmDiscard: (() => void) | null = null;
+    const router = createGuardRouter(
+      ["/dashboard", "/guarded?tab=settings", "/settings"],
+      <GuardedHarness
+        initialDirty
+        onExposeConfirmDiscard={(fn) => {
+          latestConfirmDiscard = fn;
+        }}
+      />,
+      1,
+    );
+    render(<RouterProvider router={router} />);
+
+    // First Back to /dashboard is blocked
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+    const staleConfirm = latestConfirmDiscard;
+
+    // A second blocked navigation (/settings) supersedes the Back blocker in router state
+    // before React commits; invoking the stale Back confirm must NOT replay /dashboard.
+    await act(async () => {
+      void router.navigate("/settings");
+      staleConfirm?.();
+    });
+
+    expect(router.state.location.pathname).toBe("/guarded");
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+
+    // Confirming the active prompt proceeds to /settings, never /dashboard
+    fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+    expect(await screen.findByText("Settings view")).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/settings");
+  });
+
+  it.each(["//", "//foo", "//canvas?id=123"])(
+    "does not throw on double-slash history destination %s and safely keeps the guard active",
+    async (doubleSlashPath) => {
+      expect(() =>
+        resolveShellGuardDestination({ pathname: "/canvas", search: "?id=wf-1" }, doubleSlashPath),
+      ).not.toThrow();
+      expect(
+        resolveShellGuardDestination(
+          { pathname: "/canvas", search: "?id=wf-1" },
+          { pathname: doubleSlashPath.split("?")[0], search: doubleSlashPath.includes("?") ? `?${doubleSlashPath.split("?")[1]}` : "" },
+        ),
+      ).toBe(doubleSlashPath);
+
+      const router = createGuardRouter(
+        ["/dashboard", "/canvas?id=wf-1"],
+        <GuardedHarness initialDirty sameEditorTabBypass sameEditorBypassPath="/canvas" />,
+      );
+      render(<RouterProvider router={router} />);
+
+      await act(async () => {
+        await router.navigate(doubleSlashPath);
+      });
+      expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+      expect(router.state.location.pathname).toBe("/canvas");
+    },
+  );
+
+  it("prompts when navigating from /canvas?id=wf-1 back to /canvas without an ?id= param", async () => {
+    const onRequestDiscard = vi.fn();
+    const router = createGuardRouter(
+      ["/canvas", "/canvas?id=wf-1"],
+      <GuardedHarness
+        initialDirty
+        sameEditorTabBypass
+        sameEditorBypassPath="/canvas"
+        onRequestDiscard={onRequestDiscard}
+      />,
+    );
+    render(<RouterProvider router={router} />);
+
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+    expect(router.state.location.search).toBe("?id=wf-1");
+    expect(onRequestDiscard).toHaveBeenLastCalledWith(undefined);
   });
 });

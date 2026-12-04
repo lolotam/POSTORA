@@ -17,7 +17,11 @@ import { PlatformIcon } from "@/components/PlatformIcon";
 import { cn } from "@/lib/utils";
 import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
-import { useRegisterShellNavigationGuard } from "@/components/layout/shellChromeHooks";
+import {
+  normalizeGuardPathname,
+  parseShellDestination,
+  useRegisterShellNavigationGuard,
+} from "@/components/layout/shellChromeHooks";
 
 interface PlatformOption {
   id: AiAgentPlatform;
@@ -134,10 +138,10 @@ export default function UnifiedAgentSetupPage({ lockedPlatform }: UnifiedAgentSe
       if (isFeatureDisabledRedirect) {
         return false;
       }
-      if (destination) {
-        const parsed = new URL(destination, "http://local");
-        const destPath = parsed.pathname.replace(/\/+$/, "").toLowerCase();
-        const currentPath = location.pathname.replace(/\/+$/, "").toLowerCase();
+      const parsed = parseShellDestination(destination);
+      if (parsed) {
+        const destPath = normalizeGuardPathname(parsed.pathname);
+        const currentPath = normalizeGuardPathname(location.pathname);
         // Only same-route navigation preserves the mounted editor; legacy aliases mount a
         // redirect component and unmount local state, so they must always go through the guard.
         if (

@@ -70,7 +70,9 @@ export function useUnsavedChangesGuard(isDirty: boolean) {
   }, [clearPendingState, resetBlockedNavigation]);
 
   useEffect(() => {
-    if (!isDirty && pending) {
+    // Only auto-clear router-owned prompts whose blocker settles separately in ActiveDataRouterBlocker;
+    // editor-local transitions stay actionable so saving mid-prompt never drops a pending switch.
+    if (!isDirty && pending && activeAttemptIdRef.current !== null) {
       clearPendingState();
     }
   }, [clearPendingState, isDirty, pending]);
