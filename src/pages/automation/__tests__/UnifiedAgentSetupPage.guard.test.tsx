@@ -1,6 +1,13 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, useNavigate, useSearchParams } from "react-router-dom";
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  Outlet,
+  RouterProvider,
+  useNavigate,
+  useSearchParams,
+} from "react-router-dom";
 import { ShellChromeProvider } from "@/components/layout/ShellChromeContext";
 import { useShellNavigationGuard } from "@/components/layout/shellChromeHooks";
 import UnifiedAgentSetupPage from "../UnifiedAgentSetupPage";
@@ -13,6 +20,11 @@ const flagMockState = vi.hoisted(() => ({
     msgThreads: true,
   } as Record<string, boolean>,
   isLoading: false,
+  listeners: new Set<() => void>(),
+  setFlag(key: string, value: boolean) {
+    flagMockState.flags = { ...flagMockState.flags, [key]: value };
+    flagMockState.listeners.forEach((listener) => listener());
+  },
 }));
 
 vi.mock("@/components/layout/DashboardLayout", () => ({
@@ -33,12 +45,25 @@ vi.mock("@/components/messaging/AiAgentManager", async () => {
   };
 });
 
-vi.mock("@/hooks/useFeatureFlags", () => ({
-  useFeatureFlags: () => ({
-    flags: flagMockState.flags,
-    isLoading: flagMockState.isLoading,
-  }),
-}));
+vi.mock("@/hooks/useFeatureFlags", async () => {
+  const { useEffect, useState } = await import("react");
+  return {
+    useFeatureFlags: () => {
+      const [, setTick] = useState(0);
+      useEffect(() => {
+        const listener = () => setTick((t) => t + 1);
+        flagMockState.listeners.add(listener);
+        return () => {
+          flagMockState.listeners.delete(listener);
+        };
+      }, []);
+      return {
+        flags: flagMockState.flags,
+        isLoading: flagMockState.isLoading,
+      };
+    },
+  };
+});
 
 vi.mock("@/hooks/useSocialAccounts", () => ({
   useSocialAccounts: () => ({ data: [] }),
@@ -62,6 +87,7 @@ function renderPage() {
 
 describe("UnifiedAgentSetupPage unsaved guard", () => {
   beforeEach(() => {
+    flagMockState.listeners.clear();
     flagMockState.flags = {
       msgWhatsapp: true,
       msgFacebook: true,
@@ -298,5 +324,44 @@ describe("UnifiedAgentSetupPage unsaved guard", () => {
     expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
     expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+  });
+
+  it("completes forced feature-flag redirect to /dashboard under Data Router without blocking when agentDirty is true (htMC)", async () => {
+    function DataRouterShell() {
+      return (
+        <ShellChromeProvider>
+          <Outlet />
+        </ShellChromeProvider>
+      );
+    }
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <DataRouterShell />,
+          children: [
+            { path: "/automation", element: <UnifiedAgentSetupPage /> },
+            { path: "/dashboard", element: <div>Dashboard view</div> },
+          ],
+        },
+      ],
+      { initialEntries: ["/automation?platform=instagram"] },
+    );
+
+    render(<RouterProvider router={router} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /make dirty/i }));
+
+    act(() => {
+      flagMockState.setFlag("msgInstagram", false);
+    });
+
+    expect(await screen.findByText("Dashboard view")).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/dashboard");
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+    await waitFor(() => {
+      const blockers = Array.from(router.state.blockers.values());
+      expect(blockers.every((b) => b.state === "unblocked")).toBe(true);
+    });
   });
 });

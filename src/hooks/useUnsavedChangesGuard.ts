@@ -11,9 +11,28 @@ import { ShellChromeStateContext } from "@/components/layout/shellChromeHooks";
 export function useUnsavedChangesGuard(isDirty: boolean) {
   const [pending, setPending] = useState(false);
   const heldTransition = useRef<(() => void) | null>(null);
+  const guardTokenRef = useRef(0);
+  const activeAttemptIdRef = useRef<number | null>(null);
   const shellChrome = useContext(ShellChromeStateContext);
   const allowNextNavigation = shellChrome?.allowNextNavigation;
   const resetBlockedNavigation = shellChrome?.resetBlockedNavigation;
+  const registerBlockedDismiss = shellChrome?.registerBlockedDismiss;
+  const clearBlockedDismiss = shellChrome?.clearBlockedDismiss;
+
+  const releaseActiveAttempt = useCallback(() => {
+    const attemptId = activeAttemptIdRef.current;
+    activeAttemptIdRef.current = null;
+    if (attemptId !== null) {
+      clearBlockedDismiss?.(attemptId);
+    }
+  }, [clearBlockedDismiss]);
+
+  const clearPendingState = useCallback(() => {
+    guardTokenRef.current += 1;
+    releaseActiveAttempt();
+    heldTransition.current = null;
+    setPending(false);
+  }, [releaseActiveAttempt]);
 
   const guard = useCallback(
     (proceed: () => void) => {
@@ -21,33 +40,42 @@ export function useUnsavedChangesGuard(isDirty: boolean) {
         proceed();
         return;
       }
+      releaseActiveAttempt();
+      const guardToken = ++guardTokenRef.current;
       heldTransition.current = proceed;
+      activeAttemptIdRef.current =
+        registerBlockedDismiss?.(() => {
+          if (guardTokenRef.current !== guardToken) return;
+          activeAttemptIdRef.current = null;
+          heldTransition.current = null;
+          setPending(false);
+        }) ?? null;
       setPending(true);
     },
-    [isDirty],
+    [isDirty, registerBlockedDismiss, releaseActiveAttempt],
   );
 
   const confirmDiscard = useCallback(() => {
     const proceed = heldTransition.current;
-    heldTransition.current = null;
-    setPending(false);
+    clearPendingState();
+    if (!proceed) return;
     // An approved discard may trigger navigate()/setSearchParams() before React commits isDirty=false.
     allowNextNavigation?.();
-    proceed?.();
-  }, [allowNextNavigation]);
+    proceed();
+  }, [allowNextNavigation, clearPendingState]);
 
   const cancel = useCallback(() => {
-    heldTransition.current = null;
-    setPending(false);
+    clearPendingState();
     resetBlockedNavigation?.();
-  }, [resetBlockedNavigation]);
+  }, [clearPendingState, resetBlockedNavigation]);
 
   useEffect(() => {
     if (!isDirty && pending) {
-      heldTransition.current = null;
-      setPending(false);
+      clearPendingState();
     }
-  }, [isDirty, pending]);
+  }, [clearPendingState, isDirty, pending]);
+
+  useEffect(() => () => releaseActiveAttempt(), [releaseActiveAttempt]);
 
   useEffect(() => {
     if (!isDirty) return;

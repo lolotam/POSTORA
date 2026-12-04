@@ -21,14 +21,18 @@ import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 interface GuardedHarnessProps {
   initialDirty?: boolean;
   sameEditorTabBypass?: boolean;
+  sameEditorBypassPath?: string;
   onRequestDiscard?: (destination?: string) => void;
+  onExposeConfirmDiscard?: (confirm: () => void) => void;
   externalDirtySignal?: { subscribe: (cb: (dirty: boolean) => void) => () => void };
 }
 
 function GuardedHarness({
   initialDirty = true,
   sameEditorTabBypass = false,
+  sameEditorBypassPath = "/guarded",
   onRequestDiscard,
+  onExposeConfirmDiscard,
   externalDirtySignal,
 }: GuardedHarnessProps) {
   const [dirty, setDirty] = useState(initialDirty);
@@ -36,6 +40,10 @@ function GuardedHarness({
   const navigate = useNavigate();
   const { guard, pending, confirmDiscard, cancel } = useUnsavedChangesGuard(dirty);
   const { guardLinkClick, interceptNavigation } = useShellNavigationGuard();
+
+  useEffect(() => {
+    onExposeConfirmDiscard?.(confirmDiscard);
+  }, [confirmDiscard, onExposeConfirmDiscard]);
 
   useEffect(() => {
     if (!externalDirtySignal) return;
@@ -47,14 +55,14 @@ function GuardedHarness({
       onRequestDiscard?.(destination);
       if (sameEditorTabBypass && destination) {
         const parsed = new URL(destination, "http://local");
-        if (parsed.pathname === "/guarded") {
+        if (parsed.pathname === sameEditorBypassPath) {
           return false;
         }
       }
       guard(proceed);
       return true;
     },
-    [guard, onRequestDiscard, sameEditorTabBypass],
+    [guard, onRequestDiscard, sameEditorBypassPath, sameEditorTabBypass],
   );
 
   useRegisterShellNavigationGuard(dirty, handleRequestDiscard);
@@ -121,6 +129,7 @@ function ShellTestLayout() {
 function createGuardRouter(
   initialEntries: string[],
   guardedElement: React.ReactElement,
+  initialIndex?: number,
 ) {
   return createMemoryRouter(
     [
@@ -130,10 +139,11 @@ function createGuardRouter(
           { path: "/dashboard", element: <div>Dashboard view</div> },
           { path: "/settings", element: <div>Settings view</div> },
           { path: "/guarded", element: guardedElement },
+          { path: "/canvas", element: guardedElement },
         ],
       },
     ],
-    { initialEntries },
+    { initialEntries, initialIndex },
   );
 }
 
@@ -319,5 +329,108 @@ describe("ShellNavigationBlocker (#570 item 4)", () => {
       const blockers = Array.from(router.state.blockers.values());
       expect(blockers.every((b) => b.state === "unblocked")).toBe(true);
     });
+  });
+
+  it.each([
+    {
+      label: "untitled draft (/canvas)",
+      entries: ["/canvas?id=wf-saved", "/canvas?view=grid", "/canvas"],
+      staySearch: "?view=grid",
+    },
+    {
+      label: "loaded workflow (/canvas?id=wf-1)",
+      entries: ["/canvas?id=wf-saved", "/canvas?id=wf-1&panel=logs", "/canvas?id=wf-1"],
+      staySearch: "?id=wf-1&panel=logs",
+    },
+  ])(
+    "blocks browser Back from dirty $label to a different workflow ?id= while allowing same-workflow /canvas transitions (htL_)",
+    async ({ entries, staySearch }) => {
+      const onRequestDiscard = vi.fn();
+      const router = createGuardRouter(
+        entries,
+        <GuardedHarness
+          initialDirty
+          sameEditorTabBypass
+          sameEditorBypassPath="/canvas"
+          onRequestDiscard={onRequestDiscard}
+        />,
+      );
+      render(<RouterProvider router={router} />);
+
+      // Same-workflow /canvas transition without changing `id` proceeds seamlessly
+      await act(async () => {
+        await router.navigate(-1);
+      });
+      await waitFor(() => expect(router.state.location.search).toBe(staySearch));
+      expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+      expect(onRequestDiscard).toHaveBeenLastCalledWith(`/canvas${staySearch}`);
+
+      // Back to /canvas?id=wf-saved switches workflow id -> must prompt BEFORE history moves
+      await act(async () => {
+        await router.navigate(-1);
+      });
+      expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+      expect(router.state.location.search).toBe(staySearch);
+      expect(onRequestDiscard).toHaveBeenLastCalledWith(undefined);
+
+      // Keep editing keeps current workflow and stays dirty
+      fireEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+      expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+      expect(router.state.location.search).toBe(staySearch);
+
+      // Subsequent Back to /canvas?id=wf-saved prompts again and completes on Discard
+      await act(async () => {
+        await router.navigate(-1);
+      });
+      expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /discard changes/i }));
+      await waitFor(() => expect(router.state.location.search).toBe("?id=wf-saved"));
+    },
+  );
+
+  it("closes stale discard dialog and invalidates obsolete callback when Forward to same-editor tab supersedes blocked Back (htMF)", async () => {
+    let latestConfirmDiscard: (() => void) | null = null;
+    const router = createGuardRouter(
+      ["/dashboard", "/guarded?tab=settings", "/guarded?tab=knowledge"],
+      <GuardedHarness
+        initialDirty
+        sameEditorTabBypass
+        onExposeConfirmDiscard={(fn) => {
+          latestConfirmDiscard = fn;
+        }}
+      />,
+      1,
+    );
+    render(<RouterProvider router={router} />);
+
+    // Browser Back to /dashboard blocks and opens discard dialog
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/guarded");
+    expect(router.state.location.search).toBe("?tab=settings");
+    const staleConfirm = latestConfirmDiscard;
+
+    // Before answering, browser Forward to same-editor tab proceeds -> supersedes Back blocker
+    await act(async () => {
+      await router.navigate(1);
+    });
+    await waitFor(() => expect(screen.getByTestId("tab-param")).toHaveTextContent("knowledge"));
+    expect(screen.queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId("dirty-state")).toHaveTextContent("dirty");
+
+    // Clicking/invoking any stale confirm from the superseded attempt must NOT replay Back to /dashboard
+    act(() => {
+      staleConfirm?.();
+    });
+    expect(router.state.location.pathname).toBe("/guarded");
+    expect(router.state.location.search).toBe("?tab=knowledge");
+
+    // Guard remains armed for leaving the route
+    await act(async () => {
+      await router.navigate(-2);
+    });
+    expect(await screen.findByText(/you have unsaved changes/i)).toBeInTheDocument();
   });
 });

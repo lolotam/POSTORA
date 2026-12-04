@@ -112,7 +112,6 @@ export default function UnifiedAgentSetupPage({ lockedPlatform }: UnifiedAgentSe
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const [agentDirty, setAgentDirty] = useState(false);
-  const { guard, pending, confirmDiscard, cancel } = useUnsavedChangesGuard(agentDirty);
   const { flags, isLoading: flagsLoading } = useFeatureFlags();
 
   const {
@@ -126,8 +125,15 @@ export default function UnifiedAgentSetupPage({ lockedPlatform }: UnifiedAgentSe
     editorKey,
   } = resolveAgentEditorState(searchParams, lockedPlatform);
 
+  const isFeatureDisabledRedirect = !flagsLoading && !flags[PLATFORM_FLAG[platform]];
+  const effectiveDirty = agentDirty && !isFeatureDisabledRedirect;
+  const { guard, pending, confirmDiscard, cancel } = useUnsavedChangesGuard(effectiveDirty);
+
   const handleShellNavigationGuard = useCallback(
     (proceed: () => void, destination?: string) => {
+      if (isFeatureDisabledRedirect) {
+        return false;
+      }
       if (destination) {
         const parsed = new URL(destination, "http://local");
         const destPath = parsed.pathname.replace(/\/+$/, "").toLowerCase();
@@ -144,9 +150,9 @@ export default function UnifiedAgentSetupPage({ lockedPlatform }: UnifiedAgentSe
       guard(proceed);
       return true;
     },
-    [location.pathname, editorKey, guard, lockedPlatform],
+    [editorKey, guard, isFeatureDisabledRedirect, location.pathname, lockedPlatform],
   );
-  useRegisterShellNavigationGuard(agentDirty, handleShellNavigationGuard);
+  useRegisterShellNavigationGuard(effectiveDirty, handleShellNavigationGuard);
 
   if (flagsLoading) {
     return (
@@ -158,7 +164,7 @@ export default function UnifiedAgentSetupPage({ lockedPlatform }: UnifiedAgentSe
     );
   }
 
-  if (!flagsLoading && !flags[PLATFORM_FLAG[platform]]) {
+  if (isFeatureDisabledRedirect) {
     return <Navigate to="/dashboard" replace />;
   }
 

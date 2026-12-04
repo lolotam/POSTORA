@@ -39,6 +39,36 @@ export interface ShellChromeContextValue {
   consumeNavigationBypass?: () => boolean;
   registerBlockerReset?: (reset: (() => void) | null) => void;
   resetBlockedNavigation?: () => void;
+  registerBlockedDismiss?: (dismiss: () => void) => number | null;
+  clearBlockedDismiss?: (attemptId: number) => void;
+}
+
+function normalizeGuardPathname(pathname: string): string {
+  return pathname.replace(/\/+$/, "").toLowerCase();
+}
+
+/**
+ * Omits the destination string when staying on `/canvas` switches to a different
+ * non-empty workflow `id`, so Canvas's same-pathname bypass cannot discard unsaved
+ * draft edits during Back/Forward or shell navigation without prompting first.
+ */
+export function resolveShellGuardDestination(
+  currentLocation: { pathname: string; search: string },
+  destination?: string,
+): string | undefined {
+  if (!destination) return undefined;
+  const parsed = new URL(destination, "http://local");
+  if (
+    normalizeGuardPathname(currentLocation.pathname) === "/canvas" &&
+    normalizeGuardPathname(parsed.pathname) === "/canvas"
+  ) {
+    const currentId = new URLSearchParams(currentLocation.search).get("id");
+    const nextId = parsed.searchParams.get("id");
+    if (nextId && nextId !== currentId) {
+      return undefined;
+    }
+  }
+  return destination;
 }
 
 export const ShellChromeStateContext = createContext<ShellChromeContextValue | null>(null);
@@ -134,7 +164,7 @@ function isModifiedClick(event: MouseEvent): boolean {
  * registered for the current pathname.
  */
 export function useShellNavigationGuard() {
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
   const ctx = useContext(ShellChromeStateContext);
   const navigationGuard = ctx?.navigationGuard ?? null;
   const allowNextNavigation = ctx?.allowNextNavigation;
@@ -148,7 +178,8 @@ export function useShellNavigationGuard() {
         allowNextNavigation?.();
         proceed();
       };
-      const shouldBlock = navigationGuard.requestDiscard(approvedProceed, destination) !== false;
+      const guardDestination = resolveShellGuardDestination({ pathname, search }, destination);
+      const shouldBlock = navigationGuard.requestDiscard(approvedProceed, guardDestination) !== false;
       if (!shouldBlock) {
         // An unblocked in-shell navigation (e.g. same-editor tab link) proceeds via
         // Link/navigate right after this returns; bypass the Data Router blocker for it.
@@ -156,7 +187,7 @@ export function useShellNavigationGuard() {
       }
       return shouldBlock;
     },
-    [allowNextNavigation, navigationGuard, pathname],
+    [allowNextNavigation, navigationGuard, pathname, search],
   );
 
   const guardLinkClick = useCallback(
