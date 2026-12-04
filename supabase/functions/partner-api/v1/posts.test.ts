@@ -529,7 +529,7 @@ Deno.test("C1b: a replayed POST /v1/posts says Idempotency-Replayed and returns 
   assertEquals(res.headers.get("Idempotency-Replayed"), "true");
   assertEquals(await res.json(), stored);
   // A replay never re-creates: the create RPC was not called.
-  assertEquals(client.rpcCalls.some((c) => c.name === "partner_create_post"), false);
+  assertEquals(client.rpcCalls.some((c: { name: string }) => c.name === "partner_create_post"), false);
 });
 
 Deno.test("C2: empty targets array or missing targets answers invalid_request (400)", async () => {

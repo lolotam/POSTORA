@@ -40,6 +40,9 @@ const RPC_TOKEN = "rpc-user-token-only";
 const PAGE_CREDENTIAL_ID = "33333333-3333-4333-8333-333333333333";
 const PAGE_CAPTURE_ID = "726f97c3-305f-4674-a89d-79c4463b506a";
 const PAGE_PROVIDER_USER_ID = "fb-user-9001";
+// The captured user grant must stay valid whenever the suite runs; a fixed date
+// turns into an expired grant once the calendar passes it.
+const USER_GRANT_EXPIRES_AT = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
 const PAGE_CONNECTION_VERSION = 4;
 const CAPTURED_USER_TOKEN = "captured-user-secret-must-not-leak";
 const DERIVED_PAGE_TOKEN = "derived-page-token-must-not-leak";
@@ -491,7 +494,7 @@ function pageBeginWire(row: AccountRow): Record<string, unknown> {
         credential_id: PAGE_CREDENTIAL_ID,
         revision: 7,
         provider_user_id: PAGE_PROVIDER_USER_ID,
-        token_expires_at: "2027-02-01T00:00:00+00:00",
+        token_expires_at: USER_GRANT_EXPIRES_AT,
       },
       members: [
         {
@@ -533,7 +536,7 @@ function pageBeginWire(row: AccountRow): Record<string, unknown> {
         credential_id: PAGE_CREDENTIAL_ID,
         credential_revision: 7,
         token: CAPTURED_USER_TOKEN,
-        token_expires_at: "2027-02-01T00:00:00+00:00",
+        token_expires_at: USER_GRANT_EXPIRES_AT,
         refresh_token: null,
       },
     ],

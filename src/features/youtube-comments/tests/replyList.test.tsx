@@ -113,11 +113,16 @@ const twoPages = async ({ cursor }: { cursor?: string | null }) => cursor
   ? { items: [reply("c-r2", "text r2"), reply("c-r3", "text r3", { is_own: true })], next: null }
   : { items: [reply("c-r1", "text r1")], next: "cur-2" };
 
+async function clickMoreReplies() {
+  await waitFor(() => expect(screen.getByRole("button", { name: "More replies" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "More replies" }));
+}
+
 async function openReplyPageTwo() {
   await screen.findByText("the parent");
   fireEvent.click(screen.getAllByRole("button", { name: "Load replies" })[0]);
   await screen.findByText("text r1");
-  fireEvent.click(screen.getByRole("button", { name: "More replies" }));
+  await clickMoreReplies();
   await screen.findByText("text r3");
 }
 
@@ -147,11 +152,60 @@ describe("T6 B3: drafts outlive the row that shows them", () => {
     // The reply block tells the owner that a draft is waiting on a row that is not loaded.
     expect(screen.getByTestId("yt-stage4-draft-waiting")).toBeInTheDocument();
 
-    fireEvent.click(await screen.findByRole("button", { name: "More replies" }));
+    await clickMoreReplies();
     await screen.findByText("text r3");
     expect((within(cardOf("text r2")).getByLabelText("Write a reply") as HTMLTextAreaElement).value).toBe("draft for r2");
     expect((within(cardOf("text r3")).getByLabelText("Edit your comment") as HTMLTextAreaElement).value).toBe("edited r3");
     expect(screen.queryByTestId("yt-stage4-draft-waiting")).not.toBeInTheDocument();
+  });
+
+  it("waits for an in-flight first-page reload to finish before clicking 'More replies'", async () => {
+    let resolveDelayedFirstPage: ((page: { items: Stage4CommentRow[]; next: string | null }) => void) | null = null;
+    let holdNextFirstPage = false;
+
+    const gateway = makeGateway({
+      replyPage: async (params) => {
+        if (holdNextFirstPage && !params.cursor) {
+          holdNextFirstPage = false;
+          return new Promise((resolve) => {
+            resolveDelayedFirstPage = resolve;
+          });
+        }
+        return twoPages(params);
+      },
+    });
+
+    renderScreen(gateway);
+    await openReplyPageTwo();
+    await typeDrafts();
+
+    holdNextFirstPage = true;
+    const replyPageMock = gateway.replyPage as ReturnType<typeof vi.fn>;
+    const callsBeforeRefresh = replyPageMock.mock.calls.length;
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh comments" }));
+    await waitFor(() => expect(screen.queryByText("text r2")).not.toBeInTheDocument());
+    await waitFor(() => expect(resolveDelayedFirstPage).not.toBeNull());
+
+    // Cached page-0 renders "More replies" while the first-page reload is still in flight; it must stay disabled.
+    expect(screen.getByRole("button", { name: "More replies" })).toBeDisabled();
+    expect(replyPageMock).toHaveBeenCalledTimes(callsBeforeRefresh + 1);
+
+    let clicked = false;
+    const pendingClick = clickMoreReplies().then(() => {
+      clicked = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(clicked).toBe(false);
+    expect(screen.queryByText("text r3")).not.toBeInTheDocument();
+
+    resolveDelayedFirstPage!({ items: [reply("c-r1", "text r1")], next: "cur-2" });
+    await pendingClick;
+    expect(clicked).toBe(true);
+
+    await screen.findByText("text r3");
+    expect((within(cardOf("text r2")).getByLabelText("Write a reply") as HTMLTextAreaElement).value).toBe("draft for r2");
+    expect((within(cardOf("text r3")).getByLabelText("Edit your comment") as HTMLTextAreaElement).value).toBe("edited r3");
   });
 
   it("the same after a confirmed action on another thread", async () => {
@@ -173,7 +227,7 @@ describe("T6 B3: drafts outlive the row that shows them", () => {
     await waitFor(() => expect((gateway.edit as ReturnType<typeof vi.fn>)).toHaveBeenCalled());
     await waitFor(() => expect(screen.queryByText("text r2")).not.toBeInTheDocument());
 
-    fireEvent.click(await screen.findByRole("button", { name: "More replies" }));
+    await clickMoreReplies();
     await screen.findByText("text r3");
     expect((within(cardOf("text r2")).getByLabelText("Write a reply") as HTMLTextAreaElement).value).toBe("draft for r2");
     expect((within(cardOf("text r3")).getByLabelText("Edit your comment") as HTMLTextAreaElement).value).toBe("edited r3");
@@ -200,7 +254,7 @@ describe("T6 B3: drafts outlive the row that shows them", () => {
     // The confirmed receipt reloads the chain and unmounts the page-two row.
     await waitFor(() => expect(screen.queryByText("text r3")).not.toBeInTheDocument());
     expect(screen.getByTestId("yt-stage4-draft-waiting")).toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("button", { name: "More replies" }));
+    await clickMoreReplies();
     await screen.findByText("text r3");
     expect(editor().value).toBe("newer text");
   });
@@ -216,7 +270,7 @@ describe("T6 B3: drafts outlive the row that shows them", () => {
     fireEvent.click(screen.getByRole("button", { name: "Refresh comments" }));
     await waitFor(() => expect(screen.queryByText("text r2")).not.toBeInTheDocument());
     expect(screen.queryByTestId("yt-stage4-draft-waiting")).not.toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("button", { name: "More replies" }));
+    await clickMoreReplies();
     await screen.findByText("text r2");
     expect(within(cardOf("text r2")).queryByLabelText("Write a reply")).not.toBeInTheDocument();
   });
@@ -234,7 +288,7 @@ describe("T6 B3: drafts outlive the row that shows them", () => {
     await waitFor(() => expect(screen.queryByText("text r2")).not.toBeInTheDocument());
     await screen.findByText("text r1");
     expect(screen.queryByTestId("yt-stage4-draft-waiting")).not.toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("button", { name: "More replies" }));
+    await clickMoreReplies();
     await screen.findByText("text r2");
     expect(within(cardOf("text r2")).queryByLabelText("Write a reply")).not.toBeInTheDocument();
   });
@@ -305,7 +359,7 @@ describe("T6 B4: reload from the start reads the thread list first", () => {
     await screen.findByText("the parent");
     fireEvent.click(screen.getByRole("button", { name: "Load replies" }));
     await screen.findByText("text r1");
-    fireEvent.click(screen.getByRole("button", { name: "More replies" }));
+    await clickMoreReplies();
     fireEvent.click(await screen.findByRole("button", { name: "Reload from the start" }));
 
     await screen.findByText("text r1 reloaded");
