@@ -31,6 +31,40 @@ import {
 } from "../_shared/analyticsToolSchemas.ts";
 import { NOT_YET_GRANTABLE_SCOPES } from "../_shared/mcpScopes.ts";
 import { MEDIA_QUOTA_CODE } from "../_shared/mediaQuotaError.ts";
+import { POLICY_KEYS } from "../_shared/businessProfileText.ts";
+import { isEventProcedureKey, PROCEDURE_KEYS, TEMPLATES } from "../_shared/procedures/templates.ts";
+
+const AGENT_PROFILE_POLICY_PROVENANCE = Object.fromEntries(
+  POLICY_KEYS.map((key) => [`config.business_profile.policies.${key}`, "owner_authored"] as const),
+);
+
+const AGENT_PROCEDURE_PROVENANCE = Object.fromEntries(
+  PROCEDURE_KEYS.flatMap((procKey) => {
+    const entries: Array<[string, "owner_authored"]> = [
+      [`config.agent_behavior.procedures.${procKey}.enabled`, "owner_authored"],
+      [`config.agent_behavior.procedures.${procKey}.closing`, "owner_authored"],
+      [`config.agent_behavior.procedures.${procKey}.prompts`, "owner_authored"],
+      ...TEMPLATES[procKey].fields.map((field) =>
+        [`config.agent_behavior.procedures.${procKey}.prompts.${field.name}`, "owner_authored"] as [string, "owner_authored"]
+      ),
+    ];
+    if (procKey === "product_finder") {
+      entries.push([`config.agent_behavior.procedures.${procKey}.questions[]`, "owner_authored"]);
+    }
+    if (procKey === "booking") {
+      entries.push([`config.agent_behavior.procedures.${procKey}.services[]`, "owner_authored"]);
+    }
+    if (isEventProcedureKey(procKey)) {
+      entries.push([`config.agent_behavior.procedures.${procKey}.consent_attested_at`, "owner_authored"]);
+      entries.push([`config.agent_behavior.procedures.${procKey}.qr_risk_acknowledged_at`, "owner_authored"]);
+    }
+    if (procKey === "review_request") {
+      entries.push([`config.agent_behavior.procedures.${procKey}.delay_days`, "owner_authored"]);
+      entries.push([`config.agent_behavior.procedures.${procKey}.review_url`, "owner_authored"]);
+    }
+    return entries;
+  }),
+);
 
 /**
  * Confirmation input field shared by tools with a Phase 0 `confirm: true`
@@ -1582,6 +1616,9 @@ export const TOOL_REGISTRY = {
       social_account_id: z.string().uuid().optional().describe(
         "Optional Pinterest social account UUID (from list_accounts). Required when multiple Pinterest accounts are connected.",
       ),
+      bookmark: z.string().trim().min(1).max(512).optional().describe(
+        "Optional Pinterest pagination bookmark cursor (next_bookmark) from a previous call.",
+      ),
     }),
     kind: "read",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
@@ -1591,6 +1628,7 @@ export const TOOL_REGISTRY = {
     backend: { method: "GET", path: "/api/v1/pinterest/boards" },
     errorCodes: [
       ...COMMON_MCP_ERRORS,
+      "INVALID_REQUEST",
       "INVALID_ACCOUNT_ID",
       "ACCOUNT_NOT_FOUND",
       "AMBIGUOUS_ACCOUNT",
@@ -1606,6 +1644,7 @@ export const TOOL_REGISTRY = {
       "boards[].name": "owner_authored",
       "boards[].privacy": "owner_authored",
       "boards[].pin_count": "owner_authored",
+      next_bookmark: "postora_generated",
     },
   }),
 
@@ -1706,7 +1745,7 @@ export const TOOL_REGISTRY = {
       file_type: z.enum(["image", "video"]).optional().describe("Optional filter by media type"),
       folder_path: z.string().max(500).optional().describe("Optional folder path filter, e.g. / or /campaigns"),
       limit: z.number().int().min(1).max(100).optional().describe("Number of items to return (1-100, default 50)"),
-      offset: z.number().int().min(0).optional().describe("Pagination offset (default 0)"),
+      offset: z.number().int().min(0).max(100_000).optional().describe("Pagination offset (0-100000, default 0)"),
     }),
     kind: "read",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
@@ -1779,7 +1818,7 @@ export const TOOL_REGISTRY = {
     inputSchema: z.object({
       platform: z.string().optional().describe("Optional filter by target platform"),
       limit: z.number().int().min(1).max(100).optional().describe("Number of templates to return (1-100, default 50)"),
-      offset: z.number().int().min(0).optional().describe("Pagination offset (default 0)"),
+      offset: z.number().int().min(0).max(100_000).optional().describe("Pagination offset (0-100000, default 0)"),
     }),
     kind: "read",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
@@ -1853,7 +1892,22 @@ export const TOOL_REGISTRY = {
       "config.handoff_on_request": "owner_authored",
       "config.handoff_on_low_confidence": "owner_authored",
       "config.business_profile": "owner_authored",
+      "config.business_profile.industry": "owner_authored",
+      "config.business_profile.products": "owner_authored",
+      "config.business_profile.notes": "owner_authored",
+      "config.business_profile.policies": "owner_authored",
+      ...AGENT_PROFILE_POLICY_PROVENANCE,
+      "config.business_profile.faqs[].q": "owner_authored",
+      "config.business_profile.faqs[].a": "owner_authored",
       "config.agent_behavior": "owner_authored",
+      "config.agent_behavior.tone": "owner_authored",
+      "config.agent_behavior.response_length": "owner_authored",
+      "config.agent_behavior.goals[]": "owner_authored",
+      "config.agent_behavior.greeting": "owner_authored",
+      "config.agent_behavior.instruction_blocks[].title": "owner_authored",
+      "config.agent_behavior.instruction_blocks[].body": "owner_authored",
+      "config.agent_behavior.procedures": "owner_authored",
+      ...AGENT_PROCEDURE_PROVENANCE,
       "config.escalation_timeout_minutes": "owner_authored",
       "config.web_search_enabled": "owner_authored",
       "config.created_at": "postora_generated",
@@ -1869,7 +1923,7 @@ export const TOOL_REGISTRY = {
       platform: z.enum(["whatsapp", "facebook", "instagram", "threads", "youtube"]).describe("AI agent platform"),
       account_id: z.string().uuid().optional().describe("Optional owned social account UUID filter"),
       limit: z.number().int().min(1).max(100).optional().describe("Page size (1-100, default 20)"),
-      cursor: z.string().optional().describe("Pagination cursor from a previous call"),
+      cursor: z.string().trim().min(1).max(2048).optional().describe("Pagination cursor from a previous call"),
     }),
     kind: "read",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
@@ -1903,7 +1957,7 @@ export const TOOL_REGISTRY = {
       platform: z.enum(["whatsapp", "facebook", "instagram"]).describe("Messaging platform"),
       account_id: z.string().uuid().optional().describe("Optional owned social account UUID filter"),
       limit: z.number().int().min(1).max(100).optional().describe("Page size (1-100, default 20)"),
-      cursor: z.string().optional().describe("Pagination cursor from a previous call"),
+      cursor: z.string().trim().min(1).max(2048).optional().describe("Pagination cursor from a previous call"),
     }),
     kind: "read",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
@@ -1942,10 +1996,10 @@ export const TOOL_REGISTRY = {
         "Optional owned social account UUID (required for away/keyword rules when multiple accounts exist on the platform).",
       ),
       rule_kind: z.enum(["all", "auto_reply", "comment_workflow"]).optional().describe(
-        "Filter by rule family (default all)",
+        "Filter by rule family (default all). auto_reply supports whatsapp/facebook/instagram; comment_workflow supports facebook/instagram/threads/youtube; all returns the families supported on the target platform.",
       ),
       limit: z.number().int().min(1).max(100).optional().describe("Page size (1-100, default 20)"),
-      cursor: z.string().optional().describe("Pagination cursor from a previous call"),
+      cursor: z.string().trim().min(1).max(2048).optional().describe("Pagination cursor from a previous call"),
     }),
     kind: "read",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
@@ -1974,6 +2028,7 @@ export const TOOL_REGISTRY = {
       "auto_reply_rules[].is_active": "owner_authored",
       "auto_reply_rules[].schedule_start": "owner_authored",
       "auto_reply_rules[].schedule_end": "owner_authored",
+      "auto_reply_rules[].schedule_days": "owner_authored",
       "auto_reply_rules[].schedule_days[]": "owner_authored",
       "auto_reply_rules[].created_at": "postora_generated",
       "auto_reply_rules[].updated_at": "postora_generated",
@@ -2042,7 +2097,7 @@ export const TOOL_REGISTRY = {
         "Optional ingestion status filter",
       ),
       limit: z.number().int().min(1).max(100).optional().describe("Page size (1-100, default 50)"),
-      offset: z.number().int().min(0).optional().describe("Pagination offset (default 0)"),
+      offset: z.number().int().min(0).max(100_000).optional().describe("Pagination offset (0-100000, default 0)"),
     }),
     kind: "read",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
@@ -2108,7 +2163,13 @@ export const TOOL_REGISTRY = {
       "templates[].language": "owner_authored",
       "templates[].status": "postora_generated",
       "templates[].category": "owner_authored",
-      "templates[].components": "owner_authored",
+      "templates[].components[].type": "owner_authored",
+      "templates[].components[].format": "owner_authored",
+      "templates[].components[].text": "owner_authored",
+      "templates[].components[].buttons[].type": "owner_authored",
+      "templates[].components[].buttons[].text": "owner_authored",
+      "templates[].components[].buttons[].url": "owner_authored",
+      "templates[].components[].buttons[].phone_number": "owner_authored",
     },
   }),
 
@@ -2164,6 +2225,12 @@ export const TOOL_REGISTRY = {
       catalog_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional().describe(
         "Optional catalog ID owned by this WhatsApp Business Account; when passed, also lists products.",
       ),
+      limit: z.number().int().min(1).max(100).optional().describe(
+        "Maximum products to return when catalog_id is supplied (1-100, default 100).",
+      ),
+      after: z.string().trim().min(1).max(512).optional().describe(
+        "Optional products pagination cursor (next_cursor) from a previous call; requires catalog_id.",
+      ),
     }),
     kind: "read",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
@@ -2198,6 +2265,7 @@ export const TOOL_REGISTRY = {
       "products[].price": "owner_authored",
       "products[].currency": "owner_authored",
       "products[].availability": "owner_authored",
+      next_cursor: "postora_generated",
     },
   }),
 } as const satisfies Record<string, ToolRegistryEntry>;

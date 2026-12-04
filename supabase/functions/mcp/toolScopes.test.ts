@@ -431,6 +431,45 @@ Deno.test("Phase 2 tools enforce existing read scopes and block automation:read/
   }
 });
 
+Deno.test("OAuth tokens cannot use Phase 2 automation:read or whatsapp:read even if stored on the token", () => {
+  const overGrantedOAuth = granted(
+    ...DEFAULT_SCOPES,
+    "automation:read",
+    "whatsapp:read",
+    "comments:read",
+    "comments:write",
+    "messages:read",
+    "messages:write",
+  );
+
+  assertEquals(missingScope(overGrantedOAuth, "get_agent_config"), "automation:read");
+  assertEquals(missingScope(overGrantedOAuth, "list_agent_tools"), "automation:read");
+  assertEquals(missingScope(overGrantedOAuth, "list_conversation_modes"), "automation:read");
+  assertEquals(missingScope(overGrantedOAuth, "list_auto_reply_rules"), "automation:read");
+  assertEquals(missingScope(overGrantedOAuth, "get_automation_handlers"), "automation:read");
+  assertEquals(missingScope(overGrantedOAuth, "list_knowledge_sources"), "automation:read");
+
+  assertEquals(missingScope(overGrantedOAuth, "list_whatsapp_templates"), "whatsapp:read");
+  assertEquals(missingScope(overGrantedOAuth, "get_whatsapp_analytics"), "whatsapp:read");
+  assertEquals(missingScope(overGrantedOAuth, "get_whatsapp_catalog"), "whatsapp:read");
+
+  // Also ensure conditionalScopes gated behind NOT_YET_GRANTABLE_SCOPES stay refused
+  assertEquals(
+    missingScope(overGrantedOAuth, "register_webhook", {
+      url: "https://hooks.example.com/events",
+      events: ["message.received"],
+    }),
+    "messages:read",
+  );
+  assertEquals(
+    missingScope(overGrantedOAuth, "register_webhook", {
+      url: "https://hooks.example.com/events",
+      events: ["comment.instagram"],
+    }),
+    "comments:read",
+  );
+});
+
 Deno.test("an unclassified tool is refused over OAuth and allowed for an API key", () => {
   const grant = granted("posts:read");
 

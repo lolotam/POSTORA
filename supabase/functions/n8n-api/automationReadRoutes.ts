@@ -4,17 +4,39 @@ import {
   getAutomationHandlers,
   listAgentTools,
 } from "../_shared/agentConfigOps.ts";
+import {
+  AGENT_GOALS,
+  AGENT_RESPONSE_LENGTHS,
+  AGENT_TONES,
+} from "../_shared/agentBehavior.ts";
+import {
+  BUSINESS_INDUSTRIES,
+  POLICY_KEYS,
+} from "../_shared/businessProfileText.ts";
+import { isEventProcedureKey, PROCEDURE_KEYS, TEMPLATES } from "../_shared/procedures/templates.ts";
 import { listAutoReplies } from "../partner-api/v1/autoReplies.ts";
 import { listConversationModes } from "../partner-api/v1/conversationModes.ts";
-import { decodeCursor, LIMIT_DEFAULT, LIMIT_MAX, LIMIT_MIN, type PageRequest } from "../partner-api/v1/pagination.ts";
+import {
+  type CursorPosition,
+  decodeCursor,
+  encodeCursor,
+  keysetFilter,
+  LIMIT_DEFAULT,
+  LIMIT_MAX,
+  LIMIT_MIN,
+  paginate,
+  type PageRequest,
+} from "../partner-api/v1/pagination.ts";
 import { resolveOwnedAutomationContext, verifyOwnedActiveAccountId } from "./automationAuthority.ts";
 import {
   errorRead,
+  fetchAllPaged,
   okRead,
   parseBoundedPagination,
   refuseRead,
   toReadResponse,
   type ReadResult,
+  type ReadSupabaseClient,
 } from "./readRouteHelpers.ts";
 
 const AI_AGENT_PLATFORMS = new Set(["whatsapp", "facebook", "instagram", "threads", "youtube"]);
@@ -22,8 +44,155 @@ const CONVERSATION_MODE_PLATFORMS = new Set(["whatsapp", "facebook", "instagram"
 const AUTO_REPLY_PLATFORMS = new Set(["whatsapp", "facebook", "instagram"]);
 const COMMENT_WORKFLOW_PLATFORMS = new Set(["facebook", "instagram", "threads", "youtube"]);
 const KNOWLEDGE_STATUSES = new Set(["pending", "processing", "ready", "failed"]);
+const BUSINESS_INDUSTRY_SET = new Set<string>(BUSINESS_INDUSTRIES);
+const AGENT_TONE_SET = new Set<string>(AGENT_TONES);
+const AGENT_RESPONSE_LENGTH_SET = new Set<string>(AGENT_RESPONSE_LENGTHS);
+const AGENT_GOAL_SET = new Set<string>(AGENT_GOALS);
+const PROCEDURE_PROMPT_FIELDS: Record<string, ReadonlySet<string>> = Object.fromEntries(
+  PROCEDURE_KEYS.map((key) => [key, new Set(TEMPLATES[key].fields.map((f) => f.name))]),
+);
 
-function parseKeysetPage(url: URL): { ok: true; page: PageRequest } | { ok: false; result: ReadResult } {
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function projectBusinessProfile(raw: unknown): Record<string, unknown> | null {
+  const src = asRecord(raw);
+  if (!src) return null;
+
+  const projected: Record<string, unknown> = {};
+  if (typeof src.industry === "string" && BUSINESS_INDUSTRY_SET.has(src.industry)) {
+    projected.industry = src.industry;
+  }
+  if (typeof src.products === "string") {
+    projected.products = src.products;
+  }
+  if (typeof src.notes === "string") {
+    projected.notes = src.notes;
+  }
+
+  const rawPolicies = asRecord(src.policies);
+  if (rawPolicies) {
+    const policies: Record<string, string> = {};
+    for (const key of POLICY_KEYS) {
+      if (typeof rawPolicies[key] === "string") {
+        policies[key] = rawPolicies[key] as string;
+      }
+    }
+    projected.policies = policies;
+  }
+
+  if (Array.isArray(src.faqs)) {
+    const faqs: Array<{ q: string; a: string }> = [];
+    for (const item of src.faqs) {
+      const entry = asRecord(item);
+      if (!entry || typeof entry.q !== "string" || typeof entry.a !== "string") continue;
+      faqs.push({ q: entry.q, a: entry.a });
+    }
+    projected.faqs = faqs;
+  }
+
+  return projected;
+}
+
+function projectProcedureSettings(
+  procKey: string,
+  rawProc: unknown,
+): Record<string, unknown> | null {
+  const src = asRecord(rawProc);
+  if (!src) return null;
+
+  const projected: Record<string, unknown> = {
+    enabled: src.enabled === true,
+    closing: typeof src.closing === "string" ? src.closing : "",
+  };
+
+  const allowedPrompts = PROCEDURE_PROMPT_FIELDS[procKey] ?? new Set<string>();
+  const rawPrompts = asRecord(src.prompts);
+  const prompts: Record<string, string> = {};
+  if (rawPrompts) {
+    for (const field of allowedPrompts) {
+      if (typeof rawPrompts[field] === "string") {
+        prompts[field] = rawPrompts[field] as string;
+      }
+    }
+  }
+  projected.prompts = prompts;
+
+  if (procKey === "product_finder" && Array.isArray(src.questions)) {
+    projected.questions = src.questions.filter((q): q is string => typeof q === "string");
+  }
+  if (procKey === "booking" && Array.isArray(src.services)) {
+    projected.services = src.services.filter((s): s is string => typeof s === "string");
+  }
+  if (isEventProcedureKey(procKey) && typeof src.consent_attested_at === "string") {
+    projected.consent_attested_at = src.consent_attested_at;
+  }
+  if (isEventProcedureKey(procKey) && typeof src.qr_risk_acknowledged_at === "string") {
+    projected.qr_risk_acknowledged_at = src.qr_risk_acknowledged_at;
+  }
+  if (procKey === "review_request") {
+    if (typeof src.delay_days === "number" && Number.isFinite(src.delay_days)) {
+      projected.delay_days = src.delay_days;
+    }
+    if (typeof src.review_url === "string") {
+      projected.review_url = src.review_url;
+    }
+  }
+
+  return projected;
+}
+
+function projectAgentBehavior(raw: unknown): Record<string, unknown> | null {
+  const src = asRecord(raw);
+  if (!src) return null;
+
+  const projected: Record<string, unknown> = {};
+  if (typeof src.tone === "string" && AGENT_TONE_SET.has(src.tone)) {
+    projected.tone = src.tone;
+  }
+  if (
+    typeof src.response_length === "string" &&
+    AGENT_RESPONSE_LENGTH_SET.has(src.response_length)
+  ) {
+    projected.response_length = src.response_length;
+  }
+  if (Array.isArray(src.goals)) {
+    projected.goals = src.goals.filter(
+      (g): g is string => typeof g === "string" && AGENT_GOAL_SET.has(g),
+    );
+  }
+  if (typeof src.greeting === "string") {
+    projected.greeting = src.greeting;
+  }
+  if (Array.isArray(src.instruction_blocks)) {
+    const blocks: Array<{ title: string; body: string }> = [];
+    for (const item of src.instruction_blocks) {
+      const block = asRecord(item);
+      if (!block || typeof block.title !== "string" || typeof block.body !== "string") continue;
+      blocks.push({ title: block.title, body: block.body });
+    }
+    projected.instruction_blocks = blocks;
+  }
+
+  const rawProcedures = asRecord(src.procedures);
+  if (rawProcedures) {
+    const procedures: Record<string, unknown> = {};
+    for (const key of PROCEDURE_KEYS) {
+      if (key in rawProcedures && rawProcedures[key] !== undefined) {
+        const proc = projectProcedureSettings(key, rawProcedures[key]);
+        if (proc) procedures[key] = proc;
+      }
+    }
+    projected.procedures = procedures;
+  }
+
+  return projected;
+}
+
+function parseKeysetLimit(url: URL): { ok: true; limit: number } | { ok: false; result: ReadResult } {
   let limit = LIMIT_DEFAULT;
   const rawLimit = url.searchParams.get("limit");
   if (rawLimit !== null) {
@@ -36,11 +205,18 @@ function parseKeysetPage(url: URL): { ok: true; page: PageRequest } | { ok: fals
     }
     limit = parsed;
   }
+  return { ok: true, limit };
+}
+
+function parseKeysetPage(url: URL): { ok: true; page: PageRequest } | { ok: false; result: ReadResult } {
+  const limitRes = parseKeysetLimit(url);
+  if (!limitRes.ok) return limitRes;
 
   const rawCursor = url.searchParams.get("cursor");
   let cursor = null;
-  if (rawCursor !== null && rawCursor.trim().length > 0) {
-    cursor = decodeCursor(rawCursor.trim());
+  if (rawCursor !== null) {
+    const trimmed = rawCursor.trim();
+    cursor = trimmed.length > 0 ? decodeCursor(trimmed) : null;
     if (!cursor) {
       return {
         ok: false,
@@ -49,7 +225,124 @@ function parseKeysetPage(url: URL): { ok: true; page: PageRequest } | { ok: fals
     }
   }
 
-  return { ok: true, page: { limit, cursor } };
+  return { ok: true, page: { limit: limitRes.limit, cursor } };
+}
+
+function validateWireCursorPosition(value: unknown): CursorPosition | null | "invalid" {
+  if (value === null) return null;
+  const obj = asRecord(value);
+  if (!obj || typeof obj.t !== "string" || typeof obj.i !== "string") return "invalid";
+  const roundtrip = decodeCursor(encodeCursor({ timestamp: obj.t, id: obj.i }));
+  return roundtrip ?? "invalid";
+}
+
+function encodeCompositeAutoReplyCursor(
+  ar: CursorPosition | null,
+  cw: CursorPosition | null,
+): string | null {
+  if (!ar && !cw) return null;
+  const json = JSON.stringify({
+    ar: ar ? { t: ar.timestamp, i: ar.id } : null,
+    cw: cw ? { t: cw.timestamp, i: cw.id } : null,
+  });
+  return btoa(json).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+interface AutoReplyCursorState {
+  runAr: boolean;
+  arCursor: CursorPosition | null;
+  runCw: boolean;
+  cwCursor: CursorPosition | null;
+}
+
+function parseAutoReplyCursor(
+  rawCursor: string | null,
+  includeAutoReply: boolean,
+  includeCommentWorkflow: boolean,
+): { ok: true; state: AutoReplyCursorState } | { ok: false; result: ReadResult } {
+  if (rawCursor === null) {
+    return {
+      ok: true,
+      state: {
+        runAr: includeAutoReply,
+        arCursor: null,
+        runCw: includeCommentWorkflow,
+        cwCursor: null,
+      },
+    };
+  }
+
+  const trimmed = rawCursor.trim();
+  if (!trimmed) {
+    return { ok: false, result: errorRead(400, "INVALID_CURSOR", "cursor is invalid or malformed.") };
+  }
+
+  let parsed: unknown;
+  try {
+    const padded = trimmed.replaceAll("-", "+").replaceAll("_", "/");
+    const json = atob(padded + "=".repeat((4 - (padded.length % 4)) % 4));
+    parsed = JSON.parse(json);
+  } catch {
+    return { ok: false, result: errorRead(400, "INVALID_CURSOR", "cursor is invalid or malformed.") };
+  }
+
+  const obj = asRecord(parsed);
+  if (!obj) {
+    return { ok: false, result: errorRead(400, "INVALID_CURSOR", "cursor is invalid or malformed.") };
+  }
+
+  if ("ar" in obj || "cw" in obj) {
+    if (!("ar" in obj && "cw" in obj)) {
+      return { ok: false, result: errorRead(400, "INVALID_CURSOR", "cursor is invalid or malformed.") };
+    }
+    const ar = validateWireCursorPosition(obj.ar);
+    const cw = validateWireCursorPosition(obj.cw);
+    if (ar === "invalid" || cw === "invalid" || (!ar && !cw)) {
+      return { ok: false, result: errorRead(400, "INVALID_CURSOR", "cursor is invalid or malformed.") };
+    }
+    if ((ar !== null && !includeAutoReply) || (cw !== null && !includeCommentWorkflow)) {
+      return {
+        ok: false,
+        result: errorRead(400, "INVALID_CURSOR", "cursor is not compatible with this rule_kind or platform."),
+      };
+    }
+    return {
+      ok: true,
+      state: {
+        runAr: includeAutoReply && ar !== null,
+        arCursor: ar,
+        runCw: includeCommentWorkflow && cw !== null,
+        cwCursor: cw,
+      },
+    };
+  }
+
+  const single = decodeCursor(trimmed);
+  if (!single) {
+    return { ok: false, result: errorRead(400, "INVALID_CURSOR", "cursor is invalid or malformed.") };
+  }
+
+  if (includeAutoReply) {
+    return {
+      ok: true,
+      state: {
+        runAr: true,
+        arCursor: single,
+        runCw: includeCommentWorkflow,
+        cwCursor: null,
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    state: {
+      runAr: false,
+      arCursor: null,
+      runCw: includeCommentWorkflow,
+      cwCursor: single,
+    },
+  };
 }
 
 function mapAgentOpFailure(error: unknown): ReadResult {
@@ -98,8 +391,8 @@ function sanitizeAgentConfigRow(raw: Record<string, unknown> | null) {
     max_tool_iterations: typeof raw.max_tool_iterations === "number" ? raw.max_tool_iterations : null,
     handoff_on_request: raw.handoff_on_request === true,
     handoff_on_low_confidence: raw.handoff_on_low_confidence === true,
-    business_profile: raw.business_profile ?? null,
-    agent_behavior: raw.agent_behavior ?? null,
+    business_profile: projectBusinessProfile(raw.business_profile),
+    agent_behavior: projectAgentBehavior(raw.agent_behavior),
     escalation_timeout_minutes: typeof raw.escalation_timeout_minutes === "number"
       ? raw.escalation_timeout_minutes
       : null,
@@ -110,8 +403,7 @@ function sanitizeAgentConfigRow(raw: Record<string, unknown> | null) {
 }
 
 export async function getAgentConfigForOwner(
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<ReadResult> {
@@ -151,8 +443,7 @@ export async function getAgentConfigForOwner(
 }
 
 export async function listAgentToolsForOwner(
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<ReadResult> {
@@ -201,8 +492,7 @@ export async function listAgentToolsForOwner(
 }
 
 export async function listConversationModesForOwner(
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<ReadResult> {
@@ -234,9 +524,21 @@ export async function listConversationModesForOwner(
   const targetAccountIds = authority.requestedAccountId
     ? [authority.requestedAccountId]
     : authority.ctx.accountIds;
+  if (targetAccountIds.length === 0) {
+    return okRead({ modes: [], next_cursor: null });
+  }
 
   try {
-    const result = await listConversationModes(authority.ctx, targetAccountIds, page.page);
+    const result = await listConversationModes(
+      authority.ctx,
+      targetAccountIds,
+      page.page,
+      {
+        activeOnly: true,
+        ownerUserId: userId,
+        workspaceIds: authority.accountWorkspaceIds,
+      },
+    );
     return okRead({
       modes: result.data,
       next_cursor: result.next_cursor ?? null,
@@ -251,8 +553,7 @@ export async function listConversationModesForOwner(
 }
 
 export async function listAutoReplyRulesForOwner(
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<ReadResult> {
@@ -294,10 +595,25 @@ export async function listAutoReplyRulesForOwner(
     );
   }
 
-  const page = parseKeysetPage(url);
-  if (!page.ok) {
-    return await refuseRead(supabase, route, { userId }, page.result);
+  const limitRes = parseKeysetLimit(url);
+  if (!limitRes.ok) {
+    return await refuseRead(supabase, route, { userId }, limitRes.result);
   }
+  const pageLimit = limitRes.limit;
+
+  const includeAutoReply = (ruleKind === "all" || ruleKind === "auto_reply") && AUTO_REPLY_PLATFORMS.has(platform);
+  const includeCommentWorkflow = (ruleKind === "all" || ruleKind === "comment_workflow") &&
+    COMMENT_WORKFLOW_PLATFORMS.has(platform);
+
+  const cursorRes = parseAutoReplyCursor(
+    url.searchParams.get("cursor"),
+    includeAutoReply,
+    includeCommentWorkflow,
+  );
+  if (!cursorRes.ok) {
+    return await refuseRead(supabase, route, { userId }, cursorRes.result);
+  }
+  const cursorState = cursorRes.state;
 
   const authority = await resolveOwnedAutomationContext(
     supabase,
@@ -308,10 +624,6 @@ export async function listAutoReplyRulesForOwner(
   );
   if (!authority.ok) return authority.result;
 
-  const includeAutoReply = (ruleKind === "all" || ruleKind === "auto_reply") && AUTO_REPLY_PLATFORMS.has(platform);
-  const includeCommentWorkflow = (ruleKind === "all" || ruleKind === "comment_workflow") &&
-    COMMENT_WORKFLOW_PLATFORMS.has(platform);
-
   if (authority.ctx.accountIds.length === 0) {
     return okRead({
       auto_reply_rules: [],
@@ -321,12 +633,16 @@ export async function listAutoReplyRulesForOwner(
   }
 
   let autoReplyRules: Array<Record<string, unknown>> = [];
-  let nextCursor: string | null = null;
-  if (includeAutoReply) {
+  let nextArCursor: CursorPosition | null = null;
+  if (cursorState.runAr) {
     try {
-      const autoReplyRes = await listAutoReplies(authority.ctx, authority.requestedAccountId, page.page);
+      const autoReplyRes = await listAutoReplies(
+        authority.ctx,
+        authority.requestedAccountId,
+        { limit: pageLimit, cursor: cursorState.arCursor },
+      );
       autoReplyRules = autoReplyRes.data;
-      nextCursor = autoReplyRes.next_cursor ?? null;
+      nextArCursor = autoReplyRes.next_cursor ? decodeCursor(autoReplyRes.next_cursor) : null;
     } catch (error) {
       const mapped = mapAgentOpFailure(error);
       if (mapped.status < 500) {
@@ -337,11 +653,13 @@ export async function listAutoReplyRulesForOwner(
   }
 
   let commentWorkflowRules: Array<Record<string, unknown>> = [];
-  if (includeCommentWorkflow) {
+  let nextCwCursor: CursorPosition | null = null;
+  if (cursorState.runCw) {
     const targetAccountIds = authority.requestedAccountId
       ? [authority.requestedAccountId]
       : authority.ctx.accountIds;
-    const { data: cwRows, error: cwError } = await supabase
+
+    let cwQuery = supabase
       .from("comment_workflow_rules")
       .select(
         "id, social_account_id, platform, name, is_active, match_type, keywords, public_replies, dm_message, media_file_id, target_post_id, send_once_per_user, created_at, updated_at",
@@ -349,16 +667,30 @@ export async function listAutoReplyRulesForOwner(
       .eq("user_id", userId)
       .eq("platform", platform)
       .in("social_account_id", targetAccountIds)
+      .not("created_at", "is", null);
+
+    if (cursorState.cwCursor) {
+      cwQuery = cwQuery.or(keysetFilter("created_at", cursorState.cwCursor));
+    }
+
+    const { data: cwRows, error: cwError } = await cwQuery
       .order("created_at", { ascending: false })
       .order("id", { ascending: false })
-      .limit(page.page.limit);
+      .limit(pageLimit + 1);
 
     if (cwError) {
       console.error("[n8n-api] comment_workflow_rules read failed:", cwError.message);
       return errorRead(500, "INTERNAL_ERROR", "Unable to read comment workflow rules.");
     }
 
-    commentWorkflowRules = (Array.isArray(cwRows) ? cwRows : []).map((row: Record<string, unknown>) => ({
+    const { page: cwPage, nextCursor: cwNextEncoded } = paginate(
+      Array.isArray(cwRows) ? cwRows : [],
+      pageLimit,
+      (row) => ({ timestamp: String(row.created_at), id: String(row.id) }),
+    );
+    nextCwCursor = cwNextEncoded ? decodeCursor(cwNextEncoded) : null;
+
+    commentWorkflowRules = cwPage.map((row: Record<string, unknown>) => ({
       id: String(row.id),
       social_account_id: String(row.social_account_id),
       platform: String(row.platform ?? platform),
@@ -376,6 +708,15 @@ export async function listAutoReplyRulesForOwner(
     }));
   }
 
+  let nextCursor: string | null = null;
+  if (includeAutoReply && includeCommentWorkflow) {
+    nextCursor = encodeCompositeAutoReplyCursor(nextArCursor, nextCwCursor);
+  } else if (nextArCursor) {
+    nextCursor = encodeCursor(nextArCursor);
+  } else if (nextCwCursor) {
+    nextCursor = encodeCursor(nextCwCursor);
+  }
+
   return okRead({
     auto_reply_rules: autoReplyRules,
     comment_workflow_rules: commentWorkflowRules,
@@ -384,8 +725,7 @@ export async function listAutoReplyRulesForOwner(
 }
 
 export async function getAutomationHandlersForOwner(
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<ReadResult> {
@@ -428,8 +768,7 @@ export async function getAutomationHandlersForOwner(
 }
 
 export async function listKnowledgeSourcesForOwner(
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<ReadResult> {
@@ -450,55 +789,99 @@ export async function listKnowledgeSourcesForOwner(
   }
 
   const rawAccountId = url.searchParams.get("account_id");
-  let linkedSourceIds: Set<string> | null = null;
+  let linkedSourceIds: string[] | null = null;
   if (rawAccountId !== null) {
     const verified = await verifyOwnedActiveAccountId(supabase, userId, route, rawAccountId);
     if (!verified.ok) return verified.result;
 
-    const { data: linkRows, error: linkError } = await supabase
-      .from("ai_knowledge_source_accounts")
-      .select("source_id")
-      .eq("social_account_id", verified.accountId);
+    const { rows: linkRows, error: linkError } = await fetchAllPaged(() =>
+      supabase
+        .from("ai_knowledge_source_accounts")
+        .select("source_id")
+        .eq("social_account_id", verified.accountId)
+        .order("source_id", { ascending: true })
+    );
     if (linkError) {
       console.error("[n8n-api] list knowledge source links failed:", linkError.message);
       return errorRead(500, "INTERNAL_ERROR", "Unable to read knowledge source account links.");
     }
-    linkedSourceIds = new Set(
-      (Array.isArray(linkRows) ? linkRows : [])
-        .map((row: Record<string, unknown>) => row.source_id)
-        .filter((id): id is string => typeof id === "string"),
+    linkedSourceIds = Array.from(
+      new Set(
+        linkRows
+          .map((row) => row.source_id)
+          .filter((id): id is string => typeof id === "string" && /^[A-Za-z0-9-]+$/.test(id)),
+      ),
     );
   }
 
   // Never select file_path, error, metadata, or chunk content.
-  let query = supabase
-    .from("ai_knowledge_sources")
-    .select("id, file_name, source_type, status, visibility, chunk_count, created_at, updated_at")
-    .eq("user_id", userId);
+  const buildBaseQuery = () => {
+    let query = supabase
+      .from("ai_knowledge_sources")
+      .select("id, file_name, source_type, status, visibility, chunk_count, created_at, updated_at")
+      .eq("user_id", userId);
+    if (statusFilter) {
+      query = query.eq("status", statusFilter);
+    }
+    return query;
+  };
 
-  if (statusFilter) {
-    query = query.eq("status", statusFilter);
+  let sliceRows: Array<Record<string, unknown>> = [];
+  if (linkedSourceIds === null || linkedSourceIds.length <= 100) {
+    let query = buildBaseQuery();
+    if (linkedSourceIds !== null) {
+      if (linkedSourceIds.length === 0) {
+        query = query.eq("visibility", "shared");
+      } else {
+        query = query.or(`visibility.eq.shared,id.in.(${linkedSourceIds.join(",")})`);
+      }
+    }
+    const { data, error } = await query
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(paging.offset, paging.offset + paging.limit);
+
+    if (error) {
+      console.error("[n8n-api] list knowledge sources failed:", error.message);
+      return errorRead(500, "INTERNAL_ERROR", "Failed to list knowledge sources.");
+    }
+    sliceRows = Array.isArray(data) ? data : [];
+  } else {
+    const linkedSet = new Set(linkedSourceIds);
+    const matched: Array<Record<string, unknown>> = [];
+    const targetCount = paging.offset + paging.limit + 1;
+    const batchSize = 500;
+    const maxPages = 250;
+    let from = 0;
+
+    for (let page = 0; page < maxPages && matched.length < targetCount; page++) {
+      const { data, error } = await buildBaseQuery()
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
+        .range(from, from + batchSize - 1);
+
+      if (error) {
+        console.error("[n8n-api] list knowledge sources failed:", error.message);
+        return errorRead(500, "INTERNAL_ERROR", "Failed to list knowledge sources.");
+      }
+
+      const batch = Array.isArray(data) ? data : [];
+      if (batch.length === 0) break;
+      from += batch.length;
+
+      for (const row of batch) {
+        if (row.visibility === "shared" || (typeof row.id === "string" && linkedSet.has(row.id))) {
+          matched.push(row);
+          if (matched.length >= targetCount) break;
+        }
+      }
+    }
+
+    sliceRows = matched.slice(paging.offset, targetCount);
   }
 
-  const { data, error } = await query
-    .order("created_at", { ascending: false })
-    .order("id", { ascending: false });
-
-  if (error) {
-    console.error("[n8n-api] list knowledge sources failed:", error.message);
-    return errorRead(500, "INTERNAL_ERROR", "Failed to list knowledge sources.");
-  }
-
-  const allRows = (Array.isArray(data) ? data : []) as Array<Record<string, unknown>>;
-  const filteredRows = linkedSourceIds
-    ? allRows.filter((row) =>
-      row.visibility === "shared" || (typeof row.id === "string" && linkedSourceIds!.has(row.id))
-    )
-    : allRows;
-
-  const sliced = filteredRows.slice(paging.offset, paging.offset + paging.limit + 1);
-  const hasMore = sliced.length > paging.limit;
-  const sources = sliced.slice(0, paging.limit).map((row) => ({
+  const hasMore = sliceRows.length > paging.limit;
+  const sources = sliceRows.slice(0, paging.limit).map((row) => ({
     id: String(row.id),
     name: typeof row.file_name === "string" ? row.file_name : "",
     source_type: typeof row.source_type === "string" ? row.source_type : null,
@@ -519,8 +902,7 @@ export async function listKnowledgeSourcesForOwner(
 
 export async function handleGetAgentConfig(
   req: Request,
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<Response> {
@@ -529,8 +911,7 @@ export async function handleGetAgentConfig(
 
 export async function handleListAgentTools(
   req: Request,
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<Response> {
@@ -539,8 +920,7 @@ export async function handleListAgentTools(
 
 export async function handleListConversationModes(
   req: Request,
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<Response> {
@@ -549,8 +929,7 @@ export async function handleListConversationModes(
 
 export async function handleListAutoReplyRules(
   req: Request,
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<Response> {
@@ -559,8 +938,7 @@ export async function handleListAutoReplyRules(
 
 export async function handleGetAutomationHandlers(
   req: Request,
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<Response> {
@@ -569,8 +947,7 @@ export async function handleGetAutomationHandlers(
 
 export async function handleListKnowledgeSources(
   req: Request,
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<Response> {

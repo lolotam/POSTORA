@@ -5,6 +5,7 @@ import {
   refuseRead,
   toReadResponse,
   type ReadResult,
+  type ReadSupabaseClient,
 } from "./readRouteHelpers.ts";
 
 const VALID_FILE_TYPES = new Set(["image", "video"]);
@@ -22,8 +23,7 @@ function safeFilename(rawPath: unknown): string {
 }
 
 export async function listMediaForOwner(
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<ReadResult> {
@@ -105,8 +105,7 @@ export async function listMediaForOwner(
 
 export async function handleListMedia(
   req: Request,
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<Response> {

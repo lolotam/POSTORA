@@ -1,10 +1,12 @@
 import {
   errorRead,
+  fetchAllPaged,
   okRead,
   parseBoundedPagination,
   refuseRead,
   toReadResponse,
   type ReadResult,
+  type ReadSupabaseClient,
 } from "./readRouteHelpers.ts";
 
 interface ProfileAccountSummary {
@@ -16,8 +18,7 @@ interface ProfileAccountSummary {
 }
 
 export async function listBrandProfilesForOwner(
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<ReadResult> {
@@ -34,30 +35,35 @@ export async function listBrandProfilesForOwner(
   const includeInactive = rawIncludeInactive === "true";
 
   // Explicitly exclude `share_token` from social_profiles.
-  const { data: profilesData, error: profilesError } = await supabase
-    .from("social_profiles")
-    .select("id, name, is_public, created_at, updated_at")
-    .eq("user_id", userId)
-    .order("created_at", { ascending: true })
-    .order("id", { ascending: true });
+  const { rows: profilesData, error: profilesError } = await fetchAllPaged(() =>
+    supabase
+      .from("social_profiles")
+      .select("id, name, is_public, created_at, updated_at")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+  );
 
   if (profilesError) {
     console.error("[n8n-api] list profiles failed:", profilesError.message);
     return errorRead(500, "INTERNAL_ERROR", "Failed to list brand profiles.");
   }
 
-  let accountsQuery = supabase
-    .from("social_accounts")
-    .select("id, platform, is_active, needs_reauth, connected_at, social_profile_id")
-    .eq("user_id", userId)
-    .order("connected_at", { ascending: true })
-    .order("id", { ascending: true });
+  const { rows: accountsData, error: accountsError } = await fetchAllPaged(() => {
+    let accountsQuery = supabase
+      .from("social_accounts")
+      .select("id, platform, is_active, needs_reauth, connected_at, social_profile_id")
+      .eq("user_id", userId);
 
-  if (!includeInactive) {
-    accountsQuery = accountsQuery.eq("is_active", true);
-  }
+    if (!includeInactive) {
+      accountsQuery = accountsQuery.eq("is_active", true);
+    }
 
-  const { data: accountsData, error: accountsError } = await accountsQuery;
+    return accountsQuery
+      .order("connected_at", { ascending: true })
+      .order("id", { ascending: true });
+  });
+
   if (accountsError) {
     console.error("[n8n-api] list profile accounts failed:", accountsError.message);
     return errorRead(500, "INTERNAL_ERROR", "Failed to list profile accounts.");
@@ -66,7 +72,7 @@ export async function listBrandProfilesForOwner(
   const byProfile = new Map<string, ProfileAccountSummary[]>();
   const unassigned: ProfileAccountSummary[] = [];
 
-  for (const raw of (accountsData ?? []) as Array<Record<string, unknown>>) {
+  for (const raw of accountsData) {
     const summary: ProfileAccountSummary = {
       id: String(raw.id),
       platform: String(raw.platform ?? ""),
@@ -84,7 +90,7 @@ export async function listBrandProfilesForOwner(
     byProfile.set(profileId, bucket);
   }
 
-  const profiles = ((profilesData ?? []) as Array<Record<string, unknown>>).map((row) => {
+  const profiles = profilesData.map((row) => {
     const id = String(row.id);
     const accounts = byProfile.get(id) ?? [];
     return {
@@ -106,8 +112,7 @@ export async function listBrandProfilesForOwner(
 
 export async function handleListBrandProfiles(
   req: Request,
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<Response> {
@@ -115,8 +120,7 @@ export async function handleListBrandProfiles(
 }
 
 export async function listPostTemplatesForOwner(
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<ReadResult> {
@@ -169,8 +173,7 @@ export async function listPostTemplatesForOwner(
 
 export async function handleListPostTemplates(
   req: Request,
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<Response> {

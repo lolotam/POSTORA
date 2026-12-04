@@ -1,5 +1,5 @@
 import { z } from "npm:zod@3.23.8";
-import { fetchWithTimeout } from "./request-timeout.ts";
+import { fetchTextWithDeadline } from "./request-timeout.ts";
 import {
   creatorCapabilitiesFromTikTok,
   type TikTokCreatorCapabilities,
@@ -50,6 +50,7 @@ export type CreatorLookup =
     kind: "blocked";
     creator: CreatorInfo;
     capabilities: TikTokCreatorCapabilities | null;
+    interactionFlagsKnown?: { comment: boolean; duet: boolean; stitch: boolean };
   }
   | { kind: "token_invalid" }
   | { kind: "unavailable" };
@@ -102,9 +103,9 @@ function creatorFromData(
     username,
     avatarUrl: nonEmpty(row?.creator_avatar_url) ?? fallbackAvatar,
     privacyLevelOptions: capabilities ? [...capabilities.privacyLevelOptions] : [],
-    commentDisabled: capabilities ? capabilities.commentDisabled : false,
-    duetDisabled: capabilities ? capabilities.duetDisabled : false,
-    stitchDisabled: capabilities ? capabilities.stitchDisabled : false,
+    commentDisabled: capabilities ? capabilities.commentDisabled : row?.comment_disabled === true,
+    duetDisabled: capabilities ? capabilities.duetDisabled : row?.duet_disabled === true,
+    stitchDisabled: capabilities ? capabilities.stitchDisabled : row?.stitch_disabled === true,
     maxVideoPostDurationSec: capabilities ? capabilities.maxVideoPostDurationSec : 0,
     postingBlocked,
     postingBlockedReason,
@@ -116,24 +117,36 @@ async function postTikTok(
   url: string,
   accessToken: string,
   body: unknown,
-): Promise<unknown> {
-  const response = await fetchWithTimeout(url, {
-    method: "POST",
-    redirect: "error",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
+): Promise<{ status: number; payload: unknown }> {
+  const { response, text } = await fetchTextWithDeadline(
+    url,
+    {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
     },
-    body: JSON.stringify(body),
-  }, TIKTOK_TIMEOUT_MS, fetcher);
-  const text = await response.text();
-  if (text.trim() === "") return null;
+    TIKTOK_TIMEOUT_MS,
+    fetcher,
+  );
+  if (text.trim() === "") return { status: response.status, payload: null };
   try {
     const parsed: unknown = JSON.parse(text);
-    return parsed;
+    return { status: response.status, payload: parsed };
   } catch {
-    return null;
+    return { status: response.status, payload: null };
   }
+}
+
+function readInteractionFlagsKnown(rawRow: Record<string, unknown> | null) {
+  return {
+    comment: typeof rawRow?.comment_disabled === "boolean",
+    duet: typeof rawRow?.duet_disabled === "boolean",
+    stitch: typeof rawRow?.stitch_disabled === "boolean",
+  };
 }
 
 export async function queryCreatorInfo(
@@ -142,17 +155,22 @@ export async function queryCreatorInfo(
   fallbackUsername: string | null,
   fallbackAvatar: string | null,
 ): Promise<CreatorLookup> {
+  let status: number;
   let payload: unknown;
   try {
-    payload = await postTikTok(fetcher, CREATOR_INFO_URL, accessToken, {});
+    ({ status, payload } = await postTikTok(fetcher, CREATOR_INFO_URL, accessToken, {}));
   } catch {
     return { kind: "unavailable" };
   }
   const parsed = CreatorEnvelope.safeParse(payload);
-  if (!parsed.success) return { kind: "unavailable" };
+  if (!parsed.success) {
+    return status === 401 ? { kind: "token_invalid" } : { kind: "unavailable" };
+  }
 
   const errorCode = parsed.data.error?.code;
   const capabilities = creatorCapabilitiesFromTikTok(parsed.data.data ?? null);
+  const rawRow = isRecord(parsed.data.data) ? parsed.data.data : null;
+  const interactionFlagsKnown = readInteractionFlagsKnown(rawRow);
   if (errorCode && errorCode !== "ok") {
     if (TOKEN_INVALID_CODES.has(errorCode)) return { kind: "token_invalid" };
     const reason = POSTING_BLOCKED_REASONS[errorCode];
@@ -160,6 +178,7 @@ export async function queryCreatorInfo(
       return {
         kind: "blocked",
         capabilities,
+        interactionFlagsKnown,
         creator: creatorFromData(
           parsed.data.data,
           capabilities,
@@ -170,18 +189,13 @@ export async function queryCreatorInfo(
         ),
       };
     }
-    return { kind: "unavailable" };
+    return status === 401 ? { kind: "token_invalid" } : { kind: "unavailable" };
   }
-  if (!capabilities) return { kind: "unavailable" };
-  const rawRow = isRecord(parsed.data.data) ? parsed.data.data : null;
+  if (!capabilities) return status === 401 ? { kind: "token_invalid" } : { kind: "unavailable" };
   return {
     kind: "ok",
     capabilities,
-    interactionFlagsKnown: {
-      comment: typeof rawRow?.comment_disabled === "boolean",
-      duet: typeof rawRow?.duet_disabled === "boolean",
-      stitch: typeof rawRow?.stitch_disabled === "boolean",
-    },
+    interactionFlagsKnown,
     creator: creatorFromData(
       parsed.data.data,
       capabilities,
@@ -198,14 +212,20 @@ export async function fetchPublishStatus(
   accessToken: string,
   publishId: string,
 ): Promise<PublishFetch> {
+  let status: number;
   let payload: unknown;
   try {
-    payload = await postTikTok(fetcher, STATUS_FETCH_URL, accessToken, { publish_id: publishId });
+    ({ status, payload } = await postTikTok(fetcher, STATUS_FETCH_URL, accessToken, { publish_id: publishId }));
   } catch {
     return { kind: "unavailable", code: "PROVIDER_UNAVAILABLE" };
   }
   const parsed = StatusEnvelope.safeParse(payload);
-  if (!parsed.success) return { kind: "unavailable", code: "PROVIDER_UNAVAILABLE" };
+  if (!parsed.success) {
+    return {
+      kind: "unavailable",
+      code: status === 401 ? "TOKEN_INVALID" : "PROVIDER_UNAVAILABLE",
+    };
+  }
   const errorCode = parsed.data.error?.code;
   if (errorCode && errorCode !== "ok") {
     return {

@@ -15,6 +15,7 @@ import { restrictedCorsHeaders } from "../_shared/cors.ts";
 import { fetchWithTimeout } from "../_shared/request-timeout.ts";
 import { isValidUuid } from "./requestGuards.ts";
 import { recordApiRefusal } from "./refusalLog.ts";
+import { fetchAllPaged, type ReadSupabaseClient } from "./readRouteHelpers.ts";
 import {
   deletePublishedPost,
   readJsonWithin,
@@ -1001,17 +1002,23 @@ const VALID_HEALTH_PLATFORMS = new Set([
 export function classifyRefreshErrorCode(lastRefreshError: string | null): RefreshErrorCode | null {
   if (!lastRefreshError || !lastRefreshError.trim()) return null;
   const lower = lastRefreshError.toLowerCase();
-  if (lower.includes("expired") || lower.includes("invalid_grant") || lower.includes("token")) {
-    return "TOKEN_EXPIRED";
+  if (lower.includes("rate limit") || lower.includes("429") || lower.includes("too many")) {
+    return "RATE_LIMITED";
+  }
+  if (
+    lower.includes("500") ||
+    lower.includes("502") ||
+    lower.includes("503") ||
+    lower.includes("timeout") ||
+    lower.includes("timed out")
+  ) {
+    return "UPSTREAM_ERROR";
   }
   if (lower.includes("revoked") || lower.includes("permission") || lower.includes("unauthorized")) {
     return "PERMISSION_REVOKED";
   }
-  if (lower.includes("rate limit") || lower.includes("429") || lower.includes("too many")) {
-    return "RATE_LIMITED";
-  }
-  if (lower.includes("500") || lower.includes("502") || lower.includes("503") || lower.includes("timeout")) {
-    return "UPSTREAM_ERROR";
+  if (lower.includes("expired") || lower.includes("invalid_grant") || lower.includes("invalid_token")) {
+    return "TOKEN_EXPIRED";
   }
   return "UNKNOWN_ERROR";
 }
@@ -1148,18 +1155,20 @@ export async function checkAllAccountsHealth(
     );
   }
 
-  let query = deps.supabase
-    .from("social_accounts")
-    .select("id, platform, is_active, needs_reauth, failure_count, last_refresh_error, token_expires_at")
-    .eq("user_id", userId);
+  const { rows, error: readError } = await fetchAllPaged(() => {
+    let query = (deps.supabase as ReadSupabaseClient)
+      .from("social_accounts")
+      .select("id, platform, is_active, needs_reauth, failure_count, last_refresh_error, token_expires_at")
+      .eq("user_id", userId);
 
-  if (platform) {
-    query = query.eq("platform", platform);
-  }
+    if (platform) {
+      query = query.eq("platform", platform);
+    }
 
-  const { data, error: readError } = await query
-    .order("connected_at", { ascending: false })
-    .order("id", { ascending: true });
+    return query
+      .order("connected_at", { ascending: false })
+      .order("id", { ascending: true });
+  });
 
   if (readError) {
     console.error(`[n8n-api] ${route}: reading social accounts failed: ${readError.message}`);
@@ -1167,7 +1176,6 @@ export async function checkAllAccountsHealth(
   }
 
   const nowMs = deps.now().getTime();
-  const rows = Array.isArray(data) ? data as Array<Record<string, unknown>> : [];
   const allAccounts = rows.map((row) => {
     const evaluated = evaluateAccountHealth(row, nowMs);
     // New Phase 2 read tool omits raw platform_username and raw last_refresh_error
@@ -2834,22 +2842,27 @@ export const handleCheckAccountHealth = async (
 
 export const handleCheckAllAccountsHealth = async (
   req: Request,
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   url: URL,
 ): Promise<Response> => {
+  const deps = defaultPostActionDeps(supabase);
   const onlyUnhealthyParam = url.searchParams.get("only_unhealthy");
   if (onlyUnhealthyParam !== null && onlyUnhealthyParam !== "true" && onlyUnhealthyParam !== "false") {
     return toResponse(
       req,
-      error(400, "INVALID_REQUEST", "only_unhealthy must be 'true' or 'false'."),
+      await refuse(
+        deps,
+        "/api/v1/accounts/health/all",
+        { userId },
+        error(400, "INVALID_REQUEST", "only_unhealthy must be 'true' or 'false'."),
+      ),
     );
   }
   return toResponse(
     req,
     await checkAllAccountsHealth(
-      defaultPostActionDeps(supabase),
+      deps,
       userId,
       {
         platform: url.searchParams.get("platform"),

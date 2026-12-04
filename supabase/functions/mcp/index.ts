@@ -816,6 +816,7 @@ function buildServer(
       if (scopeRefusal) return fail(403, scopeRefusal);
       const r = await callN8n(apiKey, "GET", "/api/v1/pinterest/boards", undefined, {
         social_account_id: args.social_account_id,
+        bookmark: args.bookmark,
       });
       return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
     },

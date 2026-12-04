@@ -3,7 +3,7 @@
  * and `n8n-api/platformLookups.ts` (`GET /api/v1/tiktok/creator-info`).
  */
 
-import { fetchWithTimeout } from "./request-timeout.ts";
+import { fetchTextWithDeadline } from "./request-timeout.ts";
 import { queryCreatorInfo, type CreatorLookup } from "./tiktokContentPostingApi.ts";
 
 const TIKTOK_CREATOR_INFO_URL = "https://open.tiktokapis.com/v2/post/publish/creator_info/query/";
@@ -28,15 +28,15 @@ async function fetchTikTokDisplayProfile(
   accessToken: string,
 ): Promise<{ displayName: string | null; avatarUrl: string | null }> {
   try {
-    const res = await fetchWithTimeout(
+    const { text } = await fetchTextWithDeadline(
       TIKTOK_USER_INFO_URL,
       { headers: { Authorization: `Bearer ${accessToken}` } },
       TIKTOK_USER_INFO_TIMEOUT_MS,
       fetcher,
     );
-    const data = await res.json() as {
+    const data = JSON.parse(text) as {
       data?: { user?: { display_name?: unknown; avatar_url?: unknown } };
-    };
+    } | null;
     const user = data?.data?.user;
     return {
       displayName: typeof user?.display_name === "string" && user.display_name.length > 0
@@ -75,7 +75,7 @@ export async function fetchTikTokOAuthCreatorInfo(
   fallbackUsername: string | null,
   fallbackAvatar: string | null,
 ): Promise<Record<string, unknown>> {
-  const creatorInfoResponse = await fetchWithTimeout(
+  const { text } = await fetchTextWithDeadline(
     TIKTOK_CREATOR_INFO_URL,
     {
       method: "POST",
@@ -88,7 +88,11 @@ export async function fetchTikTokOAuthCreatorInfo(
     TIKTOK_USER_INFO_TIMEOUT_MS,
     fetcher,
   );
-  const creatorData = await creatorInfoResponse.json() as {
+  const parsed = JSON.parse(text) as unknown;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid TikTok creator info response");
+  }
+  const creatorData = parsed as {
     data?: Record<string, unknown>;
     error?: { code?: string; message?: string };
   };

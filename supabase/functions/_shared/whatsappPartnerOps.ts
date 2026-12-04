@@ -2,6 +2,8 @@
 // (partner-api). The context is deliberately role-free: each door authorizes
 // in its own terms before constructing one.
 
+import { fetchTextWithDeadline } from "./request-timeout.ts";
+
 const GRAPH_API = "https://graph.facebook.com/v22.0";
 
 export interface WhatsAppOpsContext {
@@ -662,30 +664,74 @@ export async function listTemplates(
   // Keep the explicit field selection the current handler uses
   // (messaging-api/index.ts:1025); without `fields=` Meta omits `components`,
   // which the template UI renders.
-  // Timed and body-bounded like the send path: a read has no side effect, but
-  // an untimed one still hangs the request and burns the runtime's budget.
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20_000);
-  const response = await fetcher(
+  // Single deadline spanning headers and body streaming, rejecting malformed or
+  // non-object responses instead of coercing them to an empty list.
+  const { response, text } = await fetchTextWithDeadline(
     `${GRAPH_API}/${wabaId}/message_templates` +
       `?fields=name,status,category,language,components&limit=100`,
     {
       headers: { Authorization: `Bearer ${ctx.accessToken}` },
-      signal: controller.signal,
     },
-  ).finally(() => clearTimeout(timer));
-  const body = await readJsonWithin(response, 10_000);
+    20_000,
+    fetcher,
+  );
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    if (response.status === 401) {
+      throw new WhatsAppOpError(
+        "WhatsApp access token is invalid or expired — reconnect the account.",
+        "account_needs_reauth",
+        401,
+      );
+    }
+    throw new WhatsAppOpError("Invalid Meta templates response", "meta_error", 502);
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    if (response.status === 401) {
+      throw new WhatsAppOpError(
+        "WhatsApp access token is invalid or expired — reconnect the account.",
+        "account_needs_reauth",
+        401,
+      );
+    }
+    throw new WhatsAppOpError("Invalid Meta templates response", "meta_error", 502);
+  }
+
+  const body = parsed as Record<string, unknown>;
   // Meta can answer HTTP 200 with an `error` object. Checking only the status
   // would return an empty list, so a partner would read "no templates" instead
   // of a typed error. sendTemplate already checks both.
-  if (!response.ok || body?.error) throw translateMetaError(response.status, body);
+  if (!response.ok || body.error) {
+    const errObj = body.error && typeof body.error === "object" && !Array.isArray(body.error)
+      ? (body.error as Record<string, unknown>)
+      : undefined;
+    if (response.status === 401 && errObj?.code !== 190) {
+      throw new WhatsAppOpError(
+        "WhatsApp access token is invalid or expired — reconnect the account.",
+        "account_needs_reauth",
+        401,
+      );
+    }
+    throw translateMetaError(response.status, body);
+  }
 
-  // deno-lint-ignore no-explicit-any
-  return (body.data ?? []).map((t: any) => ({
-    name: t.name,
-    language: t.language,
-    status: t.status,
-    category: t.category,
-    components: t.components ?? [],
-  }));
+  if (!Array.isArray(body.data)) {
+    throw new WhatsAppOpError("Invalid Meta templates response", "meta_error", 502);
+  }
+
+  return body.data
+    .filter((entry): entry is Record<string, unknown> =>
+      Boolean(entry && typeof entry === "object" && !Array.isArray(entry))
+    )
+    .map((t) => ({
+      name: typeof t.name === "string" ? t.name : String(t.name ?? ""),
+      language: typeof t.language === "string" ? t.language : String(t.language ?? ""),
+      status: typeof t.status === "string" ? t.status : String(t.status ?? ""),
+      category: typeof t.category === "string" ? t.category : String(t.category ?? ""),
+      components: Array.isArray(t.components) ? t.components : [],
+    }));
 }

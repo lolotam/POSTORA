@@ -20,6 +20,9 @@ export interface AgentConfigContext {
   accountIds: string[];
   requestId: string;
   platform: string;
+  /** Optional multi-workspace authority extensions for owner-scoped n8n-api reads. */
+  workspaceIds?: readonly string[];
+  allowNullWorkspace?: boolean;
 }
 export class AgentConfigOpError extends Error {
   constructor(
@@ -46,9 +49,15 @@ export async function resolveAgentAccount(ctx: AgentConfigContext, requested: un
   if (!id) return invalid("account_id is required for a key with multiple or no bound accounts");
   // Refuse before querying a caller-named foreign account, even on a replay.
   if (!ctx.accountIds.includes(id)) notFound();
-  const { data, error } = await ctx.admin.from("social_accounts")
-    .select("id, platform, user_id, account_metadata").eq("id", id)
-    .eq("workspace_id", ctx.workspaceId).eq("platform", ctx.platform).eq("is_active", true).maybeSingle();
+  let accountQuery = ctx.admin.from("social_accounts")
+    .select("id, platform, user_id, account_metadata").eq("id", id);
+  if (ctx.allowNullWorkspace && !ctx.workspaceId) {
+    accountQuery = accountQuery.is("workspace_id", null);
+  } else {
+    accountQuery = accountQuery.eq("workspace_id", ctx.workspaceId);
+  }
+  const { data, error } = await accountQuery
+    .eq("platform", ctx.platform).eq("is_active", true).maybeSingle();
   if (error) failedRead();
   if (!data) notFound();
   return data as AgentAccount;
@@ -225,8 +234,24 @@ async function workspaceAccountIds(ctx: AgentConfigContext, requested?: unknown)
   if ("id" in named && !ctx.accountIds.includes(named.id)) notFound();
   const ids = "id" in named ? [named.id] : ctx.accountIds;
   if (!ids.length) return [];
-  const { data, error } = await ctx.admin.from("social_accounts").select("id")
-    .eq("workspace_id", ctx.workspaceId).eq("platform", ctx.platform).in("id", ids);
+  let query = ctx.admin.from("social_accounts").select("id");
+  if (ctx.workspaceIds !== undefined || ctx.allowNullWorkspace) {
+    const wsIds = ctx.workspaceIds ?? (ctx.workspaceId ? [ctx.workspaceId] : []);
+    if (ctx.allowNullWorkspace && wsIds.length > 0) {
+      query = query.or(`workspace_id.in.(${wsIds.join(",")}),workspace_id.is.null`);
+    } else if (ctx.allowNullWorkspace) {
+      query = query.is("workspace_id", null);
+    } else if (wsIds.length === 0) {
+      return [];
+    } else if (wsIds.length === 1) {
+      query = query.eq("workspace_id", wsIds[0]);
+    } else {
+      query = query.in("workspace_id", wsIds);
+    }
+  } else {
+    query = query.eq("workspace_id", ctx.workspaceId);
+  }
+  const { data, error } = await query.eq("platform", ctx.platform).in("id", ids);
   if (error) failedRead();
   if ("id" in named && !data?.length) notFound();
   return (data ?? []).map((row: { id: string }) => row.id);

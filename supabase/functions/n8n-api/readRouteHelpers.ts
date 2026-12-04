@@ -2,6 +2,54 @@ import { restrictedCorsHeaders } from "../_shared/cors.ts";
 import { recordApiRefusal } from "./refusalLog.ts";
 import { isValidUuid } from "./requestGuards.ts";
 
+export const MAX_PAGINATION_OFFSET = 100_000;
+
+export interface ReadQueryError {
+  message: string;
+  code?: string;
+}
+
+export interface ReadQueryResult<T = Record<string, unknown>> {
+  data: T[] | null;
+  error: ReadQueryError | null;
+  count?: number | null;
+}
+
+export interface ReadSingleResult<T = Record<string, unknown>> {
+  data: T | null;
+  error: ReadQueryError | null;
+}
+
+export interface ReadQueryBuilder extends PromiseLike<ReadQueryResult> {
+  eq(column: string, value: unknown): ReadQueryBuilder;
+  in(column: string, values: readonly unknown[]): ReadQueryBuilder;
+  gt(column: string, value: unknown): ReadQueryBuilder;
+  gte(column: string, value: unknown): ReadQueryBuilder;
+  lte(column: string, value: unknown): ReadQueryBuilder;
+  is(column: string, value: unknown): ReadQueryBuilder;
+  not(column: string, operator: string, value: unknown): ReadQueryBuilder;
+  or(filters: string): ReadQueryBuilder;
+  contains(column: string, value: readonly unknown[]): ReadQueryBuilder;
+  order(column: string, options?: { ascending?: boolean }): ReadQueryBuilder;
+  limit(count: number): ReadQueryBuilder;
+  range(from: number, to: number): ReadQueryBuilder;
+  maybeSingle(): PromiseLike<ReadSingleResult>;
+}
+
+export interface ReadTableClient {
+  select(
+    columns?: string,
+    options?: { count?: "exact" | "planned" | "estimated"; head?: boolean },
+  ): ReadQueryBuilder;
+  insert(
+    values: Record<string, unknown> | Array<Record<string, unknown>>,
+  ): PromiseLike<{ error: ReadQueryError | null }>;
+}
+
+export interface ReadSupabaseClient {
+  from(table: string): ReadTableClient;
+}
+
 export interface ReadResult {
   status: number;
   body: Record<string, unknown>;
@@ -26,8 +74,7 @@ export function errorRead(
 }
 
 export async function refuseRead(
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   route: string,
   meta: { userId: string; accountId?: string | null },
   result: ReadResult,
@@ -73,10 +120,19 @@ export function parseBoundedPagination(
   const rawOffset = url.searchParams.get("offset");
   if (rawOffset !== null) {
     const parsed = Number(rawOffset);
-    if (rawOffset.trim() === "" || !Number.isInteger(parsed) || parsed < 0) {
+    if (
+      rawOffset.trim() === "" ||
+      !Number.isSafeInteger(parsed) ||
+      parsed < 0 ||
+      parsed > MAX_PAGINATION_OFFSET
+    ) {
       return {
         ok: false,
-        result: errorRead(400, "INVALID_REQUEST", "offset must be a non-negative integer."),
+        result: errorRead(
+          400,
+          "INVALID_REQUEST",
+          `offset must be an integer between 0 and ${MAX_PAGINATION_OFFSET}.`,
+        ),
       };
     }
     offset = parsed;
@@ -85,9 +141,38 @@ export function parseBoundedPagination(
   return { ok: true, limit, offset };
 }
 
+/**
+ * Fetches all rows for a deterministic ordered query across PostgREST page caps.
+ * `buildQuery` must include a stable unique tie-breaker in its `.order(...)` chain.
+ */
+export async function fetchAllPaged(
+  buildQuery: () => ReadQueryBuilder,
+  pageSize = 500,
+  maxPages = 100,
+): Promise<{ rows: Array<Record<string, unknown>>; error: ReadQueryError | null }> {
+  const rows: Array<Record<string, unknown>> = [];
+  let offset = 0;
+
+  for (let page = 0; page < maxPages; page++) {
+    const { data, error } = await buildQuery().range(offset, offset + pageSize - 1);
+    if (error) {
+      return { rows: [], error };
+    }
+    const batch = Array.isArray(data) ? data : [];
+    if (batch.length === 0) {
+      break;
+    }
+    rows.push(...batch);
+    offset += batch.length;
+  }
+
+  return { rows, error: null };
+}
+
 export interface OwnedPlatformAccount {
   id: string;
   user_id: string;
+  workspace_id?: string | null;
   platform: string;
   platform_username: string | null;
   avatar_url: string | null;
@@ -101,12 +186,12 @@ export interface OwnedPlatformAccount {
 
 /**
  * Resolves a single active social account owned directly by `userId` on
- * `platform`. Foreign owners, inactive accounts, wrong-platform accounts, and
- * non-owning workspace members all receive the same non-enumerable 404.
+ * `platform`. Foreign owners, foreign workspaces, inactive accounts,
+ * wrong-platform accounts, and non-owning workspace members all receive the
+ * same non-enumerable 404.
  */
 export async function resolveOwnedSingleAccount(
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
+  supabase: ReadSupabaseClient,
   userId: string,
   route: string,
   platform: string,
@@ -135,32 +220,78 @@ export async function resolveOwnedSingleAccount(
     }
   }
 
-  let query = supabase
-    .from("social_accounts")
-    .select(
-      "id, user_id, platform, platform_username, avatar_url, access_token, token_expires_at, needs_reauth, is_active, connection_mode, account_metadata",
-    )
-    .eq("user_id", userId)
-    .eq("platform", platform)
-    .eq("is_active", true);
+  const buildAccountQuery = () => {
+    let query = supabase
+      .from("social_accounts")
+      .select(
+        "id, user_id, workspace_id, platform, platform_username, avatar_url, access_token, token_expires_at, needs_reauth, is_active, connection_mode, account_metadata",
+      )
+      .eq("user_id", userId)
+      .eq("platform", platform)
+      .eq("is_active", true);
 
+    if (trimmed) {
+      query = query.eq("id", trimmed);
+    }
+    return query.order("connected_at", { ascending: true }).order("id", { ascending: true });
+  };
+
+  let rows: OwnedPlatformAccount[];
   if (trimmed) {
-    query = query.eq("id", trimmed);
+    const { data, error } = await buildAccountQuery();
+    if (error) {
+      console.error(`[n8n-api] ${route}: account lookup failed:`, error.message);
+      return {
+        ok: false,
+        result: errorRead(500, "INTERNAL_ERROR", "Failed to look up social account."),
+      };
+    }
+    rows = (Array.isArray(data) ? data : []) as unknown as OwnedPlatformAccount[];
   } else {
-    query = query.order("connected_at", { ascending: true }).order("id", { ascending: true });
+    const paged = await fetchAllPaged(buildAccountQuery);
+    if (paged.error) {
+      console.error(`[n8n-api] ${route}: account lookup failed:`, paged.error.message);
+      return {
+        ok: false,
+        result: errorRead(500, "INTERNAL_ERROR", "Failed to look up social account."),
+      };
+    }
+    rows = paged.rows as unknown as OwnedPlatformAccount[];
   }
 
-  const { data, error } = await query;
-  if (error) {
-    console.error(`[n8n-api] ${route}: account lookup failed:`, error.message);
-    return {
-      ok: false,
-      result: errorRead(500, "INTERNAL_ERROR", "Failed to look up social account."),
-    };
+  const needsWorkspaceCheck = rows.some(
+    (row) => typeof row.workspace_id === "string" && row.workspace_id.length > 0,
+  );
+  let ownedWorkspaceIds = new Set<string>();
+  if (needsWorkspaceCheck) {
+    const wsRes = await fetchAllPaged(() =>
+      supabase
+        .from("workspaces")
+        .select("id")
+        .eq("owner_id", userId)
+        .order("id", { ascending: true })
+    );
+    if (wsRes.error) {
+      console.error(`[n8n-api] ${route}: workspace ownership lookup failed:`, wsRes.error.message);
+      return {
+        ok: false,
+        result: errorRead(500, "INTERNAL_ERROR", "Failed to verify account workspace ownership."),
+      };
+    }
+    ownedWorkspaceIds = new Set(
+      wsRes.rows
+        .map((row) => row.id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    );
   }
 
-  const rows = (data ?? []) as OwnedPlatformAccount[];
-  if (rows.length === 0) {
+  const ownedRows = rows.filter((row) => {
+    const wsId = row.workspace_id;
+    if (wsId === null || wsId === undefined || wsId === "") return true;
+    return typeof wsId === "string" && ownedWorkspaceIds.has(wsId);
+  });
+
+  if (ownedRows.length === 0) {
     return {
       ok: false,
       result: await refuseRead(
@@ -176,7 +307,7 @@ export async function resolveOwnedSingleAccount(
     };
   }
 
-  if (!trimmed && rows.length > 1) {
+  if (!trimmed && ownedRows.length > 1) {
     return {
       ok: false,
       result: await refuseRead(
@@ -192,7 +323,7 @@ export async function resolveOwnedSingleAccount(
     };
   }
 
-  const account = rows[0];
+  const account = ownedRows[0];
   const tokenExpired = checkExpiry &&
     typeof account.token_expires_at === "string" &&
     Number.isFinite(Date.parse(account.token_expires_at)) &&
