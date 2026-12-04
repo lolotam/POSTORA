@@ -17,7 +17,7 @@ The core CI cohort uses the seven rows below. For wall time, start at creation o
 | npm run test | npm run test | Vitest shard 1/2, Vitest shard 2/2, npm run test |
 | npm run build | npm run build | Same job |
 | Lint/i18n: no regressions | Lint/i18n: no regressions | Same job |
-| Deno service proxy and MCP | Deno service proxy and MCP | Deno service and publishing suites, Deno analytics deadline suite, Deno service proxy and MCP |
+| Deno service proxy and MCP | Deno service proxy and MCP | Deno service and publishing suites, Deno analytics deadline suite, Deno WhatsApp bridge and partner-api suites, Deno service proxy and MCP |
 | Postgres baseline plus delta | Postgres baseline plus delta | Same job |
 
 The browser-inclusive cohort adds **Canonical Instagram Auth SQL API MCP contract** and **Isolated owner Auth SQL browser journeys** from the separate Owner analytics local journeys workflow. Both keep their names and remain one job each. Sum both in runner minutes and use the last successful completion across all nine named checks as the wall-time endpoint. Use this cohort only when both browser jobs ran. Review-bot and security results are outside the timing cohorts and retain their existing role in merge decisions.
@@ -32,7 +32,27 @@ The browser-inclusive cohort adds **Canonical Instagram Auth SQL API MCP contrac
 
 Core medians (`n=5`) are **12m 20s** and **31.45 aggregate runner minutes**. For the browser-inclusive cohort (`n=4`), medians are **12m 35s** and **41.75 aggregate runner minutes**. Browser jobs finished ahead of the core CI gate in all four.
 
+**Deno WhatsApp bridge and partner-api suites** is a fourth runner job behind the **Deno service proxy and MCP** gate, so its runner minutes belong in the post-rollout Deno sum. It measured **21 s** (0.35 runner minutes) in [run 46478948634](https://github.com/lolotam/POSTORA/actions/runs/46478948634), starting at 17:57:11Z and finishing at 17:57:32Z. The last core check in that run, **Deno service proxy and MCP**, completed at 18:07:14Z, so this job finished 9m 42s ahead of the wall-time endpoint and does not move it. The five baseline rows above predate the job, so their recorded runner minutes do not include it; add its measured duration to the Deno row's sum in every post-rollout run and state the baseline gap alongside the comparison.
+
 The latest 30 CI pull-request runs at baseline were 22 successes, four failures, and four cancellations, all attempt 1. This reliability cohort includes repeated pushes to the same PR and is separate from the five-run timing cohort. No historical per-job peak resource readings were available in the Actions job summaries. Runner labels match. Per-run image revision and dependency-cache warmth were not established, so the baseline has that comparability limit. There is no explicit package-cache step in the affected jobs on the baseline workflow. The GitHub branch APIs reported no branch protection or effective rules for main when sampled. The named checks below remain Postora's merge criteria, implemented as workflow outcomes.
+
+### Frozen Deno lockfile maintenance
+
+When a suite under `supabase/functions/whatsapp-evolution-bridge` or `supabase/functions/partner-api` adds, updates, or drops a remote/JSR/npm import, regenerate `scripts/ci/deno-bridge-partner-api.lock` using **Deno 2.9.8** against an empty `DENO_DIR` so stale local caches do not embed outdated CDN hashes:
+
+1. Collect the sorted `*.test.ts` inventory from both `supabase/functions/whatsapp-evolution-bridge` and `supabase/functions/partner-api`, remove `scripts/ci/deno-bridge-partner-api.lock`, and regenerate it in a fresh `DENO_DIR` with `--frozen=false --reload`:
+   ```bash
+   suites=$(find supabase/functions/whatsapp-evolution-bridge supabase/functions/partner-api -type f -name '*.test.ts' | sort)
+   gen_dir=$(mktemp -d)
+   verify_dir=$(mktemp -d)
+   rm -f scripts/ci/deno-bridge-partner-api.lock
+   DENO_DIR="$gen_dir" deno test --no-config --import-map=scripts/ci/deno-analytics.import-map.json --lock=scripts/ci/deno-bridge-partner-api.lock --frozen=false --reload --node-modules-dir=none --allow-env --allow-read $suites
+   ```
+2. Verify cold-runner reproducibility in a second clean `DENO_DIR` with `--frozen` before committing both the code change and updated `scripts/ci/deno-bridge-partner-api.lock`:
+   ```bash
+   DENO_DIR="$verify_dir" deno test --no-config --import-map=scripts/ci/deno-analytics.import-map.json --lock=scripts/ci/deno-bridge-partner-api.lock --frozen --node-modules-dir=none --allow-env --allow-read $suites
+   rm -rf "$gen_dir" "$verify_dir"
+   ```
 
 ## Change and applicability
 
