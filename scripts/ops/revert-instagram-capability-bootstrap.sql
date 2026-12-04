@@ -350,12 +350,13 @@ BEGIN
          WHERE c.id = v_credential_id AND c.user_id = v_user_id),
       'capability', v_deleted_capability,
       'job', v_deleted_job,
-      'fence', v_fence_version),
+      'fence', 0),
+    'retained_fence_version', v_fence_version,
     'attempt_budget', jsonb_build_object(
       'attempts_in_24h', v_attempts_in_window,
       'latest_attempt', v_latest_attempt,
       'ages_out_at', v_ages_out_at),
-    'kept', jsonb_build_array('receipt', 'install audit rows'));
+    'kept', jsonb_build_array('receipt', 'install audit rows', 'connection fence'));
 END;
 $fn$;
 

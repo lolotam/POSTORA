@@ -41,8 +41,12 @@
 --   run, not by this query.
 -- ============================================================================
 
+\if :{?inventory_define_only}
+CREATE OR REPLACE VIEW pg_temp.instagram_capability_backfill_inventory AS
+\else
 BEGIN TRANSACTION READ ONLY;
 SET LOCAL statement_timeout = '15s';
+\endif
 
 WITH policy AS (
   SELECT COALESCE((SELECT value -> 'account_ids' FROM public.app_settings
@@ -161,7 +165,7 @@ SELECT id AS social_account_id, user_id, platform_username, connected_at,
               OR (token_expires_at IS NOT NULL AND token_expires_at <= now())
               OR platform_user_id !~ '^[0-9]+$'                   THEN 'reconnect_token_unusable'
          WHEN login_kind = 'direct'                               THEN 'reconnect_direct_login'
-         WHEN NOT attaches_shared_grant AND NOT page_row_usable   THEN 'reconnect_linked_page_unavailable'
+         WHEN login_kind = 'page_linked' AND NOT page_row_usable  THEN 'reconnect_linked_page_unavailable'
          WHEN NOT attaches_shared_grant AND NOT page_user_token_present
                                                                   THEN 'reconnect_page_token_only'
          WHEN bootstrap_state IN ('needs_reconnect', 'blocked')   THEN 'reconnect_bootstrap_already_refused'
@@ -172,4 +176,7 @@ SELECT id AS social_account_id, user_id, platform_username, connected_at,
  WHERE capability_state <> 'eligible'
  ORDER BY predicted_outcome, user_id, platform_username;
 
+\if :{?inventory_define_only}
+\else
 ROLLBACK;
+\endif

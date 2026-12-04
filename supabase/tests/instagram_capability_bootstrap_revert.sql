@@ -447,6 +447,12 @@ BEGIN
   SELECT connection_version INTO v_fence_version
     FROM public.facebook_user_credential_connection_fences WHERE social_account_id = v_a1;
   ASSERT v_fence_version > 1, 'S1 the unbind advanced the fence instead of leaving it at one';
+  ASSERT (v_result -> 'removed' ->> 'fence')::bigint = 0,
+    'S1 removed.fence must be 0 because the fence is kept';
+  ASSERT (v_result ->> 'retained_fence_version')::bigint = v_fence_version,
+    'S1 retained_fence_version must report the surviving connection fence version';
+  ASSERT (v_result -> 'kept') @> '"connection fence"'::jsonb,
+    'S1 kept array must record the retained connection fence';
   v_after := public.revert_test_state(v_a1);
   ASSERT v_after -> 'account' IS NOT DISTINCT FROM v_before -> 'account',
     'S1 the legacy social_accounts row is byte-for-byte unchanged';
@@ -587,6 +593,10 @@ BEGIN
   ASSERT v_fence_version > 1, 'S9 the install advanced the pre-existing fence';
   ASSERT v_fence_created < now() - interval '59 minutes', 'S9 the pre-existing fence kept its created_at';
   v_result := pg_temp.revert_instagram_capability_bootstrap(v_a8, v_receipt, v_run);
+  ASSERT (v_result -> 'removed' ->> 'fence')::bigint = 0,
+    'S9 removed.fence must be 0 for a surviving pre-existing fence';
+  ASSERT (v_result ->> 'retained_fence_version')::bigint >= v_fence_version,
+    'S9 retained_fence_version must report the surviving fence version';
   ASSERT (SELECT count(*) = 1 FROM public.facebook_user_credential_connection_fences WHERE social_account_id = v_a8),
     'S9 a fence that existed before the run survives the revert';
   ASSERT (SELECT connection_version >= v_fence_version
@@ -680,6 +690,12 @@ BEGIN
     'S13 the other writer''s fence did not pre-date the run';
   v_result := pg_temp.revert_instagram_capability_bootstrap(v_a13, v_receipt, v_run);
   ASSERT v_result ->> 'status' = 'reverted', 'S13 the revert went ahead';
+  ASSERT (v_result -> 'removed' ->> 'fence')::bigint = 0,
+    'S13 removed.fence must be 0 when keeping another writer''s fence';
+  ASSERT (v_result ->> 'retained_fence_version')::bigint = (
+    SELECT connection_version FROM public.facebook_user_credential_connection_fences
+     WHERE social_account_id = v_a13),
+    'S13 retained_fence_version must report the surviving fence version';
   ASSERT (SELECT count(*) = 1 FROM public.facebook_user_credential_connection_fences WHERE social_account_id = v_a13),
     'S13 a fence this install did not create survives the revert';
 END;
