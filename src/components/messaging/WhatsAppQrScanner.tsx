@@ -11,11 +11,20 @@ import {
   readBridgeRefusalCode,
 } from "@/lib/whatsappOperationCodes";
 
+export interface QrReconnectResponse {
+  data: { qr?: string | null; state?: string | null; error?: string } | null;
+  error: { message?: string; context?: unknown } | null;
+  /** Pre-decoded refusal code when the parent already inspected the response body under its lock. */
+  refusalCode?: string | null;
+}
+
 interface WhatsAppQrScannerProps {
   socialAccountId: string;
   onComplete: () => void;
   /** Offered on a number mismatch: abandon this connection and onboard a new one. */
   onConnectAsNew?: () => void;
+  /** Optional locked bridge caller so retries share the parent's reconnect lock. */
+  onReconnectQr?: () => Promise<QrReconnectResponse | null>;
 }
 
 interface QrStatus {
@@ -48,8 +57,18 @@ interface KnownCodes {
 interface PinnedCode {
   /** The code the server issued. */
   qr: string;
-  /** The stored code this one replaced. */
-  storedQr: string;
+  /**
+   * The stored code this one replaced.
+   *
+   * Null when no stored code existed when the pin was made, or when a legacy bridge
+   * omitted `qr_stored` on a first load.
+   */
+  storedQr: string | null;
+  /**
+   * Whether `storedQr` is a confirmed pre-issuance snapshot (including confirmed `null`).
+   * False only when a legacy bridge omitted `qr_stored` and no stored code was known yet.
+   */
+  baselineConfirmed: boolean;
 }
 
 /** What an answer means for the code on screen. */
@@ -64,6 +83,17 @@ interface AnswerMeaning {
   pinned: PinnedCode | null;
 }
 
+/** What the bridge answers a status poll with. */
+interface QrStatusAnswer {
+  qr?: string | null;
+  state?: string | null;
+  qr_refresh_skipped?: boolean;
+  /** Where the code came from; absent on a bridge that predates the field. */
+  qr_source?: "stored" | "issued";
+  /** Pre-issuance stored QR snapshot when a skipped refresh returns an issued code. */
+  qr_stored?: string | null;
+}
+
 /**
  * Reads a status answer.
  *
@@ -71,44 +101,77 @@ interface AnswerMeaning {
  * it answers either with the stored code (the claim was held, so the code on screen is
  * the dead one) or with a fresh code the save lost, which is the only code the owner can
  * scan. An ordinary poll always answers with the stored code.
- *
- * The limit: the two renewal answers are told apart by comparing them with the stored
- * code. Without a stored code — no poll has answered yet — the renewal counts as
- * skipped, which is the safe side: the code is shown, but the clock is not restarted
- * and the renewal is retried until one succeeds. The retry cap is the backstop.
  */
-function readAnswer(
-  answer: { qr?: string | null; qr_refresh_skipped?: boolean },
-  renewal: boolean,
-  known: KnownCodes,
-): AnswerMeaning {
+function readAnswer(answer: QrStatusAnswer, renewal: boolean, known: KnownCodes): AnswerMeaning {
   const nextQr = answer.qr || null;
-  if (!renewal) {
-    // An ordinary poll answers with the stored code. A pinned code is newer than the
-    // stored one, so the poll must not replace it — unless the stored code itself
-    // changed, which means another tab renewed the session with a newer one.
-    if (known.pinned && nextQr !== known.pinned.storedQr) {
-      return { shownQr: nextQr, fresh: false, storedQr: nextQr, pinned: null };
-    }
+  const nextState = answer.state || null;
+  return renewal ? readRenewalAnswer(answer, nextQr, known) : readPollAnswer(nextQr, nextState, known);
+}
+
+/**
+ * What an ordinary poll means for the code on screen.
+ *
+ * A pinned code is newer than the stored one, so the poll must not replace it — unless
+ * the stored code itself changed, which means another tab renewed the session with a
+ * newer one.
+ */
+function readPollAnswer(nextQr: string | null, nextState: string | null, known: KnownCodes): AnswerMeaning {
+  const pinned = known.pinned;
+  if (!pinned) return { shownQr: nextQr, fresh: false, storedQr: nextQr, pinned: null };
+  if (nextState !== null && nextState !== "connecting") {
+    return { shownQr: nextQr, fresh: false, storedQr: nextQr, pinned: null };
+  }
+  // An intermediate connecting poll with no QR is not evidence that another tab
+  // wrote a newer code, so keep the active issued pin on screen.
+  if (nextQr === null) {
+    return { shownQr: pinned.qr, fresh: false, storedQr: known.storedQr, pinned };
+  }
+  if (!pinned.baselineConfirmed) {
+    // Legacy bridge without `qr_stored` on a first load: the first non-null stored
+    // code becomes the baseline instead of replacing the only scannable code.
     return {
-      shownQr: known.pinned ? known.pinned.qr : nextQr,
+      shownQr: pinned.qr,
       fresh: false,
       storedQr: nextQr,
-      pinned: known.pinned,
+      pinned: { qr: pinned.qr, storedQr: nextQr, baselineConfirmed: true },
     };
   }
+  if (nextQr !== pinned.storedQr) return { shownQr: nextQr, fresh: false, storedQr: nextQr, pinned: null };
+  return { shownQr: pinned.qr, fresh: false, storedQr: nextQr, pinned };
+}
+
+/**
+ * Whether a renewal answered with a code the provider issued.
+ *
+ * `qr_source` states it, so a code issued on the first load of a session is recognised
+ * even when there is no stored code to compare it with — the comparison used to read a
+ * scannable code as a dead one. A bridge that predates the field is still handled by
+ * comparing the codes, which is the safe side: without a stored code the renewal counts
+ * as skipped and is retried until one succeeds.
+ */
+function isIssuedCode(answer: QrStatusAnswer, nextQr: string | null, known: KnownCodes): boolean {
+  if (nextQr === null) return false;
+  if (answer.qr_source !== undefined) return answer.qr_source === "issued";
+  return known.storedQr !== null && nextQr !== known.storedQr;
+}
+
+/** What a renewal means for the code on screen. */
+function readRenewalAnswer(answer: QrStatusAnswer, nextQr: string | null, known: KnownCodes): AnswerMeaning {
   if (!answer.qr_refresh_skipped) {
     // The server stored the code it issued: it is fresh, and it is the stored one now.
     return { shownQr: nextQr, fresh: true, storedQr: nextQr, pinned: null };
   }
-  if (nextQr !== null && known.storedQr !== null && nextQr !== known.storedQr) {
+  if (isIssuedCode(answer, nextQr, known)) {
     // The server issued a code and could not store it: it is the only one the owner can
     // scan, so it is pinned and the ordinary polls must not downgrade it.
+    const hasServerBaseline = answer.qr_stored !== undefined;
+    const baselineQr = hasServerBaseline ? (answer.qr_stored || null) : known.storedQr;
+    const baselineConfirmed = hasServerBaseline || baselineQr !== null;
     return {
       shownQr: nextQr,
       fresh: true,
-      storedQr: known.storedQr,
-      pinned: { qr: nextQr, storedQr: known.storedQr },
+      storedQr: baselineQr,
+      pinned: { qr: nextQr, storedQr: baselineQr, baselineConfirmed },
     };
   }
   // The stored code, or no code at all: nobody can scan it. A pinned code stays.
@@ -135,7 +198,7 @@ function qrImageSource(qr: string): string {
   return qr.startsWith("data:image/") ? qr : `data:image/png;base64,${qr}`;
 }
 
-export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew }: WhatsAppQrScannerProps) {
+export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew, onReconnectQr }: WhatsAppQrScannerProps) {
   const { t } = useTranslation("whatsapp");
   const [status, setStatus] = useState<QrStatus>({ qr: null, state: null, expectedLast4: null });
   // The code's lifetime is a wall-clock deadline, not a count of timer ticks: browsers
@@ -160,6 +223,10 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
   // Bumped by restartScan: a poll answer issued before the restart belongs to the
   // abandoned attempt and must not overwrite the fresh QR with a stale state.
   const pollGeneration = useRef(0);
+  // Monotonic sequence for every poll request so out-of-order slower ordinary polls
+  // cannot overwrite newer responses or clear an active pin.
+  const pollSequence = useRef(0);
+  const lastAppliedPollSequence = useRef(0);
   // True while the reconnect_qr request is in flight: the poll interval pauses so no
   // new status poll starts behind it.
   const reconnectInFlight = useRef(false);
@@ -237,11 +304,21 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
 
   const pollStatus = useCallback(async (refreshQr = false): Promise<PollAnswer | null> => {
     const generation = pollGeneration.current;
-    const { data, error: invokeError } = await supabase.functions.invoke("whatsapp-evolution-bridge", {
-      body: { action: "get_qr_status", social_account_id: socialAccountId, refresh_qr: refreshQr },
-    });
+    const sequence = ++pollSequence.current;
+    let invokeResult: { data: (QrStatusAnswer & { error?: string; expected_last4?: string | null }) | null; error: { message?: string } | null };
+    try {
+      invokeResult = await supabase.functions.invoke("whatsapp-evolution-bridge", {
+        body: { action: "get_qr_status", social_account_id: socialAccountId, refresh_qr: refreshQr },
+      });
+    } catch (err) {
+      if (generation !== pollGeneration.current || sequence <= lastAppliedPollSequence.current) return null;
+      lastAppliedPollSequence.current = sequence;
+      throw err;
+    }
+    if (generation !== pollGeneration.current || sequence <= lastAppliedPollSequence.current) return null;
+    lastAppliedPollSequence.current = sequence;
+    const { data, error: invokeError } = invokeResult;
     if (invokeError || data?.error) throw new Error(invokeError?.message || data?.error || t("qr.statusFallback", "Unable to read QR status"));
-    if (generation !== pollGeneration.current) return null;
     const meaning = readAnswer(data, refreshQr, {
       storedQr: storedQrRef.current,
       pinned: pinnedQrRef.current,
@@ -281,12 +358,17 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
     };
   }, [pollStatus]);
 
+  const isMounted = useRef(true);
   // Closing the popup unmounts the scanner: a completion still pending, or a poll answer
   // still in flight, belongs to that closed popup and must not close a newer one.
-  useEffect(() => () => {
-    if (completionTimer.current !== null) window.clearTimeout(completionTimer.current);
-    if (skippedRetryTimer.current !== null) window.clearTimeout(skippedRetryTimer.current);
-    pollGeneration.current += 1;
+  useEffect(() => {
+    isMounted.current = true;
+    return () => {
+      isMounted.current = false;
+      if (completionTimer.current !== null) window.clearTimeout(completionTimer.current);
+      if (skippedRetryTimer.current !== null) window.clearTimeout(skippedRetryTimer.current);
+      pollGeneration.current += 1;
+    };
   }, []);
 
   const refreshQr = async () => {
@@ -340,6 +422,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
 
   // The owner chose to scan the right phone: restart the same connection's QR flow.
   const restartScan = async () => {
+    if (reconnectInFlight.current) return;
     setIsReconnecting(true);
     // Invalidate everything already in flight before the new attempt starts.
     pollGeneration.current += 1;
@@ -351,14 +434,25 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
       // discards this answer if it lands after the reconnect completed.
       void pollStatus().catch((err: Error) => setError(err.message));
       reconnectInFlight.current = true;
-      const { data, error: invokeError } = await supabase.functions.invoke("whatsapp-evolution-bridge", {
-        body: { action: "reconnect_qr", social_account_id: socialAccountId },
-      });
+      const invokeResult = onReconnectQr
+        ? await onReconnectQr()
+        : await supabase.functions.invoke("whatsapp-evolution-bridge", {
+            body: { action: "reconnect_qr", social_account_id: socialAccountId },
+          });
+      if (!invokeResult || !isMounted.current) return;
+      const { data, error: invokeError } = invokeResult;
       if (invokeError || data?.error) {
         // The bridge answers a refusal with the code as its message, so the code is read
         // from the refused call: another operation holding the number is a case the owner
-        // can retry, not a broken connection.
-        const code = await readBridgeRefusalCode({ data, error: invokeError });
+        // can retry, not a broken connection. Reuse a pre-decoded refusalCode when provided
+        // so the response stream is never read twice.
+        const predecodedCode =
+          "refusalCode" in invokeResult ? invokeResult.refusalCode : undefined;
+        const code =
+          predecodedCode !== undefined
+            ? predecodedCode
+            : await readBridgeRefusalCode({ data, error: invokeError });
+        if (!isMounted.current) return;
         if (code === WHATSAPP_OPERATION_IN_PROGRESS) {
           const message = t(
             "qr.busy",
@@ -382,12 +476,13 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew 
       // is left to land and describe the current state.
       pollGeneration.current += 1;
     } catch (err) {
+      if (!isMounted.current) return;
       const message = err instanceof Error ? err.message : t("qr.refreshFailedFallback", "Unable to refresh QR code");
       setError(message);
       toast({ platform: "whatsapp", title: t("qr.refreshFailed", "QR refresh failed"), description: message, variant: "destructive" });
     } finally {
       reconnectInFlight.current = false;
-      setIsReconnecting(false);
+      if (isMounted.current) setIsReconnecting(false);
     }
   };
 

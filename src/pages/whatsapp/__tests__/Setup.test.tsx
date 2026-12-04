@@ -1,5 +1,5 @@
-import { MemoryRouter, useNavigate } from "react-router-dom";
-import { render, screen } from "@testing-library/react";
+import { BrowserRouter, MemoryRouter, useNavigate } from "react-router-dom";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import Setup from "@/pages/whatsapp/Setup";
@@ -35,6 +35,13 @@ vi.mock("@/hooks/useMessaging", () => ({
   }),
 }));
 
+vi.mock("@/hooks/useWhatsAppConnect", () => ({
+  useWhatsAppDisconnect: () => ({
+    mutateAsync: vi.fn().mockResolvedValue({ success: true }),
+    isPending: false,
+  }),
+}));
+
 vi.mock("@/components/messaging/WebhookManager", () => ({ WebhookManager: () => <div>Webhooks</div> }));
 vi.mock("@/components/messaging/WhatsAppSetup", async () => {
   const React = await import("react");
@@ -42,11 +49,11 @@ vi.mock("@/components/messaging/WhatsAppSetup", async () => {
     WhatsAppSetup: ({
       connectedAccounts,
       focusedAccountId,
-      onSwitchDisconnected,
+      onSwitchDisconnect,
     }: {
       connectedAccounts: Array<{ id: string }>;
       focusedAccountId?: string | null;
-      onSwitchDisconnected?: () => void;
+      onSwitchDisconnect?: (accountId: string) => void;
     }) => {
       const [dialogOpen, setDialogOpen] = React.useState(false);
       return (
@@ -56,8 +63,11 @@ vi.mock("@/components/messaging/WhatsAppSetup", async () => {
             Open confirmation
           </button>
           {dialogOpen && <span>Confirmation open</span>}
-          {onSwitchDisconnected && (
-            <button type="button" onClick={onSwitchDisconnected}>
+          {onSwitchDisconnect && (
+            <button
+              type="button"
+              onClick={() => onSwitchDisconnect(focusedAccountId ?? connectedAccounts[0]?.id ?? "")}
+            >
               Finish switch disconnect
             </button>
           )}
@@ -112,7 +122,9 @@ describe("WhatsApp Setup ?account= targeting", () => {
     // Switching mode clears ?account= on disconnect so the number stays accessible in reconnect list
     await userEvent.click(screen.getByRole("tab", { name: "Connect" }));
     await userEvent.click(screen.getByRole("button", { name: "Finish switch disconnect" }));
-    expect(screen.getByTestId("wa-setup")).toHaveTextContent("all:acc-wa-1,acc-wa-2");
+    await waitFor(() => {
+      expect(screen.getByTestId("wa-setup")).toHaveTextContent("all:acc-wa-1,acc-wa-2");
+    });
   });
 
   it.each(["acc-disconnected", "", "   "])(
@@ -203,5 +215,66 @@ describe("WhatsApp Setup ?account= targeting", () => {
     await userEvent.click(screen.getByRole("button", { name: "Switch to second number" }));
     expect(screen.getByTestId("wa-setup")).toHaveTextContent("acc-wa-2:acc-wa-2");
     expect(screen.queryByText("Confirmation open")).not.toBeInTheDocument();
+  });
+
+  it("strips ?account= with a replace under a plain BrowserRouter, preserving other params and the hash", async () => {
+    // No Data Router here at all, so every router read has to fall back to the navigator.
+    window.history.replaceState(null, "", "/messaging/whatsapp/setup?account=acc-wa-1&other=keep#h1");
+    const replaceStateSpy = vi.spyOn(window.history, "replaceState");
+    const pushStateSpy = vi.spyOn(window.history, "pushState");
+
+    try {
+      render(
+        <BrowserRouter>
+          <Setup />
+        </BrowserRouter>,
+      );
+
+      expect(screen.getByTestId("wa-setup")).toHaveTextContent("acc-wa-1:acc-wa-1");
+
+      await userEvent.click(screen.getByRole("button", { name: "Finish switch disconnect" }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("wa-setup")).toHaveTextContent("all:acc-wa-1,acc-wa-2");
+      });
+      expect(window.location.search).toBe("?other=keep");
+      expect(window.location.hash).toBe("#h1");
+      expect(replaceStateSpy).toHaveBeenCalled();
+      expect(pushStateSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+      window.history.replaceState(null, "", "/");
+    }
+  });
+
+  it("still shows the unavailable card when ?account= changes to an id that never existed", async () => {
+    function AccountSwitcher() {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate("/messaging/whatsapp/setup?account=acc-gone")}>
+          Switch to missing number
+        </button>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={["/messaging/whatsapp/setup?account=acc-wa-1"]}>
+        <AccountSwitcher />
+        <Setup />
+      </MemoryRouter>,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Finish switch disconnect" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("wa-setup")).toHaveTextContent("all:acc-wa-1,acc-wa-2");
+    });
+
+    // The just-disconnected id is no longer in the URL, so it must not keep suppressing the
+    // alert for a genuinely unknown number.
+    await userEvent.click(screen.getByRole("button", { name: "Switch to missing number" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "The requested WhatsApp number is unavailable or no longer active.",
+    );
+    expect(screen.queryByTestId("wa-setup")).not.toBeInTheDocument();
   });
 });

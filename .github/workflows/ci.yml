@@ -25,10 +25,10 @@
 # The WhatsApp evolution bridge and the partner API run in their own Deno job.
 # Their suite files ran only on a developer machine until now. The job needs
 # no npm tree, so it starts as soon as its checkout and Deno setup finish.
-# Three of those files do not typecheck on main; they still run there, and
-# only their type check waits for the product change that fixes it. The
-# required gate still names Deno service proxy and MCP, and it now fails when
-# the bridge and partner-api job fails, is cancelled or is skipped, so the
+# Every suite file typechecks and runs in one `deno test`, with the remote
+# imports pinned by scripts/ci/deno-bridge-partner-api.lock under --frozen.
+# The required gate still names Deno service proxy and MCP, and it now fails
+# when the bridge and partner-api job fails, is cancelled or is skipped, so the
 # wall-time endpoint and the runner-minute sum recorded in
 # docs/runbooks/ci-critical-path.md include that job.
 #
@@ -934,11 +934,10 @@ jobs:
       # soon as the checkout and the Deno setup finish, in parallel with the
       # other Deno suites.
       #
-      # Three of the suite files do not typecheck on main, for reasons that
-      # predate this workflow: an implicit-any and an argument type in the
-      # partner-api test files. Their runtime assertions are green, so they
-      # still run here; only their type check waits for the product change
-      # that fixes it.
+      # Every suite file typechecks, so all of them run in one `deno test` with
+      # the type check left on. Their remote imports are pinned by
+      # scripts/ci/deno-bridge-partner-api.lock, and `--frozen` fails the job
+      # when a suite resolves something the lockfile does not already cover.
       - name: Typecheck and test the WhatsApp bridge and partner-api suites
         run: |
           set -euo pipefail
@@ -946,40 +945,34 @@ jobs:
           # npm: and https: specifiers, and the only suite that needs a live
           # database registers its tests as ignored when that database is not
           # configured.
-          deno_flags=(--no-config --no-lock --node-modules-dir=none --allow-env --allow-read)
+          deno_flags=(
+            --no-config
+            --import-map=scripts/ci/deno-analytics.import-map.json
+            --lock=scripts/ci/deno-bridge-partner-api.lock
+            --frozen
+            --node-modules-dir=none
+            --allow-env
+            --allow-read
+          )
           suite_dirs=(
             supabase/functions/whatsapp-evolution-bridge
             supabase/functions/partner-api
           )
-          deferred_typecheck=(
-            supabase/functions/partner-api/v1/connectors.test.ts
-            supabase/functions/partner-api/v1/posts.test.ts
-            supabase/functions/partner-api/v1/reads.test.ts
-          )
-          typechecked=()
+          suite_files=()
           for dir in "${suite_dirs[@]}"; do
             if [ ! -d "${dir}" ]; then
               echo "Suite directory is required: ${dir}"
               exit 1
             fi
             while IFS= read -r file; do
-              deferred=false
-              for deferred_file in "${deferred_typecheck[@]}"; do
-                if [ "${file}" = "${deferred_file}" ]; then
-                  deferred=true
-                fi
-              done
-              if [ "${deferred}" = false ]; then
-                typechecked+=("${file}")
-              fi
+              suite_files+=("${file}")
             done < <(find "${dir}" -type f -name '*.test.ts' | sort)
           done
-          if [ "${#typechecked[@]}" -eq 0 ]; then
+          if [ "${#suite_files[@]}" -eq 0 ]; then
             echo "No WhatsApp bridge or partner-api suite file was found. These suites are required."
             exit 1
           fi
-          deno test "${deno_flags[@]}" "${typechecked[@]}"
-          deno test "${deno_flags[@]}" --no-check "${deferred_typecheck[@]}"
+          deno test "${deno_flags[@]}" "${suite_files[@]}"
 
   deno-proxy-mcp:
     name: Deno service proxy and MCP

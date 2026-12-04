@@ -5,6 +5,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, RouterProvider, Routes, createMemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import arNav from "@/i18n/locales/ar/nav.json";
 import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { useRegisterShellNavigationGuard } from "@/components/layout/shellChromeHooks";
 import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
@@ -15,6 +16,7 @@ import { DEFAULT_FLAGS, type FeatureFlags } from "@/hooks/useFeatureFlags";
 import { allFlagsEnabled } from "@/components/layout/__tests__/featureFlagFixtures";
 
 const viewerState = vi.hoisted(() => ({
+  locale: "en" as "en" | "ar",
   flags: null as FeatureFlags | null,
   flagsLoading: false,
   isAdmin: false,
@@ -34,9 +36,24 @@ const viewerState = vi.hoisted(() => ({
   ],
 }));
 
+function lookupNestedKey(source: Record<string, unknown>, key: string): string | undefined {
+  let current: unknown = source;
+  for (const part of key.split(".")) {
+    if (!current || typeof current !== "object" || !(part in current)) return undefined;
+    current = (current as Record<string, unknown>)[part];
+  }
+  return typeof current === "string" ? current : undefined;
+}
+
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
-    t: (_key: string, fallback?: string) => (typeof fallback === "string" ? fallback : _key),
+    t: (key: string, fallback?: string) => {
+      if (viewerState.locale === "ar") {
+        const translated = lookupNestedKey(arNav as Record<string, unknown>, key);
+        if (translated) return translated;
+      }
+      return typeof fallback === "string" ? fallback : key;
+    },
   }),
 }));
 
@@ -207,6 +224,7 @@ function renderShell(initialEntries = ["/dashboard"]) {
 
 describe("RailShell", () => {
   beforeEach(() => {
+    viewerState.locale = "en";
     viewerState.flags = { ...DEFAULT_FLAGS };
     viewerState.flagsLoading = false;
     viewerState.isAdmin = false;
@@ -593,6 +611,39 @@ describe("RailShell", () => {
     await userEvent.click(screen.getByRole("button", { name: /discard changes/i }));
     expect(await screen.findByText("Create post view")).toBeInTheDocument();
   });
+
+  it.each([
+    {
+      locale: "en" as const,
+      dir: "ltr" as const,
+      expectedVisible: "Retry",
+      expectedAriaLabel: "Retry loading platforms",
+    },
+    {
+      locale: "ar" as const,
+      dir: "rtl" as const,
+      expectedVisible: "إعادة المحاولة",
+      expectedAriaLabel: "إعادة المحاولة لتحميل المنصات",
+    },
+  ])(
+    "satisfies WCAG 2.5.3 Label in Name on the rail retry button in $locale",
+    async ({ locale, dir, expectedVisible, expectedAriaLabel }) => {
+      viewerState.locale = locale;
+      viewerState.accountsError = true;
+      document.documentElement.dir = dir;
+      try {
+        renderShell(["/dashboard"]);
+        const retryBtn = screen.getByRole("button", { name: expectedAriaLabel });
+        expect(retryBtn).toHaveTextContent(expectedVisible);
+        const visibleLabel = retryBtn.textContent?.trim() ?? "";
+        expect(retryBtn.getAttribute("aria-label")?.startsWith(visibleLabel)).toBe(true);
+        await userEvent.click(retryBtn);
+        expect(viewerState.refetchAccounts).toHaveBeenCalledTimes(1);
+      } finally {
+        document.documentElement.dir = "ltr";
+      }
+    },
+  );
 
   it("enforces unsaved-changes guard on browser Back and prompts once on panel links under Data Router (#570 item 4)", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });

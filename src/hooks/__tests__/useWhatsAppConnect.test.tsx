@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, renderHook } from "@testing-library/react";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { useWhatsAppConnect, useWhatsAppDisconnect, useWhatsAppReconnect } from "../useWhatsAppConnect";
 
@@ -28,6 +28,38 @@ function wrapperFor(client: QueryClient) {
   return function Wrapper({ children }: { children: ReactNode }) {
     return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
   };
+}
+
+function makeDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/**
+ * A reconnect list whose *first* fetch is still pending, which is the case `invalidateQueries`
+ * alone cannot fix (Issue #614, thread mudP): with no data yet, `Query.fetch` hands the
+ * invalidation's refetch the same in-flight retryer, so the pre-mutation result lands
+ * afterwards and undoes the change.
+ */
+function inFlightReconnectList(
+  queryKey: string[],
+  freshResult: Array<{ id: string }> = [],
+) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const staleFirstFetch = makeDeferred<Array<{ id: string }>>();
+  const queryFn = vi
+    .fn()
+    .mockImplementationOnce(() => staleFirstFetch.promise)
+    .mockImplementation(() => Promise.resolve(freshResult));
+  const observer = new QueryObserver(client, { queryKey, queryFn });
+  const unsubscribe = observer.subscribe(() => {});
+  expect(queryFn).toHaveBeenCalledTimes(1);
+  return { client, queryKey, staleFirstFetch, queryFn, unsubscribe };
 }
 
 beforeEach(() => { vi.clearAllMocks(); });
@@ -62,6 +94,42 @@ it("a successful Meta reconnect refreshes Previously connected, so the row stops
   await act(() => result.current.mutateAsync("acc-1"));
 
   expect(client.getQueryState(listKey)?.isInvalidated).toBe(true);
+});
+
+it("a disconnect refreshes both Previously connected lists under the app's 5-minute staleTime", async () => {
+  // Both reconnectable queries cache their initial empty result as fresh for 5 minutes, so
+  // without an explicit invalidation the disconnected number stays missing from the list.
+  const client = new QueryClient({
+    defaultOptions: { queries: { staleTime: 5 * 60 * 1000, retry: false } },
+  });
+  const metaKey = ["whatsapp-reconnectable", "user-1"];
+  const qrKey = ["whatsapp-reconnectable-qr", "user-1"];
+  client.setQueryData(metaKey, []);
+  client.setQueryData(qrKey, []);
+  mocks.invoke.mockResolvedValue({ data: { success: true }, error: null });
+  const { result } = renderHook(() => useWhatsAppDisconnect(), { wrapper: wrapperFor(client) });
+
+  await act(() => result.current.mutateAsync("acc-1"));
+
+  expect(client.getQueryState(metaKey)?.isInvalidated).toBe(true);
+  expect(client.getQueryState(qrKey)?.isInvalidated).toBe(true);
+});
+
+it("a connect clears the reactivated row out of Previously connected under the 5-minute staleTime", async () => {
+  // exchange_signup reactivates the row the disconnect just moved into the reconnect list,
+  // so that list has to refetch or it keeps offering a delete that can only fail.
+  const client = new QueryClient({
+    defaultOptions: { queries: { staleTime: 5 * 60 * 1000, retry: false } },
+  });
+  const metaKey = ["whatsapp-reconnectable", "user-1"];
+  client.setQueryData(metaKey, [{ id: "acc-1" }]);
+  mocks.signup.mockResolvedValue({ code: "test-code" });
+  mocks.invoke.mockResolvedValue({ data: {}, error: null });
+  const { result } = renderHook(() => useWhatsAppConnect(), { wrapper: wrapperFor(client) });
+
+  await act(() => result.current.mutateAsync("coexistence"));
+
+  expect(client.getQueryState(metaKey)?.isInvalidated).toBe(true);
 });
 
 it.each([
@@ -128,4 +196,60 @@ it("a connection refused because the number is already connected in Direct QR sa
         "This number is already connected in Direct QR mode. Remove that connection first, then connect it again.",
     }),
   );
+});
+
+it("a signup cancels a reconnect list's in-flight first fetch so its stale result cannot undo the invalidation", async () => {
+  // The list is still on its first fetch when the signup reactivates the row. Without a cancel
+  // the invalidation's refetch reuses that fetch and the number stays in "Previously connected",
+  // still offering a permanent delete that can only fail on a now-active account.
+  const { client, queryKey, staleFirstFetch, queryFn, unsubscribe } = inFlightReconnectList([
+    "whatsapp-reconnectable",
+    "user-1",
+  ]);
+  mocks.signup.mockResolvedValue({ code: "test-code" });
+  mocks.invoke.mockResolvedValue({ data: {}, error: null });
+  const { result } = renderHook(() => useWhatsAppConnect(), { wrapper: wrapperFor(client) });
+
+  await act(() => result.current.mutateAsync("coexistence"));
+
+  // A genuine refetch ran instead of the pending first fetch being reused.
+  expect(queryFn).toHaveBeenCalledTimes(2);
+  await waitFor(() => {
+    expect(client.getQueryData(queryKey)).toEqual([]);
+  });
+
+  // The cancelled first fetch answers late and must not overwrite the refreshed list.
+  await act(async () => {
+    staleFirstFetch.resolve([{ id: "acc-1" }]);
+    await staleFirstFetch.promise;
+  });
+  expect(client.getQueryData(queryKey)).toEqual([]);
+
+  unsubscribe();
+});
+
+it("a disconnect cancels the QR reconnect list's in-flight first fetch so the number is not lost", async () => {
+  // The Direct QR list caches its empty first result for the app-wide 5-minute staleTime, so a
+  // stale in-flight fetch landing after the disconnect would keep the number out of the list.
+  const { client, queryKey, staleFirstFetch, queryFn, unsubscribe } = inFlightReconnectList(
+    ["whatsapp-reconnectable-qr", "user-1"],
+    [{ id: "acc-1" }],
+  );
+  mocks.invoke.mockResolvedValue({ data: { success: true }, error: null });
+  const { result } = renderHook(() => useWhatsAppDisconnect(), { wrapper: wrapperFor(client) });
+
+  await act(() => result.current.mutateAsync("acc-1"));
+
+  expect(queryFn).toHaveBeenCalledTimes(2);
+  await waitFor(() => {
+    expect(client.getQueryData(queryKey)).toEqual([{ id: "acc-1" }]);
+  });
+
+  await act(async () => {
+    staleFirstFetch.resolve([]);
+    await staleFirstFetch.promise;
+  });
+  expect(client.getQueryData(queryKey)).toEqual([{ id: "acc-1" }]);
+
+  unsubscribe();
 });

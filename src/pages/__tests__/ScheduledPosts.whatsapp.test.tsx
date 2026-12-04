@@ -6,6 +6,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const { invoke, toast } = vi.hoisted(() => ({ invoke: vi.fn(), toast: vi.fn() }));
 vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
 
+// ScheduledPosts compares scheduled_at against new Date() for board overdue state
+// and the post countdown timer, so fixture schedules stay ahead of suite start.
+const SCHEDULED_POST_AT = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+const SCHEDULED_WA_AT = new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString();
+
 const translate = vi.hoisted(() => (
   key: string,
   fallback?: string | Record<string, unknown>,
@@ -42,7 +47,7 @@ vi.mock("@/hooks/usePosts", () => ({
       platforms: ["instagram"],
       media_file_ids: [],
       status: "scheduled",
-      scheduled_at: "2026-12-01T15:00:00.000Z",
+      scheduled_at: SCHEDULED_POST_AT,
       posted_at: null,
       created_at: "2026-09-01T00:00:00.000Z",
       metadata: {},
@@ -108,7 +113,7 @@ describe("ScheduledPosts WhatsApp board", () => {
         media_url: null,
         media_type: null,
         media_filename: null,
-        scheduled_at: "2026-12-01T16:00:00.000Z",
+        scheduled_at: SCHEDULED_WA_AT,
         status: "pending",
         account_name: "Clinic",
         avatar_url: null,

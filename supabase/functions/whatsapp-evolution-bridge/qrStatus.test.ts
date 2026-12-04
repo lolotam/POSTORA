@@ -14,8 +14,12 @@ interface RecordedCall {
   args: unknown[];
 }
 
+const MOCK_CLAIM = "claim-1";
+
 function createDeps(overrides: {
+  connect?: () => Promise<unknown>;
   connectionState?: () => Promise<unknown>;
+  readStoredQr?: (socialAccountId: string) => Promise<{ found: boolean; lastQr: string | null }>;
   reconcileResult?: { ownerNumber: string; mismatch: boolean; skipped?: "claim_held" | "account_not_found" | "claim_deadline" };
   reconcileError?: unknown;
   /** What the claim acquire RPC answers instead of a token. */
@@ -32,7 +36,7 @@ function createDeps(overrides: {
         if (name === "acquire_whatsapp_account_operation_claim") {
           return Promise.resolve(
             overrides.claim ?? {
-              data: { ok: true, claim_token: "claim-token-1", expires_at: "2026-11-30T00:01:00.000Z" },
+              data: { ok: true, claim_token: MOCK_CLAIM, expires_at: "2026-11-30T00:01:00.000Z" },
               error: null,
             },
           );
@@ -60,6 +64,7 @@ function createDeps(overrides: {
     api: {
       connect: (...args: unknown[]) => {
         calls.push({ target: "api.connect", args });
+        if (overrides.connect) return overrides.connect();
         return Promise.resolve({ qrcode: { base64: "qr-data" } });
       },
       connectionState: (...args: unknown[]) => {
@@ -79,6 +84,11 @@ function createDeps(overrides: {
         calls.push({ target: "api.deleteInstance", args });
         return Promise.resolve({ status: "SUCCESS" });
       },
+    },
+    readStoredQr: async (socialAccountId: string) => {
+      calls.push({ target: "readStoredQr", args: [socialAccountId] });
+      if (overrides.readStoredQr) return await overrides.readStoredQr(socialAccountId);
+      return { found: false, lastQr: null };
     },
     saveConnectionState: (...args: unknown[]) => {
       calls.push({ target: "saveConnectionState", args });
@@ -318,10 +328,35 @@ Deno.test("getQrStatusResult: a refresh that loses the claim skips connect, retu
 
   assertEquals(result.qr, "existing-qr");
   assertEquals(result.qr_refresh_skipped, true);
+  // The answer carries the stored code, which nobody can scan: the scanner must not
+  // restart its countdown over it, and `qr_source` is what says so.
+  assertEquals(result.qr_source, "stored");
   // No connect ran.
   assertEquals(calls.some((call) => call.target === "api.connect"), false);
   // The poll itself still runs.
   assertEquals(calls.some((call) => call.target === "api.connectionState"), true);
+});
+
+Deno.test("getQrStatusResult: a skipped refresh whose activation is skipped too still names the source of its code", async () => {
+  // The early return for a skipped activation answers before any state is stored; the
+  // source of the code has to travel through that branch as well, or the scanner falls
+  // back to comparing codes it may not have.
+  const getQrStatusResult = await loadGetQrStatusResult();
+  const { deps } = createDeps({
+    claim: { data: { ok: false, reason: "claim_held", operation: "delete" }, error: null },
+    reconcileResult: { ownerNumber: "96597950350", mismatch: false, skipped: "claim_held" },
+  });
+
+  const result = await getQrStatusResult(deps, {
+    account: { id: "acc-1", platform_user_id: "pending_acc-1", account_metadata: {} },
+    instance: { instance_name: "postora_acc-1", last_qr: "existing-qr" },
+    refreshQr: true,
+  });
+
+  assertEquals(result.state, "connecting");
+  assertEquals(result.qr, "existing-qr");
+  assertEquals(result.qr_refresh_skipped, true);
+  assertEquals(result.qr_source, "stored");
 });
 
 Deno.test("getQrStatusResult: a refresh that wins the claim connects, saves through the token and releases", async () => {
@@ -336,11 +371,14 @@ Deno.test("getQrStatusResult: a refresh that wins the claim connects, saves thro
 
   assertEquals(result.qr, "qr-data");
   assertEquals(result.qr_refresh_skipped, undefined);
+  // A refresh that stored its code answers exactly as it did before qr_source existed:
+  // no skip flag and no source, because the scanner already reads a stored code as fresh.
+  assertEquals(result.qr_source, undefined);
   assertEquals(calls.filter((c) => c.target === "api.connect").length, 1);
   const save = calls.find((c) => c.target === "save_whatsapp_pairing_with_claim");
   assertEquals(save?.args[0], {
     p_account_id: "acc-1",
-    p_claim_token: "claim-token-1",
+    p_claim_token: MOCK_CLAIM,
     p_qr: "qr-data",
     p_state: null,
   });
@@ -348,22 +386,135 @@ Deno.test("getQrStatusResult: a refresh that wins the claim connects, saves thro
   assertEquals(calls.some((c) => c.target === "release_whatsapp_account_operation_claim"), false);
 });
 
-Deno.test("getQrStatusResult: a refresh whose save failed returns the fresh QR, not the stale one", async () => {
-  const getQrStatusResult = await loadGetQrStatusResult();
-  const { deps } = createDeps({
-    save: { data: { ok: false, reason: "claim_lost" }, error: null },
-  });
+// Both ways a fenced save refuses a live pairing row leave the provider's code as the
+// only one the owner can scan, so both answer the same way.
+for (const reason of ["claim_lost", "instance_not_found"] as const) {
+  for (const lastQr of ["stale-qr", null] as const) {
+    Deno.test(`getQrStatusResult: a refresh whose save was refused with ${reason} (last_qr=${String(lastQr)}) returns the fresh QR and pre-issuance qr_stored`, async () => {
+      const getQrStatusResult = await loadGetQrStatusResult();
+      const { deps } = createDeps({
+        save: { data: { ok: false, reason }, error: null },
+      });
 
-  const result = await getQrStatusResult(deps, {
-    account: { id: "acc-1", platform_user_id: "pending_acc-1", account_metadata: {} },
-    instance: { instance_name: "postora_acc-1", last_qr: "stale-qr" },
-    refreshQr: true,
-  });
+      const result = await getQrStatusResult(deps, {
+        account: { id: "acc-1", platform_user_id: "pending_acc-1", account_metadata: {} },
+        instance: { instance_name: "postora_acc-1", last_qr: lastQr },
+        refreshQr: true,
+      });
 
-  // The provider issued a new code; it is the only one the owner can scan.
-  assertEquals(result.qr, "qr-data");
-  assertEquals(result.qr_refresh_skipped, true);
-});
+      // The provider issued a new code; it is the only one the owner can scan.
+      assertEquals(result.qr, "qr-data");
+      assertEquals(result.qr_refresh_skipped, true);
+      // The skip flag alone does not say which code this is: `qr_source` does, and it says
+      // the code was issued, so the scanner can show it without a stored code to compare.
+      assertEquals(result.qr_source, "issued");
+      // Issue #618 (ourO + ovAt): include the pre-issuance stored snapshot so the scanner
+      // distinguishes a confirmed null baseline from an unknown one.
+      assertEquals(result.qr_stored, lastQr);
+    });
+  }
+}
+
+for (
+  const scenario of [
+    {
+      name: "issue #618 (ourZ) instance_not_found skips save_owned_evolution_state when Evolution reports connecting and still returns issued QR",
+      saveReason: "instance_not_found" as const,
+      stateSaveData: false,
+      lastQr: null,
+      expectedStateSaveCalls: 0,
+    },
+    {
+      name: "claim_lost still calls save_owned_evolution_state when Evolution reports connecting",
+      saveReason: "claim_lost" as const,
+      stateSaveData: true,
+      lastQr: "old-qr",
+      expectedStateSaveCalls: 1,
+    },
+  ]
+) {
+  Deno.test(`getQrStatusResult: ${scenario.name}`, async () => {
+    const { buildQrStatusDeps, getQrStatusResult } = await import("./qrStatus.ts");
+    const rpcCalls: RecordedRpc[] = [];
+
+    const admin = {
+      rpc(name: string, args: Record<string, unknown>) {
+        rpcCalls.push({ name, args });
+        if (name === "acquire_whatsapp_account_operation_claim") {
+          return Promise.resolve({
+            data: { ok: true, claim_token: MOCK_CLAIM, expires_at: "2026-11-30T00:01:00.000Z" },
+            error: null,
+          });
+        }
+        if (name === "save_whatsapp_pairing_with_claim") {
+          return Promise.resolve({ data: { ok: false, reason: scenario.saveReason }, error: null });
+        }
+        if (name === "release_whatsapp_account_operation_claim") {
+          return Promise.resolve({ data: true, error: null });
+        }
+        if (name === "save_owned_evolution_state") {
+          return Promise.resolve({ data: scenario.stateSaveData, error: null });
+        }
+        return Promise.resolve({ data: null, error: null });
+      },
+      from() {
+        const selectBuilder = {
+          eq() {
+            return selectBuilder;
+          },
+          maybeSingle() {
+            return Promise.resolve({
+              data: scenario.saveReason === "instance_not_found" ? null : { last_qr: scenario.lastQr },
+              error: null,
+            });
+          },
+        };
+        return {
+          select() {
+            return selectBuilder;
+          },
+          update() {
+            return {
+              eq() {
+                return Promise.resolve({ error: null });
+              },
+            };
+          },
+        };
+      },
+    };
+
+    const fakeApi = {
+      connect: () => Promise.resolve({ qrcode: { base64: "qr-data" } }),
+      connectionState: () => Promise.resolve({ instance: { state: "connecting" } }),
+      deleteInstance: () => Promise.resolve({ status: "SUCCESS" }),
+    } as unknown as EvolutionApi;
+
+    const builtDeps = buildQrStatusDeps(admin, { userId: "user-123" }, fakeApi);
+    const result = await getQrStatusResult(
+      { ...builtDeps, autoImport: () => Promise.resolve() },
+      {
+        account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+        instance: { instance_name: "postora_acc-1", last_qr: scenario.lastQr },
+        refreshQr: true,
+      },
+    );
+
+    assertEquals(result, {
+      success: true,
+      social_account_id: "acc-1",
+      qr: "qr-data",
+      state: "connecting",
+      qr_refresh_skipped: true,
+      qr_source: "issued",
+      qr_stored: scenario.lastQr,
+    });
+    assertEquals(
+      rpcCalls.filter((c) => c.name === "save_owned_evolution_state").length,
+      scenario.expectedStateSaveCalls,
+    );
+  });
+}
 
 Deno.test("getQrStatusResult: a refresh whose save finds the account gone deletes the instance and answers 404", async () => {
   const getQrStatusResult = await loadGetQrStatusResult();
@@ -442,10 +593,13 @@ interface RecordedRpc {
 
 interface RecordedFrom {
   table: string;
+  selectColumns?: string;
+  eqFilters: Array<[string, unknown]>;
 }
 
 function createMockAdminForDeps(options: {
   rpcResult?: { data: unknown; error: unknown };
+  selectResult?: { data: unknown; error: unknown };
 } = {}) {
   const rpcCalls: RecordedRpc[] = [];
   const fromCalls: RecordedFrom[] = [];
@@ -456,8 +610,22 @@ function createMockAdminForDeps(options: {
       return Promise.resolve(options.rpcResult ?? { data: true, error: null });
     },
     from(table: string) {
-      fromCalls.push({ table });
+      const entry: RecordedFrom = { table, eqFilters: [] };
+      fromCalls.push(entry);
+      const selectBuilder = {
+        eq(column: string, value: unknown) {
+          entry.eqFilters.push([column, value]);
+          return selectBuilder;
+        },
+        maybeSingle() {
+          return Promise.resolve(options.selectResult ?? { data: null, error: null });
+        },
+      };
       return {
+        select(columns: string) {
+          entry.selectColumns = columns;
+          return selectBuilder;
+        },
         update() {
           return {
             eq() {
@@ -532,7 +700,7 @@ Deno.test("buildQrStatusDeps: saveConnectionState throws when save_owned_evoluti
 Deno.test("buildQrStatusDeps: the claim is scoped to the caller's user id and names the bridge as its source", async () => {
   const buildQrStatusDeps = await loadBuildQrStatusDeps();
   const { admin, rpcCalls } = createMockAdminForDeps({
-    rpcResult: { data: { ok: true, claim_token: "token-1", expires_at: "2026-11-30T00:01:00.000Z" }, error: null },
+    rpcResult: { data: { ok: true, claim_token: MOCK_CLAIM, expires_at: "2026-11-30T00:01:00.000Z" }, error: null },
   });
   const ctx = { userId: "user-123" };
   const deps = buildQrStatusDeps(admin, ctx, {} as unknown as EvolutionApi);
@@ -551,4 +719,236 @@ Deno.test("buildQrStatusDeps: the claim is scoped to the caller's user id and na
       p_holder_user_id: "user-123",
     },
   });
+});
+
+// ---- Post-claim readStoredQr baseline & missing-instance handling (Round 2) ---
+
+Deno.test("getQrStatusResult: post-claim readStoredQr overrides stale instance.last_qr as qr_stored when savePairing loses claim (issue #618 sir4)", async () => {
+  const getQrStatusResult = await loadGetQrStatusResult();
+  const { deps, calls } = createDeps({
+    connect: () => Promise.resolve({ qrcode: { base64: "qr-c" } }),
+    readStoredQr: () => Promise.resolve({ found: true, lastQr: "qr-b" }),
+    save: { data: { ok: false, reason: "claim_lost" }, error: null },
+    connectionState: () => Promise.resolve({ instance: { state: "connecting" } }),
+  });
+
+  const result = await getQrStatusResult(deps, {
+    account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+    instance: { instance_name: "postora_acc-1", last_qr: "qr-a" },
+    refreshQr: true,
+  });
+
+  assertEquals(result.qr, "qr-c");
+  assertEquals(result.qr_refresh_skipped, true);
+  assertEquals(result.qr_source, "issued");
+  assertEquals(result.qr_stored, "qr-b");
+
+  const targetOrder = targets(calls);
+  const acquireIdx = targetOrder.indexOf("acquire_whatsapp_account_operation_claim");
+  const readIdx = targetOrder.indexOf("readStoredQr");
+  const connectIdx = targetOrder.indexOf("api.connect");
+  assert(acquireIdx !== -1 && readIdx !== -1 && connectIdx !== -1);
+  assert(acquireIdx < readIdx && readIdx < connectIdx, "readStoredQr must run after acquire and before api.connect");
+});
+
+Deno.test("getQrStatusResult: when readStoredQr throws after claim acquire, claim is released and api.connect is not called (issue #618 sir4)", async () => {
+  const getQrStatusResult = await loadGetQrStatusResult();
+  const { deps, calls } = createDeps({
+    readStoredQr: () => Promise.reject(new Error("readStoredQr db failure")),
+  });
+
+  await assertRejects(
+    () =>
+      getQrStatusResult(deps, {
+        account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+        instance: { instance_name: "postora_acc-1", last_qr: "qr-a" },
+        refreshQr: true,
+      }),
+    Error,
+    "readStoredQr db failure",
+  );
+
+  assertEquals(calls.filter((c) => c.target === "api.connect").length, 0);
+  assertEquals(calls.filter((c) => c.target === "release_whatsapp_account_operation_claim").length, 1);
+});
+
+for (
+  const caseDef of [
+    {
+      label: "missing row returns found:false and lastQr:null",
+      selectResult: { data: null, error: null },
+      expected: { found: false, lastQr: null },
+    },
+    {
+      label: "present row with null last_qr returns found:true and lastQr:null",
+      selectResult: { data: { last_qr: null }, error: null },
+      expected: { found: true, lastQr: null },
+    },
+    {
+      label: "present row with qr returns found:true and that qr",
+      selectResult: { data: { last_qr: "qr-b" }, error: null },
+      expected: { found: true, lastQr: "qr-b" },
+    },
+  ]
+) {
+  Deno.test(`buildQrStatusDeps: readStoredQr scopes query by owner and platform and ${caseDef.label}`, async () => {
+    const buildQrStatusDeps = await loadBuildQrStatusDeps();
+    const { admin, fromCalls } = createMockAdminForDeps({ selectResult: caseDef.selectResult });
+    const deps = buildQrStatusDeps(admin, { userId: "user-123" }, {} as unknown as EvolutionApi);
+
+    const actual = await deps.readStoredQr("acc-1");
+    assertEquals(actual, caseDef.expected);
+    assertEquals(fromCalls, [
+      {
+        table: "whatsapp_evolution_instances",
+        selectColumns: "last_qr, social_accounts!inner(user_id, platform)",
+        eqFilters: [
+          ["social_account_id", "acc-1"],
+          ["social_accounts.user_id", "user-123"],
+          ["social_accounts.platform", "whatsapp"],
+        ],
+      },
+    ]);
+  });
+}
+
+Deno.test("buildQrStatusDeps: readStoredQr throws when query returns a database error", async () => {
+  const buildQrStatusDeps = await loadBuildQrStatusDeps();
+  const dbError = new Error("readStoredQr timeout");
+  const { admin } = createMockAdminForDeps({ selectResult: { data: null, error: dbError } });
+  const deps = buildQrStatusDeps(admin, { userId: "user-123" }, {} as unknown as EvolutionApi);
+
+  await assertRejects(() => deps.readStoredQr("acc-1"), Error, "readStoredQr timeout");
+});
+
+for (
+  const accountVariant of [
+    {
+      label: "active final-number account",
+      account: { id: "acc-active-1", platform_user_id: "96597950350", is_active: true, account_metadata: {} },
+    },
+    {
+      label: "pending_ account",
+      account: { id: "acc-pending-1", platform_user_id: "pending_acc-pending-1", is_active: false, account_metadata: {} },
+    },
+  ]
+) {
+  Deno.test(`getQrStatusResult: instance_not_found + open on ${accountVariant.label} returns connecting without reconcile, saveConnectionState, or autoImport (issue #618 sir8)`, async () => {
+    const getQrStatusResult = await loadGetQrStatusResult();
+    const { deps, calls } = createDeps({
+      save: { data: { ok: false, reason: "instance_not_found" }, error: null },
+      connectionState: () => Promise.resolve({ instance: { state: "open" } }),
+    });
+
+    const result = await getQrStatusResult(deps, {
+      account: accountVariant.account,
+      instance: { instance_name: `postora_${accountVariant.account.id}`, last_qr: null },
+      refreshQr: true,
+    });
+
+    assertEquals(result, {
+      success: true,
+      social_account_id: accountVariant.account.id,
+      qr: "qr-data",
+      state: "connecting",
+      qr_refresh_skipped: true,
+      qr_source: "issued",
+      qr_stored: null,
+    });
+    assertEquals(calls.filter((c) => c.target === "reconcile").length, 0);
+    assertEquals(calls.filter((c) => c.target === "saveConnectionState").length, 0);
+    assertEquals(calls.filter((c) => c.target === "autoImport").length, 0);
+  });
+}
+
+Deno.test("getQrStatusResult: instance_not_found + close on active account deactivates once via reconcile and skips saveConnectionState and autoImport (issue #618 sir8)", async () => {
+  const { buildQrStatusDeps, getQrStatusResult } = await import("./qrStatus.ts");
+  const rpcCalls: RecordedRpc[] = [];
+  const accountUpdates: Array<{ table: string; values: Record<string, unknown>; eqCol: string; eqVal: unknown }> = [];
+  let autoImportCalls = 0;
+
+  const admin = {
+    rpc(name: string, args: Record<string, unknown>) {
+      rpcCalls.push({ name, args });
+      if (name === "acquire_whatsapp_account_operation_claim") {
+        return Promise.resolve({
+          data: { ok: true, claim_token: MOCK_CLAIM, expires_at: "2026-11-30T00:01:00.000Z" },
+          error: null,
+        });
+      }
+      if (name === "save_whatsapp_pairing_with_claim") {
+        return Promise.resolve({ data: { ok: false, reason: "instance_not_found" }, error: null });
+      }
+      if (name === "release_whatsapp_account_operation_claim") {
+        return Promise.resolve({ data: true, error: null });
+      }
+      return Promise.resolve({ data: null, error: null });
+    },
+    from(table: string) {
+      const selectBuilder = {
+        eq() {
+          return selectBuilder;
+        },
+        maybeSingle() {
+          if (table === "social_accounts") {
+            return Promise.resolve({
+              data: { account_metadata: {}, is_active: true, workspace_id: null },
+              error: null,
+            });
+          }
+          return Promise.resolve({ data: null, error: null });
+        },
+      };
+      return {
+        select() {
+          return selectBuilder;
+        },
+        update(values: Record<string, unknown>) {
+          return {
+            eq(eqCol: string, eqVal: unknown) {
+              accountUpdates.push({ table, values, eqCol, eqVal });
+              return Promise.resolve({ error: null });
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const fakeApi = {
+    connect: () => Promise.resolve({ qrcode: { base64: "qr-data" } }),
+    connectionState: () => Promise.resolve({ instance: { state: "close" } }),
+    deleteInstance: () => Promise.resolve({ status: "SUCCESS" }),
+  } as unknown as EvolutionApi;
+
+  const builtDeps = buildQrStatusDeps(admin, { userId: "user-123" }, fakeApi);
+  const result = await getQrStatusResult(
+    {
+      ...builtDeps,
+      autoImport: () => {
+        autoImportCalls += 1;
+        return Promise.resolve();
+      },
+    },
+    {
+      account: { id: "acc-active-1", platform_user_id: "96597950350", is_active: true, account_metadata: {} },
+      instance: { instance_name: "postora_acc-active-1", last_qr: null },
+      refreshQr: true,
+    },
+  );
+
+  assertEquals(result, {
+    success: true,
+    social_account_id: "acc-active-1",
+    qr: "qr-data",
+    state: "close",
+    qr_refresh_skipped: true,
+    qr_source: "issued",
+    qr_stored: null,
+  });
+  assertEquals(accountUpdates, [
+    { table: "social_accounts", values: { is_active: false }, eqCol: "id", eqVal: "acc-active-1" },
+  ]);
+  assertEquals(rpcCalls.filter((c) => c.name === "save_owned_evolution_state").length, 0);
+  assertEquals(autoImportCalls, 0);
 });

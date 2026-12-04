@@ -21,10 +21,13 @@ export interface WhatsAppSetupSummary {
   automation_handlers: string[];
 }
 
-export function useWhatsAppSetupSummary(accountId: string | null) {
+export function useWhatsAppSetupSummary(accountId: string | null, openingKey?: number) {
   return useQuery({
-    queryKey: ["whatsapp-setup-summary", accountId],
-    enabled: !!accountId,
+    queryKey:
+      openingKey === undefined
+        ? ["whatsapp-setup-summary", accountId]
+        : ["whatsapp-setup-summary", accountId, openingKey],
+    enabled: !!accountId && (openingKey === undefined || openingKey > 0),
     queryFn: async () => {
       const { data, error } = await supabase.rpc("get_whatsapp_account_setup_summary", {
         p_account_id: accountId!,

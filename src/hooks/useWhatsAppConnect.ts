@@ -1,4 +1,4 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "@/hooks/use-toast";
@@ -9,6 +9,48 @@ import {
   WHATSAPP_WORKSPACE_MISSING,
   readEdgeRefusalCode,
 } from "@/lib/whatsappOperationCodes";
+
+/**
+ * Cancels in-flight fetches under each key, then invalidates them.
+ *
+ * `invalidateQueries` alone is not enough while a list's *first* fetch is still pending:
+ * `Query.fetch` reuses the in-flight retryer when the query has no data yet, so the refetch
+ * triggered by the invalidation resolves with the pre-mutation result and overwrites the
+ * state the mutation just changed — a just-reactivated row stays in "Previously connected"
+ * (still offering a delete that can only fail), or a just-disconnected row stays missing from
+ * it, for the whole staleTime window. Cancelling first reverts the query to its pre-fetch
+ * state, so the invalidation starts a genuine refetch.
+ *
+ * Cancelling every key before invalidating any of them keeps the ordering the bug needs:
+ * a cancel that landed after an invalidate would drop the refetch that invalidate started.
+ */
+async function refreshWhatsAppAccountQueries(
+  queryClient: QueryClient,
+  queryKeys: readonly QueryKey[],
+  beforeInvalidate?: () => void,
+): Promise<void> {
+  await Promise.all(queryKeys.map((queryKey) => queryClient.cancelQueries({ queryKey })));
+  beforeInvalidate?.();
+  // Fire invalidations without awaiting refetch promises so slow lists (such as the QR
+  // reconnect list) cannot block callers from completing post-mutation cleanup.
+  for (const queryKey of queryKeys) {
+    void queryClient.invalidateQueries({ queryKey });
+  }
+}
+
+/** Lists that change when a number is connected or reconnected (the row reactivates). */
+const CONNECT_REFRESH_KEYS: readonly QueryKey[] = [
+  ["whatsapp-reconnectable"],
+  ["social_accounts"],
+  ["messaging_accounts"],
+  ["accounts-needing-reauth"],
+];
+
+/** The Direct QR reconnect list, which only a disconnect feeds. */
+const QR_RECONNECT_KEY: QueryKey = ["whatsapp-reconnectable-qr"];
+
+/** A disconnect moves the row into the same lists plus the Direct QR reconnect list. */
+const DISCONNECT_REFRESH_KEYS: readonly QueryKey[] = [...CONNECT_REFRESH_KEYS, QR_RECONNECT_KEY];
 
 export function useWhatsAppConnect() {
   const { t } = useTranslation("whatsapp");
@@ -45,7 +87,7 @@ export function useWhatsAppConnect() {
       if (data?.error) throw new Error(data.error);
       return data;
     },
-    onSuccess: (_data, mode) => {
+    onSuccess: async (_data, mode) => {
       toast({
         title: "WhatsApp connected",
         description:
@@ -53,9 +95,9 @@ export function useWhatsAppConnect() {
             ? "Your number is now active in Postora and your mobile WhatsApp Business app."
             : "Your number is now connected via Cloud API.",
       });
-      queryClient.invalidateQueries({ queryKey: ["social_accounts"] });
-      queryClient.invalidateQueries({ queryKey: ["messaging_accounts"] });
-      queryClient.invalidateQueries({ queryKey: ["accounts-needing-reauth"] });
+      // exchange_signup reactivates the row, so it leaves "Previously connected"; until that
+      // list refetches it would still offer a permanent delete that can only fail.
+      await refreshWhatsAppAccountQueries(queryClient, CONNECT_REFRESH_KEYS);
     },
     onError: (err: Error) => {
       toast({
@@ -148,17 +190,14 @@ export function useWhatsAppReconnect() {
       if (data?.error) throw new Error(data.error);
       return data;
     },
-    onSuccess: () => {
+    onSuccess: async () => {
       toast({
         title: "WhatsApp reconnected",
         description: "Webhooks are subscribed again and messages will resume.",
       });
       // The row leaves "Previously connected"; until that list refetches it would still offer
       // a permanent delete that can only fail on a now-active account.
-      queryClient.invalidateQueries({ queryKey: ["whatsapp-reconnectable"] });
-      queryClient.invalidateQueries({ queryKey: ["social_accounts"] });
-      queryClient.invalidateQueries({ queryKey: ["messaging_accounts"] });
-      queryClient.invalidateQueries({ queryKey: ["accounts-needing-reauth"] });
+      await refreshWhatsAppAccountQueries(queryClient, CONNECT_REFRESH_KEYS);
     },
     onError: (err: Error) => {
       toast({ title: "Reconnect failed", description: err.message, variant: "destructive" });
@@ -190,7 +229,12 @@ export function useDiscardPendingWhatsAppQr() {
   });
 }
 
-export function useWhatsAppDisconnect() {
+export interface UseWhatsAppDisconnectOptions {
+  /** Called after server disconnect succeeds and before query caches are refreshed. */
+  onBeforeRefresh?: (socialAccountId: string) => void;
+}
+
+export function useWhatsAppDisconnect(options?: UseWhatsAppDisconnectOptions) {
   const queryClient = useQueryClient();
 
   return useMutation({
@@ -202,7 +246,7 @@ export function useWhatsAppDisconnect() {
       if (data?.error) throw new Error(data.error);
       return data;
     },
-    onSuccess: (data) => {
+    onSuccess: async (data, socialAccountId) => {
       const cleanupFailed = data?.teardown?.evolution === "failed";
       toast({
         title: cleanupFailed ? "WhatsApp disconnected locally" : "WhatsApp disconnected",
@@ -211,9 +255,21 @@ export function useWhatsAppDisconnect() {
           variant: "destructive" as const,
         } : {}),
       });
-      queryClient.invalidateQueries({ queryKey: ["social_accounts"] });
-      queryClient.invalidateQueries({ queryKey: ["messaging_accounts"] });
-      queryClient.invalidateQueries({ queryKey: ["accounts-needing-reauth"] });
+      options?.onBeforeRefresh?.(socialAccountId);
+      // A disconnect moves the row into "Previously connected". Both lists cache their
+      // initial result as fresh for the app-wide 5-minute staleTime, so without these the
+      // number stays missing from the reconnect list until the cache goes stale.
+      // Remove the confirmed-disconnected row from cached social_accounts right after
+      // cancelling in-flight queries so URL cleanup never re-selects it from stale cache.
+      await refreshWhatsAppAccountQueries(queryClient, DISCONNECT_REFRESH_KEYS, () => {
+        queryClient.setQueriesData<Array<{ id?: string }>>(
+          { queryKey: ["social_accounts"] },
+          (current) =>
+            Array.isArray(current) && current.some((account) => account?.id === socialAccountId)
+              ? current.filter((account) => account?.id !== socialAccountId)
+              : current,
+        );
+      });
     },
     onError: (err: Error) => {
       toast({ title: "Disconnect failed", description: err.message, variant: "destructive" });
