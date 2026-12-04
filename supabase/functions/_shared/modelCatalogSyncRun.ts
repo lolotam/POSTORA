@@ -1,5 +1,5 @@
 import {
-  type ExistingModelRow, type MappedCatalog, mapAnthropicCatalog, mapDeepSeekCatalog, mapGeminiCatalog,
+  type ExistingModelRow, type MappedCatalog, type ModelUpdate, mapAnthropicCatalog, mapDeepSeekCatalog, mapGeminiCatalog,
   mapIdOnlyChatCatalog, mapOpenAICatalog, mapOpenRouterCatalog, mapVercelCatalog, mapXaiCatalog, planCatalogSync,
 } from "./modelCatalogSync.ts";
 import { resolveProviderKey } from "./providerKeys.ts";
@@ -124,8 +124,10 @@ type DbError = { message: string; code?: string } | null;
 type DbResult = { data: unknown; error: DbError };
 interface CatalogQuery extends PromiseLike<DbResult> {
   abortSignal(signal: AbortSignal): CatalogQuery;
-  eq(column: string, value: string): CatalogQuery;
+  eq(column: string, value: string | boolean): CatalogQuery;
+  is(column: string, value: null): CatalogQuery;
   like(column: string, pattern: string): CatalogQuery;
+  select(columns: string): CatalogQuery;
   maybeSingle(): PromiseLike<DbResult>;
 }
 /** The slice of a service-role Supabase client the sync uses. */
@@ -133,12 +135,15 @@ export interface CatalogDb {
   rpc?(name: string, args: Record<string, unknown>): CatalogQuery;
   from(table: string): {
     select(columns: string): CatalogQuery;
-    upsert(values: unknown, options: { onConflict: string }): PromiseLike<{ error: DbError }>;
+    upsert(values: unknown, options: { onConflict: string; ignoreDuplicates?: boolean }): CatalogQuery;
+    update(values: unknown): CatalogQuery;
   };
 }
 
 const MODEL_COLUMNS =
-  "id, model_id, name, description, is_active, capabilities, context_limit, cost_per_1m_input_tokens, cost_per_1m_output_tokens, metadata";
+  "id, model_id, name, description, is_active, capabilities, context_limit, cost_per_1m_input_tokens, cost_per_1m_output_tokens, metadata, updated_at";
+const PATCH_BATCH_SIZE = 8;
+const WRITE_DEADLINE_MS = 20_000;
 
 /**
  * The models a tier setting keeps alive. The tier's credential kind matters: an
@@ -169,6 +174,84 @@ export function defaultModelsInUse(
     inUse.add(setting.model_id);
   }
   return inUse;
+}
+
+interface PatchTask {
+  kind: "update" | "deactivate";
+  reactivate: boolean;
+  orig: ExistingModelRow;
+  patch: Record<string, unknown>;
+}
+
+function buildPatchTasks(
+  existingById: Map<string, ExistingModelRow>,
+  updates: ModelUpdate[],
+  deactivated: ExistingModelRow[],
+  now: string,
+): PatchTask[] {
+  return [
+    ...updates.map((u) => ({
+      kind: "update" as const,
+      reactivate: u.reactivate,
+      orig: existingById.get(u.id)!,
+      patch: {
+        name: u.name,
+        description: u.description,
+        capabilities: u.capabilities,
+        context_limit: u.context_limit,
+        cost_per_1m_input_tokens: u.cost_per_1m_input_tokens,
+        cost_per_1m_output_tokens: u.cost_per_1m_output_tokens,
+        metadata: u.metadata,
+        is_active: u.is_active,
+        updated_at: now,
+      },
+    })),
+    ...deactivated.map((r) => ({
+      kind: "deactivate" as const,
+      reactivate: false,
+      orig: r,
+      patch: {
+        is_active: false,
+        metadata: { ...(r.metadata ?? {}), sync_deactivated: true },
+        updated_at: now,
+      },
+    })),
+  ];
+}
+
+async function applyConditionalPatches(
+  db: CatalogDb,
+  tasks: PatchTask[],
+  signal: AbortSignal,
+): Promise<{ updated: number; reactivated: number; deactivated: number }> {
+  let updated = 0;
+  let reactivated = 0;
+  let deactivated = 0;
+  for (let i = 0; i < tasks.length; i += PATCH_BATCH_SIZE) {
+    signal.throwIfAborted();
+    const batch = tasks.slice(i, i + PATCH_BATCH_SIZE);
+    const results = await Promise.all(batch.map(async (task) => {
+      let query = db.from("ai_models").update(task.patch).eq("id", task.orig.id).eq("is_active", task.orig.is_active);
+      if (task.orig.updated_at !== undefined && task.orig.updated_at !== null) {
+        query = query.eq("updated_at", task.orig.updated_at);
+      } else if (task.orig.updated_at === null) {
+        query = query.is("updated_at", null);
+      }
+      const { data, error } = await query.select("id").abortSignal(signal);
+      if (error) throw catalogueWriteError(error);
+      return { task, matched: Array.isArray(data) && data.length > 0 };
+    }));
+    for (const { task, matched } of results) {
+      if (!matched) continue;
+      if (task.kind === "update") {
+        updated++;
+        if (task.reactivate) reactivated++;
+      } else {
+        deactivated++;
+      }
+    }
+  }
+  return { updated, reactivated, deactivated };
 }
 
 export async function runCatalogSync(
@@ -221,14 +304,15 @@ export async function runCatalogSync(
   }
   if (!mapped.models.length) throw new CatalogSyncError(`${providerCode} returned an empty model catalogue`);
 
-  const { data: existingData, error: existingError } = await bounded(db.from("ai_models")
-    .select(MODEL_COLUMNS).eq("provider_id", provider.id).eq("auth_method", authMethod));
-  if (existingError) throw new ProviderReadError("ai_models read failed");
-  const existing = (existingData ?? []) as ExistingModelRow[];
   const { data: settings, error: settingsError } = await bounded(db.from("system_settings")
     .select("key, value").like("key", "default_ai_model%"));
   if (settingsError) throw new ProviderReadError("system_settings read failed");
   const inUse = defaultModelsInUse((settings ?? []) as Array<{ value: unknown }>, providerCode, authMethod);
+
+  const { data: existingData, error: existingError } = await bounded(db.from("ai_models")
+    .select(MODEL_COLUMNS).eq("provider_id", provider.id).eq("auth_method", authMethod));
+  if (existingError) throw new ProviderReadError("ai_models read failed");
+  const existing = (existingData ?? []) as ExistingModelRow[];
 
   const plan = planCatalogSync(existing, mapped, inUse);
   const now = new Date().toISOString();
@@ -241,12 +325,18 @@ export async function runCatalogSync(
     metadata: m.metadata, is_active: m.is_active, updated_at: now, auth_method: authMethod,
   });
   const deactivated = existing.filter((r) => plan.deactivateIds.includes(r.id));
+  const existingById = new Map(existing.map((r) => [r.id, r]));
+  const insertRows = plan.inserts.map((m) => row({ ...m, is_active: true }));
   const rows = [
-    ...plan.inserts.map((m) => row({ ...m, is_active: true })),
+    ...insertRows,
     ...plan.updates.map((u) => row(u)),
     ...deactivated.map((r) => row({ ...r, is_active: false, metadata: { ...(r.metadata ?? {}), sync_deactivated: true } })),
   ];
   const dryRun = options.dryRun === true;
+  let addedCount = plan.inserts.length;
+  let reactivatedCount = plan.updates.filter((u) => u.reactivate).length;
+  let updatedCount = plan.updates.length;
+  let deactivatedCount = plan.deactivateIds.length;
   if (!dryRun) {
     options.signal?.throwIfAborted();
     const stampKey = `model_catalog_synced_at_${providerCode}_${authMethod}`;
@@ -259,23 +349,36 @@ export async function runCatalogSync(
       }));
       if (error) throw catalogueWriteError(error);
     } else {
-      if (rows.length) {
-        const { error } = await db.from("ai_models").upsert(rows, { onConflict: "provider_id,model_id,auth_method" });
-        if (error) throw catalogueWriteError(error);
+      const writeSignal = options.signal ?? AbortSignal.timeout(WRITE_DEADLINE_MS);
+      if (insertRows.length) {
+        const { data: inserted, error: insertError } = await db.from("ai_models")
+          .upsert(insertRows, {
+            onConflict: "provider_id,model_id,auth_method",
+            ignoreDuplicates: true,
+          }).select("id").abortSignal(writeSignal);
+        if (insertError) throw catalogueWriteError(insertError);
+        addedCount = Array.isArray(inserted) ? inserted.length : 0;
       }
+      const patchTasks = buildPatchTasks(existingById, plan.updates, deactivated, now);
+      const patchCounts = await applyConditionalPatches(db, patchTasks, writeSignal);
+      updatedCount = patchCounts.updated;
+      reactivatedCount = patchCounts.reactivated;
+      deactivatedCount = patchCounts.deactivated;
+
       // The stamp key carries the credential kind, so an API-key sync and an OAuth
       // sync of the same provider do not overwrite each other's stamp. The admin card
       // reads the API-key key and falls back to the unsuffixed one for the rows that
       // were written before the suffix existed.
+      writeSignal.throwIfAborted();
       const { error: stampError } = await db.from("system_settings").upsert(
         { key: stampKey, value: { at: now } }, { onConflict: "key" },
-      );
+      ).abortSignal(writeSignal);
       if (stampError) throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
     }
   }
   return {
-    activated: plan.inserts.length + plan.updates.filter((row) => row.reactivate).length,
-    added: plan.inserts.length, updated: plan.updates.length, deactivated: plan.deactivateIds.length,
+    activated: addedCount + reactivatedCount,
+    added: addedCount, updated: updatedCount, deactivated: deactivatedCount,
     kept_in_use: plan.keptInUse, skipped_by_type: mapped.skippedByType, synced_at: now, dry_run: dryRun,
   };
 }

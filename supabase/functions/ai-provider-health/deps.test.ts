@@ -1204,15 +1204,34 @@ Deno.test('Issue #615 (nCb9): health probe recovers sync_deactivated models when
             return Promise.resolve(Response.json({ id: 'prov-zai', provider_code: 'zai', is_active: true }));
           }
           if (table === 'ai_models') {
+            const method = (init?.method ?? 'GET').toUpperCase();
+            if (method === 'PATCH') {
+              const idFilter = url.searchParams.get('id')?.replace(/^eq\./, '');
+              const activeFilter = url.searchParams.get('is_active')?.replace(/^eq\./, '');
+              const patch = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+              const idx = modelRows.findIndex((m) =>
+                (idFilter === undefined || m.id === idFilter) &&
+                (activeFilter === undefined || String(m.is_active) === activeFilter)
+              );
+              if (idx < 0) return Promise.resolve(Response.json([]));
+              modelRows[idx] = { ...modelRows[idx], ...patch };
+              upsertedRows.push(modelRows[idx]);
+              return Promise.resolve(Response.json([{ id: modelRows[idx].id }]));
+            }
             if (url.searchParams.get('on_conflict')) {
               const body = JSON.parse(String(init?.body ?? '[]')) as Array<Record<string, unknown>>;
               upsertedRows = body;
+              const inserted: Array<{ id: unknown }> = [];
               for (const row of body) {
                 const idx = modelRows.findIndex((m) => m.model_id === row.model_id);
                 if (idx >= 0) modelRows[idx] = { ...modelRows[idx], ...row };
-                else modelRows.push(row);
+                else {
+                  const id = row.id ?? crypto.randomUUID();
+                  modelRows.push({ ...row, id });
+                  inserted.push({ id });
+                }
               }
-              return Promise.resolve(Response.json([]));
+              return Promise.resolve(Response.json(inserted));
             }
             return Promise.resolve(Response.json(modelRows));
           }
@@ -1420,7 +1439,8 @@ Deno.test('PRRT_kwDOTBx00c6_rhhI: standalone syncOAuthCatalogue keeps outer dead
             if (table === 'ai_models') {
               if (url.searchParams.get('on_conflict')) {
                 catalogWrites++;
-                return Promise.resolve(Response.json([]));
+                const body = JSON.parse(String(init?.body ?? '[]')) as Array<{ id?: string }>;
+                return Promise.resolve(Response.json(body.map((r, i) => ({ id: r.id ?? `ins-${i}` }))));
               }
               modelReads++;
               if (modelReads === 1) {

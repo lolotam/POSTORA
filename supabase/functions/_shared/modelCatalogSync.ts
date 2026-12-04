@@ -35,6 +35,7 @@ export interface ExistingModelRow {
   cost_per_1m_input_tokens: number | string | null;
   cost_per_1m_output_tokens: number | string | null;
   metadata: Record<string, unknown> | null;
+  updated_at?: string | null;
 }
 
 /** A catalogue model merged onto its row. Capabilities widen to string: admin-added ones are kept. */

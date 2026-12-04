@@ -602,8 +602,8 @@ export async function readSyncedOAuthModels(
 ): Promise<SyncedOAuthModelRows & { syncedAt: string | null }> {
   const providerCode = OAUTH_PROVIDER_CODE[provider];
   const providerId = await fetchSyncedProviderId(admin, providerCode, signal);
-  onBeforeModelsRead?.();
   if (!providerId) return { models: [], syncedAt: null, hasRows: false, inactiveIds: [], adminDisabledIds: [] };
+  onBeforeModelsRead?.();
 
   const stampQuery = admin
     .from("system_settings")

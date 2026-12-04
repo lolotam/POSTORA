@@ -16,7 +16,7 @@ import { assertProviderUrl } from '../_shared/providerUrlPolicy.ts';
 import { syncModels } from './syncModels.ts';
 import { chatActionDeps, runChatListAction } from './chatListActions.ts';
 import { runUserOverrideAction } from './userOverrideActions.ts';
-import { toggleAiModel } from './toggleModel.ts';
+import { logModelToggleRefusal, toggleAiModel } from './toggleModel.ts';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
@@ -309,7 +309,12 @@ async function respondToAiConfigRequest(req: Request, signal: AbortSignal): Prom
 
     // ── PUT (admin only) ──
     if (req.method === 'PUT') {
-      if (!isAdmin) return new Response(JSON.stringify({ error: 'Admin required' }), { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+      if (!isAdmin) {
+        if (action === 'toggle-model') {
+          await logModelToggleRefusal(supabase, 'not_admin', { actorUserId: user.id });
+        }
+        return new Response(JSON.stringify({ error: 'Admin required' }), { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+      }
       const body = await req.json();
 
       if (action === 'toggle-provider') {
@@ -319,7 +324,7 @@ async function respondToAiConfigRequest(req: Request, signal: AbortSignal): Prom
       }
 
       if (action === 'toggle-model') {
-        const response = await toggleAiModel(supabase, body, signal);
+        const response = await toggleAiModel(supabase, body, signal, user.id);
         return new Response(response.body, {
           status: response.status,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },

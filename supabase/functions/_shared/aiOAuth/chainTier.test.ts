@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { stub } from "https://deno.land/std@0.208.0/testing/mock.ts";
 import { FakeTime } from "https://deno.land/std@0.208.0/testing/time.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { fetchCategoryAiSettings } from "../ai-fallback.ts";
@@ -1225,10 +1226,16 @@ Deno.test("PRRT_kwDOTBx00c6_tDL2: cache sequencing orders on ai_models observati
     assertEquals(await isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5"), false);
   }
 
-  // 2. If TTL expired or cache was invalidated before Call B settles, Call B rejects rather than returning pre-disable true.
-  {
+  // 2. Stub Date.now independently of setTimeout so the 2_500ms read deadline stays untriggered:
+  //    (a) at TTL - 1, overtaken Call B reads the newer cached disabled snapshot (false);
+  //    (b) at TTL, overtaken Call B rejects with "AI model catalog read failed" when stampB settles inside the deadline.
+  for (const scenario of [
+    { deltaMs: OAUTH_CATALOG_CACHE_TTL_MS - 1, expectedFalse: true },
+    { deltaMs: OAUTH_CATALOG_CACHE_TTL_MS, expectedFalse: false },
+  ]) {
     clearOAuthTierCatalogCache();
-    const time = new FakeTime();
+    let now = 1_000_000;
+    const dateStub = stub(Date, "now", () => now);
     try {
       const providerA = deferred<{ data: { id: string } | null; error: null }>();
       const stampB = deferred<{ data: { value: { at: string } } | null; error: null }>();
@@ -1249,7 +1256,7 @@ Deno.test("PRRT_kwDOTBx00c6_tDL2: cache sequencing orders on ai_models observati
             stampCalls++;
             return stampCalls === 1
               ? stampB.promise
-              : Promise.resolve({ data: { value: { at: new Date(Date.now()).toISOString() } }, error: null });
+              : Promise.resolve({ data: { value: { at: new Date(now).toISOString() } }, error: null });
           },
         },
       );
@@ -1263,12 +1270,16 @@ Deno.test("PRRT_kwDOTBx00c6_tDL2: cache sequencing orders on ai_models observati
       providerA.resolve({ data: { id: "prov-claude" }, error: null });
       assertEquals(await callA, false);
 
-      time.tick(OAUTH_CATALOG_CACHE_TTL_MS);
-      stampB.resolve({ data: { value: { at: new Date(Date.now()).toISOString() } }, error: null });
-      await assertRejects(() => callB, Error, "AI model catalog read failed");
+      now += scenario.deltaMs;
+      stampB.resolve({ data: { value: { at: new Date(now).toISOString() } }, error: null });
+      if (scenario.expectedFalse) {
+        assertEquals(await callB, false);
+      } else {
+        await assertRejects(() => callB, Error, "AI model catalog read failed");
+      }
     } finally {
       clearOAuthTierCatalogCache();
-      time.restore();
+      dateStub.restore();
     }
   }
 
@@ -1299,5 +1310,57 @@ Deno.test("PRRT_kwDOTBx00c6_tDL2: cache sequencing orders on ai_models observati
     provider2.resolve({ data: { id: "prov-claude" }, error: null });
     assertEquals(await call2, true);
     provider1.resolve({ data: { id: "prov-claude" }, error: null });
+  }
+});
+
+Deno.test("PRRT_kwDOTBx00c6_vvDT: null-provider misses keep request-start sequence and preserve bundled fallback", async () => {
+  // (a) Delayed null-provider miss overtaken by a newer configured read caching a disabled row:
+  //     both calls return false and the cache stays disabled.
+  {
+    clearOAuthTierCatalogCache();
+    const providerMiss = deferred<{ data: { id: string } | null; error: null }>();
+    let providerCalls = 0;
+    let modelReads = 0;
+    const admin = controllableCatalogAdmin(
+      async () => {
+        modelReads++;
+        return { data: [{ model_id: "claude-sonnet-4-5", is_active: false }], error: null };
+      },
+      {
+        onProviderQuery: () => {
+          providerCalls++;
+          return providerCalls === 1
+            ? providerMiss.promise
+            : Promise.resolve({ data: { id: "prov-claude" }, error: null });
+        },
+      },
+    );
+
+    const delayedMissCall = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5");
+    await flushMicrotasks();
+    const configuredCall = isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5");
+    assertEquals(await configuredCall, false);
+
+    providerMiss.resolve({ data: null, error: null });
+    assertEquals(await delayedMissCall, false, "overtaken null-provider miss must not resurrect bundled fallback");
+    assertEquals(await isActiveOAuthTierModel(admin as never, "claude", "claude-sonnet-4-5"), false);
+    assertEquals(modelReads, 1, "disabled snapshot must remain cached without re-reading ai_models");
+  }
+
+  // (b) Ordinary null-provider miss after clearOAuthTierCatalogCache preserves bundled-fallback behavior.
+  {
+    clearOAuthTierCatalogCache();
+    let modelReads = 0;
+    const missingProviderAdmin = controllableCatalogAdmin(
+      async () => {
+        modelReads++;
+        return { data: [], error: null };
+      },
+      { onProviderQuery: () => Promise.resolve({ data: null, error: null }) },
+    );
+
+    assertEquals(await isActiveOAuthTierModel(missingProviderAdmin as never, "claude", "claude-sonnet-4-5"), true);
+    assertEquals(await isActiveOAuthTierModel(missingProviderAdmin as never, "claude", "not-a-bundled-model"), false);
+    assertEquals(modelReads, 0, "null provider must short-circuit before reading ai_models");
   }
 });
