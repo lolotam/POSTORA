@@ -1,7 +1,7 @@
-import React, { ReactNode } from "react";
+import React, { ReactNode, createContext, useContext, useState } from "react";
 import { render, RenderOptions } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter } from "react-router-dom";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { AuthProvider } from "@/hooks/useAuth";
 import { ThemeProvider } from "next-themes";
 import { Toaster } from "@/components/ui/sonner";
@@ -49,6 +49,23 @@ interface AllProvidersProps {
   queryClient?: QueryClient;
 }
 
+const RouterChildrenContext = createContext<ReactNode>(null);
+
+function RouterChildrenSlot() {
+  return <>{useContext(RouterChildrenContext)}</>;
+}
+
+function TestDataRouter({ children }: { children: ReactNode }) {
+  const [router] = useState(() =>
+    createMemoryRouter([{ path: "*", element: <RouterChildrenSlot /> }]),
+  );
+  return (
+    <RouterChildrenContext.Provider value={children}>
+      <RouterProvider router={router} />
+    </RouterChildrenContext.Provider>
+  );
+}
+
 /**
  * Wrapper with all providers for full integration tests
  */
@@ -58,12 +75,12 @@ export function AllProviders({ children, queryClient }: AllProvidersProps) {
   return (
     <QueryClientProvider client={client}>
       <ThemeProvider attribute="class" defaultTheme="system" enableSystem>
-        <BrowserRouter>
+        <TestDataRouter>
           <AuthProvider>
             {children}
             <Toaster />
           </AuthProvider>
-        </BrowserRouter>
+        </TestDataRouter>
       </ThemeProvider>
     </QueryClientProvider>
   );
@@ -77,7 +94,7 @@ export function MinimalProviders({ children, queryClient }: AllProvidersProps) {
 
   return (
     <QueryClientProvider client={client}>
-      <BrowserRouter>{children}</BrowserRouter>
+      <TestDataRouter>{children}</TestDataRouter>
     </QueryClientProvider>
   );
 }

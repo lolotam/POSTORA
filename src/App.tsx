@@ -3,7 +3,7 @@ import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { DirectionProvider } from "@/components/DirectionProvider";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter } from "react-router-dom";
+import { createBrowserRouter, RouterProvider } from "react-router-dom";
 import { AuthProvider } from "@/hooks/useAuth";
 import { OAuthReturnHandler } from "@/components/OAuthReturnHandler";
 import { ThemeProvider } from "next-themes";
@@ -44,6 +44,25 @@ const QueryCacheAuthScope = () => {
   return null;
 };
 
+const RootRouterLayout = () => (
+  <>
+    <DocumentTitle />
+    <OAuthReturnHandler />
+    <ErrorBoundary>
+      <AnimatedRoutes />
+    </ErrorBoundary>
+  </>
+);
+
+// Single splat route delegates route matching to AnimatedRoutes (<SentryRoutes>)
+// while enabling Data Router features such as useBlocker across the app.
+const router = createBrowserRouter([
+  {
+    path: "*",
+    element: <RootRouterLayout />,
+  },
+]);
+
 const App = () => (
   <DirectionProvider>
   <ThemeProvider attribute="class" defaultTheme="dark" enableSystem>
@@ -59,13 +78,7 @@ const App = () => (
             <Toaster />
             <Sonner />
             <FeatureFlagIndicator />
-            <BrowserRouter>
-              <DocumentTitle />
-              <OAuthReturnHandler />
-              <ErrorBoundary>
-                <AnimatedRoutes />
-              </ErrorBoundary>
-            </BrowserRouter>
+            <RouterProvider router={router} />
           </TooltipProvider>
           </VideoProcessingDebugProvider>
           </ProcessingJobsProvider>
