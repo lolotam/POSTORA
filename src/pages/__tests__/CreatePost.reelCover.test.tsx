@@ -51,23 +51,72 @@ vi.mock("@/components/post/AccountSelectionSidebar", () => ({
   ),
 }));
 vi.mock("@/components/post/SchedulingSection", () => ({ SchedulingSection: () => null }));
-vi.mock("@/components/post/UploadMethodSelector", () => ({ UploadMethodSelector: () => null }));
+vi.mock("@/components/post/UploadMethodSelector", () => ({
+  UploadMethodSelector: ({
+    setFiles,
+  }: {
+    setFiles: React.Dispatch<React.SetStateAction<Array<Record<string, unknown>>>>;
+  }) => (
+    <>
+      <button
+        type="button"
+        onClick={() =>
+          setFiles([{
+            id: "video-a",
+            file: new File([], "a.mp4"),
+            previewUrl: "https://cdn.example.com/a.mp4",
+            fileType: "video",
+            uploadProgress: 100,
+            uploaded: true,
+            storagePath: "media-a",
+            cloudinaryUrl: "https://cdn.example.com/a.mp4",
+          }])
+        }
+      >
+        Select Video A
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          setFiles([{
+            id: "video-b",
+            file: new File([], "b.mp4"),
+            previewUrl: "https://cdn.example.com/b.mp4",
+            fileType: "video",
+            uploadProgress: 100,
+            uploaded: true,
+            storagePath: "media-b",
+            cloudinaryUrl: "https://cdn.example.com/b.mp4",
+          }])
+        }
+      >
+        Select Video B
+      </button>
+    </>
+  ),
+}));
 vi.mock("@/components/post/MediaEditorDialogs", () => ({ MediaEditorDialogs: () => null }));
 vi.mock("@/components/post/MediaSummaryBanner", () => ({ MediaSummaryBanner: () => null }));
 vi.mock("@/components/post/TikTokForYouPreview", () => ({ TikTokForYouPreview: () => null }));
 
 // The cover lives in the platform settings: the test drives it from here.
+let lastCoverOp = 0;
+let lastEndResult: boolean | null = null;
 vi.mock("@/components/post/PlatformSettingsSection", () => ({
   PlatformSettingsSection: ({
     platformSettings,
     coverUploadCoordinator,
   }: {
-    platformSettings: { instagramCoverUrl?: string };
-    coverUploadCoordinator?: { start: () => number; end: (operation: number) => boolean };
+    platformSettings: { instagramCoverUrl?: string; setInstagramCoverUrl?: (url: string) => void };
+    coverUploadCoordinator?: { start: () => number; end: (operation: number) => boolean; invalidate?: () => void };
   }) => (
     <>
       <div data-testid="cover-url">{platformSettings.instagramCoverUrl}</div>
-      <button type="button" onClick={() => coverUploadCoordinator?.start()}>Start cover upload</button>
+      <div data-testid="last-end">{lastEndResult === null ? "" : String(lastEndResult)}</div>
+      <button type="button" onClick={() => { lastCoverOp = coverUploadCoordinator?.start() ?? 0; }}>Start cover upload</button>
+      <button type="button" onClick={() => coverUploadCoordinator?.invalidate?.()}>Invalidate cover upload</button>
+      <button type="button" onClick={() => { lastEndResult = coverUploadCoordinator?.end(lastCoverOp) ?? null; }}>Finish stale cover upload</button>
+      <button type="button" onClick={() => platformSettings.setInstagramCoverUrl?.("https://cdn.example.com/cover.jpg")}>Set cover URL</button>
     </>
   ),
 }));
@@ -186,6 +235,63 @@ describe("the Reel cover in the composer", () => {
     render(<CreatePost />, { wrapper: wrapper("/post") });
 
     await chooseAccount(user);
+    await waitFor(() =>
+      expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg"),
+    );
+  });
+
+  it("invalidating a pending cover upload unblocks publishing and rejects a late completion", async () => {
+    const user = userEvent.setup();
+    lastCoverOp = 0;
+    lastEndResult = null;
+    render(<CreatePost />, { wrapper: wrapper("/post") });
+    await user.type(screen.getByLabelText("Caption"), "Cover invalidated");
+    await chooseAccount(user);
+
+    await user.click(screen.getByRole("button", { name: "Start cover upload" }));
+    await user.click(screen.getByRole("button", { name: "Invalidate cover upload" }));
+    await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
+    expect(lastEndResult).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(fixture.inserts).toHaveLength(1));
+  });
+
+  it("clears the cover when the single video is replaced with a different video", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper("/post") });
+    await user.click(screen.getByRole("button", { name: "Select Video A" }));
+    await chooseAccount(user);
+
+    await user.click(screen.getByRole("button", { name: "Set cover URL" }));
+    expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg");
+
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByRole("button", { name: "Select Video B" }));
+    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
+
+    await waitFor(() => expect(screen.getByTestId("cover-url")).toHaveTextContent(""));
+  });
+
+  it("keeps the cover of a scheduled video post when loaded for editing", async () => {
+    fixture.mediaRows = [{
+      id: "mf-video-1",
+      file_type: "video",
+      file_path: "videos/reel.mp4",
+      storage_bucket: "media",
+    }];
+    fixture.post = {
+      id: "post-video-1",
+      caption: "Scheduled video reel",
+      media_file_ids: ["mf-video-1"],
+      metadata: { selected_account_ids: ["account"], instagram_cover_url: "https://cdn.example.com/cover.jpg" },
+    };
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper("/post?edit=post-video-1") });
+
+    await waitFor(() => expect(screen.getByDisplayValue("Scheduled video reel")).toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
     await waitFor(() =>
       expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg"),
     );

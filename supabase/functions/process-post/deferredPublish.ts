@@ -50,6 +50,8 @@ export const DeferralSchema = z.object({
   claimed_until: z.string().nullish(),
   /** Set by a resumed run just before a published reel's first comment, comment setting and story share. */
   followups_started_at: z.string().nullish(),
+  /** Whether the deferred Instagram Reel container actually carried a cover image. */
+  carried_cover: z.boolean().optional(),
 });
 
 export type Deferral = z.infer<typeof DeferralSchema>;
@@ -62,6 +64,7 @@ export class ContainerStillProcessing extends Error {
    */
   unrecordedStory: StoryRef | null = null;
   carouselChildren?: string[];
+  carriedCover?: boolean;
 
   constructor(readonly kind: DeferredKind, readonly containerId: string) {
     super(`Meta is still processing container ${containerId}`);
@@ -128,6 +131,8 @@ export async function claimFollowUps(resume: ResumeContext | null | undefined): 
 export interface PublishTiming {
   resume: ResumeContext | null;
   deadlineMs: number;
+  /** Worker-based cutoff for bounded create retries; distinct from the account's polling deadline. */
+  createDeadlineMs?: number;
   /** When this request began; bounds a container the run creates itself (see ownContainerDeadline). */
   startedAtMs?: number;
 }
@@ -287,7 +292,11 @@ export function deferrableDeadline(deadlineMs: number, workerStartedAtMs: number
  */
 export function accountTiming(timing: PublishTiming, accountStartedAtMs: number, workerStartedAtMs: number): PublishTiming {
   if (timing.resume || !Number.isFinite(timing.deadlineMs)) return timing;
-  return { ...timing, deadlineMs: deferrableDeadline(pollDeadline(accountStartedAtMs, false), workerStartedAtMs) };
+  return {
+    ...timing,
+    deadlineMs: deferrableDeadline(pollDeadline(accountStartedAtMs, false), workerStartedAtMs),
+    createDeadlineMs: workerStartedAtMs + WORKER_LIFETIME_MS - RECORD_RESERVE_MS,
+  };
 }
 
 /**
@@ -411,8 +420,11 @@ export async function recordStillProcessing(
       p_post_id: args.postId,
       p_social_account_id: args.account.id,
       p_response_data: {
-        deferred: { ...newDeferral(args.signal.kind, args.signal.containerId, now),
-          ...(args.signal.carouselChildren ? { carousel_children: args.signal.carouselChildren } : {}) },
+        deferred: {
+          ...newDeferral(args.signal.kind, args.signal.containerId, now),
+          ...(args.signal.carouselChildren ? { carousel_children: args.signal.carouselChildren } : {}),
+          ...(args.signal.carriedCover !== undefined ? { carried_cover: args.signal.carriedCover } : {}),
+        },
         account_username: args.account.platform_username,
         account_metadata: args.account.account_metadata,
         ...(args.signal.unrecordedStory ? { [UNRECORDED_STORY_KEY]: args.signal.unrecordedStory } : {}),

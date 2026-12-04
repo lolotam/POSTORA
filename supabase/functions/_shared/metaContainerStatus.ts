@@ -10,10 +10,12 @@ import { fetchWithTimeout } from "./request-timeout.ts";
 
 export type MetaContainerApi = "instagram" | "threads";
 
+export type ContainerFailureKind = "container" | "status_request";
+
 export type ContainerState =
   | { state: "finished" }
   | { state: "published" }
-  | { state: "failed"; reason: string }
+  | { state: "failed"; reason: string; kind?: ContainerFailureKind }
   | { state: "waiting" };
 
 /** The `fields=` value each API needs for classifyContainerStatus. */
@@ -48,37 +50,41 @@ export function containerFailureMessage(api: MetaContainerApi, reason: string): 
 }
 
 /**
- * Whether an error is the confirmed terminal failure of a container.
+ * Thrown when Meta itself reported the container as ERROR or EXPIRED, rather than
+ * when the status request failed (auth error, 4xx, etc.).
+ */
+export class TerminalContainerFailureError extends Error {
+  readonly api: MetaContainerApi;
+  readonly reason: string;
+
+  constructor(api: MetaContainerApi, reason: string) {
+    super(containerFailureMessage(api, reason));
+    this.name = "TerminalContainerFailureError";
+    this.api = api;
+    this.reason = reason;
+  }
+}
+
+/**
+ * Whether an error is the confirmed terminal failure of an Instagram container.
  *
  * Meta refusing a container (ERROR, EXPIRED) is a fact; a wait that ran out of
- * time is not, and must never be read as one. Only the first may be answered
- * by trying again.
- *
- * The Instagram wait throws this exact message shape for the first case, and
- * its own messages for the second; Threads' failures never answer an
- * Instagram retry, so only the Instagram shape is recognised here.
+ * time or a failed status API request is not, and must never trigger a
+ * coverless replacement or a retry-without-cover hint.
  */
 export function isTerminalContainerFailure(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  // The reason of a real failure is never empty, so the "()" suffix belongs to
-  // the shape, not to a reason: strip it to get the failure's stable prefix.
-  const failurePrefix = containerFailureMessage("instagram", "").slice(0, -"()".length);
-  return error.message.startsWith(failurePrefix);
+  return error instanceof TerminalContainerFailureError && error.api === "instagram";
 }
 
 /**
  * Meta's sanitized processing reason from a confirmed terminal failure, or
- * null when the error is not one. The reason keeps its ERROR/EXPIRED marker
- * (or the non-retryable API-error shape the wait folded in), so a failure can
- * be reported as Meta said it instead of a guess about the cause.
+ * null when the error is not one. The reason keeps its ERROR/EXPIRED marker,
+ * so a failure can be reported as Meta said it instead of a guess about the cause.
  */
 export function terminalContainerFailureReason(error: unknown): string | null {
-  if (!isTerminalContainerFailure(error) || !(error instanceof Error)) return null;
-  const failurePrefix = containerFailureMessage("instagram", "").slice(0, -"()".length);
-  const reason = error.message.slice(failurePrefix.length);
-  // The wait folds the reason into "(reason)": the wrapping parens belong to
-  // the shape, the reason may itself carry parens and stays as it is.
-  return reason.startsWith("(") && reason.endsWith(")") ? reason.slice(1, -1) : reason;
+  return error instanceof TerminalContainerFailureError && error.api === "instagram"
+    ? error.reason
+    : null;
 }
 
 /**
@@ -196,12 +202,15 @@ export async function pollContainer(api: MetaContainerApi, statusUrl: string, op
     if (failure) {
       console.warn(`[${api}] container status check ${attempt}: ${failure.reason}${failure.retryable ? " (will retry)" : ""}`);
       if (failure.retryable) continue;
-      return { state: "failed", reason: failure.reason };
+      return { state: "failed", reason: failure.reason, kind: "status_request" };
     }
     const container = classifyContainerStatus(api, data);
     console.log(`[${api}] container status check ${attempt}/${attempts}: ${container.state}`);
-    if (container.state === "failed" && options.formatProviderMessage) {
-      return { state: "failed", reason: options.formatProviderMessage(container.reason) ?? "Media processing failed" };
+    if (container.state === "failed") {
+      const reason = options.formatProviderMessage
+        ? (options.formatProviderMessage(container.reason) ?? "Media processing failed")
+        : container.reason;
+      return { state: "failed", reason, kind: "container" };
     }
     if (container.state !== "waiting") return container;
   }

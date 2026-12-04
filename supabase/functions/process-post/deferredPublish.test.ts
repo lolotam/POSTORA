@@ -453,3 +453,26 @@ Deno.test("a stale image owner update with 0 affected rows returns ownership cha
   assertEquals(result.error, "Threads image execution ownership changed");
   assertEquals(result.gaveUp, false);
 });
+
+Deno.test("carried_cover persists on deferral and survives rescheduling", async () => {
+  const { db, writes } = fakeDb();
+  const signal = new ContainerStillProcessing("ig_reel", "c-cover");
+  signal.carriedCover = false;
+  await recordStillProcessing(db, noSettle, {
+    postId: "post-1", account: ACCOUNT, signal, resume: null, resumeResponseData: null,
+  }, NOW);
+  const payload = (writes[0].values as { p_response_data: { deferred: unknown } }).p_response_data;
+  const saved = readDeferral(payload);
+  assertEquals(saved?.carried_cover, false);
+  assertEquals(nextDeferral(saved!, NOW).carried_cover, false);
+});
+
+Deno.test("accountTiming keeps the 35 s polling cutoff while granting create retries the worker cutoff", () => {
+  const workerStart = 1_000_000;
+  const accountStart = workerStart + 10_000;
+  const timing = accountTiming({ resume: null, deadlineMs: pollDeadline(workerStart, false) }, accountStart, workerStart);
+  assertEquals(timing.deadlineMs, accountStart + FIRST_RUN_POLL_BUDGET_MS);
+  assertEquals(timing.createDeadlineMs, workerStart + WORKER_LIFETIME_MS - RECORD_RESERVE_MS);
+  const resumed = accountTiming({ resume: { platformPostId: "pp-1", deferral: newDeferral("ig_reel", "c-1", NOW) }, deadlineMs: CHECK_ONCE_DEADLINE }, accountStart, workerStart);
+  assertEquals(resumed.createDeadlineMs, undefined);
+});

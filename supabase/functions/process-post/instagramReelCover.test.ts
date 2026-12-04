@@ -14,6 +14,7 @@ import {
   publishesAsReel,
   resolveReelCoverUrl,
 } from "../_shared/instagramReelCover.ts";
+import { ContainerStillProcessing, STORY_RECOVERY_GRACE_MS } from "./deferredPublish.ts";
 
 const OWNER = "e1000000-0000-4000-8000-000000000001";
 const ACCOUNT = "e2000000-0000-4000-8000-000000000001";
@@ -24,15 +25,49 @@ const COVER = `${CDN_ORIGIN}/cover.jpg`;
 const FOREIGN_COVER = "https://stranger.example/cover.jpg";
 const REEL_VIDEO = "https://media.example.invalid/reel.mp4";
 
-/** The entrypoint, loaded with its serve stubbed. */
-async function loadProcessPost(): Promise<typeof import("./index.ts")> {
+type LoadedProcessPost = {
+  mod: typeof import("./index.ts");
+  handler: (request: Request) => Response | Promise<Response>;
+};
+
+const loadedProcessPostCache = new Map<string, LoadedProcessPost>();
+
+/** The entrypoint, loaded with its serve stubbed. Static specifiers avoid --allow-read in CI. */
+async function loadProcessPost(
+  tag: "main" | "deadline" | "deferral" | "story-resume" = "main",
+): Promise<LoadedProcessPost> {
+  const cached = loadedProcessPostCache.get(tag);
+  if (cached) return cached;
+
   const previousServe = Deno.serve;
-  Deno.serve = ((_registered: (request: Request) => Response | Promise<Response>) => ({
-    finished: Promise.resolve(),
-    shutdown: () => Promise.resolve(),
-  })) as typeof Deno.serve;
+  let registeredRouteHandler: ((request: Request) => Response | Promise<Response>) | null = null;
+  Deno.serve = ((registered: (request: Request) => Response | Promise<Response>) => {
+    registeredRouteHandler = registered;
+    return {
+      finished: Promise.resolve(),
+      shutdown: () => Promise.resolve(),
+    };
+  }) as typeof Deno.serve;
   try {
-    return (await import("./index.ts?instagram-reel-cover")) as typeof import("./index.ts");
+    let mod: typeof import("./index.ts");
+    switch (tag) {
+      case "deadline":
+        mod = (await import("./index.ts?instagram-reel-cover-deadline")) as typeof import("./index.ts");
+        break;
+      case "deferral":
+        mod = (await import("./index.ts?instagram-reel-cover-deferral")) as typeof import("./index.ts");
+        break;
+      case "story-resume":
+        mod = (await import("./index.ts?instagram-reel-cover-story-resume")) as typeof import("./index.ts");
+        break;
+      default:
+        mod = (await import("./index.ts?instagram-reel-cover")) as typeof import("./index.ts");
+        break;
+    }
+    assert(registeredRouteHandler, "process-post route handler must be registered");
+    const loaded = { mod, handler: registeredRouteHandler };
+    loadedProcessPostCache.set(tag, loaded);
+    return loaded;
   } finally {
     Deno.serve = previousServe;
   }
@@ -135,11 +170,13 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
   const containersById = new Map<string, Record<string, unknown>>();
   const threadsContainers: Record<string, string>[] = [];
   let refuseCoverOnce = false;
-  type CreateFailure = { error: Record<string, unknown>; status?: number };
+  type CreateFailure = { error: Record<string, unknown>; status?: number } | { nonJsonStatus: number; body?: string } | { throwError: Error };
   // Meta answers the next container creations with these errors, in order, then recovers.
   let failNextCreates: CreateFailure[] = [];
   // Meta can accept a container and refuse it while it processes it.
   let failProcessingWithCover = false;
+  // Status endpoint answer override (for testing status-request errors vs container ERROR).
+  let statusResponseOverride: (() => Response) | null = null;
 
   globalThis.fetch = async (input, init) => {
     const request = new Request(input, init);
@@ -152,7 +189,13 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
         containers.push(body);
         containersById.set(id, body);
         const scripted = failNextCreates.shift();
-        if (scripted) return Response.json({ error: scripted.error }, { status: scripted.status ?? 200 });
+        if (scripted) {
+          if ("throwError" in scripted) throw scripted.throwError;
+          if ("nonJsonStatus" in scripted) {
+            return new Response(scripted.body ?? "<html>503</html>", { status: scripted.nonJsonStatus });
+          }
+          return Response.json({ error: scripted.error }, { status: scripted.status ?? 200 });
+        }
         // Meta refuses the whole container when it cannot use the cover.
         if (body.cover_url && refuseCoverOnce) {
           refuseCoverOnce = false;
@@ -161,7 +204,11 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
         return Response.json({ id });
       }
       if (url.pathname.endsWith("/media_publish")) return Response.json({ id: "published-media" });
+      if (url.searchParams.get("fields")?.includes("is_eligible_for_location_tag")) {
+        return Response.json({ name: "Test Place", is_eligible_for_location_tag: true, location: { latitude: 30, longitude: 31 } });
+      }
       if (url.searchParams.get("fields")?.includes("status_code")) {
+        if (statusResponseOverride) return statusResponseOverride();
         const containerId = url.pathname.split("/").pop() ?? "";
         const created = containersById.get(containerId);
         if (failProcessingWithCover && created?.cover_url) {
@@ -189,7 +236,7 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
   };
 
   try {
-    const { postToInstagram, postToInstagramBusinessLogin, postToThreads } = await loadProcessPost();
+    const { mod: { postToInstagram, postToInstagramBusinessLogin, postToThreads } } = await loadProcessPost();
 
     await test.step("the Reel container carries the cover and the Story container does not", async () => {
       containers.length = 0;
@@ -350,10 +397,16 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
     }> = [
       { label: "a rate limit (code 4)", replies: [{ error: { code: 4, message: "Application request limit reached" } }], recovers: false, containersCreated: 1 },
       { label: "an auth error (code 190)", replies: [{ error: { type: "OAuthException", code: 190, message: "The session is invalid" } }], recovers: false, containersCreated: 1 },
+      { label: "a permission error (code 200)", replies: [{ error: { type: "OAuthException", code: 200, message: "Permissions error" } }], recovers: false, containersCreated: 1 },
       { label: "a transient error (code 2) that clears on the retry", replies: [{ error: { code: 2, message: "Service temporarily unavailable" } }], recovers: true, containersCreated: 2 },
       { label: "a transient error (code 1) that does not clear", replies: [{ error: { code: 1, message: "Unknown error" } }, { error: { code: 1, message: "Unknown error" } }], recovers: false, containersCreated: 2 },
       // Meta answers a 5xx with whatever code it likes: the status, not the code, decides.
       { label: "a server error (HTTP 500 with code 100)", replies: [{ status: 500, error: { code: 100, message: "Invalid parameter" } }, { status: 500, error: { code: 100, message: "Invalid parameter" } }], recovers: false, containersCreated: 2 },
+      // Unclassified 429/503 JSON bodies, non-JSON 503 HTML, and Request timed out all enter the transient retry without dropping the cover.
+      { label: "an HTTP 429 with an unclassified JSON body that clears on retry", replies: [{ status: 429, error: { message: "Too many requests" } }], recovers: true, containersCreated: 2 },
+      { label: "a non-JSON HTTP 503 that clears on retry", replies: [{ nonJsonStatus: 503 }], recovers: true, containersCreated: 2 },
+      { label: "a create timeout that clears on retry", replies: [{ throwError: new Error("Request timed out") }], recovers: true, containersCreated: 2 },
+      { label: "a create timeout that does not clear", replies: [{ throwError: new Error("Request timed out") }, { throwError: new Error("Request timed out") }], recovers: false, containersCreated: 2 },
     ];
     for (const { label, replies, recovers, containersCreated } of failuresThatKeepTheCover) {
       for (const login of ["Page Login", "Business Login"] as const) {
@@ -544,6 +597,239 @@ Deno.test("the cover travels with the Reel container only", async (test) => {
       assert(threads, "The Threads container must be created");
       assertEquals("cover_url" in threads, false, "A Threads post never carries the Reel's cover");
     });
+
+    // ---- #552 follow-up regressions ----------------------------------------------------
+
+    for (const login of ["Page Login", "Business Login"] as const) {
+      await test.step(`a failed status request does not trigger a coverless recreate (${login})`, async () => {
+        containers.length = 0;
+        statusResponseOverride = () =>
+          Response.json({ error: { code: 190, message: "Session expired" } }, { status: 400 });
+        try {
+          const run = () => login === "Page Login"
+            ? postToInstagram(
+              instagramAccount() as never,
+              reelPost({ instagram_post_type: ["reel"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] }) as never,
+              [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(),
+            )
+            : postToInstagramBusinessLogin(
+              instagramAccount() as never,
+              reelPost({ instagram_post_type: ["reel"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] }) as never,
+              [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(), POST,
+            );
+          await assertRejects(run);
+        } finally {
+          statusResponseOverride = null;
+        }
+        const reels = containers.filter((body) => body.media_type === "REELS");
+        assertEquals(reels.length, 1, "No coverless container is created after a status-API error");
+      });
+    }
+
+    for (const login of ["Page Login", "Business Login"] as const) {
+      await test.step(`processing failure replacement drops a rejected collaborator (${login})`, async () => {
+        containers.length = 0;
+        const previousTestFetch = globalThis.fetch;
+        globalThis.fetch = async (input, init) => {
+          const request = new Request(input, init);
+          const url = new URL(request.url);
+          if ((url.hostname === "graph.facebook.com" || url.hostname === "graph.instagram.com") && url.pathname.endsWith("/media") && request.method === "POST") {
+            const body = await request.json() as Record<string, unknown>;
+            containers.push(body);
+            // First create (with cover + collaborator) is accepted, then fails processing.
+            // Coverless replacement rejects the collaborator, then succeeds without collaborator.
+            if (!body.cover_url && body.collaborators) {
+              return Response.json({ error: { code: 210, message: "User not visible" } });
+            }
+            return Response.json({ id: `container-${containers.length}` });
+          }
+          return previousTestFetch(input, init);
+        };
+        failProcessingWithCover = true;
+        try {
+          const run = () => login === "Page Login"
+            ? postToInstagram(
+              instagramAccount() as never,
+              reelPost({
+                instagram_post_type: ["reel"],
+                instagram_collaborator: "doctor_one",
+                instagram_cover_url: COVER,
+                selected_account_ids: [ACCOUNT],
+              }) as never,
+              [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(),
+            )
+            : postToInstagramBusinessLogin(
+              instagramAccount() as never,
+              reelPost({
+                instagram_post_type: ["reel"],
+                instagram_collaborator: "doctor_one",
+                instagram_cover_url: COVER,
+                selected_account_ids: [ACCOUNT],
+              }) as never,
+              [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(), POST,
+            );
+          const res = await run() as { subResults?: Array<{ status: string }> };
+          if (login === "Business Login") assertEquals(res.subResults?.[0]?.status, "success");
+        } finally {
+          failProcessingWithCover = false;
+          globalThis.fetch = previousTestFetch;
+        }
+        const reels = containers.filter((body) => body.media_type === "REELS");
+        assertEquals(reels.length, 3, "Initial covered create, coverless create rejecting collaborator, then coverless + collaboratorless");
+        assertEquals(reels[0].cover_url, COVER);
+        assertEquals("cover_url" in reels[1], false);
+        assertEquals(reels[1].collaborators, ["doctor_one"]);
+        assertEquals("cover_url" in reels[2], false);
+        assertEquals("collaborators" in reels[2], false);
+      });
+    }
+
+    for (const login of ["Page Login", "Business Login"] as const) {
+      await test.step(`transient/auth errors are classified before location and collaborator fallbacks (${login})`, async () => {
+        containers.length = 0;
+        failNextCreates = [
+          { error: { code: 210, is_transient: true, message: "User not visible" } },
+          { error: { code: 210, is_transient: true, message: "User not visible" } },
+        ];
+        try {
+          const run = () => login === "Page Login"
+            ? postToInstagram(
+              instagramAccount() as never,
+              reelPost({
+                instagram_post_type: ["reel"],
+                instagram_collaborator: "doctor_one",
+                instagram_location_id: "loc-1",
+                instagram_cover_url: COVER,
+                selected_account_ids: [ACCOUNT],
+              }) as never,
+              [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(),
+            )
+            : postToInstagramBusinessLogin(
+              instagramAccount() as never,
+              reelPost({
+                instagram_post_type: ["reel"],
+                instagram_collaborator: "doctor_one",
+                instagram_location_id: "loc-1",
+                instagram_cover_url: COVER,
+                selected_account_ids: [ACCOUNT],
+              }) as never,
+              [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(), POST,
+            );
+          await assertRejects(run);
+        } finally {
+          failNextCreates = [];
+        }
+        const reels = containers.filter((body) => body.media_type === "REELS");
+        assertEquals(reels.length, 2, "Transient failure retried once without dropping collaborator or cover");
+        assertEquals(reels[0].collaborators, ["doctor_one"]);
+        assertEquals(reels[1].collaborators, ["doctor_one"]);
+        assertEquals(reels[1].location_id, "loc-1");
+        assertEquals(reels[1].cover_url, COVER);
+
+        // Location fallback is also skipped when Meta returns a transient or auth error mentioning location.
+        containers.length = 0;
+        failNextCreates = [
+          { error: { code: 190, message: "location permission revoked" } },
+        ];
+        try {
+          const run = () => login === "Page Login"
+            ? postToInstagram(
+              instagramAccount() as never,
+              reelPost({
+                instagram_post_type: ["reel"],
+                instagram_location_id: "loc-1",
+                instagram_cover_url: COVER,
+                selected_account_ids: [ACCOUNT],
+              }) as never,
+              [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(),
+            )
+            : postToInstagramBusinessLogin(
+              instagramAccount() as never,
+              reelPost({
+                instagram_post_type: ["reel"],
+                instagram_location_id: "loc-1",
+                instagram_cover_url: COVER,
+                selected_account_ids: [ACCOUNT],
+              }) as never,
+              [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(), POST,
+            );
+          await assertRejects(run);
+        } finally {
+          failNextCreates = [];
+        }
+        const locReels = containers.filter((body) => body.media_type === "REELS");
+        assertEquals(locReels.length, 1, "Auth error mentioning location must not strip location_id and retry");
+        assertEquals(locReels[0].location_id, "loc-1");
+      });
+    }
+
+    await test.step("createDeadlineMs allows a transient retry even when the 35s polling cutoff is tight", async () => {
+      containers.length = 0;
+      failNextCreates = [{ error: { code: 2, message: "Service temporarily unavailable" } }];
+      const { mod: { postToInstagram: freshPostToInstagram } } = await loadProcessPost("deadline");
+      const timing = {
+        resume: null,
+        deadlineMs: Date.now() + 500,
+        createDeadlineMs: Date.now() + 60_000,
+      };
+      try {
+        await assertRejects(
+          () => freshPostToInstagram(
+            instagramAccount() as never,
+            reelPost({
+              instagram_post_type: ["reel"],
+              instagram_cover_url: COVER,
+              selected_account_ids: [ACCOUNT],
+            }) as never,
+            [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(), timing,
+          ),
+          ContainerStillProcessing,
+        );
+      } finally {
+        failNextCreates = [];
+      }
+      const reels = containers.filter((body) => body.media_type === "REELS");
+      assertEquals(reels.length, 2, "Transient retry ran under createDeadlineMs even when polling deadline was tight");
+      assertEquals(reels[1].cover_url, COVER);
+    });
+
+    await test.step("deferred coverless replacement carries carriedCover=false while covered deferral carries carriedCover=true", async () => {
+      const { mod: { postToInstagram: freshPostToInstagram } } = await loadProcessPost("deferral");
+      containers.length = 0;
+      statusResponseOverride = () => Response.json({ status_code: "IN_PROGRESS" });
+      try {
+        const err = await assertRejects(() => freshPostToInstagram(
+          instagramAccount() as never,
+          reelPost({ instagram_post_type: ["reel"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] }) as never,
+          [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(),
+          { resume: null, deadlineMs: Date.now() + 2_000, createDeadlineMs: Date.now() + 60_000 },
+        ), ContainerStillProcessing) as ContainerStillProcessing;
+        assertEquals(err.carriedCover, true);
+      } finally {
+        statusResponseOverride = null;
+      }
+
+      // Now cover fails processing -> coverless replacement is created -> coverless replacement is still IN_PROGRESS and defers.
+      containers.length = 0;
+      let statusCall = 0;
+      statusResponseOverride = () => {
+        statusCall += 1;
+        return statusCall === 1
+          ? Response.json({ status_code: "ERROR", status: "The cover image could not be fetched" })
+          : Response.json({ status_code: "IN_PROGRESS" });
+      };
+      try {
+        const err = await assertRejects(() => freshPostToInstagram(
+          instagramAccount() as never,
+          reelPost({ instagram_post_type: ["reel"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] }) as never,
+          [REEL_VIDEO], REEL_MEDIA_FILES as never, serviceClient(),
+          { resume: null, deadlineMs: Date.now() + 2_000, createDeadlineMs: Date.now() + 60_000 },
+        ), ContainerStillProcessing) as ContainerStillProcessing;
+        assertEquals(err.carriedCover, false);
+      } finally {
+        statusResponseOverride = null;
+      }
+    });
   } finally {
     globalThis.fetch = previousFetch;
   }
@@ -572,7 +858,7 @@ Deno.test("a deferred Reel's terminal failure keeps Meta's reason, with the cove
   };
 
   try {
-    const { postToInstagram } = await loadProcessPost();
+    const { mod: { postToInstagram } } = await loadProcessPost();
 
     const deferredTiming = {
       resume: {
@@ -616,7 +902,7 @@ Deno.test("a deferred Reel's terminal failure keeps Meta's reason, with the cove
       assert(threw instanceof Error, "A terminal failure after deferral fails the post");
       assertEquals(
         threw.message,
-        "انستجرام رفض الـ Reel بعد المعالجة (ERROR: The cover image could not be fetched). لو المنشور فيه صورة غلاف، أعد المحاولة بدون غلاف",
+        "Instagram rejected the Reel after processing (ERROR: The cover image could not be fetched). If the post has a cover image, retry without a cover.",
         "The reason is kept and the cover is only a hint",
       );
       assertEquals(containers.length, 0, "No coverless container is created on a resumed run");
@@ -629,8 +915,52 @@ Deno.test("a deferred Reel's terminal failure keeps Meta's reason, with the cove
       assert(threw instanceof Error, "An expired deferred container fails the post");
       assertEquals(
         threw.message,
-        "انستجرام رفض الـ Reel بعد المعالجة (EXPIRED). لو المنشور فيه صورة غلاف، أعد المحاولة بدون غلاف",
+        "Instagram rejected the Reel after processing (EXPIRED). If the post has a cover image, retry without a cover.",
         "The EXPIRED marker is kept",
+      );
+      assertEquals(containers.length, 0);
+    });
+
+    await test.step("a deferred container created without a cover suppresses the cover hint even when metadata has a cover", async () => {
+      containers.length = 0;
+      statusAnswer = { status_code: "ERROR", status: "The video could not be processed" };
+      let threw: unknown = null;
+      try {
+        await postToInstagram(
+          instagramAccount() as never,
+          reelPost({ instagram_post_type: ["reel"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] }) as never,
+          [REEL_VIDEO],
+          REEL_MEDIA_FILES as never,
+          serviceClient(),
+          {
+            ...deferredTiming,
+            resume: {
+              ...deferredTiming.resume,
+              deferral: { ...deferredTiming.resume.deferral, carried_cover: false },
+            },
+          } as never,
+        );
+      } catch (error) {
+        threw = error;
+      }
+      assert(threw instanceof Error);
+      assertEquals(
+        threw.message,
+        "Instagram could not process the media (ERROR: The video could not be processed)",
+        "Coverless deferred container keeps Meta's reason with no cover hint",
+      );
+      assertEquals(containers.length, 0, "Must never recreate a container on a resumed run");
+    });
+
+    await test.step("a status-API failure on a resumed run does not emit the cover hint", async () => {
+      containers.length = 0;
+      statusAnswer = { error: { code: 190, message: "Session expired" } };
+      const threw = await reelOutcome({ instagram_cover_url: COVER }) as Error;
+      assert(threw instanceof Error);
+      assertEquals(
+        threw.message,
+        "Instagram could not process the media (Meta API error (code 190): Session expired)",
+        "Status-request failure is not treated as a terminal container error",
       );
       assertEquals(containers.length, 0);
     });
@@ -649,5 +979,151 @@ Deno.test("a deferred Reel's terminal failure keeps Meta's reason, with the cove
     });
   } finally {
     globalThis.fetch = previousFetch;
+  }
+});
+
+Deno.test("a terminal Reel failure on Page Login resume never strands a carried live Story receipt", async (test) => {
+  const ORIGIN = "https://reel-story-resume-fixture.invalid";
+  const SERVICE = "fixture-service";
+  const previousEnv = {
+    url: Deno.env.get("SUPABASE_URL"),
+    anon: Deno.env.get("SUPABASE_ANON_KEY"),
+    service: Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"),
+  };
+  const previousFetch = globalThis.fetch;
+  Deno.env.set("SUPABASE_URL", ORIGIN);
+  Deno.env.set("SUPABASE_ANON_KEY", "fixture-anon");
+  Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", SERVICE);
+
+  const settlements: Array<Record<string, unknown>> = [];
+  const systemLogs: Array<Record<string, unknown>> = [];
+  let statusPolls = 0;
+  let giveUpAt = new Date(Date.now() + 10 * 60_000).toISOString();
+
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (url.hostname === "graph.facebook.com" && url.searchParams.get("fields")?.includes("status_code")) {
+      statusPolls += 1;
+      return Response.json({ status_code: "ERROR", status: "The video could not be processed" });
+    }
+    if (url.origin !== ORIGIN) throw new Error(`Unexpected external fetch ${request.url}`);
+
+    const table = url.pathname.replace("/rest/v1/", "");
+    const RESUME_ROW_ID = "00000000-0000-4000-8000-000000000099";
+    const resumeRow = {
+      id: RESUME_ROW_ID,
+      post_id: POST,
+      social_account_id: ACCOUNT,
+      platform: "instagram",
+      status: "pending",
+      response_data: {
+        deferred: {
+          kind: "ig_reel",
+          container_id: "container-1",
+          attempts: 1,
+          first_deferred_at: new Date(Date.now() - 60_000).toISOString(),
+          give_up_at: giveUpAt,
+          next_check_at: new Date().toISOString(),
+          carried_cover: true,
+        },
+        unrecorded_story: { id: "story-live-1", url: "https://www.instagram.com/stories/fixture/" },
+        account_username: "fixture",
+        account_metadata: {},
+      },
+    };
+    if (table === "platform_posts") {
+      if (url.searchParams.get("id") === `eq.${RESUME_ROW_ID}`) {
+        return Response.json({
+          ...resumeRow,
+          response_data: {
+            ...resumeRow.response_data,
+            deferred: { ...resumeRow.response_data.deferred, give_up_at: giveUpAt },
+          },
+        });
+      }
+      return Response.json([]);
+    }
+    if (table === "posts") {
+      if (request.method === "PATCH") return Response.json([{ id: POST }]);
+      return Response.json({
+        id: POST,
+        user_id: OWNER,
+        caption: "A reel",
+        status: "processing",
+        platforms: ["instagram"],
+        created_at: new Date().toISOString(),
+        media_file_ids: ["media-1"],
+        metadata: { instagram_post_type: ["reel", "story"], instagram_cover_url: COVER, selected_account_ids: [ACCOUNT] },
+      });
+    }
+    if (table === "social_accounts") {
+      return Response.json([instagramAccount()]);
+    }
+    if (table === "media_files") return Response.json([{ ...REEL_MEDIA_FILES[0], file_path: `${CDN_ORIGIN}/reel.mp4` }]);
+    if (table === "media_file_providers") return Response.json([]);
+    if (table === "app_settings") {
+      return Response.json(url.searchParams.get("key") === "eq.cdn_storage"
+        ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
+        : null);
+    }
+    if (table === "profiles") return Response.json({ id: OWNER, preferred_timezone: "UTC" });
+    if (table === "rpc/prepare_instagram_story") return Response.json(true);
+    if (table === "rpc/record_published_story") {
+      return Response.json({ message: "db write unavailable" }, { status: 500 });
+    }
+    if (table === "rpc/partner_settle_platform_post") {
+      settlements.push(await request.json() as Record<string, unknown>);
+      return Response.json({ platform_post_id: "pp-reel-1", recorded: true });
+    }
+    if (table === "system_logs") {
+      systemLogs.push(await request.json() as Record<string, unknown>);
+      return new Response(null, { status: 201 });
+    }
+    if (table === "api_logs") return request.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+    return Response.json([]);
+  };
+
+  try {
+    const { handler: routeHandler } = await loadProcessPost("story-resume");
+
+    const invokeResume = () =>
+      routeHandler(new Request(`${ORIGIN}/functions/v1/process-post`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE}` },
+        body: JSON.stringify({ post_id: POST, resume_platform_post_id: "00000000-0000-4000-8000-000000000099" }),
+      }));
+
+    await test.step("within the grace window, returns 503 and leaves the pending row for reconciliation", async () => {
+      settlements.length = 0;
+      systemLogs.length = 0;
+      statusPolls = 0;
+      giveUpAt = new Date(Date.now() + 10 * 60_000).toISOString();
+      const response = await invokeResume();
+      assertEquals(response.status, 503);
+      assertEquals(statusPolls, 1, "must poll the deferred Reel container before terminal failure");
+      assertEquals(settlements.length, 0, "Pending reel row is NOT settled failed while the live story is unrecorded");
+      assertEquals(systemLogs.length, 1);
+    });
+
+    await test.step("once the grace window expires, records the live Story on the reel's row", async () => {
+      settlements.length = 0;
+      systemLogs.length = 0;
+      giveUpAt = new Date(Date.now() - STORY_RECOVERY_GRACE_MS - 60_000).toISOString();
+      const response = await invokeResume();
+      assertEquals(response.status, 200);
+      assertEquals(settlements.length, 1);
+      assertEquals(settlements[0].p_status, "success");
+      assertEquals(settlements[0].p_provider_post_id, "story-live-1");
+      assertEquals((settlements[0].p_response_data as Record<string, unknown>)?.story_recorded_on_reel_row, true);
+    });
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousEnv.url === undefined) Deno.env.delete("SUPABASE_URL");
+    else Deno.env.set("SUPABASE_URL", previousEnv.url);
+    if (previousEnv.anon === undefined) Deno.env.delete("SUPABASE_ANON_KEY");
+    else Deno.env.set("SUPABASE_ANON_KEY", previousEnv.anon);
+    if (previousEnv.service === undefined) Deno.env.delete("SUPABASE_SERVICE_ROLE_KEY");
+    else Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", previousEnv.service);
   }
 });

@@ -81,8 +81,8 @@ Deno.test("each failure code is classified by what retrying it can achieve", () 
   const expected: Array<[number, string]> = [
     [4, "rate_limit"], [17, "rate_limit"], [32, "rate_limit"], [613, "rate_limit"],
     [1, "transient"], [2, "transient"],
-    [10, "auth"], [102, "auth"], [190, "auth"],
-    [100, "request"], [9007, "request"],
+    [10, "auth"], [102, "auth"], [190, "auth"], [200, "auth"],
+    [100, "request"], [210, "request"], [9007, "request"],
   ];
   for (const [code, kind] of expected) {
     assertEquals(classifyMetaFailure({ code }), kind, `code ${code}`);
@@ -101,6 +101,7 @@ Deno.test("an ordinary refusal is a request failure even when Meta types it OAut
 Deno.test("the HTTP status turns an ordinary code into a transient failure, but never outranks structured evidence", () => {
   for (const status of [408, 425, 429, 500, 503]) {
     assertEquals(classifyMetaFailure({ code: 100 }, status), "transient", `status ${status}`);
+    assertEquals(classifyMetaFailure({}, status), "transient", `unclassified body status ${status}`);
   }
   assertEquals(classifyMetaFailure({ code: 100 }, 400), "request");
   assertEquals(classifyMetaFailure({ type: "OAuthException", code: 190 }, 500), "auth");

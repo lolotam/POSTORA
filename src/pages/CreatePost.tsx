@@ -211,6 +211,15 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   // cover is the picture of a single video.
   const publishesAsReel = publishesAsInstagramReel(effectiveMediaKinds);
   const canHaveCover = allowsReelCover(effectiveMediaKinds);
+  const singleVideoIdentity = useMemo<string | null>(() => {
+    if (files.length === 1 && files[0].fileType === "video") {
+      return `file:${files[0].id}`;
+    }
+    if (files.length === 0 && uploadMethod === "url" && urlMediaType === "video" && videoUrl.trim()) {
+      return `url:${videoUrl.trim()}`;
+    }
+    return null;
+  }, [files, uploadMethod, urlMediaType, videoUrl]);
 
   // Platform settings hook
   // The worker decides by the first media file whether the post is an Instagram
@@ -290,6 +299,10 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       if (operation !== coverOperationRef.current) return false;
       setCoverUploading(false);
       return true;
+    },
+    invalidate: () => {
+      coverOperationRef.current += 1;
+      setCoverUploading(false);
     },
   }), []);
 
@@ -709,6 +722,24 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   youtubeResetRef.current = resetYoutubeSettings;
   const setUploadMethodRef = useRef(setUploadMethod);
   setUploadMethodRef.current = setUploadMethod;
+  // Clear a chosen cover whenever the single video changes or is removed so
+  // video B never inherits video A's cover. Declared before the hydration effects
+  // so initial edit/intent loads are not wiped.
+  const activeVideoIdentityRef = useRef<string | null>(singleVideoIdentity);
+  const hydratingIntentVideoRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = activeVideoIdentityRef.current;
+    activeVideoIdentityRef.current = singleVideoIdentity;
+    if (hydratingIntentVideoRef.current && singleVideoIdentity === hydratingIntentVideoRef.current) {
+      hydratingIntentVideoRef.current = null;
+      return;
+    }
+    if (prev !== null && prev !== singleVideoIdentity) {
+      setInstagramCoverUrl("");
+      coverUploadCoordinator.invalidate?.();
+    }
+  }, [singleVideoIdentity, setInstagramCoverUrl, coverUploadCoordinator]);
+
   useEffect(() => {
     if (!restoredIntent) return;
     youtubeChangeRef.current(youtubeResetRef.current());
@@ -723,6 +754,12 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
       youtubeChangeRef.current({ scheduleRequested: restoredIntent.scheduleRequested });
     }
     if (restoredIntent.intake) {
+      hydratingIntentVideoRef.current =
+        restoredIntent.intake.uploadMethod === "url" &&
+        restoredIntent.intake.urlMediaType === "video" &&
+        restoredIntent.intake.videoUrl?.trim()
+          ? `url:${restoredIntent.intake.videoUrl.trim()}`
+          : null;
       setUploadMethodRef.current(restoredIntent.intake.uploadMethod ?? "local");
       setUrlMediaType(restoredIntent.intake.urlMediaType ?? "images");
       setImageUrls(restoredIntent.intake.imageUrls ?? "");
@@ -738,6 +775,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
   useEffect(() => {
     if (!editMetadata || hydratedEditMetadataRef.current === editMetadata) return;
     hydratedEditMetadataRef.current = editMetadata;
+    activeVideoIdentityRef.current = singleVideoIdentity;
     youtubeChangeRef.current(youtubeResetRef.current());
     youtubeChangeRef.current(youtubeSettingsFromMetadata(editMetadata));
     // The cover belongs to the post that carries it: switching posts must not
@@ -745,7 +783,7 @@ function CreatePostComposer({ onSaved, onStartNewPost }: CreatePostComposerProps
     setInstagramCoverUrl(
       typeof editMetadata.instagram_cover_url === "string" ? editMetadata.instagram_cover_url : "",
     );
-  }, [editMetadata, setInstagramCoverUrl]);
+  }, [editMetadata, setInstagramCoverUrl, singleVideoIdentity]);
 
   // Validate and post
   const handlePost = async () => {

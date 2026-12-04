@@ -16,7 +16,7 @@
  * how the cover is uploaded.
  */
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Image } from "lucide-react";
 import { Label } from "@/components/ui/label";
@@ -34,6 +34,8 @@ export interface CoverUploadCoordinator {
   start: () => number;
   /** Ends an upload; false when a newer one already owns the cover. */
   end: (operation: number) => boolean;
+  /** Invalidates any in-flight upload (e.g. cover removed or field hidden). */
+  invalidate?: () => void;
 }
 
 export interface InstagramReelCoverFieldProps {
@@ -73,8 +75,34 @@ export function InstagramReelCoverField({
 }: InstagramReelCoverFieldProps) {
   const { t } = useTranslation("postsettings");
   const inputRef = useRef<HTMLInputElement>(null);
+  const operationRef = useRef(0);
+  const activeExternalOpRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const coordinatorRef = useRef(coordinator);
+  coordinatorRef.current = coordinator;
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const invalidatePending = () => {
+    operationRef.current += 1;
+    if (activeExternalOpRef.current !== null) {
+      const op = activeExternalOpRef.current;
+      activeExternalOpRef.current = null;
+      if (coordinatorRef.current?.invalidate) {
+        coordinatorRef.current.invalidate();
+      } else {
+        coordinatorRef.current?.end(op);
+      }
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      invalidatePending();
+    };
+  }, []);
 
   const rejectionMessage = (rejection: ReelCoverRejection): string =>
     rejection === "type"
@@ -87,16 +115,20 @@ export function InstagramReelCoverField({
     event.target.value = "";
     if (!file) return;
 
-    const operation = coordinator?.start() ?? 0;
+    const localOp = ++operationRef.current;
+    const operation = coordinator?.start();
+    activeExternalOpRef.current = operation ?? null;
+    setError(null);
     setUploading(true);
     let url: string | null = null;
+    let failureMessage: string | null = null;
     try {
       // Reading the header can fail too (the file was removed, the drive went
       // away), so it belongs inside the same guarded operation as the upload.
       const kind = sniffCoverImageKind(await readFileHeader(file));
       const rejection = reelCoverRejection({ name: file.name, type: file.type, size: file.size }, kind);
       if (!kind || rejection) {
-        setError(rejectionMessage(rejection ?? "type"));
+        failureMessage = rejectionMessage(rejection ?? "type");
       } else {
         url = await withTimeout(uploadReelCoverImage(file, kind), UPLOAD_TIMEOUT_MS);
       }
@@ -107,16 +139,21 @@ export function InstagramReelCoverField({
         ? String((uploadError as { code?: unknown }).code)
         : "unknown";
       console.error(`[instagram] Reel cover upload failed: ${code}`);
-      setError(t("instagram.coverImageErrorUpload", "The cover image could not be uploaded."));
-    } finally {
-      setUploading(false);
+      failureMessage = t("instagram.coverImageErrorUpload", "The cover image could not be uploaded.");
     }
-    // Only the operation that still owns the cover may commit it.
-    const isCurrent = coordinator ? coordinator.end(operation) : true;
-    if (url && isCurrent) onCoverUrlChange(url);
+    // Only the operation that still owns the cover may commit it or clear uploading.
+    const externalCurrent = coordinator && operation !== undefined ? coordinator.end(operation) : true;
+    const isCurrent = mountedRef.current && operationRef.current === localOp && externalCurrent;
+    if (!isCurrent) return;
+    activeExternalOpRef.current = null;
+    setUploading(false);
+    if (failureMessage) setError(failureMessage);
+    if (url) onCoverUrlChange(url);
   };
 
   const removeCover = () => {
+    invalidatePending();
+    setUploading(false);
     setError(null);
     onCoverUrlChange("");
   };
@@ -134,6 +171,7 @@ export function InstagramReelCoverField({
         type="file"
         accept="image/jpeg,image/png"
         className="hidden"
+        disabled={uploading}
         onChange={handleFileChange}
       />
 
@@ -148,7 +186,7 @@ export function InstagramReelCoverField({
             <Button type="button" variant="outline" size="sm" onClick={() => inputRef.current?.click()} disabled={uploading}>
               {t("instagram.coverImageReplace", "Replace cover image")}
             </Button>
-            <Button type="button" variant="ghost" size="sm" onClick={removeCover} disabled={uploading}>
+            <Button type="button" variant="ghost" size="sm" onClick={removeCover}>
               {t("instagram.coverImageRemove", "Remove cover")}
             </Button>
           </div>

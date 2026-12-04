@@ -140,6 +140,14 @@ describe("the Instagram Reel cover", () => {
     expect(screen.queryByText("Choose which frame appears as the cover image")).toBeNull();
   });
 
+  it("unlocks the frame selector and hides the note once the cover is no longer offered", () => {
+    renderSettings({ coverUrl: COVER, canHaveCover: false, shareToStory: true });
+    expect(screen.getByText("Choose which frame appears as the cover image")).toBeInTheDocument();
+    expect(screen.queryByText("The cover image replaces the chosen frame.")).toBeNull();
+    expect(screen.queryByText(NOTE)).toBeNull();
+    expect(screen.getByRole("combobox")).not.toBeDisabled();
+  });
+
   const REFUSAL_CASES = [
     {
       label: "an image that is not a JPEG or a PNG",
@@ -203,6 +211,113 @@ describe("the Instagram Reel cover", () => {
     );
     // The provider's own words stay in the log, not in front of the creator.
     expect(screen.getByTestId(ERROR)).not.toHaveTextContent("the storage provider refused the file");
+    expect(onCoverUrlChange).not.toHaveBeenCalled();
+  });
+
+  it("clears a stale error when a retry upload starts and succeeds", async () => {
+    const { onCoverUrlChange } = renderSettings();
+    const input = screen.getByLabelText("Cover Image (optional)");
+
+    fireEvent.change(input, { target: { files: [imageFile("cover.gif", "image/gif", GIF_BYTES)] } });
+    await waitFor(() => expect(screen.getByTestId(ERROR)).toBeInTheDocument());
+
+    fireEvent.change(input, { target: { files: [imageFile("cover.jpg", "image/jpeg", JPEG_BYTES)] } });
+    await waitFor(() => expect(onCoverUrlChange).toHaveBeenCalledWith(COVER));
+    expect(screen.queryByTestId(ERROR)).toBeNull();
+  });
+
+  it("disables the file input while uploading so the label cannot trigger a parallel upload", async () => {
+    let resolveUpload!: (url: string) => void;
+    uploadReelCoverImage.mockImplementation(() => new Promise<string>((resolve) => { resolveUpload = resolve; }));
+    renderSettings();
+    const input = screen.getByLabelText("Cover Image (optional)");
+
+    fireEvent.change(input, { target: { files: [imageFile("cover.jpg", "image/jpeg", JPEG_BYTES)] } });
+    await waitFor(() => expect(input).toBeDisabled());
+
+    resolveUpload(COVER);
+    await waitFor(() => expect(input).not.toBeDisabled());
+  });
+
+  it("invalidates a pending replacement upload when the cover is removed", async () => {
+    let resolveUpload!: (url: string) => void;
+    uploadReelCoverImage.mockImplementation(() => new Promise<string>((resolve) => { resolveUpload = resolve; }));
+    const invalidate = vi.fn();
+    let op = 0;
+    const coordinator = {
+      start: () => ++op,
+      end: (id: number) => id === op,
+      invalidate: () => { op += 1; invalidate(); },
+    };
+    const { onCoverUrlChange } = renderSettings({ coverUrl: COVER, coverUploadCoordinator: coordinator });
+    const input = screen.getByLabelText("Cover Image (optional)");
+
+    fireEvent.change(input, { target: { files: [imageFile("cover.jpg", "image/jpeg", JPEG_BYTES)] } });
+    await waitFor(() => expect(uploadReelCoverImage).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove cover" }));
+    expect(onCoverUrlChange).toHaveBeenLastCalledWith("");
+    expect(invalidate).toHaveBeenCalledTimes(1);
+
+    resolveUpload("https://cdn.example.com/stale-replacement.jpg");
+    await waitFor(() => expect(coordinator.end(1)).toBe(false));
+    expect(onCoverUrlChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("invalidates a pending replacement upload when the cover field is hidden and reopened", async () => {
+    let resolveUpload!: (url: string) => void;
+    uploadReelCoverImage.mockImplementation(() => new Promise<string>((resolve) => { resolveUpload = resolve; }));
+    const onCoverUrlChange = vi.fn();
+    let op = 0;
+    const coordinator = {
+      start: () => ++op,
+      end: (id: number) => id === op,
+      invalidate: () => { op += 1; },
+    };
+
+    function ToggleHarness() {
+      const [coverUrl, setCoverUrl] = useState(COVER);
+      const [canHaveCover, setCanHaveCover] = useState(true);
+      return (
+        <>
+          <button type="button" onClick={() => setCanHaveCover((v) => !v)}>Toggle cover field</button>
+          <InstagramSettings
+            postTypes={["reel"]}
+            setPostTypes={vi.fn()}
+            location=""
+            setLocation={vi.fn()}
+            firstComment=""
+            setFirstComment={vi.fn()}
+            collaborator=""
+            setCollaborator={vi.fn()}
+            hasVideo
+            publishesAsReel
+            canHaveCover={canHaveCover}
+            coverUploadCoordinator={coordinator}
+            coverUrl={coverUrl}
+            setCoverUrl={(url) => {
+              setCoverUrl(url);
+              onCoverUrlChange(url);
+            }}
+          />
+        </>
+      );
+    }
+
+    render(<ToggleHarness />);
+    fireEvent.change(screen.getByLabelText("Cover Image (optional)"), {
+      target: { files: [imageFile("cover.jpg", "image/jpeg", JPEG_BYTES)] },
+    });
+    await waitFor(() => expect(uploadReelCoverImage).toHaveBeenCalledTimes(1));
+
+    // Hide the field, then reopen it: remounting must not let the old upload apply.
+    fireEvent.click(screen.getByRole("button", { name: "Toggle cover field" }));
+    expect(screen.queryByLabelText("Cover Image (optional)")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Toggle cover field" }));
+    expect(screen.getByLabelText("Cover Image (optional)")).toBeInTheDocument();
+
+    resolveUpload("https://cdn.example.com/stale-hidden.jpg");
+    await waitFor(() => expect(coordinator.end(1)).toBe(false));
     expect(onCoverUrlChange).not.toHaveBeenCalled();
   });
 });
