@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Loader2, Settings2 } from "lucide-react";
 import {
   Link,
@@ -12,7 +12,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { WebhookManager } from "@/components/messaging/WebhookManager";
 import { WhatsAppDiagnostics } from "@/components/messaging/WhatsAppDiagnostics";
-import { WhatsAppSetup } from "@/components/messaging/WhatsAppSetup";
+import { WhatsAppSetup, type WhatsAppQrReconnectLock } from "@/components/messaging/WhatsAppSetup";
 import { BringOverSetupBanner } from "@/components/messaging/BringOverSetupBanner";
 import { UndeliveredStoreOrdersBanner } from "@/components/dashboard/UndeliveredStoreOrdersBanner";
 import { WhatsAppPageHeader } from "@/components/whatsapp/WhatsAppPageHeader";
@@ -138,6 +138,22 @@ export default function Setup() {
   const pendingDisconnectedIdsRef = useRef<Set<string>>(new Set());
   const [disconnectedSwitchIds, setDisconnectedSwitchIds] = useState<ReadonlySet<string>>(
     () => new Set(),
+  );
+  // Owned above <Tabs> so an in-flight reconnect_qr lock survives Connect-tab unmount/remount
+  // as well as setupScopeKey changes.
+  const qrReconnectLockRef = useRef<string | null>(null);
+  const [qrReconnectingId, setQrReconnectingId] = useState<string | null>(null);
+  const handleQrReconnectingIdChange = useCallback((accountId: string | null) => {
+    if (!isMountedRef.current) return;
+    setQrReconnectingId(accountId);
+  }, []);
+  const qrReconnectLock = useMemo<WhatsAppQrReconnectLock>(
+    () => ({
+      lockRef: qrReconnectLockRef,
+      reconnectingId: qrReconnectingId,
+      onReconnectingIdChange: handleQrReconnectingIdChange,
+    }),
+    [qrReconnectingId, handleQrReconnectingIdChange],
   );
   const registerPendingDisconnect = useCallback((accountId: string) => {
     if (!isMountedRef.current) return;
@@ -579,6 +595,7 @@ export default function Setup() {
               connectedAccounts={scopedAccounts}
               focusedAccountId={focusedAccountId}
               onSwitchDisconnect={handleSwitchDisconnect}
+              qrReconnectLock={qrReconnectLock}
             />
           </TabsContent>
 
