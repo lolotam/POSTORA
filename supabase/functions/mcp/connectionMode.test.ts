@@ -124,6 +124,34 @@ Deno.test("the inbox connection does not offer list_accounts, which returns priv
   assertEquals(toolsForMode("read").includes("list_accounts"), true);
 });
 
+Deno.test("Phase 2 read-only tools are offered on full and read, never on inbox", () => {
+  const phase2Tools = [
+    "list_pinterest_boards",
+    "get_tiktok_creator_info",
+    "check_all_accounts_health",
+    "list_media",
+    "list_brand_profiles",
+    "list_post_templates",
+    "get_agent_config",
+    "list_agent_tools",
+    "list_conversation_modes",
+    "list_auto_reply_rules",
+    "get_automation_handlers",
+    "list_knowledge_sources",
+    "list_whatsapp_templates",
+    "get_whatsapp_analytics",
+    "get_whatsapp_catalog",
+  ];
+  const full = toolsForMode("full");
+  const read = toolsForMode("read");
+  const inbox = toolsForMode("inbox");
+  for (const tool of phase2Tools) {
+    assertEquals(full.includes(tool), true, `full should offer ${tool}`);
+    assertEquals(read.includes(tool), true, `read should offer ${tool}`);
+    assertEquals(inbox.includes(tool), false, `inbox must not offer ${tool}`);
+  }
+});
+
 Deno.test("no connection offers DM reads together with any tool that sends or writes", () => {
   for (const mode of MODES) {
     const offered = toolsForMode(mode);

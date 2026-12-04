@@ -192,6 +192,29 @@ Deno.test("a path matched with the wrong method keeps its raw path and never bil
   assertEquals(FALLBACK_RATE_LIMITS[unroutable], undefined);
 });
 
+Deno.test("Phase 2 read routes resolve to dedicated fallback budgets rather than default", () => {
+  const phase2Routes = [
+    "/api/v1/pinterest/boards",
+    "/api/v1/tiktok/creator-info",
+    "/api/v1/accounts/health/all",
+    "/api/v1/profiles",
+    "/api/v1/templates",
+    "/api/v1/automation/agent",
+    "/api/v1/automation/tools",
+    "/api/v1/automation/conversation-modes",
+    "/api/v1/automation/auto-replies",
+    "/api/v1/automation/handlers",
+    "/api/v1/automation/knowledge-sources",
+    "/api/v1/whatsapp/templates",
+    "/api/v1/whatsapp/analytics",
+    "/api/v1/whatsapp/catalog",
+  ];
+  for (const route of phase2Routes) {
+    assertEquals(typeof FALLBACK_RATE_LIMITS[route]?.requests, "number", `${route} missing from FALLBACK_RATE_LIMITS`);
+    assertEquals(rateLimitKeyForPath(route, "GET"), route);
+  }
+});
+
 // --- Supabase adapters (stub client: assert the filters actually passed) ---
 
 interface FilterCall {

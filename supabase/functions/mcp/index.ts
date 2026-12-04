@@ -807,6 +807,183 @@ function buildServer(
     },
   });
 
+  // ---- Phase 2: Read-only tools ----
+  register("list_pinterest_boards", {
+    description: TOOL_REGISTRY.list_pinterest_boards.description,
+    inputSchema: TOOL_REGISTRY.list_pinterest_boards.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "list_pinterest_boards", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/pinterest/boards", undefined, {
+        social_account_id: args.social_account_id,
+      });
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  register("get_tiktok_creator_info", {
+    description: TOOL_REGISTRY.get_tiktok_creator_info.description,
+    inputSchema: TOOL_REGISTRY.get_tiktok_creator_info.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "get_tiktok_creator_info", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/tiktok/creator-info", undefined, {
+        social_account_id: args.social_account_id,
+      });
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  register("check_all_accounts_health", {
+    description: TOOL_REGISTRY.check_all_accounts_health.description,
+    inputSchema: TOOL_REGISTRY.check_all_accounts_health.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "check_all_accounts_health", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/accounts/health/all", undefined, {
+        platform: args.platform,
+        only_unhealthy: args.only_unhealthy !== undefined ? String(args.only_unhealthy) : undefined,
+      });
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  register("list_media", {
+    description: TOOL_REGISTRY.list_media.description,
+    inputSchema: TOOL_REGISTRY.list_media.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "list_media", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/media", undefined, args);
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  register("list_brand_profiles", {
+    description: TOOL_REGISTRY.list_brand_profiles.description,
+    inputSchema: TOOL_REGISTRY.list_brand_profiles.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "list_brand_profiles", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/profiles", undefined, {
+        include_inactive_accounts: args.include_inactive_accounts !== undefined
+          ? String(args.include_inactive_accounts)
+          : undefined,
+      });
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  register("list_post_templates", {
+    description: TOOL_REGISTRY.list_post_templates.description,
+    inputSchema: TOOL_REGISTRY.list_post_templates.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "list_post_templates", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/templates", undefined, args);
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  register("get_agent_config", {
+    description: TOOL_REGISTRY.get_agent_config.description,
+    inputSchema: TOOL_REGISTRY.get_agent_config.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "get_agent_config", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/automation/agent", undefined, args);
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  register("list_agent_tools", {
+    description: TOOL_REGISTRY.list_agent_tools.description,
+    inputSchema: TOOL_REGISTRY.list_agent_tools.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "list_agent_tools", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/automation/tools", undefined, args);
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  register("list_conversation_modes", {
+    description: TOOL_REGISTRY.list_conversation_modes.description,
+    inputSchema: TOOL_REGISTRY.list_conversation_modes.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "list_conversation_modes", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/automation/conversation-modes", undefined, args);
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  register("list_auto_reply_rules", {
+    description: TOOL_REGISTRY.list_auto_reply_rules.description,
+    inputSchema: TOOL_REGISTRY.list_auto_reply_rules.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "list_auto_reply_rules", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/automation/auto-replies", undefined, args);
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  register("get_automation_handlers", {
+    description: TOOL_REGISTRY.get_automation_handlers.description,
+    inputSchema: TOOL_REGISTRY.get_automation_handlers.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "get_automation_handlers", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/automation/handlers", undefined, args);
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  register("list_knowledge_sources", {
+    description: TOOL_REGISTRY.list_knowledge_sources.description,
+    inputSchema: TOOL_REGISTRY.list_knowledge_sources.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "list_knowledge_sources", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/automation/knowledge-sources", undefined, args);
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  register("list_whatsapp_templates", {
+    description: TOOL_REGISTRY.list_whatsapp_templates.description,
+    inputSchema: TOOL_REGISTRY.list_whatsapp_templates.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "list_whatsapp_templates", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/whatsapp/templates", undefined, args);
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  register("get_whatsapp_analytics", {
+    description: TOOL_REGISTRY.get_whatsapp_analytics.description,
+    inputSchema: TOOL_REGISTRY.get_whatsapp_analytics.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "get_whatsapp_analytics", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/whatsapp/analytics", undefined, args);
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
+  register("get_whatsapp_catalog", {
+    description: TOOL_REGISTRY.get_whatsapp_catalog.description,
+    inputSchema: TOOL_REGISTRY.get_whatsapp_catalog.inputSchema,
+    handler: async (args) => {
+      const scopeRefusal = await refuseUngranted({ admin }, { userId: ownerId, tool: "get_whatsapp_catalog", grant });
+      if (scopeRefusal) return fail(403, scopeRefusal);
+      const r = await callN8n(apiKey, "GET", "/api/v1/whatsapp/catalog", undefined, args);
+      return r.status >= 400 ? fail(r.status, r.data) : ok(r.data);
+    },
+  });
+
   return server;
 }
 

@@ -101,11 +101,13 @@ Deno.test("a tool nobody classified is refused over OAuth", () => {
   assertEquals(missingScope(granted(), "no_such_tool"), "unclassified");
 });
 
-Deno.test("the comment and message scopes are advertised but cannot be granted yet", () => {
+Deno.test("the comment, message, automation:read, and whatsapp:read scopes are advertised/reserved but cannot be granted yet", () => {
   assertEquals(NOT_YET_GRANTABLE_SCOPES.has("comments:write"), true);
   assertEquals(NOT_YET_GRANTABLE_SCOPES.has("messages:write"), true);
   assertEquals(NOT_YET_GRANTABLE_SCOPES.has("comments:read"), true);
   assertEquals(NOT_YET_GRANTABLE_SCOPES.has("messages:read"), true);
+  assertEquals(NOT_YET_GRANTABLE_SCOPES.has("automation:read"), true);
+  assertEquals(NOT_YET_GRANTABLE_SCOPES.has("whatsapp:read"), true);
 });
 
 Deno.test("a scope that can be granted is not in the not-yet-grantable set", () => {
@@ -402,6 +404,31 @@ Deno.test("a token missing a scope is refused for the tools that need it", () =>
   assertEquals(missingScope(grant, "upload_media"), "media:write");
   assertEquals(missingScope(grant, "list_accounts"), "accounts:read");
   assertEquals(missingScope(grant, "list_posts"), null);
+});
+
+Deno.test("Phase 2 tools enforce existing read scopes and block automation:read/whatsapp:read over OAuth", () => {
+  const defaultGrant = granted(...DEFAULT_SCOPES);
+  assertEquals(missingScope(defaultGrant, "list_pinterest_boards"), null);
+  assertEquals(missingScope(defaultGrant, "get_tiktok_creator_info"), null);
+  assertEquals(missingScope(defaultGrant, "check_all_accounts_health"), null);
+  assertEquals(missingScope(defaultGrant, "list_brand_profiles"), null);
+  assertEquals(missingScope(defaultGrant, "list_media"), null);
+  assertEquals(missingScope(defaultGrant, "list_post_templates"), null);
+
+  assertEquals(missingScope(defaultGrant, "get_agent_config"), "automation:read");
+  assertEquals(missingScope(defaultGrant, "list_agent_tools"), "automation:read");
+  assertEquals(missingScope(defaultGrant, "list_conversation_modes"), "automation:read");
+  assertEquals(missingScope(defaultGrant, "list_auto_reply_rules"), "automation:read");
+  assertEquals(missingScope(defaultGrant, "get_automation_handlers"), "automation:read");
+  assertEquals(missingScope(defaultGrant, "list_knowledge_sources"), "automation:read");
+
+  assertEquals(missingScope(defaultGrant, "list_whatsapp_templates"), "whatsapp:read");
+  assertEquals(missingScope(defaultGrant, "get_whatsapp_analytics"), "whatsapp:read");
+  assertEquals(missingScope(defaultGrant, "get_whatsapp_catalog"), "whatsapp:read");
+
+  for (const tool of ["get_agent_config", "list_whatsapp_templates"]) {
+    assertEquals(missingScope(ALL, tool), null, tool);
+  }
 });
 
 Deno.test("an unclassified tool is refused over OAuth and allowed for an API key", () => {

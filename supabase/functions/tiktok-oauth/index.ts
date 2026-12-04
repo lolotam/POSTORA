@@ -6,6 +6,7 @@ import { logToDatabase } from "../_shared/logging.ts";
 import { revokeTikTokAccess } from "./revoke.ts";
 
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
+import { fetchTikTokOAuthCreatorInfo } from "../_shared/tiktokCreatorInfo.ts";
 
 const TIKTOK_CLIENT_KEY = Deno.env.get("TIKTOK_CLIENT_KEY");
 const TIKTOK_CLIENT_SECRET = Deno.env.get("TIKTOK_CLIENT_SECRET");
@@ -549,67 +550,16 @@ Deno.serve(async (req) => {
         });
       }
 
-      const creatorInfoResponse = await fetch(
-        "https://open.tiktokapis.com/v2/post/publish/creator_info/query/",
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${account.access_token}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({}),
-        },
+      const creatorInfo = await fetchTikTokOAuthCreatorInfo(
+        fetch,
+        account.access_token,
+        account.platform_username,
+        account.avatar_url,
       );
-      const creatorData = await creatorInfoResponse.json();
-
-      let creatorPostingBlocked = false;
-      let postingBlockedReason = "";
-      if (creatorData.error && creatorData.error.code !== "ok") {
-        const errorCode = creatorData.error.code;
-        const errorMessage = creatorData.error.message || "Failed to get creator info";
-        if (
-          errorCode === "spam_risk_too_many_posts" ||
-          errorCode === "spam_risk_user_banned_from_posting" ||
-          errorCode === "user_posting_banned" ||
-          errorMessage.toLowerCase().includes("posting limit") ||
-          errorMessage.toLowerCase().includes("too many posts") ||
-          errorMessage.toLowerCase().includes("cannot post")
-        ) {
-          creatorPostingBlocked = true;
-          postingBlockedReason = `You've reached your TikTok daily posting limit. Please try again later.`;
-        } else {
-          throw new Error(errorMessage);
-        }
-      }
-
-      let creatorNickname: string | null = null;
-      let creatorAvatarUrl = account.avatar_url;
-      try {
-        const userInfoResponse = await fetch(
-          "https://open.tiktokapis.com/v2/user/info/?fields=open_id,union_id,avatar_url,display_name",
-          { headers: { Authorization: `Bearer ${account.access_token}` } },
-        );
-        const userData = await userInfoResponse.json();
-        if (userData.data?.user) {
-          creatorNickname = userData.data.user.display_name;
-          creatorAvatarUrl = userData.data.user.avatar_url || account.avatar_url;
-        }
-      } catch (e) {
-        console.warn("Failed to fetch user info for nickname:", e);
-      }
-
-      const creatorInfoData = creatorData.data || creatorData;
       return new Response(
         JSON.stringify({
           success: true,
-          creator_info: {
-            ...creatorInfoData,
-            creator_nickname: creatorNickname,
-            creator_avatar_url: creatorAvatarUrl,
-            creator_username: account.platform_username,
-            creator_posting_blocked: creatorPostingBlocked,
-            posting_blocked_reason: postingBlockedReason,
-          },
+          creator_info: creatorInfo,
         }),
         { headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );

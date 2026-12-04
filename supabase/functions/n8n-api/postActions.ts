@@ -977,6 +977,86 @@ async function rescheduleRowOnAppClock(
 
 // ── 3. accounts/health ─────────────────────────────────────────────────────────
 
+export type RefreshErrorCode =
+  | "TOKEN_EXPIRED"
+  | "PERMISSION_REVOKED"
+  | "RATE_LIMITED"
+  | "UPSTREAM_ERROR"
+  | "UNKNOWN_ERROR";
+
+const VALID_HEALTH_PLATFORMS = new Set([
+  "facebook",
+  "instagram",
+  "tiktok",
+  "twitter",
+  "linkedin",
+  "youtube",
+  "pinterest",
+  "threads",
+  "bluesky",
+  "whatsapp",
+  "reddit",
+]);
+
+export function classifyRefreshErrorCode(lastRefreshError: string | null): RefreshErrorCode | null {
+  if (!lastRefreshError || !lastRefreshError.trim()) return null;
+  const lower = lastRefreshError.toLowerCase();
+  if (lower.includes("expired") || lower.includes("invalid_grant") || lower.includes("token")) {
+    return "TOKEN_EXPIRED";
+  }
+  if (lower.includes("revoked") || lower.includes("permission") || lower.includes("unauthorized")) {
+    return "PERMISSION_REVOKED";
+  }
+  if (lower.includes("rate limit") || lower.includes("429") || lower.includes("too many")) {
+    return "RATE_LIMITED";
+  }
+  if (lower.includes("500") || lower.includes("502") || lower.includes("503") || lower.includes("timeout")) {
+    return "UPSTREAM_ERROR";
+  }
+  return "UNKNOWN_ERROR";
+}
+
+function evaluateAccountHealth(
+  account: Record<string, unknown>,
+  nowMs: number,
+) {
+  const expiresMs = account.token_expires_at ? Date.parse(String(account.token_expires_at)) : NaN;
+  const tokenExpired = Number.isFinite(expiresMs) ? expiresMs <= nowMs : null;
+  const daysUntilExpiry = Number.isFinite(expiresMs)
+    ? Math.floor((expiresMs - nowMs) / 86_400_000)
+    : null;
+  const lastRefreshError = typeof account.last_refresh_error === "string"
+    ? (containsSensitiveInfo(account.last_refresh_error) ? "redacted" : account.last_refresh_error)
+    : null;
+  const needsReauth = account.needs_reauth === true;
+  const isActive = account.is_active === true;
+
+  // An account that is inactive, needs a reconnect or carries an expired token
+  // is not healthy. A token whose expiry is unknown is neither healthy nor
+  // unhealthy: the answer is null, so the caller reads an indeterminate state
+  // instead of a "healthy" nobody has checked.
+  const healthy = !isActive || needsReauth || tokenExpired === true
+    ? false
+    : tokenExpired === null
+    ? null
+    : true;
+
+  return {
+    id: account.id,
+    platform: account.platform,
+    platform_username: account.platform_username ?? null,
+    is_active: account.is_active,
+    needs_reauth: needsReauth,
+    failure_count: account.failure_count ?? 0,
+    last_refresh_error: lastRefreshError,
+    refresh_error_code: classifyRefreshErrorCode(typeof account.last_refresh_error === "string" ? account.last_refresh_error : null),
+    token_expires_at: account.token_expires_at ?? null,
+    token_expired: tokenExpired,
+    days_until_expiry: daysUntilExpiry,
+    healthy,
+  };
+}
+
 export async function checkAccountHealth(
   deps: PostActionDeps,
   userId: string,
@@ -1033,43 +1113,93 @@ export async function checkAccountHealth(
     );
   }
 
-  const account = data as Record<string, unknown>;
-  const now = deps.now().getTime();
-  const expiresMs = account.token_expires_at ? Date.parse(String(account.token_expires_at)) : NaN;
-  const tokenExpired = Number.isFinite(expiresMs) ? expiresMs <= now : null;
-  const daysUntilExpiry = Number.isFinite(expiresMs)
-    ? Math.floor((expiresMs - now) / 86_400_000)
-    : null;
-  const lastRefreshError = typeof account.last_refresh_error === "string"
-    ? (containsSensitiveInfo(account.last_refresh_error) ? "redacted" : account.last_refresh_error)
-    : null;
-  const needsReauth = account.needs_reauth === true;
-  const isActive = account.is_active === true;
-
-  // An account that is inactive, needs a reconnect or carries an expired token
-  // is not healthy. A token whose expiry is unknown is neither healthy nor
-  // unhealthy: the answer is null, so the caller reads an indeterminate state
-  // instead of a "healthy" nobody has checked.
-  const healthy = !isActive || needsReauth || tokenExpired === true
-    ? false
-    : tokenExpired === null
-    ? null
-    : true;
+  const evaluated = evaluateAccountHealth(data as Record<string, unknown>, deps.now().getTime());
 
   return ok({
     account: {
-      id: account.id,
-      platform: account.platform,
-      platform_username: account.platform_username ?? null,
-      is_active: account.is_active,
-      needs_reauth: needsReauth,
-      failure_count: account.failure_count ?? 0,
-      last_refresh_error: lastRefreshError,
-      token_expires_at: account.token_expires_at ?? null,
-      token_expired: tokenExpired,
-      days_until_expiry: daysUntilExpiry,
-      healthy,
+      id: evaluated.id,
+      platform: evaluated.platform,
+      platform_username: evaluated.platform_username,
+      is_active: evaluated.is_active,
+      needs_reauth: evaluated.needs_reauth,
+      failure_count: evaluated.failure_count,
+      last_refresh_error: evaluated.last_refresh_error,
+      token_expires_at: evaluated.token_expires_at,
+      token_expired: evaluated.token_expired,
+      days_until_expiry: evaluated.days_until_expiry,
+      healthy: evaluated.healthy,
     },
+  });
+}
+
+export async function checkAllAccountsHealth(
+  deps: PostActionDeps,
+  userId: string,
+  options: { platform?: string | null; onlyUnhealthy?: boolean } = {},
+): Promise<ActionResult> {
+  const route = "/api/v1/accounts/health/all";
+  const platform = options.platform?.trim() || null;
+  if (platform && !VALID_HEALTH_PLATFORMS.has(platform)) {
+    return await refuse(
+      deps,
+      route,
+      { userId },
+      error(400, "INVALID_PLATFORM", "Unsupported platform filter."),
+    );
+  }
+
+  let query = deps.supabase
+    .from("social_accounts")
+    .select("id, platform, is_active, needs_reauth, failure_count, last_refresh_error, token_expires_at")
+    .eq("user_id", userId);
+
+  if (platform) {
+    query = query.eq("platform", platform);
+  }
+
+  const { data, error: readError } = await query
+    .order("connected_at", { ascending: false })
+    .order("id", { ascending: true });
+
+  if (readError) {
+    console.error(`[n8n-api] ${route}: reading social accounts failed: ${readError.message}`);
+    return error(500, "INTERNAL_ERROR", "Reading social accounts failed. Please try again.");
+  }
+
+  const nowMs = deps.now().getTime();
+  const rows = Array.isArray(data) ? data as Array<Record<string, unknown>> : [];
+  const allAccounts = rows.map((row) => {
+    const evaluated = evaluateAccountHealth(row, nowMs);
+    // New Phase 2 read tool omits raw platform_username and raw last_refresh_error
+    // per Rule 2 (no third-party text on /mcp read tools).
+    return {
+      id: evaluated.id,
+      platform: evaluated.platform,
+      is_active: evaluated.is_active,
+      needs_reauth: evaluated.needs_reauth,
+      failure_count: evaluated.failure_count,
+      refresh_error_code: evaluated.refresh_error_code,
+      token_expires_at: evaluated.token_expires_at,
+      token_expired: evaluated.token_expired,
+      days_until_expiry: evaluated.days_until_expiry,
+      healthy: evaluated.healthy,
+    };
+  });
+
+  const summary = {
+    total: allAccounts.length,
+    healthy: allAccounts.filter((a) => a.healthy === true).length,
+    unhealthy: allAccounts.filter((a) => a.healthy === false).length,
+    indeterminate: allAccounts.filter((a) => a.healthy === null).length,
+  };
+
+  const accounts = options.onlyUnhealthy
+    ? allAccounts.filter((a) => a.healthy === false)
+    : allAccounts;
+
+  return ok({
+    summary,
+    accounts,
   });
 }
 
@@ -2701,3 +2831,30 @@ export const handleCheckAccountHealth = async (
       url.searchParams.get("social_account_id"),
     ),
   );
+
+export const handleCheckAllAccountsHealth = async (
+  req: Request,
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  userId: string,
+  url: URL,
+): Promise<Response> => {
+  const onlyUnhealthyParam = url.searchParams.get("only_unhealthy");
+  if (onlyUnhealthyParam !== null && onlyUnhealthyParam !== "true" && onlyUnhealthyParam !== "false") {
+    return toResponse(
+      req,
+      error(400, "INVALID_REQUEST", "only_unhealthy must be 'true' or 'false'."),
+    );
+  }
+  return toResponse(
+    req,
+    await checkAllAccountsHealth(
+      defaultPostActionDeps(supabase),
+      userId,
+      {
+        platform: url.searchParams.get("platform"),
+        onlyUnhealthy: onlyUnhealthyParam === "true",
+      },
+    ),
+  );
+};
