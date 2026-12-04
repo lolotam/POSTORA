@@ -318,10 +318,35 @@ Deno.test("getQrStatusResult: a refresh that loses the claim skips connect, retu
 
   assertEquals(result.qr, "existing-qr");
   assertEquals(result.qr_refresh_skipped, true);
+  // The answer carries the stored code, which nobody can scan: the scanner must not
+  // restart its countdown over it, and `qr_source` is what says so.
+  assertEquals(result.qr_source, "stored");
   // No connect ran.
   assertEquals(calls.some((call) => call.target === "api.connect"), false);
   // The poll itself still runs.
   assertEquals(calls.some((call) => call.target === "api.connectionState"), true);
+});
+
+Deno.test("getQrStatusResult: a skipped refresh whose activation is skipped too still names the source of its code", async () => {
+  // The early return for a skipped activation answers before any state is stored; the
+  // source of the code has to travel through that branch as well, or the scanner falls
+  // back to comparing codes it may not have.
+  const getQrStatusResult = await loadGetQrStatusResult();
+  const { deps } = createDeps({
+    claim: { data: { ok: false, reason: "claim_held", operation: "delete" }, error: null },
+    reconcileResult: { ownerNumber: "96597950350", mismatch: false, skipped: "claim_held" },
+  });
+
+  const result = await getQrStatusResult(deps, {
+    account: { id: "acc-1", platform_user_id: "pending_acc-1", account_metadata: {} },
+    instance: { instance_name: "postora_acc-1", last_qr: "existing-qr" },
+    refreshQr: true,
+  });
+
+  assertEquals(result.state, "connecting");
+  assertEquals(result.qr, "existing-qr");
+  assertEquals(result.qr_refresh_skipped, true);
+  assertEquals(result.qr_source, "stored");
 });
 
 Deno.test("getQrStatusResult: a refresh that wins the claim connects, saves through the token and releases", async () => {
@@ -336,6 +361,9 @@ Deno.test("getQrStatusResult: a refresh that wins the claim connects, saves thro
 
   assertEquals(result.qr, "qr-data");
   assertEquals(result.qr_refresh_skipped, undefined);
+  // A refresh that stored its code answers exactly as it did before qr_source existed:
+  // no skip flag and no source, because the scanner already reads a stored code as fresh.
+  assertEquals(result.qr_source, undefined);
   assertEquals(calls.filter((c) => c.target === "api.connect").length, 1);
   const save = calls.find((c) => c.target === "save_whatsapp_pairing_with_claim");
   assertEquals(save?.args[0], {
@@ -348,22 +376,29 @@ Deno.test("getQrStatusResult: a refresh that wins the claim connects, saves thro
   assertEquals(calls.some((c) => c.target === "release_whatsapp_account_operation_claim"), false);
 });
 
-Deno.test("getQrStatusResult: a refresh whose save failed returns the fresh QR, not the stale one", async () => {
-  const getQrStatusResult = await loadGetQrStatusResult();
-  const { deps } = createDeps({
-    save: { data: { ok: false, reason: "claim_lost" }, error: null },
-  });
+// Both ways a fenced save refuses a live pairing row leave the provider's code as the
+// only one the owner can scan, so both answer the same way.
+for (const reason of ["claim_lost", "instance_not_found"] as const) {
+  Deno.test(`getQrStatusResult: a refresh whose save was refused with ${reason} returns the fresh QR, not the stale one`, async () => {
+    const getQrStatusResult = await loadGetQrStatusResult();
+    const { deps } = createDeps({
+      save: { data: { ok: false, reason }, error: null },
+    });
 
-  const result = await getQrStatusResult(deps, {
-    account: { id: "acc-1", platform_user_id: "pending_acc-1", account_metadata: {} },
-    instance: { instance_name: "postora_acc-1", last_qr: "stale-qr" },
-    refreshQr: true,
-  });
+    const result = await getQrStatusResult(deps, {
+      account: { id: "acc-1", platform_user_id: "pending_acc-1", account_metadata: {} },
+      instance: { instance_name: "postora_acc-1", last_qr: "stale-qr" },
+      refreshQr: true,
+    });
 
-  // The provider issued a new code; it is the only one the owner can scan.
-  assertEquals(result.qr, "qr-data");
-  assertEquals(result.qr_refresh_skipped, true);
-});
+    // The provider issued a new code; it is the only one the owner can scan.
+    assertEquals(result.qr, "qr-data");
+    assertEquals(result.qr_refresh_skipped, true);
+    // The skip flag alone does not say which code this is: `qr_source` does, and it says
+    // the code was issued, so the scanner can show it without a stored code to compare.
+    assertEquals(result.qr_source, "issued");
+  });
+}
 
 Deno.test("getQrStatusResult: a refresh whose save finds the account gone deletes the instance and answers 404", async () => {
   const getQrStatusResult = await loadGetQrStatusResult();
