@@ -65,8 +65,7 @@ import {
   WHATSAPP_OPERATION_IN_PROGRESS,
   readBridgeRefusalCode,
 } from "@/lib/whatsappOperationCodes";
-import { whatsappAccountLabel } from "@/lib/whatsappAccountLabel";
-import { WhatsAppAccountName } from "./WhatsAppAccountName";
+import { WhatsAppAccountName, WhatsAppIsolatedLabel } from "./WhatsAppAccountName";
 import { DisconnectedAccountActions } from "./DisconnectedAccountActions";
 import { useUserRole } from "@/hooks/useUserRole";
 import { useFeatureFlags } from "@/hooks/useFeatureFlags";
@@ -75,7 +74,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Info, Clock } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { WhatsAppQrDisclaimerDialog } from "./WhatsAppQrDisclaimerDialog";
-import { WhatsAppQrScanner } from "./WhatsAppQrScanner";
+import { WhatsAppQrScanner, type QrReconnectResponse } from "./WhatsAppQrScanner";
 import { AccountSetupSummaryList } from "./AccountSetupSummaryList";
 import { useWhatsAppSetupSummary } from "@/hooks/useWhatsAppSetupSummary";
 import { supabase } from "@/integrations/supabase/client";
@@ -131,6 +130,7 @@ export function WhatsAppSetup({
   const [disconnectTarget, setDisconnectTarget] = useState<MessagingAccount | null>(null);
   const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
   const [qrReconnectingId, setQrReconnectingId] = useState<string | null>(null);
+  const qrReconnectLockRef = useRef<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ReconnectableWhatsAppAccount | null>(null);
   const deleteOpenerRef = useRef<HTMLElement | null>(null);
   // The confirmation the delete belongs to. A request that settles after the owner closed
@@ -205,36 +205,48 @@ export function WhatsAppSetup({
 
   // Reconnect-in-place keeps the account row, so the AI agent setup and history attached
   // to it survive; the scanner that mounts on success polls the same id.
-  const handleQrReconnect = async (accountId: string) => {
+  // Both list-initiated reconnects and mismatch retries inside the scanner share this lock
+  // so closing the scanner mid-request keeps the row (and other lists' delete icons) locked
+  // until the request settles.
+  const invokeReconnectQr = async (accountId: string): Promise<QrReconnectResponse | null> => {
+    if (qrReconnectLockRef.current !== null) return null;
+    qrReconnectLockRef.current = accountId;
     setQrReconnectingId(accountId);
     try {
-      const { data, error } = await supabase.functions.invoke("whatsapp-evolution-bridge", {
+      return await supabase.functions.invoke("whatsapp-evolution-bridge", {
         body: { action: "reconnect_qr", social_account_id: accountId },
       });
-      if (error || data?.error) {
-        // The bridge answers a refusal with the code as its message, so the code is read
-        // from the refused call: another operation holding the number is a case the owner
-        // can retry, not a broken connection.
-        const code = await readBridgeRefusalCode({ data, error });
-        if (code === WHATSAPP_OPERATION_IN_PROGRESS) {
-          toast({
-            platform: "whatsapp",
-            title: t("setup.qrReconnectBusyTitle", "Couldn't start the reconnect"),
-            description: t(
-              "setup.qrReconnectBusyDesc",
-              "This number is busy with another action right now. Wait a minute and try again.",
-            ),
-            variant: "destructive",
-          });
-          return;
-        }
-        toast({ platform: "whatsapp", title: t("setup.qrReconnectFailed", "Couldn't start the reconnect. Try again in a minute."), variant: "destructive" });
-        return;
-      }
-      setQrAccountId(accountId);
     } finally {
+      qrReconnectLockRef.current = null;
       setQrReconnectingId(null);
     }
+  };
+
+  const handleQrReconnect = async (accountId: string) => {
+    const result = await invokeReconnectQr(accountId);
+    if (!result) return;
+    const { data, error } = result;
+    if (error || data?.error) {
+      // The bridge answers a refusal with the code as its message, so the code is read
+      // from the refused call: another operation holding the number is a case the owner
+      // can retry, not a broken connection.
+      const code = await readBridgeRefusalCode({ data, error });
+      if (code === WHATSAPP_OPERATION_IN_PROGRESS) {
+        toast({
+          platform: "whatsapp",
+          title: t("setup.qrReconnectBusyTitle", "Couldn't start the reconnect"),
+          description: t(
+            "setup.qrReconnectBusyDesc",
+            "This number is busy with another action right now. Wait a minute and try again.",
+          ),
+          variant: "destructive",
+        });
+        return;
+      }
+      toast({ platform: "whatsapp", title: t("setup.qrReconnectFailed", "Couldn't start the reconnect. Try again in a minute."), variant: "destructive" });
+      return;
+    }
+    setQrAccountId(accountId);
   };
 
   const handleConnect = (mode: "cloud_api" | "coexistence") => {
@@ -343,8 +355,11 @@ export function WhatsAppSetup({
     });
   };
 
-  const openDeleteDialog = (account: ReconnectableWhatsAppAccount) => {
-    deleteOpenerRef.current = document.activeElement as HTMLElement | null;
+  const openDeleteDialog = (
+    account: ReconnectableWhatsAppAccount,
+    opener?: HTMLElement | null,
+  ) => {
+    deleteOpenerRef.current = opener ?? null;
     setDeleteTarget(account);
   };
 
@@ -533,9 +548,9 @@ export function WhatsAppSetup({
                   <DisconnectedAccountActions
                     reconnectPending={reconnect.isPending}
                     deletePending={isDeleting(account.id)}
-                    deleteLocked={deleteDisconnected.isPending}
+                    deleteLocked={deleteDisconnected.isPending || qrReconnectingId !== null}
                     onReconnect={() => reconnect.mutate(account.id)}
-                    onDelete={() => openDeleteDialog(account)}
+                    onDelete={(event) => openDeleteDialog(account, event.currentTarget)}
                   />
                 </div>
               ))}
@@ -556,9 +571,9 @@ export function WhatsAppSetup({
                     reconnectPending={qrReconnectingId === account.id}
                     reconnectLocked={qrReconnectingId !== null && qrReconnectingId !== account.id}
                     deletePending={isDeleting(account.id)}
-                    deleteLocked={deleteDisconnected.isPending}
+                    deleteLocked={deleteDisconnected.isPending || qrReconnectingId !== null}
                     onReconnect={() => void handleQrReconnect(account.id)}
-                    onDelete={() => openDeleteDialog(account)}
+                    onDelete={(event) => openDeleteDialog(account, event.currentTarget)}
                   />
                 </div>
               ))}
@@ -596,6 +611,7 @@ export function WhatsAppSetup({
             <WhatsAppQrScanner
               key={qrAccountId}
               socialAccountId={qrAccountId}
+              onReconnectQr={() => invokeReconnectQr(qrAccountId)}
               onComplete={() => {
                 setQrAccountId(null);
                 queryClient.invalidateQueries({ queryKey: ["social_accounts"] });
@@ -1010,7 +1026,7 @@ export function WhatsAppSetup({
                 {/* The name is free text the owner typed, so it stays out of Trans: interpolation is
                     not escaped in this app, and Trans would parse markup inside the name. */}
                 <p>
-                  <strong>{deleteTarget ? whatsappAccountLabel(deleteTarget) : ""}</strong>{" "}
+                  <strong>{deleteTarget ? <WhatsAppIsolatedLabel account={deleteTarget} /> : null}</strong>{" "}
                   {t("setup.deleteForeverRemoved", "will be removed from Postora with all its conversations, messages and settings. This can't be undone.")}
                 </p>
                 <p className="text-muted-foreground">

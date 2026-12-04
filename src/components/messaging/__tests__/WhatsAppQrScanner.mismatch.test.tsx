@@ -525,4 +525,67 @@ describe("WhatsAppQrScanner mismatch handling", () => {
 
     expect(onComplete).toHaveBeenCalledTimes(1);
   });
+
+  it("routes mismatch retry through onReconnectQr when provided so the parent lock governs the request", async () => {
+    let resolveLockedRetry!: (value: {
+      data: { qr: string; state: string };
+      error: null;
+    }) => void;
+    const lockedRetryPromise = new Promise<{
+      data: { qr: string; state: string };
+      error: null;
+    }>((resolve) => {
+      resolveLockedRetry = resolve;
+    });
+    const onReconnectQr = vi.fn().mockReturnValue(lockedRetryPromise);
+
+    invoke.mockResolvedValue({
+      data: {
+        success: true,
+        social_account_id: "acc-qr-1",
+        qr: null,
+        state: "number_mismatch",
+        expected_last4: "0350",
+      },
+      error: null,
+    });
+
+    render(
+      <WhatsAppQrScanner
+        socialAccountId="acc-qr-1"
+        onComplete={vi.fn()}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("You scanned a different phone. This connection belongs to the number ending 0350."),
+      ).toBeInTheDocument();
+    });
+
+    const retryBtn = screen.getByRole("button", { name: "Scan the right phone" });
+    fireEvent.click(retryBtn);
+
+    expect(onReconnectQr).toHaveBeenCalledTimes(1);
+    expect(retryBtn).toBeDisabled();
+    expect(
+      invoke.mock.calls.filter(([, options]) => options?.body?.action === "reconnect_qr"),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      resolveLockedRetry({
+        data: { qr: "locked-retry-qr", state: "connecting" },
+        error: null,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+        "src",
+        "data:image/png;base64,locked-retry-qr",
+      );
+    });
+  });
 });
