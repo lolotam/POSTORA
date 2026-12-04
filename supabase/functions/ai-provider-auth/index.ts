@@ -18,10 +18,8 @@ import {
 } from "../_shared/aiOAuth/loginFlow.ts";
 import {
   fallbackOAuthModels,
-  listLiveOAuthModels,
   listOAuthModelsWithStatus,
-  readSyncedOAuthModels,
-  resolveAllowedOAuthModels,
+  resolveOAuthModelsForTest,
 } from "../_shared/aiOAuth/models.ts";
 import { redactProviderError, sanitizeErrorCode } from "../_shared/ai-routing-errors.ts";
 import { isAiProviderOAuthEnabled } from "../_shared/aiOAuth/flag.ts";
@@ -136,18 +134,10 @@ Deno.serve(async (req) => {
       try {
         const credentials = defaultCredentialDeps(admin as never);
         const { apiKey } = await getFreshOAuthCredential(credentials, provider);
-        const synced = await readSyncedOAuthModels(admin as never, provider).catch(() => ({
-          models: [],
-          syncedAt: null,
-          hasRows: false,
-        }));
-        let allowedModels = resolveAllowedOAuthModels(provider, synced);
-        if (!allowedModels.some((m) => m.id === modelId)) {
-          const live = await listLiveOAuthModels(provider, apiKey, globalThis.fetch).catch(() => null);
-          if (live && live.source === "live") {
-            allowedModels = live.models;
-          }
-        }
+        const allowedModels = await resolveOAuthModelsForTest(admin as never, provider, modelId, {
+          apiKey,
+          fetchImpl: globalThis.fetch,
+        });
         const response = await callPiOAuth(
           defaultPiCallDeps({ allowedModels: { [provider]: allowedModels } }),
           provider,

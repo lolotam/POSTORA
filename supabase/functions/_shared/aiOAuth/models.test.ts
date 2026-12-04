@@ -7,6 +7,7 @@ import {
   listLiveOAuthModels,
   listOAuthModelsWithStatus,
   MINIMAX_FALLBACK_MODELS,
+  resolveOAuthModelsForTest,
   resolveOAuthModelTemplate,
   toMappedOAuthCatalog,
   ZAI_FALLBACK_MODELS,
@@ -716,4 +717,92 @@ Deno.test("fetchJsonModels handles 404 body read timeouts, empty 200 fallback, a
   );
   assertEquals(malformed200.source, "fallback");
   assertEquals(malformed200.error, "Invalid model catalogue JSON");
+});
+
+Deno.test("Issue #597: disconnected 404/405/501 response streams stay on the error fallback path without stamping sync", async () => {
+  for (const status of [404, 405, 501] as const) {
+    const brokenUnsupportedRes = () => {
+      const res = new Response("not found", { status });
+      Object.defineProperty(res, "text", {
+        value: () => Promise.reject(new TypeError("stream disconnected")),
+      });
+      return res;
+    };
+
+    const live = await listLiveOAuthModels("zai-coding", "za-tok", async () => brokenUnsupportedRes());
+    assertEquals(live.source, "fallback");
+    assert(live.error !== null && live.error.includes("stream disconnected"));
+    assertEquals(live.partial, undefined);
+
+    const { admin, getSyncWrites } = fakeCatalogAdmin({ models: [], syncedAt: null });
+    const snap = await listOAuthModelsWithStatus(
+      {
+        admin: admin as never,
+        getAccessToken: async () => "za-tok",
+        fetchImpl: async () => brokenUnsupportedRes(),
+        nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+      },
+      "zai-coding",
+      true,
+      false,
+    );
+    assertEquals(snap.syncedAt, null);
+    assert(snap.error !== null && snap.error.includes("stream disconnected"));
+    assertEquals(getSyncWrites(), 0);
+  }
+});
+
+Deno.test("Issue #597: Test allowlist accepts validated partial discovery models without treating them as synced", async () => {
+  // Kimi (no curated fallback): status advertises valid model despite unrelated malformed entry.
+  const { admin: kimiAdmin, getSyncWrites: getKimiSyncWrites } = fakeCatalogAdmin({ models: [], syncedAt: null });
+  const kimiSnap = await listOAuthModelsWithStatus(
+    {
+      admin: kimiAdmin as never,
+      getAccessToken: async () => "km-tok",
+      fetchImpl: async () => Response.json({ data: [{ id: "kimi-for-coding", type: "chat" }, { display_name: "bad" }] }),
+      nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+    },
+    "kimi-coding",
+    true,
+    false,
+  );
+  assertEquals(kimiSnap.models, ["kimi-for-coding"]);
+  assertEquals(kimiSnap.syncedAt, null);
+  assertEquals(getKimiSyncWrites(), 0);
+
+  const kimiAllowed = await resolveOAuthModelsForTest(
+    kimiAdmin as never,
+    "kimi-coding",
+    "kimi-for-coding",
+    {
+      apiKey: "km-tok",
+      fetchImpl: async () => Response.json({ data: [{ id: "kimi-for-coding", type: "chat" }, { display_name: "bad" }] }),
+    },
+  );
+  assertEquals(kimiAllowed.map((m) => m.id), ["kimi-for-coding"]);
+
+  // Z.ai (curated fallback exists): newly listed partial model absent from curated fallback is also testable.
+  const { admin: zaiAdmin } = fakeCatalogAdmin({ models: [{ model_id: "glm-4.6" }], syncedAt: "2026-11-01T00:00:00.000Z" });
+  const zaiPartialAllowed = await resolveOAuthModelsForTest(
+    zaiAdmin as never,
+    "zai-coding",
+    "glm-5-new",
+    {
+      apiKey: "za-tok",
+      fetchImpl: async () => Response.json({ data: [{ id: "glm-5-new" }, { display_name: "broken" }] }),
+    },
+  );
+  assertEquals(zaiPartialAllowed.map((m) => m.id), ["glm-5-new"]);
+
+  // Outage fallback (non-partial) must NOT override an existing synced catalogue for Test.
+  const zaiOutageAllowed = await resolveOAuthModelsForTest(
+    zaiAdmin as never,
+    "zai-coding",
+    "glm-4.7",
+    {
+      apiKey: "za-tok",
+      fetchImpl: async () => new Response("unauthorized", { status: 401 }),
+    },
+  );
+  assertEquals(zaiOutageAllowed.map((m) => m.id), ["glm-4.6"]);
 });

@@ -254,18 +254,7 @@ async function fetchModelsText(
     signal: combined,
   });
   if (!res.ok) {
-    let body = "";
-    try {
-      body = await res.text();
-    } catch (err) {
-      if (
-        combined.aborted ||
-        (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"))
-      ) {
-        throw err;
-      }
-      body = "";
-    }
+    const body = await res.text();
     combined.throwIfAborted();
     throw new ModelListHttpError(
       res.status,
@@ -308,7 +297,7 @@ export async function listLiveOAuthModels(
   accessToken: string,
   fetchImpl: typeof fetch = globalThis.fetch,
   options: { accountId?: string; signal?: AbortSignal } = {},
-): Promise<{ models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null }> {
+): Promise<{ models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null; partial?: boolean }> {
 
   try {
     if (provider === "openai-codex") {
@@ -355,6 +344,7 @@ export async function listLiveOAuthModels(
           models,
           source: "fallback",
           error: redactProviderError(error, accessToken, 200),
+          ...(models.length > 0 ? { partial: true } : {}),
         };
       }
       return { models, source: "live", error: null };
@@ -393,6 +383,7 @@ export async function listLiveOAuthModels(
           models: models.length > 0 ? models : fallbackOAuthModels(provider),
           source: "fallback",
           error: redactProviderError(error, accessToken, 200),
+          ...(models.length > 0 ? { partial: true } : {}),
         };
       }
       if (models.length > 0) {
@@ -580,6 +571,38 @@ export function resolveAllowedOAuthModels(
     return synced.models;
   }
   return fallbackOAuthModels(provider);
+}
+
+/**
+ * Resolves the Test-action allowlist: uses persisted/default models first, and
+ * falls back to live or validated partial discovery models when the tested id
+ * is not yet persisted (without treating partial discovery as authoritative).
+ */
+export async function resolveOAuthModelsForTest(
+  admin: SupabaseClient,
+  provider: OAuthProviderId,
+  modelId: string,
+  options: { apiKey: string; fetchImpl?: typeof fetch; signal?: AbortSignal },
+): Promise<ListedOAuthModel[]> {
+  const synced = await readSyncedOAuthModels(admin, provider, options.signal).catch(() => ({
+    models: [],
+    syncedAt: null,
+    hasRows: false,
+  }));
+  const allowedModels = resolveAllowedOAuthModels(provider, synced);
+  if (allowedModels.some((m) => m.id === modelId)) {
+    return allowedModels;
+  }
+  const live = await listLiveOAuthModels(
+    provider,
+    options.apiKey,
+    options.fetchImpl ?? globalThis.fetch,
+    { signal: options.signal },
+  ).catch(() => null);
+  if (live && (live.source === "live" || (live.partial === true && live.models.length > 0))) {
+    return live.models;
+  }
+  return allowedModels;
 }
 
 export async function readCachedOAuthModels(

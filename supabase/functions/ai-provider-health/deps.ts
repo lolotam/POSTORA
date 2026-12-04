@@ -112,12 +112,39 @@ export function createHealthRunPorts(
     OAuthProviderId,
     { models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null }
   >();
+  const preflightCachedRows = new Map<OAuthProviderId, { models: ListedOAuthModel[]; hasRows: boolean }>();
   const apiKeyByProvider = new Map<OAuthProviderId, string>();
   const discoveryTimeoutMs = Math.max(
     1,
     Math.min(options.discoveryTimeoutMs ?? OAUTH_MODEL_DISCOVERY_TIMEOUT_MS, HEALTH_TARGET_TIMEOUT_MS),
   );
   const preflightTimeoutMs = Math.min(OAUTH_CACHE_PREFLIGHT_TIMEOUT_MS, discoveryTimeoutMs);
+
+  async function readBoundedCachedModels(
+    oauthProvider: OAuthProviderId,
+    signal: AbortSignal,
+  ): Promise<{ models: ListedOAuthModel[]; hasRows: boolean } | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new DOMException("Model cache read timed out", "TimeoutError")),
+      preflightTimeoutMs,
+    );
+    const boundedSignal = AbortSignal.any([signal, controller.signal]);
+    try {
+      const cached = await withSignal(
+        readSyncedOAuthModelRows(admin as never, oauthProvider, boundedSignal),
+        boundedSignal,
+      );
+      preflightCachedRows.set(oauthProvider, cached);
+      return cached;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      if (controller.signal.aborted) return null;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   async function discoverOAuthModels(
     oauthProvider: OAuthProviderId,
@@ -130,24 +157,13 @@ export function createHealthRunPorts(
     const fallbackModels = fallbackOAuthModels(oauthProvider);
     let hasFallbackOrCache = fallbackModels.length > 0;
     if (!hasFallbackOrCache) {
-      const preflightController = new AbortController();
-      const preflightTimer = setTimeout(
-        () => preflightController.abort(new DOMException("Model cache preflight timed out", "TimeoutError")),
-        preflightTimeoutMs,
-      );
-      const preflightSignal = AbortSignal.any([signal, preflightController.signal]);
       try {
-        const cached = await withSignal(
-          readSyncedOAuthModelRows(admin as never, oauthProvider, preflightSignal),
-          preflightSignal,
-        );
-        hasFallbackOrCache = cached.models.length > 0;
+        const cached = await readBoundedCachedModels(oauthProvider, signal);
+        hasFallbackOrCache = cached !== null && cached.models.length > 0;
       } catch (error) {
         if (signal.aborted) throw error;
         // Transient/slow cache read must not block live `/models` discovery.
         hasFallbackOrCache = false;
-      } finally {
-        clearTimeout(preflightTimer);
       }
     }
 
@@ -338,23 +354,27 @@ export function createHealthRunPorts(
           allowedForProbe = live.models;
           modelId = live.models[0].id;
         } else {
-          let cached: { models: ListedOAuthModel[] };
-          try {
-            cached = await readSyncedOAuthModelRows(admin as never, oauthProvider, signal);
-          } catch {
-            throw new ProviderReadError("OAuth model catalog read failed");
+          const fallback = live.models.length > 0 ? live.models : fallbackOAuthModels(oauthProvider);
+          let cached = preflightCachedRows.get(oauthProvider) ?? null;
+          if (cached === null) {
+            try {
+              cached = await readBoundedCachedModels(oauthProvider, signal);
+            } catch (error) {
+              if (signal.aborted) throw error;
+              throw new ProviderReadError("OAuth model catalog read failed");
+            }
+            if (cached === null && fallback.length === 0) {
+              throw new ProviderReadError("OAuth model catalog read failed");
+            }
           }
-          if (cached.models.length > 0) {
+          if (cached && cached.models.length > 0) {
             allowedForProbe = cached.models;
             modelId = cached.models[0].id;
+          } else if (fallback.length > 0) {
+            allowedForProbe = fallback;
+            modelId = fallback[0].id;
           } else {
-            const fallback = live.models.length > 0 ? live.models : fallbackOAuthModels(oauthProvider);
-            if (fallback.length > 0) {
-              allowedForProbe = fallback;
-              modelId = fallback[0].id;
-            } else {
-              modelId = firstOAuthModel(oauthProvider, registry);
-            }
+            modelId = firstOAuthModel(oauthProvider, registry);
           }
         }
       }
