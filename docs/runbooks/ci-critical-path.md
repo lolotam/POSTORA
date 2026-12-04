@@ -36,6 +36,24 @@ Core medians (`n=5`) are **12m 20s** and **31.45 aggregate runner minutes**. For
 
 The latest 30 CI pull-request runs at baseline were 22 successes, four failures, and four cancellations, all attempt 1. This reliability cohort includes repeated pushes to the same PR and is separate from the five-run timing cohort. No historical per-job peak resource readings were available in the Actions job summaries. Runner labels match. Per-run image revision and dependency-cache warmth were not established, so the baseline has that comparability limit. There is no explicit package-cache step in the affected jobs on the baseline workflow. The GitHub branch APIs reported no branch protection or effective rules for main when sampled. The named checks below remain Postora's merge criteria, implemented as workflow outcomes.
 
+### Frozen Deno lockfile maintenance
+
+When a suite under `supabase/functions/whatsapp-evolution-bridge` or `supabase/functions/partner-api` adds, updates, or drops a remote/JSR/npm import, regenerate `scripts/ci/deno-bridge-partner-api.lock` using **Deno 2.9.8** against an empty `DENO_DIR` so stale local caches do not embed outdated CDN hashes:
+
+1. Collect the sorted `*.test.ts` inventory from both `supabase/functions/whatsapp-evolution-bridge` and `supabase/functions/partner-api`, remove `scripts/ci/deno-bridge-partner-api.lock`, and regenerate it in a fresh `DENO_DIR` with `--frozen=false --reload`:
+   ```bash
+   suites=$(find supabase/functions/whatsapp-evolution-bridge supabase/functions/partner-api -type f -name '*.test.ts' | sort)
+   gen_dir=$(mktemp -d)
+   verify_dir=$(mktemp -d)
+   rm -f scripts/ci/deno-bridge-partner-api.lock
+   DENO_DIR="$gen_dir" deno test --no-config --lock=scripts/ci/deno-bridge-partner-api.lock --frozen=false --reload --node-modules-dir=none --allow-env --allow-read $suites
+   ```
+2. Verify cold-runner reproducibility in a second clean `DENO_DIR` with `--frozen` before committing both the code change and updated `scripts/ci/deno-bridge-partner-api.lock`:
+   ```bash
+   DENO_DIR="$verify_dir" deno test --no-config --lock=scripts/ci/deno-bridge-partner-api.lock --frozen --node-modules-dir=none --allow-env --allow-read $suites
+   rm -rf "$gen_dir" "$verify_dir"
+   ```
+
 ## Change and applicability
 
 - Build and typecheck already start as independent matrix jobs. Both path-filtered browser jobs already run independently of the main build, using isolated SQL and Auth and their existing fixture safety steps. Their order and triggers stay intact.
