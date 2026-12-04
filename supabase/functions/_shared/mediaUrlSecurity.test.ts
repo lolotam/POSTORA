@@ -4,20 +4,166 @@ import {
   DEFAULT_MEDIA_PROBE_MAX_BYTES,
   DEFAULT_MEDIA_PROBE_PREFIX_BYTES,
   type DnsResolver,
-  type HttpClientFactory,
+  fetchWithPinnedDestination,
   MEDIA_URL_NOT_ALLOWED,
   MEDIA_URL_TIMEOUT,
   MEDIA_URL_TOO_LARGE,
   MediaUrlSecurityError,
+  type PinnedDialer,
+  type PinnedSocket,
   probeMediaUrl,
   redactMediaUrlForDiagnostics,
   redactUrlsInMessage,
   resolvePublicMediaUrl,
   validateMediaUrlDestination,
 } from "./mediaUrlSecurity.ts";
+import {
+  LOOPBACK_TLS_CA_CERT,
+  LOOPBACK_TLS_GOOD_CERT,
+  LOOPBACK_TLS_GOOD_KEY,
+  LOOPBACK_TLS_WRONG_CERT,
+  LOOPBACK_TLS_WRONG_KEY,
+} from "./mediaUrlSecurityTestCerts.ts";
 
 const publicDns: DnsResolver = (_host, recordType) =>
   Promise.resolve(recordType === "A" ? ["93.184.216.34"] : []);
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function enc(text: string): Uint8Array {
+  return encoder.encode(text);
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
+
+function requestOf(socket: { written: Uint8Array[] }): string {
+  return decoder.decode(concatBytes(socket.written));
+}
+
+/** Duplex socket that replays a fixed script and records what was written. */
+class MockSocket implements PinnedSocket {
+  readonly written: Uint8Array[] = [];
+  closed = false;
+  private readonly chunks: Uint8Array[];
+  private readonly offsets: number[];
+
+  constructor(chunks: Uint8Array[]) {
+    this.chunks = [...chunks];
+    this.offsets = chunks.map(() => 0);
+  }
+
+  read(p: Uint8Array): Promise<number | null> {
+    while (this.chunks.length > 0) {
+      const head = this.chunks[0];
+      const offset = this.offsets[0];
+      const available = head.byteLength - offset;
+      if (available === 0) {
+        this.chunks.shift();
+        this.offsets.shift();
+        continue;
+      }
+      const count = Math.min(available, p.byteLength);
+      p.set(head.subarray(offset, offset + count), 0);
+      this.offsets[0] = offset + count;
+      if (this.offsets[0] === head.byteLength) {
+        this.chunks.shift();
+        this.offsets.shift();
+      }
+      return Promise.resolve(count);
+    }
+    return Promise.resolve(null);
+  }
+
+  write(p: Uint8Array): Promise<number> {
+    this.written.push(p.slice());
+    return Promise.resolve(p.byteLength);
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+}
+
+/** Socket whose reads never settle until `close()` rejects them. */
+class StalledSocket implements PinnedSocket {
+  readonly written: Uint8Array[] = [];
+  closed = false;
+  private rejectRead: ((err: Error) => void) | null = null;
+
+  read(_p: Uint8Array): Promise<number | null> {
+    return new Promise<number | null>((_resolve, reject) => {
+      this.rejectRead = reject;
+    });
+  }
+
+  write(p: Uint8Array): Promise<number> {
+    this.written.push(p.slice());
+    return Promise.resolve(p.byteLength);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.rejectRead?.(new Error("socket closed"));
+  }
+}
+
+function recordingDialer(
+  sockets: PinnedSocket[],
+  connects: Array<{ hostname: string; port: number }>,
+  tlsCalls: Array<{ hostname: string; alpnProtocols?: string[] }>,
+): PinnedDialer {
+  let index = 0;
+  return {
+    connectTcp: (options) => {
+      connects.push({ hostname: options.hostname, port: options.port });
+      const socket = sockets[index++];
+      if (!socket) return Promise.reject(new Error("no scripted socket left"));
+      return Promise.resolve(socket);
+    },
+    startTls: (conn, options) => {
+      tlsCalls.push({ hostname: options.hostname, alpnProtocols: options.alpnProtocols });
+      return Promise.resolve(conn);
+    },
+  };
+}
+
+function pinnedRequest(
+  overrides: Partial<Parameters<typeof fetchWithPinnedDestination>[0]> = {},
+): Parameters<typeof fetchWithPinnedDestination>[0] {
+  return {
+    url: new URL("https://cdn.example.com/clip.mp4"),
+    resolvedIps: ["93.184.216.34"],
+    method: "GET",
+    signal: new AbortController().signal,
+    fetcher: () => Promise.reject(new Error("the injected fetcher must not run")),
+    useDefaultFetch: true,
+    ...overrides,
+  };
+}
+
+async function gzipBytes(bytes: Uint8Array): Promise<Uint8Array> {
+  const stream = new Blob([bytes.slice().buffer as ArrayBuffer]).stream()
+    .pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+const loopbackNetGranted = (() => {
+  try {
+    return Deno.permissions.querySync({ name: "net", host: "127.0.0.1" }).state === "granted";
+  } catch {
+    return false;
+  }
+})();
 
 Deno.test("validateMediaUrlDestination rejects private, reserved, mapped IPv6, internal hosts, credentials, and non-http schemes", () => {
   const blockedUrls = [
@@ -479,55 +625,357 @@ Deno.test("probeMediaUrl enforces default 10 MiB cap on HEAD and GET when maxByt
   assertEquals(getHeaderErr.code, MEDIA_URL_TOO_LARGE);
 });
 
-Deno.test("probeMediaUrl binds resolved public IPs onto a TCP-pinned HttpClient per hop and closes clients", async () => {
-  const createdProxies: Array<{ hostname: string; port: number }> = [];
-  let closedCount = 0;
-  const passedClients: unknown[] = [];
+Deno.test("resolvePublicMediaUrl pins IP-literal destinations to themselves", async () => {
+  const literal = await resolvePublicMediaUrl("https://93.184.216.34/clip.mp4", { resolveDns: publicDns });
+  assertEquals(literal.resolvedIps, ["93.184.216.34"]);
 
-  const createHttpClient: HttpClientFactory = (opts) => {
-    createdProxies.push({ hostname: opts.proxy.hostname, port: opts.proxy.port });
-    const handle = {
-      close() {
-        closedCount++;
-      },
-    };
-    return handle;
-  };
-
-  const resolver: DnsResolver = (host, rt) => {
-    if (host === "short.example.com") {
-      return Promise.resolve(rt === "A" ? ["93.184.216.34"] : []);
-    }
-    return Promise.resolve(rt === "AAAA" ? ["2606:2800:220:1:248:1893:25c8:1946"] : []);
-  };
-
-  const resolved = await resolvePublicMediaUrl("https://cdn.example.com/clip.mp4", {
-    resolveDns: resolver,
+  const v6 = await resolvePublicMediaUrl("https://[2606:2800:220:1:248:1893:25c8:1946]/clip.mp4", {
+    resolveDns: publicDns,
   });
-  assertEquals(resolved.resolvedIps, ["2606:2800:220:1:248:1893:25c8:1946"]);
+  assertEquals(v6.resolvedIps, ["2606:2800:220:1:248:1893:25c8:1946"]);
 
-  const res = await probeMediaUrl("https://short.example.com/start", {
-    resolveDns: resolver,
-    createHttpClient,
-    fetcher: (input, init) => {
-      passedClients.push(init?.client);
-      if (String(input) === "https://short.example.com/start") {
-        return Promise.resolve(
-          new Response(null, { status: 302, headers: { location: "https://cdn.example.com:8443/clip.mp4" } }),
-        );
-      }
-      return Promise.resolve(new Response(null, { status: 200, headers: { "content-type": "video/mp4" } }));
-    },
-  });
+  // Only an explicit `resolveDns: null` opts a pure static test out of pinning.
+  const staticOnly = await resolvePublicMediaUrl("https://93.184.216.34/clip.mp4", { resolveDns: null });
+  assertEquals(staticOnly.resolvedIps, []);
+});
 
-  assertEquals(res.ok, true);
-  assertEquals(createdProxies, [
-    { hostname: "93.184.216.34", port: 443 },
-    { hostname: "[2606:2800:220:1:248:1893:25c8:1946]", port: 8443 },
+Deno.test("fetchWithPinnedDestination fails closed when no pinned IP is available", async () => {
+  const err = await assertRejects(
+    () =>
+      fetchWithPinnedDestination(pinnedRequest({
+        resolvedIps: [],
+        fetcher: () => {
+          throw new Error("an unpinned fetch must never run");
+        },
+      })),
+    MediaUrlSecurityError,
+  );
+  assertEquals(err.code, MEDIA_URL_NOT_ALLOWED);
+});
+
+Deno.test("pinned transport dials the validated IP, verifies TLS against the original hostname, and writes origin-form HTTP/1.1", async () => {
+  const socket = new MockSocket([
+    enc("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\n\r\nabcd"),
   ]);
-  assertEquals(passedClients.length, 2);
-  assertEquals(passedClients.every((c) => c !== undefined && c !== null), true);
-  assertEquals(closedCount, 2);
+  const connects: Array<{ hostname: string; port: number }> = [];
+  const tlsCalls: Array<{ hostname: string; alpnProtocols?: string[] }> = [];
+  const dialer = recordingDialer([socket], connects, tlsCalls);
+
+  const { response, client } = await fetchWithPinnedDestination(pinnedRequest({
+    url: new URL("https://cdn.example.com/clip.mp4?sig=1"),
+    dialer,
+  }));
+
+  assertEquals(response.status, 200);
+  assertEquals(response.headers.get("content-type"), "video/mp4");
+  assertEquals(connects, [{ hostname: "93.184.216.34", port: 443 }]);
+  // The certificate is verified against the ORIGINAL destination hostname, never the IP.
+  assertEquals(tlsCalls, [{ hostname: "cdn.example.com", alpnProtocols: ["http/1.1"] }]);
+
+  const wire = requestOf(socket);
+  assertEquals(wire.startsWith("GET /clip.mp4?sig=1 HTTP/1.1\r\n"), true, wire);
+  assertEquals(wire.includes("Host: cdn.example.com\r\n"), true, wire);
+  assertEquals(wire.includes("Accept-Encoding: identity\r\n"), true, wire);
+  assertEquals(wire.includes("Connection: close\r\n"), true, wire);
+  assertEquals(wire.endsWith("\r\n\r\n"), true, wire);
+
+  assertEquals(decoder.decode(await response.arrayBuffer()), "abcd");
+  client?.close();
+  assertEquals(socket.closed, true);
+});
+
+Deno.test("pinned transport skips 1xx interim responses and decodes chunked bodies across read boundaries", async () => {
+  const socket = new MockSocket([
+    enc("HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"),
+    enc("5\r\nhel"),
+    enc("lo\r\n6\r\n worl"),
+    enc("d\r\n0\r\n\r\n"),
+  ]);
+  const { response } = await fetchWithPinnedDestination(pinnedRequest({
+    dialer: recordingDialer([socket], [], []),
+  }));
+
+  assertEquals(response.status, 200);
+  assertEquals(decoder.decode(await response.arrayBuffer()), "hello world");
+  assertEquals(socket.closed, true);
+});
+
+Deno.test("pinned transport returns no body for HEAD, 204, and 304 and closes the socket", async () => {
+  const cases: Array<{ method: "HEAD" | "GET"; head: string }> = [
+    { method: "HEAD", head: "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n" },
+    { method: "GET", head: "HTTP/1.1 204 No Content\r\n\r\n" },
+    { method: "GET", head: "HTTP/1.1 304 Not Modified\r\n\r\n" },
+  ];
+
+  for (const testCase of cases) {
+    const socket = new MockSocket([enc(testCase.head)]);
+    const { response } = await fetchWithPinnedDestination(pinnedRequest({
+      method: testCase.method,
+      dialer: recordingDialer([socket], [], []),
+    }));
+    assertEquals(response.body, null, testCase.head);
+    assertEquals(socket.closed, true, testCase.head);
+  }
+});
+
+Deno.test("pinned transport errors the body on premature EOF and rejects conflicting framing", async () => {
+  const truncated = new MockSocket([enc("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabcd")]);
+  const truncatedResult = await fetchWithPinnedDestination(pinnedRequest({
+    dialer: recordingDialer([truncated], [], []),
+  }));
+  await assertRejects(() => truncatedResult.response.arrayBuffer(), MediaUrlSecurityError);
+  assertEquals(truncated.closed, true);
+
+  const truncatedChunked = new MockSocket([
+    enc("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"),
+  ]);
+  const chunkedResult = await fetchWithPinnedDestination(pinnedRequest({
+    dialer: recordingDialer([truncatedChunked], [], []),
+  }));
+  await assertRejects(() => chunkedResult.response.arrayBuffer(), MediaUrlSecurityError);
+
+  for (const head of [
+    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcd",
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\nabcd",
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+    "not-an-http-response\r\n\r\n",
+  ]) {
+    const bad = new MockSocket([enc(head)]);
+    const err = await assertRejects(
+      () =>
+        fetchWithPinnedDestination(pinnedRequest({
+          dialer: recordingDialer([bad], [], []),
+        })),
+      MediaUrlSecurityError,
+      undefined,
+      head,
+    );
+    assertEquals(err.code, MEDIA_URL_NOT_ALLOWED, head);
+  }
+});
+
+Deno.test("pinned transport rejects a response header block over 64 KiB", async () => {
+  const padding = "x".repeat(70 * 1024);
+  const socket = new MockSocket([
+    enc(`HTTP/1.1 200 OK\r\nX-Pad: ${padding}\r\nContent-Length: 0\r\n\r\n`),
+  ]);
+  const err = await assertRejects(
+    () => fetchWithPinnedDestination(pinnedRequest({ dialer: recordingDialer([socket], [], []) })),
+    MediaUrlSecurityError,
+  );
+  assertEquals(err.code, MEDIA_URL_NOT_ALLOWED);
+});
+
+Deno.test("pinned transport decompresses gzip when the origin ignores Accept-Encoding: identity", async () => {
+  const plain = enc("hello gzip world");
+  const compressed = await gzipBytes(plain);
+  const socket = new MockSocket([
+    concatBytes([
+      enc(`HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${compressed.byteLength}\r\n\r\n`),
+      compressed,
+    ]),
+  ]);
+  const { response } = await fetchWithPinnedDestination(pinnedRequest({
+    dialer: recordingDialer([socket], [], []),
+  }));
+
+  assertEquals(response.headers.get("content-encoding"), null);
+  assertEquals(response.headers.get("content-length"), null);
+  assertEquals(decoder.decode(await response.arrayBuffer()), "hello gzip world");
+});
+
+Deno.test("pinned transport falls back to the next validated IP when a dial fails", async () => {
+  const refusing: PinnedSocket = {
+    read: () => Promise.resolve(null),
+    write: () => Promise.reject(new Error("ECONNREFUSED")),
+    close() {},
+  };
+  const good = new MockSocket([enc("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")]);
+  const connects: Array<{ hostname: string; port: number }> = [];
+  const { response } = await fetchWithPinnedDestination(pinnedRequest({
+    resolvedIps: ["93.184.216.34", "198.51.101.7"],
+    dialer: recordingDialer([refusing, good], connects, []),
+  }));
+
+  assertEquals(connects.map((entry) => entry.hostname), ["93.184.216.34", "198.51.101.7"]);
+  assertEquals(decoder.decode(await response.arrayBuffer()), "ok");
+});
+
+Deno.test("probeMediaUrl re-validates and re-pins every redirect hop", async () => {
+  const first = new MockSocket([
+    enc("HTTP/1.1 302 Found\r\nLocation: https://cdn.example.com/clip.mp4\r\nContent-Length: 0\r\n\r\n"),
+  ]);
+  const second = new MockSocket([
+    enc("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 0\r\n\r\n"),
+  ]);
+  const connects: Array<{ hostname: string; port: number }> = [];
+  const tlsCalls: Array<{ hostname: string; alpnProtocols?: string[] }> = [];
+  const dialer = recordingDialer([first, second], connects, tlsCalls);
+  const resolver: DnsResolver = (host, recordType) =>
+    host === "short.example.com"
+      ? Promise.resolve(recordType === "A" ? ["93.184.216.34"] : [])
+      : Promise.resolve(recordType === "A" ? ["198.51.101.7"] : []);
+
+  const result = await probeMediaUrl("https://short.example.com/start", { resolveDns: resolver, dialer });
+
+  assertEquals(result, {
+    ok: true,
+    contentType: "video/mp4",
+    finalUrl: "https://cdn.example.com/clip.mp4",
+  });
+  assertEquals(connects, [
+    { hostname: "93.184.216.34", port: 443 },
+    { hostname: "198.51.101.7", port: 443 },
+  ]);
+  assertEquals(tlsCalls.map((entry) => entry.hostname), ["short.example.com", "cdn.example.com"]);
+});
+
+Deno.test("aborting a pinned request closes the socket while it is still reading", async () => {
+  const socket = new StalledSocket();
+  const controller = new AbortController();
+  const pending = fetchWithPinnedDestination(pinnedRequest({
+    signal: controller.signal,
+    dialer: recordingDialer([socket], [], []),
+  }));
+  controller.abort(new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Media URL probe timed out"));
+
+  const err = await assertRejects(() => pending, MediaUrlSecurityError);
+  assertEquals(err.code, MEDIA_URL_TIMEOUT);
+  assertEquals(socket.closed, true);
+});
+
+Deno.test({
+  name: "pinned transport completes a real loopback HTTP exchange over the default dialer",
+  ignore: !loopbackNetGranted,
+  async fn() {
+    const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+    const port = (listener.addr as Deno.NetAddr).port;
+    const served = (async () => {
+      const conn = await listener.accept();
+      const buffer = new Uint8Array(4096);
+      const read = await conn.read(buffer);
+      const request = decoder.decode(buffer.subarray(0, read ?? 0));
+      await conn.write(enc("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 5\r\n\r\nhello"));
+      conn.close();
+      return request;
+    })();
+
+    try {
+      const { response } = await fetchWithPinnedDestination(pinnedRequest({
+        url: new URL(`http://127.0.0.1:${port}/clip.mp4`),
+        resolvedIps: ["127.0.0.1"],
+      }));
+      assertEquals(response.status, 200);
+      assertEquals(decoder.decode(await response.arrayBuffer()), "hello");
+      const request = await served;
+      assertEquals(request.startsWith("GET /clip.mp4 HTTP/1.1\r\n"), true, request);
+      assertEquals(request.includes(`Host: 127.0.0.1:${port}\r\n`), true, request);
+    } finally {
+      listener.close();
+    }
+  },
+});
+
+Deno.test({
+  name: "pinned transport verifies the real TLS certificate against the destination hostname",
+  ignore: !loopbackNetGranted,
+  async fn() {
+    const listener = Deno.listenTls({
+      hostname: "127.0.0.1",
+      port: 0,
+      cert: LOOPBACK_TLS_GOOD_CERT,
+      key: LOOPBACK_TLS_GOOD_KEY,
+      alpnProtocols: ["http/1.1"],
+    });
+    const port = (listener.addr as Deno.NetAddr).port;
+    const served = (async () => {
+      try {
+        const conn = await listener.accept();
+        const buffer = new Uint8Array(4096);
+        await conn.read(buffer);
+        await conn.write(enc("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntls"));
+        conn.close();
+      } catch {
+        // A rejected handshake is an expected outcome for the wrong-SAN case.
+      }
+    })();
+
+    // Trust only the generated CA-less self-signed leaf, and verify against `localhost`
+    // (covered by the good certificate's DNS SAN).
+    const dialer: PinnedDialer = {
+      connectTcp: (options) => Deno.connect(options) as unknown as Promise<PinnedSocket>,
+      startTls: (conn, options) =>
+        Deno.startTls(conn as unknown as Deno.TcpConn, {
+          hostname: options.hostname,
+          alpnProtocols: options.alpnProtocols,
+          caCerts: [LOOPBACK_TLS_CA_CERT],
+        }) as unknown as Promise<PinnedSocket>,
+    };
+
+    try {
+      const { response } = await fetchWithPinnedDestination(pinnedRequest({
+        url: new URL(`https://localhost:${port}/clip.mp4`),
+        resolvedIps: ["127.0.0.1"],
+        dialer,
+      }));
+      assertEquals(response.status, 200);
+      assertEquals(decoder.decode(await response.arrayBuffer()), "tls");
+    } finally {
+      await served;
+      listener.close();
+    }
+  },
+});
+
+Deno.test({
+  name: "pinned transport rejects a real TLS certificate whose SAN does not cover the destination",
+  ignore: !loopbackNetGranted,
+  async fn() {
+    const listener = Deno.listenTls({
+      hostname: "127.0.0.1",
+      port: 0,
+      cert: LOOPBACK_TLS_WRONG_CERT,
+      key: LOOPBACK_TLS_WRONG_KEY,
+      alpnProtocols: ["http/1.1"],
+    });
+    const port = (listener.addr as Deno.NetAddr).port;
+    const served = (async () => {
+      try {
+        const conn = await listener.accept();
+        const buffer = new Uint8Array(4096);
+        await conn.read(buffer);
+        conn.close();
+      } catch {
+        // The client aborts the handshake; the accept/read simply fails.
+      }
+    })();
+
+    const dialer: PinnedDialer = {
+      connectTcp: (options) => Deno.connect(options) as unknown as Promise<PinnedSocket>,
+      startTls: (conn, options) =>
+        Deno.startTls(conn as unknown as Deno.TcpConn, {
+          hostname: options.hostname,
+          alpnProtocols: options.alpnProtocols,
+          caCerts: [LOOPBACK_TLS_CA_CERT],
+        }) as unknown as Promise<PinnedSocket>,
+    };
+
+    try {
+      await assertRejects(
+        () =>
+          fetchWithPinnedDestination(pinnedRequest({
+            url: new URL(`https://localhost:${port}/clip.mp4`),
+            resolvedIps: ["127.0.0.1"],
+            dialer,
+          })),
+        Error,
+      );
+    } finally {
+      await served;
+      listener.close();
+    }
+  },
 });
 
 Deno.test("probeMediaUrl rejects malformed redirect Locations with MEDIA_URL_NOT_ALLOWED without leaking raw header", async () => {

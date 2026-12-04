@@ -1,5 +1,4 @@
 import {
-  formatTcpProxyHost,
   isInternalHostname,
   isIpLiteral,
   isPublicIpAddress,
@@ -31,16 +30,31 @@ export interface HttpClientLike {
   close(): void;
 }
 
-export interface TcpProxyHttpClientOptions {
-  proxy: {
-    transport: "tcp";
-    hostname: string;
-    port: number;
-  };
-  poolMaxIdlePerHost?: number;
+/**
+ * Minimal duplex byte socket the pinned HTTP/1.1 client speaks. `Deno.TcpConn` and
+ * `Deno.TlsConn` already satisfy it, so production and hermetic tests share one seam.
+ */
+export interface PinnedSocket {
+  read(p: Uint8Array): Promise<number | null>;
+  write(p: Uint8Array): Promise<number>;
+  close(): void;
 }
 
-export type HttpClientFactory = (options: TcpProxyHttpClientOptions) => HttpClientLike;
+/**
+ * Injectable transport seam for the IP-pinned client.
+ *
+ * The default dials `Deno.connect` straight at the DNS-validated IP and upgrades with
+ * `Deno.startTls` against the ORIGINAL destination hostname, so the certificate (SAN/SNI)
+ * is verified before a single HTTP request byte is written. Both APIs exist unchanged in
+ * Deno 1.45.2 (`supabase/edge-runtime:v1.67.4`) and Deno 2.9.8.
+ */
+export interface PinnedDialer {
+  connectTcp(options: { hostname: string; port: number }): Promise<PinnedSocket>;
+  startTls(
+    conn: PinnedSocket,
+    options: { hostname: string; alpnProtocols?: string[]; caCerts?: string[] },
+  ): Promise<PinnedSocket>;
+}
 
 export type MediaFetcher = (
   input: RequestInfo | URL,
@@ -51,15 +65,15 @@ export interface ProbeMediaUrlOptions {
   fetcher?: MediaFetcher;
   /**
    * Optional DNS resolver dependency. Defaults to `Deno.resolveDns` whenever
-   * omitted, even when a custom `fetcher` is supplied.
+   * omitted, even when a custom `fetcher` is supplied. Pass `null` to run a pure
+   * static test with no DNS and no pinning.
    */
   resolveDns?: DnsResolver | null;
   /**
-   * Optional HTTP client factory used to bind each hop's TCP connection to its
-   * validated DNS IP (`Deno.createHttpClient` with TCP proxy transport).
-   * Pass `null` in tests to skip client construction.
+   * Optional transport seam used to bind each hop to its validated IP. Defaults to
+   * `defaultPinnedDialer`; only consulted when no `fetcher` is injected.
    */
-  createHttpClient?: HttpClientFactory | null;
+  dialer?: PinnedDialer | null;
   timeoutMs?: number;
   maxRedirects?: number;
   maxBytes?: number;
@@ -79,7 +93,7 @@ export type ProbeMediaUrlResult =
 
 export interface ResolvedMediaDestination {
   url: URL;
-  /** Validated public IP addresses returned by DNS for this hop (empty for IP literals). */
+  /** Validated public IP addresses this hop may connect to (never empty in production). */
   resolvedIps: string[];
 }
 
@@ -238,7 +252,12 @@ export async function resolvePublicMediaUrl(
     ? options.resolveDns
     : ((host: string, recordType: "A" | "AAAA") => Deno.resolveDns(host, recordType));
 
-  if (!dnsResolver || isIpLiteral(hostname)) {
+  if (isIpLiteral(hostname)) {
+    // An IP literal is already its own pin. Only a pure static test (`resolveDns: null`)
+    // opts out, and such a caller must also inject a `fetcher`.
+    return { url: check.url, resolvedIps: options.resolveDns === null ? [] : [hostname] };
+  }
+  if (!dnsResolver) {
     return { url: check.url, resolvedIps: [] };
   }
 
@@ -301,36 +320,456 @@ function effectivePort(url: URL): number {
   return url.protocol === "http:" ? 80 : 443;
 }
 
-function hasNetPermissionForTarget(host: string, port: number): boolean {
-  if (typeof Deno === "undefined" || typeof Deno.permissions?.querySync !== "function") {
-    return false;
-  }
+/** Response header block ceiling, per hop. */
+const MAX_RESPONSE_HEADER_BYTES = 64 * 1024;
+const PINNED_USER_AGENT = "PostoraMediaFetch/1.0";
+const PINNED_READ_CHUNK_BYTES = 16 * 1024;
+
+/** Production transport: a plain TCP socket to the validated IP, TLS-upgraded per hop. */
+const defaultPinnedDialer: PinnedDialer = {
+  async connectTcp({ hostname, port }): Promise<PinnedSocket> {
+    const conn = await Deno.connect({ hostname, port });
+    return conn as unknown as PinnedSocket;
+  },
+  async startTls(conn, { hostname, alpnProtocols, caCerts }): Promise<PinnedSocket> {
+    const tls = await Deno.startTls(conn as unknown as Deno.TcpConn, {
+      hostname,
+      alpnProtocols,
+      caCerts,
+    });
+    return tls as unknown as PinnedSocket;
+  },
+};
+
+function closeSocketQuietly(socket: PinnedSocket | null): void {
+  if (!socket) return;
   try {
-    return Deno.permissions.querySync({ name: "net", host: `${host}:${port}` }).state === "granted";
+    socket.close();
   } catch {
-    return false;
+    // Best-effort cleanup.
   }
 }
 
-function pickClientFactory(
-  options: {
-    resolvedIps: string[];
-    port: number;
-    useDefaultFetch: boolean;
-    createHttpClient?: HttpClientFactory | null;
-  },
-): HttpClientFactory | null {
-  if (options.resolvedIps.length === 0 || options.createHttpClient === null) return null;
-  if (typeof options.createHttpClient === "function") return options.createHttpClient;
-  if (!options.useDefaultFetch) return null;
-  if (typeof Deno === "undefined" || typeof Deno.createHttpClient !== "function") return null;
+function abortReasonError(signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error) return reason;
+  return new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Media URL request aborted");
+}
 
-  // In hermetic unit tests (--allow-env without --allow-net) globalThis.fetch is mocked
-  // and Deno.createHttpClient would reject with NotCapable; skip client creation when net
-  // access is not granted (real network calls cannot succeed without net permission either).
-  const firstProxyHost = formatTcpProxyHost(options.resolvedIps[0]);
-  if (!hasNetPermissionForTarget(firstProxyHost, options.port)) return null;
-  return (clientOpts) => Deno.createHttpClient(clientOpts) as unknown as HttpClientLike;
+function indexOfCrlf(bytes: Uint8Array): number {
+  for (let i = 0; i + 1 < bytes.byteLength; i++) {
+    if (bytes[i] === 0x0d && bytes[i + 1] === 0x0a) return i;
+  }
+  return -1;
+}
+
+/**
+ * Buffered byte source over a `PinnedSocket`. Keeps whatever arrived past the response
+ * header block so body framing never loses bytes across arbitrary TCP read boundaries.
+ */
+class PinnedByteSource {
+  private pending: Uint8Array;
+  private ended = false;
+
+  constructor(private readonly socket: PinnedSocket, initial: Uint8Array) {
+    this.pending = initial;
+  }
+
+  private async fill(signal: AbortSignal): Promise<boolean> {
+    if (this.ended) return false;
+    if (signal.aborted) throw abortReasonError(signal);
+    const chunk = new Uint8Array(PINNED_READ_CHUNK_BYTES);
+    const read = await this.socket.read(chunk);
+    if (read === null || typeof read !== "number" || !Number.isFinite(read) || read <= 0) {
+      this.ended = true;
+      return false;
+    }
+    const next = new Uint8Array(this.pending.byteLength + read);
+    next.set(this.pending, 0);
+    next.set(chunk.subarray(0, read), this.pending.byteLength);
+    this.pending = next;
+    return true;
+  }
+
+  private take(count: number): Uint8Array {
+    const out = this.pending.subarray(0, count);
+    this.pending = this.pending.subarray(count);
+    return out;
+  }
+
+  /** One CRLF-terminated line without its terminator; `null` on a clean EOF. */
+  async readLine(signal: AbortSignal): Promise<string | null> {
+    const decoder = new TextDecoder();
+    for (;;) {
+      const idx = indexOfCrlf(this.pending);
+      if (idx >= 0) {
+        const line = decoder.decode(this.pending.subarray(0, idx));
+        this.pending = this.pending.subarray(idx + 2);
+        return line;
+      }
+      if (this.pending.byteLength > MAX_RESPONSE_HEADER_BYTES) {
+        throw new MediaUrlSecurityError(
+          MEDIA_URL_NOT_ALLOWED,
+          "Media URL response line exceeds the 64 KiB limit",
+        );
+      }
+      if (!(await this.fill(signal))) {
+        if (this.pending.byteLength === 0) return null;
+        throw new MediaUrlSecurityError(
+          MEDIA_URL_NOT_ALLOWED,
+          "Media URL response ended in the middle of a line",
+        );
+      }
+    }
+  }
+
+  /** At least one byte, at most `count`; `null` only on a clean EOF with nothing buffered. */
+  async readUpTo(count: number, signal: AbortSignal): Promise<Uint8Array | null> {
+    while (this.pending.byteLength === 0) {
+      if (!(await this.fill(signal))) return null;
+    }
+    return this.take(Math.min(count, this.pending.byteLength));
+  }
+
+  /** Exactly `count` bytes; throws on a premature EOF. */
+  async readExact(count: number, signal: AbortSignal): Promise<Uint8Array> {
+    while (this.pending.byteLength < count) {
+      if (!(await this.fill(signal))) {
+        throw new MediaUrlSecurityError(
+          MEDIA_URL_NOT_ALLOWED,
+          "Media URL response ended before the declared bytes arrived",
+        );
+      }
+    }
+    return this.take(count);
+  }
+}
+
+async function writeAll(socket: PinnedSocket, bytes: Uint8Array, signal: AbortSignal): Promise<void> {
+  let offset = 0;
+  while (offset < bytes.byteLength) {
+    if (signal.aborted) throw abortReasonError(signal);
+    const written = await socket.write(bytes.subarray(offset));
+    if (typeof written !== "number" || !Number.isFinite(written) || written <= 0) {
+      throw new MediaUrlSecurityError(
+        MEDIA_URL_NOT_ALLOWED,
+        "Media URL connection closed while sending the request",
+      );
+    }
+    offset += written;
+  }
+}
+
+interface ParsedResponseHead {
+  status: number;
+  statusText: string;
+  headers: Headers;
+  contentLengthValues: string[];
+  transferEncodingValues: string[];
+}
+
+async function readResponseHead(
+  source: PinnedByteSource,
+  signal: AbortSignal,
+): Promise<ParsedResponseHead> {
+  const statusLine = await source.readLine(signal);
+  if (statusLine === null) {
+    throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL closed before sending a response");
+  }
+  const match = /^HTTP\/1\.[01] (\d{3})(?:[ \t](.*))?$/.exec(statusLine);
+  if (!match) {
+    throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL returned a malformed status line");
+  }
+
+  const headers = new Headers();
+  const contentLengthValues: string[] = [];
+  const transferEncodingValues: string[] = [];
+  let headerBytes = statusLine.length;
+  for (;;) {
+    const line = await source.readLine(signal);
+    if (line === null) {
+      throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL response headers ended early");
+    }
+    if (line === "") break;
+    headerBytes += line.length;
+    if (headerBytes > MAX_RESPONSE_HEADER_BYTES) {
+      throw new MediaUrlSecurityError(
+        MEDIA_URL_NOT_ALLOWED,
+        "Media URL response headers exceed the 64 KiB limit",
+      );
+    }
+    const colon = line.indexOf(":");
+    if (colon <= 0) {
+      throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL returned a malformed response header");
+    }
+    const name = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    if (name === "content-length") contentLengthValues.push(value);
+    if (name === "transfer-encoding") transferEncodingValues.push(value);
+    headers.append(name, value);
+  }
+
+  return {
+    status: Number(match[1]),
+    statusText: match[2] ?? "",
+    headers,
+    contentLengthValues,
+    transferEncodingValues,
+  };
+}
+
+type ResponseFraming =
+  | { kind: "none" }
+  | { kind: "eof" }
+  | { kind: "chunked" }
+  | { kind: "length"; length: number };
+
+function resolveResponseFraming(
+  method: "HEAD" | "GET",
+  status: number,
+  contentLengthValues: string[],
+  transferEncodingValues: string[],
+): ResponseFraming {
+  if (method === "HEAD" || status === 204 || status === 304) return { kind: "none" };
+
+  const teTokens = transferEncodingValues
+    .flatMap((value) => value.split(","))
+    .map((token) => token.trim().toLowerCase())
+    .filter((token) => token.length > 0);
+  const clValues = contentLengthValues.map((value) => value.trim());
+
+  if (teTokens.length > 0) {
+    if (teTokens.length > 1 || teTokens[0] !== "chunked") {
+      throw new MediaUrlSecurityError(
+        MEDIA_URL_NOT_ALLOWED,
+        "Media URL returned an unsupported Transfer-Encoding",
+      );
+    }
+    if (clValues.length > 0) {
+      throw new MediaUrlSecurityError(
+        MEDIA_URL_NOT_ALLOWED,
+        "Media URL returned conflicting framing headers",
+      );
+    }
+    return { kind: "chunked" };
+  }
+
+  if (clValues.length > 0) {
+    if (new Set(clValues).size > 1) {
+      throw new MediaUrlSecurityError(
+        MEDIA_URL_NOT_ALLOWED,
+        "Media URL returned conflicting Content-Length headers",
+      );
+    }
+    const declared = clValues[0];
+    if (!/^\d+$/.test(declared) || !Number.isSafeInteger(Number(declared))) {
+      throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL returned an invalid Content-Length");
+    }
+    return { kind: "length", length: Number(declared) };
+  }
+
+  return { kind: "eof" };
+}
+
+/** RFC 9112 chunked transfer-coding, one body step per call. */
+class ChunkedBodyDecoder {
+  private state: "size" | "data" | "crlf" | "trailers" = "size";
+  private remaining = 0;
+
+  /** Next body bytes, or null once the terminating chunk and trailers were consumed. */
+  async next(source: PinnedByteSource, signal: AbortSignal): Promise<Uint8Array | null> {
+    for (;;) {
+      if (this.state === "size") {
+        await this.readChunkSize(source, signal);
+        continue;
+      }
+      if (this.state === "data") return await this.readChunkData(source, signal);
+      if (this.state === "crlf") {
+        await this.readChunkTerminator(source, signal);
+        continue;
+      }
+      if (await this.readTrailerLine(source, signal)) return null;
+    }
+  }
+
+  private async readChunkSize(source: PinnedByteSource, signal: AbortSignal): Promise<void> {
+    const line = await source.readLine(signal);
+    if (line === null) {
+      throw new MediaUrlSecurityError(
+        MEDIA_URL_NOT_ALLOWED,
+        "Media URL chunked response ended before the terminating chunk",
+      );
+    }
+    const semicolon = line.indexOf(";");
+    const hex = (semicolon >= 0 ? line.slice(0, semicolon) : line).trim();
+    if (!/^[0-9a-fA-F]{1,15}$/.test(hex)) {
+      throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL returned an invalid chunk size");
+    }
+    this.remaining = Number.parseInt(hex, 16);
+    this.state = this.remaining === 0 ? "trailers" : "data";
+  }
+
+  private async readChunkData(source: PinnedByteSource, signal: AbortSignal): Promise<Uint8Array> {
+    const chunk = await source.readUpTo(this.remaining, signal);
+    if (chunk === null) {
+      throw new MediaUrlSecurityError(
+        MEDIA_URL_NOT_ALLOWED,
+        "Media URL chunked response ended inside a chunk",
+      );
+    }
+    this.remaining -= chunk.byteLength;
+    if (this.remaining === 0) this.state = "crlf";
+    return chunk;
+  }
+
+  private async readChunkTerminator(source: PinnedByteSource, signal: AbortSignal): Promise<void> {
+    const terminator = await source.readExact(2, signal);
+    if (terminator[0] !== 0x0d || terminator[1] !== 0x0a) {
+      throw new MediaUrlSecurityError(
+        MEDIA_URL_NOT_ALLOWED,
+        "Media URL chunked response is missing a chunk terminator",
+      );
+    }
+    this.state = "size";
+  }
+
+  /** True once the empty line closing the trailer section was read. */
+  private async readTrailerLine(source: PinnedByteSource, signal: AbortSignal): Promise<boolean> {
+    const trailer = await source.readLine(signal);
+    if (trailer === null) {
+      throw new MediaUrlSecurityError(
+        MEDIA_URL_NOT_ALLOWED,
+        "Media URL chunked response is missing its terminating CRLF",
+      );
+    }
+    return trailer === "";
+  }
+}
+
+function createFramedBodyStream(
+  source: PinnedByteSource,
+  framing: Exclude<ResponseFraming, { kind: "none" }>,
+  socket: PinnedSocket,
+  signal: AbortSignal,
+): ReadableStream<Uint8Array> {
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    closeSocketQuietly(socket);
+  };
+  const chunked = framing.kind === "chunked" ? new ChunkedBodyDecoder() : null;
+  let remaining = framing.kind === "length" ? framing.length : 0;
+
+  const nextBodyChunk = async (): Promise<Uint8Array | null> => {
+    if (framing.kind === "eof") return await source.readUpTo(PINNED_READ_CHUNK_BYTES, signal);
+    if (chunked) return await chunked.next(source, signal);
+    if (remaining === 0) return null;
+    const chunk = await source.readUpTo(remaining, signal);
+    if (chunk === null) {
+      throw new MediaUrlSecurityError(
+        MEDIA_URL_NOT_ALLOWED,
+        "Media URL response ended before the declared bytes arrived",
+      );
+    }
+    remaining -= chunk.byteLength;
+    return chunk;
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (finished) return;
+      try {
+        const chunk = await nextBodyChunk();
+        if (chunk !== null) controller.enqueue(chunk);
+        if (chunk === null || (framing.kind === "length" && remaining === 0)) {
+          finish();
+          controller.close();
+        }
+      } catch (err) {
+        finish();
+        controller.error(err);
+      }
+    },
+    cancel() {
+      finish();
+    },
+  });
+}
+
+function buildPinnedRequestBytes(method: "HEAD" | "GET", url: URL): Uint8Array {
+  const target = `${url.pathname || "/"}${url.search}`;
+  return new TextEncoder().encode(
+    [
+      `${method} ${target} HTTP/1.1`,
+      `Host: ${url.host}`,
+      `User-Agent: ${PINNED_USER_AGENT}`,
+      "Accept: */*",
+      "Accept-Encoding: identity",
+      "Connection: close",
+      "",
+      "",
+    ].join("\r\n"),
+  );
+}
+
+/**
+ * An origin may ignore `Accept-Encoding: identity`. Decompress the readable encodings so
+ * downstream magic-byte sniffing and byte caps see media bytes; reject anything else.
+ */
+function applyContentEncoding(
+  body: ReadableStream<Uint8Array>,
+  headers: Headers,
+  socket: PinnedSocket,
+): { body: ReadableStream<Uint8Array>; headers: Headers } {
+  const contentEncoding = (headers.get("content-encoding") ?? "").trim().toLowerCase();
+  if (!contentEncoding || contentEncoding === "identity") return { body, headers };
+  if (contentEncoding !== "gzip" && contentEncoding !== "deflate") {
+    closeSocketQuietly(socket);
+    throw new MediaUrlSecurityError(
+      MEDIA_URL_NOT_ALLOWED,
+      `Media URL returned an unsupported Content-Encoding (${contentEncoding})`,
+    );
+  }
+  const decompressor = new DecompressionStream(contentEncoding as "gzip" | "deflate");
+  const decodedHeaders = new Headers(headers);
+  decodedHeaders.delete("content-encoding");
+  decodedHeaders.delete("content-length");
+  return {
+    body: body.pipeThrough(decompressor as unknown as ReadableWritablePair<Uint8Array, Uint8Array>),
+    headers: decodedHeaders,
+  };
+}
+
+async function pinnedHttpExchange(socket: PinnedSocket, request: PinnedFetchRequest): Promise<Response> {
+  await writeAll(socket, buildPinnedRequestBytes(request.method, request.url), request.signal);
+
+  const source = new PinnedByteSource(socket, new Uint8Array(0));
+  let head = await readResponseHead(source, request.signal);
+  // RFC 9112: 1xx interim responses carry no body and are followed by the real one.
+  while (head.status >= 100 && head.status < 200 && head.status !== 101) {
+    head = await readResponseHead(source, request.signal);
+  }
+  if (head.status === 101) {
+    throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Media URL tried to switch protocols");
+  }
+
+  const framing = resolveResponseFraming(
+    request.method,
+    head.status,
+    head.contentLengthValues,
+    head.transferEncodingValues,
+  );
+  const init = { status: head.status, statusText: head.statusText } as const;
+
+  if (framing.kind === "none") {
+    closeSocketQuietly(socket);
+    return new Response(null, { ...init, headers: head.headers });
+  }
+
+  const framed = createFramedBodyStream(source, framing, socket, request.signal);
+  const decoded = applyContentEncoding(framed, head.headers, socket);
+  return new Response(decoded.body, { ...init, headers: decoded.headers });
 }
 
 export interface PinnedFetchRequest {
@@ -340,7 +779,7 @@ export interface PinnedFetchRequest {
   signal: AbortSignal;
   fetcher: MediaFetcher;
   useDefaultFetch: boolean;
-  createHttpClient?: HttpClientFactory | null;
+  dialer?: PinnedDialer | null;
 }
 
 export interface PinnedFetchResult {
@@ -349,21 +788,18 @@ export interface PinnedFetchResult {
 }
 
 /**
- * Executes a single HTTP hop bound to the DNS-validated IP(s) via a TCP-pinned
- * `HttpClient` when available, preserving `Host` header, TLS SNI, and certificate validation.
+ * Executes a single HTTP hop bound to the DNS-validated IP(s).
+ *
+ * With no injected `fetcher` the connection is dialed straight at a validated IP and,
+ * for `https:`, TLS is verified against the ORIGINAL destination hostname before any
+ * request bytes are written. Missing pinning is a hard failure: there is no unpinned
+ * `fetch` fallback.
  */
 export async function fetchWithPinnedDestination(
   request: PinnedFetchRequest,
 ): Promise<PinnedFetchResult> {
-  const port = effectivePort(request.url);
-  const clientFactory = pickClientFactory({
-    resolvedIps: request.resolvedIps,
-    port,
-    useDefaultFetch: request.useDefaultFetch,
-    createHttpClient: request.createHttpClient,
-  });
-
-  if (!clientFactory) {
+  if (!request.useDefaultFetch) {
+    // Only an explicitly injected fetcher may bypass the pinned transport.
     const response = await request.fetcher(request.url.toString(), {
       method: request.method,
       redirect: "manual",
@@ -372,38 +808,42 @@ export async function fetchWithPinnedDestination(
     return { response, client: null };
   }
 
+  if (request.resolvedIps.length === 0) {
+    throw new MediaUrlSecurityError(
+      MEDIA_URL_NOT_ALLOWED,
+      "Media URL destination IP pinning is required",
+    );
+  }
+
+  const dialer = request.dialer ?? defaultPinnedDialer;
+  const port = effectivePort(request.url);
+  const sniHostname = normalizeHostname(request.url.hostname);
+  const isHttps = request.url.protocol === "https:";
+
   let lastError: unknown;
   for (const ip of request.resolvedIps) {
-    if (request.signal.aborted) {
-      throw request.signal.reason ??
-        new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Media URL request timed out");
-    }
-    const client = clientFactory({
-      proxy: {
-        transport: "tcp",
-        hostname: formatTcpProxyHost(ip),
-        port,
-      },
-      poolMaxIdlePerHost: 0,
-    });
+    if (request.signal.aborted) throw abortReasonError(request.signal);
+    let socket: PinnedSocket | null = null;
+    let handedOff = false;
+    const onAbort = () => closeSocketQuietly(socket);
+    request.signal.addEventListener("abort", onAbort, { once: true });
     try {
-      const response = await request.fetcher(request.url.toString(), {
-        method: request.method,
-        redirect: "manual",
-        signal: request.signal,
-        client,
-      });
-      return { response, client };
+      socket = await dialer.connectTcp({ hostname: ip, port });
+      if (isHttps) {
+        socket = await dialer.startTls(socket, { hostname: sniHostname, alpnProtocols: ["http/1.1"] });
+      }
+      const response = await pinnedHttpExchange(socket, request);
+      handedOff = true;
+      const owned = socket;
+      return { response, client: { close: () => closeSocketQuietly(owned) } };
     } catch (err) {
-      try {
-        client.close();
-      } catch {
-        // Best-effort cleanup of failed pinned client.
-      }
-      if (err instanceof MediaUrlSecurityError || request.signal.aborted) {
-        throw err;
-      }
+      closeSocketQuietly(socket);
+      if (request.signal.aborted) throw abortReasonError(request.signal);
+      if (err instanceof MediaUrlSecurityError) throw err;
       lastError = err;
+    } finally {
+      // Keep the abort listener alive once the body stream owns the socket.
+      if (!handedOff) request.signal.removeEventListener("abort", onAbort);
     }
   }
 
@@ -416,7 +856,7 @@ async function fetchHopWithDeadline(
   options: {
     fetcher: MediaFetcher;
     useDefaultFetch: boolean;
-    createHttpClient?: HttpClientFactory | null;
+    dialer?: PinnedDialer | null;
     deadline: number;
   },
 ): Promise<PinnedFetchResult> {
@@ -440,7 +880,7 @@ async function fetchHopWithDeadline(
       signal: controller.signal,
       fetcher: options.fetcher,
       useDefaultFetch: options.useDefaultFetch,
-      createHttpClient: options.createHttpClient,
+      dialer: options.dialer,
     });
   } catch (err) {
     if (err instanceof MediaUrlSecurityError) throw err;
@@ -458,7 +898,7 @@ interface RedirectFetchOptions {
   fetcher: MediaFetcher;
   useDefaultFetch: boolean;
   resolveDns?: DnsResolver | null;
-  createHttpClient?: HttpClientFactory | null;
+  dialer?: PinnedDialer | null;
   deadline: number;
   maxRedirects: number;
 }
@@ -627,7 +1067,7 @@ export async function probeMediaUrl(
     fetcher,
     useDefaultFetch,
     resolveDns: options.resolveDns,
-    createHttpClient: options.createHttpClient,
+    dialer: options.dialer,
     deadline,
     maxRedirects,
   });
@@ -651,7 +1091,7 @@ export async function probeMediaUrl(
     fetcher,
     useDefaultFetch,
     resolveDns: options.resolveDns,
-    createHttpClient: options.createHttpClient,
+    dialer: options.dialer,
     deadline,
     maxRedirects,
   });

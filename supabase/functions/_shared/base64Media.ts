@@ -115,24 +115,6 @@ function canonicalizeMime(rawMime: string): string {
   return MIME_ALIASES[bare] ?? bare;
 }
 
-/**
- * Decodes the WHOLE payload, not just the sniffing prefix.
- *
- * `data:image/png;base64,%%%%` has a valid header and a non-empty body, so a header-only
- * check calls it good and the garbage travels to Cloudinary, which fails with a message
- * about its own internals rather than about the caller's input. Failing here says what is
- * actually wrong, and the payloads are single media files rather than anything where
- * decoding twice is a cost worth avoiding.
- */
-function isDecodableBase64(payload: string): boolean {
-  try {
-    atob(payload);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function decodePrefix(payload: string): Uint8Array | null {
   // 4 base64 chars carry 3 bytes, so this is the smallest slice covering SNIFF_BYTES.
   const head = payload.slice(0, Math.ceil(SNIFF_BYTES / 3) * 4);
@@ -144,6 +126,12 @@ function decodePrefix(payload: string): Uint8Array | null {
   }
 }
 
+/**
+ * Decodes the WHOLE payload once (not just the sniffing prefix), up to the inspection
+ * ceiling. `data:image/png;base64,%%%%` has a valid header and a non-empty body, so a
+ * header-only check calls it good and the garbage travels to Cloudinary; failing here
+ * says what is actually wrong about the caller's input.
+ */
 function decodePayloadBytes(payload: string): Uint8Array | null {
   if (payload.length > MAX_CONTAINER_INSPECT_BASE64_CHARS) return null;
   try {
@@ -212,14 +200,17 @@ function readEbmlDataSize(
   const firstMask = (1 << (8 - width)) - 1;
   const firstVal = bytes[offset] & firstMask;
   let allOnes = firstVal === firstMask;
-  let size = firstVal;
+  let size = BigInt(firstVal);
   for (let i = 1; i < width; i++) {
     const b = bytes[offset + i];
     if (b !== 0xff) allOnes = false;
-    size = size * 256 + b;
-    if (!Number.isSafeInteger(size)) return null;
+    size = size * 256n + BigInt(b);
   }
-  return { size: allOnes ? null : size, nextOffset: offset + width };
+  // The unknown-size sentinel (`01 FF FF FF FF FF FF FF` = 2^56 - 1) is a legal EBML
+  // value and must be recognised before any safe-integer range check rejects it.
+  if (allOnes) return { size: null, nextOffset: offset + width };
+  if (size > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  return { size: Number(size), nextOffset: offset + width };
 }
 
 function readEbmlDocType(bytes: Uint8Array): string | null {
@@ -246,149 +237,344 @@ function readEbmlDocType(bytes: Uint8Array): string | null {
   return null;
 }
 
-function inspectEbmlTracks(
+interface EbmlInspectState {
+  sawVideo: boolean;
+  sawCompleteTracks: boolean;
+  /** A `Cluster` after `Tracks`: WebM forbids a later `Tracks`, so the table is settled. */
+  sawCluster: boolean;
+  segmentComplete: boolean;
+  incomplete: boolean;
+  budget: number;
+}
+
+type EbmlParent = "root" | "segment" | "tracks" | "trackEntry";
+
+function walkEbmlTracks(
   bytes: Uint8Array,
   start: number,
   end: number,
-  state: { sawTracks: boolean; sawVideo: boolean; budget: number },
+  parent: EbmlParent,
+  state: EbmlInspectState,
   depth: number,
+  isPrefix: boolean,
 ): void {
-  if (depth > MAX_CONTAINER_DEPTH || state.sawVideo) return;
+  if (state.sawVideo) return;
+  if (depth > MAX_CONTAINER_DEPTH) {
+    state.incomplete = true;
+    return;
+  }
   let pos = start;
-  while (pos < end && state.budget > 0 && !state.sawVideo) {
+  while (pos < end) {
+    if (state.sawVideo) return;
+    if (state.budget <= 0) {
+      state.incomplete = true;
+      return;
+    }
     state.budget--;
     const id = readEbmlElementId(bytes, pos, end);
-    if (!id) break;
-    const sz = readEbmlDataSize(bytes, id.nextOffset, end);
-    if (!sz) break;
-    const elemEnd = sz.size === null ? end : Math.min(end, sz.nextOffset + sz.size);
-    if (id.id === 0x18538067 || id.id === 0x1654ae6b || id.id === 0xae) {
-      if (id.id === 0x1654ae6b) state.sawTracks = true;
-      inspectEbmlTracks(bytes, sz.nextOffset, elemEnd, state, depth + 1);
-    } else if (id.id === 0x83 && depth > 0 && elemEnd > sz.nextOffset) {
-      let trackType = 0;
-      for (let i = sz.nextOffset; i < elemEnd; i++) {
-        trackType = trackType * 256 + bytes[i];
-      }
-      if (trackType === 1) {
-        state.sawVideo = true;
-        return;
-      }
+    if (!id) {
+      state.incomplete = true;
+      return;
     }
-    if (sz.size === null || elemEnd <= pos) break;
+    const sz = readEbmlDataSize(bytes, id.nextOffset, end);
+    if (!sz) {
+      state.incomplete = true;
+      return;
+    }
+    const declaredEnd = sz.size === null ? null : sz.nextOffset + sz.size;
+    const complete = declaredEnd !== null && declaredEnd <= end;
+    if (!complete) state.incomplete = true;
+    // Never clamp for validity: a truncated element may still reveal an early video
+    // track, but `incomplete` already forbids the "no_video" verdict.
+    const elemEnd = complete ? (declaredEnd as number) : end;
+    if (elemEnd <= pos) {
+      state.incomplete = true;
+      return;
+    }
+
+    if (parent === "root" && id.id === 0x18538067) {
+      const before = state.incomplete;
+      walkEbmlTracks(bytes, sz.nextOffset, elemEnd, "segment", state, depth + 1, isPrefix);
+      if (!isPrefix && complete && state.incomplete === before) state.segmentComplete = true;
+    } else if (parent === "segment" && id.id === 0x1654ae6b) {
+      const before = state.incomplete;
+      const settled = !state.sawCluster;
+      walkEbmlTracks(bytes, sz.nextOffset, elemEnd, "tracks", state, depth + 1, isPrefix);
+      if (settled && complete && state.incomplete === before) state.sawCompleteTracks = true;
+    } else if (parent === "tracks" && id.id === 0xae) {
+      walkEbmlTracks(bytes, sz.nextOffset, elemEnd, "trackEntry", state, depth + 1, isPrefix);
+    } else if (parent === "trackEntry" && id.id === 0x83) {
+      if (sz.size === null || sz.size < 1 || sz.size > 8 || sz.nextOffset + sz.size > end) {
+        state.incomplete = true;
+      } else {
+        let trackType = 0;
+        for (let i = sz.nextOffset; i < sz.nextOffset + sz.size; i++) {
+          trackType = trackType * 256 + bytes[i];
+        }
+        if (trackType === 1) {
+          state.sawVideo = true;
+          return;
+        }
+      }
+    } else if (parent === "segment" && id.id === 0x1f43b675) {
+      state.sawCluster = true;
+    }
+
+    if (declaredEnd === null) {
+      state.incomplete = true;
+      return;
+    }
     pos = elemEnd;
   }
 }
 
-function inspectIsoBmffTracks(
+interface IsoInspectState {
+  sawVideo: boolean;
+  sawCompleteMoov: boolean;
+  incomplete: boolean;
+  budget: number;
+}
+
+type IsoParent = "root" | "moov" | "trak" | "mdia";
+
+function walkIsoBmffTracks(
   bytes: Uint8Array,
   view: DataView,
   start: number,
   end: number,
-  state: { sawMoov: boolean; sawVideo: boolean; budget: number },
+  parent: IsoParent,
+  state: IsoInspectState,
   depth: number,
+  isPrefix: boolean,
 ): void {
-  if (depth > MAX_CONTAINER_DEPTH || state.sawVideo) return;
+  if (state.sawVideo) return;
+  if (depth > MAX_CONTAINER_DEPTH) {
+    state.incomplete = true;
+    return;
+  }
   let pos = start;
-  while (pos + 8 <= end && state.budget > 0 && !state.sawVideo) {
+  while (pos < end) {
+    if (state.sawVideo) return;
+    if (state.budget <= 0) {
+      state.incomplete = true;
+      return;
+    }
+    if (pos + 8 > end) {
+      // Trailing bytes that cannot hold a box header: the table was not read to its end.
+      state.incomplete = true;
+      return;
+    }
     state.budget--;
     const size32 = view.getUint32(pos, false);
     const type = readAscii(bytes, pos + 4, 4);
     let headerSize = 8;
-    let boxSize: number;
+    let declaredEnd: number;
+    let complete: boolean;
     if (size32 === 0) {
-      boxSize = end - pos;
+      // "extends to the end of the parent": only trustworthy for a complete root-level box.
+      declaredEnd = end;
+      complete = parent === "root" && !isPrefix;
     } else if (size32 === 1) {
-      if (pos + 16 > end) break;
-      const large = Number(view.getBigUint64(pos + 8, false));
-      if (!Number.isSafeInteger(large) || large < 16) break;
-      headerSize = 16;
-      boxSize = large;
-    } else if (size32 < 8) {
-      break;
-    } else {
-      boxSize = size32;
-    }
-
-    const boxEnd = Math.min(end, pos + boxSize);
-    const payloadStart = pos + headerSize;
-    if (boxEnd <= pos || payloadStart > boxEnd) break;
-
-    if (type === "moov" || type === "trak" || type === "mdia") {
-      if (type === "moov") state.sawMoov = true;
-      inspectIsoBmffTracks(bytes, view, payloadStart, boxEnd, state, depth + 1);
-    } else if (type === "hdlr" && payloadStart + 12 <= boxEnd) {
-      // FullBox (4 bytes version/flags) + pre_defined (4 bytes) + handler_type (4 bytes).
-      const handlerType = readAscii(bytes, payloadStart + 8, 4);
-      if (handlerType === "vide") {
-        state.sawVideo = true;
+      if (pos + 16 > end) {
+        state.incomplete = true;
         return;
       }
+      const large = Number(view.getBigUint64(pos + 8, false));
+      if (!Number.isSafeInteger(large) || large < 16) {
+        state.incomplete = true;
+        return;
+      }
+      headerSize = 16;
+      declaredEnd = pos + large;
+      complete = declaredEnd <= end;
+    } else if (size32 < 8) {
+      state.incomplete = true;
+      return;
+    } else {
+      declaredEnd = pos + size32;
+      complete = declaredEnd <= end;
+    }
+    if (!complete) state.incomplete = true;
+    const payloadStart = pos + headerSize;
+    // No clamping for validity; a truncated box still gets scanned for an early `vide`.
+    const boxEnd = complete ? declaredEnd : end;
+    if (payloadStart > boxEnd) {
+      state.incomplete = true;
+      return;
+    }
+
+    if (type === "moov" && parent === "root") {
+      const before = state.incomplete;
+      walkIsoBmffTracks(bytes, view, payloadStart, boxEnd, "moov", state, depth + 1, isPrefix);
+      if (complete && state.incomplete === before) state.sawCompleteMoov = true;
+    } else if (type === "trak" && parent === "moov") {
+      walkIsoBmffTracks(bytes, view, payloadStart, boxEnd, "trak", state, depth + 1, isPrefix);
+    } else if (type === "mdia" && parent === "trak") {
+      walkIsoBmffTracks(bytes, view, payloadStart, boxEnd, "mdia", state, depth + 1, isPrefix);
+    } else if (type === "hdlr" && parent === "mdia") {
+      // FullBox (version/flags) + pre_defined + handler_type, all inside `mdia`.
+      if (complete && payloadStart + 12 <= boxEnd) {
+        const handlerType = readAscii(bytes, payloadStart + 8, 4);
+        if (handlerType === "vide") {
+          state.sawVideo = true;
+          return;
+        }
+      } else {
+        state.incomplete = true;
+      }
+    }
+
+    if (boxEnd <= pos) {
+      state.incomplete = true;
+      return;
     }
     pos = boxEnd;
+  }
+}
+
+interface RiffInspectState {
+  sawVideo: boolean;
+  sawHdrl: boolean;
+  incomplete: boolean;
+  budget: number;
+}
+
+type RiffParent = "root" | "hdrl" | "strl";
+
+function walkRiffAviChunks(
+  bytes: Uint8Array,
+  view: DataView,
+  start: number,
+  end: number,
+  parent: RiffParent,
+  state: RiffInspectState,
+  depth: number,
+): void {
+  if (state.sawVideo) return;
+  if (depth > MAX_CONTAINER_DEPTH) {
+    state.incomplete = true;
+    return;
+  }
+  let pos = start;
+  while (pos < end) {
+    if (state.sawVideo) return;
+    if (state.budget <= 0) {
+      state.incomplete = true;
+      return;
+    }
+    if (pos + 8 > end) {
+      state.incomplete = true;
+      return;
+    }
+    state.budget--;
+    const id = readAscii(bytes, pos, 4);
+    const size = view.getUint32(pos + 4, true);
+    const payloadStart = pos + 8;
+    const declaredEnd = payloadStart + size;
+    const complete = declaredEnd <= end;
+    if (!complete) state.incomplete = true;
+    const chunkEnd = complete ? declaredEnd : end;
+
+    if (id === "LIST" && payloadStart + 4 <= chunkEnd) {
+      const listType = readAscii(bytes, payloadStart, 4);
+      if (parent === "root" && listType === "hdrl") {
+        state.sawHdrl = true;
+        walkRiffAviChunks(bytes, view, payloadStart + 4, chunkEnd, "hdrl", state, depth + 1);
+      } else if (parent === "hdrl" && listType === "strl") {
+        walkRiffAviChunks(bytes, view, payloadStart + 4, chunkEnd, "strl", state, depth + 1);
+      }
+    } else if (id === "strh" && parent === "strl") {
+      if (complete && size >= 4 && payloadStart + 4 <= chunkEnd) {
+        if (readAscii(bytes, payloadStart, 4) === "vids") {
+          state.sawVideo = true;
+          return;
+        }
+      } else {
+        state.incomplete = true;
+      }
+    }
+
+    const paddedNext = payloadStart + size + (size & 1);
+    if (paddedNext > end) {
+      // Only the final word-alignment pad may legitimately be missing at the very end.
+      if (paddedNext === end + 1 && complete) {
+        pos = end;
+        continue;
+      }
+      state.incomplete = true;
+      return;
+    }
+    if (paddedNext <= pos) {
+      state.incomplete = true;
+      return;
+    }
+    pos = paddedNext;
   }
 }
 
 function inspectRiffAviTracks(bytes: Uint8Array): ContainerTrackInspection {
   if (bytes.length < 12) return "unknown";
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let sawHdrl = false;
-  let sawVideo = false;
-  let budget = MAX_CONTAINER_ELEMENTS;
-
-  const walkList = (start: number, end: number, depth: number) => {
-    if (depth > MAX_CONTAINER_DEPTH || sawVideo) return;
-    let pos = start;
-    while (pos + 8 <= end && budget > 0 && !sawVideo) {
-      budget--;
-      const id = readAscii(bytes, pos, 4);
-      const size = view.getUint32(pos + 4, true);
-      const payloadStart = pos + 8;
-      const chunkEnd = Math.min(end, payloadStart + size);
-      if (id === "LIST" && payloadStart + 4 <= chunkEnd) {
-        const listType = readAscii(bytes, payloadStart, 4);
-        if (listType === "hdrl") sawHdrl = true;
-        if (listType === "hdrl" || listType === "strl") {
-          walkList(payloadStart + 4, chunkEnd, depth + 1);
-        }
-      } else if (id === "strh" && payloadStart + 4 <= chunkEnd) {
-        if (readAscii(bytes, payloadStart, 4) === "vids") {
-          sawVideo = true;
-          return;
-        }
-      }
-      const paddedNext = payloadStart + size + (size & 1);
-      if (paddedNext <= pos) break;
-      pos = paddedNext;
-    }
+  const riffDeclaredEnd = 8 + view.getUint32(4, true);
+  const state: RiffInspectState = {
+    sawVideo: false,
+    sawHdrl: false,
+    incomplete: false,
+    budget: MAX_CONTAINER_ELEMENTS,
   };
-
-  walkList(12, bytes.length, 0);
-  if (sawVideo) return "video";
-  return sawHdrl ? "no_video" : "unknown";
+  if (riffDeclaredEnd > bytes.length) state.incomplete = true;
+  const end = Math.min(bytes.length, riffDeclaredEnd);
+  if (end < 12) return "unknown";
+  walkRiffAviChunks(bytes, view, 12, end, "root", state, 0);
+  if (state.sawVideo) return "video";
+  return state.sawHdrl && !state.incomplete ? "no_video" : "unknown";
 }
 
 /**
- * Inspects container track metadata within `bytes` using a bounded parser for
- * ISO-BMFF (MP4/MOV), EBML (WebM/Matroska), and RIFF AVI containers.
+ * Inspects container track metadata within `bytes` using a bounded, parent-aware parser
+ * for ISO-BMFF (MP4/MOV), EBML (WebM/Matroska), and RIFF AVI containers.
+ *
+ * `"no_video"` is returned ONLY when the whole track table was read cleanly: no truncated
+ * box/element, no trailing bytes, and no depth or element-budget exhaustion. Anything
+ * cut short answers `"unknown"`, so a `4096`-byte prefix of a streamed >10 MB video is
+ * never mistaken for an audio-only file.
+ *
+ * @param options.isPrefix true when `bytes` are only the head of a larger stream.
  */
-export function inspectVideoContainerTrack(bytes: Uint8Array): ContainerTrackInspection {
+export function inspectVideoContainerTrack(
+  bytes: Uint8Array,
+  options?: { isPrefix?: boolean },
+): ContainerTrackInspection {
+  const isPrefix = options?.isPrefix === true;
   const sniffed = sniffMediaBytes(bytes);
   if (!sniffed || sniffed.category !== "video") return "no_video";
 
   if (matches(bytes, FTYP_MAGIC, 4)) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const state = { sawMoov: false, sawVideo: false, budget: MAX_CONTAINER_ELEMENTS };
-    inspectIsoBmffTracks(bytes, view, 0, bytes.length, state, 0);
+    const state: IsoInspectState = {
+      sawVideo: false,
+      sawCompleteMoov: false,
+      incomplete: false,
+      budget: MAX_CONTAINER_ELEMENTS,
+    };
+    walkIsoBmffTracks(bytes, view, 0, bytes.length, "root", state, 0, isPrefix);
     if (state.sawVideo) return "video";
-    return state.sawMoov ? "no_video" : "unknown";
+    return state.sawCompleteMoov && !state.incomplete ? "no_video" : "unknown";
   }
 
   if (matches(bytes, [0x1a, 0x45, 0xdf, 0xa3])) {
-    const state = { sawTracks: false, sawVideo: false, budget: MAX_CONTAINER_ELEMENTS };
-    inspectEbmlTracks(bytes, 0, bytes.length, state, 0);
+    const state: EbmlInspectState = {
+      sawVideo: false,
+      sawCompleteTracks: false,
+      sawCluster: false,
+      segmentComplete: false,
+      incomplete: false,
+      budget: MAX_CONTAINER_ELEMENTS,
+    };
+    walkEbmlTracks(bytes, 0, bytes.length, "root", state, 0, isPrefix);
     if (state.sawVideo) return "video";
-    return state.sawTracks ? "no_video" : "unknown";
+    const settled = state.segmentComplete || state.sawCluster;
+    return state.sawCompleteTracks && !state.incomplete && settled ? "no_video" : "unknown";
   }
 
   if (sniffed.mimeType === "video/x-msvideo") {
@@ -474,10 +660,19 @@ function isCompatibleAudioMime(
   if (!sniffed) return true;
   if (sniffed.category === "ogg") return OGG_AUDIO_MIMES.has(canonical);
   if (sniffed.mimeType === "video/webm") {
+    // A WebM/Matroska file whose track table has a video track is never audio, whatever
+    // its DocType says.
+    if (inspectVideoContainerTrack(bytes) === "video") return false;
     const docType = readEbmlDocType(bytes);
     if (docType === "webm") return canonical === "audio/webm";
     if (docType === "matroska") return canonical === "audio/x-matroska";
     return canonical === "audio/webm" || canonical === "audio/x-matroska";
+  }
+  if (sniffed.mimeType === "video/mp4" && matches(bytes, FTYP_MAGIC, 4)) {
+    // ffmpeg writes audio-only `.m4a` with an `isom` major brand, so it sniffs as
+    // video/mp4. Accept it as audio only once the track table proves there is no video.
+    if (canonical !== "audio/mp4" && canonical !== "audio/aac") return false;
+    return inspectVideoContainerTrack(bytes) === "no_video";
   }
   if (sniffed.category !== "audio") return false;
   if (sniffed.mimeType === "audio/mp4") {
@@ -503,12 +698,35 @@ export function isDeclaredMimeCompatibleWithBytes(
   return isCompatibleAudioMime(canonical, sniffed, bytes);
 }
 
+/**
+ * Base64 syntax and padding check that allocates nothing, for payloads too large to
+ * decode just to prove they are decodable.
+ */
+function isSyntacticallyBase64(payload: string): boolean {
+  if (payload.length === 0 || payload.length % 4 !== 0) return false;
+  return /^[A-Za-z0-9+/]+={0,2}$/.test(payload);
+}
+
+/** True when a payload too large to inspect must not be promoted to a video container. */
+function looksLikeUninspectableVideo(payload: string, declaredMime?: string | null): boolean {
+  if (declaredMime && canonicalizeMime(declaredMime).startsWith("video/")) return true;
+  const prefix = decodePrefix(payload);
+  if (!prefix) return false;
+  return sniffMediaBytes(prefix)?.category === "video";
+}
+
 /** Checks whether a normalized `data:` URL's declared MIME matches its magic bytes. */
 export function isDataUrlMimeCompatible(dataUrl: string): boolean {
   const asDataUrl = DATA_URL.exec(dataUrl.trim());
   if (!asDataUrl) return false;
   const mime = asDataUrl[1].trim();
   const payload = asDataUrl[2].replace(/\s+/g, "");
+  if (payload.length > MAX_CONTAINER_INSPECT_BASE64_CHARS) {
+    // Fail closed: an oversized video container can never have its track table checked.
+    if (!isSyntacticallyBase64(payload)) return false;
+    if (looksLikeUninspectableVideo(payload, mime)) return false;
+    return isDeclaredMimeCompatibleWithBytes(mime, decodePrefix(payload));
+  }
   return isDeclaredMimeCompatibleWithBytes(mime, decodePayloadBytes(payload) ?? decodePrefix(payload));
 }
 
@@ -559,7 +777,8 @@ export type Base64MediaOutcome =
  *
  * A declared `data:` URL must have valid base64 bytes whose canonical MIME type
  * matches its sniffed signature/container. A raw payload is sniffed, and
- * `mimeHint` is consulted only when sniffing fails.
+ * `mimeHint` is consulted only when sniffing fails. Each payload is decoded once;
+ * an audio-only container is never promoted to `video/*`.
  */
 export function normalizeBase64Media(
   payload: string | null | undefined,
@@ -572,11 +791,17 @@ export function normalizeBase64Media(
   if (asDataUrl) {
     const mime = asDataUrl[1].trim();
     const normalizedPayload = asDataUrl[2].replace(/\s+/g, "");
-    if (!isDecodableBase64(normalizedPayload)) {
+    const oversized = normalizedPayload.length > MAX_CONTAINER_INSPECT_BASE64_CHARS;
+    const decodedBytes = oversized ? null : decodePayloadBytes(normalizedPayload);
+    if (oversized ? !isSyntacticallyBase64(normalizedPayload) : !decodedBytes) {
       return { ok: false, reason: "undecodable" };
     }
-    const decodedBytes = decodePayloadBytes(normalizedPayload) ?? decodePrefix(normalizedPayload);
-    if (!isDeclaredMimeCompatibleWithBytes(mime, decodedBytes)) {
+    // Oversized payloads cannot have their container track table inspected, so a
+    // video declaration or container signature must fail rather than bypass validation.
+    if (oversized && looksLikeUninspectableVideo(normalizedPayload, mime)) {
+      return { ok: false, reason: "mime_mismatch" };
+    }
+    if (!isDeclaredMimeCompatibleWithBytes(mime, decodedBytes ?? decodePrefix(normalizedPayload))) {
       return { ok: false, reason: "mime_mismatch" };
     }
     return { ok: true, dataUrl: `data:${mime};base64,${normalizedPayload}` };
@@ -587,9 +812,31 @@ export function normalizeBase64Media(
   if (trimmed.startsWith("data:")) return { ok: false, reason: "unrecognised_type" };
 
   const stripped = trimmed.replace(/\s+/g, "");
-  if (!isDecodableBase64(stripped)) return { ok: false, reason: "undecodable" };
+  const oversized = stripped.length > MAX_CONTAINER_INSPECT_BASE64_CHARS;
+  const decodedBytes = oversized ? null : decodePayloadBytes(stripped);
+  if (oversized ? !isSyntacticallyBase64(stripped) : !decodedBytes) {
+    return { ok: false, reason: "undecodable" };
+  }
+  if (oversized && looksLikeUninspectableVideo(stripped, mimeHint)) {
+    return { ok: false, reason: "mime_mismatch" };
+  }
 
-  const mimeType = sniffBase64MimeType(stripped) ?? (mimeHint?.trim() || null);
+  const sniffBytes = decodedBytes ?? decodePrefix(stripped);
+  const sniffed = sniffBytes ? sniffMediaBytes(sniffBytes) : null;
+
+  if (sniffed?.category === "video") {
+    // An audio-only container must not be promoted to video/*. Only a declared hint
+    // that is genuinely compatible with the bytes (audio/webm, audio/mp4) may stand.
+    if (!decodedBytes || inspectVideoContainerTrack(decodedBytes) === "no_video") {
+      const hinted = mimeHint?.trim();
+      if (hinted && isDeclaredMimeCompatibleWithBytes(hinted, sniffBytes)) {
+        return { ok: true, dataUrl: `data:${hinted};base64,${stripped}` };
+      }
+      return { ok: false, reason: "mime_mismatch" };
+    }
+  }
+
+  const mimeType = sniffed?.mimeType ?? (mimeHint?.trim() || null);
   if (!mimeType) return { ok: false, reason: "unrecognised_type" };
 
   return { ok: true, dataUrl: `data:${mimeType};base64,${stripped}` };

@@ -2,6 +2,8 @@
  * This module decides where bytes are written; src/lib/openinary.ts derives the URL a browser reads. Change one and change the other, or reads stop finding writes.
  */
 
+import { cancelStreamBestEffort } from "./mediaUrlSecurity.ts";
+
 export interface OpeninaryConfig { serverUrl: string; apiKey: string; folderPrefix: string }
 export interface OpeninaryFile { name: string; path: string; size: number; mtime?: string }
 export interface OpeninaryFolder { name: string; path: string }
@@ -208,7 +210,7 @@ function createStreamedMultipart(
       if (!done) {
         sent += value.byteLength;
         if (sent > file.byteCount) {
-          await reader.cancel().catch(() => {});
+          await cancelStreamBestEffort(() => reader.cancel());
           controller.error(new Error(`Source sent more than the ${file.byteCount} bytes it declared`));
           return;
         }
@@ -224,7 +226,7 @@ function createStreamedMultipart(
       controller.close();
     },
     cancel(reason) {
-      return reader.cancel(reason);
+      return cancelStreamBestEffort(() => reader.cancel(reason));
     },
   });
 
@@ -232,7 +234,7 @@ function createStreamedMultipart(
     body,
     contentType: `multipart/form-data; boundary=${boundary}`,
     contentLength: preamble.byteLength + file.byteCount + epilogue.byteLength,
-    cancelSource: () => reader.cancel().catch(() => {}),
+    cancelSource: () => cancelStreamBestEffort(() => reader.cancel()),
   };
 }
 
@@ -267,7 +269,7 @@ export async function uploadStreamToOpeninary(
     const existing = await (options.lister ?? listOpeninaryFolder)(config, target.folder);
     const match = existing.find((file) => file.name === fileName && shouldAdoptOpeninaryFile(file, requested, target.byteCount));
     if (match) {
-      await source.cancel().catch(() => {});
+      await cancelStreamBestEffort(() => source.cancel());
       return { success: true, adopted: true, path: match.path, url: openinaryDeliveryUrl(config, match.path) };
     }
     const multipart = createStreamedMultipart({ folder: target.folder }, {
@@ -296,7 +298,7 @@ export async function uploadStreamToOpeninary(
     }
     return outcome;
   } catch (error) {
-    await (cancelSource ? cancelSource() : source.cancel().catch(() => {}));
+    await (cancelSource ? cancelSource() : cancelStreamBestEffort(() => source.cancel()));
     return { success: false, error: error instanceof Error ? error.message : String(error) };
   }
 }

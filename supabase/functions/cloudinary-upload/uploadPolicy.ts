@@ -103,7 +103,10 @@ function isPdfBytes(bytes: Uint8Array): boolean {
   return bytes.length >= PDF_MAGIC.length && PDF_MAGIC.every((b, i) => bytes[i] === b);
 }
 
-function resolveFromSniffedBytes(bytes?: Uint8Array | null): SniffResolution | null {
+function resolveFromSniffedBytes(
+  bytes?: Uint8Array | null,
+  options?: { isPrefix?: boolean },
+): SniffResolution | null {
   if (!bytes || bytes.length === 0) return null;
   const sniffedExt = extensionForBytes(bytes);
   if (sniffedExt) {
@@ -114,7 +117,9 @@ function resolveFromSniffedBytes(bytes?: Uint8Array | null): SniffResolution | n
   if (sniffedMedia) {
     if (
       sniffedMedia.category === "video" &&
-      inspectVideoContainerTrack(bytes) === "no_video"
+      // Only a fully-read, audio-only track table may reject a video. A truncated
+      // prefix of a streamed file answers "unknown" and stays on the normal route.
+      inspectVideoContainerTrack(bytes, { isPrefix: options?.isPrefix === true }) === "no_video"
     ) {
       return {
         ok: false,
@@ -205,11 +210,14 @@ export function resolveUpload(input: {
   bytes?: Uint8Array | null;
   contentType?: string | null;
   isExternalUrl?: boolean;
+  /** True when `bytes` are only the head of a larger stream (container tables may be cut short). */
+  isPrefixBytes?: boolean;
 }): UploadResolution {
   const originalFilename = originalBasename(input.fileName);
+  const sniffOptions = { isPrefix: input.isPrefixBytes === true };
 
   if (input.isExternalUrl) {
-    const byBytes = resolveFromSniffedBytes(input.bytes);
+    const byBytes = resolveFromSniffedBytes(input.bytes, sniffOptions);
     if (byBytes) {
       return finalizeSniffedResolution(byBytes, originalFilename, input.contentType);
     }
@@ -227,7 +235,7 @@ export function resolveUpload(input: {
     return { ok: true, upload: { ext: explicit, entry: MEDIA_TYPES[explicit], originalFilename } };
   }
 
-  const byBytes = resolveFromSniffedBytes(input.bytes);
+  const byBytes = resolveFromSniffedBytes(input.bytes, sniffOptions);
   if (byBytes) {
     return finalizeSniffedResolution(byBytes, originalFilename, input.contentType);
   }

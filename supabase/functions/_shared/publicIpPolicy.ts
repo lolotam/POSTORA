@@ -147,11 +147,3 @@ export function isInternalHostname(rawHostname: string): boolean {
     clean.endsWith(".corp") ||
     clean.endsWith(".arpa");
 }
-
-/**
- * Formats an IP literal for Deno's TCP proxy transport (`[::1]` for IPv6, `1.2.3.4` for IPv4).
- */
-export function formatTcpProxyHost(rawIp: string): string {
-  const clean = normalizeHostname(rawIp);
-  return clean.includes(":") ? `[${clean}]` : clean;
-}

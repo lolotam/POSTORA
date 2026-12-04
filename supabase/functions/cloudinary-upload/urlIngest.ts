@@ -13,12 +13,12 @@ import {
   DEFAULT_MEDIA_MAX_REDIRECTS,
   type DnsResolver,
   fetchWithPinnedDestination,
-  type HttpClientFactory,
   type HttpClientLike,
   MEDIA_URL_NOT_ALLOWED,
   MEDIA_URL_TIMEOUT,
   type MediaFetcher,
   MediaUrlSecurityError,
+  type PinnedDialer,
   resolvePublicMediaUrl,
 } from "../_shared/mediaUrlSecurity.ts";
 
@@ -226,7 +226,7 @@ export interface SafeFetchExternalOptions {
   maxRedirects?: number;
   fetcher?: MediaFetcher;
   resolveDns?: DnsResolver | null;
-  createHttpClient?: HttpClientFactory | null;
+  dialer?: PinnedDialer | null;
   signal?: AbortSignal;
 }
 
@@ -301,7 +301,7 @@ export async function openExternalFetch(
           signal: controller.signal,
           fetcher,
           useDefaultFetch,
-          createHttpClient: options.createHttpClient,
+          dialer: options.dialer,
         });
         response = fetched.response;
         activeClient = fetched.client;

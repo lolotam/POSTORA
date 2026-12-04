@@ -3,6 +3,8 @@ import {
   describeBase64Failure,
   hasConfirmedVideoDataUrlBytes,
   hasConfirmedVideoTrackDataUrlBytes,
+  inspectVideoContainerTrack,
+  isDataUrlMimeCompatible,
   normalizeBase64Media,
   sniffBase64MimeType,
   sniffMediaBytes,
@@ -324,4 +326,158 @@ Deno.test("MIME validation rejects contradictory subtypes while honoring canonic
   assertEquals(normalizeBase64Media(`data:audio/mp3;base64,${mp3B64}`).ok, true);
   assertEquals(normalizeBase64Media(`data:audio/x-wav;base64,${wavB64}`).ok, true);
   assertEquals(normalizeBase64Media(`data:video/x-matroska;base64,${mkvVideoB64}`).ok, true);
+});
+
+function uint32le(value: number): Uint8Array {
+  return new Uint8Array([
+    value & 0xff,
+    (value >>> 8) & 0xff,
+    (value >>> 16) & 0xff,
+    (value >>> 24) & 0xff,
+  ]);
+}
+
+function riffChunk(id: string, payload: Uint8Array): Uint8Array {
+  return concatBytes(asciiBytes(id), uint32le(payload.length), payload);
+}
+
+function riffList(listType: string, payload: Uint8Array): Uint8Array {
+  return riffChunk("LIST", concatBytes(asciiBytes(listType), payload));
+}
+
+/** RIFF 'AVI ' -> LIST 'hdrl' -> LIST 'strl' -> strh with the given stream type. */
+function buildAvi(streamType: string, hdrlSizeOverride?: number): Uint8Array {
+  const strh = riffChunk("strh", asciiBytes(streamType));
+  const strl = riffList("strl", strh);
+  const hdrl = hdrlSizeOverride === undefined
+    ? riffList("hdrl", strl)
+    : concatBytes(asciiBytes("LIST"), uint32le(hdrlSizeOverride), asciiBytes("hdrl"), strl);
+  return concatBytes(asciiBytes("RIFF"), uint32le(4 + hdrl.length), asciiBytes("AVI "), hdrl);
+}
+
+function buildWebmWithCluster(docType: string, trackTypes: number[]): Uint8Array {
+  const docBytes = asciiBytes(docType);
+  const docTypeElem = new Uint8Array([0x42, 0x82, 0x80 | docBytes.length, ...docBytes]);
+  const ebml = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x80 | docTypeElem.length, ...docTypeElem]);
+  const trackEntries = trackTypes.map((t) => new Uint8Array([0xae, 0x83, 0x83, 0x81, t]));
+  const tracksBody = concatBytes(...trackEntries);
+  const tracks = new Uint8Array([0x16, 0x54, 0xae, 0x6b, 0x80 | tracksBody.length, ...tracksBody]);
+  const cluster = new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x81, 0x00]);
+  const segmentBody = concatBytes(tracks, cluster);
+  const segment = new Uint8Array([0x18, 0x53, 0x80, 0x67, 0x80 | segmentBody.length, ...segmentBody]);
+  return concatBytes(ebml, segment);
+}
+
+Deno.test("a truncated moov or hdrl answers unknown, never a proven audio-only container", () => {
+  const completeAudioOnly = buildIsoMp4WithTracks(["soun"]);
+  assertEquals(inspectVideoContainerTrack(completeAudioOnly), "no_video");
+
+  const truncated = completeAudioOnly.slice(0, completeAudioOnly.length - 6);
+  assertEquals(inspectVideoContainerTrack(truncated), "unknown");
+  assertEquals(inspectVideoContainerTrack(truncated, { isPrefix: true }), "unknown");
+
+  // A header-only stub has no track table at all, so it stays unknown rather than
+  // becoming a rejection (backward compatible with existing callers).
+  const headerOnly = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+  assertEquals(inspectVideoContainerTrack(headerOnly), "unknown");
+});
+
+Deno.test("RIFF AVI requires root -> hdrl -> strl -> strh and a complete hdrl", () => {
+  assertEquals(inspectVideoContainerTrack(buildAvi("vids")), "video");
+  assertEquals(inspectVideoContainerTrack(buildAvi("auds")), "no_video");
+
+  // An hdrl that overruns the buffer was never read to its end.
+  const strlLength = riffList("strl", riffChunk("strh", asciiBytes("auds"))).length;
+  assertEquals(inspectVideoContainerTrack(buildAvi("auds", strlLength + 4 + 64)), "unknown");
+});
+
+Deno.test("EBML settles the track table on a clean Segment end or a following Cluster", () => {
+  const audioOnlyComplete = buildWebmWithTracks("webm", [2]);
+  assertEquals(inspectVideoContainerTrack(audioOnlyComplete), "no_video");
+
+  // A streamed prefix cannot prove the Segment ended, so it stays unknown.
+  assertEquals(inspectVideoContainerTrack(audioOnlyComplete, { isPrefix: true }), "unknown");
+
+  // A Cluster after Tracks settles the table even in a prefix.
+  const withCluster = buildWebmWithCluster("webm", [2]);
+  assertEquals(inspectVideoContainerTrack(withCluster), "no_video");
+  assertEquals(inspectVideoContainerTrack(withCluster, { isPrefix: true }), "no_video");
+
+  assertEquals(inspectVideoContainerTrack(buildWebmWithCluster("webm", [1])), "video");
+});
+
+Deno.test("the EBML unknown-size sentinel is recognised instead of aborting the walk", () => {
+  const docBytes = asciiBytes("webm");
+  const docTypeElem = new Uint8Array([0x42, 0x82, 0x80 | docBytes.length, ...docBytes]);
+  const ebml = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x80 | docTypeElem.length, ...docTypeElem]);
+  const trackEntry = new Uint8Array([0xae, 0x83, 0x83, 0x81, 0x01]);
+  const tracks = new Uint8Array([0x16, 0x54, 0xae, 0x6b, 0x80 | trackEntry.length, ...trackEntry]);
+  // 01 FF FF FF FF FF FF FF = 2^56 - 1, the EBML "unknown size" sentinel.
+  const segmentHeader = new Uint8Array([0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+  assertEquals(inspectVideoContainerTrack(concatBytes(ebml, segmentHeader, tracks)), "video");
+});
+
+Deno.test("a track handler outside its mandatory parent chain cannot spoof a video track", () => {
+  const ftyp = isoBox("ftyp", concatBytes(asciiBytes("isom"), new Uint8Array([0, 0, 2, 0]), asciiBytes("isom")));
+  const hdlr = isoBox("hdlr", concatBytes(new Uint8Array(8), asciiBytes("vide"), new Uint8Array(4)));
+  // `hdlr` directly under `moov` (no trak/mdia) is not a track handler.
+  const spoof = concatBytes(ftyp, isoBox("moov", hdlr));
+  assertEquals(inspectVideoContainerTrack(spoof), "no_video");
+});
+
+Deno.test("an exhausted element budget answers unknown", () => {
+  const ftyp = isoBox("ftyp", concatBytes(asciiBytes("isom"), new Uint8Array([0, 0, 2, 0]), asciiBytes("isom")));
+  const moov = isoBox(
+    "moov",
+    isoBox("trak", isoBox("mdia", isoBox("hdlr", concatBytes(new Uint8Array(8), asciiBytes("soun"), new Uint8Array(4))))),
+  );
+  const filler = Array.from({ length: 5000 }, () => isoBox("free", new Uint8Array(0)));
+  assertEquals(inspectVideoContainerTrack(concatBytes(ftyp, ...filler, moov)), "unknown");
+});
+
+Deno.test("raw base64 never promotes an audio-only container to video/*", () => {
+  const audioOnly = toB64(buildIsoMp4WithTracks(["soun"]));
+  assertEquals(normalizeBase64Media(audioOnly), { ok: false, reason: "mime_mismatch" });
+
+  // A declared hint the bytes genuinely satisfy may stand.
+  const hinted = normalizeBase64Media(audioOnly, "audio/mp4");
+  assertEquals(hinted.ok, true);
+  if (hinted.ok) assertEquals(hinted.dataUrl, `data:audio/mp4;base64,${audioOnly}`);
+});
+
+Deno.test("WebM and ISO-BMFF audio declarations require a proven absence of video tracks", () => {
+  const webmVideo = toB64(buildWebmWithTracks("webm", [1]));
+  const webmAudio = toB64(buildWebmWithTracks("webm", [2]));
+  assertEquals(normalizeBase64Media(`data:audio/webm;base64,${webmVideo}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+  assertEquals(normalizeBase64Media(`data:audio/webm;base64,${webmAudio}`).ok, true);
+
+  // ffmpeg writes audio-only .m4a with an `isom` brand, which sniffs as video/mp4.
+  const mp4AudioOnly = toB64(buildIsoMp4WithTracks(["soun"]));
+  assertEquals(normalizeBase64Media(`data:audio/mp4;base64,${mp4AudioOnly}`).ok, true);
+  assertEquals(normalizeBase64Media(`data:audio/aac;base64,${mp4AudioOnly}`).ok, true);
+  assertEquals(normalizeBase64Media(`data:video/mp4;base64,${mp4AudioOnly}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+
+  const mp4Video = toB64(buildIsoMp4WithTracks(["vide"]));
+  assertEquals(normalizeBase64Media(`data:audio/mp4;base64,${mp4Video}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+});
+
+Deno.test("a video container too large to inspect fails closed instead of bypassing track validation", () => {
+  const header = toB64(new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]));
+  const payload = header + "A".repeat(20 * 1024 * 1024 + 64);
+  assertEquals(payload.length > 20 * 1024 * 1024, true);
+  assertEquals(normalizeBase64Media(`data:video/mp4;base64,${payload}`), {
+    ok: false,
+    reason: "mime_mismatch",
+  });
+  assertEquals(normalizeBase64Media(payload), { ok: false, reason: "mime_mismatch" });
+  assertEquals(isDataUrlMimeCompatible(`data:video/mp4;base64,${payload}`), false);
 });

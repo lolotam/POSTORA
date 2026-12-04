@@ -257,9 +257,11 @@ Deno.test("external URL ingestion never lets a conflicting video/mp4 Content-Typ
   assertEquals(m4aResolved.ok, false);
 
   // Audio-only WebM (TrackType = 2) must not be accepted as video/mp4 or video/webm.
+  // The Segment declares exactly its 10 payload bytes, so the track table is read to
+  // its end and the verdict is a proven "no_video".
   const webmAudioOnly = new Uint8Array([
     0x1a, 0x45, 0xdf, 0xa3, 0x87, 0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d,
-    0x18, 0x53, 0x80, 0x67, 0x8c,
+    0x18, 0x53, 0x80, 0x67, 0x8a,
     0x16, 0x54, 0xae, 0x6b, 0x85,
     0xae, 0x83, 0x83, 0x81, 0x02,
   ]);
@@ -273,4 +275,25 @@ Deno.test("external URL ingestion never lets a conflicting video/mp4 Content-Typ
     }).ok,
     false,
   );
+
+  // The same bytes with a Segment that overruns the buffer are a CUT-OFF container: the
+  // track table cannot be proven audio-only, so the upload must not be rejected as one.
+  const webmAudioOnlyTruncated = new Uint8Array([
+    0x1a, 0x45, 0xdf, 0xa3, 0x87, 0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d,
+    0x18, 0x53, 0x80, 0x67, 0x8c,
+    0x16, 0x54, 0xae, 0x6b, 0x85,
+    0xae, 0x83, 0x83, 0x81, 0x02,
+  ]);
+  const truncatedResolved = resolveUpload({
+    fileName: "clip.mp4",
+    fileType: "video",
+    bytes: webmAudioOnlyTruncated,
+    contentType: "video/mp4",
+    isExternalUrl: true,
+    isPrefixBytes: true,
+  });
+  assertEquals(truncatedResolved.ok, true);
+  if (truncatedResolved.ok) {
+    assertEquals(truncatedResolved.upload.entry.kind, "video");
+  }
 });

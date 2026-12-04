@@ -1,8 +1,52 @@
 import { assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { openExternalFetch, prefixedStream, readCappedBytes, readPrefix, safeFetchExternal, streamedSourceLength, STREAM_INGEST_MAX_BYTES, streamFailureMessage, streamIngestCap, streamProviders } from "./urlIngest.ts";
-import { type DnsResolver, type HttpClientFactory, MEDIA_URL_NOT_ALLOWED, MEDIA_URL_TIMEOUT, MediaUrlSecurityError } from "../_shared/mediaUrlSecurity.ts";
+import { type DnsResolver, MEDIA_URL_NOT_ALLOWED, MEDIA_URL_TIMEOUT, MediaUrlSecurityError, type PinnedDialer, type PinnedSocket } from "../_shared/mediaUrlSecurity.ts";
 
 const MB = 1024 * 1024;
+
+/** Replays a fixed response script and records the request bytes. */
+class ScriptedSocket implements PinnedSocket {
+  readonly written: Uint8Array[] = [];
+  closed = false;
+  private readonly chunks: Uint8Array[];
+  private readonly offsets: number[];
+
+  constructor(chunks: Uint8Array[]) {
+    this.chunks = [...chunks];
+    this.offsets = chunks.map(() => 0);
+  }
+
+  read(p: Uint8Array): Promise<number | null> {
+    while (this.chunks.length > 0) {
+      const head = this.chunks[0];
+      const offset = this.offsets[0];
+      const available = head.byteLength - offset;
+      if (available === 0) {
+        this.chunks.shift();
+        this.offsets.shift();
+        continue;
+      }
+      const count = Math.min(available, p.byteLength);
+      p.set(head.subarray(offset, offset + count), 0);
+      this.offsets[0] = offset + count;
+      if (this.offsets[0] === head.byteLength) {
+        this.chunks.shift();
+        this.offsets.shift();
+      }
+      return Promise.resolve(count);
+    }
+    return Promise.resolve(null);
+  }
+
+  write(p: Uint8Array): Promise<number> {
+    this.written.push(p.slice());
+    return Promise.resolve(p.byteLength);
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+}
 
 function chunked(...chunks: number[][]): ReadableStream<Uint8Array> {
   return new ReadableStream({
@@ -236,28 +280,34 @@ Deno.test("openExternalFetch pins validated IPs on each hop, rejects malformed r
   assertEquals(malformedErr.code, MEDIA_URL_NOT_ALLOWED);
   assertEquals(malformedErr.message.includes("bad-redirect-token"), false);
 
-  // 2. TCP-pinned HttpClient is created per hop and closed on redirect and dispose
+  // 2. Every hop is dialled straight at its validated IP, and the socket is closed on
+  //    redirect and on dispose.
   const pins: Array<{ hostname: string; port: number }> = [];
-  let closed = 0;
-  const createHttpClient: HttpClientFactory = (opts) => {
-    pins.push({ hostname: opts.proxy.hostname, port: opts.proxy.port });
-    return {
-      close() {
-        closed++;
-      },
-    };
+  const tlsHosts: string[] = [];
+  const encoder = new TextEncoder();
+  const hop1 = new ScriptedSocket([
+    encoder.encode("HTTP/1.1 302 Found\r\nLocation: https://cdn.example.com:8443/hop2\r\nContent-Length: 0\r\n\r\n"),
+  ]);
+  const hop2 = new ScriptedSocket([
+    encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n\x01\x02\x03"),
+  ]);
+  const scripted = [hop1, hop2];
+  let dialIndex = 0;
+  const dialer: PinnedDialer = {
+    connectTcp: (options) => {
+      pins.push({ hostname: options.hostname, port: options.port });
+      const socket = scripted[dialIndex++];
+      if (!socket) return Promise.reject(new Error("no scripted socket left"));
+      return Promise.resolve(socket);
+    },
+    startTls: (conn, options) => {
+      tlsHosts.push(options.hostname);
+      return Promise.resolve(conn);
+    },
   };
   const session = await openExternalFetch("https://public.example.com/hop1", {
     resolveDns: publicDns,
-    createHttpClient,
-    fetcher: (input) => {
-      if (String(input).endsWith("/hop1")) {
-        return Promise.resolve(
-          new Response(null, { status: 302, headers: { location: "https://cdn.example.com:8443/hop2" } }),
-        );
-      }
-      return Promise.resolve(new Response(new Uint8Array([1, 2, 3]), { status: 200 }));
-    },
+    dialer,
   });
   await session.response.body?.cancel();
   session.dispose();
@@ -265,7 +315,9 @@ Deno.test("openExternalFetch pins validated IPs on each hop, rejects malformed r
     { hostname: "93.184.216.34", port: 443 },
     { hostname: "93.184.216.34", port: 8443 },
   ]);
-  assertEquals(closed, 2);
+  assertEquals(tlsHosts, ["public.example.com", "cdn.example.com"]);
+  assertEquals(hop1.closed, true);
+  assertEquals(hop2.closed, true);
 
   // 3. A stream whose cancel() never settles never blocks timeout or byte-cap errors
   let aborted = false;

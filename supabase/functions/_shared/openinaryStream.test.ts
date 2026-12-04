@@ -95,3 +95,50 @@ Deno.test("uploadStreamToOpeninary cancels the locked source stream when Openina
     assertEquals(sourceCanceled, true, mode);
   }
 });
+
+Deno.test("adoption cancels a source whose cancel() never settles, and still returns the stored path", async () => {
+  let sourceCanceled = false;
+  const hangingSource = new ReadableStream<Uint8Array>({
+    pull() {
+      return new Promise(() => {});
+    },
+    cancel() {
+      sourceCanceled = true;
+      // An unresponsive origin connection must not hold the worker open.
+      return new Promise(() => {});
+    },
+  });
+  const fetcher = (() => {
+    throw new Error("an adopted upload must not post");
+  }) as typeof fetch;
+
+  const started = Date.now();
+  const result = await uploadStreamToOpeninary(CONFIG, hangingSource, TARGET, {
+    fetcher,
+    lister: () => Promise.resolve([{ name: "postora_x_1.mp4", path: PATH, size: 6 }]),
+  });
+
+  assertEquals(result.adopted, true);
+  assertEquals(result.path, PATH);
+  assertEquals(sourceCanceled, true);
+  assertEquals(Date.now() - started < 5000, true, "adoption must not wait on the hanging cancel()");
+});
+
+Deno.test("a multipart body cancel is bounded by an unresponsive source cancel", async () => {
+  let readerCancelRequested = false;
+  const src = new ReadableStream<Uint8Array>({
+    pull() {
+      return new Promise(() => {});
+    },
+    cancel() {
+      readerCancelRequested = true;
+      return new Promise(() => {});
+    },
+  });
+  const multipart = streamedMultipart({}, { field: "files", name: "a", mime: "x", source: src, byteCount: 6 });
+
+  const started = Date.now();
+  await multipart.body.cancel("caller gave up");
+  assertEquals(readerCancelRequested, true);
+  assertEquals(Date.now() - started < 5000, true, "body cancel must not wait on the hanging cancel()");
+});

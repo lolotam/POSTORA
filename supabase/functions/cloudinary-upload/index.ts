@@ -3,7 +3,7 @@ import { isServiceRoleBearer } from "./serviceCaller.ts";
 import { getOpeninaryConfig, openinaryTarget, openinaryDeliveryUrl, uploadBytesToOpeninary, uploadStreamToOpeninary } from "../_shared/openinary.ts";
 import { mediaQuotaBody } from "../_shared/mediaQuotaError.ts";
 import { logToDatabase } from "../_shared/logging.ts";
-import { MEDIA_DECODED_BYTE_CAP, dedupeEligible, formatUploadLimit, type UploadLimits } from "../_shared/mediaTypes.ts";
+import { MEDIA_DECODED_BYTE_CAP, dedupeEligible, formatUploadLimit, originalBasename, type UploadLimits } from "../_shared/mediaTypes.ts";
 import { readUploadLimits } from "../_shared/uploadLimitsSetting.ts";
 import {
   BodyTooLargeError,
@@ -20,7 +20,7 @@ import { getTodayFolder, mediaPublicId, sanitizeEmailForFolder } from "./objectN
 import { commitMediaReplace, parseReplaceMediaFileId, prepareMediaReplace, type ReplaceTargetRow, type ReplaceUploadFacts } from "./replace.ts";
 import { deleteJustUploaded, mediaQuotaPreflight, quotaInsertRefusal } from "./mediaQuota.ts";
 import { type ExternalFetchSession, openExternalFetch, prefixedStream, readCappedBytes, readPrefix, streamedSourceLength, streamFailureMessage, streamIngestCap, streamProviders } from "./urlIngest.ts";
-import { cancelStreamBestEffort, MediaUrlSecurityError, redactUrlsInMessage } from "../_shared/mediaUrlSecurity.ts";
+import { cancelStreamBestEffort, type DnsResolver, type MediaFetcher, MediaUrlSecurityError, redactUrlsInMessage } from "../_shared/mediaUrlSecurity.ts";
 import { mergeDuplicateAssociations } from "./dedupeMerge.ts";
 
 const corsHeaders = {
@@ -39,7 +39,111 @@ interface UploadRequest {
   subfolder?: string; // Override daily folder with a custom subfolder
   skipMediaFiles?: boolean; // Skip media_files DB insert (for non-media assets like avatars)
   replaceMediaFileId?: string; // Swap this owned media_files row instead of inserting one
-  idempotencyKey?: string; // Optional deduplication key for retries and streamed URLs
+  /**
+   * Best-effort deduplication for SEQUENTIAL retries only: within five minutes of a
+   * completed upload, repeating a request with the same key returns the stored asset
+   * instead of re-fetching a single-use or expiring source URL. It is NOT a concurrent
+   * pre-upload reservation — two isolates racing on the same key can both upload.
+   * Making that atomic needs a dedicated migration, tracked separately (0 migrations here).
+   */
+  idempotencyKey?: string;
+}
+
+/** Test seams. Production leaves both undefined and uses the pinned SSRF transport. */
+export interface CloudinaryUploadDeps {
+  externalFetcher?: MediaFetcher;
+  resolveDns?: DnsResolver;
+}
+
+const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
+
+/** Requested `fileType` values and the stored `file_type` values they may correspond to. */
+const STORED_TYPES_FOR_REQUEST: Readonly<Record<string, readonly string[]>> = {
+  image: ["image", "gif"],
+  gif: ["gif", "image"],
+  video: ["video"],
+  audio: ["audio"],
+  document: ["document"],
+  raw: ["raw"],
+};
+
+interface IdempotentMediaRow {
+  id: string;
+  file_path: string | null;
+  cloudinary_public_id: string | null;
+  file_type?: string | null;
+  platforms?: unknown;
+  social_account_ids?: unknown;
+  current_object_version?: unknown;
+  retention_state?: unknown;
+  metadata?: Record<string, unknown> | null;
+}
+
+/** Narrow view of the PostgREST builder this lookup needs, so no `any` is required. */
+interface IdempotentRowQuery {
+  select(columns: string): IdempotentRowQuery;
+  eq(column: string, value: unknown): IdempotentRowQuery;
+  gt(column: string, value: unknown): IdempotentRowQuery;
+  order(column: string, options: { ascending: boolean }): IdempotentRowQuery;
+  limit(count: number): Promise<{ data: unknown; error: unknown }>;
+}
+
+interface IdempotencyLookupClient {
+  from(table: string): IdempotentRowQuery;
+}
+
+/**
+ * Looks up a recent row by its stored idempotency key. The key is caller-controlled, so it
+ * is only ever bound with `.eq(...)` — never interpolated into an `.or(...)` filter string.
+ */
+async function findIdempotentMediaRow(
+  rawClient: unknown,
+  userId: string,
+  idempotencyKey: string,
+  windowStart: string,
+): Promise<IdempotentMediaRow | null> {
+  const dbClient = rawClient as IdempotencyLookupClient;
+  const { data, error } = await dbClient
+    .from("media_files")
+    .select("id, file_path, cloudinary_public_id, file_type, platforms, social_account_ids, metadata, current_object_version, retention_state")
+    .eq("user_id", userId)
+    .eq("metadata->>idempotency_key", idempotencyKey)
+    .gt("created_at", windowStart)
+    .order("created_at", { ascending: false })
+    .limit(5);
+  if (error || !Array.isArray(data)) return null;
+  const usable = (data as IdempotentMediaRow[]).filter((row) => row?.retention_state !== "deleting");
+  return usable[0] ?? null;
+}
+
+/**
+ * A key may only be replayed for the same request. Rows written before fingerprints
+ * existed fall back to the declared inputs they do record.
+ */
+function idempotencyRowMatches(
+  row: IdempotentMediaRow,
+  fingerprint: string,
+  requested: { originalFilename: string; fileType: string; contentSha256: string | null },
+): boolean {
+  const meta = (row.metadata ?? {}) as Record<string, unknown>;
+  const storedFingerprint = typeof meta.idempotency_fingerprint === "string"
+    ? meta.idempotency_fingerprint
+    : null;
+  if (storedFingerprint) return storedFingerprint === fingerprint;
+
+  const rowName = typeof meta.original_filename === "string" ? meta.original_filename : null;
+  if (rowName !== requested.originalFilename) return false;
+  if (
+    typeof row.file_type === "string" &&
+    !(STORED_TYPES_FOR_REQUEST[requested.fileType] ?? []).includes(row.file_type)
+  ) {
+    return false;
+  }
+  const rowHash = typeof meta.content_sha256 === "string" ? meta.content_sha256.toLowerCase() : null;
+  if (requested.contentSha256 && rowHash && rowHash !== requested.contentSha256.toLowerCase()) {
+    return false;
+  }
+  return true;
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
@@ -89,7 +193,10 @@ async function logUploadRefusal(userId: string | undefined, message: string, met
 // before forwarding bytes to storage providers.
 const MAX_EXTERNAL_BYTES = MEDIA_DECODED_BYTE_CAP;
 
-export async function handleCloudinaryUpload(req: Request): Promise<Response> {
+export async function handleCloudinaryUpload(
+  req: Request,
+  deps?: CloudinaryUploadDeps,
+): Promise<Response> {
   // Handle CORS preflight
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
@@ -264,6 +371,13 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
       ? parsedBody.idempotencyKey
       : req.headers.get("Idempotency-Key") ?? "";
     const idempotencyKey = rawIdempotencyKey.trim() || null;
+    if (idempotencyKey && idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+      await logUploadRefusal(userId, "Rejected upload", { reason: "idempotency_key_too_long" });
+      return new Response(
+        JSON.stringify({ success: false, error: `idempotencyKey must be at most ${MAX_IDEMPOTENCY_KEY_LENGTH} characters` }),
+        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
     const replaceRequest = parseReplaceMediaFileId(parsedBody);
     if (replaceRequest.error) {
       await logUploadRefusal(userId, "Rejected replace", { reason: "replace_invalid_id" });
@@ -304,6 +418,8 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
     let uploadSource = externalUrl || "";
     let incomingFileSize: number | null = null;
     let contentSha256: string | null = null;
+    let idempotencyFingerprint: string | null = null;
+    const dedupeWindowStart = new Date(Date.now() - 5 * 60 * 1000).toISOString();
     let externalSession: ExternalFetchSession | null = null;
     let unconsumedReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     let externalStreamConsumed = false;
@@ -361,9 +477,71 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
             { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
           );
         }
-      } else if (externalUrl) {
+        contentSha256 = await sha256Hex(payloadBytes);
+      }
+
+      // Pre-fetch keyed lookup. A retry carrying the same idempotencyKey must be answered
+      // from storage, never by re-opening a single-use or expiring source URL.
+      if (idempotencyKey && !replaceRequest.id && !skipMediaFiles) {
+        const fingerprintSource = externalUrl
+          ? `url:${fileType}\0${originalBasename(fileName)}\0${externalUrl.trim()}`
+          : fileData && contentSha256
+            ? `b64:${fileType}\0${originalBasename(fileName)}\0${contentSha256}`
+            : null;
+        if (fingerprintSource) {
+          idempotencyFingerprint = await sha256Hex(new TextEncoder().encode(fingerprintSource));
+          const candidate = await findIdempotentMediaRow(dbClient, userId, idempotencyKey, dedupeWindowStart);
+          if (candidate) {
+            const matches = idempotencyRowMatches(candidate, idempotencyFingerprint, {
+              originalFilename: originalBasename(fileName),
+              fileType,
+              contentSha256,
+            });
+            if (!matches) {
+              await logUploadRefusal(userId, "Rejected idempotent retry", {
+                reason: "idempotency_key_conflict",
+                mediaFileId: candidate.id,
+              });
+              return new Response(
+                JSON.stringify({ success: false, error: "This idempotencyKey was already used for a different upload" }),
+                { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+              );
+            }
+            const keyedMerge = await mergeDuplicateAssociations(dbClient, userId, candidate, platforms, socialAccountIds);
+            if (keyedMerge.ok) {
+              const keyedResponse: UploadResponse = {
+                success: true,
+                url: candidate.file_path ?? undefined,
+                publicId: candidate.cloudinary_public_id ?? undefined,
+                cloudName: cloudName,
+                mediaFileId: candidate.id,
+                isDuplicate: true,
+              };
+              return new Response(JSON.stringify(keyedResponse), {
+                headers: { ...corsHeaders, "Content-Type": "application/json" },
+              });
+            }
+            if (keyedMerge.reason !== "object_changed") {
+              await logUploadRefusal(userId, "Failed to merge duplicate media associations", {
+                reason: "dedupe_merge_conflict",
+                status: keyedMerge.status,
+              });
+              return new Response(
+                JSON.stringify({ success: false, error: keyedMerge.error }),
+                { status: keyedMerge.status, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+              );
+            }
+            // The row was replaced or deleted concurrently: fall through to a fresh upload.
+          }
+        }
+      }
+
+      if (externalUrl) {
         try {
-          const session = await openExternalFetch(externalUrl);
+          const session = await openExternalFetch(externalUrl, {
+            fetcher: deps?.externalFetcher,
+            resolveDns: deps?.resolveDns,
+          });
           externalSession = session;
           const res = session.response;
           if (!res.ok) {
@@ -430,6 +608,9 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
         bytes: payloadBytes ?? externalStream?.prefix,
         contentType: externalContentType,
         isExternalUrl: Boolean(externalUrl),
+        // Only the head of a >10 MB stream was read, so its container track table may be
+        // cut short; that must answer "unknown", never "audio-only video".
+        isPrefixBytes: Boolean(externalStream),
       });
       if (!resolved.ok) {
         await logUploadRefusal(userId, "Rejected upload type", { extension: resolved.extension, fileType });
@@ -477,7 +658,7 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
         }
         replaceRow = prepared.row;
       }
-      contentSha256 = payloadBytes ? await sha256Hex(payloadBytes) : null;
+      contentSha256 = contentSha256 ?? (payloadBytes ? await sha256Hex(payloadBytes) : null);
       let existingFile: {
         id: string;
         file_path: string | null;
@@ -487,6 +668,8 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
         mime_type?: string | null;
         platforms?: unknown;
         social_account_ids?: unknown;
+        current_object_version?: unknown;
+        retention_state?: unknown;
         metadata?: { content_sha256?: unknown; idempotency_key?: unknown } | null;
       } | null = null;
       if (
@@ -495,14 +678,21 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
         incomingFileSize !== null &&
         (contentSha256 !== null || idempotencyKey !== null)
       ) {
-        const dedupeWindowStart = new Date(Date.now() - 5 * 60 * 1000).toISOString();
-        const { data: recentCandidates, error: dedupeError } = await dbClient
+        let candidateQuery = dbClient
           .from("media_files")
-          .select("id, file_path, cloudinary_public_id, file_size, file_type, mime_type, platforms, social_account_ids, metadata")
+          .select("id, file_path, cloudinary_public_id, file_size, file_type, mime_type, platforms, social_account_ids, metadata, current_object_version, retention_state")
           .eq("user_id", userId)
           .eq("metadata->>original_filename", originalFilename)
           .eq("file_type", resolved.upload.entry.storedFileType)
-          .eq("mime_type", resolved.upload.entry.mime)
+          .eq("mime_type", resolved.upload.entry.mime);
+        // Narrow in PostgREST rather than after `.limit(5)`: unrelated same-name files
+        // must not crowd the digest row out of the window.
+        if (contentSha256 !== null) {
+          candidateQuery = candidateQuery
+            .eq("file_size", incomingFileSize)
+            .eq("metadata->>content_sha256", contentSha256);
+        }
+        const { data: recentCandidates, error: dedupeError } = await candidateQuery
           .gt("created_at", dedupeWindowStart)
           .order("created_at", { ascending: false })
           .limit(5);
@@ -534,7 +724,12 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
           platforms,
           socialAccountIds,
         );
-        if (!mergeOutcome.ok) {
+        if (!mergeOutcome.ok && mergeOutcome.reason === "object_changed") {
+          // The row was replaced or is being deleted: this upload is innocent, so store it
+          // as a new file instead of failing it.
+          console.warn("[cloudinary-upload] duplicate row changed concurrently; uploading as new");
+          existingFile = null;
+        } else if (!mergeOutcome.ok) {
           await logUploadRefusal(userId, "Failed to merge duplicate media associations", {
             reason: "dedupe_merge_conflict",
             status: mergeOutcome.status,
@@ -544,7 +739,9 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
             { status: mergeOutcome.status, headers: { ...corsHeaders, "Content-Type": "application/json" } },
           );
         }
+      }
 
+      if (existingFile) {
         const response: UploadResponse = {
           success: true,
           url: existingFile.file_path ?? undefined,
@@ -629,8 +826,10 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
             }
             if (openResult.success && openResult.path) {
               if (externalStream) {
-                externalStreamConsumed = true;
-                unconsumedReader = null;
+                // On adoption Openinary stored nothing and never read the stream, so the
+                // origin connection is still open: `finally` must still abort it.
+                externalStreamConsumed = !openResult.adopted;
+                unconsumedReader = openResult.adopted ? unconsumedReader : null;
               }
               openinaryPath = openResult.path;
               openinaryUrl = openResult.url || openinaryDeliveryUrl(openinaryConfig, openResult.path);
@@ -744,6 +943,7 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
         storedFileType: resolved.upload.entry.storedFileType, kind: resolved.upload.entry.kind,
         width: cloudinaryResult?.width ?? null, height: cloudinaryResult?.height ?? null,
         format: cloudinaryResult?.format || objectExt, duration: cloudinaryResult?.duration ?? null,
+        contentSha256,
         storageBucket: cloudinaryResult ? "cloudinary" : "openinary", storedIn, errors,
         providersAttempted: effectiveProviders, cloudinaryPublicId: cloudinaryResult?.public_id ?? null,
         cloudinaryDeliveryUrl: cloudinaryResult?.secure_url ?? null, cloudinaryFallbackKey: `${folder}/${uniquePublicId}`,
@@ -763,8 +963,9 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
           mime_type: uploadMime,
           storage_bucket: cloudinaryResult ? "cloudinary" : "openinary",
           cloudinary_public_id: primaryPublicId ?? null,
-          platforms: platforms,
-          social_account_ids: socialAccountIds,
+          // Stored de-duplicated: a legacy row may already hold repeats.
+          platforms: [...new Set(platforms)],
+          social_account_ids: [...new Set(socialAccountIds)],
           upload_date: todayDate,
           metadata: {
             width: cloudinaryResult?.width || null,
@@ -775,6 +976,9 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
             kind: resolved.upload.entry.kind,
             ...(contentSha256 ? { content_sha256: contentSha256 } : {}),
             ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+            // Binds the key to this exact request, so a later reuse for different inputs is
+            // refused instead of silently serving these bytes.
+            ...(idempotencyKey && idempotencyFingerprint ? { idempotency_fingerprint: idempotencyFingerprint } : {}),
           },
         })
         .select("id")
@@ -867,4 +1071,6 @@ export async function handleCloudinaryUpload(req: Request): Promise<Response> {
   }
 }
 
-Deno.serve(handleCloudinaryUpload);
+// Production passes no deps, so the handler uses the pinned SSRF transport and real DNS.
+// Tests call the exported `handleCloudinaryUpload` directly to inject both.
+Deno.serve((req: Request) => handleCloudinaryUpload(req));
