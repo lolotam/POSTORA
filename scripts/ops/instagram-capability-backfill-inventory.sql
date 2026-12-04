@@ -159,6 +159,12 @@ SELECT id AS social_account_id, user_id, platform_username, connected_at,
        page_id IS NOT NULL AS page_id_known, page_row_present, page_row_usable, page_user_token_present,
        in_bootstrap_policy, bootstrap_state, bootstrap_reason, bootstrap_installed,
        bootstrap_attempts, bootstrap_retry_at, bootstrap_updated_at,
+       -- Precedence mirrors begin_analytics_legacy_bootstrap (token_invalid before
+       -- linked_page_missing / linked_page_unavailable): an overlapping page_linked
+       -- account with an unusable Instagram token/identity AND an unusable/missing
+       -- linked Page reports 'reconnect_token_unusable'. Operators MUST inspect
+       -- login_kind, page_id_known, and page_row_usable on reconnect_token_unusable
+       -- rows so overlapping page_linked cases reconnect both Page and Instagram.
        CASE
          WHEN capability_state = 'authoritative_without_publish_scope' THEN 'reconnect_publish_scope_not_granted'
          WHEN needs_reauth OR NOT operational_token_present
