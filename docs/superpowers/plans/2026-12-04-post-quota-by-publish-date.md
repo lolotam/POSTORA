@@ -734,6 +734,11 @@ Not part of this work: the usage ledger (issue #652), and bringing `mcp_reschedu
 
 MergePilot raised these on `4edefeff` after the three-round cap; the manager added them here; none was verified against code in the plan; the implementation PR for the phase named must verify each one and either satisfy it or rebut it with evidence.
 
+Two rules apply to every item in this appendix.
+
+1. **Precedence.** Where an item conflicts with an earlier section, an acceptance test or a test number of this plan, the item wins. The implementation PR amends the conflicting section or test in the same PR, and its description lists each plan section and test it changed and why.
+2. **Gate before production.** The implementation PR must resolve or rebut each of its items, with evidence in the PR description, before its migration or switch is applied to production. The owner card for that PR lists every item with its status (satisfied, rebutted with evidence, or deferred to a named issue). The owner approves a PR only when no HIGH item is open. PR 3a and PR 3b also require every item assigned to PR 1 and PR 2 to be closed.
+
 | Item | Severity | Implementation PR | Thread |
 |---|---|---|---|
 | **TikTok review rejects past-dated creates before admission.** Decision 12 promises past-dated creates are accepted on every channel, but the existing TikTok review submit RPC rejects them before inserting a post and the plan changes error mapping rather than this validator. | HIGH | PR 1, PR 2 | https://github.com/lolotam/POSTORA/pull/651#discussion_r4805463394 |
