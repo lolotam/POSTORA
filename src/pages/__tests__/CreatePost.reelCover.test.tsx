@@ -17,6 +17,7 @@ const fixture = vi.hoisted(() => ({
   inserts: [] as Array<Record<string, unknown>>,
   post: null as Record<string, unknown> | null,
   mediaRows: [] as Array<Record<string, unknown>>,
+  accounts: [{ id: "account", platform: "instagram", platform_username: "fixture", is_active: true }] as Array<Record<string, unknown>>,
 }));
 
 vi.mock("@/hooks/useAuth", () => ({
@@ -24,7 +25,7 @@ vi.mock("@/hooks/useAuth", () => ({
 }));
 vi.mock("@/hooks/useSocialAccounts", () => ({
   useSocialAccounts: () => ({
-    data: [{ id: "account", platform: "instagram", platform_username: "fixture", is_active: true }],
+    data: fixture.accounts,
     isLoading: false,
   }),
 }));
@@ -47,27 +48,84 @@ vi.mock("@/components/post/CaptionSection", () => ({
 }));
 vi.mock("@/components/post/AccountSelectionSidebar", () => ({
   AccountSelectionSidebar: ({ onAccountToggle }: { onAccountToggle: (id: string, platform: string) => void }) => (
-    <button type="button" onClick={() => onAccountToggle("account", "instagram")}>Choose account</button>
+    <>
+      <button type="button" onClick={() => onAccountToggle("account", "instagram")}>Choose account</button>
+      <button type="button" onClick={() => onAccountToggle("fb-account", "facebook")}>Choose Facebook account</button>
+    </>
   ),
 }));
 vi.mock("@/components/post/SchedulingSection", () => ({ SchedulingSection: () => null }));
-vi.mock("@/components/post/UploadMethodSelector", () => ({ UploadMethodSelector: () => null }));
+vi.mock("@/components/post/UploadMethodSelector", () => ({
+  UploadMethodSelector: ({
+    setFiles,
+    setUploadMethod,
+  }: {
+    setFiles: React.Dispatch<React.SetStateAction<Array<Record<string, unknown>>>>;
+    setUploadMethod?: (method: "local" | "url" | "text") => void;
+  }) => (
+    <>
+      <button
+        type="button"
+        onClick={() =>
+          setFiles([{
+            id: "video-a",
+            file: new File([], "a.mp4"),
+            previewUrl: "https://cdn.example.com/a.mp4",
+            fileType: "video",
+            uploadProgress: 100,
+            uploaded: true,
+            storagePath: "media-a",
+            cloudinaryUrl: "https://cdn.example.com/a.mp4",
+          }])
+        }
+      >
+        Select Video A
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          setFiles([{
+            id: "video-b",
+            file: new File([], "b.mp4"),
+            previewUrl: "https://cdn.example.com/b.mp4",
+            fileType: "video",
+            uploadProgress: 100,
+            uploaded: true,
+            storagePath: "media-b",
+            cloudinaryUrl: "https://cdn.example.com/b.mp4",
+          }])
+        }
+      >
+        Select Video B
+      </button>
+      <button type="button" onClick={() => setUploadMethod?.("url")}>
+        Switch to URL method
+      </button>
+    </>
+  ),
+}));
 vi.mock("@/components/post/MediaEditorDialogs", () => ({ MediaEditorDialogs: () => null }));
 vi.mock("@/components/post/MediaSummaryBanner", () => ({ MediaSummaryBanner: () => null }));
 vi.mock("@/components/post/TikTokForYouPreview", () => ({ TikTokForYouPreview: () => null }));
 
 // The cover lives in the platform settings: the test drives it from here.
+let lastCoverOp = 0;
+let lastEndResult: boolean | null = null;
 vi.mock("@/components/post/PlatformSettingsSection", () => ({
   PlatformSettingsSection: ({
     platformSettings,
     coverUploadCoordinator,
   }: {
-    platformSettings: { instagramCoverUrl?: string };
-    coverUploadCoordinator?: { start: () => number; end: (operation: number) => boolean };
+    platformSettings: { instagramCoverUrl?: string; setInstagramCoverUrl?: (url: string) => void };
+    coverUploadCoordinator?: { start: () => number; end: (operation: number) => boolean; invalidate?: () => void };
   }) => (
     <>
       <div data-testid="cover-url">{platformSettings.instagramCoverUrl}</div>
-      <button type="button" onClick={() => coverUploadCoordinator?.start()}>Start cover upload</button>
+      <div data-testid="last-end">{lastEndResult === null ? "" : String(lastEndResult)}</div>
+      <button type="button" onClick={() => { lastCoverOp = coverUploadCoordinator?.start() ?? 0; }}>Start cover upload</button>
+      <button type="button" onClick={() => coverUploadCoordinator?.invalidate?.()}>Invalidate cover upload</button>
+      <button type="button" onClick={() => { lastEndResult = coverUploadCoordinator?.end(lastCoverOp) ?? null; }}>Finish stale cover upload</button>
+      <button type="button" onClick={() => platformSettings.setInstagramCoverUrl?.("https://cdn.example.com/cover.jpg")}>Set cover URL</button>
     </>
   ),
 }));
@@ -137,6 +195,7 @@ beforeEach(() => {
   fixture.inserts = [];
   fixture.post = null;
   fixture.mediaRows = [];
+  fixture.accounts = [{ id: "account", platform: "instagram", platform_username: "fixture", is_active: true }];
   fixture.enqueue.mockReset().mockResolvedValue({ accepted: true });
   fixture.invoke.mockReset();
   fixture.track.mockClear();
@@ -189,5 +248,152 @@ describe("the Reel cover in the composer", () => {
     await waitFor(() =>
       expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg"),
     );
+  });
+
+  it("invalidating a pending cover upload unblocks publishing and rejects a late completion", async () => {
+    const user = userEvent.setup();
+    lastCoverOp = 0;
+    lastEndResult = null;
+    render(<CreatePost />, { wrapper: wrapper("/post") });
+    await user.type(screen.getByLabelText("Caption"), "Cover invalidated");
+    await chooseAccount(user);
+
+    await user.click(screen.getByRole("button", { name: "Start cover upload" }));
+    await user.click(screen.getByRole("button", { name: "Invalidate cover upload" }));
+    await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
+    expect(lastEndResult).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(fixture.inserts).toHaveLength(1));
+  });
+
+  it("clears the cover when the single video is replaced with a different video", async () => {
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper("/post") });
+    await user.click(screen.getByRole("button", { name: "Select Video A" }));
+    await chooseAccount(user);
+
+    await user.click(screen.getByRole("button", { name: "Set cover URL" }));
+    expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg");
+
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByRole("button", { name: "Select Video B" }));
+    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
+
+    await waitFor(() => expect(screen.getByTestId("cover-url")).toHaveTextContent(""));
+  });
+
+  it("keeps the cover of a scheduled video post when loaded for editing", async () => {
+    fixture.mediaRows = [{
+      id: "mf-video-1",
+      file_type: "video",
+      file_path: "videos/reel.mp4",
+      storage_bucket: "media",
+    }];
+    fixture.post = {
+      id: "post-video-1",
+      caption: "Scheduled video reel",
+      media_file_ids: ["mf-video-1"],
+      metadata: { selected_account_ids: ["account"], instagram_cover_url: "https://cdn.example.com/cover.jpg" },
+    };
+    const user = userEvent.setup();
+    render(<CreatePost />, { wrapper: wrapper("/post?edit=post-video-1") });
+
+    await waitFor(() => expect(screen.getByDisplayValue("Scheduled video reel")).toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg"),
+    );
+  });
+
+  it("clears the cover and invalidates pending uploads when a URL image makes canHaveCover false", async () => {
+    const user = userEvent.setup();
+    lastCoverOp = 0;
+    lastEndResult = null;
+    render(<CreatePost />, { wrapper: wrapper("/post") });
+    await user.click(screen.getByRole("button", { name: "Select Video A" }));
+    await chooseAccount(user);
+
+    await user.click(screen.getByRole("button", { name: "Start cover upload" }));
+    await user.click(screen.getByRole("button", { name: "Set cover URL" }));
+    expect(screen.getByTestId("cover-url")).toHaveTextContent("https://cdn.example.com/cover.jpg");
+
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByRole("button", { name: "Switch to URL method" }));
+    const imageUrlsInput = screen.getByPlaceholderText(/Enter image URLs/i);
+    await user.type(imageUrlsInput, "https://cdn.example.com/extra.jpg");
+
+    await user.click(screen.getByRole("button", { name: "Next: Select Platforms" }));
+    await waitFor(() => expect(screen.getByTestId("cover-url")).toHaveTextContent(""));
+
+    await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
+    expect(lastEndResult).toBe(false);
+  });
+
+  it("invalidates the pending upload when Instagram is deselected while Step 2 -> Step 3 -> Step 2 preserves it", async () => {
+    const user = userEvent.setup();
+    lastCoverOp = 0;
+    lastEndResult = null;
+    render(<CreatePost />, { wrapper: wrapper("/post") });
+    await user.type(screen.getByLabelText("Caption"), "Account deselection vs step navigation");
+    await user.click(screen.getByRole("button", { name: "Select Video A" }));
+    await chooseAccount(user);
+
+    await user.click(screen.getByRole("button", { name: "Start cover upload" }));
+
+    // Ordinary Step 2 -> Step 3 -> Step 2 navigation must keep the in-flight upload alive.
+    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(fixture.inserts).toHaveLength(0));
+
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
+    expect(lastEndResult).toBe(true);
+
+    // Now start another cover upload and deselect the last Instagram account on Step 2:
+    // the composer invalidates it directly even though InstagramSettings unmounts.
+    lastEndResult = null;
+    await user.click(screen.getByRole("button", { name: "Start cover upload" }));
+    await user.click(screen.getByRole("button", { name: "Choose account" }));
+    await user.click(screen.getByRole("button", { name: "Choose account" }));
+
+    await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
+    expect(lastEndResult).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(fixture.inserts).toHaveLength(1));
+  });
+
+  it("invalidates the pending cover upload when the last matching connected Instagram account is lost", async () => {
+    const user = userEvent.setup();
+    lastCoverOp = 0;
+    lastEndResult = null;
+    fixture.accounts = [
+      { id: "account", platform: "instagram", platform_username: "fixture", is_active: true },
+      { id: "fb-account", platform: "facebook", platform_username: "fb-fixture", is_active: true },
+    ];
+    const { rerender } = render(<CreatePost />, { wrapper: wrapper("/post") });
+    await user.type(screen.getByLabelText("Caption"), "Last Instagram account removed");
+    await user.click(screen.getByRole("button", { name: "Select Video A" }));
+    await chooseAccount(user);
+    await user.click(screen.getByRole("button", { name: "Choose Facebook account" }));
+
+    await user.click(screen.getByRole("button", { name: "Start cover upload" }));
+
+    // Removing the last matching connected Instagram account must invalidate the
+    // coordinator immediately using the connected-account + selected-ID predicate.
+    fixture.accounts = [
+      { id: "fb-account", platform: "facebook", platform_username: "fb-fixture", is_active: true },
+    ];
+    rerender(<CreatePost />);
+
+    await user.click(screen.getByRole("button", { name: "Finish stale cover upload" }));
+    expect(lastEndResult).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: "Next: Review & Schedule" }));
+    await user.click(screen.getByRole("button", { name: "Post Now" }));
+    await waitFor(() => expect(fixture.inserts).toHaveLength(1));
   });
 });
