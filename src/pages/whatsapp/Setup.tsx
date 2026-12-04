@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
+import { QueryClientContext, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { AlertTriangle, Loader2, Settings2 } from "lucide-react";
 import {
   Link,
@@ -123,35 +123,33 @@ type AccountsSnapshot = {
   isError: boolean;
 };
 
-/** Reads the freshest non-error, non-loading accounts list, preferring live QueryClient data. */
+/** Reads the freshest non-error, non-loading accounts list for Setup's user query, preferring live QueryClient data. */
 function readLatestSocialAccountsSnapshot(
   queryClient: QueryClient | undefined,
+  accountsQueryKey: QueryKey | undefined,
   fallback: AccountsSnapshot,
 ): readonly CachedSocialAccount[] | null {
-  const activeQueries = queryClient
-    ?.getQueryCache()
-    .findAll({ queryKey: ["social_accounts"] })
-    .filter(
-      (query) =>
-        query.getObserversCount() > 0 &&
-        (query.state.status !== "pending" || query.state.fetchStatus !== "idle"),
-    );
+  const activeQuery =
+    queryClient && accountsQueryKey
+      ? queryClient.getQueryCache().find({ queryKey: accountsQueryKey, exact: true })
+      : undefined;
 
-  if (activeQueries && activeQueries.length > 0) {
-    const isBusyOrErrored = activeQueries.some(
-      (query) =>
-        query.state.status === "error" ||
-        (query.state.status === "pending" && query.state.fetchStatus === "fetching"),
-    );
-    if (isBusyOrErrored) return null;
-
-    const synced: CachedSocialAccount[] = [];
-    for (const query of activeQueries) {
-      if (query.state.status === "success" && Array.isArray(query.state.data)) {
-        synced.push(...(query.state.data as CachedSocialAccount[]));
-      }
+  if (
+    activeQuery &&
+    activeQuery.getObserversCount() > 0 &&
+    (activeQuery.state.status !== "pending" || activeQuery.state.fetchStatus !== "idle")
+  ) {
+    if (
+      activeQuery.state.status === "error" ||
+      (activeQuery.state.status === "pending" && activeQuery.state.fetchStatus === "fetching")
+    ) {
+      return null;
     }
-    return synced;
+
+    if (activeQuery.state.status === "success" && Array.isArray(activeQuery.state.data)) {
+      return activeQuery.state.data as CachedSocialAccount[];
+    }
+    return [];
   }
 
   return fallback.isLoading || fallback.isError ? null : fallback.accounts;
@@ -172,6 +170,7 @@ export default function Setup() {
     isLoading: accountsLoading,
     isError: accountsError = false,
     refetch: refetchAccounts,
+    accountsQueryKey,
   } = useMessagingAccounts();
   const location = useLocation();
   const navigate = useNavigate();
@@ -191,11 +190,17 @@ export default function Setup() {
     () => new Set(),
   );
   const disconnectedSwitchIdsRef = useRef<ReadonlySet<string>>(disconnectedSwitchIds);
+  // Reconnected ids still waiting for the accounts refetch to deliver their active row.
+  // URL cleanup is already cancelled, while active controls stay gated until the list updates.
+  const [pendingReconnectRefreshIds, setPendingReconnectRefreshIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const accountsSnapshotRef = useRef<AccountsSnapshot>({
     accounts,
     isLoading: accountsLoading,
     isError: accountsError,
   });
+  const accountsQueryKeyRef = useRef<QueryKey | undefined>(accountsQueryKey);
   // Owned above <Tabs> so an in-flight reconnect_qr lock survives Connect-tab unmount/remount
   // as well as setupScopeKey changes.
   const qrReconnectLockRef = useRef<string | null>(null);
@@ -212,19 +217,72 @@ export default function Setup() {
     }),
     [qrReconnectingId, handleQrReconnectingIdChange],
   );
+  const blockedCleanupTokenRef = useRef<string | null>(null);
+  const clearDisconnectMarkers = useCallback((accountIds: readonly string[]) => {
+    if (accountIds.length === 0) return;
+    const queuedIds = pendingDisconnectedIdsRef.current;
+    const observedDisconnectedIds = observedDisconnectedInAccountsRef.current;
+    const nextDisconnectedRef = new Set(disconnectedSwitchIdsRef.current);
+    for (const id of accountIds) {
+      queuedIds.delete(id);
+      observedDisconnectedIds.delete(id);
+      nextDisconnectedRef.delete(id);
+      if (blockedCleanupTokenRef.current?.endsWith(`:${id}`)) {
+        blockedCleanupTokenRef.current = null;
+      }
+    }
+    disconnectedSwitchIdsRef.current = nextDisconnectedRef;
+    setDisconnectedSwitchIds((prev) => {
+      const next = new Set(prev);
+      let changed = false;
+      for (const id of accountIds) {
+        if (next.delete(id)) changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, []);
   const registerPendingDisconnect = useCallback((accountId: string) => {
     if (!isMountedRef.current) return;
     if (!pendingDisconnectedIdsRef.current.has(accountId)) {
       observedDisconnectedInAccountsRef.current.delete(accountId);
     }
     pendingDisconnectedIdsRef.current.add(accountId);
+    if (!disconnectedSwitchIdsRef.current.has(accountId)) {
+      const nextRef = new Set(disconnectedSwitchIdsRef.current);
+      nextRef.add(accountId);
+      disconnectedSwitchIdsRef.current = nextRef;
+    }
     setDisconnectedSwitchIds((prev) => {
       if (prev.has(accountId)) return prev;
       const next = new Set(prev);
       next.add(accountId);
       return next;
     });
+    setPendingReconnectRefreshIds((prev) => {
+      if (!prev.has(accountId)) return prev;
+      const next = new Set(prev);
+      next.delete(accountId);
+      return next;
+    });
   }, []);
+  const handleAccountReconnected = useCallback(
+    (accountId: string) => {
+      if (!isMountedRef.current) return;
+      clearDisconnectMarkers([accountId]);
+      const isAlreadyActive = accountsSnapshotRef.current.accounts.some(
+        (account) => account.platform === "whatsapp" && account.id === accountId,
+      );
+      if (!isAlreadyActive) {
+        setPendingReconnectRefreshIds((prev) => {
+          if (prev.has(accountId)) return prev;
+          const next = new Set(prev);
+          next.add(accountId);
+          return next;
+        });
+      }
+    },
+    [clearDisconnectMarkers],
+  );
   const markDisconnectedAccountEvicted = useCallback((accountId: string) => {
     if (!isMountedRef.current) return;
     if (
@@ -255,9 +313,6 @@ export default function Setup() {
   // A tab click that arrived while an external navigation was still loading. It is applied
   // once that navigation commits, because writing over it would clobber its history entry.
   const queuedTabRef = useRef<string | null>(null);
-  // Suppresses repeated automatic cleanup attempts for the same (location.key, accountId)
-  // when a persistent blocker rejects flushPendingDisconnectCleanup's own replace.
-  const blockedCleanupTokenRef = useRef<string | null>(null);
 
   useLayoutEffect(() => {
     setupPathnameRef.current = location.pathname;
@@ -277,6 +332,7 @@ export default function Setup() {
       isLoading: accountsLoading,
       isError: accountsError,
     };
+    accountsQueryKeyRef.current = accountsQueryKey;
   });
 
   useEffect(() => {
@@ -370,6 +426,7 @@ export default function Setup() {
 
       const snapshot = readLatestSocialAccountsSnapshot(
         queryClient,
+        accountsQueryKeyRef.current,
         override ?? accountsSnapshotRef.current,
       );
       if (!snapshot) return;
@@ -390,26 +447,9 @@ export default function Setup() {
         }
       }
 
-      if (reactivatedIds.length === 0) return;
-
-      for (const id of reactivatedIds) {
-        queuedIds.delete(id);
-        observedDisconnectedIds.delete(id);
-        if (blockedCleanupTokenRef.current?.endsWith(`:${id}`)) {
-          blockedCleanupTokenRef.current = null;
-        }
-      }
-
-      setDisconnectedSwitchIds((prev) => {
-        const next = new Set(prev);
-        let changed = false;
-        for (const id of reactivatedIds) {
-          if (next.delete(id)) changed = true;
-        }
-        return changed ? next : prev;
-      });
+      clearDisconnectMarkers(reactivatedIds);
     },
-    [queryClient],
+    [clearDisconnectMarkers, queryClient],
   );
 
   const flushPendingDisconnectCleanup = useCallback(() => {
@@ -587,6 +627,12 @@ export default function Setup() {
       (disconnectedSwitchIds.has(rawRequestedAccountId) ||
         pendingDisconnectedIdsRef.current.has(rawRequestedAccountId)),
   );
+  const isPendingReconnectRefresh = Boolean(
+    rawRequestedAccountId &&
+      pendingReconnectRefreshIds.has(rawRequestedAccountId) &&
+      !whatsappAccounts.some((account) => account.id === rawRequestedAccountId),
+  );
+  const isAccountTransitionScoped = isPendingSwitchCleanup || isPendingReconnectRefresh;
 
   useEffect(() => {
     if (disconnectedSwitchIds.size === 0) return;
@@ -601,7 +647,30 @@ export default function Setup() {
     rawRequestedAccountId,
   ]);
 
-  const hasAccountParam = rawHasAccountParam && !isPendingSwitchCleanup;
+  useEffect(() => {
+    if (pendingReconnectRefreshIds.size === 0) return;
+    const activeIds = new Set(whatsappAccounts.map((account) => account.id));
+    const routerBusy = isDataRouterBusy(dataRouterContextRef.current);
+    setPendingReconnectRefreshIds((prev) => {
+      const next = new Set(prev);
+      let changed = false;
+      for (const id of prev) {
+        if (activeIds.has(id) || (!routerBusy && id !== rawRequestedAccountId)) {
+          next.delete(id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [
+    dataRouterState?.navigation.state,
+    dataRouterState?.blockers,
+    pendingReconnectRefreshIds,
+    rawRequestedAccountId,
+    whatsappAccounts,
+  ]);
+
+  const hasAccountParam = rawHasAccountParam && !isAccountTransitionScoped;
   const requestedAccountId = hasAccountParam ? rawRequestedAccountId : null;
   const requestedAccount =
     hasAccountParam && requestedAccountId
@@ -617,19 +686,19 @@ export default function Setup() {
 
   // When an explicit ?account=<id> was requested, target ONLY that number and never fall back
   // silently to another active number. Defaults apply only when no ?account= param was passed.
-  // While a just-disconnected id's cleanup is still pending the row is gone, so nothing is
-  // targeted at all rather than pointing the account tools at a different number.
-  const scopedAccounts = isPendingSwitchCleanup
+  // While a just-disconnected or just-reconnected id's transition is pending the row is absent,
+  // so nothing is targeted at all rather than pointing the account tools at a different number.
+  const scopedAccounts = isAccountTransitionScoped
     ? []
     : hasAccountParam && requestedAccount
       ? [requestedAccount]
       : whatsappAccounts;
-  const primaryAccount = isPendingSwitchCleanup
+  const primaryAccount = isAccountTransitionScoped
     ? undefined
     : hasAccountParam
       ? requestedAccount
       : [...whatsappAccounts].sort((a, b) => lastConnectedMs(b) - lastConnectedMs(a))[0];
-  const diagnosticsAccount = isPendingSwitchCleanup
+  const diagnosticsAccount = isAccountTransitionScoped
     ? undefined
     : hasAccountParam
       ? requestedAccount
@@ -640,15 +709,15 @@ export default function Setup() {
   const requested = searchParams.get("tab");
   const activeTab: SetupTab = isSetupTab(requested) ? requested : "connect";
 
-  // While a just-disconnected id's cleanup is still waiting on the router, the URL still names
+  // While a just-disconnected or just-reconnected id's transition is pending, the URL still names
   // that row. WhatsAppSetup must stay scoped to it: an unscoped render would expose the
   // reconnect and permanent-delete controls of every unrelated number for the whole wait.
-  const focusedAccountId = isPendingSwitchCleanup
+  const focusedAccountId = isAccountTransitionScoped
     ? rawRequestedAccountId
     : hasAccountParam
       ? (requestedAccount?.id ?? null)
       : null;
-  const setupScopeKey = isPendingSwitchCleanup
+  const setupScopeKey = isAccountTransitionScoped
     ? rawRequestedAccountId
     : hasAccountParam
       ? requestedAccountId
@@ -753,6 +822,7 @@ export default function Setup() {
               connectedAccounts={scopedAccounts}
               focusedAccountId={focusedAccountId}
               onSwitchDisconnect={handleSwitchDisconnect}
+              onReconnected={handleAccountReconnected}
               qrReconnectLock={qrReconnectLock}
             />
           </TabsContent>
