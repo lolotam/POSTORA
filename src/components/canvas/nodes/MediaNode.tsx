@@ -1,5 +1,5 @@
 import { resolveAiImageResponse } from "@/lib/aiGenerationJobWatcher";
-import { memo, useState, useCallback, useEffect } from "react";
+import { memo, useState, useCallback, useEffect, useRef } from "react";
 import { Handle, Position, type NodeProps, NodeResizer, useReactFlow } from "@xyflow/react";
 import { Image, Upload, Sparkles, FolderOpen, Plus, X, Loader2, Video, FileImage, RefreshCw, Play, Maximize2, Copy, Trash2, Download, Check, AlertCircle } from "lucide-react";
 import { useDropzone } from "react-dropzone";
@@ -11,6 +11,8 @@ import { MediaLibraryPicker } from "@/components/post/MediaLibraryPicker";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
+import { createCanvasNodeId, deduplicateMediaFiles } from "@/lib/canvas/snapshot";
+import { useDeleteCanvasNode } from "./useDeleteCanvasNode";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   AlertDialog,
@@ -49,6 +51,7 @@ function MediaNodeComponent({ id, data, selected }: NodeProps) {
   const { user } = useAuth();
   const { toast } = useToast();
   const { setNodes, getNodes } = useReactFlow();
+  const handleDeleteNode = useDeleteCanvasNode(id);
   const [activeTab, setActiveTab] = useState<string>(nodeData.activeTab || 'upload');
   const [mediaFiles, setMediaFiles] = useState<MediaFile[]>(nodeData.mediaFiles || []);
   const [generatePrompt, setGeneratePrompt] = useState("");
@@ -66,9 +69,15 @@ function MediaNodeComponent({ id, data, selected }: NodeProps) {
     ));
   }, [id, setNodes]);
 
+  const lastSyncedRef = useRef(mediaFiles);
+
   useEffect(() => {
+    if (lastSyncedRef.current === mediaFiles) {
+      return;
+    }
+    lastSyncedRef.current = mediaFiles;
     updateNodeData({ mediaFiles });
-  }, [mediaFiles]);
+  }, [mediaFiles, updateNodeData]);
 
   const fileToBase64 = (file: File): Promise<string> => {
     return new Promise((resolve, reject) => {
@@ -119,14 +128,23 @@ function MediaNodeComponent({ id, data, selected }: NodeProps) {
     disabled: isUploading,
   });
 
-  const handleLibrarySelect = useCallback((files: any[]) => {
-    const newFiles: MediaFile[] = files.map(f => ({
-      id: f.id,
+  const handleLibrarySelect = useCallback((files: Array<{
+    id?: string;
+    previewUrl?: string;
+    storageUrl?: string;
+    url?: string;
+    fileType?: string;
+    type?: string;
+    name?: string;
+    file?: { name?: string };
+  }>) => {
+    const newFiles: MediaFile[] = files.map((f, index) => ({
+      id: typeof f.id === "string" && f.id.length > 0 ? f.id : `media-file-${index}`,
       url: f.previewUrl || f.storageUrl || f.url || '',
       type: (f.fileType || f.type) === 'video' ? 'video' : 'image',
       name: f.name || f.file?.name || 'Media file',
     }));
-    setMediaFiles(prev => [...prev, ...newFiles]);
+    setMediaFiles(prev => deduplicateMediaFiles([...prev, ...newFiles]));
     setShowLibraryPicker(false);
     setShowUploadPanel(false);
     toast({ title: "Media added", description: `${files.length} file(s) added.` });
@@ -187,7 +205,7 @@ function MediaNodeComponent({ id, data, selected }: NodeProps) {
     if (!currentNode) return;
     setNodes(nds => [...nds, {
       ...currentNode,
-      id: `media-${Date.now()}`,
+      id: createCanvasNodeId("media"),
       position: { x: currentNode.position.x + 50, y: currentNode.position.y + 50 },
       selected: false,
       data: { ...currentNode.data },
@@ -250,7 +268,7 @@ function MediaNodeComponent({ id, data, selected }: NodeProps) {
             </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" className="h-7 w-7 rounded-lg hover:bg-destructive/20 hover:text-destructive" onClick={() => setShowDeleteConfirm(true)}>
+                <Button aria-label="Delete node" variant="ghost" size="icon" className="h-7 w-7 rounded-lg hover:bg-destructive/20 hover:text-destructive" onClick={() => setShowDeleteConfirm(true)}>
                   <Trash2 className="h-3.5 w-3.5" />
                 </Button>
               </TooltipTrigger>
@@ -405,7 +423,7 @@ function MediaNodeComponent({ id, data, selected }: NodeProps) {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={() => setNodes(nodes => nodes.filter(n => n.id !== id))}>Delete</AlertDialogAction>
+            <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={handleDeleteNode}>Delete</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

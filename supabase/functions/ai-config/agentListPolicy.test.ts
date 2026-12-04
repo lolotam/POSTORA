@@ -68,11 +68,19 @@ Deno.test("Codex Agent save still requires a later chosen tool-capable API tier"
   assertEquals(buildAgentListPolicy(snapshot).groups.find(g => g.provider_code === "openai" && g.auth_method === "oauth")?.models[0].reason, "tools_unsupported");
 });
 
-for (const metadata of [null, { tool_calling: true }, { tool_calling: false }]) Deno.test(`Codex Agent catalogue capability precedence ${JSON.stringify(metadata)}`, () => {
+for (const metadata of [
+  null,
+  { tool_calling: true },
+  { tool_calling: false },
+  { supported_parameters: ["temperature"] },
+  { supported_parameters: ["temperature", "tools"] },
+]) Deno.test(`Codex Agent catalogue capability precedence ${JSON.stringify(metadata)}`, () => {
   const snapshot = source();
   snapshot.models.push({ provider_id: "openai", model_id: "codex", name: "Codex", auth_method: "oauth", capabilities: ["chat"], is_active: true, metadata });
   const group = buildAgentListPolicy(snapshot).groups.find(g => g.provider_code === "openai" && g.auth_method === "oauth")!;
-  assertEquals(group.models[0].reason, metadata?.tool_calling === false ? "tools_unsupported" : null);
+  const params = metadata && "supported_parameters" in metadata ? metadata.supported_parameters : undefined;
+  const expectedUnsupported = metadata?.tool_calling === false || (Array.isArray(params) && !params.includes("tools"));
+  assertEquals(group.models[0].reason, expectedUnsupported ? "tools_unsupported" : null);
 });
 
 for (const [name, change, accepted] of [

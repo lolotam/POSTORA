@@ -339,3 +339,74 @@ Deno.test("xAI ids split into chat, image and video by name", () => {
   assertEquals(byId(mapped), { "grok-4.3": ["chat"], "grok-imagine-image-pro": ["image"], "grok-imagine-video-1.5": ["video"], "grok-2-image-1212": ["image"] });
   assertEquals(mapped.managedCapabilities.sort(), ["chat", "image", "video"]);
 });
+
+Deno.test("mergeCatalogMetadata clears stale supported_parameters when fresh tool_calling is true without supported_parameters", () => {
+  const catalogue = mapVercelCatalog([{ id: "gateway/tools", type: "language", tags: ["tool-use"] }]);
+  const refreshedRow = existingRow({
+    id: "1",
+    model_id: "gateway/tools",
+    is_active: true,
+    capabilities: ["chat"],
+    metadata: { supported_parameters: ["max_tokens"] },
+  });
+  const blockedRow = existingRow({
+    id: "2",
+    model_id: "gateway/tools",
+    is_active: true,
+    capabilities: ["chat"],
+    metadata: { supported_parameters: ["max_tokens"], tool_calling: false },
+  });
+
+  const refreshedPlan = planCatalogSync([refreshedRow], catalogue, new Set());
+  assertEquals(refreshedPlan.updates.length, 1);
+  assertEquals(refreshedPlan.updates[0].metadata, { tags: ["tool-use"], tool_calling: true });
+  assertEquals(supportsAgentApiTools(refreshedPlan.updates[0]), true);
+
+  const blockedPlan = planCatalogSync([blockedRow], catalogue, new Set());
+  assertEquals(blockedPlan.updates[0].metadata.tool_calling, false);
+  assertEquals(supportsAgentApiTools(blockedPlan.updates[0]), false);
+});
+
+Deno.test("Issue #597: catalogue-derived tool_calling refusal can be re-enabled by later tool-use tag while verified refusals still stick", () => {
+  const initialWithoutTools = mapVercelCatalog([
+    { id: "gateway/tools", type: "language", supported_parameters: ["max_tokens"] },
+  ]);
+  const inserted = initialWithoutTools.models[0];
+  assertEquals(inserted.metadata, {
+    supported_parameters: ["max_tokens"],
+    tool_calling: false,
+    tool_calling_source: "catalog",
+  });
+  assertEquals(supportsAgentApiTools(inserted), false);
+
+  const storedCatalogRefusal = existingRow({
+    id: "1",
+    model_id: "gateway/tools",
+    is_active: true,
+    capabilities: ["chat"],
+    metadata: inserted.metadata,
+  });
+
+  // Subsequent sync bearing tool-use tag (no supported_parameters) cleanly re-enables tool calling.
+  const upgradedWithTag = mapVercelCatalog([
+    { id: "gateway/tools", type: "language", tags: ["tool-use"] },
+  ]);
+  const upgradePlan = planCatalogSync([storedCatalogRefusal], upgradedWithTag, new Set());
+  assertEquals(upgradePlan.updates.length, 1);
+  assertEquals(upgradePlan.updates[0].metadata, { tags: ["tool-use"], tool_calling: true });
+  assertEquals(supportsAgentApiTools(upgradePlan.updates[0]), true);
+
+  // Admin/verified refusal (no tool_calling_source: "catalog") sticks even after a catalogue refusal + later tag sync.
+  const adminBlocked = existingRow({
+    id: "2",
+    model_id: "gateway/tools",
+    is_active: true,
+    capabilities: ["chat"],
+    metadata: { tool_calling: false },
+  });
+  const afterCatalogNegative = planCatalogSync([adminBlocked], initialWithoutTools, new Set());
+  const rowAfterNegative = { ...adminBlocked, metadata: afterCatalogNegative.updates[0].metadata };
+  const afterTag = planCatalogSync([rowAfterNegative], upgradedWithTag, new Set());
+  assertEquals(afterTag.updates[0].metadata.tool_calling, false);
+  assertEquals(supportsAgentApiTools(afterTag.updates[0]), false);
+});

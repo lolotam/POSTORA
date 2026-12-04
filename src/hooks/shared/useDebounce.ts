@@ -61,8 +61,8 @@ export function useDebouncedCallback<T extends (...args: unknown[]) => unknown>(
     }
   }, []);
 
-  // Cleanup on unmount
-  useEffect(() => cancel, [cancel]);
+  // Cancel any pending timer when the delay changes or the caller unmounts.
+  useEffect(() => cancel, [cancel, delay]);
 
   return useMemo(() => {
     const debounced = (...args: Parameters<T>) => {

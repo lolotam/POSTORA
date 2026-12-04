@@ -8,8 +8,10 @@ import {
   isCadenceCandidate,
   isGrantExpiring,
   isStoryGuardOnlyRow,
+  mergeStoryDeferralMarkers,
   oldestDueDays,
   parseProtectedCadenceSettings,
+  parseStoryDeferralMarkers,
   PROTECTED_CADENCE_DEFAULT_INTERVAL_DAYS,
   PROTECTED_CADENCE_DEFAULT_MAX_PER_RUN,
   PROTECTED_CADENCE_GRANT_WARNING_DAYS,
@@ -19,8 +21,13 @@ import {
   PROTECTED_CADENCE_RETRY_BACKOFF_DAYS,
   PROTECTED_CADENCE_STORY_DEFERRAL_REASON,
   sanitizeCadenceReason,
+  scopeCadenceRowToBinding,
+  serializeStoryDeferralMarkers,
+  storyDeferralMarkersMatch,
+  storyDeferralRetryTimestamps,
   type CadenceAccountView,
   type CadenceRowView,
+  type StoryDeferralMarker,
 } from "./protectedRefreshCadence.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -464,9 +471,143 @@ Deno.test("an account that was never reconciled successfully is measured from it
   assertEquals(oldestDueDays({ due, rows, nowMs: NOW }), 12);
 });
 
-Deno.test("an account with no row at all contributes nothing to the oldest age", () => {
+Deno.test("an account with no row at all contributes nothing when no anchor exists", () => {
   const due = [account({ id: "no_row" })];
   assertEquals(oldestDueDays({ due, rows: [], nowMs: NOW }), 0);
+});
+
+Deno.test("an account with no row measures age from the later of activatedAt and binding createdAt", () => {
+  const due = [account({ id: "pre_activation" }), account({ id: "post_activation" })];
+  const bindingCreatedAt = new Map<string, string | null>([
+    ["pre_activation", new Date(NOW - 20 * DAY_MS).toISOString()],
+    ["post_activation", new Date(NOW - 5 * DAY_MS).toISOString()],
+  ]);
+  // pre_activation was linked 20d ago, activated 10d ago -> waits 10d.
+  // post_activation was linked 5d ago, activated 10d ago -> waits 5d.
+  assertEquals(
+    oldestDueDays({
+      due,
+      rows: [],
+      nowMs: NOW,
+      activatedAtMs: NOW - 10 * DAY_MS,
+      bindingCreatedAt,
+    }),
+    10,
+  );
+  // Without activatedAt (report mode), binding createdAt still reports 20d.
+  assertEquals(
+    oldestDueDays({
+      due,
+      rows: [],
+      nowMs: NOW,
+      activatedAtMs: null,
+      bindingCreatedAt,
+    }),
+    20,
+  );
+});
+
+Deno.test("scopeCadenceRowToBinding discards pre-relink rows and normalizes pre-relink refreshed rows after Story deferral", () => {
+  const bindingCreatedAt = new Date(NOW - 5 * DAY_MS).toISOString();
+  // An old row whose last outcome predates the new binding is discarded whole.
+  const oldRow = cadenceRow("acct-1", {
+    last_success_at: new Date(NOW - 6 * DAY_MS).toISOString(),
+    last_outcome_at: new Date(NOW - 6 * DAY_MS).toISOString(),
+    last_outcome: "committed_failure",
+  });
+  assertEquals(scopeCadenceRowToBinding(oldRow, bindingCreatedAt), undefined);
+
+  // A Story guard deferral after relinking moved last_outcome_at, but the
+  // old last_success_at must still be cleared.
+  const storyAfterRelink = cadenceRow("acct-1", {
+    last_success_at: new Date(NOW - 10 * DAY_MS).toISOString(),
+    last_outcome_at: new Date(NOW - 1 * DAY_MS).toISOString(),
+    last_outcome: "deferred",
+    last_reason: "story_job_in_flight",
+  });
+  const scoped = scopeCadenceRowToBinding(storyAfterRelink, bindingCreatedAt);
+  assertEquals(scoped?.last_success_at, null);
+  assertEquals(scoped?.last_outcome, "deferred");
+
+  // F3: A pre-relink 'refreshed' outcome whose last_outcome_at was rotated by
+  // a Story guard deferral must normalize to a guard-only deferral while
+  // preserving last_outcome_at for queue backoff, keeping the grace period.
+  const rotatedOutcomeAt = new Date(NOW - 1 * DAY_MS).toISOString();
+  const refreshedThenStoryDeferred = cadenceRow("acct-1", {
+    last_success_at: new Date(NOW - 10 * DAY_MS).toISOString(),
+    last_outcome_at: rotatedOutcomeAt,
+    last_outcome: "refreshed",
+    last_reason: null,
+  });
+  const normalizedPreRelink = scopeCadenceRowToBinding(refreshedThenStoryDeferred, bindingCreatedAt);
+  assertEquals(normalizedPreRelink?.last_success_at, null);
+  assertEquals(normalizedPreRelink?.last_outcome, "deferred");
+  assertEquals(normalizedPreRelink?.last_reason, "story_job_in_flight");
+  assertEquals(normalizedPreRelink?.last_outcome_at, rotatedOutcomeAt);
+  assertEquals(isStoryGuardOnlyRow(normalizedPreRelink), true);
+
+  // Also normalize if last_outcome is 'refreshed' with last_success_at already cleared.
+  const clearedSuccessRefreshed = cadenceRow("acct-1", {
+    last_success_at: null,
+    last_outcome_at: rotatedOutcomeAt,
+    last_outcome: "refreshed",
+    last_reason: null,
+  });
+  const normalizedCleared = scopeCadenceRowToBinding(clearedSuccessRefreshed, bindingCreatedAt);
+  assertEquals(normalizedCleared?.last_outcome, "deferred");
+  assertEquals(normalizedCleared?.last_reason, "story_job_in_flight");
+  assertEquals(isStoryGuardOnlyRow(normalizedCleared), true);
+
+  // A settled failure recorded AFTER relinking keeps its failure outcome while
+  // clearing the pre-relink success timestamp.
+  const failureAfterRelink = cadenceRow("acct-1", {
+    last_success_at: new Date(NOW - 10 * DAY_MS).toISOString(),
+    last_outcome_at: rotatedOutcomeAt,
+    last_outcome: "committed_failure",
+    last_reason: "provider_invalid_grant",
+  });
+  const scopedFailure = scopeCadenceRowToBinding(failureAfterRelink, bindingCreatedAt);
+  assertEquals(scopedFailure?.last_success_at, null);
+  assertEquals(scopedFailure?.last_outcome, "committed_failure");
+  assertEquals(isStoryGuardOnlyRow(scopedFailure), false);
+});
+
+Deno.test("oldestDueDays clamps pre-relink row created_at to the current binding anchor", () => {
+  const due = [account({ id: "relinked" })];
+  const rows = [
+    cadenceRow("relinked", {
+      last_success_at: null,
+      last_outcome_at: new Date(NOW - 1 * DAY_MS).toISOString(),
+      created_at: new Date(NOW - 25 * DAY_MS).toISOString(),
+      last_outcome: "deferred",
+      last_reason: "story_job_in_flight",
+    }),
+  ];
+  const bindingCreatedAt = new Map<string, string | null>([
+    ["relinked", new Date(NOW - 3 * DAY_MS).toISOString()],
+  ]);
+  // Pre-relink created_at (25d) must not inflate age past the 3d binding anchor.
+  assertEquals(
+    oldestDueDays({
+      due,
+      rows,
+      nowMs: NOW,
+      activatedAtMs: NOW - 10 * DAY_MS,
+      bindingCreatedAt,
+    }),
+    3,
+  );
+  // When activation happened after the binding, Math.max(activatedAt, linkedAt) wins.
+  assertEquals(
+    oldestDueDays({
+      due,
+      rows,
+      nowMs: NOW,
+      activatedAtMs: NOW - 2 * DAY_MS,
+      bindingCreatedAt,
+    }),
+    2,
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -765,6 +906,24 @@ Deno.test("a protected account that needs a reconnect is never healthy", () => {
   assertEquals(classification.expired, false);
 });
 
+Deno.test("a non-cadence-eligible protected account with null expiry is classified as stale", () => {
+  const classification = classifyAccountHealth({
+    tokenExpiresAt: null,
+    needsReauth: false,
+    isProtected: true,
+    cadenceEligible: false,
+    hasCadenceRow: false,
+    lastSuccessAt: null,
+    intervalDays: 7,
+    nowMs: NOW,
+    graceAnchorMs: null,
+  });
+  assertEquals(classification.healthy, false);
+  assertEquals(classification.expired, false);
+  assertEquals(classification.needsReauth, false);
+  assertEquals(classification.protectedStale, true);
+});
+
 // ---------------------------------------------------------------------------
 // The bound grant
 // ---------------------------------------------------------------------------
@@ -869,6 +1028,309 @@ Deno.test("a row that records only the Story guard is recognised exactly", () =>
   // A row whose read carried no outcome columns is never mistaken for one.
   assertEquals(
     isStoryGuardOnlyRow({ last_success_at: null, last_outcome: null, last_reason: null }),
+    false,
+  );
+});
+
+Deno.test("story deferral retry markers rotate guarded accounts and clear on relink", () => {
+  const recentDeferral = new Date(NOW - 2 * 60 * 60 * 1000).toISOString();
+  const expiredBackoffDeferral = new Date(NOW - 2 * DAY_MS).toISOString();
+  const staleFailureAt = new Date(NOW - 10 * DAY_MS).toISOString();
+  const olderFailureAt = new Date(NOW - 5 * DAY_MS).toISOString();
+  const bindingAnchor = new Date(NOW - 20 * DAY_MS).toISOString();
+  const relinkAnchor = new Date(NOW - 60 * 1000).toISOString();
+
+  // Parser ignores malformed entries and preserves valid markers; serializer prunes expired ones.
+  const parsed = parseStoryDeferralMarkers({
+    bad: { deferred_at: "not-a-date" },
+    wrongAnchorType: { deferred_at: recentDeferral, binding_anchor: 42 },
+    expired: {
+      deferred_at: new Date(NOW - 40 * DAY_MS).toISOString(),
+      binding_anchor: bindingAnchor,
+    },
+    acct_recent: { deferred_at: recentDeferral, binding_anchor: bindingAnchor },
+    acct_rotated: { deferred_at: expiredBackoffDeferral, binding_anchor: bindingAnchor },
+    acct_relinked: { deferred_at: recentDeferral, binding_anchor: bindingAnchor },
+  });
+  assertEquals(parsed.has("bad"), false);
+  assertEquals(parsed.has("wrongAnchorType"), false);
+  const serialized = serializeStoryDeferralMarkers(parsed, NOW, 30);
+  assertEquals("expired" in serialized, false);
+  assertEquals("acct_recent" in serialized, true);
+
+  const retryTimestamps = storyDeferralRetryTimestamps(
+    parsed,
+    new Map([
+      ["acct_recent", bindingAnchor],
+      ["acct_rotated", bindingAnchor],
+      ["acct_relinked", relinkAnchor],
+    ]),
+  );
+  assertEquals(retryTimestamps.get("acct_recent"), recentDeferral);
+  assertEquals(retryTimestamps.get("acct_rotated"), expiredBackoffDeferral);
+  // Relinking clears pre-relink Story-guard backoff immediately.
+  assertEquals(retryTimestamps.has("acct_relinked"), false);
+
+  const due = dueCadenceAccounts({
+    accounts: [
+      account({ id: "acct_recent" }),
+      account({ id: "acct_rotated" }),
+      account({ id: "acct_older" }),
+      account({ id: "acct_relinked" }),
+    ],
+    rows: [
+      cadenceRow("acct_recent", {
+        last_success_at: null,
+        last_outcome: "committed_failure",
+        last_outcome_at: staleFailureAt,
+      }),
+      cadenceRow("acct_rotated", {
+        last_success_at: null,
+        last_outcome: "committed_failure",
+        last_outcome_at: staleFailureAt,
+      }),
+      cadenceRow("acct_older", {
+        last_success_at: null,
+        last_outcome: "committed_failure",
+        last_outcome_at: olderFailureAt,
+      }),
+    ],
+    grantExpiries: new Map(),
+    storyDeferralMarkers: retryTimestamps,
+    intervalDays: 7,
+    nowMs: NOW,
+    isProtected: () => true,
+  });
+
+  // acct_recent is held out by 1d retry backoff; acct_relinked has no row and goes first;
+  // acct_older (5d ago) runs ahead of acct_rotated (stale 10d failure but deferred 2d ago).
+  assertEquals(due.map((entry) => entry.id), ["acct_relinked", "acct_older", "acct_rotated"]);
+});
+
+Deno.test("story deferral markers ignore _version, require live binding, and clear on same-ms connection_version mismatch", () => {
+  const NOW = Date.parse("2026-11-20T12:00:00.000Z");
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const sameMsAnchor = new Date(NOW - 5 * DAY_MS).toISOString();
+  const recentDeferral = new Date(NOW - 2 * 60 * 60 * 1000).toISOString();
+
+  const parsed = parseStoryDeferralMarkers({
+    _version: "cas-v1",
+    badVersionType: { deferred_at: recentDeferral, binding_anchor: sameMsAnchor, connection_version: "4" },
+    acct_legacy: { deferred_at: recentDeferral, binding_anchor: sameMsAnchor },
+    acct_match: { deferred_at: recentDeferral, binding_anchor: sameMsAnchor, connection_version: 4 },
+    acct_same_ms_relink: { deferred_at: recentDeferral, binding_anchor: sameMsAnchor, connection_version: 4 },
+    acct_unlinked: { deferred_at: recentDeferral, binding_anchor: sameMsAnchor, connection_version: 4 },
+  });
+  assertEquals(parsed.has("_version"), false);
+  assertEquals(parsed.has("badVersionType"), false);
+
+  const serialized = serializeStoryDeferralMarkers(parsed, NOW, 30);
+  assertEquals(serialized.acct_match.connection_version, 4);
+  assertEquals("connection_version" in serialized.acct_legacy, false);
+
+  const retryTimestamps = storyDeferralRetryTimestamps(
+    parsed,
+    new Map([
+      ["acct_legacy", { bindingAnchor: sameMsAnchor, connectionVersion: 4 }],
+      ["acct_match", { bindingAnchor: sameMsAnchor, connectionVersion: 4 }],
+      ["acct_same_ms_relink", { bindingAnchor: sameMsAnchor, connectionVersion: 5 }],
+    ]),
+  );
+  assertEquals(retryTimestamps.get("acct_legacy"), recentDeferral);
+  assertEquals(retryTimestamps.get("acct_match"), recentDeferral);
+  // Same-millisecond relink (connection_version 4 -> 5) clears backoff immediately.
+  assertEquals(retryTimestamps.has("acct_same_ms_relink"), false);
+  // Unlinked account without a live binding does not keep backoff.
+  assertEquals(retryTimestamps.has("acct_unlinked"), false);
+});
+
+const V4_ANCHOR = "2026-11-20T00:00:00.000Z";
+const V5_ANCHOR = "2026-11-25T00:00:00.000Z";
+
+Deno.test("a delayed marker from a superseded binding never replaces the replacement binding's backoff", () => {
+  // Worker 1 read binding v4, the owner relinked to v5, Worker 2 wrote a v5
+  // marker, and only THEN did Worker 1's response land with a LATER deferredAt.
+  const storedV5: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T10:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+    connectionVersion: 5,
+  };
+  const delayedV4: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T11:00:00.000Z",
+    bindingAnchor: V4_ANCHOR,
+    connectionVersion: 4,
+  };
+  const merged = mergeStoryDeferralMarkers({
+    latestMarkers: new Map([["acct-1", storedV5]]),
+    pendingUpdates: new Map([["acct-1", delayedV4]]),
+    clearedAccountIds: new Set(),
+    selectionMarkers: new Map(),
+  });
+  assertEquals(merged.get("acct-1"), storedV5);
+});
+
+Deno.test("a verified newer-binding marker replaces an older one even when the older marker is clock-skewed later", () => {
+  const storedV4Skewed: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T23:00:00.000Z",
+    bindingAnchor: V4_ANCHOR,
+    connectionVersion: 4,
+  };
+  const verifiedV5: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T12:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+    connectionVersion: 5,
+  };
+  const merged = mergeStoryDeferralMarkers({
+    latestMarkers: new Map([["acct-1", storedV4Skewed]]),
+    pendingUpdates: new Map([["acct-1", verifiedV5]]),
+    clearedAccountIds: new Set(),
+    selectionMarkers: new Map(),
+  });
+  assertEquals(merged.get("acct-1"), verifiedV5);
+});
+
+Deno.test("markers on the same binding are ordered by deferredAt", () => {
+  const earlier: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T10:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+    connectionVersion: 5,
+  };
+  const later: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T11:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+    connectionVersion: 5,
+  };
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", later]]),
+      pendingUpdates: new Map([["acct-1", earlier]]),
+      clearedAccountIds: new Set(),
+      selectionMarkers: new Map(),
+    }).get("acct-1"),
+    later,
+  );
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", earlier]]),
+      pendingUpdates: new Map([["acct-1", later]]),
+      clearedAccountIds: new Set(),
+      selectionMarkers: new Map(),
+    }).get("acct-1"),
+    later,
+  );
+});
+
+Deno.test("legacy markers with no connection version fall back to binding anchor order", () => {
+  const olderAnchor: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T12:00:00.000Z",
+    bindingAnchor: V4_ANCHOR,
+  };
+  const newerAnchor: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T10:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+  };
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", olderAnchor]]),
+      pendingUpdates: new Map([["acct-1", newerAnchor]]),
+      clearedAccountIds: new Set(),
+      selectionMarkers: new Map(),
+    }).get("acct-1"),
+    newerAnchor,
+  );
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", newerAnchor]]),
+      pendingUpdates: new Map([["acct-1", olderAnchor]]),
+      clearedAccountIds: new Set(),
+      selectionMarkers: new Map(),
+    }).get("acct-1"),
+    newerAnchor,
+  );
+});
+
+Deno.test("an indeterminate binding order keeps a marker written after this worker's selection", () => {
+  // Different binding identities that neither the fence version (one side is a
+  // legacy marker with no version) nor the anchor (both unanchored) can order.
+  const stored: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T10:00:00.000Z",
+    bindingAnchor: null,
+    connectionVersion: 5,
+  };
+  const pending: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T11:00:00.000Z",
+    bindingAnchor: null,
+    connectionVersion: null,
+  };
+  // The stored marker is NOT the one this worker selected: it appeared
+  // concurrently, so it survives.
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", stored]]),
+      pendingUpdates: new Map([["acct-1", pending]]),
+      clearedAccountIds: new Set(),
+      selectionMarkers: new Map(),
+    }).get("acct-1"),
+    stored,
+  );
+  // The stored marker IS the selected one: this worker still owns it.
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", stored]]),
+      pendingUpdates: new Map([["acct-1", pending]]),
+      clearedAccountIds: new Set(),
+      selectionMarkers: new Map([["acct-1", stored]]),
+    }).get("acct-1"),
+    pending,
+  );
+});
+
+Deno.test("a clear only removes a marker this worker actually selected", () => {
+  const selected: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T10:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+    connectionVersion: 5,
+  };
+  const concurrent: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T11:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+    connectionVersion: 5,
+  };
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", selected]]),
+      pendingUpdates: new Map(),
+      clearedAccountIds: new Set(["acct-1"]),
+      selectionMarkers: new Map([["acct-1", selected]]),
+    }).has("acct-1"),
+    false,
+  );
+  assertEquals(
+    mergeStoryDeferralMarkers({
+      latestMarkers: new Map([["acct-1", concurrent]]),
+      pendingUpdates: new Map(),
+      clearedAccountIds: new Set(["acct-1"]),
+      selectionMarkers: new Map([["acct-1", selected]]),
+    }).get("acct-1"),
+    concurrent,
+  );
+});
+
+Deno.test("storyDeferralMarkersMatch treats a missing connection version as null", () => {
+  const legacy: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T10:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+  };
+  const explicitNull: StoryDeferralMarker = {
+    deferredAt: "2026-12-01T10:00:00.000Z",
+    bindingAnchor: V5_ANCHOR,
+    connectionVersion: null,
+  };
+  assertEquals(storyDeferralMarkersMatch(legacy, explicitNull), true);
+  assertEquals(storyDeferralMarkersMatch(legacy, undefined), false);
+  assertEquals(storyDeferralMarkersMatch(undefined, undefined), false);
+  assertEquals(
+    storyDeferralMarkersMatch(explicitNull, { ...explicitNull, connectionVersion: 5 }),
     false,
   );
 });

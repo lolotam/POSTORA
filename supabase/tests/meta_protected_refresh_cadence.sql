@@ -304,7 +304,7 @@ BEGIN
     'S6b a guard deferral creates no success';
 
   -- A fresh row created by a guard deferral alone carries the truthful
-  -- deferred outcome: no attempt ever happened.
+  -- deferred outcome: no attempt ever happened. Keep this row for S7.
   DELETE FROM public.meta_protected_refresh_cadence WHERE social_account_id = fb;
   PERFORM public.record_meta_protected_refresh_outcome(
     u_a, fb, 'deferred', 'story_job_in_flight', p_is_guard_deferral => true);
@@ -314,8 +314,6 @@ BEGIN
   ASSERT (SELECT last_reason FROM public.meta_protected_refresh_cadence
            WHERE social_account_id = fb) = 'story_job_in_flight',
     'S6b a first guard deferral records its reason';
-
-  DELETE FROM public.meta_protected_refresh_cadence WHERE social_account_id = fb;
 END;
 $guard$;
 
@@ -326,6 +324,9 @@ DO $cascade$
 DECLARE
   fb uuid := 'c0de0011-0000-4000-8000-000000000011';
 BEGIN
+  ASSERT EXISTS (SELECT 1 FROM public.meta_protected_refresh_cadence
+                   WHERE social_account_id = fb),
+    'S7 a cadence row exists before the account is deleted';
   DELETE FROM public.social_accounts WHERE id = fb;
   ASSERT NOT EXISTS (SELECT 1 FROM public.meta_protected_refresh_cadence
                        WHERE social_account_id = fb),

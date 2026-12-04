@@ -404,10 +404,11 @@ export function AiAgentManager({ platform = "whatsapp", initialAccountId = null,
         open={pending}
         onCancel={cancel}
         onDiscard={() => {
-          setBaseline(null);
-          setLoadedAccountId(null);
-          setPhoneInput("");
-          confirmDiscard();
+          confirmDiscard(() => {
+            setBaseline(null);
+            setLoadedAccountId(null);
+            setPhoneInput("");
+          });
         }}
       />
     </Tabs>

@@ -73,4 +73,13 @@ describe("i18n bootstrap", () => {
     await i18next.changeLanguage("ar");
     expect(i18next.t("sidebar.dashboard", { ns: "nav" })).toBe("لوحة التحكم");
   });
+
+  // WCAG 2.5.3 Label in Name regression guard for RailShell's platform retry button (#570 Item #7).
+  it("keeps Arabic platforms.retryAccounts starting with the visible platforms.retry label", async () => {
+    await i18next.changeLanguage("ar");
+    const visibleLabel = i18next.t("platforms.retry", { ns: "nav" });
+    const accessibleLabel = i18next.t("platforms.retryAccounts", { ns: "nav" });
+    expect(visibleLabel).toBe("إعادة المحاولة");
+    expect(accessibleLabel.startsWith(visibleLabel)).toBe(true);
+  });
 });

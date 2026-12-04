@@ -8,6 +8,15 @@
  */
 
 import { directUploadByteCap, MEDIA_DECODED_BYTE_CAP, type MediaKind, type UploadLimits } from "../_shared/mediaTypes.ts";
+import {
+  assertPublicMediaUrl,
+  DEFAULT_MEDIA_MAX_REDIRECTS,
+  type DnsResolver,
+  MEDIA_URL_NOT_ALLOWED,
+  MEDIA_URL_TIMEOUT,
+  type MediaFetcher,
+  MediaUrlSecurityError,
+} from "../_shared/mediaUrlSecurity.ts";
 
 /**
  * The most one streamed upload may carry while Openinary is behind Cloudflare, which
@@ -49,13 +58,85 @@ export function streamFailureMessage(errors: string[]): string {
   return `The file could not be streamed to storage (${errors.join("; ") || "unknown error"})`;
 }
 
+export interface BodyDeadline {
+  deadline: number;
+  signal?: AbortSignal;
+  abort?: () => void;
+}
+
+function normalizeDeadline(input?: number | BodyDeadline): BodyDeadline | undefined {
+  if (input === undefined) return undefined;
+  return typeof input === "number" ? { deadline: input } : input;
+}
+
+/** Races an async stream read against `deadline`, invoking `startWork` only if the deadline has not already expired. */
+async function raceWithDeadline<T>(
+  startWork: () => Promise<T>,
+  deadlineInput: number | BodyDeadline | undefined,
+  onTimeout: () => Promise<void> | void,
+): Promise<T> {
+  const opts = normalizeDeadline(deadlineInput);
+  if (!opts) return await startWork();
+  const { deadline, signal, abort } = opts;
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0 || signal?.aborted) {
+    abort?.();
+    await onTimeout();
+    throw new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Timed out fetching external URL");
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const work = startWork();
+  work.catch(() => {});
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    const fail = () =>
+      reject(new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Timed out fetching external URL"));
+    timer = setTimeout(fail, Math.max(1, remainingMs));
+    if (signal) {
+      onAbort = fail;
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  try {
+    return await Promise.race([work, timeoutPromise]);
+  } catch (err) {
+    if (err instanceof MediaUrlSecurityError && err.code === MEDIA_URL_TIMEOUT) {
+      abort?.();
+      await onTimeout();
+      throw err;
+    }
+    if (
+      signal?.aborted ||
+      (err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError")) ||
+      Date.now() >= deadline
+    ) {
+      abort?.();
+      await onTimeout();
+      throw new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Timed out fetching external URL");
+    }
+    throw err;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /** Reads at least `bytes` from the start of the stream (less only if it ends first). */
-export async function readPrefix(reader: ReadableStreamDefaultReader<Uint8Array>, bytes = SNIFF_BYTES): Promise<Uint8Array> {
+export async function readPrefix(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  bytes = SNIFF_BYTES,
+  deadline?: number | BodyDeadline,
+): Promise<Uint8Array> {
   const chunks: Uint8Array[] = [];
   let total = 0;
   while (total < bytes) {
-    const { done, value } = await reader.read();
+    const { done, value } = await raceWithDeadline(
+      () => reader.read(),
+      deadline,
+      () => reader.cancel().catch(() => {}),
+    );
     if (done) break;
+    if (!value) continue;
     chunks.push(value);
     total += value.byteLength;
   }
@@ -66,6 +147,52 @@ export async function readPrefix(reader: ReadableStreamDefaultReader<Uint8Array>
     offset += chunk.byteLength;
   }
   return prefix;
+}
+
+/** Stream-read a response body, aborting as soon as `maxBytes` or `deadline` is exceeded. */
+export async function readCappedBytes(
+  response: Response,
+  maxBytes: number,
+  deadline?: number | BodyDeadline,
+): Promise<Uint8Array> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const buffer = await raceWithDeadline(
+      () => response.arrayBuffer(),
+      deadline,
+      () => response.body?.cancel().catch(() => {}),
+    );
+    const bytes = new Uint8Array(buffer);
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(`External file exceeds the ${maxBytes} byte limit`);
+    }
+    return bytes;
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await raceWithDeadline(
+      () => reader.read(),
+      deadline,
+      () => reader.cancel().catch(() => {}),
+    );
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      total += value.length;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`External file exceeds the ${maxBytes} byte limit`);
+      }
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return merged;
 }
 
 /** The whole body again: the prefix already read, then the rest of the reader. */
@@ -86,4 +213,109 @@ export function prefixedStream(prefix: Uint8Array, reader: ReadableStreamDefault
       return reader.cancel(reason);
     },
   });
+}
+
+export interface SafeFetchExternalOptions {
+  timeoutMs?: number;
+  deadline?: number;
+  maxRedirects?: number;
+  fetcher?: MediaFetcher;
+  resolveDns?: DnsResolver | null;
+  signal?: AbortSignal;
+}
+
+export interface ExternalFetchSession extends BodyDeadline {
+  response: Response;
+  dispose: () => void;
+}
+
+/**
+ * Fetches an external media URL via GET, validating the initial destination
+ * and every redirect hop with `assertPublicMediaUrl` before connecting, and
+ * keeps the deadline abort controller armed until the caller invokes `dispose()`.
+ */
+export async function openExternalFetch(
+  rawUrl: string,
+  options: SafeFetchExternalOptions = {},
+): Promise<ExternalFetchSession> {
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const maxRedirects = options.maxRedirects ?? DEFAULT_MEDIA_MAX_REDIRECTS;
+  const fetcher: MediaFetcher = options.fetcher ?? ((input, init) => fetch(input, init));
+  const deadline = options.deadline ?? (Date.now() + timeoutMs);
+
+  const initialRemainingMs = deadline - Date.now();
+  if (initialRemainingMs <= 0 || options.signal?.aborted) {
+    throw new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Timed out fetching external URL");
+  }
+
+  const controller = new AbortController();
+  const abort = () =>
+    controller.abort(new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Timed out fetching external URL"));
+  const onParentAbort = () =>
+    controller.abort(
+      options.signal?.reason ??
+        new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Timed out fetching external URL"),
+    );
+  options.signal?.addEventListener("abort", onParentAbort, { once: true });
+  const timer = setTimeout(abort, Math.max(1, initialRemainingMs));
+  const dispose = () => {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onParentAbort);
+  };
+
+  try {
+    let target = rawUrl;
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      const current = await assertPublicMediaUrl(target, {
+        resolveDns: options.resolveDns,
+        deadline,
+      });
+      if (deadline - Date.now() <= 0 || controller.signal.aborted) {
+        throw new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Timed out fetching external URL");
+      }
+      let response: Response;
+      try {
+        response = await fetcher(current, {
+          method: "GET",
+          redirect: "manual",
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === "TimeoutError")) {
+          throw new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Timed out fetching external URL");
+        }
+        throw err;
+      }
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        if (!location) {
+          return { response, deadline, signal: controller.signal, abort, dispose };
+        }
+        await response.body?.cancel().catch(() => {});
+        if (hop >= maxRedirects) {
+          throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Too many redirects fetching external URL");
+        }
+        target = new URL(location, current).toString();
+        continue;
+      }
+      return { response, deadline, signal: controller.signal, abort, dispose };
+    }
+    throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Too many redirects fetching external URL");
+  } catch (err) {
+    dispose();
+    throw err;
+  }
+}
+
+/**
+ * Fetches an external media URL via GET, validating the initial destination
+ * and every redirect hop with `assertPublicMediaUrl` before connecting.
+ */
+export async function safeFetchExternal(
+  rawUrl: string,
+  options: SafeFetchExternalOptions = {},
+): Promise<Response> {
+  const session = await openExternalFetch(rawUrl, options);
+  session.dispose();
+  return session.response;
 }

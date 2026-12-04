@@ -46,14 +46,24 @@ export function quotaOnlyMessage(errors: string[]): string | null {
 }
 
 /** supabase-js leaves the function body on error.context when data is null. */
-export async function invokeErrorText(error: unknown): Promise<string | null> {
-  if (!error || typeof error !== "object") return null;
+export async function invokeErrorPayload(error: unknown): Promise<{ error: string | null; code: string | null }> {
+  if (!error || typeof error !== "object") return { error: null, code: null };
   const context = (error as { context?: unknown }).context;
   const nested = (context as { response?: unknown } | undefined)?.response;
   const response = context instanceof Response ? context : nested instanceof Response ? nested : undefined;
-  if (!response) return null;
-  const payload = await response.clone().json().catch(() => null) as { error?: unknown } | null;
-  return typeof payload?.error === "string" ? payload.error : null;
+  if (!response) return { error: null, code: null };
+  const payload = await response.clone().json().catch(() => null) as { error?: unknown; code?: unknown; error_code?: unknown } | null;
+  const msg = typeof payload?.error === "string" ? payload.error : null;
+  const code = typeof payload?.code === "string"
+    ? payload.code
+    : typeof payload?.error_code === "string"
+      ? payload.error_code
+      : null;
+  return { error: msg, code };
+}
+
+export async function invokeErrorText(error: unknown): Promise<string | null> {
+  return (await invokeErrorPayload(error)).error;
 }
 
 export interface QuotaRpc {

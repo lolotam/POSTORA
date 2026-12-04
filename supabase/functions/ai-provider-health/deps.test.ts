@@ -1,7 +1,8 @@
 import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { HEALTH_TARGET_TIMEOUT_MS } from '../_shared/aiProviderHealth.ts';
 import { ProviderReadError } from '../_shared/providerEndpoint.ts';
-import { createHealthHandlerPorts, createHealthRunPorts } from './deps.ts';
+import { createHealthHandlerPorts, createHealthRunPorts, OAUTH_MODEL_DISCOVERY_TIMEOUT_MS } from './deps.ts';
 
 Deno.test('cron-secret requests reach the in-handler authorizer through the gateway', async () => {
   const config = await Deno.readTextFile(new URL('../../config.toml', import.meta.url));
@@ -291,6 +292,816 @@ Deno.test('syncOAuthCatalogue never overwrites an existing synced catalogue when
     );
     assertEquals(report, { added: 0, updated: 0, deactivated: 0 });
     assertEquals(catalogWriteCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+Deno.test('probeOAuth budgets model discovery below the probe deadline and falls back to cached/curated models', async () => {
+  assert(OAUTH_MODEL_DISCOVERY_TIMEOUT_MS < HEALTH_TARGET_TIMEOUT_MS);
+
+  for (const hasCached of [true, false]) {
+    let modelListAborted = false;
+    let modelListCalls = 0;
+    let catalogWrites = 0;
+    let stampWrites = 0;
+    let probedModel = '';
+    const admin = createClient('https://database.example.test', crypto.randomUUID(), {
+      global: {
+        fetch: (async (input) => {
+          const url = new URL(String(input));
+          const table = url.pathname.split('/').pop();
+          if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+            return Response.json({ access: 'zai-tok', refresh: 'zai-ref', expires: Date.now() + 3_600_000, status: 'connected' });
+          }
+          if (table === 'ai_providers') {
+            return Response.json({ id: 'prov-zai', provider_code: 'zai', is_active: true });
+          }
+          if (table === 'ai_models') {
+            if (url.searchParams.get('on_conflict')) catalogWrites++;
+            return Response.json(
+              hasCached ? [{ model_id: 'glm-cached-model', name: 'GLM Cached', context_limit: 128000 }] : [],
+            );
+          }
+          if (table === 'system_settings') {
+            if (url.searchParams.get('on_conflict')) stampWrites++;
+            return Response.json(hasCached ? { value: { at: '2026-12-01T00:00:00.000Z' } } : null);
+          }
+          if (url.pathname.endsWith('/write_ai_health_catalog')) {
+            catalogWrites++;
+            stampWrites++;
+            return Response.json(null);
+          }
+          return Response.json([]);
+        }) as typeof fetch,
+      },
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = ((input, init) => {
+      const url = String(input);
+      if (url.includes('/models')) {
+        modelListCalls++;
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            modelListAborted = true;
+            reject(init.signal?.reason);
+          }, { once: true });
+        });
+      }
+      if (url.includes('/chat/completions')) {
+        const body = JSON.parse(String(init?.body)) as { model?: string };
+        probedModel = String(body.model ?? '');
+        return Promise.resolve(Response.json({
+          choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }));
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const ports = createHealthRunPorts(admin, undefined, undefined, { discoveryTimeoutMs: 40 });
+      const target = {
+        provider_code: 'zai',
+        auth_method: 'oauth' as const,
+        oauth_provider: 'zai-coding',
+        display_name: 'Z.ai',
+      };
+      // Probe deadline (600ms) is far longer than discovery budget (40ms): inference must still run.
+      await ports.probeOAuth(target, AbortSignal.timeout(600));
+      assert(modelListAborted, 'model discovery should abort at its sub-deadline');
+      assertEquals(probedModel, hasCached ? 'glm-cached-model' : 'glm-4.7');
+      const syncReport = await ports.syncOAuthCatalogue(target, AbortSignal.timeout(600));
+      assertEquals(syncReport, { added: null, updated: null, deactivated: null });
+      assertEquals(modelListCalls, 1, 'syncOAuthCatalogue should reuse the bounded discovery outcome');
+      assertEquals(catalogWrites, 0, 'timed-out discovery must never persist fallback ai_models rows');
+      assertEquals(stampWrites, 0, 'timed-out discovery must never stamp sync timestamp');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+});
+
+Deno.test('discoverOAuthModels skips the 3s sub-timeout on first run when provider has no fallback or cached models', async () => {
+  for (const hasCached of [false, true]) {
+    let modelListAborted = false;
+    let probedModel = '';
+    const admin = createClient('https://database.example.test', crypto.randomUUID(), {
+      global: {
+        fetch: (async (input) => {
+          const url = new URL(String(input));
+          const table = url.pathname.split('/').pop();
+          if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+            return Response.json({ access: 'kimi-tok', refresh: 'kimi-ref', expires: Date.now() + 3_600_000, status: 'connected' });
+          }
+          if (table === 'ai_providers') {
+            return Response.json({ id: 'prov-kimi', provider_code: 'moonshot', is_active: true });
+          }
+          if (table === 'ai_models') {
+            return Response.json(
+              hasCached ? [{ model_id: 'kimi-cached', name: 'Kimi Cached', context_limit: 128000 }] : [],
+            );
+          }
+          if (table === 'system_settings') {
+            return Response.json(hasCached ? { value: { at: '2026-12-01T00:00:00.000Z' } } : null);
+          }
+          return Response.json([]);
+        }) as typeof fetch,
+      },
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = ((input, init) => {
+      const url = String(input);
+      if (url.includes('/models')) {
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            resolve(Response.json({ data: [{ id: 'kimi-for-coding', type: 'chat' }] }));
+          }, 80);
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            modelListAborted = true;
+            reject(init.signal?.reason);
+          }, { once: true });
+        });
+      }
+      if (url.includes('/chat/completions')) {
+        const body = JSON.parse(String(init?.body)) as { model?: string };
+        probedModel = String(body.model ?? '');
+        return Promise.resolve(Response.json({
+          choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }));
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const ports = createHealthRunPorts(admin, undefined, undefined, { discoveryTimeoutMs: 30 });
+      await ports.probeOAuth({
+        provider_code: 'moonshot',
+        auth_method: 'oauth',
+        oauth_provider: 'kimi-coding',
+        display_name: 'Kimi',
+      }, AbortSignal.timeout(600));
+      assertEquals(modelListAborted, hasCached);
+      assertEquals(probedModel, hasCached ? 'kimi-cached' : 'kimi-for-coding');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+});
+
+Deno.test('probeOAuth still rejects when the outer probe deadline expires before discovery finishes', async () => {
+  const admin = createClient('https://database.example.test', crypto.randomUUID(), {
+    global: {
+      fetch: (async (input) => {
+        if (String(input).includes('/get_ai_oauth_credentials')) {
+          return Response.json({ access: 'zai-tok', refresh: 'zai-ref', expires: Date.now() + 3_600_000, status: 'connected' });
+        }
+        return Response.json([]);
+      }) as typeof fetch,
+    },
+  });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = ((_input, init) => new Promise((_resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+  })) as typeof fetch;
+  try {
+    const ports = createHealthRunPorts(admin, undefined, undefined, { discoveryTimeoutMs: 500 });
+    await assertRejects(
+      () => ports.probeOAuth({
+        provider_code: 'zai',
+        auth_method: 'oauth',
+        oauth_provider: 'zai-coding',
+        display_name: 'Z.ai',
+      }, AbortSignal.timeout(30)),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+Deno.test('probeOAuth proceeds with live /models discovery when preflight sync-stamp read fails for Kimi', async () => {
+  let modelListCalls = 0;
+  let probedModel = '';
+  const admin = createClient('https://database.example.test', crypto.randomUUID(), {
+    global: {
+      fetch: (async (input) => {
+        const url = new URL(String(input));
+        const table = url.pathname.split('/').pop();
+        if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+          return Response.json({ access: 'km-tok', refresh: 'km-ref', expires: Date.now() + 3_600_000, status: 'connected' });
+        }
+        if (table === 'ai_providers') {
+          return Response.json({ id: 'prov-kimi', provider_code: 'moonshot', is_active: true });
+        }
+        if (table === 'ai_models') {
+          return Response.json([]);
+        }
+        if (table === 'system_settings') {
+          return new Response(JSON.stringify({ message: 'sync stamp read failed' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return Response.json([]);
+      }) as typeof fetch,
+    },
+  });
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = ((input, init) => {
+    const url = String(input);
+    if (url.includes('/models')) {
+      modelListCalls++;
+      return Promise.resolve(Response.json({ data: [{ id: 'kimi-for-coding', type: 'chat' }] }));
+    }
+    if (url.includes('/chat/completions')) {
+      const body = JSON.parse(String(init?.body)) as { model?: string };
+      probedModel = String(body.model ?? '');
+      return Promise.resolve(Response.json({
+        choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }));
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const ports = createHealthRunPorts(admin);
+    await ports.probeOAuth({
+      provider_code: 'moonshot',
+      auth_method: 'oauth',
+      oauth_provider: 'kimi-coding',
+      display_name: 'Kimi',
+    }, AbortSignal.timeout(1000));
+    assertEquals(modelListCalls, 1);
+    assertEquals(probedModel, 'kimi-for-coding');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+Deno.test('probeOAuth bounds stalled preflight cache reads so Kimi reuses cached models or runs live discovery within budget', async () => {
+  for (const scenario of ['stalled_stamp_with_cached', 'stalled_catalog_with_live'] as const) {
+    let modelListCalls = 0;
+    let probedModel = '';
+    const admin = createClient('https://database.example.test', crypto.randomUUID(), {
+      global: {
+        fetch: ((input, init) => {
+          const url = new URL(String(input));
+          const table = url.pathname.split('/').pop();
+          if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+            return Promise.resolve(
+              Response.json({ access: 'km-tok', refresh: 'km-ref', expires: Date.now() + 3_600_000, status: 'connected' }),
+            );
+          }
+          if (table === 'ai_providers') {
+            return Promise.resolve(Response.json({ id: 'prov-kimi', provider_code: 'moonshot', is_active: true }));
+          }
+          if (table === 'system_settings') {
+            return new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+            });
+          }
+          if (table === 'ai_models') {
+            if (scenario === 'stalled_stamp_with_cached') {
+              return Promise.resolve(Response.json([{ model_id: 'kimi-cached', name: 'Kimi Cached', context_limit: 128000 }]));
+            }
+            return new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+            });
+          }
+          return Promise.resolve(Response.json([]));
+        }) as typeof fetch,
+      },
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = ((input, init) => {
+      const url = String(input);
+      if (url.includes('/models')) {
+        modelListCalls++;
+        if (scenario === 'stalled_stamp_with_cached') {
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+          });
+        }
+        return Promise.resolve(Response.json({ data: [{ id: 'kimi-for-coding', type: 'chat' }] }));
+      }
+      if (url.includes('/chat/completions')) {
+        const body = JSON.parse(String(init?.body)) as { model?: string };
+        probedModel = String(body.model ?? '');
+        return Promise.resolve(Response.json({
+          choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }));
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const ports = createHealthRunPorts(admin, undefined, undefined, { discoveryTimeoutMs: 40 });
+      if (scenario === 'stalled_stamp_with_cached') {
+        await ports.probeOAuth({
+          provider_code: 'moonshot',
+          auth_method: 'oauth',
+          oauth_provider: 'kimi-coding',
+          display_name: 'Kimi',
+        }, AbortSignal.timeout(800));
+        assertEquals(modelListCalls, 1);
+        assertEquals(probedModel, 'kimi-cached');
+      } else {
+        await assertRejects(
+          () => ports.probeOAuth({
+            provider_code: 'moonshot',
+            auth_method: 'oauth',
+            oauth_provider: 'kimi-coding',
+            display_name: 'Kimi',
+          }, AbortSignal.timeout(800)),
+          ProviderReadError,
+          'OAuth model catalog read failed',
+        );
+        assertEquals(probedModel, '');
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+});
+
+Deno.test('syncOAuthCatalogue suppresses deactivation and sync stamp when compatible /models mixes valid and malformed entries', async () => {
+  let catalogWriteCalls = 0;
+  let stampWriteCalls = 0;
+  const admin = createClient('https://database.example.test', crypto.randomUUID(), {
+    global: {
+      fetch: (async (input) => {
+        const url = new URL(String(input));
+        const table = url.pathname.split('/').pop();
+        if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+          return Response.json({ access: 'za-tok', refresh: 'za-ref', expires: Date.now() + 3_600_000, status: 'connected' });
+        }
+        if (table === 'ai_providers') {
+          return Response.json({ id: 'prov-zai', provider_code: 'zai', is_active: true });
+        }
+        if (table === 'ai_models') {
+          if (url.searchParams.get('on_conflict')) catalogWriteCalls++;
+          return Response.json([{ model_id: 'glm-4.6', name: 'GLM 4.6', context_limit: 128000 }]);
+        }
+        if (table === 'system_settings') {
+          if (url.searchParams.get('on_conflict')) stampWriteCalls++;
+          return Response.json({ value: { at: '2026-12-01T00:00:00.000Z' } });
+        }
+        return Response.json([]);
+      }) as typeof fetch,
+    },
+  });
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    Response.json({ data: [{ id: 'glm-4.7' }, { display_name: 'GLM 4.6' }] })) as typeof fetch;
+  try {
+    const ports = createHealthRunPorts(admin);
+    const report = await ports.syncOAuthCatalogue(
+      {
+        provider_code: 'zai',
+        auth_method: 'oauth',
+        oauth_provider: 'zai-coding',
+        display_name: 'Z.ai',
+      },
+      AbortSignal.timeout(1000),
+    );
+    assertEquals(report, { added: null, updated: null, deactivated: null });
+    assertEquals(catalogWriteCalls, 0);
+    assertEquals(stampWriteCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+Deno.test('Issue #597: probeOAuth reuses preflight cache rows without a second DB read and bounds fallback cache lookups', async () => {
+  // 1. Kimi: preflight succeeds once; second read (if attempted) would stall. Inference must still use preflight cache.
+  let kimiModelReads = 0;
+  let kimiProbedModel = '';
+  const kimiAdmin = createClient('https://database.example.test', crypto.randomUUID(), {
+    global: {
+      fetch: ((input) => {
+        const url = new URL(String(input));
+        const table = url.pathname.split('/').pop();
+        if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+          return Promise.resolve(
+            Response.json({ access: 'km-tok', refresh: 'km-ref', expires: Date.now() + 3_600_000, status: 'connected' }),
+          );
+        }
+        if (table === 'ai_providers') {
+          return Promise.resolve(Response.json({ id: 'prov-kimi', provider_code: 'moonshot', is_active: true }));
+        }
+        if (table === 'ai_models') {
+          kimiModelReads++;
+          if (kimiModelReads > 1) return new Promise(() => {});
+          return Promise.resolve(Response.json([{ model_id: 'kimi-preflight-cached', name: 'Kimi Cached', context_limit: 128000 }]));
+        }
+        return Promise.resolve(Response.json([]));
+      }) as typeof fetch,
+    },
+  });
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = ((input, init) => {
+    const url = String(input);
+    if (url.includes('/models')) {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    }
+    if (url.includes('/chat/completions')) {
+      kimiProbedModel = String((JSON.parse(String(init?.body)) as { model?: string }).model ?? '');
+      return Promise.resolve(Response.json({
+        choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }));
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const kimiPorts = createHealthRunPorts(kimiAdmin, undefined, undefined, { discoveryTimeoutMs: 40 });
+    await kimiPorts.probeOAuth({
+      provider_code: 'moonshot',
+      auth_method: 'oauth',
+      oauth_provider: 'kimi-coding',
+      display_name: 'Kimi',
+    }, AbortSignal.timeout(600));
+    assertEquals(kimiModelReads, 1);
+    assertEquals(kimiProbedModel, 'kimi-preflight-cached');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 2. Z.ai: when PostgREST stalls, catalogue read timeout raises ProviderReadError without inference or curated fallback.
+  let zaiChatCalls = 0;
+  const zaiAdmin = createClient('https://database.example.test', crypto.randomUUID(), {
+    global: {
+      fetch: ((input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+          return Promise.resolve(
+            Response.json({ access: 'za-tok', refresh: 'za-ref', expires: Date.now() + 3_600_000, status: 'connected' }),
+          );
+        }
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+        });
+      }) as typeof fetch,
+    },
+  });
+
+  globalThis.fetch = ((input, init) => {
+    const url = String(input);
+    if (url.includes('/models')) {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    }
+    if (url.includes('/chat/completions')) {
+      zaiChatCalls++;
+      return Promise.resolve(Response.json({}));
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const zaiPorts = createHealthRunPorts(zaiAdmin, undefined, undefined, { discoveryTimeoutMs: 40 });
+    await assertRejects(
+      () => zaiPorts.probeOAuth({
+        provider_code: 'zai',
+        auth_method: 'oauth',
+        oauth_provider: 'zai-coding',
+        display_name: 'Z.ai',
+      }, AbortSignal.timeout(600)),
+      ProviderReadError,
+      'OAuth model catalog read failed',
+    );
+    assertEquals(zaiChatCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 3. An outer cancellation during the fallback cache read propagates and never reaches inference.
+  // `/models` answers immediately so execution deterministically enters the fallback
+  // cache lookup, and the outer signal is cancelled from inside that query.
+  let cancelCacheReads = 0;
+  let cancelledInferenceCalls = 0;
+  const outerController = new AbortController();
+  const cancelAdmin = createClient('https://database.example.test', crypto.randomUUID(), {
+    global: {
+      fetch: ((input) => {
+        const url = new URL(String(input));
+        const table = url.pathname.split('/').pop();
+        if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+          return Promise.resolve(
+            Response.json({ access: 'mm-tok', refresh: 'mm-ref', expires: Date.now() + 3_600_000, status: 'connected' }),
+          );
+        }
+        if (table === 'ai_providers') {
+          return Promise.resolve(Response.json({ id: 'prov-mm', provider_code: 'minimax', is_active: true }));
+        }
+        if (table === 'ai_models') {
+          cancelCacheReads++;
+          outerController.abort(new DOMException('Outer probe cancelled', 'AbortError'));
+          return Promise.resolve(Response.json([]));
+        }
+        return Promise.resolve(Response.json([]));
+      }) as typeof fetch,
+    },
+  });
+
+  globalThis.fetch = ((input) => {
+    const url = String(input);
+    if (url.includes('/models')) return Promise.resolve(new Response('unavailable', { status: 503 }));
+    if (url.includes('/chat/completions')) {
+      cancelledInferenceCalls++;
+      return Promise.resolve(Response.json({}));
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const cancelPorts = createHealthRunPorts(cancelAdmin, undefined, undefined, { discoveryTimeoutMs: 40 });
+    await assertRejects(
+      () =>
+        cancelPorts.probeOAuth({
+          provider_code: 'minimax',
+          auth_method: 'oauth',
+          oauth_provider: 'minimax-code',
+          display_name: 'MiniMax',
+        }, outerController.signal),
+      Error,
+      'Outer probe cancelled',
+    );
+    assertEquals(cancelCacheReads, 1);
+    assertEquals(cancelledInferenceCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+Deno.test('Issue #597 round 2/3: a preflight cache timeout is remembered, failing closed with zero inference and no duplicate read', async () => {
+  // Kimi has no curated fallback, so the preflight read runs first and stalls.
+  // `/models` then answers with a validated partial list. Because a timed-out
+  // catalogue read cannot prove `hasRows === false`, probeOAuth must fail closed
+  // with ProviderReadError, 0 inference calls, and 0 duplicate DB reads.
+  let kimiCacheReads = 0;
+  let kimiChatCalls = 0;
+  const kimiAdmin = createClient('https://database.example.test', crypto.randomUUID(), {
+    global: {
+      fetch: ((input, init) => {
+        const url = new URL(String(input));
+        const table = url.pathname.split('/').pop();
+        if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+          return Promise.resolve(
+            Response.json({ access: 'km-tok', refresh: 'km-ref', expires: Date.now() + 3_600_000, status: 'connected' }),
+          );
+        }
+        if (table === 'ai_providers') {
+          return Promise.resolve(Response.json({ id: 'prov-kimi', provider_code: 'moonshot', is_active: true }));
+        }
+        if (table === 'ai_models') {
+          kimiCacheReads++;
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+          });
+        }
+        return Promise.resolve(Response.json([]));
+      }) as typeof fetch,
+    },
+  });
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = ((input) => {
+    const url = String(input);
+    if (url.includes('/models')) {
+      return Promise.resolve(Response.json({ data: [{ id: 'kimi-for-coding', type: 'chat' }, { display_name: 'bad' }] }));
+    }
+    if (url.includes('/chat/completions')) {
+      kimiChatCalls++;
+      return Promise.resolve(Response.json({}));
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const ports = createHealthRunPorts(kimiAdmin, undefined, undefined, { discoveryTimeoutMs: 40 });
+    await assertRejects(
+      () => ports.probeOAuth({
+        provider_code: 'moonshot',
+        auth_method: 'oauth',
+        oauth_provider: 'kimi-coding',
+        display_name: 'Kimi',
+      }, AbortSignal.timeout(600)),
+      ProviderReadError,
+      'OAuth model catalog read failed',
+    );
+    assertEquals(kimiCacheReads, 1);
+    assertEquals(kimiChatCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+Deno.test('Issue #597 round 3: probeOAuth and syncOAuthCatalogue enforce inactiveIds, all-inactive 424 refusal, read failures, and unsynced fallback', async () => {
+  const { ProviderConfigurationError } = await import('../_shared/providerEndpoint.ts');
+  const makeAdmin = (opts: {
+    providerCode: string;
+    modelRows: Array<Record<string, unknown>>;
+    failModels?: boolean;
+    onModelRead?: () => void;
+    onWrite?: () => void;
+  }) =>
+    createClient('https://database.example.test', crypto.randomUUID(), {
+      global: {
+        fetch: ((input) => {
+          const url = new URL(String(input));
+          const table = url.pathname.split('/').pop();
+          if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+            return Promise.resolve(
+              Response.json({ access: 'tok', refresh: 'ref', expires: Date.now() + 3_600_000, status: 'connected' }),
+            );
+          }
+          if (table === 'ai_providers') {
+            return Promise.resolve(Response.json({ id: 'prov-1', provider_code: opts.providerCode, is_active: true }));
+          }
+          if (table === 'ai_models') {
+            if (url.searchParams.get('on_conflict')) {
+              opts.onWrite?.();
+              return Promise.resolve(Response.json([]));
+            }
+            opts.onModelRead?.();
+            if (opts.failModels) {
+              return Promise.resolve(new Response(JSON.stringify({ message: 'db outage' }), {
+                status: 500,
+                headers: { 'content-type': 'application/json' },
+              }));
+            }
+            return Promise.resolve(Response.json(opts.modelRows));
+          }
+          if (url.pathname.endsWith('/write_ai_health_catalog')) {
+            opts.onWrite?.();
+            return Promise.resolve(Response.json(null));
+          }
+          if (table === 'system_settings') {
+            return Promise.resolve(Response.json(null));
+          }
+          return Promise.resolve(Response.json([]));
+        }) as typeof fetch,
+      },
+    });
+
+  const originalFetch = globalThis.fetch;
+  try {
+    // 1. Live & partial discovery exclude deactivated IDs; unsynced (hasRows: false) probes curated fallback.
+    for (
+      const scenario of [
+        {
+          label: 'live excludes disabled ID',
+          modelRows: [
+            { model_id: 'glm-4.7', name: 'GLM 4.7', is_active: false },
+            { model_id: 'glm-5-new', name: 'GLM 5', is_active: true },
+          ],
+          modelsResp: () => Response.json({ data: [{ id: 'glm-4.7' }, { id: 'glm-5-new' }] }),
+          expectedModel: 'glm-5-new',
+        },
+        {
+          label: 'all live models disabled falls back to active cached model',
+          modelRows: [
+            { model_id: 'glm-4.7', name: 'GLM 4.7', is_active: false },
+            { model_id: 'glm-4.6', name: 'GLM 4.6', is_active: true },
+          ],
+          modelsResp: () => Response.json({ data: [{ id: 'glm-4.7' }] }),
+          expectedModel: 'glm-4.6',
+        },
+        {
+          label: 'partial excludes disabled ID',
+          modelRows: [{ model_id: 'glm-4.7', name: 'GLM 4.7', is_active: false }],
+          modelsResp: () => Response.json({ data: [{ id: 'glm-4.7' }, { id: 'glm-5-new' }, { display_name: 'bad' }] }),
+          expectedModel: 'glm-5-new',
+        },
+        {
+          label: 'unsynced hasRows=false probes curated fallback on 404',
+          modelRows: [],
+          modelsResp: () => new Response('not found', { status: 404 }),
+          expectedModel: 'glm-4.7',
+        },
+      ]
+    ) {
+      let probedModel = '';
+      const admin = makeAdmin({ providerCode: 'zai', modelRows: scenario.modelRows });
+      globalThis.fetch = ((input, init) => {
+        const url = String(input);
+        if (url.includes('/models')) return Promise.resolve(scenario.modelsResp());
+        if (url.includes('/chat/completions')) {
+          probedModel = String((JSON.parse(String(init?.body)) as { model?: string }).model ?? '');
+          return Promise.resolve(Response.json({
+            choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+          }));
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      }) as typeof fetch;
+
+      await createHealthRunPorts(admin).probeOAuth({
+        provider_code: 'zai',
+        auth_method: 'oauth',
+        oauth_provider: 'zai-coding',
+        display_name: 'Z.ai',
+      }, AbortSignal.timeout(1000));
+      assertEquals(probedModel, scenario.expectedModel, scenario.label);
+    }
+
+    // 2. All rows is_active: false refuses locally with ProviderConfigurationError, 0 /chat/completions calls,
+    //    and syncOAuthCatalogue performs 0 catalogue writes even when syncedAt is null.
+    for (
+      const scenario of [
+        { expectSyncZero: true, modelsResp: () => new Response('not found', { status: 404 }) },
+        { expectSyncZero: false, modelsResp: () => Response.json({ data: [{ id: 'glm-4.7' }] }) },
+      ]
+    ) {
+      let chatCalls = 0;
+      let catalogWrites = 0;
+      const admin = makeAdmin({
+        providerCode: 'zai',
+        modelRows: [{ model_id: 'glm-4.7', name: 'GLM 4.7', is_active: false }],
+        onWrite: () => { catalogWrites++; },
+      });
+      globalThis.fetch = ((input) => {
+        const url = String(input);
+        if (url.includes('/models')) return Promise.resolve(scenario.modelsResp());
+        if (url.includes('/chat/completions')) {
+          chatCalls++;
+          return Promise.resolve(Response.json({}));
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      }) as typeof fetch;
+
+      const ports = createHealthRunPorts(admin);
+      const target = {
+        provider_code: 'zai',
+        auth_method: 'oauth' as const,
+        oauth_provider: 'zai-coding',
+        display_name: 'Z.ai',
+      };
+      await assertRejects(
+        () => ports.probeOAuth(target, AbortSignal.timeout(1000)),
+        ProviderConfigurationError,
+      );
+      assertEquals(chatCalls, 0);
+
+      // On fallback when all rows are inactive and syncedAt is null, syncOAuthCatalogue writes nothing.
+      if (scenario.expectSyncZero) {
+        const report = await ports.syncOAuthCatalogue(target, AbortSignal.timeout(1000));
+        assertEquals(report, { added: 0, updated: 0, deactivated: 0 });
+        assertEquals(catalogWrites, 0);
+      }
+    }
+
+    // 3. Catalogue read error (500) on both Z.ai (live) and Kimi (preflight) throws ProviderReadError
+    //    with 0 inference calls and 0 duplicate DB reads.
+    for (
+      const target of [
+        { provider_code: 'zai', auth_method: 'oauth' as const, oauth_provider: 'zai-coding', display_name: 'Z.ai' },
+        { provider_code: 'moonshot', auth_method: 'oauth' as const, oauth_provider: 'kimi-coding', display_name: 'Kimi' },
+      ]
+    ) {
+      let modelReads = 0;
+      let chatCalls = 0;
+      const admin = makeAdmin({
+        providerCode: target.provider_code,
+        modelRows: [],
+        failModels: true,
+        onModelRead: () => { modelReads++; },
+      });
+      globalThis.fetch = ((input) => {
+        const url = String(input);
+        if (url.includes('/models')) {
+          return Promise.resolve(Response.json({ data: [{ id: 'model-a', type: 'chat' }] }));
+        }
+        if (url.includes('/chat/completions')) {
+          chatCalls++;
+          return Promise.resolve(Response.json({}));
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      }) as typeof fetch;
+
+      await assertRejects(
+        () => createHealthRunPorts(admin).probeOAuth(target, AbortSignal.timeout(1000)),
+        ProviderReadError,
+        'OAuth model catalog read failed',
+      );
+      assertEquals(modelReads, 1);
+      assertEquals(chatCalls, 0);
+    }
   } finally {
     globalThis.fetch = originalFetch;
   }

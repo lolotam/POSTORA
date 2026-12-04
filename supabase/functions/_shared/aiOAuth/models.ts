@@ -12,6 +12,8 @@ export interface ListedOAuthModel {
   description: string | null;
   contextWindow: number | null;
   hidden?: boolean;
+  supportedParameters?: string[];
+  toolCalling?: boolean;
 }
 
 export interface LiveModelListResult {
@@ -112,37 +114,89 @@ function parseAnthropicModelsPayload(body: unknown): ListedOAuthModel[] {
     .filter((m) => m.id.length > 0);
 }
 
+const nonEmptyString = (value: unknown): string | null =>
+  typeof value === "string" && value.trim() ? value.trim() : null;
+
+function compatibleModelArray(body: unknown): unknown[] | null {
+  if (Array.isArray(body)) return body;
+  if (!isRecord(body)) return null;
+  if (Array.isArray(body.data)) return body.data;
+  if (Array.isArray(body.models)) return body.models;
+  return null;
+}
+
+function extractCompatiblePayloadError(body: unknown): string | null {
+  if (!isRecord(body)) return Array.isArray(body) ? null : "Invalid model catalogue response";
+  if (isRecord(body.base_resp)) {
+    const code = body.base_resp.status_code;
+    if (code !== undefined && code !== null && code !== 0 && code !== "0") {
+      return nonEmptyString(body.base_resp.status_msg)
+        ? `${String(code)}: ${nonEmptyString(body.base_resp.status_msg)}`
+        : `Provider error (${String(code)})`;
+    }
+  }
+  if (body.error !== undefined && body.error !== null && body.error !== false) {
+    const errObj = isRecord(body.error) ? body.error : null;
+    const msg = nonEmptyString(body.error) ??
+      (errObj && (nonEmptyString(errObj.message) ?? nonEmptyString(errObj.msg) ?? nonEmptyString(errObj.code) ?? nonEmptyString(errObj.type)));
+    return msg ?? "Provider returned an error";
+  }
+  if (body.code !== undefined && body.code !== null && ![0, 200, "0", "200"].includes(body.code as string | number)) {
+    const msg = nonEmptyString(body.msg) ?? nonEmptyString(body.message);
+    return msg ? `${String(body.code)}: ${msg}` : `Provider error (${String(body.code)})`;
+  }
+  if (body.success === false) {
+    return nonEmptyString(body.msg) ?? nonEmptyString(body.message) ?? "Provider returned an error";
+  }
+  return compatibleModelArray(body) === null ? "Invalid model catalogue response" : null;
+}
+
+function compatibleModelId(entry: Record<string, unknown>): string {
+  const rawId = typeof entry.id === "string" ? entry.id : typeof entry.name === "string" ? entry.name : "";
+  return rawId.trim().replace(/^models\//, "");
+}
+
 function parseCompatibleModelsPayload(body: unknown): ListedOAuthModel[] {
-  const record = (body ?? {}) as { data?: unknown; models?: unknown };
-  const rawList = Array.isArray(record.data)
-    ? record.data
-    : Array.isArray(record.models)
-      ? record.models
-      : [];
+  const rawList = compatibleModelArray(body) ?? [];
   return rawList
     .filter(isRecord)
-    .map((m): Record<string, unknown> & { id: string } => {
-      const rawId = typeof m.id === "string" ? m.id : typeof m.name === "string" ? m.name : "";
-      return {
-        ...m,
-        id: rawId.trim().replace(/^models\//, ""),
-      };
-    })
+    .map((m): Record<string, unknown> & { id: string } => ({
+      ...m,
+      id: compatibleModelId(m),
+    }))
     .filter((m) => {
       if (!m.id) return false;
       const type = typeof m.type === "string" ? m.type : "";
       if (type && NON_CHAT_TYPES.has(type)) return false;
       if (NON_CHAT_ID.test(m.id)) return false;
       if (type === "evaluation" || /^jev-/.test(m.id)) return false;
-      if (Array.isArray(m.supported_parameters) && !m.supported_parameters.includes("tools")) return false;
       return true;
     })
-    .map((m) => ({
-      id: m.id,
-      name: typeof m.display_name === "string" && m.display_name.trim() ? m.display_name.trim() : m.id,
-      description: typeof m.description === "string" && m.description.trim() ? m.description.trim() : null,
-      contextWindow: typeof m.context_window === "number" && m.context_window > 0 ? m.context_window : null,
-    }));
+    .map((m) => {
+      const supportedParameters = Array.isArray(m.supported_parameters)
+        ? m.supported_parameters.filter((p): p is string => typeof p === "string")
+        : undefined;
+      return {
+        id: m.id,
+        name: typeof m.display_name === "string" && m.display_name.trim() ? m.display_name.trim() : m.id,
+        description: typeof m.description === "string" && m.description.trim() ? m.description.trim() : null,
+        contextWindow: typeof m.context_window === "number" && m.context_window > 0 ? m.context_window : null,
+        ...(supportedParameters !== undefined
+          ? { supportedParameters, toolCalling: supportedParameters.includes("tools") }
+          : {}),
+      };
+    });
+}
+
+function parseValidatedCompatibleModels(body: unknown): { models: ListedOAuthModel[]; error: string | null } {
+  const payloadError = extractCompatiblePayloadError(body);
+  if (payloadError) return { models: [], error: payloadError };
+  const parsed = parseCompatibleModelsPayload(body);
+  const rawList = compatibleModelArray(body);
+  if (rawList !== null && rawList.some((entry) => !isRecord(entry) || !compatibleModelId(entry))) {
+    return { models: parsed, error: "Invalid model catalogue response" };
+  }
+  return { models: parsed, error: null };
 }
 
 function parseOpenRouterModelsPayload(body: unknown): ListedOAuthModel[] {
@@ -175,15 +229,23 @@ export function fallbackOAuthModels(provider: OAuthProviderId): ListedOAuthModel
   }
 }
 
-async function fetchJsonModels(
+const UNSUPPORTED_MODEL_LIST_STATUSES = new Set([404, 405, 501]);
+
+class ModelListHttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "ModelListHttpError";
+  }
+}
+
+async function fetchModelsText(
   fetchImpl: typeof fetch,
   url: string,
   headers: Record<string, string>,
-  accessToken: string,
-  signal?: AbortSignal,
-): Promise<unknown> {
-  const combined = signal
-    ? AbortSignal.any([signal, AbortSignal.timeout(MODEL_LIST_TIMEOUT_MS)])
+  options: { accessToken: string; signal?: AbortSignal },
+): Promise<string> {
+  const combined = options.signal
+    ? AbortSignal.any([options.signal, AbortSignal.timeout(MODEL_LIST_TIMEOUT_MS)])
     : AbortSignal.timeout(MODEL_LIST_TIMEOUT_MS);
   const res = await fetchImpl(url, {
     method: "GET",
@@ -192,12 +254,37 @@ async function fetchJsonModels(
     signal: combined,
   });
   if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(
-      redactProviderError(`HTTP ${res.status}${body ? `: ${body}` : ""}`, accessToken, 200),
+    const body = await res.text();
+    combined.throwIfAborted();
+    throw new ModelListHttpError(
+      res.status,
+      redactProviderError(`HTTP ${res.status}${body ? `: ${body}` : ""}`, options.accessToken, 200),
     );
   }
-  return (await res.json()) as unknown;
+  const text = await res.text();
+  combined.throwIfAborted();
+  return text;
+}
+
+function parseModelCatalogueJson(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw new Error("Invalid model catalogue JSON");
+    }
+    throw err;
+  }
+}
+
+async function fetchJsonModels(
+  fetchImpl: typeof fetch,
+  url: string,
+  headers: Record<string, string>,
+  options: { accessToken: string; signal?: AbortSignal },
+): Promise<unknown> {
+  const text = await fetchModelsText(fetchImpl, url, headers, options);
+  return parseModelCatalogueJson(text);
 }
 
 /**
@@ -210,7 +297,7 @@ export async function listLiveOAuthModels(
   accessToken: string,
   fetchImpl: typeof fetch = globalThis.fetch,
   options: { accountId?: string; signal?: AbortSignal } = {},
-): Promise<{ models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null }> {
+): Promise<{ models: ListedOAuthModel[]; source: "live" | "fallback"; error: string | null; partial?: boolean }> {
 
   try {
     if (provider === "openai-codex") {
@@ -224,8 +311,7 @@ export async function listLiveOAuthModels(
         fetchImpl,
         `https://chatgpt.com/backend-api/codex/models?client_version=${CODEX_CLIENT_VERSION}`,
         headers,
-        accessToken,
-        options.signal,
+        { accessToken, signal: options.signal },
       );
       return { models: parseCodexModelsPayload(body), source: "live", error: null };
     }
@@ -240,8 +326,7 @@ export async function listLiveOAuthModels(
           "anthropic-beta": "claude-code-20250219,oauth-2025-04-20",
           "x-app": "cli",
         },
-        accessToken,
-        options.signal,
+        { accessToken, signal: options.signal },
       );
       return { models: parseAnthropicModelsPayload(body), source: "live", error: null };
     }
@@ -251,10 +336,18 @@ export async function listLiveOAuthModels(
         fetchImpl,
         "https://api.kimi.ai/coding/v1/models",
         { Authorization: `Bearer ${accessToken}` },
-        accessToken,
-        options.signal,
+        { accessToken, signal: options.signal },
       );
-      return { models: parseCompatibleModelsPayload(body), source: "live", error: null };
+      const { models, error } = parseValidatedCompatibleModels(body);
+      if (error) {
+        return {
+          models,
+          source: "fallback",
+          error: redactProviderError(error, accessToken, 200),
+          ...(models.length > 0 ? { partial: true } : {}),
+        };
+      }
+      return { models, source: "live", error: null };
     }
 
     if (provider === "openrouter") {
@@ -262,32 +355,52 @@ export async function listLiveOAuthModels(
         fetchImpl,
         "https://openrouter.ai/api/v1/models?output_modalities=all",
         { Authorization: `Bearer ${accessToken}` },
-        accessToken,
-        options.signal,
+        { accessToken, signal: options.signal },
       );
       return { models: parseOpenRouterModelsPayload(body), source: "live", error: null };
     }
 
-    // MiniMax & Z.ai: try live `/models`, fall back to curated list without error.
+    // MiniMax & Z.ai: try live `/models`; suppress the error only when `/models`
+    // is unsupported or returns a genuine empty catalogue, so HTTP 200 error
+    // envelopes, non-catalogue payloads, and auth/outage failures remain visible.
     const probeUrl = provider === "minimax-code"
       ? "https://api.minimax.io/v1/models"
       : "https://api.z.ai/api/coding/paas/v4/models";
     try {
-      const body = await fetchJsonModels(
+      const text = await fetchModelsText(
         fetchImpl,
         probeUrl,
         { Authorization: `Bearer ${accessToken}` },
-        accessToken,
-        options.signal,
+        { accessToken, signal: options.signal },
       );
-      const parsed = parseCompatibleModelsPayload(body);
-      if (parsed.length > 0) {
-        return { models: parsed, source: "live", error: null };
+      if (!text.trim()) {
+        return { models: fallbackOAuthModels(provider), source: "fallback", error: null };
       }
-    } catch {
-      // Curated fallback covers accounts where coding endpoints reject `/models`.
+      const body = parseModelCatalogueJson(text);
+      const { models, error } = parseValidatedCompatibleModels(body);
+      if (error) {
+        return {
+          models: models.length > 0 ? models : fallbackOAuthModels(provider),
+          source: "fallback",
+          error: redactProviderError(error, accessToken, 200),
+          ...(models.length > 0 ? { partial: true } : {}),
+        };
+      }
+      if (models.length > 0) {
+        return { models, source: "live", error: null };
+      }
+      return { models: fallbackOAuthModels(provider), source: "fallback", error: null };
+    } catch (err) {
+      if (err instanceof ModelListHttpError && UNSUPPORTED_MODEL_LIST_STATUSES.has(err.status)) {
+        return { models: fallbackOAuthModels(provider), source: "fallback", error: null };
+      }
+      const safeMsg = redactProviderError(
+        err instanceof Error ? err.message : "Model listing failed",
+        accessToken,
+        200,
+      );
+      return { models: fallbackOAuthModels(provider), source: "fallback", error: safeMsg };
     }
-    return { models: fallbackOAuthModels(provider), source: "fallback", error: null };
   } catch (err) {
     const safeMsg = redactProviderError(
       err instanceof Error ? err.message : "Model listing failed",
@@ -302,11 +415,21 @@ export function toMappedOAuthCatalog(models: ListedOAuthModel[]): MappedCatalog 
   const base = mapIdOnlyChatCatalog(models.map((m) => ({ id: m.id, name: m.name })));
   const catalogModels: CatalogModel[] = base.models.map((cm, idx) => {
     const src = models[idx];
+    const metadata: Record<string, unknown> = { ...cm.metadata };
+    if (src?.supportedParameters !== undefined) {
+      metadata.supported_parameters = src.supportedParameters;
+    }
+    // Only record positive tool support; omitting `tool_calling: false` avoids
+    // locking the row as a permanent refusal if a later live sync adds `"tools"`.
+    if (src?.toolCalling === true) {
+      metadata.tool_calling = true;
+    }
     return {
       ...cm,
       name: src?.name ?? cm.name,
       description: src?.description ?? cm.description,
       context_limit: src?.contextWindow ?? cm.context_limit,
+      metadata,
     };
   });
   return {
@@ -351,50 +474,15 @@ export interface OAuthModelStatusDeps {
   errorCodeFrom?: (cause: unknown) => string;
 }
 
-export async function readSyncedOAuthModels(
-  admin: SupabaseClient,
-  provider: OAuthProviderId,
-  signal?: AbortSignal,
-): Promise<{ models: ListedOAuthModel[]; syncedAt: string | null; hasRows: boolean }> {
-  const providerCode = OAUTH_PROVIDER_CODE[provider];
-  const providerQuery = admin
-    .from("ai_providers")
-    .select("id")
-    .eq("provider_code", providerCode);
-  const { data: providerRow, error: providerErr } = await (
-    signal && "abortSignal" in providerQuery ? providerQuery.abortSignal(signal) : providerQuery
-  ).maybeSingle();
-  if (providerErr) throw new Error(`AI provider read failed: ${providerErr.message}`);
-  if (!providerRow) return { models: [], syncedAt: null, hasRows: false };
-
-  const providerId = (providerRow as { id: string }).id;
-  const rowsQuery = admin
-    .from("ai_models")
-    .select("model_id, name, context_limit, is_active")
-    .eq("provider_id", providerId)
-    .eq("auth_method", "oauth");
-  const stampQuery = admin
-    .from("system_settings")
-    .select("value")
-    .eq("key", `model_catalog_synced_at_${providerCode}_oauth`);
-
-  const [{ data: rows, error: rowsErr }, { data: stamp, error: stampErr }] = await Promise.all([
-    signal && "abortSignal" in rowsQuery ? rowsQuery.abortSignal(signal) : rowsQuery,
-    (signal && "abortSignal" in stampQuery ? stampQuery.abortSignal(signal) : stampQuery).maybeSingle(),
-  ]);
-  if (rowsErr) throw new Error(`OAuth model catalog read failed: ${rowsErr.message}`);
-  if (stampErr) throw new Error(`OAuth model sync stamp read failed: ${stampErr.message}`);
-
-  const syncedAt = typeof (stamp?.value as { at?: unknown } | undefined)?.at === "string"
-    ? ((stamp?.value as { at: string }).at)
-    : null;
-  if (!Array.isArray(rows)) return { models: [], syncedAt, hasRows: false };
+function mapSyncedModelRows(rows: unknown): { models: ListedOAuthModel[]; hasRows: boolean; inactiveIds: string[] } {
+  if (!Array.isArray(rows)) return { models: [], hasRows: false, inactiveIds: [] };
   const typedRows = rows as Array<{ model_id?: unknown; name?: unknown; context_limit?: unknown; is_active?: unknown }>;
+  const idOf = (r: { model_id?: unknown }): string => (typeof r.model_id === "string" ? r.model_id.trim() : "");
   return {
     models: typedRows
       .filter((r) => r.is_active !== false)
       .map((r) => {
-        const id = typeof r.model_id === "string" ? r.model_id.trim() : "";
+        const id = idOf(r);
         return {
           id,
           name: typeof r.name === "string" && r.name.trim() ? r.name.trim() : id,
@@ -403,9 +491,76 @@ export async function readSyncedOAuthModels(
         };
       })
       .filter((m) => m.id.length > 0),
-    syncedAt,
     hasRows: typedRows.length > 0,
+    // Deactivated rows are the record of a decision an admin already made. They
+    // must stay visible to every eligibility check so no discovery path can
+    // resurrect them (permission-shaped state has to be monotonic).
+    inactiveIds: typedRows.filter((r) => r.is_active === false).map(idOf).filter((id) => id.length > 0),
   };
+}
+
+async function fetchSyncedProviderId(
+  admin: SupabaseClient,
+  providerCode: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const providerQuery = admin
+    .from("ai_providers")
+    .select("id")
+    .eq("provider_code", providerCode);
+  const { data: providerRow, error: providerErr } = await (
+    signal && "abortSignal" in providerQuery ? providerQuery.abortSignal(signal) : providerQuery
+  ).maybeSingle();
+  if (providerErr) throw new Error(`AI provider read failed: ${providerErr.message}`);
+  return providerRow ? (providerRow as { id: string }).id : null;
+}
+
+function syncedOAuthRowsQuery(admin: SupabaseClient, providerId: string, signal?: AbortSignal) {
+  const rowsQuery = admin
+    .from("ai_models")
+    .select("model_id, name, context_limit, is_active")
+    .eq("provider_id", providerId)
+    .eq("auth_method", "oauth");
+  return signal && "abortSignal" in rowsQuery ? rowsQuery.abortSignal(signal) : rowsQuery;
+}
+
+export async function readSyncedOAuthModelRows(
+  admin: SupabaseClient,
+  provider: OAuthProviderId,
+  signal?: AbortSignal,
+): Promise<{ models: ListedOAuthModel[]; hasRows: boolean; inactiveIds: string[] }> {
+  const providerId = await fetchSyncedProviderId(admin, OAUTH_PROVIDER_CODE[provider], signal);
+  if (!providerId) return { models: [], hasRows: false, inactiveIds: [] };
+  const { data: rows, error: rowsErr } = await syncedOAuthRowsQuery(admin, providerId, signal);
+  if (rowsErr) throw new Error(`OAuth model catalog read failed: ${rowsErr.message}`);
+  return mapSyncedModelRows(rows);
+}
+
+export async function readSyncedOAuthModels(
+  admin: SupabaseClient,
+  provider: OAuthProviderId,
+  signal?: AbortSignal,
+): Promise<{ models: ListedOAuthModel[]; syncedAt: string | null; hasRows: boolean; inactiveIds: string[] }> {
+  const providerCode = OAUTH_PROVIDER_CODE[provider];
+  const providerId = await fetchSyncedProviderId(admin, providerCode, signal);
+  if (!providerId) return { models: [], syncedAt: null, hasRows: false, inactiveIds: [] };
+
+  const stampQuery = admin
+    .from("system_settings")
+    .select("value")
+    .eq("key", `model_catalog_synced_at_${providerCode}_oauth`);
+
+  const [{ data: rows, error: rowsErr }, { data: stamp, error: stampErr }] = await Promise.all([
+    syncedOAuthRowsQuery(admin, providerId, signal),
+    (signal && "abortSignal" in stampQuery ? stampQuery.abortSignal(signal) : stampQuery).maybeSingle(),
+  ]);
+  if (rowsErr) throw new Error(`OAuth model catalog read failed: ${rowsErr.message}`);
+  if (stampErr) throw new Error(`OAuth model sync stamp read failed: ${stampErr.message}`);
+
+  const syncedAt = typeof (stamp?.value as { at?: unknown } | undefined)?.at === "string"
+    ? ((stamp?.value as { at: string }).at)
+    : null;
+  return { ...mapSyncedModelRows(rows), syncedAt };
 }
 
 /**
@@ -421,6 +576,49 @@ export function resolveAllowedOAuthModels(
     return synced.models;
   }
   return fallbackOAuthModels(provider);
+}
+
+/**
+ * Resolves the Test-action allowlist: uses persisted/default models first, and
+ * falls back to live or validated partial discovery models when the tested id
+ * is not yet persisted (without treating partial discovery as authoritative).
+ *
+ * A failed catalogue read is never treated as an empty catalogue, and a
+ * deactivated row is never overridden by discovery: both would let `Test`
+ * infer on a model the catalogue no longer permits.
+ */
+export async function resolveOAuthModelsForTest(
+  admin: SupabaseClient,
+  provider: OAuthProviderId,
+  modelId: string,
+  options: { apiKey: string; fetchImpl?: typeof fetch; signal?: AbortSignal },
+): Promise<ListedOAuthModel[]> {
+  // PostgREST errors and aborts propagate: a failed read must not look like an
+  // empty catalogue that then falls back to curated or live models.
+  const synced = await readSyncedOAuthModels(admin, provider, options.signal);
+  const allowedModels = resolveAllowedOAuthModels(provider, synced);
+  const inactiveSet = new Set(synced.inactiveIds);
+  // A deactivated id is refused here, before discovery can re-offer it.
+  if (inactiveSet.has(modelId) || allowedModels.some((m) => m.id === modelId)) {
+    return allowedModels;
+  }
+  let live: Awaited<ReturnType<typeof listLiveOAuthModels>> | null = null;
+  try {
+    live = await listLiveOAuthModels(
+      provider,
+      options.apiKey,
+      options.fetchImpl ?? globalThis.fetch,
+      { signal: options.signal },
+    );
+  } catch (error) {
+    // A caller cancellation is not a provider outage; never swallow it.
+    if (options.signal?.aborted) throw error;
+    live = null;
+  }
+  if (live && (live.source === "live" || (live.partial === true && live.models.length > 0))) {
+    return live.models.filter((m) => !inactiveSet.has(m.id));
+  }
+  return allowedModels;
 }
 
 export async function readCachedOAuthModels(
@@ -452,18 +650,32 @@ export async function listOAuthModelsWithStatus(
   forceRefresh = false,
 ): Promise<ModelListSnapshot> {
   const now = deps.nowMs?.() ?? Date.now();
-  let cached: { models: string[]; syncedAt: string | null } = { models: [], syncedAt: null };
-  let cacheReadFailed = false;
+  let synced: Awaited<ReturnType<typeof readSyncedOAuthModels>>;
   try {
-    const synced = await readSyncedOAuthModels(deps.admin, oauthProvider);
-    cached = { models: synced.models.map((m) => m.id), syncedAt: synced.syncedAt };
+    synced = await readSyncedOAuthModels(deps.admin, oauthProvider);
   } catch {
-    cacheReadFailed = true;
+    // Never let a failed catalogue read look like an empty unsynced catalogue
+    // that re-advertises deactivated or curated fallback models.
+    return {
+      models: [],
+      syncedAt: null,
+      error: "model_catalog_read_failed",
+    };
   }
-  const fallback = fallbackOAuthModels(oauthProvider).map((m) => m.id);
+  const cached = {
+    models: synced.models.map((m) => m.id),
+    syncedAt: synced.syncedAt,
+    hasRows: synced.hasRows,
+    inactiveIds: synced.inactiveIds,
+  };
+  const inactiveSet = new Set(cached.inactiveIds);
+  const hasSyncedCatalogue = cached.hasRows || cached.models.length > 0 || cached.syncedAt !== null;
+  const baseAllowed = resolveAllowedOAuthModels(oauthProvider, synced)
+    .map((m) => m.id)
+    .filter((id) => !inactiveSet.has(id));
   if (!connected) {
     return {
-      models: cached.models.length > 0 ? cached.models : fallback,
+      models: baseAllowed,
       syncedAt: cached.syncedAt,
       error: null,
     };
@@ -475,25 +687,33 @@ export async function listOAuthModelsWithStatus(
   try {
     const apiKey = await deps.getAccessToken(oauthProvider);
     const live = await listLiveOAuthModels(oauthProvider, apiKey, deps.fetchImpl ?? globalThis.fetch);
-    const hasSyncedCatalogue = cacheReadFailed || cached.models.length > 0 || cached.syncedAt !== null;
     const syncAndReturn = async (models: ListedOAuthModel[]): Promise<ModelListSnapshot> => {
       try {
         const report = await syncOAuthModelsCatalog(deps.admin, oauthProvider, models, {
           fetchImpl: deps.fetchImpl,
         });
+        let postSync: Awaited<ReturnType<typeof readSyncedOAuthModels>>;
+        try {
+          postSync = await readSyncedOAuthModels(deps.admin, oauthProvider);
+        } catch {
+          return {
+            models: [],
+            syncedAt: report?.synced_at ?? new Date(now).toISOString(),
+            error: "model_catalog_read_failed",
+          };
+        }
         return {
-          models: models.map((m) => m.id),
-          syncedAt: report?.synced_at ?? new Date(now).toISOString(),
+          models: postSync.models.map((m) => m.id),
+          syncedAt: report?.synced_at ?? postSync.syncedAt ?? new Date(now).toISOString(),
           error: live.error,
         };
       } catch (syncErr) {
-        const refreshed = await readSyncedOAuthModels(deps.admin, oauthProvider)
-          .then((s) => ({ models: s.models.map((m) => m.id), syncedAt: s.syncedAt, hasRows: s.hasRows }))
-          .catch(() => null);
-        const snapshot = refreshed ?? { ...cached, hasRows: cached.models.length > 0 };
-        const visible = snapshot.models.length > 0
-          ? snapshot.models
-          : (snapshot.hasRows || snapshot.syncedAt !== null ? [] : fallback);
+        const refreshed = await readSyncedOAuthModels(deps.admin, oauthProvider).catch(() => null);
+        const snapshot = refreshed ?? synced;
+        const snapshotInactive = new Set(snapshot.inactiveIds);
+        const visible = resolveAllowedOAuthModels(oauthProvider, snapshot)
+          .map((m) => m.id)
+          .filter((id) => !snapshotInactive.has(id));
         return {
           models: visible,
           syncedAt: snapshot.syncedAt,
@@ -505,22 +725,29 @@ export async function listOAuthModelsWithStatus(
       return await syncAndReturn(live.models);
     }
     if (live.source === "fallback" && live.models.length > 0) {
-      if (!hasSyncedCatalogue) return await syncAndReturn(live.models);
+      // Only seed the fallback list as synced when no outage/auth error occurred;
+      // otherwise leave syncedAt unset so the next refresh retries `/models`.
+      if (!hasSyncedCatalogue && !live.error) return await syncAndReturn(live.models);
+      const visibleModels = cached.models.length > 0
+        ? cached.models
+        : live.partial === true
+        ? live.models.map((m) => m.id).filter((id) => !inactiveSet.has(id))
+        : baseAllowed;
       return {
-        models: cached.models.length > 0 ? cached.models : fallback,
+        models: visibleModels,
         syncedAt: cached.syncedAt,
         error: live.error,
       };
     }
     return {
-      models: cached.models.length > 0 ? cached.models : fallback,
+      models: baseAllowed,
       syncedAt: cached.syncedAt,
       error: live.error ?? "No models returned by provider",
     };
   } catch (cause) {
     const errCode = deps.errorCodeFrom ? deps.errorCodeFrom(cause) : "model_list_failed";
     return {
-      models: cached.models.length > 0 ? cached.models : fallback,
+      models: baseAllowed,
       syncedAt: cached.syncedAt,
       error: errCode,
     };

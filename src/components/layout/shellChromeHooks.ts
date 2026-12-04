@@ -4,8 +4,9 @@ import {
   useContext,
   useLayoutEffect,
   type MouseEvent,
+  type MutableRefObject,
 } from "react";
-import { useLocation } from "react-router-dom";
+import { parsePath, useLocation } from "react-router-dom";
 
 export interface ShellChromeOptions {
   noPadding?: boolean;
@@ -21,7 +22,11 @@ export interface ShellChromeRegistration {
 export interface ShellNavigationGuard {
   ownerPathname: string;
   isDirty: boolean;
-  requestDiscard: (proceed: () => void, destination?: string) => boolean | void;
+  requestDiscard: (
+    proceed: () => void,
+    destination?: string,
+    cancel?: () => void,
+  ) => boolean | void;
 }
 
 export interface ShellChromeContextValue {
@@ -29,6 +34,94 @@ export interface ShellChromeContextValue {
   setRegistration: (next: ShellChromeRegistration | null) => void;
   navigationGuard: ShellNavigationGuard | null;
   setNavigationGuard: (next: ShellNavigationGuard | null) => void;
+  navigationGuardRef?: MutableRefObject<ShellNavigationGuard | null>;
+  allowNextNavigation?: () => void;
+  consumeNavigationBypass?: () => boolean;
+  registerBlockerReset?: (reset: (() => void) | null) => void;
+  resetBlockedNavigation?: () => void;
+  registerBlockedDismiss?: (dismiss: () => void) => number | null;
+  clearBlockedDismiss?: (attemptId: number) => void;
+  canProceedBlockedAttempt?: (attemptId: number | null) => boolean;
+}
+
+export interface ShellLocationParts {
+  pathname: string;
+  search?: string;
+  hash?: string;
+}
+
+export interface ParsedShellDestination {
+  pathname: string;
+  searchParams: URLSearchParams;
+  raw: string;
+}
+
+export function normalizeGuardPathname(pathname: string): string {
+  return pathname.replace(/\/+$/, "").toLowerCase();
+}
+
+const EXPLICIT_URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z\d+\-.]*:/;
+
+/**
+ * Parses either structured router location parts or a destination string without
+ * letting leading `//` be misinterpreted as a protocol-relative authority.
+ */
+export function parseShellDestination(
+  destination?: string | ShellLocationParts,
+): ParsedShellDestination | null {
+  if (!destination) return null;
+  if (typeof destination !== "string") {
+    const search = destination.search ?? "";
+    const hash = destination.hash ?? "";
+    return {
+      pathname: destination.pathname,
+      searchParams: new URLSearchParams(search.startsWith("?") ? search.slice(1) : search),
+      raw: `${destination.pathname}${search}${hash}`,
+    };
+  }
+  if (EXPLICIT_URL_SCHEME_RE.test(destination)) {
+    try {
+      const parsed = new URL(destination);
+      return {
+        pathname: parsed.pathname,
+        searchParams: parsed.searchParams,
+        raw: destination,
+      };
+    } catch {
+      return null;
+    }
+  }
+  const parsed = parsePath(destination);
+  const search = parsed.search ?? "";
+  return {
+    pathname: parsed.pathname ?? "",
+    searchParams: new URLSearchParams(search.startsWith("?") ? search.slice(1) : search),
+    raw: destination,
+  };
+}
+
+/**
+ * Omits the destination string when staying on `/canvas` switches to a different
+ * workflow `id` (including clearing `?id=`), so Canvas's same-pathname bypass cannot
+ * discard unsaved draft edits during Back/Forward or shell navigation without prompting.
+ */
+export function resolveShellGuardDestination(
+  currentLocation: { pathname: string; search: string },
+  destination?: string | ShellLocationParts,
+): string | undefined {
+  const parsed = parseShellDestination(destination);
+  if (!parsed) return undefined;
+  if (
+    normalizeGuardPathname(currentLocation.pathname) === "/canvas" &&
+    normalizeGuardPathname(parsed.pathname) === "/canvas"
+  ) {
+    const currentId = new URLSearchParams(currentLocation.search).get("id");
+    const nextId = parsed.searchParams.get("id");
+    if ((nextId ?? null) !== (currentId ?? null)) {
+      return undefined;
+    }
+  }
+  return parsed.raw;
 }
 
 export const ShellChromeStateContext = createContext<ShellChromeContextValue | null>(null);
@@ -77,21 +170,35 @@ export function useShellLayoutOptions({
  */
 export function useRegisterShellNavigationGuard(
   isDirty: boolean,
-  requestDiscard: (proceed: () => void, destination?: string) => boolean | void,
+  requestDiscard: (
+    proceed: () => void,
+    destination?: string,
+    cancel?: () => void,
+  ) => boolean | void,
 ) {
   const { pathname } = useLocation();
   const ctx = useContext(ShellChromeStateContext);
   const setNavigationGuard = ctx?.setNavigationGuard;
+  const navigationGuardRef = ctx?.navigationGuardRef;
 
   useLayoutEffect(() => {
     if (!setNavigationGuard) return;
-    setNavigationGuard({
+    const nextGuard: ShellNavigationGuard = {
       ownerPathname: pathname,
       isDirty,
       requestDiscard,
-    });
-    return () => setNavigationGuard(null);
-  }, [setNavigationGuard, pathname, isDirty, requestDiscard]);
+    };
+    if (navigationGuardRef) {
+      navigationGuardRef.current = nextGuard;
+    }
+    setNavigationGuard(nextGuard);
+    return () => {
+      if (navigationGuardRef) {
+        navigationGuardRef.current = null;
+      }
+      setNavigationGuard(null);
+    };
+  }, [setNavigationGuard, navigationGuardRef, pathname, isDirty, requestDiscard]);
 }
 
 function isModifiedClick(event: MouseEvent): boolean {
@@ -110,17 +217,30 @@ function isModifiedClick(event: MouseEvent): boolean {
  * registered for the current pathname.
  */
 export function useShellNavigationGuard() {
-  const { pathname } = useLocation();
-  const navigationGuard = useContext(ShellChromeStateContext)?.navigationGuard ?? null;
+  const { pathname, search } = useLocation();
+  const ctx = useContext(ShellChromeStateContext);
+  const navigationGuard = ctx?.navigationGuard ?? null;
+  const allowNextNavigation = ctx?.allowNextNavigation;
 
   const interceptNavigation = useCallback(
     (proceed: () => void, destination?: string): boolean => {
       if (!navigationGuard || navigationGuard.ownerPathname !== pathname || !navigationGuard.isDirty) {
         return false;
       }
-      return navigationGuard.requestDiscard(proceed, destination) !== false;
+      const approvedProceed = () => {
+        allowNextNavigation?.();
+        proceed();
+      };
+      const guardDestination = resolveShellGuardDestination({ pathname, search }, destination);
+      const shouldBlock = navigationGuard.requestDiscard(approvedProceed, guardDestination) !== false;
+      if (!shouldBlock) {
+        // An unblocked in-shell navigation (e.g. same-editor tab link) proceeds via
+        // Link/navigate right after this returns; bypass the Data Router blocker for it.
+        allowNextNavigation?.();
+      }
+      return shouldBlock;
     },
-    [navigationGuard, pathname],
+    [allowNextNavigation, navigationGuard, pathname, search],
   );
 
   const guardLinkClick = useCallback(

@@ -1,11 +1,15 @@
-import { assert, assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { planCatalogSync } from "../modelCatalogSync.ts";
+import { supportsAgentApiTools } from "../agentRecovery.ts";
 import {
   CODEX_CLIENT_VERSION,
   fallbackOAuthModels,
   listLiveOAuthModels,
   listOAuthModelsWithStatus,
   MINIMAX_FALLBACK_MODELS,
+  resolveOAuthModelsForTest,
   resolveOAuthModelTemplate,
+  toMappedOAuthCatalog,
   ZAI_FALLBACK_MODELS,
 } from "./models.ts";
 
@@ -52,7 +56,7 @@ Deno.test("listLiveOAuthModels sends Claude Code headers and Bearer token", asyn
   let capturedHeaders = new Headers();
   const result = await listLiveOAuthModels(
     "anthropic",
-    "sk-ant-oat-secret",
+    "ant-tok",
     async (_input, init) => {
       capturedHeaders = new Headers(init?.headers);
       return Response.json({
@@ -64,7 +68,7 @@ Deno.test("listLiveOAuthModels sends Claude Code headers and Bearer token", asyn
     },
   );
 
-  assertEquals(capturedHeaders.get("authorization"), "Bearer sk-ant-oat-secret");
+  assertEquals(capturedHeaders.get("authorization"), "Bearer ant-tok");
   assertEquals(capturedHeaders.get("anthropic-version"), "2023-06-01");
   assertEquals(capturedHeaders.get("anthropic-beta"), "claude-code-20250219,oauth-2025-04-20");
   assertEquals(capturedHeaders.get("x-app"), "cli");
@@ -102,7 +106,7 @@ Deno.test("MiniMax and Z.ai fall back to curated models cleanly when /models rej
 });
 
 Deno.test("live listing failure redacts token and does not throw", async () => {
-  const token = "super-secret-oauth-tok";
+  const token = "ant-tok";
   const res = await listLiveOAuthModels(
     "anthropic",
     token,
@@ -137,14 +141,36 @@ Deno.test("resolveOAuthModelTemplate builds clean provider defaults without copy
 
 function fakeCatalogAdmin(initial: {
   providerId?: string;
-  models?: Array<{ model_id: string; name?: string; context_limit?: number | null; is_active?: boolean; auth_method?: string }>;
+  models?: Array<{
+    id?: string;
+    model_id: string;
+    name?: string;
+    capabilities?: string[];
+    context_limit?: number | null;
+    metadata?: Record<string, unknown> | null;
+    is_active?: boolean;
+    auth_method?: string;
+  }>;
   syncedAt?: string | null;
   upsertError?: { message: string; code?: string } | null;
+  failModelReadOnCall?: number;
 } = {}) {
   const providerId = initial.providerId ?? "prov-1";
-  const syncedModels = [...(initial.models ?? [])];
+  const syncedModels = (initial.models ?? []).map((m, idx) => ({
+    id: m.id ?? `row-${idx + 1}`,
+    name: m.name ?? m.model_id,
+    description: null as string | null,
+    capabilities: m.capabilities ?? ["chat"],
+    context_limit: m.context_limit ?? null,
+    cost_per_1m_input_tokens: null as number | null,
+    cost_per_1m_output_tokens: null as number | null,
+    metadata: m.metadata ?? ({} as Record<string, unknown>),
+    is_active: m.is_active ?? true,
+    ...m,
+  }));
   let syncedAt = initial.syncedAt ?? null;
   let syncWrites = 0;
+  let modelReadCalls = 0;
 
   function queryChain<T>(resolveValue: () => T) {
     const chain = {
@@ -166,16 +192,46 @@ function fakeCatalogAdmin(initial: {
       }
       if (table === "ai_models") {
         return {
-          select: () => queryChain(() => ({ data: [...syncedModels], error: null })),
-          upsert: (rows: Array<{ model_id: string; name?: string; is_active?: boolean }>) => {
+          select: () =>
+            queryChain(() => {
+              modelReadCalls++;
+              if (initial.failModelReadOnCall !== undefined && modelReadCalls >= initial.failModelReadOnCall) {
+                return { data: null, error: { message: "catalog read failed" } };
+              }
+              return { data: syncedModels.map((m) => ({ ...m })), error: null };
+            }),
+          upsert: (
+            rows: Array<{
+              id?: string;
+              model_id: string;
+              name?: string;
+              capabilities?: string[];
+              metadata?: Record<string, unknown> | null;
+              is_active?: boolean;
+            }>,
+          ) => {
             if (initial.upsertError) {
               return Promise.resolve({ error: initial.upsertError });
             }
             syncWrites++;
             for (const row of rows) {
               const idx = syncedModels.findIndex((m) => m.model_id === row.model_id);
-              if (idx >= 0) syncedModels[idx] = { ...syncedModels[idx], ...row };
-              else syncedModels.push(row);
+              if (idx >= 0) {
+                syncedModels[idx] = { ...syncedModels[idx], ...row };
+              } else {
+                syncedModels.push({
+                  id: row.id ?? `row-${syncedModels.length + 1}`,
+                  name: row.name ?? row.model_id,
+                  description: null,
+                  capabilities: row.capabilities ?? ["chat"],
+                  context_limit: null,
+                  cost_per_1m_input_tokens: null,
+                  cost_per_1m_output_tokens: null,
+                  metadata: row.metadata ?? {},
+                  is_active: row.is_active ?? true,
+                  ...row,
+                });
+              }
             }
             return Promise.resolve({ error: null });
           },
@@ -428,4 +484,580 @@ Deno.test("null entries are skipped without discarding valid models, boundary-sp
   assertEquals(snap.models, ["new-kimi"]);
   assertEquals(snap.syncedAt, "2026-11-01T00:00:00.000Z");
   assert(snap.error !== null && snap.error.length > 0);
+});
+
+Deno.test("listLiveOAuthModels keeps text-only chat models when supported_parameters omits tools and records toolCalling metadata", async () => {
+  const res = await listLiveOAuthModels(
+    "kimi-coding",
+    "kimi-tok",
+    async () =>
+      Response.json({
+        data: [
+          { id: "kimi-text-only", type: "chat", supported_parameters: ["temperature", "max_tokens"] },
+          { id: "kimi-with-tools", type: "chat", supported_parameters: ["temperature", "tools"] },
+          { id: "kimi-embed", type: "embedding", supported_parameters: ["dimensions"] },
+        ],
+      }),
+  );
+  assertEquals(res.error, null);
+  assertEquals(res.models.map((m) => m.id), ["kimi-text-only", "kimi-with-tools"]);
+  assertEquals(res.models[0].toolCalling, false);
+  assertEquals(res.models[1].toolCalling, true);
+
+  const catalog = toMappedOAuthCatalog(res.models);
+  assertEquals(catalog.models[0].metadata, {
+    supported_parameters: ["temperature", "max_tokens"],
+  });
+  assertEquals(catalog.models[1].metadata, {
+    supported_parameters: ["temperature", "tools"],
+    tool_calling: true,
+  });
+
+  // Text-only metadata must NOT lock `tool_calling: false`: routing sees no `"tools"`,
+  // and a later live sync that adds `"tools"` re-enables `tool_calling: true`.
+  const firstRow = {
+    ...catalog.models[0],
+    id: "row-kimi-text",
+    is_active: true,
+  };
+  assertEquals(supportsAgentApiTools(firstRow), false);
+
+  const upgradedCatalog = toMappedOAuthCatalog([
+    { id: "kimi-text-only", name: "kimi-text-only", description: null, contextWindow: null, supportedParameters: ["temperature", "tools"], toolCalling: true },
+  ]);
+  const upgradePlan = planCatalogSync([firstRow], upgradedCatalog, new Set());
+  assertEquals(upgradePlan.updates[0]?.metadata, {
+    supported_parameters: ["temperature", "tools"],
+    tool_calling: true,
+  });
+  assertEquals(supportsAgentApiTools(upgradePlan.updates[0]!), true);
+
+  // Removing `"tools"` in a later sync clears `tool_calling: true` without locking `false`.
+  const downgradedCatalog = toMappedOAuthCatalog([
+    { id: "kimi-text-only", name: "kimi-text-only", description: null, contextWindow: null, supportedParameters: ["temperature"], toolCalling: false },
+  ]);
+  const downgradePlan = planCatalogSync(
+    [{ ...upgradePlan.updates[0]!, id: "row-kimi-text", is_active: true }],
+    downgradedCatalog,
+    new Set(),
+  );
+  assertEquals(downgradePlan.updates[0]?.metadata, {
+    supported_parameters: ["temperature"],
+  });
+  assertEquals(supportsAgentApiTools(downgradePlan.updates[0]!), false);
+});
+
+Deno.test("MiniMax and Z.ai surface auth and outage errors while suppressing only unsupported /models statuses", async () => {
+  const mmTestToken = "mm-tok";
+  const mm401 = await listLiveOAuthModels(
+    "minimax-code",
+    mmTestToken,
+    async () => new Response(`unauthorized ${mmTestToken}`, { status: 401 }),
+  );
+  assertEquals(mm401.source, "fallback");
+  assertEquals(mm401.models.map((m) => m.id), MINIMAX_FALLBACK_MODELS.map((m) => m.id));
+  assert(mm401.error !== null && mm401.error.includes("401"));
+  assert(!mm401.error.includes(mmTestToken));
+
+  const zai503 = await listLiveOAuthModels(
+    "zai-coding",
+    "za-tok",
+    async () => new Response("service unavailable", { status: 503 }),
+  );
+  assertEquals(zai503.source, "fallback");
+  assertEquals(zai503.models.map((m) => m.id), ZAI_FALLBACK_MODELS.map((m) => m.id));
+  assert(zai503.error !== null && zai503.error.includes("503"));
+
+  const zaiTimeout = await listLiveOAuthModels(
+    "zai-coding",
+    "za-tok",
+    async () => {
+      throw new DOMException("The operation timed out", "TimeoutError");
+    },
+  );
+  assertEquals(zaiTimeout.source, "fallback");
+  assert(zaiTimeout.error !== null && zaiTimeout.error.includes("timed out"));
+
+  const mm405 = await listLiveOAuthModels("minimax-code", "mm-tok", async () => new Response("no", { status: 405 }));
+  assertEquals(mm405.source, "fallback");
+  assertEquals(mm405.error, null);
+
+  // On an unsynced catalogue, a 401 must surface the error and NOT stamp syncedAt.
+  const { admin, getSyncWrites } = fakeCatalogAdmin({ models: [], syncedAt: null });
+  const snap = await listOAuthModelsWithStatus(
+    {
+      admin: admin as never,
+      getAccessToken: async () => "za-tok",
+      fetchImpl: async () => new Response("invalid token", { status: 401 }),
+      nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+    },
+    "zai-coding",
+    true,
+    false,
+  );
+  assertEquals(snap.models, ZAI_FALLBACK_MODELS.map((m) => m.id));
+  assertEquals(snap.syncedAt, null);
+  assert(snap.error !== null && snap.error.includes("401"));
+  assertEquals(getSyncWrites(), 0);
+});
+
+Deno.test("listLiveOAuthModels distinguishes HTTP 200 error envelopes and non-catalogue bodies from genuine empty lists", async () => {
+  const mmBaseRespErr = await listLiveOAuthModels(
+    "minimax-code",
+    "mm-tok",
+    async () => Response.json({ base_resp: { status_code: 1004, status_msg: "unauthorized" } }),
+  );
+  assertEquals(mmBaseRespErr.source, "fallback");
+  assert(mmBaseRespErr.error !== null && mmBaseRespErr.error.includes("1004"));
+
+  const mmNonCatalogue = await listLiveOAuthModels(
+    "minimax-code",
+    "mm-tok",
+    async () => Response.json({ status: "unexpected" }),
+  );
+  assertEquals(mmNonCatalogue.source, "fallback");
+  assert(mmNonCatalogue.error !== null);
+
+  const zaiEmptyList = await listLiveOAuthModels(
+    "zai-coding",
+    "za-tok",
+    async () => Response.json({ data: [] }),
+  );
+  assertEquals(zaiEmptyList.source, "fallback");
+  assertEquals(zaiEmptyList.error, null);
+
+  const mmNonChatOnly = await listLiveOAuthModels(
+    "minimax-code",
+    "mm-tok",
+    async () => Response.json({ data: [{ id: "mm-embed", type: "embedding" }] }),
+  );
+  assertEquals(mmNonChatOnly.source, "fallback");
+  assertEquals(mmNonChatOnly.error, null);
+
+  const mmMalformedEntries = await listLiveOAuthModels(
+    "minimax-code",
+    "mm-tok",
+    async () => Response.json({ data: [null, {}] }),
+  );
+  assertEquals(mmMalformedEntries.source, "fallback");
+  assert(mmMalformedEntries.error !== null);
+
+  const { admin: unsyncedAdmin, getSyncWrites } = fakeCatalogAdmin({ models: [], syncedAt: null });
+  const malformedSnap = await listOAuthModelsWithStatus(
+    {
+      admin: unsyncedAdmin as never,
+      getAccessToken: async () => "za-tok",
+      fetchImpl: async () => Response.json({ data: [null, {}] }),
+      nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+    },
+    "zai-coding",
+    true,
+    false,
+  );
+  assertEquals(malformedSnap.syncedAt, null);
+  assert(malformedSnap.error !== null);
+  assertEquals(getSyncWrites(), 0);
+
+  const kimiMalformed = await listLiveOAuthModels(
+    "kimi-coding",
+    "km-tok",
+    async () => Response.json({ data: [null, {}] }),
+  );
+  assertEquals(kimiMalformed.source, "fallback");
+  assertEquals(kimiMalformed.models, []);
+  assert(kimiMalformed.error !== null);
+
+  const kimiEnvelopeErr = await listLiveOAuthModels(
+    "kimi-coding",
+    "km-tok",
+    async () => Response.json({ error: { message: "unauthorized" } }),
+  );
+  assertEquals(kimiEnvelopeErr.source, "fallback");
+  assertEquals(kimiEnvelopeErr.models, []);
+  assert(kimiEnvelopeErr.error !== null && kimiEnvelopeErr.error.includes("unauthorized"));
+});
+
+Deno.test("partial malformed compatible catalogues preserve usable models with error and suppress sync/deactivation", async () => {
+  const partialLive = await listLiveOAuthModels(
+    "zai-coding",
+    "za-tok",
+    async () => Response.json({ data: [{ id: "glm-4.7" }, { display_name: "GLM 4.6" }] }),
+  );
+  assertEquals(partialLive.source, "fallback");
+  assertEquals(partialLive.models.map((m) => m.id), ["glm-4.7"]);
+  assertEquals(partialLive.error, "Invalid model catalogue response");
+
+  const previousSyncedAt = "2026-11-01T00:00:00.000Z";
+  const { admin, getSyncWrites } = fakeCatalogAdmin({
+    models: [{ model_id: "glm-4.6" }],
+    syncedAt: previousSyncedAt,
+  });
+  const snap = await listOAuthModelsWithStatus(
+    {
+      admin: admin as never,
+      getAccessToken: async () => "za-tok",
+      fetchImpl: async () => Response.json({ data: [{ id: "glm-4.7" }, { display_name: "GLM 4.6" }] }),
+      nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+    },
+    "zai-coding",
+    true,
+    true,
+  );
+  assertEquals(snap.models, ["glm-4.6"]);
+  assertEquals(snap.syncedAt, previousSyncedAt);
+  assertEquals(snap.error, "Invalid model catalogue response");
+  assertEquals(getSyncWrites(), 0);
+});
+
+Deno.test("empty-normalized compatible IDs flag invalid catalogue instead of clean empty fallback", async () => {
+  for (const badEntry of [{ id: "models/" }, { id: "   ", name: "GLM 4.6" }]) {
+    const live = await listLiveOAuthModels(
+      "zai-coding",
+      "za-tok",
+      async () => Response.json({ data: [badEntry] }),
+    );
+    assertEquals(live.source, "fallback");
+    assertEquals(live.models.map((m) => m.id), ZAI_FALLBACK_MODELS.map((m) => m.id));
+    assertEquals(live.error, "Invalid model catalogue response");
+
+    const { admin, getSyncWrites } = fakeCatalogAdmin({ models: [], syncedAt: null });
+    const snap = await listOAuthModelsWithStatus(
+      {
+        admin: admin as never,
+        getAccessToken: async () => "za-tok",
+        fetchImpl: async () => Response.json({ data: [badEntry] }),
+        nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+      },
+      "zai-coding",
+      true,
+      false,
+    );
+    assertEquals(snap.syncedAt, null);
+    assertEquals(snap.error, "Invalid model catalogue response");
+    assertEquals(getSyncWrites(), 0);
+  }
+});
+
+Deno.test("fetchJsonModels handles 404 body read timeouts, empty 200 fallback, and safe invalid-JSON errors", async () => {
+  const timedOut404Res = new Response("not found", { status: 404 });
+  Object.defineProperty(timedOut404Res, "text", {
+    value: () => Promise.reject(new DOMException("The operation timed out", "TimeoutError")),
+  });
+  const timedOut404 = await listLiveOAuthModels(
+    "minimax-code",
+    "mm-tok",
+    async () => timedOut404Res,
+  );
+  assertEquals(timedOut404.source, "fallback");
+  assert(timedOut404.error !== null && timedOut404.error.includes("timed out"));
+
+  for (const emptyBody of ["", "   \n"]) {
+    const empty200 = await listLiveOAuthModels(
+      "zai-coding",
+      "za-tok",
+      async () => new Response(emptyBody, { status: 200 }),
+    );
+    assertEquals(empty200.source, "fallback");
+    assertEquals(empty200.error, null);
+    assertEquals(empty200.models.map((m) => m.id), ZAI_FALLBACK_MODELS.map((m) => m.id));
+  }
+
+  const malformed200 = await listLiveOAuthModels(
+    "minimax-code",
+    "mm-tok",
+    async () => new Response('{"secret":"mm-tok", broken', { status: 200 }),
+  );
+  assertEquals(malformed200.source, "fallback");
+  assertEquals(malformed200.error, "Invalid model catalogue JSON");
+});
+
+Deno.test("Issue #597: disconnected 404/405/501 response streams stay on the error fallback path without stamping sync", async () => {
+  for (const status of [404, 405, 501] as const) {
+    const brokenUnsupportedRes = () => {
+      const res = new Response("not found", { status });
+      Object.defineProperty(res, "text", {
+        value: () => Promise.reject(new TypeError("stream disconnected")),
+      });
+      return res;
+    };
+
+    const live = await listLiveOAuthModels("zai-coding", "za-tok", async () => brokenUnsupportedRes());
+    assertEquals(live.source, "fallback");
+    assert(live.error !== null && live.error.includes("stream disconnected"));
+    assertEquals(live.partial, undefined);
+
+    const { admin, getSyncWrites } = fakeCatalogAdmin({ models: [], syncedAt: null });
+    const snap = await listOAuthModelsWithStatus(
+      {
+        admin: admin as never,
+        getAccessToken: async () => "za-tok",
+        fetchImpl: async () => brokenUnsupportedRes(),
+        nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+      },
+      "zai-coding",
+      true,
+      false,
+    );
+    assertEquals(snap.syncedAt, null);
+    assert(snap.error !== null && snap.error.includes("stream disconnected"));
+    assertEquals(getSyncWrites(), 0);
+  }
+});
+
+Deno.test("Issue #597: Test allowlist accepts validated partial discovery models without treating them as synced", async () => {
+  // Kimi (no curated fallback): status advertises valid model despite unrelated malformed entry.
+  const { admin: kimiAdmin, getSyncWrites: getKimiSyncWrites } = fakeCatalogAdmin({ models: [], syncedAt: null });
+  const kimiSnap = await listOAuthModelsWithStatus(
+    {
+      admin: kimiAdmin as never,
+      getAccessToken: async () => "km-tok",
+      fetchImpl: async () => Response.json({ data: [{ id: "kimi-for-coding", type: "chat" }, { display_name: "bad" }] }),
+      nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+    },
+    "kimi-coding",
+    true,
+    false,
+  );
+  assertEquals(kimiSnap.models, ["kimi-for-coding"]);
+  assertEquals(kimiSnap.syncedAt, null);
+  assertEquals(getKimiSyncWrites(), 0);
+
+  const kimiAllowed = await resolveOAuthModelsForTest(
+    kimiAdmin as never,
+    "kimi-coding",
+    "kimi-for-coding",
+    {
+      apiKey: "km-tok",
+      fetchImpl: async () => Response.json({ data: [{ id: "kimi-for-coding", type: "chat" }, { display_name: "bad" }] }),
+    },
+  );
+  assertEquals(kimiAllowed.map((m) => m.id), ["kimi-for-coding"]);
+
+  // Z.ai (curated fallback exists): newly listed partial model absent from curated fallback is also testable.
+  const { admin: zaiAdmin } = fakeCatalogAdmin({ models: [{ model_id: "glm-4.6" }], syncedAt: "2026-11-01T00:00:00.000Z" });
+  const zaiPartialAllowed = await resolveOAuthModelsForTest(
+    zaiAdmin as never,
+    "zai-coding",
+    "glm-5-new",
+    {
+      apiKey: "za-tok",
+      fetchImpl: async () => Response.json({ data: [{ id: "glm-5-new" }, { display_name: "broken" }] }),
+    },
+  );
+  assertEquals(zaiPartialAllowed.map((m) => m.id), ["glm-5-new"]);
+
+  // Outage fallback (non-partial) must NOT override an existing synced catalogue for Test.
+  const zaiOutageAllowed = await resolveOAuthModelsForTest(
+    zaiAdmin as never,
+    "zai-coding",
+    "glm-4.7",
+    {
+      apiKey: "za-tok",
+      fetchImpl: async () => new Response("unauthorized", { status: 401 }),
+    },
+  );
+  assertEquals(zaiOutageAllowed.map((m) => m.id), ["glm-4.6"]);
+});
+
+Deno.test("Issue #597 round 2: a deactivated catalogue row is never re-offered by Test, and a failed catalogue read rejects", async () => {
+  // 1. A deactivated dynamic model is refused before discovery can re-offer it.
+  const { admin: kimiAdmin } = fakeCatalogAdmin({
+    models: [{ model_id: "kimi-for-coding", is_active: false }],
+    syncedAt: "2026-12-01T00:00:00.000Z",
+  });
+  let kimiDiscoveryCalls = 0;
+  const kimiAllowed = await resolveOAuthModelsForTest(
+    kimiAdmin as never,
+    "kimi-coding",
+    "kimi-for-coding",
+    {
+      apiKey: "km-tok",
+      fetchImpl: async () => {
+        kimiDiscoveryCalls++;
+        return Response.json({ data: [{ id: "kimi-for-coding", type: "chat" }] });
+      },
+    },
+  );
+  assertEquals(kimiAllowed.map((m) => m.id), []);
+  assertEquals(kimiDiscoveryCalls, 0);
+
+  // 2. A deactivated built-in/curated model (Z.ai glm-4.7) is refused the same way.
+  const { admin: zaiAdmin } = fakeCatalogAdmin({
+    models: [{ model_id: "glm-4.7", is_active: false }],
+    syncedAt: "2026-12-01T00:00:00.000Z",
+  });
+  const zaiAllowed = await resolveOAuthModelsForTest(zaiAdmin as never, "zai-coding", "glm-4.7", {
+    apiKey: "za-tok",
+    fetchImpl: async () => Response.json({ data: [{ id: "glm-4.7" }] }),
+  });
+  assertEquals(zaiAllowed.map((m) => m.id), []);
+
+  // 3. Discovery for an unpersisted id never re-offers a deactivated id (partial path).
+  const partial = await resolveOAuthModelsForTest(zaiAdmin as never, "zai-coding", "glm-5-new", {
+    apiKey: "za-tok",
+    fetchImpl: async () =>
+      Response.json({ data: [{ id: "glm-5-new" }, { id: "glm-4.7" }, { display_name: "broken" }] }),
+  });
+  assertEquals(partial.map((m) => m.id), ["glm-5-new"]);
+
+  // 4. Same for a fully valid live listing (source: "live").
+  const { admin: kimiLiveAdmin } = fakeCatalogAdmin({
+    models: [{ model_id: "kimi-retired", is_active: false }],
+    syncedAt: "2026-12-01T00:00:00.000Z",
+  });
+  const live = await resolveOAuthModelsForTest(kimiLiveAdmin as never, "kimi-coding", "kimi-for-coding", {
+    apiKey: "km-tok",
+    fetchImpl: async () =>
+      Response.json({
+        data: [{ id: "kimi-for-coding", type: "chat" }, { id: "kimi-retired", type: "chat" }],
+      }),
+  });
+  assertEquals(live.map((m) => m.id), ["kimi-for-coding"]);
+
+  // 5. A failed catalogue read must not look like an empty one: it rejects and
+  // never falls back to curated or live models.
+  const failingAdmin = {
+    from(table: string) {
+      const value = table === "ai_providers"
+        ? { data: { id: "prov-1", provider_code: "moonshot" }, error: null }
+        : { data: null, error: { message: "catalog read failed" } };
+      const chain = {
+        eq: () => chain,
+        abortSignal: () => chain,
+        maybeSingle: async () => value,
+        then: (resolve: (v: typeof value) => void) => resolve(value),
+      };
+      return { select: () => chain };
+    },
+  };
+  let fallbackDiscoveryCalls = 0;
+  await assertRejects(
+    () =>
+      resolveOAuthModelsForTest(failingAdmin as never, "kimi-coding", "kimi-for-coding", {
+        apiKey: "km-tok",
+        fetchImpl: async () => {
+          fallbackDiscoveryCalls++;
+          return Response.json({ data: [{ id: "kimi-for-coding", type: "chat" }] });
+        },
+      }),
+    Error,
+    "OAuth model catalog read failed",
+  );
+  assertEquals(fallbackDiscoveryCalls, 0);
+});
+
+Deno.test("Issue #597 round 3: listOAuthModelsWithStatus enforces monotonic inactive filtering and fails closed on catalogue read errors", async () => {
+  const nowMs = () => Date.parse("2026-12-01T00:00:00.000Z");
+
+  // 1. All-inactive rows (with and without syncedAt) never fall back to curated defaults on disconnected or outage/404 paths.
+  for (const syncedAt of ["2026-11-01T00:00:00.000Z", null]) {
+    const { admin, getSyncWrites } = fakeCatalogAdmin({
+      models: [{ model_id: "glm-4.7", is_active: false }],
+      syncedAt,
+    });
+    const disconnected = await listOAuthModelsWithStatus(
+      { admin: admin as never, getAccessToken: async () => "za-tok", nowMs },
+      "zai-coding",
+      false,
+    );
+    assertEquals(disconnected.models, []);
+    assertEquals(disconnected.error, null);
+
+    const outage = await listOAuthModelsWithStatus(
+      {
+        admin: admin as never,
+        getAccessToken: async () => "za-tok",
+        fetchImpl: async () => new Response("no", { status: 404 }),
+        nowMs,
+      },
+      "zai-coding",
+      true,
+      true,
+    );
+    assertEquals(outage.models, []);
+    assertEquals(getSyncWrites(), 0);
+  }
+
+  // 2. Partial live response excludes deactivated IDs and keeps active/unpersisted valid IDs.
+  const { admin: partialAdmin, getSyncWrites: getPartialWrites } = fakeCatalogAdmin({
+    models: [{ model_id: "glm-4.7", is_active: false }],
+    syncedAt: "2026-11-01T00:00:00.000Z",
+  });
+  const partialSnap = await listOAuthModelsWithStatus(
+    {
+      admin: partialAdmin as never,
+      getAccessToken: async () => "za-tok",
+      fetchImpl: async () =>
+        Response.json({ data: [{ id: "glm-4.7" }, { id: "glm-5-new" }, { display_name: "bad" }] }),
+      nowMs,
+    },
+    "zai-coding",
+    true,
+    true,
+  );
+  assertEquals(partialSnap.models, ["glm-5-new"]);
+  assertEquals(getPartialWrites(), 0);
+
+  // 3. Full live response keeps admin-deactivated rows hidden, while sync_deactivated rows reactivate.
+  const { admin: liveAdmin } = fakeCatalogAdmin({
+    models: [
+      { model_id: "glm-4.7", is_active: false, metadata: {} },
+      { model_id: "glm-4.5", is_active: false, metadata: { sync_deactivated: true } },
+    ],
+    syncedAt: "2026-11-01T00:00:00.000Z",
+  });
+  const liveSnap = await listOAuthModelsWithStatus(
+    {
+      admin: liveAdmin as never,
+      getAccessToken: async () => "za-tok",
+      fetchImpl: async () =>
+        Response.json({ data: [{ id: "glm-4.7" }, { id: "glm-4.5" }, { id: "glm-5-new" }] }),
+      nowMs,
+    },
+    "zai-coding",
+    true,
+    true,
+  );
+  assertEquals(liveSnap.models, ["glm-4.5", "glm-5-new"]);
+
+  // 4. Initial catalogue read failure fails closed without calling provider or curated fallback.
+  const { admin: initialFailAdmin } = fakeCatalogAdmin({ failModelReadOnCall: 1 });
+  let initialFailFetchCalls = 0;
+  const initialFailSnap = await listOAuthModelsWithStatus(
+    {
+      admin: initialFailAdmin as never,
+      getAccessToken: async () => "za-tok",
+      fetchImpl: async () => {
+        initialFailFetchCalls++;
+        return Response.json({ data: [{ id: "glm-4.7" }] });
+      },
+      nowMs,
+    },
+    "zai-coding",
+    true,
+    true,
+  );
+  assertEquals(initialFailSnap, { models: [], syncedAt: null, error: "model_catalog_read_failed" });
+  assertEquals(initialFailFetchCalls, 0);
+
+  // 5. Post-sync re-read failure never filters with a stale pre-sync inactiveSet snapshot.
+  const { admin: postSyncFailAdmin } = fakeCatalogAdmin({
+    models: [{ model_id: "glm-4.6", is_active: true }],
+    syncedAt: "2026-11-01T00:00:00.000Z",
+    failModelReadOnCall: 3, // 1: initial read, 2: runCatalogSync read, 3: post-sync re-read
+  });
+  const postSyncFailSnap = await listOAuthModelsWithStatus(
+    {
+      admin: postSyncFailAdmin as never,
+      getAccessToken: async () => "za-tok",
+      fetchImpl: async () => Response.json({ data: [{ id: "glm-4.7" }, { id: "glm-5-new" }] }),
+      nowMs,
+    },
+    "zai-coding",
+    true,
+    true,
+  );
+  assertEquals(postSyncFailSnap.models, []);
+  assertEquals(postSyncFailSnap.error, "model_catalog_read_failed");
+  assert(postSyncFailSnap.syncedAt !== null);
 });

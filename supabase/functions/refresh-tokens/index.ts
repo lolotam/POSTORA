@@ -27,14 +27,23 @@ import {
   classifyAccountHealth,
   dueCadenceAccounts,
   isGrantExpiring,
+  isPlainRecord,
   isStoryGuardOnlyRow,
+  mergeStoryDeferralMarkers,
   oldestDueDays,
   parseProtectedCadenceSettings,
+  parseStoryDeferralMarkers,
   PROTECTED_CADENCE_SETTING_KEY,
+  PROTECTED_CADENCE_STORY_DEFERRAL_MARKERS_KEY,
   PROTECTED_CADENCE_STORY_DEFERRAL_REASON,
+  scopeCadenceRowToBinding,
+  serializeStoryDeferralMarkers,
+  storyDeferralRetryTimestamps,
   type CadenceAccountView,
   type CadenceRowView,
   type ProtectedCadenceSettings,
+  type StoryDeferralBindingIdentity,
+  type StoryDeferralMarker,
 } from "./protectedRefreshCadence.ts";
 import {
   refreshProtectedMetaAccount,
@@ -58,7 +67,18 @@ import {
   metaTokenTooYoungToRefresh,
 } from "../_shared/refreshEligibility.ts";
 import { nextFailureCount, shouldEscalateToReauth } from "./escalation.ts";
-import { mayStartAnotherAccount } from "./sweepBudget.ts";
+import {
+  computeGrantBindingsDeadlineMs,
+  computeGrantCandidateDeadlineMs,
+  computeGrantMetadataDeadlineMs,
+  computeGrantSliceDeadlineMs,
+  computeHealthPrefixDeadlineMs,
+  computeHealthScanDeadlineMs,
+  computeHealthTailDeadlineMs,
+  computeStoryMarkerDeadlineMs,
+  isHealthBudgetExhausted,
+  mayStartAnotherAccount,
+} from "./sweepBudget.ts";
 import { type MetaProviderError } from "../_shared/metaErrors.ts";
 import { readMaybeSingle } from "../_shared/metaOAuthProtectedBoundary.ts";
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
@@ -144,8 +164,11 @@ const HEALTH_THRESHOLD_PERCENT = 70;
 // Health alert cooldown: 24 hours (once daily max)
 const HEALTH_ALERT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
-// Last health alert sent key (stored in memory, resets on function restart)
+// Last health alert sent timestamps (stored in memory, resets on function restart).
+// Partial/truncated fleet scans track a separate cooldown so an incomplete
+// denominator never suppresses a subsequent confirmed complete-fleet alert.
 let lastHealthAlertSentAt: Date | null = null;
+let lastPartialHealthAlertSentAt: Date | null = null;
 
 // The persisted 24-hour cooldown of the protected grant alert. It lives in
 // `app_settings` so every worker and every cold start honours it; the
@@ -163,6 +186,12 @@ const GRANT_ALERT_CLAIM_KEY = 'protected_grant_alert_claim_until';
 const GRANT_ALERT_CLAIM_DESCRIPTION =
   'The send claim of the protected grant alert. The value is the lease end (UTC); the lease clock is the updated_at of this row.';
 const GRANT_ALERT_CLAIM_LEASE_MS = 5 * 60 * 1000;
+const GRANT_ALERT_MAX_ACCOUNTS = 1000;
+const GRANT_SCAN_CURSOR_KEY = 'protected_meta_grant_scan_cursor';
+const GRANT_SCAN_CURSOR_DESCRIPTION =
+  'Keyset continuation cursor (last scanned social_account_id) for Meta grant scans when active accounts exceed the 20,000-row page cap.';
+const PROFILE_LOOKUP_CHUNK_SIZE = 200;
+const HEALTH_ALERTS_SETTING_KEY = 'admin_email_token_health_alerts';
 
 // Max failures before marking as needs_reauth
 const MAX_FAILURES_BEFORE_REAUTH = 3;
@@ -1003,7 +1032,7 @@ function createProtectedPageDeps(supabaseAdmin: AnySupabase): ProtectedMetaPageD
 interface CadencePopulation {
   /** The protected Meta accounts whose token expiry is unknown. */
   accounts: CadenceAccountRow[];
-  /** The cadence rows, keyed by account id. */
+  /** The cadence rows scoped to the current binding, keyed by account id. */
   rows: Map<string, CadenceRowView>;
   /**
    * The bound User grant expiry, keyed by account id. A null value means the
@@ -1011,6 +1040,10 @@ interface CadencePopulation {
    * known expiry.
    */
   grantExpiries: Map<string, string | null>;
+  /** The anchor timestamp (`updated_at` / `created_at`) of each account's current Page binding. */
+  bindingCreatedAt: Map<string, string | null>;
+  /** The full binding snapshot captured at selection time for relink detection. */
+  bindingsByAccount: Map<string, ProtectedBindingView>;
   /**
    * Whether every read behind this population came back whole. An INCOMPLETE
    * population is an unknown answer: the selection starts nothing and the
@@ -1069,6 +1102,11 @@ function toCadenceAccountView(account: CadenceAccountRow): CadenceAccountView {
  */
 const READ_PAGE_SIZE = 500;
 const READ_MAX_PAGES = 40;
+const METADATA_BATCH_CHUNK_SIZE = 200;
+const METADATA_BATCH_CONCURRENCY = 4;
+const GRANT_METADATA_BATCH_SIZE = METADATA_BATCH_CHUNK_SIZE * METADATA_BATCH_CONCURRENCY;
+const STORY_DEFERRAL_MARKERS_DESCRIPTION =
+  'Per-account Story-guard retry markers for protected cadence queue rotation without altering reconciliation evidence';
 
 /**
  * One query of a bounded page read, the way the clients build it.
@@ -1078,28 +1116,98 @@ const READ_MAX_PAGES = 40;
  * cast at the call site, the same way `AuthorityTable` is in
  * `protectedAccountCutover.ts`.
  */
-interface CadencePageQuery {
+interface CadencePageQuery extends PromiseLike<{ data?: unknown; error?: unknown }> {
   eq(column: string, value: unknown): CadencePageQuery;
+  gt(column: string, value: unknown): CadencePageQuery;
   in(column: string, values: unknown[]): CadencePageQuery;
   is(column: string, value: unknown): CadencePageQuery;
   not(column: string, operator: string, value: string): CadencePageQuery;
   order(column: string, options?: { ascending?: boolean }): CadencePageQuery;
-  range(from: number, to: number): PromiseLike<{ data?: unknown; error?: unknown }>;
+  limit(count: number): CadencePageQuery;
+  abortSignal?(signal: AbortSignal): CadencePageQuery;
 }
 
 interface CadencePageTable {
   select(columns: string): CadencePageQuery;
 }
 
+interface PagedReadResult {
+  rows: unknown[];
+  complete: boolean;
+  truncated: boolean;
+  failed: boolean;
+  budgetExhausted: boolean;
+}
+
+type DeadlineQueryResult<T> =
+  | { aborted: false; value: T }
+  | { aborted: true };
+
+function withOptionalAbortSignal(
+  query: CadencePageQuery,
+  signal: AbortSignal | undefined,
+): CadencePageQuery {
+  return signal && typeof query.abortSignal === 'function' ? query.abortSignal(signal) : query;
+}
+
+async function awaitQueryWithDeadline<T extends { data?: unknown; error?: unknown }>(
+  buildQuery: (signal: AbortSignal | undefined) => PromiseLike<T>,
+  deadlineMs: number | undefined,
+): Promise<DeadlineQueryResult<T>> {
+  if (deadlineMs === undefined) {
+    return { aborted: false, value: await buildQuery(undefined) };
+  }
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    return { aborted: true };
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutPromise = new Promise<DeadlineQueryResult<T>>((resolve) => {
+    timerId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      resolve({ aborted: true });
+    }, remainingMs);
+  });
+
+  const queryPromise = Promise.resolve()
+    .then(() => buildQuery(controller.signal))
+    .then(
+      (value): DeadlineQueryResult<T> => {
+        if (timedOut || controller.signal.aborted) {
+          return { aborted: true };
+        }
+        return { aborted: false, value };
+      },
+      (reason) => {
+        if (timedOut || controller.signal.aborted) {
+          return { aborted: true as const };
+        }
+        throw reason;
+      },
+    );
+  // Prevent unhandled rejections if timeoutPromise settles first and the aborted fetch rejects later.
+  queryPromise.catch(() => {});
+
+  try {
+    return await Promise.race([queryPromise, timeoutPromise]);
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
+  }
+}
+
 /**
- * Reads every row of one table, in bounded pages.
+ * Reads every row of one table, in bounded keyset pages.
  *
- * The walk is DETERMINISTIC: every page is ordered by the table's unique key,
- * so two pages can neither duplicate nor skip a row while the pages are
- * walked. The walk ends when a page comes back short, which is the only
- * complete answer. A failed or exhausted walk reports `complete: false`, and
- * the caller treats an incomplete read as an unknown answer, never as an
- * empty one.
+ * Keyset pagination (`orderBy > lastKey`) avoids the silent row skipping that
+ * offset `.range()` suffers when earlier-page rows are deleted or deactivated
+ * between page requests.
  */
 async function readRowsInPages(input: {
   supabaseAdmin: AnySupabase;
@@ -1108,45 +1216,243 @@ async function readRowsInPages(input: {
   orderBy: string;
   filter: (query: CadencePageQuery) => CadencePageQuery;
   event: string;
-}): Promise<{ rows: unknown[]; complete: boolean }> {
+  initialAfterId?: string | number | null;
+  deadlineMs?: number;
+}): Promise<PagedReadResult> {
   const rows: unknown[] = [];
+  let lastKey: string | number | null = input.initialAfterId ?? null;
   for (let page = 0; page < READ_MAX_PAGES; page += 1) {
-    let query = (input.supabaseAdmin.from(input.table) as CadencePageTable)
-      .select(input.columns);
-    query = input.filter(query)
-      .order(input.orderBy, { ascending: true });
-    const { data, error } = await query.range(
-      page * READ_PAGE_SIZE,
-      (page + 1) * READ_PAGE_SIZE - 1,
-    );
+    let queryResult: DeadlineQueryResult<{ data?: unknown; error?: unknown }>;
+    try {
+      queryResult = await awaitQueryWithDeadline((signal) => {
+        let query = (input.supabaseAdmin.from(input.table) as CadencePageTable)
+          .select(input.columns);
+        query = input.filter(query);
+        if (lastKey !== null) {
+          query = query.gt(input.orderBy, lastKey);
+        }
+        return withOptionalAbortSignal(
+          query.order(input.orderBy, { ascending: true }).limit(READ_PAGE_SIZE),
+          signal,
+        );
+      }, input.deadlineMs);
+    } catch {
+      // A thrown transport rejection must fail this read CLOSED, never abort
+      // the caller: `readMetaGrantScanCandidates` and the fleet scan both run
+      // inside `reportAccountHealth`, whose independent grant alerting and
+      // cursor persistence must survive one table read failing.
+      console.error('[refresh-tokens] protected cadence read failed', {
+        event: input.event,
+      });
+      return { rows, complete: false, truncated: false, failed: true, budgetExhausted: false };
+    }
+    if (queryResult.aborted) {
+      console.error('[refresh-tokens] protected cadence page read reached health budget', {
+        event: input.event,
+      });
+      return { rows, complete: false, truncated: true, failed: false, budgetExhausted: true };
+    }
+    const { data, error } = queryResult.value;
     if (error || !Array.isArray(data)) {
       console.error('[refresh-tokens] protected cadence read failed', {
         event: input.event,
       });
-      return { rows, complete: false };
+      return { rows, complete: false, truncated: false, failed: true, budgetExhausted: false };
+    }
+    if (data.length === 0) {
+      return { rows, complete: true, truncated: false, failed: false, budgetExhausted: false };
     }
     rows.push(...data);
-    if (data.length < READ_PAGE_SIZE) return { rows, complete: true };
+    if (data.length < READ_PAGE_SIZE) {
+      return { rows, complete: true, truncated: false, failed: false, budgetExhausted: false };
+    }
+    const tail = data[data.length - 1] as Record<string, unknown> | null;
+    const nextKey = tail?.[input.orderBy];
+    if (
+      (typeof nextKey !== 'string' && typeof nextKey !== 'number') ||
+      nextKey === '' ||
+      nextKey === lastKey
+    ) {
+      console.error('[refresh-tokens] protected cadence read invalid cursor', {
+        event: input.event,
+      });
+      return { rows, complete: false, truncated: false, failed: true, budgetExhausted: false };
+    }
+    lastKey = nextKey;
+  }
+  // All READ_MAX_PAGES full pages were read (20,000 rows). Probe one row
+  // beyond `lastKey` so an exact 20,000-row table is reported complete.
+  let probeResult: DeadlineQueryResult<{ data?: unknown; error?: unknown }>;
+  try {
+    probeResult = await awaitQueryWithDeadline((signal) => {
+      let probeQuery = (input.supabaseAdmin.from(input.table) as CadencePageTable)
+        .select(input.orderBy);
+      probeQuery = input.filter(probeQuery);
+      if (lastKey !== null) {
+        probeQuery = probeQuery.gt(input.orderBy, lastKey);
+      }
+      return withOptionalAbortSignal(
+        probeQuery.order(input.orderBy, { ascending: true }).limit(1),
+        signal,
+      );
+    }, input.deadlineMs);
+  } catch {
+    console.error('[refresh-tokens] protected cadence read failed', {
+      event: input.event,
+    });
+    return { rows, complete: false, truncated: false, failed: true, budgetExhausted: false };
+  }
+  if (probeResult.aborted) {
+    console.error('[refresh-tokens] protected cadence page probe reached health budget', {
+      event: input.event,
+    });
+    return { rows, complete: false, truncated: true, failed: false, budgetExhausted: true };
+  }
+  const { data: probeData, error: probeError } = probeResult.value;
+  if (probeError || !Array.isArray(probeData)) {
+    console.error('[refresh-tokens] protected cadence read failed', {
+      event: input.event,
+    });
+    return { rows, complete: false, truncated: false, failed: true, budgetExhausted: false };
+  }
+  if (probeData.length === 0) {
+    return { rows, complete: true, truncated: false, failed: false, budgetExhausted: false };
   }
   console.error('[refresh-tokens] protected cadence read truncated', {
     event: input.event,
   });
-  return { rows, complete: false };
+  return { rows, complete: false, truncated: true, failed: false, budgetExhausted: false };
 }
 
 /** The Page linkage of one account: the Facebook User credential it holds. */
 interface ProtectedBindingView {
   userId: string;
   credentialId: string;
+  /** Per-account monotonic connection fence; advances on every relink. */
+  connectionVersion: number | null;
   /**
    * When the account became Page-linked. The per-account anchor of the
    * activation grace: a newly linked account gets its full grace.
    */
   createdAt: string | null;
+  /** When the binding row was last updated (e.g., an in-place rebind). */
+  updatedAt: string | null;
+}
+
+const BINDING_COLUMNS =
+  'social_account_id, user_id, credential_id, connection_version, created_at, updated_at';
+
+function parseProtectedBindingRow(
+  row: Record<string, unknown> | null | undefined,
+): (ProtectedBindingView & { accountId: string }) | null {
+  const accountId = String(row?.social_account_id ?? '');
+  const userId = String(row?.user_id ?? '');
+  const credentialId = String(row?.credential_id ?? '');
+  if (!accountId || !userId || !credentialId) return null;
+  const rawVersion = row?.connection_version;
+  const connectionVersion = typeof rawVersion === 'number' && Number.isSafeInteger(rawVersion)
+    ? rawVersion
+    : null;
+  return {
+    accountId,
+    userId,
+    credentialId,
+    connectionVersion,
+    createdAt: typeof row?.created_at === 'string' ? row.created_at : null,
+    updatedAt: typeof row?.updated_at === 'string' ? row.updated_at : null,
+  };
+}
+
+function bindingAnchorTimestamp(
+  binding: Pick<ProtectedBindingView, 'createdAt' | 'updatedAt'> | undefined,
+): string | null {
+  if (!binding) return null;
+  const createdMs = parseIsoTimestamp(binding.createdAt);
+  const updatedMs = parseIsoTimestamp(binding.updatedAt);
+  if (createdMs !== null && updatedMs !== null) {
+    return updatedMs >= createdMs ? binding.updatedAt : binding.createdAt;
+  }
+  return binding.updatedAt ?? binding.createdAt ?? null;
 }
 
 /**
- * Reads the Page linkage of every protected account.
+ * Reads rows matching a bounded set of IDs in fixed-size `.in()` chunks with
+ * bounded concurrency so large unrelated tables never hit the global 20,000-row
+ * scan cap and metadata batches finish within the worker health budget.
+ */
+async function readRowsInIdChunks(input: {
+  supabaseAdmin: AnySupabase;
+  table: string;
+  columns: string;
+  keyColumn: string;
+  ids: readonly string[];
+  event: string;
+  deadlineMs?: number;
+}): Promise<{ rows: Array<Record<string, unknown>>; complete: boolean; budgetExhausted: boolean }> {
+  const uniqueIds = [...new Set(input.ids.filter((id) => id.length > 0))];
+  if (uniqueIds.length === 0) return { rows: [], complete: true, budgetExhausted: false };
+
+  const chunks: string[][] = [];
+  for (let i = 0; i < uniqueIds.length; i += METADATA_BATCH_CHUNK_SIZE) {
+    chunks.push(uniqueIds.slice(i, i + METADATA_BATCH_CHUNK_SIZE));
+  }
+
+  const rows: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < chunks.length; i += METADATA_BATCH_CONCURRENCY) {
+    if (input.deadlineMs !== undefined && isHealthBudgetExhausted(Date.now(), input.deadlineMs)) {
+      console.error('[refresh-tokens] protected cadence chunk read reached health budget', {
+        event: input.event,
+      });
+      return { rows, complete: false, budgetExhausted: true };
+    }
+    const batch = chunks.slice(i, i + METADATA_BATCH_CONCURRENCY);
+    const batchResults = await Promise.all(
+      batch.map(async (chunk) => {
+        try {
+          const queryResult = await awaitQueryWithDeadline(
+            (signal) =>
+              withOptionalAbortSignal(
+                (input.supabaseAdmin.from(input.table) as CadencePageTable)
+                  .select(input.columns)
+                  .in(input.keyColumn, chunk),
+                signal,
+              ),
+            input.deadlineMs,
+          );
+          if (queryResult.aborted) {
+            return { aborted: true as const, ok: false as const, data: [] as Array<Record<string, unknown>> };
+          }
+          const { data, error } = queryResult.value;
+          if (error || !Array.isArray(data)) {
+            return { aborted: false as const, ok: false as const, data: [] as Array<Record<string, unknown>> };
+          }
+          return { aborted: false as const, ok: true as const, data: data as Array<Record<string, unknown>> };
+        } catch {
+          return { aborted: false as const, ok: false as const, data: [] as Array<Record<string, unknown>> };
+        }
+      }),
+    );
+    if (batchResults.some((result) => result.aborted)) {
+      console.error('[refresh-tokens] protected cadence chunk read reached health budget', {
+        event: input.event,
+      });
+      return { rows, complete: false, budgetExhausted: true };
+    }
+    for (const result of batchResults) {
+      if (!result.ok) {
+        console.error('[refresh-tokens] protected cadence read failed', {
+          event: input.event,
+        });
+        return { rows, complete: false, budgetExhausted: false };
+      }
+      rows.push(...result.data);
+    }
+  }
+  return { rows, complete: true, budgetExhausted: false };
+}
+
+/**
+ * Reads the Page linkage of the given protected accounts.
  *
  * The binding table carries identifiers only. It IS the Page linkage: a
  * Facebook Page and a Page-linked Instagram account hold one, and a direct
@@ -1154,33 +1460,35 @@ interface ProtectedBindingView {
  */
 async function readProtectedBindings(
   supabaseAdmin: AnySupabase,
-): Promise<{ bindings: Map<string, ProtectedBindingView>; complete: boolean }> {
+  accountIds: readonly string[],
+  options?: { deadlineMs?: number },
+): Promise<{ bindings: Map<string, ProtectedBindingView>; complete: boolean; budgetExhausted: boolean }> {
   const bindings = new Map<string, ProtectedBindingView>();
-  const read = await readRowsInPages({
+  const read = await readRowsInIdChunks({
     supabaseAdmin,
     table: 'facebook_user_credential_bindings',
-    columns: 'social_account_id, user_id, credential_id, created_at',
-    orderBy: 'social_account_id',
-    filter: (query: CadencePageQuery) => query,
+    columns: BINDING_COLUMNS,
+    keyColumn: 'social_account_id',
+    ids: accountIds,
     event: 'protected_cadence_binding_read_failed',
+    deadlineMs: options?.deadlineMs,
   });
-  for (const row of read.rows as Array<Record<string, unknown>>) {
-    const accountId = String(row?.social_account_id ?? '');
-    const userId = String(row?.user_id ?? '');
-    const credentialId = String(row?.credential_id ?? '');
-    if (!accountId || !userId || !credentialId) continue;
-    if (bindings.has(accountId)) continue;
-    bindings.set(accountId, {
-      userId,
-      credentialId,
-      createdAt: typeof row.created_at === 'string' ? row.created_at : null,
+  for (const row of read.rows) {
+    const parsed = parseProtectedBindingRow(row);
+    if (!parsed || bindings.has(parsed.accountId)) continue;
+    bindings.set(parsed.accountId, {
+      userId: parsed.userId,
+      credentialId: parsed.credentialId,
+      connectionVersion: parsed.connectionVersion,
+      createdAt: parsed.createdAt,
+      updatedAt: parsed.updatedAt,
     });
   }
-  return { bindings, complete: read.complete };
+  return { bindings, complete: read.complete, budgetExhausted: read.budgetExhausted };
 }
 
 /**
- * Reads the User grant expiry of every credential.
+ * Reads the User grant expiry of the given credentials.
  *
  * The read is COLUMN LEVEL and never selects the token: the credential read
  * asks for the expiry and nothing else. A grant that expires soon, or that
@@ -1189,23 +1497,26 @@ async function readProtectedBindings(
  */
 async function readGrantExpiries(
   supabaseAdmin: AnySupabase,
-): Promise<{ expiries: Map<string, string | null>; complete: boolean }> {
+  credentialIds: readonly string[],
+  options?: { deadlineMs?: number },
+): Promise<{ expiries: Map<string, string | null>; complete: boolean; budgetExhausted: boolean }> {
   const expiries = new Map<string, string | null>();
-  const read = await readRowsInPages({
+  const read = await readRowsInIdChunks({
     supabaseAdmin,
     table: 'facebook_user_credentials',
     columns: 'id, token_expires_at',
-    orderBy: 'id',
-    filter: (query: CadencePageQuery) => query,
+    keyColumn: 'id',
+    ids: credentialIds,
     event: 'protected_cadence_grant_read_failed',
+    deadlineMs: options?.deadlineMs,
   });
-  for (const row of read.rows as Array<Record<string, unknown>>) {
+  for (const row of read.rows) {
     const id = String(row?.id ?? '');
     if (!id) continue;
     const expiry = row?.token_expires_at;
     expiries.set(id, typeof expiry === 'string' ? expiry : null);
   }
-  return { expiries, complete: read.complete };
+  return { expiries, complete: read.complete, budgetExhausted: read.budgetExhausted };
 }
 
 /**
@@ -1252,6 +1563,8 @@ async function readCadencePopulation(input: {
     accounts: [],
     rows: new Map<string, CadenceRowView>(),
     grantExpiries: new Map<string, string | null>(),
+    bindingCreatedAt: new Map<string, string | null>(),
+    bindingsByAccount: new Map<string, ProtectedBindingView>(),
     complete: false,
   };
 
@@ -1269,64 +1582,99 @@ async function readCadencePopulation(input: {
   });
   if (!accountRead.complete) return empty;
 
-  const bindingsRead = await readProtectedBindings(input.supabaseAdmin);
-  const grantsRead = await readGrantExpiries(input.supabaseAdmin);
-  // An incomplete Page-linkage or grant read is an unknown answer: the
-  // population cannot claim to know which accounts are Page-linked, so the
-  // selection starts nothing this run.
-  const complete = bindingsRead.complete && grantsRead.complete;
+  const candidateAccounts = (accountRead.rows as CadenceAccountRow[]).filter((account) =>
+    input.protectedContext.accountMode(account) === 'protected' &&
+    isProtectedMetaRefreshPlatform(account.platform)
+  );
+  if (candidateAccounts.length === 0) {
+    return { ...empty, complete: true };
+  }
 
-  const protectedAccounts = (accountRead.rows as CadenceAccountRow[]).filter((account) => {
-    if (input.protectedContext.accountMode(account) !== 'protected') return false;
-    if (!isProtectedMetaRefreshPlatform(account.platform)) return false;
+  const bindingsRead = await readProtectedBindings(
+    input.supabaseAdmin,
+    candidateAccounts.map((account) => account.id),
+  );
+  const protectedAccounts = candidateAccounts.filter((account) => {
     const binding = bindingsRead.bindings.get(account.id);
     // The binding must belong to the same owner: a cross-owner row is not
     // this account's Page linkage.
     return binding !== undefined && binding.userId === account.user_id;
   });
   if (protectedAccounts.length === 0) {
-    return { accounts: [], rows: new Map(), grantExpiries: new Map(), complete };
+    return {
+      ...empty,
+      complete: bindingsRead.complete,
+    };
   }
 
-  const rowsRead = await readCadenceRows(input.supabaseAdmin);
+  const credentialIds = protectedAccounts
+    .map((account) => bindingsRead.bindings.get(account.id)?.credentialId ?? '')
+    .filter((id) => id.length > 0);
+  const grantsRead = await readGrantExpiries(input.supabaseAdmin, credentialIds);
+  // An incomplete Page-linkage or grant read is an unknown answer: the
+  // population cannot claim to know which accounts are Page-linked, so the
+  // selection starts nothing this run.
+  const complete = bindingsRead.complete && grantsRead.complete;
+
+  const protectedAccountIds = protectedAccounts.map((account) => account.id);
+  const rowsRead = await readCadenceRows(input.supabaseAdmin, protectedAccountIds);
+  const bindingCreatedAt = new Map<string, string | null>();
+  const bindingsByAccount = new Map<string, ProtectedBindingView>();
+  const scopedRows = new Map<string, CadenceRowView>();
+  for (const account of protectedAccounts) {
+    const binding = bindingsRead.bindings.get(account.id);
+    if (binding) {
+      bindingsByAccount.set(account.id, binding);
+    }
+    const anchorTimestamp = bindingAnchorTimestamp(binding);
+    bindingCreatedAt.set(account.id, anchorTimestamp);
+    const rawRow = rowsRead.rows.get(account.id);
+    const scopedRow = scopeCadenceRowToBinding(rawRow, anchorTimestamp);
+    if (scopedRow !== undefined) {
+      scopedRows.set(account.id, scopedRow);
+    }
+  }
   const grantExpiryMap = grantExpiriesForAccounts(
     bindingsRead.bindings,
     grantsRead.expiries,
-    protectedAccounts.map((account) => account.id),
+    protectedAccountIds,
   );
 
   return {
     accounts: protectedAccounts,
-    rows: rowsRead.rows,
+    rows: scopedRows,
     grantExpiries: grantExpiryMap,
+    bindingCreatedAt,
+    bindingsByAccount,
     complete: complete && rowsRead.complete,
   };
 }
 
 /**
- * Reads the cadence bookkeeping rows, keyed by account id.
- *
- * The table holds one row per protected account, so the whole table is read
- * in bounded pages and filtered by the caller. That keeps the read off the
- * `in (...)` filter, whose argument list grows with the fleet.
+ * Reads cadence bookkeeping rows strictly scoped to the given active/eligible
+ * Meta `social_account_id`s in bounded `.in()` chunks, so deactivated accounts'
+ * historical rows in `meta_protected_refresh_cadence` never exhaust the page cap.
  *
  * The outcome and its reason travel with the row: the health block needs
  * them to tell a reconciliation attempt from a guard deferral.
  */
 async function readCadenceRows(
   supabaseAdmin: AnySupabase,
-): Promise<{ rows: Map<string, CadenceRowView>; complete: boolean }> {
+  accountIds: readonly string[],
+  options?: { deadlineMs?: number },
+): Promise<{ rows: Map<string, CadenceRowView>; complete: boolean; budgetExhausted: boolean }> {
   const rows = new Map<string, CadenceRowView>();
-  const read = await readRowsInPages({
+  const read = await readRowsInIdChunks({
     supabaseAdmin,
     table: 'meta_protected_refresh_cadence',
     columns:
       'social_account_id, last_success_at, last_outcome_at, created_at, last_outcome, last_reason',
-    orderBy: 'social_account_id',
-    filter: (query: CadencePageQuery) => query,
+    keyColumn: 'social_account_id',
+    ids: accountIds,
     event: 'protected_cadence_row_read_failed',
+    deadlineMs: options?.deadlineMs,
   });
-  for (const row of read.rows as Array<Record<string, unknown>>) {
+  for (const row of read.rows) {
     const id = String(row?.social_account_id ?? '');
     if (!id || rows.has(id)) continue;
     rows.set(id, {
@@ -1338,7 +1686,7 @@ async function readCadenceRows(
       last_reason: typeof row.last_reason === 'string' ? row.last_reason : null,
     });
   }
-  return { rows, complete: read.complete };
+  return { rows, complete: read.complete, budgetExhausted: read.budgetExhausted };
 }
 
 /**
@@ -1451,7 +1799,7 @@ async function accountsWithStoryJobsInFlight(
   const read = await readRowsInPages({
     supabaseAdmin,
     table: 'instagram_story_jobs',
-    columns: 'social_account_id, phase, give_up_at',
+    columns: 'id, social_account_id, phase, give_up_at',
     orderBy: 'id',
     filter: (query: CadencePageQuery) =>
       query
@@ -1541,6 +1889,190 @@ async function recordCadenceOutcome(input: {
   }
 }
 
+interface StoryDeferralMarkersRead {
+  markers: Map<string, StoryDeferralMarker>;
+  readable: boolean;
+  rowPresent: boolean;
+  version: string | null;
+  updatedAt: string | null;
+}
+
+async function readStoryDeferralMarkers(
+  supabaseAdmin: AnySupabase,
+  options?: { deadlineMs?: number },
+): Promise<StoryDeferralMarkersRead> {
+  const unreadable: StoryDeferralMarkersRead = {
+    markers: new Map(),
+    readable: false,
+    rowPresent: false,
+    version: null,
+    updatedAt: null,
+  };
+  try {
+    const queryResult = await awaitQueryWithDeadline(
+      (signal) => {
+        const baseQuery = (supabaseAdmin.from('app_settings') as CadencePageTable)
+          .select('value, updated_at')
+          .eq('key', PROTECTED_CADENCE_STORY_DEFERRAL_MARKERS_KEY);
+        const boundedQuery = withOptionalAbortSignal(baseQuery, signal) as CadencePageQuery & {
+          maybeSingle(): PromiseLike<{ data?: unknown; error?: unknown }>;
+        };
+        return boundedQuery.maybeSingle();
+      },
+      options?.deadlineMs,
+    );
+    if (queryResult.aborted) {
+      return unreadable;
+    }
+    const { data, error } = queryResult.value;
+    if (error) {
+      return unreadable;
+    }
+    if (!data) {
+      return {
+        markers: new Map(),
+        readable: true,
+        rowPresent: false,
+        version: null,
+        updatedAt: null,
+      };
+    }
+    const row = data as { value?: unknown; updated_at?: unknown };
+    const rawValue = row.value;
+    if (rawValue !== null && rawValue !== undefined && !isPlainRecord(rawValue)) {
+      return unreadable;
+    }
+    let version: string | null = null;
+    if (isPlainRecord(rawValue) && rawValue._version !== undefined && rawValue._version !== null) {
+      if (typeof rawValue._version !== 'string' || rawValue._version.trim().length === 0) {
+        return unreadable;
+      }
+      version = rawValue._version;
+    }
+    const updatedAt = typeof row.updated_at === 'string' && row.updated_at.length > 0
+      ? row.updated_at
+      : null;
+    return {
+      markers: parseStoryDeferralMarkers(rawValue),
+      readable: true,
+      rowPresent: true,
+      version,
+      updatedAt,
+    };
+  } catch {
+    return unreadable;
+  }
+}
+
+async function writeStoryDeferralMarkersCas(
+  supabaseAdmin: AnySupabase,
+  latest: StoryDeferralMarkersRead,
+  nextValue: Record<string, unknown>,
+  deadlineMs: number,
+): Promise<'written' | 'retry' | 'failed'> {
+  if (!latest.rowPresent) {
+    const insertResult = await awaitQueryWithDeadline(
+      (signal) => {
+        const query = (supabaseAdmin.from('app_settings') as unknown as {
+          insert(payload: Record<string, unknown>): {
+            select(columns: string): CadencePageQuery;
+          };
+        })
+          .insert({
+            key: PROTECTED_CADENCE_STORY_DEFERRAL_MARKERS_KEY,
+            value: nextValue,
+            description: STORY_DEFERRAL_MARKERS_DESCRIPTION,
+          })
+          .select('key');
+        return withOptionalAbortSignal(query, signal);
+      },
+      deadlineMs,
+    );
+    if (insertResult.aborted) return 'failed';
+    const { error } = insertResult.value;
+    if (!error) return 'written';
+    return (error as { code?: unknown }).code === '23505' ? 'retry' : 'failed';
+  }
+
+  const updateResult = await awaitQueryWithDeadline(
+    (signal) => {
+      let query = (supabaseAdmin.from('app_settings') as unknown as {
+        update(payload: Record<string, unknown>): CadencePageQuery;
+      })
+        .update({
+          value: nextValue,
+          description: STORY_DEFERRAL_MARKERS_DESCRIPTION,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('key', PROTECTED_CADENCE_STORY_DEFERRAL_MARKERS_KEY);
+      if (latest.version !== null) {
+        query = query.eq('value->>_version', latest.version);
+      } else {
+        query = query.is('value->>_version', null);
+        query = latest.updatedAt !== null
+          ? query.eq('updated_at', latest.updatedAt)
+          : query.is('updated_at', null);
+      }
+      const selectable = query as CadencePageQuery & {
+        select(columns: string): CadencePageQuery;
+      };
+      return withOptionalAbortSignal(selectable.select('key'), signal);
+    },
+    deadlineMs,
+  );
+  if (updateResult.aborted) return 'failed';
+  const { data, error } = updateResult.value;
+  if (error) return 'failed';
+  return Array.isArray(data) && data.length > 0 ? 'written' : 'retry';
+}
+
+async function persistStoryDeferralMarkers(input: {
+  supabaseAdmin: AnySupabase;
+  requestStartedAt: number;
+  retentionDays: number;
+  pendingUpdates: ReadonlyMap<string, StoryDeferralMarker>;
+  clearedAccountIds: ReadonlySet<string>;
+  selectionMarkers: ReadonlyMap<string, StoryDeferralMarker>;
+}): Promise<void> {
+  const logWriteFailed = () => {
+    console.error('[protected-cadence] failed to persist Story-guard deferral markers', {
+      event: 'protected_cadence_deferral_marker_write_failed',
+    });
+  };
+  const persistDeadlineMs = computeStoryMarkerDeadlineMs(Date.now(), input.requestStartedAt);
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (isHealthBudgetExhausted(Date.now(), persistDeadlineMs)) break;
+      const latest = await readStoryDeferralMarkers(input.supabaseAdmin, {
+        deadlineMs: persistDeadlineMs,
+      });
+      if (!latest.readable) break;
+      const merged = mergeStoryDeferralMarkers({
+        latestMarkers: latest.markers,
+        pendingUpdates: input.pendingUpdates,
+        clearedAccountIds: input.clearedAccountIds,
+        selectionMarkers: input.selectionMarkers,
+      });
+      const serializedMarkers = serializeStoryDeferralMarkers(
+        merged,
+        Date.now(),
+        input.retentionDays,
+      );
+      const outcome = await writeStoryDeferralMarkersCas(
+        input.supabaseAdmin,
+        latest,
+        { ...serializedMarkers, _version: crypto.randomUUID() },
+        persistDeadlineMs,
+      );
+      if (outcome === 'written') return;
+      if (outcome === 'failed') break;
+    }
+    logWriteFailed();
+  } catch {
+    logWriteFailed();
+  }
+}
+
 /**
  * One protected account outcome, as the cadence records it.
  */
@@ -1551,6 +2083,12 @@ interface CadenceSelection {
   due: CadenceAccountRow[];
   /** The age of the oldest recorded success among the due accounts. */
   oldestDueDays: number;
+  /** The anchor timestamp of each account's current Page binding. */
+  bindingCreatedAt: Map<string, string | null>;
+  /** Full selection-time binding snapshots for relink fencing before Story deferrals. */
+  bindingsByAccount: Map<string, ProtectedBindingView>;
+  /** Separate Story-guard retry markers read at selection time. */
+  rawStoryDeferralMarkers: Map<string, StoryDeferralMarker>;
 }
 
 /**
@@ -1593,11 +2131,15 @@ async function selectCadenceAccounts(input: {
   now: Date;
   platforms: string[];
   scheduled: boolean;
+  requestStartedAt: number;
 }): Promise<CadenceSelection> {
   const empty: CadenceSelection = {
     mode: input.settings.mode,
     due: [],
     oldestDueDays: 0,
+    bindingCreatedAt: new Map<string, string | null>(),
+    bindingsByAccount: new Map<string, ProtectedBindingView>(),
+    rawStoryDeferralMarkers: new Map<string, StoryDeferralMarker>(),
   };
   if (input.settings.mode === 'off') return empty;
 
@@ -1628,16 +2170,43 @@ async function selectCadenceAccounts(input: {
   }
 
   // The requested platform filter applies to the cadence candidates, exactly
-  // as it applies to the expiry-driven accounts.
+  // as it applies to the expiry-driven accounts. Filter before marker I/O so
+  // empty-candidate sweeps do not read Story deferral markers.
   const filtered = input.platforms.length > 0
     ? population.accounts.filter((account) => input.platforms.includes(account.platform))
     : population.accounts;
+  if (filtered.length === 0) {
+    return { ...empty };
+  }
+
+  const markerRead = await readStoryDeferralMarkers(input.supabaseAdmin, {
+    deadlineMs: computeStoryMarkerDeadlineMs(Date.now(), input.requestStartedAt),
+  });
+  if (!markerRead.readable) {
+    console.error('[protected-cadence] Story deferral markers are unreadable; no cadence account is started', {
+      event: 'protected_cadence_deferral_marker_read_failed',
+    });
+    return { ...empty };
+  }
+  const rawStoryDeferralMarkers = markerRead.markers;
+  const bindingIdentities = new Map<string, StoryDeferralBindingIdentity>();
+  for (const [accountId, binding] of population.bindingsByAccount.entries()) {
+    bindingIdentities.set(accountId, {
+      bindingAnchor: population.bindingCreatedAt.get(accountId) ?? null,
+      connectionVersion: binding.connectionVersion,
+    });
+  }
+  const storyDeferralMarkers = storyDeferralRetryTimestamps(
+    rawStoryDeferralMarkers,
+    bindingIdentities,
+  );
 
   const accountsById = new Map(population.accounts.map((account) => [account.id, account]));
   const dueViews = dueCadenceAccounts({
     accounts: filtered.map(toCadenceAccountView),
     rows: [...population.rows.values()],
     grantExpiries: population.grantExpiries,
+    storyDeferralMarkers,
     intervalDays: input.settings.intervalDays,
     nowMs: input.now.getTime(),
     // The population is already the protected Page-linked accounts with an
@@ -1662,8 +2231,94 @@ async function selectCadenceAccounts(input: {
       due: dueViews,
       rows: [...population.rows.values()],
       nowMs: input.now.getTime(),
+      activatedAtMs: input.settings.activatedAt,
+      bindingCreatedAt: population.bindingCreatedAt,
     }),
+    bindingCreatedAt: population.bindingCreatedAt,
+    bindingsByAccount: population.bindingsByAccount,
+    rawStoryDeferralMarkers,
   };
+}
+
+type StoryGuardDeferralAction =
+  | {
+    action: 'skip';
+    recordMarker: true;
+    bindingAnchor: string | null;
+    connectionVersion: number | null;
+  }
+  | {
+    action: 'skip';
+    recordMarker: false;
+    clearExisting: boolean;
+  };
+
+/**
+ * Re-reads `facebook_user_credential_bindings` before recording a Story-guard
+ * deferral marker.
+ *
+ * Story-guard skips rotate solely via the binding-scoped deferral marker
+ * (never via the unfenced `record_meta_protected_refresh_outcome` RPC, which
+ * advances `last_outcome_at` without a binding fence). Only a binding confirmed
+ * unchanged since selection records a new marker; confirmed unlinks/relinks
+ * clear any existing marker; re-read DB errors leave existing markers untouched.
+ */
+async function resolveStoryGuardDeferralAction(input: {
+  supabaseAdmin: AnySupabase;
+  accountId: string;
+  userId: string;
+  selectionBinding: ProtectedBindingView | undefined;
+}): Promise<StoryGuardDeferralAction> {
+  if (!input.selectionBinding) {
+    console.log('[protected-cadence] Story-guard deferral skipped: missing selection binding snapshot', {
+      event: 'cadence_guard_deferral_skipped_relink',
+    });
+    return { action: 'skip', recordMarker: false, clearExisting: true };
+  }
+  try {
+    const { data: bindingData, error: bindingError } = await input.supabaseAdmin
+      .from('facebook_user_credential_bindings')
+      .select(BINDING_COLUMNS)
+      .eq('social_account_id', input.accountId)
+      .maybeSingle();
+    if (bindingError) {
+      console.error('[protected-cadence] Story-guard binding re-read failed', {
+        event: 'protected_cadence_binding_read_failed',
+      });
+      return { action: 'skip', recordMarker: false, clearExisting: false };
+    }
+    if (!bindingData) {
+      console.log('[protected-cadence] Story-guard deferral skipped: binding unlinked on re-read', {
+        event: 'cadence_guard_deferral_skipped_relink',
+      });
+      return { action: 'skip', recordMarker: false, clearExisting: true };
+    }
+    const reReadBinding = parseProtectedBindingRow(bindingData as Record<string, unknown>);
+    if (
+      !reReadBinding ||
+      reReadBinding.userId !== input.userId ||
+      reReadBinding.credentialId !== input.selectionBinding.credentialId ||
+      reReadBinding.connectionVersion !== input.selectionBinding.connectionVersion ||
+      reReadBinding.createdAt !== input.selectionBinding.createdAt ||
+      reReadBinding.updatedAt !== input.selectionBinding.updatedAt
+    ) {
+      console.log('[protected-cadence] Story-guard deferral skipped: binding changed after selection', {
+        event: 'cadence_guard_deferral_skipped_relink',
+      });
+      return { action: 'skip', recordMarker: false, clearExisting: true };
+    }
+    return {
+      action: 'skip',
+      recordMarker: true,
+      bindingAnchor: bindingAnchorTimestamp(reReadBinding),
+      connectionVersion: reReadBinding.connectionVersion,
+    };
+  } catch {
+    console.error('[protected-cadence] Story-guard binding re-read failed', {
+      event: 'protected_cadence_binding_read_failed',
+    });
+    return { action: 'skip', recordMarker: false, clearExisting: false };
+  }
 }
 
 /**
@@ -1690,12 +2345,15 @@ async function runCadenceAccounts(input: {
   protectedContext: ProtectedRefreshContext;
   cadence: CadenceSelection;
   sweepStartedAt: number;
+  requestStartedAt: number;
   results: RefreshResult[];
   refusedAccountIds: Set<string>;
 }): Promise<string[]> {
   const startedIds: string[] = [];
   const { cadence } = input;
   const maxPerRun = input.protectedContext.cadence.maxPerRun;
+  const pendingStoryDeferralUpdates = new Map<string, StoryDeferralMarker>();
+  const clearedStoryDeferralIds = new Set<string>();
 
   // The bootstrap guard is global, so it is read once. An UNREADABLE switch
   // fails CLOSED: the guard cannot be evaluated, and a reconciliation would
@@ -1720,13 +2378,14 @@ async function runCadenceAccounts(input: {
       });
     };
 
+    if (startedIds.length >= maxPerRun) {
+      // Once the per-run cap is reached, the remaining due accounts stay in the
+      // cadence backlog without writing noisy "skipped" refresh_history rows.
+      break;
+    }
     if (!mayStartAnotherAccount(Date.now() - input.sweepStartedAt)) {
       defer('Deferred: sweep budget spent');
       break;
-    }
-    if (startedIds.length >= maxPerRun) {
-      defer('Deferred: the protected cadence cap is reached');
-      continue;
     }
 
     // The Story guard, read as late as possible: immediately before the
@@ -1738,23 +2397,25 @@ async function runCadenceAccounts(input: {
     }
     if (story.guarded.has(account.id)) {
       defer('Deferred: an Instagram Story job is in flight');
-      // The deferral is recorded, so the rotation clock holds this account
-      // behind the retry backoff and the next due account takes the slot.
-      // A deferral that is not recorded would leave the account at the head
-      // of the queue for as long as the Story job stays live.
-      await recordCadenceOutcome({
+      // Re-verify the binding snapshot on every Story-guard deferral so a
+      // post-selection unlink/relink clears stale markers instead of carrying
+      // backoff onto a replacement binding, and DB read errors leave existing
+      // markers untouched.
+      const guardResult = await resolveStoryGuardDeferralAction({
         supabaseAdmin: input.supabaseAdmin,
+        accountId: account.id,
         userId: account.user_id,
-        socialAccountId: account.id,
-        outcome: {
-          kind: 'deferred',
-          reason: PROTECTED_CADENCE_STORY_DEFERRAL_REASON,
-        },
-        // The rotation only: the RPC keeps the attempt evidence of any
-        // settled reconciliation, so the health classifier can trust
-        // last_outcome/last_reason.
-        isGuardDeferral: true,
+        selectionBinding: cadence.bindingsByAccount.get(account.id),
       });
+      if (guardResult.recordMarker) {
+        pendingStoryDeferralUpdates.set(account.id, {
+          deferredAt: new Date(Date.now()).toISOString(),
+          bindingAnchor: guardResult.bindingAnchor,
+          connectionVersion: guardResult.connectionVersion,
+        });
+      } else if (guardResult.clearExisting && cadence.rawStoryDeferralMarkers.has(account.id)) {
+        clearedStoryDeferralIds.add(account.id);
+      }
       continue;
     }
 
@@ -1783,12 +2444,476 @@ async function runCadenceAccounts(input: {
         // `processed` and out of the per-run cap. It consumed no capture
         // budget, so the next due account may take its slot.
         startedIds.splice(dispatchedIds, 1);
+      } else if (cadence.rawStoryDeferralMarkers.has(account.id)) {
+        clearedStoryDeferralIds.add(account.id);
       }
       input.results.push(protectedResult);
     }
   }
 
+  if (pendingStoryDeferralUpdates.size > 0 || clearedStoryDeferralIds.size > 0) {
+    await persistStoryDeferralMarkers({
+      supabaseAdmin: input.supabaseAdmin,
+      requestStartedAt: input.requestStartedAt,
+      retentionDays: Math.max(input.protectedContext.cadence.intervalDays, 30),
+      pendingUpdates: pendingStoryDeferralUpdates,
+      clearedAccountIds: clearedStoryDeferralIds,
+      selectionMarkers: cadence.rawStoryDeferralMarkers,
+    });
+  }
+
   return startedIds;
+}
+
+interface ClassifiedHealthEntry {
+  account: HealthAccountRow;
+  isProtected: boolean;
+  eligible: boolean;
+  scopedRow: CadenceRowView | undefined;
+  classification: ReturnType<typeof classifyAccountHealth>;
+}
+
+interface FleetHealthPolicy {
+  includeProtected: boolean;
+  cadenceDataComplete: boolean;
+  bindingsComplete: boolean;
+  refusedAccountIds: ReadonlySet<string>;
+}
+
+interface FleetHealthTotals {
+  totalAccounts: number;
+  healthyCount: number;
+  expiredCount: number;
+  needsReauthCount: number;
+  protectedStaleCount: number;
+  cadenceExcludedCount: number;
+}
+
+function classifyFleetInclusion(
+  entry: ClassifiedHealthEntry,
+  policy: FleetHealthPolicy,
+): 'include' | 'exclude_policy' | 'exclude_incomplete_cadence' {
+  if (policy.refusedAccountIds.has(entry.account.id)) return 'exclude_policy';
+  if (!policy.includeProtected && entry.isProtected) return 'exclude_policy';
+  if (
+    policy.includeProtected &&
+    entry.isProtected &&
+    !policy.cadenceDataComplete &&
+    (entry.account.token_expires_at ?? null) === null &&
+    entry.account.needs_reauth !== true &&
+    (!policy.bindingsComplete || entry.eligible)
+  ) {
+    return 'exclude_incomplete_cadence';
+  }
+  return 'include';
+}
+
+function accumulateHealthRows(
+  rows: readonly HealthAccountRow[],
+  classifyEntry: (account: HealthAccountRow) => ClassifiedHealthEntry,
+  policy: FleetHealthPolicy,
+  totals: FleetHealthTotals,
+): void {
+  for (const account of rows) {
+    if (policy.refusedAccountIds.has(account.id)) continue;
+    const entry = classifyEntry(account);
+    const decision = classifyFleetInclusion(entry, policy);
+    if (decision !== 'include') {
+      if (decision === 'exclude_incomplete_cadence') {
+        totals.cadenceExcludedCount += 1;
+      }
+      continue;
+    }
+    totals.totalAccounts += 1;
+    if (entry.classification.healthy) totals.healthyCount += 1;
+    if (entry.classification.expired) totals.expiredCount += 1;
+    if (entry.classification.needsReauth) totals.needsReauthCount += 1;
+    if (entry.classification.protectedStale) totals.protectedStaleCount += 1;
+  }
+}
+
+/**
+ * Streams active `social_accounts` pages past the 20,000-row cap (or resumes
+ * after a timed-out prefix, including an empty prefix when `afterId` is null)
+ * without retaining tail rows in memory, bounded by the worker's health deadline.
+ */
+async function streamHealthAccountTail(input: {
+  supabaseAdmin: AnySupabase;
+  afterId: string | null;
+  deadlineMs: number;
+  onPage: (rows: HealthAccountRow[]) => void;
+}): Promise<{ complete: boolean; failed: boolean; budgetExhausted: boolean }> {
+  let lastKey: string | number | null = input.afterId;
+  while (true) {
+    let queryResult: DeadlineQueryResult<{ data?: unknown; error?: unknown }>;
+    try {
+      queryResult = await awaitQueryWithDeadline(
+        (signal) => {
+          let query = (input.supabaseAdmin.from('social_accounts') as CadencePageTable)
+            .select('id, user_id, platform, platform_username, token_expires_at, needs_reauth, is_active')
+            .eq('is_active', true);
+          if (lastKey !== null) {
+            query = query.gt('id', lastKey);
+          }
+          return withOptionalAbortSignal(
+            query.order('id', { ascending: true }).limit(READ_PAGE_SIZE),
+            signal,
+          );
+        },
+        input.deadlineMs,
+      );
+    } catch {
+      // A rejected tail query must fail the FLEET score only. Grant alerting and
+      // grant-cursor persistence are independent of the tail scan and must still
+      // run, so this returns instead of throwing out of `reportAccountHealth`.
+      console.error('[health-check] the active account tail scan failed', {
+        event: 'protected_health_data_unavailable',
+      });
+      return { complete: false, failed: true, budgetExhausted: false };
+    }
+    if (queryResult.aborted) {
+      console.error('[health-check] the active account tail scan reached the health budget', {
+        event: 'protected_health_tail_budget_exhausted',
+      });
+      return { complete: false, failed: false, budgetExhausted: true };
+    }
+    const { data, error } = queryResult.value;
+    if (error || !Array.isArray(data)) {
+      console.error('[health-check] the active account tail scan failed', {
+        event: 'protected_health_data_unavailable',
+      });
+      return { complete: false, failed: true, budgetExhausted: false };
+    }
+    if (data.length === 0) return { complete: true, failed: false, budgetExhausted: false };
+    input.onPage(data as HealthAccountRow[]);
+    if (data.length < READ_PAGE_SIZE) {
+      return { complete: true, failed: false, budgetExhausted: false };
+    }
+    const tail = data[data.length - 1] as Record<string, unknown> | null;
+    const nextKey = tail?.id;
+    if (
+      (typeof nextKey !== 'string' && typeof nextKey !== 'number') ||
+      nextKey === '' ||
+      nextKey === lastKey
+    ) {
+      console.error('[health-check] the active account tail scan returned an invalid cursor', {
+        event: 'protected_health_data_unavailable',
+      });
+      return { complete: false, failed: true, budgetExhausted: false };
+    }
+    lastKey = nextKey;
+  }
+}
+
+async function readGrantScanCursor(
+  supabaseAdmin: AnySupabase,
+  options?: { deadlineMs?: number },
+): Promise<{ cursor: string | null; unreadable: boolean; budgetExhausted: boolean }> {
+  try {
+    const queryResult = await awaitQueryWithDeadline(
+      (signal) => {
+        const baseQuery = (supabaseAdmin.from('app_settings') as CadencePageTable)
+          .select('value')
+          .eq('key', GRANT_SCAN_CURSOR_KEY);
+        const boundedQuery = withOptionalAbortSignal(baseQuery, signal) as CadencePageQuery & {
+          maybeSingle(): PromiseLike<{ data?: unknown; error?: unknown }>;
+        };
+        return boundedQuery.maybeSingle();
+      },
+      options?.deadlineMs,
+    );
+    if (queryResult.aborted) {
+      // A timeout is not a missing row: the caller falls back to a row-0 scan,
+      // so the distinction has to be visible in the log.
+      console.error('[health-check] failed to read the Meta grant scan cursor', {
+        event: 'protected_grant_scan_cursor_read_failed',
+        reason: 'deadline_exceeded',
+      });
+      return { cursor: null, unreadable: true, budgetExhausted: true };
+    }
+    const { data, error } = queryResult.value;
+    if (error) {
+      console.error('[health-check] failed to read the Meta grant scan cursor', {
+        event: 'protected_grant_scan_cursor_read_failed',
+        reason: 'query_error',
+      });
+      return { cursor: null, unreadable: true, budgetExhausted: false };
+    }
+    if (!data) {
+      return { cursor: null, unreadable: false, budgetExhausted: false };
+    }
+    const value = (data as { value?: unknown }).value;
+    if (typeof value === 'string' && value.trim().length > 0) {
+      return { cursor: value.trim(), unreadable: false, budgetExhausted: false };
+    }
+    if (value !== null && value !== undefined && typeof value !== 'string') {
+      // A malformed stored value is an unknown answer, not "no cursor": treating
+      // it as absent would let the next sweep overwrite it blindly.
+      console.error('[health-check] failed to read the Meta grant scan cursor', {
+        event: 'protected_grant_scan_cursor_read_failed',
+        reason: 'malformed_value',
+      });
+      return { cursor: null, unreadable: true, budgetExhausted: false };
+    }
+    return { cursor: null, unreadable: false, budgetExhausted: false };
+  } catch {
+    console.error('[health-check] failed to read the Meta grant scan cursor', {
+      event: 'protected_grant_scan_cursor_read_failed',
+      reason: 'query_rejected',
+    });
+    return { cursor: null, unreadable: true, budgetExhausted: false };
+  }
+}
+
+async function rememberGrantScanCursor(
+  supabaseAdmin: AnySupabase,
+  cursor: string | null,
+): Promise<void> {
+  try {
+    const { error } = await supabaseAdmin
+      .from('app_settings')
+      .upsert(
+        {
+          key: GRANT_SCAN_CURSOR_KEY,
+          value: cursor,
+          description: GRANT_SCAN_CURSOR_DESCRIPTION,
+        },
+        { onConflict: 'key' },
+      );
+    if (error) {
+      console.error('[health-check] failed to persist Meta grant scan cursor', {
+        event: 'protected_grant_scan_cursor_write_failed',
+      });
+    }
+  } catch {
+    console.error('[health-check] failed to persist Meta grant scan cursor', {
+      event: 'protected_grant_scan_cursor_write_failed',
+    });
+  }
+}
+
+async function readMetaGrantScanCandidates(
+  supabaseAdmin: AnySupabase,
+  candidateDeadlineMs: number,
+  cursorDeadlineMs: number,
+): Promise<{
+  candidateRows: HealthAccountRow[];
+  scanTruncated: boolean;
+  scanFailed: boolean;
+  budgetExhausted: boolean;
+  usedCursor: boolean;
+  canPersistCursor: boolean;
+  nextCursorToSave: string | null | undefined;
+}> {
+  const cursorRead = await readGrantScanCursor(supabaseAdmin, { deadlineMs: cursorDeadlineMs });
+  // An unreadable cursor is an unknown continuation point, NOT an empty fleet.
+  // Scanning from row 0 restores fleet scoring and grant alerts for Meta fleets
+  // that fit in the page cap, while `canPersistCursor: false` keeps the
+  // unreadable stored value from being overwritten by this sweep.
+  const canPersistCursor = !cursorRead.unreadable;
+  if (
+    cursorRead.unreadable &&
+    (cursorRead.budgetExhausted || isHealthBudgetExhausted(Date.now(), candidateDeadlineMs))
+  ) {
+    return {
+      candidateRows: [],
+      scanTruncated: true,
+      scanFailed: false,
+      budgetExhausted: true,
+      usedCursor: false,
+      canPersistCursor: false,
+      nextCursorToSave: undefined,
+    };
+  }
+  const startCursor = cursorRead.unreadable ? null : cursorRead.cursor;
+  let usedCursor = startCursor !== null;
+  let nextCursorToSave: string | null | undefined = undefined;
+
+  const readMetaPageWindow = (afterId: string | null) =>
+    readRowsInPages({
+      supabaseAdmin,
+      table: 'social_accounts',
+      columns: 'id, user_id, platform, platform_username, token_expires_at, needs_reauth, is_active',
+      orderBy: 'id',
+      initialAfterId: afterId,
+      deadlineMs: candidateDeadlineMs,
+      filter: (query: CadencePageQuery) =>
+        query.eq('is_active', true).in('platform', ['facebook', 'instagram']),
+      event: 'protected_health_account_read_failed',
+    });
+
+  let metaRead = await readMetaPageWindow(startCursor);
+  if (
+    startCursor !== null &&
+    !metaRead.failed &&
+    !metaRead.budgetExhausted &&
+    metaRead.rows.length === 0 &&
+    !isHealthBudgetExhausted(Date.now(), candidateDeadlineMs)
+  ) {
+    usedCursor = false;
+    metaRead = await readMetaPageWindow(null);
+    nextCursorToSave = null;
+  }
+
+  if (metaRead.failed) {
+    return {
+      candidateRows: [],
+      scanTruncated: true,
+      scanFailed: true,
+      budgetExhausted: false,
+      usedCursor,
+      canPersistCursor,
+      nextCursorToSave,
+    };
+  }
+
+  const candidateRows = metaRead.rows as HealthAccountRow[];
+  if ((metaRead.truncated || metaRead.budgetExhausted) && candidateRows.length > 0) {
+    nextCursorToSave = candidateRows[candidateRows.length - 1].id;
+  } else if (!metaRead.truncated && !metaRead.budgetExhausted && startCursor !== null) {
+    nextCursorToSave = null;
+  }
+
+  return {
+    candidateRows,
+    scanTruncated: metaRead.truncated || metaRead.budgetExhausted || usedCursor,
+    scanFailed: false,
+    budgetExhausted: metaRead.budgetExhausted,
+    usedCursor,
+    canPersistCursor,
+    nextCursorToSave,
+  };
+}
+
+function findCandidateIdBefore(
+  candidateRows: readonly HealthAccountRow[],
+  accountId: string,
+): string | null {
+  const index = candidateRows.findIndex((row) => row.id === accountId);
+  return index > 0 ? candidateRows[index - 1].id : null;
+}
+
+/**
+ * Resolves bindings and credential grant expiries in bounded batches over an
+ * id-ordered Meta candidate slice so cursor progress only advances through
+ * accounts whose grant state was actually checked.
+ */
+async function readGrantMetadataInBatches(input: {
+  supabaseAdmin: AnySupabase;
+  candidateRows: readonly HealthAccountRow[];
+  protectedRows: readonly HealthAccountRow[];
+  deadlineMs: number;
+}): Promise<{
+  bindings: Map<string, ProtectedBindingView>;
+  grantExpiries: Map<string, string | null>;
+  bindingsCheckedProtectedRows: HealthAccountRow[];
+  checkedGrantProtectedRows: HealthAccountRow[];
+  lastCheckedCandidateId: string | null;
+  allBindingsChecked: boolean;
+  allGrantsChecked: boolean;
+  bindingsFailed: boolean;
+  grantsFailed: boolean;
+}> {
+  const bindings = new Map<string, ProtectedBindingView>();
+  const grantCredentialExpiries = new Map<string, string | null>();
+  let bindingsCheckedCount = 0;
+  let bindingsFailed = false;
+  let grantCheckedCount = 0;
+  let grantsFailed = false;
+  let grantPrefixStopped = false;
+
+  for (let offset = 0; offset < input.protectedRows.length; offset += GRANT_METADATA_BATCH_SIZE) {
+    const batch = input.protectedRows.slice(offset, offset + GRANT_METADATA_BATCH_SIZE);
+    const batchStartedAt = Date.now();
+    if (isHealthBudgetExhausted(batchStartedAt, input.deadlineMs)) {
+      break;
+    }
+
+    const bindingsDeadlineMs = grantPrefixStopped
+      ? input.deadlineMs
+      : computeGrantBindingsDeadlineMs(batchStartedAt, input.deadlineMs);
+    const batchBindings = await readProtectedBindings(
+      input.supabaseAdmin,
+      batch.map((account) => account.id),
+      { deadlineMs: bindingsDeadlineMs },
+    );
+    if (!batchBindings.complete) {
+      if (!batchBindings.budgetExhausted) {
+        bindingsFailed = true;
+      }
+      break;
+    }
+
+    // Preserve completed batch bindings immediately so a grant read error or
+    // timeout never discards verified binding coverage for cadence scoring.
+    for (const [accountId, binding] of batchBindings.bindings.entries()) {
+      bindings.set(accountId, binding);
+    }
+    bindingsCheckedCount = offset + batch.length;
+
+    if (grantPrefixStopped) {
+      continue;
+    }
+
+    const batchCredentialIds = [...new Set(
+      [...batchBindings.bindings.values()].map((binding) => binding.credentialId),
+    )].filter((id) => !grantCredentialExpiries.has(id));
+    // When later batches still need their bindings verified, grant lookups get a
+    // SUB-deadline: a Batch-0 grant hang must not spend the whole metadata slice
+    // and starve Batch 1's binding read along with it.
+    const hasLaterBatches = offset + batch.length < input.protectedRows.length;
+    const batchGrantsDeadlineMs = hasLaterBatches
+      ? computeGrantBindingsDeadlineMs(Date.now(), input.deadlineMs)
+      : input.deadlineMs;
+    const batchGrants = batchCredentialIds.length > 0
+      ? await readGrantExpiries(input.supabaseAdmin, batchCredentialIds, {
+        deadlineMs: batchGrantsDeadlineMs,
+      })
+      : { expiries: new Map<string, string | null>(), complete: true, budgetExhausted: false };
+    if (!batchGrants.complete) {
+      grantPrefixStopped = true;
+      grantsFailed = !batchGrants.budgetExhausted;
+      // Only stop the whole walk when the metadata deadline itself is spent;
+      // otherwise keep verifying bindings for the remaining batches so cadence
+      // scoring keeps its verified binding coverage.
+      if (isHealthBudgetExhausted(Date.now(), input.deadlineMs)) {
+        break;
+      }
+      continue;
+    }
+
+    for (const [credentialId, expiry] of batchGrants.expiries.entries()) {
+      grantCredentialExpiries.set(credentialId, expiry);
+    }
+    grantCheckedCount = offset + batch.length;
+  }
+
+  const allBindingsChecked = !bindingsFailed && bindingsCheckedCount === input.protectedRows.length;
+  const allGrantsChecked =
+    !grantsFailed && !grantPrefixStopped && grantCheckedCount === input.protectedRows.length;
+  const bindingsCheckedProtectedRows = input.protectedRows.slice(0, bindingsCheckedCount);
+  const checkedGrantProtectedRows = input.protectedRows.slice(0, grantCheckedCount);
+  const lastCheckedCandidateId = allGrantsChecked
+    ? (input.candidateRows.length > 0
+      ? input.candidateRows[input.candidateRows.length - 1].id
+      : null)
+    : findCandidateIdBefore(input.candidateRows, input.protectedRows[grantCheckedCount].id);
+
+  return {
+    bindings,
+    grantExpiries: grantExpiriesForAccounts(
+      bindings,
+      grantCredentialExpiries,
+      checkedGrantProtectedRows.map((account) => account.id),
+    ),
+    bindingsCheckedProtectedRows,
+    checkedGrantProtectedRows,
+    lastCheckedCandidateId,
+    allBindingsChecked,
+    allGrantsChecked,
+    bindingsFailed,
+    grantsFailed,
+  };
 }
 
 /**
@@ -1821,8 +2946,19 @@ async function reportAccountHealth(input: {
   cadence: CadenceSelection;
   refusedAccountIds: Set<string>;
   now: Date;
+  requestStartedAt: number;
 }): Promise<void> {
   const { supabaseAdmin, protectedContext } = input;
+  const healthNow = input.now;
+  const healthStartedAt = Date.now();
+  const healthDeadlineMs = computeHealthScanDeadlineMs(input.requestStartedAt, healthStartedAt);
+  const protectedReportingEnabled = protectedContext.cadence.mode !== 'off';
+  const prefixDeadlineMs = computeHealthPrefixDeadlineMs(
+    healthStartedAt,
+    healthDeadlineMs,
+    protectedReportingEnabled,
+  );
+
   // The health scan walks the whole fleet, so it is PAGED like every other
   // collection read: an account beyond the PostgREST cap must not silently
   // disappear from the denominator or from the grant join.
@@ -1832,9 +2968,10 @@ async function reportAccountHealth(input: {
     columns: 'id, user_id, platform, platform_username, token_expires_at, needs_reauth, is_active',
     orderBy: 'id',
     filter: (query: CadencePageQuery) => query.eq('is_active', true),
+    deadlineMs: prefixDeadlineMs,
     event: 'protected_health_account_read_failed',
   });
-  if (!accountRead.complete) {
+  if (accountRead.failed) {
     // The denominator itself is an unknown answer: nothing is classified and
     // no alert leaves from partial fleet data.
     console.error('[health-check] the active account scan is incomplete', {
@@ -1842,44 +2979,201 @@ async function reportAccountHealth(input: {
     });
     return;
   }
+  if (accountRead.truncated) {
+    console.error('[health-check] the active account scan reached the page cap; protected classification truncated and tail streamed for fleet health', {
+      event: 'protected_health_account_scan_truncated',
+    });
+  }
   const activeRows = accountRead.rows as HealthAccountRow[];
-  if (activeRows.length === 0) return;
+  if (activeRows.length === 0 && !accountRead.budgetExhausted) return;
 
-  const healthNow = input.now;
+  // When the fleet-wide scan truncated at the page cap, fetch active Meta
+  // accounts specifically with a persisted continuation cursor so >20,000-row
+  // Meta fleets advance across sweeps and never starve tail grant checks.
+  // Grant continuation + metadata lookup run in their own bounded slice so
+  // neither a slow prefix nor a huge Meta scan starves tail streaming.
+  let protectedCandidateRows: HealthAccountRow[] = activeRows;
+  let protectedAccountScanTruncated = accountRead.truncated;
+  let protectedAccountScanFailed = false;
+  let metaReadBudgetExhausted = false;
+  let usedGrantCursor = false;
+  let canPersistGrantCursor = true;
+  let nextGrantCursorToSave: string | null | undefined = undefined;
+  const grantSliceStartedAt = Date.now();
+  const grantDeadlineMs = accountRead.truncated && protectedReportingEnabled
+    ? computeGrantSliceDeadlineMs(grantSliceStartedAt, healthDeadlineMs)
+    : healthDeadlineMs;
 
-  // The protected population and its reads. EVERY protected health account
-  // gets its grant expiry and its Page linkage read here — not only the
-  // null-expiry cadence candidates the selection read — so a known-expiry
-  // account never loses its grant warning.
-  const protectedRows = activeRows.filter((account) =>
+  if (accountRead.truncated && protectedReportingEnabled) {
+    // Reserve part of the grant slice so candidate pagination never exhausts
+    // the budget needed for binding and grant-expiry lookups. The cursor read
+    // is bounded by the CANDIDATE deadline too: a hung cursor read must not
+    // eat the metadata reserve on top of it.
+    const grantCandidateDeadlineMs = computeGrantCandidateDeadlineMs(
+      grantSliceStartedAt,
+      grantDeadlineMs,
+    );
+    const metaScan = await readMetaGrantScanCandidates(
+      supabaseAdmin,
+      grantCandidateDeadlineMs,
+      grantCandidateDeadlineMs,
+    );
+    protectedCandidateRows = metaScan.candidateRows;
+    protectedAccountScanTruncated = metaScan.scanTruncated;
+    protectedAccountScanFailed = metaScan.scanFailed;
+    metaReadBudgetExhausted = metaScan.budgetExhausted;
+    usedGrantCursor = metaScan.usedCursor;
+    canPersistGrantCursor = metaScan.canPersistCursor;
+    nextGrantCursorToSave = metaScan.nextCursorToSave;
+  }
+
+  // The protected population and its reads. When the cadence is `off`, skip
+  // protected metadata and bookkeeping reads on busy sweeps too.
+  const protectedRows = protectedCandidateRows.filter((account) =>
     protectedContext.accountMode(account) === 'protected' &&
     isProtectedMetaRefreshPlatform(account.platform)
   );
-  const bindingsRead = protectedRows.length > 0
-    ? await readProtectedBindings(supabaseAdmin)
-    : { bindings: new Map<string, ProtectedBindingView>(), complete: true };
-  const grantsRead = protectedRows.length > 0
-    ? await readGrantExpiries(supabaseAdmin)
-    : { expiries: new Map<string, string | null>(), complete: true };
-  const grantExpiries = grantExpiriesForAccounts(
-    bindingsRead.bindings,
-    grantsRead.expiries,
-    protectedRows.map((account) => account.id),
-  );
+  const metaScanEmptyOnBudget = metaReadBudgetExhausted && protectedCandidateRows.length === 0;
+  let bindings = new Map<string, ProtectedBindingView>();
+  let bindingsComplete = true;
+  let grantsComplete = true;
+  let grantExpiries = new Map<string, string | null>();
+  let bindingsCheckedProtectedRows = protectedRows;
+  let checkedGrantProtectedRows = protectedRows;
+  let grantAllChecked = true;
+  let rowsRead: { rows: Map<string, CadenceRowView>; complete: boolean; budgetExhausted: boolean } = {
+    rows: new Map<string, CadenceRowView>(),
+    complete: true,
+    budgetExhausted: false,
+  };
 
-  // The bookkeeping, read after the sweep. An INCOMPLETE read is an unknown
-  // answer: a missing row must never read as a confirmed absence, so the
-  // protected classification is skipped for that run.
-  const rowsRead = await readCadenceRows(supabaseAdmin);
+  const cadenceEligibleIdsFor = (candidates: readonly HealthAccountRow[]): string[] =>
+    candidates
+      .filter((account) =>
+        (account.token_expires_at ?? null) === null &&
+        account.needs_reauth !== true &&
+        bindings.get(account.id)?.userId === account.user_id
+      )
+      .map((account) => account.id);
+
+  if (protectedReportingEnabled && accountRead.truncated) {
+    if (!protectedAccountScanFailed && !metaScanEmptyOnBudget) {
+      // Reserve a slice of the grant metadata deadline for `readCadenceRows`.
+      // Without it a grant-expiry timeout hands `readCadenceRows` a deadline that
+      // is already spent, and every cadence-eligible account silently drops out
+      // of `on`-mode fleet scoring.
+      const hasCadenceCandidates = protectedRows.some((account) =>
+        (account.token_expires_at ?? null) === null && account.needs_reauth !== true
+      );
+      const grantMetadata = await readGrantMetadataInBatches({
+        supabaseAdmin,
+        candidateRows: protectedCandidateRows,
+        protectedRows,
+        deadlineMs: computeGrantMetadataDeadlineMs(
+          Date.now(),
+          grantDeadlineMs,
+          hasCadenceCandidates,
+        ),
+      });
+      bindings = grantMetadata.bindings;
+      bindingsComplete = grantMetadata.allBindingsChecked;
+      bindingsCheckedProtectedRows = grantMetadata.bindingsCheckedProtectedRows;
+      grantExpiries = grantMetadata.grantExpiries;
+      checkedGrantProtectedRows = grantMetadata.checkedGrantProtectedRows;
+      grantAllChecked = grantMetadata.allGrantsChecked;
+      grantsComplete = grantMetadata.allGrantsChecked;
+      if (grantMetadata.checkedGrantProtectedRows.length === 0 && protectedRows.length > 0) {
+        grantsComplete = false;
+        nextGrantCursorToSave = undefined;
+      } else if (!grantMetadata.allGrantsChecked) {
+        nextGrantCursorToSave = grantMetadata.lastCheckedCandidateId ?? undefined;
+      }
+    } else {
+      bindingsComplete = false;
+      grantsComplete = false;
+      bindingsCheckedProtectedRows = [];
+      checkedGrantProtectedRows = [];
+      nextGrantCursorToSave = undefined;
+    }
+    // An unreadable stored cursor must never be overwritten — not even by the
+    // partial-batch `lastCheckedCandidateId` assigned just above, which on a
+    // row-0 fallback scan points at a position the persisted cursor never had.
+    if (!canPersistGrantCursor) {
+      nextGrantCursorToSave = undefined;
+    }
+    rowsRead = await readCadenceRows(
+      supabaseAdmin,
+      cadenceEligibleIdsFor(bindingsCheckedProtectedRows),
+      { deadlineMs: grantDeadlineMs },
+    );
+  } else if (protectedReportingEnabled && protectedRows.length > 0) {
+    const bindingsRead = await readProtectedBindings(
+      supabaseAdmin,
+      protectedRows.map((account) => account.id),
+      { deadlineMs: healthDeadlineMs },
+    );
+    bindings = bindingsRead.bindings;
+    bindingsComplete = bindingsRead.complete;
+    bindingsCheckedProtectedRows = bindingsRead.complete ? protectedRows : [];
+    // Cadence rows and grant expiries depend only on `bindings`, never on each
+    // other, so they run CONCURRENTLY: a timeout or failure in either table must
+    // not starve the other and suppress a verified grant alert.
+    const grantCredentialIds = bindingsRead.complete
+      ? [...new Set(
+        [...bindings.values()].map((binding) => binding.credentialId),
+      )]
+      : [];
+    const [cadenceRead, grantsRead] = await Promise.all([
+      readCadenceRows(
+        supabaseAdmin,
+        cadenceEligibleIdsFor(bindingsCheckedProtectedRows),
+        { deadlineMs: healthDeadlineMs },
+      ),
+      grantCredentialIds.length > 0
+        ? readGrantExpiries(supabaseAdmin, grantCredentialIds, { deadlineMs: healthDeadlineMs })
+        : Promise.resolve({
+          expiries: new Map<string, string | null>(),
+          complete: true,
+          budgetExhausted: false,
+        }),
+    ]);
+    rowsRead = cadenceRead;
+    grantsComplete = grantsRead.complete;
+    grantExpiries = grantExpiriesForAccounts(
+      bindings,
+      grantsRead.expiries,
+      protectedRows.map((account) => account.id),
+    );
+  }
+
   const rows = rowsRead.rows;
-  // The grant surface needs the linkage to resolve an expiry; the row
-  // surface needs only the bookkeeping. Both are unknown answers when
-  // incomplete, and the protected accounts leave the population rather than
-  // being judged from missing data.
-  const grantDataComplete = bindingsRead.complete && grantsRead.complete;
-  const rowsComplete = rowsRead.complete;
-  const protectedDataComplete = grantDataComplete && rowsComplete;
-  if (!protectedDataComplete && protectedRows.length > 0) {
+
+  // Decouple cadence health completeness from grant-expiry completeness so a
+  // grant-read outage never drops valid cadence accounts from fleet scoring.
+  const hasCheckedGrantPrefix =
+    accountRead.truncated &&
+    !protectedAccountScanFailed &&
+    !metaScanEmptyOnBudget &&
+    !grantAllChecked &&
+    checkedGrantProtectedRows.length > 0;
+  const grantDataComplete = protectedReportingEnabled &&
+    !protectedAccountScanFailed &&
+    !metaScanEmptyOnBudget &&
+    (hasCheckedGrantPrefix || (bindingsComplete && grantsComplete));
+  const grantScanTruncated = protectedReportingEnabled &&
+    (protectedAccountScanTruncated || metaReadBudgetExhausted || usedGrantCursor || !grantAllChecked);
+  const rowsComplete = protectedReportingEnabled && rowsRead.complete;
+  const cadenceHealthDataComplete = protectedReportingEnabled &&
+    !protectedAccountScanTruncated &&
+    !protectedAccountScanFailed &&
+    bindingsComplete &&
+    rowsComplete;
+
+  if (
+    protectedReportingEnabled &&
+    (!grantDataComplete || !rowsComplete) &&
+    (protectedRows.length > 0 || protectedAccountScanFailed || metaScanEmptyOnBudget)
+  ) {
     console.error('[health-check] the protected health data is incomplete', {
       event: 'protected_health_data_unavailable',
     });
@@ -1890,8 +3184,9 @@ async function reportAccountHealth(input: {
   // grace and the unreconciled count. A direct Instagram login and a
   // known-expiry account are never in the queue.
   const isCadenceEligible = (account: HealthAccountRow): boolean =>
+    protectedReportingEnabled &&
     (account.token_expires_at ?? null) === null &&
-    bindingsRead.bindings.get(account.id)?.userId === account.user_id;
+    bindings.get(account.id)?.userId === account.user_id;
 
   // The no-row grace is anchored on the LATER of the switch-on stamp and the
   // moment the account became Page-linked, and only while the rollout
@@ -1900,58 +3195,63 @@ async function reportAccountHealth(input: {
   const activatedAtMs = protectedContext.cadence.mode === 'on'
     ? protectedContext.cadence.activatedAt
     : null;
-  const classified = activeRows.map((account) => {
+  const classifyEntry = (account: HealthAccountRow) => {
     const isProtected =
       protectedContext.accountMode(account) === 'protected' &&
       isProtectedMetaRefreshPlatform(account.platform);
-    const row = rows.get(account.id);
-    let graceAnchorMs: number | null = null;
+    const binding = protectedReportingEnabled ? bindings.get(account.id) : undefined;
     const eligible = isProtected && isCadenceEligible(account);
+    const bindingAnchor = bindingAnchorTimestamp(binding);
+    const scopedRow = eligible
+      ? scopeCadenceRowToBinding(rows.get(account.id), bindingAnchor)
+      : undefined;
+    let graceAnchorMs: number | null = null;
     if (eligible && activatedAtMs !== null) {
-      const linkedMs = parseIsoTimestamp(bindingsRead.bindings.get(account.id)?.createdAt ?? null);
+      const linkedMs = parseIsoTimestamp(bindingAnchor);
       graceAnchorMs = linkedMs !== null ? Math.max(activatedAtMs, linkedMs) : activatedAtMs;
     }
     return {
       account,
       isProtected,
       eligible,
+      scopedRow,
       classification: classifyAccountHealth({
         tokenExpiresAt: account.token_expires_at ?? null,
         needsReauth: account.needs_reauth === true,
         isProtected,
-        // The bookkeeping speaks only for the accounts the cadence is
-        // RESPONSIBLE for. A row that outlived its Page linkage (the binding
-        // was removed, the RPC's foreign key keeps the row) must not drive
-        // the classification of an account the cadence can no longer
-        // reconcile: it is judged by the no-row grace path instead.
-        hasCadenceRow: eligible && row !== undefined,
-        lastSuccessAt: eligible ? row?.last_success_at ?? null : null,
+        cadenceEligible: eligible,
+        hasCadenceRow: eligible && scopedRow !== undefined,
+        lastSuccessAt: eligible ? scopedRow?.last_success_at ?? null : null,
         intervalDays: protectedContext.cadence.intervalDays,
         nowMs: healthNow.getTime(),
         graceAnchorMs,
-        storyGuardOnly: eligible && isStoryGuardOnlyRow(row),
+        storyGuardOnly: eligible && isStoryGuardOnlyRow(scopedRow),
       }),
     };
-  });
+  };
 
   // The protected accounts that are not refused. Their counts are reported
-  // to the admin in every mode: a protected account with no recent
-  // successful reconciliation is stale, and a bound User grant that expires
-  // soon, or that has already expired, needs a reconnect that only the owner
-  // can perform. Neither count latches anything.
-  const protectedAccounts = classified.filter((entry) =>
-    entry.isProtected && !input.refusedAccountIds.has(entry.account.id)
-  );
-  const protectedStaleCount = protectedDataComplete
+  // to the admin in every mode (`report` and `on`): a protected account with
+  // no recent successful reconciliation is stale, and a bound User grant that
+  // expires soon, or that has already expired, needs a reconnect that only
+  // the owner can perform. Neither count latches anything.
+  const protectedAccounts = protectedReportingEnabled
+    ? bindingsCheckedProtectedRows
+      .filter((account) => !input.refusedAccountIds.has(account.id))
+      .map(classifyEntry)
+    : [];
+  const protectedStaleCount = cadenceHealthDataComplete
     ? protectedAccounts.filter((entry) => entry.classification.protectedStale).length
     : 0;
   // The unreconciled count is the QUEUE the grace measures: only the
   // cadence-eligible accounts.
-  const protectedUnreconciledCount = protectedDataComplete
-    ? protectedAccounts.filter((entry) => entry.eligible && !rows.has(entry.account.id)).length
+  const protectedUnreconciledCount = cadenceHealthDataComplete
+    ? protectedAccounts.filter((entry) => entry.eligible && entry.scopedRow === undefined).length
     : 0;
+  const grantCheckedAccountIds = new Set(checkedGrantProtectedRows.map((account) => account.id));
   const grantExpiring = grantDataComplete
     ? protectedAccounts.filter((entry) =>
+      grantCheckedAccountIds.has(entry.account.id) &&
       isGrantExpiring({
         grantExpiresAt: grantExpiries.get(entry.account.id) ?? null,
         nowMs: healthNow.getTime(),
@@ -1959,16 +3259,83 @@ async function reportAccountHealth(input: {
     )
     : [];
 
-  if (protectedAccounts.length > 0) {
+  if (protectedReportingEnabled && protectedAccounts.length > 0) {
     console.log('[health-check] protected Meta accounts', {
       event: 'protected_health_report',
       count: protectedAccounts.length,
       stale: protectedStaleCount,
       unreconciled: protectedUnreconciledCount,
-      grant_expiring: grantExpiring.length,
-      data_complete: protectedDataComplete,
+      grant_expiring: grantDataComplete ? grantExpiring.length : null,
+      cadence_data_complete: cadenceHealthDataComplete,
+      grant_data_complete: grantDataComplete,
     });
   }
+
+  // The population that DRIVES the percentage.
+  //
+  // Run the tail scan BEFORE grant alert delivery and cursor-save I/O so
+  // reserved tail budget is spent on scanning while keeping independent grant
+  // alert delivery intact even if the tail scan fails.
+  const fleetPolicy: FleetHealthPolicy = {
+    includeProtected: protectedContext.cadence.mode === 'on',
+    cadenceDataComplete: cadenceHealthDataComplete,
+    bindingsComplete: !protectedAccountScanTruncated && !protectedAccountScanFailed && bindingsComplete,
+    refusedAccountIds: input.refusedAccountIds,
+  };
+  const fleetTotals: FleetHealthTotals = {
+    totalAccounts: 0,
+    healthyCount: 0,
+    expiredCount: 0,
+    needsReauthCount: 0,
+    protectedStaleCount: 0,
+    cadenceExcludedCount: 0,
+  };
+  accumulateHealthRows(activeRows, classifyEntry, fleetPolicy, fleetTotals);
+  // Hoisted above the tail scan: whether verified expiring grants still have to
+  // be delivered decides how much wall time the tail stream may consume.
+  const mayAlertOnGrants = grantExpiring.length > 0 && protectedReportingEnabled;
+  const tailDeadlineMs = computeHealthTailDeadlineMs(
+    input.requestStartedAt,
+    healthDeadlineMs,
+    mayAlertOnGrants,
+  );
+  let tailFailed = false;
+  let tailBudgetExhausted = false;
+  if (accountRead.truncated) {
+    if (isHealthBudgetExhausted(Date.now(), tailDeadlineMs)) {
+      tailBudgetExhausted = true;
+    } else {
+      try {
+        const tailResult = await streamHealthAccountTail({
+          supabaseAdmin,
+          afterId: activeRows.length > 0 ? activeRows[activeRows.length - 1].id : null,
+          deadlineMs: tailDeadlineMs,
+          onPage: (page) => accumulateHealthRows(page, classifyEntry, fleetPolicy, fleetTotals),
+        });
+        tailFailed = tailResult.failed;
+        tailBudgetExhausted = tailResult.budgetExhausted;
+      } catch {
+        // The tail scan only feeds the fleet percentage. A rejection here must
+        // not abort the independent grant alert delivery and cursor persistence
+        // that run below it.
+        console.error('[health-check] the active account tail scan failed', {
+          event: 'protected_health_data_unavailable',
+        });
+        tailFailed = true;
+      }
+    }
+  }
+
+  // Lazy lookup of the admin health-alert toggle so sweeps with disabled
+  // alerts neither claim nor post to `send-token-failure-alert`, while
+  // healthy sweeps incur no extra settings read.
+  let cachedHealthAlertsEnabled: boolean | null = null;
+  const checkHealthAlertsEnabled = async (): Promise<boolean> => {
+    if (cachedHealthAlertsEnabled === null) {
+      cachedHealthAlertsEnabled = await areHealthAlertsEnabled(supabaseAdmin);
+    }
+    return cachedHealthAlertsEnabled;
+  };
 
   // The protected grant alert. It has its OWN cooldown, persisted so a cold
   // start or another worker honours it, and it does NOT depend on the
@@ -1980,7 +3347,12 @@ async function reportAccountHealth(input: {
   // overlapping sweeps both read the same expired cooldown, but only ONE
   // wins the compare-and-set on the claim key, so only one sends. The claim
   // is taken ONLY when this sweep actually intends to send.
-  const mayAlertOnGrants = grantExpiring.length > 0 && protectedContext.cadence.mode !== 'off';
+  // Clean grant windows advance/clear the continuation cursor right away; when
+  // expiring grants were found, keep the cursor pinned until delivery is confirmed
+  // so cooldowns or failed sends never skip warning the admin on the next sweep.
+  if (grantDataComplete && !mayAlertOnGrants && nextGrantCursorToSave !== undefined) {
+    await rememberGrantScanCursor(supabaseAdmin, nextGrantCursorToSave);
+  }
   // The cooldown is read only when this sweep could send: nothing is read
   // for a sweep that has no expiring grant or runs with the cadence off.
   const grantCooldown = mayAlertOnGrants
@@ -1992,12 +3364,12 @@ async function reportAccountHealth(input: {
     grantCooldown.at === null ||
     (healthNow.getTime() - grantCooldown.at) > HEALTH_ALERT_COOLDOWN_MS
   );
-  const wantsToSend = mayAlertOnGrants && cooldownFree;
+  const wantsToSendGrantAlert = mayAlertOnGrants && cooldownFree && await checkHealthAlertsEnabled();
   let claimed = false;
-  if (wantsToSend) {
+  if (wantsToSendGrantAlert) {
     claimed = await claimGrantAlertSend(supabaseAdmin, healthNow);
   }
-  if (wantsToSend && claimed) {
+  if (wantsToSendGrantAlert && claimed) {
     console.log(`[protected-grant-alert] ${grantExpiring.length} protected grants expire or have expired, sending admin alert`);
     const delivered = await sendProtectedGrantAlert({
       supabaseAdmin,
@@ -2005,70 +3377,49 @@ async function reportAccountHealth(input: {
         account: entry.account,
         grantExpiresAt: grantExpiries.get(entry.account.id) ?? null,
       })),
+      scanTruncated: grantScanTruncated,
       now: healthNow,
     });
-    // Only a CONFIRMED delivery starts the cooldown: a failed email is retried
-    // once the claim lease is over.
+    // Only a CONFIRMED delivery starts the cooldown and advances the grant
+    // continuation cursor: a failed email is retried on the next sweep.
     if (delivered) {
       await rememberGrantAlertSentAt(supabaseAdmin, healthNow);
+      if (nextGrantCursorToSave !== undefined) {
+        await rememberGrantScanCursor(supabaseAdmin, nextGrantCursorToSave);
+      }
     }
   }
 
-  // The population that DRIVES the percentage.
-  //
-  // While the rollout is `off` or `report`, the protected Meta accounts stay
-  // out of it and the old population drives the alert, exactly as before.
-  // The decision is per account, so a legacy Meta account still counts while
-  // one protected account is left out. Non-Meta accounts still count, and a
-  // mixed sweep can still alert for them.
-  //
-  // While the rollout is `on`, the protected accounts join the population
-  // with the classification above.
-  //
-  // When the protected reads are incomplete, only the accounts whose
-  // classification DEPENDS on those reads (the null-expiry cadence ones)
-  // leave the denominator: a known-expiry or reconnect-required account is
-  // judged by the account row alone, and an outage in bookkeeping must not
-  // make the fleet look healthier than it is.
-  const includeProtected = protectedContext.cadence.mode === 'on';
-  const healthAccounts = classified.filter((entry) => {
-    if (input.refusedAccountIds.has(entry.account.id)) return false;
-    if (!includeProtected && entry.isProtected) return false;
-    if (includeProtected && entry.isProtected && !protectedDataComplete &&
-      (entry.account.token_expires_at ?? null) === null
-    ) {
-      return false;
-    }
-    return true;
-  });
-
-  // An empty denominator means there is nothing to score this run: the
-  // percentage and the threshold alert are skipped, but the protected
-  // reporting and the grant alert above already ran.
-  if (healthAccounts.length === 0) return;
+  // An incomplete tail or empty denominator means there is nothing reliable to
+  // score for overall fleet health this run, while grant alerting above already ran.
+  if (tailFailed || fleetTotals.totalAccounts === 0) return;
 
   // Calculate health: healthy = not expired and not needs_reauth
-  const healthyCount = healthAccounts.filter((entry) => entry.classification.healthy).length;
-  const totalAccounts = healthAccounts.length;
+  const { healthyCount, totalAccounts, expiredCount, needsReauthCount } = fleetTotals;
   const healthPercentage = Math.round((healthyCount / totalAccounts) * 100);
+  const reportedProtectedStaleCount = cadenceHealthDataComplete
+    ? protectedStaleCount
+    : fleetTotals.protectedStaleCount;
+  const cadenceDataIncomplete = protectedReportingEnabled &&
+    (!cadenceHealthDataComplete || tailBudgetExhausted);
 
   console.log(`[health-check] Overall health: ${healthPercentage}% (${healthyCount}/${totalAccounts})`);
 
-  // Check if we should send a health alert
+  // Check if we should send a health alert. Partial/truncated scans use their
+  // own cooldown only when the fleet scan itself is incomplete or missing
+  // cadence metadata actually excluded accounts from the fleet denominator.
+  const isPartialHealthScore = tailBudgetExhausted || fleetTotals.cadenceExcludedCount > 0;
+  const healthAlertCooldownTs = isPartialHealthScore
+    ? (lastPartialHealthAlertSentAt && lastHealthAlertSentAt
+      ? Math.max(lastPartialHealthAlertSentAt.getTime(), lastHealthAlertSentAt.getTime())
+      : (lastPartialHealthAlertSentAt ?? lastHealthAlertSentAt)?.getTime() ?? null)
+    : lastHealthAlertSentAt?.getTime() ?? null;
   const shouldSendHealthAlert = healthPercentage < HEALTH_THRESHOLD_PERCENT &&
-    (!lastHealthAlertSentAt || (healthNow.getTime() - lastHealthAlertSentAt.getTime()) > HEALTH_ALERT_COOLDOWN_MS);
+    (healthAlertCooldownTs === null || (healthNow.getTime() - healthAlertCooldownTs) > HEALTH_ALERT_COOLDOWN_MS) &&
+    await checkHealthAlertsEnabled();
 
   if (shouldSendHealthAlert) {
     console.log(`[health-alert] Health ${healthPercentage}% is below threshold ${HEALTH_THRESHOLD_PERCENT}%, sending admin alert`);
-
-    // Group unhealthy accounts by status
-    const expiredCount = healthAccounts.filter(
-      (entry) => entry.classification.expired,
-    ).length;
-
-    const needsReauthCount = healthAccounts.filter(
-      (entry) => entry.classification.needsReauth,
-    ).length;
 
     // The health alert's own delivery must not block anything else: a
     // transport failure here is contained in this branch.
@@ -2090,9 +3441,20 @@ async function reportAccountHealth(input: {
               healthyCount,
               expiredCount,
               needsReauthCount,
-              protectedStaleCount,
-              protectedUnreconciledCount,
-              grantExpiringCount: grantExpiring.length,
+              ...(protectedReportingEnabled
+                ? {
+                  protectedStaleCount: reportedProtectedStaleCount,
+                  protectedUnreconciledCount,
+                  ...(cadenceDataIncomplete ? { cadenceDataIncomplete: true } : {}),
+                  ...(grantDataComplete
+                    ? {
+                      grantExpiringCount: grantExpiring.length,
+                      ...(grantScanTruncated ? { grantScanTruncated: true } : {}),
+                    }
+                    : { grantDataUnavailable: true }),
+                }
+                : {}),
+              ...(tailBudgetExhausted ? { fleetScanTruncated: true } : {}),
               timestamp: healthNow.toISOString(),
             }
           }),
@@ -2103,7 +3465,11 @@ async function reportAccountHealth(input: {
         // A skipped alert (delivery disabled by admin) is not a send: only a
         // confirmed delivery starts the in-memory cooldown.
         if (await isConfirmedAlertDelivery(healthAlertResponse)) {
-          lastHealthAlertSentAt = healthNow;
+          if (isPartialHealthScore) {
+            lastPartialHealthAlertSentAt = healthNow;
+          } else {
+            lastHealthAlertSentAt = healthNow;
+          }
           console.log(`[health-alert] Admin health alert sent successfully`);
         } else {
           console.log('[health-alert] The delivery is disabled by admin; nothing was sent');
@@ -2118,11 +3484,42 @@ async function reportAccountHealth(input: {
 }
 
 /**
+ * Checks whether admin health/grant alerts are enabled before claiming or posting.
+ *
+ * Defaults to enabled when the setting row is absent or unreadable so a
+ * settings read hiccup never suppresses a genuine health alert (the receiver
+ * still enforces the authoritative check).
+ */
+async function areHealthAlertsEnabled(supabaseAdmin: AnySupabase): Promise<boolean> {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('app_settings')
+      .select('value')
+      .eq('key', HEALTH_ALERTS_SETTING_KEY)
+      .maybeSingle();
+    if (error || !data) return true;
+    const raw = data.value;
+    if (raw === false || raw === 'false') return false;
+    if (typeof raw === 'string') {
+      try {
+        return JSON.parse(raw) !== false;
+      } catch {
+        return true;
+      }
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+/**
  * The persisted 24-hour cooldown of the protected grant alert.
  *
- * `at` is null when no delivery was ever recorded. A read that fails, by a
- * returned error or a throw, is reported as NOT readable: the caller treats
- * it as an active cooldown. The driver text is never logged.
+ * `at` is null when no delivery was ever recorded. An existing row whose
+ * value is not a valid timestamp, or any read failure, is reported as NOT
+ * readable: the caller treats it as an active cooldown. The driver text is
+ * never logged.
  */
 async function readGrantAlertCooldown(
   supabaseAdmin: AnySupabase,
@@ -2140,7 +3537,10 @@ async function readGrantAlertCooldown(
       .eq('key', GRANT_ALERT_COOLDOWN_KEY)
       .maybeSingle();
     if (error) return unreadable();
-    return { readable: true, at: parseIsoTimestamp(typeof data?.value === 'string' ? data.value : null) };
+    if (!data) return { readable: true, at: null };
+    const at = parseStrictUtcIsoTimestamp(data.value);
+    if (at === null) return unreadable();
+    return { readable: true, at };
   } catch {
     return unreadable();
   }
@@ -2186,10 +3586,11 @@ async function rememberGrantAlertSentAt(supabaseAdmin: AnySupabase, at: Date): P
 async function claimGrantAlertSend(supabaseAdmin: AnySupabase, now: Date): Promise<boolean> {
   const claimUntil = new Date(now.getTime() + GRANT_ALERT_CLAIM_LEASE_MS).toISOString();
   const leaseCutoff = new Date(now.getTime() - GRANT_ALERT_CLAIM_LEASE_MS).toISOString();
+  const updatedAt = now.toISOString();
   try {
     const { data: claimed, error } = await supabaseAdmin
       .from('app_settings')
-      .update({ value: claimUntil })
+      .update({ value: claimUntil, updated_at: updatedAt })
       .eq('key', GRANT_ALERT_CLAIM_KEY)
       .lt('updated_at', leaseCutoff)
       .select('key');
@@ -2201,6 +3602,7 @@ async function claimGrantAlertSend(supabaseAdmin: AnySupabase, now: Date): Promi
         key: GRANT_ALERT_CLAIM_KEY,
         value: claimUntil,
         description: GRANT_ALERT_CLAIM_DESCRIPTION,
+        updated_at: updatedAt,
       });
     // A unique violation means another sweep holds the claim.
     return !insertError;
@@ -2217,14 +3619,14 @@ async function claimGrantAlertSend(supabaseAdmin: AnySupabase, now: Date): Promi
 /**
  * Whether a successful alert response is a CONFIRMED delivery.
  *
- * An HTTP 200 can still be a SKIPPED alert (delivery disabled by admin): only
- * a body that does not say `delivered: false` counts as a send, and a body
- * that is not JSON is unconfirmed. A cooldown starts only on a confirmed send.
+ * Both alert receivers emit explicit `delivered: true` after provider
+ * acceptance and `delivered: false` when skipped; anything else is treated
+ * as unconfirmed so retries are not suppressed.
  */
 async function isConfirmedAlertDelivery(response: Response): Promise<boolean> {
   try {
     const result = await response.json() as { delivered?: boolean } | null;
-    return result?.delivered !== false;
+    return result?.delivered === true;
   } catch {
     return false;
   }
@@ -2235,6 +3637,26 @@ function parseIsoTimestamp(value: string | null | undefined): number | null {
   if (typeof value !== 'string' || value === '') return null;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+const STRICT_UTC_ISO_TIMESTAMP_PATTERN =
+  /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d{1,6})?Z$/;
+
+/**
+ * Strictly parses a UTC ISO-8601 timestamp and rejects non-existent calendar
+ * dates (such as `"2026-02-30"`) that `Date.parse` would otherwise normalize.
+ */
+function parseStrictUtcIsoTimestamp(value: unknown): number | null {
+  if (typeof value !== 'string') return null;
+  const match = STRICT_UTC_ISO_TIMESTAMP_PATTERN.exec(value);
+  if (!match) return null;
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return null;
+  const [, datePart, timePart] = match;
+  if (!new Date(parsed).toISOString().startsWith(`${datePart}T${timePart}`)) {
+    return null;
+  }
+  return parsed;
 }
 
 /**
@@ -2252,18 +3674,25 @@ function parseIsoTimestamp(value: string | null | undefined): number | null {
 async function sendProtectedGrantAlert(input: {
   supabaseAdmin: AnySupabase;
   accounts: Array<{ account: HealthAccountRow; grantExpiresAt: string | null }>;
+  scanTruncated?: boolean;
   now: Date;
 }): Promise<boolean> {
-  const userIds = [...new Set(input.accounts.map((entry) => entry.account.user_id))];
-  const { data: profiles } = await input.supabaseAdmin
-    .from('profiles')
-    .select('id, email')
-    .in('id', userIds);
-  const emailByUser = new Map(
-    (profiles ?? []).map((profile: { id: string; email: string }) => [profile.id, profile.email]),
-  );
+  const totalCount = input.accounts.length;
+  const capped = input.accounts.slice(0, GRANT_ALERT_MAX_ACCOUNTS);
+  const userIds = [...new Set(capped.map((entry) => entry.account.user_id))];
+  const emailByUser = new Map<string, string>();
+  for (let i = 0; i < userIds.length; i += PROFILE_LOOKUP_CHUNK_SIZE) {
+    const chunk = userIds.slice(i, i + PROFILE_LOOKUP_CHUNK_SIZE);
+    const { data: profiles } = await input.supabaseAdmin
+      .from('profiles')
+      .select('id, email')
+      .in('id', chunk);
+    for (const profile of (profiles ?? []) as Array<{ id: string; email: string }>) {
+      emailByUser.set(profile.id, profile.email);
+    }
+  }
 
-  const accounts = input.accounts.map((entry) => ({
+  const accounts = capped.map((entry) => ({
     accountId: entry.account.id,
     platform: entry.account.platform,
     username: entry.account.platform_username ?? null,
@@ -2284,7 +3713,9 @@ async function sendProtectedGrantAlert(input: {
         body: JSON.stringify({
           protectedGrantAlert: {
             count: accounts.length,
+            totalCount,
             accounts,
+            ...(input.scanTruncated ? { scanTruncated: true } : {}),
             timestamp: input.now.toISOString(),
           },
         }),
@@ -2295,10 +3726,10 @@ async function sendProtectedGrantAlert(input: {
       return false;
     }
     if (!await isConfirmedAlertDelivery(response)) {
-      console.log('[protected-grant-alert] The delivery is disabled by admin; nothing was sent');
+      console.log('[protected-grant-alert] The delivery is disabled or unconfirmed; nothing was sent');
       return false;
     }
-    console.log(`[protected-grant-alert] Alert sent for ${accounts.length} accounts`);
+    console.log(`[protected-grant-alert] Alert sent for ${accounts.length}/${totalCount} accounts`);
     return true;
   } catch (error) {
     console.error('[protected-grant-alert] Failed to send the alert:', error);
@@ -2529,6 +3960,10 @@ Deno.serve(async (req) => {
     return handleCorsOptions();
   }
 
+  // Capture request entry before auth, settings, and initial queries so slow
+  // setup cannot push the worker-relative health deadline past the 60s ceiling.
+  const requestStartedAt = Date.now();
+
   const auth = await authorizeRefreshRequest(req);
   if (!auth.ok) return auth.response;
 
@@ -2719,8 +4154,8 @@ Deno.serve(async (req) => {
       await logger.info('Starting token refresh check for all platforms...');
     }
 
-    // Get the current time for comparisons
-    const now = new Date();
+    // Get the current time for comparisons (reuse requestStartedAt so clock stubs stay deterministic)
+    const now = new Date(requestStartedAt);
     
     // Build query - Fetch all active accounts with token expiry that DON'T need reauth
     let query = supabaseAdmin
@@ -3097,6 +4532,7 @@ Deno.serve(async (req) => {
       // Only a scheduled sweep runs the cadence. An admin request never
       // starts scheduled cadence work.
       scheduled: auth.mode === 'cron' && !adminTriggered,
+      requestStartedAt,
     });
     const cadenceStartedIds = cadence.mode === 'on'
       ? await runCadenceAccounts({
@@ -3104,6 +4540,7 @@ Deno.serve(async (req) => {
         protectedContext,
         cadence,
         sweepStartedAt,
+        requestStartedAt,
         results,
         refusedAccountIds,
       })
@@ -3267,6 +4704,7 @@ Deno.serve(async (req) => {
         cadence,
         refusedAccountIds,
         now,
+        requestStartedAt,
       });
     } catch (healthCheckError) {
       console.error('[health-check] Error checking overall health:', healthCheckError);

@@ -1,4 +1,4 @@
-import { memo, useState, useCallback, useEffect } from "react";
+import { memo, useState, useCallback, useEffect, useRef } from "react";
 import { Handle, Position, type NodeProps, NodeResizer, useReactFlow } from "@xyflow/react";
 import { Type, Sparkles, Hash, Loader2, Copy, Trash2, Maximize2, ArrowRight, AlertCircle, Check, X } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -8,6 +8,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Badge } from "@/components/ui/badge";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
+import { createCanvasNodeId } from "@/lib/canvas/snapshot";
+import { useDeleteCanvasNode } from "./useDeleteCanvasNode";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -44,6 +46,7 @@ function TextCaptionNodeComponent({ id, data, selected }: NodeProps) {
   const nodeData = data as TextCaptionNodeData;
   const { toast } = useToast();
   const { setNodes, getNodes } = useReactFlow();
+  const handleDeleteNode = useDeleteCanvasNode(id);
   const [caption, setCaption] = useState(nodeData.caption || "");
   const [hashtags, setHashtags] = useState<string[]>(nodeData.hashtags || []);
   const [isGeneratingCaption, setIsGeneratingCaption] = useState(false);
@@ -58,9 +61,15 @@ function TextCaptionNodeComponent({ id, data, selected }: NodeProps) {
     ));
   }, [id, setNodes]);
 
+  const lastSyncedRef = useRef({ caption, hashtags });
+
   useEffect(() => {
+    if (lastSyncedRef.current.caption === caption && lastSyncedRef.current.hashtags === hashtags) {
+      return;
+    }
+    lastSyncedRef.current = { caption, hashtags };
     updateNodeData({ caption, hashtags });
-  }, [caption, hashtags]);
+  }, [caption, hashtags, updateNodeData]);
 
   const handleGenerateCaption = useCallback(async () => {
     setIsGeneratingCaption(true);
@@ -111,7 +120,7 @@ function TextCaptionNodeComponent({ id, data, selected }: NodeProps) {
     if (!currentNode) return;
     const newNode = {
       ...currentNode,
-      id: `text_caption-${Date.now()}`,
+      id: createCanvasNodeId("text_caption"),
       position: { x: currentNode.position.x + 50, y: currentNode.position.y + 50 },
       selected: false,
       data: { ...currentNode.data },
@@ -325,7 +334,7 @@ function TextCaptionNodeComponent({ id, data, selected }: NodeProps) {
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={() => setNodes(nodes => nodes.filter(n => n.id !== id))}
+              onClick={handleDeleteNode}
             >Delete</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
