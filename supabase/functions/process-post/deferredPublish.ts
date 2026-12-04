@@ -23,6 +23,8 @@ export type ThreadsMediaType = "IMAGE" | "VIDEO" | "TEXT";
 
 /** How long a deferred container may keep processing before it is given up. */
 export const DEFERRAL_GIVE_UP_MS = 30 * 60 * 1000;
+/** Lease renewal window acquired by legacy give-up CAS before calling settlement. */
+export const GIVE_UP_LEASE_MS = 3 * 60 * 1000;
 /** Meta suggests checking a container about once a minute. */
 export const DEFERRAL_RECHECK_MS = 60 * 1000;
 /** Time a first run may spend waiting for containers; the rest is for publishing. */
@@ -397,14 +399,115 @@ export function readDeferral(responseData: unknown): Deferral | null {
   return parsed.success ? parsed.data : null;
 }
 
+function readJsonObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+/**
+ * Reads the raw `unrecorded_story.id` string directly from response_data JSON
+ * so carry removal only strips a matching string ID.
+ */
+export function rawUnrecordedStoryId(responseData: unknown): string | null {
+  const rawStory = readJsonObject(readJsonObject(responseData)?.[UNRECORDED_STORY_KEY]);
+  if (!rawStory) return null;
+  return typeof rawStory.id === "string" ? rawStory.id : null;
+}
+
+function appendJsonCasFilter<
+  T extends { eq(column: string, value: string): T; is(column: string, value: null): T },
+>(query: T, basePath: string, key: string, rawValue: unknown): T {
+  if (rawValue === undefined || rawValue === null) {
+    return query.is(`${basePath}->>${key}`, null);
+  }
+  if (typeof rawValue === "string" || typeof rawValue === "number" || typeof rawValue === "boolean") {
+    return query.eq(`${basePath}->>${key}`, String(rawValue));
+  }
+  return query.eq(`${basePath}->${key}`, JSON.stringify(rawValue));
+}
+
+const GUARDED_DEFERRED_FIELDS = [
+  "container_id",
+  "claimed_until",
+  "next_check_at",
+  "attempts",
+  "followups_started_at",
+  "terminal_error_message",
+  "publish_outcome",
+] as const;
+
+const GUARDED_UNRECORDED_STORY_FIELDS = ["id", "url"] as const;
+
+/**
+ * Applies path-level optimistic CAS predicates for all mutable `deferred` fields
+ * (including `publish_outcome`) and `unrecorded_story` (`id`, `url`) onto a pending
+ * `platform_posts` update query, using `->>` text equality for primitives, `->` JSONB
+ * equality for objects/arrays, and SQL `NULL` for absent keys or JSON `null`.
+ */
+export function applyDeferredRowCasFilters<
+  T extends { eq(column: string, value: string): T; is(column: string, value: null): T },
+>(
+  query: T,
+  responseData: unknown,
+  deferred: Record<string, unknown> | undefined,
+): T {
+  const deferredRecord = readJsonObject(deferred) ?? readJsonObject(readJsonObject(responseData)?.deferred);
+  const storyRecord = readJsonObject(readJsonObject(responseData)?.[UNRECORDED_STORY_KEY]);
+  let current = query;
+  for (const field of GUARDED_DEFERRED_FIELDS) {
+    current = appendJsonCasFilter(current, "response_data->deferred", field, deferredRecord?.[field]);
+  }
+  for (const field of GUARDED_UNRECORDED_STORY_FIELDS) {
+    current = appendJsonCasFilter(current, "response_data->unrecorded_story", field, storyRecord?.[field]);
+  }
+  return current;
+}
+
+/**
+ * Verifies that a re-read `platform_posts` row is still pending and owned by `execution`
+ * (matching container, lease timestamp, and attempt counter).
+ */
+export function readOwnedDeferredRow(
+  latestRow: { status?: unknown; response_data?: unknown } | null | undefined,
+  execution: Deferral,
+): { freshResponseData: Record<string, unknown>; freshDeferral: Deferral } | null {
+  if (latestRow?.status !== "pending") return null;
+  const freshResponseData = latestRow.response_data && typeof latestRow.response_data === "object"
+    ? latestRow.response_data as Record<string, unknown>
+    : null;
+  const freshDeferral = readDeferral(freshResponseData);
+  if (!freshResponseData || !freshDeferral) return null;
+  if (
+    freshDeferral.container_id !== execution.container_id ||
+    (freshDeferral.claimed_until ?? null) !== (execution.claimed_until ?? null) ||
+    freshDeferral.attempts !== execution.attempts
+  ) {
+    return null;
+  }
+  return { freshResponseData, freshDeferral };
+}
+
 type WriteResult = PromiseLike<{ data?: unknown; error: { message: string } | null }>;
+
+type MaybeSingleRow = PromiseLike<{
+  data: { status?: unknown; response_data?: unknown } | null;
+  error: { message: string } | null;
+}>;
+
+interface PlatformPostSelect {
+  eq(column: string, value: string): {
+    maybeSingle(): MaybeSingleRow;
+  };
+}
 
 interface PlatformPostUpdate extends PromiseLike<{ data: Array<{ id: string }> | null; error: { message: string } | null }> {
   eq(column: string, value: string): PlatformPostUpdate;
+  is(column: string, value: null): PlatformPostUpdate;
   select(columns: string): PlatformPostUpdate;
 }
 
-/** The two platform_posts writes recordStillProcessing makes, and nothing more. */
+/** The platform_posts reads and writes recordStillProcessing makes, and nothing more. */
 interface PlatformPostsWriter {
   /** record_deferred_platform_post: inserts the pending row only for an account of the post's owner. */
   rpc(
@@ -412,7 +515,8 @@ interface PlatformPostsWriter {
     args: { p_post_id: string; p_social_account_id: string; p_response_data: Record<string, unknown> },
   ): WriteResult;
   from(table: "platform_posts"): {
-    // The image path adds lease/container predicates and a returned-row count; legacy paths keep two predicates.
+    select(columns: string): PlatformPostSelect;
+    // Both paths fence on pending state and execution/row ownership and return affected row IDs.
     update(values: Record<string, unknown>): PlatformPostUpdate;
   };
 }
@@ -424,7 +528,217 @@ type Settle = (supabase: unknown, args: {
   platform: string | null;
   status: "success" | "failed";
   errorMessage?: string | null;
-}) => Promise<{ id: string | null; error: string | null }>;
+  responseData?: Record<string, unknown>;
+}) => Promise<{ id: string | null; error: string | null; alreadyTerminal?: boolean }>;
+
+interface RecordStillProcessingArgs {
+  postId: string;
+  account: { id: string; platform: string; platform_username?: string | null; account_metadata?: unknown };
+  signal: ContainerStillProcessing;
+  resume: ResumeContext | null;
+  resumeResponseData: Record<string, unknown> | null;
+  recordedStoryIds?: string[];
+}
+
+type RecordStillProcessingResult = {
+  gaveUp: boolean;
+  error: string | null;
+  platformPostId?: string | null;
+  settledErrorMessage?: string | null;
+  alreadyTerminal?: boolean;
+};
+
+function confirmedRecordedStoryId(args: RecordStillProcessingArgs): string | null {
+  const initialCarriedStoryId = args.resume?.unrecordedStory?.id ?? null;
+  if (args.recordedStoryIds) {
+    if (initialCarriedStoryId && args.recordedStoryIds.includes(initialCarriedStoryId)) {
+      return initialCarriedStoryId;
+    }
+    return args.recordedStoryIds.find((id) => typeof id === "string" && id.length > 0) ?? null;
+  }
+  const remainingStoryId = args.resumeResponseData
+    ? (readUnrecordedStory(args.resumeResponseData)?.id ?? null)
+    : initialCarriedStoryId;
+  return initialCarriedStoryId && remainingStoryId !== initialCarriedStoryId
+    ? initialCarriedStoryId
+    : null;
+}
+
+function stripConfirmedStoryCarry(
+  freshResponseData: Record<string, unknown>,
+  recordedStoryId: string | null,
+): Record<string, unknown> {
+  if (!recordedStoryId || rawUnrecordedStoryId(freshResponseData) !== recordedStoryId) {
+    return freshResponseData;
+  }
+  const { [UNRECORDED_STORY_KEY]: _dropped, ...rest } = freshResponseData;
+  return rest;
+}
+
+async function giveUpLegacyDeferredRow(
+  db: PlatformPostsWriter,
+  supabase: unknown,
+  settle: Settle,
+  args: RecordStillProcessingArgs,
+  getNow: () => Date,
+): Promise<RecordStillProcessingResult> {
+  const resume = args.resume!;
+  const execution = resume.deferral;
+  const recordedStoryId = confirmedRecordedStoryId(args);
+  const initialCarried = readUnrecordedStory(args.resumeResponseData);
+  if (initialCarried && initialCarried.id !== recordedStoryId) {
+    return { gaveUp: true, error: "carried live story must be recovered before giving up" };
+  }
+
+  const MAX_ATTEMPTS = 3;
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const { data: latestRow, error: readError } = await db
+      .from("platform_posts")
+      .select("status, response_data")
+      .eq("id", resume.platformPostId)
+      .maybeSingle();
+    if (readError) {
+      console.warn(`[deferredPublish] could not inspect live row ${resume.platformPostId} before giving up: ${readError.message}`);
+      return { gaveUp: false, error: readError.message };
+    }
+    const owned = readOwnedDeferredRow(latestRow, execution);
+    if (!owned || (!execution.followups_started_at && owned.freshDeferral.followups_started_at)) {
+      return { gaveUp: false, error: null };
+    }
+
+    const { freshResponseData, freshDeferral } = owned;
+    const freshCarried = readUnrecordedStory(freshResponseData);
+    const matchesConfirmedStory = recordedStoryId !== null && rawUnrecordedStoryId(freshResponseData) === recordedStoryId;
+    if (freshCarried && !matchesConfirmedStory) {
+      return { gaveUp: true, error: "carried live story must be recovered before giving up" };
+    }
+
+    const nextResponseBase = stripConfirmedStoryCarry(freshResponseData, recordedStoryId);
+    const renewedClaimedUntil = new Date(getNow().getTime() + GIVE_UP_LEASE_MS).toISOString();
+    const renewedDeferral = withUnresolvedThreadsPublish({
+      ...freshDeferral,
+      claimed_until: renewedClaimedUntil,
+    });
+    const updateQuery = applyDeferredRowCasFilters(
+      db.from("platform_posts")
+        .update({ response_data: { ...nextResponseBase, deferred: renewedDeferral } })
+        .eq("id", resume.platformPostId)
+        .eq("status", "pending"),
+      freshResponseData,
+      freshDeferral as unknown as Record<string, unknown>,
+    );
+    const { data: updatedRows, error: updateError } = await updateQuery.select("id");
+    if (updateError) {
+      return { gaveUp: false, error: updateError.message };
+    }
+    if ((updatedRows ?? []).length !== 1) {
+      continue;
+    }
+
+    // If the renewed lease already expired before sending the settlement RPC, hand off
+    // rather than racing a reconciler that may have reclaimed the row.
+    if (getNow().getTime() >= Date.parse(renewedClaimedUntil)) {
+      return { gaveUp: false, error: null };
+    }
+
+    const settledErrorMessage = deferralGiveUpMessage(renewedDeferral);
+    const settled = await settle(supabase, {
+      platformPostId: resume.platformPostId,
+      postId: args.postId,
+      socialAccountId: args.account.id,
+      platform: args.account.platform,
+      status: "failed",
+      errorMessage: settledErrorMessage,
+    });
+    if (settled.error || !settled.id) {
+      return {
+        gaveUp: true,
+        error: settled.error ?? "Deferred row settlement returned no row id",
+      };
+    }
+    return {
+      gaveUp: true,
+      error: null,
+      settledErrorMessage,
+      alreadyTerminal: settled.alreadyTerminal === true,
+    };
+  }
+  return { gaveUp: false, error: "Deferred give-up ownership changed or conflicted" };
+}
+
+async function rescheduleLegacyDeferredRow(
+  db: PlatformPostsWriter,
+  args: RecordStillProcessingArgs,
+  now: Date,
+): Promise<RecordStillProcessingResult> {
+  const resume = args.resume!;
+  const execution = resume.deferral;
+  const recordedCarriedStoryId = confirmedRecordedStoryId(args);
+
+  const MAX_ATTEMPTS = 3;
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const { data: latestRow, error: readError } = await db
+      .from("platform_posts")
+      .select("status, response_data")
+      .eq("id", resume.platformPostId)
+      .maybeSingle();
+    if (readError) {
+      console.warn(`[deferredPublish] could not re-read pending row ${resume.platformPostId} before rescheduling: ${readError.message}`);
+      return { gaveUp: false, error: readError.message };
+    }
+    const owned = readOwnedDeferredRow(latestRow, execution);
+    if (!owned) {
+      return { gaveUp: false, error: null };
+    }
+
+    const { freshResponseData, freshDeferral } = owned;
+    const nextResponseBase = stripConfirmedStoryCarry(freshResponseData, recordedCarriedStoryId);
+    const deferred = withUnresolvedThreadsPublish(nextDeferral(freshDeferral, now));
+
+    const updateQuery = applyDeferredRowCasFilters(
+      db.from("platform_posts")
+        .update({ response_data: { ...nextResponseBase, deferred } })
+        .eq("id", resume.platformPostId)
+        .eq("status", "pending"),
+      freshResponseData,
+      freshDeferral as unknown as Record<string, unknown>,
+    );
+    const { data, error } = await updateQuery.select("id");
+    if (error) {
+      return { gaveUp: false, error: error.message };
+    }
+    if ((data ?? []).length === 1) {
+      return { gaveUp: false, error: null };
+    }
+  }
+  return { gaveUp: false, error: "Deferred reschedule ownership changed or conflicted" };
+}
+
+async function rescheduleImageDeferredRow(
+  db: PlatformPostsWriter,
+  args: RecordStillProcessingArgs,
+  now: Date,
+): Promise<RecordStillProcessingResult> {
+  const execution = args.resume!.deferral;
+  if (!execution.execution_id || !execution.execution_claimed_until) {
+    return { gaveUp: false, error: "Missing Threads image execution ownership" };
+  }
+  const deferred = withUnresolvedThreadsPublish(nextDeferral(execution, now));
+  const { data, error } = await db
+    .from("platform_posts")
+    .update({ response_data: { ...(args.resumeResponseData ?? {}), deferred } })
+    .eq("id", args.resume!.platformPostId)
+    .eq("status", "pending")
+    .eq("response_data->deferred->>execution_id", execution.execution_id)
+    .eq("response_data->deferred->>claimed_until", execution.execution_claimed_until)
+    .eq("response_data->deferred->>execution_claimed_until", execution.execution_claimed_until)
+    .eq("response_data->deferred->>container_id", execution.container_id)
+    .select("id");
+  if (!error && (data ?? []).length !== 1) {
+    return { gaveUp: false, error: "Threads image execution ownership changed" };
+  }
+  return { gaveUp: false, error: error?.message ?? null };
+}
 
 /**
  * A container Meta is still processing when the handler's time is up. A first run
@@ -434,15 +748,11 @@ type Settle = (supabase: unknown, args: {
 export async function recordStillProcessing(
   supabase: unknown,
   settle: Settle,
-  args: {
-    postId: string;
-    account: { id: string; platform: string; platform_username?: string | null; account_metadata?: unknown };
-    signal: ContainerStillProcessing;
-    resume: ResumeContext | null;
-    resumeResponseData: Record<string, unknown> | null;
-  },
-  now = new Date(),
-): Promise<{ gaveUp: boolean; error: string | null; platformPostId?: string | null }> {
+  args: RecordStillProcessingArgs,
+  now: Date | (() => Date) = new Date(),
+): Promise<RecordStillProcessingResult> {
+  const getNow = typeof now === "function" ? now : () => now;
+  const currentNow = getNow();
   const db = supabase as PlatformPostsWriter;
   if (!args.resume) {
     // Through SQL, not a bare insert: the function refuses an account that does not belong
@@ -453,7 +763,7 @@ export async function recordStillProcessing(
       p_social_account_id: args.account.id,
       p_response_data: {
         deferred: {
-          ...newDeferral(args.signal.kind, args.signal.containerId, now),
+          ...newDeferral(args.signal.kind, args.signal.containerId, currentNow),
           ...(args.signal.carouselChildren ? { carousel_children: args.signal.carouselChildren } : {}),
           ...(args.signal.carriedCover !== undefined ? { carried_cover: args.signal.carriedCover } : {}),
         },
@@ -469,46 +779,40 @@ export async function recordStillProcessing(
     };
   }
 
-  if (isPastGiveUp(args.resume.deferral, now)) {
+  const isImage = args.resume.deferral.media_type === "IMAGE";
+  if (isPastGiveUp(args.resume.deferral, currentNow)) {
+    if (!isImage) {
+      return await giveUpLegacyDeferredRow(db, supabase, settle, args, getNow);
+    }
     if (readUnrecordedStory(args.resumeResponseData)) {
       return { gaveUp: true, error: "carried live story must be recovered before giving up" };
     }
     const deferred = withUnresolvedThreadsPublish(args.resume.deferral);
+    const settledErrorMessage = deferralGiveUpMessage(deferred);
     const settled = await settle(supabase, {
       platformPostId: args.resume.platformPostId,
       postId: args.postId,
       socialAccountId: args.account.id,
       platform: args.account.platform,
       status: "failed",
-      errorMessage: deferralGiveUpMessage(deferred),
-      ...(deferred.media_type === "IMAGE"
-        ? { responseData: { ...(args.resumeResponseData ?? {}), deferred } }
-        : {}),
+      errorMessage: settledErrorMessage,
+      responseData: { ...(args.resumeResponseData ?? {}), deferred },
     });
-    return { gaveUp: true, error: settled.error };
+    if (settled.error || !settled.id) {
+      return {
+        gaveUp: true,
+        error: settled.error ?? "Deferred row settlement returned no row id",
+      };
+    }
+    return {
+      gaveUp: true,
+      error: null,
+      settledErrorMessage,
+      alreadyTerminal: settled.alreadyTerminal === true,
+    };
   }
 
-  const execution = args.resume.deferral;
-  const deferred = withUnresolvedThreadsPublish(nextDeferral(execution, now));
-  let write = db
-    .from("platform_posts")
-    .update({ response_data: { ...(args.resumeResponseData ?? {}), deferred } })
-    .eq("id", args.resume.platformPostId)
-    .eq("status", "pending");
-  if (deferred.media_type === "IMAGE") {
-    if (!execution.execution_id || !execution.execution_claimed_until) {
-      return { gaveUp: false, error: "Missing Threads image execution ownership" };
-    }
-    write = write
-      .eq("response_data->deferred->>execution_id", execution.execution_id)
-      .eq("response_data->deferred->>claimed_until", execution.execution_claimed_until)
-      .eq("response_data->deferred->>execution_claimed_until", execution.execution_claimed_until)
-      .eq("response_data->deferred->>container_id", execution.container_id)
-      .select("id");
-  }
-  const { data, error } = await write;
-  if (!error && deferred.media_type === "IMAGE" && (data ?? []).length !== 1) {
-    return { gaveUp: false, error: "Threads image execution ownership changed" };
-  }
-  return { gaveUp: false, error: error?.message ?? null };
+  return isImage
+    ? await rescheduleImageDeferredRow(db, args, currentNow)
+    : await rescheduleLegacyDeferredRow(db, args, currentNow);
 }
