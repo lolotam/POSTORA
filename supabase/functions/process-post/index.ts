@@ -269,8 +269,10 @@ import {
   deferredRowSettleFailedLog,
   type PlatformResultSummary,
   type PostReader,
+  type ResultsSummary,
   parentStatusForDestinations,
   readPostOutcome,
+  summarizeRows,
   unreadableOutcomeLog,
   storyRecordedOnReelRowLog,
   liveReelUnrecordedStoryLog,
@@ -372,7 +374,7 @@ async function settlePlatformPost(supabase: any, args: {
   providerPostUrl?: string | null;
   errorMessage?: string | null;
   responseData?: Record<string, unknown> | null;
-}): Promise<{ id: string | null; error: string | null }> {
+}): Promise<{ id: string | null; error: string | null; alreadyTerminal?: boolean }> {
   const { data, error } = await supabase.rpc("partner_settle_platform_post", {
     p_platform_post_id: args.platformPostId,
     p_post_id: args.postId,
@@ -386,7 +388,15 @@ async function settlePlatformPost(supabase: any, args: {
   });
 
   if (!error) {
-    return { id: (data as { platform_post_id?: string } | null)?.platform_post_id ?? null, error: null };
+    const payload = data as { platform_post_id?: unknown; settled?: unknown } | null;
+    const id = typeof payload?.platform_post_id === "string" && payload.platform_post_id.length > 0
+      ? payload.platform_post_id
+      : null;
+    return {
+      id,
+      error: null,
+      ...(payload?.settled === false && id !== null ? { alreadyTerminal: true } : {}),
+    };
   }
 
   // PGRST202 is PostgREST's "no function matches"; the message form covers a
@@ -486,6 +496,62 @@ async function persistTerminalErrorOnPendingRow(
 }
 
 /**
+ * Reads the stored terminal outcome of a `platform_posts` row when `partner_settle_platform_post`
+ * reports `settled: false` (`already terminal`), so callers never assume their own message won.
+ */
+async function readStoredTerminalPlatformPost(
+  supabase: SupabaseClient,
+  platformPostId: string,
+): Promise<{
+  status: "success" | "failed";
+  platform_post_url: string | null;
+  error_message: string | null;
+  story_on_reel: boolean;
+} | null> {
+  const { data, error } = await supabase
+    .from("platform_posts")
+    .select("status, platform_post_url, error_message, response_data")
+    .eq("id", platformPostId)
+    .maybeSingle();
+  if (error || !data || (data.status !== "success" && data.status !== "failed")) {
+    return null;
+  }
+  const responseData = data.response_data && typeof data.response_data === "object"
+    ? data.response_data as Record<string, unknown>
+    : null;
+  return {
+    status: data.status,
+    platform_post_url: typeof data.platform_post_url === "string" ? data.platform_post_url : null,
+    error_message: typeof data.error_message === "string" ? data.error_message : null,
+    story_on_reel: responseData?.story_recorded_on_reel_row === true,
+  };
+}
+
+async function readAlreadyTerminalSummary(
+  supabase: SupabaseClient,
+  args: { userId: string; postId: string; platformPostId: string; platform: string },
+): Promise<
+  | { stored: NonNullable<Awaited<ReturnType<typeof readStoredTerminalPlatformPost>>>; summary: ResultsSummary }
+  | { errorResponse: Response }
+> {
+  const stored = await readStoredTerminalPlatformPost(supabase, args.platformPostId);
+  if (!stored) {
+    const logError = await writeLogRow(
+      supabase,
+      deferredRowSettleFailedLog(
+        args.userId,
+        args.postId,
+        args.platformPostId,
+        "settlement reported already terminal but stored row could not be read",
+      ),
+    );
+    if (logError) console.error("[process-post] could not log the settle refusal:", logError);
+    return { errorResponse: createErrorResponse("Could not confirm stored terminal outcome for deferred row", 503) };
+  }
+  return { stored, summary: summarizeRows([{ platform: args.platform, ...stored }]) };
+}
+
+/**
  * Shared carried-Story recovery for a resumed deferred Instagram Reel/Carousel:
  * never settles the pending Reel row as failed while its live Story still has no row,
  * persists a confirmed terminal Reel error across 503 retries so later give-up
@@ -507,7 +573,7 @@ async function recoverUnrecordedCarriedStory(
     persistTerminalError?: boolean;
     now?: Date;
   },
-): Promise<{ response?: Response; settledId?: string | null }> {
+): Promise<{ response?: Response; settledId?: string | null; storedSummary?: ResultsSummary }> {
   const now = args.now ?? new Date();
   if (!storyRecoveryExhausted(args.deferral, now)) {
     if (args.persistTerminalError && args.deferral.media_type !== "IMAGE") {
@@ -543,14 +609,35 @@ async function recoverUnrecordedCarriedStory(
     errorMessage: `${settledErrorMessage} The Instagram Story from this post is live and is recorded on this row.`,
     responseData: storyOnReelRowData(args.responseData),
   });
-  if (settledStory.error) {
+  if (settledStory.error || !settledStory.id) {
+    if (args.persistTerminalError && args.deferral.media_type !== "IMAGE") {
+      await persistTerminalErrorOnPendingRow(supabase, {
+        platformPostId: args.platformPostId,
+        expectedContainerId: args.deferral.container_id,
+        errorMessage: args.errorMessage,
+      });
+    }
+    const settleErr = settledStory.error ?? "settlement returned no row id";
     const logError = await writeLogRow(
       supabase,
-      deferredRowSettleFailedLog(args.userId, args.postId, args.platformPostId, settledStory.error),
+      deferredRowSettleFailedLog(args.userId, args.postId, args.platformPostId, settleErr),
     );
     if (logError) console.error("[process-post] could not log the settle refusal:", logError);
     return {
-      response: createErrorResponse(`Could not settle the deferred row: ${settledStory.error}`, 503),
+      response: createErrorResponse(`Could not settle the deferred row: ${settleErr}`, 503),
+    };
+  }
+  if (settledStory.alreadyTerminal) {
+    const resolved = await readAlreadyTerminalSummary(supabase, {
+      userId: args.userId,
+      postId: args.postId,
+      platformPostId: args.platformPostId,
+      platform: args.account.platform,
+    });
+    if ("errorResponse" in resolved) return { response: resolved.errorResponse };
+    return {
+      settledId: settledStory.id,
+      storedSummary: resolved.summary,
     };
   }
   const logError = await writeLogRow(
@@ -2643,10 +2730,35 @@ export async function handleProcessPostRequest(
               ? { responseData: { ...((row.response_data as Record<string, unknown> | null) ?? {}), deferred: withUnresolvedThreadsPublish(deferral) } }
               : {}),
           });
-        if (settled.error) {
-          const logError = await writeLogRow(supabase, deferredRowSettleFailedLog(post.user_id, post_id, row.id, settled.error));
+        if (settled.error || !settled.id) {
+          const settleErr = settled.error ?? "settlement returned no row id";
+          const logError = await writeLogRow(supabase, deferredRowSettleFailedLog(post.user_id, post_id, row.id, settleErr));
           if (logError) console.error("[process-post] could not log the settle refusal:", logError);
-          return createErrorResponse(`Could not settle the deferred row: ${settled.error}`, 503);
+          return createErrorResponse(`Could not settle the deferred row: ${settleErr}`, 503);
+        }
+        if (settled.alreadyTerminal) {
+          const resolved = await readAlreadyTerminalSummary(supabase, {
+            userId: post.user_id,
+            postId: post_id,
+            platformPostId: row.id,
+            platform: row.platform,
+          });
+          if ("errorResponse" in resolved) return resolved.errorResponse;
+          const { stored, summary: storedSummary } = resolved;
+          const finished = post.status === "processing"
+            ? await finishDeferredPost(supabase, post, row.id, {
+              results: [...storedSummary.results, ...recordedStoryResults(carried.recorded)],
+              hasSuccess: storedSummary.hasSuccess || carried.recorded.length > 0,
+              hasFailed: storedSummary.hasFailed,
+            }, imageAttemptFence(deferral, row.response_data))
+            : { finalStatus: post.status as string, notified: false };
+          return createJsonResponse({
+            success: true,
+            status: stored.status,
+            reason: stored.error_message ?? (stored.status === "success" ? "already settled" : abandon),
+            post_status: finished.finalStatus,
+            notified: finished.notified,
+          });
         }
         if (storyOnReelRow && carried.error) {
           // Logged only once the reel's row really holds the story.
@@ -3338,7 +3450,27 @@ export async function handleProcessPostRequest(
               }
               : NOT_A_RETRY;
             if (igAuthType === 'business_login') {
-              result = await postToInstagramBusinessLogin(account, primaryPost, mediaUrls, mediaFiles, supabase, post_id, timingForAccount, retry, (id) => {
+              let blTiming = timingForAccount;
+              const carriedStory = timingForAccount.resume?.unrecordedStory ?? null;
+              if (carriedStory) {
+                // Login mode switched from Page Login to Business Login while carrying an unrecorded
+                // live Story: record it against `stories` and exactPlatformPostIds before resuming,
+                // and pass a copy without the carry so original `resume` retains the carried ID.
+                const recordError = await recordLiveStory(
+                  supabase,
+                  { postId: post_id, account, story: carriedStory, onRecorded: (id) => exactPlatformPostIds.push(id) },
+                  stories,
+                );
+                if (recordError) {
+                  lastStoryRecordError = recordError;
+                } else if (timingForAccount.resume) {
+                  blTiming = {
+                    ...timingForAccount,
+                    resume: { ...timingForAccount.resume, unrecordedStory: null },
+                  };
+                }
+              }
+              result = await postToInstagramBusinessLogin(account, primaryPost, mediaUrls, mediaFiles, supabase, post_id, blTiming, retry, (id) => {
                 if (id) exactPlatformPostIds.push(id);
                 else fanoutWriteFailed = true;
               }, observeMetaReply);
@@ -3774,8 +3906,14 @@ export async function handleProcessPostRequest(
             });
             if (recovery.response) return recovery.response;
             if (recovery.settledId) exactPlatformPostIds.push(recovery.settledId);
-            platformResults.push({ platform: account.platform, status: "failed", error_message: giveUpErrorMessage });
-            hasFailed = true;
+            if (recovery.storedSummary) {
+              platformResults.push(...recovery.storedSummary.results);
+              if (recovery.storedSummary.hasSuccess) hasSuccess = true;
+              if (recovery.storedSummary.hasFailed) hasFailed = true;
+            } else {
+              platformResults.push({ platform: account.platform, status: "failed", error_message: giveUpErrorMessage });
+              hasFailed = true;
+            }
             continue;
           }
           const recorded = await recordStillProcessing(supabase, settlePlatformPost, {
@@ -3785,7 +3923,8 @@ export async function handleProcessPostRequest(
             resume: effectiveResume,
             // A story whose row this very run wrote must not be carried (and recorded) again.
             resumeResponseData: cleanedResumeData,
-          }, stillProcessingNow);
+            recordedStoryIds: stories.recorded.map((story) => story.id),
+          }, nowDate);
           if (recorded.platformPostId) exactPlatformPostIds.push(recorded.platformPostId);
           if (!recorded.error && !recorded.gaveUp) {
             console.log(`[${account.platform}] container ${error.containerId} still processing; left for the reconciler`);
@@ -3794,7 +3933,22 @@ export async function handleProcessPostRequest(
             continue;
           }
           if (!recorded.error) {
-            platformResults.push({ platform: account.platform, status: "failed", error_message: imageExecution ?? resume ? deferralGiveUpMessage((imageExecution ?? resume)!.deferral) : giveUpMessage(error.kind) });
+            if (recorded.alreadyTerminal && effectiveResume) {
+              const resolved = await readAlreadyTerminalSummary(supabase, {
+                userId: post.user_id,
+                postId: post_id,
+                platformPostId: effectiveResume.platformPostId,
+                platform: account.platform,
+              });
+              if ("errorResponse" in resolved) return resolved.errorResponse;
+              platformResults.push(...resolved.summary.results);
+              if (resolved.summary.hasSuccess) hasSuccess = true;
+              if (resolved.summary.hasFailed) hasFailed = true;
+              continue;
+            }
+            const giveUpOutcomeMessage = recorded.settledErrorMessage ??
+              (effectiveResume ? deferralGiveUpMessage(effectiveResume.deferral) : giveUpMessage(error.kind));
+            platformResults.push({ platform: account.platform, status: "failed", error_message: giveUpOutcomeMessage });
             hasFailed = true;
             continue;
           }
@@ -3865,8 +4019,14 @@ export async function handleProcessPostRequest(
             });
             if (recovery.response) return recovery.response;
             if (recovery.settledId) exactPlatformPostIds.push(recovery.settledId);
-            platformResults.push({ platform: account.platform, status: "failed", error_message: errorMessage });
-            hasFailed = true;
+            if (recovery.storedSummary) {
+              platformResults.push(...recovery.storedSummary.results);
+              if (recovery.storedSummary.hasSuccess) hasSuccess = true;
+              if (recovery.storedSummary.hasFailed) hasFailed = true;
+            } else {
+              platformResults.push({ platform: account.platform, status: "failed", error_message: errorMessage });
+              hasFailed = true;
+            }
             continue;
           }
           // An error that carries its own response data says what the row has
@@ -3900,6 +4060,13 @@ export async function handleProcessPostRequest(
             console.error(`Failed to settle the failure row for ${account.platform}:`, settled.error);
           }
           if (resume && (settled.error || !settled.id)) {
+            if (isTerminalContainerFailure(error) && resume.deferral.media_type !== "IMAGE") {
+              await persistTerminalErrorOnPendingRow(supabase, {
+                platformPostId: resume.platformPostId,
+                expectedContainerId: resume.deferral.container_id,
+                errorMessage,
+              });
+            }
             const settleErr = settled.error ?? "settlement returned no row id";
             const logError = await writeLogRow(
               supabase,
@@ -3907,6 +4074,19 @@ export async function handleProcessPostRequest(
             );
             if (logError) console.error("[process-post] could not log the settle refusal:", logError);
             return createErrorResponse(`Could not settle the deferred row: ${settleErr}`, 503);
+          }
+          if (resume && settled.alreadyTerminal) {
+            const resolved = await readAlreadyTerminalSummary(supabase, {
+              userId: post.user_id,
+              postId: post_id,
+              platformPostId: resume.platformPostId,
+              platform: account.platform,
+            });
+            if ("errorResponse" in resolved) return resolved.errorResponse;
+            platformResults.push(...resolved.summary.results);
+            if (resolved.summary.hasSuccess) hasSuccess = true;
+            if (resolved.summary.hasFailed) hasFailed = true;
+            continue;
           }
         } else {
           // The row the handler owns is part of the scope of this attempt, even
@@ -7289,6 +7469,10 @@ export async function postToInstagramBusinessLogin(
     : interactiveWorkerStartMs(WORKER_STARTED_AT_MS, Date.now(), timing.startedAtMs);
   const createDeadlineMs = resolveCreateDeadlineMs(timing, workerBudgetStartMs);
   const warnings: string[] = [];
+  const unrecordedStory = timing.resume?.unrecordedStory ?? null;
+  if (unrecordedStory) {
+    warnings.push("The Instagram Story was published but could not be recorded.");
+  }
   const subResults: NonNullable<PlatformPostResult["subResults"]> = [];
 
   // ── Location Debug Mode (Business Login flow) ──────────────────────────
@@ -7560,6 +7744,14 @@ export async function postToInstagramBusinessLogin(
   ): Promise<string | null> => {
     try {
       const rowWarnings = [...warnings, ...(extraData?.warnings ?? [])];
+      const shouldCarryUnrecordedStory = subtype !== "story" && status === "success" && unrecordedStory !== null;
+      if (shouldCarryUnrecordedStory) {
+        const logError = await writeLogRow(
+          supabase,
+          liveReelUnrecordedStoryLog(post.user_id, postId, timing.resume?.platformPostId ?? null, unrecordedStory),
+        );
+        if (logError) console.error("[process-post] could not log the unrecorded story either:", logError);
+      }
       // One Instagram post can be several sub-posts (story, reel, feed), each
       // its own target with its own row -- so each is its own occurrence, and
       // keying the event on the POST id rather than the row id would collapse
@@ -7580,6 +7772,7 @@ export async function postToInstagramBusinessLogin(
           account_metadata: account.account_metadata,
           ...(extraData || {}),
           ...(rowWarnings.length > 0 ? { warnings: rowWarnings } : {}),
+          ...(shouldCarryUnrecordedStory ? { [UNRECORDED_STORY_KEY]: unrecordedStory } : {}),
         },
       });
       if (settled.error) {
@@ -7780,6 +7973,7 @@ export async function postToInstagramBusinessLogin(
           if (timing.resume) {
             if (waitError instanceof ContainerStillProcessing) {
               waitError.carriedCover = containerCarriedCover;
+              if (unrecordedStory && !waitError.unrecordedStory) waitError.unrecordedStory = unrecordedStory;
             }
             throw waitError;
           }
@@ -7869,6 +8063,7 @@ export async function postToInstagramBusinessLogin(
       // Not a failure: the main loop records the container for the reconciler to finish.
       if (e instanceof ContainerStillProcessing) {
         if (e.carriedCover === undefined) e.carriedCover = currentCarriedCover;
+        if (unrecordedStory && !e.unrecordedStory) e.unrecordedStory = unrecordedStory;
         throw e;
       }
       // Resumed failures propagate to handleProcessPostRequest so Story recovery,
@@ -8043,7 +8238,15 @@ export async function postToInstagramBusinessLogin(
       }
     } catch (e) {
       // Not a failure: the main loop records the container for the reconciler to finish.
-      if (e instanceof ContainerStillProcessing) throw e;
+      if (e instanceof ContainerStillProcessing) {
+        if (unrecordedStory && !e.unrecordedStory) e.unrecordedStory = unrecordedStory;
+        throw e;
+      }
+      // Resumed Carousel failures propagate to handleProcessPostRequest without forcing
+      // carried_cover semantics (absent carried_cover compatibility per ARCHITECTURE.md §42 item 7).
+      if (timing.resume) {
+        throw e;
+      }
       const msg = e instanceof Error ? e.message : String(e);
       await insertIGRow("feed", "failed", undefined, undefined, msg);
       subResults.push({ subtype: "feed", status: "failed", error: msg });
