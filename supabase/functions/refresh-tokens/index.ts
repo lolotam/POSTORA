@@ -77,6 +77,8 @@ import {
   computeHealthScanDeadlineMs,
   computeHealthTailDeadlineMs,
   computeStoryMarkerDeadlineMs,
+  GRANT_ALERT_DELIVERY_RESERVE_MS,
+  GRANT_ELIGIBILITY_IO_BUDGET_MS,
   isHealthBudgetExhausted,
   mayStartAnotherAccount,
   WORKER_HEALTH_DEADLINE_MS,
@@ -3132,6 +3134,54 @@ async function reportAccountHealth(input: {
     budgetExhausted: false,
   };
 
+  // The absolute point by which a grant alert must START delivering so the
+  // cooldown write, the claim, the profile reads and the POST all fit before
+  // the 60s edge-worker kill.
+  const grantDeliveryDeadlineMs = input.requestStartedAt + WORKER_HEALTH_DEADLINE_MS -
+    GRANT_ALERT_DELIVERY_RESERVE_MS;
+  // Lazy lookup of the admin health-alert toggle so sweeps with disabled
+  // alerts neither claim nor post to `send-token-failure-alert`, while healthy
+  // sweeps incur no extra settings read.
+  let cachedHealthAlertsEnabled: boolean | null = null;
+  const checkHealthAlertsEnabled = async (deadlineMs: number): Promise<boolean> => {
+    if (cachedHealthAlertsEnabled === null) {
+      cachedHealthAlertsEnabled = await areHealthAlertsEnabled(supabaseAdmin, { deadlineMs });
+    }
+    return cachedHealthAlertsEnabled;
+  };
+  /**
+   * Whether this sweep can actually DELIVER a protected grant alert right now.
+   *
+   * An UNREADABLE cooldown is an active one: the alert is skipped and a later
+   * sweep retries, so a store outage can never turn into repeated email. The
+   * admin toggle reads as ENABLED when unreadable, because a store hiccup must
+   * never suppress a genuine alert.
+   */
+  const resolveGrantAlertDeliverable = async (mayAlertOnGrants: boolean): Promise<boolean> => {
+    // Nothing is read for a sweep that has no expiring grant or runs with the
+    // cadence off.
+    if (!mayAlertOnGrants) return false;
+    // Sized HERE, not hoisted: the grant metadata batches above may have
+    // consumed seconds of the sweep since the health scan started, and a
+    // deadline computed back then would already be spent — turning a readable
+    // cooldown into an active one and suppressing the very alert this exists
+    // to deliver.
+    const deadlineMs = Math.min(
+      Date.now() + GRANT_ELIGIBILITY_IO_BUDGET_MS,
+      grantDeliveryDeadlineMs,
+    );
+    const grantCooldown = await readGrantAlertCooldown(supabaseAdmin, { deadlineMs });
+    const cooldownFree = grantCooldown.readable && (
+      grantCooldown.at === null ||
+      (healthNow.getTime() - grantCooldown.at) > HEALTH_ALERT_COOLDOWN_MS
+    );
+    return cooldownFree && await checkHealthAlertsEnabled(deadlineMs);
+  };
+  // Resolved as early as the grant expiries allow and reused below, so the
+  // delivery decision is made ONCE: reading it again before the tail would
+  // spend the tail window a second time.
+  let grantAlertDeliverable = false;
+
   const cadenceEligibleIdsFor = (candidates: readonly HealthAccountRow[]): string[] =>
     candidates
       .filter((account) =>
@@ -3228,19 +3278,29 @@ async function reportAccountHealth(input: {
     );
     // The grant alert is only sent after the cadence read settles, so a hung
     // cadence read would strand a VERIFIED expiring grant at the worker health
-    // deadline. Once the grant expiries are in, stop waiting for the cadence
-    // rows — they keep running and are still accounted for below — and score
-    // the fleet on whatever they produced.
-    const hasExpiringGrantsToDeliver = grantsRead.complete && protectedRows.some((account) =>
+    // deadline. Once the grant expiries are in, resolve whether this sweep can
+    // ACTUALLY deliver — a cooldown or a disabled admin toggle means nothing
+    // has to be reserved, and fleet scoring must keep its whole budget for it —
+    // then stop waiting for the cadence rows and score the fleet on whatever
+    // they produced. They keep running and are still accounted for below.
+    const hasExpiringGrants = grantsRead.complete && protectedRows.some((account) =>
       !input.refusedAccountIds.has(account.id) &&
       isGrantExpiring({
         grantExpiresAt: grantExpiries.get(account.id) ?? null,
         nowMs: healthNow.getTime(),
       })
     );
+    grantAlertDeliverable = await resolveGrantAlertDeliverable(
+      hasExpiringGrants && protectedReportingEnabled,
+    );
     const cadenceRead = await awaitSettledWithin(
       cadenceReadPromise,
-      computeCadenceRowsWaitDeadlineMs(Date.now(), healthDeadlineMs, hasExpiringGrantsToDeliver),
+      computeCadenceRowsWaitDeadlineMs(
+        Date.now(),
+        healthDeadlineMs,
+        grantAlertDeliverable,
+        grantDeliveryDeadlineMs,
+      ),
     );
     rowsRead = cadenceRead.available
       ? cadenceRead.value
@@ -3393,44 +3453,22 @@ async function reportAccountHealth(input: {
   };
   accumulateHealthRows(activeRows, classifyEntry, fleetPolicy, fleetTotals);
 
-  // Lazy lookup of the admin health-alert toggle so sweeps with disabled
-  // alerts neither claim nor post to `send-token-failure-alert`, while
-  // healthy sweeps incur no extra settings read.
+  // Whether verified expiring grants still have to be DELIVERED decides how much
+  // wall time the tail stream may consume, so it is resolved ABOVE the tail
+  // scan. A sweep that cannot send — alerts disabled by the admin, or the
+  // grant-alert cooldown still active — must not have its tail clipped 5s early
+  // for a delivery that will never happen.
   //
-  // Both delivery-phase settings reads are bounded by the WORKER health
-  // deadline, not by the health SCAN deadline: the scan may legitimately have
-  // spent its own budget by the time a verified grant alert is ready to leave,
-  // and a spent deadline would turn a readable cooldown into an active one and
-  // suppress the very alert this block exists to deliver.
-  const deliveryDeadlineMs = input.requestStartedAt + WORKER_HEALTH_DEADLINE_MS;
-  let cachedHealthAlertsEnabled: boolean | null = null;
-  const checkHealthAlertsEnabled = async (): Promise<boolean> => {
-    if (cachedHealthAlertsEnabled === null) {
-      cachedHealthAlertsEnabled = await areHealthAlertsEnabled(supabaseAdmin, {
-        deadlineMs: deliveryDeadlineMs,
-      });
-    }
-    return cachedHealthAlertsEnabled;
-  };
-
-  // Resolved ABOVE the tail scan: whether verified expiring grants still have to
-  // be DELIVERED decides how much wall time the tail stream may consume. A
-  // sweep that cannot send — alerts disabled by the admin, or the grant-alert
-  // cooldown still active — must not have its tail clipped 5s early for a
-  // delivery that will never happen.
+  // The non-truncated path already resolved this before its cadence wait; only
+  // the truncated path, whose expiring grants are only known after the metadata
+  // batches, still has to ask.
   const mayAlertOnGrants = grantExpiring.length > 0 && protectedReportingEnabled;
-  // The cooldown is read only when this sweep could send: nothing is read
-  // for a sweep that has no expiring grant or runs with the cadence off.
-  const grantCooldown = mayAlertOnGrants
-    ? await readGrantAlertCooldown(supabaseAdmin, { deadlineMs: deliveryDeadlineMs })
-    : { readable: true, at: null };
-  // An UNREADABLE cooldown is an active one: the alert is skipped and a later
-  // sweep retries, so a store outage can never turn into repeated email.
-  const cooldownFree = grantCooldown.readable && (
-    grantCooldown.at === null ||
-    (healthNow.getTime() - grantCooldown.at) > HEALTH_ALERT_COOLDOWN_MS
-  );
-  const wantsToSendGrantAlert = mayAlertOnGrants && cooldownFree && await checkHealthAlertsEnabled();
+  if (!accountRead.truncated) {
+    grantAlertDeliverable = grantAlertDeliverable && mayAlertOnGrants;
+  } else {
+    grantAlertDeliverable = await resolveGrantAlertDeliverable(mayAlertOnGrants);
+  }
+  const wantsToSendGrantAlert = grantAlertDeliverable;
   const tailDeadlineMs = computeHealthTailDeadlineMs(
     input.requestStartedAt,
     healthDeadlineMs,
@@ -3533,7 +3571,7 @@ async function reportAccountHealth(input: {
     : lastHealthAlertSentAt?.getTime() ?? null;
   const shouldSendHealthAlert = healthPercentage < HEALTH_THRESHOLD_PERCENT &&
     (healthAlertCooldownTs === null || (healthNow.getTime() - healthAlertCooldownTs) > HEALTH_ALERT_COOLDOWN_MS) &&
-    await checkHealthAlertsEnabled();
+    await checkHealthAlertsEnabled(grantDeliveryDeadlineMs);
 
   if (shouldSendHealthAlert) {
     console.log(`[health-alert] Health ${healthPercentage}% is below threshold ${HEALTH_THRESHOLD_PERCENT}%, sending admin alert`);

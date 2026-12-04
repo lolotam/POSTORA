@@ -126,11 +126,15 @@ Deno.test("the bindings reserve is capped to half of a short remaining slice", (
 Deno.test("a cadence read may not strand grant alert delivery", () => {
   const start = 1_700_000_000_000;
   const healthDeadline = start + WORKER_HEALTH_DEADLINE_MS;
-  // No expiring grant to deliver: fleet scoring keeps the whole health budget.
-  assertEquals(computeCadenceRowsWaitDeadlineMs(start, healthDeadline, false), healthDeadline);
-  // Verified expiring grants: stop waiting after the bounded delivery window,
+  const deliveryDeadline = healthDeadline - GRANT_ALERT_DELIVERY_RESERVE_MS;
+  // No DELIVERABLE grant alert: fleet scoring keeps the whole health budget.
+  assertEquals(
+    computeCadenceRowsWaitDeadlineMs(start, healthDeadline, false, deliveryDeadline),
+    healthDeadline,
+  );
+  // A deliverable grant alert: stop waiting after the bounded delivery window,
   // long before the 57s worker health deadline.
-  const capped = computeCadenceRowsWaitDeadlineMs(start, healthDeadline, true);
+  const capped = computeCadenceRowsWaitDeadlineMs(start, healthDeadline, true, deliveryDeadline);
   assertEquals(capped, start + GRANT_ALERT_CADENCE_WAIT_MS);
   assertEquals(capped < healthDeadline, true);
   // The window must leave the delivery reserve intact before the 60s kill.
@@ -140,10 +144,28 @@ Deno.test("a cadence read may not strand grant alert delivery", () => {
   );
 });
 
+// The relative window alone is not enough: a grant verified at +56s would still
+// be allowed to hold delivery until +57s and leave the same ~3s this exists to
+// avoid. The absolute delivery cutoff has to win.
+Deno.test("a grant verified just before the health deadline cannot consume the delivery reserve", () => {
+  const start = 1_700_000_000_000;
+  const healthDeadline = start + WORKER_HEALTH_DEADLINE_MS;
+  const deliveryDeadline = healthDeadline - GRANT_ALERT_DELIVERY_RESERVE_MS;
+  const lateGrantAt = healthDeadline - 1_000;
+  const capped = computeCadenceRowsWaitDeadlineMs(lateGrantAt, healthDeadline, true, deliveryDeadline);
+  assertEquals(capped, deliveryDeadline);
+  // The delivery reserve is still intact at the point the cadence read stops.
+  assertEquals(healthDeadline - capped, GRANT_ALERT_DELIVERY_RESERVE_MS);
+  assertEquals(WORKER_CEILING_MS - (capped - start) > GRANT_ALERT_DELIVERY_RESERVE_MS, true);
+});
+
 Deno.test("the cadence wait deadline never extends a fast sweep's own deadline", () => {
   const start = 1_700_000_000_000;
   const fastDeadline = start + 1_000;
-  assertEquals(computeCadenceRowsWaitDeadlineMs(start, fastDeadline, true), fastDeadline);
+  assertEquals(
+    computeCadenceRowsWaitDeadlineMs(start, fastDeadline, true, start + 50_000),
+    fastDeadline,
+  );
 });
 
 Deno.test("grant slice deadline reserves tail resume budget and respects grant cap", () => {

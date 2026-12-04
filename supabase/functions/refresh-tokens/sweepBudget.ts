@@ -141,20 +141,33 @@ export function computeGrantBindingsDeadlineMs(
 export const GRANT_ALERT_CADENCE_WAIT_MS = 1_500;
 
 /**
+ * Wall time the grant-alert ELIGIBILITY reads (persisted cooldown plus the
+ * admin alert toggle) may take before the tail scan starts.
+ *
+ * These reads decide whether the tail and the cadence wait have to reserve
+ * delivery budget at all, so they must be cheap: a stalled cooldown read must
+ * never eat the tail window it is only meant to size.
+ */
+export const GRANT_ELIGIBILITY_IO_BUDGET_MS = 750;
+
+/**
  * Caps how long `readCadenceRows` may still delay grant alert delivery.
  *
- * A sweep with no expiring grant keeps the full health deadline so fleet
- * scoring is never cut short for nothing; only a sweep that has a verified
- * grant alert to deliver stops waiting and scores the fleet on what the
- * cadence read has produced so far.
+ * A sweep with no deliverable grant alert keeps the full health deadline so
+ * fleet scoring is never cut short for nothing. A sweep that HAS one stops
+ * waiting at the EARLIER of a relative window and the ABSOLUTE point by which
+ * delivery must start — the relative window alone would let a grant verified
+ * at +56s still hold delivery until +57s and leave the same ~3s this exists to
+ * avoid.
  */
 export function computeCadenceRowsWaitDeadlineMs(
   nowMs: number,
   healthDeadlineMs: number,
-  hasExpiringGrants: boolean,
+  hasDeliverableGrantAlert: boolean,
+  grantDeliveryDeadlineMs: number,
 ): number {
-  if (!hasExpiringGrants) return healthDeadlineMs;
-  return Math.min(healthDeadlineMs, nowMs + GRANT_ALERT_CADENCE_WAIT_MS);
+  if (!hasDeliverableGrantAlert) return healthDeadlineMs;
+  return Math.min(healthDeadlineMs, nowMs + GRANT_ALERT_CADENCE_WAIT_MS, grantDeliveryDeadlineMs);
 }
 
 /**
