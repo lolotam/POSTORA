@@ -177,6 +177,31 @@ function renderSetup() {
   );
 }
 
+function makeDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/** Walks the owner through the name dialog and the risk disclaimer into an onboarding. */
+async function startQrOnboarding() {
+  fireEvent.click(screen.getByRole("button", { name: "Connect with QR code" }));
+  const nameDialog = await screen.findByRole("dialog", { name: "Name this connection" });
+  fireEvent.change(within(nameDialog).getByLabelText("Connection name"), {
+    target: { value: "Direct line" },
+  });
+  fireEvent.click(within(nameDialog).getByRole("button", { name: "Continue" }));
+  const disclaimer = await screen.findByRole("dialog", {
+    name: "Before you connect with Direct QR",
+  });
+  fireEvent.click(within(disclaimer).getByRole("checkbox"));
+  fireEvent.click(within(disclaimer).getByRole("button", { name: "Continue to QR scanner" }));
+}
+
 describe("WhatsAppSetup QR reconnect", () => {
   const sampleQrAccount = {
     id: "qr-acc-1",
@@ -202,6 +227,34 @@ describe("WhatsAppSetup QR reconnect", () => {
       screen.getByText("Disconnected. Scan a new QR code with the same phone to restore it."),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
+  });
+
+  it("keeps the component-local onboarding lock while create_and_get_qr runs, and opens the scanner for the provisioned account", async () => {
+    const onboardingDeferred = makeDeferred<{ data: { social_account_id: string }; error: null }>();
+    invoke.mockReturnValue(onboardingDeferred.promise);
+
+    renderSetup();
+
+    await startQrOnboarding();
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
+        body: { action: "create_and_get_qr", risk_consent: true, connection_name: "Direct line" },
+      });
+    });
+
+    // The connect button is locked while the request runs, so no second onboarding starts.
+    expect(screen.getByRole("button", { name: "Connect with QR code" })).toBeDisabled();
+
+    await act(async () => {
+      onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+      await onboardingDeferred.promise;
+    });
+
+    // The provisioned account opens its scanner.
+    await waitFor(() => {
+      expect(screen.getByTestId("qr-scanner")).toHaveAttribute("data-account-id", "wa-new-1");
+    });
   });
 
   it("invokes whatsapp-evolution-bridge with reconnect_qr and mounts scanner for that id", async () => {

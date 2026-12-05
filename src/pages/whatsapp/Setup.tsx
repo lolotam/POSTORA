@@ -231,14 +231,18 @@ function lastConnectedMs(account: MessagingAccount): number {
 }
 
 /**
- * Module-level owner for the QR reconnect lock so leaving /messaging/whatsapp/setup
+ * Module-level owner for the QR operation lock so leaving /messaging/whatsapp/setup
  * and returning while a reconnect_qr (or mismatch retry) is still in flight preserves
- * the disabled state and synchronous mutual exclusion across Setup remounts.
+ * the disabled state and synchronous mutual exclusion across Setup remounts. The same
+ * slot holds a QR onboarding (create_and_get_qr), so a reconnect and an onboarding
+ * exclude each other across Connect-tab switches and route remounts too.
  *
  * Scoped by authenticated user id and cleared on sign-out so signing out and signing
  * in as another user (or re-signing in) without a full page reload never inherits a
  * previous session's pending reconnect, and a stale request settling later can only
- * release the exact (userScope, token) entry it acquired.
+ * release the exact (userScope, token) entry it acquired. An onboarding lock is the
+ * exception: its request is still running on the server, so it survives the sign-out
+ * and is released by the request itself.
  *
  * A module-level store is smaller and fits better than an app-level Context here:
  * WhatsAppWorkspaceProvider unmounts whenever the user leaves /messaging/whatsapp/*,
@@ -247,14 +251,26 @@ function lastConnectedMs(account: MessagingAccount): number {
  */
 const ANONYMOUS_QR_RECONNECT_SCOPE = "__anonymous__";
 
-type ScopedQrReconnectLock = {
-  accountId: string;
-  token: symbol;
-};
+/**
+ * The one QR slot an owner can hold at a time. `reconnect` and `onboarding` are mutually
+ * exclusive: a `reconnect_qr` and a `create_and_get_qr` must never run for the same owner
+ * at the same time, not even when one of them was started before the other component
+ * (re)mounted, because the slot lives above the component.
+ */
+type SetupQrOperationLock =
+  | { kind: "reconnect"; accountId: string; token: symbol }
+  | { kind: "onboarding"; token: symbol };
 
-const setupQrReconnectLocksByUser = new Map<string, ScopedQrReconnectLock>();
+const setupQrReconnectLocksByUser = new Map<string, SetupQrOperationLock>();
 const userSessionEpochs = new Map<string, number>();
 const setupQrReconnectListeners = new Set<() => void>();
+/**
+ * A `create_and_get_qr` that provisioned an account while its component was unmounted.
+ * The provisioned account id is kept here so the scanner can still be opened for it when
+ * the owner comes back, instead of leaving the Evolution instance orphaned until the
+ * server sweeps it.
+ */
+const pendingProvisionedOnboardingByUser = new Map<string, { accountId: string; epoch: number }>();
 let activeSetupUserScope: string | null = null;
 let lastObservedAuthUserId: string | null | undefined = undefined;
 let authListenerSubscription: { unsubscribe?: () => void } | null = null;
@@ -273,7 +289,15 @@ function invalidateUserSetupSession(
   if (options?.clearActiveIfMatching && activeSetupUserScope === userScopeKey) {
     activeSetupUserScope = null;
   }
-  if (setupQrReconnectLocksByUser.delete(userScopeKey)) {
+  // A provisioned account from the ended session can never be resumed by it.
+  pendingProvisionedOnboardingByUser.delete(userScopeKey);
+  const lock = setupQrReconnectLocksByUser.get(userScopeKey);
+  // A reconnect lock dies with its session, but an onboarding lock outlives it: the
+  // `create_and_get_qr` request is still running on the server, so releasing the slot
+  // here would let the next session start a duplicate onboarding for the same owner.
+  // The lock is released by the request's own `finally` when it settles.
+  if (lock && lock.kind === "reconnect") {
+    setupQrReconnectLocksByUser.delete(userScopeKey);
     notifyQrReconnectListeners();
   }
 }
@@ -332,7 +356,7 @@ function tryAcquireSetupQrReconnectLock(
 ): (() => void) | null {
   if (setupQrReconnectLocksByUser.has(userScopeKey)) return null;
   const token = Symbol(accountId);
-  setupQrReconnectLocksByUser.set(userScopeKey, { accountId, token });
+  setupQrReconnectLocksByUser.set(userScopeKey, { kind: "reconnect", accountId, token });
   notifyQrReconnectListeners();
   return () => {
     const current = setupQrReconnectLocksByUser.get(userScopeKey);
@@ -340,6 +364,51 @@ function tryAcquireSetupQrReconnectLock(
     setupQrReconnectLocksByUser.delete(userScopeKey);
     notifyQrReconnectListeners();
   };
+}
+
+/**
+ * Takes the same per-owner slot as a reconnect, so a `create_and_get_qr` and a
+ * `reconnect_qr` exclude each other across remounts: whichever started first holds the
+ * slot until it settles.
+ */
+function tryAcquireSetupQrOnboardingLock(userScopeKey: string): (() => void) | null {
+  if (setupQrReconnectLocksByUser.has(userScopeKey)) return null;
+  const token = Symbol("qr-onboarding");
+  setupQrReconnectLocksByUser.set(userScopeKey, { kind: "onboarding", token });
+  notifyQrReconnectListeners();
+  return () => {
+    const current = setupQrReconnectLocksByUser.get(userScopeKey);
+    if (current?.token !== token) return;
+    setupQrReconnectLocksByUser.delete(userScopeKey);
+    notifyQrReconnectListeners();
+  };
+}
+
+/** Keeps a provisioned account id for an onboarding that resolved while unmounted. */
+function storePendingProvisionedOnboarding(userScopeKey: string, accountId: string): void {
+  pendingProvisionedOnboardingByUser.set(userScopeKey, {
+    accountId,
+    epoch: userSessionEpochs.get(userScopeKey) ?? 0,
+  });
+}
+
+/**
+ * Takes the provisioned account id of an onboarding that resolved while its component was
+ * unmounted, or null when there is none or when it belongs to an ended session.
+ */
+function consumePendingProvisionedOnboarding(userScopeKey: string): string | null {
+  const pending = pendingProvisionedOnboardingByUser.get(userScopeKey);
+  if (!pending) return null;
+  pendingProvisionedOnboardingByUser.delete(userScopeKey);
+  // The owner signed out or switched users while the onboarding was running, so the
+  // provisioned account belongs to a session that no longer exists.
+  if ((userSessionEpochs.get(userScopeKey) ?? 0) !== pending.epoch) return null;
+  return pending.accountId;
+}
+
+/** Drops a provisioned account id that was never scanned. */
+function discardPendingProvisionedOnboarding(userScopeKey: string): void {
+  pendingProvisionedOnboardingByUser.delete(userScopeKey);
 }
 
 export default function Setup() {
@@ -394,17 +463,42 @@ export default function Setup() {
   // from and back to Setup, while staying isolated per authenticated user.
   const prevUserScopeRef = useRef(userScopeKey);
   const mountedScopeSyncedRef = useRef(false);
-  const getQrReconnectingIdSnapshot = useCallback(
-    () => setupQrReconnectLocksByUser.get(userScopeKey)?.accountId ?? null,
-    [userScopeKey],
-  );
+  const getQrReconnectingIdSnapshot = useCallback(() => {
+    const lock = setupQrReconnectLocksByUser.get(userScopeKey);
+    return lock && lock.kind === "reconnect" ? lock.accountId : null;
+  }, [userScopeKey]);
   const qrReconnectingId = useSyncExternalStore(
     subscribeQrReconnectLock,
     getQrReconnectingIdSnapshot,
     getQrReconnectingIdSnapshot,
   );
+  const getQrOnboardingBusySnapshot = useCallback(() => {
+    const lock = setupQrReconnectLocksByUser.get(userScopeKey);
+    return Boolean(lock && lock.kind === "onboarding");
+  }, [userScopeKey]);
+  const qrOnboardingBusy = useSyncExternalStore(
+    subscribeQrReconnectLock,
+    getQrOnboardingBusySnapshot,
+    getQrOnboardingBusySnapshot,
+  );
   const tryAcquireQrReconnectLock = useCallback(
     (accountId: string) => tryAcquireSetupQrReconnectLock(userScopeKey, accountId),
+    [userScopeKey],
+  );
+  const tryAcquireQrOnboardingLock = useCallback(
+    () => tryAcquireSetupQrOnboardingLock(userScopeKey),
+    [userScopeKey],
+  );
+  const reportProvisionedAccountId = useCallback(
+    (accountId: string) => storePendingProvisionedOnboarding(userScopeKey, accountId),
+    [userScopeKey],
+  );
+  const consumePendingProvisionedAccountId = useCallback(
+    () => consumePendingProvisionedOnboarding(userScopeKey),
+    [userScopeKey],
+  );
+  const discardPendingProvisionedAccountId = useCallback(
+    () => discardPendingProvisionedOnboarding(userScopeKey),
     [userScopeKey],
   );
   const captureSessionGuard = useCallback(() => {
@@ -414,13 +508,57 @@ export default function Setup() {
       activeSetupUserScope === startUserScope &&
       (userSessionEpochs.get(startUserScope) ?? 0) === startUserEpoch;
   }, [userScopeKey]);
+  /**
+   * A guard for a request whose result must not outlive the session that started it.
+   *
+   * It checks the scope and epoch captured when the request started AND the live
+   * authenticated session, because the last user to render Setup is not necessarily the
+   * user the live session belongs to: the owner can sign out or switch users while Setup
+   * is unmounted, and the auth event may never reach this page.
+   */
+  const captureLiveSessionGuard = useCallback(() => {
+    const startUserScope = userScopeKey;
+    const startUserEpoch = userSessionEpochs.get(startUserScope) ?? 0;
+    const expectedUserId =
+      startUserScope === ANONYMOUS_QR_RECONNECT_SCOPE ? null : startUserScope;
+    return async (): Promise<boolean> => {
+      if (activeSetupUserScope !== startUserScope) return false;
+      if ((userSessionEpochs.get(startUserScope) ?? 0) !== startUserEpoch) return false;
+      if (typeof supabase?.auth?.getSession !== "function") return true;
+      try {
+        const { data } = await supabase.auth.getSession();
+        const liveUserId = typeof data?.session?.user?.id === "string" ? data.session.user.id : null;
+        return liveUserId === expectedUserId;
+      } catch {
+        // The live session could not be read, so it cannot be confirmed to be the one
+        // that started the request: the result is dropped instead of applied blindly.
+        return false;
+      }
+    };
+  }, [userScopeKey]);
   const qrReconnectLock = useMemo<WhatsAppQrReconnectLock>(
     () => ({
       reconnectingId: qrReconnectingId,
       tryAcquire: tryAcquireQrReconnectLock,
       captureSessionGuard,
+      captureLiveSessionGuard,
+      onboardingBusy: qrOnboardingBusy,
+      tryAcquireOnboarding: tryAcquireQrOnboardingLock,
+      reportProvisionedAccount: reportProvisionedAccountId,
+      consumePendingProvisionedAccountId,
+      discardPendingProvisionedAccountId,
     }),
-    [captureSessionGuard, qrReconnectingId, tryAcquireQrReconnectLock],
+    [
+      captureLiveSessionGuard,
+      captureSessionGuard,
+      consumePendingProvisionedAccountId,
+      discardPendingProvisionedAccountId,
+      qrOnboardingBusy,
+      qrReconnectingId,
+      reportProvisionedAccountId,
+      tryAcquireQrOnboardingLock,
+      tryAcquireQrReconnectLock,
+    ],
   );
   const blockedCleanupTokenRef = useRef<string | null>(null);
   // The location key of the automatic cleanup replace this page wrote, plus the account it

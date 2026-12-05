@@ -159,6 +159,21 @@ export interface WhatsAppQrReconnectLock {
   reconnectingId: string | null;
   tryAcquire: (accountId: string) => (() => void) | null;
   captureSessionGuard?: () => () => boolean;
+  /**
+   * A guard for a request whose result must not outlive the session that started it.
+   * It verifies the live authenticated session on top of the scope and epoch.
+   */
+  captureLiveSessionGuard?: () => () => Promise<boolean>;
+  /** True while a QR onboarding (`create_and_get_qr`) holds the owner's QR slot. */
+  onboardingBusy?: boolean;
+  /** Takes the owner's QR slot for an onboarding, or null when the slot is taken. */
+  tryAcquireOnboarding?: () => (() => void) | null;
+  /** Records a provisioned account id whose onboarding resolved while unmounted. */
+  reportProvisionedAccount?: (accountId: string) => void;
+  /** Takes the provisioned account id of an onboarding that resolved while unmounted. */
+  consumePendingProvisionedAccountId?: () => string | null;
+  /** Drops a provisioned account id that was never scanned. */
+  discardPendingProvisionedAccountId?: () => void;
 }
 
 /**
@@ -226,6 +241,9 @@ export function WhatsAppSetup({
   const [qrAccountId, setQrAccountId] = useState<string | null>(null);
   const qrOpenerRef = useRef<HTMLElement | null>(null);
   const [qrConnecting, setQrConnecting] = useState(false);
+  // The component-local half of the onboarding lock. The owner's slot above the
+  // component is the source of truth, so a remount keeps the lock; this ref only covers
+  // the window between taking the slot and the next render.
   const qrOnboardingLockRef = useRef(false);
   const isMountedRef = useRef(true);
   useEffect(() => {
@@ -234,7 +252,10 @@ export function WhatsAppSetup({
       isMountedRef.current = false;
     };
   }, []);
-  const isQrOnboardingLocked = () => qrOnboardingLockRef.current;
+  // True while an onboarding holds the owner's QR slot, even when it was started by a
+  // component that is no longer mounted.
+  const onboardingBusy = qrReconnectLock?.onboardingBusy ?? false;
+  const isQrOnboardingLocked = () => qrOnboardingLockRef.current || onboardingBusy;
   const [switchTarget, setSwitchTarget] = useState<MessagingAccount | null>(null);
   const [disconnectTarget, setDisconnectTarget] = useState<MessagingAccount | null>(null);
   const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
@@ -269,7 +290,19 @@ export function WhatsAppSetup({
   const isQrReconnectLocked = () =>
     internalQrReconnectLockRef.current !== null || qrReconnectingId !== null;
   const isQrOperationLocked = () => isQrOnboardingLocked() || isQrReconnectLocked();
-  const qrOperationBusy = qrConnecting || qrReconnectingId !== null;
+  const qrOperationBusy = qrConnecting || qrReconnectingId !== null || onboardingBusy;
+
+  /**
+   * Takes the owner's QR slot for an onboarding. Without a parent lock the component
+   * owns the lock for as long as it stays mounted.
+   */
+  const tryAcquireQrOnboardingLock = (): (() => void) | null => {
+    if (qrReconnectLock?.tryAcquireOnboarding) {
+      return qrReconnectLock.tryAcquireOnboarding();
+    }
+    if (qrOnboardingLockRef.current) return null;
+    return () => {};
+  };
 
   // Mirrors the bridge's validation (trim, non-empty, <= 60) so an invalid name is
   // never sent for the server to substitute.
@@ -338,6 +371,18 @@ export function WhatsAppSetup({
     return () => isMountedRef.current;
   };
 
+  /**
+   * The guard for a request whose result must not outlive the session that started it.
+   * Without a parent lock it falls back to the mounted check the reconnect uses.
+   */
+  const captureQrLiveSessionGuard = () => {
+    if (qrReconnectLock?.captureLiveSessionGuard) {
+      return qrReconnectLock.captureLiveSessionGuard();
+    }
+    const isSessionActive = captureQrSessionGuard();
+    return async () => isSessionActive();
+  };
+
   // Reconnect-in-place keeps the account row, so the AI agent setup and history attached
   // to it survive; the scanner that mounts on success polls the same id.
   // Both list-initiated reconnects and mismatch retries inside the scanner share this lock
@@ -393,23 +438,57 @@ export function WhatsAppSetup({
   const handleQrOnboardingProceed = async () => {
     setQrDisclaimerOpen(false);
     if (isQrOperationLocked()) return;
+    const releaseOnboardingLock = tryAcquireQrOnboardingLock();
+    if (!releaseOnboardingLock) return;
     qrOnboardingLockRef.current = true;
     setQrConnecting(true);
+    const isSessionActive = captureQrLiveSessionGuard();
     try {
       const { data, error } = await supabase.functions.invoke("whatsapp-evolution-bridge", {
         body: { action: "create_and_get_qr", risk_consent: true, connection_name: connectionName },
       });
       if (error || data?.error) throw new Error(error?.message || data?.error || t("setup.qrFailedFallback", "Unable to start QR connection"));
-      if (isMountedRef.current) setQrAccountId(data.social_account_id);
-    } catch (error) {
+      const provisionedAccountId = data?.social_account_id;
+      if (!provisionedAccountId) {
+        throw new Error(t("setup.qrFailedFallback", "Unable to start QR connection"));
+      }
+      // The owner may have signed out or switched users while the request ran, so the
+      // result is dropped instead of opening a scanner or a toast for the wrong session.
+      if (!(await isSessionActive())) return;
       if (isMountedRef.current) {
+        setQrAccountId(provisionedAccountId);
+      } else {
+        // The component is gone, but the server already provisioned the account. The id is
+        // kept above the component so the scanner can still be opened for it when the
+        // owner comes back, instead of orphaning the Evolution instance.
+        qrReconnectLock?.reportProvisionedAccount?.(provisionedAccountId);
+        queryClient.invalidateQueries({ queryKey: ["social_accounts"] });
+        queryClient.invalidateQueries({ queryKey: ["messaging_accounts"] });
+        queryClient.invalidateQueries({ queryKey: ["whatsapp-reconnectable-qr"] });
+      }
+    } catch (error) {
+      if (await isSessionActive()) {
         toast({ platform: "whatsapp", title: t("setup.qrFailed", "QR connection failed"), description: error instanceof Error ? error.message : t("setup.qrFailedFallback", "Unable to start QR connection"), variant: "destructive" });
       }
     } finally {
       qrOnboardingLockRef.current = false;
+      releaseOnboardingLock();
       if (isMountedRef.current) setQrConnecting(false);
     }
   };
+
+  // An onboarding that resolved while this component was unmounted provisioned an account
+  // the owner still has to scan, so the scanner is opened for it as soon as the component
+  // mounts again for the same owner.
+  const resumedProvisionedAccountRef = useRef<string | null>(null);
+  useEffect(() => {
+    const consumePending = qrReconnectLock?.consumePendingProvisionedAccountId;
+    if (!consumePending) return;
+    const provisionedAccountId = consumePending();
+    if (!provisionedAccountId) return;
+    resumedProvisionedAccountRef.current = provisionedAccountId;
+    setQrAccountId(provisionedAccountId);
+  }, [qrReconnectLock]);
 
   const handleConnect = (mode: "cloud_api" | "coexistence") => {
     if (tpStatus === "pending") {
@@ -529,7 +608,8 @@ export function WhatsAppSetup({
   // Share one lock across Meta and Direct QR rows so any active delete, QR reconnect,
   // or QR onboarding request prevents a permanent-delete confirmation from opening and
   // racing with the QR scanner dialog.
-  const deleteLocked = deleteDisconnected.isPending || qrReconnectingId !== null || qrConnecting;
+  const deleteLocked =
+    deleteDisconnected.isPending || qrReconnectingId !== null || qrConnecting || onboardingBusy;
 
   const hideConnectButtons = tpStatus === "not_started";
 
@@ -735,7 +815,11 @@ export function WhatsAppSetup({
                   </div>
                   <DisconnectedAccountActions
                     reconnectPending={qrReconnectingId === account.id}
-                    reconnectLocked={(qrReconnectingId !== null && qrReconnectingId !== account.id) || qrConnecting}
+                    reconnectLocked={
+                      (qrReconnectingId !== null && qrReconnectingId !== account.id) ||
+                      qrConnecting ||
+                      onboardingBusy
+                    }
                     deletePending={isDeleting(account.id)}
                     deleteLocked={deleteLocked}
                     onReconnect={(event) => void handleQrReconnect(account.id, event.currentTarget)}
@@ -756,6 +840,12 @@ export function WhatsAppSetup({
         onOpenChange={(open) => {
           if (open || !qrAccountId) return;
           discardPendingQr.mutate(qrAccountId);
+          // A provisioned account that was resumed from an unmounted onboarding is dropped
+          // with its scanner, so a later visit does not reopen it.
+          if (resumedProvisionedAccountRef.current === qrAccountId) {
+            resumedProvisionedAccountRef.current = null;
+            qrReconnectLock?.discardPendingProvisionedAccountId?.();
+          }
           setQrAccountId(null);
         }}
       >
