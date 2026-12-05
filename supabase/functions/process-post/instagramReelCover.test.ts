@@ -5123,9 +5123,21 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
         ] as const;
 
         for (const site of terminalSites) {
-          for (const parentScenario of ["completed_rollup", "failed_with_failed_list_read", "still_processing"] as const) {
-            // Limit parent_failed/processing variants to representative sites plus BL to avoid redundant matrix bloat while covering every branch
-            if (parentScenario !== "completed_rollup" && site !== "business_login_insert_ig_row" && site !== "pre_loop_abandon") {
+          for (
+            const parentScenario of [
+              "completed_rollup",
+              "failed_with_failed_list_read",
+              "completed_with_failed_list_read",
+              "still_processing",
+            ] as const
+          ) {
+            // Cover degraded list reads across legacy abandon, Business Login, and legacy unfenced Threads image.
+            if (
+              parentScenario !== "completed_rollup" &&
+              site !== "business_login_insert_ig_row" &&
+              site !== "pre_loop_abandon" &&
+              site !== "fallback_settle"
+            ) {
               continue;
             }
             let nowMs = Date.now();
@@ -5133,12 +5145,18 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
             const isPreLoop = site === "pre_loop_abandon";
             const isFallback = site === "fallback_settle";
             const isStoryOnReel = site === "story_on_reel_recovery";
+            const isFailedListRead = parentScenario === "failed_with_failed_list_read" ||
+              parentScenario === "completed_with_failed_list_read";
+            const isCompletedParent = parentScenario === "completed_rollup" ||
+              parentScenario === "completed_with_failed_list_read";
             const webhooks: Array<Record<string, unknown>> = [];
+            const systemLogs: Array<Record<string, unknown>> = [];
             const enrichmentCalls: string[] = [];
             let settleCalls = 0;
             let pollCalls = 0;
             let terminalReadCallsAfterSettle = 0;
             let settledAlreadyTerminal = false;
+            let failListReads = isFailedListRead;
             const postMetadata: Record<string, unknown> = {
               instagram_post_type: isStoryOnReel ? ["reel", "story"] : ["reel"],
               instagram_first_comment: "First!",
@@ -5159,7 +5177,7 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
             }
             const attemptStartedAt = new Date(nowMs - 60_000).toISOString();
             if (isFallback) {
-              // Business Login image/video fallback path where resume uses settlePlatformPost directly (e.g. Threads IMAGE)
+              // Legacy unfenced Threads IMAGE path where imageAttemptFence returns undefined.
               (resumeRow.response_data.deferred as Record<string, unknown>).kind = "threads";
               (resumeRow.response_data.deferred as Record<string, unknown>).media_type = "IMAGE";
               (resumeRow.response_data.deferred as Record<string, unknown>).attempt_started_at = attemptStartedAt;
@@ -5218,14 +5236,16 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
                     }
                     return Response.json(resumeRow);
                   }
-                  // List read in finishDeferredPost:
-                  if (parentScenario === "failed_with_failed_list_read") {
+                  if (failListReads) {
                     return Response.json({ message: "list read failed" }, { status: 500 });
                   }
                   return Response.json([{
                     ...resumeRow,
-                    status: parentScenario === "completed_rollup" ? "success" : "pending",
-                    platform_post_url: parentScenario === "completed_rollup" ? "https://www.instagram.com/reel/final/" : null,
+                    status: isCompletedParent ? "success" : parentScenario === "still_processing" ? "pending" : "failed",
+                    platform_post_url: isCompletedParent
+                      ? (isFallback ? "https://www.threads.com/@th_user/post/final" : "https://www.instagram.com/reel/final/")
+                      : null,
+                    error_message: parentScenario === "failed_with_failed_list_read" ? "Winner failed" : null,
                   }]);
                 }
                 if (table === "posts") {
@@ -5235,12 +5255,16 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
                         postMetadata.final_notification_sent != null) {
                       return Response.json([]);
                     }
+                    if (url.searchParams.get("metadata->>final_notified_at") === "is.null" &&
+                        postMetadata.final_notified_at != null) {
+                      return Response.json([]);
+                    }
                     if (body.metadata) Object.assign(postMetadata, body.metadata);
                     return Response.json([{ id: POST }]);
                   }
                   const resolvedStatus = !settledAlreadyTerminal
                     ? "processing"
-                    : parentScenario === "completed_rollup"
+                    : isCompletedParent
                     ? "completed"
                     : parentScenario === "failed_with_failed_list_read"
                     ? "failed"
@@ -5286,10 +5310,10 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
                 }
                 if (table === "media_file_providers") return Response.json([]);
                 if (table === "app_settings") {
-                return Response.json(url.searchParams.get("key") === "eq.cdn_storage"
-                  ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
-                  : null);
-              }
+                  return Response.json(url.searchParams.get("key") === "eq.cdn_storage"
+                    ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
+                    : null);
+                }
                 if (table === "profiles") return Response.json({ id: OWNER, preferred_timezone: "UTC" });
                 if (table === "rpc/prepare_instagram_story") return Response.json(true);
                 if (table === "rpc/record_published_story") return Response.json({ message: "story rpc down" }, { status: 500 });
@@ -5297,16 +5321,21 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
                 if (table === "rpc/partner_settle_platform_post") {
                   settleCalls += 1;
                   settledAlreadyTerminal = true;
-                  const winnerStatus = parentScenario === "completed_rollup" ? "success" : "failed";
+                  const winnerStatus = isCompletedParent ? "success" : "failed";
                   resumeRow = {
                     ...resumeRow,
                     status: winnerStatus,
-                    platform_post_url: winnerStatus === "success" ? "https://www.instagram.com/reel/final/" : null,
+                    platform_post_url: winnerStatus === "success"
+                      ? (isFallback ? "https://www.threads.com/@th_user/post/final" : "https://www.instagram.com/reel/final/")
+                      : null,
                     error_message: winnerStatus === "failed" ? "Winner failed" : null,
                   };
                   return Response.json({ platform_post_id: RESUME_ROW_ID, settled: false, reason: "already terminal" });
                 }
-                if (table === "system_logs") return new Response(null, { status: 201 });
+                if (table === "system_logs") {
+                  systemLogs.push(await req.json() as Record<string, unknown>);
+                  return new Response(null, { status: 201 });
+                }
                 if (table === "api_logs") return req.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
                 return Response.json([]);
               };
@@ -5320,7 +5349,7 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
                 { now: () => nowMs },
               );
               await Promise.allSettled(waitUntilPromises);
-              for (let i = 0; i < 20 && webhooks.length === 0 && parentScenario !== "still_processing"; i++) {
+              for (let i = 0; i < 20 && webhooks.length === 0 && parentScenario !== "still_processing" && !isFailedListRead; i++) {
                 await new Promise((r) => setTimeout(r, 10));
               }
 
@@ -5352,8 +5381,37 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
                 assertEquals(repeatBody.notified, false);
                 assertEquals(webhooks.filter((w) => w.event === "post.completed").length, 1);
               } else {
-                const failedHooks = webhooks.filter((w) => w.event === "post.failed");
-                assertEquals(failedHooks.length, 1, `${site}: failed parent with failed list read must send post.failed webhook`);
+                // Degraded list read during unconfirmed terminal recovery must withhold notification and leave marker unclaimed.
+                assertEquals(webhooks.length, 0, `${site}/${parentScenario}: degraded read must send 0 webhooks`);
+                assertEquals(postMetadata.final_notified_at, undefined, `${site}/${parentScenario}: marker must remain unclaimed`);
+                assertEquals(
+                  systemLogs.some((l) => (l.metadata as Record<string, unknown>)?.event === "unconfirmed_terminal_notification_read_degraded"),
+                  true,
+                  `${site}/${parentScenario}: must log unconfirmed_terminal_notification_read_degraded`,
+                );
+
+                // Subsequent retry once reads recover must deliver the complete final notification.
+                failListReads = false;
+                const repeatRes = await handleProcessPostRequest(
+                  new Request(`${ORIGIN}/functions/v1/process-post`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+                    body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+                  }),
+                  { now: () => nowMs },
+                );
+                await Promise.allSettled(waitUntilPromises);
+                const expectedEvent = isCompletedParent ? "post.completed" : "post.failed";
+                for (let i = 0; i < 20 && webhooks.filter((w) => w.event === expectedEvent).length === 0; i++) {
+                  await new Promise((r) => setTimeout(r, 10));
+                }
+                assertEquals(repeatRes.status, 200);
+                const repeatBody = await repeatRes.json() as { notified: boolean };
+                assertEquals(repeatBody.notified, true);
+                const deliveredHooks = webhooks.filter((w) => w.event === expectedEvent);
+                assertEquals(deliveredHooks.length, 1, `${site}/${parentScenario}: retry must deliver complete ${expectedEvent} webhook`);
+                const deliveredData = deliveredHooks[0].data as { platform_results_list?: unknown[] };
+                assertEquals(Array.isArray(deliveredData?.platform_results_list) && deliveredData.platform_results_list.length > 0, true);
               }
             } finally {
               if (previousWaitUntil) {
@@ -5366,7 +5424,146 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
         }
       });
 
-      await test.step("PRRT_kwDOTBx00c6_wtqW: already_terminal and unconfirmed_terminal abandon recovery notify when post.status already rolled up", async () => {
+      await test.step("Item 4 (Story-only fallback): unconfirmed abandon with recorded carried story does not claim or notify on degraded list read", async () => {
+        const nowMs = Date.now();
+        const story1 = { id: "story-only-1", url: "https://www.instagram.com/stories/fixture/story-only/" };
+        const webhooks: Array<Record<string, unknown>> = [];
+        const systemLogs: Array<Record<string, unknown>> = [];
+        const postMetadata: Record<string, unknown> = {
+          instagram_post_type: ["reel", "story"],
+          selected_account_ids: [ACCOUNT],
+          webhook_url: WEBHOOK_URL,
+        };
+        let resumeRow = makePendingRow({
+          nowMs,
+          pastGiveUpAtStart: true,
+          pastGraceAtStart: false,
+          story: story1,
+        });
+        let settledAlreadyTerminal = false;
+        let terminalReadCallsAfterSettle = 0;
+        let failListReads = true;
+
+        const previousWaitUntil = (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime?.waitUntil;
+        const waitUntilPromises: Promise<unknown>[] = [];
+        (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime = {
+          waitUntil: (p: Promise<unknown>) => { waitUntilPromises.push(p); },
+        };
+
+        try {
+          globalThis.fetch = async (input, init) => {
+            const req = new Request(input, init);
+            const url = new URL(req.url);
+            if (url.origin === "https://webhook.fixture.invalid") {
+              webhooks.push(await req.json() as Record<string, unknown>);
+              return new Response("ok", { status: 200 });
+            }
+            if (url.origin !== ORIGIN) throw new Error(`Unexpected fetch ${req.url}`);
+            const table = url.pathname.replace("/rest/v1/", "");
+            if (table === "platform_posts") {
+              if (req.method === "PATCH") {
+                if (!matchesPlatformPostsFilters(resumeRow, url.searchParams)) return Response.json([]);
+                const body = await req.json() as { response_data?: Record<string, unknown> };
+                if (body.response_data) resumeRow = { ...resumeRow, response_data: body.response_data };
+                return Response.json([resumeRow]);
+              }
+              if (url.searchParams.get("id") === `eq.${RESUME_ROW_ID}`) {
+                if (settledAlreadyTerminal && terminalReadCallsAfterSettle < 3) {
+                  terminalReadCallsAfterSettle += 1;
+                  return Response.json({ message: "terminal row read timeout" }, { status: 500 });
+                }
+                return Response.json(resumeRow);
+              }
+              if (failListReads) {
+                return Response.json({ message: "list read failed" }, { status: 500 });
+              }
+              return Response.json([
+                { ...resumeRow, status: "failed", error_message: "Winner reel failed" },
+                { id: "pp-story-1", post_id: POST, social_account_id: ACCOUNT, platform: "instagram", status: "success", platform_post_url: story1.url, error_message: null, response_data: {} },
+              ]);
+            }
+            if (table === "posts") {
+              if (req.method === "PATCH") {
+                const body = await req.json() as { metadata?: Record<string, unknown> };
+                if (url.searchParams.get("metadata->>final_notified_at") === "is.null" &&
+                    postMetadata.final_notified_at != null) {
+                  return Response.json([]);
+                }
+                if (body.metadata) Object.assign(postMetadata, body.metadata);
+                return Response.json([{ id: POST }]);
+              }
+              return Response.json({
+                id: POST,
+                user_id: OWNER,
+                caption: "Story-only fallback test",
+                status: settledAlreadyTerminal ? "completed" : "processing",
+                platforms: ["instagram"],
+                created_at: new Date(nowMs).toISOString(),
+                media_file_ids: ["media-1"],
+                metadata: postMetadata,
+              });
+            }
+            if (table === "rpc/prepare_instagram_story") return Response.json(true);
+            if (table === "rpc/record_published_story") return Response.json({ platform_post_id: "pp-story-1" });
+            if (table === "rpc/partner_settle_platform_post") {
+              settledAlreadyTerminal = true;
+              resumeRow = { ...resumeRow, status: "failed", error_message: "Winner reel failed" };
+              return Response.json({ platform_post_id: RESUME_ROW_ID, settled: false, reason: "already terminal" });
+            }
+            if (table === "system_logs") {
+              systemLogs.push(await req.json() as Record<string, unknown>);
+              return new Response(null, { status: 201 });
+            }
+            if (table === "api_logs") return req.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+            return Response.json([]);
+          };
+
+          const res = await handleProcessPostRequest(
+            new Request(`${ORIGIN}/functions/v1/process-post`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+              body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+            }),
+            { now: () => nowMs },
+          );
+          await Promise.allSettled(waitUntilPromises);
+
+          assertEquals(res.status, 503);
+          assertEquals(webhooks.length, 0, "Story-only fallback must not send partial notification when platform_posts list read failed");
+          assertEquals(postMetadata.final_notified_at, undefined, "final_notified_at must stay unclaimed");
+          assertEquals(
+            systemLogs.some((l) => (l.metadata as Record<string, unknown>)?.event === "unconfirmed_terminal_notification_read_degraded"),
+            true,
+          );
+
+          failListReads = false;
+          const retryRes = await handleProcessPostRequest(
+            new Request(`${ORIGIN}/functions/v1/process-post`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+              body: JSON.stringify({ post_id: POST, resume_platform_post_id: RESUME_ROW_ID }),
+            }),
+            { now: () => nowMs },
+          );
+          await Promise.allSettled(waitUntilPromises);
+          for (let i = 0; i < 20 && webhooks.filter((w) => w.event === "post.completed").length === 0; i++) {
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          assertEquals(retryRes.status, 200);
+          const completedHooks = webhooks.filter((w) => w.event === "post.completed");
+          assertEquals(completedHooks.length, 1);
+          const completedData = completedHooks[0].data as { platform_results_list?: unknown[] };
+          assertEquals((completedData?.platform_results_list as unknown[]).length, 2);
+        } finally {
+          if (previousWaitUntil) {
+            (globalThis as { EdgeRuntime?: { waitUntil: (p: Promise<unknown>) => void } }).EdgeRuntime = { waitUntil: previousWaitUntil };
+          } else {
+            delete (globalThis as { EdgeRuntime?: unknown }).EdgeRuntime;
+          }
+        }
+      });
+
+      await test.step("PRRT_kwDOTBx00c6_wtqW & Item 6: already_terminal and unconfirmed_terminal abandon recovery notify when post.status already rolled up (including fenced Threads image)", async () => {
         for (
           const scenario of [
             { name: "ig_reel_already_terminal", isImage: false, unconfirmed: false },
@@ -5376,12 +5573,41 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
           ] as const
         ) {
           const nowMs = Date.now();
+          const attemptStartedAt = new Date(nowMs - 60_000).toISOString();
           const webhooks: Array<Record<string, unknown>> = [];
+          const finalizeCalls: Array<Record<string, unknown>> = [];
+          const claimCalls: Array<Record<string, unknown>> = [];
+          const ackCalls: Array<Record<string, unknown>> = [];
+          const confirmCalls: Array<Record<string, unknown>> = [];
           let terminalReadCallsAfterSettle = 0;
           let settledAlreadyTerminal = false;
+          const contentFence = {
+            user_id: OWNER,
+            caption: "Rolled up before abandon",
+            media_file_ids: ["media-1"],
+            metadata: {
+              selected_account_ids: [ACCOUNT],
+              webhook_url: WEBHOOK_URL,
+            },
+            platforms: ["threads"],
+            scheduled_at: null,
+            publish_requested_at: null,
+            source: null,
+          };
           const postMetadata: Record<string, unknown> = {
             selected_account_ids: [ACCOUNT],
             webhook_url: WEBHOOK_URL,
+            ...(scenario.isImage
+              ? {
+                final_notification_intent: {
+                  status: "completed",
+                  notified: false,
+                  attempt_started_at: attemptStartedAt,
+                  authorized_platform_post_ids: [RESUME_ROW_ID],
+                  delivery_acks: {},
+                },
+              }
+              : {}),
           };
 
           let resumeRow = makePendingRow({
@@ -5391,10 +5617,11 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
           });
           if (scenario.isImage) {
             resumeRow.platform = "threads";
+            resumeRow.response_data.content_fence = contentFence;
             Object.assign(resumeRow.response_data.deferred as Record<string, unknown>, {
               kind: "threads",
               media_type: "IMAGE",
-              attempt_started_at: new Date(nowMs - 60_000).toISOString(),
+              attempt_started_at: attemptStartedAt,
               execution_id: "exec-rolled-up",
               execution_claimed_until: new Date(nowMs + 120_000).toISOString(),
             });
@@ -5457,9 +5684,54 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
                   created_at: new Date(nowMs).toISOString(),
                   media_file_ids: ["media-1"],
                   metadata: postMetadata,
+                  ...(scenario.isImage ? { processing_started_at: attemptStartedAt } : {}),
                 });
               }
               if (table === "rpc/claim_threads_image_execution") return Response.json(true);
+              if (table === "rpc/finalize_threads_image_attempt") {
+                const payload = await req.json() as Record<string, unknown>;
+                finalizeCalls.push(payload);
+                return Response.json({
+                  status: "completed",
+                  stale: false,
+                  notify: false,
+                  authorized_platform_post_ids: [RESUME_ROW_ID],
+                });
+              }
+              if (table === "rpc/claim_threads_image_notification") {
+                const payload = await req.json() as Record<string, unknown>;
+                claimCalls.push(payload);
+                const intent = postMetadata.final_notification_intent as Record<string, unknown>;
+                if (!intent || intent.notified === true) {
+                  return Response.json({ claimed: false, status: "completed", error: "intent_unusable" });
+                }
+                intent.claim_id = "notif-claim-1";
+                return Response.json({
+                  claimed: true,
+                  claim_id: "notif-claim-1",
+                  status: "completed",
+                  authorized_platform_post_ids: [RESUME_ROW_ID],
+                  authorized_platform_post_statuses: { [RESUME_ROW_ID]: "success" },
+                  delivery_acks: intent.delivery_acks ?? {},
+                });
+              }
+              if (table === "rpc/ack_threads_image_notification_delivery") {
+                const payload = await req.json() as Record<string, unknown>;
+                ackCalls.push(payload);
+                const intent = postMetadata.final_notification_intent as Record<string, unknown>;
+                intent.delivery_acks = {
+                  ...(intent.delivery_acks as Record<string, boolean> ?? {}),
+                  [String(payload.p_delivery_key)]: true,
+                };
+                return Response.json(true);
+              }
+              if (table === "rpc/confirm_threads_image_notification") {
+                const payload = await req.json() as Record<string, unknown>;
+                confirmCalls.push(payload);
+                const intent = postMetadata.final_notification_intent as Record<string, unknown>;
+                intent.notified = true;
+                return Response.json({ confirmed: true, status: "completed" });
+              }
               if (table === "rpc/partner_settle_platform_post") {
                 settledAlreadyTerminal = true;
                 resumeRow = {
@@ -5498,6 +5770,19 @@ Deno.test("PR #634 round-2 acceptance: fenced Story recovery, pre-loop abandon, 
               assertEquals(body.status, "success");
               assertEquals(body.post_status, "completed");
               assertEquals(body.notified, true, `${scenario.name}: must deliver unclaimed notification`);
+            }
+            if (scenario.isImage) {
+              assertEquals(finalizeCalls.length, 1, `${scenario.name}: must finalize via managed Threads image RPC`);
+              assertEquals(finalizeCalls[0].p_expected_processing_started_at, attemptStartedAt);
+              assertEquals(finalizeCalls[0].p_expected_content, contentFence);
+              assertEquals(claimCalls.length, 1, `${scenario.name}: must claim via managed Threads image notification RPC`);
+              assertEquals(claimCalls[0].p_expected_processing_started_at, attemptStartedAt);
+              assertEquals(claimCalls[0].p_expected_content, contentFence);
+              assertEquals(ackCalls.length >= 1, true, `${scenario.name}: must acknowledge managed delivery`);
+              assertEquals(confirmCalls.length, 1, `${scenario.name}: must confirm managed notification`);
+              assertEquals(confirmCalls[0].p_expected_processing_started_at, attemptStartedAt);
+              assertEquals(confirmCalls[0].p_expected_content, contentFence);
+              assertEquals((postMetadata.final_notification_intent as Record<string, unknown>).notified, true);
             }
             assertEquals(
               webhooks.filter((w) => w.event === "post.completed").length,
