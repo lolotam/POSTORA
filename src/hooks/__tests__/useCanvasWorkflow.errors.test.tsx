@@ -815,8 +815,9 @@ describe("Canvas publish submission", () => {
     },
   );
 
-  it("cleans up the entire media batch when creating the post row fails after batch insert (#667)", async () => {
+  it("cleans up the entire media batch when creating the post row fails with a confirmed DB error code (#667)", async () => {
     const mediaDeletes: Array<[string, string[]]> = [];
+    let postInsertCount = 0;
     vi.spyOn(console, "error").mockImplementation(() => {});
 
     (supabase.from as Mock).mockImplementation((table: string) => ({
@@ -830,9 +831,10 @@ describe("Canvas publish submission", () => {
             }),
           };
         }
+        postInsertCount += 1;
         return {
           select: () => ({
-            single: async () => ({ data: null, error: { message: "post insert failed" } }),
+            single: async () => ({ data: null, error: { message: "post insert failed", code: "23514" } }),
           }),
         };
       },
@@ -879,6 +881,7 @@ describe("Canvas publish submission", () => {
       });
     });
 
+    expect(postInsertCount).toBe(1);
     expect(mediaDeletes).toEqual([["id", ["media-row-1", "media-row-2"]]]);
     expect(supabase.functions.invoke).not.toHaveBeenCalled();
     expect(toast).toHaveBeenCalledWith(
@@ -889,6 +892,108 @@ describe("Canvas publish submission", () => {
       }),
     );
   });
+
+  it.each([
+    {
+      label: "network timeout rejection",
+      singleImpl: async () => {
+        throw new Error("Network timeout");
+      },
+    },
+    {
+      label: "PostgREST transport error with empty code",
+      singleImpl: async () => ({
+        data: null,
+        error: { message: "FetchError: Failed to fetch", code: "" },
+      }),
+    },
+    {
+      label: "error response without a DB code",
+      singleImpl: async () => ({
+        data: null,
+        error: { message: "504 Gateway Time-out" },
+      }),
+    },
+    {
+      label: "missing post ID without error",
+      singleImpl: async () => ({
+        data: null,
+        error: null,
+      }),
+    },
+  ])(
+    "keeps media rows, surfaces outcome unknown error, and does not retry when post insert has $label (r4809487891)",
+    async ({ singleImpl }) => {
+      const mediaDeletes: Array<[string, string[]]> = [];
+      let postInsertCount = 0;
+      vi.spyOn(console, "error").mockImplementation(() => {});
+
+      (supabase.from as Mock).mockImplementation((table: string) => ({
+        insert: (payload: Record<string, unknown> | Array<Record<string, unknown>>) => {
+          if (table === "media_files") {
+            const rows = Array.isArray(payload) ? payload : [payload];
+            return {
+              select: async () => ({
+                data: rows.map((_, idx) => ({ id: `media-row-${idx + 1}` })),
+                error: null,
+              }),
+            };
+          }
+          postInsertCount += 1;
+          return {
+            select: () => ({
+              single: singleImpl,
+            }),
+          };
+        },
+        delete: () => ({
+          in: async (column: string, ids: string[]) => {
+            mediaDeletes.push([column, ids]);
+            return { error: null };
+          },
+        }),
+      }));
+
+      const nodesWithAttachment = [
+        { id: "tc-1", type: "text_caption", position: { x: 0, y: 0 }, data: { caption: "Caption" } },
+        {
+          id: "m-1",
+          type: "media",
+          position: { x: 0, y: 120 },
+          data: { mediaFiles: [{ id: "f1", url: "https://cdn.example.com/a.jpg", type: "image" }] },
+        },
+        {
+          id: "p-1",
+          type: "platform",
+          position: { x: 250, y: 0 },
+          data: { enabledPlatforms: ["facebook"], selectedAccountIds: ["fb-acc-1"] },
+        },
+      ];
+      const edges = [
+        { id: "e1", source: "tc-1", target: "p-1", sourceHandle: "caption", targetHandle: "caption" },
+        { id: "e2", source: "m-1", target: "p-1", sourceHandle: "media", targetHandle: "media" },
+      ];
+
+      const { result } = renderWorkflow();
+      await act(async () => {
+        expect(await result.current.executeWorkflow(nodesWithAttachment, edges, undefined, "p-1")).toEqual({
+          status: "failed",
+          errors: ["Post creation outcome unknown, check your posts."],
+        });
+      });
+
+      expect(postInsertCount).toBe(1);
+      expect(mediaDeletes).toHaveLength(0);
+      expect(supabase.functions.invoke).not.toHaveBeenCalled();
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Execution failed",
+          description: "Post creation outcome unknown, check your posts.",
+          variant: "destructive",
+        }),
+      );
+    },
+  );
 });
 
 describe("Canvas workflow save generation guard", () => {

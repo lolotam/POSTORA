@@ -3726,4 +3726,126 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     fireEvent.keyDown(window, { key: "z", ctrlKey: true });
     expect(screen.getByText("1 nodes")).toBeInTheDocument();
   });
+
+  it("does not bind a newer blank boundary created by drop -> delete -> Undo -> Redo during a slow blank save (r4809487895)", async () => {
+    let resolveBlankSave!: (id: string | null) => void;
+    workflowMock.saveWorkflow.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveBlankSave = resolve;
+        }),
+    );
+
+    renderCanvasWithShell();
+
+    // Reach a blank history tip (drop -> delete -> Undo -> Redo)
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "text_caption" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Select All Nodes" }));
+    fireEvent.keyDown(window, { key: "Delete" });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Delete Node" }));
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    // Start slow blank save on the initial blank tip
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    // Before save resolves: drop -> delete -> Undo -> Redo creates a distinct post-deletion blank
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "media" },
+    });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Select All Nodes" }));
+    fireEvent.keyDown(window, { key: "Delete" });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Delete Node" }));
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveBlankSave("wf-stale-blank");
+      await Promise.resolve();
+    });
+
+    // The newer blank boundary and live canvas stay an unbound draft
+    expect(workflowMock.currentWorkflowId).toBeNull();
+
+    // A subsequent edit must not autosave over wf-stale-blank
+    vi.useFakeTimers();
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "text_caption" },
+    });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    await act(async () => {
+      vi.advanceTimersByTime(10000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(workflowMock.currentWorkflowId).toBeNull();
+  });
+
+  it("binds nothing when the blank entry captured at save start is truncated from history before resolve (r4809487895)", async () => {
+    let resolveBlankSave!: (id: string | null) => void;
+    workflowMock.saveWorkflow.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveBlankSave = resolve;
+        }),
+    );
+
+    renderCanvasWithShell();
+
+    // Reach a blank redo tip, then start a slow save on it
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "text_caption" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Select All Nodes" }));
+    fireEvent.keyDown(window, { key: "Delete" });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Delete Node" }));
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    // Undo past the saved blank tip and drop a new node to truncate that exact entry out of history
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "media" },
+    });
+    expect(screen.getByText("2 nodes")).toBeInTheDocument();
+
+    // Delete both nodes, Undo, Redo to land on a brand new blank boundary
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Select All Nodes" }));
+    fireEvent.keyDown(window, { key: "Delete" });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Delete Node" }));
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("2 nodes")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveBlankSave("wf-truncated-blank");
+      await Promise.resolve();
+    });
+
+    // Neither the live canvas nor any remaining history entry is bound to wf-truncated-blank
+    expect(workflowMock.currentWorkflowId).toBeNull();
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("2 nodes")).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBeNull();
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBeNull();
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBeNull();
+  });
 });
