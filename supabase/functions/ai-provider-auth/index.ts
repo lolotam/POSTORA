@@ -121,11 +121,11 @@ Deno.serve(async (req) => {
       if (typeof runtime?.waitUntil === "function") runtime.waitUntil(work);
     },
     disconnect: async (provider) => {
-      // Cancel pending and in-exchange oauth_states rows for this provider
-      // before calling delete_ai_oauth_connection so in-flight device polls and
-      // PKCE exchanges cannot consume their state afterwards (this does not
-      // provide SQL-atomic fencing across a final save_ai_oauth_credentials
-      // RPC hop already in flight).
+      // Cancel pending and in-exchange oauth_states rows first as defense in
+      // depth; delete_ai_oauth_connection also acquires the per-provider
+      // advisory lock shared with consume_state_and_save_ai_oauth_credentials
+      // and deletes platform oauth_states rows in the same SQL transaction as
+      // removing the connection row and Vault secret.
       await cancelPendingProviderLogins(loginDeps, provider);
       // Reporting not_connected after a failed delete would leave a live
       // credential the admin believes is gone.

@@ -236,35 +236,37 @@ export async function finishLogin(
     throw cause;
   }
 
-  // Consume the claimed row before saving credentials so a disconnect that ran
-  // during exchangeCode fences this completion instead of reconnecting.
-  const consumed = await deps.admin
-    .from("oauth_states")
-    .delete()
-    .eq("state", parsed.state)
-    .eq("provider_code", provider)
-    .eq("scope_kind", "platform")
-    .eq("user_id", userId)
-    .eq("return_to", PKCE_EXCHANGING_MARKER)
-    .select("state")
-    .maybeSingle();
-  if (consumed.error || !consumed.data) {
-    throw new AiOAuthError("invalid_state", "login state was cancelled or superseded");
-  }
-
   // Every provider answers with its own token shape, so the client reads it.
   const { credentials, expiresAt, accountLabel } = client.credentialsFromToken(token, deps.now());
 
-  const { error } = await deps.admin.rpc("save_ai_oauth_credentials", {
+  // Atomically consume the claimed oauth_states row and save credentials under
+  // the per-provider advisory lock shared with delete_ai_oauth_connection so a
+  // concurrent disconnect cannot lose the race between consume and Vault write.
+  const saved = await deps.admin.rpc("consume_state_and_save_ai_oauth_credentials", {
+    p_state: parsed.state,
     p_oauth_provider: provider,
     p_provider_code: OAUTH_PROVIDER_CODE[provider],
+    p_user: userId,
+    p_expected_return_to: PKCE_EXCHANGING_MARKER,
+    p_expected_code_verifier: null,
     p_credentials: credentials,
     p_account_label: accountLabel,
     p_expires_at: expiresAt,
-    p_user: userId,
   });
-  if (error) {
-    throw new AiOAuthError("exchange_failed", `could not store credentials: ${error.message}`);
+  if (saved.error) {
+    const credSecrets = [
+      credentials.access,
+      credentials.refresh,
+      credentials.accountId ?? "",
+      credentials.location?.apiKeyId ?? "",
+    ];
+    throw new AiOAuthError(
+      "exchange_failed",
+      redactProviderError(`could not store credentials: ${saved.error.message}`, credSecrets, 300),
+    );
+  }
+  if (saved.data !== true) {
+    throw new AiOAuthError("invalid_state", "login state was cancelled or superseded");
   }
 
   return { accountLabel };
@@ -546,23 +548,24 @@ export async function pollDeviceLogin(
     return { status: outcome.status, message: outcome.message };
   }
 
-  // Consume the attempt BEFORE saving credentials so a concurrent disconnect or
-  // cancel fences this completion and a failed Vault save cannot leave the
-  // spent one-time session pollable.
-  const consumed = await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion);
-  if (!consumed) {
-    throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
-  }
-
-  const { error } = await deps.admin.rpc("save_ai_oauth_credentials", {
+  // Atomically consume the leased device session and save credentials under the
+  // per-provider advisory lock shared with delete_ai_oauth_connection. If the
+  // RPC fails (e.g., Vault unavailable), Postgres rolls back the transaction so
+  // deleteDeviceStateRow runs below to ensure the spent one-time session cannot
+  // remain pollable.
+  const saved = await deps.admin.rpc("consume_state_and_save_ai_oauth_credentials", {
+    p_state: attemptId,
     p_oauth_provider: provider,
     p_provider_code: OAUTH_PROVIDER_CODE[provider],
+    p_user: userId,
+    p_expected_return_to: null,
+    p_expected_code_verifier: nextCasVersion,
     p_credentials: outcome.credentials,
     p_account_label: outcome.accountLabel,
     p_expires_at: outcome.expiresAt,
-    p_user: userId,
   });
-  if (error) {
+  if (saved.error) {
+    await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion).catch(() => {});
     const credSecrets = [
       outcome.credentials.access,
       outcome.credentials.refresh,
@@ -571,8 +574,11 @@ export async function pollDeviceLogin(
     ];
     throw new AiOAuthError(
       "exchange_failed",
-      redactProviderError(`could not store credentials: ${error.message}`, credSecrets, 300),
+      redactProviderError(`could not store credentials: ${saved.error.message}`, credSecrets, 300),
     );
+  }
+  if (saved.data !== true) {
+    throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
   }
   return { status: "connected", accountLabel: outcome.accountLabel };
 }

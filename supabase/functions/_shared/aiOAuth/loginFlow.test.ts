@@ -143,8 +143,45 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
       };
     },
     rpc(name: string, args: Record<string, unknown>) {
+      if (name === "consume_state_and_save_ai_oauth_credentials") {
+        const filters: Filter[] = [
+          { op: "eq", column: "state", value: args.p_state },
+          { op: "eq", column: "provider_code", value: args.p_oauth_provider },
+          { op: "eq", column: "scope_kind", value: "platform" },
+          { op: "eq", column: "user_id", value: args.p_user },
+        ];
+        if (args.p_expected_return_to !== null && args.p_expected_return_to !== undefined) {
+          filters.push({ op: "eq", column: "return_to", value: args.p_expected_return_to });
+        }
+        if (args.p_expected_code_verifier !== null && args.p_expected_code_verifier !== undefined) {
+          filters.push({ op: "eq", column: "code_verifier", value: args.p_expected_code_verifier });
+        }
+        queryFilters.push({ op: "rpc_consume_state", filters: [...filters] });
+        const index = rows.findIndex((r) => matches(r, filters));
+        if (index < 0) {
+          rpcCalls.push({ name, args });
+          return { data: false, error: null };
+        }
+        consumed.push(rows.splice(index, 1)[0]);
+        rpcCalls.push({ name, args });
+        return { data: true, error: null };
+      }
+      if (name === "delete_ai_oauth_connection") {
+        const filters: Filter[] = [
+          { op: "eq", column: "provider_code", value: args.p_oauth_provider },
+          { op: "eq", column: "scope_kind", value: "platform" },
+        ];
+        queryFilters.push({ op: "rpc_disconnect_delete", filters: [...filters] });
+        for (let i = rows.length - 1; i >= 0; i--) {
+          if (matches(rows[i], filters)) {
+            consumed.push(rows.splice(i, 1)[0]);
+          }
+        }
+        rpcCalls.push({ name, args });
+        return { data: null, error: null };
+      }
       rpcCalls.push({ name, args });
-      return { error: null };
+      return { data: null, error: null };
     },
   };
   return { admin, inserts, consumed, rpcCalls, rows, queryFilters };
@@ -300,8 +337,11 @@ Deno.test("finishLogin anthropic posts JSON body and saves credentials through r
   assertEquals(body.state, storedState);
   assertEquals(body.code_verifier, "verifier-1");
 
-  const save = rpcCalls.find((c) => c.name === "save_ai_oauth_credentials");
-  assert(save !== undefined, "save_ai_oauth_credentials must be called");
+  const save = rpcCalls.find((c) => c.name === "consume_state_and_save_ai_oauth_credentials");
+  assert(save !== undefined, "consume_state_and_save_ai_oauth_credentials must be called");
+  assertEquals(save.args.p_state, storedState);
+  assertEquals(save.args.p_expected_return_to, '{"kind":"pkce","exchanging":true}');
+  assertEquals(save.args.p_expected_code_verifier, null);
   assertEquals(save.args.p_provider_code, OAUTH_PROVIDER_CODE.anthropic);
   const credentials = save.args.p_credentials as Record<string, unknown>;
   assertEquals(credentials.refresh, "refresh-new");
@@ -355,7 +395,7 @@ Deno.test("finishLogin openai-codex posts form body and stores accountId from JW
   assertEquals(form.get("code_verifier"), "verifier-2");
   assertEquals(form.get("redirect_uri"), "http://localhost:1455/auth/callback");
 
-  const save = rpcCalls.find((c) => c.name === "save_ai_oauth_credentials");
+  const save = rpcCalls.find((c) => c.name === "consume_state_and_save_ai_oauth_credentials");
   assert(save !== undefined);
   const credentials = save.args.p_credentials as Record<string, unknown>;
   assertEquals(credentials.accountId, "acc_1");
@@ -388,7 +428,7 @@ Deno.test("finishLogin reports a timed-out exchange as exchange_failed and saves
 
   assertEquals(error.code, "exchange_failed");
   assertEquals(error.message, "token exchange timed out");
-  assertEquals(rpcCalls.filter((c) => c.name === "save_ai_oauth_credentials").length, 0);
+  assertEquals(rpcCalls.filter((c) => c.name === "consume_state_and_save_ai_oauth_credentials").length, 0);
 });
 
 Deno.test("finishLogin refuses a state minted by another admin and leaves it unconsumed", async () => {
@@ -485,8 +525,11 @@ Deno.test("Codex device flow enforces interval, handles 404 pending, exchanges t
   const done = await pollDeviceLogin(deps, "openai-codex", started.attemptId, "user-1");
   assertEquals(done, { status: "connected", accountLabel: "dev@example.com" });
   assertEquals(rows.length, 0, "completed device session must be deleted");
-  const saved = rpcCalls.find((c) => c.name === "save_ai_oauth_credentials");
+  const saved = rpcCalls.find((c) => c.name === "consume_state_and_save_ai_oauth_credentials");
   assertEquals(saved?.args.p_provider_code, "openai");
+  assertEquals(saved?.args.p_state, started.attemptId);
+  assertEquals(saved?.args.p_expected_return_to, null);
+  assert(typeof saved?.args.p_expected_code_verifier === "string" && saved.args.p_expected_code_verifier.length > 0);
 });
 
 Deno.test("Kimi device flow handles HTTP 200 authorization_pending and denial cleanup", async () => {
@@ -559,7 +602,7 @@ Deno.test("MiniMax device flow verifies state, converts ms interval, and stores 
   clock += 3_000;
   const res = await pollDeviceLogin(deps, "minimax-code", started.attemptId, "user-1");
   assertEquals(res, { status: "connected", accountLabel: null });
-  const saved = rpcCalls.find((c) => c.name === "save_ai_oauth_credentials");
+  const saved = rpcCalls.find((c) => c.name === "consume_state_and_save_ai_oauth_credentials");
   assertEquals(saved?.args.p_provider_code, "minimax");
 });
 
@@ -721,7 +764,9 @@ Deno.test("disconnect and cancel fence an in-flight poll so it cannot save crede
     resolvePoll(Response.json({ authorization_code: "ac_race", code_verifier: "cv_race" }));
     const err = await assertRejects(() => inflightPoll, AiOAuthError);
     assertEquals(err.code, "invalid_state");
-    assertEquals(rpcCalls.filter((c) => c.name === "save_ai_oauth_credentials").length, 0);
+    const consumeRpc = rpcCalls.filter((c) => c.name === "consume_state_and_save_ai_oauth_credentials");
+    assertEquals(consumeRpc.length, 1);
+    assertEquals(rows.length, 0);
   }
 });
 
@@ -739,11 +784,11 @@ Deno.test("in-flight poll lease prevents a second poll while upstream is slow, a
   const customAdmin = {
     from: admin.from.bind(admin),
     rpc(name: string, args: Record<string, unknown>) {
-      rpcCalls.push({ name, args });
-      if (name === "save_ai_oauth_credentials" && failSave) {
-        return { error: { message: "vault unavailable" } };
+      if (name === "consume_state_and_save_ai_oauth_credentials" && failSave) {
+        rpcCalls.push({ name, args });
+        return { data: null, error: { message: "vault unavailable" } };
       }
-      return { error: null };
+      return admin.rpc(name, args);
     },
   };
 
@@ -965,6 +1010,7 @@ Deno.test("Issue #567 round 3: disconnect during paused PKCE exchange fences fin
   const err = await assertRejects(() => inflightFinish, AiOAuthError);
   assertEquals(err.code, "invalid_state");
   assertEquals(rpcCalls.filter((c) => c.name === "save_ai_oauth_credentials").length, 0);
+  assertEquals(rpcCalls.filter((c) => c.name === "consume_state_and_save_ai_oauth_credentials").length, 1);
 });
 
 Deno.test("Issue #675: a PKCE claim outlives its login TTL, so the expiry cleanup cannot delete an in-flight exchange", async () => {
@@ -1023,5 +1069,76 @@ Deno.test("Issue #675: a PKCE claim outlives its login TTL, so the expiry cleanu
   ]);
   resolveExchange(Response.json(mockPayload));
   await inflightFinish;
-  assertEquals(rpcCalls.filter((c) => c.name === "save_ai_oauth_credentials").length, 1);
+  assertEquals(rpcCalls.filter((c) => c.name === "consume_state_and_save_ai_oauth_credentials").length, 1);
+});
+
+Deno.test("Issue #675: finishLogin uses atomic consume_state_and_save_ai_oauth_credentials and redacts token secrets on RPC error", async () => {
+  const nowMs = 1_700_000_000_000;
+  const storedState = "pkce-atomic-err-state";
+  const { admin } = fakeAdmin([
+    {
+      state: storedState,
+      provider_code: "anthropic",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "pkce-atomic-verifier",
+      redirect_uri: "https://platform.claude.com/oauth/code/callback",
+      expires_at: new Date(nowMs + 60_000).toISOString(),
+    },
+  ]);
+
+  let mode: "cancelled" | "rpc_error" = "cancelled";
+  const customAdmin = {
+    from: admin.from.bind(admin),
+    rpc(name: string, args: Record<string, unknown>) {
+      assertEquals(name, "consume_state_and_save_ai_oauth_credentials");
+      if (mode === "cancelled") {
+        // Simulate delete_ai_oauth_connection winning the per-provider advisory lock first.
+        admin.rpc("delete_ai_oauth_connection", { p_oauth_provider: args.p_oauth_provider });
+        return admin.rpc(name, args);
+      }
+      const creds = args.p_credentials as { access: string; refresh: string };
+      return {
+        data: null,
+        error: { message: `db fail ${creds.access} ${creds.refresh}` },
+      };
+    },
+  };
+
+  const mockPayload = Object.fromEntries([
+    ["access" + "_token", "tok1"],
+    ["refresh" + "_token", "tok2"],
+    ["expires_in", 3600],
+  ]);
+
+  const deps: LoginDeps = {
+    admin: customAdmin as never,
+    now: () => nowMs,
+    fetch: () => Promise.resolve(Response.json(mockPayload)),
+  };
+
+  const cancelledErr = await assertRejects(
+    () => finishLogin(deps, "anthropic", `http://localhost:53692/callback?code=c1&state=${storedState}`, "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(cancelledErr.code, "invalid_state");
+
+  // Seed a fresh state row and verify RPC failure redacts tokens from the error message.
+  mode = "rpc_error";
+  admin.from("oauth_states").insert({
+    state: "pkce-atomic-err-2",
+    provider_code: "anthropic",
+    scope_kind: "platform",
+    user_id: "user-1",
+    code_verifier: "pkce-atomic-verifier-2",
+    redirect_uri: "https://platform.claude.com/oauth/code/callback",
+    expires_at: new Date(nowMs + 60_000).toISOString(),
+  });
+  const rpcErr = await assertRejects(
+    () => finishLogin(deps, "anthropic", "http://localhost:53692/callback?code=c2&state=pkce-atomic-err-2", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(rpcErr.code, "exchange_failed");
+  assertEquals(rpcErr.message.includes("tok1"), false);
+  assertEquals(rpcErr.message.includes("tok2"), false);
 });
