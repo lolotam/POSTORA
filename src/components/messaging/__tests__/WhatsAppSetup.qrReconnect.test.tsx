@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { WhatsAppSetup } from "../WhatsAppSetup";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { REFUSAL_BODY_TIMEOUT_MS } from "@/lib/whatsappOperationCodes";
+import { QR_RECONNECT_TIMEOUT_MS, WhatsAppSetup } from "../WhatsAppSetup";
 import type { ReconnectableWhatsAppAccount } from "@/hooks/useReconnectableWhatsApp";
 
 const translate = vi.hoisted(() => (
@@ -220,6 +221,7 @@ describe("WhatsAppSetup QR reconnect", () => {
           action: "reconnect_qr",
           social_account_id: "qr-acc-1",
         },
+        signal: expect.any(AbortSignal),
       });
     });
 
@@ -918,6 +920,129 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     expect(deleteBtn).toBeEnabled();
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("releases the reconnect lock and shows the generic reconnect error when the refusal body never resolves (Issue #644)", async () => {
+    mockMetaAccounts.current = [];
+    const jsonSpy = vi.fn(() => new Promise<never>(() => {}));
+    const stalledResponse = new Response(null, { status: 502 });
+    vi.spyOn(stalledResponse, "clone").mockReturnValue({
+      json: jsonSpy,
+    } as unknown as Response);
+
+    invoke
+      .mockResolvedValueOnce({
+        data: null,
+        error: Object.assign(new Error("Edge Function returned a non-2xx status code"), {
+          context: stalledResponse,
+        }),
+      })
+      .mockResolvedValueOnce({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "recovered-qr", state: "connecting" },
+        error: null,
+      });
+
+    vi.useFakeTimers();
+    try {
+      renderSetup();
+
+      const reconnectBtn = screen.getByRole("button", { name: "Reconnect" });
+      const deleteBtn = screen.getByRole("button", { name: "Delete permanently" });
+      fireEvent.click(reconnectBtn);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(jsonSpy).toHaveBeenCalledTimes(1);
+      expect(reconnectBtn).toBeDisabled();
+      expect(deleteBtn).toBeDisabled();
+      expect(toastSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(REFUSAL_BODY_TIMEOUT_MS);
+      });
+
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Couldn't start the reconnect. Try again in a minute.",
+          variant: "destructive",
+        }),
+      );
+      expect(reconnectBtn).toBeEnabled();
+      expect(deleteBtn).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Confirm the underlying ref lock was also released, allowing a fresh reconnect attempt.
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+  });
+
+  it("releases the reconnect lock, aborts the signal, and shows the generic error when functions.invoke never settles (Issue #644)", async () => {
+    mockMetaAccounts.current = [];
+    let capturedSignal: AbortSignal | undefined;
+
+    invoke
+      .mockImplementationOnce((_fn: string, options?: { signal?: AbortSignal }) => {
+        capturedSignal = options?.signal;
+        return new Promise<never>(() => {});
+      })
+      .mockResolvedValueOnce({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "recovered-qr", state: "connecting" },
+        error: null,
+      });
+
+    vi.useFakeTimers();
+    try {
+      renderSetup();
+
+      const reconnectBtn = screen.getByRole("button", { name: "Reconnect" });
+      const deleteBtn = screen.getByRole("button", { name: "Delete permanently" });
+      fireEvent.click(reconnectBtn);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(capturedSignal).toBeInstanceOf(AbortSignal);
+      expect(capturedSignal?.aborted).toBe(false);
+      expect(reconnectBtn).toBeDisabled();
+      expect(deleteBtn).toBeDisabled();
+      expect(toastSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS - 1);
+      });
+      expect(capturedSignal?.aborted).toBe(false);
+      expect(reconnectBtn).toBeDisabled();
+      expect(toastSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Couldn't start the reconnect. Try again in a minute.",
+          variant: "destructive",
+        }),
+      );
+      expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+      expect(reconnectBtn).toBeEnabled();
+      expect(deleteBtn).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+  });
+
   it("disables delete icons on both lists while a deferred QR reconnect response is pending", async () => {
     mockQrAccounts.current = [qrAccount, { ...qrAccount, id: "qr-acc-2", platform_user_id: "96597950351", platform_username: "Second QR" }];
     mockMetaAccounts.current = [metaAccount];
@@ -1002,6 +1127,92 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     expect(idEl.style.unicodeBidi).toBe("isolate");
     expect(nameEl.contains(idEl)).toBe(false);
     expect(idEl.contains(nameEl)).toBe(false);
+  });
+
+  it("allows a slow reconnect past 60s within the derived server worst-case margin", async () => {
+    expect(QR_RECONNECT_TIMEOUT_MS).toBeGreaterThan(100_000);
+    expect(QR_RECONNECT_TIMEOUT_MS).toBeLessThan(180_000);
+
+    mockMetaAccounts.current = [];
+    let capturedSignal: AbortSignal | undefined;
+    let resolveSlowReconnect!: (value: {
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }) => void;
+    invoke.mockImplementation((_fn: string, options?: { signal?: AbortSignal }) => {
+      capturedSignal = options?.signal;
+      return new Promise((resolve) => {
+        resolveSlowReconnect = resolve;
+      });
+    });
+
+    vi.useFakeTimers();
+    try {
+      renderSetup();
+
+      fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(75_000);
+      });
+
+      expect(capturedSignal?.aborted).toBe(false);
+      expect(toastSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolveSlowReconnect({
+          data: { success: true, social_account_id: "qr-acc-1", qr: "slow-qr", state: "connecting" },
+          error: null,
+        });
+        await Promise.resolve();
+      });
+
+      expect(screen.getByTestId("qr-scanner")).toBeInTheDocument();
+      expect(toastSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the generic reconnect error on timeout without running post-timeout account refetches", async () => {
+    mockMetaAccounts.current = [];
+    invoke.mockImplementation(() => new Promise<never>(() => {}));
+    const onReconnected = vi.fn();
+    mockQrAccounts.refetch = vi.fn();
+
+    vi.useFakeTimers();
+    try {
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({
+              defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+            })
+          }
+        >
+          <MemoryRouter>
+            <WhatsAppSetup connectedAccounts={[]} onReconnected={onReconnected} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+
+      const reconnectBtn = screen.getByRole("button", { name: "Reconnect" });
+      fireEvent.click(reconnectBtn);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS);
+      });
+
+      expect(mockQrAccounts.refetch).not.toHaveBeenCalled();
+      expect(onReconnected).not.toHaveBeenCalled();
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Couldn't start the reconnect. Try again in a minute.",
+          variant: "destructive",
+        }),
+      );
+      expect(reconnectBtn).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   function startQrOnboardingFlow(connectionName = "Sales line") {
