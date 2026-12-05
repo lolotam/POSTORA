@@ -13,4 +13,6 @@ export const NOT_YET_GRANTABLE_SCOPES: ReadonlySet<string> = new Set([
   "messages:read",
   "comments:write",
   "messages:write",
+  "automation:read",
+  "whatsapp:read",
 ]);

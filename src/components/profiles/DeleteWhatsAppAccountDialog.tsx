@@ -12,6 +12,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { AccountSetupSummaryList } from "@/components/messaging/AccountSetupSummaryList";
+import { WhatsAppIsolatedLabel } from "@/components/messaging/WhatsAppAccountName";
 import { useWhatsAppSetupSummary } from "@/hooks/useWhatsAppSetupSummary";
 import {
   DELETE_ACCOUNT_BUSY,
@@ -34,6 +35,17 @@ export interface DeleteWhatsAppAccountDialogProps {
   onConfirm: (accountId: string) => Promise<void>;
 }
 
+// Module-scoped monotonic counter so unmounting and remounting the dialog for the
+// same account within TanStack Query's staleTime never reuses an earlier openingKey.
+let nextOpeningKey = 0;
+
+function allocateOpeningKey(): number {
+  nextOpeningKey += 1;
+  return nextOpeningKey;
+}
+
+const ACCOUNT_TITLE_PLACEHOLDER = "__POSTORA_ACCOUNT_NAME__";
+
 export function DeleteWhatsAppAccountDialog({
   account,
   onCancel,
@@ -46,11 +58,11 @@ export function DeleteWhatsAppAccountDialog({
   // never reads cached counts from an earlier opening or races with an in-flight RPC.
   const [opening, setOpening] = useState<{ accountId: string | null; key: number }>(() => ({
     accountId,
-    key: open && accountId ? 1 : 0,
+    key: open && accountId ? allocateOpeningKey() : 0,
   }));
   const nextOpening =
     opening.accountId !== accountId
-      ? { accountId, key: open && accountId ? opening.key + 1 : opening.key }
+      ? { accountId, key: open && accountId ? allocateOpeningKey() : 0 }
       : opening;
   if (nextOpening !== opening) {
     setOpening(nextOpening);
@@ -118,6 +130,9 @@ export function DeleteWhatsAppAccountDialog({
   };
 
   const connectorCount = summary.data?.connectors ?? 0;
+  const [titlePrefix, titleSuffix = ""] = t("deleteWhatsApp.title", 'Delete "{{name}}"?', {
+    name: ACCOUNT_TITLE_PLACEHOLDER,
+  }).split(ACCOUNT_TITLE_PLACEHOLDER);
 
   const handleConfirm = async () => {
     setErrorText(null);
@@ -141,9 +156,9 @@ export function DeleteWhatsAppAccountDialog({
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>
-            {t("deleteWhatsApp.title", 'Delete "{{name}}"?', {
-              name: account.platform_username ?? "WhatsApp",
-            })}
+            {titlePrefix}
+            <WhatsAppIsolatedLabel account={account} />
+            {titleSuffix}
           </AlertDialogTitle>
           <AlertDialogDescription asChild>
             <div className="space-y-2 text-sm">

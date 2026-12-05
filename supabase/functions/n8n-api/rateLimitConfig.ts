@@ -94,6 +94,21 @@ export const FALLBACK_RATE_LIMITS: Record<string, { requests: number; windowMs: 
   '/api/v1/analytics/competitors/untrack': { requests: 20, windowMs: 60 * 60 * 1000 },
   '/api/v1/analytics/competitors/report': { requests: 120, windowMs: 60 * 60 * 1000 },
   '/api/v1/analytics/brand': { requests: 20, windowMs: 60 * 60 * 1000 },
+  // Phase 2 read-only tools: lookups, profiles, templates, automation, WhatsApp reads.
+  '/api/v1/pinterest/boards': { requests: 120, windowMs: 60 * 60 * 1000 },
+  '/api/v1/tiktok/creator-info': { requests: 120, windowMs: 60 * 60 * 1000 },
+  '/api/v1/accounts/health/all': { requests: 120, windowMs: 60 * 60 * 1000 },
+  '/api/v1/profiles': { requests: 300, windowMs: 60 * 60 * 1000 },
+  '/api/v1/templates': { requests: 300, windowMs: 60 * 60 * 1000 },
+  '/api/v1/automation/agent': { requests: 300, windowMs: 60 * 60 * 1000 },
+  '/api/v1/automation/tools': { requests: 300, windowMs: 60 * 60 * 1000 },
+  '/api/v1/automation/conversation-modes': { requests: 300, windowMs: 60 * 60 * 1000 },
+  '/api/v1/automation/auto-replies': { requests: 300, windowMs: 60 * 60 * 1000 },
+  '/api/v1/automation/handlers': { requests: 300, windowMs: 60 * 60 * 1000 },
+  '/api/v1/automation/knowledge-sources': { requests: 300, windowMs: 60 * 60 * 1000 },
+  '/api/v1/whatsapp/templates': { requests: 120, windowMs: 60 * 60 * 1000 },
+  '/api/v1/whatsapp/analytics': { requests: 300, windowMs: 60 * 60 * 1000 },
+  '/api/v1/whatsapp/catalog': { requests: 120, windowMs: 60 * 60 * 1000 },
   'default': { requests: 100, windowMs: 60 * 60 * 1000 },
 };
 

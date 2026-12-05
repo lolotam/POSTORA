@@ -44,6 +44,8 @@ export interface ReplaceUploadFacts {
   height: number | null;
   format: string | null;
   duration: number | null;
+  /** SHA-256 of the new bytes, or null when they were streamed and never buffered. */
+  contentSha256?: string | null;
   storageBucket: string;
   storedIn: string[];
   errors: string[];
@@ -112,7 +114,14 @@ export function scheduledMatchUrls(filePath: string | null | undefined, delivery
 /** New dimensions replace the old ones. The display name stays on original_filename. */
 export function mergeReplaceMetadata(
   oldMetadata: unknown,
-  incoming: { width: number | null; height: number | null; format: string | null; duration: number | null; kind: MediaKind },
+  incoming: {
+    width: number | null;
+    height: number | null;
+    format: string | null;
+    duration: number | null;
+    kind: MediaKind;
+    contentSha256?: string | null;
+  },
 ): Record<string, unknown> {
   const old = oldMetadata && typeof oldMetadata === "object" && !Array.isArray(oldMetadata)
     ? { ...(oldMetadata as Record<string, unknown>) }
@@ -126,6 +135,16 @@ export function mergeReplaceMetadata(
     kind: incoming.kind,
   };
   if ("original_filename" in old) merged.original_filename = old.original_filename;
+  // The row now points at different bytes: every dedupe key describing the previous object
+  // must go, or a later retry would be served the replaced file.
+  delete merged.idempotency_key;
+  delete merged.idempotency_fingerprint;
+  if (typeof incoming.contentSha256 === "string" && incoming.contentSha256.length > 0) {
+    merged.content_sha256 = incoming.contentSha256;
+  } else {
+    // A streamed (>10 MB) replacement never buffers its bytes, so no digest exists.
+    delete merged.content_sha256;
+  }
   return merged;
 }
 
@@ -254,6 +273,7 @@ export async function commitMediaReplace(
       format: facts.format,
       duration: facts.duration,
       kind: facts.kind,
+      contentSha256: facts.contentSha256 ?? null,
     }),
     current_object_version: nextVersion,
     last_used_at: usedAt,

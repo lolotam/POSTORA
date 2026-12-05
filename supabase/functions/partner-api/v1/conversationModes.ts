@@ -68,27 +68,85 @@ export async function setConversationMode(ctx: AgentConfigContext, conversation:
   return presentMode(conversation, data);
 }
 
+export interface ListConversationModesOptions {
+  activeOnly?: boolean;
+  workspaceIds?: readonly string[];
+  ownerUserId?: string;
+  allowNullWorkspace?: boolean;
+}
+
 /** Keyset on the cache, not on mode.updated_at: removing orphaned mode rows
  * cannot shift this ordering. Stop after a fixed scan budget for class A.
  * Sparse pages can carry a cursor even when no override was found. */
-export async function listConversationModes(ctx: AgentConfigContext, accountIds: string[], page: PageRequest) {
+export async function listConversationModes(
+  ctx: AgentConfigContext,
+  accountIds: string[],
+  page: PageRequest,
+  options?: ListConversationModesOptions,
+) {
   const data: ReturnType<typeof presentMode>[] = [];
   if (!accountIds.length) return { data, next_cursor: null };
+  const workspaceIds = options?.workspaceIds ?? (ctx.workspaceId ? [ctx.workspaceId] : []);
+  // Only enable NULL-workspace scanning alongside explicit owner scope so
+  // partner-api callers without ownerUserId are never widened.
+  const allowNullWorkspace = Boolean(
+    options?.allowNullWorkspace &&
+    options?.ownerUserId &&
+    ctx.platform &&
+    accountIds.length > 0,
+  );
+  if (!workspaceIds.length && !allowNullWorkspace) return { data, next_cursor: null };
   let cursor = page.cursor;
   let lastIncluded = cursor;
   for (let scanned = 0; scanned < SCAN_BUDGET; scanned += SCAN_BATCH) {
-    let query = ctx.admin.from("messaging_cache").select(CACHE_COLUMNS)
-      .eq("workspace_id", ctx.workspaceId).eq("platform", ctx.platform)
-      .in("social_account_id", accountIds).not("last_message_at", "is", null)
-      .order("last_message_at", { ascending: false }).order("id", { ascending: false }).limit(SCAN_BATCH);
-    if (cursor) query = query.or(keysetFilter("last_message_at", cursor));
+    let query = ctx.admin.from("messaging_cache").select(CACHE_COLUMNS);
+    if (allowNullWorkspace && workspaceIds.length === 0) {
+      query = query.is("workspace_id", null);
+    } else if (allowNullWorkspace) {
+      const wsClause = workspaceIds.length === 1
+        ? `workspace_id.eq.${workspaceIds[0]}`
+        : `workspace_id.in.(${workspaceIds.join(",")})`;
+      if (cursor) {
+        // PostgREST `.or()` replaces any earlier `.or()` on the same builder, so
+        // mixed-workspace filtering and keyset continuation must live in one `.or()`.
+        const combinedOr = [
+          `and(${wsClause},last_message_at.lt.${cursor.timestamp})`,
+          `and(${wsClause},last_message_at.eq.${cursor.timestamp},id.lt.${cursor.id})`,
+          `and(workspace_id.is.null,last_message_at.lt.${cursor.timestamp})`,
+          `and(workspace_id.is.null,last_message_at.eq.${cursor.timestamp},id.lt.${cursor.id})`,
+        ].join(",");
+        query = query.or(combinedOr);
+      } else {
+        query = query.or(`${wsClause},workspace_id.is.null`);
+      }
+    } else {
+      query = workspaceIds.length === 1
+        ? query.eq("workspace_id", workspaceIds[0])
+        : query.in("workspace_id", workspaceIds);
+    }
+    if (options?.ownerUserId) {
+      query = query.eq("user_id", options.ownerUserId);
+    }
+    query = query
+      .eq("platform", ctx.platform)
+      .in("social_account_id", accountIds)
+      .not("last_message_at", "is", null)
+      .order("last_message_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(SCAN_BATCH);
+    if (cursor && !(allowNullWorkspace && workspaceIds.length > 0)) {
+      query = query.or(keysetFilter("last_message_at", cursor));
+    }
     const { data: rows, error } = await query;
     if (error) throw new AgentConfigOpError("internal_error", "Unable to read conversations");
     const conversations = (rows ?? []) as ModeConversation[];
     // Group by owner so a coincident text key held by another owner cannot
     // resolve. Each IN filter is bounded by the cache batch size.
     const modes = new Map<string, Map<string, ModeRow>>();
-    for (const owner of new Set(conversations.map((row) => row.user_id))) {
+    const owners = options?.ownerUserId
+      ? (conversations.some((row) => row.user_id === options.ownerUserId) ? [options.ownerUserId] : [])
+      : [...new Set(conversations.map((row) => row.user_id))];
+    for (const owner of owners) {
       const keys = conversations.filter((row) => row.user_id === owner).map((row) => row.conversation_id);
       const { data: overrides, error: modeError } = await ctx.admin.from("ai_conversation_modes")
         .select("conversation_id, " + MODE_COLUMNS).eq("user_id", owner).eq("platform", ctx.platform).in("conversation_id", keys);
@@ -97,8 +155,10 @@ export async function listConversationModes(ctx: AgentConfigContext, accountIds:
     }
     for (const conversation of conversations) {
       cursor = { timestamp: conversation.last_message_at, id: conversation.id };
+      if (options?.ownerUserId && conversation.user_id !== options.ownerUserId) continue;
       const mode = modes.get(conversation.user_id)?.get(conversation.conversation_id);
       if (!mode) continue;
+      if (options?.activeOnly && activeOverrideMode(mode, Date.now()) === null) continue;
       if (data.length === page.limit) return { data, next_cursor: encodeCursor(lastIncluded!) };
       data.push(presentMode(conversation, mode));
       lastIncluded = cursor;

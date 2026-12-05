@@ -143,6 +143,11 @@ export function useWhatsAppRequestSync() {
   });
 }
 
+export interface UseWhatsAppReconnectOptions {
+  /** Called right after server reconnect succeeds and before query caches settle. */
+  onReconnected?: (socialAccountId: string) => void;
+}
+
 /**
  * Restores a Meta-hosted account that was disconnected in-product.
  *
@@ -150,7 +155,7 @@ export function useWhatsAppRequestSync() {
  * number already owned by a WABA never appears there and the operator is left
  * with a live, healthy number, an empty picker, and no messages arriving.
  */
-export function useWhatsAppReconnect() {
+export function useWhatsAppReconnect(options?: UseWhatsAppReconnectOptions) {
   const { t } = useTranslation("whatsapp");
   const queryClient = useQueryClient();
 
@@ -190,11 +195,12 @@ export function useWhatsAppReconnect() {
       if (data?.error) throw new Error(data.error);
       return data;
     },
-    onSuccess: async () => {
+    onSuccess: async (_data, socialAccountId) => {
       toast({
         title: "WhatsApp reconnected",
         description: "Webhooks are subscribed again and messages will resume.",
       });
+      options?.onReconnected?.(socialAccountId);
       // The row leaves "Previously connected"; until that list refetches it would still offer
       // a permanent delete that can only fail on a now-active account.
       await refreshWhatsAppAccountQueries(queryClient, CONNECT_REFRESH_KEYS);
@@ -232,6 +238,8 @@ export function useDiscardPendingWhatsAppQr() {
 export interface UseWhatsAppDisconnectOptions {
   /** Called after server disconnect succeeds and before query caches are refreshed. */
   onBeforeRefresh?: (socialAccountId: string) => void;
+  /** Called right after the disconnected account is evicted from cached social_accounts. */
+  onAccountEvicted?: (socialAccountId: string) => void;
 }
 
 export function useWhatsAppDisconnect(options?: UseWhatsAppDisconnectOptions) {
@@ -262,13 +270,20 @@ export function useWhatsAppDisconnect(options?: UseWhatsAppDisconnectOptions) {
       // Remove the confirmed-disconnected row from cached social_accounts right after
       // cancelling in-flight queries so URL cleanup never re-selects it from stale cache.
       await refreshWhatsAppAccountQueries(queryClient, DISCONNECT_REFRESH_KEYS, () => {
+        let evicted = false;
         queryClient.setQueriesData<Array<{ id?: string }>>(
           { queryKey: ["social_accounts"] },
-          (current) =>
-            Array.isArray(current) && current.some((account) => account?.id === socialAccountId)
-              ? current.filter((account) => account?.id !== socialAccountId)
-              : current,
+          (current) => {
+            if (Array.isArray(current) && current.some((account) => account?.id === socialAccountId)) {
+              evicted = true;
+              return current.filter((account) => account?.id !== socialAccountId);
+            }
+            return current;
+          },
         );
+        if (evicted) {
+          options?.onAccountEvicted?.(socialAccountId);
+        }
       });
     },
     onError: (err: Error) => {
