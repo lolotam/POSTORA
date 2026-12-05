@@ -192,15 +192,17 @@ export function missingScope(
   if (required === undefined) return UNCLASSIFIED_TOOL;
 
   // A tool mapped to an array needs ALL of the scopes it names, so the first
-  // one the grant does not hold is the one the refusal names.
+  // one the grant does not hold (or that is not grantable yet) is the one the
+  // refusal names. Even if a stale or misissued token carries a reserved scope,
+  // it must be rejected at runtime until the consent screen ships it.
   const scopes = typeof required === "string" ? [required] : required;
   for (const scope of scopes) {
-    if (!grant.scopes.has(scope)) return scope;
+    if (NOT_YET_GRANTABLE_SCOPES.has(scope) || !grant.scopes.has(scope)) return scope;
   }
 
   // The scopes this call needs because of the arguments it carries.
   for (const scope of argumentScopes(tool, args)) {
-    if (!grant.scopes.has(scope)) return scope;
+    if (NOT_YET_GRANTABLE_SCOPES.has(scope) || !grant.scopes.has(scope)) return scope;
   }
 
   return null;

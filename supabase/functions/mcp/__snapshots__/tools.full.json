@@ -1369,5 +1369,386 @@
       "platforms"
     ],
     "additionalProperties": false
+  },
+  "list_pinterest_boards": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "social_account_id": {
+        "description": "Optional Pinterest social account UUID (from list_accounts). Required when multiple Pinterest accounts are connected.",
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      },
+      "bookmark": {
+        "description": "Optional Pinterest pagination bookmark cursor (next_bookmark) from a previous call.",
+        "type": "string",
+        "pattern": "^\\S{1,2048}$"
+      }
+    },
+    "additionalProperties": false
+  },
+  "get_tiktok_creator_info": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "social_account_id": {
+        "description": "Optional TikTok social account UUID (from list_accounts). Required when multiple TikTok accounts are connected.",
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      }
+    },
+    "additionalProperties": false
+  },
+  "check_all_accounts_health": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "platform": {
+        "description": "Optional filter by platform",
+        "type": "string",
+        "enum": [
+          "facebook",
+          "instagram",
+          "tiktok",
+          "twitter",
+          "linkedin",
+          "youtube",
+          "pinterest",
+          "threads",
+          "bluesky",
+          "whatsapp",
+          "reddit"
+        ]
+      },
+      "only_unhealthy": {
+        "description": "When true, return only unhealthy accounts while still reporting overall summary counts.",
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false
+  },
+  "list_media": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "file_type": {
+        "description": "Optional filter by media type",
+        "type": "string",
+        "enum": [
+          "image",
+          "video"
+        ]
+      },
+      "folder_path": {
+        "description": "Optional folder path filter, e.g. / or /campaigns",
+        "type": "string",
+        "maxLength": 500
+      },
+      "limit": {
+        "description": "Number of items to return (1-100, default 50)",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      },
+      "offset": {
+        "description": "Pagination offset (0-100000, default 0)",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100000
+      }
+    },
+    "additionalProperties": false
+  },
+  "list_brand_profiles": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "include_inactive_accounts": {
+        "description": "Include inactive accounts inside each profile (default false)",
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false
+  },
+  "list_post_templates": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "platform": {
+        "description": "Optional filter by target platform",
+        "type": "string"
+      },
+      "limit": {
+        "description": "Number of templates to return (1-100, default 50)",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      },
+      "offset": {
+        "description": "Pagination offset (0-100000, default 0)",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100000
+      }
+    },
+    "additionalProperties": false
+  },
+  "get_agent_config": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "platform": {
+        "description": "AI agent platform",
+        "type": "string",
+        "enum": [
+          "whatsapp",
+          "facebook",
+          "instagram",
+          "threads",
+          "youtube"
+        ]
+      },
+      "account_id": {
+        "description": "Owned social account UUID. Required when multiple active accounts exist on the platform.",
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      }
+    },
+    "required": [
+      "platform"
+    ],
+    "additionalProperties": false
+  },
+  "list_agent_tools": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "platform": {
+        "description": "AI agent platform",
+        "type": "string",
+        "enum": [
+          "whatsapp",
+          "facebook",
+          "instagram",
+          "threads",
+          "youtube"
+        ]
+      },
+      "account_id": {
+        "description": "Optional owned social account UUID filter",
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      },
+      "limit": {
+        "description": "Page size (1-100, default 20)",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      },
+      "cursor": {
+        "description": "Pagination cursor from a previous call",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+      }
+    },
+    "required": [
+      "platform"
+    ],
+    "additionalProperties": false
+  },
+  "list_conversation_modes": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "platform": {
+        "description": "Messaging platform",
+        "type": "string",
+        "enum": [
+          "whatsapp",
+          "facebook",
+          "instagram"
+        ]
+      },
+      "account_id": {
+        "description": "Optional owned social account UUID filter",
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      },
+      "limit": {
+        "description": "Page size (1-100, default 20)",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      },
+      "cursor": {
+        "description": "Pagination cursor from a previous call",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+      }
+    },
+    "required": [
+      "platform"
+    ],
+    "additionalProperties": false
+  },
+  "list_auto_reply_rules": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "platform": {
+        "description": "Target platform",
+        "type": "string",
+        "enum": [
+          "whatsapp",
+          "facebook",
+          "instagram",
+          "threads",
+          "youtube"
+        ]
+      },
+      "account_id": {
+        "description": "Optional owned social account UUID filter. When omitted on multi-account platforms, away/keyword rules use the owner's deterministic anchor account while comment_workflow rules cover all owned accounts on the platform.",
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      },
+      "rule_kind": {
+        "description": "Filter by rule family (default all). auto_reply supports whatsapp/facebook/instagram; comment_workflow supports facebook/instagram/threads/youtube; all returns the families supported on the target platform.",
+        "type": "string",
+        "enum": [
+          "all",
+          "auto_reply",
+          "comment_workflow"
+        ]
+      },
+      "limit": {
+        "description": "Page size per rule family (1-100, default 20). When rule_kind is 'all', up to limit auto_reply_rules and up to limit comment_workflow_rules (up to 2 * limit total) may be returned.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      },
+      "cursor": {
+        "description": "Pagination cursor from a previous call",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+      }
+    },
+    "required": [
+      "platform"
+    ],
+    "additionalProperties": false
+  },
+  "get_automation_handlers": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "platform": {
+        "description": "Social platform",
+        "type": "string",
+        "enum": [
+          "whatsapp",
+          "facebook",
+          "instagram",
+          "threads",
+          "youtube"
+        ]
+      },
+      "account_id": {
+        "description": "Owned social account UUID. Required when multiple active accounts exist on the platform.",
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      }
+    },
+    "required": [
+      "platform"
+    ],
+    "additionalProperties": false
+  },
+  "list_knowledge_sources": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "account_id": {
+        "description": "Optional owned social account UUID to filter to sources visible to that account.",
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      },
+      "status": {
+        "description": "Optional ingestion status filter",
+        "type": "string",
+        "enum": [
+          "pending",
+          "processing",
+          "ready",
+          "failed"
+        ]
+      },
+      "limit": {
+        "description": "Page size (1-100, default 50)",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      },
+      "offset": {
+        "description": "Pagination offset (0-100000, default 0)",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100000
+      }
+    },
+    "additionalProperties": false
+  },
+  "list_whatsapp_templates": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "social_account_id": {
+        "description": "Optional WhatsApp social account UUID. Required when multiple WhatsApp accounts are connected.",
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      },
+      "limit": {
+        "description": "Maximum templates to return per page (1-100, default 100).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      },
+      "after": {
+        "description": "Optional templates pagination cursor (next_cursor) from a previous call.",
+        "type": "string",
+        "pattern": "^\\S{1,512}$"
+      }
+    },
+    "additionalProperties": false
+  },
+  "get_whatsapp_analytics": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "social_account_id": {
+        "description": "Optional WhatsApp social account UUID. Required when multiple WhatsApp accounts are connected.",
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      },
+      "days": {
+        "description": "UTC lookback window in days including today (1-90, default 30)",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 90
+      }
+    },
+    "additionalProperties": false
   }
 }

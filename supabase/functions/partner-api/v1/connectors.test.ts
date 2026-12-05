@@ -192,7 +192,9 @@ const CALL_LOGS = [
 
 interface Filter {
   col: string;
-  op: "eq" | "in" | "gte";
+  // `neq` is recorded by the builder below and applied by `matching()`; it was
+  // missing from this union, so the `neq()` recorder did not typecheck.
+  op: "eq" | "neq" | "in" | "gte";
   val: unknown;
 }
 
@@ -498,14 +500,14 @@ Deno.test("a connect link is minted, attributed to the key, and metered as a par
     assertEquals(pending?.initiated_by, USER_ID);
 
     // Spec §8.2: the ledger row AND the ordinary non-billable usage row.
-    const ledger = client.inserts.find((i) => i.table === "connector_call_logs");
+    const ledger = client.inserts.find((i: { table: string; row: Record<string, unknown> }) => i.table === "connector_call_logs");
     assertEquals(ledger?.row.source, "partner");
     assertEquals(ledger?.row.status, "success");
     assertEquals(ledger?.row.action_name, "connect_link");
     assertEquals(ledger?.row.partner_key_id, KEY_ID);
     assertEquals(ledger?.row.request_id, res.headers.get("X-Postora-Request-Id"));
 
-    const usage = client.inserts.find((i) => i.table === "partner_api_usage");
+    const usage = client.inserts.find((i: { table: string; row: Record<string, unknown> }) => i.table === "partner_api_usage");
     assertEquals(usage?.row.action, "create_connect_link");
     assertEquals(usage?.row.billable, false);
   } finally {
@@ -549,7 +551,7 @@ Deno.test("the connector service being unconfigured refuses with connector_unava
     const res = await handleRequest(connectLinkReq("slack"), () => client);
     assertEquals(res.status, 503);
     assertEquals(await code(res), "connector_unavailable");
-    const ledger = client.inserts.find((i) => i.table === "connector_call_logs");
+    const ledger = client.inserts.find((i: { table: string; row: Record<string, unknown> }) => i.table === "connector_call_logs");
     assertEquals(ledger?.row.status, "refused");
     assertEquals(ledger?.row.error_code, "connector_unavailable");
     assertEquals(ledger?.row.partner_key_id, KEY_ID);

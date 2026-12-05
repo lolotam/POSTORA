@@ -97,7 +97,7 @@ Deno.test("registry, TOOL_POLICIES and TOOL_SCOPES name exactly the same set of 
   const policyNames = Object.keys(TOOL_POLICIES).sort();
   const scopeNames = Object.keys(TOOL_SCOPES).sort();
 
-  assertEquals(registryNames.length, 33);
+  assertEquals(registryNames.length, 48);
   assertEquals(registryNames, policyNames);
   assertEquals(registryNames, scopeNames);
 

@@ -9,13 +9,17 @@
 
 import { directUploadByteCap, MEDIA_DECODED_BYTE_CAP, type MediaKind, type UploadLimits } from "../_shared/mediaTypes.ts";
 import {
-  assertPublicMediaUrl,
+  cancelStreamBestEffort,
   DEFAULT_MEDIA_MAX_REDIRECTS,
   type DnsResolver,
+  fetchWithPinnedDestination,
+  type HttpClientLike,
   MEDIA_URL_NOT_ALLOWED,
   MEDIA_URL_TIMEOUT,
   type MediaFetcher,
   MediaUrlSecurityError,
+  type PinnedDialer,
+  resolvePublicMediaUrl,
 } from "../_shared/mediaUrlSecurity.ts";
 
 /**
@@ -133,7 +137,7 @@ export async function readPrefix(
     const { done, value } = await raceWithDeadline(
       () => reader.read(),
       deadline,
-      () => reader.cancel().catch(() => {}),
+      () => cancelStreamBestEffort(() => reader.cancel()),
     );
     if (done) break;
     if (!value) continue;
@@ -160,7 +164,7 @@ export async function readCappedBytes(
     const buffer = await raceWithDeadline(
       () => response.arrayBuffer(),
       deadline,
-      () => response.body?.cancel().catch(() => {}),
+      () => cancelStreamBestEffort(() => response.body?.cancel()),
     );
     const bytes = new Uint8Array(buffer);
     if (bytes.byteLength > maxBytes) {
@@ -174,14 +178,15 @@ export async function readCappedBytes(
     const { done, value } = await raceWithDeadline(
       () => reader.read(),
       deadline,
-      () => reader.cancel().catch(() => {}),
+      () => cancelStreamBestEffort(() => reader.cancel()),
     );
     if (done) break;
     if (value) {
       chunks.push(value);
       total += value.length;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
+        normalizeDeadline(deadline)?.abort?.();
+        await cancelStreamBestEffort(() => reader.cancel());
         throw new Error(`External file exceeds the ${maxBytes} byte limit`);
       }
     }
@@ -221,6 +226,7 @@ export interface SafeFetchExternalOptions {
   maxRedirects?: number;
   fetcher?: MediaFetcher;
   resolveDns?: DnsResolver | null;
+  dialer?: PinnedDialer | null;
   signal?: AbortSignal;
 }
 
@@ -231,8 +237,9 @@ export interface ExternalFetchSession extends BodyDeadline {
 
 /**
  * Fetches an external media URL via GET, validating the initial destination
- * and every redirect hop with `assertPublicMediaUrl` before connecting, and
- * keeps the deadline abort controller armed until the caller invokes `dispose()`.
+ * and every redirect hop with `resolvePublicMediaUrl` and binding the TCP
+ * connection to the validated IP(s) before connecting. Keeps the deadline
+ * abort controller and pinned client alive until the caller invokes `dispose()`.
  */
 export async function openExternalFetch(
   rawUrl: string,
@@ -240,6 +247,7 @@ export async function openExternalFetch(
 ): Promise<ExternalFetchSession> {
   const timeoutMs = options.timeoutMs ?? 30_000;
   const maxRedirects = options.maxRedirects ?? DEFAULT_MEDIA_MAX_REDIRECTS;
+  const useDefaultFetch = options.fetcher === undefined;
   const fetcher: MediaFetcher = options.fetcher ?? ((input, init) => fetch(input, init));
   const deadline = options.deadline ?? (Date.now() + timeoutMs);
 
@@ -258,15 +266,26 @@ export async function openExternalFetch(
     );
   options.signal?.addEventListener("abort", onParentAbort, { once: true });
   const timer = setTimeout(abort, Math.max(1, initialRemainingMs));
+  let activeClient: HttpClientLike | null = null;
+  const closeActiveClient = () => {
+    if (!activeClient) return;
+    try {
+      activeClient.close();
+    } catch {
+      // Best-effort cleanup of pinned HTTP client.
+    }
+    activeClient = null;
+  };
   const dispose = () => {
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", onParentAbort);
+    closeActiveClient();
   };
 
   try {
     let target = rawUrl;
     for (let hop = 0; hop <= maxRedirects; hop++) {
-      const current = await assertPublicMediaUrl(target, {
+      const destination = await resolvePublicMediaUrl(target, {
         resolveDns: options.resolveDns,
         deadline,
       });
@@ -275,11 +294,17 @@ export async function openExternalFetch(
       }
       let response: Response;
       try {
-        response = await fetcher(current, {
+        const fetched = await fetchWithPinnedDestination({
+          url: destination.url,
+          resolvedIps: destination.resolvedIps,
           method: "GET",
-          redirect: "manual",
           signal: controller.signal,
+          fetcher,
+          useDefaultFetch,
+          dialer: options.dialer,
         });
+        response = fetched.response;
+        activeClient = fetched.client;
       } catch (err) {
         if (controller.signal.aborted || (err instanceof DOMException && err.name === "TimeoutError")) {
           throw new MediaUrlSecurityError(MEDIA_URL_TIMEOUT, "Timed out fetching external URL");
@@ -291,11 +316,19 @@ export async function openExternalFetch(
         if (!location) {
           return { response, deadline, signal: controller.signal, abort, dispose };
         }
-        await response.body?.cancel().catch(() => {});
+        await cancelStreamBestEffort(() => response.body?.cancel());
+        closeActiveClient();
         if (hop >= maxRedirects) {
           throw new MediaUrlSecurityError(MEDIA_URL_NOT_ALLOWED, "Too many redirects fetching external URL");
         }
-        target = new URL(location, current).toString();
+        try {
+          target = new URL(location, destination.url).toString();
+        } catch {
+          throw new MediaUrlSecurityError(
+            MEDIA_URL_NOT_ALLOWED,
+            "External URL returned an invalid redirect location",
+          );
+        }
         continue;
       }
       return { response, deadline, signal: controller.signal, abort, dispose };
@@ -309,13 +342,52 @@ export async function openExternalFetch(
 
 /**
  * Fetches an external media URL via GET, validating the initial destination
- * and every redirect hop with `assertPublicMediaUrl` before connecting.
+ * and every redirect hop with `resolvePublicMediaUrl`, and keeps the session
+ * deadline active until the returned response body completes, errors, or is canceled.
  */
 export async function safeFetchExternal(
   rawUrl: string,
   options: SafeFetchExternalOptions = {},
 ): Promise<Response> {
   const session = await openExternalFetch(rawUrl, options);
-  session.dispose();
-  return session.response;
+  const rawBody = session.response.body;
+  if (!rawBody) {
+    session.dispose();
+    return session.response;
+  }
+
+  const reader = rawBody.getReader();
+  const guardedBody = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await raceWithDeadline(
+          () => reader.read(),
+          session,
+          () => cancelStreamBestEffort(() => reader.cancel()),
+        );
+        if (done) {
+          session.dispose();
+          controller.close();
+          return;
+        }
+        if (value) controller.enqueue(value);
+      } catch (err) {
+        session.dispose();
+        controller.error(err);
+      }
+    },
+    async cancel(reason) {
+      try {
+        await cancelStreamBestEffort(() => reader.cancel(reason));
+      } finally {
+        session.dispose();
+      }
+    },
+  });
+
+  return new Response(guardedBody, {
+    status: session.response.status,
+    statusText: session.response.statusText,
+    headers: session.response.headers,
+  });
 }

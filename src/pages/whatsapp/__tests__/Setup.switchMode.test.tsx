@@ -1,9 +1,10 @@
-import { Suspense } from "react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { Profiler, Suspense } from "react";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   BrowserRouter,
+  Link,
   MemoryRouter,
   Route,
   RouterProvider,
@@ -16,6 +17,7 @@ import {
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import Setup from "@/pages/whatsapp/Setup";
 import type { MessagingAccount } from "@/hooks/useMessaging";
+import { socialAccountsQueryKey } from "@/hooks/useSocialAccounts";
 
 const translate = vi.hoisted(() => (
   key: string,
@@ -45,21 +47,52 @@ vi.mock("@/integrations/supabase/client", () => ({
   },
 }));
 
+type TestMessagingAccount = MessagingAccount & { is_active?: boolean };
+
 const messagingState = vi.hoisted(() => ({
-  accounts: [] as MessagingAccount[],
+  accounts: [] as TestMessagingAccount[],
   isLoading: false,
   isError: false,
   refetch: vi.fn(),
+  fetchAccounts: null as (() => Promise<TestMessagingAccount[]>) | null,
 }));
 
-vi.mock("@/hooks/useMessaging", () => ({
-  useMessagingAccounts: () => ({
-    accounts: messagingState.accounts,
-    isLoading: messagingState.isLoading,
-    isError: messagingState.isError,
-    refetch: messagingState.refetch,
-  }),
-}));
+vi.mock("@/hooks/useMessaging", async () => {
+  const { useQuery } = await import("@tanstack/react-query");
+  const { socialAccountsQueryKey: buildKey } = await import("@/hooks/useSocialAccounts");
+  return {
+    useMessagingAccounts: () => {
+      const fetchAccounts = messagingState.fetchAccounts;
+      const accountsQueryKey = buildKey("user-1");
+      const query = useQuery<TestMessagingAccount[]>({
+        queryKey: accountsQueryKey,
+        queryFn: () => (fetchAccounts ? fetchAccounts() : Promise.resolve(messagingState.accounts)),
+        enabled: Boolean(fetchAccounts),
+      });
+      if (fetchAccounts) {
+        const accounts = (query.data ?? []).filter(
+          (a) =>
+            (a.platform === "facebook" || a.platform === "instagram" || a.platform === "whatsapp") &&
+            a.is_active !== false,
+        ) as MessagingAccount[];
+        return {
+          accounts,
+          isLoading: query.isLoading,
+          isError: query.isError,
+          refetch: query.refetch,
+          accountsQueryKey,
+        };
+      }
+      return {
+        accounts: messagingState.accounts,
+        isLoading: messagingState.isLoading,
+        isError: messagingState.isError,
+        refetch: messagingState.refetch,
+        accountsQueryKey,
+      };
+    },
+  };
+});
 
 const launchSignupMock = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/whatsappEmbeddedSignup", () => ({
@@ -78,6 +111,7 @@ type ReconnectableRow = {
 const reconnectableState = vi.hoisted(() => ({
   meta: [] as ReconnectableRow[],
   qr: [] as ReconnectableRow[],
+  fetchQr: null as (() => Promise<ReconnectableRow[]>) | null,
 }));
 
 // Backed by real TanStack Query under the real query keys, so a 5-minute staleTime caches an
@@ -98,7 +132,10 @@ vi.mock("@/hooks/useReconnectableQrAccounts", async () => {
     useReconnectableQrAccounts: () =>
       useQuery({
         queryKey: ["whatsapp-reconnectable-qr", "user-1"],
-        queryFn: () => Promise.resolve(reconnectableState.qr),
+        queryFn: () =>
+          reconnectableState.fetchQr
+            ? reconnectableState.fetchQr()
+            : Promise.resolve(reconnectableState.qr),
       }),
   };
 });
@@ -242,8 +279,10 @@ describe("WhatsApp Setup mode-switch disconnect cleanup (Issue #570 Item #5)", (
     vi.clearAllMocks();
     messagingState.isLoading = false;
     messagingState.isError = false;
+    messagingState.fetchAccounts = null;
     reconnectableState.meta = [];
     reconnectableState.qr = [];
+    reconnectableState.fetchQr = null;
     messagingState.accounts = [
       {
         id: "acc-wa-1",
@@ -697,6 +736,7 @@ async function renderDataRouterSetup(options: {
   loader?: (args: { request: Request }) => unknown;
   controls?: React.ReactNode;
   staleTime?: number;
+  onSetupCommit?: () => void;
 }) {
   const client = new QueryClient({
     defaultOptions: {
@@ -704,6 +744,14 @@ async function renderDataRouterSetup(options: {
       mutations: { retry: false },
     },
   });
+
+  const setupNode = options.onSetupCommit ? (
+    <Profiler id="setup" onRender={() => options.onSetupCommit?.()}>
+      <Setup />
+    </Profiler>
+  ) : (
+    <Setup />
+  );
 
   const router = createMemoryRouter(
     [
@@ -713,7 +761,7 @@ async function renderDataRouterSetup(options: {
         element: (
           <>
             {options.controls}
-            <Setup />
+            {setupNode}
           </>
         ),
       },
@@ -728,9 +776,10 @@ async function renderDataRouterSetup(options: {
     </QueryClientProvider>,
   );
 
-  // A route loader makes RouterProvider render nothing until the initial load settles.
+  // A route loader makes RouterProvider render nothing until the initial load settles and commits.
   await waitFor(() => {
     expect(router.state.initialized).toBe(true);
+    expect(view.container.firstChild).not.toBeNull();
   });
 
   return { ...view, router, client };
@@ -741,8 +790,10 @@ describe("WhatsApp Setup disconnect cleanup under a Data Router (Issue #570 Item
     vi.clearAllMocks();
     messagingState.isLoading = false;
     messagingState.isError = false;
+    messagingState.fetchAccounts = null;
     reconnectableState.meta = [];
     reconnectableState.qr = [];
+    reconnectableState.fetchQr = null;
     messagingState.accounts = [
       {
         id: "acc-wa-1",
@@ -1064,5 +1115,1227 @@ describe("WhatsApp Setup disconnect cleanup under a Data Router (Issue #570 Item
     });
     expect(screen.queryByText("Cloud Line")).not.toBeInTheDocument();
     expect(screen.getByText("QR Line")).toBeInTheDocument();
+  });
+});
+
+const cleanupBlockState = vi.hoisted(() => ({
+  cleanupAttempts: [] as string[],
+  blockCleanup: true,
+}));
+
+/**
+ * Persistent cleanup blocker: keeps returning `cleanupBlockState.blockCleanup` across
+ * `blocker.reset()`, so tests can verify both persistent-blocker cancellation and proceeding.
+ */
+function CleanupBlocker() {
+  const blocker = useBlocker(({ nextLocation }) => {
+    const params = new URLSearchParams(nextLocation.search);
+    if (params.has("account")) return false;
+    cleanupBlockState.cleanupAttempts.push(nextLocation.search);
+    return cleanupBlockState.blockCleanup;
+  });
+
+  return (
+    <div>
+      <span data-testid="cleanup-blocker-state">{blocker.state}</span>
+      {blocker.state === "blocked" && (
+        <>
+          <button type="button" onClick={() => blocker.reset()}>
+            Cancel cleanup navigation
+          </button>
+          <button type="button" onClick={() => blocker.proceed()}>
+            Proceed with cleanup navigation
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+
+function ExternalAccountLink() {
+  return <Link to="/messaging/whatsapp/setup?account=acc-wa-2">Open second number</Link>;
+}
+
+describe("WhatsApp Setup round-3 P2 follow-ups (Issue #614)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    messagingState.isLoading = false;
+    messagingState.isError = false;
+    messagingState.fetchAccounts = null;
+    reconnectableState.meta = [];
+    reconnectableState.qr = [];
+    reconnectableState.fetchQr = null;
+    cleanupBlockState.cleanupAttempts = [];
+    cleanupBlockState.blockCleanup = true;
+    messagingState.accounts = [
+      {
+        id: "acc-wa-1",
+        platform: "whatsapp",
+        platform_user_id: "wa-phone-1",
+        platform_username: "Cloud Line",
+        avatar_url: null,
+        connection_mode: "cloud_api",
+        connected_at: "2026-02-01T00:00:00Z",
+      },
+      {
+        id: "acc-wa-2",
+        platform: "whatsapp",
+        platform_user_id: "wa-phone-2",
+        platform_username: "Coex Line",
+        avatar_url: null,
+        connection_mode: "coexistence",
+        connected_at: "2026-03-01T00:00:00Z",
+      },
+    ];
+  });
+
+  it("cleans ?account= without waiting on slow QR refetch and records zero transient unavailable-account alerts", async () => {
+    let socialFetchCount = 0;
+    messagingState.fetchAccounts = async () => {
+      socialFetchCount += 1;
+      return socialFetchCount === 1
+        ? [
+            {
+              id: "acc-wa-1",
+              platform: "whatsapp",
+              platform_user_id: "wa-phone-1",
+              platform_username: "Cloud Line",
+              avatar_url: null,
+              connection_mode: "cloud_api",
+              connected_at: "2026-02-01T00:00:00Z",
+              is_active: true,
+            },
+          ]
+        : [];
+    };
+
+    const qrRefetchDeferred = makeDeferred<ReconnectableRow[]>();
+    let qrFetchCount = 0;
+    reconnectableState.fetchQr = () => {
+      qrFetchCount += 1;
+      return qrFetchCount === 1 ? Promise.resolve([]) : qrRefetchDeferred.promise;
+    };
+
+    let alertCountDuringCommits = 0;
+    const { router, client } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      onSetupCommit: () => {
+        if (document.querySelector('[role="alert"]')) {
+          alertCountDuringCommits += 1;
+        }
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Cloud Line")).toBeInTheDocument();
+      expect(client.getQueryState(["whatsapp-reconnectable-qr", "user-1"])?.status).toBe("success");
+    });
+
+    invokeMock.mockResolvedValue({ data: { success: true }, error: null });
+    await startModeSwitchDisconnect();
+
+    await waitFor(() => {
+      expect(new URLSearchParams(router.state.location.search).has("account")).toBe(false);
+    });
+    expect(client.getQueryState(["whatsapp-reconnectable-qr", "user-1"])?.fetchStatus).toBe("fetching");
+    expect(alertCountDuringCommits).toBe(0);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByText("Cloud Line")).not.toBeInTheDocument();
+
+    await act(async () => {
+      qrRefetchDeferred.resolve([
+        {
+          id: "acc-wa-1",
+          platform_user_id: "wa-phone-1",
+          platform_username: "Cloud Line",
+          connection_mode: "evolution_qr",
+          updated_at: "2026-04-01T00:00:00Z",
+        },
+      ]);
+      await qrRefetchDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("reconnectable-account")).toHaveLength(1);
+    });
+    expect(within(screen.getByTestId("reconnectable-account")).getByText("Cloud Line")).toBeInTheDocument();
+    expect(alertCountDuringCommits).toBe(0);
+  });
+
+  it("does not re-trigger a persistent blocker when blocker.reset() cancels cleanup", async () => {
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <CleanupBlocker />,
+    });
+
+    await startModeSwitchDisconnect();
+
+    messagingState.accounts = messagingState.accounts.filter((a) => a.id !== "acc-wa-1");
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    // The blocker cancels the cleanup replace itself, so ?account= is still committed.
+    await waitFor(() => {
+      expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+    });
+    expect(cleanupBlockState.cleanupAttempts).toEqual([""]);
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+
+    await userEvent.click(screen.getByRole("button", { name: "Cancel cleanup navigation" }));
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(cleanupBlockState.cleanupAttempts).toEqual([""]);
+    expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("unblocked");
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("commits ?account= cleanup in 1 attempt when blocker.proceed() allows the blocked replace", async () => {
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <CleanupBlocker />,
+    });
+
+    await startModeSwitchDisconnect();
+
+    messagingState.accounts = messagingState.accounts.filter((a) => a.id !== "acc-wa-1");
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+    });
+    expect(cleanupBlockState.cleanupAttempts).toEqual([""]);
+
+    await userEvent.click(screen.getByRole("button", { name: "Proceed with cleanup navigation" }));
+
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("");
+    });
+    expect(cleanupBlockState.cleanupAttempts).toEqual([""]);
+    expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("unblocked");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("keeps WhatsAppSetup scoped after blocker.reset(), then folds cleanup into an explicit tab click once allowed", async () => {
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+    // Unrelated numbers sit in both reconnect lists, each with a reconnect and a permanent
+    // delete control that an unscoped render would expose for the whole pending window.
+    reconnectableState.meta = [
+      {
+        id: "acc-wa-2",
+        platform_user_id: "wa-phone-2",
+        platform_username: "Coex Line",
+        connection_mode: "coexistence",
+        updated_at: "2026-04-01T00:00:00Z",
+      },
+    ];
+    reconnectableState.qr = [
+      {
+        id: "acc-wa-3",
+        platform_user_id: "wa-phone-3",
+        platform_username: "QR Line",
+        connection_mode: "evolution_qr",
+        updated_at: "2026-04-01T00:00:00Z",
+      },
+    ];
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <CleanupBlocker />,
+    });
+
+    await startModeSwitchDisconnect();
+
+    messagingState.accounts = messagingState.accounts.filter((a) => a.id !== "acc-wa-1");
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+    });
+
+    // ?account= is still in the committed URL, so no unrelated number may be targeted.
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+    expect(screen.queryAllByTestId("reconnectable-account")).toHaveLength(0);
+    expect(screen.queryByText("Coex Line")).not.toBeInTheDocument();
+    expect(screen.queryByText("QR Line")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Cancel cleanup navigation" }));
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("unblocked");
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+    expect(screen.queryAllByTestId("reconnectable-account")).toHaveLength(0);
+    expect(screen.queryByText("Coex Line")).not.toBeInTheDocument();
+    expect(screen.queryByText("QR Line")).not.toBeInTheDocument();
+
+    // Once navigation is allowed, clicking Diagnostics folds cleanup into 1 write.
+    cleanupBlockState.blockCleanup = false;
+    await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?tab=diagnostics");
+    });
+    expect(cleanupBlockState.cleanupAttempts).toEqual(["", "?tab=diagnostics"]);
+
+    await userEvent.click(screen.getByRole("tab", { name: "Connect" }));
+    await waitFor(() => {
+      expect(screen.getAllByTestId("reconnectable-account")).toHaveLength(2);
+    });
+    const reconnectRows = screen.getAllByTestId("reconnectable-account");
+    expect(within(reconnectRows[0]).getByText("Coex Line")).toBeInTheDocument();
+    expect(within(reconnectRows[1]).getByText("QR Line")).toBeInTheDocument();
+  });
+
+  it("does not turn an external account PUSH into a REPLACE when a tab is clicked while it loads", async () => {
+    const loaderDeferred = makeDeferred<null>();
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <ExternalAccountLink />,
+      loader: ({ request }) => {
+        const params = new URL(request.url).searchParams;
+        return params.get("account") === "acc-wa-2" ? loaderDeferred.promise : null;
+      },
+    });
+
+    const commits: Array<{ action: string; search: string }> = [];
+    const unsubscribe = router.subscribe((state) => {
+      if (state.navigation.state !== "idle") return;
+      commits.push({ action: state.historyAction, search: state.location.search });
+    });
+
+    await userEvent.click(screen.getByRole("link", { name: "Open second number" }));
+    expect(router.state.navigation.state).toBe("loading");
+    expect(router.state.navigation.location?.search).toBe("?account=acc-wa-2");
+
+    // The tab click arrives while that external PUSH is still loading.
+    await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+
+    // Nothing was written over it: the pending location is still the external one, the
+    // committed URL has not moved, and no account-B entry has been committed yet.
+    expect(router.state.navigation.state).toBe("loading");
+    expect(router.state.navigation.location?.search).toBe("?account=acc-wa-2");
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+    expect(commits.filter((commit) => commit.search.includes("acc-wa-2"))).toHaveLength(0);
+
+    await act(async () => {
+      loaderDeferred.resolve(null);
+      await loaderDeferred.promise;
+    });
+
+    // The external navigation commits as a PUSH, keeping its own history entry...
+    await waitFor(() => {
+      expect(commits).toContainEqual({ action: "PUSH", search: "?account=acc-wa-2" });
+    });
+
+    // ...and the deferred tab click is applied on top of it once it settled.
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?account=acc-wa-2&tab=diagnostics");
+    });
+
+    unsubscribe();
+  });
+
+  it("distinguishes an external PUSH to the exact same URL from a pending tab REPLACE by location key", async () => {
+    const webhookLoaders: Array<ReturnType<typeof makeDeferred<null>>> = [];
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: (
+        <Link to="/messaging/whatsapp/setup?account=acc-wa-1&tab=webhooks">
+          External same-URL link
+        </Link>
+      ),
+      loader: ({ request }) => {
+        const params = new URL(request.url).searchParams;
+        if (params.get("tab") !== "webhooks") return null;
+        const deferred = makeDeferred<null>();
+        webhookLoaders.push(deferred);
+        return deferred.promise;
+      },
+    });
+
+    const commits: Array<{ action: string; search: string; key: string }> = [];
+    const unsubscribe = router.subscribe((state) => {
+      if (state.navigation.state !== "idle") return;
+      commits.push({
+        action: state.historyAction,
+        search: state.location.search,
+        key: state.location.key,
+      });
+    });
+
+    await userEvent.click(screen.getByRole("tab", { name: "Webhooks" }));
+    expect(router.state.navigation.state).toBe("loading");
+    const tabReplaceKey = router.state.navigation.location?.key;
+    expect(tabReplaceKey).toBeTruthy();
+
+    // External PUSH targets the exact same URL as the pending tab REPLACE.
+    await userEvent.click(screen.getByRole("link", { name: "External same-URL link" }));
+    expect(router.state.navigation.state).toBe("loading");
+    expect(router.state.navigation.location?.search).toBe("?account=acc-wa-1&tab=webhooks");
+    const externalPushKey = router.state.navigation.location?.key;
+    expect(externalPushKey).toBeTruthy();
+    expect(externalPushKey).not.toBe(tabReplaceKey);
+
+    // Clicking Diagnostics must queue behind the external PUSH rather than overwriting its key.
+    await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+    expect(router.state.navigation.state).toBe("loading");
+    expect(router.state.navigation.location?.key).toBe(externalPushKey);
+    expect(router.state.navigation.location?.search).toBe("?account=acc-wa-1&tab=webhooks");
+
+    await act(async () => {
+      webhookLoaders.splice(0).forEach((d) => d.resolve(null));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(commits).toContainEqual({
+        action: "PUSH",
+        search: "?account=acc-wa-1&tab=webhooks",
+        key: externalPushKey,
+      });
+    });
+    await waitFor(() => {
+      expect(router.state.navigation.state).toBe("idle");
+      expect(router.state.location.search).toBe("?account=acc-wa-1&tab=diagnostics");
+    });
+    expect(router.state.historyAction).toBe("REPLACE");
+    expect(commits.at(-1)).toMatchObject({
+      action: "REPLACE",
+      search: "?account=acc-wa-1&tab=diagnostics",
+    });
+
+    unsubscribe();
+  });
+
+  it("keeps a queued tab click when a second external navigation starts before Setup's microtask runs", async () => {
+    messagingState.accounts.push({
+      id: "acc-wa-3",
+      platform: "whatsapp",
+      platform_user_id: "wa-phone-3",
+      platform_username: "Third Line",
+      avatar_url: null,
+      connection_mode: "cloud_api",
+      connected_at: "2026-04-01T00:00:00Z",
+    });
+
+    const firstLoader = makeDeferred<null>();
+    const secondLoader = makeDeferred<null>();
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: (
+        <Link to="/messaging/whatsapp/setup?account=acc-wa-2&filter=unread">
+          Open second number
+        </Link>
+      ),
+      loader: ({ request }) => {
+        const account = new URL(request.url).searchParams.get("account");
+        if (account === "acc-wa-2") return firstLoader.promise;
+        if (account === "acc-wa-3") return secondLoader.promise;
+        return null;
+      },
+    });
+
+    let startedSecondNav = false;
+    let secondNavKey: string | undefined;
+    let diagnosticsCommits = 0;
+    const unsubscribe = router.subscribe((state) => {
+      if (state.navigation.state !== "idle") return;
+      if (new URLSearchParams(state.location.search).get("tab") === "diagnostics") {
+        diagnosticsCommits += 1;
+      }
+      if (!startedSecondNav && state.location.search === "?account=acc-wa-2&filter=unread") {
+        startedSecondNav = true;
+        void router.navigate("/messaging/whatsapp/setup?account=acc-wa-3&other=keep");
+        secondNavKey = router.state.navigation.location?.key;
+      }
+    });
+
+    await userEvent.click(screen.getByRole("link", { name: "Open second number" }));
+    expect(router.state.navigation.state).toBe("loading");
+
+    // Queues Diagnostics while the first external navigation is pending.
+    await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+
+    await act(async () => {
+      firstLoader.resolve(null);
+      await firstLoader.promise;
+    });
+
+    // The subscriber started the second external navigation before Setup's microtask ran, so
+    // Diagnostics must stay queued without overwriting the second navigation's key.
+    expect(startedSecondNav).toBe(true);
+    expect(secondNavKey).toBeTruthy();
+    expect(router.state.navigation.state).toBe("loading");
+    expect(router.state.navigation.location?.key).toBe(secondNavKey);
+    expect(router.state.navigation.location?.search).toBe("?account=acc-wa-3&other=keep");
+    expect(diagnosticsCommits).toBe(0);
+
+    await act(async () => {
+      secondLoader.resolve(null);
+      await secondLoader.promise;
+    });
+
+    await waitFor(() => {
+      expect(router.state.navigation.state).toBe("idle");
+      expect(router.state.location.search).toBe("?account=acc-wa-3&other=keep&tab=diagnostics");
+    });
+    expect(diagnosticsCommits).toBe(1);
+    expect(screen.getByTestId("wa-diagnostics")).toHaveTextContent("acc-wa-3");
+
+    unsubscribe();
+  });
+});
+
+describe("WhatsApp Setup follow-ups (Issue #633)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    invokeMock.mockReset();
+    messagingState.isLoading = false;
+    messagingState.isError = false;
+    messagingState.fetchAccounts = null;
+    reconnectableState.meta = [];
+    reconnectableState.qr = [];
+    reconnectableState.fetchQr = null;
+    cleanupBlockState.cleanupAttempts = [];
+    cleanupBlockState.blockCleanup = true;
+    messagingState.accounts = [
+      {
+        id: "acc-wa-1",
+        platform: "whatsapp",
+        platform_user_id: "wa-phone-1",
+        platform_username: "Cloud Line",
+        avatar_url: null,
+        connection_mode: "cloud_api",
+        connected_at: "2026-02-01T00:00:00Z",
+      },
+      {
+        id: "acc-wa-2",
+        platform: "whatsapp",
+        platform_user_id: "wa-phone-2",
+        platform_username: "Coex Line",
+        avatar_url: null,
+        connection_mode: "coexistence",
+        connected_at: "2026-03-01T00:00:00Z",
+      },
+    ];
+  });
+
+  it("defers discarding queued disconnect cleanup from unfiltered setup while navigation to ?account= is loading", async () => {
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    const accountLoaderDeferred = makeDeferred<null>();
+    invokeMock.mockReturnValue(disconnectDeferred.promise);
+
+    let alertCountDuringCommits = 0;
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup",
+      controls: (
+        <Link to="/messaging/whatsapp/setup?account=acc-wa-1">
+          Open Cloud Line
+        </Link>
+      ),
+      loader: ({ request }) => {
+        const params = new URL(request.url).searchParams;
+        return params.get("account") === "acc-wa-1" ? accountLoaderDeferred.promise : null;
+      },
+      onSetupCommit: () => {
+        if (document.querySelector('[role="alert"]')) {
+          alertCountDuringCommits += 1;
+        }
+      },
+    });
+
+    // External navigation to ?account=acc-wa-1 is in flight; committed URL is still unfiltered.
+    await userEvent.click(await screen.findByRole("link", { name: "Open Cloud Line" }));
+    expect(router.state.navigation.state).toBe("loading");
+    expect(router.state.navigation.location?.search).toBe("?account=acc-wa-1");
+    expect(router.state.location.search).toBe("");
+
+    await startModeSwitchDisconnect();
+
+    messagingState.accounts = messagingState.accounts.filter((a) => a.id !== "acc-wa-1");
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    // The in-flight navigation must not be cancelled, and queued cleanup must survive until commit.
+    expect(router.state.navigation.state).toBe("loading");
+    expect(router.state.navigation.location?.search).toBe("?account=acc-wa-1");
+
+    await act(async () => {
+      accountLoaderDeferred.resolve(null);
+      await accountLoaderDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(router.state.navigation.state).toBe("idle");
+      expect(new URLSearchParams(router.state.location.search).has("account")).toBe(false);
+    });
+    expect(alertCountDuringCommits).toBe(0);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByText("Coex Line")).toBeInTheDocument();
+  });
+
+  it("clears disconnect markers when a scoped account is reactivated after a blocker canceled cleanup", async () => {
+    const cloudLineAccount: TestMessagingAccount = {
+      id: "acc-wa-1",
+      platform: "whatsapp",
+      platform_user_id: "wa-phone-1",
+      platform_username: "Cloud Line",
+      avatar_url: null,
+      connection_mode: "cloud_api",
+      connected_at: "2026-02-01T00:00:00Z",
+      is_active: true,
+    };
+    const coexLineAccount: TestMessagingAccount = {
+      id: "acc-wa-2",
+      platform: "whatsapp",
+      platform_user_id: "wa-phone-2",
+      platform_username: "Coex Line",
+      avatar_url: null,
+      connection_mode: "coexistence",
+      connected_at: "2026-03-01T00:00:00Z",
+      is_active: true,
+    };
+
+    let serverAccounts: TestMessagingAccount[] = [cloudLineAccount, coexLineAccount];
+    messagingState.fetchAccounts = async () => [...serverAccounts];
+
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    const reconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      const action = options?.body?.action;
+      if (action === "disconnect") return disconnectDeferred.promise;
+      if (action === "reconnect") return reconnectDeferred.promise;
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <CleanupBlocker />,
+    });
+
+    expect(await screen.findByText("Cloud Line")).toBeInTheDocument();
+    await startModeSwitchDisconnect();
+
+    serverAccounts = [coexLineAccount];
+    reconnectableState.meta = [
+      {
+        id: "acc-wa-1",
+        platform_user_id: "wa-phone-1",
+        platform_username: "Cloud Line",
+        connection_mode: "cloud_api",
+        updated_at: "2026-04-01T00:00:00Z",
+      },
+    ];
+
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+    });
+
+    await userEvent.click(screen.getByRole("button", { name: "Cancel cleanup navigation" }));
+    expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("unblocked");
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+
+    // Scoped Previously Connected row is visible while active controls stay hidden.
+    const reconnectRow = await screen.findByTestId("reconnectable-account");
+    expect(within(reconnectRow).getByText("Cloud Line")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Switch to Coexistence" })).not.toBeInTheDocument();
+
+    // Immediately reactivate the same account without leaving or changing ?account=acc-wa-1.
+    serverAccounts = [cloudLineAccount, coexLineAccount];
+    reconnectableState.meta = [];
+    await userEvent.click(within(reconnectRow).getByRole("button", { name: "Reconnect" }));
+
+    await act(async () => {
+      reconnectDeferred.resolve({ data: { success: true }, error: null });
+      await reconnectDeferred.promise;
+    });
+
+    // Active controls for acc-wa-1 return immediately while keeping ?account=acc-wa-1.
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Switch to Coexistence" })).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
+    expect(screen.queryByTestId("reconnectable-account")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+
+    // Switching tabs afterwards preserves ?account=acc-wa-1 rather than stripping it as stale cleanup.
+    await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?account=acc-wa-1&tab=diagnostics");
+    });
+    expect(screen.getByTestId("wa-diagnostics")).toHaveTextContent("acc-wa-1");
+  });
+
+  const makeFollowUpAccount = (
+    overrides: Partial<TestMessagingAccount> & Pick<TestMessagingAccount, "id" | "platform_user_id" | "platform_username">,
+  ): TestMessagingAccount => ({
+    platform: "whatsapp",
+    avatar_url: null,
+    connection_mode: "cloud_api",
+    connected_at: "2026-02-01T00:00:00Z",
+    is_active: true,
+    ...overrides,
+  });
+
+  it.each([
+    { scenario: "with no queued tab", withQueuedTab: false },
+    { scenario: "with a queued tab click", withQueuedTab: true },
+  ])(
+    "reconciles reactivation before cleanup or queued tabs when accounts refresh and idle navigation settle together ($scenario)",
+    async ({ withQueuedTab }) => {
+      const cloudLineAccount = makeFollowUpAccount({
+        id: "acc-wa-1",
+        platform_user_id: "wa-phone-1",
+        platform_username: "Cloud Line",
+      });
+      const coexLineAccount = makeFollowUpAccount({
+        id: "acc-wa-2",
+        platform_user_id: "wa-phone-2",
+        platform_username: "Coex Line",
+        connection_mode: "coexistence",
+        connected_at: "2026-03-01T00:00:00Z",
+      });
+
+      const reconnectAccountsDeferred = makeDeferred<TestMessagingAccount[]>();
+      const navLoaderDeferred = makeDeferred<null>();
+      let fetchCount = 0;
+      messagingState.fetchAccounts = () => {
+        fetchCount += 1;
+        if (fetchCount === 1) return Promise.resolve([cloudLineAccount, coexLineAccount]);
+        if (fetchCount === 2) return Promise.resolve([coexLineAccount]);
+        return reconnectAccountsDeferred.promise;
+      };
+
+      const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+      const reconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+      invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+        const action = options?.body?.action;
+        if (action === "disconnect") return disconnectDeferred.promise;
+        if (action === "reconnect") return reconnectDeferred.promise;
+        return Promise.resolve({ data: {}, error: null });
+      });
+
+      const { router, client } = await renderDataRouterSetup({
+        initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+        controls: (
+          <>
+            <CleanupBlocker />
+            <Link to="/messaging/whatsapp/setup?account=acc-wa-1&filter=active">
+              Refresh account view
+            </Link>
+          </>
+        ),
+        loader: ({ request }) => {
+          const params = new URL(request.url).searchParams;
+          return params.get("filter") === "active" && !params.has("tab")
+            ? navLoaderDeferred.promise
+            : null;
+        },
+      });
+
+      expect(await screen.findByText("Cloud Line")).toBeInTheDocument();
+      await startModeSwitchDisconnect();
+
+      reconnectableState.meta = [
+        {
+          id: "acc-wa-1",
+          platform_user_id: "wa-phone-1",
+          platform_username: "Cloud Line",
+          connection_mode: "cloud_api",
+          updated_at: "2026-04-01T00:00:00Z",
+        },
+      ];
+      await act(async () => {
+        disconnectDeferred.resolve({ data: { success: true }, error: null });
+        await disconnectDeferred.promise;
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+      });
+      await userEvent.click(screen.getByRole("button", { name: "Cancel cleanup navigation" }));
+      expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("unblocked");
+
+      // Allow cleanup attempts afterwards so a missed reconciliation would visibly strip ?account=.
+      cleanupBlockState.blockCleanup = false;
+      cleanupBlockState.cleanupAttempts = [];
+
+      const reconnectRow = await screen.findByTestId("reconnectable-account");
+      reconnectableState.meta = [];
+      await userEvent.click(within(reconnectRow).getByRole("button", { name: "Reconnect" }));
+      await act(async () => {
+        reconnectDeferred.resolve({ data: { success: true }, error: null });
+        await reconnectDeferred.promise;
+      });
+      await waitFor(() => {
+        expect(client.getQueryState(["social_accounts", "user-1"])?.fetchStatus).toBe("fetching");
+      });
+
+      // Start a same-account navigation (new location key) before the accounts refresh commits.
+      await userEvent.click(screen.getByRole("link", { name: "Refresh account view" }));
+      expect(router.state.navigation.state).toBe("loading");
+      if (withQueuedTab) {
+        await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+      }
+
+      // Settle both the accounts refresh and the idle navigation in the same act() batch.
+      await act(async () => {
+        reconnectAccountsDeferred.resolve([cloudLineAccount, coexLineAccount]);
+        navLoaderDeferred.resolve(null);
+        await Promise.all([reconnectAccountsDeferred.promise, navLoaderDeferred.promise]);
+      });
+
+      await waitFor(() => {
+        expect(router.state.navigation.state).toBe("idle");
+      });
+      expect(cleanupBlockState.cleanupAttempts).toEqual([]);
+
+      if (withQueuedTab) {
+        await waitFor(() => {
+          expect(router.state.location.search).toBe("?account=acc-wa-1&filter=active&tab=diagnostics");
+        });
+        expect(screen.getByTestId("wa-diagnostics")).toHaveTextContent("acc-wa-1");
+        await userEvent.click(screen.getByRole("tab", { name: "Connect" }));
+      } else {
+        expect(router.state.location.search).toBe("?account=acc-wa-1&filter=active");
+      }
+
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "Switch to Coexistence" })).toBeInTheDocument();
+      });
+      expect(screen.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
+      expect(screen.queryByTestId("reconnectable-account")).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(new URLSearchParams(router.state.location.search).get("account")).toBe("acc-wa-1");
+    },
+  );
+
+  it("clears disconnect markers on reconnect even when the post-disconnect accounts fetch rejects in the eviction batch", async () => {
+    const cloudLineAccount = makeFollowUpAccount({
+      id: "acc-wa-1",
+      platform_user_id: "wa-phone-1",
+      platform_username: "Cloud Line",
+    });
+    const coexLineAccount = makeFollowUpAccount({
+      id: "acc-wa-2",
+      platform_user_id: "wa-phone-2",
+      platform_username: "Coex Line",
+      connection_mode: "coexistence",
+      connected_at: "2026-03-01T00:00:00Z",
+    });
+
+    let fetchCount = 0;
+    messagingState.fetchAccounts = () => {
+      fetchCount += 1;
+      if (fetchCount === 1) return Promise.resolve([cloudLineAccount, coexLineAccount]);
+      if (fetchCount === 2) return Promise.reject(new Error("Temporary network failure"));
+      return Promise.resolve([cloudLineAccount, coexLineAccount]);
+    };
+
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    const reconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      const action = options?.body?.action;
+      if (action === "disconnect") return disconnectDeferred.promise;
+      if (action === "reconnect") return reconnectDeferred.promise;
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    const { router, client } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <CleanupBlocker />,
+    });
+
+    expect(await screen.findByText("Cloud Line")).toBeInTheDocument();
+    await startModeSwitchDisconnect();
+
+    reconnectableState.meta = [
+      {
+        id: "acc-wa-1",
+        platform_user_id: "wa-phone-1",
+        platform_username: "Cloud Line",
+        connection_mode: "cloud_api",
+        updated_at: "2026-04-01T00:00:00Z",
+      },
+    ];
+
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+    });
+    expect(client.getQueryState(["social_accounts", "user-1"])?.status).toBe("error");
+
+    await userEvent.click(screen.getByRole("button", { name: "Cancel cleanup navigation" }));
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+
+    const reconnectRow = await screen.findByTestId("reconnectable-account");
+    expect(screen.queryByRole("button", { name: "Switch to Coexistence" })).not.toBeInTheDocument();
+
+    reconnectableState.meta = [];
+    await userEvent.click(within(reconnectRow).getByRole("button", { name: "Reconnect" }));
+    await act(async () => {
+      reconnectDeferred.resolve({ data: { success: true }, error: null });
+      await reconnectDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Switch to Coexistence" })).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
+    expect(screen.queryByTestId("reconnectable-account")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+
+    cleanupBlockState.blockCleanup = false;
+    await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?account=acc-wa-1&tab=diagnostics");
+    });
+    expect(screen.getByTestId("wa-diagnostics")).toHaveTextContent("acc-wa-1");
+  });
+
+  it.each([
+    { otherState: "loading" as const },
+    { otherState: "error" as const },
+  ])(
+    "reconciles reactivation when an unrelated observed social_accounts query is in $otherState state",
+    async ({ otherState }) => {
+      const cloudLineAccount = makeFollowUpAccount({
+        id: "acc-wa-1",
+        platform_user_id: "wa-phone-1",
+        platform_username: "Cloud Line",
+      });
+      const coexLineAccount = makeFollowUpAccount({
+        id: "acc-wa-2",
+        platform_user_id: "wa-phone-2",
+        platform_username: "Coex Line",
+        connection_mode: "coexistence",
+        connected_at: "2026-03-01T00:00:00Z",
+      });
+
+      let serverAccounts: TestMessagingAccount[] = [cloudLineAccount, coexLineAccount];
+      messagingState.fetchAccounts = async () => [...serverAccounts];
+
+      const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+      invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+        if (options?.body?.action === "disconnect") return disconnectDeferred.promise;
+        return Promise.resolve({ data: {}, error: null });
+      });
+
+      const { router, client } = await renderDataRouterSetup({
+        initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+        controls: <CleanupBlocker />,
+      });
+
+      const otherUserDeferred = makeDeferred<TestMessagingAccount[]>();
+      const otherUserKey = socialAccountsQueryKey("other-user");
+      const otherObserver = new QueryObserver<TestMessagingAccount[]>(client, {
+        queryKey: otherUserKey,
+        queryFn: () =>
+          otherState === "loading"
+            ? otherUserDeferred.promise
+            : Promise.reject(new Error("Other user fetch failed")),
+        retry: false,
+      });
+      const unsubscribeOther = otherObserver.subscribe(() => {});
+
+      try {
+        await waitFor(() => {
+          const otherQuery = client.getQueryState(otherUserKey);
+          if (otherState === "loading") {
+            expect(otherQuery?.status).toBe("pending");
+            expect(otherQuery?.fetchStatus).toBe("fetching");
+          } else {
+            expect(otherQuery?.status).toBe("error");
+          }
+        });
+
+        expect(await screen.findByText("Cloud Line")).toBeInTheDocument();
+        await startModeSwitchDisconnect();
+
+        serverAccounts = [coexLineAccount];
+        reconnectableState.meta = [
+          {
+            id: "acc-wa-1",
+            platform_user_id: "wa-phone-1",
+            platform_username: "Cloud Line",
+            connection_mode: "cloud_api",
+            updated_at: "2026-04-01T00:00:00Z",
+          },
+        ];
+
+        await act(async () => {
+          disconnectDeferred.resolve({ data: { success: true }, error: null });
+          await disconnectDeferred.promise;
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+        });
+        await userEvent.click(screen.getByRole("button", { name: "Cancel cleanup navigation" }));
+        cleanupBlockState.blockCleanup = false;
+        cleanupBlockState.cleanupAttempts = [];
+
+        // Reactivate via accounts refresh (without useWhatsAppReconnect) while other-user stays loading/errored.
+        serverAccounts = [cloudLineAccount, coexLineAccount];
+        reconnectableState.meta = [];
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: socialAccountsQueryKey("user-1") });
+        });
+
+        await waitFor(() => {
+          expect(screen.getByRole("button", { name: "Switch to Coexistence" })).toBeInTheDocument();
+        });
+        expect(screen.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
+        expect(cleanupBlockState.cleanupAttempts).toEqual([]);
+
+        await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+        await waitFor(() => {
+          expect(router.state.location.search).toBe("?account=acc-wa-1&tab=diagnostics");
+        });
+        expect(screen.getByTestId("wa-diagnostics")).toHaveTextContent("acc-wa-1");
+      } finally {
+        unsubscribeOther();
+        otherUserDeferred.resolve([]);
+      }
+    },
+  );
+
+  it("preserves ?account= when switching to Diagnostics after reconnect succeeds while accounts refetch is still pending", async () => {
+    const cloudLineAccount = makeFollowUpAccount({
+      id: "acc-wa-1",
+      platform_user_id: "wa-phone-1",
+      platform_username: "Cloud Line",
+    });
+    const coexLineAccount = makeFollowUpAccount({
+      id: "acc-wa-2",
+      platform_user_id: "wa-phone-2",
+      platform_username: "Coex Line",
+      connection_mode: "coexistence",
+      connected_at: "2026-03-01T00:00:00Z",
+    });
+
+    const reconnectAccountsDeferred = makeDeferred<TestMessagingAccount[]>();
+    let fetchCount = 0;
+    messagingState.fetchAccounts = () => {
+      fetchCount += 1;
+      if (fetchCount === 1) return Promise.resolve([cloudLineAccount, coexLineAccount]);
+      if (fetchCount === 2) return Promise.resolve([coexLineAccount]);
+      return reconnectAccountsDeferred.promise;
+    };
+
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    const reconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      const action = options?.body?.action;
+      if (action === "disconnect") return disconnectDeferred.promise;
+      if (action === "reconnect") return reconnectDeferred.promise;
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    const { router, client } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <CleanupBlocker />,
+    });
+
+    expect(await screen.findByText("Cloud Line")).toBeInTheDocument();
+    await startModeSwitchDisconnect();
+
+    reconnectableState.meta = [
+      {
+        id: "acc-wa-1",
+        platform_user_id: "wa-phone-1",
+        platform_username: "Cloud Line",
+        connection_mode: "cloud_api",
+        updated_at: "2026-04-01T00:00:00Z",
+      },
+    ];
+
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Cancel cleanup navigation" }));
+    cleanupBlockState.blockCleanup = false;
+    cleanupBlockState.cleanupAttempts = [];
+
+    const reconnectRow = await screen.findByTestId("reconnectable-account");
+    reconnectableState.meta = [];
+    await userEvent.click(within(reconnectRow).getByRole("button", { name: "Reconnect" }));
+    await act(async () => {
+      reconnectDeferred.resolve({ data: { success: true }, error: null });
+      await reconnectDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(toastSpy).toHaveBeenCalledWith(expect.objectContaining({ title: "WhatsApp reconnected" }));
+      expect(client.getQueryState(socialAccountsQueryKey("user-1"))?.fetchStatus).toBe("fetching");
+    });
+
+    // Active controls stay gated until the refreshed list arrives, and no unavailable alert renders.
+    expect(screen.queryByRole("button", { name: "Switch to Coexistence" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Switching to Diagnostics while the accounts refetch is still pending preserves ?account=.
+    await userEvent.click(screen.getByRole("tab", { name: "Diagnostics" }));
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?account=acc-wa-1&tab=diagnostics");
+    });
+    expect(cleanupBlockState.cleanupAttempts).toEqual([]);
+    expect(screen.queryByTestId("wa-diagnostics")).not.toBeInTheDocument();
+
+    // Once the accounts refetch resolves, Diagnostics targets the reconnected account.
+    await act(async () => {
+      reconnectAccountsDeferred.resolve([cloudLineAccount, coexLineAccount]);
+      await reconnectAccountsDeferred.promise;
+    });
+
+    expect(router.state.location.search).toBe("?account=acc-wa-1&tab=diagnostics");
+    expect(await screen.findByTestId("wa-diagnostics")).toHaveTextContent("acc-wa-1");
+
+    await userEvent.click(screen.getByRole("tab", { name: "Connect" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Switch to Coexistence" })).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
+  });
+});
+
+describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    invokeMock.mockReset();
+    messagingState.isLoading = false;
+    messagingState.isError = false;
+    messagingState.fetchAccounts = null;
+    messagingState.accounts = [];
+    reconnectableState.meta = [];
+    reconnectableState.fetchQr = null;
+    reconnectableState.qr = [
+      {
+        id: "qr-acc-1",
+        platform_user_id: "96597950350",
+        platform_username: "Direct QR Support",
+        connection_mode: "evolution_qr",
+        updated_at: "2026-10-01T12:00:00Z",
+      },
+    ];
+  });
+
+  it("preserves the reconnect lock when switching away from Connect and back while a scanner mismatch retry is pending", async () => {
+    const deferredRetry = makeDeferred<{
+      data: { success: boolean; qr: string; state: string };
+      error: null;
+    }>();
+    let reconnectCalls = 0;
+
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      const action = options?.body?.action;
+      if (action === "reconnect_qr") {
+        reconnectCalls += 1;
+        if (reconnectCalls === 1) {
+          return Promise.resolve({
+            data: { success: true, social_account_id: "qr-acc-1", qr: "initial-qr", state: "connecting" },
+            error: null,
+          });
+        }
+        return deferredRetry.promise;
+      }
+      if (action === "get_qr_status") {
+        return Promise.resolve({
+          data: {
+            success: true,
+            social_account_id: "qr-acc-1",
+            qr: null,
+            state: "number_mismatch",
+            expected_last4: "0350",
+          },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    renderSetupFlow("/messaging/whatsapp/setup");
+
+    const initialRow = await screen.findByTestId("reconnectable-account");
+    await userEvent.click(within(initialRow).getByRole("button", { name: "Reconnect" }));
+
+    const dialog = await screen.findByRole("dialog");
+    const retryBtn = await within(dialog).findByRole("button", { name: "Scan the right phone" });
+    await userEvent.click(retryBtn);
+    expect(reconnectCalls).toBe(2);
+
+    // Close the scanner while the mismatch retry is still in flight.
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+    // Switch away from Connect (unmounting WhatsAppSetup) and back (remounting WhatsAppSetup).
+    await userEvent.click(screen.getByRole("tab", { name: "Webhooks" }));
+    expect(screen.getByTestId("webhooks-manager")).toBeInTheDocument();
+    expect(screen.queryByTestId("reconnectable-account")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("tab", { name: "Connect" }));
+    const remountedRow = await screen.findByTestId("reconnectable-account");
+    const remountedReconnectBtn = within(remountedRow).getByRole("button", { name: "Reconnect" });
+    const remountedDeleteBtn = within(remountedRow).getByRole("button", { name: "Delete permanently" });
+
+    expect(remountedReconnectBtn).toBeDisabled();
+    expect(remountedDeleteBtn).toBeDisabled();
+
+    // Attempting to click Reconnect again cannot dispatch another reconnect_qr call.
+    await userEvent.click(remountedReconnectBtn);
+    expect(reconnectCalls).toBe(2);
+
+    await act(async () => {
+      deferredRetry.resolve({
+        data: { success: true, qr: "retried-qr", state: "connecting" },
+        error: null,
+      });
+      await deferredRetry.promise;
+    });
+
+    await waitFor(() => expect(remountedReconnectBtn).toBeEnabled());
+    expect(remountedDeleteBtn).toBeEnabled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });

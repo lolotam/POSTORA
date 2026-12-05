@@ -21,9 +21,23 @@ const translate = vi.hoisted(() => (
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: translate }) }));
 
-vi.mock("@/hooks/useWhatsAppSetupSummary", () => ({
-  useWhatsAppSetupSummary: vi.fn(),
+const rpcMock = vi.hoisted(() => vi.fn());
+vi.mock("@/integrations/supabase/client", () => ({
+  supabase: {
+    rpc: rpcMock,
+  },
 }));
+
+const actualSummaryHook = vi.hoisted(() => ({
+  current: undefined as typeof useWhatsAppSetupSummary | undefined,
+}));
+vi.mock("@/hooks/useWhatsAppSetupSummary", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useWhatsAppSetupSummary")>();
+  actualSummaryHook.current = actual.useWhatsAppSetupSummary;
+  return {
+    useWhatsAppSetupSummary: vi.fn(),
+  };
+});
 
 const mockSummaryData = {
   agent_config: 1,
@@ -46,14 +60,14 @@ function summaryResult(
   data: typeof mockSummaryData | undefined,
   overrides: Partial<ReturnType<typeof useWhatsAppSetupSummary>> = {},
 ) {
+  const isError = overrides.isError ?? false;
   return {
     data,
     isLoading: false,
     isFetching: false,
-    isError: false,
+    isError,
+    isSuccess: data != null && !isError,
     fetchStatus: "idle",
-    // A real refetch resolves with the query's result, which is what decides whether
-    // the opening's connector count is proven.
     refetch: vi.fn().mockResolvedValue({ isError: false }),
     ...overrides,
   } as unknown as ReturnType<typeof useWhatsAppSetupSummary>;
@@ -80,10 +94,13 @@ const INSTANCE_REMOVAL_TEXT =
 const CONNECTORS_DELETED_TEXT =
   "The connectors attached to this account (2) are deleted with it.";
 
-function renderDialog(props: DeleteWhatsAppAccountDialogProps) {
+function renderDialog(
+  props: DeleteWhatsAppAccountDialogProps,
+  queryDefaults?: { staleTime?: number },
+) {
   const client = new QueryClient({
     defaultOptions: {
-      queries: { retry: false },
+      queries: { retry: false, ...queryDefaults },
       mutations: { retry: false },
     },
   });
@@ -100,38 +117,19 @@ function renderDialog(props: DeleteWhatsAppAccountDialogProps) {
 
   return {
     ...utils,
+    client,
     rerender: (nextProps: DeleteWhatsAppAccountDialogProps) =>
       utils.rerender(<DeleteWhatsAppAccountDialog {...nextProps} />),
   };
 }
 
 /**
- * The confirm button of an opening whose refetch has landed.
- *
- * Every opening starts unproven and only becomes clickable once its own refetch
- * resolves, which is a microtask away, so a test that clicks has to wait for it.
+ * The confirm button once the active opening's summary query has succeeded.
  */
 async function enabledConfirmButton() {
   const button = screen.getByRole("button", { name: /delete account/i });
   await waitFor(() => expect(button).toBeEnabled());
   return button;
-}
-
-/**
- * A refetch that only settles when the test says so.
- *
- * Each call returns its own pending promise, so every opening of the dialog gets a
- * refetch the test controls separately.
- */
-function deferredRefetch() {
-  let settle: (value: { isError: boolean }) => void = () => {};
-  const refetch = vi.fn();
-  refetch.mockReturnValue(
-    new Promise<{ isError: boolean }>((resolve) => {
-      settle = resolve;
-    }),
-  );
-  return { refetch, settle: (value: { isError: boolean }) => settle(value) };
 }
 
 describe("DeleteWhatsAppAccountDialog", () => {
@@ -392,17 +390,28 @@ describe("DeleteWhatsAppAccountDialog", () => {
     expect(onConfirm).not.toHaveBeenCalled();
   });
 
-  it("refetches the connector count exactly once when the dialog opens", () => {
+  it("requests a positive openingKey when opened without calling refetch manually", () => {
     const refetch = vi.fn().mockResolvedValue({ isError: false });
     vi.mocked(useWhatsAppSetupSummary).mockReturnValue(summaryResult(mockSummaryData, { refetch }));
 
-    renderDialog({
+    const { rerender } = renderDialog({
+      account: null,
+      onCancel: vi.fn(),
+      onConfirm: vi.fn().mockResolvedValue(undefined),
+    });
+
+    expect(useWhatsAppSetupSummary).toHaveBeenLastCalledWith(null, 0);
+
+    rerender({
       account: sampleAccount,
       onCancel: vi.fn(),
       onConfirm: vi.fn().mockResolvedValue(undefined),
     });
 
-    expect(refetch).toHaveBeenCalledTimes(1);
+    const lastCall = vi.mocked(useWhatsAppSetupSummary).mock.calls.at(-1);
+    expect(lastCall?.[0]).toBe(sampleAccount.id);
+    expect(lastCall?.[1]).toBeGreaterThan(0);
+    expect(refetch).not.toHaveBeenCalled();
   });
 
   it("disables the confirm button while the connector count is being refetched", () => {
@@ -425,17 +434,31 @@ describe("DeleteWhatsAppAccountDialog", () => {
     expect(onConfirm).not.toHaveBeenCalled();
   });
 
-  it("disables confirm when opening refetch is paused with cached data, then enables once refetch completes", async () => {
+  it("disables confirm when a subsequent refetch is paused with cached data after opening settles, then enables once refetch completes", async () => {
     vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
       summaryResult(
         { ...mockSummaryData, connectors: 2 },
-        { isFetching: false, isError: false, fetchStatus: "paused" },
+        { isFetching: false, isError: false, fetchStatus: "idle" },
       ),
     );
 
     const onConfirm = vi.fn().mockResolvedValue(undefined);
 
     const { rerender } = renderDialog({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm,
+    });
+
+    await enabledConfirmButton();
+
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
+      summaryResult(
+        { ...mockSummaryData, connectors: 2 },
+        { isFetching: false, isError: false, fetchStatus: "paused" },
+      ),
+    );
+    rerender({
       account: sampleAccount,
       onCancel: vi.fn(),
       onConfirm,
@@ -470,77 +493,11 @@ describe("DeleteWhatsAppAccountDialog", () => {
     expect(onConfirm).toHaveBeenCalledWith("wa-acc-123");
   });
 
-  it("keeps confirm disabled from the first render of an opening until that opening's refetch succeeds", async () => {
-    // A fresh cached summary renders with data and fetchStatus "idle", because the
-    // opening refetch only starts in a passive effect. Nothing in the query state
-    // marks that window, so the opening's own refetch has to prove the count before
-    // anybody may confirm a delete against it.
-    const { refetch, settle } = deferredRefetch();
-    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
-      summaryResult({ ...mockSummaryData, connectors: 2 }, { refetch }),
-    );
-
-    const onConfirm = vi.fn().mockResolvedValue(undefined);
-
-    renderDialog({
-      account: sampleAccount,
-      onCancel: vi.fn(),
-      onConfirm,
-    });
-
-    const confirmBtn = screen.getByRole("button", { name: /delete account/i });
-    expect(confirmBtn).toBeDisabled();
-
-    fireEvent.click(confirmBtn);
-    expect(onConfirm).not.toHaveBeenCalled();
-
-    settle({ isError: false });
-    await waitFor(() => expect(confirmBtn).toBeEnabled());
-
-    fireEvent.click(confirmBtn);
-    expect(onConfirm).toHaveBeenCalledTimes(1);
-    expect(onConfirm).toHaveBeenCalledWith("wa-acc-123");
-  });
-
-  it("keeps confirm disabled when the opening's refetch resolves in error, even with a fresh cached summary", async () => {
-    // The refetch's own answer decides: a query that still reports cached data and
-    // fetchStatus "idle" must not turn a failed refetch into a proven count.
-    const { refetch, settle } = deferredRefetch();
-    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
-      summaryResult(mockSummaryData, { refetch }),
-    );
-
-    const onConfirm = vi.fn().mockResolvedValue(undefined);
-
-    renderDialog({
-      account: sampleAccount,
-      onCancel: vi.fn(),
-      onConfirm,
-    });
-
-    const confirmBtn = screen.getByRole("button", { name: /delete account/i });
-    expect(confirmBtn).toBeDisabled();
-
-    settle({ isError: true });
-    await act(async () => {
-      await Promise.resolve();
-    });
-
-    expect(confirmBtn).toBeDisabled();
-    fireEvent.click(confirmBtn);
-    expect(onConfirm).not.toHaveBeenCalled();
-  });
-
-  it("treats reopening the same account as a new opening: confirm is disabled again until its refetch lands", async () => {
-    // The dialog stays mounted while the account goes null, so closing and reopening
-    // the same account has to discard the previous opening's proof.
-    const { refetch, settle } = deferredRefetch();
-    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
-      summaryResult(mockSummaryData, { refetch }),
-    );
-
+  it("allocates a strictly greater openingKey when reopening the same account", () => {
     const onCancel = vi.fn();
     const onConfirm = vi.fn().mockResolvedValue(undefined);
+
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(summaryResult(mockSummaryData));
 
     const { rerender } = renderDialog({
       account: sampleAccount,
@@ -548,23 +505,30 @@ describe("DeleteWhatsAppAccountDialog", () => {
       onConfirm,
     });
 
-    const firstOpening = screen.getByRole("button", { name: /delete account/i });
-    expect(firstOpening).toBeDisabled();
+    const firstKey = vi.mocked(useWhatsAppSetupSummary).mock.calls.at(-1)?.[1];
+    expect(firstKey).toBeGreaterThan(0);
 
-    settle({ isError: false });
-    await waitFor(() => expect(firstOpening).toBeEnabled());
+    // Rerendering with a fresh object for the same open account keeps the same openingKey.
+    rerender({
+      account: { ...sampleAccount },
+      onCancel,
+      onConfirm,
+    });
+    expect(vi.mocked(useWhatsAppSetupSummary).mock.calls.at(-1)?.[1]).toBe(firstKey);
 
+    // Closing passes null, and reopening allocates a new monotonically increasing key.
     rerender({ account: null, onCancel, onConfirm });
+    expect(vi.mocked(useWhatsAppSetupSummary).mock.calls.at(-1)?.[0]).toBeNull();
+
+    vi.mocked(useWhatsAppSetupSummary).mockReturnValue(
+      summaryResult(undefined, { isLoading: true, fetchStatus: "fetching" }),
+    );
     rerender({ account: sampleAccount, onCancel, onConfirm });
 
-    const reopened = screen.getByRole("button", { name: /delete account/i });
-    expect(reopened).toBeDisabled();
-
-    fireEvent.click(reopened);
-    expect(onConfirm).not.toHaveBeenCalled();
-
-    settle({ isError: false });
-    await waitFor(() => expect(reopened).toBeEnabled());
+    const secondCall = vi.mocked(useWhatsAppSetupSummary).mock.calls.at(-1);
+    expect(secondCall?.[0]).toBe(sampleAccount.id);
+    expect(secondCall?.[1]).toBeGreaterThan(firstKey!);
+    expect(screen.getByRole("button", { name: /delete account/i })).toBeDisabled();
   });
 
   it("disables confirm button and shows warning message when setup summary query fails", () => {
@@ -657,5 +621,214 @@ describe("DeleteWhatsAppAccountDialog", () => {
     expect(
       screen.queryByText("The account could not be deleted. Try again."),
     ).not.toBeInTheDocument();
+  });
+
+  it("isolates free-text account names with bidi overrides from the LTR-isolated identifier", () => {
+    const bidiName = "\u202EEvil Name";
+    renderDialog({
+      account: {
+        id: "wa-acc-bidi",
+        platform_username: bidiName,
+        platform_user_id: "96597950350",
+      },
+      onCancel: vi.fn(),
+      onConfirm: vi.fn().mockResolvedValue(undefined),
+    });
+
+    const dialog = screen.getByRole("alertdialog");
+    const nameEl = dialog.querySelector("bdi");
+    const idEl = dialog.querySelector('[dir="ltr"]');
+
+    expect(nameEl).not.toBeNull();
+    expect(nameEl?.textContent).toBe(bidiName);
+    expect(idEl).not.toBeNull();
+    expect(idEl?.textContent).toBe("96597950350");
+    expect((idEl as HTMLElement).style.unicodeBidi).toBe("isolate");
+    expect(nameEl?.contains(idEl)).toBe(false);
+    expect(idEl?.contains(nameEl)).toBe(false);
+  });
+});
+
+describe("DeleteWhatsAppAccountDialog with real QueryClient", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(useWhatsAppSetupSummary).mockImplementation(actualSummaryHook.current!);
+  });
+
+  it("recovers when initial opening RPC fails and a recovery refetch succeeds before observer notifications flush", async () => {
+    rpcMock
+      .mockResolvedValueOnce({ data: null, error: { message: "temporary RPC failure" } })
+      .mockResolvedValueOnce({
+        data: { ...mockSummaryData, connectors: 4, knowledge_sources: 7 },
+        error: null,
+      });
+
+    const onConfirm = vi.fn().mockResolvedValue(undefined);
+    const { client } = renderDialog({
+      account: sampleAccount,
+      onCancel: vi.fn(),
+      onConfirm,
+    });
+
+    expect(
+      await screen.findByText("We couldn't load what is attached to this account. Try again later."),
+    ).toBeInTheDocument();
+    const deleteBtn = screen.getByRole("button", { name: /delete account/i });
+    expect(deleteBtn).toBeDisabled();
+
+    // Trigger recovery refetch and let it settle before notifyManager's setTimeout(0)
+    // observer flush runs, skipping any intermediate fetching render.
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ["whatsapp-setup-summary"] });
+    });
+
+    await waitFor(() => expect(deleteBtn).toBeEnabled());
+    expect(
+      screen.queryByText("We couldn't load what is attached to this account. Try again later."),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("4 connector")).toBeInTheDocument();
+    expect(screen.getByText("7 knowledge sources")).toBeInTheDocument();
+    expect(
+      screen.getByText("The connectors attached to this account (4) are deleted with it."),
+    ).toBeInTheDocument();
+
+    fireEvent.click(deleteBtn);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(onConfirm).toHaveBeenCalledWith("wa-acc-123");
+  });
+
+  it("isolates reopened openings with an empty cache so an earlier opening resolving late cannot enable Delete", async () => {
+    const pendingRpcs: Array<{
+      resolve: (value: { data: typeof mockSummaryData | null; error: unknown }) => void;
+    }> = [];
+    rpcMock.mockImplementation(
+      () =>
+        new Promise<{ data: typeof mockSummaryData | null; error: unknown }>((resolve) => {
+          pendingRpcs.push({ resolve });
+        }),
+    );
+
+    const onCancel = vi.fn();
+    const onConfirm = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = renderDialog(
+      { account: sampleAccount, onCancel, onConfirm },
+      { staleTime: 5 * 60 * 1000 },
+    );
+
+    await waitFor(() => expect(rpcMock).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: /delete account/i })).toBeDisabled();
+
+    // Close and reopen the same account while Opening A's RPC is still pending.
+    rerender({ account: null, onCancel, onConfirm });
+    rerender({ account: sampleAccount, onCancel, onConfirm });
+
+    await waitFor(() => expect(rpcMock).toHaveBeenCalledTimes(2));
+    const reopenedDeleteBtn = screen.getByRole("button", { name: /delete account/i });
+    expect(reopenedDeleteBtn).toBeDisabled();
+
+    // Resolve Opening A first; Opening B must remain disabled without showing Opening A's counts.
+    await act(async () => {
+      pendingRpcs[0].resolve({
+        data: { ...mockSummaryData, connectors: 1, knowledge_sources: 2 },
+        error: null,
+      });
+      await Promise.resolve();
+    });
+
+    expect(reopenedDeleteBtn).toBeDisabled();
+    expect(screen.queryByText("1 connector")).not.toBeInTheDocument();
+    expect(screen.queryByText("2 knowledge sources")).not.toBeInTheDocument();
+    fireEvent.click(reopenedDeleteBtn);
+    expect(onConfirm).not.toHaveBeenCalled();
+
+    // Resolve Opening B; Delete enables with Opening B's counts.
+    await act(async () => {
+      pendingRpcs[1].resolve({
+        data: { ...mockSummaryData, connectors: 3, knowledge_sources: 8 },
+        error: null,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(reopenedDeleteBtn).toBeEnabled());
+    expect(screen.getByText("3 connector")).toBeInTheDocument();
+    expect(screen.getByText("8 knowledge sources")).toBeInTheDocument();
+    expect(
+      screen.getByText("The connectors attached to this account (3) are deleted with it."),
+    ).toBeInTheDocument();
+
+    fireEvent.click(reopenedDeleteBtn);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(onConfirm).toHaveBeenCalledWith("wa-acc-123");
+  });
+
+  it("allocates a fresh openingKey across dialog unmount and remount with the same QueryClient", async () => {
+    let resolveSecondRpc!: (value: { data: typeof mockSummaryData | null; error: unknown }) => void;
+    const secondRpcPromise = new Promise<{ data: typeof mockSummaryData | null; error: unknown }>((resolve) => {
+      resolveSecondRpc = resolve;
+    });
+
+    rpcMock
+      .mockResolvedValueOnce({
+        data: { ...mockSummaryData, connectors: 1, knowledge_sources: 2 },
+        error: null,
+      })
+      .mockReturnValueOnce(secondRpcPromise);
+
+    const sharedClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: 5 * 60 * 1000 },
+        mutations: { retry: false },
+      },
+    });
+    const onConfirm = vi.fn().mockResolvedValue(undefined);
+
+    const firstMount = render(
+      <QueryClientProvider client={sharedClient}>
+        <MemoryRouter>
+          <DeleteWhatsAppAccountDialog
+            account={sampleAccount}
+            onCancel={vi.fn()}
+            onConfirm={onConfirm}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: /delete account/i })).toBeEnabled());
+    expect(screen.getByText("1 connector")).toBeInTheDocument();
+    firstMount.unmount();
+
+    // Remount for the same accountId within the 5-minute staleTime on the same QueryClient.
+    render(
+      <QueryClientProvider client={sharedClient}>
+        <MemoryRouter>
+          <DeleteWhatsAppAccountDialog
+            account={sampleAccount}
+            onCancel={vi.fn()}
+            onConfirm={onConfirm}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(rpcMock).toHaveBeenCalledTimes(2));
+    const remountedDeleteBtn = screen.getByRole("button", { name: /delete account/i });
+    expect(remountedDeleteBtn).toBeDisabled();
+    expect(screen.queryByText("1 connector")).not.toBeInTheDocument();
+    fireEvent.click(remountedDeleteBtn);
+    expect(onConfirm).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSecondRpc({
+        data: { ...mockSummaryData, connectors: 4, knowledge_sources: 9 },
+        error: null,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(remountedDeleteBtn).toBeEnabled());
+    expect(screen.getByText("4 connector")).toBeInTheDocument();
+    expect(screen.getByText("9 knowledge sources")).toBeInTheDocument();
   });
 });

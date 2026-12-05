@@ -63,6 +63,7 @@ Deno.test("the full connection does not offer the tools that return other people
 
   assertEquals(offered.includes("list_comments"), false);
   assertEquals(offered.includes("list_messages"), false);
+  assertEquals(offered.includes("get_whatsapp_catalog"), false);
 });
 
 Deno.test("the full connection offers the publish, delete and AI tools", () => {
@@ -91,6 +92,7 @@ Deno.test("the read connection offers the tools that return other people's text"
 
   assertEquals(offered.includes("list_comments"), true);
   assertEquals(offered.includes("list_messages"), true);
+  assertEquals(offered.includes("get_whatsapp_catalog"), true);
 });
 
 Deno.test("the read connection offers no interaction, write or AI tool", () => {
@@ -122,6 +124,37 @@ Deno.test("the inbox connection offers public comment tools only", () => {
 Deno.test("the inbox connection does not offer list_accounts, which returns private account metadata", () => {
   assertEquals(toolsForMode("inbox").includes("list_accounts"), false);
   assertEquals(toolsForMode("read").includes("list_accounts"), true);
+});
+
+Deno.test("Phase 2 read-only tools are offered on the expected modes and never on inbox", () => {
+  const phase2ReadTools = [
+    "list_pinterest_boards",
+    "get_tiktok_creator_info",
+    "check_all_accounts_health",
+    "list_media",
+    "list_brand_profiles",
+    "list_post_templates",
+    "get_agent_config",
+    "list_agent_tools",
+    "list_conversation_modes",
+    "list_auto_reply_rules",
+    "get_automation_handlers",
+    "list_knowledge_sources",
+    "list_whatsapp_templates",
+    "get_whatsapp_analytics",
+  ];
+  const full = toolsForMode("full");
+  const read = toolsForMode("read");
+  const inbox = toolsForMode("inbox");
+  for (const tool of phase2ReadTools) {
+    assertEquals(full.includes(tool), true, `full should offer ${tool}`);
+    assertEquals(read.includes(tool), true, `read should offer ${tool}`);
+    assertEquals(inbox.includes(tool), false, `inbox must not offer ${tool}`);
+  }
+  // get_whatsapp_catalog returns Meta-sourced catalog/product text, so it is untrusted_read (offered on read only).
+  assertEquals(full.includes("get_whatsapp_catalog"), false, "full must not offer get_whatsapp_catalog");
+  assertEquals(read.includes("get_whatsapp_catalog"), true, "read should offer get_whatsapp_catalog");
+  assertEquals(inbox.includes("get_whatsapp_catalog"), false, "inbox must not offer get_whatsapp_catalog");
 });
 
 Deno.test("no connection offers DM reads together with any tool that sends or writes", () => {

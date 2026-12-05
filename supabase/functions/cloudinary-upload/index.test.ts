@@ -6,6 +6,8 @@ const SERVICE_KEY = "fixture-service-role-key";
 const USER_ID = "f1000000-0000-4000-8000-000000000001";
 const MEDIA_ID = "f2000000-0000-4000-8000-000000000001";
 
+import { getTodayFolder } from "./objectNaming.ts";
+
 type ServeHandler = (req: Request) => Response | Promise<Response>;
 
 function setFixtureEnv() {
@@ -36,6 +38,11 @@ function setFixtureEnv() {
   };
 }
 
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes.slice().buffer as ArrayBuffer);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 function createSupabaseFetchHandler(state: {
   systemLogs: Array<Record<string, unknown>>;
   insertedMedia: Array<Record<string, unknown>>;
@@ -43,6 +50,8 @@ function createSupabaseFetchHandler(state: {
   writeProviders?: string[];
   recentCandidates?: Array<Record<string, unknown>>;
   mediaSelectUrls?: string[];
+  /** Overrides `recentCandidates` per query string, so lookups and refetches can differ. */
+  mediaGetResponder?: (search: string) => Array<Record<string, unknown>>;
 }) {
   return async (request: Request, url: URL): Promise<Response> => {
     const path = url.pathname;
@@ -82,6 +91,7 @@ function createSupabaseFetchHandler(state: {
     if (path === "/rest/v1/media_files") {
       if (request.method === "GET") {
         state.mediaSelectUrls?.push(url.search);
+        if (state.mediaGetResponder) return Response.json(state.mediaGetResponder(url.search));
         return Response.json(state.recentCandidates ?? []);
       }
       if (request.method === "PATCH") {
@@ -107,7 +117,14 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
   const prevDns = Deno.resolveDns;
   const restoreEnv = setFixtureEnv();
 
-  let handler: ServeHandler | undefined;
+  let handler: ((req: Request, deps?: unknown) => Promise<Response>) | undefined;
+  // The pinned transport is exercised by mediaUrlSecurity.test.ts; here the origin fetch
+  // and DNS are injected so this suite stays hermetic under `--allow-env` with no `--allow-net`.
+  const uploadDeps = {
+    externalFetcher: (input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init),
+    resolveDns: (host: string, recordType: "A" | "AAAA") => Deno.resolveDns(host, recordType),
+  };
+  let call: (req: Request) => Promise<Response>;
   const state = {
     systemLogs: [] as Array<Record<string, unknown>>,
     insertedMedia: [] as Array<Record<string, unknown>>,
@@ -165,19 +182,21 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
 
     throw new Error(`Unexpected fetch: ${request.method} ${url.toString()}`);
   };
+  const baseMockFetch = globalThis.fetch;
 
   try {
     Deno.serve = ((registered: ServeHandler) => {
-      handler = registered;
+      handler = registered as unknown as (req: Request, deps?: unknown) => Promise<Response>;
       return { finished: Promise.resolve(), shutdown: () => Promise.resolve() };
     }) as typeof Deno.serve;
-    await import("./index.ts?cloudinary-upload-test");
+    const mod = await import("./index.ts?cloudinary-upload-test");
     Deno.serve = prevServe;
     assert(handler);
+    call = (req: Request) => mod.handleCloudinaryUpload(req, uploadDeps);
 
     // 1. Single-use signed URL -> origin gets 1 GET total, Cloudinary receives Blob (not externalUrl)
     const singleUseUrl = "https://signed.example.com/single-use?sig=secret-one-time";
-    const singleUseRes = await handler(
+    const singleUseRes = await call(
       new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
         method: "POST",
         headers: {
@@ -204,7 +223,7 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
     assertEquals(typeof state.cloudinaryUploads[0].fileEntry === "string", false);
 
     // 2. Misleading /preview.jpg (or /asset.v1.bin) serving MP4 bytes uploads as video/mp4 Blob
-    const misleadingRes = await handler(
+    const misleadingRes = await call(
       new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
         method: "POST",
         headers: {
@@ -227,7 +246,7 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
     assertEquals(state.insertedMedia[1].file_type, "video");
 
     // 3. Initial assertPublicMediaUrl refusal writes a refusal log row without leaking caller URL
-    const ssrfRes = await handler(
+    const ssrfRes = await call(
       new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
         method: "POST",
         headers: {
@@ -277,7 +296,7 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
       if (url.origin === SUPABASE_ORIGIN) return await dedupeSupabase(request, url);
       return await prevFetchForDedupe(request);
     };
-    const nonMatchingRes = await handler(
+    const nonMatchingRes = await call(
       new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
         method: "POST",
         headers: {
@@ -344,7 +363,7 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
       }
       throw new Error(`Unexpected fetch during stream refusal: ${request.method} ${url.toString()}`);
     };
-    const quotaStreamRes = await handler(
+    const quotaStreamRes = await call(
       new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
         method: "POST",
         headers: {
@@ -362,6 +381,517 @@ Deno.test("handleCloudinaryUpload ingests single-use externalUrl once and upload
     assertEquals(quotaStreamRes.status, 429);
     assertEquals(streamCanceled, true);
     assertEquals(fetchAborted, true);
+
+    // 6. Single-pass DNS validation (#10): externalUrl resolves DNS only once (1 A + 1 AAAA)
+    let dnsRoundA = 0;
+    let dnsRoundAAAA = 0;
+    Deno.resolveDns = ((_host: string, rt: Deno.RecordType) => {
+      if (rt === "A") {
+        dnsRoundA++;
+        return Promise.resolve(["93.184.216.34"]);
+      }
+      dnsRoundAAAA++;
+      return Promise.resolve([]);
+    }) as unknown as typeof Deno.resolveDns;
+    Deno.env.delete("OPENINARY_SERVER_URL");
+    Deno.env.delete("OPENINARY_API_KEY");
+    const singleDnsState = {
+      systemLogs: [] as Array<Record<string, unknown>>,
+      insertedMedia: [] as Array<Record<string, unknown>>,
+    };
+    const singleDnsSupabase = createSupabaseFetchHandler(singleDnsState);
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin === SUPABASE_ORIGIN) return await singleDnsSupabase(request, url);
+      return await baseMockFetch(request);
+    };
+    const singleDnsRes = await call(
+      new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+        body: JSON.stringify({
+          userId: USER_ID,
+          externalUrl: "https://cdn.example.com/single-dns.mp4",
+          fileName: "single-dns.mp4",
+          fileType: "video",
+        }),
+      }),
+    );
+    assertEquals(singleDnsRes.status, 200);
+    assertEquals(dnsRoundA, 1);
+    assertEquals(dnsRoundAAAA, 1);
+
+    // 7. Deduplication (#11): same filename/size/mime with different SHA-256 does NOT dedupe;
+    //    matching SHA-256 DOES dedupe; streamed >10 MiB URL without idempotencyKey skips dedupe.
+    const sameBytesHash = Array.from(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", mp4Bytes)),
+      (b) => b.toString(16).padStart(2, "0"),
+    ).join("");
+    assertEquals(
+      (singleDnsState.insertedMedia[0].metadata as Record<string, unknown>).content_sha256,
+      sameBytesHash,
+    );
+
+    const diffBytesState = {
+      systemLogs: [] as Array<Record<string, unknown>>,
+      insertedMedia: [] as Array<Record<string, unknown>>,
+      mediaSelectUrls: [] as string[],
+      recentCandidates: [
+        {
+          id: "different-digest-row",
+          file_path: "https://res.cloudinary.com/fixture-cloud/video/upload/v1/other",
+          cloudinary_public_id: "other_vid",
+          file_size: mp4Bytes.length,
+          file_type: "video",
+          mime_type: "video/mp4",
+          platforms: ["facebook"],
+          social_account_ids: ["acc-1"],
+          metadata: { content_sha256: "0".repeat(64) },
+        },
+      ],
+    };
+    const diffBytesSupabase = createSupabaseFetchHandler(diffBytesState);
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin === SUPABASE_ORIGIN) return await diffBytesSupabase(request, url);
+      return await baseMockFetch(request);
+    };
+    const diffRes = await call(
+      new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+        body: JSON.stringify({
+          userId: USER_ID,
+          externalUrl: "https://cdn.example.com/same-size.mp4",
+          fileName: "same-size.mp4",
+          fileType: "video",
+        }),
+      }),
+    );
+    assertEquals(diffRes.status, 200);
+    assertEquals((await diffRes.json()).isDuplicate, false);
+    assertEquals(diffBytesState.insertedMedia.length, 1);
+
+    // Same digest matches & merges associations cleanly
+    let patchReturnRows = true;
+    const matchDigestState = {
+      systemLogs: [] as Array<Record<string, unknown>>,
+      insertedMedia: [] as Array<Record<string, unknown>>,
+      recentCandidates: [
+        {
+          id: "matching-digest-row",
+          file_path: "https://res.cloudinary.com/fixture-cloud/video/upload/v1/same",
+          cloudinary_public_id: "same_vid",
+          file_size: mp4Bytes.length,
+          file_type: "video",
+          mime_type: "video/mp4",
+          platforms: ["facebook"],
+          social_account_ids: ["acc-1"],
+          metadata: { content_sha256: sameBytesHash },
+        },
+      ],
+    };
+    const matchDigestSupabase = createSupabaseFetchHandler(matchDigestState);
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin === SUPABASE_ORIGIN) {
+        if (url.pathname === "/rest/v1/media_files" && request.method === "PATCH" && patchReturnRows) {
+          return Response.json([{ id: "matching-digest-row" }]);
+        }
+        return await matchDigestSupabase(request, url);
+      }
+      return await baseMockFetch(request);
+    };
+    const matchRes = await call(
+      new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+        body: JSON.stringify({
+          userId: USER_ID,
+          externalUrl: "https://cdn.example.com/same-size.mp4",
+          fileName: "same-size.mp4",
+          fileType: "video",
+          platforms: ["instagram"],
+          socialAccountIds: ["acc-2"],
+        }),
+      }),
+    );
+    assertEquals(matchRes.status, 200);
+    const matchBody = await matchRes.json();
+    assertEquals(matchBody.isDuplicate, true);
+    assertEquals(matchBody.mediaFileId, "matching-digest-row");
+
+    // 8. Streamed upload (#11 & #13): skips dedupe without idempotencyKey AND aborts/cancels origin when Openinary fails
+    Deno.env.set("OPENINARY_SERVER_URL", "https://openinary-fixture.invalid");
+    Deno.env.set("OPENINARY_API_KEY", "fixture-openinary-key");
+    let failedStreamCanceled = false;
+    let failedStreamAborted = false;
+    let failedPrefixSent = false;
+    const streamFailState = {
+      systemLogs: [] as Array<Record<string, unknown>>,
+      insertedMedia: [] as Array<Record<string, unknown>>,
+      mediaSelectUrls: [] as string[],
+      writeProviders: ["openinary"],
+      recentCandidates: [
+        {
+          id: "stream-candidate-must-not-match",
+          file_path: "https://openinary-fixture.invalid/t/old.mp4",
+          cloudinary_public_id: null,
+          file_size: 15 * 1024 * 1024,
+          file_type: "video",
+          mime_type: "video/mp4",
+          platforms: [],
+          social_account_ids: [],
+          metadata: { content_sha256: sameBytesHash },
+        },
+      ],
+    };
+    const streamFailSupabase = createSupabaseFetchHandler(streamFailState);
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin === SUPABASE_ORIGIN) return await streamFailSupabase(request, url);
+      if (url.hostname === "openinary-fixture.invalid") {
+        if (request.method === "GET" && url.pathname === "/api/storage") {
+          return Response.json({ folders: [], files: [] });
+        }
+        if (request.method === "POST" && url.pathname === "/api/upload") {
+          return Response.json({ success: false, error: "storage error" }, { status: 500 });
+        }
+      }
+      if (url.hostname === "stream-fail.example.com") {
+        init?.signal?.addEventListener("abort", () => {
+          failedStreamAborted = true;
+        });
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!failedPrefixSent) {
+              failedPrefixSent = true;
+              const prefix = new Uint8Array(4096);
+              prefix.set(mp4Bytes, 0);
+              controller.enqueue(prefix);
+              return;
+            }
+            return new Promise(() => {});
+          },
+          cancel() {
+            failedStreamCanceled = true;
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: {
+            "content-type": "video/mp4",
+            "content-length": String(15 * 1024 * 1024),
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch during stream failure test: ${request.method} ${url.toString()}`);
+    };
+    const streamFailRes = await call(
+      new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+        body: JSON.stringify({
+          userId: USER_ID,
+          externalUrl: "https://stream-fail.example.com/huge.mp4",
+          fileName: "huge.mp4",
+          fileType: "video",
+        }),
+      }),
+    );
+    assertEquals(streamFailRes.status, 500);
+    assertEquals(streamFailState.mediaSelectUrls.length, 0);
+    assertEquals(failedStreamCanceled, true);
+    assertEquals(failedStreamAborted, true);
+
+    // 9. A keyed retry is answered from storage WITHOUT re-opening the single-use origin URL.
+    Deno.env.delete("OPENINARY_SERVER_URL");
+    Deno.env.delete("OPENINARY_API_KEY");
+    const keyedUrl = "https://cdn.example.com/single-use.png";
+    const keyedFingerprint = await sha256Hex(
+      new TextEncoder().encode(`url:image\0single-use.png\0${keyedUrl}`),
+    );
+    const keyedRow = {
+      id: "keyed-retry-row",
+      file_path: "https://openinary-fixture.invalid/t/kept.png",
+      cloudinary_public_id: null,
+      file_size: pngBytes.length,
+      file_type: "image",
+      mime_type: "image/png",
+      platforms: ["facebook"],
+      social_account_ids: ["acc-1"],
+      current_object_version: 3,
+      retention_state: null,
+      metadata: {
+        original_filename: "single-use.png",
+        idempotency_key: "retry-key-1",
+        idempotency_fingerprint: keyedFingerprint,
+      },
+    };
+    const keyedState = {
+      systemLogs: [] as Array<Record<string, unknown>>,
+      insertedMedia: [] as Array<Record<string, unknown>>,
+      mediaSelectUrls: [] as string[],
+      recentCandidates: [keyedRow],
+    };
+    const keyedSupabase = createSupabaseFetchHandler(keyedState);
+    let keyedOriginFetches = 0;
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin === SUPABASE_ORIGIN) return await keyedSupabase(request, url);
+      if (url.hostname === "cdn.example.com") {
+        keyedOriginFetches++;
+        return new Response(pngBytes, { status: 200, headers: { "content-type": "image/png" } });
+      }
+      throw new Error(`Unexpected fetch during keyed retry test: ${request.method} ${url.toString()}`);
+    };
+    const keyedRes = await call(
+      new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+        body: JSON.stringify({
+          userId: USER_ID,
+          externalUrl: keyedUrl,
+          fileName: "single-use.png",
+          fileType: "image",
+          idempotencyKey: "retry-key-1",
+          platforms: ["facebook"],
+          socialAccountIds: ["acc-1"],
+        }),
+      }),
+    );
+    assertEquals(keyedRes.status, 200);
+    const keyedBody = await keyedRes.json();
+    assertEquals(keyedBody.isDuplicate, true);
+    assertEquals(keyedBody.mediaFileId, "keyed-retry-row");
+    assertEquals(keyedOriginFetches, 0, "a matching keyed retry must not re-fetch the origin URL");
+    assertEquals(keyedState.insertedMedia.length, 0);
+
+    // The lookup must use a bound equality filter on the caller-controlled key, never .or(...).
+    const keyedLookup = keyedState.mediaSelectUrls[0] ?? "";
+    assertEquals(keyedLookup.includes("or="), false, keyedLookup);
+    assertEquals(
+      new URLSearchParams(keyedLookup).get("metadata->>idempotency_key"),
+      "eq.retry-key-1",
+      keyedLookup,
+    );
+
+    // 10. Reusing a key for different inputs is a 409 and still never fetches the URL.
+    const conflictState = {
+      systemLogs: [] as Array<Record<string, unknown>>,
+      insertedMedia: [] as Array<Record<string, unknown>>,
+      mediaSelectUrls: [] as string[],
+      recentCandidates: [keyedRow],
+    };
+    const conflictSupabase = createSupabaseFetchHandler(conflictState);
+    let conflictOriginFetches = 0;
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin === SUPABASE_ORIGIN) return await conflictSupabase(request, url);
+      conflictOriginFetches++;
+      return new Response(pngBytes, { status: 200, headers: { "content-type": "image/png" } });
+    };
+    const conflictRes = await call(
+      new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+        body: JSON.stringify({
+          userId: USER_ID,
+          externalUrl: "https://cdn.example.com/a-different-object.png",
+          fileName: "single-use.png",
+          fileType: "image",
+          idempotencyKey: "retry-key-1",
+        }),
+      }),
+    );
+    assertEquals(conflictRes.status, 409);
+    assertEquals(conflictOriginFetches, 0, "a key conflict must not fetch the origin URL");
+    assertEquals(conflictState.insertedMedia.length, 0);
+
+    // 11. An idempotencyKey over the bound is refused before any work.
+    const longKeyRes = await call(
+      new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+        body: JSON.stringify({
+          userId: USER_ID,
+          externalUrl: keyedUrl,
+          fileName: "single-use.png",
+          fileType: "image",
+          idempotencyKey: "k".repeat(256),
+        }),
+      }),
+    );
+    assertEquals(longKeyRes.status, 400);
+
+    // 12. A duplicate row whose object version drifted is not reused: upload fresh instead.
+    const driftState = {
+      systemLogs: [] as Array<Record<string, unknown>>,
+      insertedMedia: [] as Array<Record<string, unknown>>,
+      mediaSelectUrls: [] as string[],
+      mediaGetResponder: (search: string) => {
+        const params = new URLSearchParams(search);
+        // The CAS refetch selects by row id; report a bumped version there.
+        return params.get("id") ? [{ ...keyedRow, current_object_version: 9 }] : [keyedRow];
+      },
+    };
+    const driftSupabase = createSupabaseFetchHandler(driftState);
+    let driftOriginFetches = 0;
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin === SUPABASE_ORIGIN) return await driftSupabase(request, url);
+      if (url.hostname === "cdn.example.com") {
+        driftOriginFetches++;
+        return new Response(pngBytes, { status: 200, headers: { "content-type": "image/png" } });
+      }
+      return await baseMockFetch(request);
+    };
+    const driftRes = await call(
+      new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+        body: JSON.stringify({
+          userId: USER_ID,
+          externalUrl: keyedUrl,
+          fileName: "single-use.png",
+          fileType: "image",
+          idempotencyKey: "retry-key-1",
+          platforms: ["tiktok"],
+          socialAccountIds: ["acc-tt"],
+        }),
+      }),
+    );
+    assertEquals(driftRes.status, 200);
+    const driftBody = await driftRes.json();
+    assertEquals(driftBody.isDuplicate === true, false);
+    assertEquals(driftOriginFetches, 1, "an object_changed duplicate must fall through to a real upload");
+    assertEquals(driftState.insertedMedia.length, 1);
+
+    // 13. An Openinary adoption stores nothing and never reads the stream, so the origin
+    //     connection must still be aborted instead of being left open.
+    Deno.env.set("OPENINARY_SERVER_URL", "https://openinary-fixture.invalid");
+    Deno.env.set("OPENINARY_API_KEY", "fixture-openinary-key");
+    const adoptedBaseName = `postora_${getTodayFolder()}_${USER_ID}_1`;
+    const adoptedPath = `postora.cloud/media/user_at_example_com/${getTodayFolder()}/${adoptedBaseName}.mp4`;
+    let adoptedStreamAborted = false;
+    let adoptedStreamCanceled = false;
+    let adoptedPrefixSent = false;
+    let adoptedUploadPosts = 0;
+    const adoptState = {
+      systemLogs: [] as Array<Record<string, unknown>>,
+      insertedMedia: [] as Array<Record<string, unknown>>,
+      mediaSelectUrls: [] as string[],
+      writeProviders: ["openinary"],
+      recentCandidates: [],
+    };
+    const adoptSupabase = createSupabaseFetchHandler(adoptState);
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin === SUPABASE_ORIGIN) return await adoptSupabase(request, url);
+      if (url.hostname === "openinary-fixture.invalid") {
+        if (request.method === "GET" && url.pathname === "/api/storage") {
+          return Response.json({
+            folders: [],
+            files: [{ name: `${adoptedBaseName}.mp4`, path: adoptedPath, size: 15 * 1024 * 1024 }],
+          });
+        }
+        if (request.method === "POST" && url.pathname === "/api/upload") {
+          adoptedUploadPosts++;
+          return Response.json({ success: true });
+        }
+      }
+      if (url.hostname === "stream-adopt.example.com") {
+        init?.signal?.addEventListener("abort", () => {
+          adoptedStreamAborted = true;
+        });
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!adoptedPrefixSent) {
+              adoptedPrefixSent = true;
+              const prefix = new Uint8Array(4096);
+              prefix.set(mp4Bytes, 0);
+              controller.enqueue(prefix);
+              return;
+            }
+            return new Promise(() => {});
+          },
+          cancel() {
+            adoptedStreamCanceled = true;
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: {
+            "content-type": "video/mp4",
+            "content-length": String(15 * 1024 * 1024),
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch during adoption test: ${request.method} ${url.toString()}`);
+    };
+    const adoptRes = await call(
+      new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+        body: JSON.stringify({
+          userId: USER_ID,
+          externalUrl: "https://stream-adopt.example.com/huge.mp4",
+          fileName: "huge.mp4",
+          fileType: "video",
+        }),
+      }),
+    );
+    assertEquals(adoptRes.status, 200);
+    assertEquals(adoptedUploadPosts, 0, "an adopted upload must not post bytes");
+    assertEquals(adoptedStreamCanceled, true, "the unused origin stream must be cancelled");
+    assertEquals(adoptedStreamAborted, true, "the origin connection must be aborted on adoption");
+
+    // 14. Supplying both fileData and externalUrl is refused up front with 400 + refusal log,
+    //     zero external fetch calls, and zero media_files inserts (nj2K).
+    const conflictSourceState = {
+      systemLogs: [] as Array<Record<string, unknown>>,
+      insertedMedia: [] as Array<Record<string, unknown>>,
+    };
+    const conflictSourceSupabase = createSupabaseFetchHandler(conflictSourceState);
+    let conflictSourceExternalFetches = 0;
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin === SUPABASE_ORIGIN) return await conflictSourceSupabase(request, url);
+      conflictSourceExternalFetches++;
+      return await baseMockFetch(request);
+    };
+    const bothSourcesRes = await call(
+      new Request(`${SUPABASE_ORIGIN}/functions/v1/cloudinary-upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SERVICE_KEY}` },
+        body: JSON.stringify({
+          userId: USER_ID,
+          fileData: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+          externalUrl: "https://cdn.example.com/other.png",
+          fileName: "both.png",
+          fileType: "image",
+        }),
+      }),
+    );
+    assertEquals(bothSourcesRes.status, 400);
+    assertEquals(conflictSourceExternalFetches, 0, "ambiguous sources must not open externalUrl");
+    assertEquals(conflictSourceState.insertedMedia.length, 0);
+    assertEquals(conflictSourceState.systemLogs.length, 1);
+    assertEquals(
+      (conflictSourceState.systemLogs[0].metadata as Record<string, unknown>).reason,
+      "conflicting_upload_sources",
+    );
+
+    patchReturnRows = false;
   } finally {
     globalThis.fetch = prevFetch;
     Deno.serve = prevServe;

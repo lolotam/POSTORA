@@ -14,6 +14,7 @@ import {
   validateTikTokCreatorCapabilities,
 } from "../_shared/tiktokPublishOptions.ts";
 import { queryCreatorInfo } from "../_shared/tiktokContentPostingApi.ts";
+import { fetchPinterestBoards, type PinterestBoardItem } from "../_shared/pinterestBoards.ts";
 import { classifyPlatformPostError, classifyPlatformPostWarningCodes } from "../_shared/platformPostError.ts";
 import { EVOLUTION_MEDIA_TYPES, sendMessage, type MessageSendAccount } from "../_shared/messageSend.ts";
 import { n8nWhatsAppSendRefusal } from "./optOutGate.ts";
@@ -40,7 +41,24 @@ import {
   preflightFacebookReelMedia,
   validateBase64MediaBatch,
 } from "./mediaIntake.ts";
-import { handleCancelScheduledPost, handleCheckAccountHealth, handleDeletePost, handleReschedulePost, handleRetryFailedPost, handleSuggestBestTimes } from "./postActions.ts";
+import { handleCancelScheduledPost, handleCheckAccountHealth, handleCheckAllAccountsHealth, handleDeletePost, handleReschedulePost, handleRetryFailedPost, handleSuggestBestTimes } from "./postActions.ts";
+import { handleListPinterestBoards, handleGetTikTokCreatorInfo } from "./platformLookups.ts";
+import { handleListMedia } from "./mediaRoutes.ts";
+import { handleListBrandProfiles, handleListPostTemplates } from "./profileRoutes.ts";
+import {
+  handleGetAgentConfig,
+  handleGetAutomationHandlers,
+  handleListAgentTools,
+  handleListAutoReplyRules,
+  handleListConversationModes,
+  handleListKnowledgeSources,
+} from "./automationReadRoutes.ts";
+import {
+  handleGetWhatsAppAnalytics,
+  handleGetWhatsAppCatalog,
+  handleListWhatsAppTemplates,
+} from "./whatsappReadRoutes.ts";
+import { asReadSupabase } from "./readRouteHelpers.ts";
 import { MEDIA_QUOTA_CODE, invokeErrorPayload, isMediaQuotaMessage, mediaQuotaHumanMessage, mediaQuotaPreflight, type QuotaRpc } from "../_shared/mediaQuotaError.ts";
 import {
   fetchGlobalSetting,
@@ -490,45 +508,6 @@ interface SelectedAccountRow {
   auth_provider: string | null;
   connection_id?: string | null;
   workspace_id?: string | null;
-}
-
-interface PinterestBoardItem {
-  id: string;
-  name?: string;
-}
-
-async function fetchPinterestBoards(
-  accessToken: string,
-  options: { stopOnBoardId?: string | null; maxPages?: number; deadlineMs?: number } = {},
-): Promise<{ ok: true; boards: PinterestBoardItem[] } | { ok: false; status?: number }> {
-  const boards: PinterestBoardItem[] = [];
-  const maxPages = options.maxPages ?? 20;
-  const deadlineMs = options.deadlineMs ?? Date.now() + 15_000;
-  let bookmark: string | null = null;
-  for (let page = 0; page < maxPages; page++) {
-    const remainingMs = deadlineMs - Date.now();
-    if (remainingMs <= 0) {
-      return { ok: false };
-    }
-    const url = new URL('https://api.pinterest.com/v5/boards');
-    url.searchParams.set('page_size', '250');
-    if (bookmark) url.searchParams.set('bookmark', bookmark);
-    const res = await fetch(url.toString(), {
-      headers: { Authorization: `Bearer ${accessToken}` },
-      signal: AbortSignal.timeout(Math.max(1, remainingMs)),
-    });
-    if (!res.ok) {
-      return { ok: false, status: res.status };
-    }
-    const data = await res.json() as { items?: PinterestBoardItem[]; bookmark?: string | null };
-    const pageItems = Array.isArray(data.items) ? data.items : [];
-    boards.push(...pageItems);
-    bookmark = typeof data.bookmark === 'string' && data.bookmark.length > 0 ? data.bookmark : null;
-    if (!bookmark || (options.stopOnBoardId && boards.some((b) => b.id === options.stopOnBoardId))) {
-      break;
-    }
-  }
-  return { ok: true, boards };
 }
 
 const STRICT_FORM_BOOLEAN_KEYS = new Set([
@@ -3488,9 +3467,37 @@ export async function handleRequest(req: Request): Promise<Response> {
     } else if (path.startsWith('/api/v1/webhooks/') && req.method === 'DELETE') {
       const webhookId = path.replace('/api/v1/webhooks/', '');
       response = await handleDeleteWebhook(req, supabaseAdmin, userId, webhookId);
+    } else if (path === '/api/v1/media' && req.method === 'GET') {
+      response = await handleListMedia(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path.match(/^\/api\/v1\/media\/[^/]+$/) && req.method === 'GET') {
       const mediaId = path.replace('/api/v1/media/', '');
       response = await handleGetMediaById(req, supabaseAdmin, userId, mediaId);
+    } else if (path === '/api/v1/pinterest/boards' && req.method === 'GET') {
+      response = await handleListPinterestBoards(req, asReadSupabase(supabaseAdmin), userId, url);
+    } else if (path === '/api/v1/tiktok/creator-info' && req.method === 'GET') {
+      response = await handleGetTikTokCreatorInfo(req, asReadSupabase(supabaseAdmin), userId, url);
+    } else if (path === '/api/v1/profiles' && req.method === 'GET') {
+      response = await handleListBrandProfiles(req, asReadSupabase(supabaseAdmin), userId, url);
+    } else if (path === '/api/v1/templates' && req.method === 'GET') {
+      response = await handleListPostTemplates(req, asReadSupabase(supabaseAdmin), userId, url);
+    } else if (path === '/api/v1/automation/agent' && req.method === 'GET') {
+      response = await handleGetAgentConfig(req, asReadSupabase(supabaseAdmin), userId, url);
+    } else if (path === '/api/v1/automation/tools' && req.method === 'GET') {
+      response = await handleListAgentTools(req, asReadSupabase(supabaseAdmin), userId, url);
+    } else if (path === '/api/v1/automation/conversation-modes' && req.method === 'GET') {
+      response = await handleListConversationModes(req, asReadSupabase(supabaseAdmin), userId, url);
+    } else if (path === '/api/v1/automation/auto-replies' && req.method === 'GET') {
+      response = await handleListAutoReplyRules(req, asReadSupabase(supabaseAdmin), userId, url);
+    } else if (path === '/api/v1/automation/handlers' && req.method === 'GET') {
+      response = await handleGetAutomationHandlers(req, asReadSupabase(supabaseAdmin), userId, url);
+    } else if (path === '/api/v1/automation/knowledge-sources' && req.method === 'GET') {
+      response = await handleListKnowledgeSources(req, asReadSupabase(supabaseAdmin), userId, url);
+    } else if (path === '/api/v1/whatsapp/templates' && req.method === 'GET') {
+      response = await handleListWhatsAppTemplates(req, asReadSupabase(supabaseAdmin), userId, url);
+    } else if (path === '/api/v1/whatsapp/analytics' && req.method === 'GET') {
+      response = await handleGetWhatsAppAnalytics(req, asReadSupabase(supabaseAdmin), userId, url);
+    } else if (path === '/api/v1/whatsapp/catalog' && req.method === 'GET') {
+      response = await handleGetWhatsAppCatalog(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/messages/reply' && req.method === 'POST') {
       const body = await parseRequestBody(req);
       response = await handleMessageReply(req, supabaseAdmin, userId, body);
@@ -3508,6 +3515,8 @@ export async function handleRequest(req: Request): Promise<Response> {
       response = await handleRetryFailedPost(req, supabaseAdmin, userId, () => parseRequestBody(req));
     } else if (path === '/api/v1/posts/delete' && req.method === 'POST') {
       response = await handleDeletePost(req, supabaseAdmin, userId, () => parseRequestBody(req));
+    } else if (path === '/api/v1/accounts/health/all' && req.method === 'GET') {
+      response = await handleCheckAllAccountsHealth(req, asReadSupabase(supabaseAdmin), userId, url);
     } else if (path === '/api/v1/accounts/health' && req.method === 'GET') {
       response = await handleCheckAccountHealth(req, supabaseAdmin, userId, url);
     } else if (path === '/api/v1/best-times' && req.method === 'POST') {
@@ -3545,8 +3554,22 @@ export async function handleRequest(req: Request): Promise<Response> {
           'POST /api/v1/post',
           'GET /api/v1/post/:id',
           'POST /api/v1/upload-media',
+          'GET /api/v1/media',
           'GET /api/v1/media/:id',
           'GET /api/v1/accounts',
+          'GET /api/v1/pinterest/boards',
+          'GET /api/v1/tiktok/creator-info',
+          'GET /api/v1/profiles',
+          'GET /api/v1/templates',
+          'GET /api/v1/automation/agent',
+          'GET /api/v1/automation/tools',
+          'GET /api/v1/automation/conversation-modes',
+          'GET /api/v1/automation/auto-replies',
+          'GET /api/v1/automation/handlers',
+          'GET /api/v1/automation/knowledge-sources',
+          'GET /api/v1/whatsapp/templates',
+          'GET /api/v1/whatsapp/analytics',
+          'GET /api/v1/whatsapp/catalog',
           'GET /api/v1/posts',
           'POST /api/v1/webhooks',
           'GET /api/v1/webhooks',
@@ -3561,6 +3584,7 @@ export async function handleRequest(req: Request): Promise<Response> {
           'POST /api/v1/posts/retry',
           'POST /api/v1/posts/delete',
           'GET /api/v1/accounts/health',
+          'GET /api/v1/accounts/health/all',
           'POST /api/v1/best-times',
           'GET /api/v1/comments',
           'GET /api/v1/messages',

@@ -31,6 +31,40 @@ import {
 } from "../_shared/analyticsToolSchemas.ts";
 import { NOT_YET_GRANTABLE_SCOPES } from "../_shared/mcpScopes.ts";
 import { MEDIA_QUOTA_CODE } from "../_shared/mediaQuotaError.ts";
+import { POLICY_KEYS } from "../_shared/businessProfileText.ts";
+import { isEventProcedureKey, PROCEDURE_KEYS, TEMPLATES } from "../_shared/procedures/templates.ts";
+
+const AGENT_PROFILE_POLICY_PROVENANCE = Object.fromEntries(
+  POLICY_KEYS.map((key) => [`config.business_profile.policies.${key}`, "owner_authored"] as const),
+);
+
+const AGENT_PROCEDURE_PROVENANCE = Object.fromEntries(
+  PROCEDURE_KEYS.flatMap((procKey) => {
+    const entries: Array<[string, "owner_authored"]> = [
+      [`config.agent_behavior.procedures.${procKey}.enabled`, "owner_authored"],
+      [`config.agent_behavior.procedures.${procKey}.closing`, "owner_authored"],
+      [`config.agent_behavior.procedures.${procKey}.prompts`, "owner_authored"],
+      ...TEMPLATES[procKey].fields.map((field) =>
+        [`config.agent_behavior.procedures.${procKey}.prompts.${field.name}`, "owner_authored"] as [string, "owner_authored"]
+      ),
+    ];
+    if (procKey === "product_finder") {
+      entries.push([`config.agent_behavior.procedures.${procKey}.questions[]`, "owner_authored"]);
+    }
+    if (procKey === "booking") {
+      entries.push([`config.agent_behavior.procedures.${procKey}.services[]`, "owner_authored"]);
+    }
+    if (isEventProcedureKey(procKey)) {
+      entries.push([`config.agent_behavior.procedures.${procKey}.consent_attested_at`, "owner_authored"]);
+      entries.push([`config.agent_behavior.procedures.${procKey}.qr_risk_acknowledged_at`, "owner_authored"]);
+    }
+    if (procKey === "review_request") {
+      entries.push([`config.agent_behavior.procedures.${procKey}.delay_days`, "owner_authored"]);
+      entries.push([`config.agent_behavior.procedures.${procKey}.review_url`, "owner_authored"]);
+    }
+    return entries;
+  }),
+);
 
 /**
  * Confirmation input field shared by tools with a Phase 0 `confirm: true`
@@ -1570,6 +1604,675 @@ export const TOOL_REGISTRY = {
       "suggestions[].time": "postora_generated",
       "suggestions[].score": "postora_generated",
       "suggestions[].reason": "postora_generated",
+    },
+  }),
+
+  // ---- Phase 2: Read-only lookups, profiles, templates, automation, WhatsApp ----
+  list_pinterest_boards: defineTool({
+    name: "list_pinterest_boards",
+    description:
+      "List the connected Pinterest account's boards (id, name, privacy, pin_count) so create_post can pass a valid pinterest_board_id.",
+    inputSchema: z.object({
+      social_account_id: z.string().uuid().optional().describe(
+        "Optional Pinterest social account UUID (from list_accounts). Required when multiple Pinterest accounts are connected.",
+      ),
+      bookmark: z.string().regex(/^\S{1,2048}$/).optional().describe(
+        "Optional Pinterest pagination bookmark cursor (next_bookmark) from a previous call.",
+      ),
+    }),
+    kind: "read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+    scopes: ["accounts:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/pinterest/boards" },
+    errorCodes: [
+      ...COMMON_MCP_ERRORS,
+      "INVALID_REQUEST",
+      "INVALID_ACCOUNT_ID",
+      "ACCOUNT_NOT_FOUND",
+      "AMBIGUOUS_ACCOUNT",
+      "ACCOUNT_REAUTH_REQUIRED",
+      "PINTEREST_UNAVAILABLE",
+      "INTERNAL_ERROR",
+    ],
+    platforms: ["pinterest"],
+    outputProvenance: {
+      success: "postora_generated",
+      social_account_id: "owner_authored",
+      "boards[].id": "owner_authored",
+      "boards[].name": "owner_authored",
+      "boards[].privacy": "postora_generated",
+      "boards[].pin_count": "owner_authored",
+      next_bookmark: "postora_generated",
+    },
+  }),
+
+  get_tiktok_creator_info: defineTool({
+    name: "get_tiktok_creator_info",
+    description:
+      "Fetch the TikTok creator's allowed privacy levels, interaction toggles (comments, duet, stitch), max video duration, and posting block status before publishing.",
+    inputSchema: z.object({
+      social_account_id: z.string().uuid().optional().describe(
+        "Optional TikTok social account UUID (from list_accounts). Required when multiple TikTok accounts are connected.",
+      ),
+    }),
+    kind: "read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+    scopes: ["accounts:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/tiktok/creator-info" },
+    errorCodes: [
+      ...COMMON_MCP_ERRORS,
+      "INVALID_ACCOUNT_ID",
+      "ACCOUNT_NOT_FOUND",
+      "AMBIGUOUS_ACCOUNT",
+      "ACCOUNT_REAUTH_REQUIRED",
+      "TIKTOK_CREATOR_INFO_UNAVAILABLE",
+      "INTERNAL_ERROR",
+    ],
+    platforms: ["tiktok"],
+    outputProvenance: {
+      success: "postora_generated",
+      social_account_id: "owner_authored",
+      "privacy_level_options[]": "postora_generated",
+      comment_disabled: "owner_authored",
+      duet_disabled: "owner_authored",
+      stitch_disabled: "owner_authored",
+      max_video_post_duration_sec: "postora_generated",
+      creator_posting_blocked: "postora_generated",
+      posting_blocked_reason: "postora_generated",
+    },
+  }),
+
+  check_all_accounts_health: defineTool({
+    name: "check_all_accounts_health",
+    description:
+      "Check connection health across all owned social accounts in one call, returning summary counts and per-account health, expiry, and closed refresh error codes.",
+    inputSchema: z.object({
+      platform: z.enum([
+        "facebook",
+        "instagram",
+        "tiktok",
+        "twitter",
+        "linkedin",
+        "youtube",
+        "pinterest",
+        "threads",
+        "bluesky",
+        "whatsapp",
+        "reddit",
+      ]).optional().describe("Optional filter by platform"),
+      only_unhealthy: z.boolean().optional().describe(
+        "When true, return only unhealthy accounts while still reporting overall summary counts.",
+      ),
+    }),
+    kind: "read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    scopes: ["accounts:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/accounts/health/all" },
+    errorCodes: [...COMMON_MCP_ERRORS, "INVALID_PLATFORM", "INVALID_REQUEST", "INTERNAL_ERROR"],
+    platforms: "all",
+    outputProvenance: {
+      success: "postora_generated",
+      "summary.total": "postora_generated",
+      "summary.healthy": "postora_generated",
+      "summary.unhealthy": "postora_generated",
+      "summary.indeterminate": "postora_generated",
+      "accounts[].id": "owner_authored",
+      "accounts[].platform": "owner_authored",
+      "accounts[].is_active": "owner_authored",
+      "accounts[].needs_reauth": "postora_generated",
+      "accounts[].failure_count": "postora_generated",
+      "accounts[].refresh_error_code": "postora_generated",
+      "accounts[].token_expires_at": "postora_generated",
+      "accounts[].token_expired": "postora_generated",
+      "accounts[].days_until_expiry": "postora_generated",
+      "accounts[].healthy": "postora_generated",
+    },
+  }),
+
+  list_media: defineTool({
+    name: "list_media",
+    description:
+      "Page through the owner's Postora media library (ids, filenames, types, folders, sizes) without exposing signed URLs or storage secrets.",
+    inputSchema: z.object({
+      file_type: z.enum(["image", "video"]).optional().describe("Optional filter by media type"),
+      folder_path: z.string().max(500).optional().describe("Optional folder path filter, e.g. / or /campaigns"),
+      limit: z.number().int().min(1).max(100).optional().describe("Number of items to return (1-100, default 50)"),
+      offset: z.number().int().min(0).max(100_000).optional().describe("Pagination offset (0-100000, default 0)"),
+    }),
+    kind: "read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    scopes: ["posts:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/media" },
+    errorCodes: [...COMMON_MCP_ERRORS, "INVALID_REQUEST", "INTERNAL_ERROR"],
+    platforms: "platform_independent",
+    outputProvenance: {
+      success: "postora_generated",
+      limit: "postora_generated",
+      offset: "postora_generated",
+      has_more: "postora_generated",
+      "media[].id": "postora_generated",
+      "media[].filename": "owner_authored",
+      "media[].file_type": "postora_generated",
+      "media[].mime_type": "postora_generated",
+      "media[].file_size": "postora_generated",
+      "media[].storage_bucket": "postora_generated",
+      "media[].folder_path": "owner_authored",
+      "media[].platforms[]": "owner_authored",
+      "media[].keep_forever": "owner_authored",
+      "media[].created_at": "postora_generated",
+      "media[].expires_at": "postora_generated",
+    },
+  }),
+
+  list_brand_profiles: defineTool({
+    name: "list_brand_profiles",
+    description:
+      "List the owner's brand profiles (account groups) and the social accounts assigned to each profile.",
+    inputSchema: z.object({
+      include_inactive_accounts: z.boolean().optional().describe(
+        "Include inactive accounts inside each profile (default false)",
+      ),
+    }),
+    kind: "read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    scopes: ["accounts:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/profiles" },
+    errorCodes: [...COMMON_MCP_ERRORS, "INVALID_REQUEST", "INTERNAL_ERROR"],
+    platforms: "all",
+    outputProvenance: {
+      success: "postora_generated",
+      "profiles[].id": "owner_authored",
+      "profiles[].name": "owner_authored",
+      "profiles[].is_public": "owner_authored",
+      "profiles[].created_at": "postora_generated",
+      "profiles[].updated_at": "postora_generated",
+      "profiles[].account_count": "postora_generated",
+      "profiles[].accounts[].id": "owner_authored",
+      "profiles[].accounts[].platform": "owner_authored",
+      "profiles[].accounts[].is_active": "owner_authored",
+      "profiles[].accounts[].needs_reauth": "postora_generated",
+      "profiles[].accounts[].connected_at": "postora_generated",
+      "unassigned_accounts[].id": "owner_authored",
+      "unassigned_accounts[].platform": "owner_authored",
+      "unassigned_accounts[].is_active": "owner_authored",
+      "unassigned_accounts[].needs_reauth": "postora_generated",
+      "unassigned_accounts[].connected_at": "postora_generated",
+    },
+  }),
+
+  list_post_templates: defineTool({
+    name: "list_post_templates",
+    description: "List the owner's saved post templates (name, caption, platforms, hashtags).",
+    inputSchema: z.object({
+      platform: z.string().optional().describe("Optional filter by target platform"),
+      limit: z.number().int().min(1).max(100).optional().describe("Number of templates to return (1-100, default 50)"),
+      offset: z.number().int().min(0).max(100_000).optional().describe("Pagination offset (0-100000, default 0)"),
+    }),
+    kind: "read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    scopes: ["posts:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/templates" },
+    errorCodes: [...COMMON_MCP_ERRORS, "INVALID_REQUEST", "INTERNAL_ERROR"],
+    platforms: "platform_independent",
+    outputProvenance: {
+      success: "postora_generated",
+      limit: "postora_generated",
+      offset: "postora_generated",
+      has_more: "postora_generated",
+      "templates[].id": "owner_authored",
+      "templates[].name": "owner_authored",
+      "templates[].caption": "owner_authored",
+      "templates[].platforms[]": "owner_authored",
+      "templates[].hashtags[]": "owner_authored",
+      "templates[].created_at": "postora_generated",
+      "templates[].updated_at": "postora_generated",
+    },
+  }),
+
+  get_agent_config: defineTool({
+    name: "get_agent_config",
+    description:
+      "Read the AI agent configuration for an owned social account (persona, mode, models, caps, masked admin phone numbers). API key only until Phase 4.",
+    inputSchema: z.object({
+      platform: z.enum(["whatsapp", "facebook", "instagram", "threads", "youtube"]).describe("AI agent platform"),
+      account_id: z.string().uuid().optional().describe(
+        "Owned social account UUID. Required when multiple active accounts exist on the platform.",
+      ),
+    }),
+    kind: "read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    scopes: ["automation:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/automation/agent" },
+    errorCodes: [
+      ...COMMON_MCP_ERRORS,
+      "INVALID_PLATFORM",
+      "INVALID_ACCOUNT_ID",
+      "ACCOUNT_NOT_FOUND",
+      "INVALID_REQUEST",
+      "INTERNAL_ERROR",
+    ],
+    platforms: ["whatsapp", "facebook", "instagram", "threads", "youtube"],
+    outputProvenance: {
+      success: "postora_generated",
+      account_id: "owner_authored",
+      config: "owner_authored",
+      "config.id": "postora_generated",
+      "config.social_account_id": "owner_authored",
+      "config.platform": "owner_authored",
+      "config.is_enabled": "owner_authored",
+      "config.default_mode": "owner_authored",
+      "config.persona_instructions": "owner_authored",
+      "config.business_profile_text": "owner_authored",
+      "config.language_mode": "owner_authored",
+      "config.model": "owner_authored",
+      "config.fallback_model_1": "owner_authored",
+      "config.fallback_model_2": "owner_authored",
+      "config.temperature": "owner_authored",
+      "config.admin_phone_numbers.count": "postora_generated",
+      "config.admin_phone_numbers.last_two_digits[]": "owner_authored",
+      "config.daily_message_cap": "owner_authored",
+      "config.reply_cooldown_seconds": "owner_authored",
+      "config.max_tool_iterations": "owner_authored",
+      "config.handoff_on_request": "owner_authored",
+      "config.handoff_on_low_confidence": "owner_authored",
+      "config.business_profile": "owner_authored",
+      "config.business_profile.industry": "owner_authored",
+      "config.business_profile.products": "owner_authored",
+      "config.business_profile.notes": "owner_authored",
+      "config.business_profile.policies": "owner_authored",
+      ...AGENT_PROFILE_POLICY_PROVENANCE,
+      "config.business_profile.faqs[].q": "owner_authored",
+      "config.business_profile.faqs[].a": "owner_authored",
+      "config.agent_behavior": "owner_authored",
+      "config.agent_behavior.tone": "owner_authored",
+      "config.agent_behavior.response_length": "owner_authored",
+      "config.agent_behavior.goals[]": "owner_authored",
+      "config.agent_behavior.greeting": "owner_authored",
+      "config.agent_behavior.instruction_blocks[].title": "owner_authored",
+      "config.agent_behavior.instruction_blocks[].body": "owner_authored",
+      "config.agent_behavior.procedures": "owner_authored",
+      ...AGENT_PROCEDURE_PROVENANCE,
+      "config.escalation_timeout_minutes": "owner_authored",
+      "config.web_search_enabled": "owner_authored",
+      "config.created_at": "postora_generated",
+      "config.updated_at": "postora_generated",
+    },
+  }),
+
+  list_agent_tools: defineTool({
+    name: "list_agent_tools",
+    description:
+      "List AI agent connector tools (name and type only; never credentials or secrets). API key only until Phase 4.",
+    inputSchema: z.object({
+      platform: z.enum(["whatsapp", "facebook", "instagram", "threads", "youtube"]).describe("AI agent platform"),
+      account_id: z.string().uuid().optional().describe("Optional owned social account UUID filter"),
+      limit: z.number().int().min(1).max(100).optional().describe("Page size (1-100, default 20)"),
+      cursor: z.string().trim().min(1).max(2048).optional().describe("Pagination cursor from a previous call"),
+    }),
+    kind: "read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    scopes: ["automation:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/automation/tools" },
+    errorCodes: [
+      ...COMMON_MCP_ERRORS,
+      "INVALID_PLATFORM",
+      "INVALID_ACCOUNT_ID",
+      "ACCOUNT_NOT_FOUND",
+      "INVALID_CURSOR",
+      "INVALID_REQUEST",
+      "INTERNAL_ERROR",
+    ],
+    platforms: ["whatsapp", "facebook", "instagram", "threads", "youtube"],
+    outputProvenance: {
+      success: "postora_generated",
+      "tools[].name": "owner_authored",
+      "tools[].type": "owner_authored",
+      next_cursor: "postora_generated",
+    },
+  }),
+
+  list_conversation_modes: defineTool({
+    name: "list_conversation_modes",
+    description:
+      "List active per-conversation AI/human mode overrides for owned messaging accounts. API key only until Phase 4.",
+    inputSchema: z.object({
+      platform: z.enum(["whatsapp", "facebook", "instagram"]).describe("Messaging platform"),
+      account_id: z.string().uuid().optional().describe("Optional owned social account UUID filter"),
+      limit: z.number().int().min(1).max(100).optional().describe("Page size (1-100, default 20)"),
+      cursor: z.string().trim().min(1).max(2048).optional().describe("Pagination cursor from a previous call"),
+    }),
+    kind: "read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    scopes: ["automation:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/automation/conversation-modes" },
+    errorCodes: [
+      ...COMMON_MCP_ERRORS,
+      "INVALID_PLATFORM",
+      "INVALID_ACCOUNT_ID",
+      "ACCOUNT_NOT_FOUND",
+      "INVALID_CURSOR",
+      "INVALID_REQUEST",
+      "INTERNAL_ERROR",
+    ],
+    platforms: ["whatsapp", "facebook", "instagram"],
+    outputProvenance: {
+      success: "postora_generated",
+      "modes[].id": "postora_generated",
+      "modes[].platform": "owner_authored",
+      "modes[].mode": "owner_authored",
+      "modes[].updated_at": "postora_generated",
+      "modes[].expires_at": "postora_generated",
+      next_cursor: "postora_generated",
+    },
+  }),
+
+  list_auto_reply_rules: defineTool({
+    name: "list_auto_reply_rules",
+    description:
+      "List away, keyword, and comment-workflow automation rules for owned accounts. API key only until Phase 4.",
+    inputSchema: z.object({
+      platform: z.enum(["whatsapp", "facebook", "instagram", "threads", "youtube"]).describe("Target platform"),
+      account_id: z.string().uuid().optional().describe(
+        "Optional owned social account UUID filter. When omitted on multi-account platforms, away/keyword rules use the owner's deterministic anchor account while comment_workflow rules cover all owned accounts on the platform.",
+      ),
+      rule_kind: z.enum(["all", "auto_reply", "comment_workflow"]).optional().describe(
+        "Filter by rule family (default all). auto_reply supports whatsapp/facebook/instagram; comment_workflow supports facebook/instagram/threads/youtube; all returns the families supported on the target platform.",
+      ),
+      limit: z.number().int().min(1).max(100).optional().describe(
+        "Page size per rule family (1-100, default 20). When rule_kind is 'all', up to limit auto_reply_rules and up to limit comment_workflow_rules (up to 2 * limit total) may be returned.",
+      ),
+      cursor: z.string().trim().min(1).max(2048).optional().describe("Pagination cursor from a previous call"),
+    }),
+    kind: "read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    scopes: ["automation:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/automation/auto-replies" },
+    errorCodes: [
+      ...COMMON_MCP_ERRORS,
+      "INVALID_PLATFORM",
+      "INVALID_ACCOUNT_ID",
+      "ACCOUNT_NOT_FOUND",
+      "INVALID_CURSOR",
+      "INVALID_REQUEST",
+      "INTERNAL_ERROR",
+    ],
+    platforms: ["whatsapp", "facebook", "instagram", "threads", "youtube"],
+    outputProvenance: {
+      success: "postora_generated",
+      "auto_reply_rules[].id": "postora_generated",
+      "auto_reply_rules[].platform": "owner_authored",
+      "auto_reply_rules[].name": "owner_authored",
+      "auto_reply_rules[].rule_type": "owner_authored",
+      "auto_reply_rules[].keywords[]": "owner_authored",
+      "auto_reply_rules[].reply_message": "owner_authored",
+      "auto_reply_rules[].is_active": "owner_authored",
+      "auto_reply_rules[].schedule_start": "owner_authored",
+      "auto_reply_rules[].schedule_end": "owner_authored",
+      "auto_reply_rules[].schedule_days": "owner_authored",
+      "auto_reply_rules[].schedule_days[]": "owner_authored",
+      "auto_reply_rules[].created_at": "postora_generated",
+      "auto_reply_rules[].updated_at": "postora_generated",
+      "comment_workflow_rules[].id": "postora_generated",
+      "comment_workflow_rules[].social_account_id": "owner_authored",
+      "comment_workflow_rules[].platform": "owner_authored",
+      "comment_workflow_rules[].name": "owner_authored",
+      "comment_workflow_rules[].is_active": "owner_authored",
+      "comment_workflow_rules[].match_type": "owner_authored",
+      "comment_workflow_rules[].keywords[]": "owner_authored",
+      "comment_workflow_rules[].public_replies[]": "owner_authored",
+      "comment_workflow_rules[].dm_message": "owner_authored",
+      "comment_workflow_rules[].media_file_id": "owner_authored",
+      "comment_workflow_rules[].target_post_id": "owner_authored",
+      "comment_workflow_rules[].send_once_per_user": "owner_authored",
+      "comment_workflow_rules[].created_at": "postora_generated",
+      "comment_workflow_rules[].updated_at": "postora_generated",
+      next_cursor: "postora_generated",
+    },
+  }),
+
+  get_automation_handlers: defineTool({
+    name: "get_automation_handlers",
+    description:
+      "Read the message, comment, and media-understanding automation handler settings for one owned account. API key only until Phase 4.",
+    inputSchema: z.object({
+      platform: z.enum(["whatsapp", "facebook", "instagram", "threads", "youtube"]).describe("Social platform"),
+      account_id: z.string().uuid().optional().describe(
+        "Owned social account UUID. Required when multiple active accounts exist on the platform.",
+      ),
+    }),
+    kind: "read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    scopes: ["automation:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/automation/handlers" },
+    errorCodes: [
+      ...COMMON_MCP_ERRORS,
+      "INVALID_PLATFORM",
+      "INVALID_ACCOUNT_ID",
+      "ACCOUNT_NOT_FOUND",
+      "INVALID_REQUEST",
+      "INTERNAL_ERROR",
+    ],
+    platforms: ["whatsapp", "facebook", "instagram", "threads", "youtube"],
+    outputProvenance: {
+      success: "postora_generated",
+      account_id: "owner_authored",
+      platform: "owner_authored",
+      automation_handler: "owner_authored",
+      comment_automation_handler: "owner_authored",
+      media_understanding: "owner_authored",
+    },
+  }),
+
+  list_knowledge_sources: defineTool({
+    name: "list_knowledge_sources",
+    description:
+      "List AI knowledge base sources (names, types, status, visibility, chunk counts) without returning source content. API key only until Phase 4.",
+    inputSchema: z.object({
+      account_id: z.string().uuid().optional().describe(
+        "Optional owned social account UUID to filter to sources visible to that account.",
+      ),
+      status: z.enum(["pending", "processing", "ready", "failed"]).optional().describe(
+        "Optional ingestion status filter",
+      ),
+      limit: z.number().int().min(1).max(100).optional().describe("Page size (1-100, default 50)"),
+      offset: z.number().int().min(0).max(100_000).optional().describe("Pagination offset (0-100000, default 0)"),
+    }),
+    kind: "read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    scopes: ["automation:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/automation/knowledge-sources" },
+    errorCodes: [
+      ...COMMON_MCP_ERRORS,
+      "INVALID_ACCOUNT_ID",
+      "ACCOUNT_NOT_FOUND",
+      "INVALID_REQUEST",
+      "INTERNAL_ERROR",
+    ],
+    platforms: "platform_independent",
+    outputProvenance: {
+      success: "postora_generated",
+      limit: "postora_generated",
+      offset: "postora_generated",
+      has_more: "postora_generated",
+      "sources[].id": "postora_generated",
+      "sources[].name": "owner_authored",
+      "sources[].source_type": "postora_generated",
+      "sources[].status": "postora_generated",
+      "sources[].visibility": "owner_authored",
+      "sources[].chunk_count": "postora_generated",
+      "sources[].created_at": "postora_generated",
+      "sources[].updated_at": "postora_generated",
+    },
+  }),
+
+  list_whatsapp_templates: defineTool({
+    name: "list_whatsapp_templates",
+    description:
+      "List WhatsApp Business message templates (name, language, status, category, components) for an owned Cloud API / Coexistence account. API key only until Phase 4.",
+    inputSchema: z.object({
+      social_account_id: z.string().uuid().optional().describe(
+        "Optional WhatsApp social account UUID. Required when multiple WhatsApp accounts are connected.",
+      ),
+      limit: z.number().int().min(1).max(100).optional().describe(
+        "Maximum templates to return per page (1-100, default 100).",
+      ),
+      after: z.string().regex(/^\S{1,512}$/).optional().describe(
+        "Optional templates pagination cursor (next_cursor) from a previous call.",
+      ),
+    }),
+    kind: "read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+    scopes: ["whatsapp:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/whatsapp/templates" },
+    errorCodes: [
+      ...COMMON_MCP_ERRORS,
+      "INVALID_REQUEST",
+      "INVALID_ACCOUNT_ID",
+      "ACCOUNT_NOT_FOUND",
+      "AMBIGUOUS_ACCOUNT",
+      "ACCOUNT_REAUTH_REQUIRED",
+      "UNSUPPORTED_CONNECTION_MODE",
+      "ACCOUNT_NOT_CONNECTED",
+      "PROVIDER_UNAVAILABLE",
+      "INTERNAL_ERROR",
+    ],
+    platforms: ["whatsapp"],
+    outputProvenance: {
+      success: "postora_generated",
+      social_account_id: "owner_authored",
+      "templates[].name": "owner_authored",
+      "templates[].language": "owner_authored",
+      "templates[].status": "postora_generated",
+      "templates[].category": "postora_generated",
+      "templates[].components[].type": "postora_generated",
+      "templates[].components[].format": "postora_generated",
+      "templates[].components[].text": "owner_authored",
+      "templates[].components[].buttons[].type": "postora_generated",
+      "templates[].components[].buttons[].text": "owner_authored",
+      "templates[].components[].buttons[].url": "owner_authored",
+      "templates[].components[].buttons[].phone_number": "owner_authored",
+      next_cursor: "postora_generated",
+    },
+  }),
+
+  get_whatsapp_analytics: defineTool({
+    name: "get_whatsapp_analytics",
+    description:
+      "Read daily WhatsApp messaging analytics and aggregate conversation/unread counts without customer names or message previews. API key only until Phase 4.",
+    inputSchema: z.object({
+      social_account_id: z.string().uuid().optional().describe(
+        "Optional WhatsApp social account UUID. Required when multiple WhatsApp accounts are connected.",
+      ),
+      days: z.number().int().min(1).max(90).optional().describe(
+        "UTC lookback window in days including today (1-90, default 30)",
+      ),
+    }),
+    kind: "read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    scopes: ["whatsapp:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/whatsapp/analytics" },
+    errorCodes: [
+      ...COMMON_MCP_ERRORS,
+      "INVALID_REQUEST",
+      "INVALID_ACCOUNT_ID",
+      "ACCOUNT_NOT_FOUND",
+      "AMBIGUOUS_ACCOUNT",
+      "INTERNAL_ERROR",
+    ],
+    platforms: ["whatsapp"],
+    outputProvenance: {
+      success: "postora_generated",
+      social_account_id: "owner_authored",
+      days: "postora_generated",
+      "summary.total_conversations": "postora_generated",
+      "summary.total_unread": "postora_generated",
+      "analytics[].date": "postora_generated",
+      "analytics[].conversations_opened": "postora_generated",
+      "analytics[].messages_sent": "postora_generated",
+      "analytics[].messages_received": "postora_generated",
+      "analytics[].templates_sent": "postora_generated",
+      "analytics[].avg_response_time_minutes": "postora_generated",
+    },
+  }),
+
+  get_whatsapp_catalog: defineTool({
+    name: "get_whatsapp_catalog",
+    description:
+      "Read the WhatsApp Business product catalogs and, when catalog_id is supplied, the products in that catalog. API key only until Phase 4.",
+    inputSchema: z.object({
+      social_account_id: z.string().uuid().optional().describe(
+        "Optional WhatsApp social account UUID. Required when multiple WhatsApp accounts are connected.",
+      ),
+      catalog_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional().describe(
+        "Optional catalog ID owned by this WhatsApp Business Account; when passed, also lists products.",
+      ),
+      limit: z.number().int().min(1).max(100).optional().describe(
+        "Maximum products to return when catalog_id is supplied (1-100, default 100).",
+      ),
+      after: z.string().trim().min(1).max(512).optional().describe(
+        "Optional products pagination cursor (next_cursor) from a previous call; requires catalog_id.",
+      ),
+    }),
+    kind: "untrusted_read",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+    scopes: ["whatsapp:read"],
+    requiresConfirm: false,
+    gate: "none",
+    backend: { method: "GET", path: "/api/v1/whatsapp/catalog" },
+    errorCodes: [
+      ...COMMON_MCP_ERRORS,
+      "INVALID_REQUEST",
+      "INVALID_ACCOUNT_ID",
+      "ACCOUNT_NOT_FOUND",
+      "AMBIGUOUS_ACCOUNT",
+      "ACCOUNT_REAUTH_REQUIRED",
+      "UNSUPPORTED_CONNECTION_MODE",
+      "ACCOUNT_NOT_CONNECTED",
+      "CATALOG_NOT_FOUND",
+      "PROVIDER_UNAVAILABLE",
+      "INTERNAL_ERROR",
+    ],
+    platforms: ["whatsapp"],
+    outputProvenance: {
+      success: "postora_generated",
+      social_account_id: "owner_authored",
+      catalog_id: "third_party",
+      "catalogs[].id": "third_party",
+      "catalogs[].name": "third_party",
+      "products[].id": "third_party",
+      "products[].retailer_id": "third_party",
+      "products[].price": "third_party",
+      "products[].currency": "postora_generated",
+      "products[].availability": "postora_generated",
+      next_cursor: "postora_generated",
     },
   }),
 } as const satisfies Record<string, ToolRegistryEntry>;

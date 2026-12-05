@@ -76,6 +76,73 @@ Deno.test("metadata merge keeps the display name and replaces the new file's own
   });
 });
 
+Deno.test("a replacement clears the previous object's dedupe keys and records the new digest", () => {
+  const old = {
+    original_filename: "holiday.png",
+    content_sha256: "aaaaaaaaaaaaaaaa",
+    idempotency_key: "retry-key-1",
+    idempotency_fingerprint: "bbbbbbbbbbbbbbbb",
+    folder: "trips",
+  };
+
+  // Buffered replacement: the new digest replaces the old one, both idempotency fields go.
+  assertEquals(
+    mergeReplaceMetadata(old, {
+      width: 640,
+      height: 480,
+      format: "png",
+      duration: null,
+      kind: "image",
+      contentSha256: "cccccccccccccccc",
+    }),
+    {
+      original_filename: "holiday.png",
+      width: 640,
+      height: 480,
+      format: "png",
+      duration: null,
+      kind: "image",
+      folder: "trips",
+      content_sha256: "cccccccccccccccc",
+    },
+  );
+
+  // Streamed replacement: no digest exists, so the stale one must not survive.
+  assertEquals(
+    mergeReplaceMetadata(old, {
+      width: 640,
+      height: 480,
+      format: "png",
+      duration: null,
+      kind: "image",
+      contentSha256: null,
+    }),
+    {
+      original_filename: "holiday.png",
+      width: 640,
+      height: 480,
+      format: "png",
+      duration: null,
+      kind: "image",
+      folder: "trips",
+    },
+  );
+
+  // An omitted digest behaves like a streamed replacement.
+  assertEquals(
+    mergeReplaceMetadata(old, { width: 1, height: 1, format: "png", duration: null, kind: "image" }),
+    {
+      original_filename: "holiday.png",
+      width: 1,
+      height: 1,
+      format: "png",
+      duration: null,
+      kind: "image",
+      folder: "trips",
+    },
+  );
+});
+
 // Fake PostgREST: every chain resolves to the canned result for its table and verb,
 // and every update's payload is recorded so the test can see what was written.
 function fakeDb(results: { sentMessages: number; scheduledError?: boolean }) {

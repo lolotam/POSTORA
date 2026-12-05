@@ -1,8 +1,52 @@
 import { assertEquals, assertRejects } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { openExternalFetch, prefixedStream, readCappedBytes, readPrefix, safeFetchExternal, streamedSourceLength, STREAM_INGEST_MAX_BYTES, streamFailureMessage, streamIngestCap, streamProviders } from "./urlIngest.ts";
-import { type DnsResolver, MEDIA_URL_NOT_ALLOWED, MEDIA_URL_TIMEOUT, MediaUrlSecurityError } from "../_shared/mediaUrlSecurity.ts";
+import { type DnsResolver, MEDIA_URL_NOT_ALLOWED, MEDIA_URL_TIMEOUT, MediaUrlSecurityError, type PinnedDialer, type PinnedSocket } from "../_shared/mediaUrlSecurity.ts";
 
 const MB = 1024 * 1024;
+
+/** Replays a fixed response script and records the request bytes. */
+class ScriptedSocket implements PinnedSocket {
+  readonly written: Uint8Array[] = [];
+  closed = false;
+  private readonly chunks: Uint8Array[];
+  private readonly offsets: number[];
+
+  constructor(chunks: Uint8Array[]) {
+    this.chunks = [...chunks];
+    this.offsets = chunks.map(() => 0);
+  }
+
+  read(p: Uint8Array): Promise<number | null> {
+    while (this.chunks.length > 0) {
+      const head = this.chunks[0];
+      const offset = this.offsets[0];
+      const available = head.byteLength - offset;
+      if (available === 0) {
+        this.chunks.shift();
+        this.offsets.shift();
+        continue;
+      }
+      const count = Math.min(available, p.byteLength);
+      p.set(head.subarray(offset, offset + count), 0);
+      this.offsets[0] = offset + count;
+      if (this.offsets[0] === head.byteLength) {
+        this.chunks.shift();
+        this.offsets.shift();
+      }
+      return Promise.resolve(count);
+    }
+    return Promise.resolve(null);
+  }
+
+  write(p: Uint8Array): Promise<number> {
+    this.written.push(p.slice());
+    return Promise.resolve(p.byteLength);
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+}
 
 function chunked(...chunks: number[][]): ReadableStream<Uint8Array> {
   return new ReadableStream({
@@ -215,4 +259,135 @@ Deno.test("readPrefix and readCappedBytes never leave an unhandled rejection whe
   );
   assertEquals(capErr.code, MEDIA_URL_TIMEOUT);
   assertEquals(arrayBufferCalled, 0);
+});
+
+Deno.test("openExternalFetch pins validated IPs on each hop, rejects malformed redirects with coded error, and does not hang on stalled stream cancel", async () => {
+  const publicDns: DnsResolver = (_host, rt) =>
+    Promise.resolve(rt === "A" ? ["93.184.216.34"] : []);
+
+  // 1. Malformed redirect Location throws MediaUrlSecurityError without echoing raw header
+  const malformedErr = await assertRejects(
+    () =>
+      openExternalFetch("https://public.example.com/start", {
+        resolveDns: publicDns,
+        fetcher: () =>
+          Promise.resolve(
+            new Response(null, { status: 302, headers: { location: "http://[::bad-redirect-token" } }),
+          ),
+      }),
+    MediaUrlSecurityError,
+  );
+  assertEquals(malformedErr.code, MEDIA_URL_NOT_ALLOWED);
+  assertEquals(malformedErr.message.includes("bad-redirect-token"), false);
+
+  // 2. Every hop is dialled straight at its validated IP, and the socket is closed on
+  //    redirect and on dispose.
+  const pins: Array<{ hostname: string; port: number }> = [];
+  const tlsHosts: string[] = [];
+  const encoder = new TextEncoder();
+  const hop1 = new ScriptedSocket([
+    encoder.encode("HTTP/1.1 302 Found\r\nLocation: https://cdn.example.com:8443/hop2\r\nContent-Length: 0\r\n\r\n"),
+  ]);
+  const hop2 = new ScriptedSocket([
+    encoder.encode("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n\x01\x02\x03"),
+  ]);
+  const scripted = [hop1, hop2];
+  let dialIndex = 0;
+  const dialer: PinnedDialer = {
+    connectTcp: (options) => {
+      pins.push({ hostname: options.hostname, port: options.port });
+      const socket = scripted[dialIndex++];
+      if (!socket) return Promise.reject(new Error("no scripted socket left"));
+      return Promise.resolve(socket);
+    },
+    startTls: (conn, options) => {
+      tlsHosts.push(options.hostname);
+      return Promise.resolve(conn);
+    },
+  };
+  const session = await openExternalFetch("https://public.example.com/hop1", {
+    resolveDns: publicDns,
+    dialer,
+  });
+  await session.response.body?.cancel();
+  session.dispose();
+  assertEquals(pins, [
+    { hostname: "93.184.216.34", port: 443 },
+    { hostname: "93.184.216.34", port: 8443 },
+  ]);
+  assertEquals(tlsHosts, ["public.example.com", "cdn.example.com"]);
+  assertEquals(hop1.closed, true);
+  assertEquals(hop2.closed, true);
+
+  // 3. A stream whose cancel() never settles never blocks timeout or byte-cap errors
+  let aborted = false;
+  const hangingCancelStream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(64));
+    },
+    cancel() {
+      return new Promise(() => {});
+    },
+  });
+  const capRes = new Response(hangingCancelStream, { status: 200 });
+  await assertRejects(
+    () =>
+      readCappedBytes(capRes, 32, {
+        deadline: Date.now() + 5000,
+        abort: () => {
+          aborted = true;
+        },
+      }),
+    Error,
+    "byte limit",
+  );
+  assertEquals(aborted, true);
+
+  const stalledHangingStream = new ReadableStream<Uint8Array>({
+    pull() {
+      return new Promise(() => {});
+    },
+    cancel() {
+      return new Promise(() => {});
+    },
+  });
+  await assertRejects(
+    () =>
+      readPrefix(stalledHangingStream.getReader(), 4096, {
+        deadline: Date.now() + 15,
+      }),
+    MediaUrlSecurityError,
+  );
+});
+
+Deno.test("safeFetchExternal keeps the deadline active across response body consumption", async () => {
+  const publicDns: DnsResolver = (_host, rt) =>
+    Promise.resolve(rt === "A" ? ["93.184.216.34"] : []);
+  let signalAborted = false;
+  const stallingBody = new ReadableStream<Uint8Array>({
+    pull() {
+      return new Promise(() => {});
+    },
+    cancel() {
+      return Promise.resolve();
+    },
+  });
+
+  const res = await safeFetchExternal("https://public.example.com/stalled-after-headers.mp4", {
+    timeoutMs: 25,
+    resolveDns: publicDns,
+    fetcher: (_input, init) => {
+      init?.signal?.addEventListener("abort", () => {
+        signalAborted = true;
+      });
+      return Promise.resolve(new Response(stallingBody, { status: 200 }));
+    },
+  });
+
+  const err = await assertRejects(
+    () => res.arrayBuffer(),
+    MediaUrlSecurityError,
+  );
+  assertEquals(err.code, MEDIA_URL_TIMEOUT);
+  assertEquals(signalAborted, true);
 });
