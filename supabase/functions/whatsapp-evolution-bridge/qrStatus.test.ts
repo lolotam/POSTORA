@@ -103,6 +103,10 @@ function createDeps(overrides: {
       calls.push({ target: "autoImport", args });
       return Promise.resolve();
     },
+    logMissingInstance: (accountId: string) => {
+      calls.push({ target: "logMissingInstance", args: [accountId] });
+      return Promise.resolve();
+    },
     claim,
   };
 
@@ -833,7 +837,7 @@ for (
     },
   ]
 ) {
-  Deno.test(`getQrStatusResult: instance_not_found + open on ${accountVariant.label} returns connecting without reconcile, saveConnectionState, or autoImport (issue #618 sir8)`, async () => {
+  Deno.test(`getQrStatusResult: instance_not_found + open on ${accountVariant.label} returns instance_not_found, logs refusal, and skips reconcile, saveConnectionState, and autoImport (issue #639)`, async () => {
     const getQrStatusResult = await loadGetQrStatusResult();
     const { deps, calls } = createDeps({
       save: { data: { ok: false, reason: "instance_not_found" }, error: null },
@@ -850,16 +854,102 @@ for (
       success: true,
       social_account_id: accountVariant.account.id,
       qr: "qr-data",
-      state: "connecting",
+      state: "instance_not_found",
       qr_refresh_skipped: true,
       qr_source: "issued",
       qr_stored: null,
     });
+    assertEquals(calls.filter((c) => c.target === "logMissingInstance"), [
+      { target: "logMissingInstance", args: [accountVariant.account.id] },
+    ]);
     assertEquals(calls.filter((c) => c.target === "reconcile").length, 0);
     assertEquals(calls.filter((c) => c.target === "saveConnectionState").length, 0);
     assertEquals(calls.filter((c) => c.target === "autoImport").length, 0);
   });
 }
+
+Deno.test("buildQrStatusDeps: instance_not_found + open writes a system_logs refusal row and returns instance_not_found (issue #639)", async () => {
+  const { buildQrStatusDeps, getQrStatusResult } = await import("./qrStatus.ts");
+  const insertedLogs: Array<Record<string, unknown>> = [];
+
+  const admin = {
+    rpc(name: string) {
+      if (name === "acquire_whatsapp_account_operation_claim") {
+        return Promise.resolve({
+          data: { ok: true, claim_token: MOCK_CLAIM, expires_at: "2026-11-30T00:01:00.000Z" },
+          error: null,
+        });
+      }
+      if (name === "save_whatsapp_pairing_with_claim") {
+        return Promise.resolve({ data: { ok: false, reason: "instance_not_found" }, error: null });
+      }
+      if (name === "release_whatsapp_account_operation_claim") {
+        return Promise.resolve({ data: true, error: null });
+      }
+      return Promise.resolve({ data: null, error: null });
+    },
+    from(table: string) {
+      const selectBuilder = {
+        eq() {
+          return selectBuilder;
+        },
+        maybeSingle() {
+          return Promise.resolve({ data: null, error: null });
+        },
+      };
+      return {
+        select() {
+          return selectBuilder;
+        },
+        update() {
+          return {
+            eq() {
+              return Promise.resolve({ error: null });
+            },
+          };
+        },
+        insert(row: Record<string, unknown>) {
+          if (table === "system_logs") insertedLogs.push(row);
+          return Promise.resolve({ error: null });
+        },
+      };
+    },
+  };
+
+  const fakeApi = {
+    connect: () => Promise.resolve({ qrcode: { base64: "qr-data" } }),
+    connectionState: () => Promise.resolve({ instance: { state: "open" } }),
+    deleteInstance: () => Promise.resolve({ status: "SUCCESS" }),
+  } as unknown as EvolutionApi;
+
+  const builtDeps = buildQrStatusDeps(admin, { userId: "user-123" }, fakeApi);
+  const result = await getQrStatusResult(
+    { ...builtDeps, autoImport: () => Promise.resolve() },
+    {
+      account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+      instance: { instance_name: "postora_acc-1", last_qr: null },
+      refreshQr: true,
+    },
+  );
+
+  assertEquals(result.state, "instance_not_found");
+  assertEquals(insertedLogs.length, 1);
+  assertEquals(insertedLogs[0], {
+    level: "warn",
+    category: "edge",
+    source: "whatsapp-evolution-bridge",
+    message: "WhatsApp pairing refused: the account operation was not granted",
+    user_id: null,
+    metadata: {
+      event: "whatsapp_account_operation_refused",
+      account_id: "acc-1",
+      operation: "pairing",
+      reason: "instance_not_found",
+      held_operation: null,
+      actor_id: "user-123",
+    },
+  });
+});
 
 Deno.test("getQrStatusResult: instance_not_found + close on active account deactivates once via reconcile and skips saveConnectionState and autoImport (issue #618 sir8)", async () => {
   const { buildQrStatusDeps, getQrStatusResult } = await import("./qrStatus.ts");

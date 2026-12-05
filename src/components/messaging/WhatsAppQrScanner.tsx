@@ -313,12 +313,30 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     } catch (err) {
       if (generation !== pollGeneration.current || sequence <= lastAppliedPollSequence.current) return null;
       lastAppliedPollSequence.current = sequence;
+      if (!refreshQr) {
+        setError(err instanceof Error ? err.message : t("qr.statusFallback", "Unable to read QR status"));
+        return null;
+      }
       throw err;
     }
     if (generation !== pollGeneration.current || sequence <= lastAppliedPollSequence.current) return null;
     lastAppliedPollSequence.current = sequence;
     const { data, error: invokeError } = invokeResult;
-    if (invokeError || data?.error) throw new Error(invokeError?.message || data?.error || t("qr.statusFallback", "Unable to read QR status"));
+    if (invokeError || data?.error) {
+      const message = invokeError?.message || data?.error || t("qr.statusFallback", "Unable to read QR status");
+      if (!refreshQr) {
+        setError(message);
+        return null;
+      }
+      throw new Error(message);
+    }
+    if (data.state === "instance_not_found") {
+      storedQrRef.current = null;
+      pinnedQrRef.current = null;
+      setStatus({ qr: null, state: "instance_not_found", expectedLast4: null });
+      setError(null);
+      return { skipped: false };
+    }
     const meaning = readAnswer(data, refreshQr, {
       storedQr: storedQrRef.current,
       pinned: pinnedQrRef.current,
@@ -346,12 +364,15 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   }, [restartQrClock, socialAccountId, t]);
 
   useEffect(() => {
-    void pollStatus().catch((err: Error) => setError(err.message));
+    void pollStatus();
     const pollTimer = window.setInterval(() => {
-      if (reconnectInFlight.current || renewalInFlight.current) return;
-      void pollStatus().catch((err: Error) => setError(err.message));
+      if (reconnectInFlight.current || renewalInFlight.current || statusRef.current.state === "instance_not_found") return;
+      void pollStatus();
     }, 2000);
-    const countdownTimer = window.setInterval(() => setSecondsLeft(secondsUntil(qrDeadline.current)), 1000);
+    const countdownTimer = window.setInterval(() => {
+      if (statusRef.current.state === "instance_not_found") return;
+      setSecondsLeft(secondsUntil(qrDeadline.current));
+    }, 1000);
     return () => {
       window.clearInterval(pollTimer);
       window.clearInterval(countdownTimer);
@@ -432,7 +453,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       // One last status refresh before the reconnect takes over polling; the interval
       // is paused for the duration, and the generation bump in the finally block
       // discards this answer if it lands after the reconnect completed.
-      void pollStatus().catch((err: Error) => setError(err.message));
+      void pollStatus();
       reconnectInFlight.current = true;
       const invokeResult = onReconnectQr
         ? await onReconnectQr()
@@ -522,6 +543,21 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
         <CardContent className="flex items-center gap-3 p-0 text-green-700 dark:text-green-400">
           <CheckCircle2 className="h-6 w-6" />
           <div><p className="font-medium">{t("qr.connected", "WhatsApp connected")}</p><p className="text-sm">{t("qr.connectedHint", "Your Direct QR session is now active.")}</p></div>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (status.state === "instance_not_found") {
+    return (
+      <Card className="border-0 shadow-none">
+        <CardContent className="space-y-2 p-0">
+          <p className="text-sm font-medium text-destructive">
+            {t(
+              "qr.instanceNotFound",
+              "This WhatsApp setup session is no longer available. Close this dialog and restart setup.",
+            )}
+          </p>
         </CardContent>
       </Card>
     );

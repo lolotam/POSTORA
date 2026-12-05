@@ -363,6 +363,9 @@ async function handleMessagesUpdate(admin: any, account: EvolutionAccount, body:
   }
 }
 
+// Invariant: only reached after findAccount succeeds, which filters .eq("is_active", true).
+// Inactive pairing and reconnect sessions (is_active = false) never reach handleQrUpdate,
+// so webhook QR events cannot overwrite last_qr outside the pairing claim.
 async function handleQrUpdate(admin: any, socialAccountId: string, data: any): Promise<void> {
   const qr = data?.qrcode?.base64 || data?.qrcode?.code || data?.base64 || data?.code || null;
   await admin.from("whatsapp_evolution_instances")
