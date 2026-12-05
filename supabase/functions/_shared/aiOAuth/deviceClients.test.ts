@@ -863,3 +863,143 @@ Deno.test("Issue #597 round 3: Z.ai /api/auth/z/login 401 only revokes on explic
     assertEquals(bizErr.code, "refresh_failed");
   }
 });
+
+Deno.test("Issue #567: refresh clients decide reauth from raw error code and use fixed diagnostics for encoded Z.ai/Codex transport errors", async () => {
+  const now = 1_700_000_000_000;
+
+  // 1. Noncanonical uppercase INVALID_GRANT stays retryable; canonical invalid_grant revokes even if token is a substring.
+  const kimiUpper = await assertRejects(
+    () => refreshKimiCredentials(async () => Response.json({ error: "INVALID_GRANT" }, { status: 500 }), "km-ref", now),
+    AiOAuthError,
+  );
+  assertEquals(kimiUpper.code, "refresh_failed");
+
+  const kimiShortSecret = await assertRejects(
+    () => refreshKimiCredentials(async () => Response.json({ error: "invalid_grant" }, { status: 400 }), "grant", now),
+    AiOAuthError,
+  );
+  assertEquals(kimiShortSecret.code, "reauth_required");
+
+  const mmUpper = await assertRejects(
+    () => refreshMiniMaxCredentials(async () => Response.json({ error: "INVALID_GRANT" }), "mm-ref", now),
+    AiOAuthError,
+  );
+  assertEquals(mmUpper.code, "refresh_failed");
+
+  const mmShortSecret = await assertRejects(
+    () => refreshMiniMaxCredentials(async () => Response.json({ error: "invalid_grant" }), "grant", now),
+    AiOAuthError,
+  );
+  assertEquals(mmShortSecret.code, "reauth_required");
+
+  const zaiUpper = await assertRejects(
+    () =>
+      mintZaiProjectToken(
+        async () => Response.json({ error: "INVALID_TOKEN" }, { status: 401 }),
+        "za-tok",
+        now,
+        { errorCode: "refresh_failed" },
+      ),
+    AiOAuthError,
+  );
+  assertEquals(zaiUpper.code, "refresh_failed");
+
+  const zaiShortSecret = await assertRejects(
+    () =>
+      mintZaiProjectToken(
+        async () => Response.json({ error: "invalid_token" }, { status: 401 }),
+        "token",
+        now,
+        { errorCode: "refresh_failed" },
+      ),
+    AiOAuthError,
+  );
+  assertEquals(zaiShortSecret.code, "reauth_required");
+
+  // 2. Z.ai transport failure with URL-encoded apiKeyId in the thrown URL never leaks either raw or encoded key.
+  const specialApiKeyId = "ak/special+key=1";
+  const encodedApiKeyId = encodeURIComponent(specialApiKeyId);
+  const zaiTransportErr = await assertRejects(
+    () =>
+      mintZaiProjectToken(
+        async (input) => {
+          const url = String(input);
+          if (url.endsWith("/api/auth/z/login")) return Response.json({ data: { accessToken: "biz-1" } });
+          throw new TypeError(`fetch failed for ${url}`);
+        },
+        "za-tok",
+        now,
+        {
+          location: { organizationId: "org_1", projectId: "proj_1", apiKeyId: specialApiKeyId },
+          errorCode: "refresh_failed",
+        },
+      ),
+    AiOAuthError,
+  );
+  assertEquals(zaiTransportErr.code, "refresh_failed");
+  assertEquals(zaiTransportErr.message.includes(specialApiKeyId), false);
+  assertEquals(zaiTransportErr.message.includes(encodedApiKeyId), false);
+  assertEquals(zaiTransportErr.message, "Z.ai request failed");
+
+  // 3. Codex token exchange transport failure never leaks authorization_code or code_verifier.
+  const codexAttempt = {
+    kind: "device_code" as const,
+    provider: "openai-codex" as const,
+    intervalSec: 5,
+    nextPollAt: now,
+    expiresAtMs: now + 60_000,
+    verificationUri: "https://auth.openai.com/codex/device",
+    userCode: "CODE-1",
+    deviceAuthId: "da_1",
+  };
+  const codexExchangeErr = await assertRejects(
+    () =>
+      pollDeviceAuthorization(
+        codexAttempt,
+        async (input) => {
+          const url = String(input);
+          if (url.endsWith("/deviceauth/token")) {
+            return Response.json({ authorization_code: "secret_auth_code_99", code_verifier: "secret_verifier_99" });
+          }
+          throw new TypeError("failed posting code=secret_auth_code_99&code_verifier=secret_verifier_99");
+        },
+        now,
+      ),
+    AiOAuthError,
+  );
+  assertEquals(codexExchangeErr.code, "exchange_failed");
+  assertEquals(codexExchangeErr.message.includes("secret_auth_code_99"), false);
+  assertEquals(codexExchangeErr.message.includes("secret_verifier_99"), false);
+
+  // 4. OAuth error formatters redact status numbers when a short numeric credential matches the HTTP status.
+  const numericAuthErr = await assertRejects(
+    () =>
+      pollDeviceAuthorization(
+        { ...codexAttempt, deviceAuthId: "da_status", userCode: "UC-STATUS" },
+        async (input) => {
+          if (String(input).endsWith("/deviceauth/token")) {
+            return Response.json({ authorization_code: "400", code_verifier: "ver_status" });
+          }
+          return Response.json({ error: "invalid_grant", error_description: "bad code" }, { status: 400 });
+        },
+        now,
+      ),
+    AiOAuthError,
+  );
+  assertEquals(numericAuthErr.code, "exchange_failed");
+  assertEquals(numericAuthErr.message.includes("400"), false);
+  assert(numericAuthErr.message.includes("[REDACTED]"));
+
+  const numericRefreshErr = await assertRejects(
+    () =>
+      refreshKimiCredentials(
+        async () => Response.json({ error: "server_error" }, { status: 503 }),
+        "503",
+        now,
+      ),
+    AiOAuthError,
+  );
+  assertEquals(numericRefreshErr.code, "refresh_failed");
+  assertEquals(numericRefreshErr.message.includes("503"), false);
+  assert(numericRefreshErr.message.includes("[REDACTED]"));
+});

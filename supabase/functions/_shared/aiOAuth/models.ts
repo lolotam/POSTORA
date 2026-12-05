@@ -740,7 +740,7 @@ export async function listOAuthModelsWithStatus(
       error: null,
     };
   }
-  const stale = forceRefresh || isModelCacheStale(cached.syncedAt, now) || cached.models.length === 0;
+  const stale = forceRefresh || isModelCacheStale(cached.syncedAt, now) || (!hasSyncedCatalogue && cached.models.length === 0);
   if (!stale) {
     return { models: cached.models, syncedAt: cached.syncedAt, error: null };
   }

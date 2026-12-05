@@ -97,6 +97,18 @@ interface DeviceSessionState {
   message?: string;
 }
 
+const MAX_RETRY_BACKOFF_SEC = 30;
+const LEGACY_DEVICE_MAX_POLL_MS = 15 * 60_000;
+
+function nextDevicePollDelaySec(intervalSec: number, consecutiveErrors: number): number {
+  if (consecutiveErrors <= 0) return intervalSec;
+  const extraBackoffSec = Math.min(
+    MAX_RETRY_BACKOFF_SEC,
+    intervalSec * (2 ** Math.min(consecutiveErrors, 4) - 1),
+  );
+  return intervalSec + extraBackoffSec;
+}
+
 function nextPollStateAfterError(
   prev: DeviceSessionState,
   err: unknown,
@@ -112,14 +124,13 @@ function nextPollStateAfterError(
           : 'error';
     return { ...prev, status, message: describeError(err, 'Device sign-in could not be completed.') };
   }
-  if (nowMs >= prev.expiresAtMs) {
+  const nextIntervalSec = code === 'poll_too_fast' ? prev.intervalSec + 1 : prev.intervalSec;
+  const nextConsecutiveErrors = code === 'poll_too_fast' ? 0 : prev.consecutiveErrors + 1;
+  if (nowMs >= prev.expiresAtMs || nowMs + nextIntervalSec * 1000 >= prev.expiresAtMs) {
     return { ...prev, status: 'expired', message: ERROR_MESSAGES.device_expired };
   }
-  if (code === 'poll_too_fast') {
-    return { ...prev, intervalSec: prev.intervalSec + 1, consecutiveErrors: 0 };
-  }
   // Transient network / 5xx / exchange_failed errors retry with backoff until expiry.
-  return { ...prev, consecutiveErrors: prev.consecutiveErrors + 1 };
+  return { ...prev, intervalSec: nextIntervalSec, consecutiveErrors: nextConsecutiveErrors };
 }
 
 /**
@@ -188,10 +199,19 @@ export function SubscriptionLoginSection({
     let cancelled = false;
     const effectEpoch = flowEpochRef.current;
     const attemptId = deviceSession.attemptId;
-    const delaySec =
-      deviceSession.consecutiveErrors > 0
-        ? Math.min(30, deviceSession.intervalSec * 2 ** Math.min(deviceSession.consecutiveErrors, 4))
-        : deviceSession.intervalSec;
+    const remainingSec = (deviceSession.expiresAtMs - Date.now()) / 1000;
+    if (remainingSec <= deviceSession.intervalSec) {
+      setDeviceSession((prev) =>
+        prev && prev.attemptId === attemptId && prev.status === 'polling'
+          ? { ...prev, status: 'expired', message: ERROR_MESSAGES.device_expired }
+          : prev,
+      );
+      return;
+    }
+    const rawDelaySec = nextDevicePollDelaySec(deviceSession.intervalSec, deviceSession.consecutiveErrors);
+    const delaySec = rawDelaySec >= remainingSec
+      ? Math.max(deviceSession.intervalSec, remainingSec - 0.5)
+      : rawDelaySec;
     const timer = window.setTimeout(async () => {
       try {
         const result = await pollMutateRef.current({
@@ -281,7 +301,9 @@ export function SubscriptionLoginSection({
   const cancelPendingSession = (attemptId?: string) => {
     flowEpochRef.current += 1;
     setDeviceSession(null);
-    cancelMutateRef.current({ provider: oauthProvider, attemptId }).catch(() => {});
+    if (attemptId) {
+      cancelMutateRef.current({ provider: oauthProvider, attemptId }).catch(() => {});
+    }
   };
 
   const handleStartDeviceLogin = async () => {
@@ -300,6 +322,7 @@ export function SubscriptionLoginSection({
     }
     try {
       const started = await startDevice.mutateAsync(oauthProvider);
+      const receivedAtMs = Date.now();
       if (!mountedRef.current || flowEpochRef.current !== startEpoch) {
         if (popup && !popup.closed) {
           try {
@@ -311,13 +334,18 @@ export function SubscriptionLoginSection({
         cancelMutateRef.current({ provider: oauthProvider, attemptId: started.attempt_id }).catch(() => {});
         return;
       }
-      const parsedExpiresAt = Date.parse(started.expires_at);
+      // Anchor the relative lifetime to response receipt so start request
+      // latency is not subtracted twice; legacy responses without expires_in_sec
+      // get a conservative elapsed-time cap so failures cannot retry forever.
+      const remainingSec = typeof started.expires_in_sec === 'number' && Number.isFinite(started.expires_in_sec)
+        ? started.expires_in_sec
+        : null;
       setDeviceSession({
         attemptId: started.attempt_id,
         verificationUri: started.verification_uri,
         userCode: started.user_code,
         intervalSec: started.interval_sec,
-        expiresAtMs: Number.isFinite(parsedExpiresAt) ? parsedExpiresAt : Date.now() + 15 * 60 * 1000,
+        expiresAtMs: receivedAtMs + (remainingSec !== null ? remainingSec * 1000 : LEGACY_DEVICE_MAX_POLL_MS),
         consecutiveErrors: 0,
         status: 'polling',
       });

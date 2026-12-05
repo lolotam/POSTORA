@@ -14,7 +14,7 @@ import {
   type DeviceAttemptState,
 } from "./deviceClients.ts";
 import { generatePkce } from "./pkce.ts";
-import { redactProviderError } from "../ai-routing-errors.ts";
+import { redactProviderError, sanitizeErrorCode } from "../ai-routing-errors.ts";
 
 export interface LoginDeps {
   admin: SupabaseClient;
@@ -30,6 +30,40 @@ const EXCHANGE_TIMEOUT_MS = 15_000;
 // by 10s so a second poll cannot overtake an active upstream request.
 const POLL_WORK_TIMEOUT_MS = 40_000;
 const POLL_LEASE_MS = POLL_WORK_TIMEOUT_MS + 10_000;
+const PKCE_EXCHANGING_MARKER = '{"kind":"pkce","exchanging":true}';
+
+function formatExchangeHttpError(
+  status: number,
+  body: string,
+  knownSecrets: string | readonly string[],
+): string {
+  let detail = "";
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown; error_description?: unknown };
+    const rawDesc = typeof parsed?.error_description === "string"
+      ? parsed.error_description.trim()
+      : parsed?.error && typeof parsed.error === "object" && typeof (parsed.error as { message?: unknown }).message === "string"
+        ? String((parsed.error as { message: string }).message).trim()
+        : "";
+    if (rawDesc) {
+      detail = redactProviderError(rawDesc, knownSecrets, 200);
+    } else {
+      const rawCode = typeof parsed?.error === "string"
+        ? parsed.error
+        : parsed?.error && typeof parsed.error === "object"
+          ? (parsed.error as { code?: unknown; error?: unknown }).code ?? (parsed.error as { error?: unknown }).error
+          : undefined;
+      detail = sanitizeErrorCode(rawCode, knownSecrets) ?? "";
+    }
+  } catch {
+    // Non-JSON exchange failure: keep fixed status-only message rather than echoing raw body.
+  }
+  return redactProviderError(
+    `token exchange failed with status ${status}${detail ? `: ${detail}` : ""}`,
+    knownSecrets,
+    300,
+  );
+}
 
 /** One bounded POST to the token endpoint; the signal also cuts a stalled body read. */
 async function exchangeCode(
@@ -44,10 +78,7 @@ async function exchangeCode(
     });
     if (!response.ok) {
       const body = await response.text().catch(() => "");
-      throw new AiOAuthError(
-        "exchange_failed",
-        redactProviderError(`token exchange failed with status ${response.status}: ${body}`, knownSecrets),
-      );
+      throw new AiOAuthError("exchange_failed", formatExchangeHttpError(response.status, body, knownSecrets));
     }
     return (await response.json()) as unknown;
   } catch (cause) {
@@ -145,9 +176,49 @@ export async function finishLogin(
     throw new AiOAuthError("invalid_state", "the pasted text contains no state parameter");
   }
 
-  // Consume the row atomically: single use, scope and admin bound, expiry
-  // checked in SQL. Binding the admin stops a state minted by one admin from
-  // being completed by another, e.g. through a forwarded callback link.
+  // Claim the unused PKCE row atomically before exchanging the code so replay
+  // stays single-use while a concurrent disconnect can still cancel it mid-flight.
+  const claimed = await deps.admin
+    .from("oauth_states")
+    .update({ return_to: PKCE_EXCHANGING_MARKER })
+    .eq("state", parsed.state)
+    .eq("provider_code", provider)
+    .eq("scope_kind", "platform")
+    .eq("user_id", userId)
+    .is("return_to", null)
+    .gt("expires_at", new Date(deps.now()).toISOString())
+    .select("*")
+    .maybeSingle();
+  if (claimed.error || !claimed.data) {
+    throw new AiOAuthError("invalid_state", "login state is unknown, expired or already used");
+  }
+  const stored = claimed.data as { code_verifier: string };
+
+  let token: unknown;
+  try {
+    token = await exchangeCode(
+      deps,
+      client.exchangeRequest(parsed.code, parsed.state, stored.code_verifier),
+      [parsed.code, parsed.state, stored.code_verifier],
+    );
+  } catch (cause) {
+    try {
+      await deps.admin
+        .from("oauth_states")
+        .delete()
+        .eq("state", parsed.state)
+        .eq("provider_code", provider)
+        .eq("scope_kind", "platform")
+        .eq("user_id", userId)
+        .eq("return_to", PKCE_EXCHANGING_MARKER);
+    } catch {
+      // Best-effort cleanup of the claimed state after an exchange failure.
+    }
+    throw cause;
+  }
+
+  // Consume the claimed row before saving credentials so a disconnect that ran
+  // during exchangeCode fences this completion instead of reconnecting.
   const consumed = await deps.admin
     .from("oauth_states")
     .delete()
@@ -155,19 +226,13 @@ export async function finishLogin(
     .eq("provider_code", provider)
     .eq("scope_kind", "platform")
     .eq("user_id", userId)
-    .gt("expires_at", new Date(deps.now()).toISOString())
-    .select("*")
+    .eq("return_to", PKCE_EXCHANGING_MARKER)
+    .select("state")
     .maybeSingle();
   if (consumed.error || !consumed.data) {
-    throw new AiOAuthError("invalid_state", "login state is unknown, expired or already used");
+    throw new AiOAuthError("invalid_state", "login state was cancelled or superseded");
   }
-  const stored = consumed.data as { code_verifier: string };
 
-  const token = await exchangeCode(
-    deps,
-    client.exchangeRequest(parsed.code, parsed.state, stored.code_verifier),
-    [parsed.code, stored.code_verifier],
-  );
   // Every provider answers with its own token shape, so the client reads it.
   const { credentials, expiresAt, accountLabel } = client.credentialsFromToken(token, deps.now());
 
@@ -251,7 +316,8 @@ export async function cancelDeviceLogin(
     .delete()
     .eq("provider_code", provider)
     .eq("scope_kind", "platform")
-    .eq("user_id", userId);
+    .eq("user_id", userId)
+    .like("return_to", '%"kind":"device_code"%');
   if (attemptId) {
     query = query.eq("state", attemptId);
   }
@@ -261,8 +327,8 @@ export async function cancelDeviceLogin(
   }
 }
 
-/** Invalidates all pending platform device-login attempts for a provider on disconnect. */
-export async function cancelPendingProviderDevices(
+/** Invalidates all pending platform OAuth attempts (device and PKCE) for a provider on disconnect. */
+export async function cancelPendingProviderLogins(
   deps: Pick<LoginDeps, "admin">,
   provider: OAuthProviderId,
 ): Promise<void> {
@@ -272,7 +338,7 @@ export async function cancelPendingProviderDevices(
     .eq("provider_code", provider)
     .eq("scope_kind", "platform");
   if (error) {
-    throw new Error("Could not cancel pending device login sessions");
+    throw new Error("Could not cancel pending login sessions");
   }
 }
 
@@ -290,6 +356,7 @@ export async function startDeviceLogin(
   userCode: string | null;
   intervalSec: number;
   expiresAt: string;
+  expiresInSec: number;
 }> {
   if (!isDeviceAuthProvider(provider)) {
     throw new AiOAuthError("oauth_unsupported_provider", `${provider} does not use device-code login`);
@@ -312,12 +379,17 @@ export async function startDeviceLogin(
   if (error) {
     throw new AiOAuthError("device_start_failed", `could not persist device login state: ${error.message}`);
   }
+  const expiresAtMs = new Date(started.expiresAt).getTime();
+  const expiresInSec = Number.isFinite(expiresAtMs)
+    ? Math.max(0, Math.floor((expiresAtMs - deps.now()) / 1000))
+    : 0;
   return {
     attemptId,
     verificationUri: started.verificationUri,
     userCode: started.userCode,
     intervalSec: started.intervalSec,
     expiresAt: started.expiresAt,
+    expiresInSec,
   };
 }
 

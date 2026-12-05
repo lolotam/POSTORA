@@ -78,8 +78,9 @@ const capabilitySchema = capabilityFields
   )
   .transform(({ preferred_flow, flow, ...rest }): Omit<typeof rest, never> & { flow: CapabilityOAuthFlow } => {
     const resolved: CapabilityOAuthFlow =
-      parseKnownFlow(preferred_flow)
-      ?? (flow === undefined ? "pkce_paste" : parseKnownFlow(flow) ?? "unknown");
+      preferred_flow === undefined && flow === undefined
+        ? "pkce_paste"
+        : parseKnownFlow(preferred_flow) ?? parseKnownFlow(flow) ?? "unknown";
     return { ...rest, flow: resolved };
   });
 const KNOWN_PROVIDER_CODES: readonly unknown[] = capabilityFields.shape.provider_code.options;
@@ -113,6 +114,7 @@ const startDeviceSchema = z.object({
   user_code: z.string().nullable(),
   interval_sec: z.number().positive(),
   expires_at: z.string(),
+  expires_in_sec: z.number().nonnegative().optional(),
 });
 const pollDeviceSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("pending"), interval_sec: z.number().positive() }),
