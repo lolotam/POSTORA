@@ -2,15 +2,53 @@
 import { assertEquals, assertRejects } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { CatalogStorageError, CatalogSyncError, type CatalogDb, defaultModelsInUse, runCatalogSync, syncFailureMessage } from "./modelCatalogSyncRun.ts";
 
-type Write = { table: string; op: string; payload: unknown; options?: unknown };
-type Result = { data: unknown; error: { message: string } | null };
+type Write = {
+  table: string;
+  op: "upsert" | "update";
+  payload: unknown;
+  options?: unknown;
+  filters?: Array<{ op: "eq" | "is"; column: string; value: unknown }>;
+};
+type Result = { data: unknown; error: { message: string; code?: string } | null };
 
-function fakeDb(state: { models: unknown[]; settings: unknown[]; settingsUpsertError?: string; providerReadError?: string; modelsUpsertError?: { message: string; code?: string } }) {
+function fakeDb(state: {
+  models: Array<Record<string, unknown>>;
+  settings: unknown[];
+  settingsUpsertError?: string;
+  providerReadError?: string;
+  modelsUpsertError?: { message: string; code?: string };
+  modelsUpdateError?: { message: string; code?: string };
+  onBeforeModelsWrite?: () => void;
+  onBeforeModelsPatch?: (filters: Array<{ op: "eq" | "is"; column: string; value: unknown }>) => void;
+}) {
   const writes: Write[] = [];
+  const makeQuery = (
+    resolveResult: () => Result,
+    onFilter?: (op: "eq" | "is", col: string, val: unknown) => void,
+    resolveSingle: () => Result = resolveResult,
+  ) => {
+    const query = {
+      abortSignal: () => query,
+      eq: (column: string, value: string | boolean) => {
+        onFilter?.("eq", column, value);
+        return query;
+      },
+      is: (column: string, value: null) => {
+        onFilter?.("is", column, value);
+        return query;
+      },
+      like: () => query,
+      select: () => query,
+      maybeSingle: () => Promise.resolve(resolveSingle()),
+      then: (resolve: (value: Result) => void, reject?: (reason?: unknown) => void) =>
+        Promise.resolve(resolveResult()).then(resolve, reject),
+    };
+    return query;
+  };
   const db: CatalogDb = {
     from: (table: string) => {
       const filters: Record<string, unknown> = {};
-      const list = (): Result => ({ data: table === "ai_models" ? state.models : state.settings, error: null });
+      const list = (): Result => ({ data: table === "ai_models" ? state.models.map((m) => ({ ...m })) : state.settings, error: null });
       const single = (): Result => {
         if (table === "ai_providers") {
           if (state.providerReadError) return { data: null, error: { message: state.providerReadError } };
@@ -18,21 +56,54 @@ function fakeDb(state: { models: unknown[]; settings: unknown[]; settingsUpsertE
         }
         return { data: null, error: null };
       };
-      const query = Object.assign(Promise.resolve(list()), {
-        abortSignal: () => query,
-        eq: (column: string, value: string) => { filters[column] = value; return query; },
-        like: () => query,
-        maybeSingle: () => Promise.resolve(single()),
-      });
       return {
-        select: () => query,
-        upsert: (payload: unknown, options: { onConflict: string }) => {
-          writes.push({ table, op: "upsert", payload, options });
-          const failed = table === "system_settings" && state.settingsUpsertError;
-          if (table === "ai_models" && state.modelsUpsertError) {
-            return Promise.resolve({ error: state.modelsUpsertError });
-          }
-          return Promise.resolve({ error: failed ? { message: state.settingsUpsertError! } : null });
+        select: () => makeQuery(list, (_op, column, value) => { filters[column] = value; }, single) as never,
+        upsert: (payload: unknown, options: { onConflict: string; ignoreDuplicates?: boolean }) => {
+          return makeQuery(() => {
+            writes.push({ table, op: "upsert", payload, options });
+            if (table === "system_settings") {
+              return { data: null, error: state.settingsUpsertError ? { message: state.settingsUpsertError } : null };
+            }
+            state.onBeforeModelsWrite?.();
+            if (table === "ai_models" && state.modelsUpsertError) {
+              return { data: null, error: state.modelsUpsertError };
+            }
+            const rows = (Array.isArray(payload) ? payload : [payload]) as Array<Record<string, unknown>>;
+            const inserted: Array<{ id: string }> = [];
+            for (const row of rows) {
+              const authMethod = row.auth_method ?? "api_key";
+              const idx = state.models.findIndex(
+                (m) => m.model_id === row.model_id && (m.auth_method ?? "api_key") === authMethod,
+              );
+              if (idx >= 0) {
+                if (!options.ignoreDuplicates) state.models[idx] = { ...state.models[idx], ...row };
+              } else {
+                const id = String(row.id ?? `gen-${state.models.length + 1}`);
+                state.models.push({ ...row, id });
+                inserted.push({ id });
+              }
+            }
+            return { data: inserted, error: null };
+          }) as never;
+        },
+        update: (payload: unknown) => {
+          const patchFilters: Array<{ op: "eq" | "is"; column: string; value: unknown }> = [];
+          return makeQuery(
+            () => {
+              state.onBeforeModelsPatch?.(patchFilters);
+              writes.push({ table, op: "update", payload, filters: [...patchFilters] });
+              if (state.modelsUpdateError) {
+                return { data: null, error: state.modelsUpdateError };
+              }
+              const idx = state.models.findIndex((m) =>
+                patchFilters.every((f) => (f.op === "is" ? (m[f.column] ?? null) === null : m[f.column] === f.value)),
+              );
+              if (idx < 0) return { data: [], error: null };
+              state.models[idx] = { ...state.models[idx], ...(payload as Record<string, unknown>) };
+              return { data: [{ id: state.models[idx].id }], error: null };
+            },
+            (op, column, value) => { patchFilters.push({ op, column, value }); },
+          ) as never;
         },
       };
     },
@@ -74,7 +145,7 @@ Deno.test("health catalogues use the fenced transaction for both models and stam
     assertEquals((args.p_rows as unknown[]).length, 2);
     fenced = true;
     const query = Object.assign(Promise.resolve({ data: null, error: null }), {
-      abortSignal: () => query, eq: () => query, like: () => query, maybeSingle: () => query,
+      abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query,
     });
     return query;
   };
@@ -87,11 +158,12 @@ Deno.test("health catalogues use the fenced transaction for both models and stam
 const syncedRow = (overrides: Record<string, unknown> = {}) => ({
   id: "1", model_id: "openai/gpt-5.5", name: "GPT-5.5", description: null, is_active: true,
   capabilities: ["chat"], context_limit: null, cost_per_1m_input_tokens: null, cost_per_1m_output_tokens: null,
-  metadata: {}, ...overrides,
+  metadata: {}, updated_at: "2026-12-04T00:00:00.000Z", ...overrides,
 });
 
 const modelUpserts = (writes: Write[]) => writes.filter((w) => w.table === "ai_models");
-const upsertedRows = (writes: Write[]) => modelUpserts(writes).flatMap((w) => w.payload as Record<string, unknown>[]);
+const upsertedRows = (writes: Write[]) =>
+  modelUpserts(writes).flatMap((w) => (Array.isArray(w.payload) ? w.payload : [w.payload]) as Record<string, unknown>[]);
 
 Deno.test("runCatalogSync reports added, skipped and in-use models", async () => {
   const { db, writes } = fakeDb({
@@ -126,11 +198,11 @@ Deno.test("costs the NUMERIC(10,4) column rounded are not a change", async () =>
   assertEquals(modelUpserts(writes).length, 0);
 });
 
-Deno.test("inserts, changed rows and deactivations go out in one upsert on provider_id,model_id", async () => {
+Deno.test("inserts use ignoreDuplicates upsert while changed rows and deactivations use conditional PATCHes", async () => {
   const { db, writes } = fakeDb({
     models: [
       syncedRow({ name: "Old name" }),
-      syncedRow({ id: "2", model_id: "openai/gone", name: "Gone", metadata: { tags: ["x"] } }),
+      syncedRow({ id: "2", model_id: "openai/gone", name: "Gone", metadata: { tags: ["x"] }, updated_at: null }),
     ],
     settings: [],
   });
@@ -139,16 +211,30 @@ Deno.test("inserts, changed rows and deactivations go out in one upsert on provi
     { id: "openai/new", name: "New", type: "language" },
   ]));
   assertEquals([report.added, report.updated, report.deactivated], [1, 1, 1]);
-  const upserts = modelUpserts(writes);
-  assertEquals(upserts.length, 1);
-  assertEquals(upserts[0].options, { onConflict: "provider_id,model_id,auth_method" });
-  const rows = upsertedRows(writes);
-  assertEquals(rows.map((r) => [r.model_id, r.is_active]), [["openai/new", true], ["openai/gpt-5.5", true], ["openai/gone", false]]);
-  assertEquals(rows[1].name, "GPT-5.5");
-  assertEquals(rows[2].metadata, { tags: ["x"], sync_deactivated: true });
-  // PostgREST bulk upserts need one column set; admin_params is never part of it.
-  for (const row of rows) assertEquals(Object.keys(row).sort(), Object.keys(rows[0]).sort());
-  assertEquals(rows.some((r) => "admin_params" in r), false);
+  const modelWrites = modelUpserts(writes);
+  const insertWrites = modelWrites.filter((w) => w.op === "upsert");
+  const patchWrites = modelWrites.filter((w) => w.op === "update");
+  assertEquals(insertWrites.length, 1);
+  assertEquals(insertWrites[0].options, { onConflict: "provider_id,model_id,auth_method", ignoreDuplicates: true });
+  assertEquals((insertWrites[0].payload as Record<string, unknown>[]).map((r) => [r.model_id, r.is_active]), [["openai/new", true]]);
+  assertEquals(patchWrites.length, 2);
+  assertEquals(patchWrites[0].filters, [
+    { op: "eq", column: "id", value: "1" },
+    { op: "eq", column: "is_active", value: true },
+    { op: "eq", column: "updated_at", value: "2026-12-04T00:00:00.000Z" },
+  ]);
+  assertEquals((patchWrites[0].payload as Record<string, unknown>).name, "GPT-5.5");
+  assertEquals(patchWrites[1].filters, [
+    { op: "eq", column: "id", value: "2" },
+    { op: "eq", column: "is_active", value: true },
+    { op: "is", column: "updated_at", value: null },
+  ]);
+  assertEquals((patchWrites[1].payload as Record<string, unknown>).is_active, false);
+  assertEquals((patchWrites[1].payload as Record<string, unknown>).metadata, { tags: ["x"], sync_deactivated: true });
+  for (const w of modelWrites) {
+    const payloads = Array.isArray(w.payload) ? w.payload : [w.payload];
+    assertEquals((payloads as Record<string, unknown>[]).some((r) => "admin_params" in r), false);
+  }
 });
 
 Deno.test("a row a previous sync switched off is reactivated when the catalogue lists it again", async () => {
@@ -224,7 +310,7 @@ Deno.test("catalogue database writes and lease refusals retain their infrastruct
   const { db } = fakeDb({ models: [], settings: [] });
   db.rpc = () => {
     const query = Object.assign(Promise.resolve({ data: null, error: { message: "Health catalogue lease expired" } }), {
-      abortSignal: () => query, eq: () => query, like: () => query, maybeSingle: () => query,
+      abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query,
     });
     return query;
   };
@@ -361,7 +447,7 @@ Deno.test("the upsert targets the credential kind and never another one", () =>
     const fetch = catalogue([{ id: "claude-sonnet-4", display_name: "Claude Sonnet 4" }]);
     await runCatalogSync(db, "claude", fetch, { authMethod: "oauth" });
     const upserts = modelUpserts(writes);
-    assertEquals(upserts[0].options, { onConflict: "provider_id,model_id,auth_method" });
+    assertEquals(upserts[0].options, { onConflict: "provider_id,model_id,auth_method", ignoreDuplicates: true });
     const rows = upsertedRows(writes);
     assertEquals((rows[0] as { auth_method: string }).auth_method, "oauth");
   }));
@@ -449,3 +535,82 @@ Deno.test("a catalogue the caller supplies skips the provider's own models reque
     assertEquals(report.added, 1);
     assertEquals((upsertedRows(writes)[0] as { auth_method: string }).auth_method, "oauth");
   }));
+
+Deno.test("PRRT_kwDOTBx00c6_vvDD: concurrent admin toggles skip CAS patches on reactivation and deactivation cleanly", async () => {
+  // (a) Admin toggles model off (clearing sync_deactivated) between sync read and reactivation PATCH.
+  const reactivationModels = [
+    syncedRow({ id: "m-react", is_active: false, metadata: { sync_deactivated: true }, updated_at: "2026-12-04T00:00:00.000Z" }),
+  ];
+  const reactDb = fakeDb({
+    models: reactivationModels,
+    settings: [],
+    onBeforeModelsPatch: () => {
+      reactivationModels[0] = {
+        ...reactivationModels[0],
+        is_active: false,
+        metadata: {},
+        updated_at: "2026-12-04T00:00:05.000Z",
+      };
+    },
+  });
+  const reactReport = await runCatalogSync(reactDb.db, "vercel", catalogue([
+    { id: "openai/gpt-5.5", name: "GPT-5.5", type: "language" },
+  ]));
+  assertEquals([reactReport.activated, reactReport.updated], [0, 0]);
+  assertEquals(reactivationModels[0].is_active, false);
+  assertEquals(reactivationModels[0].metadata, {});
+  assertEquals(reactDb.writes.some((w) => w.table === "system_settings"), true);
+
+  // (b) Admin disables model between sync read and deactivation PATCH -> sync_deactivated is not stamped.
+  const deactivationModels = [
+    syncedRow({ id: "m-deact", model_id: "openai/gone", is_active: true, metadata: { tags: ["keep"] }, updated_at: "2026-12-04T00:00:00.000Z" }),
+  ];
+  const deactDb = fakeDb({
+    models: deactivationModels,
+    settings: [],
+    onBeforeModelsPatch: () => {
+      deactivationModels[0] = {
+        ...deactivationModels[0],
+        is_active: false,
+        metadata: { tags: ["keep"] },
+        updated_at: "2026-12-04T00:00:05.000Z",
+      };
+    },
+  });
+  const deactReport = await runCatalogSync(deactDb.db, "vercel", catalogue([
+    { id: "openai/gpt-5.5", name: "GPT-5.5", type: "language" },
+  ]));
+  assertEquals([deactReport.added, deactReport.activated, deactReport.deactivated], [1, 1, 0]);
+  assertEquals(deactivationModels[0].is_active, false);
+  assertEquals(deactivationModels[0].metadata, { tags: ["keep"] });
+});
+
+Deno.test("PRRT_kwDOTBx00c6_vvDD: concurrent duplicate insert and conditional PATCH DB errors behave safely", async () => {
+  // (c) Concurrent insert on the same (provider_id, model_id, auth_method) key -> ignoreDuplicates yields 0 rows cleanly.
+  const concurrentModels: Array<Record<string, unknown>> = [];
+  const dupDb = fakeDb({
+    models: concurrentModels,
+    settings: [],
+    onBeforeModelsWrite: () => {
+      concurrentModels.push(syncedRow({ id: "peer-1", model_id: "openai/gpt-5.5", auth_method: "api_key" }));
+    },
+  });
+  const dupReport = await runCatalogSync(dupDb.db, "vercel", catalogue([
+    { id: "openai/gpt-5.5", name: "GPT-5.5", type: "language" },
+  ]));
+  assertEquals([dupReport.added, dupReport.activated], [0, 0]);
+  assertEquals(dupDb.writes.some((w) => w.table === "system_settings"), true);
+
+  // (d) Conditional PATCH DB error fails sync before writing system_settings stamp.
+  const failingPatchDb = fakeDb({
+    models: [syncedRow({ id: "m-err", name: "Old name" })],
+    settings: [],
+    modelsUpdateError: { message: "patch failure" },
+  });
+  await assertRejects(
+    () => runCatalogSync(failingPatchDb.db, "vercel", catalogue([{ id: "openai/gpt-5.5", name: "GPT-5.5", type: "language" }])),
+    CatalogStorageError,
+    "Model sync failed; see server logs",
+  );
+  assertEquals(failingPatchDb.writes.some((w) => w.table === "system_settings"), false);
+});

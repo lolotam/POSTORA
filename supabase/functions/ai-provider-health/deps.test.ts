@@ -1204,15 +1204,34 @@ Deno.test('Issue #615 (nCb9): health probe recovers sync_deactivated models when
             return Promise.resolve(Response.json({ id: 'prov-zai', provider_code: 'zai', is_active: true }));
           }
           if (table === 'ai_models') {
+            const method = (init?.method ?? 'GET').toUpperCase();
+            if (method === 'PATCH') {
+              const idFilter = url.searchParams.get('id')?.replace(/^eq\./, '');
+              const activeFilter = url.searchParams.get('is_active')?.replace(/^eq\./, '');
+              const patch = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+              const idx = modelRows.findIndex((m) =>
+                (idFilter === undefined || m.id === idFilter) &&
+                (activeFilter === undefined || String(m.is_active) === activeFilter)
+              );
+              if (idx < 0) return Promise.resolve(Response.json([]));
+              modelRows[idx] = { ...modelRows[idx], ...patch };
+              upsertedRows.push(modelRows[idx]);
+              return Promise.resolve(Response.json([{ id: modelRows[idx].id }]));
+            }
             if (url.searchParams.get('on_conflict')) {
               const body = JSON.parse(String(init?.body ?? '[]')) as Array<Record<string, unknown>>;
               upsertedRows = body;
+              const inserted: Array<{ id: unknown }> = [];
               for (const row of body) {
                 const idx = modelRows.findIndex((m) => m.model_id === row.model_id);
                 if (idx >= 0) modelRows[idx] = { ...modelRows[idx], ...row };
-                else modelRows.push(row);
+                else {
+                  const id = row.id ?? crypto.randomUUID();
+                  modelRows.push({ ...row, id });
+                  inserted.push({ id });
+                }
               }
-              return Promise.resolve(Response.json([]));
+              return Promise.resolve(Response.json(inserted));
             }
             return Promise.resolve(Response.json(modelRows));
           }
@@ -1420,7 +1439,8 @@ Deno.test('PRRT_kwDOTBx00c6_rhhI: standalone syncOAuthCatalogue keeps outer dead
             if (table === 'ai_models') {
               if (url.searchParams.get('on_conflict')) {
                 catalogWrites++;
-                return Promise.resolve(Response.json([]));
+                const body = JSON.parse(String(init?.body ?? '[]')) as Array<{ id?: string }>;
+                return Promise.resolve(Response.json(body.map((r, i) => ({ id: r.id ?? `ins-${i}` }))));
               }
               modelReads++;
               if (modelReads === 1) {
@@ -1706,6 +1726,202 @@ Deno.test('PRRT_kwDOTBx00c6_rhhM: partial discovery excludes sync_deactivated mo
       deactivated: null,
     });
     assertEquals(catalogWrites, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+Deno.test('PRRT_kwDOTBx00c6_tDMe: selectOAuthProbeModel prefers active live candidates before sync_deactivated recovery while excluding admin-disabled rows', async () => {
+  const { ProviderConfigurationError } = await import('../_shared/providerEndpoint.ts');
+  const originalFetch = globalThis.fetch;
+  const target = {
+    provider_code: 'zai',
+    auth_method: 'oauth' as const,
+    oauth_provider: 'zai-coding',
+    display_name: 'Z.ai',
+  };
+  try {
+    // 1. Upstream lists sync_deactivated model first and active model second -> probes active model first.
+    // 2. Upstream lists admin-disabled model first and sync_deactivated model second (no ordinary active model) -> falls back to sync_deactivated.
+    for (
+      const scenario of [
+        {
+          label: 'active live model preferred over earlier sync_deactivated recovery candidate',
+          rows: [
+            { id: 'r1', model_id: 'glm-4.5', name: 'GLM 4.5', is_active: false, capabilities: ['chat'], metadata: { sync_deactivated: true } },
+            { id: 'r2', model_id: 'glm-4.6', name: 'GLM 4.6', is_active: true, capabilities: ['chat'], metadata: {} },
+          ],
+          upstreamIds: ['glm-4.5', 'glm-4.6'],
+          expectedModel: 'glm-4.6',
+        },
+        {
+          label: 'falls back to sync_deactivated when only admin-disabled and sync_deactivated exist',
+          rows: [
+            { id: 'r1', model_id: 'glm-4.7', name: 'GLM 4.7', is_active: false, capabilities: ['chat'], metadata: {} },
+            { id: 'r2', model_id: 'glm-4.5', name: 'GLM 4.5', is_active: false, capabilities: ['chat'], metadata: { sync_deactivated: true } },
+          ],
+          upstreamIds: ['glm-4.7', 'glm-4.5'],
+          expectedModel: 'glm-4.5',
+        },
+      ] as const
+    ) {
+      let probedModel = '';
+      const admin = createClient('https://database.example.test', crypto.randomUUID(), {
+        global: {
+          fetch: ((input) => {
+            const url = new URL(String(input));
+            const table = url.pathname.split('/').pop();
+            if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+              return Promise.resolve(
+                Response.json({ access: 'za-tok', refresh: 'za-ref', expires: Date.now() + 3_600_000, status: 'connected' }),
+              );
+            }
+            if (table === 'ai_providers') {
+              return Promise.resolve(Response.json({ id: 'prov-zai', provider_code: 'zai', is_active: true }));
+            }
+            if (table === 'ai_models') {
+              return Promise.resolve(Response.json(scenario.rows));
+            }
+            return Promise.resolve(Response.json([]));
+          }) as typeof fetch,
+        },
+      });
+      globalThis.fetch = ((input, init) => {
+        const url = String(input);
+        if (url.includes('/models')) {
+          return Promise.resolve(Response.json({ data: scenario.upstreamIds.map((id) => ({ id })) }));
+        }
+        if (url.includes('/chat/completions')) {
+          probedModel = String((JSON.parse(String(init?.body)) as { model?: string }).model ?? '');
+          return Promise.resolve(Response.json({
+            choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+          }));
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      }) as typeof fetch;
+
+      await createHealthRunPorts(admin).probeOAuth(target, AbortSignal.timeout(1000));
+      assertEquals(probedModel, scenario.expectedModel, scenario.label);
+    }
+
+    // 3. Only admin-disabled row -> still refuses locally with ProviderConfigurationError and 0 inference calls.
+    let chatCalls = 0;
+    const adminDisabledOnly = createClient('https://database.example.test', crypto.randomUUID(), {
+      global: {
+        fetch: ((input) => {
+          const url = new URL(String(input));
+          const table = url.pathname.split('/').pop();
+          if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+            return Promise.resolve(
+              Response.json({ access: 'za-tok', refresh: 'za-ref', expires: Date.now() + 3_600_000, status: 'connected' }),
+            );
+          }
+          if (table === 'ai_providers') {
+            return Promise.resolve(Response.json({ id: 'prov-zai', provider_code: 'zai', is_active: true }));
+          }
+          if (table === 'ai_models') {
+            return Promise.resolve(Response.json([
+              { id: 'r1', model_id: 'glm-4.7', name: 'GLM 4.7', is_active: false, capabilities: ['chat'], metadata: {} },
+            ]));
+          }
+          return Promise.resolve(Response.json([]));
+        }) as typeof fetch,
+      },
+    });
+    globalThis.fetch = ((input) => {
+      const url = String(input);
+      if (url.includes('/models')) return Promise.resolve(Response.json({ data: [{ id: 'glm-4.7' }] }));
+      if (url.includes('/chat/completions')) {
+        chatCalls++;
+        return Promise.resolve(Response.json({}));
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    }) as typeof fetch;
+
+    await assertRejects(
+      () => createHealthRunPorts(adminDisabledOnly).probeOAuth(target, AbortSignal.timeout(1000)),
+      ProviderConfigurationError,
+    );
+    assertEquals(chatCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+Deno.test('PRRT_kwDOTBx00c6_tDMR: mixed malformed Codex and Anthropic /models payloads never recover sync_deactivated rows or write catalogue', async () => {
+  const { ProviderConfigurationError } = await import('../_shared/providerEndpoint.ts');
+  const originalFetch = globalThis.fetch;
+  const encode = (o: Record<string, unknown>) =>
+    btoa(JSON.stringify(o)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const codexJwt = `${encode({ alg: 'none' })}.${encode({ 'https://api.openai.com/auth': { chatgpt_account_id: 'acct_1' } })}.sig`;
+
+  try {
+    for (
+      const spec of [
+        {
+          target: { provider_code: 'openai', auth_method: 'oauth' as const, oauth_provider: 'openai-codex', display_name: 'OpenAI' },
+          access: codexJwt,
+          syncDeactivatedId: 'gpt-5.3-codex',
+          modelsPayload: { models: [{ slug: 'gpt-5.3-codex' }, { display_name: 'broken' }] },
+        },
+        {
+          target: { provider_code: 'claude', auth_method: 'oauth' as const, oauth_provider: 'anthropic', display_name: 'Claude' },
+          access: 'ant-tok',
+          syncDeactivatedId: 'claude-sonnet-4-6',
+          modelsPayload: { data: [{ id: 'claude-sonnet-4-6' }, null] },
+        },
+      ] as const
+    ) {
+      let inferenceCalls = 0;
+      let catalogWrites = 0;
+      const admin = createClient('https://database.example.test', crypto.randomUUID(), {
+        global: {
+          fetch: ((input) => {
+            const url = new URL(String(input));
+            const table = url.pathname.split('/').pop();
+            if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
+              return Promise.resolve(
+                Response.json({ access: spec.access, refresh: 'ref', expires: Date.now() + 3_600_000, status: 'connected' }),
+              );
+            }
+            if (table === 'ai_providers') {
+              return Promise.resolve(Response.json({ id: `prov-${spec.target.provider_code}`, provider_code: spec.target.provider_code, is_active: true }));
+            }
+            if (table === 'ai_models') {
+              if (url.searchParams.get('on_conflict')) catalogWrites++;
+              return Promise.resolve(Response.json([
+                { id: 'r1', model_id: spec.syncDeactivatedId, name: spec.syncDeactivatedId, is_active: false, capabilities: ['chat'], metadata: { sync_deactivated: true } },
+              ]));
+            }
+            if (url.pathname.endsWith('/write_ai_health_catalog')) {
+              catalogWrites++;
+              return Promise.resolve(Response.json(null));
+            }
+            return Promise.resolve(Response.json([]));
+          }) as typeof fetch,
+        },
+      });
+      globalThis.fetch = ((input) => {
+        const url = String(input);
+        if (url.includes('/models')) return Promise.resolve(Response.json(spec.modelsPayload));
+        inferenceCalls++;
+        return Promise.resolve(Response.json({}));
+      }) as typeof fetch;
+
+      const ports = createHealthRunPorts(admin);
+      await assertRejects(
+        () => ports.probeOAuth(spec.target, AbortSignal.timeout(1000)),
+        ProviderConfigurationError,
+      );
+      assertEquals(inferenceCalls, 0, `${spec.target.oauth_provider}: malformed payload must not recover sync_deactivated row`);
+      assertEquals(await ports.syncOAuthCatalogue(spec.target, AbortSignal.timeout(1000)), {
+        added: null,
+        updated: null,
+        deactivated: null,
+      });
+      assertEquals(catalogWrites, 0, `${spec.target.oauth_provider}: malformed payload must never write catalogue`);
+    }
   } finally {
     globalThis.fetch = originalFetch;
   }

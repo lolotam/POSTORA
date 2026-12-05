@@ -32,7 +32,6 @@ Deno.test("listLiveOAuthModels sends Codex originator, client_version, and ChatG
       capturedHeaders = new Headers(init?.headers);
       return Response.json({
         models: [
-          null,
           { slug: "hidden-exp", display_name: "Hidden", visibility: "hide", priority: 1 },
           { slug: "hidden-none", display_name: "None", visibility: "none", priority: 1 },
           { slug: "gpt-5.4-codex", display_name: "GPT-5.4 Codex", visibility: "list", priority: 2, context_window: 272000 },
@@ -175,7 +174,9 @@ function fakeCatalogAdmin(initial: {
   function queryChain<T>(resolveValue: () => T) {
     const chain = {
       eq: () => chain,
+      is: () => chain,
       like: () => chain,
+      select: () => chain,
       abortSignal: () => chain,
       maybeSingle: async () => resolveValue(),
       then: (resolve: (v: T) => void) => resolve(resolveValue()),
@@ -209,31 +210,65 @@ function fakeCatalogAdmin(initial: {
               metadata?: Record<string, unknown> | null;
               is_active?: boolean;
             }>,
+            opts?: { onConflict?: string; ignoreDuplicates?: boolean },
           ) => {
-            if (initial.upsertError) {
-              return Promise.resolve({ error: initial.upsertError });
-            }
-            syncWrites++;
-            for (const row of rows) {
-              const idx = syncedModels.findIndex((m) => m.model_id === row.model_id);
-              if (idx >= 0) {
-                syncedModels[idx] = { ...syncedModels[idx], ...row };
-              } else {
-                syncedModels.push({
-                  id: row.id ?? `row-${syncedModels.length + 1}`,
-                  name: row.name ?? row.model_id,
-                  description: null,
-                  capabilities: row.capabilities ?? ["chat"],
-                  context_limit: null,
-                  cost_per_1m_input_tokens: null,
-                  cost_per_1m_output_tokens: null,
-                  metadata: row.metadata ?? {},
-                  is_active: row.is_active ?? true,
-                  ...row,
-                });
+            const run = () => {
+              if (initial.upsertError) {
+                return { data: null, error: initial.upsertError };
               }
-            }
-            return Promise.resolve({ error: null });
+              syncWrites++;
+              const inserted: Array<{ id: string }> = [];
+              for (const row of rows) {
+                const idx = syncedModels.findIndex((m) => m.model_id === row.model_id);
+                if (idx >= 0) {
+                  if (!opts?.ignoreDuplicates) {
+                    syncedModels[idx] = { ...syncedModels[idx], ...row };
+                  }
+                } else {
+                  const id = row.id ?? `row-${syncedModels.length + 1}`;
+                  syncedModels.push({
+                    id,
+                    name: row.name ?? row.model_id,
+                    description: null,
+                    capabilities: row.capabilities ?? ["chat"],
+                    context_limit: null,
+                    cost_per_1m_input_tokens: null,
+                    cost_per_1m_output_tokens: null,
+                    metadata: row.metadata ?? {},
+                    is_active: row.is_active ?? true,
+                    ...row,
+                  });
+                  inserted.push({ id });
+                }
+              }
+              return { data: inserted, error: null };
+            };
+            return queryChain(run);
+          },
+          update: (patch: Record<string, unknown>) => {
+            const filters: Array<{ col: string; val: unknown }> = [];
+            const chain = {
+              eq: (col: string, val: unknown) => {
+                filters.push({ col, val });
+                return chain;
+              },
+              is: (col: string, val: unknown) => {
+                filters.push({ col, val });
+                return chain;
+              },
+              select: () => chain,
+              abortSignal: () => chain,
+              then: (resolve: (v: { data: Array<{ id: string }> | null; error: null }) => void) => {
+                syncWrites++;
+                const idx = syncedModels.findIndex((m) =>
+                  filters.every((f) => (m as Record<string, unknown>)[f.col] === f.val),
+                );
+                if (idx < 0) return resolve({ data: [], error: null });
+                syncedModels[idx] = { ...syncedModels[idx], ...patch };
+                return resolve({ data: [{ id: syncedModels[idx].id }], error: null });
+              },
+            };
+            return chain;
           },
         };
       }
@@ -245,10 +280,11 @@ function fakeCatalogAdmin(initial: {
                 ? { data: syncedAt ? [{ key: "model_catalog_synced_at_zai_oauth", value: { at: syncedAt } }] : [], error: null }
                 : { data: syncedAt ? { value: { at: syncedAt } } : null, error: null },
             ),
-          upsert: (row: { value?: { at?: string } }) => {
-            if (row?.value?.at) syncedAt = row.value.at;
-            return Promise.resolve({ error: null });
-          },
+          upsert: (row: { value?: { at?: string } }) =>
+            queryChain(() => {
+              if (row?.value?.at) syncedAt = row.value.at;
+              return { data: null, error: null };
+            }),
         };
       }
       throw new Error(`unexpected table ${table}`);
@@ -395,6 +431,9 @@ Deno.test("null entries are skipped without discarding valid models, boundary-sp
     async () => Response.json({ data: [null, { id: "claude-sonnet-4-6" }] }),
   );
   assertEquals(anthropicWithNull.models.map((m) => m.id), ["claude-sonnet-4-6"]);
+  assertEquals(anthropicWithNull.source, "fallback");
+  assertEquals(anthropicWithNull.partial, true);
+  assertEquals(anthropicWithNull.error, "Invalid model catalogue response");
 
   // Stamp write failure after ai_models commit must return the freshly persisted rows, not the deactivated old row.
   const syncedRows: Array<{
@@ -441,13 +480,53 @@ Deno.test("null entries are skipped without discarding valid models, boundary-sp
             };
             return chain;
           },
-          upsert: (rows: Array<{ model_id: string; is_active?: boolean }>) => {
-            for (const row of rows) {
-              const idx = syncedRows.findIndex((m) => m.model_id === row.model_id);
-              if (idx >= 0) syncedRows[idx] = { ...syncedRows[idx], ...row };
-              else syncedRows.push(row);
-            }
-            return Promise.resolve({ error: null });
+          upsert: (
+            rows: Array<{ id?: string; model_id: string; is_active?: boolean }>,
+            opts?: { ignoreDuplicates?: boolean },
+          ) => {
+            const chain = {
+              select: () => chain,
+              abortSignal: () => chain,
+              then: (resolve: (v: { data: Array<{ id: string }>; error: null }) => void) => {
+                const inserted: Array<{ id: string }> = [];
+                for (const row of rows) {
+                  const idx = syncedRows.findIndex((m) => m.model_id === row.model_id);
+                  if (idx >= 0) {
+                    if (!opts?.ignoreDuplicates) syncedRows[idx] = { ...syncedRows[idx], ...row };
+                  } else {
+                    const id = row.id ?? `row-${syncedRows.length + 1}`;
+                    syncedRows.push({ ...row, id });
+                    inserted.push({ id });
+                  }
+                }
+                return resolve({ data: inserted, error: null });
+              },
+            };
+            return chain;
+          },
+          update: (patch: Record<string, unknown>) => {
+            const filters: Array<{ col: string; val: unknown }> = [];
+            const chain = {
+              eq: (col: string, val: unknown) => {
+                filters.push({ col, val });
+                return chain;
+              },
+              is: (col: string, val: unknown) => {
+                filters.push({ col, val });
+                return chain;
+              },
+              select: () => chain,
+              abortSignal: () => chain,
+              then: (resolve: (v: { data: Array<{ id: string }>; error: null }) => void) => {
+                const idx = syncedRows.findIndex((m) =>
+                  filters.every((f) => (m as Record<string, unknown>)[f.col] === f.val),
+                );
+                if (idx < 0) return resolve({ data: [], error: null });
+                syncedRows[idx] = { ...syncedRows[idx], ...patch };
+                return resolve({ data: [{ id: syncedRows[idx].id ?? "m-updated" }], error: null });
+              },
+            };
+            return chain;
           },
         };
       }
@@ -463,7 +542,14 @@ Deno.test("null entries are skipped without discarding valid models, boundary-sp
             };
             return chain;
           },
-          upsert: () => Promise.resolve({ error: { message: "stamp write failed" } }),
+          upsert: () => {
+            const chain = {
+              abortSignal: () => chain,
+              then: (resolve: (v: { error: { message: string } }) => void) =>
+                resolve({ error: { message: "stamp write failed" } }),
+            };
+            return chain;
+          },
         };
       }
       throw new Error(`unexpected ${table}`);
@@ -1116,14 +1202,55 @@ Deno.test("Issue #615 (nCb0): failed recovery reread after sync-stamp write fail
             };
             return chain;
           },
-          upsert: (rows: Array<{ model_id: string; is_active?: boolean }>) => {
-            modelWrites++;
-            for (const row of rows) {
-              const idx = syncedRows.findIndex((m) => m.model_id === row.model_id);
-              if (idx >= 0) syncedRows[idx] = { ...syncedRows[idx], ...row };
-              else syncedRows.push(row);
-            }
-            return Promise.resolve({ error: null });
+          upsert: (
+            rows: Array<{ id?: string; model_id: string; is_active?: boolean }>,
+            opts?: { ignoreDuplicates?: boolean },
+          ) => {
+            const chain = {
+              select: () => chain,
+              abortSignal: () => chain,
+              then: (resolve: (v: { data: Array<{ id: string }>; error: null }) => void) => {
+                modelWrites++;
+                const inserted: Array<{ id: string }> = [];
+                for (const row of rows) {
+                  const idx = syncedRows.findIndex((m) => m.model_id === row.model_id);
+                  if (idx >= 0) {
+                    if (!opts?.ignoreDuplicates) syncedRows[idx] = { ...syncedRows[idx], ...row };
+                  } else {
+                    const id = row.id ?? `row-${syncedRows.length + 1}`;
+                    syncedRows.push({ ...row, id });
+                    inserted.push({ id });
+                  }
+                }
+                return resolve({ data: inserted, error: null });
+              },
+            };
+            return chain;
+          },
+          update: (patch: Record<string, unknown>) => {
+            const filters: Array<{ col: string; val: unknown }> = [];
+            const chain = {
+              eq: (col: string, val: unknown) => {
+                filters.push({ col, val });
+                return chain;
+              },
+              is: (col: string, val: unknown) => {
+                filters.push({ col, val });
+                return chain;
+              },
+              select: () => chain,
+              abortSignal: () => chain,
+              then: (resolve: (v: { data: Array<{ id: string }>; error: null }) => void) => {
+                modelWrites++;
+                const idx = syncedRows.findIndex((m) =>
+                  filters.every((f) => (m as Record<string, unknown>)[f.col] === f.val),
+                );
+                if (idx < 0) return resolve({ data: [], error: null });
+                syncedRows[idx] = { ...syncedRows[idx], ...patch };
+                return resolve({ data: [{ id: syncedRows[idx].id ?? "m-updated" }], error: null });
+              },
+            };
+            return chain;
           },
         };
       }
@@ -1139,7 +1266,14 @@ Deno.test("Issue #615 (nCb0): failed recovery reread after sync-stamp write fail
             };
             return chain;
           },
-          upsert: () => Promise.resolve({ error: { message: "stamp write failed" } }),
+          upsert: () => {
+            const chain = {
+              abortSignal: () => chain,
+              then: (resolve: (v: { error: { message: string } }) => void) =>
+                resolve({ error: { message: "stamp write failed" } }),
+            };
+            return chain;
+          },
         };
       }
       throw new Error(`unexpected ${table}`);
@@ -1157,11 +1291,79 @@ Deno.test("Issue #615 (nCb0): failed recovery reread after sync-stamp write fail
     true,
     true,
   );
-  assertEquals(modelWrites, 1);
+  assertEquals(modelWrites, 2);
   assertEquals(modelReads, 3);
   assertEquals(snap, {
     models: [],
     syncedAt: null,
     error: "model_catalog_read_failed",
   });
+});
+
+Deno.test("PRRT_kwDOTBx00c6_tDMR: mixed malformed Codex and Anthropic payloads are flagged partial and suppress sync writes", async () => {
+  const codexToken = fakeJwt({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_42" } });
+  const cases = [
+    {
+      provider: "openai-codex" as const,
+      token: codexToken,
+      mixedPayload: { models: [null, { display_name: "missing slug" }, { slug: "gpt-5.4-codex", visibility: "list" }] },
+      allBadPayload: { models: [null, { slug: "   " }] },
+      validId: "gpt-5.4-codex",
+      existingId: "gpt-5.3-codex",
+      deactivatedId: "gpt-5.2-codex",
+    },
+    {
+      provider: "anthropic" as const,
+      token: "ant-tok",
+      mixedPayload: { data: ["bad", { display_name: "missing id" }, { id: "claude-sonnet-4-6" }] },
+      allBadPayload: { data: [null, { id: "   " }] },
+      validId: "claude-sonnet-4-6",
+      existingId: "claude-opus-4-6",
+      deactivatedId: "claude-haiku-4-5",
+    },
+  ];
+
+  for (const c of cases) {
+    const partialRes = await listLiveOAuthModels(c.provider, c.token, async () => Response.json(c.mixedPayload));
+    assertEquals(partialRes.source, "fallback", c.provider);
+    assertEquals(partialRes.partial, true, c.provider);
+    assertEquals(partialRes.error, "Invalid model catalogue response", c.provider);
+    assertEquals(partialRes.models.map((m) => m.id), [c.validId], c.provider);
+
+    const emptyPartial = await listLiveOAuthModels(c.provider, c.token, async () => Response.json(c.allBadPayload));
+    assertEquals(emptyPartial.source, "fallback", c.provider);
+    assertEquals(emptyPartial.partial, undefined, c.provider);
+    assertEquals(emptyPartial.error, "Invalid model catalogue response", c.provider);
+    assertEquals(emptyPartial.models, [], c.provider);
+
+    const { admin, getSyncWrites } = fakeCatalogAdmin({
+      models: [
+        { model_id: c.existingId, is_active: true },
+        { model_id: c.deactivatedId, is_active: false, metadata: { sync_deactivated: true } },
+      ],
+      syncedAt: "2026-11-01T00:00:00.000Z",
+    });
+    const snap = await listOAuthModelsWithStatus(
+      {
+        admin: admin as never,
+        getAccessToken: async () => c.token,
+        fetchImpl: async () => Response.json(c.mixedPayload),
+        nowMs: () => Date.parse("2026-12-01T00:00:00.000Z"),
+      },
+      c.provider,
+      true,
+      true,
+    );
+    assertEquals(snap.models, [c.existingId], `${c.provider}: preserves existing synced catalogue`);
+    assertEquals(snap.error, "Invalid model catalogue response", c.provider);
+    assertEquals(getSyncWrites(), 0, `${c.provider}: partial malformed payload must not write catalogue`);
+
+    const testAllowed = await resolveOAuthModelsForTest(
+      admin as never,
+      c.provider,
+      c.validId,
+      { apiKey: c.token, fetchImpl: async () => Response.json(c.mixedPayload) },
+    );
+    assertEquals(testAllowed.map((m) => m.id), [c.validId], `${c.provider}: Test allows usable partial model`);
+  }
 });
