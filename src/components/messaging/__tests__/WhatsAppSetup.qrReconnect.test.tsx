@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { REFUSAL_BODY_TIMEOUT_MS } from "@/lib/whatsappOperationCodes";
-import { QR_RECONNECT_TIMEOUT_MS, WhatsAppSetup } from "../WhatsAppSetup";
+import { QR_RECONNECT_TIMEOUT_MS, WhatsAppSetup, type WhatsAppQrReconnectLock } from "../WhatsAppSetup";
 import type { ReconnectableWhatsAppAccount } from "@/hooks/useReconnectableWhatsApp";
 
 const translate = vi.hoisted(() => (
@@ -164,14 +164,14 @@ function refusal(code: string) {
   return Object.assign(new Error(code), { code });
 }
 
-function renderSetup() {
+function renderSetup(qrReconnectLock?: WhatsAppQrReconnectLock) {
   currentQueryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   return render(
     <QueryClientProvider client={currentQueryClient}>
       <MemoryRouter>
-        <WhatsAppSetup connectedAccounts={[]} />
+        <WhatsAppSetup connectedAccounts={[]} qrReconnectLock={qrReconnectLock} />
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -254,6 +254,56 @@ describe("WhatsAppSetup QR reconnect", () => {
     // The provisioned account opens its scanner.
     await waitFor(() => {
       expect(screen.getByTestId("qr-scanner")).toHaveAttribute("data-account-id", "wa-new-1");
+    });
+  });
+
+  it("never sends the onboarding request when the parent's live session guard reports another owner, and frees the owner's QR slot", async () => {
+    const releaseOnboardingLock = vi.fn();
+    const lock: WhatsAppQrReconnectLock = {
+      reconnectingId: null,
+      tryAcquire: vi.fn(() => vi.fn()),
+      captureLiveSessionGuard: () => ({
+        verify: async () => ({ active: false, accessToken: null }),
+        reportProvisionedAccount: vi.fn(),
+      }),
+      onboardingBusy: false,
+      tryAcquireOnboarding: vi.fn(() => releaseOnboardingLock),
+    };
+
+    invoke.mockReturnValue(new Promise(() => {}));
+
+    renderSetup(lock);
+
+    await startQrOnboarding();
+
+    await waitFor(() => expect(releaseOnboardingLock).toHaveBeenCalled());
+    expect(invoke).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Connect with QR code" })).toBeEnabled();
+  });
+
+  it("binds the verified session's access token onto the onboarding request", async () => {
+    const lock: WhatsAppQrReconnectLock = {
+      reconnectingId: null,
+      tryAcquire: vi.fn(() => vi.fn()),
+      captureLiveSessionGuard: () => ({
+        verify: async () => ({ active: true, accessToken: "token-for-user-1" }),
+        reportProvisionedAccount: vi.fn(),
+      }),
+      onboardingBusy: false,
+      tryAcquireOnboarding: vi.fn(() => vi.fn()),
+    };
+
+    invoke.mockResolvedValue({ data: { social_account_id: "wa-new-1" }, error: null });
+
+    renderSetup(lock);
+
+    await startQrOnboarding();
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
+        body: { action: "create_and_get_qr", risk_consent: true, connection_name: "Direct line" },
+        headers: { Authorization: "Bearer token-for-user-1" },
+      });
     });
   });
 

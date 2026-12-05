@@ -16,7 +16,7 @@ import {
 } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Setup from "@/pages/whatsapp/Setup";
-import { QR_RECONNECT_TIMEOUT_MS } from "@/components/messaging/WhatsAppSetup";
+import { LIVE_SESSION_READ_TIMEOUT_MS, QR_ONBOARDING_TIMEOUT_MS, QR_RECONNECT_TIMEOUT_MS } from "@/components/messaging/WhatsAppSetup";
 import type { MessagingAccount } from "@/hooks/useMessaging";
 import { socialAccountsQueryKey } from "@/hooks/useSocialAccounts";
 
@@ -48,7 +48,40 @@ const authStateListeners = vi.hoisted(
 // The user the live Supabase session belongs to. It is tracked separately from the
 // messaging user so a test can switch the session while Setup still renders the old
 // user (the owner left the route and signed in as somebody else in place).
-const liveSessionState = vi.hoisted(() => ({ userId: "user-1" as string | null }));
+type LiveSessionAnswer = {
+  data: {
+    session: { user: { id: string }; access_token?: string } | null;
+    user: { id: string } | null;
+  };
+  error: null;
+};
+const liveSessionState = vi.hoisted(() => ({
+  userId: "user-1" as string | null,
+  // The access token of the live session, when the client exposes one.
+  accessToken: null as string | null,
+  // How many session reads happened, so a test can assert how often it was verified.
+  reads: 0,
+  // Holds the next session read pending, so a test can end the session while it waits.
+  holdRead: false,
+  hold: null as null | {
+    promise: Promise<LiveSessionAnswer>;
+    resolve: (value: LiveSessionAnswer) => void;
+  },
+}));
+function liveSessionAnswer(userId: string | null, accessToken: string | null = null): LiveSessionAnswer {
+  return {
+    data: {
+      session: userId
+        ? {
+            user: { id: userId },
+            ...(accessToken ? { access_token: accessToken } : {}),
+          }
+        : null,
+      user: userId ? { id: userId } : null,
+    },
+    error: null,
+  };
+}
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
     functions: { invoke: invokeMock },
@@ -65,13 +98,15 @@ vi.mock("@/integrations/supabase/client", () => ({
           },
         };
       }),
-      getSession: vi.fn(async () => ({
-        data: {
-          session: liveSessionState.userId ? { user: { id: liveSessionState.userId } } : null,
-          user: liveSessionState.userId ? { id: liveSessionState.userId } : null,
-        },
-        error: null,
-      })),
+      getSession: vi.fn(() => {
+        liveSessionState.reads += 1;
+        if (liveSessionState.holdRead && liveSessionState.hold) {
+          return liveSessionState.hold.promise;
+        }
+        return Promise.resolve(
+          liveSessionAnswer(liveSessionState.userId, liveSessionState.accessToken),
+        );
+      }),
     },
   },
 }));
@@ -3805,6 +3840,10 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
     vi.clearAllMocks();
     invokeMock.mockReset();
     liveSessionState.userId = "user-1";
+    liveSessionState.accessToken = null;
+    liveSessionState.reads = 0;
+    liveSessionState.holdRead = false;
+    liveSessionState.hold = null;
     messagingState.isLoading = false;
     messagingState.userId = "user-1";
     messagingState.isError = false;
@@ -3828,19 +3867,38 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
       emitAuthStateChange("SIGNED_OUT", null);
     });
     liveSessionState.userId = "user-1";
+    liveSessionState.accessToken = null;
+    liveSessionState.holdRead = false;
+    liveSessionState.hold = null;
   });
 
   /** Walks the owner through the name dialog and the risk disclaimer into an onboarding. */
   async function startQrOnboarding() {
+    const disclaimer = await openQrDisclaimer();
+    await confirmQrDisclaimer(disclaimer);
+  }
+
+  /** Walks the owner through the name dialog up to the risk disclaimer. */
+  async function openQrDisclaimer() {
     await userEvent.click(screen.getByRole("button", { name: "Connect with QR code" }));
     const nameDialog = await screen.findByRole("dialog", { name: "Name this connection" });
     await userEvent.type(within(nameDialog).getByLabelText("Connection name"), "Direct line");
     await userEvent.click(within(nameDialog).getByRole("button", { name: "Continue" }));
-    const disclaimer = await screen.findByRole("dialog", {
-      name: "Before you connect with Direct QR",
-    });
+    return screen.findByRole("dialog", { name: "Before you connect with Direct QR" });
+  }
+
+  /** Confirms the risk disclaimer, which is what starts the onboarding request. */
+  async function confirmQrDisclaimer(disclaimer: HTMLElement) {
     await userEvent.click(within(disclaimer).getByRole("checkbox"));
     await userEvent.click(within(disclaimer).getByRole("button", { name: "Continue to QR scanner" }));
+  }
+
+  /** The number of QR status polls the scanner made for one account. */
+  function qrStatusPolls(accountId: string): number {
+    return invokeMock.mock.calls.filter((call) => {
+      const body = (call[1] as { body?: { action?: string; social_account_id?: string } })?.body;
+      return body?.action === "get_qr_status" && body?.social_account_id === accountId;
+    }).length;
   }
 
   it("keeps the onboarding lock when the Connect tab unmounts and remounts, and blocks onboarding, reconnect and delete", async () => {
@@ -4202,5 +4260,441 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
     } finally {
       onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
     }
+  });
+
+  it("aborts the onboarding before it is sent when the live session switched to another user, and frees the owner's QR slot", async () => {
+    let onboardingCalls = 0;
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "create_and_get_qr") {
+        onboardingCalls += 1;
+        return Promise.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    renderSetupFlow("/messaging/whatsapp/setup");
+    const disclaimer = await openQrDisclaimer();
+
+    // The owner signed out and signed in as somebody else while the page stayed open.
+    liveSessionState.userId = "user-2";
+    await confirmQrDisclaimer(disclaimer);
+
+    // Nothing was sent under the other owner's session.
+    expect(onboardingCalls).toBe(0);
+    expect(toastSpy).not.toHaveBeenCalled();
+
+    // The owner's QR slot was released, so the owner can try again once their own
+    // session is back.
+    liveSessionState.userId = "user-1";
+    const retryDisclaimer = await openQrDisclaimer();
+    await confirmQrDisclaimer(retryDisclaimer);
+    await waitFor(() => expect(onboardingCalls).toBe(1));
+  });
+
+  it("binds the verified session's access token onto the onboarding request", async () => {
+    liveSessionState.accessToken = "token-for-user-1";
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "create_and_get_qr") {
+        return Promise.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    renderSetupFlow("/messaging/whatsapp/setup");
+    await startQrOnboarding();
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
+        body: { action: "create_and_get_qr", risk_consent: true, connection_name: "Direct line" },
+        headers: { Authorization: "Bearer token-for-user-1" },
+      });
+    });
+  });
+
+  it("drops a late onboarding result when the session ends while the live session read is pending", async () => {
+    const onboardingDeferred = makeDeferred<{ data: { social_account_id: string }; error: null }>();
+    const heldRead = makeDeferred<LiveSessionAnswer>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "create_and_get_qr") return onboardingDeferred.promise;
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    renderSetupFlow("/messaging/whatsapp/setup");
+    await startQrOnboarding();
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith(
+        "whatsapp-evolution-bridge",
+        expect.objectContaining({ body: expect.objectContaining({ action: "create_and_get_qr" }) }),
+      ),
+    );
+
+    // The read that checks the result never settles on its own.
+    liveSessionState.holdRead = true;
+    liveSessionState.hold = heldRead;
+
+    await act(async () => {
+      onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+      await onboardingDeferred.promise;
+    });
+    await waitFor(() => expect(liveSessionState.reads).toBeGreaterThan(1));
+
+    // The owner signs out while that read is still pending.
+    act(() => {
+      emitAuthStateChange("SIGNED_OUT", null);
+    });
+
+    // The read answers with the very same user id, but the session it belonged to is over.
+    await act(async () => {
+      heldRead.resolve(liveSessionAnswer("user-1"));
+      await heldRead.promise;
+    });
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(toastSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps the provisioned account when the owner leaves again while its scanner is open, and reopens it on the next visit", async () => {
+    const onboardingDeferred = makeDeferred<{ data: { social_account_id: string }; error: null }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "create_and_get_qr") return onboardingDeferred.promise;
+      if (options?.body?.action === "get_qr_status") {
+        return Promise.resolve({
+          data: { success: true, social_account_id: "wa-new-1", qr: "qr", state: "connecting" },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+      await startQrOnboarding();
+      await waitFor(() =>
+        expect(invokeMock).toHaveBeenCalledWith(
+          "whatsapp-evolution-bridge",
+          expect.objectContaining({ body: expect.objectContaining({ action: "create_and_get_qr" }) }),
+        ),
+      );
+
+      // The owner leaves the route while the onboarding runs.
+      await userEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      expect(screen.getByText("Dashboard")).toBeInTheDocument();
+
+      // The onboarding settles while nobody is watching, so the account is kept for later.
+      await act(async () => {
+        onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+        await onboardingDeferred.promise;
+      });
+      expect(toastSpy).not.toHaveBeenCalled();
+
+      // Coming back opens the scanner for the provisioned account.
+      await userEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+      await screen.findByRole("dialog");
+      await waitFor(() => expect(qrStatusPolls("wa-new-1")).toBeGreaterThan(0));
+
+      // Leaving again while the scanner is open must not lose the provisioned account.
+      // The scanner is a modal, so it hides the rest of the page from the
+      // accessibility tree and the click is dispatched directly.
+      fireEvent.click(screen.getByText("Leave setup"));
+      expect(screen.getByText("Dashboard")).toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+      await screen.findByRole("dialog");
+      await waitFor(() => expect(qrStatusPolls("wa-new-1")).toBeGreaterThan(1));
+    } finally {
+      onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+    }
+  });
+
+  it("stops resuming a provisioned account once the owner dismissed its scanner", async () => {
+    const onboardingDeferred = makeDeferred<{ data: { social_account_id: string }; error: null }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "create_and_get_qr") return onboardingDeferred.promise;
+      if (options?.body?.action === "get_qr_status") {
+        return Promise.resolve({
+          data: { success: true, social_account_id: "wa-new-1", qr: "qr", state: "connecting" },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+      await startQrOnboarding();
+
+      await userEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      await act(async () => {
+        onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+        await onboardingDeferred.promise;
+      });
+
+      await userEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+      await screen.findByRole("dialog");
+
+      // The owner closes the scanner without pairing the number.
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      const pollsWhileOpen = qrStatusPolls("wa-new-1");
+
+      // A later visit must not reopen the scanner of the dismissed attempt.
+      await userEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      await userEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+      await screen.findByRole("button", { name: "Connect with QR code" });
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(qrStatusPolls("wa-new-1")).toBe(pollsWhileOpen);
+    } finally {
+      onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+    }
+  });
+
+  it("stops resuming a provisioned account once its scan completed", async () => {
+    const onboardingDeferred = makeDeferred<{ data: { social_account_id: string }; error: null }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "create_and_get_qr") return onboardingDeferred.promise;
+      if (options?.body?.action === "get_qr_status") {
+        return Promise.resolve({
+          data: { success: true, social_account_id: "wa-new-1", qr: "qr", state: "open" },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+      await startQrOnboarding();
+
+      await userEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      await act(async () => {
+        onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+        await onboardingDeferred.promise;
+      });
+
+      await userEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+      await screen.findByRole("dialog");
+
+      // The scan completes, so the provisioned account is paired and nothing is left
+      // to resume.
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument(), {
+        timeout: 5000,
+      });
+
+      await userEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      await userEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+      await screen.findByRole("button", { name: "Connect with QR code" });
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    } finally {
+      onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+    }
+  });
+
+  it("does not open the resumed scanner on a page scoped to another number, and resumes it on the unfiltered page", async () => {
+    const onboardingDeferred = makeDeferred<{ data: { social_account_id: string }; error: null }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "create_and_get_qr") return onboardingDeferred.promise;
+      if (options?.body?.action === "get_qr_status") {
+        return Promise.resolve({
+          data: { success: true, social_account_id: "wa-new-1", qr: "qr", state: "connecting" },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+      await startQrOnboarding();
+
+      await userEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      await act(async () => {
+        onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+        await onboardingDeferred.promise;
+      });
+
+      // The owner comes back to a page scoped to another number.
+      messagingState.accounts = [
+        {
+          id: "acc-1",
+          platform: "whatsapp",
+          platform_user_id: "wa-phone-acc-1",
+          platform_username: "Scoped Line",
+          avatar_url: null,
+          connection_mode: "evolution_qr",
+          connected_at: "2026-02-01T00:00:00Z",
+        },
+      ];
+      const scoped = renderSetupFlow("/messaging/whatsapp/setup?account=acc-1");
+      await waitFor(() => expect(screen.getByText("Scoped Line")).toBeInTheDocument());
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      scoped.unmount();
+
+      // The unfiltered page resumes the provisioned account.
+      renderSetupFlow("/messaging/whatsapp/setup");
+      await screen.findByRole("dialog");
+      await waitFor(() => expect(qrStatusPolls("wa-new-1")).toBeGreaterThan(0));
+    } finally {
+      onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+    }
+  });
+
+  it("does not open the resumed scanner when the live session switched to another user after the account was provisioned", async () => {
+    const onboardingDeferred = makeDeferred<{ data: { social_account_id: string }; error: null }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "create_and_get_qr") return onboardingDeferred.promise;
+      if (options?.body?.action === "get_qr_status") {
+        return Promise.resolve({
+          data: { success: true, social_account_id: "wa-new-1", qr: "qr", state: "connecting" },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+      await startQrOnboarding();
+
+      await userEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      await act(async () => {
+        onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+        await onboardingDeferred.promise;
+      });
+
+      // The live session now belongs to another user. The auth event was not observed,
+      // so nothing but the live session can tell the two apart.
+      liveSessionState.userId = "user-2";
+
+      await userEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+      await screen.findByRole("button", { name: "Connect with QR code" });
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(qrStatusPolls("wa-new-1")).toBe(0);
+    } finally {
+      onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+    }
+  });
+
+  it("keeps the provisioned account when WhatsAppSetup unmounts while the onboarding runs, and resumes it on the next mount", async () => {
+    const onboardingDeferred = makeDeferred<{ data: { social_account_id: string }; error: null }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "create_and_get_qr") return onboardingDeferred.promise;
+      if (options?.body?.action === "get_qr_status") {
+        return Promise.resolve({
+          data: { success: true, social_account_id: "wa-new-1", qr: "qr", state: "connecting" },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+      await startQrOnboarding();
+      await waitFor(() =>
+        expect(invokeMock).toHaveBeenCalledWith(
+          "whatsapp-evolution-bridge",
+          expect.objectContaining({ body: expect.objectContaining({ action: "create_and_get_qr" }) }),
+        ),
+      );
+
+      // The Connect tab unmounts WhatsAppSetup while the onboarding is still running.
+      await userEvent.click(screen.getByRole("tab", { name: "Webhooks" }));
+      expect(screen.getByTestId("webhooks-manager")).toBeInTheDocument();
+
+      await act(async () => {
+        onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+        await onboardingDeferred.promise;
+      });
+      expect(toastSpy).not.toHaveBeenCalled();
+
+      // Coming back to the Connect tab opens the scanner for the provisioned account.
+      await userEvent.click(screen.getByRole("tab", { name: "Connect" }));
+      await screen.findByRole("dialog");
+      await waitFor(() => expect(qrStatusPolls("wa-new-1")).toBeGreaterThan(0));
+    } finally {
+      onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+    }
+  });
+
+  it("releases the owner's QR slot when the live session read does not settle", async () => {
+    let onboardingCalls = 0;
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "create_and_get_qr") {
+        onboardingCalls += 1;
+        return Promise.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    // The session read never settles, so only the deadline can end it.
+    const heldRead = makeDeferred<LiveSessionAnswer>();
+    liveSessionState.holdRead = true;
+    liveSessionState.hold = heldRead;
+
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+      const disclaimer = await openQrDisclaimer();
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        fireEvent.click(within(disclaimer).getByRole("checkbox"));
+        fireEvent.click(within(disclaimer).getByRole("button", { name: "Continue to QR scanner" }));
+
+        await act(async () => {
+          vi.advanceTimersByTime(LIVE_SESSION_READ_TIMEOUT_MS);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // The request is never sent, and the owner's slot is released again.
+      expect(onboardingCalls).toBe(0);
+      expect(toastSpy).not.toHaveBeenCalled();
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Connect with QR code" })).toBeEnabled(),
+      );
+    } finally {
+      liveSessionState.holdRead = false;
+      liveSessionState.hold = null;
+    }
+  });
+
+  it("releases the owner's QR slot when the onboarding request does not settle", async () => {
+    let onboardingCalls = 0;
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "create_and_get_qr") {
+        onboardingCalls += 1;
+        // The request stays running on the server and never answers.
+        return new Promise(() => {});
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    renderSetupFlow("/messaging/whatsapp/setup");
+    const disclaimer = await openQrDisclaimer();
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(within(disclaimer).getByRole("checkbox"));
+      fireEvent.click(within(disclaimer).getByRole("button", { name: "Continue to QR scanner" }));
+
+      // Let the verified session read settle, so the request is actually dispatched.
+      await act(async () => {});
+      expect(onboardingCalls).toBe(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(QR_ONBOARDING_TIMEOUT_MS);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // The owner's slot is released even though the request never answered.
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Connect with QR code" })).toBeEnabled(),
+    );
+    expect(toastSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "QR connection failed", variant: "destructive" }),
+    );
   });
 });

@@ -1,6 +1,6 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { QueryClientContext, type QueryClient, type QueryKey } from "@tanstack/react-query";
-import type { AuthChangeEvent } from "@supabase/supabase-js";
+import type { AuthChangeEvent, Session } from "@supabase/supabase-js";
 import { AlertTriangle, Loader2, Settings2 } from "lucide-react";
 import {
   Link,
@@ -14,7 +14,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { WebhookManager } from "@/components/messaging/WebhookManager";
 import { WhatsAppDiagnostics } from "@/components/messaging/WhatsAppDiagnostics";
-import { WhatsAppSetup, type WhatsAppQrReconnectLock } from "@/components/messaging/WhatsAppSetup";
+import { WhatsAppSetup, LIVE_SESSION_READ_TIMEOUT_MS, type QrLiveSessionCheck, type QrOnboardingSession, type WhatsAppQrReconnectLock } from "@/components/messaging/WhatsAppSetup";
 import { BringOverSetupBanner } from "@/components/messaging/BringOverSetupBanner";
 import { UndeliveredStoreOrdersBanner } from "@/components/dashboard/UndeliveredStoreOrdersBanner";
 import { WhatsAppPageHeader } from "@/components/whatsapp/WhatsAppPageHeader";
@@ -290,7 +290,9 @@ function invalidateUserSetupSession(
     activeSetupUserScope = null;
   }
   // A provisioned account from the ended session can never be resumed by it.
-  pendingProvisionedOnboardingByUser.delete(userScopeKey);
+  if (pendingProvisionedOnboardingByUser.delete(userScopeKey)) {
+    notifyQrReconnectListeners();
+  }
   const lock = setupQrReconnectLocksByUser.get(userScopeKey);
   // A reconnect lock dies with its session, but an onboarding lock outlives it: the
   // `create_and_get_qr` request is still running on the server, so releasing the slot
@@ -384,31 +386,118 @@ function tryAcquireSetupQrOnboardingLock(userScopeKey: string): (() => void) | n
   };
 }
 
-/** Keeps a provisioned account id for an onboarding that resolved while unmounted. */
-function storePendingProvisionedOnboarding(userScopeKey: string, accountId: string): void {
-  pendingProvisionedOnboardingByUser.set(userScopeKey, {
-    accountId,
-    epoch: userSessionEpochs.get(userScopeKey) ?? 0,
-  });
+/**
+ * Keeps a provisioned account id for an onboarding that resolved while unmounted.
+ *
+ * The id is stored against the epoch the request captured, not against the epoch of
+ * the moment it is stored: a session that ended while the request was running must
+ * not hand a provisioned account to the next session.
+ */
+function storePendingProvisionedOnboarding(
+  userScopeKey: string,
+  accountId: string,
+  capturedEpoch: number,
+): void {
+  if ((userSessionEpochs.get(userScopeKey) ?? 0) !== capturedEpoch) return;
+  pendingProvisionedOnboardingByUser.set(userScopeKey, { accountId, epoch: capturedEpoch });
+  notifyQrReconnectListeners();
 }
 
 /**
- * Takes the provisioned account id of an onboarding that resolved while its component was
+ * The provisioned account id of an onboarding that resolved while its component was
  * unmounted, or null when there is none or when it belongs to an ended session.
+ *
+ * The entry is only read here. It survives until the scanner completes, the owner
+ * dismisses it, or the session ends, so a visit that leaves the scanner alone does
+ * not lose the provisioned account.
  */
-function consumePendingProvisionedOnboarding(userScopeKey: string): string | null {
+function readPendingProvisionedOnboarding(userScopeKey: string): string | null {
   const pending = pendingProvisionedOnboardingByUser.get(userScopeKey);
   if (!pending) return null;
-  pendingProvisionedOnboardingByUser.delete(userScopeKey);
   // The owner signed out or switched users while the onboarding was running, so the
   // provisioned account belongs to a session that no longer exists.
   if ((userSessionEpochs.get(userScopeKey) ?? 0) !== pending.epoch) return null;
   return pending.accountId;
 }
 
-/** Drops a provisioned account id that was never scanned. */
-function discardPendingProvisionedOnboarding(userScopeKey: string): void {
+/**
+ * Drops a provisioned account id that was never scanned.
+ *
+ * Only the account that was actually handled is dropped, so an older scanner closing
+ * cannot wipe a newer provisioned account.
+ */
+function clearPendingProvisionedOnboarding(
+  userScopeKey: string,
+  expectedAccountId: string,
+): void {
+  const pending = pendingProvisionedOnboardingByUser.get(userScopeKey);
+  if (!pending || pending.accountId !== expectedAccountId) return;
   pendingProvisionedOnboardingByUser.delete(userScopeKey);
+  notifyQrReconnectListeners();
+}
+
+/** The outcome of a bounded live-session read. */
+type LiveSessionRead = { ok: true; session: Session | null } | { ok: false };
+
+/**
+ * Reads the live authenticated session under a bounded deadline.
+ *
+ * A read that never settles would hold the caller's QR slot forever, so it is bounded
+ * and fails closed: a session that cannot be read is a session that cannot be confirmed.
+ */
+async function readLiveSessionBounded(): Promise<LiveSessionRead> {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<{ ok: false }>((resolve) => {
+    timeoutId = setTimeout(() => resolve({ ok: false }), LIVE_SESSION_READ_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([
+      supabase.auth
+        .getSession()
+        .then((result) => ({ ok: true as const, session: result.data?.session ?? null })),
+      timeoutPromise,
+    ]);
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+  }
+}
+
+/**
+ * Verifies that the live authenticated session still belongs to the owner that started
+ * a request.
+ *
+ * The scope and epoch captured when the request started are checked before the session
+ * read and again once it settles, because a session that ends while the read is in
+ * flight must not pass the guard even when the read still answers with the same user id.
+ */
+async function verifyLiveSession(
+  startUserScope: string,
+  startUserEpoch: number,
+  expectedUserId: string | null,
+): Promise<QrLiveSessionCheck> {
+  const isScopeIntact = () =>
+    activeSetupUserScope === startUserScope &&
+    (userSessionEpochs.get(startUserScope) ?? 0) === startUserEpoch;
+  if (!isScopeIntact()) return { active: false, accessToken: null };
+  if (typeof supabase?.auth?.getSession !== "function") {
+    return { active: true, accessToken: null };
+  }
+  let liveSession: LiveSessionRead;
+  try {
+    liveSession = await readLiveSessionBounded();
+  } catch {
+    // The live session could not be read, so it cannot be confirmed to be the one that
+    // started the request: the result is dropped instead of applied blindly.
+    return { active: false, accessToken: null };
+  }
+  if (!liveSession.ok) return { active: false, accessToken: null };
+  if (!isScopeIntact()) return { active: false, accessToken: null };
+  const liveUserId =
+    typeof liveSession.session?.user?.id === "string" ? liveSession.session.user.id : null;
+  if (liveUserId !== expectedUserId) return { active: false, accessToken: null };
+  const accessToken =
+    typeof liveSession.session?.access_token === "string" ? liveSession.session.access_token : null;
+  return { active: true, accessToken };
 }
 
 export default function Setup() {
@@ -489,16 +578,21 @@ export default function Setup() {
     () => tryAcquireSetupQrOnboardingLock(userScopeKey),
     [userScopeKey],
   );
-  const reportProvisionedAccountId = useCallback(
-    (accountId: string) => storePendingProvisionedOnboarding(userScopeKey, accountId),
+  const getPendingProvisionedAccountIdSnapshot = useCallback(
+    () => readPendingProvisionedOnboarding(userScopeKey),
     [userScopeKey],
   );
-  const consumePendingProvisionedAccountId = useCallback(
-    () => consumePendingProvisionedOnboarding(userScopeKey),
-    [userScopeKey],
+  // The provisioned account that is still waiting to be scanned. It is exposed
+  // reactively so the scanner opens for it as soon as it exists, and stops opening
+  // once it is paired, dismissed, or dropped with the session.
+  const pendingProvisionedAccountId = useSyncExternalStore(
+    subscribeQrReconnectLock,
+    getPendingProvisionedAccountIdSnapshot,
+    getPendingProvisionedAccountIdSnapshot,
   );
-  const discardPendingProvisionedAccountId = useCallback(
-    () => discardPendingProvisionedOnboarding(userScopeKey),
+  const clearProvisionedAccountId = useCallback(
+    (expectedAccountId: string) =>
+      clearPendingProvisionedOnboarding(userScopeKey, expectedAccountId),
     [userScopeKey],
   );
   const captureSessionGuard = useCallback(() => {
@@ -516,24 +610,18 @@ export default function Setup() {
    * user the live session belongs to: the owner can sign out or switch users while Setup
    * is unmounted, and the auth event may never reach this page.
    */
-  const captureLiveSessionGuard = useCallback(() => {
+  const captureLiveSessionGuard = useCallback((): QrOnboardingSession => {
     const startUserScope = userScopeKey;
     const startUserEpoch = userSessionEpochs.get(startUserScope) ?? 0;
     const expectedUserId =
       startUserScope === ANONYMOUS_QR_RECONNECT_SCOPE ? null : startUserScope;
-    return async (): Promise<boolean> => {
-      if (activeSetupUserScope !== startUserScope) return false;
-      if ((userSessionEpochs.get(startUserScope) ?? 0) !== startUserEpoch) return false;
-      if (typeof supabase?.auth?.getSession !== "function") return true;
-      try {
-        const { data } = await supabase.auth.getSession();
-        const liveUserId = typeof data?.session?.user?.id === "string" ? data.session.user.id : null;
-        return liveUserId === expectedUserId;
-      } catch {
-        // The live session could not be read, so it cannot be confirmed to be the one
-        // that started the request: the result is dropped instead of applied blindly.
-        return false;
-      }
+    return {
+      verify: () => verifyLiveSession(startUserScope, startUserEpoch, expectedUserId),
+      // The provisioned account is bound to the epoch the request captured, so it can
+      // never be handed to a session that started after this one.
+      reportProvisionedAccount: (accountId: string) => {
+        storePendingProvisionedOnboarding(startUserScope, accountId, startUserEpoch);
+      },
     };
   }, [userScopeKey]);
   const qrReconnectLock = useMemo<WhatsAppQrReconnectLock>(
@@ -544,18 +632,16 @@ export default function Setup() {
       captureLiveSessionGuard,
       onboardingBusy: qrOnboardingBusy,
       tryAcquireOnboarding: tryAcquireQrOnboardingLock,
-      reportProvisionedAccount: reportProvisionedAccountId,
-      consumePendingProvisionedAccountId,
-      discardPendingProvisionedAccountId,
+      pendingProvisionedAccountId,
+      clearProvisionedAccount: clearProvisionedAccountId,
     }),
     [
       captureLiveSessionGuard,
       captureSessionGuard,
-      consumePendingProvisionedAccountId,
-      discardPendingProvisionedAccountId,
+      clearProvisionedAccountId,
+      pendingProvisionedAccountId,
       qrOnboardingBusy,
       qrReconnectingId,
-      reportProvisionedAccountId,
       tryAcquireQrOnboardingLock,
       tryAcquireQrReconnectLock,
     ],
