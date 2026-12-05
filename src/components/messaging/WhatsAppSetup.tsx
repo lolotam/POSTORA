@@ -393,6 +393,10 @@ export function WhatsAppSetup({
   };
 
   const isDeleting = (accountId: string) => deleteDisconnected.isPending && deleteDisconnected.variables === accountId;
+  // Share one lock across Meta and Direct QR rows so any active delete, QR reconnect,
+  // or QR onboarding request prevents a permanent-delete confirmation from opening and
+  // racing with the QR scanner dialog.
+  const deleteLocked = deleteDisconnected.isPending || qrReconnectingId !== null || qrConnecting;
 
   const hideConnectButtons = tpStatus === "not_started";
 
@@ -577,7 +581,7 @@ export function WhatsAppSetup({
                   <DisconnectedAccountActions
                     reconnectPending={reconnect.isPending}
                     deletePending={isDeleting(account.id)}
-                    deleteLocked={deleteDisconnected.isPending || qrReconnectingId !== null}
+                    deleteLocked={deleteLocked}
                     onReconnect={() => reconnect.mutate(account.id)}
                     onDelete={(event) => openDeleteDialog(account, event.currentTarget)}
                   />
@@ -600,7 +604,7 @@ export function WhatsAppSetup({
                     reconnectPending={qrReconnectingId === account.id}
                     reconnectLocked={qrReconnectingId !== null && qrReconnectingId !== account.id}
                     deletePending={isDeleting(account.id)}
-                    deleteLocked={deleteDisconnected.isPending || qrReconnectingId !== null}
+                    deleteLocked={deleteLocked}
                     onReconnect={(event) => void handleQrReconnect(account.id, event.currentTarget)}
                     onDelete={(event) => openDeleteDialog(account, event.currentTarget)}
                   />
