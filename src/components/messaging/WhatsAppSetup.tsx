@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import "@/i18n";
 import { useQueryClient } from "@tanstack/react-query";
@@ -78,16 +78,35 @@ import { WhatsAppQrScanner, type QrReconnectResponse } from "./WhatsAppQrScanner
 import { AccountSetupSummaryList } from "./AccountSetupSummaryList";
 import { useWhatsAppSetupSummary } from "@/hooks/useWhatsAppSetupSummary";
 import { supabase } from "@/integrations/supabase/client";
+import { getAuthSessionEpoch } from "@/lib/authEvents";
+
+// Server worst case for `reconnect_qr`: 5 sequential Evolution API calls
+// (fetchInstance, connectionState, logout, setWebhook, connect), each bounded
+// at 10s fetch + 10s JSON body in `_shared/evolutionApi.ts` = 100s, inside the
+// 180s `WHATSAPP_CLAIM_TTL_SECONDS.long` operation claim (with 30s provider guard).
+const SERVER_EVOLUTION_WORST_CASE_MS = 5 * 20_000;
+// Margin for DB claim/save RPCs, request/response transport latency, and the
+// 3s `REFUSAL_BODY_TIMEOUT_MS` refusal decode, while remaining bounded below
+// the 180s server claim TTL so a wedged invocation still releases on the client.
+const QR_RECONNECT_NETWORK_SLACK_MS = 20_000;
 
 /**
  * Upper bound on a single QR reconnect request (invoke + refusal-body decode).
- * `reconnect_qr` runs up to five sequential Evolution calls (each bounded at 10s
- * fetch + 10s body on the server) within the 60s edge worker wall-clock and 180s
- * DB operation claim. Bounding the client at 60s gives slow-but-healthy reconnects
- * full headroom while guaranteeing the shared lock cannot stay wedged forever if
- * `functions.invoke` never settles.
+ * Derived from the 100s five-call Evolution worst case plus 20s transport, DB,
+ * and refusal-decode headroom (120s total, well under the 180s server claim TTL
+ * and with full margin over the 60s edge worker ceiling where enforced).
  */
-export const QR_RECONNECT_TIMEOUT_MS = 60_000;
+export const QR_RECONNECT_TIMEOUT_MS =
+  SERVER_EVOLUTION_WORST_CASE_MS + QR_RECONNECT_NETWORK_SLACK_MS;
+
+function makeTimeoutResponse(): QrReconnectResponse {
+  return {
+    data: null,
+    error: new Error("QR reconnect request timed out"),
+    refusalCode: null,
+    timedOut: true,
+  };
+}
 
 /** Runs one `reconnect_qr` edge call + refusal decode under a single bounded deadline. */
 async function requestQrReconnect(accountId: string): Promise<QrReconnectResponse> {
@@ -98,11 +117,7 @@ async function requestQrReconnect(accountId: string): Promise<QrReconnectRespons
     timeoutId = setTimeout(() => {
       timedOut = true;
       controller.abort();
-      resolve({
-        data: null,
-        error: new Error("QR reconnect request timed out"),
-        refusalCode: null,
-      });
+      resolve(makeTimeoutResponse());
     }, QR_RECONNECT_TIMEOUT_MS);
   });
 
@@ -113,11 +128,7 @@ async function requestQrReconnect(accountId: string): Promise<QrReconnectRespons
         signal: controller.signal,
       });
       if (timedOut || controller.signal.aborted) {
-        return {
-          data: null,
-          error: new Error("QR reconnect request timed out"),
-          refusalCode: null,
-        };
+        return makeTimeoutResponse();
       }
       // Decode any refusal body before releasing the lock so slow refusal reads
       // cannot unlock the row early or force callers to read the response body twice.
@@ -127,6 +138,9 @@ async function requestQrReconnect(accountId: string): Promise<QrReconnectRespons
           : null;
       return { data, error, refusalCode };
     } catch (err) {
+      if (timedOut || controller.signal.aborted) {
+        return makeTimeoutResponse();
+      }
       return {
         data: null,
         error: err instanceof Error ? err : new Error("QR reconnect request failed"),
@@ -145,6 +159,7 @@ async function requestQrReconnect(accountId: string): Promise<QrReconnectRespons
 export interface WhatsAppQrReconnectLock {
   reconnectingId: string | null;
   tryAcquire: (accountId: string) => (() => void) | null;
+  captureSessionGuard?: () => () => boolean;
 }
 
 /**
@@ -215,6 +230,13 @@ export function WhatsAppSetup({
   const [switchTarget, setSwitchTarget] = useState<MessagingAccount | null>(null);
   const [disconnectTarget, setDisconnectTarget] = useState<MessagingAccount | null>(null);
   const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
   const [internalQrReconnectingId, setInternalQrReconnectingId] = useState<string | null>(null);
   const internalQrReconnectLockRef = useRef<symbol | null>(null);
   const qrReconnectingId = qrReconnectLock ? qrReconnectLock.reconnectingId : internalQrReconnectingId;
@@ -303,6 +325,44 @@ export function WhatsAppSetup({
     }
   };
 
+  const captureQrSessionGuard = () => {
+    if (qrReconnectLock?.captureSessionGuard) {
+      return qrReconnectLock.captureSessionGuard();
+    }
+    const startAuthEpoch = getAuthSessionEpoch();
+    return () => getAuthSessionEpoch() === startAuthEpoch;
+  };
+
+  const refetchAccountStateAfterTimeout = async (
+    accountId: string,
+  ): Promise<"connected" | "removed" | "disconnected_or_unknown"> => {
+    void queryClient.invalidateQueries({ queryKey: ["messaging_accounts"] });
+    void queryClient.invalidateQueries({ queryKey: ["accounts-needing-reauth"] });
+    void queryClient.invalidateQueries({ queryKey: ["whatsapp-reconnectable-qr"] });
+    void queryClient.invalidateQueries({ queryKey: ["social_accounts"] });
+
+    const [qrRefetch] = await Promise.all([
+      Promise.resolve(refetchQrAccounts()).catch(() => undefined),
+      queryClient.refetchQueries({ queryKey: ["social_accounts"] }).catch(() => undefined),
+    ]);
+
+    const socialAccountEntries = queryClient.getQueriesData<Array<{ id?: string; is_active?: boolean }>>({
+      queryKey: ["social_accounts"],
+    });
+    const isNowActive = socialAccountEntries.some(
+      ([, rows]) =>
+        Array.isArray(rows) &&
+        rows.some((row) => row?.id === accountId && row?.is_active !== false),
+    );
+    if (isNowActive) return "connected";
+
+    const qrRows = qrRefetch?.data;
+    if (Array.isArray(qrRows) && !qrRows.some((account) => account.id === accountId)) {
+      return "removed";
+    }
+    return "disconnected_or_unknown";
+  };
+
   // Reconnect-in-place keeps the account row, so the AI agent setup and history attached
   // to it survive; the scanner that mounts on success polls the same id.
   // Both list-initiated reconnects and mismatch retries inside the scanner share this lock
@@ -311,33 +371,56 @@ export function WhatsAppSetup({
   const invokeReconnectQr = async (accountId: string): Promise<QrReconnectResponse | null> => {
     const releaseLock = tryAcquireQrReconnectLock(accountId);
     if (!releaseLock) return null;
+    const isSessionActive = captureQrSessionGuard();
     try {
-      return await requestQrReconnect(accountId);
+      const result = await requestQrReconnect(accountId);
+      return isSessionActive() ? result : null;
     } finally {
       releaseLock();
     }
   };
 
-  const handleQrReconnect = async (accountId: string, opener?: HTMLElement | null) => {
-    const result = await invokeReconnectQr(accountId);
-    if (!result) return;
-    const { data, error, refusalCode } = result;
-    if (error || data?.error) {
-      if (refusalCode === WHATSAPP_OPERATION_IN_PROGRESS) {
-        toast({
-          platform: "whatsapp",
-          title: t("setup.qrReconnectBusyTitle", "Couldn't start the reconnect"),
-          description: t(
-            "setup.qrReconnectBusyDesc",
-            "This number is busy with another action right now. Wait a minute and try again.",
-          ),
-          variant: "destructive",
-        });
-        return;
-      }
-      toast({ platform: "whatsapp", title: t("setup.qrReconnectFailed", "Couldn't start the reconnect. Try again in a minute."), variant: "destructive" });
+  const showQrReconnectErrorToast = (refusalCode: string | null | undefined) => {
+    if (refusalCode === WHATSAPP_OPERATION_IN_PROGRESS) {
+      toast({
+        platform: "whatsapp",
+        title: t("setup.qrReconnectBusyTitle", "Couldn't start the reconnect"),
+        description: t(
+          "setup.qrReconnectBusyDesc",
+          "This number is busy with another action right now. Wait a minute and try again.",
+        ),
+        variant: "destructive",
+      });
       return;
     }
+    toast({
+      platform: "whatsapp",
+      title: t("setup.qrReconnectFailed", "Couldn't start the reconnect. Try again in a minute."),
+      variant: "destructive",
+    });
+  };
+
+  const handleQrReconnect = async (accountId: string, opener?: HTMLElement | null) => {
+    const isSessionActive = captureQrSessionGuard();
+    const result = await invokeReconnectQr(accountId);
+    if (!result || !isSessionActive()) return;
+    const { data, error, refusalCode, timedOut } = result;
+    if (timedOut) {
+      const outcome = await refetchAccountStateAfterTimeout(accountId);
+      if (!isSessionActive()) return;
+      if (outcome === "connected") {
+        if (isMountedRef.current) onReconnected?.(accountId);
+        return;
+      }
+      if (outcome === "removed") return;
+      showQrReconnectErrorToast(null);
+      return;
+    }
+    if (error || data?.error) {
+      showQrReconnectErrorToast(refusalCode);
+      return;
+    }
+    if (!isMountedRef.current) return;
     qrOpenerRef.current = opener ?? null;
     setQrAccountId(accountId);
   };

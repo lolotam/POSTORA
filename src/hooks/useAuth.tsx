@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, ReactNode } from "react";
 import { User, Session } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
-import { emitSignedOutEvent } from "@/lib/authEvents";
+import { advanceAuthSessionEpoch, emitSignedOutEvent } from "@/lib/authEvents";
 
 interface Profile {
   id: string;
@@ -49,6 +49,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+
+  // Track the current user and dedupe sign-out emission between onAuthStateChange
+  // and signOut() so delayed async cleanup never wipes a newer user's locks.
+  const activeUserIdRef = useRef<string | null>(null);
+  const signOutEmittedRef = useRef(false);
+  const signOutEventCountRef = useRef(0);
 
   // `onAuthStateChange` fires INITIAL_SESSION the moment it subscribes and
   // `getSession()` resolves with the same session a tick later, so both arms of
@@ -101,14 +107,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         // Defer profile fetch with setTimeout to avoid deadlock
         if (session?.user) {
+          if (activeUserIdRef.current !== null && activeUserIdRef.current !== session.user.id) {
+            advanceAuthSessionEpoch();
+          }
+          activeUserIdRef.current = session.user.id;
+          signOutEmittedRef.current = false;
           setTimeout(() => {
             fetchProfile(session.user.id);
           }, 0);
         } else {
+          const endedUserId = activeUserIdRef.current;
+          activeUserIdRef.current = null;
           setProfile(null);
           profileRequestRef.current = null;
           if (event === "SIGNED_OUT") {
-            emitSignedOutEvent();
+            signOutEventCountRef.current += 1;
+            if (!signOutEmittedRef.current) {
+              signOutEmittedRef.current = true;
+              emitSignedOutEvent({ userId: endedUserId });
+            }
+          } else if (endedUserId !== null) {
+            advanceAuthSessionEpoch();
           }
         }
       }
@@ -119,6 +138,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setSession(session);
       setUser(session?.user ?? null);
       if (session?.user) {
+        if (activeUserIdRef.current === null) {
+          activeUserIdRef.current = session.user.id;
+        }
         fetchProfile(session.user.id);
       }
       setIsLoading(false);
@@ -169,7 +191,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const signOut = async () => {
+    const countBefore = signOutEventCountRef.current;
+    const endedUserId = activeUserIdRef.current;
     await supabase.auth.signOut();
+    // Emit before awaiting dynamic module cleanup, and only when the auth-state
+    // listener has not already emitted for this sign-out and no new user signed in.
+    if (
+      signOutEventCountRef.current === countBefore &&
+      !signOutEmittedRef.current &&
+      activeUserIdRef.current === endedUserId
+    ) {
+      signOutEmittedRef.current = true;
+      activeUserIdRef.current = null;
+      emitSignedOutEvent({ userId: endedUserId });
+    }
     try {
       const { clearMentionsSessionState } = await import("@/hooks/useThreadsMentions");
       clearMentionsSessionState();
@@ -182,7 +217,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setSession(null);
     setProfile(null);
     profileRequestRef.current = null;
-    emitSignedOutEvent();
   };
 
   const refreshProfile = async () => {

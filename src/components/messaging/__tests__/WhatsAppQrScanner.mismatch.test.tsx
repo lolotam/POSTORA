@@ -1,14 +1,22 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { supabase } from "@/integrations/supabase/client";
+import { emitSignedOutEvent } from "@/lib/authEvents";
 import { WhatsAppQrScanner } from "../WhatsAppQrScanner";
+
+const translateOverride = vi.hoisted(() => ({
+  fn: null as ((key: string, fallback?: string) => string | undefined) | null,
+}));
 
 const translate = vi.hoisted(() => (
   key: string,
   fallback?: string | Record<string, unknown>,
   options?: Record<string, unknown>,
 ) => {
-  const template = typeof fallback === "string" ? fallback : key;
+  const overridden = translateOverride.fn && typeof fallback === "string"
+    ? translateOverride.fn(key, fallback)
+    : undefined;
+  const template = overridden ?? (typeof fallback === "string" ? fallback : key);
   const vars = typeof fallback === "string" ? options : fallback;
   if (!vars || typeof vars !== "object") return template;
   return template.replace(/\{\{(\w+)\}\}/g, (_, name: string) => String(vars[name] ?? ""));
@@ -21,6 +29,9 @@ vi.mock("react-i18next", () => ({
   initReactI18next: { type: "3rdParty", init: () => {} },
 }));
 
+const toastSpy = vi.hoisted(() => vi.fn());
+vi.mock("@/hooks/use-toast", () => ({ toast: toastSpy }));
+
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
@@ -31,6 +42,7 @@ vi.mock("@/integrations/supabase/client", () => ({
 describe("WhatsAppQrScanner mismatch handling", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    translateOverride.fn = null;
   });
 
   afterEach(() => {
@@ -635,5 +647,110 @@ describe("WhatsAppQrScanner mismatch handling", () => {
       ).toBeInTheDocument();
     });
     expect(cloneSpy).not.toHaveBeenCalled();
+  });
+
+  it("displays the translated fallback message instead of raw English text when a mismatch retry times out", async () => {
+    translateOverride.fn = (key: string) =>
+      key === "qr.refreshFailedFallback" ? "مقدرناش نحدّث كود QR" : undefined;
+
+    const onReconnectQr = vi.fn().mockResolvedValue({
+      data: null,
+      error: new Error("QR reconnect request timed out"),
+      refusalCode: null,
+      timedOut: true,
+    });
+
+    invoke.mockResolvedValue({
+      data: {
+        success: true,
+        social_account_id: "acc-qr-1",
+        qr: null,
+        state: "number_mismatch",
+        expected_last4: "0350",
+      },
+      error: null,
+    });
+
+    render(
+      <WhatsAppQrScanner
+        socialAccountId="acc-qr-1"
+        onComplete={vi.fn()}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("You scanned a different phone. This connection belongs to the number ending 0350."),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+
+    await waitFor(() => {
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "QR refresh failed",
+          description: "مقدرناش نحدّث كود QR",
+          variant: "destructive",
+        }),
+      );
+    });
+    expect(toastSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        description: "QR reconnect request timed out",
+      }),
+    );
+  });
+
+  it("drops a mismatch-retry result and shows no toast or QR update if the auth session ended while in flight", async () => {
+    let resolveRetry!: (value: { data: { qr: string; state: string }; error: null }) => void;
+    const retryPromise = new Promise<{ data: { qr: string; state: string }; error: null }>((resolve) => {
+      resolveRetry = resolve;
+    });
+    const onReconnectQr = vi.fn().mockReturnValue(retryPromise);
+
+    invoke.mockResolvedValue({
+      data: {
+        success: true,
+        social_account_id: "acc-qr-1",
+        qr: null,
+        state: "number_mismatch",
+        expected_last4: "0350",
+      },
+      error: null,
+    });
+
+    render(
+      <WhatsAppQrScanner
+        socialAccountId="acc-qr-1"
+        onComplete={vi.fn()}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("You scanned a different phone. This connection belongs to the number ending 0350."),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+    expect(onReconnectQr).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      emitSignedOutEvent();
+    });
+
+    await act(async () => {
+      resolveRetry({
+        data: { qr: "stale-session-qr", state: "connecting" },
+        error: null,
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole("img", { name: "WhatsApp connection QR code" })).not.toBeInTheDocument();
+    expect(toastSpy).not.toHaveBeenCalled();
   });
 });

@@ -10,12 +10,15 @@ import {
   WHATSAPP_OPERATION_IN_PROGRESS,
   readBridgeRefusalCode,
 } from "@/lib/whatsappOperationCodes";
+import { getAuthSessionEpoch } from "@/lib/authEvents";
 
 export interface QrReconnectResponse {
   data: { qr?: string | null; state?: string | null; error?: string } | null;
   error: { message?: string; context?: unknown } | null;
   /** Pre-decoded refusal code when the parent already inspected the response body under its lock. */
   refusalCode?: string | null;
+  /** True when the client deadline aborted the reconnect request before a response settled. */
+  timedOut?: boolean;
 }
 
 interface WhatsAppQrScannerProps {
@@ -423,6 +426,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   // The owner chose to scan the right phone: restart the same connection's QR flow.
   const restartScan = async () => {
     if (reconnectInFlight.current) return;
+    const startAuthEpoch = getAuthSessionEpoch();
     setIsReconnecting(true);
     // Invalidate everything already in flight before the new attempt starts.
     pollGeneration.current += 1;
@@ -439,7 +443,10 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
         : await supabase.functions.invoke("whatsapp-evolution-bridge", {
             body: { action: "reconnect_qr", social_account_id: socialAccountId },
           });
-      if (!invokeResult || !isMounted.current) return;
+      if (!invokeResult || !isMounted.current || getAuthSessionEpoch() !== startAuthEpoch) return;
+      if ("timedOut" in invokeResult && invokeResult.timedOut) {
+        throw new Error(t("qr.refreshFailedFallback", "Unable to refresh QR code"));
+      }
       const { data, error: invokeError } = invokeResult;
       if (invokeError || data?.error) {
         // The bridge answers a refusal with the code as its message, so the code is read
@@ -452,7 +459,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
           predecodedCode !== undefined
             ? predecodedCode
             : await readBridgeRefusalCode({ data, error: invokeError });
-        if (!isMounted.current) return;
+        if (!isMounted.current || getAuthSessionEpoch() !== startAuthEpoch) return;
         if (code === WHATSAPP_OPERATION_IN_PROGRESS) {
           const message = t(
             "qr.busy",
@@ -476,7 +483,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       // is left to land and describe the current state.
       pollGeneration.current += 1;
     } catch (err) {
-      if (!isMounted.current) return;
+      if (!isMounted.current || getAuthSessionEpoch() !== startAuthEpoch) return;
       const message = err instanceof Error ? err.message : t("qr.refreshFailedFallback", "Unable to refresh QR code");
       setError(message);
       toast({ platform: "whatsapp", title: t("qr.refreshFailed", "QR refresh failed"), description: message, variant: "destructive" });

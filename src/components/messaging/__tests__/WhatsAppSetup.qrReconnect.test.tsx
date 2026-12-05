@@ -1126,5 +1126,104 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     expect(nameEl.contains(idEl)).toBe(false);
     expect(idEl.contains(nameEl)).toBe(false);
   });
+
+  it("allows a slow reconnect past 60s within the derived server worst-case margin", async () => {
+    expect(QR_RECONNECT_TIMEOUT_MS).toBeGreaterThan(100_000);
+    expect(QR_RECONNECT_TIMEOUT_MS).toBeLessThan(180_000);
+
+    mockMetaAccounts.current = [];
+    let capturedSignal: AbortSignal | undefined;
+    let resolveSlowReconnect!: (value: {
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }) => void;
+    invoke.mockImplementation((_fn: string, options?: { signal?: AbortSignal }) => {
+      capturedSignal = options?.signal;
+      return new Promise((resolve) => {
+        resolveSlowReconnect = resolve;
+      });
+    });
+
+    vi.useFakeTimers();
+    try {
+      renderSetup();
+
+      fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(75_000);
+      });
+
+      expect(capturedSignal?.aborted).toBe(false);
+      expect(toastSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolveSlowReconnect({
+          data: { success: true, social_account_id: "qr-acc-1", qr: "slow-qr", state: "connecting" },
+          error: null,
+        });
+        await Promise.resolve();
+      });
+
+      expect(screen.getByTestId("qr-scanner")).toBeInTheDocument();
+      expect(toastSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refetches account state on timeout and skips failure toast when the account actually reconnected", async () => {
+    mockMetaAccounts.current = [];
+    invoke.mockImplementation(() => new Promise<never>(() => {}));
+    const onReconnected = vi.fn();
+
+    let accountNowActive = false;
+    currentQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    currentQueryClient.setQueryData(["social_accounts", "user-1"], []);
+    const unsubscribeSocial = currentQueryClient.getQueryCache().subscribe(() => {});
+    // Register an active observer for social_accounts that returns the activated account after timeout.
+    const socialObserverQuery = currentQueryClient.fetchQuery({
+      queryKey: ["social_accounts", "user-1"],
+      queryFn: () =>
+        Promise.resolve(
+          accountNowActive ? [{ id: "qr-acc-1", platform: "whatsapp", is_active: true }] : [],
+        ),
+    });
+    await socialObserverQuery;
+
+    mockQrAccounts.refetch = vi.fn(async () => ({
+      data: accountNowActive ? [] : [qrAccount],
+    }));
+
+    vi.useFakeTimers();
+    try {
+      render(
+        <QueryClientProvider client={currentQueryClient}>
+          <MemoryRouter>
+            <WhatsAppSetup connectedAccounts={[]} onReconnected={onReconnected} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // Server finishes saving/activating right before the client timeout triggers.
+      accountNowActive = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS);
+      });
+
+      expect(mockQrAccounts.refetch).toHaveBeenCalledTimes(1);
+      expect(onReconnected).toHaveBeenCalledWith("qr-acc-1");
+      expect(toastSpy).not.toHaveBeenCalled();
+    } finally {
+      unsubscribeSocial();
+      vi.useRealTimers();
+    }
+  });
 });
 

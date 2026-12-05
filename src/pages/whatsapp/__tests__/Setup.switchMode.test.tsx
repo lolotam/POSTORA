@@ -2738,4 +2738,209 @@ describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", 
       });
     }
   });
+
+  it("remounts WhatsAppSetup on in-place user A->B switch without unmounting Setup so B never inherits A's open scanner or pending reconnect", async () => {
+    const userADeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    let reconnectCalls = 0;
+
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      const action = options?.body?.action;
+      if (action === "reconnect_qr") {
+        reconnectCalls += 1;
+        if (reconnectCalls === 1) {
+          return Promise.resolve({
+            data: { success: true, social_account_id: "qr-acc-1", qr: "user-a-initial-qr", state: "connecting" },
+            error: null,
+          });
+        }
+        return userADeferred.promise;
+      }
+      if (action === "get_qr_status") {
+        return Promise.resolve({
+          data: {
+            success: true,
+            social_account_id: "qr-acc-1",
+            qr: null,
+            state: "number_mismatch",
+            expected_last4: "0350",
+          },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const renderInPlaceTree = () => (
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/messaging/whatsapp/setup"]}>
+          <Setup />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    try {
+      const view = render(renderInPlaceTree());
+      const userARow = await screen.findByTestId("reconnectable-account");
+      await userEvent.click(within(userARow).getByRole("button", { name: "Reconnect" }));
+
+      const dialog = await screen.findByRole("dialog");
+      const retryBtn = await within(dialog).findByRole("button", { name: "Scan the right phone" });
+      await userEvent.click(retryBtn);
+
+      // Switch directly from User A to User B in-place without unmounting Setup.
+      messagingState.userId = "user-2";
+      reconnectableState.qr = [
+        {
+          id: "qr-acc-2",
+          platform_user_id: "96597950351",
+          platform_username: "User B QR",
+          connection_mode: "evolution_qr",
+          updated_at: "2026-10-02T12:00:00Z",
+        },
+      ];
+      view.rerender(renderInPlaceTree());
+
+      // Remounted WhatsAppSetup for User B must have closed User A's scanner and unlocked User B's controls.
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      const userBRow = await screen.findByTestId("reconnectable-account");
+      expect(within(userBRow).getByText("User B QR")).toBeInTheDocument();
+      expect(within(userBRow).getByRole("button", { name: "Reconnect" })).toBeEnabled();
+      expect(within(userBRow).getByRole("button", { name: "Delete permanently" })).toBeEnabled();
+
+      // Settling User A's deferred reconnect must NOT open a scanner or toast in User B's session.
+      await act(async () => {
+        userADeferred.resolve({
+          data: { success: true, social_account_id: "qr-acc-1", qr: "stale-user-a-qr", state: "connecting" },
+          error: null,
+        });
+        await userADeferred.promise;
+      });
+
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(toastSpy).not.toHaveBeenCalled();
+    } finally {
+      userADeferred.resolve({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "cleanup-a", state: "connecting" },
+        error: null,
+      });
+    }
+  });
+
+  it.each([
+    [
+      "success",
+      {
+        data: { success: true, social_account_id: "qr-acc-1", qr: "stale-qr", state: "connecting" },
+        error: null,
+      },
+    ],
+    [
+      "failure",
+      {
+        data: null,
+        error: new Error("late failure from previous session"),
+      },
+    ],
+  ])("drops a late %s reconnect result from an ended auth session with no toast or scanner state update", async (_kind, settledOutcome) => {
+    const userADeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string } | null;
+      error: Error | null;
+    }>();
+    invokeMock.mockReturnValueOnce(userADeferred.promise);
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const renderInPlaceTree = () => (
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/messaging/whatsapp/setup"]}>
+          <Setup />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    try {
+      const view = render(renderInPlaceTree());
+      const userARow = await screen.findByTestId("reconnectable-account");
+      await userEvent.click(within(userARow).getByRole("button", { name: "Reconnect" }));
+
+      // Switch directly to User B while User A's reconnect is still pending.
+      messagingState.userId = "user-2";
+      reconnectableState.qr = [
+        {
+          id: "qr-acc-2",
+          platform_user_id: "96597950351",
+          platform_username: "User B QR",
+          connection_mode: "evolution_qr",
+          updated_at: "2026-10-02T12:00:00Z",
+        },
+      ];
+      view.rerender(renderInPlaceTree());
+      await screen.findByText("User B QR");
+
+      await act(async () => {
+        userADeferred.resolve(settledOutcome);
+        await userADeferred.promise;
+      });
+
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(toastSpy).not.toHaveBeenCalled();
+    } finally {
+      userADeferred.resolve({ data: null, error: null });
+    }
+  });
+
+  it("scopes sign-out lock clearing to the signed-out userId so a delayed sign-out for user A never clears user B's lock", async () => {
+    const userBDeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    invokeMock.mockReturnValue(userBDeferred.promise);
+
+    messagingState.userId = "user-2";
+    reconnectableState.qr = [
+      {
+        id: "qr-acc-2",
+        platform_user_id: "96597950351",
+        platform_username: "User B QR",
+        connection_mode: "evolution_qr",
+        updated_at: "2026-10-02T12:00:00Z",
+      },
+    ];
+
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+      const userBRow = await screen.findByTestId("reconnectable-account");
+      const reconnectBtn = within(userBRow).getByRole("button", { name: "Reconnect" });
+      await userEvent.click(reconnectBtn);
+      expect(reconnectBtn).toBeDisabled();
+
+      act(() => {
+        emitSignedOutEvent({ userId: "user-1" });
+      });
+
+      expect(reconnectBtn).toBeDisabled();
+
+      await act(async () => {
+        userBDeferred.resolve({
+          data: { success: true, social_account_id: "qr-acc-2", qr: "b-qr", state: "connecting" },
+          error: null,
+        });
+        await userBDeferred.promise;
+      });
+
+      await waitFor(() => expect(reconnectBtn).toBeEnabled());
+    } finally {
+      userBDeferred.resolve({
+        data: { success: true, social_account_id: "qr-acc-2", qr: "cleanup-b", state: "connecting" },
+        error: null,
+      });
+    }
+  });
 });

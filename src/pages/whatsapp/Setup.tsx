@@ -21,7 +21,11 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useMessagingAccounts, type MessagingAccount } from "@/hooks/useMessaging";
-import { AUTH_SIGNED_OUT_EVENT } from "@/lib/authEvents";
+import {
+  AUTH_SIGNED_OUT_EVENT,
+  getAuthSessionEpoch,
+  type SignedOutEventDetail,
+} from "@/lib/authEvents";
 import { useWhatsAppDisconnect } from "@/hooks/useWhatsAppConnect";
 
 const TABS = ["connect", "webhooks", "diagnostics"] as const;
@@ -188,6 +192,8 @@ type ScopedQrReconnectLock = {
 
 const setupQrReconnectLocksByUser = new Map<string, ScopedQrReconnectLock>();
 const setupQrReconnectListeners = new Set<() => void>();
+let activeSetupUserScope: string | null = null;
+let activeSetupUserEpoch = 0;
 
 function notifyQrReconnectListeners(): void {
   for (const listener of setupQrReconnectListeners) {
@@ -195,7 +201,20 @@ function notifyQrReconnectListeners(): void {
   }
 }
 
-function clearSetupQrReconnectLocks(): void {
+function clearSetupQrReconnectLocks(event?: Event): void {
+  const signedOutUserId = (event as CustomEvent<SignedOutEventDetail> | undefined)?.detail?.userId;
+  if (typeof signedOutUserId === "string" && signedOutUserId.length > 0) {
+    if (activeSetupUserScope === signedOutUserId) {
+      activeSetupUserScope = null;
+      activeSetupUserEpoch += 1;
+    }
+    if (setupQrReconnectLocksByUser.delete(signedOutUserId)) {
+      notifyQrReconnectListeners();
+    }
+    return;
+  }
+  activeSetupUserScope = null;
+  activeSetupUserEpoch += 1;
   if (setupQrReconnectLocksByUser.size === 0) return;
   setupQrReconnectLocksByUser.clear();
   notifyQrReconnectListeners();
@@ -304,12 +323,22 @@ export default function Setup() {
     (accountId: string) => tryAcquireSetupQrReconnectLock(userScopeKey, accountId),
     [userScopeKey],
   );
+  const captureSessionGuard = useCallback(() => {
+    const startUserScope = userScopeKey;
+    const startSetupEpoch = activeSetupUserEpoch;
+    const startAuthEpoch = getAuthSessionEpoch();
+    return () =>
+      activeSetupUserScope === startUserScope &&
+      activeSetupUserEpoch === startSetupEpoch &&
+      getAuthSessionEpoch() === startAuthEpoch;
+  }, [userScopeKey]);
   const qrReconnectLock = useMemo<WhatsAppQrReconnectLock>(
     () => ({
       reconnectingId: qrReconnectingId,
       tryAcquire: tryAcquireQrReconnectLock,
+      captureSessionGuard,
     }),
-    [qrReconnectingId, tryAcquireQrReconnectLock],
+    [captureSessionGuard, qrReconnectingId, tryAcquireQrReconnectLock],
   );
   const blockedCleanupTokenRef = useRef<string | null>(null);
   const clearDisconnectMarkers = useCallback((accountIds: readonly string[]) => {
@@ -409,6 +438,10 @@ export default function Setup() {
   const queuedTabRef = useRef<string | null>(null);
 
   useLayoutEffect(() => {
+    if (activeSetupUserScope !== null && activeSetupUserScope !== userScopeKey) {
+      activeSetupUserEpoch += 1;
+    }
+    activeSetupUserScope = userScopeKey;
     setupPathnameRef.current = location.pathname;
     locationRef.current = {
       pathname: location.pathname,
@@ -811,11 +844,12 @@ export default function Setup() {
     : hasAccountParam
       ? (requestedAccount?.id ?? null)
       : null;
-  const setupScopeKey = isAccountTransitionScoped
+  const accountScopeKey = isAccountTransitionScoped
     ? rawRequestedAccountId
     : hasAccountParam
       ? requestedAccountId
       : "all";
+  const setupScopeKey = `${userScopeKey}:${accountScopeKey ?? ""}`;
 
   const selectTab = (tab: string) => {
     const navigation = dataRouterContextRef.current?.router.state.navigation;
