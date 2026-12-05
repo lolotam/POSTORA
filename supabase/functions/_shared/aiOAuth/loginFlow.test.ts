@@ -20,11 +20,12 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
   const queryFilters: Array<{ op: string; filters: Array<{ op: string; column: string; value: unknown }> }> = [];
   const rows = stateRows;
 
-  type Filter = { op: "eq" | "gt" | "lte" | "like"; column: string; value: unknown };
+  type Filter = { op: "eq" | "gt" | "lte" | "like" | "is"; column: string; value: unknown };
 
   function matches(row: Record<string, unknown>, filters: Filter[]) {
     return filters.every((f) => {
       if (f.op === "eq") return row[f.column] === f.value;
+      if (f.op === "is") return (row[f.column] ?? null) === f.value;
       if (f.op === "gt") return String(row[f.column] ?? "") > String(f.value);
       if (f.op === "like") {
         if (typeof row[f.column] !== "string") return false;
@@ -71,6 +72,14 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
           const builder = {
             eq(column: string, value: unknown) {
               filters.push({ op: "eq", column, value });
+              return builder;
+            },
+            is(column: string, value: unknown) {
+              filters.push({ op: "is", column, value });
+              return builder;
+            },
+            gt(column: string, value: unknown) {
+              filters.push({ op: "gt", column, value });
               return builder;
             },
             select(_cols: string) {
@@ -898,4 +907,62 @@ Deno.test("Issue #567: cancelling device login preserves pending PKCE rows, disc
   assertEquals(err.message.includes("pkce-state-secret"), false);
   assertEquals(err.message.includes("400"), false);
   assert(err.message.includes("[REDACTED]"));
+  assertEquals(rows.map((r) => r.state), ["other-provider-pkce"], "failed exchange must delete claimed PKCE row");
+});
+
+Deno.test("Issue #567 round 3: disconnect during paused PKCE exchange fences finishLogin from saving credentials", async () => {
+  const nowMs = 1_700_000_000_000;
+  const storedState = "pkce-inflight-state";
+  const { admin, rows, rpcCalls } = fakeAdmin([
+    {
+      state: storedState,
+      provider_code: "anthropic",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "pkce-inflight-verifier",
+      redirect_uri: "https://platform.claude.com/oauth/code/callback",
+      expires_at: new Date(nowMs + 60_000).toISOString(),
+    },
+  ]);
+
+  let resolveExchange!: (res: Response) => void;
+  let markExchangeStarted!: () => void;
+  const exchangeStarted = new Promise<void>((resolve) => {
+    markExchangeStarted = resolve;
+  });
+
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => nowMs,
+    fetch: () => {
+      markExchangeStarted();
+      return new Promise<Response>((resolve) => {
+        resolveExchange = resolve;
+      });
+    },
+  };
+
+  const inflightFinish = finishLogin(
+    deps,
+    "anthropic",
+    `http://localhost:53692/callback?code=auth-code&state=${storedState}`,
+    "user-1",
+  );
+  await exchangeStarted;
+
+  // A concurrent replay while the first exchange is in flight must be rejected.
+  const replayErr = await assertRejects(
+    () => finishLogin(deps, "anthropic", `http://localhost:53692/callback?code=auth-code&state=${storedState}`, "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(replayErr.code, "invalid_state");
+
+  // Disconnect cancels the in-exchange PKCE row while exchangeCode is paused.
+  await cancelPendingProviderLogins(deps, "anthropic");
+  assertEquals(rows.length, 0);
+
+  resolveExchange(Response.json({ access_token: "sk-ant-race", refresh_token: "ref-race", expires_in: 3600 }));
+  const err = await assertRejects(() => inflightFinish, AiOAuthError);
+  assertEquals(err.code, "invalid_state");
+  assertEquals(rpcCalls.filter((c) => c.name === "save_ai_oauth_credentials").length, 0);
 });

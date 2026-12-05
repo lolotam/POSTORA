@@ -91,13 +91,14 @@ interface DeviceSessionState {
   verificationUri: string;
   userCode: string | null;
   intervalSec: number;
-  expiresAtMs: number | null;
+  expiresAtMs: number;
   consecutiveErrors: number;
   status: 'polling' | 'expired' | 'denied' | 'error';
   message?: string;
 }
 
 const MAX_RETRY_BACKOFF_SEC = 30;
+const LEGACY_DEVICE_MAX_POLL_MS = 15 * 60_000;
 
 function nextDevicePollDelaySec(intervalSec: number, consecutiveErrors: number): number {
   if (consecutiveErrors <= 0) return intervalSec;
@@ -125,10 +126,7 @@ function nextPollStateAfterError(
   }
   const nextIntervalSec = code === 'poll_too_fast' ? prev.intervalSec + 1 : prev.intervalSec;
   const nextConsecutiveErrors = code === 'poll_too_fast' ? 0 : prev.consecutiveErrors + 1;
-  if (
-    prev.expiresAtMs !== null &&
-    (nowMs >= prev.expiresAtMs || nowMs + nextIntervalSec * 1000 >= prev.expiresAtMs)
-  ) {
+  if (nowMs >= prev.expiresAtMs || nowMs + nextIntervalSec * 1000 >= prev.expiresAtMs) {
     return { ...prev, status: 'expired', message: ERROR_MESSAGES.device_expired };
   }
   // Transient network / 5xx / exchange_failed errors retry with backoff until expiry.
@@ -201,10 +199,8 @@ export function SubscriptionLoginSection({
     let cancelled = false;
     const effectEpoch = flowEpochRef.current;
     const attemptId = deviceSession.attemptId;
-    const remainingSec = deviceSession.expiresAtMs !== null
-      ? (deviceSession.expiresAtMs - Date.now()) / 1000
-      : null;
-    if (remainingSec !== null && remainingSec <= deviceSession.intervalSec) {
+    const remainingSec = (deviceSession.expiresAtMs - Date.now()) / 1000;
+    if (remainingSec <= deviceSession.intervalSec) {
       setDeviceSession((prev) =>
         prev && prev.attemptId === attemptId && prev.status === 'polling'
           ? { ...prev, status: 'expired', message: ERROR_MESSAGES.device_expired }
@@ -213,7 +209,7 @@ export function SubscriptionLoginSection({
       return;
     }
     const rawDelaySec = nextDevicePollDelaySec(deviceSession.intervalSec, deviceSession.consecutiveErrors);
-    const delaySec = remainingSec !== null && rawDelaySec >= remainingSec
+    const delaySec = rawDelaySec >= remainingSec
       ? Math.max(deviceSession.intervalSec, remainingSec - 0.5)
       : rawDelaySec;
     const timer = window.setTimeout(async () => {
@@ -325,8 +321,8 @@ export function SubscriptionLoginSection({
       popup = null;
     }
     try {
-      const startedAtClientMs = Date.now();
       const started = await startDevice.mutateAsync(oauthProvider);
+      const receivedAtMs = Date.now();
       if (!mountedRef.current || flowEpochRef.current !== startEpoch) {
         if (popup && !popup.closed) {
           try {
@@ -338,10 +334,9 @@ export function SubscriptionLoginSection({
         cancelMutateRef.current({ provider: oauthProvider, attemptId: started.attempt_id }).catch(() => {});
         return;
       }
-      // Compute the local deadline from the server-provided relative lifetime
-      // anchored to the browser clock so browser clock skew never expires a
-      // valid session before polling; fall back to server-authoritative expiry
-      // when expires_in_sec is absent.
+      // Anchor the relative lifetime to response receipt so start request
+      // latency is not subtracted twice; legacy responses without expires_in_sec
+      // get a conservative elapsed-time cap so failures cannot retry forever.
       const remainingSec = typeof started.expires_in_sec === 'number' && Number.isFinite(started.expires_in_sec)
         ? started.expires_in_sec
         : null;
@@ -350,7 +345,7 @@ export function SubscriptionLoginSection({
         verificationUri: started.verification_uri,
         userCode: started.user_code,
         intervalSec: started.interval_sec,
-        expiresAtMs: remainingSec !== null ? startedAtClientMs + remainingSec * 1000 : null,
+        expiresAtMs: receivedAtMs + (remainingSec !== null ? remainingSec * 1000 : LEGACY_DEVICE_MAX_POLL_MS),
         consecutiveErrors: 0,
         status: 'polling',
       });

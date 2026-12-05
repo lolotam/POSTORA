@@ -827,4 +827,128 @@ describe('SubscriptionLoginSection', () => {
       open.mockRestore();
     }
   });
+
+  it('Issue #567 round 3: anchors expires_in_sec to response receipt after slow startDevice', async () => {
+    vi.useFakeTimers();
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    try {
+      h.caps = {
+        enabled: true,
+        providers: [
+          {
+            provider_code: 'openai',
+            oauth_provider: 'openai-codex',
+            name: 'OpenAI',
+            active: true,
+            status: 'not_connected',
+            account_label: null,
+            expires_at: null,
+            models: ['gpt-5.4-codex'],
+            flow: 'device_code',
+            supports_paste_fallback: true,
+          },
+        ],
+      };
+
+      const baseNow = new Date('2026-12-01T00:00:00.000Z').getTime();
+      vi.setSystemTime(baseNow);
+      let resolveStart!: (value: unknown) => void;
+      h.startDevice.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStart = resolve;
+          }),
+      );
+      h.pollDevice.mockResolvedValueOnce({ status: 'connected', account_label: 'slow-start@example.com' });
+
+      render(<SubscriptionLoginSection providerCode="openai" />);
+      fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+
+      // Simulate a 4s startDevice network round-trip; remaining lifetime at receipt is 7s (> 5s interval).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+        resolveStart({
+          attempt_id: 'dev-slow-start',
+          verification_uri: 'https://auth.openai.com/codex/device',
+          user_code: 'WAIT-4S',
+          interval_sec: 5,
+          expires_at: new Date(baseNow + 11_000).toISOString(),
+          expires_in_sec: 7,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(screen.getByTestId('device-user-code')).toBeInTheDocument();
+      expect(screen.queryByText(/code expired/i)).not.toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(h.pollDevice).toHaveBeenCalledTimes(1);
+      expect(toast.success).toHaveBeenCalledWith('Subscription connected');
+    } finally {
+      vi.useRealTimers();
+      open.mockRestore();
+    }
+  });
+
+  it('Issue #567 round 3: bounds legacy sessions without expires_in_sec on persistent retryable failures', async () => {
+    vi.useFakeTimers();
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    try {
+      h.caps = {
+        enabled: true,
+        providers: [
+          {
+            provider_code: 'openai',
+            oauth_provider: 'openai-codex',
+            name: 'OpenAI',
+            active: true,
+            status: 'not_connected',
+            account_label: null,
+            expires_at: null,
+            models: ['gpt-5.4-codex'],
+            flow: 'device_code',
+            supports_paste_fallback: true,
+          },
+        ],
+      };
+
+      const baseNow = new Date('2026-12-01T00:00:00.000Z').getTime();
+      vi.setSystemTime(baseNow);
+      h.startDevice.mockResolvedValueOnce({
+        attempt_id: 'dev-legacy-cap',
+        verification_uri: 'https://auth.openai.com/codex/device',
+        user_code: 'CAP-15M',
+        interval_sec: 5,
+        expires_at: new Date(baseNow + 15 * 60 * 1000).toISOString(),
+      });
+      h.pollDevice.mockRejectedValue(new Error('AI_PROVIDER_AUTH_REQUEST_FAILED'));
+
+      render(<SubscriptionLoginSection providerCode="openai" />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // Advance past the 15-minute conservative cap across persistent transient failures.
+      for (let i = 0; i < 30; i += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(35_000);
+        });
+      }
+
+      expect(screen.getByText(/code expired before confirmation/i)).toBeInTheDocument();
+      const pollsAtExpiry = h.pollDevice.mock.calls.length;
+      expect(pollsAtExpiry).toBeGreaterThan(0);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120_000);
+      });
+      expect(h.pollDevice).toHaveBeenCalledTimes(pollsAtExpiry);
+    } finally {
+      vi.useRealTimers();
+      open.mockRestore();
+    }
+  });
 });

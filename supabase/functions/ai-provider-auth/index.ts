@@ -121,9 +121,11 @@ Deno.serve(async (req) => {
       if (typeof runtime?.waitUntil === "function") runtime.waitUntil(work);
     },
     disconnect: async (provider) => {
-      // Fence any in-flight device polls or pending PKCE logins for this
-      // provider before removing the stored connection so neither can re-save
-      // credentials after disconnect.
+      // Cancel pending and in-exchange oauth_states rows for this provider
+      // before calling delete_ai_oauth_connection so in-flight device polls and
+      // PKCE exchanges cannot consume their state afterwards (this does not
+      // provide SQL-atomic fencing across a final save_ai_oauth_credentials
+      // RPC hop already in flight).
       await cancelPendingProviderLogins(loginDeps, provider);
       // Reporting not_connected after a failed delete would leave a live
       // credential the admin believes is gone.

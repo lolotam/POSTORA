@@ -30,6 +30,7 @@ const EXCHANGE_TIMEOUT_MS = 15_000;
 // by 10s so a second poll cannot overtake an active upstream request.
 const POLL_WORK_TIMEOUT_MS = 40_000;
 const POLL_LEASE_MS = POLL_WORK_TIMEOUT_MS + 10_000;
+const PKCE_EXCHANGING_MARKER = '{"kind":"pkce","exchanging":true}';
 
 function formatExchangeHttpError(
   status: number,
@@ -175,9 +176,49 @@ export async function finishLogin(
     throw new AiOAuthError("invalid_state", "the pasted text contains no state parameter");
   }
 
-  // Consume the row atomically: single use, scope and admin bound, expiry
-  // checked in SQL. Binding the admin stops a state minted by one admin from
-  // being completed by another, e.g. through a forwarded callback link.
+  // Claim the unused PKCE row atomically before exchanging the code so replay
+  // stays single-use while a concurrent disconnect can still cancel it mid-flight.
+  const claimed = await deps.admin
+    .from("oauth_states")
+    .update({ return_to: PKCE_EXCHANGING_MARKER })
+    .eq("state", parsed.state)
+    .eq("provider_code", provider)
+    .eq("scope_kind", "platform")
+    .eq("user_id", userId)
+    .is("return_to", null)
+    .gt("expires_at", new Date(deps.now()).toISOString())
+    .select("*")
+    .maybeSingle();
+  if (claimed.error || !claimed.data) {
+    throw new AiOAuthError("invalid_state", "login state is unknown, expired or already used");
+  }
+  const stored = claimed.data as { code_verifier: string };
+
+  let token: unknown;
+  try {
+    token = await exchangeCode(
+      deps,
+      client.exchangeRequest(parsed.code, parsed.state, stored.code_verifier),
+      [parsed.code, parsed.state, stored.code_verifier],
+    );
+  } catch (cause) {
+    try {
+      await deps.admin
+        .from("oauth_states")
+        .delete()
+        .eq("state", parsed.state)
+        .eq("provider_code", provider)
+        .eq("scope_kind", "platform")
+        .eq("user_id", userId)
+        .eq("return_to", PKCE_EXCHANGING_MARKER);
+    } catch {
+      // Best-effort cleanup of the claimed state after an exchange failure.
+    }
+    throw cause;
+  }
+
+  // Consume the claimed row before saving credentials so a disconnect that ran
+  // during exchangeCode fences this completion instead of reconnecting.
   const consumed = await deps.admin
     .from("oauth_states")
     .delete()
@@ -185,19 +226,13 @@ export async function finishLogin(
     .eq("provider_code", provider)
     .eq("scope_kind", "platform")
     .eq("user_id", userId)
-    .gt("expires_at", new Date(deps.now()).toISOString())
-    .select("*")
+    .eq("return_to", PKCE_EXCHANGING_MARKER)
+    .select("state")
     .maybeSingle();
   if (consumed.error || !consumed.data) {
-    throw new AiOAuthError("invalid_state", "login state is unknown, expired or already used");
+    throw new AiOAuthError("invalid_state", "login state was cancelled or superseded");
   }
-  const stored = consumed.data as { code_verifier: string };
 
-  const token = await exchangeCode(
-    deps,
-    client.exchangeRequest(parsed.code, parsed.state, stored.code_verifier),
-    [parsed.code, parsed.state, stored.code_verifier],
-  );
   // Every provider answers with its own token shape, so the client reads it.
   const { credentials, expiresAt, accountLabel } = client.credentialsFromToken(token, deps.now());
 

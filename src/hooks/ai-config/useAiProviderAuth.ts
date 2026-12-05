@@ -19,12 +19,47 @@ const POST_CONNECT_SYNC_WINDOW_MS = 15_000;
 interface SyncWatch {
   baselineKnown: boolean;
   baselineSyncedAt: string | null;
+  seededFromColdCache: boolean;
   remainingPolls: number;
   expiresAt: number;
   timerId: ReturnType<typeof setTimeout> | null;
 }
 
 const pendingSyncWatches = new WeakMap<QueryClient, Map<OAuthProviderId, SyncWatch>>();
+const providerAuthEpochs = new WeakMap<QueryClient, Map<OAuthProviderId, number>>();
+
+function getProviderEpochs(queryClient: QueryClient): Map<OAuthProviderId, number> {
+  let epochs = providerAuthEpochs.get(queryClient);
+  if (!epochs) {
+    epochs = new Map();
+    providerAuthEpochs.set(queryClient, epochs);
+  }
+  return epochs;
+}
+
+function getProviderEpoch(queryClient: QueryClient, provider: OAuthProviderId): number {
+  return getProviderEpochs(queryClient).get(provider) ?? 0;
+}
+
+function bumpProviderEpoch(queryClient: QueryClient, provider: OAuthProviderId): void {
+  const epochs = getProviderEpochs(queryClient);
+  epochs.set(provider, (epochs.get(provider) ?? 0) + 1);
+}
+
+function snapshotProviderEpochs(queryClient: QueryClient): Map<OAuthProviderId, number> {
+  return new Map(getProviderEpochs(queryClient));
+}
+
+function allProviderEpochsMatch(
+  queryClient: QueryClient,
+  snapshot: Map<OAuthProviderId, number>,
+): boolean {
+  const current = getProviderEpochs(queryClient);
+  for (const [provider, epoch] of current.entries()) {
+    if ((snapshot.get(provider) ?? 0) !== epoch) return false;
+  }
+  return true;
+}
 
 function getSyncWatches(queryClient: QueryClient): Map<OAuthProviderId, SyncWatch> {
   let watches = pendingSyncWatches.get(queryClient);
@@ -36,6 +71,7 @@ function getSyncWatches(queryClient: QueryClient): Map<OAuthProviderId, SyncWatc
 }
 
 function clearSyncWatch(queryClient: QueryClient, provider: OAuthProviderId): void {
+  bumpProviderEpoch(queryClient, provider);
   const watches = pendingSyncWatches.get(queryClient);
   const existing = watches?.get(provider);
   if (!existing) return;
@@ -52,10 +88,17 @@ function invalidateModelCatalogQueries(queryClient: QueryClient): void {
   queryClient.invalidateQueries({ queryKey: AI_PROVIDER_HEALTH_QUERY_KEY });
 }
 
+function finalizeExpiredWatch(queryClient: QueryClient, provider: OAuthProviderId, watch: SyncWatch): void {
+  if (watch.seededFromColdCache) {
+    invalidateModelCatalogQueries(queryClient);
+  }
+  clearSyncWatch(queryClient, provider);
+}
+
 function consumeSyncWatches(queryClient: QueryClient, data: AiOAuthCapabilities): boolean {
   const watches = pendingSyncWatches.get(queryClient);
   if (!watches || watches.size === 0) return false;
-  let syncCompleted = false;
+  let shouldInvalidateCatalog = false;
   const now = Date.now();
   for (const [provider, watch] of Array.from(watches.entries())) {
     const cap = data.providers.find((p) => p.oauth_provider === provider);
@@ -64,19 +107,27 @@ function consumeSyncWatches(queryClient: QueryClient, data: AiOAuthCapabilities)
     if (cap) {
       const syncedAt = cap.models_synced_at ?? null;
       if (!watch.baselineKnown) {
-        // Cold-cache watch: establish baseline from the first successful snapshot without completing.
-        watch.baselineKnown = true;
-        watch.baselineSyncedAt = syncedAt;
-      } else if (syncedAt !== null && syncedAt !== watch.baselineSyncedAt) {
+        if (!cap.models_error) {
+          // Cold-cache watch: establish baseline from the first healthy snapshot
+          // and refresh catalogue queries in case the background sync already won.
+          watch.baselineKnown = true;
+          watch.baselineSyncedAt = syncedAt;
+          watch.seededFromColdCache = true;
+          shouldInvalidateCatalog = true;
+        }
+      } else if (!cap.models_error && syncedAt !== null && syncedAt !== watch.baselineSyncedAt) {
         changed = true;
-        syncCompleted = true;
+        shouldInvalidateCatalog = true;
       }
     }
     if (changed || watch.remainingPolls <= 0 || now >= watch.expiresAt) {
+      if (!changed && watch.seededFromColdCache) {
+        shouldInvalidateCatalog = true;
+      }
       clearSyncWatch(queryClient, provider);
     }
   }
-  return syncCompleted;
+  return shouldInvalidateCatalog;
 }
 
 async function fetchAndTrackCapabilities(queryClient: QueryClient): Promise<AiOAuthCapabilities> {
@@ -91,7 +142,7 @@ function scheduleWatchTick(queryClient: QueryClient, provider: OAuthProviderId, 
   const watches = pendingSyncWatches.get(queryClient);
   if (!watches || watches.get(provider) !== watch) return;
   if (watch.remainingPolls <= 0 || Date.now() >= watch.expiresAt) {
-    clearSyncWatch(queryClient, provider);
+    finalizeExpiredWatch(queryClient, provider, watch);
     return;
   }
   if (watch.timerId !== null) clearTimeout(watch.timerId);
@@ -99,23 +150,42 @@ function scheduleWatchTick(queryClient: QueryClient, provider: OAuthProviderId, 
     if (pendingSyncWatches.get(queryClient)?.get(provider) !== watch) return;
     watch.timerId = null;
     if (watch.remainingPolls <= 0 || Date.now() >= watch.expiresAt) {
-      clearSyncWatch(queryClient, provider);
+      finalizeExpiredWatch(queryClient, provider, watch);
       return;
     }
+    const pollEpoch = getProviderEpoch(queryClient, provider);
+    const epochsBefore = snapshotProviderEpochs(queryClient);
     const pollsBeforeFetch = watch.remainingPolls;
     try {
-      await queryClient.fetchQuery({
-        queryKey: AI_PROVIDER_AUTH_QUERY_KEY,
-        queryFn: () => fetchAndTrackCapabilities(queryClient),
-        staleTime: 0,
-      });
+      // Read through the gateway directly rather than queryClient.fetchQuery so
+      // an epoch check can fence stale snapshots after disconnect.
+      const data = await aiProviderAuthGateway.capabilities();
+      if (
+        pendingSyncWatches.get(queryClient)?.get(provider) !== watch ||
+        getProviderEpoch(queryClient, provider) !== pollEpoch
+      ) {
+        return;
+      }
+      if (allProviderEpochsMatch(queryClient, epochsBefore)) {
+        queryClient.setQueryData(AI_PROVIDER_AUTH_QUERY_KEY, data);
+      }
+      if (consumeSyncWatches(queryClient, data)) {
+        invalidateModelCatalogQueries(queryClient);
+      }
     } catch {
       // Transient capabilities read failure must not stop tracking an independent background sync.
-      if (pendingSyncWatches.get(queryClient)?.get(provider) === watch && watch.remainingPolls === pollsBeforeFetch) {
+      if (
+        pendingSyncWatches.get(queryClient)?.get(provider) === watch &&
+        getProviderEpoch(queryClient, provider) === pollEpoch &&
+        watch.remainingPolls === pollsBeforeFetch
+      ) {
         watch.remainingPolls -= 1;
       }
     }
-    if (pendingSyncWatches.get(queryClient)?.get(provider) === watch) {
+    if (
+      pendingSyncWatches.get(queryClient)?.get(provider) === watch &&
+      getProviderEpoch(queryClient, provider) === pollEpoch
+    ) {
       scheduleWatchTick(queryClient, provider, watch);
     }
   }, POST_CONNECT_SYNC_POLL_MS);
@@ -126,8 +196,9 @@ function trackPostConnectSync(queryClient: QueryClient, provider: OAuthProviderI
   const current = queryClient.getQueryData<AiOAuthCapabilities>(AI_PROVIDER_AUTH_QUERY_KEY);
   const existingProvider = current?.providers.find((p) => p.oauth_provider === provider);
   const watch: SyncWatch = {
-    baselineKnown: existingProvider !== undefined,
+    baselineKnown: existingProvider !== undefined && !existingProvider.models_error,
     baselineSyncedAt: existingProvider?.models_synced_at ?? null,
+    seededFromColdCache: false,
     remainingPolls: POST_CONNECT_SYNC_MAX_POLLS,
     expiresAt: Date.now() + POST_CONNECT_SYNC_WINDOW_MS,
     timerId: null,
@@ -202,8 +273,9 @@ export function useDisconnectAiOAuth() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (provider: OAuthProviderId) => aiProviderAuthGateway.disconnect(provider),
-    onSuccess: (_result, provider) => {
+    onSuccess: async (_result, provider) => {
       clearSyncWatch(queryClient, provider);
+      await queryClient.cancelQueries({ queryKey: AI_PROVIDER_AUTH_QUERY_KEY });
       // The server confirmed the delete, so the cache says so at once: a
       // refetch that fails afterwards must not leave the login shown as connected.
       queryClient.setQueryData<AiOAuthCapabilities>(AI_PROVIDER_AUTH_QUERY_KEY, (current) =>
