@@ -1,4 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createRoot } from "react-dom/client";
+import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { supabase } from "@/integrations/supabase/client";
 import { WhatsAppQrScanner } from "../WhatsAppQrScanner";
@@ -650,7 +652,7 @@ describe("WhatsAppQrScanner mismatch handling", () => {
 
   it("displays the translated fallback message instead of raw English text when a mismatch retry times out", async () => {
     translateOverride.fn = (key: string) =>
-      key === "qr.refreshFailedFallback" ? "مقدرناش نحدّث كود QR" : undefined;
+      key === "qr.refreshFailedFallback" ? "Ù…Ù‚Ø¯Ø±Ù†Ø§Ø´ Ù†Ø­Ø¯Ù‘Ø« ÙƒÙˆØ¯ QR" : undefined;
 
     const onReconnectQr = vi.fn().mockResolvedValue({
       data: null,
@@ -690,7 +692,7 @@ describe("WhatsAppQrScanner mismatch handling", () => {
       expect(toastSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           title: "QR refresh failed",
-          description: "مقدرناش نحدّث كود QR",
+          description: "Ù…Ù‚Ø¯Ø±Ù†Ø§Ø´ Ù†Ø­Ø¯Ù‘Ø« ÙƒÙˆØ¯ QR",
           variant: "destructive",
         }),
       );
@@ -1022,4 +1024,78 @@ describe("WhatsAppQrScanner mismatch handling", () => {
       "data:image/png;base64,acc2-fresh-qr",
     );
   });
+
+  it("shows no toast when a reconnect fails in the window right after the scanner was unmounted (issue #664)", async () => {
+    let rejectRetry!: (reason: unknown) => void;
+    const retryPromise = new Promise((_resolve, reject) => {
+      rejectRetry = reject;
+    });
+    const onReconnectQr = vi.fn().mockReturnValue(retryPromise);
+    let resolveRemoved!: () => void;
+    const removed = new Promise<void>((resolve) => {
+      resolveRemoved = resolve;
+    });
+
+    invoke.mockResolvedValue({
+      data: {
+        success: true,
+        social_account_id: "acc-qr-1",
+        qr: null,
+        state: "number_mismatch",
+        expected_last4: "0350",
+      },
+      error: null,
+    });
+
+    // The harness removes the scanner in the same commit that fails the rescan. The
+    // failure is raised from a layout teardown, so it lands in the window between
+    // the commit that removed the scanner and the deferred passive teardown.
+    function Harness() {
+      useLayoutEffect(
+        () => () => {
+          rejectRetry(new Error("bridge is gone"));
+          resolveRemoved();
+        },
+        [],
+      );
+      return (
+        <WhatsAppQrScanner
+          socialAccountId="acc-qr-1"
+          onComplete={vi.fn()}
+          onReconnectQr={onReconnectQr}
+        />
+      );
+    }
+
+    // The root is created here so the removal is not wrapped in act(): the teardown
+    // of the scanner must take effect in the commit that removes it.
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<Harness />);
+    });
+
+    expect(
+      screen.getByText("You scanned a different phone. This connection belongs to the number ending 0350."),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+    });
+    expect(onReconnectQr).toHaveBeenCalledTimes(1);
+
+    // The dialog is closed while the rescan is still in flight.
+    root.render(null);
+    await removed;
+
+    // The scanner is gone, so the failure belongs to a closed dialog.
+    expect(toastSpy).not.toHaveBeenCalled();
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
 });
+

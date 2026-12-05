@@ -358,6 +358,8 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     skippedRetryCount.current = attempt + 1;
     skippedRetryTimer.current = window.setTimeout(() => {
       skippedRetryTimer.current = null;
+      // The scanner is gone: the popup was closed, so nothing may be renewed.
+      if (!isMounted.current) return;
       // The owner may have scanned, or the phone may have turned out to be the wrong
       // one, while the timer waited. There is nothing left to renew then.
       const state = statusRef.current.state;
@@ -404,14 +406,21 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       throw new Error(message);
     }
     if (data.state === "instance_not_found") {
-      clearPollingTimers(effectRunId);
       // The session is gone, so nothing may report it as connected: a completion
       // armed by an earlier "open" is dropped, and no later one is armed.
       cancelCompletionTimer();
       completionReported.current = false;
+      // The terminal answer invalidates every poll already issued for this run: an
+      // overlapping answer that lands later must not replace this state, and must
+      // not arm a completion of its own.
+      pollGeneration.current += 1;
+      clearPollingTimers(effectRunId);
+      clearSkippedRefreshRetry();
       storedQrRef.current = null;
       pinnedQrRef.current = null;
-      setStatus({ qr: null, state: "instance_not_found", expectedLast4: null });
+      const terminalStatus: QrStatus = { qr: null, state: "instance_not_found", expectedLast4: null };
+      statusRef.current = terminalStatus;
+      setStatus(terminalStatus);
       setError(null);
       return { skipped: false };
     }
@@ -439,7 +448,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     // the one nobody can scan any more.
     if (refreshQr && meaning.fresh) restartQrClock();
     return { skipped: refreshQr && !meaning.fresh };
-  }, [cancelCompletionTimer, clearPollingTimers, isStaleAccount, restartQrClock, socialAccountId]);
+  }, [cancelCompletionTimer, clearPollingTimers, clearSkippedRefreshRetry, isStaleAccount, restartQrClock, socialAccountId]);
 
   // The account changed. The reset runs in a layout effect, so it lands in the
   // same commit as the prop change: there is no window in which the new account
@@ -496,15 +505,18 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
 
   // Closing the popup unmounts the scanner: a completion still pending, or a poll answer
   // still in flight, belongs to that closed popup and must not close a newer one.
-  useEffect(() => {
+  // The teardown runs in the layout phase, so it takes effect in the same commit that
+  // removes the scanner: an answer that settles in the window before the passive
+  // cleanup would otherwise still see a mounted scanner and act on it.
+  useLayoutEffect(() => {
     isMounted.current = true;
     return () => {
       isMounted.current = false;
       cancelCompletionTimer();
-      if (skippedRetryTimer.current !== null) window.clearTimeout(skippedRetryTimer.current);
+      clearSkippedRefreshRetry();
       pollGeneration.current += 1;
     };
-  }, [cancelCompletionTimer]);
+  }, [cancelCompletionTimer, clearSkippedRefreshRetry]);
 
   const refreshQr = async () => {
     // The renewal belongs to the account that asked for it: an answer that lands
@@ -553,7 +565,14 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   // the expiry edge alone. refreshQr guards itself against overlapping a manual renewal.
   refreshQrRef.current = refreshQr;
   useEffect(() => {
-    if (expired && awaitingScan && !reconnectInFlight.current) void refreshQrRef.current?.();
+    if (!expired || !awaitingScan) return;
+    if (reconnectInFlight.current) return;
+    // The live clock is checked as well: switching to another account resets the
+    // deadline in the same commit, and the countdown state update that follows has
+    // not landed yet, so the previous account's expiry would otherwise renew the
+    // code of the account that is now on screen.
+    if (secondsUntil(qrDeadline.current) !== 0) return;
+    void refreshQrRef.current?.();
   }, [expired, awaitingScan]);
 
   // The retry is only useful while the owner is still waiting for a scan: once the
