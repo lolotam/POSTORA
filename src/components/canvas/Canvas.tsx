@@ -127,6 +127,25 @@ function backfillDraftHistoryWorkflowId(
   return changed ? updated : (prevHistory as CanvasHistoryEntry[]);
 }
 
+function isUnsavedBlankHistoryEntry(
+  entry: Pick<CanvasHistoryEntry, "workflowId" | "nodes" | "edges">,
+): boolean {
+  return entry.workflowId === null && entry.nodes.length === 0 && entry.edges.length === 0;
+}
+
+function mergeBlankBoundaryMarker(
+  tipEntry: CanvasHistoryEntry,
+  liveEntry: CanvasHistoryEntry,
+): CanvasHistoryEntry {
+  if (
+    (liveEntry.isClearedBlank || isUnsavedBlankHistoryEntry(liveEntry)) &&
+    !tipEntry.isClearedBlank
+  ) {
+    return { ...tipEntry, isClearedBlank: true };
+  }
+  return tipEntry;
+}
+
 function areHistoryEntriesEquivalent(a: CanvasHistoryEntry, b: CanvasHistoryEntry): boolean {
   if (a.workflowId !== b.workflowId) return false;
   return (
@@ -349,7 +368,7 @@ function CanvasInner() {
   }, []);
   const captureLiveHistoryEntry = useCallback((): CanvasHistoryEntry => {
     const currentViewport = parseValidViewport(pendingViewportRef.current ?? getViewport());
-    return {
+    const entry: CanvasHistoryEntry = {
       nodes: [...nodesRef.current],
       edges: [...edgesRef.current],
       workflowId: currentWorkflowIdRef.current,
@@ -359,6 +378,10 @@ function CanvasInner() {
       ...(currentViewport ? { viewport: currentViewport } : {}),
       draftSessionEpoch: draftSessionEpochRef.current,
     };
+    if (isUnsavedBlankHistoryEntry(entry)) {
+      entry.isClearedBlank = true;
+    }
+    return entry;
   }, [getViewport]);
   const runningRef = useRef(false);
   
@@ -743,18 +766,16 @@ function CanvasInner() {
     const currentIndex = historyIndexRef.current;
     const truncated = currentHistory.slice(0, currentIndex + 1);
     const liveEntry = captureLiveHistoryEntry();
-    if (
-      currentWorkflowIdRef.current === null &&
-      liveEntry.nodes.length === 0 &&
-      liveEntry.edges.length === 0
-    ) {
-      liveEntry.isClearedBlank = true;
-    }
     const tipEntry = currentIndex >= 0 ? truncated[currentIndex] : undefined;
     if (tipEntry && areHistoryEntriesEquivalent(liveEntry, tipEntry)) {
-      if (truncated.length !== currentHistory.length) {
-        historyRef.current = truncated;
-        setHistory(truncated);
+      const mergedTip = mergeBlankBoundaryMarker(tipEntry, liveEntry);
+      if (mergedTip !== tipEntry || truncated.length !== currentHistory.length) {
+        const nextHistory =
+          mergedTip !== tipEntry
+            ? [...truncated.slice(0, currentIndex), mergedTip]
+            : truncated;
+        historyRef.current = nextHistory;
+        setHistory(nextHistory);
       }
       return;
     }
@@ -1184,12 +1205,19 @@ function CanvasInner() {
         setHistoryIndex(currentIndex);
         return;
       }
+      const mergedTip = mergeBlankBoundaryMarker(currentHistory[currentIndex], liveEntry);
+      if (mergedTip !== currentHistory[currentIndex]) {
+        const nextHistory = [...currentHistory.slice(0, currentIndex), mergedTip];
+        historyRef.current = nextHistory;
+        setHistory(nextHistory);
+      }
     }
 
     if (currentIndex > 0) {
       const nextIndex = currentIndex - 1;
+      const previousEntry = historyRef.current[currentIndex];
       historyIndexRef.current = nextIndex;
-      applyHistoryEntry(currentHistory[nextIndex], currentHistory[currentIndex]);
+      applyHistoryEntry(currentHistory[nextIndex], previousEntry);
       setHistoryIndex(nextIndex);
     }
   }, [captureLiveHistoryEntry, applyHistoryEntry]);

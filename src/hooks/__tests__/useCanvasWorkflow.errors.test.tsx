@@ -499,6 +499,163 @@ describe("Canvas publish submission", () => {
       platforms: ["instagram"],
     });
   });
+
+  it("aborts publish without creating a post when caption plus attachment hits a non-quota media_files error (#656)", async () => {
+    const postInserts: Array<Record<string, unknown>> = [];
+    const mediaDeletes: Array<[string, string[]]> = [];
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    (supabase.from as Mock).mockImplementation((table: string) => ({
+      insert: (payload: Record<string, unknown>) => {
+        if (table === "media_files") {
+          return {
+            select: () => ({
+              single: async () => ({ data: null, error: { message: "media write failed" } }),
+            }),
+          };
+        }
+        postInserts.push(payload);
+        return { select: () => ({ single: async () => ({ data: { id: "post-1" }, error: null }) }) };
+      },
+      delete: () => ({
+        in: async (column: string, ids: string[]) => {
+          mediaDeletes.push([column, ids]);
+          return { error: null };
+        },
+      }),
+    }));
+
+    const nodesWithCaptionAndGeneratedImage = [
+      { id: "tc-1", type: "text_caption", position: { x: 0, y: 0 }, data: { caption: "Hello world" } },
+      {
+        id: "c-1",
+        type: "caption",
+        position: { x: 0, y: 120 },
+        data: { caption: "Prompt", generatedImage: "https://cdn.example.com/gen.png" },
+      },
+      {
+        id: "p-1",
+        type: "platform",
+        position: { x: 250, y: 0 },
+        data: { enabledPlatforms: ["instagram"], selectedAccountIds: ["ig-acc-1"] },
+      },
+    ];
+    const edges = [
+      { id: "e1", source: "tc-1", target: "p-1", sourceHandle: "caption", targetHandle: "caption" },
+      { id: "e2", source: "c-1", target: "p-1", sourceHandle: "image-out", targetHandle: "media" },
+    ];
+
+    const { result } = renderWorkflow();
+    await act(async () => {
+      expect(await result.current.executeWorkflow(nodesWithCaptionAndGeneratedImage, edges, undefined, "p-1")).toEqual({
+        status: "failed",
+        errors: ["media write failed"],
+      });
+    });
+
+    expect(mediaDeletes).toHaveLength(0);
+    expect(postInserts).toHaveLength(0);
+    expect(supabase.functions.invoke).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Execution failed",
+        description: "media write failed",
+        variant: "destructive",
+      }),
+    );
+  });
+
+  it.each([
+    {
+      label: "non-quota error",
+      secondResponse: { data: null, error: { message: "second attachment failed" } },
+      expectedError: "second attachment failed",
+    },
+    {
+      label: "missing record response",
+      secondResponse: { data: null, error: null },
+      expectedError: "Failed to save media attachment.",
+    },
+  ])(
+    "aborts publish and cleans up created media_files rows when a partial attachment fails ($label) (#656)",
+    async ({ secondResponse, expectedError }) => {
+      const postInserts: Array<Record<string, unknown>> = [];
+      const mediaDeletes: Array<[string, string[]]> = [];
+      let mediaInsertCount = 0;
+      vi.spyOn(console, "error").mockImplementation(() => {});
+
+      (supabase.from as Mock).mockImplementation((table: string) => ({
+        insert: (payload: Record<string, unknown>) => {
+          if (table === "media_files") {
+            mediaInsertCount += 1;
+            const response =
+              mediaInsertCount === 1
+                ? { data: { id: "media-row-1" }, error: null }
+                : secondResponse;
+            return {
+              select: () => ({
+                single: async () => response,
+              }),
+            };
+          }
+          postInserts.push(payload);
+          return { select: () => ({ single: async () => ({ data: { id: "post-1" }, error: null }) }) };
+        },
+        delete: () => ({
+          in: async (column: string, ids: string[]) => {
+            mediaDeletes.push([column, ids]);
+            return { error: null };
+          },
+        }),
+      }));
+
+      const multiAttachmentNodes = [
+        { id: "tc-1", type: "text_caption", position: { x: 0, y: 0 }, data: { caption: "Caption" } },
+        {
+          id: "m-1",
+          type: "media",
+          position: { x: 0, y: 120 },
+          data: { mediaFiles: [{ id: "f1", url: "https://cdn.example.com/a.jpg", type: "image" }] },
+        },
+        {
+          id: "c-1",
+          type: "caption",
+          position: { x: 0, y: 240 },
+          data: { caption: "Prompt", generatedImage: "https://cdn.example.com/gen.png" },
+        },
+        {
+          id: "p-1",
+          type: "platform",
+          position: { x: 250, y: 0 },
+          data: { enabledPlatforms: ["facebook"], selectedAccountIds: ["fb-acc-1"] },
+        },
+      ];
+      const edges = [
+        { id: "e1", source: "tc-1", target: "p-1", sourceHandle: "caption", targetHandle: "caption" },
+        { id: "e2", source: "m-1", target: "p-1", sourceHandle: "media", targetHandle: "media" },
+        { id: "e3", source: "c-1", target: "p-1", sourceHandle: "image-out", targetHandle: "media" },
+      ];
+
+      const { result } = renderWorkflow();
+      await act(async () => {
+        expect(await result.current.executeWorkflow(multiAttachmentNodes, edges, undefined, "p-1")).toEqual({
+          status: "failed",
+          errors: [expectedError],
+        });
+      });
+
+      expect(mediaDeletes).toEqual([["id", ["media-row-1"]]]);
+      expect(postInserts).toHaveLength(0);
+      expect(supabase.functions.invoke).not.toHaveBeenCalled();
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Execution failed",
+          description: expectedError,
+          variant: "destructive",
+        }),
+      );
+    },
+  );
 });
 
 describe("Canvas workflow save generation guard", () => {

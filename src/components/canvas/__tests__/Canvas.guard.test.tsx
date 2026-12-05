@@ -117,6 +117,16 @@ vi.mock("@xyflow/react", async () => {
           >
             Simulate Select Node
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              onNodesChange?.(
+                nodes.map((node) => ({ id: node.id, type: "select", selected: true })),
+              );
+            }}
+          >
+            Simulate Select All Nodes
+          </button>
           {children}
         </div>
       );
@@ -3524,5 +3534,74 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
       expect.objectContaining({ id: "wf-restored", name: "Restored Draft Renamed" }),
       undefined,
     );
+  });
+
+  it("keeps the blank-boundary marker across unsaved draft -> drop -> delete -> Undo -> Redo -> drop -> save -> Undo without autosaving empty (#656)", async () => {
+    workflowMock.saveWorkflow.mockImplementationOnce(async () => {
+      workflowMock.currentWorkflowId = "wf-saved-656";
+      return "wf-saved-656";
+    });
+
+    renderCanvasWithShell();
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    // 1) Drop a node on the unsaved draft
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "text_caption" },
+    });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+
+    // 2) Delete the dropped node
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Select All Nodes" }));
+    fireEvent.keyDown(window, { key: "Delete" });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Delete Node" }));
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    // 3) Undo (captures blank redo entry) then Redo back to blank
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    // 4) Drop again and Save
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "media" },
+    });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: undefined,
+        nodes: [expect.objectContaining({ type: "media" })],
+      }),
+      undefined,
+    );
+    expect(workflowMock.currentWorkflowId).toBe("wf-saved-656");
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+    workflowMock.saveWorkflow.mockClear();
+
+    // 5) Undo after Save must restore the blank unsaved boundary and never autosave empty over wf-saved-656
+    vi.useFakeTimers();
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBeNull();
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(10000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).not.toHaveBeenCalled();
+
+    // 6) Redo restores the saved workflow cleanly
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBe("wf-saved-656");
+    expect(screen.getByText("Saved")).toBeInTheDocument();
   });
 });
