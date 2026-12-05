@@ -26,10 +26,20 @@ const LOGIN_TTL_MS = 10 * 60 * 1000;
 // Bounds the whole exchange, response body included. The authorization code is
 // single use, so a timed-out exchange is reported, never retried.
 const EXCHANGE_TIMEOUT_MS = 15_000;
+// A claimed PKCE row must outlive the bounded exchange and the consume that follows it,
+// or the global expiry cleanup (deleteExpiredStateRows) can delete it mid-exchange and
+// turn a spent authorization code into invalid_state (issue #675).
+const PKCE_CLAIM_TTL_MS = EXCHANGE_TIMEOUT_MS + 30_000;
 // Bounds one poll's upstream provider work; the in-flight CAS lease exceeds it
 // by 10s so a second poll cannot overtake an active upstream request.
 const POLL_WORK_TIMEOUT_MS = 40_000;
 const POLL_LEASE_MS = POLL_WORK_TIMEOUT_MS + 10_000;
+// Rollout note (#669 review, #675): a finish handler older than this claim marker deletes
+// its state row without checking return_to, so it could consume a row this handler has
+// claimed. Postora runs a single edge-runtime `functions` container that a deploy replaces
+// as a whole (docs/runbooks/deploy-edge-function.md), so old and new handlers never serve
+// together. If edge functions ever run as several replicas, drain every replica older than
+// the claim marker before routing finish requests to this code.
 const PKCE_EXCHANGING_MARKER = '{"kind":"pkce","exchanging":true}';
 
 function formatExchangeHttpError(
@@ -180,7 +190,15 @@ export async function finishLogin(
   // stays single-use while a concurrent disconnect can still cancel it mid-flight.
   const claimed = await deps.admin
     .from("oauth_states")
-    .update({ return_to: PKCE_EXCHANGING_MARKER })
+    .update({
+      return_to: PKCE_EXCHANGING_MARKER,
+      // Set in the same statement that claims the row, so no cleanup can run between
+      // the claim and the extension. It may also shorten a later login TTL, which is
+      // intended: a claimed row can never be claimed again (return_to IS NULL), so its
+      // only remaining reader is the consume below, and a crashed exchange is cleaned
+      // up sooner. A disconnect still deletes it (cancelPendingProviderLogins).
+      expires_at: new Date(deps.now() + PKCE_CLAIM_TTL_MS).toISOString(),
+    })
     .eq("state", parsed.state)
     .eq("provider_code", provider)
     .eq("scope_kind", "platform")

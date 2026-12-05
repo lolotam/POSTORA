@@ -584,4 +584,172 @@ describe("useAiProviderAuth", () => {
       vi.useRealTimers();
     }
   });
+
+  it("Issue #675: an observer read that started before a background poll cannot overwrite the poll's newer catalogue", async () => {
+    vi.useFakeTimers();
+    try {
+      const provider = {
+        provider_code: "moonshot",
+        oauth_provider: "kimi-coding",
+        name: "Kimi Code",
+        active: true,
+        status: "not_connected",
+        account_label: null,
+        expires_at: null,
+        models: [] as string[],
+        models_synced_at: null as string | null,
+        models_error: null,
+        flow: "device_code",
+      };
+      const syncedAt = "2026-12-01T00:00:03.000Z";
+      const capBefore = { enabled: true, providers: [provider] };
+      const capSyncing = { enabled: true, providers: [{ ...provider, status: "connected" }] };
+      const capSynced = {
+        enabled: true,
+        providers: [{ ...provider, status: "connected", models: ["kimi-k2-thinking"], models_synced_at: syncedAt }],
+      };
+
+      let resolveObserverRead!: (value: unknown) => void;
+      invoke
+        .mockResolvedValueOnce({ data: capBefore, error: null })
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "kimi-user" }, error: null })
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveObserverRead = resolve; }))
+        .mockResolvedValueOnce({ data: capSynced, error: null });
+
+      const { client, wrapper } = queryWrapper();
+      const flush = async () => {
+        await act(async () => {
+          await Promise.resolve();
+          await vi.advanceTimersByTimeAsync(1);
+          await Promise.resolve();
+          await vi.advanceTimersByTimeAsync(1);
+        });
+      };
+      const cachedSyncedAt = () =>
+        client.getQueryData<typeof capSynced>(["ai-provider-auth"])?.providers[0].models_synced_at;
+
+      const { result: capsHook } = renderHook(() => useAiProviderAuthCapabilities(), { wrapper });
+      await flush();
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "kimi-coding", pasted: "code#state" });
+      });
+      await flush();
+      // The observer's refetch after sign-in is still in flight.
+      expect(invoke).toHaveBeenCalledTimes(3);
+
+      // The background poll starts later, reads the finished sync, and caches it.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_050);
+      });
+      await flush();
+      expect(cachedSyncedAt()).toBe(syncedAt);
+
+      // The older observer read resolves last and must not replace the newer catalogue.
+      await act(async () => {
+        resolveObserverRead({ data: capSyncing, error: null });
+      });
+      await flush();
+      expect(cachedSyncedAt()).toBe(syncedAt);
+      expect(capsHook.current.data?.providers[0].models_synced_at).toBe(syncedAt);
+
+      const callsAtCompletion = invoke.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6_000);
+      });
+      expect(invoke.mock.calls.length).toBe(callsAtCompletion);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Issue #675: a stale snapshot from provider A's poll cannot retire provider B's new watch", async () => {
+    vi.useFakeTimers();
+    try {
+      const capsWith = (openrouterSyncedAt: string, kimiSyncedAt: string) => ({
+        enabled: true,
+        providers: [
+          {
+            provider_code: "openrouter",
+            oauth_provider: "openrouter",
+            name: "OpenRouter",
+            active: true,
+            status: "connected",
+            account_label: "or-user",
+            expires_at: null,
+            models: ["openai/gpt-4o"],
+            models_synced_at: openrouterSyncedAt,
+            models_error: null,
+            flow: "pkce_callback",
+          },
+          {
+            provider_code: "moonshot",
+            oauth_provider: "kimi-coding",
+            name: "Kimi Code",
+            active: true,
+            status: "connected",
+            account_label: "kimi-user",
+            expires_at: null,
+            models: ["kimi-k2-thinking"],
+            models_synced_at: kimiSyncedAt,
+            models_error: null,
+            flow: "device_code",
+          },
+        ],
+      });
+      const openrouterAt = "2026-12-01T00:00:00.000Z";
+      const kimiAt = "2026-12-01T00:00:10.000Z";
+      const kimiOlderAt = "2026-12-01T00:00:05.000Z";
+      const kimiNewerAt = "2026-12-01T00:00:20.000Z";
+
+      let resolvePollA!: (value: unknown) => void;
+      invoke
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "or-user" }, error: null })
+        .mockImplementationOnce(() => new Promise((resolve) => { resolvePollA = resolve; }))
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "kimi-user" }, error: null });
+
+      // No capabilities observer is mounted; the cache already holds both providers.
+      const { client, wrapper } = queryWrapper();
+      client.setQueryData(["ai-provider-auth"], capsWith(openrouterAt, kimiAt));
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "openrouter", pasted: "https://postora.cloud/cb?code=c&state=s" });
+      });
+      // Provider A's first poll starts and stays in flight.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_050);
+      });
+      expect(invoke).toHaveBeenCalledTimes(2);
+
+      // Provider B signs in while A's read is still running.
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "kimi-coding", pasted: "code#state" });
+      });
+      invalidate.mockClear();
+
+      // A's read returns a snapshot older than B's new baseline.
+      await act(async () => {
+        resolvePollA({ data: capsWith(openrouterAt, kimiOlderAt), error: null });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+      const cachedKimi = client
+        .getQueryData<ReturnType<typeof capsWith>>(["ai-provider-auth"])
+        ?.providers.find((p) => p.oauth_provider === "kimi-coding");
+      expect(cachedKimi?.models_synced_at).toBe(kimiAt);
+
+      // B's watch is still alive: its next poll sees B's real sync finish.
+      invoke.mockResolvedValue({ data: capsWith(openrouterAt, kimiNewerAt), error: null });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100);
+      });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

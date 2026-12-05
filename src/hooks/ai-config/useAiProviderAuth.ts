@@ -95,12 +95,19 @@ function finalizeExpiredWatch(queryClient: QueryClient, provider: OAuthProviderI
   clearSyncWatch(queryClient, provider);
 }
 
-function consumeSyncWatches(queryClient: QueryClient, data: AiOAuthCapabilities): boolean {
+function consumeSyncWatches(
+  queryClient: QueryClient,
+  data: AiOAuthCapabilities,
+  epochsBefore: Map<OAuthProviderId, number>,
+): boolean {
   const watches = pendingSyncWatches.get(queryClient);
   if (!watches || watches.size === 0) return false;
   let shouldInvalidateCatalog = false;
   const now = Date.now();
   for (const [provider, watch] of Array.from(watches.entries())) {
+    // A watch started, replaced or cleared after this read began must not be advanced or
+    // retired by its snapshot (issue #675): no poll decrement, no baseline seed.
+    if (getProviderEpoch(queryClient, provider) !== (epochsBefore.get(provider) ?? 0)) continue;
     const cap = data.providers.find((p) => p.oauth_provider === provider);
     watch.remainingPolls -= 1;
     let changed = false;
@@ -130,12 +137,59 @@ function consumeSyncWatches(queryClient: QueryClient, data: AiOAuthCapabilities)
   return shouldInvalidateCatalog;
 }
 
-async function fetchAndTrackCapabilities(queryClient: QueryClient): Promise<AiOAuthCapabilities> {
-  const data = await aiProviderAuthGateway.capabilities();
-  if (consumeSyncWatches(queryClient, data)) {
-    invalidateModelCatalogQueries(queryClient);
+interface CapabilitiesReadOrder {
+  /** Sequence number of the most recently started capabilities read. */
+  started: number;
+  /** Sequence number of the newest read whose snapshot was accepted. */
+  newest: number;
+}
+
+const capabilitiesReadOrders = new WeakMap<QueryClient, CapabilitiesReadOrder>();
+
+function getReadOrder(queryClient: QueryClient): CapabilitiesReadOrder {
+  let order = capabilitiesReadOrders.get(queryClient);
+  if (!order) {
+    order = { started: 0, newest: 0 };
+    capabilitiesReadOrders.set(queryClient, order);
   }
-  return data;
+  return order;
+}
+
+interface CapabilitiesRead {
+  data: AiOAuthCapabilities;
+  /** The snapshot may be cached: no newer read was accepted first, and no provider epoch moved during the read (disconnect fence). */
+  commit: boolean;
+  /** A sync watch saw its catalogue change, so the model queries must refetch. */
+  invalidateCatalog: boolean;
+}
+
+/**
+ * The only capabilities read. The observer's queryFn and the post-connect timer both use
+ * it, so neither can overwrite the other out of order (issue #675): reads are ordered by
+ * when they started, and a snapshot older than one already accepted is neither cached nor
+ * fed to a sync watch.
+ */
+async function readCapabilities(queryClient: QueryClient): Promise<CapabilitiesRead> {
+  const order = getReadOrder(queryClient);
+  const sequence = ++order.started;
+  const epochsBefore = snapshotProviderEpochs(queryClient);
+  const data = await aiProviderAuthGateway.capabilities();
+  if (sequence <= order.newest) {
+    return { data, commit: false, invalidateCatalog: false };
+  }
+  order.newest = sequence;
+  // Decided before consuming: retiring a watch bumps its provider's epoch.
+  const commit = allProviderEpochsMatch(queryClient, epochsBefore);
+  const invalidateCatalog = consumeSyncWatches(queryClient, data, epochsBefore);
+  return { data, commit, invalidateCatalog };
+}
+
+async function fetchAndTrackCapabilities(queryClient: QueryClient): Promise<AiOAuthCapabilities> {
+  const read = await readCapabilities(queryClient);
+  if (read.invalidateCatalog) invalidateModelCatalogQueries(queryClient);
+  if (read.commit) return read.data;
+  // An older or fenced snapshot must not replace what the cache already holds.
+  return queryClient.getQueryData<AiOAuthCapabilities>(AI_PROVIDER_AUTH_QUERY_KEY) ?? read.data;
 }
 
 function scheduleWatchTick(queryClient: QueryClient, provider: OAuthProviderId, watch: SyncWatch): void {
@@ -154,24 +208,13 @@ function scheduleWatchTick(queryClient: QueryClient, provider: OAuthProviderId, 
       return;
     }
     const pollEpoch = getProviderEpoch(queryClient, provider);
-    const epochsBefore = snapshotProviderEpochs(queryClient);
     const pollsBeforeFetch = watch.remainingPolls;
     try {
-      // Read through the gateway directly rather than queryClient.fetchQuery so
-      // an epoch check can fence stale snapshots after disconnect.
-      const data = await aiProviderAuthGateway.capabilities();
-      if (
-        pendingSyncWatches.get(queryClient)?.get(provider) !== watch ||
-        getProviderEpoch(queryClient, provider) !== pollEpoch
-      ) {
-        return;
-      }
-      if (allProviderEpochsMatch(queryClient, epochsBefore)) {
-        queryClient.setQueryData(AI_PROVIDER_AUTH_QUERY_KEY, data);
-      }
-      if (consumeSyncWatches(queryClient, data)) {
-        invalidateModelCatalogQueries(queryClient);
-      }
+      // Same ordered read as the observer: start order decides which snapshot wins,
+      // and the epoch fence keeps a read that overlapped a disconnect out of the cache.
+      const read = await readCapabilities(queryClient);
+      if (read.commit) queryClient.setQueryData(AI_PROVIDER_AUTH_QUERY_KEY, read.data);
+      if (read.invalidateCatalog) invalidateModelCatalogQueries(queryClient);
     } catch {
       // Transient capabilities read failure must not stop tracking an independent background sync.
       if (

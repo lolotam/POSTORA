@@ -966,3 +966,57 @@ Deno.test("Issue #567 round 3: disconnect during paused PKCE exchange fences fin
   assertEquals(err.code, "invalid_state");
   assertEquals(rpcCalls.filter((c) => c.name === "save_ai_oauth_credentials").length, 0);
 });
+
+Deno.test("Issue #675: a PKCE claim outlives its login TTL, so the expiry cleanup cannot delete an in-flight exchange", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start;
+  const storedState = "pkce-claim-ttl-state";
+  const { admin, rows, rpcCalls } = fakeAdmin([
+    {
+      state: storedState,
+      provider_code: "anthropic",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "pkce-claim-ttl-verifier",
+      redirect_uri: "https://platform.claude.com/oauth/code/callback",
+      expires_at: new Date(start + 2_000).toISOString(),
+    },
+  ]);
+
+  let resolveExchange!: (res: Response) => void;
+  let markExchangeStarted!: () => void;
+  const exchangeStarted = new Promise<void>((resolve) => {
+    markExchangeStarted = resolve;
+  });
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => nowMs,
+    fetch: () => {
+      markExchangeStarted();
+      return new Promise<Response>((resolve) => {
+        resolveExchange = resolve;
+      });
+    },
+  };
+
+  const inflightFinish = finishLogin(
+    deps,
+    "anthropic",
+    `http://localhost:53692/callback?code=auth-code&state=${storedState}`,
+    "user-1",
+  );
+  await exchangeStarted;
+
+  const claimed = rows.find((row) => row.state === storedState);
+  assert(claimed, "the claimed row exists while the exchange runs");
+  assert(new Date(String(claimed.expires_at)).getTime() >= start + 15_000, "the claim outlives the exchange timeout");
+
+  // Past the original login TTL, another user's login runs the global expiry cleanup.
+  nowMs = start + 10_000;
+  await startLogin(deps, "anthropic", "user-2");
+  assert(rows.some((row) => row.state === storedState), "the claimed row survives the cleanup");
+
+  resolveExchange(Response.json({ access_token: "test-access-value", refresh_token: "test-refresh-value", expires_in: 3600 }));
+  await inflightFinish;
+  assertEquals(rpcCalls.filter((c) => c.name === "save_ai_oauth_credentials").length, 1);
+});
