@@ -1,5 +1,8 @@
 import { extractStripeId } from "../stripe-webhook/metadata.ts";
-import { isStripeNotFoundError } from "../stripe-webhook/subscriptionSelection.ts";
+import {
+  isStripeNotFoundError,
+  type StripeCustomerLike,
+} from "../stripe-webhook/subscriptionSelection.ts";
 
 export const REGULAR_PRICE_IDS = {
   pro: {
@@ -54,7 +57,11 @@ export interface StripePromoClient {
     list(params: {
       email: string;
       limit: number;
-    }): Promise<{ data: Array<{ id: string }>; has_more?: boolean }>;
+      starting_after?: string;
+    }): Promise<{
+      data: StripeCustomerLike[];
+      has_more?: boolean;
+    }>;
   };
   subscriptions: {
     list(params: {
@@ -62,7 +69,14 @@ export interface StripePromoClient {
       status: "active" | "all";
       limit: number;
       starting_after?: string;
-    }): Promise<{ data: Array<{ id: string; status?: string }>; has_more?: boolean }>;
+    }): Promise<{
+      data: Array<{
+        id: string;
+        status?: string;
+        metadata?: Record<string, string | null | undefined> | null;
+      }>;
+      has_more?: boolean;
+    }>;
   };
   prices: {
     retrieve(id: string): Promise<StripePriceLike>;
@@ -122,13 +136,20 @@ export function validateFirstMonthCoupon(
   }
 }
 
+export type RunStripeOp = <T>(operation: () => Promise<T>) => Promise<T>;
+
+const defaultRunStripeOp: RunStripeOp = (operation) => operation();
+
 export async function getRemainingEarlyBirdSlots(
   stripe: Pick<StripePromoClient, "subscriptions">,
+  runStripeOp: RunStripeOp = defaultRunStripeOp,
 ): Promise<number> {
-  const activeSubs = await stripe.subscriptions.list({
-    status: "active",
-    limit: PROMO_USER_LIMIT,
-  });
+  const activeSubs = await runStripeOp(() =>
+    stripe.subscriptions.list({
+      status: "active",
+      limit: PROMO_USER_LIMIT,
+    })
+  );
   if (activeSubs.has_more) return 0;
   return Math.max(0, PROMO_USER_LIMIT - activeSubs.data.length);
 }
@@ -137,10 +158,12 @@ export async function checkFirstMonthOfferEligibility(params: {
   stripe: Pick<StripePromoClient, "subscriptions">;
   customerIds: readonly string[];
   hasDbStripeSubscription: boolean;
+  hasPriorStripeSubscription?: boolean;
   hasUncheckedCustomerPages?: boolean;
   getRemainingSlots?: () => Promise<number>;
+  runStripeOp?: RunStripeOp;
 }): Promise<FirstMonthEligibilityResult> {
-  if (params.hasDbStripeSubscription) {
+  if (params.hasDbStripeSubscription || params.hasPriorStripeSubscription) {
     return { eligible: false, remainingSlots: 0, reason: "prior_subscription" };
   }
 
@@ -148,20 +171,25 @@ export async function checkFirstMonthOfferEligibility(params: {
     return { eligible: false, remainingSlots: 0, reason: "customer_history_incomplete" };
   }
 
-  for (const customerId of params.customerIds) {
-    const priorSubs = await params.stripe.subscriptions.list({
-      customer: customerId,
-      status: "all",
-      limit: 1,
-    });
-    if (priorSubs.data.length > 0) {
-      return { eligible: false, remainingSlots: 0, reason: "prior_subscription" };
+  const runOp = params.runStripeOp ?? defaultRunStripeOp;
+  if (params.hasPriorStripeSubscription === undefined) {
+    for (const customerId of params.customerIds) {
+      const priorSubs = await runOp(() =>
+        params.stripe.subscriptions.list({
+          customer: customerId,
+          status: "all",
+          limit: 1,
+        })
+      );
+      if (priorSubs.data.length > 0) {
+        return { eligible: false, remainingSlots: 0, reason: "prior_subscription" };
+      }
     }
   }
 
   const remainingSlots = params.getRemainingSlots
     ? await params.getRemainingSlots()
-    : await getRemainingEarlyBirdSlots(params.stripe);
+    : await getRemainingEarlyBirdSlots(params.stripe, runOp);
   if (remainingSlots <= 0) {
     return { eligible: false, remainingSlots: 0, reason: "limit_reached" };
   }
@@ -171,8 +199,9 @@ export async function checkFirstMonthOfferEligibility(params: {
 
 export async function ensureFirstMonthCoupon(
   stripe: Pick<StripePromoClient, "coupons" | "prices">,
+  runStripeOp: RunStripeOp = defaultRunStripeOp,
 ): Promise<string> {
-  const proPrice = await stripe.prices.retrieve(REGULAR_PRICE_IDS.pro.monthly);
+  const proPrice = await runOpRetrievePrice(stripe, runStripeOp);
   const proProductId = extractStripeId(proPrice.product);
   if (!proProductId) {
     throw new Error(
@@ -181,9 +210,11 @@ export async function ensureFirstMonthCoupon(
   }
 
   try {
-    const existing = await stripe.coupons.retrieve(FIRST_MONTH_COUPON_ID, {
-      expand: ["applies_to"],
-    });
+    const existing = await runStripeOp(() =>
+      stripe.coupons.retrieve(FIRST_MONTH_COUPON_ID, {
+        expand: ["applies_to"],
+      })
+    );
     validateFirstMonthCoupon(existing, proProductId);
     return existing.id;
   } catch (error) {
@@ -193,25 +224,36 @@ export async function ensureFirstMonthCoupon(
   }
 
   try {
-    const created = await stripe.coupons.create({
-      id: FIRST_MONTH_COUPON_ID,
-      amount_off: FIRST_MONTH_DISCOUNT_AMOUNT_CENTS,
-      currency: FIRST_MONTH_DISCOUNT_CURRENCY,
-      duration: FIRST_MONTH_DISCOUNT_DURATION,
-      name: "Pro First Month ($5)",
-      applies_to: { products: [proProductId] },
-      expand: ["applies_to"],
-    });
+    const created = await runStripeOp(() =>
+      stripe.coupons.create({
+        id: FIRST_MONTH_COUPON_ID,
+        amount_off: FIRST_MONTH_DISCOUNT_AMOUNT_CENTS,
+        currency: FIRST_MONTH_DISCOUNT_CURRENCY,
+        duration: FIRST_MONTH_DISCOUNT_DURATION,
+        name: "Pro First Month ($5)",
+        applies_to: { products: [proProductId] },
+        expand: ["applies_to"],
+      })
+    );
     validateFirstMonthCoupon(created, proProductId);
     return created.id;
   } catch (createError) {
     if (isStripeAlreadyExistsError(createError)) {
-      const concurrent = await stripe.coupons.retrieve(FIRST_MONTH_COUPON_ID, {
-        expand: ["applies_to"],
-      });
+      const concurrent = await runStripeOp(() =>
+        stripe.coupons.retrieve(FIRST_MONTH_COUPON_ID, {
+          expand: ["applies_to"],
+        })
+      );
       validateFirstMonthCoupon(concurrent, proProductId);
       return concurrent.id;
     }
     throw createError;
   }
+}
+
+function runOpRetrievePrice(
+  stripe: Pick<StripePromoClient, "prices">,
+  runStripeOp: RunStripeOp,
+): Promise<StripePriceLike> {
+  return runStripeOp(() => stripe.prices.retrieve(REGULAR_PRICE_IDS.pro.monthly));
 }
