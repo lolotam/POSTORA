@@ -70,70 +70,6 @@ async function cleanupCreatedMediaRows(mediaFileIds: string[]): Promise<void> {
   }
 }
 
-function isConfirmedPostgrestError(
-  error: { code?: unknown } | null | undefined,
-): error is { code: string; message?: string } {
-  return typeof error?.code === "string" && error.code.trim().length > 0;
-}
-
-interface InsertWorkflowPostInput {
-  userId: string;
-  caption: string;
-  platforms: string[];
-  mediaFileIds: string[];
-  scheduledTime: Date | null;
-  platformSettings: Json;
-  selectedAccountIds: string[];
-  unknownOutcomeMessage: string;
-}
-
-async function insertWorkflowPost(input: InsertWorkflowPostInput): Promise<{ id: string }> {
-  let data: { id?: string } | null = null;
-  let postError: { message?: string; code?: unknown } | null = null;
-  try {
-    const response = await supabase
-      .from("posts")
-      .insert({
-        user_id: input.userId,
-        caption: input.caption,
-        platforms: input.platforms,
-        media_file_ids: input.mediaFileIds.length > 0 ? input.mediaFileIds : null,
-        status: "pending",
-        publish_requested_at: input.scheduledTime ? null : new Date().toISOString(),
-        scheduled_at: input.scheduledTime?.toISOString() || null,
-        metadata: {
-          platform_settings: input.platformSettings,
-          source: "canvas",
-          selected_account_ids: input.selectedAccountIds,
-        },
-      })
-      .select("id")
-      .single();
-
-    data = response?.data ?? null;
-    postError = response?.error ?? null;
-  } catch (postInsertError) {
-    console.error("Post insert outcome unknown:", postInsertError);
-    throw new Error(input.unknownOutcomeMessage);
-  }
-
-  if (postError) {
-    // Only delete attachments when PostgREST/Postgres confirmed the insert rolled back.
-    if (isConfirmedPostgrestError(postError)) {
-      await cleanupCreatedMediaRows(input.mediaFileIds);
-      throw new Error(postError.message || "Failed to create post.");
-    }
-    console.error("Post insert outcome unknown:", postError);
-    throw new Error(input.unknownOutcomeMessage);
-  }
-
-  if (!data?.id) {
-    throw new Error(input.unknownOutcomeMessage);
-  }
-
-  return { id: data.id };
-}
-
 async function persistWorkflowMediaFiles(
   userId: string,
   mediaFiles: ReadonlyArray<{ url: string; type: string }>,
@@ -453,23 +389,33 @@ export function useCanvasWorkflow() {
 
       const platforms = enabledPlatforms.length > 0 ? enabledPlatforms : [...new Set(selectedAccountIds.map(() => 'unknown'))];
 
+      const scheduledAtIso = scheduledTime ? scheduledTime.toISOString() : null;
+      const publishRequestedAtIso = scheduledTime ? null : new Date().toISOString();
+
       // Create media file records
       const mediaFileIds = await persistWorkflowMediaFiles(user.id, mediaFiles);
 
       // Create the post
-      const post = await insertWorkflowPost({
-        userId: user.id,
-        caption,
-        platforms: platforms as string[],
-        mediaFileIds,
-        scheduledTime,
-        platformSettings,
-        selectedAccountIds,
-        unknownOutcomeMessage: t(
-          "publishing.postOutcomeUnknown",
-          "Post creation outcome unknown, check your posts.",
-        ),
-      });
+      const { data: post, error: postError } = await supabase
+        .from("posts")
+        .insert({
+          user_id: user.id,
+          caption,
+          platforms: platforms as string[],
+          media_file_ids: mediaFileIds.length > 0 ? mediaFileIds : null,
+          status: "pending",
+          publish_requested_at: publishRequestedAtIso,
+          scheduled_at: scheduledAtIso,
+          metadata: {
+            platform_settings: platformSettings,
+            source: "canvas",
+            selected_account_ids: selectedAccountIds,
+          },
+        })
+        .select("id")
+        .single();
+
+      if (postError) throw new Error(postError.message);
 
       if (scheduledTime) {
         toast({ 
