@@ -1064,6 +1064,29 @@ Deno.test("Issue #597 round 3: listOAuthModelsWithStatus enforces monotonic inac
     assertEquals(getSyncWrites(), 0);
   }
 
+  // 1b. Fresh all-inactive synced catalogue returns [] without calling the provider again.
+  const { admin: freshEmptyAdmin } = fakeCatalogAdmin({
+    models: [{ model_id: "glm-4.7", is_active: false }],
+    syncedAt: "2026-11-30T23:55:00.000Z",
+  });
+  let freshFetchCalls = 0;
+  const freshSnap = await listOAuthModelsWithStatus(
+    {
+      admin: freshEmptyAdmin as never,
+      getAccessToken: async () => "za-tok",
+      fetchImpl: async () => {
+        freshFetchCalls++;
+        return Response.json({ data: [{ id: "glm-4.7" }] });
+      },
+      nowMs,
+    },
+    "zai-coding",
+    true,
+    false,
+  );
+  assertEquals(freshSnap, { models: [], syncedAt: "2026-11-30T23:55:00.000Z", error: null });
+  assertEquals(freshFetchCalls, 0);
+
   // 2. Partial live response excludes deactivated IDs and keeps active/unpersisted valid IDs.
   const { admin: partialAdmin, getSyncWrites: getPartialWrites } = fakeCatalogAdmin({
     models: [{ model_id: "glm-4.7", is_active: false }],

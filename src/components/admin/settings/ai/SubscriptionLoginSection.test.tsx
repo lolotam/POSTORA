@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { toast } from 'sonner';
 import { SubscriptionLoginSection } from './SubscriptionLoginSection';
 
@@ -653,6 +653,301 @@ describe('SubscriptionLoginSection', () => {
       expect(screen.queryByRole('button', { name: /^Copied$/i })).not.toBeInTheDocument();
     } finally {
       (navigator as { clipboard?: Clipboard }).clipboard = originalClipboard;
+      open.mockRestore();
+    }
+  });
+
+  it('Issue #567: preserves provider polling intervals > 30s after transient errors and avoids cancelling without attemptId', async () => {
+    vi.useFakeTimers();
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    try {
+      h.caps = {
+        enabled: true,
+        providers: [
+          {
+            provider_code: 'openai',
+            oauth_provider: 'openai-codex',
+            name: 'OpenAI',
+            active: true,
+            status: 'not_connected',
+            account_label: null,
+            expires_at: null,
+            models: ['gpt-5.4-codex'],
+            flow: 'device_code',
+            supports_paste_fallback: true,
+          },
+        ],
+      };
+
+      // Switching to paste fallback before a device session exists must not call cancelDevice without an attemptId.
+      render(<SubscriptionLoginSection providerCode="openai" />);
+      fireEvent.click(screen.getByRole('button', { name: /Having trouble\? Paste redirect URL/i }));
+      expect(h.cancelDevice).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: /Back to device-code sign-in/i }));
+
+      const baseNow = new Date('2026-12-01T00:00:00.000Z').getTime();
+      vi.setSystemTime(baseNow);
+      h.startDevice.mockResolvedValueOnce({
+        attempt_id: 'dev-slow-45',
+        verification_uri: 'https://auth.openai.com/codex/device',
+        user_code: 'SLOW-45',
+        interval_sec: 45,
+        expires_at: new Date(baseNow + 200_000).toISOString(),
+      });
+      h.pollDevice
+        .mockRejectedValueOnce(new Error('AI_PROVIDER_AUTH_REQUEST_FAILED'))
+        .mockResolvedValueOnce({ status: 'connected', account_label: 'slow@example.com' });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByTestId('device-user-code')).toBeInTheDocument();
+
+      // First poll runs at 45s.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(45_000);
+      });
+      expect(h.pollDevice).toHaveBeenCalledTimes(1);
+
+      // After transient error, browser must NOT retry at 30s — it waits >= interval_sec (45s).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(44_999);
+      });
+      expect(h.pollDevice).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(35_000);
+      });
+      expect(h.pollDevice).toHaveBeenCalledTimes(2);
+      expect(toast.success).toHaveBeenCalledWith('Subscription connected');
+    } finally {
+      vi.useRealTimers();
+      open.mockRestore();
+    }
+  });
+
+  it('Issue #567 round 2: tolerates skewed browser clock via expires_in_sec and lets legacy servers without expires_in_sec poll', async () => {
+    vi.useFakeTimers();
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    try {
+      h.caps = {
+        enabled: true,
+        providers: [
+          {
+            provider_code: 'openai',
+            oauth_provider: 'openai-codex',
+            name: 'OpenAI',
+            active: true,
+            status: 'not_connected',
+            account_label: null,
+            expires_at: null,
+            models: ['gpt-5.4-codex'],
+            flow: 'device_code',
+            supports_paste_fallback: true,
+          },
+        ],
+      };
+
+      // Browser clock is 1 hour ahead of server UTC, so server expires_at looks 45m in the past.
+      const serverNow = new Date('2026-12-01T00:00:00.000Z').getTime();
+      const skewedBrowserNow = serverNow + 60 * 60 * 1000;
+      vi.setSystemTime(skewedBrowserNow);
+
+      // 1. With expires_in_sec: uses relative lifetime anchored to browser clock and completes polling.
+      h.startDevice.mockResolvedValueOnce({
+        attempt_id: 'dev-skew-1',
+        verification_uri: 'https://auth.openai.com/codex/device',
+        user_code: 'SKEW-1',
+        interval_sec: 5,
+        expires_at: new Date(serverNow + 15 * 60 * 1000).toISOString(),
+        expires_in_sec: 900,
+      });
+      h.pollDevice.mockResolvedValueOnce({ status: 'connected', account_label: 'skew@example.com' });
+
+      const { unmount } = render(<SubscriptionLoginSection providerCode="openai" />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByTestId('device-user-code')).toBeInTheDocument();
+      expect(screen.queryByText(/code expired/i)).not.toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(h.pollDevice).toHaveBeenCalledTimes(1);
+      expect(toast.success).toHaveBeenCalledWith('Subscription connected');
+      unmount();
+
+      // 2. Without expires_in_sec (legacy edge deploy): still schedules poll instead of preflight-expiring.
+      h.pollDevice.mockReset();
+      h.startDevice.mockResolvedValueOnce({
+        attempt_id: 'dev-skew-legacy',
+        verification_uri: 'https://auth.openai.com/codex/device',
+        user_code: 'SKEW-2',
+        interval_sec: 5,
+        expires_at: new Date(serverNow + 15 * 60 * 1000).toISOString(),
+      });
+      h.pollDevice.mockResolvedValueOnce({ status: 'connected', account_label: 'legacy@example.com' });
+
+      const view2 = render(<SubscriptionLoginSection providerCode="openai" />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByTestId('device-user-code')).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(h.pollDevice).toHaveBeenCalledTimes(1);
+      view2.unmount();
+
+      // 3. When relative expires_in_sec <= interval_sec, marks expired locally before polling.
+      h.pollDevice.mockReset();
+      h.startDevice.mockResolvedValueOnce({
+        attempt_id: 'dev-short-ttl',
+        verification_uri: 'https://auth.openai.com/codex/device',
+        user_code: 'SHORT-1',
+        interval_sec: 5,
+        expires_at: new Date(serverNow + 3_000).toISOString(),
+        expires_in_sec: 3,
+      });
+
+      render(<SubscriptionLoginSection providerCode="openai" />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText(/code expired/i)).toBeInTheDocument();
+      expect(h.pollDevice).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      open.mockRestore();
+    }
+  });
+
+  it('Issue #567 round 3: anchors expires_in_sec to response receipt after slow startDevice', async () => {
+    vi.useFakeTimers();
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    try {
+      h.caps = {
+        enabled: true,
+        providers: [
+          {
+            provider_code: 'openai',
+            oauth_provider: 'openai-codex',
+            name: 'OpenAI',
+            active: true,
+            status: 'not_connected',
+            account_label: null,
+            expires_at: null,
+            models: ['gpt-5.4-codex'],
+            flow: 'device_code',
+            supports_paste_fallback: true,
+          },
+        ],
+      };
+
+      const baseNow = new Date('2026-12-01T00:00:00.000Z').getTime();
+      vi.setSystemTime(baseNow);
+      let resolveStart!: (value: unknown) => void;
+      h.startDevice.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStart = resolve;
+          }),
+      );
+      h.pollDevice.mockResolvedValueOnce({ status: 'connected', account_label: 'slow-start@example.com' });
+
+      render(<SubscriptionLoginSection providerCode="openai" />);
+      fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+
+      // Simulate a 4s startDevice network round-trip; remaining lifetime at receipt is 7s (> 5s interval).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+        resolveStart({
+          attempt_id: 'dev-slow-start',
+          verification_uri: 'https://auth.openai.com/codex/device',
+          user_code: 'WAIT-4S',
+          interval_sec: 5,
+          expires_at: new Date(baseNow + 11_000).toISOString(),
+          expires_in_sec: 7,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(screen.getByTestId('device-user-code')).toBeInTheDocument();
+      expect(screen.queryByText(/code expired/i)).not.toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(h.pollDevice).toHaveBeenCalledTimes(1);
+      expect(toast.success).toHaveBeenCalledWith('Subscription connected');
+    } finally {
+      vi.useRealTimers();
+      open.mockRestore();
+    }
+  });
+
+  it('Issue #567 round 3: bounds legacy sessions without expires_in_sec on persistent retryable failures', async () => {
+    vi.useFakeTimers();
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    try {
+      h.caps = {
+        enabled: true,
+        providers: [
+          {
+            provider_code: 'openai',
+            oauth_provider: 'openai-codex',
+            name: 'OpenAI',
+            active: true,
+            status: 'not_connected',
+            account_label: null,
+            expires_at: null,
+            models: ['gpt-5.4-codex'],
+            flow: 'device_code',
+            supports_paste_fallback: true,
+          },
+        ],
+      };
+
+      const baseNow = new Date('2026-12-01T00:00:00.000Z').getTime();
+      vi.setSystemTime(baseNow);
+      h.startDevice.mockResolvedValueOnce({
+        attempt_id: 'dev-legacy-cap',
+        verification_uri: 'https://auth.openai.com/codex/device',
+        user_code: 'CAP-15M',
+        interval_sec: 5,
+        expires_at: new Date(baseNow + 15 * 60 * 1000).toISOString(),
+      });
+      h.pollDevice.mockRejectedValue(new Error('AI_PROVIDER_AUTH_REQUEST_FAILED'));
+
+      render(<SubscriptionLoginSection providerCode="openai" />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      // Advance past the 15-minute conservative cap across persistent transient failures.
+      for (let i = 0; i < 30; i += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(35_000);
+        });
+      }
+
+      expect(screen.getByText(/code expired before confirmation/i)).toBeInTheDocument();
+      const pollsAtExpiry = h.pollDevice.mock.calls.length;
+      expect(pollsAtExpiry).toBeGreaterThan(0);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120_000);
+      });
+      expect(h.pollDevice).toHaveBeenCalledTimes(pollsAtExpiry);
+    } finally {
+      vi.useRealTimers();
       open.mockRestore();
     }
   });

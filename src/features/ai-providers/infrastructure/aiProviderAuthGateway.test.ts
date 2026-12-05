@@ -100,11 +100,42 @@ describe("aiProviderAuthGateway.capabilities across a rolling deploy", () => {
     ]);
   });
 
+  it("resolves an explicit unknown preferred_flow without legacy flow to unknown instead of paste login", async () => {
+    invoke.mockResolvedValueOnce({
+      data: {
+        enabled: true,
+        providers: [
+          { ...claude, preferred_flow: "future_qr_v2" },
+        ],
+      },
+      error: null,
+    });
+
+    const result = await aiProviderAuthGateway.capabilities();
+    expect(result.providers[0].flow).toBe("unknown");
+  });
+
   it("sends cancel_device with provider and attempt_id", async () => {
     invoke.mockResolvedValueOnce({ data: { status: "cancelled" }, error: null });
     await aiProviderAuthGateway.cancelDevice("openai-codex", "att-cancel-1");
     expect(invoke).toHaveBeenCalledWith("ai-provider-auth", {
       body: { action: "cancel_device", oauth_provider: "openai-codex", attempt_id: "att-cancel-1" },
     });
+  });
+
+  it("parses start_device with optional expires_in_sec for clock-skew-safe scheduling", async () => {
+    invoke.mockResolvedValueOnce({
+      data: {
+        attempt_id: "att-1",
+        verification_uri: "https://auth.openai.com/codex/device",
+        user_code: "ABCD-1234",
+        interval_sec: 5,
+        expires_at: "2026-12-01T00:15:00.000Z",
+        expires_in_sec: 900,
+      },
+      error: null,
+    });
+    const res = await aiProviderAuthGateway.startDevice("openai-codex");
+    expect(res.expires_in_sec).toBe(900);
   });
 });

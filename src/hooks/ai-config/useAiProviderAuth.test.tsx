@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -193,5 +193,395 @@ describe("useAiProviderAuth", () => {
     await pollHook.current.mutateAsync({ provider: "openai-codex", attemptId: "att-1" });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-provider-auth"] });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+  });
+
+  it("Issue #567: boundedly polls capabilities after login until background model sync finishes, then invalidates catalog queries", async () => {
+    vi.useFakeTimers();
+    try {
+      const capBefore = {
+        enabled: true,
+        providers: [
+          {
+            provider_code: "moonshot",
+            oauth_provider: "kimi-coding",
+            name: "Kimi Code",
+            active: true,
+            status: "not_connected",
+            account_label: null,
+            expires_at: null,
+            models: [],
+            models_synced_at: null,
+            models_error: null,
+            flow: "device_code",
+          },
+        ],
+      };
+      const capSyncing = {
+        enabled: true,
+        providers: [{ ...capBefore.providers[0], status: "connected", models_synced_at: null }],
+      };
+      const capSynced = {
+        enabled: true,
+        providers: [
+          {
+            ...capBefore.providers[0],
+            status: "connected",
+            models: ["kimi-k2-thinking"],
+            models_synced_at: "2026-12-01T00:00:03.000Z",
+          },
+        ],
+      };
+
+      invoke
+        .mockResolvedValueOnce({ data: capBefore, error: null })
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "kimi-user" }, error: null })
+        .mockResolvedValueOnce({ data: capSyncing, error: null })
+        .mockResolvedValueOnce({ data: capSynced, error: null });
+
+      const { client, wrapper } = queryWrapper();
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      const flush = async () => {
+        await act(async () => {
+          await Promise.resolve();
+          await vi.advanceTimersByTimeAsync(1);
+          await Promise.resolve();
+          await vi.advanceTimersByTimeAsync(1);
+        });
+      };
+
+      const { result: capsHook } = renderHook(() => useAiProviderAuthCapabilities(), { wrapper });
+      await flush();
+      expect(capsHook.current.isSuccess).toBe(true);
+      expect(capsHook.current.data?.providers[0].status).toBe("not_connected");
+
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "kimi-coding", pasted: "code#state" });
+      });
+      await flush();
+
+      // First immediate refetch still sees models_synced_at: null (sync running in background).
+      expect(capsHook.current.data?.providers[0].status).toBe("connected");
+      expect(capsHook.current.data?.providers[0].models_synced_at).toBeNull();
+      invalidate.mockClear();
+
+      // Bounded poll picks up the finished background sync and invalidates catalog queries.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_050);
+      });
+      await flush();
+      expect(capsHook.current.data?.providers[0].models_synced_at).toBe("2026-12-01T00:00:03.000Z");
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+
+      // Polling stops once models_synced_at has advanced.
+      const callsAtCompletion = invoke.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6_000);
+      });
+      expect(invoke.mock.calls.length).toBe(callsAtCompletion);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Issue #567 round 2: cold-cache watch seeds baseline from first read, survives transient errors, and runs without mounted observer", async () => {
+    vi.useFakeTimers();
+    try {
+      const makeCaps = (syncedAt: string | null, modelsError: string | null = null) => ({
+        enabled: true,
+        providers: [
+          {
+            provider_code: "openrouter",
+            oauth_provider: "openrouter",
+            name: "OpenRouter",
+            active: true,
+            status: "connected",
+            account_label: "or-user",
+            expires_at: null,
+            models: ["openai/gpt-4o"],
+            models_synced_at: syncedAt,
+            models_error: modelsError,
+            flow: "pkce_callback",
+          },
+        ],
+      });
+
+      const oldSyncedAt = "2026-12-01T00:00:00.000Z";
+      const freshSyncedAt = "2026-12-01T00:00:08.000Z";
+
+      // Sequence with NO mounted capabilities observer (e.g. AiOpenRouterCallback / closed dialog):
+      // 1) finishLogin succeeds -> starts QueryClient-scoped timer with baselineKnown=false.
+      // 2) poll 1 (t=2s): cold cache returns existing oldSyncedAt -> seeds baseline, must NOT complete.
+      // 3) poll 2 (t=4s): transient models_error -> must NOT terminate watch.
+      // 4) poll 3 (t=6s): transient gateway rejection -> must NOT terminate watch.
+      // 5) poll 4 (t=8s): models_synced_at advances to freshSyncedAt -> completes, invalidates, stops.
+      invoke
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "or-user" }, error: null })
+        .mockResolvedValueOnce({ data: makeCaps(oldSyncedAt, null), error: null })
+        .mockResolvedValueOnce({ data: makeCaps(oldSyncedAt, "model_catalog_read_failed"), error: null })
+        .mockResolvedValueOnce({ data: null, error: { message: "transient network error" } })
+        .mockResolvedValueOnce({ data: makeCaps(freshSyncedAt, null), error: null });
+
+      const { client, wrapper } = queryWrapper();
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "openrouter", pasted: "https://postora.cloud/cb?code=c&state=s" });
+      });
+      invalidate.mockClear();
+
+      // Poll 1: seeds baseline with oldSyncedAt, invalidates catalog queries on seed, and keeps polling.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(2);
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+      invalidate.mockClear();
+
+      // Poll 2: transient models_error keeps the watch running.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(3);
+      expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+
+      // Poll 3: transient gateway rejection keeps the watch running.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(4);
+      expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+
+      // Poll 4: models_synced_at advances -> invalidates catalog queries and stops polling.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(5);
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-chat-list-policy"] });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-provider-health"] });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Issue #567 round 3 (AEsRT): does not seed cold-cache baseline from a read with models_error", async () => {
+    vi.useFakeTimers();
+    try {
+      const makeCaps = (syncedAt: string | null, modelsError: string | null = null) => ({
+        enabled: true,
+        providers: [
+          {
+            provider_code: "openrouter",
+            oauth_provider: "openrouter",
+            name: "OpenRouter",
+            active: true,
+            status: "connected",
+            account_label: "or-user",
+            expires_at: null,
+            models: ["openai/gpt-4o"],
+            models_synced_at: syncedAt,
+            models_error: modelsError,
+            flow: "pkce_callback",
+          },
+        ],
+      });
+
+      const oldSyncedAt = "2026-12-01T00:00:00.000Z";
+      const newSyncedAt = "2026-12-01T00:00:08.000Z";
+
+      invoke
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "or-user" }, error: null })
+        .mockResolvedValueOnce({ data: makeCaps(null, "model_catalog_read_failed"), error: null })
+        .mockResolvedValueOnce({ data: makeCaps(oldSyncedAt, null), error: null })
+        .mockResolvedValueOnce({ data: makeCaps(newSyncedAt, null), error: null });
+
+      const { client, wrapper } = queryWrapper();
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "openrouter", pasted: "https://postora.cloud/cb?code=c&state=s" });
+      });
+      invalidate.mockClear();
+
+      // Poll 1: models_error + null must NOT seed baseline or invalidate.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+
+      // Poll 2: first healthy snapshot seeds baseline with oldSyncedAt and invalidates, without stopping watch.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+      invalidate.mockClear();
+
+      // Poll 3: newSyncedAt advances beyond oldSyncedAt -> invalidates again and exits.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-chat-list-policy"] });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-provider-health"] });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Issue #567 round 3 (AEsRW): cold-cache watch invalidates on seed and once more on exit when timestamp never changes", async () => {
+    vi.useFakeTimers();
+    try {
+      const syncedAt = "2026-12-01T00:00:01.000Z";
+      const freshCaps = {
+        enabled: true,
+        providers: [
+          {
+            provider_code: "openrouter",
+            oauth_provider: "openrouter",
+            name: "OpenRouter",
+            active: true,
+            status: "connected",
+            account_label: "or-user",
+            expires_at: null,
+            models: ["openai/gpt-4o"],
+            models_synced_at: syncedAt,
+            models_error: null,
+            flow: "pkce_callback",
+          },
+        ],
+      };
+
+      invoke
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "or-user" }, error: null })
+        .mockResolvedValue({ data: freshCaps, error: null });
+
+      const { client, wrapper } = queryWrapper();
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "openrouter", pasted: "https://postora.cloud/cb?code=c&state=s" });
+      });
+      invalidate.mockClear();
+
+      // Poll 1: cold-cache seed invalidates immediately.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+      invalidate.mockClear();
+
+      // Polls 2..4 see unchanged timestamp -> no intermediate invalidations.
+      for (let i = 0; i < 3; i += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2_000);
+        });
+      }
+      expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+
+      // Poll 5 reaches remainingPolls <= 0 -> runs one final invalidation before exiting.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-chat-list-policy"] });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-provider-health"] });
+      const callsAtExit = invoke.mock.calls.length;
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(callsAtExit);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Issue #567 round 3 (AEsRY): in-flight background capabilities read resolving after disconnect keeps not_connected", async () => {
+    vi.useFakeTimers();
+    try {
+      const connectedCaps = {
+        enabled: true,
+        providers: [
+          {
+            provider_code: "openrouter",
+            oauth_provider: "openrouter",
+            name: "OpenRouter",
+            active: true,
+            status: "connected",
+            account_label: "or-user",
+            expires_at: null,
+            models: ["openai/gpt-4o"],
+            models_synced_at: null,
+            models_error: null,
+            flow: "pkce_callback",
+          },
+        ],
+      };
+
+      let resolveInFlightCaps!: (value: { data: unknown; error: null }) => void;
+      invoke
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "or-user" }, error: null })
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveInFlightCaps = resolve;
+            }),
+        )
+        .mockResolvedValueOnce({ data: { status: "not_connected" }, error: null });
+
+      const { client, wrapper } = queryWrapper();
+      client.setQueryData(["ai-provider-auth"], connectedCaps);
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+      const { result: disconnectHook } = renderHook(() => useDisconnectAiOAuth(), { wrapper });
+
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "openrouter", pasted: "https://postora.cloud/cb?code=c&state=s" });
+      });
+
+      // Trigger poll 1 so a capabilities read is in flight.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(2);
+
+      // Disconnect while the background capabilities read is still in flight.
+      await act(async () => {
+        await disconnectHook.current.mutateAsync("openrouter");
+      });
+      expect(
+        client.getQueryData<{ providers: Array<{ status: string }> }>(["ai-provider-auth"])?.providers[0].status,
+      ).toBe("not_connected");
+
+      // Resolve the stale in-flight read with "connected"; epoch fence must ignore it.
+      await act(async () => {
+        resolveInFlightCaps({ data: connectedCaps, error: null });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(
+        client.getQueryData<{ providers: Array<{ status: string }> }>(["ai-provider-auth"])?.providers[0].status,
+      ).toBe("not_connected");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

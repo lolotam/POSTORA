@@ -57,6 +57,7 @@ export interface HandlerDeps {
     userCode: string | null;
     intervalSec: number;
     expiresAt: string;
+    expiresInSec?: number;
   }>;
   pollDevice?(
     provider: OAuthProviderId,
@@ -303,6 +304,7 @@ export async function handle(body: unknown, caller: Caller, deps: HandlerDeps): 
           user_code: started.userCode,
           interval_sec: started.intervalSec,
           expires_at: started.expiresAt,
+          ...(started.expiresInSec !== undefined ? { expires_in_sec: started.expiresInSec } : {}),
         });
       } catch (cause) {
         if (cause instanceof AiOAuthError) return refusal(deps, "start_device", cause.code, userId, 400);
