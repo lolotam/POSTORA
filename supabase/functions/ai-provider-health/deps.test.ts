@@ -341,7 +341,7 @@ Deno.test('probeOAuth budgets model discovery below the probe deadline and falls
             if (url.searchParams.get('on_conflict')) stampWrites++;
             return Response.json(hasCached ? { value: { at: new Date(Date.now()).toISOString() } } : null);
           }
-          if (url.pathname.endsWith('/write_ai_health_catalog')) {
+          if (url.pathname.endsWith('/write_ai_health_catalog_fenced')) {
             catalogWrites++;
             stampWrites++;
             return rpcCatalogSuccess(init);
@@ -961,7 +961,7 @@ Deno.test('Issue #597 round 3: probeOAuth and syncOAuthCatalogue enforce inactiv
             }
             return Promise.resolve(Response.json(opts.modelRows));
           }
-          if (url.pathname.endsWith('/write_ai_health_catalog')) {
+          if (url.pathname.endsWith('/write_ai_health_catalog_fenced')) {
             opts.onWrite?.();
             return Promise.resolve(rpcCatalogSuccess(init));
           }
@@ -1470,7 +1470,7 @@ Deno.test('PRRT_kwDOTBx00c6_rhhI: standalone syncOAuthCatalogue keeps outer dead
               }
               return Promise.resolve(Response.json([]));
             }
-            if (url.pathname.endsWith('/write_ai_health_catalog')) {
+            if (url.pathname.endsWith('/write_ai_health_catalog_fenced')) {
               catalogWrites++;
               return Promise.resolve(rpcCatalogSuccess(init));
             }
@@ -1530,7 +1530,7 @@ Deno.test('PRRT_kwDOTBx00c6_rhhI: standalone syncOAuthCatalogue keeps outer dead
                 headers: { 'content-type': 'application/json' },
               }));
             }
-            if (url.pathname.endsWith('/write_ai_health_catalog')) {
+            if (url.pathname.endsWith('/write_ai_health_catalog_fenced')) {
               catalogWrites++;
               return Promise.resolve(rpcCatalogSuccess(init));
             }
@@ -1654,7 +1654,7 @@ Deno.test('PRRT_kwDOTBx00c6_rhhM: partial discovery excludes sync_deactivated mo
               if (url.searchParams.get('on_conflict')) catalogWrites++;
               return Promise.resolve(Response.json(scenario.rows));
             }
-            if (url.pathname.endsWith('/write_ai_health_catalog')) {
+            if (url.pathname.endsWith('/write_ai_health_catalog_fenced')) {
               catalogWrites++;
               return Promise.resolve(rpcCatalogSuccess(init));
             }
@@ -1708,7 +1708,7 @@ Deno.test('PRRT_kwDOTBx00c6_rhhM: partial discovery excludes sync_deactivated mo
               { id: 'r1', model_id: 'glm-4.5', name: 'GLM 4.5', is_active: false, capabilities: ['chat'], metadata: { sync_deactivated: true } },
             ]));
           }
-          if (url.pathname.endsWith('/write_ai_health_catalog')) {
+          if (url.pathname.endsWith('/write_ai_health_catalog_fenced')) {
             catalogWrites++;
             return Promise.resolve(rpcCatalogSuccess(init));
           }
@@ -1908,7 +1908,7 @@ Deno.test('PRRT_kwDOTBx00c6_tDMR: mixed malformed Codex and Anthropic /models pa
                 { id: 'r1', model_id: spec.syncDeactivatedId, name: spec.syncDeactivatedId, is_active: false, capabilities: ['chat'], metadata: { sync_deactivated: true } },
               ]));
             }
-            if (url.pathname.endsWith('/write_ai_health_catalog')) {
+            if (url.pathname.endsWith('/write_ai_health_catalog_fenced')) {
               catalogWrites++;
               return Promise.resolve(rpcCatalogSuccess(init));
             }

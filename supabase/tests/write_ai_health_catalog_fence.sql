@@ -7,10 +7,11 @@
 --   (b) concurrent admin disable between read and write is NOT overwritten
 --       (row stays is_active = false, skipped = 1, freshness stamp not advanced)
 --   (c) matching expected_is_active / expected_updated_at updates the row and advances stamp
---   (d) legacy row without control keys still upserts
+--   (d) row without control keys is REJECTED (no legacy fallback) and leaves rows untouched
 --   (e) expired or unowned lease raises
---   (f) function is not executable by anon or authenticated (service_role only)
---   (g) incomplete or contradictory fence control keys raise (never legacy upsert)
+--   (f) function is not executable by anon or authenticated (service_role only),
+--       and legacy public.write_ai_health_catalog remains intact for rollout window
+--   (g) incomplete or contradictory fence control keys raise
 --   (h) duplicate (provider_id, model_id, auth_method) in batch raises
 --   (i) mixed partial batch reports exact inserted/updated/skipped/applied_model_ids
 --
@@ -26,21 +27,25 @@
 
 -- ===========================================================================
 -- (f) Privileges: anon and authenticated must NOT have EXECUTE; service_role must.
+--     Also verify legacy public.write_ai_health_catalog still exists intact.
 -- ===========================================================================
 \echo '--- (f) privilege surface: service_role only ---'
 DO $fence_privs$
 BEGIN
   IF has_function_privilege('anon',
-    'public.write_ai_health_catalog(uuid,jsonb,text,timestamptz)', 'EXECUTE') THEN
-    RAISE EXCEPTION 'FAIL: anon has EXECUTE on write_ai_health_catalog';
+    'public.write_ai_health_catalog_fenced(uuid,jsonb,text,timestamptz)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'FAIL: anon has EXECUTE on write_ai_health_catalog_fenced';
   END IF;
   IF has_function_privilege('authenticated',
-    'public.write_ai_health_catalog(uuid,jsonb,text,timestamptz)', 'EXECUTE') THEN
-    RAISE EXCEPTION 'FAIL: authenticated has EXECUTE on write_ai_health_catalog';
+    'public.write_ai_health_catalog_fenced(uuid,jsonb,text,timestamptz)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'FAIL: authenticated has EXECUTE on write_ai_health_catalog_fenced';
   END IF;
   IF NOT has_function_privilege('service_role',
-    'public.write_ai_health_catalog(uuid,jsonb,text,timestamptz)', 'EXECUTE') THEN
-    RAISE EXCEPTION 'FAIL: service_role lacks EXECUTE on write_ai_health_catalog';
+    'public.write_ai_health_catalog_fenced(uuid,jsonb,text,timestamptz)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'FAIL: service_role lacks EXECUTE on write_ai_health_catalog_fenced';
+  END IF;
+  IF to_regprocedure('public.write_ai_health_catalog(uuid,jsonb,text,timestamptz)') IS NULL THEN
+    RAISE EXCEPTION 'FAIL: legacy public.write_ai_health_catalog was dropped prematurely';
   END IF;
 END $fence_privs$;
 
@@ -48,8 +53,8 @@ SET ROLE anon;
 DO $fence_anon_call$
 BEGIN
   BEGIN
-    PERFORM public.write_ai_health_catalog(gen_random_uuid(), '[]'::jsonb, 'fence-anon-stamp', now());
-    RAISE EXCEPTION 'FAIL: anon EXECUTE of write_ai_health_catalog was ACCEPTED';
+    PERFORM public.write_ai_health_catalog_fenced(gen_random_uuid(), '[]'::jsonb, 'fence-anon-stamp', now());
+    RAISE EXCEPTION 'FAIL: anon EXECUTE of write_ai_health_catalog_fenced was ACCEPTED';
   EXCEPTION WHEN insufficient_privilege THEN
     NULL;
   END;
@@ -60,8 +65,8 @@ SET ROLE authenticated;
 DO $fence_auth_call$
 BEGIN
   BEGIN
-    PERFORM public.write_ai_health_catalog(gen_random_uuid(), '[]'::jsonb, 'fence-auth-stamp', now());
-    RAISE EXCEPTION 'FAIL: authenticated EXECUTE of write_ai_health_catalog was ACCEPTED';
+    PERFORM public.write_ai_health_catalog_fenced(gen_random_uuid(), '[]'::jsonb, 'fence-auth-stamp', now());
+    RAISE EXCEPTION 'FAIL: authenticated EXECUTE of write_ai_health_catalog_fenced was ACCEPTED';
   EXCEPTION WHEN insufficient_privilege THEN
     NULL;
   END;
@@ -88,7 +93,7 @@ BEGIN
   SELECT id INTO STRICT v_provider FROM public.ai_providers WHERE provider_code = 'openai';
   PERFORM public.acquire_cron_run_lease('ai-provider-health', v_holder, interval '2 minutes');
 
-  v_res := public.write_ai_health_catalog(
+  v_res := public.write_ai_health_catalog_fenced(
     v_holder,
     jsonb_build_array(
       jsonb_build_object(
@@ -127,7 +132,7 @@ BEGIN
   END IF;
 
   -- Duplicate expected_new must DO NOTHING, report skipped=1, and NOT advance stamp-a2.
-  v_res := public.write_ai_health_catalog(
+  v_res := public.write_ai_health_catalog_fenced(
     v_holder,
     jsonb_build_array(
       jsonb_build_object(
@@ -202,7 +207,7 @@ BEGIN
    WHERE provider_id = v_provider AND model_id = 'fence-toggle-model' AND auth_method = 'api_key';
 
   -- Health sync attempts to re-enable based on its pre-toggle snapshot (is_active=false, updated_at=T0).
-  v_res := public.write_ai_health_catalog(
+  v_res := public.write_ai_health_catalog_fenced(
     v_holder,
     jsonb_build_array(
       jsonb_build_object(
@@ -248,7 +253,7 @@ BEGIN
     VALUES (v_provider, 'fence-mixed-upd-model', 'Before Mixed', ARRAY['chat'], '{}'::jsonb, true, v_snapshot_updated, 'api_key');
 
   -- Mixed batch: one valid expected_new insert + one matching update + one stale fenced update -> applied=2 (1 inserted, 1 updated), skipped=1, stamp held back.
-  v_res := public.write_ai_health_catalog(
+  v_res := public.write_ai_health_catalog_fenced(
     v_holder,
     jsonb_build_array(
       jsonb_build_object(
@@ -336,7 +341,7 @@ BEGIN
   INSERT INTO public.ai_models(provider_id, model_id, name, capabilities, metadata, is_active, updated_at, auth_method)
     VALUES (v_provider, 'fence-match-model', 'Old Name', ARRAY['chat'], '{"sync_deactivated":true}'::jsonb, false, v_snapshot_updated, 'api_key');
 
-  v_res := public.write_ai_health_catalog(
+  v_res := public.write_ai_health_catalog_fenced(
     v_holder,
     jsonb_build_array(
       jsonb_build_object(
@@ -376,17 +381,16 @@ END $fence_matching_update$;
 ROLLBACK;
 
 -- ===========================================================================
--- (d) Legacy caller without control keys still upserts cleanly.
+-- (d) Row without control keys is REJECTED (no legacy fallback).
 -- ===========================================================================
-\echo '--- (d) legacy row without control keys still upserts ---'
+\echo '--- (d) row without control keys raises invalid_parameter_value ---'
 BEGIN;
 DELETE FROM public.cron_run_leases WHERE job = 'ai-provider-health';
 DELETE FROM public.system_settings WHERE key LIKE 'fence-test-stamp%';
-DO $fence_legacy_upsert$
+DO $fence_missing_controls$
 DECLARE
   v_holder uuid := gen_random_uuid();
   v_provider uuid;
-  v_res jsonb;
   v_name text;
   v_active boolean;
 BEGIN
@@ -398,42 +402,41 @@ BEGIN
 
   DELETE FROM public.ai_models WHERE provider_id = v_provider AND model_id = 'fence-legacy-model' AND auth_method = 'api_key';
   INSERT INTO public.ai_models(provider_id, model_id, name, capabilities, metadata, is_active, updated_at, auth_method)
-    VALUES (v_provider, 'fence-legacy-model', 'Before Legacy', ARRAY['chat'], '{}'::jsonb, false, now() - interval '5 minutes', 'api_key');
+    VALUES (v_provider, 'fence-legacy-model', 'Admin Locked', ARRAY['chat'], '{}'::jsonb, false, now() - interval '5 minutes', 'api_key');
 
-  v_res := public.write_ai_health_catalog(
-    v_holder,
-    jsonb_build_array(
-      jsonb_build_object(
-        'provider_id', v_provider,
-        'model_id', 'fence-legacy-model',
-        'name', 'After Legacy',
-        'capabilities', jsonb_build_array('chat'),
-        'metadata', '{}'::jsonb,
-        'is_active', true,
-        'updated_at', clock_timestamp(),
-        'auth_method', 'api_key'
-      )
-    ),
-    'fence-test-stamp-d',
-    clock_timestamp()
-  );
+  BEGIN
+    PERFORM public.write_ai_health_catalog_fenced(
+      v_holder,
+      jsonb_build_array(
+        jsonb_build_object(
+          'provider_id', v_provider,
+          'model_id', 'fence-legacy-model',
+          'name', 'Unfenced Overwrite',
+          'capabilities', jsonb_build_array('chat'),
+          'metadata', '{}'::jsonb,
+          'is_active', true,
+          'updated_at', clock_timestamp(),
+          'auth_method', 'api_key'
+        )
+      ),
+      'fence-test-stamp-d',
+      clock_timestamp()
+    );
+    RAISE EXCEPTION 'FAIL: row without fence control keys was ACCEPTED';
+  EXCEPTION WHEN invalid_parameter_value THEN
+    NULL;
+  END;
 
-  IF v_res IS DISTINCT FROM jsonb_build_object(
-    'applied', 1, 'skipped', 0, 'inserted', 0, 'updated', 1,
-    'applied_model_ids', jsonb_build_array('fence-legacy-model')
-  ) THEN
-    RAISE EXCEPTION 'FAIL: expected applied=1, skipped=0, inserted=0, updated=1 on legacy upsert, got %', v_res;
-  END IF;
   SELECT name, is_active INTO STRICT v_name, v_active
     FROM public.ai_models
    WHERE provider_id = v_provider AND model_id = 'fence-legacy-model' AND auth_method = 'api_key';
-  IF v_name IS DISTINCT FROM 'After Legacy' OR v_active IS DISTINCT FROM true THEN
-    RAISE EXCEPTION 'FAIL: legacy upsert did not update row (name=%, is_active=%)', v_name, v_active;
+  IF v_name IS DISTINCT FROM 'Admin Locked' OR v_active IS DISTINCT FROM false THEN
+    RAISE EXCEPTION 'FAIL: rejected no-control-key call modified row (name=%, is_active=%)', v_name, v_active;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM public.system_settings WHERE key = 'fence-test-stamp-d') THEN
-    RAISE EXCEPTION 'FAIL: legacy upsert did not write freshness stamp';
+  IF EXISTS (SELECT 1 FROM public.system_settings WHERE key = 'fence-test-stamp-d') THEN
+    RAISE EXCEPTION 'FAIL: rejected no-control-key call wrote freshness stamp';
   END IF;
-END $fence_legacy_upsert$;
+END $fence_missing_controls$;
 ROLLBACK;
 
 -- ===========================================================================
@@ -447,7 +450,7 @@ DECLARE
   v_holder uuid := gen_random_uuid();
 BEGIN
   BEGIN
-    PERFORM public.write_ai_health_catalog(v_holder, '[]'::jsonb, 'fence-test-stamp-e', clock_timestamp());
+    PERFORM public.write_ai_health_catalog_fenced(v_holder, '[]'::jsonb, 'fence-test-stamp-e', clock_timestamp());
     RAISE EXCEPTION 'FAIL: unowned lease was accepted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'Health catalogue lease expired%' THEN RAISE; END IF;
@@ -457,7 +460,7 @@ BEGIN
   UPDATE public.cron_run_leases SET expires_at = clock_timestamp() - interval '1 second' WHERE job = 'ai-provider-health';
 
   BEGIN
-    PERFORM public.write_ai_health_catalog(v_holder, '[]'::jsonb, 'fence-test-stamp-e', clock_timestamp());
+    PERFORM public.write_ai_health_catalog_fenced(v_holder, '[]'::jsonb, 'fence-test-stamp-e', clock_timestamp());
     RAISE EXCEPTION 'FAIL: expired lease was accepted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'Health catalogue lease expired%' THEN RAISE; END IF;
@@ -520,7 +523,7 @@ BEGIN
     ) AS t(label, row_json)
   LOOP
     BEGIN
-      PERFORM public.write_ai_health_catalog(v_holder, jsonb_build_array(v_case.row_json), 'fence-test-stamp-g', clock_timestamp());
+      PERFORM public.write_ai_health_catalog_fenced(v_holder, jsonb_build_array(v_case.row_json), 'fence-test-stamp-g', clock_timestamp());
       RAISE EXCEPTION 'FAIL: invalid control combination (%) was ACCEPTED', v_case.label;
     EXCEPTION WHEN invalid_parameter_value THEN
       NULL;
@@ -537,7 +540,7 @@ BEGIN
 
   -- Explicit expected_updated_at = null + expected_is_active = false is a valid fenced update
   -- (not rejected as incomplete), and fences out a row whose updated_at is non-null.
-  v_res := public.write_ai_health_catalog(
+  v_res := public.write_ai_health_catalog_fenced(
     v_holder,
     jsonb_build_array(
       jsonb_build_object(
@@ -591,7 +594,7 @@ BEGIN
 
   -- Duplicate update target key in same batch must raise.
   BEGIN
-    PERFORM public.write_ai_health_catalog(
+    PERFORM public.write_ai_health_catalog_fenced(
       v_holder,
       jsonb_build_array(
         jsonb_build_object(
@@ -624,7 +627,7 @@ BEGIN
 
   -- Duplicate insert target key in same batch must raise.
   BEGIN
-    PERFORM public.write_ai_health_catalog(
+    PERFORM public.write_ai_health_catalog_fenced(
       v_holder,
       jsonb_build_array(
         jsonb_build_object(

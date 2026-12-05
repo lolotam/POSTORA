@@ -140,7 +140,7 @@ Deno.test("health catalogues use the fenced transaction for both models and stam
   const { db, writes } = fakeDb({ models: [], settings: [] });
   let fenced = false;
   db.rpc = (name, args) => {
-    assertEquals(name, 'write_ai_health_catalog');
+    assertEquals(name, 'write_ai_health_catalog_fenced');
     assertEquals(args.p_holder, 'request-holder');
     const pRows = args.p_rows as Array<Record<string, unknown>>;
     assertEquals(pRows.length, 2);
@@ -767,7 +767,7 @@ Deno.test("Issue #646: leased RPC sends snapshot control keys, derives actual pe
   );
 });
 
-Deno.test("PRRT_kwDOTBx00c6__8KL: null or malformed write_ai_health_catalog RPC results fail the sync", async () => {
+Deno.test("PRRT_kwDOTBx00c6__8KL: null or malformed write_ai_health_catalog_fenced RPC results fail the sync", async () => {
   const malformedResponses: Array<[string, unknown]> = [
     ["null (void RPC during deploy skew)", null],
     ["boolean true", true],
@@ -900,15 +900,276 @@ Deno.test("PRRT_kwDOTBx00c6__8KG: failed unleased patch batch drains sibling que
   assertEquals(siblingSettled, true);
 });
 
-Deno.test("PRRT_kwDOTBx00c6__8KX: fence migration wraps DROP, CREATE, REVOKE, and GRANT in one transaction", async () => {
+Deno.test("r4809322277: caller deadline stops new PATCH batches, drains issued PATCHes boundedly, and reports error", async () => {
+  const controller = new AbortController();
+  let issuedCount = 0;
+  let abortedCount = 0;
+  let settledCount = 0;
+  let stampWritten = false;
+  const existingModels = Array.from({ length: 10 }, (_, i) =>
+    syncedRow({ id: `m-${i}`, model_id: `openai/m-${i}`, name: `Old ${i}` }));
+  const catalogModels = Array.from({ length: 10 }, (_, i) =>
+    ({ id: `openai/m-${i}`, name: `New ${i}`, type: "language" }));
+
+  const db: CatalogDb = {
+    from: (table: string) => {
+      if (table === "ai_providers") {
+        const q = {
+          abortSignal: () => q, eq: () => q, is: () => q, like: () => q, select: () => q,
+          maybeSingle: () => Promise.resolve({ data: { id: "prov", provider_code: "vercel", api_key_env_var: "NONE" }, error: null }),
+          then: (r: (v: Result) => void) => Promise.resolve({ data: null, error: null }).then(r),
+        };
+        return { select: () => q as never, upsert: () => q as never, update: () => q as never };
+      }
+      if (table === "system_settings") {
+        const q = {
+          abortSignal: () => q, eq: () => q, is: () => q, like: () => q, select: () => q,
+          maybeSingle: () => Promise.resolve({ data: null, error: null }),
+          then: (r: (v: Result) => void) => Promise.resolve({ data: [], error: null }).then(r),
+        };
+        return {
+          select: () => q as never,
+          upsert: () => {
+            stampWritten = true;
+            return q as never;
+          },
+          update: () => q as never,
+        };
+      }
+      return {
+        select: () => {
+          const q = {
+            abortSignal: () => q, eq: () => q, is: () => q, like: () => q, select: () => q,
+            maybeSingle: () => Promise.resolve({ data: null, error: null }),
+            then: (r: (v: Result) => void) => Promise.resolve({ data: existingModels, error: null }).then(r),
+          };
+          return q as never;
+        },
+        upsert: () => { throw new Error("unexpected upsert"); },
+        update: () => {
+          const idx = issuedCount++;
+          let attachedSignal: AbortSignal | undefined;
+          const q = {
+            abortSignal: (s: AbortSignal) => { attachedSignal = s; return q; },
+            eq: () => q, is: () => q, like: () => q, select: () => q,
+            maybeSingle: () => Promise.resolve({ data: null, error: null }),
+            then: (resolve: (v: Result) => void, reject?: (err: unknown) => void) => {
+              if (idx === 0) {
+                // Trigger caller deadline mid-batch while all 8 batch-1 PATCHes are in flight.
+                setTimeout(() => controller.abort(new DOMException("Write deadline exceeded", "TimeoutError")), 2);
+              }
+              return new Promise<Result>((res, rej) => {
+                attachedSignal?.addEventListener("abort", () => {
+                  abortedCount++;
+                  rej(new DOMException("Aborted", "AbortError"));
+                }, { once: true });
+                setTimeout(() => {
+                  settledCount++;
+                  res({ data: [{ id: `m-${idx}` }], error: null });
+                }, 15);
+              }).then(resolve, reject);
+            },
+          };
+          return q as never;
+        },
+      };
+    },
+  };
+
+  await assertRejects(
+    () => runCatalogSync(db, "vercel", catalogue(catalogModels), { signal: controller.signal, writeDrainTimeoutMs: 200 }),
+    DOMException,
+    "Write deadline exceeded",
+  );
+  // Batch 1 (8 PATCHes) drained without aborting; batch 2 (2 PATCHes) was never issued; stamp not written.
+  assertEquals(issuedCount, 8);
+  assertEquals(abortedCount, 0);
+  assertEquals(settledCount, 8);
+  assertEquals(stampWritten, false);
+});
+
+Deno.test("r4809322277: caller deadline on the final batch still drains issued PATCHes and reports error even with skipped rows", async () => {
+  const controller = new AbortController();
+  let issuedCount = 0;
+  let abortedCount = 0;
+  let settledCount = 0;
+  let stampWritten = false;
+
+  const db: CatalogDb = {
+    from: (table: string) => {
+      if (table === "ai_providers") {
+        const q = {
+          abortSignal: () => q, eq: () => q, is: () => q, like: () => q, select: () => q,
+          maybeSingle: () => Promise.resolve({ data: { id: "prov", provider_code: "vercel", api_key_env_var: "NONE" }, error: null }),
+          then: (r: (v: Result) => void) => Promise.resolve({ data: null, error: null }).then(r),
+        };
+        return { select: () => q as never, upsert: () => q as never, update: () => q as never };
+      }
+      if (table === "system_settings") {
+        const q = {
+          abortSignal: () => q, eq: () => q, is: () => q, like: () => q, select: () => q,
+          maybeSingle: () => Promise.resolve({ data: null, error: null }),
+          then: (r: (v: Result) => void) => Promise.resolve({ data: [], error: null }).then(r),
+        };
+        return {
+          select: () => q as never,
+          upsert: () => { stampWritten = true; return q as never; },
+          update: () => q as never,
+        };
+      }
+      return {
+        select: () => {
+          const q = {
+            abortSignal: () => q, eq: () => q, is: () => q, like: () => q, select: () => q,
+            maybeSingle: () => Promise.resolve({ data: null, error: null }),
+            then: (r: (v: Result) => void) => Promise.resolve({
+              data: [
+                syncedRow({ id: "m1", model_id: "openai/m1", name: "Old 1" }),
+                syncedRow({ id: "m2", model_id: "openai/m2", name: "Old 2" }),
+              ],
+              error: null,
+            }).then(r),
+          };
+          return q as never;
+        },
+        upsert: () => { throw new Error("unexpected upsert"); },
+        update: () => {
+          const idx = issuedCount++;
+          let attachedSignal: AbortSignal | undefined;
+          const q = {
+            abortSignal: (s: AbortSignal) => { attachedSignal = s; return q; },
+            eq: () => q, is: () => q, like: () => q, select: () => q,
+            maybeSingle: () => Promise.resolve({ data: null, error: null }),
+            then: (resolve: (v: Result) => void, reject?: (err: unknown) => void) => {
+              if (idx === 0) {
+                setTimeout(() => controller.abort(new DOMException("Final batch deadline", "TimeoutError")), 2);
+              }
+              return new Promise<Result>((res, rej) => {
+                attachedSignal?.addEventListener("abort", () => {
+                  abortedCount++;
+                  rej(new DOMException("Aborted", "AbortError"));
+                }, { once: true });
+                setTimeout(() => {
+                  settledCount++;
+                  // Return empty match on m1 so skippedCount > 0; error must still be reported!
+                  res({ data: idx === 0 ? [] : [{ id: "m2" }], error: null });
+                }, 15);
+              }).then(resolve, reject);
+            },
+          };
+          return q as never;
+        },
+      };
+    },
+  };
+
+  await assertRejects(
+    () => runCatalogSync(db, "vercel", catalogue([
+      { id: "openai/m1", name: "New 1", type: "language" },
+      { id: "openai/m2", name: "New 2", type: "language" },
+    ]), { signal: controller.signal, writeDrainTimeoutMs: 200 }),
+    DOMException,
+    "Final batch deadline",
+  );
+  assertEquals(issuedCount, 2);
+  assertEquals(abortedCount, 0);
+  assertEquals(settledCount, 2);
+  assertEquals(stampWritten, false);
+});
+
+Deno.test("r4809322277: hung issued PATCH is bounded by writeDrainTimeoutMs while siblings finish", async () => {
+  let siblingSettled = false;
+  let hungAborted = false;
+  let callIndex = 0;
+
+  const db: CatalogDb = {
+    from: (table: string) => {
+      if (table === "ai_providers") {
+        const q = {
+          abortSignal: () => q, eq: () => q, is: () => q, like: () => q, select: () => q,
+          maybeSingle: () => Promise.resolve({ data: { id: "prov", provider_code: "vercel", api_key_env_var: "NONE" }, error: null }),
+          then: (r: (v: Result) => void) => Promise.resolve({ data: null, error: null }).then(r),
+        };
+        return { select: () => q as never, upsert: () => q as never, update: () => q as never };
+      }
+      if (table === "system_settings") {
+        const q = {
+          abortSignal: () => q, eq: () => q, is: () => q, like: () => q, select: () => q,
+          maybeSingle: () => Promise.resolve({ data: null, error: null }),
+          then: (r: (v: Result) => void) => Promise.resolve({ data: [], error: null }).then(r),
+        };
+        return { select: () => q as never, upsert: () => q as never, update: () => q as never };
+      }
+      return {
+        select: () => {
+          const q = {
+            abortSignal: () => q, eq: () => q, is: () => q, like: () => q, select: () => q,
+            maybeSingle: () => Promise.resolve({ data: null, error: null }),
+            then: (r: (v: Result) => void) => Promise.resolve({
+              data: [
+                syncedRow({ id: "m1", model_id: "openai/m1", name: "Old 1" }),
+                syncedRow({ id: "m2", model_id: "openai/m2", name: "Old 2" }),
+              ],
+              error: null,
+            }).then(r),
+          };
+          return q as never;
+        },
+        upsert: () => { throw new Error("unexpected upsert"); },
+        update: () => {
+          const idx = callIndex++;
+          let attachedSignal: AbortSignal | undefined;
+          const q = {
+            abortSignal: (s: AbortSignal) => { attachedSignal = s; return q; },
+            eq: () => q, is: () => q, like: () => q, select: () => q,
+            maybeSingle: () => Promise.resolve({ data: null, error: null }),
+            then: (resolve: (v: Result) => void, reject?: (err: unknown) => void) =>
+              new Promise<Result>((res, rej) => {
+                if (idx === 0) {
+                  attachedSignal?.addEventListener("abort", () => {
+                    hungAborted = true;
+                    rej(attachedSignal?.reason ?? new DOMException("Timed out", "TimeoutError"));
+                  }, { once: true });
+                } else {
+                  setTimeout(() => {
+                    siblingSettled = true;
+                    res({ data: [{ id: "m2" }], error: null });
+                  }, 5);
+                }
+              }).then(resolve, reject),
+          };
+          return q as never;
+        },
+      };
+    },
+  };
+
+  await assertRejects(
+    () => runCatalogSync(db, "vercel", catalogue([
+      { id: "openai/m1", name: "New 1", type: "language" },
+      { id: "openai/m2", name: "New 2", type: "language" },
+    ]), { writeDrainTimeoutMs: 25 }),
+    DOMException,
+    "Catalog write drain timed out",
+  );
+  assertEquals(hungAborted, true);
+  assertEquals(siblingSettled, true);
+});
+
+Deno.test("PRRT_kwDOTBx00c6__8KX: fence migration creates write_ai_health_catalog_fenced atomically without touching write_ai_health_catalog", async () => {
   const migrationUrl = new URL("../../migrations/20261205120000_write_ai_health_catalog_fence.sql", import.meta.url);
   const sql = await Deno.readTextFile(migrationUrl);
   const beginIdx = sql.search(/^\s*BEGIN\s*;/m);
-  const dropIdx = sql.indexOf("DROP FUNCTION IF EXISTS public.write_ai_health_catalog");
-  const createIdx = sql.indexOf("CREATE OR REPLACE FUNCTION public.write_ai_health_catalog");
-  const revokeIdx = sql.indexOf("REVOKE ALL ON FUNCTION public.write_ai_health_catalog");
-  const grantIdx = sql.indexOf("GRANT EXECUTE ON FUNCTION public.write_ai_health_catalog");
+  const createIdx = sql.indexOf("CREATE OR REPLACE FUNCTION public.write_ai_health_catalog_fenced");
+  const revokeIdx = sql.indexOf("REVOKE ALL ON FUNCTION public.write_ai_health_catalog_fenced");
+  const grantIdx = sql.indexOf("GRANT EXECUTE ON FUNCTION public.write_ai_health_catalog_fenced");
+  const notifyIdx = sql.indexOf("NOTIFY pgrst, 'reload schema';");
   const commitIdx = sql.search(/^\s*COMMIT\s*;/m);
   assertEquals(beginIdx >= 0, true, "migration must open an explicit BEGIN; transaction");
-  assertEquals(beginIdx < dropIdx && dropIdx < createIdx && createIdx < revokeIdx && revokeIdx < grantIdx && grantIdx < commitIdx, true);
+  assertEquals(
+    beginIdx < createIdx && createIdx < revokeIdx && revokeIdx < grantIdx && grantIdx < notifyIdx && notifyIdx < commitIdx,
+    true,
+  );
+  assertEquals(sql.includes("DROP FUNCTION IF EXISTS public.write_ai_health_catalog"), false);
+  assertEquals(sql.includes("CREATE OR REPLACE FUNCTION public.write_ai_health_catalog("), false);
 });

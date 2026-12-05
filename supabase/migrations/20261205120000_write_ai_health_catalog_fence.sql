@@ -1,21 +1,28 @@
--- Fence leased AI model catalogue writes against concurrent admin edits (Issue #646).
+-- Add fenced leased AI model catalogue writer public.write_ai_health_catalog_fenced
+-- without modifying the existing public.write_ai_health_catalog(uuid, jsonb, text, timestamptz)
+-- (Issue #646).
 --
--- Wrap DROP + CREATE + REVOKE + GRANT in one transaction so psql -f (used by
--- both scripts/db-harness.sh and production) never exposes a missing function
--- or a SECURITY DEFINER function with default EXECUTE grants.
+-- Leaving public.write_ai_health_catalog intact ensures:
+--   1. Already-deployed Edge Functions calling write_ai_health_catalog continue working
+--      during the rollout window between applying this migration and deploying the new
+--      Edge Functions (typically a few minutes).
+--   2. New Edge Functions call write_ai_health_catalog_fenced exclusively, so against an
+--      unmigrated database PostgREST fails with function-not-found BEFORE any write occurs,
+--      and PostgREST never serves a cached void signature for the new jsonb function.
+--   3. The old write_ai_health_catalog function can be dropped in a follow-up PR once the
+--      updated Edge Functions are deployed.
+--
+-- Wrap CREATE + REVOKE + GRANT + NOTIFY in one transaction so psql -f (used by
+-- both scripts/db-harness.sh and production) never exposes a SECURITY DEFINER
+-- function with default EXECUTE grants.
 BEGIN;
-
--- Replacing the void return type with jsonb requires dropping the existing
--- function first; PostgreSQL forbids changing a function's return type with
--- CREATE OR REPLACE.
-DROP FUNCTION IF EXISTS public.write_ai_health_catalog(uuid, jsonb, text, timestamptz);
 
 -- Fencing is transactional: lease takeover/release waits for this row lock.
 -- Even a server statement left running after an HTTP abort cannot overlap the
 -- next holder's catalogue writes. The deadline is checked again after writes.
 --
--- Each element of p_rows may carry optional optimistic-concurrency control keys
--- that are not columns on public.ai_models:
+-- Every element of p_rows MUST carry valid optimistic-concurrency control keys
+-- (no legacy no-control-key fallback):
 --   - expected_new (boolean): true when the caller expects to insert a new row.
 --     Must not carry expected_is_active or expected_updated_at. Uses
 --     ON CONFLICT DO NOTHING; a conflict is counted as skipped.
@@ -23,10 +30,9 @@ DROP FUNCTION IF EXISTS public.write_ai_health_catalog(uuid, jsonb, text, timest
 --     both keys must be present (expected_new absent). Updates an existing row
 --     only while is_active and updated_at still match the caller's read
 --     snapshot; zero matched rows is counted as skipped.
---   - no control keys present: preserves the legacy unconditional upsert for
---     already-deployed callers during rollout. Any row with a partial or
---     contradictory set of control keys raises invalid_parameter_value.
-CREATE OR REPLACE FUNCTION public.write_ai_health_catalog(
+-- Any row omitting control keys or carrying a partial/contradictory set raises
+-- invalid_parameter_value.
+CREATE OR REPLACE FUNCTION public.write_ai_health_catalog_fenced(
   p_holder uuid,
   p_rows jsonb,
   p_stamp_key text,
@@ -53,38 +59,34 @@ BEGIN
   END IF;
 
   IF jsonb_typeof(v_rows) <> 'array' THEN
-    RAISE EXCEPTION 'write_ai_health_catalog: p_rows must be a JSON array'
+    RAISE EXCEPTION 'write_ai_health_catalog_fenced: p_rows must be a JSON array'
       USING ERRCODE = 'invalid_parameter_value';
   END IF;
 
-  -- Branching uses JSON key presence (? operator), never decoded values.
-  -- A row carrying any control key with an incomplete or contradictory set
-  -- is rejected immediately rather than falling through to legacy upsert.
+  -- Every row must carry a complete, non-contradictory fence control key set
+  -- checked via JSON key presence (? operator).
   IF EXISTS (
     SELECT 1
     FROM jsonb_array_elements(v_rows) AS r(elem)
     WHERE jsonb_typeof(r.elem) <> 'object'
-       OR (
-         (r.elem ? 'expected_new' OR r.elem ? 'expected_is_active' OR r.elem ? 'expected_updated_at')
-         AND NOT (
-           (
-             r.elem ? 'expected_new'
-             AND NOT (r.elem ? 'expected_is_active')
-             AND NOT (r.elem ? 'expected_updated_at')
-             AND jsonb_typeof(r.elem -> 'expected_new') = 'boolean'
-             AND (r.elem ->> 'expected_new')::boolean IS TRUE
-           )
-           OR (
-             NOT (r.elem ? 'expected_new')
-             AND r.elem ? 'expected_is_active'
-             AND r.elem ? 'expected_updated_at'
-             AND jsonb_typeof(r.elem -> 'expected_is_active') = 'boolean'
-             AND jsonb_typeof(r.elem -> 'expected_updated_at') IN ('null', 'string')
-           )
+       OR NOT (
+         (
+           r.elem ? 'expected_new'
+           AND NOT (r.elem ? 'expected_is_active')
+           AND NOT (r.elem ? 'expected_updated_at')
+           AND jsonb_typeof(r.elem -> 'expected_new') = 'boolean'
+           AND (r.elem ->> 'expected_new')::boolean IS TRUE
+         )
+         OR (
+           NOT (r.elem ? 'expected_new')
+           AND r.elem ? 'expected_is_active'
+           AND r.elem ? 'expected_updated_at'
+           AND jsonb_typeof(r.elem -> 'expected_is_active') = 'boolean'
+           AND jsonb_typeof(r.elem -> 'expected_updated_at') IN ('null', 'string')
          )
        )
   ) THEN
-    RAISE EXCEPTION 'write_ai_health_catalog: invalid fence control keys on row'
+    RAISE EXCEPTION 'write_ai_health_catalog_fenced: invalid or missing fence control keys on row'
       USING ERRCODE = 'invalid_parameter_value';
   END IF;
 
@@ -93,7 +95,7 @@ BEGIN
     FROM jsonb_populate_recordset(NULL::public.ai_models, v_rows) AS m
     WHERE m.provider_id IS NULL OR m.model_id IS NULL OR m.auth_method IS NULL
   ) THEN
-    RAISE EXCEPTION 'write_ai_health_catalog: row missing provider_id, model_id, or auth_method'
+    RAISE EXCEPTION 'write_ai_health_catalog_fenced: row missing provider_id, model_id, or auth_method'
       USING ERRCODE = 'invalid_parameter_value';
   END IF;
 
@@ -103,7 +105,7 @@ BEGIN
     GROUP BY m.provider_id, m.model_id, m.auth_method
     HAVING count(*) > 1
   ) THEN
-    RAISE EXCEPTION 'write_ai_health_catalog: duplicate (provider_id, model_id, auth_method) in batch'
+    RAISE EXCEPTION 'write_ai_health_catalog_fenced: duplicate (provider_id, model_id, auth_method) in batch'
       USING ERRCODE = 'invalid_parameter_value';
   END IF;
 
@@ -126,8 +128,7 @@ BEGIN
         c.expected_updated_at,
         CASE
           WHEN raw.elem ? 'expected_new' THEN 'new'
-          WHEN raw.elem ? 'expected_is_active' THEN 'update'
-          ELSE 'legacy'
+          ELSE 'update'
         END AS fence_mode
       FROM jsonb_array_elements(v_rows) WITH ORDINALITY AS raw(elem, ordinality)
       JOIN ROWS FROM (
@@ -179,38 +180,14 @@ BEGIN
          AND target.updated_at IS NOT DISTINCT FROM f.expected_updated_at
       RETURNING target.model_id
     ),
-    -- Legacy rollout-window branch for callers that omit all control keys.
-    -- To be removed by a later migration once no deployed caller omits the control keys.
-    legacy_rows AS (
-      SELECT * FROM input_rows WHERE fence_mode = 'legacy'
-    ),
-    upserted_legacy AS (
-      INSERT INTO public.ai_models (
-        provider_id, model_id, name, description, capabilities, context_limit,
-        cost_per_1m_input_tokens, cost_per_1m_output_tokens, metadata, is_active, updated_at, auth_method
-      )
-      SELECT
-        provider_id, model_id, name, description, capabilities, context_limit,
-        cost_per_1m_input_tokens, cost_per_1m_output_tokens, metadata, is_active, updated_at, auth_method
-      FROM legacy_rows
-      ON CONFLICT (provider_id, model_id, auth_method) DO UPDATE SET
-        name = EXCLUDED.name, description = EXCLUDED.description, capabilities = EXCLUDED.capabilities,
-        context_limit = EXCLUDED.context_limit, cost_per_1m_input_tokens = EXCLUDED.cost_per_1m_input_tokens,
-        cost_per_1m_output_tokens = EXCLUDED.cost_per_1m_output_tokens, metadata = EXCLUDED.metadata,
-        is_active = EXCLUDED.is_active, updated_at = EXCLUDED.updated_at
-      RETURNING model_id
-    ),
     applied_ids AS (
       SELECT model_id FROM inserted_new
       UNION ALL
       SELECT model_id FROM updated_fenced
-      UNION ALL
-      SELECT model_id FROM upserted_legacy
     )
   SELECT
     (SELECT count(*)::integer FROM inserted_new),
-    (SELECT count(*)::integer FROM updated_fenced)
-      + (SELECT count(*)::integer FROM upserted_legacy),
+    (SELECT count(*)::integer FROM updated_fenced),
     ((SELECT count(*)::integer FROM new_rows) - (SELECT count(*)::integer FROM inserted_new))
       + ((SELECT count(*)::integer FROM fenced_rows) - (SELECT count(*)::integer FROM updated_fenced)),
     coalesce((SELECT jsonb_agg(model_id ORDER BY model_id) FROM applied_ids), '[]'::jsonb)
@@ -238,7 +215,9 @@ BEGIN
   );
 END $$;
 
-REVOKE ALL ON FUNCTION public.write_ai_health_catalog(uuid, jsonb, text, timestamptz) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.write_ai_health_catalog(uuid, jsonb, text, timestamptz) TO service_role;
+REVOKE ALL ON FUNCTION public.write_ai_health_catalog_fenced(uuid, jsonb, text, timestamptz) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.write_ai_health_catalog_fenced(uuid, jsonb, text, timestamptz) TO service_role;
+
+NOTIFY pgrst, 'reload schema';
 
 COMMIT;

@@ -149,7 +149,14 @@ Deno.serve(async (req) => {
         );
         if (error) throw new Error(`Failed to store connection: ${error.message}`);
       }
-      let synced: { discovered: number; activated: number; deactivated: number } | null = null;
+      let synced: {
+        discovered: number;
+        activated: number;
+        added: number;
+        updated: number;
+        deactivated: number;
+        skipped: number;
+      } | null = null;
       let sync_error: string | null = null;
       if (state.scope_kind === "platform") {
         try {
