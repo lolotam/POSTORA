@@ -1173,3 +1173,102 @@ Deno.test("PRRT_kwDOTBx00c6__8KX: fence migration creates write_ai_health_catalo
   assertEquals(sql.includes("DROP FUNCTION IF EXISTS public.write_ai_health_catalog"), false);
   assertEquals(sql.includes("CREATE OR REPLACE FUNCTION public.write_ai_health_catalog("), false);
 });
+
+/**
+ * Issue #666: a db whose one PATCH matches at once and whose stamp upsert settles as
+ * told. `onStampIssued` runs when the stamp is awaited, so a test can fire the caller
+ * deadline while the stamp is in flight.
+ */
+function stampRaceDb(options: { onStampIssued: () => void; stamp: "committed" | "refused" | "hung" }) {
+  const state = { stampSettled: false };
+  const readQuery = (data: unknown, single: unknown = null) => {
+    const q = {
+      abortSignal: () => q, eq: () => q, is: () => q, like: () => q, select: () => q,
+      maybeSingle: () => Promise.resolve({ data: single, error: null }),
+      then: (r: (v: Result) => void) => Promise.resolve({ data, error: null }).then(r),
+    };
+    return q;
+  };
+  const stampQuery = () => {
+    let drainSignal: AbortSignal | undefined;
+    const q = {
+      abortSignal: (s: AbortSignal) => { drainSignal = s; return q; },
+      eq: () => q, is: () => q, like: () => q, select: () => q,
+      maybeSingle: () => Promise.resolve({ data: null, error: null }),
+      then: (resolve: (v: Result) => void, reject?: (err: unknown) => void) => {
+        options.onStampIssued();
+        return new Promise<Result>((res, rej) => {
+          if (options.stamp === "hung") {
+            drainSignal?.addEventListener("abort", () => rej(drainSignal?.reason), { once: true });
+            return;
+          }
+          setTimeout(() => {
+            state.stampSettled = true;
+            res(options.stamp === "committed"
+              ? { data: null, error: null }
+              : { data: null, error: { message: "stamp refused" } });
+          }, 10);
+        }).then(resolve, reject);
+      },
+    };
+    return q;
+  };
+  const db: CatalogDb = {
+    from: (table: string) => {
+      if (table === "ai_providers") {
+        const q = readQuery(null, { id: "prov", provider_code: "vercel", api_key_env_var: "NONE" });
+        return { select: () => q as never, upsert: () => q as never, update: () => q as never };
+      }
+      if (table === "system_settings") {
+        return { select: () => readQuery([]) as never, upsert: () => stampQuery() as never, update: () => readQuery(null) as never };
+      }
+      return {
+        select: () => readQuery([syncedRow({ id: "m1", model_id: "openai/m1", name: "Old 1" })]) as never,
+        upsert: () => { throw new Error("unexpected upsert"); },
+        update: () => readQuery([{ id: "m1" }]) as never,
+      };
+    },
+  };
+  return { db, state };
+}
+
+const oneRenamedModel = () => catalogue([{ id: "openai/m1", name: "New 1", type: "language" }]);
+
+Deno.test("Issue #666: a stamp that commits while the caller deadline fires reports the committed sync", async () => {
+  const controller = new AbortController();
+  const { db, state } = stampRaceDb({
+    stamp: "committed",
+    onStampIssued: () => controller.abort(new DOMException("Write deadline exceeded", "TimeoutError")),
+  });
+  const report = await runCatalogSync(db, "vercel", oneRenamedModel(), { signal: controller.signal, writeDrainTimeoutMs: 200 });
+  assertEquals(controller.signal.aborted, true);
+  assertEquals(state.stampSettled, true);
+  assertEquals([report.updated, report.skipped, report.dry_run], [1, 0, false]);
+});
+
+Deno.test("Issue #666: a stamp the database refuses after the deadline still fails the sync", async () => {
+  const controller = new AbortController();
+  const { db } = stampRaceDb({
+    stamp: "refused",
+    onStampIssued: () => controller.abort(new DOMException("Write deadline exceeded", "TimeoutError")),
+  });
+  await assertRejects(
+    () => runCatalogSync(db, "vercel", oneRenamedModel(), { signal: controller.signal, writeDrainTimeoutMs: 200 }),
+    CatalogStorageError,
+    "Model sync failed; see server logs",
+  );
+});
+
+Deno.test("Issue #666: a stamp that hangs past the drain bound is never reported as committed", async () => {
+  const controller = new AbortController();
+  const { db, state } = stampRaceDb({
+    stamp: "hung",
+    onStampIssued: () => controller.abort(new DOMException("Write deadline exceeded", "TimeoutError")),
+  });
+  await assertRejects(
+    () => runCatalogSync(db, "vercel", oneRenamedModel(), { signal: controller.signal, writeDrainTimeoutMs: 50 }),
+    DOMException,
+    "Catalog write drain timed out",
+  );
+  assertEquals(state.stampSettled, false);
+});

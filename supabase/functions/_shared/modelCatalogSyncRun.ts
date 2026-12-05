@@ -537,7 +537,16 @@ export async function runCatalogSync(
             ).abortSignal(drainSignal),
           );
           if (stampError) throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
-          writeSignal.throwIfAborted();
+          // Issue #666: the deadline is checked before the stamp is issued (above), never
+          // after. The upsert drains on its own bounded signal, so a deadline that fires
+          // while it is in flight cannot stop it. Once it returns without an error, every
+          // model write and the stamp have committed, and reporting a timeout would
+          // contradict what the next freshness read sees.
+          if (writeSignal.aborted) {
+            console.warn(
+              `[model-sync] ${providerCode} ${authMethod}: the freshness stamp committed after the write deadline; reporting the committed sync`,
+            );
+          }
         }
       });
     }
