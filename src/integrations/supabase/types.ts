@@ -14398,7 +14398,7 @@ export type Database = {
       }
       write_ai_health_catalog: {
         Args: { p_holder: string; p_rows: Json; p_stamp_key: string; p_at: string }
-        Returns: undefined
+        Returns: Json
       }
       youtube_analytics_stage5_decide: {
         Args: {

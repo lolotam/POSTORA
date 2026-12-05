@@ -22,6 +22,8 @@ export interface SyncReport {
   activated: number;
   updated: number;
   deactivated: number;
+  /** Rows skipped due to concurrent changes or duplicate inserts; 0 when all applied. */
+  skipped: number;
   kept_in_use: string[];
   skipped_by_type: Record<string, number>;
   synced_at: string;
@@ -219,6 +221,40 @@ function buildPatchTasks(
   ];
 }
 
+async function runPatchBatch(
+  db: CatalogDb,
+  batch: PatchTask[],
+  signal: AbortSignal,
+): Promise<Array<{ task: PatchTask; matched: boolean }>> {
+  const batchController = new AbortController();
+  const onParentAbort = () => batchController.abort(signal.reason);
+  signal.addEventListener("abort", onParentAbort, { once: true });
+  try {
+    const settled = await Promise.allSettled(batch.map(async (task) => {
+      let query = db.from("ai_models").update(task.patch).eq("id", task.orig.id).eq("is_active", task.orig.is_active);
+      if (task.orig.updated_at !== undefined && task.orig.updated_at !== null) {
+        query = query.eq("updated_at", task.orig.updated_at);
+      } else if (task.orig.updated_at === null) {
+        query = query.is("updated_at", null);
+      }
+      const { data, error } = await query.select("id").abortSignal(batchController.signal);
+      if (error) {
+        batchController.abort();
+        throw catalogueWriteError(error);
+      }
+      return { task, matched: Array.isArray(data) && data.length > 0 };
+    }));
+    // Wait for every query in the batch to settle before rejecting so no late
+    // sibling PATCH can outlive a failed sync into a caller's recovery read.
+    for (const entry of settled) {
+      if (entry.status === "rejected") throw entry.reason;
+    }
+    return settled.map((entry) => (entry as PromiseFulfilledResult<{ task: PatchTask; matched: boolean }>).value);
+  } finally {
+    signal.removeEventListener("abort", onParentAbort);
+  }
+}
+
 async function applyConditionalPatches(
   db: CatalogDb,
   tasks: PatchTask[],
@@ -229,18 +265,7 @@ async function applyConditionalPatches(
   let deactivated = 0;
   for (let i = 0; i < tasks.length; i += PATCH_BATCH_SIZE) {
     signal.throwIfAborted();
-    const batch = tasks.slice(i, i + PATCH_BATCH_SIZE);
-    const results = await Promise.all(batch.map(async (task) => {
-      let query = db.from("ai_models").update(task.patch).eq("id", task.orig.id).eq("is_active", task.orig.is_active);
-      if (task.orig.updated_at !== undefined && task.orig.updated_at !== null) {
-        query = query.eq("updated_at", task.orig.updated_at);
-      } else if (task.orig.updated_at === null) {
-        query = query.is("updated_at", null);
-      }
-      const { data, error } = await query.select("id").abortSignal(signal);
-      if (error) throw catalogueWriteError(error);
-      return { task, matched: Array.isArray(data) && data.length > 0 };
-    }));
+    const results = await runPatchBatch(db, tasks.slice(i, i + PATCH_BATCH_SIZE), signal);
     for (const { task, matched } of results) {
       if (!matched) continue;
       if (task.kind === "update") {
@@ -252,6 +277,17 @@ async function applyConditionalPatches(
     }
   }
   return { updated, reactivated, deactivated };
+}
+
+function parseCatalogRpcCounts(data: unknown): { applied: number; skipped: number } | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const record = data as { applied?: unknown; skipped?: unknown };
+  if (typeof record.applied !== "number" || !Number.isFinite(record.applied)) return null;
+  if (typeof record.skipped !== "number" || !Number.isFinite(record.skipped)) return null;
+  return {
+    applied: Math.max(0, record.applied),
+    skipped: Math.max(0, record.skipped),
+  };
 }
 
 export async function runCatalogSync(
@@ -327,16 +363,12 @@ export async function runCatalogSync(
   const deactivated = existing.filter((r) => plan.deactivateIds.includes(r.id));
   const existingById = new Map(existing.map((r) => [r.id, r]));
   const insertRows = plan.inserts.map((m) => row({ ...m, is_active: true }));
-  const rows = [
-    ...insertRows,
-    ...plan.updates.map((u) => row(u)),
-    ...deactivated.map((r) => row({ ...r, is_active: false, metadata: { ...(r.metadata ?? {}), sync_deactivated: true } })),
-  ];
   const dryRun = options.dryRun === true;
   let addedCount = plan.inserts.length;
   let reactivatedCount = plan.updates.filter((u) => u.reactivate).length;
   let updatedCount = plan.updates.length;
   let deactivatedCount = plan.deactivateIds.length;
+  let skippedCount = 0;
   if (!dryRun) {
     options.signal?.throwIfAborted();
     const stampKey = `model_catalog_synced_at_${providerCode}_${authMethod}`;
@@ -344,10 +376,36 @@ export async function runCatalogSync(
       // The transaction locks and validates the request lease before writing.
       // An aborted HTTP request cannot leave unfenced writes after lease takeover.
       if (!db.rpc) throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
-      const { error } = await bounded(db.rpc('write_ai_health_catalog', {
-        p_holder: options.leaseHolder, p_rows: rows, p_stamp_key: stampKey, p_at: now,
+      const leasedRows = [
+        ...insertRows.map((r) => ({ ...r, expected_new: true })),
+        ...plan.updates.map((u) => {
+          const orig = existingById.get(u.id)!;
+          return {
+            ...row(u),
+            expected_is_active: orig.is_active,
+            expected_updated_at: orig.updated_at ?? null,
+          };
+        }),
+        ...deactivated.map((r) => ({
+          ...row({ ...r, is_active: false, metadata: { ...(r.metadata ?? {}), sync_deactivated: true } }),
+          expected_is_active: r.is_active,
+          expected_updated_at: r.updated_at ?? null,
+        })),
+      ];
+      const { data, error } = await bounded(db.rpc('write_ai_health_catalog', {
+        p_holder: options.leaseHolder, p_rows: leasedRows, p_stamp_key: stampKey, p_at: now,
       }));
       if (error) throw catalogueWriteError(error);
+      const rpcCounts = parseCatalogRpcCounts(data);
+      if (rpcCounts) {
+        skippedCount = rpcCounts.skipped;
+        if (rpcCounts.applied === 0) {
+          addedCount = 0;
+          reactivatedCount = 0;
+          updatedCount = 0;
+          deactivatedCount = 0;
+        }
+      }
     } else {
       const writeSignal = options.signal ?? AbortSignal.timeout(WRITE_DEADLINE_MS);
       if (insertRows.length) {
@@ -364,21 +422,24 @@ export async function runCatalogSync(
       updatedCount = patchCounts.updated;
       reactivatedCount = patchCounts.reactivated;
       deactivatedCount = patchCounts.deactivated;
+      skippedCount = (insertRows.length - addedCount) + (patchTasks.length - (updatedCount + deactivatedCount));
 
       // The stamp key carries the credential kind, so an API-key sync and an OAuth
-      // sync of the same provider do not overwrite each other's stamp. The admin card
-      // reads the API-key key and falls back to the unsuffixed one for the rows that
-      // were written before the suffix existed.
-      writeSignal.throwIfAborted();
-      const { error: stampError } = await db.from("system_settings").upsert(
-        { key: stampKey, value: { at: now } }, { onConflict: "key" },
-      ).abortSignal(writeSignal);
-      if (stampError) throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
+      // sync of the same provider do not overwrite each other's stamp. Only advance
+      // it when skippedCount === 0 so conflicted writes retry on the next run.
+      if (skippedCount === 0) {
+        writeSignal.throwIfAborted();
+        const { error: stampError } = await db.from("system_settings").upsert(
+          { key: stampKey, value: { at: now } }, { onConflict: "key" },
+        ).abortSignal(writeSignal);
+        if (stampError) throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
+      }
     }
   }
   return {
     activated: addedCount + reactivatedCount,
     added: addedCount, updated: updatedCount, deactivated: deactivatedCount,
+    skipped: skippedCount,
     kept_in_use: plan.keptInUse, skipped_by_type: mapped.skippedByType, synced_at: now, dry_run: dryRun,
   };
 }

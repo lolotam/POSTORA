@@ -142,15 +142,18 @@ Deno.test("health catalogues use the fenced transaction for both models and stam
   db.rpc = (name, args) => {
     assertEquals(name, 'write_ai_health_catalog');
     assertEquals(args.p_holder, 'request-holder');
-    assertEquals((args.p_rows as unknown[]).length, 2);
+    const pRows = args.p_rows as Array<Record<string, unknown>>;
+    assertEquals(pRows.length, 2);
+    assertEquals(pRows.every((r) => r.expected_new === true), true);
     fenced = true;
-    const query = Object.assign(Promise.resolve({ data: null, error: null }), {
+    const query = Object.assign(Promise.resolve({ data: { applied: 2, skipped: 0 }, error: null }), {
       abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query,
     });
     return query;
   };
-  await runCatalogSync(db, 'vercel', vercelFetch, { leaseHolder: 'request-holder', signal: AbortSignal.timeout(1000) });
+  const report = await runCatalogSync(db, 'vercel', vercelFetch, { leaseHolder: 'request-holder', signal: AbortSignal.timeout(1000) });
   assertEquals(fenced, true);
+  assertEquals(report.skipped, 0);
   assertEquals(writes.length, 0);
 });
 
@@ -556,10 +559,10 @@ Deno.test("PRRT_kwDOTBx00c6_vvDD: concurrent admin toggles skip CAS patches on r
   const reactReport = await runCatalogSync(reactDb.db, "vercel", catalogue([
     { id: "openai/gpt-5.5", name: "GPT-5.5", type: "language" },
   ]));
-  assertEquals([reactReport.activated, reactReport.updated], [0, 0]);
+  assertEquals([reactReport.activated, reactReport.updated, reactReport.skipped], [0, 0, 1]);
   assertEquals(reactivationModels[0].is_active, false);
   assertEquals(reactivationModels[0].metadata, {});
-  assertEquals(reactDb.writes.some((w) => w.table === "system_settings"), true);
+  assertEquals(reactDb.writes.some((w) => w.table === "system_settings"), false);
 
   // (b) Admin disables model between sync read and deactivation PATCH -> sync_deactivated is not stamped.
   const deactivationModels = [
@@ -580,9 +583,10 @@ Deno.test("PRRT_kwDOTBx00c6_vvDD: concurrent admin toggles skip CAS patches on r
   const deactReport = await runCatalogSync(deactDb.db, "vercel", catalogue([
     { id: "openai/gpt-5.5", name: "GPT-5.5", type: "language" },
   ]));
-  assertEquals([deactReport.added, deactReport.activated, deactReport.deactivated], [1, 1, 0]);
+  assertEquals([deactReport.added, deactReport.activated, deactReport.deactivated, deactReport.skipped], [1, 1, 0, 1]);
   assertEquals(deactivationModels[0].is_active, false);
   assertEquals(deactivationModels[0].metadata, { tags: ["keep"] });
+  assertEquals(deactDb.writes.some((w) => w.table === "system_settings"), false);
 });
 
 Deno.test("PRRT_kwDOTBx00c6_vvDD: concurrent duplicate insert and conditional PATCH DB errors behave safely", async () => {
@@ -598,8 +602,8 @@ Deno.test("PRRT_kwDOTBx00c6_vvDD: concurrent duplicate insert and conditional PA
   const dupReport = await runCatalogSync(dupDb.db, "vercel", catalogue([
     { id: "openai/gpt-5.5", name: "GPT-5.5", type: "language" },
   ]));
-  assertEquals([dupReport.added, dupReport.activated], [0, 0]);
-  assertEquals(dupDb.writes.some((w) => w.table === "system_settings"), true);
+  assertEquals([dupReport.added, dupReport.activated, dupReport.skipped], [0, 0, 1]);
+  assertEquals(dupDb.writes.some((w) => w.table === "system_settings"), false);
 
   // (d) Conditional PATCH DB error fails sync before writing system_settings stamp.
   const failingPatchDb = fakeDb({
@@ -613,4 +617,150 @@ Deno.test("PRRT_kwDOTBx00c6_vvDD: concurrent duplicate insert and conditional PA
     "Model sync failed; see server logs",
   );
   assertEquals(failingPatchDb.writes.some((w) => w.table === "system_settings"), false);
+});
+
+Deno.test("Issue #646: leased RPC sends snapshot control keys and handles skipped counts and RPC errors", async () => {
+  const { db } = fakeDb({
+    models: [
+      syncedRow({ id: "m-upd", model_id: "openai/gpt-5.5", name: "Old", is_active: false, metadata: { sync_deactivated: true }, updated_at: "2026-12-04T00:00:00.000Z" }),
+      syncedRow({ id: "m-deact", model_id: "openai/gone", is_active: true, updated_at: null }),
+    ],
+    settings: [],
+  });
+  let sentRows: Array<Record<string, unknown>> = [];
+  db.rpc = (_name, args) => {
+    sentRows = args.p_rows as Array<Record<string, unknown>>;
+    const query = Object.assign(Promise.resolve({ data: { applied: 2, skipped: 1 }, error: null }), {
+      abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query,
+    });
+    return query;
+  };
+  const partialReport = await runCatalogSync(
+    db,
+    "vercel",
+    catalogue([
+      { id: "openai/gpt-5.5", name: "GPT-5.5", type: "language" },
+      { id: "openai/fresh", name: "Fresh", type: "language" },
+    ]),
+    { leaseHolder: "holder-1" },
+  );
+  assertEquals(partialReport.skipped, 1);
+
+  const byModel = new Map(sentRows.map((r) => [r.model_id, r]));
+  const freshRow = byModel.get("openai/fresh")!;
+  assertEquals(freshRow.expected_new, true);
+  assertEquals("expected_is_active" in freshRow, false);
+  assertEquals("expected_updated_at" in freshRow, false);
+
+  const updRow = byModel.get("openai/gpt-5.5")!;
+  assertEquals("expected_new" in updRow, false);
+  assertEquals(updRow.expected_is_active, false);
+  assertEquals(updRow.expected_updated_at, "2026-12-04T00:00:00.000Z");
+
+  const deactRow = byModel.get("openai/gone")!;
+  assertEquals("expected_new" in deactRow, false);
+  assertEquals(deactRow.expected_is_active, true);
+  assertEquals(deactRow.expected_updated_at, null);
+
+  // When all leased rows are fenced/skipped (applied: 0), report zeros counts without throwing.
+  db.rpc = () => {
+    const query = Object.assign(Promise.resolve({ data: { applied: 0, skipped: 3 }, error: null }), {
+      abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query,
+    });
+    return query;
+  };
+  const allSkipped = await runCatalogSync(
+    db,
+    "vercel",
+    catalogue([{ id: "openai/gpt-5.5", name: "GPT-5.5", type: "language" }]),
+    { leaseHolder: "holder-2" },
+  );
+  assertEquals([allSkipped.added, allSkipped.activated, allSkipped.updated, allSkipped.deactivated, allSkipped.skipped], [0, 0, 0, 0, 3]);
+
+  // A DB error on the RPC still fails before claiming success.
+  db.rpc = () => {
+    const query = Object.assign(Promise.resolve({ data: null, error: { message: "statement timeout", code: "57014" } }), {
+      abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query,
+    });
+    return query;
+  };
+  await assertRejects(
+    () => runCatalogSync(db, "vercel", catalogue([{ id: "openai/gpt-5.5", name: "GPT-5.5", type: "language" }]), { leaseHolder: "holder-3" }),
+    CatalogStorageError,
+    "Model sync failed; see server logs",
+  );
+});
+
+Deno.test("Issue #646: failed patch batch aborts and awaits sibling queries before rejecting", async () => {
+  let siblingSettled = false;
+  let siblingAborted = false;
+  let callIndex = 0;
+  const db: CatalogDb = {
+    from: (table: string) => {
+      if (table === "ai_providers") {
+        const q = {
+          abortSignal: () => q, eq: () => q, is: () => q, like: () => q, select: () => q,
+          maybeSingle: () => Promise.resolve({ data: { id: "prov", provider_code: "vercel", api_key_env_var: "NONE" }, error: null }),
+          then: (r: (v: Result) => void) => Promise.resolve({ data: null, error: null }).then(r),
+        };
+        return { select: () => q as never, upsert: () => q as never, update: () => q as never };
+      }
+      if (table === "system_settings") {
+        const q = {
+          abortSignal: () => q, eq: () => q, is: () => q, like: () => q, select: () => q,
+          maybeSingle: () => Promise.resolve({ data: null, error: null }),
+          then: (r: (v: Result) => void) => Promise.resolve({ data: [], error: null }).then(r),
+        };
+        return { select: () => q as never, upsert: () => q as never, update: () => q as never };
+      }
+      return {
+        select: () => {
+          const q = {
+            abortSignal: () => q, eq: () => q, is: () => q, like: () => q, select: () => q,
+            maybeSingle: () => Promise.resolve({ data: null, error: null }),
+            then: (r: (v: Result) => void) => Promise.resolve({
+              data: [
+                syncedRow({ id: "m1", model_id: "openai/m1", name: "Old 1" }),
+                syncedRow({ id: "m2", model_id: "openai/m2", name: "Old 2" }),
+              ],
+              error: null,
+            }).then(r),
+          };
+          return q as never;
+        },
+        upsert: () => { throw new Error("unexpected upsert"); },
+        update: () => {
+          const idx = callIndex++;
+          let attachedSignal: AbortSignal | undefined;
+          const q = {
+            abortSignal: (s: AbortSignal) => { attachedSignal = s; return q; },
+            eq: () => q, is: () => q, like: () => q, select: () => q,
+            maybeSingle: () => Promise.resolve({ data: null, error: null }),
+            then: (resolve: (v: Result) => void) => {
+              if (idx === 0) {
+                return Promise.resolve({ data: null, error: { message: "patch failure" } }).then(resolve);
+              }
+              return new Promise<Result>((res) => {
+                attachedSignal?.addEventListener("abort", () => { siblingAborted = true; }, { once: true });
+                setTimeout(() => {
+                  siblingSettled = true;
+                  res({ data: [{ id: "m2" }], error: null });
+                }, 15);
+              }).then(resolve);
+            },
+          };
+          return q as never;
+        },
+      };
+    },
+  };
+  await assertRejects(
+    () => runCatalogSync(db, "vercel", catalogue([
+      { id: "openai/m1", name: "New 1", type: "language" },
+      { id: "openai/m2", name: "New 2", type: "language" },
+    ])),
+    CatalogStorageError,
+  );
+  assertEquals(siblingAborted, true);
+  assertEquals(siblingSettled, true);
 });
