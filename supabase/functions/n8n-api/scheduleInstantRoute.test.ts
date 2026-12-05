@@ -3,12 +3,12 @@ import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.t
 const ORIGIN = "https://schedule-fixture.invalid";
 const OWNER = "e1000000-0000-4000-8000-000000000011";
 const ACCOUNT = "e2000000-0000-4000-8000-000000000011";
-const POST = "e3000000-0000-4000-8000-000000000011";
 const FIXTURE_KEY = ["postora", crypto.randomUUID()].join("-");
 
 type StoredPost = {
   id: string;
   user_id: string;
+  caption: string;
   status: string;
   scheduled_at: string | null;
   metadata: Record<string, unknown>;
@@ -105,6 +105,24 @@ const SCHEDULE_CASES: readonly ScheduleCase[] = [
     requestTimezone: "Invalid/Zone",
     expectedScheduledAt: "2026-12-31T23:30:00.000Z",
   },
+  {
+    label: "date-only schedule resolves as midnight in requested zone",
+    rawTimestamp: "2027-01-01",
+    requestTimezone: "Asia/Kuwait",
+    expectedScheduledAt: "2026-12-31T21:00:00.000Z",
+  },
+  {
+    label: "microsecond precision is preserved through timezone conversion",
+    rawTimestamp: "2026-06-15T12:00:00.123456",
+    requestTimezone: "Asia/Kolkata",
+    expectedScheduledAt: "2026-06-15T06:30:00.123456Z",
+  },
+  {
+    label: "T24:00:00 end-of-day resolves as next day midnight in requested zone",
+    rawTimestamp: "2026-06-15T24:00:00",
+    requestTimezone: "Asia/Kolkata",
+    expectedScheduledAt: "2026-06-15T18:30:00.000Z",
+  },
 ];
 
 Deno.test("n8n-api create route and MCP create_post convert scheduled times through toScheduleInstant", async (test) => {
@@ -168,7 +186,7 @@ Deno.test("n8n-api create route and MCP create_post convert scheduled times thro
       return new Response(null, { status: 201 });
     }
     if (url.pathname === "/rest/v1/posts" && request.method === "POST") {
-      const post: StoredPost = { ...await request.json(), id: POST };
+      const post: StoredPost = { ...await request.json(), id: crypto.randomUUID() };
       assertEquals(post.user_id, OWNER);
       inserted.push(post);
       return Response.json(post, { status: 201 });
@@ -187,8 +205,7 @@ Deno.test("n8n-api create route and MCP create_post convert scheduled times thro
     assert(mcp, "The production MCP composition must register its HTTP handler");
 
     for (const entry of SCHEDULE_CASES) {
-      const payload = {
-        caption: "Scheduled fixture post",
+      const basePayload = {
         platforms: ["facebook"],
         account_ids: [ACCOUNT],
         [entry.field ?? "scheduled_at"]: entry.rawTimestamp,
@@ -197,14 +214,19 @@ Deno.test("n8n-api create route and MCP create_post convert scheduled times thro
 
       await test.step(`n8n-api create: ${entry.label}`, async () => {
         preferredTimezone = entry.preferredTimezone ?? "UTC";
+        const beforeCount = inserted.length;
+        const caption = `n8n-api: ${entry.label}`;
         const response = await fetch(`${ORIGIN}/functions/v1/n8n-api/api/v1/post`, {
           method: "POST",
           headers: { "x-api-key": FIXTURE_KEY, "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ ...basePayload, caption }),
         });
         assertEquals(response.status, 201, await response.clone().text());
         const body = await response.json();
-        const stored = inserted.at(-1)!;
+        assertEquals(inserted.length, beforeCount + 1, "n8n-api request must insert exactly one row");
+        const stored = inserted[beforeCount];
+        assertEquals(stored.caption, caption);
+        assertEquals(body.post.id, stored.id);
         assertEquals(stored.status, "scheduled");
         assertEquals(stored.scheduled_at, entry.expectedScheduledAt);
         assertEquals(body.post.scheduled_at, entry.expectedScheduledAt);
@@ -213,6 +235,8 @@ Deno.test("n8n-api create route and MCP create_post convert scheduled times thro
 
       await test.step(`MCP create_post: ${entry.label}`, async () => {
         preferredTimezone = entry.preferredTimezone ?? "UTC";
+        const beforeCount = inserted.length;
+        const caption = `MCP: ${entry.label}`;
         const response = await mcp!(
           new Request(`${ORIGIN}/functions/v1/mcp`, {
             method: "POST",
@@ -225,7 +249,7 @@ Deno.test("n8n-api create route and MCP create_post convert scheduled times thro
               jsonrpc: "2.0",
               id: 1,
               method: "tools/call",
-              params: { name: "create_post", arguments: payload },
+              params: { name: "create_post", arguments: { ...basePayload, caption } },
             }),
           }),
         );
@@ -233,7 +257,10 @@ Deno.test("n8n-api create route and MCP create_post convert scheduled times thro
         const envelope = await response.json();
         assertEquals(envelope.result?.isError, undefined, JSON.stringify(envelope));
         const receipt = JSON.parse(envelope.result.content[0].text);
-        const stored = inserted.at(-1)!;
+        assertEquals(inserted.length, beforeCount + 1, "MCP request must insert exactly one row");
+        const stored = inserted[beforeCount];
+        assertEquals(stored.caption, caption);
+        assertEquals(receipt.post.id, stored.id);
         assertEquals(stored.status, "scheduled");
         assertEquals(stored.scheduled_at, entry.expectedScheduledAt);
         assertEquals(receipt.post.scheduled_at, entry.expectedScheduledAt);

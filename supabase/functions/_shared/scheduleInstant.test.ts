@@ -51,6 +51,8 @@ Deno.test("toScheduleInstant resolves spring-forward gaps past gap start and aut
     ["2026-11-01T01:00:00", "America/New_York", "2026-11-01T05:00:00.000Z", "New York autumn repeat start picks earlier EDT"],
     ["2026-11-01T01:30:00", "America/New_York", "2026-11-01T05:30:00.000Z", "New York autumn repeat middle picks earlier EDT"],
     ["2026-11-01T02:00:00", "America/New_York", "2026-11-01T07:00:00.000Z", "New York post-repeat uses EST"],
+    // Pacific/Kwajalein 1969-09-30: 23-hour rollback repeats 20:00 at 09:00Z and 1969-10-01T08:00Z
+    ["1969-09-30T20:00:00", "Pacific/Kwajalein", "1969-09-30T09:00:00.000Z", "Kwajalein 23h rollback picks earlier occurrence"],
   ];
 
   for (const [input, zone, expected, label] of cases) {
@@ -82,6 +84,54 @@ Deno.test("toScheduleInstant reads naive timestamps as UTC for unknown, empty, o
       "2026-12-31T23:30:00.000Z",
       `zone=${String(zone)}`,
     );
+  }
+});
+
+Deno.test("toScheduleInstant resolves date-only values as midnight in the requested zone", () => {
+  const cases: ReadonlyArray<readonly [input: string, zone: string | null | undefined, expected: string]> = [
+    ["2027-01-01", "Asia/Kuwait", "2026-12-31T21:00:00.000Z"],
+    ["2026-06-15", "Asia/Kolkata", "2026-06-14T18:30:00.000Z"],
+    ["2028-02-29", "America/New_York", "2028-02-29T05:00:00.000Z"],
+    ["2027-01-01", "UTC", "2027-01-01T00:00:00.000Z"],
+    ["2027-01-01", "Invalid/Zone", "2027-01-01T00:00:00.000Z"],
+    ["2026-02-30", "Asia/Kuwait", "2026-02-30"],
+    ["2026-02-29", "Asia/Kuwait", "2026-02-29"],
+  ];
+
+  for (const [input, zone, expected] of cases) {
+    assertEquals(toScheduleInstant(input, zone), expected, `${input} in ${String(zone)}`);
+  }
+});
+
+Deno.test("toScheduleInstant preserves sub-millisecond fractional digits without truncation", () => {
+  const cases: ReadonlyArray<readonly [input: string, zone: string, expected: string]> = [
+    ["2026-06-15T12:00:00.123456", "Asia/Kolkata", "2026-06-15T06:30:00.123456Z"],
+    ["2026-06-15T12:00:00.123456", "UTC", "2026-06-15T12:00:00.123456Z"],
+    ["2026-06-15T12:00:00.123456", "Invalid/Zone", "2026-06-15T12:00:00.123456Z"],
+    ["2026-06-15T23:59:59.9999999", "UTC", "2026-06-15T23:59:59.9999999Z"],
+    ["2026-06-15T23:59:59.123456", "America/New_York", "2026-06-16T03:59:59.123456Z"],
+  ];
+
+  for (const [input, zone, expected] of cases) {
+    assertEquals(toScheduleInstant(input, zone), expected, `${input} in ${zone}`);
+  }
+});
+
+Deno.test("toScheduleInstant handles T24:00 end-of-day notation and rejects invalid 24:xx inputs", () => {
+  const cases: ReadonlyArray<readonly [input: string, zone: string, expected: string]> = [
+    ["2026-06-15T24:00:00", "Asia/Kolkata", "2026-06-15T18:30:00.000Z"],
+    ["2026-06-15T24:00", "Asia/Kolkata", "2026-06-15T18:30:00.000Z"],
+    ["2026-06-15 24:00:00", "UTC", "2026-06-16T00:00:00.000Z"],
+    ["2026-06-15T24:00:00.000000", "Asia/Kolkata", "2026-06-15T18:30:00.000000Z"],
+    ["2026-12-31T24:00:00", "Asia/Kuwait", "2026-12-31T21:00:00.000Z"],
+    ["2026-06-15T24:01:00", "Asia/Kolkata", "2026-06-15T24:01:00"],
+    ["2026-06-15T24:00:01", "Asia/Kolkata", "2026-06-15T24:00:01"],
+    ["2026-06-15T24:00:00.001", "Asia/Kolkata", "2026-06-15T24:00:00.001"],
+    ["2026-02-30T24:00:00", "Asia/Kolkata", "2026-02-30T24:00:00"],
+  ];
+
+  for (const [input, zone, expected] of cases) {
+    assertEquals(toScheduleInstant(input, zone), expected, `${input} in ${zone}`);
   }
 });
 
