@@ -5,6 +5,7 @@ import {
   deduplicateMediaFiles,
   hasUniqueNodeIds,
   parseValidViewport,
+  resolvePlatformExecutionScope,
   serializeCanvasSnapshot,
   validateAndNormalizeLoadedGraph,
 } from "@/lib/canvas/snapshot";
@@ -159,9 +160,20 @@ describe("validateAndNormalizeLoadedGraph", () => {
     { label: "platform rolled calendar date scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-02-30T10:00:00.000Z" } }], edges: [] },
     { label: "platform rolled calendar date with offset scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-02-30T10:00:00+02:00" } }], edges: [] },
     { label: "platform non-leap Feb 29 scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-02-29T10:00:00.000Z" } }], edges: [] },
+    { label: "platform non-leap pre-0100 Feb 29 scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "0001-02-29T10:00:00.000Z" } }], edges: [] },
     { label: "platform out-of-range hour scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-12-01T24:00:00Z" } }], edges: [] },
     { label: "platform out-of-range offset scheduledAt", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { scheduledAt: "2026-12-01T10:00:00+24:00" } }], edges: [] },
     { label: "platform non-object settings (#578)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: "bad" } }], edges: [] },
+    { label: "platform invalid shareToFeed boolean (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: { instagram: { shareToFeed: "yes" } } } }], edges: [] },
+    { label: "platform invalid postType enum (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: { instagram: { postType: "bogus" } } } }], edges: [] },
+    { label: "platform invalid tiktok allowComments (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: { tiktok: { allowComments: 1 } } } }], edges: [] },
+    { label: "platform invalid twitter threadMode (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: { twitter: { threadMode: "true" } } } }], edges: [] },
+    { label: "platform invalid youtube videoType (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { settings: { youtube: { videoType: "reel" } } } }], edges: [] },
+    { label: "platform invalid executionResults string (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { executionResults: "bad" } }], edges: [] },
+    { label: "platform invalid executionResults null entry (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { executionResults: { "acc-1": null } } }], edges: [] },
+    { label: "platform invalid executionResults string success (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { executionResults: { "acc-1": { success: "false" } } } }], edges: [] },
+    { label: "platform invalid executionResults missing success (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { executionResults: { "acc-1": { error: "oops" } } } }], edges: [] },
+    { label: "platform invalid executionResults non-string error (#599)", nodes: [{ id: "n1", type: "platform", position: { x: 0, y: 0 }, data: { executionResults: { "acc-1": { success: false, error: 123 } } } }], edges: [] },
     { label: "duplicate node ids (#578)", nodes: [makeNode({ id: "dup" }), makeNode({ id: "dup", position: { x: 50, y: 50 } })], edges: [] },
     {
       label: "duplicate edge ids (#578)",
@@ -226,7 +238,9 @@ describe("validateAndNormalizeLoadedGraph", () => {
     "2026-12-01T00:30:00+02:00",
     "2026-12-01T23:30-05:00",
     "2024-02-29T00:15:00+02:00",
-  ])("accepts valid ISO datetime %s across UTC day boundaries (ezP1)", (scheduledAt) => {
+    "0050-05-01T10:00:00Z",
+    "0004-02-29T12:00:00Z",
+  ])("accepts valid ISO datetime %s including UTC day boundaries and pre-0100 years (ezP1, #599)", (scheduledAt) => {
     const result = validateAndNormalizeLoadedGraph(
       [
         {
@@ -234,6 +248,26 @@ describe("validateAndNormalizeLoadedGraph", () => {
           type: "platform",
           position: { x: 0, y: 0 },
           data: { scheduledAt },
+        },
+      ],
+      [],
+    );
+    expect(result).not.toBeNull();
+  });
+
+  it("accepts valid platform executionResults entries with boolean success (#599)", () => {
+    const result = validateAndNormalizeLoadedGraph(
+      [
+        {
+          id: "p1",
+          type: "platform",
+          position: { x: 0, y: 0 },
+          data: {
+            executionResults: {
+              "acc-1": { success: true },
+              "acc-2": { success: false, error: "Rate limited" },
+            },
+          },
         },
       ],
       [],
@@ -288,5 +322,100 @@ describe("createCanvasNodeId and hasUniqueNodeIds (gb9n)", () => {
     { label: "non-array input", nodes: "bad", expected: false },
   ])("validates node ID uniqueness for $label", ({ nodes, expected }) => {
     expect(hasUniqueNodeIds(nodes)).toBe(expected);
+  });
+});
+
+describe("resolvePlatformExecutionScope (mRf6)", () => {
+  it("scopes execution to only upstream nodes of the targeted platform branch", () => {
+    const tc1 = makeNode({ id: "tc1", type: "text_caption", data: { caption: "Branch 1" } });
+    const m1 = makeNode({ id: "m1", type: "media", data: { mediaFiles: [{ id: "1", url: "https://example.com/1.png", type: "image" }] } });
+    const p1 = makeNode({ id: "p1", type: "platform", data: { enabledPlatforms: ["facebook"] } });
+    const tc2 = makeNode({ id: "tc2", type: "text_caption", data: { caption: "Branch 2" } });
+    const m2 = makeNode({ id: "m2", type: "media", data: { mediaFiles: [{ id: "2", url: "https://example.com/2.png", type: "image" }] } });
+    const p2 = makeNode({ id: "p2", type: "platform", data: { enabledPlatforms: ["instagram"] } });
+    const edges = [
+      makeEdge({ id: "e1", source: "tc1", target: "p1", sourceHandle: "caption", targetHandle: "caption" }),
+      makeEdge({ id: "e2", source: "m1", target: "p1", sourceHandle: "media", targetHandle: "media" }),
+      makeEdge({ id: "e3", source: "tc2", target: "p2", sourceHandle: "caption", targetHandle: "caption" }),
+      makeEdge({ id: "e4", source: "m2", target: "p2", sourceHandle: "media", targetHandle: "media" }),
+    ];
+
+    const scope = resolvePlatformExecutionScope([tc1, m1, p1, tc2, m2, p2], edges, "p2");
+    expect(scope?.platformNode.id).toBe("p2");
+    expect(scope?.textCaptionNode?.id).toBe("tc2");
+    expect(scope?.mediaNode?.id).toBe("m2");
+    expect(scope?.nodes.map((n) => n.id)).toEqual(["tc2", "m2", "p2"]);
+    expect(scope?.edges.map((e) => e.id)).toEqual(["e3", "e4"]);
+  });
+
+  it("does not inherit media from another branch on a text-only branch or unconnected platform", () => {
+    const tc1 = makeNode({ id: "tc1", type: "text_caption", data: { caption: "Branch 1" } });
+    const m1 = makeNode({ id: "m1", type: "media", data: { mediaFiles: [{ id: "1", url: "https://example.com/1.png", type: "image" }] } });
+    const p1 = makeNode({ id: "p1", type: "platform", data: { enabledPlatforms: ["facebook"] } });
+    const tc2 = makeNode({ id: "tc2", type: "text_caption", data: { caption: "Text only" } });
+    const p2 = makeNode({ id: "p2", type: "platform", data: { enabledPlatforms: ["instagram"] } });
+    const p3 = makeNode({ id: "p3", type: "platform", data: { enabledPlatforms: ["twitter"] } });
+    const edges = [
+      makeEdge({ id: "e1", source: "tc1", target: "p1", sourceHandle: "caption", targetHandle: "caption" }),
+      makeEdge({ id: "e2", source: "m1", target: "p1", sourceHandle: "media", targetHandle: "media" }),
+      makeEdge({ id: "e3", source: "tc2", target: "p2", sourceHandle: "caption", targetHandle: "caption" }),
+      // Cross-platform edge and mismatched handle must never leak tc1/m1 into p3
+      makeEdge({ id: "e4", source: "p1", target: "p3" }),
+      makeEdge({ id: "e5", source: "tc1", target: "p3", sourceHandle: "caption", targetHandle: "media" }),
+    ];
+
+    const textOnlyScope = resolvePlatformExecutionScope([tc1, m1, p1, tc2, p2, p3], edges, "p2");
+    expect(textOnlyScope?.textCaptionNode?.id).toBe("tc2");
+    expect(textOnlyScope?.mediaNode).toBeUndefined();
+    expect(textOnlyScope?.nodes.map((n) => n.id)).toEqual(["tc2", "p2"]);
+
+    const unconnectedScope = resolvePlatformExecutionScope([tc1, m1, p1, tc2, p2, p3], edges, "p3");
+    expect(unconnectedScope?.textCaptionNode).toBeUndefined();
+    expect(unconnectedScope?.mediaNode).toBeUndefined();
+    expect(unconnectedScope?.nodes.map((n) => n.id)).toEqual(["p3"]);
+  });
+
+  it("preserves legacy array-order fallback only on single-platform zero-edge graphs", () => {
+    const tc1 = makeNode({ id: "tc1", type: "text_caption", data: { caption: "Legacy" } });
+    const m1 = makeNode({ id: "m1", type: "media", data: { mediaFiles: [{ id: "1", url: "https://example.com/1.png", type: "image" }] } });
+    const p1 = makeNode({ id: "p1", type: "platform", data: { enabledPlatforms: ["facebook"] } });
+
+    const legacyScope = resolvePlatformExecutionScope([tc1, m1, p1], []);
+    expect(legacyScope?.textCaptionNode?.id).toBe("tc1");
+    expect(legacyScope?.mediaNode?.id).toBe("m1");
+    expect(legacyScope?.nodes.map((n) => n.id)).toEqual(["tc1", "m1", "p1"]);
+
+    const invalidEdgeScope = resolvePlatformExecutionScope(
+      [tc1, m1, p1],
+      [makeEdge({ id: "e-bad", source: "tc1", target: "p1", sourceHandle: "caption", targetHandle: "media" })],
+    );
+    expect(invalidEdgeScope?.textCaptionNode).toBeUndefined();
+    expect(invalidEdgeScope?.mediaNode).toBeUndefined();
+  });
+
+  it("ignores bogus loaded edges targeting portless content nodes so another branch cannot leak (qf7N)", () => {
+    const tc1 = makeNode({ id: "tc1", type: "text_caption", data: { caption: "Branch 1" } });
+    const m1 = makeNode({ id: "m1", type: "media", data: { mediaFiles: [{ id: "1", url: "https://example.com/1.png", type: "image" }] } });
+    const c1 = makeNode({ id: "c1", type: "caption", data: { caption: "Prompt 1", generatedImage: "https://example.com/gen.png" } });
+    const p1 = makeNode({ id: "p1", type: "platform", data: { enabledPlatforms: ["facebook"] } });
+    const tc2 = makeNode({ id: "tc2", type: "text_caption", data: { caption: "Branch 2" } });
+    const p2 = makeNode({ id: "p2", type: "platform", data: { enabledPlatforms: ["instagram"] } });
+    const edges = [
+      makeEdge({ id: "e1", source: "tc1", target: "p1", sourceHandle: "caption", targetHandle: "caption" }),
+      makeEdge({ id: "e2", source: "m1", target: "p1", sourceHandle: "media", targetHandle: "media" }),
+      makeEdge({ id: "e3", source: "tc2", target: "p2", sourceHandle: "caption", targetHandle: "caption" }),
+      // Bogus loaded edges targeting portless content nodes (text_caption / caption / media have inputs: [])
+      makeEdge({ id: "e-bogus-media-to-tc", source: "m1", target: "tc2", sourceHandle: "media", targetHandle: "caption" }),
+      makeEdge({ id: "e-bogus-cap-to-tc", source: "c1", target: "tc2", sourceHandle: "image-out", targetHandle: "caption" }),
+      makeEdge({ id: "e-bogus-tc-to-media", source: "tc1", target: "m1", sourceHandle: "caption", targetHandle: "media" }),
+    ];
+
+    const scope = resolvePlatformExecutionScope([tc1, m1, c1, p1, tc2, p2], edges, "p2");
+    expect(scope?.platformNode.id).toBe("p2");
+    expect(scope?.textCaptionNode?.id).toBe("tc2");
+    expect(scope?.mediaNode).toBeUndefined();
+    expect(scope?.captionNode).toBeUndefined();
+    expect(scope?.nodes.map((n) => n.id)).toEqual(["tc2", "p2"]);
+    expect(scope?.edges.map((e) => e.id)).toEqual(["e3"]);
   });
 });

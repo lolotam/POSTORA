@@ -103,8 +103,8 @@ export type FollowUpMark = { claimed: boolean } | { error: string };
 
 /** The row's response data with its deferral marked: the follow-ups started at `now`. */
 export function withFollowUpsStarted(responseData: unknown, now: Date): Record<string, unknown> {
-  const data = (responseData as Record<string, unknown> | null) ?? {};
-  const deferred = (data.deferred as Record<string, unknown> | undefined) ?? {};
+  const data = readJsonObject(responseData) ?? {};
+  const deferred = readJsonObject(data.deferred) ?? {};
   return { ...data, deferred: { ...deferred, followups_started_at: now.toISOString() } };
 }
 
@@ -200,8 +200,8 @@ export function withTerminalErrorMessage(
   responseData: unknown,
   errorMessage: string,
 ): Record<string, unknown> {
-  const data = responseData && typeof responseData === "object" ? responseData as Record<string, unknown> : {};
-  const deferred = data.deferred && typeof data.deferred === "object" ? data.deferred as Record<string, unknown> : {};
+  const data = readJsonObject(responseData) ?? {};
+  const deferred = readJsonObject(data.deferred) ?? {};
   return { ...data, deferred: { ...deferred, terminal_error_message: errorMessage } };
 }
 
@@ -399,10 +399,22 @@ export function readDeferral(responseData: unknown): Deferral | null {
   return parsed.success ? parsed.data : null;
 }
 
-function readJsonObject(value: unknown): Record<string, unknown> | null {
+export function readJsonObject(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : null;
+}
+
+/**
+ * Merges only intended field updates onto the raw `response_data.deferred` object
+ * so unknown nested keys survive across CAS updates.
+ */
+export function mergeDeferredFields(
+  rawResponseData: unknown,
+  updates: Record<string, unknown>,
+): Record<string, unknown> {
+  const rawDeferred = readJsonObject(readJsonObject(rawResponseData)?.deferred) ?? {};
+  return { ...rawDeferred, ...updates };
 }
 
 /**
@@ -417,11 +429,11 @@ export function rawUnrecordedStoryId(responseData: unknown): string | null {
 
 function appendJsonCasFilter<
   T extends { eq(column: string, value: string): T; is(column: string, value: null): T },
->(query: T, basePath: string, key: string, rawValue: unknown): T {
+>(query: T, basePath: string, key: string, rawValue: unknown, useJsonbEquality = false): T {
   if (rawValue === undefined || rawValue === null) {
     return query.is(`${basePath}->>${key}`, null);
   }
-  if (typeof rawValue === "string" || typeof rawValue === "number" || typeof rawValue === "boolean") {
+  if (!useJsonbEquality && (typeof rawValue === "string" || typeof rawValue === "number" || typeof rawValue === "boolean")) {
     return query.eq(`${basePath}->>${key}`, String(rawValue));
   }
   return query.eq(`${basePath}->${key}`, JSON.stringify(rawValue));
@@ -440,10 +452,11 @@ const GUARDED_DEFERRED_FIELDS = [
 const GUARDED_UNRECORDED_STORY_FIELDS = ["id", "url"] as const;
 
 /**
- * Applies path-level optimistic CAS predicates for all mutable `deferred` fields
- * (including `publish_outcome`) and `unrecorded_story` (`id`, `url`) onto a pending
- * `platform_posts` update query, using `->>` text equality for primitives, `->` JSONB
- * equality for objects/arrays, and SQL `NULL` for absent keys or JSON `null`.
+ * Applies full `response_data` JSONB equality plus path-level optimistic CAS predicates
+ * for all mutable `deferred` fields (including `publish_outcome`) and `unrecorded_story`
+ * (`id`, `url`) onto a pending `platform_posts` update query, using `->>` text equality
+ * for `deferred` primitives, `->` JSONB equality for non-null `unrecorded_story.id`
+ * and objects/arrays, and SQL `NULL` for absent keys or JSON `null`.
  */
 export function applyDeferredRowCasFilters<
   T extends { eq(column: string, value: string): T; is(column: string, value: null): T },
@@ -452,14 +465,24 @@ export function applyDeferredRowCasFilters<
   responseData: unknown,
   deferred: Record<string, unknown> | undefined,
 ): T {
-  const deferredRecord = readJsonObject(deferred) ?? readJsonObject(readJsonObject(responseData)?.deferred);
-  const storyRecord = readJsonObject(readJsonObject(responseData)?.[UNRECORDED_STORY_KEY]);
+  const rawResponseObject = readJsonObject(responseData);
+  const deferredRecord = readJsonObject(deferred) ?? readJsonObject(rawResponseObject?.deferred);
+  const storyRecord = readJsonObject(rawResponseObject?.[UNRECORDED_STORY_KEY]);
   let current = query;
+  if (rawResponseObject) {
+    current = current.eq("response_data", JSON.stringify(rawResponseObject));
+  }
   for (const field of GUARDED_DEFERRED_FIELDS) {
     current = appendJsonCasFilter(current, "response_data->deferred", field, deferredRecord?.[field]);
   }
   for (const field of GUARDED_UNRECORDED_STORY_FIELDS) {
-    current = appendJsonCasFilter(current, "response_data->unrecorded_story", field, storyRecord?.[field]);
+    current = appendJsonCasFilter(
+      current,
+      "response_data->unrecorded_story",
+      field,
+      storyRecord?.[field],
+      field === "id",
+    );
   }
   return current;
 }
@@ -473,9 +496,7 @@ export function readOwnedDeferredRow(
   execution: Deferral,
 ): { freshResponseData: Record<string, unknown>; freshDeferral: Deferral } | null {
   if (latestRow?.status !== "pending") return null;
-  const freshResponseData = latestRow.response_data && typeof latestRow.response_data === "object"
-    ? latestRow.response_data as Record<string, unknown>
-    : null;
+  const freshResponseData = readJsonObject(latestRow.response_data);
   const freshDeferral = readDeferral(freshResponseData);
   if (!freshResponseData || !freshDeferral) return null;
   if (
@@ -486,6 +507,21 @@ export function readOwnedDeferredRow(
     return null;
   }
   return { freshResponseData, freshDeferral };
+}
+
+/**
+ * Verifies row ownership for terminal settlement paths: the row must still be owned by
+ * `execution` and must not have gained `followups_started_at` since the execution began.
+ */
+export function hasDeferredSettlementOwnership(
+  latestRow: { status?: unknown; response_data?: unknown } | null | undefined,
+  execution: Deferral,
+): { freshResponseData: Record<string, unknown>; freshDeferral: Deferral } | null {
+  const owned = readOwnedDeferredRow(latestRow, execution);
+  if (!owned || (!execution.followups_started_at && owned.freshDeferral.followups_started_at)) {
+    return null;
+  }
+  return owned;
 }
 
 type WriteResult = PromiseLike<{ data?: unknown; error: { message: string } | null }>;
@@ -564,7 +600,7 @@ function confirmedRecordedStoryId(args: RecordStillProcessingArgs): string | nul
     : null;
 }
 
-function stripConfirmedStoryCarry(
+export function stripConfirmedStoryCarry(
   freshResponseData: Record<string, unknown>,
   recordedStoryId: string | null,
 ): Record<string, unknown> {
@@ -573,6 +609,162 @@ function stripConfirmedStoryCarry(
   }
   const { [UNRECORDED_STORY_KEY]: _dropped, ...rest } = freshResponseData;
   return rest;
+}
+
+export async function casUpdatePendingResponseData(
+  supabase: unknown,
+  platformPostId: string,
+  freshResponseData: Record<string, unknown>,
+  freshDeferral: Deferral,
+  nextResponseData: Record<string, unknown>,
+): Promise<{ updated: boolean; error: string | null; responseData: Record<string, unknown> }> {
+  const db = supabase as PlatformPostsWriter;
+  const nextDeferred = readJsonObject(nextResponseData.deferred);
+  const persistedResponseData = nextDeferred
+    ? { ...nextResponseData, deferred: mergeDeferredFields(freshResponseData, nextDeferred) }
+    : nextResponseData;
+  const rawDeferred = readJsonObject(freshResponseData.deferred) ??
+    (freshDeferral as unknown as Record<string, unknown>);
+  const updateQuery = applyDeferredRowCasFilters(
+    db.from("platform_posts")
+      .update({ response_data: persistedResponseData })
+      .eq("id", platformPostId)
+      .eq("status", "pending"),
+    freshResponseData,
+    rawDeferred,
+  );
+  const { data: updatedRows, error: updateError } = await updateQuery.select("id");
+  if (updateError) return { updated: false, error: updateError.message, responseData: persistedResponseData };
+  return { updated: (updatedRows ?? []).length === 1, error: null, responseData: persistedResponseData };
+}
+
+export type ResumedFailureSettlementResult =
+  | { kind: "settled"; settledId: string; errorMessage: string }
+  | { kind: "already_terminal"; settledId?: string }
+  | { kind: "ownership_lost" }
+  | {
+    kind: "unrecorded_story";
+    freshResponseData: Record<string, unknown>;
+    freshDeferral: Deferral;
+    unrecordedCarriedStory: StoryRef;
+    errorMessage: string;
+  }
+  | { kind: "retryable_error"; error: string; activeDeferral: Deferral; errorMessage: string };
+
+/**
+ * Fences a resumed legacy deferred failure settlement against the live pending row,
+ * preserving concurrent row updates, stopping if ownership changed or the row is
+ * already terminal, and stripping only a Story carry confirmed recorded in this run.
+ */
+export async function settleResumedDeferredFailure(
+  supabase: unknown,
+  settle: Settle,
+  args: {
+    postId: string;
+    account: { id: string; platform: string };
+    resume: ResumeContext;
+    rawErrorMessage: string;
+    isTerminalFailure: boolean;
+    recordedStoryIds: string[];
+  },
+  now: Date | (() => Date) = new Date(),
+): Promise<ResumedFailureSettlementResult> {
+  const getNow = typeof now === "function" ? now : () => now;
+  const db = supabase as PlatformPostsWriter;
+  const execution = args.resume.deferral;
+  const fallbackErrorMessage = !args.isTerminalFailure
+    ? (execution.terminal_error_message ?? args.rawErrorMessage)
+    : args.rawErrorMessage;
+
+  const MAX_ATTEMPTS = 3;
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const { data: latestRow, error: readError } = await db
+      .from("platform_posts")
+      .select("status, response_data")
+      .eq("id", args.resume.platformPostId)
+      .maybeSingle();
+    if (readError) {
+      return { kind: "retryable_error", error: readError.message, activeDeferral: execution, errorMessage: fallbackErrorMessage };
+    }
+    if (latestRow?.status === "success" || latestRow?.status === "failed") {
+      return { kind: "already_terminal" };
+    }
+    const owned = hasDeferredSettlementOwnership(latestRow, execution);
+    if (!owned) {
+      return { kind: "ownership_lost" };
+    }
+
+    const { freshResponseData, freshDeferral } = owned;
+    const errorMessage = !args.isTerminalFailure
+      ? (freshDeferral.terminal_error_message ?? args.rawErrorMessage)
+      : args.rawErrorMessage;
+    const freshCarried = readUnrecordedStory(freshResponseData);
+    const confirmedStoryId = freshCarried &&
+        args.recordedStoryIds.includes(freshCarried.id) &&
+        rawUnrecordedStoryId(freshResponseData) === freshCarried.id
+      ? freshCarried.id
+      : null;
+    if (freshCarried && !confirmedStoryId) {
+      return {
+        kind: "unrecorded_story",
+        freshResponseData,
+        freshDeferral,
+        unrecordedCarriedStory: freshCarried,
+        errorMessage,
+      };
+    }
+
+    const nextResponseBase = stripConfirmedStoryCarry(freshResponseData, confirmedStoryId);
+    const renewedClaimedUntil = new Date(getNow().getTime() + GIVE_UP_LEASE_MS).toISOString();
+    const renewedDeferral: Deferral = { ...freshDeferral, claimed_until: renewedClaimedUntil };
+    const nextResponseData = {
+      ...nextResponseBase,
+      deferred: mergeDeferredFields(freshResponseData, { claimed_until: renewedClaimedUntil }),
+    };
+    const cas = await casUpdatePendingResponseData(
+      db,
+      args.resume.platformPostId,
+      freshResponseData,
+      freshDeferral,
+      nextResponseData,
+    );
+    if (cas.error) {
+      return { kind: "retryable_error", error: cas.error, activeDeferral: freshDeferral, errorMessage };
+    }
+    if (!cas.updated) continue;
+
+    if (getNow().getTime() >= Date.parse(renewedClaimedUntil)) {
+      return { kind: "ownership_lost" };
+    }
+
+    const settled = await settle(supabase, {
+      platformPostId: args.resume.platformPostId,
+      postId: args.postId,
+      socialAccountId: args.account.id,
+      platform: args.account.platform,
+      status: "failed",
+      errorMessage,
+    });
+    if (settled.error || !settled.id) {
+      return {
+        kind: "retryable_error",
+        error: settled.error ?? "settlement returned no row id",
+        activeDeferral: renewedDeferral,
+        errorMessage,
+      };
+    }
+    if (settled.alreadyTerminal) {
+      return { kind: "already_terminal", settledId: settled.id };
+    }
+    return { kind: "settled", settledId: settled.id, errorMessage };
+  }
+
+  return {
+    kind: "retryable_error",
+    error: "Deferred failure settlement ownership changed or conflicted",
+    activeDeferral: execution,
+    errorMessage: fallbackErrorMessage,
+  };
 }
 
 async function giveUpLegacyDeferredRow(
@@ -601,8 +793,8 @@ async function giveUpLegacyDeferredRow(
       console.warn(`[deferredPublish] could not inspect live row ${resume.platformPostId} before giving up: ${readError.message}`);
       return { gaveUp: false, error: readError.message };
     }
-    const owned = readOwnedDeferredRow(latestRow, execution);
-    if (!owned || (!execution.followups_started_at && owned.freshDeferral.followups_started_at)) {
+    const owned = hasDeferredSettlementOwnership(latestRow, execution);
+    if (!owned) {
       return { gaveUp: false, error: null };
     }
 
@@ -619,19 +811,21 @@ async function giveUpLegacyDeferredRow(
       ...freshDeferral,
       claimed_until: renewedClaimedUntil,
     });
-    const updateQuery = applyDeferredRowCasFilters(
-      db.from("platform_posts")
-        .update({ response_data: { ...nextResponseBase, deferred: renewedDeferral } })
-        .eq("id", resume.platformPostId)
-        .eq("status", "pending"),
+    const nextDeferred = mergeDeferredFields(freshResponseData, {
+      claimed_until: renewedClaimedUntil,
+      ...(renewedDeferral.publish_outcome ? { publish_outcome: renewedDeferral.publish_outcome } : {}),
+    });
+    const cas = await casUpdatePendingResponseData(
+      db,
+      resume.platformPostId,
       freshResponseData,
-      freshDeferral as unknown as Record<string, unknown>,
+      freshDeferral,
+      { ...nextResponseBase, deferred: nextDeferred },
     );
-    const { data: updatedRows, error: updateError } = await updateQuery.select("id");
-    if (updateError) {
-      return { gaveUp: false, error: updateError.message };
+    if (cas.error) {
+      return { gaveUp: false, error: cas.error };
     }
-    if ((updatedRows ?? []).length !== 1) {
+    if (!cas.updated) {
       continue;
     }
 
@@ -693,21 +887,28 @@ async function rescheduleLegacyDeferredRow(
 
     const { freshResponseData, freshDeferral } = owned;
     const nextResponseBase = stripConfirmedStoryCarry(freshResponseData, recordedCarriedStoryId);
-    const deferred = withUnresolvedThreadsPublish(nextDeferral(freshDeferral, now));
+    const nextTypedDeferral = withUnresolvedThreadsPublish(nextDeferral(freshDeferral, now));
+    const deferred = mergeDeferredFields(freshResponseData, {
+      attempts: nextTypedDeferral.attempts,
+      next_check_at: nextTypedDeferral.next_check_at,
+      claimed_until: nextTypedDeferral.claimed_until,
+      ...(nextTypedDeferral.media_type === "IMAGE"
+        ? { execution_id: nextTypedDeferral.execution_id ?? null, execution_claimed_until: nextTypedDeferral.execution_claimed_until ?? null }
+        : {}),
+      ...(nextTypedDeferral.publish_outcome ? { publish_outcome: nextTypedDeferral.publish_outcome } : {}),
+    });
 
-    const updateQuery = applyDeferredRowCasFilters(
-      db.from("platform_posts")
-        .update({ response_data: { ...nextResponseBase, deferred } })
-        .eq("id", resume.platformPostId)
-        .eq("status", "pending"),
+    const cas = await casUpdatePendingResponseData(
+      db,
+      resume.platformPostId,
       freshResponseData,
-      freshDeferral as unknown as Record<string, unknown>,
+      freshDeferral,
+      { ...nextResponseBase, deferred },
     );
-    const { data, error } = await updateQuery.select("id");
-    if (error) {
-      return { gaveUp: false, error: error.message };
+    if (cas.error) {
+      return { gaveUp: false, error: cas.error };
     }
-    if ((data ?? []).length === 1) {
+    if (cas.updated) {
       return { gaveUp: false, error: null };
     }
   }
@@ -723,7 +924,12 @@ async function rescheduleImageDeferredRow(
   if (!execution.execution_id || !execution.execution_claimed_until) {
     return { gaveUp: false, error: "Missing Threads image execution ownership" };
   }
-  const deferred = withUnresolvedThreadsPublish(nextDeferral(execution, now));
+  const nextTypedDeferral = withUnresolvedThreadsPublish(nextDeferral(execution, now));
+  const deferred = mergeDeferredFields(
+    args.resumeResponseData,
+    nextTypedDeferral as unknown as Record<string, unknown>,
+  );
+  if (!("publish_attempt_id" in nextTypedDeferral)) delete deferred.publish_attempt_id;
   const { data, error } = await db
     .from("platform_posts")
     .update({ response_data: { ...(args.resumeResponseData ?? {}), deferred } })
@@ -789,6 +995,10 @@ export async function recordStillProcessing(
     }
     const deferred = withUnresolvedThreadsPublish(args.resume.deferral);
     const settledErrorMessage = deferralGiveUpMessage(deferred);
+    const mergedDeferred = mergeDeferredFields(
+      args.resumeResponseData,
+      deferred.publish_outcome ? { publish_outcome: deferred.publish_outcome } : {},
+    );
     const settled = await settle(supabase, {
       platformPostId: args.resume.platformPostId,
       postId: args.postId,
@@ -796,7 +1006,7 @@ export async function recordStillProcessing(
       platform: args.account.platform,
       status: "failed",
       errorMessage: settledErrorMessage,
-      responseData: { ...(args.resumeResponseData ?? {}), deferred },
+      responseData: { ...(args.resumeResponseData ?? {}), deferred: mergedDeferred },
     });
     if (settled.error || !settled.id) {
       return {
