@@ -118,11 +118,13 @@ vi.mock("../WhatsAppQrScanner", async () => {
       socialAccountId,
       onComplete,
       onConnectAsNew,
+      connectAsNewLocked,
       onReconnectQr,
     }: {
       socialAccountId: string;
       onComplete?: () => void;
       onConnectAsNew?: () => void;
+      connectAsNewLocked?: boolean;
       onReconnectQr?: () => Promise<unknown>;
     }) => {
       React.useEffect(() => {
@@ -132,7 +134,7 @@ vi.mock("../WhatsAppQrScanner", async () => {
         <div data-testid="qr-scanner" data-account-id={socialAccountId}>
           QR Scanner Mock
           {onConnectAsNew && (
-            <button data-testid="mock-connect-as-new" onClick={onConnectAsNew}>
+            <button data-testid="mock-connect-as-new" onClick={onConnectAsNew} disabled={connectAsNewLocked}>
               Connect As New Mock
             </button>
           )}
@@ -1171,59 +1173,232 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     }
   });
 
-  it("refetches account state on timeout and skips failure toast when the account actually reconnected", async () => {
+  it("shows the generic reconnect error on timeout without running post-timeout account refetches", async () => {
     mockMetaAccounts.current = [];
     invoke.mockImplementation(() => new Promise<never>(() => {}));
     const onReconnected = vi.fn();
-
-    let accountNowActive = false;
-    currentQueryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-    });
-    currentQueryClient.setQueryData(["social_accounts", "user-1"], []);
-    const unsubscribeSocial = currentQueryClient.getQueryCache().subscribe(() => {});
-    // Register an active observer for social_accounts that returns the activated account after timeout.
-    const socialObserverQuery = currentQueryClient.fetchQuery({
-      queryKey: ["social_accounts", "user-1"],
-      queryFn: () =>
-        Promise.resolve(
-          accountNowActive ? [{ id: "qr-acc-1", platform: "whatsapp", is_active: true }] : [],
-        ),
-    });
-    await socialObserverQuery;
-
-    mockQrAccounts.refetch = vi.fn(async () => ({
-      data: accountNowActive ? [] : [qrAccount],
-    }));
+    mockQrAccounts.refetch = vi.fn();
 
     vi.useFakeTimers();
     try {
       render(
-        <QueryClientProvider client={currentQueryClient}>
+        <QueryClientProvider
+          client={
+            new QueryClient({
+              defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+            })
+          }
+        >
           <MemoryRouter>
             <WhatsAppSetup connectedAccounts={[]} onReconnected={onReconnected} />
           </MemoryRouter>
         </QueryClientProvider>,
       );
 
-      fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(0);
-      });
-
-      // Server finishes saving/activating right before the client timeout triggers.
-      accountNowActive = true;
+      const reconnectBtn = screen.getByRole("button", { name: "Reconnect" });
+      fireEvent.click(reconnectBtn);
       await act(async () => {
         await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS);
       });
 
-      expect(mockQrAccounts.refetch).toHaveBeenCalledTimes(1);
-      expect(onReconnected).toHaveBeenCalledWith("qr-acc-1");
-      expect(toastSpy).not.toHaveBeenCalled();
+      expect(mockQrAccounts.refetch).not.toHaveBeenCalled();
+      expect(onReconnected).not.toHaveBeenCalled();
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Couldn't start the reconnect. Try again in a minute.",
+          variant: "destructive",
+        }),
+      );
+      expect(reconnectBtn).toBeEnabled();
     } finally {
-      unsubscribeSocial();
       vi.useRealTimers();
     }
+  });
+
+  function startQrOnboardingFlow(connectionName = "Sales line") {
+    fireEvent.click(screen.getByRole("button", { name: "Connect with QR code" }));
+    fireEvent.change(screen.getByLabelText("Connection name"), { target: { value: connectionName } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    const disclaimerDialog = screen.getByRole("dialog");
+    fireEvent.click(within(disclaimerDialog).getByRole("checkbox"));
+    fireEvent.click(within(disclaimerDialog).getByRole("button", { name: "Continue to QR scanner" }));
+  }
+
+  it("disables delete icons on both lists while QR onboarding create_and_get_qr is pending and unlocks after scanner closes", async () => {
+    let resolveCreateQr!: (value: {
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }) => void;
+    invoke.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveCreateQr = resolve;
+        }),
+    );
+
+    renderSetup();
+
+    const qrRow = screen.getByText("Direct QR Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const metaRow = screen.getByText("Meta Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const qrDeleteBtn = within(qrRow).getByRole("button", { name: "Delete permanently" });
+    const metaDeleteBtn = within(metaRow).getByRole("button", { name: "Delete permanently" });
+
+    startQrOnboardingFlow();
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
+        body: { action: "create_and_get_qr", risk_consent: true, connection_name: "Sales line" },
+      });
+    });
+
+    expect(qrDeleteBtn).toBeDisabled();
+    expect(metaDeleteBtn).toBeDisabled();
+    fireEvent.click(qrDeleteBtn);
+    fireEvent.click(metaDeleteBtn);
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveCreateQr({
+        data: { success: true, social_account_id: "qr-new-1", qr: "qr-code", state: "connecting" },
+        error: null,
+      });
+      await Promise.resolve();
+    });
+
+    const scanner = await screen.findByTestId("qr-scanner");
+    expect(scanner).toHaveAttribute("data-account-id", "qr-new-1");
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(qrDeleteBtn).toBeEnabled();
+    expect(metaDeleteBtn).toBeEnabled();
+  });
+
+  it("unlocks delete icons on both lists when QR onboarding create_and_get_qr fails", async () => {
+    let resolveCreateQr!: (value: { data: null; error: Error }) => void;
+    invoke.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveCreateQr = resolve;
+        }),
+    );
+
+    renderSetup();
+
+    const qrRow = screen.getByText("Direct QR Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const metaRow = screen.getByText("Meta Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const qrDeleteBtn = within(qrRow).getByRole("button", { name: "Delete permanently" });
+    const metaDeleteBtn = within(metaRow).getByRole("button", { name: "Delete permanently" });
+
+    startQrOnboardingFlow();
+
+    await waitFor(() => expect(qrDeleteBtn).toBeDisabled());
+    expect(metaDeleteBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveCreateQr({ data: null, error: new Error("Bridge unavailable") });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "QR connection failed",
+          description: "Bridge unavailable",
+          variant: "destructive",
+        }),
+      );
+    });
+    expect(qrDeleteBtn).toBeEnabled();
+    expect(metaDeleteBtn).toBeEnabled();
+  });
+
+  it("disables Direct QR Reconnect while QR onboarding create_and_get_qr is pending and re-enables it once settled", async () => {
+    let resolveCreateQr!: (value: {
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }) => void;
+    invoke.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveCreateQr = resolve;
+        }),
+    );
+
+    renderSetup();
+
+    const qrRow = screen.getByText("Direct QR Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const qrReconnectBtn = within(qrRow).getByRole("button", { name: "Reconnect" });
+
+    startQrOnboardingFlow();
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
+    expect(qrReconnectBtn).toBeDisabled();
+    fireEvent.click(qrReconnectBtn);
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveCreateQr({
+        data: { success: true, social_account_id: "qr-new-1", qr: "qr-code", state: "connecting" },
+        error: null,
+      });
+      await Promise.resolve();
+    });
+
+    await screen.findByTestId("qr-scanner");
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(qrReconnectBtn).toBeEnabled();
+  });
+
+  it("disables Connect with QR code and Connect as a new account while a QR reconnect is pending", async () => {
+    let resolveReconnect!: (value: {
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }) => void;
+    invoke
+      .mockResolvedValueOnce({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "initial-qr", state: "connecting" },
+        error: null,
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveReconnect = resolve;
+          }),
+      );
+
+    renderSetup();
+
+    const qrRow = screen.getByText("Direct QR Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+    const qrReconnectBtn = within(qrRow).getByRole("button", { name: "Reconnect" });
+    const connectQrBtn = screen.getByRole("button", { name: "Connect with QR code" });
+
+    fireEvent.click(qrReconnectBtn);
+    const dialog = await screen.findByRole("dialog");
+
+    // Start a scanner retry so reconnect stays pending both inside the scanner and after closing it.
+    fireEvent.click(within(dialog).getByTestId("mock-retry-reconnect"));
+    expect(within(dialog).getByTestId("mock-connect-as-new")).toBeDisabled();
+    fireEvent.click(within(dialog).getByTestId("mock-connect-as-new"));
+    expect(screen.queryByText("Name this connection")).not.toBeInTheDocument();
+
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(connectQrBtn).toBeDisabled();
+    fireEvent.click(connectQrBtn);
+    expect(screen.queryByText("Name this connection")).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveReconnect({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "retried-qr", state: "connecting" },
+        error: null,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(connectQrBtn).toBeEnabled());
   });
 });
 

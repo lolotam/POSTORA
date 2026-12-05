@@ -8,9 +8,9 @@ interface DisconnectedAccountActionsProps {
   reconnectPending: boolean;
   /** A delete of this row is running. */
   deletePending: boolean;
-  /** A delete of ANY row is running, or a QR reconnect is pending: prevents overlapping
-   *  delete mutations and keeps a succeeding reconnect from opening the scanner over a
-   *  delete confirmation. */
+  /** A delete of ANY row is running, or a QR reconnect / onboarding request is pending:
+   *  prevents overlapping delete mutations and keeps a succeeding QR flow from opening the
+   *  scanner over a delete confirmation. */
   deleteLocked: boolean;
   /** A reconnect of ANOTHER row is running: one at a time, so its lock is not lost. */
   reconnectLocked?: boolean;

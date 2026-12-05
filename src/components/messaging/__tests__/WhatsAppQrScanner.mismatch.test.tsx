@@ -1,7 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { supabase } from "@/integrations/supabase/client";
-import { emitSignedOutEvent } from "@/lib/authEvents";
 import { WhatsAppQrScanner } from "../WhatsAppQrScanner";
 
 const translateOverride = vi.hoisted(() => ({
@@ -238,13 +237,13 @@ describe("WhatsAppQrScanner mismatch handling", () => {
   it("NEW: a poll answer that started before 'Scan the right phone' and resolves after it with number_mismatch is ignored", async () => {
     vi.useFakeTimers();
 
-    let resolveLatePoll!: (value: any) => void;
+    let resolveLatePoll!: (value: unknown) => void;
     const latePollPromise = new Promise((resolve) => {
       resolveLatePoll = resolve;
     });
 
     let pollCount = 0;
-    invoke.mockImplementation((fn: string, options: any) => {
+    invoke.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
       if (options?.body?.action === "reconnect_qr") {
         return Promise.resolve({
           data: {
@@ -330,12 +329,12 @@ describe("WhatsAppQrScanner mismatch handling", () => {
 
     let getQrStatusCallsDuringReconnect = 0;
     let isReconnectInFlight = false;
-    let resolveReconnect!: (value: any) => void;
+    let resolveReconnect!: (value: unknown) => void;
     const reconnectPromise = new Promise((resolve) => {
       resolveReconnect = resolve;
     });
 
-    invoke.mockImplementation((fn: string, options: any) => {
+    invoke.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
       const action = options?.body?.action;
       if (action === "reconnect_qr") {
         isReconnectInFlight = true;
@@ -413,18 +412,18 @@ describe("WhatsAppQrScanner mismatch handling", () => {
   it("a get_qr_status answer issued BEFORE reconnect finished and resolves AFTER it with number_mismatch is ignored (fresh QR stays, onComplete fires on later open)", async () => {
     vi.useFakeTimers();
 
-    let resolveInFlightPoll!: (value: any) => void;
+    let resolveInFlightPoll!: (value: unknown) => void;
     const inFlightPollPromise = new Promise((resolve) => {
       resolveInFlightPoll = resolve;
     });
 
-    let resolveReconnect!: (value: any) => void;
+    let resolveReconnect!: (value: unknown) => void;
     const reconnectPromise = new Promise((resolve) => {
       resolveReconnect = resolve;
     });
 
     let pollCount = 0;
-    invoke.mockImplementation((fn: string, options: any) => {
+    invoke.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
       const action = options?.body?.action;
       if (action === "reconnect_qr") {
         return reconnectPromise;
@@ -703,9 +702,9 @@ describe("WhatsAppQrScanner mismatch handling", () => {
     );
   });
 
-  it("drops a mismatch-retry result and shows no toast or QR update if the auth session ended while in flight", async () => {
-    let resolveRetry!: (value: { data: { qr: string; state: string }; error: null }) => void;
-    const retryPromise = new Promise<{ data: { qr: string; state: string }; error: null }>((resolve) => {
+  it("drops a mismatch-retry result and shows no toast or QR update when onReconnectQr returns null for a stale session", async () => {
+    let resolveRetry!: (value: null) => void;
+    const retryPromise = new Promise<null>((resolve) => {
       resolveRetry = resolve;
     });
     const onReconnectQr = vi.fn().mockReturnValue(retryPromise);
@@ -738,19 +737,84 @@ describe("WhatsAppQrScanner mismatch handling", () => {
     fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
     expect(onReconnectQr).toHaveBeenCalledTimes(1);
 
-    act(() => {
-      emitSignedOutEvent();
-    });
-
     await act(async () => {
-      resolveRetry({
-        data: { qr: "stale-session-qr", state: "connecting" },
-        error: null,
-      });
+      resolveRetry(null);
       await Promise.resolve();
     });
 
     expect(screen.queryByRole("img", { name: "WhatsApp connection QR code" })).not.toBeInTheDocument();
     expect(toastSpy).not.toHaveBeenCalled();
+  });
+
+  it("disables Connect as a new account while a mismatch reconnect retry is pending or connectAsNewLocked is true", async () => {
+    let resolveRetry!: (value: { data: { qr: string; state: string }; error: null }) => void;
+    const onReconnectQr = vi.fn(
+      () =>
+        new Promise<{ data: { qr: string; state: string }; error: null }>((resolve) => {
+          resolveRetry = resolve;
+        }),
+    );
+    const onConnectAsNew = vi.fn();
+
+    invoke.mockResolvedValue({
+      data: {
+        success: true,
+        social_account_id: "acc-qr-1",
+        qr: null,
+        state: "number_mismatch",
+        expected_last4: "0350",
+      },
+      error: null,
+    });
+
+    const { rerender } = render(
+      <WhatsAppQrScanner
+        socialAccountId="acc-qr-1"
+        onComplete={vi.fn()}
+        onConnectAsNew={onConnectAsNew}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+
+    const connectAsNewBtn = await screen.findByRole("button", { name: "Connect as a new account" });
+    expect(connectAsNewBtn).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+    expect(connectAsNewBtn).toBeDisabled();
+    fireEvent.click(connectAsNewBtn);
+    expect(onConnectAsNew).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveRetry({ data: { qr: "new-qr", state: "connecting" }, error: null });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toBeInTheDocument();
+    });
+
+    // When another QR flow holds the lock via connectAsNewLocked, the button stays disabled.
+    invoke.mockResolvedValue({
+      data: {
+        success: true,
+        social_account_id: "acc-qr-1",
+        qr: null,
+        state: "number_mismatch",
+        expected_last4: "0350",
+      },
+      error: null,
+    });
+    rerender(
+      <WhatsAppQrScanner
+        socialAccountId="acc-qr-2"
+        onComplete={vi.fn()}
+        onConnectAsNew={onConnectAsNew}
+        connectAsNewLocked
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+
+    const lockedBtn = await screen.findByRole("button", { name: "Connect as a new account" });
+    expect(lockedBtn).toBeDisabled();
   });
 });

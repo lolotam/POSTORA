@@ -22,6 +22,8 @@ export interface SyncReport {
   activated: number;
   updated: number;
   deactivated: number;
+  /** Rows skipped due to concurrent changes or duplicate inserts; 0 when all applied. */
+  skipped: number;
   kept_in_use: string[];
   skipped_by_type: Record<string, number>;
   synced_at: string;
@@ -144,6 +146,7 @@ const MODEL_COLUMNS =
   "id, model_id, name, description, is_active, capabilities, context_limit, cost_per_1m_input_tokens, cost_per_1m_output_tokens, metadata, updated_at";
 const PATCH_BATCH_SIZE = 8;
 const WRITE_DEADLINE_MS = 20_000;
+const WRITE_DRAIN_TIMEOUT_MS = 5_000;
 
 /**
  * The models a tier setting keeps alive. The tier's credential kind matters: an
@@ -219,28 +222,80 @@ function buildPatchTasks(
   ];
 }
 
-async function applyConditionalPatches(
+async function withBoundedDrain<T>(
+  drainTimeoutMs: number,
+  run: (drainSignal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new DOMException("Catalog write drain timed out", "TimeoutError")),
+    drainTimeoutMs,
+  );
+  try {
+    return await run(controller.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function withWriteDeadline<T>(
+  callerSignal: AbortSignal | undefined,
+  run: (writeSignal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  if (callerSignal) return await run(callerSignal);
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new DOMException("Catalog write deadline exceeded", "TimeoutError")),
+    WRITE_DEADLINE_MS,
+  );
+  try {
+    return await run(controller.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runPatchBatch(
   db: CatalogDb,
-  tasks: PatchTask[],
-  signal: AbortSignal,
-): Promise<{ updated: number; reactivated: number; deactivated: number }> {
-  let updated = 0;
-  let reactivated = 0;
-  let deactivated = 0;
-  for (let i = 0; i < tasks.length; i += PATCH_BATCH_SIZE) {
-    signal.throwIfAborted();
-    const batch = tasks.slice(i, i + PATCH_BATCH_SIZE);
-    const results = await Promise.all(batch.map(async (task) => {
+  batch: PatchTask[],
+  drainTimeoutMs: number,
+): Promise<Array<{ task: PatchTask; matched: boolean }>> {
+  // Already-issued PATCHes must drain boundedly instead of aborting on the
+  // caller/batch deadline so no late server statement outlives a failed sync
+  // into a caller's recovery read. Callers needing multi-row atomicity use the
+  // leased RPC instead.
+  const settled = await withBoundedDrain(drainTimeoutMs, (drainSignal) =>
+    Promise.allSettled(batch.map(async (task) => {
       let query = db.from("ai_models").update(task.patch).eq("id", task.orig.id).eq("is_active", task.orig.is_active);
       if (task.orig.updated_at !== undefined && task.orig.updated_at !== null) {
         query = query.eq("updated_at", task.orig.updated_at);
       } else if (task.orig.updated_at === null) {
         query = query.is("updated_at", null);
       }
-      const { data, error } = await query.select("id").abortSignal(signal);
-      if (error) throw catalogueWriteError(error);
+      const { data, error } = await query.select("id").abortSignal(drainSignal);
+      if (error) {
+        throw catalogueWriteError(error);
+      }
       return { task, matched: Array.isArray(data) && data.length > 0 };
-    }));
+    })));
+  for (const entry of settled) {
+    if (entry.status === "rejected") throw entry.reason;
+  }
+  return settled.map((entry) => (entry as PromiseFulfilledResult<{ task: PatchTask; matched: boolean }>).value);
+}
+
+async function applyConditionalPatches(
+  db: CatalogDb,
+  tasks: PatchTask[],
+  writeSignal: AbortSignal,
+  drainTimeoutMs: number,
+): Promise<{ updated: number; reactivated: number; deactivated: number }> {
+  let updated = 0;
+  let reactivated = 0;
+  let deactivated = 0;
+  for (let i = 0; i < tasks.length; i += PATCH_BATCH_SIZE) {
+    writeSignal.throwIfAborted();
+    const results = await runPatchBatch(db, tasks.slice(i, i + PATCH_BATCH_SIZE), drainTimeoutMs);
     for (const { task, matched } of results) {
       if (!matched) continue;
       if (task.kind === "update") {
@@ -251,14 +306,79 @@ async function applyConditionalPatches(
       }
     }
   }
+  writeSignal.throwIfAborted();
   return { updated, reactivated, deactivated };
+}
+
+interface CatalogRpcResult {
+  applied: number;
+  skipped: number;
+  inserted: number;
+  updated: number;
+  appliedModelIds: Set<string>;
+}
+
+const isNonNegativeInt = (v: unknown): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+
+function parseCatalogRpcResult(
+  data: unknown,
+  expectedTotal: number,
+  submittedModelIds: Set<string>,
+): CatalogRpcResult {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    console.warn("[model-sync] write_ai_health_catalog_fenced returned non-object response");
+    throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
+  }
+  const record = data as {
+    applied?: unknown;
+    skipped?: unknown;
+    inserted?: unknown;
+    updated?: unknown;
+    applied_model_ids?: unknown;
+  };
+  if (
+    !isNonNegativeInt(record.applied) ||
+    !isNonNegativeInt(record.skipped) ||
+    !isNonNegativeInt(record.inserted) ||
+    !isNonNegativeInt(record.updated) ||
+    record.applied + record.skipped !== expectedTotal ||
+    record.inserted + record.updated !== record.applied ||
+    !Array.isArray(record.applied_model_ids) ||
+    record.applied_model_ids.length !== record.applied
+  ) {
+    console.warn("[model-sync] write_ai_health_catalog_fenced returned invalid counts");
+    throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
+  }
+  const appliedModelIds = new Set<string>();
+  for (const id of record.applied_model_ids) {
+    if (typeof id !== "string" || !submittedModelIds.has(id) || appliedModelIds.has(id)) {
+      console.warn("[model-sync] write_ai_health_catalog_fenced returned invalid applied_model_ids");
+      throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
+    }
+    appliedModelIds.add(id);
+  }
+  return {
+    applied: record.applied,
+    skipped: record.skipped,
+    inserted: record.inserted,
+    updated: record.updated,
+    appliedModelIds,
+  };
 }
 
 export async function runCatalogSync(
   db: CatalogDb,
   providerCode: string,
   fetchImpl: typeof fetch = fetch,
-  options: { dryRun?: boolean; authMethod?: CatalogAuthMethod; catalogue?: MappedCatalog; signal?: AbortSignal; leaseHolder?: string } = {},
+  options: {
+    dryRun?: boolean;
+    authMethod?: CatalogAuthMethod;
+    catalogue?: MappedCatalog;
+    signal?: AbortSignal;
+    leaseHolder?: string;
+    writeDrainTimeoutMs?: number;
+  } = {},
 ): Promise<SyncReport> {
   const authMethod = options.authMethod ?? "api_key";
   const source = CATALOGUE[providerCode];
@@ -303,6 +423,13 @@ export async function runCatalogSync(
     mapped = source.map(source.list(body));
   }
   if (!mapped.models.length) throw new CatalogSyncError(`${providerCode} returned an empty model catalogue`);
+  const seenModels = new Set<string>();
+  for (const model of mapped.models) {
+    if (seenModels.has(model.model_id)) {
+      throw new CatalogSyncError(`${providerCode} returned duplicate model_id: ${model.model_id}`);
+    }
+    seenModels.add(model.model_id);
+  }
 
   const { data: settings, error: settingsError } = await bounded(db.from("system_settings")
     .select("key, value").like("key", "default_ai_model%"));
@@ -327,16 +454,12 @@ export async function runCatalogSync(
   const deactivated = existing.filter((r) => plan.deactivateIds.includes(r.id));
   const existingById = new Map(existing.map((r) => [r.id, r]));
   const insertRows = plan.inserts.map((m) => row({ ...m, is_active: true }));
-  const rows = [
-    ...insertRows,
-    ...plan.updates.map((u) => row(u)),
-    ...deactivated.map((r) => row({ ...r, is_active: false, metadata: { ...(r.metadata ?? {}), sync_deactivated: true } })),
-  ];
   const dryRun = options.dryRun === true;
   let addedCount = plan.inserts.length;
   let reactivatedCount = plan.updates.filter((u) => u.reactivate).length;
   let updatedCount = plan.updates.length;
   let deactivatedCount = plan.deactivateIds.length;
+  let skippedCount = 0;
   if (!dryRun) {
     options.signal?.throwIfAborted();
     const stampKey = `model_catalog_synced_at_${providerCode}_${authMethod}`;
@@ -344,41 +467,85 @@ export async function runCatalogSync(
       // The transaction locks and validates the request lease before writing.
       // An aborted HTTP request cannot leave unfenced writes after lease takeover.
       if (!db.rpc) throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
-      const { error } = await bounded(db.rpc('write_ai_health_catalog', {
-        p_holder: options.leaseHolder, p_rows: rows, p_stamp_key: stampKey, p_at: now,
+      const leasedRows = [
+        ...insertRows.map((r) => ({ ...r, expected_new: true })),
+        ...plan.updates.map((u) => {
+          const orig = existingById.get(u.id)!;
+          return {
+            ...row(u),
+            expected_is_active: orig.is_active,
+            expected_updated_at: orig.updated_at ?? null,
+          };
+        }),
+        ...deactivated.map((r) => ({
+          ...row({ ...r, is_active: false, metadata: { ...(r.metadata ?? {}), sync_deactivated: true } }),
+          expected_is_active: r.is_active,
+          expected_updated_at: r.updated_at ?? null,
+        })),
+      ];
+      const { data, error } = await bounded(db.rpc('write_ai_health_catalog_fenced', {
+        p_holder: options.leaseHolder, p_rows: leasedRows, p_stamp_key: stampKey, p_at: now,
       }));
       if (error) throw catalogueWriteError(error);
-    } else {
-      const writeSignal = options.signal ?? AbortSignal.timeout(WRITE_DEADLINE_MS);
-      if (insertRows.length) {
-        const { data: inserted, error: insertError } = await db.from("ai_models")
-          .upsert(insertRows, {
-            onConflict: "provider_id,model_id,auth_method",
-            ignoreDuplicates: true,
-          }).select("id").abortSignal(writeSignal);
-        if (insertError) throw catalogueWriteError(insertError);
-        addedCount = Array.isArray(inserted) ? inserted.length : 0;
+      const submittedModelIds = new Set(leasedRows.map((r) => r.model_id));
+      const rpcResult = parseCatalogRpcResult(data, leasedRows.length, submittedModelIds);
+      const actualAdded = insertRows.filter((r) => rpcResult.appliedModelIds.has(r.model_id)).length;
+      const actualReactivated = plan.updates.filter((u) => u.reactivate && rpcResult.appliedModelIds.has(u.model_id)).length;
+      const actualUpdated = plan.updates.filter((u) => rpcResult.appliedModelIds.has(u.model_id)).length;
+      const actualDeactivated = deactivated.filter((r) => rpcResult.appliedModelIds.has(r.model_id)).length;
+      if (actualAdded !== rpcResult.inserted || actualUpdated + actualDeactivated !== rpcResult.updated) {
+        console.warn("[model-sync] write_ai_health_catalog_fenced per-kind counts disagreed with applied_model_ids");
+        throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
       }
-      const patchTasks = buildPatchTasks(existingById, plan.updates, deactivated, now);
-      const patchCounts = await applyConditionalPatches(db, patchTasks, writeSignal);
-      updatedCount = patchCounts.updated;
-      reactivatedCount = patchCounts.reactivated;
-      deactivatedCount = patchCounts.deactivated;
+      addedCount = actualAdded;
+      reactivatedCount = actualReactivated;
+      updatedCount = actualUpdated;
+      deactivatedCount = actualDeactivated;
+      skippedCount = rpcResult.skipped;
+    } else {
+      const drainTimeoutMs = Math.max(1, options.writeDrainTimeoutMs ?? WRITE_DRAIN_TIMEOUT_MS);
+      await withWriteDeadline(options.signal, async (writeSignal) => {
+        if (insertRows.length) {
+          writeSignal.throwIfAborted();
+          const { data: inserted, error: insertError } = await withBoundedDrain(
+            drainTimeoutMs,
+            async (drainSignal) => await db.from("ai_models")
+              .upsert(insertRows, {
+                onConflict: "provider_id,model_id,auth_method",
+                ignoreDuplicates: true,
+              }).select("id").abortSignal(drainSignal),
+          );
+          if (insertError) throw catalogueWriteError(insertError);
+          addedCount = Array.isArray(inserted) ? inserted.length : 0;
+        }
+        const patchTasks = buildPatchTasks(existingById, plan.updates, deactivated, now);
+        const patchCounts = await applyConditionalPatches(db, patchTasks, writeSignal, drainTimeoutMs);
+        updatedCount = patchCounts.updated;
+        reactivatedCount = patchCounts.reactivated;
+        deactivatedCount = patchCounts.deactivated;
+        skippedCount = (insertRows.length - addedCount) + (patchTasks.length - (updatedCount + deactivatedCount));
 
-      // The stamp key carries the credential kind, so an API-key sync and an OAuth
-      // sync of the same provider do not overwrite each other's stamp. The admin card
-      // reads the API-key key and falls back to the unsuffixed one for the rows that
-      // were written before the suffix existed.
-      writeSignal.throwIfAborted();
-      const { error: stampError } = await db.from("system_settings").upsert(
-        { key: stampKey, value: { at: now } }, { onConflict: "key" },
-      ).abortSignal(writeSignal);
-      if (stampError) throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
+        // The stamp key carries the credential kind, so an API-key sync and an OAuth
+        // sync of the same provider do not overwrite each other's stamp. Only advance
+        // it when skippedCount === 0 so conflicted writes retry on the next run.
+        if (skippedCount === 0) {
+          writeSignal.throwIfAborted();
+          const { error: stampError } = await withBoundedDrain(
+            drainTimeoutMs,
+            async (drainSignal) => await db.from("system_settings").upsert(
+              { key: stampKey, value: { at: now } }, { onConflict: "key" },
+            ).abortSignal(drainSignal),
+          );
+          if (stampError) throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
+          writeSignal.throwIfAborted();
+        }
+      });
     }
   }
   return {
     activated: addedCount + reactivatedCount,
     added: addedCount, updated: updatedCount, deactivated: deactivatedCount,
+    skipped: skippedCount,
     kept_in_use: plan.keptInUse, skipped_by_type: mapped.skippedByType, synced_at: now, dry_run: dryRun,
   };
 }

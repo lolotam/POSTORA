@@ -103,6 +103,10 @@ function createDeps(overrides: {
       calls.push({ target: "autoImport", args });
       return Promise.resolve();
     },
+    logMissingInstance: (accountId: string) => {
+      calls.push({ target: "logMissingInstance", args: [accountId] });
+      return Promise.resolve();
+    },
     claim,
   };
 
@@ -833,7 +837,7 @@ for (
     },
   ]
 ) {
-  Deno.test(`getQrStatusResult: instance_not_found + open on ${accountVariant.label} returns connecting without reconcile, saveConnectionState, or autoImport (issue #618 sir8)`, async () => {
+  Deno.test(`getQrStatusResult: instance_not_found + open on ${accountVariant.label} returns instance_not_found, logs refusal, and skips reconcile, saveConnectionState, and autoImport (issue #639)`, async () => {
     const getQrStatusResult = await loadGetQrStatusResult();
     const { deps, calls } = createDeps({
       save: { data: { ok: false, reason: "instance_not_found" }, error: null },
@@ -850,16 +854,310 @@ for (
       success: true,
       social_account_id: accountVariant.account.id,
       qr: "qr-data",
-      state: "connecting",
+      state: "instance_not_found",
       qr_refresh_skipped: true,
       qr_source: "issued",
       qr_stored: null,
     });
+    assertEquals(calls.filter((c) => c.target === "logMissingInstance"), [
+      { target: "logMissingInstance", args: [accountVariant.account.id] },
+    ]);
     assertEquals(calls.filter((c) => c.target === "reconcile").length, 0);
     assertEquals(calls.filter((c) => c.target === "saveConnectionState").length, 0);
     assertEquals(calls.filter((c) => c.target === "autoImport").length, 0);
   });
 }
+
+Deno.test("buildQrStatusDeps: instance_not_found + open writes a system_logs refusal row and returns instance_not_found (issue #639)", async () => {
+  const { buildQrStatusDeps, getQrStatusResult } = await import("./qrStatus.ts");
+  const insertedLogs: Array<Record<string, unknown>> = [];
+
+  const admin = {
+    rpc(name: string) {
+      if (name === "acquire_whatsapp_account_operation_claim") {
+        return Promise.resolve({
+          data: { ok: true, claim_token: MOCK_CLAIM, expires_at: "2026-11-30T00:01:00.000Z" },
+          error: null,
+        });
+      }
+      if (name === "save_whatsapp_pairing_with_claim") {
+        return Promise.resolve({ data: { ok: false, reason: "instance_not_found" }, error: null });
+      }
+      if (name === "release_whatsapp_account_operation_claim") {
+        return Promise.resolve({ data: true, error: null });
+      }
+      return Promise.resolve({ data: null, error: null });
+    },
+    from(table: string) {
+      const selectBuilder = {
+        eq() {
+          return selectBuilder;
+        },
+        maybeSingle() {
+          return Promise.resolve({ data: null, error: null });
+        },
+      };
+      return {
+        select() {
+          return selectBuilder;
+        },
+        update() {
+          return {
+            eq() {
+              return Promise.resolve({ error: null });
+            },
+          };
+        },
+        insert(row: Record<string, unknown>) {
+          if (table === "system_logs") insertedLogs.push(row);
+          return Promise.resolve({ error: null });
+        },
+      };
+    },
+  };
+
+  const fakeApi = {
+    connect: () => Promise.resolve({ qrcode: { base64: "qr-data" } }),
+    connectionState: () => Promise.resolve({ instance: { state: "open" } }),
+    deleteInstance: () => Promise.resolve({ status: "SUCCESS" }),
+  } as unknown as EvolutionApi;
+
+  const builtDeps = buildQrStatusDeps(admin, { userId: "user-123" }, fakeApi);
+  const result = await getQrStatusResult(
+    { ...builtDeps, autoImport: () => Promise.resolve() },
+    {
+      account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+      instance: { instance_name: "postora_acc-1", last_qr: null },
+      refreshQr: true,
+    },
+  );
+
+  assertEquals(result.state, "instance_not_found");
+  assertEquals(insertedLogs.length, 1);
+  assertEquals(insertedLogs[0], {
+    level: "warn",
+    category: "edge",
+    source: "whatsapp-evolution-bridge",
+    message: "WhatsApp pairing refused: the account operation was not granted",
+    user_id: null,
+    metadata: {
+      event: "whatsapp_account_operation_refused",
+      account_id: "acc-1",
+      operation: "pairing",
+      reason: "instance_not_found",
+      held_operation: null,
+      actor_id: "user-123",
+    },
+  });
+});
+
+async function flushMicrotasks(): Promise<void> {
+  for (let index = 0; index < 40; index++) await Promise.resolve();
+}
+
+interface FakeTimeoutClock {
+  delays: number[];
+  fireNext(): void;
+  clearedCount(): number;
+}
+
+async function withFakeTimeouts<T>(fn: (clock: FakeTimeoutClock) => Promise<T>): Promise<T> {
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const timers = new Map<number, () => void>();
+  const delays: number[] = [];
+  let nextId = 1;
+  let cleared = 0;
+
+  globalThis.setTimeout = ((handler: Parameters<typeof setTimeout>[0], timeout?: number, ...args: unknown[]) => {
+    const id = nextId++;
+    delays.push(typeof timeout === "number" ? timeout : 0);
+    timers.set(id, () => {
+      if (typeof handler === "function") {
+        (handler as (...cbArgs: unknown[]) => void)(...args);
+      }
+    });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+
+  globalThis.clearTimeout = ((id?: number) => {
+    if (id !== undefined && timers.delete(id)) {
+      cleared += 1;
+    }
+  }) as typeof clearTimeout;
+
+  try {
+    return await fn({
+      delays,
+      fireNext() {
+        const first = timers.entries().next();
+        if (first.done) throw new Error("No pending fake timeout to fire");
+        const [id, callback] = first.value;
+        timers.delete(id);
+        callback();
+      },
+      clearedCount: () => cleared,
+    });
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+  }
+}
+
+async function withEdgeRuntime<T>(
+  runtime: { waitUntil(promise: Promise<unknown>): void } | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const globalWithRuntime = globalThis as typeof globalThis & {
+    EdgeRuntime?: { waitUntil(promise: Promise<unknown>): void };
+  };
+  const hadOwn = Object.prototype.hasOwnProperty.call(globalWithRuntime, "EdgeRuntime");
+  const previous = globalWithRuntime.EdgeRuntime;
+  if (runtime === undefined) {
+    delete globalWithRuntime.EdgeRuntime;
+  } else {
+    globalWithRuntime.EdgeRuntime = runtime;
+  }
+  try {
+    return await fn();
+  } finally {
+    if (hadOwn) {
+      globalWithRuntime.EdgeRuntime = previous;
+    } else {
+      delete globalWithRuntime.EdgeRuntime;
+    }
+  }
+}
+
+Deno.test("getQrStatusResult: instance_not_found + open bounds slow logMissingInstance at 250ms deterministically and hands pending write to EdgeRuntime.waitUntil (issue #639)", async () => {
+  const getQrStatusResult = await loadGetQrStatusResult();
+  const { deps, calls } = createDeps({
+    save: { data: { ok: false, reason: "instance_not_found" }, error: null },
+    connectionState: () => Promise.resolve({ instance: { state: "open" } }),
+  });
+
+  const loggedAccounts: string[] = [];
+  const waitUntilPromises: Promise<unknown>[] = [];
+  let resolveLog!: () => void;
+  let logSettled = false;
+  const pendingLog = new Promise<void>((resolve) => {
+    resolveLog = () => {
+      logSettled = true;
+      resolve();
+    };
+  });
+
+  await withEdgeRuntime({ waitUntil: (promise) => waitUntilPromises.push(promise) }, async () => {
+    await withFakeTimeouts(async (clock) => {
+      const boundedDeps = {
+        ...deps,
+        logMissingInstance: (accountId: string) => {
+          loggedAccounts.push(accountId);
+          return pendingLog;
+        },
+      };
+
+      let resultSettled = false;
+      const resultPromise = getQrStatusResult(boundedDeps, {
+        account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+        instance: { instance_name: "postora_acc-1", last_qr: null },
+        refreshQr: true,
+      }).then((value: unknown) => {
+        resultSettled = true;
+        return value as { state: string };
+      });
+
+      await flushMicrotasks();
+      assertEquals(loggedAccounts, ["acc-1"]);
+      assertEquals(clock.delays, [250]);
+      assertEquals(resultSettled, false);
+      assertEquals(waitUntilPromises.length, 0);
+
+      clock.fireNext();
+      await flushMicrotasks();
+
+      const result = await resultPromise;
+      assertEquals(resultSettled, true);
+      assertEquals(result.state, "instance_not_found");
+      assertEquals(logSettled, false);
+      assertEquals(waitUntilPromises.length, 1);
+      assertEquals(calls.filter((c) => c.target === "reconcile").length, 0);
+
+      resolveLog();
+      await Promise.all(waitUntilPromises);
+      assertEquals(logSettled, true);
+    });
+  });
+});
+
+Deno.test("getQrStatusResult: instance_not_found + open clears the 250ms timer without waitUntil when logMissingInstance settles first, and tolerates missing EdgeRuntime (issue #639)", async () => {
+  const getQrStatusResult = await loadGetQrStatusResult();
+  const { deps } = createDeps({
+    save: { data: { ok: false, reason: "instance_not_found" }, error: null },
+    connectionState: () => Promise.resolve({ instance: { state: "open" } }),
+  });
+
+  const waitUntilPromises: Promise<unknown>[] = [];
+  await withEdgeRuntime({ waitUntil: (promise) => waitUntilPromises.push(promise) }, async () => {
+    await withFakeTimeouts(async (clock) => {
+      const result = await getQrStatusResult(
+        { ...deps, logMissingInstance: () => Promise.resolve() },
+        {
+          account: { id: "acc-fast", platform_user_id: "pending_acc-fast", is_active: false, account_metadata: {} },
+          instance: { instance_name: "postora_acc-fast", last_qr: null },
+          refreshQr: true,
+        },
+      );
+      assertEquals(result.state, "instance_not_found");
+      assertEquals(waitUntilPromises.length, 0);
+      assertEquals(clock.clearedCount(), 1);
+    });
+  });
+
+  await withEdgeRuntime(undefined, async () => {
+    await withFakeTimeouts(async (clock) => {
+      let settled = false;
+      const resultPromise = getQrStatusResult(
+        { ...deps, logMissingInstance: () => new Promise<void>(() => {}) },
+        {
+          account: { id: "acc-no-rt", platform_user_id: "pending_acc-no-rt", is_active: false, account_metadata: {} },
+          instance: { instance_name: "postora_acc-no-rt", last_qr: null },
+          refreshQr: true,
+        },
+      ).then((value: unknown) => {
+        settled = true;
+        return value as { state: string };
+      });
+
+      await flushMicrotasks();
+      assertEquals(settled, false);
+      clock.fireNext();
+      await flushMicrotasks();
+      assertEquals((await resultPromise).state, "instance_not_found");
+    });
+  });
+});
+
+Deno.test("getQrStatusResult: instance_not_found + open still returns instance_not_found when logMissingInstance rejects (issue #639)", async () => {
+  const getQrStatusResult = await loadGetQrStatusResult();
+  const { deps } = createDeps({
+    save: { data: { ok: false, reason: "instance_not_found" }, error: null },
+    connectionState: () => Promise.resolve({ instance: { state: "open" } }),
+  });
+
+  const failingLogDeps = {
+    ...deps,
+    logMissingInstance: () => Promise.reject(new Error("system_logs unavailable")),
+  };
+
+  const result = await getQrStatusResult(failingLogDeps, {
+    account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+    instance: { instance_name: "postora_acc-1", last_qr: null },
+    refreshQr: true,
+  });
+
+  assertEquals(result.state, "instance_not_found");
+});
 
 Deno.test("getQrStatusResult: instance_not_found + close on active account deactivates once via reconcile and skips saveConnectionState and autoImport (issue #618 sir8)", async () => {
   const { buildQrStatusDeps, getQrStatusResult } = await import("./qrStatus.ts");

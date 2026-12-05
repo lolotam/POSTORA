@@ -65,7 +65,14 @@ export async function syncHiggsfieldCatalog(db: SupabaseClient, explore?: Explor
     const report = await runCatalogSync(db as unknown as CatalogDb, HIGGSFIELD_PROVIDER_CODE, fetch, {
       authMethod: "api_key", catalogue, leaseHolder: holder, signal,
     });
-    return { discovered: found.size, activated: report.activated, added: report.added, updated: report.updated, deactivated: report.deactivated };
+    return {
+      discovered: found.size,
+      activated: report.activated,
+      added: report.added,
+      updated: report.updated,
+      deactivated: report.deactivated,
+      skipped: report.skipped,
+    };
   } finally {
     if (!options.leaseHolder) {
       try {

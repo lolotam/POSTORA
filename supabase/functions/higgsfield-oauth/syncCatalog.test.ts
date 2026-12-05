@@ -34,18 +34,33 @@ function fixture(failure?: "read" | "write") {
       return reply(true);
     }
     if (op === "release_cron_run_lease") { holder = null; return reply(true); }
-    if (op === "write_ai_health_catalog") {
+    if (op === "write_ai_health_catalog_fenced") {
       const args = JSON.parse(String(init?.body));
       assertEquals(args.p_holder, holder);
       if (failure === "write") return reply({ message: "database failed" }, 400);
       // Atomic boundary: all rows are submitted together and no table write is permitted.
+      let inserted = 0;
+      let updated = 0;
+      const applied_model_ids: string[] = [];
       for (const row of args.p_rows as Array<Record<string, unknown>>) {
         assertEquals(row.auth_method, "api_key");
         const existing = rows.find((r) => r.model_id === row.model_id && r.auth_method === row.auth_method);
-        if (existing) Object.assign(existing, row);
-        else rows.push({ ...row, id: "api-new" });
+        if (existing) {
+          Object.assign(existing, row);
+          updated++;
+        } else {
+          rows.push({ ...row, id: "api-new" });
+          inserted++;
+        }
+        applied_model_ids.push(String(row.model_id));
       }
-      return reply(null);
+      return reply({
+        applied: inserted + updated,
+        skipped: 0,
+        inserted,
+        updated,
+        applied_model_ids,
+      });
     }
     assertEquals(method, "GET", "catalogue rows must be written only in the fenced transaction");
     if (op === "ai_providers") return reply({ id: "provider" });
@@ -74,7 +89,8 @@ Deno.test("Higgsfield sync atomically merges the api_key catalogue and preserves
   assertEquals(rows.find((r) => r.id === "api-default")?.is_active, true);
   assertEquals(rows.find((r) => r.id === "api-disabled")?.is_active, false);
   assertEquals(rows.find((r) => r.id === "oauth-old")?.is_active, true);
-  assertEquals(requests.filter((r) => r === "POST write_ai_health_catalog").length, 1);
+  assertEquals(requests.filter((r) => r === "POST write_ai_health_catalog_fenced").length, 1);
+  assertEquals(report.skipped, 0);
 });
 
 for (const failure of ["read", "write"] as const) {
@@ -119,6 +135,61 @@ for (const malformed of [null, {}, { items: 'invalid' }, [{ name: 'missing id' }
     const before = structuredClone(rows);
     await assertRejects(() => syncHiggsfieldCatalog(db, async capability => capability === 'video' ? malformed : [{ id: 'current' }]));
     assertEquals(rows, before);
-    assertEquals(requests.includes('POST write_ai_health_catalog'), false);
+    assertEquals(requests.includes('POST write_ai_health_catalog_fenced'), false);
   });
 }
+
+Deno.test("Higgsfield sync propagates skipped count when fenced writes conflict", async () => {
+  let holder: string | null = null;
+  const fencedDb = createClient("https://database.example.test", ["test", "key", "not", "secret"].join("-"), {
+    global: {
+      fetch: (async (input, init) => {
+        const url = new URL(String(input));
+        const op = url.pathname.split("/").pop() ?? "";
+        const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data), {
+          status, headers: { "content-type": "application/json" },
+        });
+        if (op === "acquire_cron_run_lease") {
+          holder = JSON.parse(String(init?.body)).p_holder;
+          return reply(true);
+        }
+        if (op === "release_cron_run_lease") { holder = null; return reply(true); }
+        if (op === "ai_providers") return reply({ id: "provider" });
+        if (op === "system_settings") return reply([]);
+        if (op === "ai_models") {
+          return reply(url.searchParams.get("auth_method") === "eq.api_key" ? [
+            {
+              id: "api-disabled", provider_id: "provider", model_id: "disabled", name: "disabled",
+              description: null, capabilities: ["video"], metadata: { sync_deactivated: true },
+              context_limit: null, cost_per_1m_input_tokens: null, cost_per_1m_output_tokens: null,
+              auth_method: "api_key", is_active: false, updated_at: "2026-12-04T00:00:00.000Z",
+            },
+          ] : []);
+        }
+        if (op === "write_ai_health_catalog_fenced") {
+          const args = JSON.parse(String(init?.body)) as { p_holder: string; p_rows: Array<Record<string, unknown>> };
+          assertEquals(args.p_holder, holder);
+          // Simulate concurrent admin edit fencing out "disabled" reactivation while "fresh" inserts cleanly.
+          const appliedRows = args.p_rows.filter((r) => r.model_id === "fresh");
+          return reply({
+            applied: appliedRows.length,
+            skipped: args.p_rows.length - appliedRows.length,
+            inserted: appliedRows.length,
+            updated: 0,
+            applied_model_ids: appliedRows.map((r) => String(r.model_id)),
+          });
+        }
+        return reply([]);
+      }) as typeof fetch,
+    },
+  });
+  const report = await syncHiggsfieldCatalog(fencedDb, async () => [{ id: "fresh" }, { id: "disabled" }]);
+  assertEquals(report, {
+    discovered: 2,
+    activated: 1,
+    added: 1,
+    updated: 0,
+    deactivated: 0,
+    skipped: 1,
+  });
+});

@@ -232,6 +232,7 @@ SUITES=(
   youtube_analytics_stage5_rollout.sql
   youtube_weighted_rate_limit.sql
   stripe_webhook_562.sql
+  write_ai_health_catalog_fence.sql
 )
 # These fixtures build their own focused schema and apply the migration under
 # test. They must never run against the restored production-shaped database.

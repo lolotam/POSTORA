@@ -93,6 +93,7 @@ import {
 
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
 import { sha256Hex } from "../_shared/crypto.ts";
+import { toScheduleInstant } from "../_shared/scheduleInstant.ts";
 import {
   type AccountQueryClient,
   createFunctionInvoker,
@@ -1938,59 +1939,13 @@ async function handleCreatePost(req: Request, supabase: any, userId: string, bod
   const finalCaption = caption || title || '';
 
   // Handle scheduled_at with scheduled_date fallback
-  let finalScheduledAt = scheduled_at || scheduled_date || null;
+  const rawScheduledAt = scheduled_at || scheduled_date || null;
+  const finalScheduledAt = typeof rawScheduledAt === 'string'
+    ? toScheduleInstant(rawScheduledAt, typeof effectiveTimezone === 'string' ? effectiveTimezone : 'UTC')
+    : rawScheduledAt;
 
-  // Convert scheduled_at to proper UTC if a non-UTC timezone is active
-  if (finalScheduledAt && effectiveTimezone && effectiveTimezone !== 'UTC') {
-    try {
-      // Check if the datetime already has a timezone offset (e.g., +03:00, Z)
-      const hasOffset = /[Zz]|[+-]\d{2}:\d{2}$/.test(finalScheduledAt);
-      if (!hasOffset) {
-        // The datetime is "naive" (e.g., "2026-03-29 11:35:00") — treat it as local time in the given timezone
-        // Use Intl.DateTimeFormat to compute the UTC offset for the given timezone at that date
-        const naiveDate = new Date(finalScheduledAt.replace(' ', 'T'));
-        
-        // Get the offset by comparing UTC formatter vs timezone formatter
-        const utcFormatter = new Intl.DateTimeFormat('en-US', {
-          timeZone: 'UTC',
-          year: 'numeric', month: '2-digit', day: '2-digit',
-          hour: '2-digit', minute: '2-digit', second: '2-digit',
-          hour12: false,
-        });
-        const tzFormatter = new Intl.DateTimeFormat('en-US', {
-          timeZone: effectiveTimezone,
-          year: 'numeric', month: '2-digit', day: '2-digit',
-          hour: '2-digit', minute: '2-digit', second: '2-digit',
-          hour12: false,
-        });
-
-        // Create a reference point to find the offset
-        const refDate = new Date(finalScheduledAt.replace(' ', 'T') + 'Z');
-        const utcParts = utcFormatter.formatToParts(refDate);
-        const tzParts = tzFormatter.formatToParts(refDate);
-
-        const getPart = (parts: Intl.DateTimeFormatPart[], type: string) => 
-          parseInt(parts.find(p => p.type === type)?.value || '0');
-
-        const utcHour = getPart(utcParts, 'hour');
-        const tzHour = getPart(tzParts, 'hour');
-        const utcDay = getPart(utcParts, 'day');
-        const tzDay = getPart(tzParts, 'day');
-
-        let offsetHours = tzHour - utcHour;
-        if (tzDay > utcDay) offsetHours += 24;
-        if (tzDay < utcDay) offsetHours -= 24;
-
-        // Subtract the offset to convert local time to UTC
-        const localDate = new Date(finalScheduledAt.replace(' ', 'T') + 'Z');
-        localDate.setUTCHours(localDate.getUTCHours() - offsetHours);
-        
-        finalScheduledAt = localDate.toISOString();
-        console.log(`Converted scheduled_at from ${effectiveTimezone} to UTC: ${finalScheduledAt}`);
-      }
-    } catch (tzError) {
-      console.error('Error converting timezone, using as-is:', tzError);
-    }
+  if (finalScheduledAt && finalScheduledAt !== rawScheduledAt) {
+    console.log(`Converted scheduled_at from ${effectiveTimezone} to UTC: ${finalScheduledAt}`);
   }
 
   // Enforce plan post quotas before insert (DB trigger is the hard backstop)

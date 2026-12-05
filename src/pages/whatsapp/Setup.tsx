@@ -1,5 +1,6 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { QueryClientContext, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import type { AuthChangeEvent } from "@supabase/supabase-js";
 import { AlertTriangle, Loader2, Settings2 } from "lucide-react";
 import {
   Link,
@@ -21,11 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useMessagingAccounts, type MessagingAccount } from "@/hooks/useMessaging";
-import {
-  AUTH_SIGNED_OUT_EVENT,
-  getAuthSessionEpoch,
-  type SignedOutEventDetail,
-} from "@/lib/authEvents";
+import { supabase } from "@/integrations/supabase/client";
 import { useWhatsAppDisconnect } from "@/hooks/useWhatsAppConnect";
 
 const TABS = ["connect", "webhooks", "diagnostics"] as const;
@@ -191,9 +188,11 @@ type ScopedQrReconnectLock = {
 };
 
 const setupQrReconnectLocksByUser = new Map<string, ScopedQrReconnectLock>();
+const userSessionEpochs = new Map<string, number>();
 const setupQrReconnectListeners = new Set<() => void>();
 let activeSetupUserScope: string | null = null;
-let activeSetupUserEpoch = 0;
+let lastObservedAuthUserId: string | null | undefined = undefined;
+let authListenerSubscription: { unsubscribe?: () => void } | null = null;
 
 function notifyQrReconnectListeners(): void {
   for (const listener of setupQrReconnectListeners) {
@@ -201,27 +200,58 @@ function notifyQrReconnectListeners(): void {
   }
 }
 
-function clearSetupQrReconnectLocks(event?: Event): void {
-  const signedOutUserId = (event as CustomEvent<SignedOutEventDetail> | undefined)?.detail?.userId;
-  if (typeof signedOutUserId === "string" && signedOutUserId.length > 0) {
-    if (activeSetupUserScope === signedOutUserId) {
-      activeSetupUserScope = null;
-      activeSetupUserEpoch += 1;
-    }
-    if (setupQrReconnectLocksByUser.delete(signedOutUserId)) {
-      notifyQrReconnectListeners();
+function invalidateUserSetupSession(
+  userScopeKey: string,
+  options?: { clearActiveIfMatching?: boolean },
+): void {
+  userSessionEpochs.set(userScopeKey, (userSessionEpochs.get(userScopeKey) ?? 0) + 1);
+  if (options?.clearActiveIfMatching && activeSetupUserScope === userScopeKey) {
+    activeSetupUserScope = null;
+  }
+  if (setupQrReconnectLocksByUser.delete(userScopeKey)) {
+    notifyQrReconnectListeners();
+  }
+}
+
+function handleSetupAuthStateChange(
+  event: AuthChangeEvent,
+  session: { user?: { id?: string | null } | null } | null,
+): void {
+  const nextUserId =
+    typeof session?.user?.id === "string" && session.user.id.length > 0
+      ? session.user.id
+      : null;
+
+  if (event === "SIGNED_OUT") {
+    const outgoingUserId =
+      lastObservedAuthUserId ??
+      (activeSetupUserScope !== null && activeSetupUserScope !== ANONYMOUS_QR_RECONNECT_SCOPE
+        ? activeSetupUserScope
+        : null);
+    lastObservedAuthUserId = null;
+    if (outgoingUserId) {
+      invalidateUserSetupSession(outgoingUserId, { clearActiveIfMatching: true });
     }
     return;
   }
-  activeSetupUserScope = null;
-  activeSetupUserEpoch += 1;
-  if (setupQrReconnectLocksByUser.size === 0) return;
-  setupQrReconnectLocksByUser.clear();
-  notifyQrReconnectListeners();
+
+  if (
+    lastObservedAuthUserId !== undefined &&
+    lastObservedAuthUserId !== null &&
+    lastObservedAuthUserId !== nextUserId
+  ) {
+    invalidateUserSetupSession(lastObservedAuthUserId, { clearActiveIfMatching: true });
+  }
+  lastObservedAuthUserId = nextUserId;
 }
 
-if (typeof window !== "undefined") {
-  window.addEventListener(AUTH_SIGNED_OUT_EVENT, clearSetupQrReconnectLocks);
+function ensureSetupAuthListener(): void {
+  if (typeof window === "undefined" || authListenerSubscription !== null) return;
+  if (typeof supabase?.auth?.onAuthStateChange !== "function") return;
+  const result = supabase.auth.onAuthStateChange((event, session) => {
+    handleSetupAuthStateChange(event, session);
+  });
+  authListenerSubscription = result?.data?.subscription ?? {};
 }
 
 function subscribeQrReconnectLock(listener: () => void): () => void {
@@ -298,18 +328,7 @@ export default function Setup() {
   // lock survives Connect-tab switches, setupScopeKey changes, and route navigation away
   // from and back to Setup, while staying isolated per authenticated user.
   const prevUserScopeRef = useRef(userScopeKey);
-  useEffect(() => {
-    const prevScope = prevUserScopeRef.current;
-    prevUserScopeRef.current = userScopeKey;
-    if (
-      prevScope !== userScopeKey &&
-      prevScope !== ANONYMOUS_QR_RECONNECT_SCOPE &&
-      userScopeKey === ANONYMOUS_QR_RECONNECT_SCOPE &&
-      setupQrReconnectLocksByUser.delete(prevScope)
-    ) {
-      notifyQrReconnectListeners();
-    }
-  }, [userScopeKey]);
+  const mountedScopeSyncedRef = useRef(false);
   const getQrReconnectingIdSnapshot = useCallback(
     () => setupQrReconnectLocksByUser.get(userScopeKey)?.accountId ?? null,
     [userScopeKey],
@@ -325,12 +344,10 @@ export default function Setup() {
   );
   const captureSessionGuard = useCallback(() => {
     const startUserScope = userScopeKey;
-    const startSetupEpoch = activeSetupUserEpoch;
-    const startAuthEpoch = getAuthSessionEpoch();
+    const startUserEpoch = userSessionEpochs.get(startUserScope) ?? 0;
     return () =>
       activeSetupUserScope === startUserScope &&
-      activeSetupUserEpoch === startSetupEpoch &&
-      getAuthSessionEpoch() === startAuthEpoch;
+      (userSessionEpochs.get(startUserScope) ?? 0) === startUserEpoch;
   }, [userScopeKey]);
   const qrReconnectLock = useMemo<WhatsAppQrReconnectLock>(
     () => ({
@@ -438,10 +455,27 @@ export default function Setup() {
   const queuedTabRef = useRef<string | null>(null);
 
   useLayoutEffect(() => {
-    if (activeSetupUserScope !== null && activeSetupUserScope !== userScopeKey) {
-      activeSetupUserEpoch += 1;
+    ensureSetupAuthListener();
+    const prevScope = prevUserScopeRef.current;
+    prevUserScopeRef.current = userScopeKey;
+    const isInitialSync = !mountedScopeSyncedRef.current;
+    mountedScopeSyncedRef.current = true;
+    const previousActiveScope = activeSetupUserScope;
+
+    if (isInitialSync || prevScope !== userScopeKey) {
+      activeSetupUserScope = userScopeKey;
+      lastObservedAuthUserId = userScopeKey !== ANONYMOUS_QR_RECONNECT_SCOPE ? userScopeKey : null;
     }
-    activeSetupUserScope = userScopeKey;
+    if (prevScope !== userScopeKey) {
+      invalidateUserSetupSession(prevScope);
+    }
+    if (
+      previousActiveScope !== null &&
+      previousActiveScope !== userScopeKey &&
+      previousActiveScope !== prevScope
+    ) {
+      invalidateUserSetupSession(previousActiveScope);
+    }
     setupPathnameRef.current = location.pathname;
     locationRef.current = {
       pathname: location.pathname,
