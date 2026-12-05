@@ -266,6 +266,7 @@
     "continue": "كمّل لماسح QR",
     "description": "وضع Direct QR بيستخدم جلسة WhatsApp مستضافة ذاتياً مش Cloud API بتاع Meta. ممكن WhatsApp يفصله أو يقيّده، وإنت مسؤول تتبع شروط WhatsApp وسياسات الرسائل.",
     "expired": "كود QR انتهى",
+    "instanceNotFound": "جلسة إعداد WhatsApp دي ما بقتش متاحة. اقفل النافذة وابدأ الإعداد من جديد.",
     "mismatch": "إنت مسحت بهاتف مختلف. الاتصال ده تابع للرقم اللي بينتهي بـ {{last4}}.",
     "mismatchConnectNew": "اربطه كحساب جديد",
     "mismatchRescan": "امسح بالهاتف الصح",
