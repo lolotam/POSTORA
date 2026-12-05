@@ -258,6 +258,29 @@ export function deferredRowSettleFailedLog(userId: string, postId: string, platf
   };
 }
 
+/** The system_logs row when deferred row ownership changed before settlement and the run returns 503. */
+export function deferredSettlementOwnershipLostLog(
+  userId: string,
+  postId: string,
+  platformPostId: string,
+  details?: { platform?: string; phase?: string },
+) {
+  return {
+    level: "warn",
+    category: "post",
+    source: "process-post",
+    message: "Deferred platform_posts row ownership changed before settlement; returning 503 so the owning worker can finish",
+    user_id: userId,
+    metadata: {
+      event: "deferred_settlement_ownership_lost",
+      post_id: postId,
+      platform_post_id: platformPostId,
+      ...(details?.platform ? { platform: details.platform } : {}),
+      ...(details?.phase ? { phase: details.phase } : {}),
+    },
+  };
+}
+
 /** The system_logs row for a settled deferred account whose post could not be read afterwards. */
 export function unreadableOutcomeLog(userId: string, postId: string, platformPostId: string | null, error: string) {
   return {
