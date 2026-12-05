@@ -687,7 +687,12 @@ revertible:
      or unset/absent — never `'on'`, failing closed on unreadable shape), and
      `cron.log_run = 'on'` (`SHOW cron.log_run;`, failing closed if `cron.log_run`
      is disabled because `cron.job_run_details` cannot verify prior cron runs).
-  2. **Fail-closed `cron.job` filter & single-transaction pause:** inspect
+  2. **Fail-closed `cron.job` filter & single-transaction pause:** before taking
+     the baseline, verify cross-owner visibility of **all owners' rows** in both
+     `cron.job` and `cron.job_run_details` (via `pg_policies` / `relrowsecurity`
+     and operator role privileges, since `pg_cron` may restrict a role to its
+     own rows) and authority to pause all selected jobs (`cron.alter_job`),
+     stopping before any mutation if either cannot be established; then inspect
      the **entire `cron.job` table** (`SELECT jobid, jobname, schedule, active, command FROM cron.job ORDER BY jobid;`)
      and any SQL wrapper/function definitions called by scheduled jobs (e.g., via
      `pg_get_functiondef(...)`), recording the baseline `active` flag, `schedule`,
@@ -739,10 +744,12 @@ revertible:
   pre-enqueue abort restoration in §6.2), baseline policy + `analytics_legacy_bootstrap_enabled = false`
   are restored and verified (`baseline_policy_restored_by_run`), and the **full
   `cron.job` table** + `protected_page_refresh_cadence` are re-verified against
-  the Step 1 baseline snapshot (both during unknown-delivery escalation and
-  before final closure/unpause, escalating immediately on any newly added,
-  edited, or re-enabled producer or cadence drift) before restoring
-  `paused_by_run_jobids`.
+  the expected paused state (the Step 1 baseline snapshot with only
+  `paused_by_run_jobids` rows having `active = false`) — both during
+  unknown-delivery escalation and before final closure/unpause, escalating
+  immediately on any newly added, edited, or re-enabled producer or cadence
+  drift — before restoring `paused_by_run_jobids` and verifying `cron.job`
+  matches the unmodified Step 1 baseline snapshot.
 - **canary rollback-window close requirement**: the canary's rollback (revert)
   window MUST be verified and explicitly closed **strictly before releasing the
   `refresh-tokens` sweep pause** (and before any earliest eligible scheduled
@@ -776,18 +783,27 @@ any setting).** Run ALL read checks first:
    `('off', 'report')` or the key is unset/absent (never `'on'`; fail closed on
    unreadable or unexpected shape).
 5. `SHOW cron.log_run;` is `'on'` (so `cron.job_run_details` can verify
-   refresh cron runs; fail closed if disabled) and snapshot the **entire
+   refresh cron runs; fail closed if disabled); **before taking the baseline**,
+   verify cross-owner visibility of **all owners' rows** in both `cron.job` and
+   `cron.job_run_details` (via `pg_policies` / `relrowsecurity` and operator role
+   privileges, since `pg_cron` may restrict a role to its own rows) and
+   authority to pause all selected jobs (`cron.alter_job`), stopping before any
+   mutation if either cannot be established; then snapshot the **entire
    `cron.job` table** (`ORDER BY jobid`, without filtering on `command`), plus
    inspect any SQL wrapper/function definitions called by scheduled jobs (e.g.
    `pg_get_functiondef(...)`) to catch indirect `refresh-tokens` enqueue
    producers, recording each job's `jobid`, `jobname`, `schedule`, `active`, and
    `command`. Apply the **fail-closed `cron.job`
-   filter**: a job may stay unpaused **ONLY IF** its `command` specifies a
-   fixed, parseable JSON literal body with a **non-empty string array
-   `platforms`** excluding `'instagram'` (case-insensitive) **AND** no
-   `accountId` or `accountIds` targeting the canary. Any ambiguous, non-literal,
+   filter** only to jobs that produce, or could ambiguously produce,
+   `refresh-tokens` requests (unrelated maintenance or publishing jobs proven
+   not to produce `refresh-tokens` requests remain under full-table drift
+   checks without needing a `platforms` literal): such a job may stay unpaused
+   **ONLY IF** its `command` specifies a fixed, parseable JSON literal body with
+   a **non-empty string array `platforms`** excluding `'instagram'`
+   (case-insensitive) **AND** no `accountId` or `accountIds` targeting the
+   canary. Any `refresh-tokens`-producing (or ambiguous) job that is dynamic/non-literal,
    unparseable, missing-`platforms`, `platforms: null`, empty `"platforms": []`,
-   non-string-array, or canary-targeting job MUST be selected for pausing.
+   non-string-array, or canary-targeting MUST be selected for pausing.
 
 If any Step 1 check fails, **stop before mutating anything** and the canary waits.
 
@@ -936,23 +952,33 @@ the bootstrap worker, **re-run all Step 1 prechecks**:
 - `protected_page_refresh_cadence` is `'off'`, `'report'`, or unset (never `'on'`).
 - **Full `cron.job` drift & fail-closed filter recheck (under single-operator
   change freeze):** re-inspect the **entire `cron.job` table** (and SQL wrapper
-  definitions) against the Step 1 baseline snapshot — escalate immediately on
-  any newly added, edited, or re-enabled producer or `protected_page_refresh_cadence`
-  drift — and confirm zero `active = true` jobs fail the fixed, parseable JSON
-  literal non-empty non-Instagram `platforms` allow-rule (and zero target the
-  canary via `accountId` / `accountIds`).
+  definitions) against the expected paused state (the Step 1 baseline snapshot
+  with only `paused_by_run_jobids` rows having `active = false`) — escalate
+  immediately on any newly added, edited, or re-enabled producer or
+  `protected_page_refresh_cadence` drift — and confirm zero `active = true` jobs
+  that produce, or could ambiguously produce, `refresh-tokens` requests fail the
+  fixed, parseable JSON literal non-empty non-Instagram `platforms` allow-rule
+  (and zero target the canary via `accountId` / `accountIds`; unrelated
+  maintenance or publishing jobs proven not to produce `refresh-tokens` requests
+  still undergo full-table drift checks without requiring a `platforms` literal).
 - Quiescence still holds (`net.http_request_queue` has zero `refresh-tokens`
   rows, elapsed time since `queue_empty_at` exceeds `>= 180 s` and the verified
   end-to-end dequeue-to-termination bound + safety margin, and no new runs for
   `<all-non-exempt-refresh-jobids>` appear in `cron.job_run_details` or
   `pg_stat_activity`).
 
-If any Step 4 check fails (or the operator aborts before enabling `app_settings`),
-no `app_settings` mutation or enqueue occurred: verify `app_settings` still
-matches the baseline and zero `refresh-tokens` / bootstrap requests were
-enqueued, then **unpause ONLY `paused_by_run_jobids`** that still match this
-run's pre-pause snapshot (`active = false` and unchanged `schedule` / `command`),
-verify `cron.job` matches the recorded baseline snapshot, and the canary waits.
+If Step 4 detects any **new `refresh-tokens` run, producer/cadence drift, or
+unresolved/ambiguous delivery**, **keep `paused_by_run_jobids` paused (`active =
+false`)**, do **NOT** enable `app_settings`, and route back through the **Step 3
+quiescence gate** (escalating immediately on any freeze breach or unresolved
+delivery) until the new activity is reconciled on the server side. **Only** on a
+clean Step 4 failure or operator abort with **no** new refresh activity, **no**
+producer/cadence drift, and **no** unresolved delivery (after verifying
+`app_settings` still matches the baseline and zero `refresh-tokens` / bootstrap
+requests were enqueued) may the operator **unpause ONLY `paused_by_run_jobids`**
+that still match the expected paused state (`active = false` and unchanged
+`schedule` / `command`), verify `cron.job` matches the unmodified Step 1 baseline
+snapshot, and let the canary wait.
 
 **Record the run start time** and keep it. The revert of §9 needs it, and it
 must be the instant *before* the settings commit:
@@ -1423,11 +1449,13 @@ Before releasing `paused_by_run_jobids` in any resolved branch (1–4) below:
     `'report'`, or unset (never `'on'`), escalating immediately on any mismatch.
 - **Snapshot-matched release (under single-operator change freeze):** confirm
   the **full `cron.job` table** (plus wrappers), `paused_by_run_jobids`, and
-  `protected_page_refresh_cadence` still match the run's pre-release Step 1
-  snapshot/baseline (escalating immediately on any added, edited, or re-enabled
-  producer or cadence drift), then unpause **ONLY `paused_by_run_jobids`** back
-  to `active = true` (their recorded baseline `active` state) and verify
-  `cron.job` matches the baseline snapshot.
+  `protected_page_refresh_cadence` still match the expected paused state (the
+  Step 1 baseline snapshot with only `paused_by_run_jobids` rows having
+  `active = false`, plus baseline `protected_page_refresh_cadence`; escalating
+  immediately on any added, edited, or re-enabled producer or cadence drift),
+  then unpause **ONLY `paused_by_run_jobids`** back to `active = true` (their
+  recorded baseline `active` state) and verify `cron.job` matches the unmodified
+  Step 1 baseline snapshot.
 
 1. **Success path (§6.5–§6.9 all passed):** the supervised refresh of §6.8
    committed and verified and the second ordinary post (§6.9) succeeded. Close
@@ -2350,7 +2378,7 @@ like the ones installed before 2026-11-15.
      qualifies as `safe_abort_pre_enqueue` — absence of rows in
      `net.http_request_queue`, `net._http_response`, or install/drain tables is
      **NOT** proof of rollback and **MUST** enter the unknown-delivery branch
-     below (keep `paused_by_run_jobids` active, block revert, and escalate).
+     below (keep `paused_by_run_jobids` paused (`active = false`), block revert, and escalate).
      When positive proof holds, verify
      **pre-enqueue restoration** (`analytics_legacy_bootstrap_enabled = false`,
      `analytics_legacy_bootstrap_policy = <baseline>` verified via §7.3
