@@ -161,6 +161,8 @@ import {
   applyDeferredRowCasFilters,
   bufferAfterFinishedMs,
   casUpdatePendingResponseData,
+  type CarouselCheckpointResult,
+  checkpointDeferredContainer,
   type ContainerWait,
   ContainerStillProcessing,
   claimFollowUps,
@@ -168,6 +170,7 @@ import {
   deferrableDeadline,
   type DeferredKind,
   deferralGiveUpMessage,
+  ensureCarouselPublishLease,
   GIVE_UP_LEASE_MS,
   giveUpMessage,
   hasDeferredSettlementOwnership,
@@ -2463,6 +2466,8 @@ function postReaderFor(
   authorizedPlatformPostIds?: string[] | null,
   expectedStatuses?: Record<string, string>,
   imageFence?: { processingStartedAt: string; content: Record<string, unknown> },
+  requiredTerminalPlatformPostIds?: string[],
+  requireExactRowCount = false,
 ): PostReader {
   return {
     postStatus: async (postId) => {
@@ -2483,7 +2488,10 @@ function postReaderFor(
     platformRows: async (postId) => {
       let query = supabase
         .from("platform_posts")
-        .select("id, platform, status, platform_post_url, error_message, story_on_reel:response_data->story_recorded_on_reel_row")
+        .select(
+          "id, platform, status, platform_post_url, error_message, story_on_reel:response_data->story_recorded_on_reel_row",
+          requireExactRowCount ? { count: "exact" } : undefined,
+        )
         .eq("post_id", postId);
       if (Array.isArray(authorizedPlatformPostIds)) {
         if (authorizedPlatformPostIds.length === 0) {
@@ -2507,6 +2515,47 @@ function postReaderFor(
               details: "",
               hint: "",
               code: "PGRST_DEGRADED_ROW_SET",
+            },
+          };
+        }
+      }
+      if (requireExactRowCount) {
+        const rows = (res.data ?? []) as Array<{ status?: unknown }>;
+        if (
+          typeof res.count !== "number" ||
+          rows.length !== res.count ||
+          rows.some((r) => r.status !== "success" && r.status !== "failed")
+        ) {
+          return {
+            data: null,
+            error: {
+              message: `Platform post row list count mismatch or non-terminal sibling (count=${res.count}, got=${rows.length})`,
+              details: "",
+              hint: "",
+              code: "PGRST_INCOMPLETE_TERMINAL_ROW_SET",
+            },
+          };
+        }
+      }
+      if (requiredTerminalPlatformPostIds && requiredTerminalPlatformPostIds.length > 0) {
+        const rowsById = new Map<string, string>();
+        for (const row of (res.data ?? []) as Array<{ id?: unknown; status?: unknown }>) {
+          if (typeof row.id === "string" && typeof row.status === "string") {
+            rowsById.set(row.id, row.status);
+          }
+        }
+        const missingOrNonTerminal = requiredTerminalPlatformPostIds.some((id) => {
+          const status = rowsById.get(id);
+          return status !== "success" && status !== "failed";
+        });
+        if (missingOrNonTerminal) {
+          return {
+            data: null,
+            error: {
+              message: `Required terminal platform post rows missing from result set (required ${requiredTerminalPlatformPostIds.length}, got ${rowsById.size})`,
+              details: "",
+              hint: "",
+              code: "PGRST_INCOMPLETE_TERMINAL_ROW_SET",
             },
           };
         }
@@ -2536,8 +2585,13 @@ async function finishDeferredPost(
   post: PostData,
   platformPostId: string,
   thisRun: { results: PlatformResultSummary[]; hasSuccess: boolean; hasFailed: boolean },
-  imageFence?: { processingStartedAt: string; content: Record<string, unknown> },
+  options?: {
+    imageFence?: { processingStartedAt: string; content: Record<string, unknown> };
+    requireReadableResults?: boolean;
+    knownTerminalPlatformPostIds?: string[];
+  },
 ): Promise<{ finalStatus: string; notified: boolean }> {
+  const imageFence = options?.imageFence;
   let imageFinalization: {
     status: string;
     stale: boolean;
@@ -2601,8 +2655,42 @@ async function finishDeferredPost(
     }
   }
 
+  let requiredIds: string[] | undefined = undefined;
+  let requireExactRowCount = false;
+  if (!imageFinalization && options?.requireReadableResults) {
+    const idSet = new Set<string>([platformPostId]);
+    for (const id of options.knownTerminalPlatformPostIds ?? []) {
+      if (typeof id === "string" && id.length > 0) idSet.add(id);
+    }
+    let hasClosedCandidateScope = false;
+    const candidate = (post.metadata as Record<string, unknown> | null | undefined)?.legacy_notification_candidate;
+    if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+      const candObj = candidate as Record<string, unknown>;
+      if (candObj.fanout_closed === true) {
+        hasClosedCandidateScope = true;
+        for (const field of ["exact_platform_post_ids", "retained_platform_post_ids"] as const) {
+          const list = candObj[field];
+          if (Array.isArray(list)) {
+            for (const id of list) {
+              if (typeof id === "string" && id.length > 0) idSet.add(id);
+            }
+          }
+        }
+      }
+    }
+    requiredIds = Array.from(idSet);
+    requireExactRowCount = !hasClosedCandidateScope;
+  }
+
   const outcome = await readPostOutcome(
-    postReaderFor(supabase, imageFinalization ? (imageFinalization.authorizedPlatformPostIds ?? []) : undefined),
+    postReaderFor(
+      supabase,
+      imageFinalization ? (imageFinalization.authorizedPlatformPostIds ?? []) : undefined,
+      undefined,
+      undefined,
+      requiredIds,
+      requireExactRowCount,
+    ),
     post.id,
     thisRun,
   );
@@ -2615,14 +2703,29 @@ async function finishDeferredPost(
   }
   if (outcome.degraded) {
     console.warn(`[process-post] notifying with a partial read: ${outcome.degraded}`);
-    if (imageFinalization) {
-      await writeLogRow(supabase, {
-        level: "error", category: "post", source: "process-post", user_id: post.user_id,
-        message: "Threads image final notification withheld because authorized platform post rows could not be completely read",
-        metadata: { event: "threads_image_notification_read_degraded", post_id: post.id, platform_post_id: platformPostId, degraded: outcome.degraded },
-      });
-      return { finalStatus: imageFinalization.status, notified: false };
-    }
+  }
+  // Retry contract for withheld legacy notifications (requireReadableResults):
+  // 1. enroll_post_notification_recovery is mandatory before provider execution (503 if unconfirmed).
+  // 2. settle_deferred_publish atomically invokes close_post_fanout when the last deferred row settles,
+  //    setting legacy_notification_candidate.ready = true.
+  // 3. claim_post_completion_work Step 3 claims kind = 'notification_only' whenever ready = true,
+  //    consumed = false, and final_notified_at is unclaimed, and reconcile-deferred-publishes/run.ts
+  //    dispatches { post_id, notification_only: true, ... } to handleNotificationOnly.
+  if ((imageFinalization && outcome.degraded) || (options?.requireReadableResults && outcome.usedFallbackResults)) {
+    const logError = await writeLogRow(supabase, {
+      level: "error", category: "post", source: "process-post", user_id: post.user_id,
+      message: imageFinalization
+        ? "Threads image final notification withheld because authorized platform post rows could not be completely read"
+        : "Unconfirmed terminal notification withheld because platform post rows could not be completely read",
+      metadata: {
+        event: imageFinalization ? "threads_image_notification_read_degraded" : "unconfirmed_terminal_notification_read_degraded",
+        post_id: post.id,
+        platform_post_id: platformPostId,
+        degraded: outcome.degraded,
+      },
+    });
+    if (logError) console.error("[process-post] could not log degraded notification refusal:", logError);
+    return { finalStatus: imageFinalization ? imageFinalization.status : outcome.status, notified: false };
   }
   if (imageFinalization) {
     const notified = await announceFinalPost(
@@ -3006,7 +3109,7 @@ export async function handleProcessPostRequest(
         .maybeSingle();
       // A failed read is not "nothing deferred": answer retryable and touch nothing.
       if (rowError) return createErrorResponse(`Could not read the deferred row: ${rowError.message}`, 503);
-      let deferral = row?.status === "pending" ? readDeferral(row.response_data) : null;
+      const initialDeferral = row?.status === "pending" ? readDeferral(row.response_data) : null;
       if (row && (row.status === "success" || row.status === "failed")) {
         const rowResponseData = (row.response_data && typeof row.response_data === "object"
           ? row.response_data
@@ -3024,7 +3127,11 @@ export async function handleProcessPostRequest(
             error_message: typeof row.error_message === "string" ? row.error_message : null,
             story_on_reel: rowResponseData?.story_recorded_on_reel_row === true,
           }]);
-        const finished = await finishDeferredPost(supabase, post, row.id, fallbackSummary, fence);
+        const finished = await finishDeferredPost(supabase, post, row.id, fallbackSummary, {
+          imageFence: fence,
+          requireReadableResults: !fence,
+          knownTerminalPlatformPostIds: [row.id],
+        });
         return createJsonResponse({
           success: true,
           status: "skipped",
@@ -3033,9 +3140,10 @@ export async function handleProcessPostRequest(
           notified: finished.notified,
         });
       }
-      if (!row || !deferral || !row.social_account_id) {
+      if (!row || !initialDeferral || !row.social_account_id) {
         return createJsonResponse({ success: true, status: "skipped", reason: "nothing deferred on this row" });
       }
+      let deferral: Deferral = initialDeferral;
       // Image expiry/edit/cancel abandonment needs the same execution owner as a
       // normal resume; terminal settlement never bypasses lease ownership.
       if (deferral.media_type === "IMAGE") {
@@ -3098,10 +3206,12 @@ export async function handleProcessPostRequest(
       if (abandon) {
         // A live story the first run could not record is recorded before the reel is given up,
         // so the post rolls up with it and it is not lost with the abandoned row.
+        const preLoopRecordedStoryRowIds: string[] = [];
         const carried = await recordCarriedStory(supabase, {
           postId: post_id,
           socialAccountId: row.social_account_id,
           rowData: (row.response_data as Record<string, unknown> | null) ?? null,
+          onRecorded: (id) => preLoopRecordedStoryRowIds.push(id),
         });
         if (deferral.media_type !== "IMAGE") {
           const recovery = await recoverUnrecordedCarriedStory(supabase, {
@@ -3122,6 +3232,9 @@ export async function handleProcessPostRequest(
               results: recordedStoryResults(carried.recorded),
               hasSuccess: carried.recorded.length > 0,
               hasFailed: false,
+            }, {
+              requireReadableResults: true,
+              knownTerminalPlatformPostIds: [row.id, ...preLoopRecordedStoryRowIds],
             });
             return recovery.errorResponse;
           }
@@ -3210,7 +3323,11 @@ export async function handleProcessPostRequest(
               results: recordedStoryResults(carried.recorded),
               hasSuccess: carried.recorded.length > 0,
               hasFailed: false,
-            }, imageAttemptFence(deferral, row.response_data));
+            }, {
+              imageFence: imageAttemptFence(deferral, row.response_data),
+              requireReadableResults: true,
+              knownTerminalPlatformPostIds: [row.id, ...preLoopRecordedStoryRowIds],
+            });
             return resolved.errorResponse;
           }
           const { stored, summary: storedSummary } = resolved;
@@ -3218,7 +3335,7 @@ export async function handleProcessPostRequest(
             results: [...storedSummary.results, ...recordedStoryResults(carried.recorded)],
             hasSuccess: storedSummary.hasSuccess || carried.recorded.length > 0,
             hasFailed: storedSummary.hasFailed,
-          }, imageAttemptFence(deferral, row.response_data));
+          }, { imageFence: imageAttemptFence(deferral, row.response_data) });
           return createJsonResponse({
             success: true,
             status: stored.status,
@@ -3232,10 +3349,31 @@ export async function handleProcessPostRequest(
             results: [{ platform: row.platform, status: "failed", error_message: abandon }, ...recordedStoryResults(carried.recorded)],
             hasSuccess: carried.recorded.length > 0,
             hasFailed: true,
-          }, imageAttemptFence(deferral, row.response_data))
+          }, { imageFence: imageAttemptFence(deferral, row.response_data) })
           : { finalStatus: post.status as string, notified: false };
         return createJsonResponse({ success: true, status: "failed", reason: abandon, post_status: finished.finalStatus, notified: finished.notified });
       }
+      const applyCarouselLeaseResult = async (
+        result: CarouselCheckpointResult,
+        phase: "carousel_checkpoint" | "carousel_publish_guard",
+      ) => {
+        if (!result.ok) {
+          if (result.reason === "ownership_lost") {
+            const logError = await writeLogRow(
+              supabase,
+              deferredSettlementOwnershipLostLog(post.user_id, post_id, row.id, {
+                platform: row.platform,
+                phase,
+              }),
+            );
+            if (logError) console.error(`[process-post] could not log ${phase} ownership loss:`, logError);
+          }
+          throw new ThreadsCheckpointUnavailable(result.error);
+        }
+        resumeResponseData = result.responseData;
+        if (resume) resume.deferral = result.deferral;
+        deferral = result.deferral;
+      };
       resumeResponseData ??= readJsonObject(row.response_data) ?? { deferred: deferral };
       resume = {
         platformPostId: row.id,
@@ -3243,24 +3381,14 @@ export async function handleProcessPostRequest(
         unrecordedStory: readUnrecordedStory(row.response_data),
         accountUpdatedAt: typeof resumeResponseData?.account_updated_at === "string" ? resumeResponseData.account_updated_at : null,
         checkpointContainer: async (next) => {
-          const previous = resume?.deferral.container_id;
-          if (!previous) throw new Error("Missing deferred container checkpoint");
-          const mergedDeferred = mergeDeferredFields(resumeResponseData, next as unknown as Record<string, unknown>);
-          if (next.carousel_children === undefined) delete mergedDeferred.carousel_children;
-          const responseData = {
-            ...resumeResponseData,
-            deferred: mergedDeferred,
-          };
-          const { data: changed, error: checkpointError } = await supabase
-            .from("platform_posts")
-            .update({ response_data: responseData })
-            .eq("id", row.id)
-            .eq("status", "pending")
-            .eq("response_data->deferred->>container_id", previous)
-            .select("id");
-          if (checkpointError || changed?.length !== 1) throw new Error("Could not checkpoint the Threads carousel; nothing was published");
-          resumeResponseData = responseData;
-          if (resume) resume.deferral = next;
+          const expectedDeferral = resume?.deferral ?? deferral;
+          const result = await checkpointDeferredContainer(supabase, row.id, expectedDeferral, next, nowDate);
+          await applyCarouselLeaseResult(result, "carousel_checkpoint");
+        },
+        ensureCarouselPublishLease: async (containerId) => {
+          const expectedDeferral = resume?.deferral ?? deferral;
+          const result = await ensureCarouselPublishLease(supabase, row.id, expectedDeferral, containerId, nowDate);
+          await applyCarouselLeaseResult(result, "carousel_publish_guard");
         },
         // Compare-and-set: only a pending row owned by this execution and not yet marked.
         markFollowUpsStarted: async () => {
@@ -3293,6 +3421,7 @@ export async function handleProcessPostRequest(
               resumeResponseData = nextResponseData;
               const updatedDeferral = readDeferral(nextResponseData);
               if (resume && updatedDeferral) resume.deferral = updatedDeferral;
+              if (updatedDeferral) deferral = updatedDeferral;
               return { claimed: true };
             }
           }
@@ -4697,7 +4826,11 @@ export async function handleProcessPostRequest(
         post,
         resume.platformPostId,
         { results: platformResults, hasSuccess, hasFailed },
-        imageAttemptFence(resume.deferral, resumeResponseData),
+        {
+          imageFence: imageAttemptFence(resume.deferral, resumeResponseData),
+          requireReadableResults: Boolean(unconfirmedTerminalReadResponse),
+          knownTerminalPlatformPostIds: [resume.platformPostId, ...exactPlatformPostIds],
+        },
       );
       if (unconfirmedTerminalReadResponse) {
         return unconfirmedTerminalReadResponse;
@@ -10218,6 +10351,7 @@ export async function postToThreads(
   publishUrl.searchParams.set("creation_id", containerId);
 
   const resumedImage = timing.resume?.deferral.media_type === "IMAGE" ? timing.resume : null;
+  const resumedCarousel = !resumedImage && timing.resume?.deferral.kind === "threads_carousel" ? timing.resume : null;
   // FINISHED or a readable status failure after an unanswered send still cannot prove non-acceptance.
   if (resumedImage && hasUnresolvedThreadsPublish(resumedImage.deferral)) {
     throw new ContainerStillProcessing("threads", containerId);
@@ -10228,12 +10362,18 @@ export async function postToThreads(
     return await response.json();
   }, containerId, containerParams.media_type === "CAROUSEL" ? "threads_carousel" : "threads",
   workerPublishDeadline(WORKER_STARTED_AT_MS), Date.now, {
-    beforeSend: resumedImage ? async () => {
-      const marked = await resumedImage.markPublishStarted?.();
-      if (!marked || "error" in marked || !marked.claimed) {
-        throw new ThreadsCheckpointUnavailable("Threads image publish attempt could not be persisted; nothing was sent");
+    beforeSend: resumedImage
+      ? async () => {
+        const marked = await resumedImage.markPublishStarted?.();
+        if (!marked || "error" in marked || !marked.claimed) {
+          throw new ThreadsCheckpointUnavailable("Threads image publish attempt could not be persisted; nothing was sent");
+        }
       }
-    } : undefined,
+      : resumedCarousel
+      ? async () => {
+        await resumedCarousel.ensureCarouselPublishLease?.(containerId);
+      }
+      : undefined,
     onDefinitelyUnsent: resumedImage?.releasePublishUnsent,
     onUnknown: resumedImage ? () => {
       resumedImage.deferral = withUnresolvedThreadsPublish(resumedImage.deferral);

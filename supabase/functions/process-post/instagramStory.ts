@@ -139,6 +139,7 @@ export async function recordCarriedStory(
     postId: string;
     socialAccountId: string;
     rowData: Record<string, unknown> | null;
+    onRecorded?: (platformPostId: string) => void;
   },
   sleep?: (ms: number) => Promise<void>,
 ): Promise<{ recorded: StoryRef[]; error: string | null }> {
@@ -153,6 +154,7 @@ export async function recordCarriedStory(
         account_metadata: args.rowData?.account_metadata,
       },
       story,
+      onRecorded: args.onRecorded,
     }), sleep);
   return error ? { recorded: [], error } : { recorded: [story], error: null };
 }

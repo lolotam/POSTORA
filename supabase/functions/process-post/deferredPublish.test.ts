@@ -6,6 +6,7 @@ import {
   abandonReason,
   accountTiming,
   applyDeferredRowCasFilters,
+  checkpointDeferredContainer,
   claimFollowUps,
   FOLLOW_UP_REQUEST_MS,
   followUpTimeoutMs,
@@ -13,9 +14,12 @@ import {
   bufferAfterFinishedMs,
   ContainerStillProcessing,
   DEFERRAL_GIVE_UP_MS,
+  type Deferral,
   GIVE_UP_LEASE_MS,
+  MIN_CAROUSEL_PUBLISH_LEASE_MS,
   deferrableDeadline,
   deferralGiveUpMessage,
+  ensureCarouselPublishLease,
   PUBLISH_RESERVE_MS,
   refuseOnSpentWorker,
   FOLLOW_UP_RESERVE_MS,
@@ -1545,5 +1549,268 @@ Deno.test("full response_data JSONB CAS detects unguarded mutations and preserve
     const responseDataFilter = parsedUrl.searchParams.get("response_data");
     assert(responseDataFilter && responseDataFilter.startsWith("eq."));
     assertEquals(JSON.parse(responseDataFilter!.slice(3)), realisticPayload);
+  });
+});
+
+Deno.test("checkpointDeferredContainer fences carousel checkpoint against live row ownership and concurrent metadata (#654)", async (test) => {
+  const claimedAt = "2026-10-29T12:03:00.000Z";
+  const childDeferral = {
+    ...newDeferral("threads_carousel", "child-1", NOW),
+    carousel_children: ["child-1", "child-2"],
+    claimed_until: claimedAt,
+  };
+  const nextParentDeferral = {
+    ...newDeferral("threads_carousel", "parent-1", NOW),
+    claimed_until: claimedAt,
+  };
+
+  await test.step("refuses with ownership_lost when lease or attempts changed concurrently", async () => {
+    for (const race of ["claimed_until", "attempts", "terminal"] as const) {
+      const { db, getCounts, getRow } = casRowDb({
+        id: "pp-1",
+        status: race === "terminal" ? "failed" : "pending",
+        response_data: {
+          deferred: {
+            ...childDeferral,
+            ...(race === "claimed_until" ? { claimed_until: "2026-10-29T12:10:00.000Z" } : {}),
+            ...(race === "attempts" ? { attempts: 1 } : {}),
+          },
+        },
+      });
+      const res = await checkpointDeferredContainer(db, "pp-1", childDeferral, nextParentDeferral, NOW);
+      assertEquals(res.ok, false);
+      if (!res.ok) assertEquals(res.reason, "ownership_lost");
+      assertEquals(getCounts(), { reads: 1, updateAttempt: 0 });
+      assertEquals((getRow().response_data.deferred as Record<string, unknown>).container_id, "child-1");
+    }
+  });
+
+  await test.step("merges onto live row, survives benign CAS retry, preserves metadata, and removes carousel_children", async () => {
+    const { db, getCounts, getRow } = casRowDb(
+      {
+        id: "pp-1",
+        status: "pending",
+        response_data: {
+          deferred: { ...childDeferral, custom_preserve: { keep: true } },
+          account_username: "th_user",
+        },
+      },
+      (attempt, row) => {
+        if (attempt === 1) {
+          row.response_data.concurrent_top_level = "preserved";
+          (row.response_data.deferred as Record<string, unknown>).concurrent_nested = { v: 2 };
+        }
+      },
+    );
+    const res = await checkpointDeferredContainer(db, "pp-1", childDeferral, nextParentDeferral, NOW);
+    assertEquals(res.ok, true);
+    assertEquals(getCounts(), { reads: 2, updateAttempt: 2 });
+    const saved = getRow().response_data;
+    assertEquals(saved.concurrent_top_level, "preserved");
+    const savedDef = saved.deferred as Record<string, unknown>;
+    assertEquals(savedDef.container_id, "parent-1");
+    assertEquals(savedDef.custom_preserve, { keep: true });
+    assertEquals(savedDef.concurrent_nested, { v: 2 });
+    assertEquals("carousel_children" in savedDef, false);
+    if (res.ok) {
+      assertEquals(res.deferral.container_id, "parent-1");
+      assertEquals("carousel_children" in res.deferral, false);
+    }
+  });
+
+  await test.step("rejects missing or expired lease before reading and across retries, and renews short leases", async () => {
+    for (const badLease of [undefined, null, NOW.toISOString(), new Date(NOW.getTime() - 1).toISOString()]) {
+      const badDeferral = { ...childDeferral, claimed_until: badLease };
+      const { db, getCounts, getRow } = casRowDb({
+        id: "pp-1",
+        status: "pending",
+        response_data: { deferred: badDeferral },
+      });
+      const res = await checkpointDeferredContainer(db, "pp-1", badDeferral, nextParentDeferral, NOW);
+      assertEquals(res.ok, false);
+      if (!res.ok) assertEquals(res.reason, "ownership_lost");
+      assertEquals(getCounts(), { reads: 0, updateAttempt: 0 });
+      assertEquals((getRow().response_data.deferred as Record<string, unknown>).container_id, "child-1");
+    }
+
+    // Valid at start, expires across CAS retry after benign concurrent edit.
+    let retryClockMs = NOW.getTime();
+    const shortLease = new Date(NOW.getTime() + 60_000).toISOString();
+    const shortDeferral = { ...childDeferral, claimed_until: shortLease };
+    const { db: retryExpiredDb, getCounts: retryCounts } = casRowDb(
+      {
+        id: "pp-1",
+        status: "pending",
+        response_data: { deferred: shortDeferral },
+      },
+      (attempt, row) => {
+        if (attempt === 1) {
+          row.response_data.concurrent_note = "miss-1";
+          retryClockMs = NOW.getTime() + 60_000;
+        }
+      },
+    );
+    const retryExpiredRes = await checkpointDeferredContainer(
+      retryExpiredDb,
+      "pp-1",
+      shortDeferral,
+      nextParentDeferral,
+      () => new Date(retryClockMs),
+    );
+    assertEquals(retryExpiredRes.ok, false);
+    if (!retryExpiredRes.ok) assertEquals(retryExpiredRes.reason, "ownership_lost");
+    assertEquals(retryCounts(), { reads: 1, updateAttempt: 1 });
+
+    // Renewed lease expires during CAS write -> ownership_lost.
+    let postWriteClockMs = NOW.getTime();
+    const { db: postWriteExpiredDb } = casRowDb(
+      {
+        id: "pp-1",
+        status: "pending",
+        response_data: { deferred: shortDeferral },
+      },
+      undefined,
+      {
+        onAfterUpdateSuccess: () => {
+          postWriteClockMs += GIVE_UP_LEASE_MS;
+        },
+      },
+    );
+    const postWriteExpiredRes = await checkpointDeferredContainer(
+      postWriteExpiredDb,
+      "pp-1",
+      shortDeferral,
+      nextParentDeferral,
+      () => new Date(postWriteClockMs),
+    );
+    assertEquals(postWriteExpiredRes.ok, false);
+    if (!postWriteExpiredRes.ok) assertEquals(postWriteExpiredRes.reason, "ownership_lost");
+
+    // Short lease renews to NOW + GIVE_UP_LEASE_MS; longer lease is preserved via Math.max.
+    for (const [label, initialOffsetMs, expectedOffsetMs] of [
+      ["short", 60_000, GIVE_UP_LEASE_MS],
+      ["long", 5 * 60_000, 5 * 60_000],
+    ] as const) {
+      const leaseIso = new Date(NOW.getTime() + initialOffsetMs).toISOString();
+      const deferralWithLease = { ...childDeferral, claimed_until: leaseIso };
+      const { db: renewDb, getRow: getRenewRow } = casRowDb({
+        id: "pp-1",
+        status: "pending",
+        response_data: { deferred: deferralWithLease },
+      });
+      const renewRes = await checkpointDeferredContainer(renewDb, "pp-1", deferralWithLease, nextParentDeferral, NOW);
+      assertEquals(renewRes.ok, true, `${label} lease must succeed`);
+      const expectedLeaseIso = new Date(NOW.getTime() + expectedOffsetMs).toISOString();
+      assertEquals((getRenewRow().response_data.deferred as Record<string, unknown>).claimed_until, expectedLeaseIso);
+      if (renewRes.ok) {
+        assertEquals(renewRes.deferral.claimed_until, expectedLeaseIso);
+      }
+    }
+  });
+});
+
+Deno.test("ensureCarouselPublishLease enforces live ownership and MIN_CAROUSEL_PUBLISH_LEASE_MS headroom (#654)", async (test) => {
+  const longLeaseIso = new Date(NOW.getTime() + MIN_CAROUSEL_PUBLISH_LEASE_MS).toISOString();
+  const execution: Deferral = {
+    ...newDeferral("threads_carousel", "parent-1", NOW),
+    claimed_until: longLeaseIso,
+  };
+
+  await test.step("rejects expired or missing execution lease without DB I/O", async () => {
+    for (const badLease of [undefined, null, NOW.toISOString(), new Date(NOW.getTime() - 1).toISOString()]) {
+      const { db, getCounts } = casRowDb({
+        id: "pp-1",
+        status: "pending",
+        response_data: { deferred: { ...execution, claimed_until: badLease } },
+      });
+      const res = await ensureCarouselPublishLease(db, "pp-1", { ...execution, claimed_until: badLease }, "parent-1", NOW);
+      assertEquals(res.ok, false);
+      if (!res.ok) assertEquals(res.reason, "ownership_lost");
+      assertEquals(getCounts(), { reads: 0, updateAttempt: 0 });
+    }
+  });
+
+  await test.step("no-op fast path uses 1 read and 0 writes when remaining lease >= MIN_CAROUSEL_PUBLISH_LEASE_MS", async () => {
+    const { db, getCounts } = casRowDb({
+      id: "pp-1",
+      status: "pending",
+      response_data: { deferred: execution, account_username: "th_user" },
+    });
+    const res = await ensureCarouselPublishLease(db, "pp-1", execution, "parent-1", NOW);
+    assertEquals(res.ok, true);
+    assertEquals(getCounts(), { reads: 1, updateAttempt: 0 });
+    if (res.ok) {
+      assertEquals(res.deferral.container_id, "parent-1");
+      assertEquals(res.deferral.claimed_until, longLeaseIso);
+    }
+  });
+
+  await test.step("renews short lease (< MIN_CAROUSEL_PUBLISH_LEASE_MS) under CAS", async () => {
+    const shortLeaseIso = new Date(NOW.getTime() + MIN_CAROUSEL_PUBLISH_LEASE_MS - 1).toISOString();
+    const shortExec: Deferral = { ...execution, claimed_until: shortLeaseIso };
+    const { db, getCounts, getRow } = casRowDb({
+      id: "pp-1",
+      status: "pending",
+      response_data: { deferred: shortExec, custom_keep: "yes" },
+    });
+    const res = await ensureCarouselPublishLease(db, "pp-1", shortExec, "parent-1", NOW);
+    assertEquals(res.ok, true);
+    assertEquals(getCounts(), { reads: 2, updateAttempt: 1 });
+    const expectedRenewed = new Date(NOW.getTime() + GIVE_UP_LEASE_MS).toISOString();
+    assertEquals((getRow().response_data.deferred as Record<string, unknown>).claimed_until, expectedRenewed);
+    if (res.ok) assertEquals(res.deferral.claimed_until, expectedRenewed);
+  });
+
+  await test.step("refuses with ownership_lost when live row ownership changed or post-CAS headroom < MIN_CAROUSEL_PUBLISH_LEASE_MS", async () => {
+    const staleVariants: Array<{ status: string; deferred: Record<string, unknown> }> = [
+      { status: "success", deferred: execution },
+      { status: "pending", deferred: { ...execution, container_id: "parent-other" } },
+      { status: "pending", deferred: { ...execution, carousel_children: ["c-1"] } },
+      { status: "pending", deferred: { ...execution, claimed_until: new Date(NOW.getTime() + 120_000).toISOString() } },
+      { status: "pending", deferred: { ...execution, attempts: 1 } },
+    ];
+    for (const variant of staleVariants) {
+      const { db, getCounts } = casRowDb({
+        id: "pp-1",
+        status: variant.status,
+        response_data: { deferred: variant.deferred },
+      });
+      const res = await ensureCarouselPublishLease(db, "pp-1", execution, "parent-1", NOW);
+      assertEquals(res.ok, false);
+      if (!res.ok) assertEquals(res.reason, "ownership_lost");
+      assertEquals(getCounts(), { reads: 1, updateAttempt: 0 });
+    }
+
+    const shortLeaseIso = new Date(NOW.getTime() + 10_000).toISOString();
+    const shortExec: Deferral = { ...execution, claimed_until: shortLeaseIso };
+    let postCasClockMs = NOW.getTime();
+    const { db: thinHeadroomDb } = casRowDb(
+      {
+        id: "pp-1",
+        status: "pending",
+        response_data: { deferred: shortExec },
+      },
+      undefined,
+      {
+        onAfterUpdateSuccess: () => {
+          postCasClockMs += GIVE_UP_LEASE_MS - MIN_CAROUSEL_PUBLISH_LEASE_MS + 1;
+        },
+      },
+    );
+    const thinHeadroomRes = await ensureCarouselPublishLease(
+      thinHeadroomDb,
+      "pp-1",
+      shortExec,
+      "parent-1",
+      () => new Date(postCasClockMs),
+    );
+    assertEquals(thinHeadroomRes.ok, false);
+    if (!thinHeadroomRes.ok) assertEquals(thinHeadroomRes.reason, "ownership_lost");
+  });
+
+  await test.step("returns error when live row read fails", async () => {
+    const { db } = fakeDb(null, undefined, true, [{ id: "pp-1" }], null, "read timeout");
+    const res = await ensureCarouselPublishLease(db, "pp-1", execution, "parent-1", NOW);
+    assertEquals(res, { ok: false, reason: "error", error: "read timeout" });
   });
 });

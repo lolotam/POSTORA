@@ -25,6 +25,8 @@ export type ThreadsMediaType = "IMAGE" | "VIDEO" | "TEXT";
 export const DEFERRAL_GIVE_UP_MS = 30 * 60 * 1000;
 /** Lease renewal window acquired by legacy give-up CAS before calling settlement. */
 export const GIVE_UP_LEASE_MS = 3 * 60 * 1000;
+/** Minimum lease headroom required to cover publishThreadsContainer (20_000 ms timeout + margin). */
+export const MIN_CAROUSEL_PUBLISH_LEASE_MS = 30_000;
 /** Meta suggests checking a container about once a minute. */
 export const DEFERRAL_RECHECK_MS = 60 * 1000;
 /** Time a first run may spend waiting for containers; the rest is for publishing. */
@@ -82,6 +84,8 @@ export interface ResumeContext {
   deferral: Deferral;
   /** Persist the parent before publishing it so another run never recreates a published carousel. */
   checkpointContainer?: (deferral: Deferral) => Promise<void>;
+  /** Re-verify live lease ownership and headroom right before publishing a checkpointed carousel. */
+  ensureCarouselPublishLease?: (containerId: string) => Promise<void>;
   /** A live story the first run could not record; the resumed run records it. */
   unrecordedStory?: StoryRef | null;
   /**
@@ -620,8 +624,15 @@ export async function casUpdatePendingResponseData(
 ): Promise<{ updated: boolean; error: string | null; responseData: Record<string, unknown> }> {
   const db = supabase as PlatformPostsWriter;
   const nextDeferred = readJsonObject(nextResponseData.deferred);
-  const persistedResponseData = nextDeferred
-    ? { ...nextResponseData, deferred: mergeDeferredFields(freshResponseData, nextDeferred) }
+  const mergedDeferred = nextDeferred ? mergeDeferredFields(freshResponseData, nextDeferred) : null;
+  if (mergedDeferred) {
+    // Explicit `undefined` entries remove obsolete optional keys (e.g. `carousel_children`).
+    for (const [key, value] of Object.entries(mergedDeferred)) {
+      if (value === undefined) delete mergedDeferred[key];
+    }
+  }
+  const persistedResponseData = mergedDeferred
+    ? { ...nextResponseData, deferred: mergedDeferred }
     : nextResponseData;
   const rawDeferred = readJsonObject(freshResponseData.deferred) ??
     (freshDeferral as unknown as Record<string, unknown>);
@@ -636,6 +647,183 @@ export async function casUpdatePendingResponseData(
   const { data: updatedRows, error: updateError } = await updateQuery.select("id");
   if (updateError) return { updated: false, error: updateError.message, responseData: persistedResponseData };
   return { updated: (updatedRows ?? []).length === 1, error: null, responseData: persistedResponseData };
+}
+
+export type CarouselCheckpointResult =
+  | { ok: true; responseData: Record<string, unknown>; deferral: Deferral }
+  | { ok: false; reason: "ownership_lost" | "cas_exhausted" | "error"; error: string };
+
+function validateCheckpointLease(execution: Deferral, nowMs: number): CarouselCheckpointResult | null {
+  const leaseEndMs = Date.parse(execution.claimed_until ?? "");
+  if (!Number.isFinite(leaseEndMs) || leaseEndMs <= nowMs) {
+    return {
+      ok: false,
+      reason: "ownership_lost",
+      error: "Deferred carousel reconciliation lease is missing or expired",
+    };
+  }
+  return null;
+}
+
+// Client-side PostgREST JSONB CAS + lease checks cannot enforce clock_timestamp() atomically under
+// a PostgreSQL row lock; moving this into a FOR UPDATE RPC requires a DB migration and is tracked
+// in Heavy Issue #647 item 2 (0 migrations allowed in #654). ensureCarouselPublishLease re-verifies
+// live ownership immediately before publishThreadsContainer.
+async function tryCarouselCheckpointAttempt(
+  db: PlatformPostsWriter,
+  platformPostId: string,
+  execution: Deferral,
+  next: Deferral,
+  now: Date | (() => Date) = () => new Date(),
+): Promise<{ retry: true } | { retry: false; result: CarouselCheckpointResult }> {
+  const getNow = typeof now === "function" ? now : () => now;
+  const preReadLeaseError = validateCheckpointLease(execution, getNow().getTime());
+  if (preReadLeaseError) {
+    return { retry: false, result: preReadLeaseError };
+  }
+  const { data: latestRow, error: readError } = await db
+    .from("platform_posts")
+    .select("status, response_data")
+    .eq("id", platformPostId)
+    .maybeSingle();
+  if (readError) return { retry: false, result: { ok: false, reason: "error", error: readError.message } };
+  const owned = readOwnedDeferredRow(latestRow, execution);
+  if (!owned) {
+    return {
+      retry: false,
+      result: { ok: false, reason: "ownership_lost", error: "Deferred carousel execution ownership changed before checkpoint" },
+    };
+  }
+  const writeNowMs = getNow().getTime();
+  const preWriteLeaseError = validateCheckpointLease(execution, writeNowMs);
+  if (preWriteLeaseError) {
+    return { retry: false, result: preWriteLeaseError };
+  }
+  const leaseEndMs = Date.parse(execution.claimed_until ?? "");
+  const renewedClaimedUntil = new Date(Math.max(leaseEndMs, writeNowMs + GIVE_UP_LEASE_MS)).toISOString();
+  const { freshResponseData, freshDeferral } = owned;
+  const mergedDeferred = mergeDeferredFields(freshResponseData, {
+    container_id: next.container_id,
+    carousel_children: next.carousel_children,
+    claimed_until: renewedClaimedUntil,
+  });
+  const cas = await casUpdatePendingResponseData(
+    db,
+    platformPostId,
+    freshResponseData,
+    freshDeferral,
+    { ...freshResponseData, deferred: mergedDeferred },
+  );
+  if (cas.error) return { retry: false, result: { ok: false, reason: "error", error: cas.error } };
+  if (!cas.updated) return { retry: true };
+  if (Date.parse(renewedClaimedUntil) - getNow().getTime() < MIN_CAROUSEL_PUBLISH_LEASE_MS) {
+    return {
+      retry: false,
+      result: { ok: false, reason: "ownership_lost", error: "Deferred carousel reconciliation lease expired during checkpoint" },
+    };
+  }
+  const persistedDeferral = readDeferral(cas.responseData) ?? {
+    ...freshDeferral,
+    container_id: next.container_id,
+    claimed_until: renewedClaimedUntil,
+  };
+  persistedDeferral.claimed_until = renewedClaimedUntil;
+  if (next.carousel_children === undefined) delete persistedDeferral.carousel_children;
+  return { retry: false, result: { ok: true, responseData: cas.responseData, deferral: persistedDeferral } };
+}
+
+/**
+ * Verifies live ownership and sufficient lease headroom immediately before publishing
+ * a checkpointed Threads carousel parent container, renewing `claimed_until` under CAS
+ * only when remaining headroom is below `MIN_CAROUSEL_PUBLISH_LEASE_MS`.
+ */
+export async function ensureCarouselPublishLease(
+  supabase: unknown,
+  platformPostId: string,
+  execution: Deferral,
+  containerId: string,
+  now: Date | (() => Date) = () => new Date(),
+): Promise<CarouselCheckpointResult> {
+  const getNow = typeof now === "function" ? now : () => now;
+  const initialLeaseError = validateCheckpointLease(execution, getNow().getTime());
+  if (initialLeaseError) {
+    return initialLeaseError;
+  }
+  const db = supabase as PlatformPostsWriter;
+  const { data: latestRow, error: readError } = await db
+    .from("platform_posts")
+    .select("status, response_data")
+    .eq("id", platformPostId)
+    .maybeSingle();
+  if (readError) return { ok: false, reason: "error", error: readError.message };
+  const owned = readOwnedDeferredRow(latestRow, execution);
+  const readNowMs = getNow().getTime();
+  const liveLeaseError = owned ? validateCheckpointLease(owned.freshDeferral, readNowMs) : null;
+  if (
+    !owned ||
+    owned.freshDeferral.container_id !== containerId ||
+    owned.freshDeferral.carousel_children ||
+    liveLeaseError
+  ) {
+    return liveLeaseError ?? {
+      ok: false,
+      reason: "ownership_lost",
+      error: "Deferred carousel execution ownership changed before publish",
+    };
+  }
+  const remainingMs = Date.parse(owned.freshDeferral.claimed_until!) - readNowMs;
+  if (remainingMs >= MIN_CAROUSEL_PUBLISH_LEASE_MS) {
+    return {
+      ok: true,
+      responseData: owned.freshResponseData,
+      deferral: owned.freshDeferral,
+    };
+  }
+  return await checkpointDeferredContainer(
+    supabase,
+    platformPostId,
+    execution,
+    {
+      ...owned.freshDeferral,
+      container_id: containerId,
+      carousel_children: undefined,
+    },
+    getNow,
+  );
+}
+
+/**
+ * Re-reads the live pending row, verifies execution ownership and an active lease,
+ * renews `claimed_until` through the subsequent provider publish, merges the parent
+ * container checkpoint onto the live `response_data.deferred` (removing obsolete
+ * `carousel_children` when absent), and persists under a full-JSONB CAS.
+ */
+export async function checkpointDeferredContainer(
+  supabase: unknown,
+  platformPostId: string,
+  execution: Deferral,
+  next: Deferral,
+  now: Date | (() => Date) = () => new Date(),
+): Promise<CarouselCheckpointResult> {
+  if (!execution.container_id) {
+    return { ok: false, reason: "error", error: "Missing deferred container checkpoint" };
+  }
+  const getNow = typeof now === "function" ? now : () => now;
+  const initialLeaseError = validateCheckpointLease(execution, getNow().getTime());
+  if (initialLeaseError) {
+    return initialLeaseError;
+  }
+  const db = supabase as PlatformPostsWriter;
+  const MAX_ATTEMPTS = 3;
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const step = await tryCarouselCheckpointAttempt(db, platformPostId, execution, next, getNow);
+    if (!step.retry) return step.result;
+  }
+  return {
+    ok: false,
+    reason: "cas_exhausted",
+    error: "Could not checkpoint the Threads carousel due to concurrent row updates",
+  };
 }
 
 export type ResumedFailureSettlementResult =
