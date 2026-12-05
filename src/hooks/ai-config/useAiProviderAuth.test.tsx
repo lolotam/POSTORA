@@ -984,4 +984,218 @@ describe("useAiProviderAuth", () => {
       vi.useRealTimers();
     }
   });
+
+  it("Issue #675 round 3: omitted providers advance their sequence watermark so stale responses cannot resurrect them", async () => {
+    const provA = {
+      provider_code: "openrouter",
+      oauth_provider: "openrouter",
+      name: "OpenRouter",
+      active: true,
+      status: "connected",
+      account_label: "or-user",
+      expires_at: null,
+      models: ["openai/gpt-4o"],
+      models_synced_at: "2026-12-01T00:00:00.000Z",
+      models_error: null,
+      flow: "pkce_callback",
+    };
+    const provB = {
+      provider_code: "moonshot",
+      oauth_provider: "kimi-coding",
+      name: "Kimi Code",
+      active: true,
+      status: "connected",
+      account_label: "kimi-user",
+      expires_at: null,
+      models: ["kimi-k2-thinking"],
+      models_synced_at: "2026-12-01T00:00:00.000Z",
+      models_error: null,
+      flow: "device_code",
+    };
+
+    vi.useFakeTimers();
+    try {
+      let resolveStaleObserver!: (value: unknown) => void;
+      invoke
+        .mockResolvedValueOnce({ data: { enabled: true, providers: [provA, provB] }, error: null })
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "or-user" }, error: null })
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveStaleObserver = resolve; }))
+        .mockResolvedValueOnce({ data: { enabled: true, providers: [provA] }, error: null });
+
+      const { client, wrapper } = queryWrapper();
+      const { result: capsHook } = renderHook(() => useAiProviderAuthCapabilities(), { wrapper });
+      await act(async () => {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(capsHook.current.data?.providers).toHaveLength(2);
+
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "openrouter", pasted: "https://postora.cloud/cb?code=c&state=s" });
+      });
+
+      // Newer background poll omits kimi-coding and publishes first.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_050);
+      });
+      expect(
+        client.getQueryData<{ providers: Array<{ oauth_provider: string }> }>(["ai-provider-auth"])?.providers.map(
+          (p) => p.oauth_provider,
+        ),
+      ).toEqual(["openrouter"]);
+
+      // Older observer read carrying kimi-coding resolves afterwards and must not resurrect it.
+      await act(async () => {
+        resolveStaleObserver({ data: { enabled: true, providers: [provA, provB] }, error: null });
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(capsHook.current.data?.providers.map((p) => p.oauth_provider)).toEqual(["openrouter"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Issue #675 round 3: disconnecting provider B while an observer fetch is pending does not revert provider A's completed sync", async () => {
+    vi.useFakeTimers();
+    try {
+      const capsWith = (aSynced: string | null, bStatus: string) => ({
+        enabled: true,
+        providers: [
+          {
+            provider_code: "openrouter",
+            oauth_provider: "openrouter",
+            name: "OpenRouter",
+            active: true,
+            status: "connected",
+            account_label: "or-user",
+            expires_at: null,
+            models: aSynced ? ["openai/gpt-4o"] : [],
+            models_synced_at: aSynced,
+            models_error: null,
+            flow: "pkce_callback",
+          },
+          {
+            provider_code: "moonshot",
+            oauth_provider: "kimi-coding",
+            name: "Kimi Code",
+            active: true,
+            status: bStatus,
+            account_label: bStatus === "connected" ? "kimi-user" : null,
+            expires_at: null,
+            models: [],
+            models_synced_at: null,
+            models_error: null,
+            flow: "device_code",
+          },
+        ],
+      });
+      const syncedA = "2026-12-01T00:00:09.000Z";
+
+      let resolveStalledObserver!: (value: unknown) => void;
+      invoke
+        .mockResolvedValueOnce({ data: capsWith(null, "connected"), error: null })
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "or-user" }, error: null })
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveStalledObserver = resolve; }))
+        .mockResolvedValueOnce({ data: capsWith(syncedA, "connected"), error: null })
+        .mockResolvedValueOnce({ data: { status: "not_connected" }, error: null })
+        .mockResolvedValueOnce({ data: null, error: { message: "refetch failed" } });
+
+      const { client, wrapper } = queryWrapper();
+      renderHook(() => useAiProviderAuthCapabilities(), { wrapper });
+      await act(async () => {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+      const { result: disconnectHook } = renderHook(() => useDisconnectAiOAuth(), { wrapper });
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "openrouter", pasted: "https://postora.cloud/cb?code=c&state=s" });
+      });
+
+      // Poll publishes A's completed sync while the observer refetch is still pending.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_050);
+      });
+      expect(
+        client.getQueryData<ReturnType<typeof capsWith>>(["ai-provider-auth"])?.providers[0].models_synced_at,
+      ).toBe(syncedA);
+
+      // Disconnecting B cancels queries ({ revert: false }), patches B, and follow-up refetch fails.
+      await act(async () => {
+        await disconnectHook.current.mutateAsync("kimi-coding");
+        resolveStalledObserver({ data: capsWith(null, "connected"), error: null });
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      const finalCache = client.getQueryData<ReturnType<typeof capsWith>>(["ai-provider-auth"]);
+      expect(finalCache?.providers[0].models_synced_at).toBe(syncedA);
+      expect(finalCache?.providers[1].status).toBe("not_connected");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Issue #675 round 3: cancelled observer reads neither publish to the cache nor advance sync watches", async () => {
+    vi.useFakeTimers();
+    try {
+      const capInitial = {
+        enabled: true,
+        providers: [
+          {
+            provider_code: "moonshot",
+            oauth_provider: "kimi-coding",
+            name: "Kimi Code",
+            active: true,
+            status: "connected",
+            account_label: "kimi-user",
+            expires_at: null,
+            models: [],
+            models_synced_at: "2026-12-01T00:00:00.000Z",
+            models_error: null,
+            flow: "device_code",
+          },
+        ],
+      };
+      const capCancelledSynced = {
+        enabled: true,
+        providers: [{ ...capInitial.providers[0], models_synced_at: "2026-12-01T00:00:05.000Z" }],
+      };
+
+      let resolveCancelledRead!: (value: unknown) => void;
+      invoke
+        .mockResolvedValueOnce({ data: capInitial, error: null })
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "kimi-user" }, error: null })
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveCancelledRead = resolve; }));
+
+      const { client, wrapper } = queryWrapper();
+      renderHook(() => useAiProviderAuthCapabilities(), { wrapper });
+      await act(async () => {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "kimi-coding", pasted: "code#state" });
+      });
+
+      // Cancel the in-flight observer refetch, then let its underlying gateway call resolve.
+      await act(async () => {
+        await client.cancelQueries({ queryKey: ["ai-provider-auth"] }, { revert: false });
+        resolveCancelledRead({ data: capCancelledSynced, error: null });
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      expect(
+        client.getQueryData<typeof capInitial>(["ai-provider-auth"])?.providers[0].models_synced_at,
+      ).toBe("2026-12-01T00:00:00.000Z");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

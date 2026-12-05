@@ -166,6 +166,7 @@ interface TaggedQuerySnapshotMeta {
 const MAX_COLD_CACHE_FENCE_RETRIES = 3;
 const capabilitiesReadOrders = new WeakMap<QueryClient, CapabilitiesReadOrder>();
 const taggedQuerySnapshots = new WeakMap<object, TaggedQuerySnapshotMeta>();
+const noOpQuerySnapshots = new WeakSet<object>();
 
 function getReadOrder(queryClient: QueryClient): CapabilitiesReadOrder {
   let order = capabilitiesReadOrders.get(queryClient);
@@ -205,7 +206,8 @@ function publishCapabilitiesSnapshot(
   }
 
   const incomingIds = new Set<OAuthProviderId>();
-  const mergedProviders = incoming.providers.map((p) => {
+  const mergedProviders: AiOAuthCapabilities["providers"] = [];
+  for (const p of incoming.providers) {
     const prov = p.oauth_provider;
     incomingIds.add(prov);
     const unfenced = getProviderEpoch(queryClient, prov) === (epochsBefore.get(prov) ?? 0);
@@ -213,16 +215,23 @@ function publishCapabilitiesSnapshot(
     if (unfenced && newer) {
       order.newestByProvider.set(prov, sequence);
       publishedProviders.add(prov);
-      return p;
+      mergedProviders.push(p);
+      continue;
     }
-    return current.providers.find((c) => c.oauth_provider === prov) ?? p;
-  });
+    const prevRow = current.providers.find((c) => c.oauth_provider === prov);
+    if (prevRow) mergedProviders.push(prevRow);
+  }
   for (const existing of current.providers) {
     const prov = existing.oauth_provider;
     if (incomingIds.has(prov)) continue;
     const unfenced = getProviderEpoch(queryClient, prov) === (epochsBefore.get(prov) ?? 0);
     const newer = sequence > (order.newestByProvider.get(prov) ?? 0);
-    if (!unfenced || !newer) mergedProviders.push(existing);
+    if (unfenced && newer) {
+      order.newestByProvider.set(prov, sequence);
+      publishedProviders.add(prov);
+    } else {
+      mergedProviders.push(existing);
+    }
   }
   for (const provider of pendingSyncWatches.get(queryClient)?.keys() ?? []) {
     if (incomingIds.has(provider)) continue;
@@ -253,6 +262,7 @@ function reconcileQueryWriteSnapshot(
   newData: unknown,
 ): unknown {
   if (!newData || typeof newData !== "object") return replaceEqualDeep(oldData, newData);
+  if (noOpQuerySnapshots.has(newData) && oldData !== undefined) return oldData;
   const meta = taggedQuerySnapshots.get(newData);
   if (!meta || !oldData || typeof oldData !== "object") {
     return replaceEqualDeep(oldData, newData);
@@ -261,16 +271,25 @@ function reconcileQueryWriteSnapshot(
   const incoming = newData as AiOAuthCapabilities;
   const order = getReadOrder(queryClient);
   const incomingIds = new Set<OAuthProviderId>();
-  const providers = incoming.providers.map((p) => {
+  const providers: AiOAuthCapabilities["providers"] = [];
+  for (const p of incoming.providers) {
     const prov = p.oauth_provider;
     incomingIds.add(prov);
     const unfenced = getProviderEpoch(queryClient, prov) === (meta.epochsBefore.get(prov) ?? 0);
     const currentEnough = meta.sequence >= (order.newestByProvider.get(prov) ?? 0);
-    if (unfenced && currentEnough) return p;
-    return prev.providers.find((c) => c.oauth_provider === prov) ?? p;
-  });
+    if (unfenced && currentEnough) {
+      providers.push(p);
+      continue;
+    }
+    const prevRow = prev.providers.find((c) => c.oauth_provider === prov);
+    if (prevRow) providers.push(prevRow);
+  }
   for (const existing of prev.providers) {
-    if (!incomingIds.has(existing.oauth_provider)) providers.push(existing);
+    const prov = existing.oauth_provider;
+    if (incomingIds.has(prov)) continue;
+    const unfenced = getProviderEpoch(queryClient, prov) === (meta.epochsBefore.get(prov) ?? 0);
+    const currentEnough = meta.sequence >= (order.newestByProvider.get(prov) ?? 0);
+    if (!unfenced || !currentEnough) providers.push(existing);
   }
   const keepEnabled =
     allProviderEpochsMatch(queryClient, meta.epochsBefore) &&
@@ -294,11 +313,16 @@ interface CapabilitiesRead {
  * publish per-provider rows ordered by start sequence and fenced per provider epoch,
  * and watches only advance when their provider's snapshot actually reached the cache.
  */
-async function readCapabilities(queryClient: QueryClient): Promise<CapabilitiesRead> {
+async function readCapabilities(
+  queryClient: QueryClient,
+  signal?: AbortSignal,
+): Promise<CapabilitiesRead> {
+  signal?.throwIfAborted();
   const order = getReadOrder(queryClient);
   const sequence = ++order.started;
   const epochsBefore = snapshotProviderEpochs(queryClient);
   const data = await aiProviderAuthGateway.capabilities();
+  signal?.throwIfAborted();
   const { published, publishedProviders } = publishCapabilitiesSnapshot(
     queryClient,
     data,
@@ -311,9 +335,12 @@ async function readCapabilities(queryClient: QueryClient): Promise<CapabilitiesR
   return { sequence, epochsBefore, published, invalidateCatalog };
 }
 
-async function fetchAndTrackCapabilities(queryClient: QueryClient): Promise<AiOAuthCapabilities> {
+async function fetchAndTrackCapabilities(
+  queryClient: QueryClient,
+  signal?: AbortSignal,
+): Promise<AiOAuthCapabilities> {
   for (let attempt = 0; attempt <= MAX_COLD_CACHE_FENCE_RETRIES; attempt += 1) {
-    const read = await readCapabilities(queryClient);
+    const read = await readCapabilities(queryClient, signal);
     if (read.invalidateCatalog) invalidateModelCatalogQueries(queryClient);
     if (read.published) {
       const tagged: AiOAuthCapabilities = { ...read.published };
@@ -324,7 +351,11 @@ async function fetchAndTrackCapabilities(queryClient: QueryClient): Promise<AiOA
       return tagged;
     }
     const cached = queryClient.getQueryData<AiOAuthCapabilities>(AI_PROVIDER_AUTH_QUERY_KEY);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      const noop: AiOAuthCapabilities = { ...cached };
+      noOpQuerySnapshots.add(noop);
+      return noop;
+    }
   }
   throw new Error("Capabilities read superseded by concurrent auth state changes");
 }
@@ -392,7 +423,7 @@ export function useAiProviderAuthCapabilities({ enabled = true }: { enabled?: bo
   const queryClient = useQueryClient();
   return useQuery({
     queryKey: AI_PROVIDER_AUTH_QUERY_KEY,
-    queryFn: () => fetchAndTrackCapabilities(queryClient),
+    queryFn: ({ signal }) => fetchAndTrackCapabilities(queryClient, signal),
     structuralSharing: (oldData, newData) =>
       reconcileQueryWriteSnapshot(queryClient, oldData, newData),
     retry: false,
@@ -456,7 +487,7 @@ export function useDisconnectAiOAuth() {
     mutationFn: (provider: OAuthProviderId) => aiProviderAuthGateway.disconnect(provider),
     onSuccess: async (_result, provider) => {
       clearSyncWatch(queryClient, provider);
-      await queryClient.cancelQueries({ queryKey: AI_PROVIDER_AUTH_QUERY_KEY });
+      await queryClient.cancelQueries({ queryKey: AI_PROVIDER_AUTH_QUERY_KEY }, { revert: false });
       // The server confirmed the delete, so the cache says so at once: a
       // refetch that fails afterwards must not leave the login shown as connected.
       queryClient.setQueryData<AiOAuthCapabilities>(AI_PROVIDER_AUTH_QUERY_KEY, (current) =>
