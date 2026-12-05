@@ -298,6 +298,13 @@ export function planCatalogSync(
   mapped: MappedCatalog,
   inUseModelIds: Set<string>,
 ): SyncPlan {
+  const seenModelIds = new Set<string>();
+  for (const model of mapped.models) {
+    if (seenModelIds.has(model.model_id)) {
+      throw new Error(`Duplicate model_id in catalogue: ${model.model_id}`);
+    }
+    seenModelIds.add(model.model_id);
+  }
   const found = new Map(mapped.models.map((m) => [m.model_id, m]));
   const known = new Map(existing.map((row) => [row.model_id, row]));
   const managed = new Set<string>(mapped.managedCapabilities);

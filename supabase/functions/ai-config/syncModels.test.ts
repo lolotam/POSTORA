@@ -11,9 +11,23 @@ function fixture(busy = false, fail = false, releaseRejects = false) {
     let data: unknown = [];
     let status = 200;
     if (url.pathname.includes("/rpc/")) {
-      calls.push({ name, body: JSON.parse(String(init?.body)) });
+      const body = JSON.parse(String(init?.body));
+      calls.push({ name, body });
       if (releaseRejects && name === "release_cron_run_lease") throw new Error("offline");
-      data = name === "acquire_cron_run_lease" ? !busy : true;
+      if (name === "write_ai_health_catalog_fenced") {
+        const pRows = (body.p_rows ?? []) as Array<Record<string, unknown>>;
+        const inserted = pRows.filter((r) => r.expected_new === true).length;
+        const updated = pRows.length - inserted;
+        data = {
+          applied: pRows.length,
+          skipped: 0,
+          inserted,
+          updated,
+          applied_model_ids: pRows.map((r) => String(r.model_id)),
+        };
+      } else {
+        data = name === "acquire_cron_run_lease" ? !busy : true;
+      }
     } else if (name === "ai_providers") {
       data = fail ? { message: "storage unavailable" } : { id: "provider", api_key_env_var: "NONE" };
       if (fail) status = 503;
@@ -33,7 +47,7 @@ Deno.test("manual sync-models fences catalogue and timestamp with its acquired h
   const { db, calls } = fixture();
   const upstream = (async () => new Response(JSON.stringify({ data: [{ id: "openai/gpt-4o", name: "GPT", context_length: 128000, architecture: { output_modalities: ["text"] } }] }))) as typeof fetch;
   await syncModels(db, "openrouter", false, upstream);
-  assertEquals(calls.map((c) => c.name), ["acquire_cron_run_lease", "write_ai_health_catalog", "release_cron_run_lease"]);
+  assertEquals(calls.map((c) => c.name), ["acquire_cron_run_lease", "write_ai_health_catalog_fenced", "release_cron_run_lease"]);
   const holder = calls[0].body.p_holder;
   assert(typeof holder === "string");
   assertEquals(calls[0].body.p_job, "ai-provider-health");

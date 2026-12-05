@@ -16,6 +16,7 @@ import {
   type WhatsAppAccountOperationClaim,
   type WhatsAppClaimSaveRefusalReason,
 } from "../_shared/whatsappAccountOperationClaim.ts";
+import { logTheAccountOperationRefusal } from "../_shared/whatsappOperationRefusalLog.ts";
 
 export interface QrStatusAccount {
   id: string;
@@ -57,6 +58,8 @@ export interface QrStatusDeps {
     state: string;
   }): Promise<ReconcileResult>;
   autoImport(account: QrStatusAccount, instance: QrStatusInstance): Promise<unknown> | unknown;
+  /** Records an operator-visible refusal log row when activation is refused (AGENTS.md rule 4). */
+  logMissingInstance?: (accountId: string) => Promise<void>;
   /** The account's operation claim. The refresh and the activation both hold it. */
   claim: WhatsAppAccountOperationClaim;
 }
@@ -86,6 +89,50 @@ interface QrStatusAdmin {
 }
 
 type BuiltQrStatusDeps = Omit<QrStatusDeps, "autoImport">;
+
+const MISSING_INSTANCE_LOG_TIMEOUT_MS = 250;
+
+/**
+ * Records the missing-instance refusal within a short race budget so a slow
+ * `system_logs` write never delays the `instance_not_found` response.
+ */
+async function recordMissingInstanceRefusal(
+  logMissingInstance: QrStatusDeps["logMissingInstance"],
+  accountId: string,
+): Promise<void> {
+  if (!logMissingInstance) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const logWrite = Promise.resolve()
+    .then(() => logMissingInstance(accountId))
+    .catch((err) => {
+      console.error(
+        `[whatsapp-evolution-bridge] account ${accountId}: missing-instance refusal log failed:`,
+        err instanceof Error ? err.message : "unknown error",
+      );
+    });
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      resolve();
+    }, MISSING_INSTANCE_LOG_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([logWrite, timeout]);
+    if (timedOut) {
+      console.warn(
+        `[whatsapp-evolution-bridge] account ${accountId}: missing-instance refusal log exceeded ${MISSING_INSTANCE_LOG_TIMEOUT_MS}ms`,
+      );
+      const edgeRuntime = (globalThis as { EdgeRuntime?: { waitUntil?: (promise: Promise<unknown>) => void } })
+        .EdgeRuntime;
+      if (typeof edgeRuntime?.waitUntil === "function") {
+        edgeRuntime.waitUntil(logWrite);
+      }
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 /** Removes an Evolution instance whose account was deleted under the poll.
  *
@@ -163,6 +210,13 @@ export function buildQrStatusDeps(
         state,
         userId: ctx.userId,
         claim,
+      }),
+    logMissingInstance: (accountId) =>
+      logTheAccountOperationRefusal(admin, "whatsapp-evolution-bridge", {
+        accountId,
+        operation: "pairing",
+        reason: "instance_not_found",
+        actorId: ctx.userId,
       }),
   };
 }
@@ -295,12 +349,14 @@ export async function getQrStatusResult(
   const state = extractState(await deps.api.connectionState(instance.instance_name));
   if (missingInstanceRow && state?.toLowerCase() === "open") {
     // Without a pairing instance row, an open session cannot be activated or synced safely;
-    // keep the scanner in connecting state while still returning the issued QR.
+    // refuse activation, write a refusal log row (AGENTS.md rule 4), and return an explicit
+    // status so the scanner stops waiting immediately instead of polling until 404.
+    await recordMissingInstanceRefusal(deps.logMissingInstance, account.id);
     return {
       success: true,
       social_account_id: account.id,
       qr,
-      state: "connecting",
+      state: "instance_not_found",
       ...refreshFlag,
     };
   }
