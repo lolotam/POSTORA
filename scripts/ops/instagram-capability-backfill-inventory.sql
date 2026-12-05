@@ -25,7 +25,15 @@
 --   predicted_outcome is an inventory-specific precedence/triage sort column
 --   (NOT an exhaustive classification or exact mirror of
 --   begin_analytics_legacy_bootstrap runtime refusals):
---     - predicted_outcome = 'bootstrap' is the candidate list for the allowlist.
+--     - predicted_outcome = 'bootstrap' is the candidate list for the allowlist,
+--       ONLY AFTER verifying platform_user_id_numeric IS TRUE: a NULL
+--       platform_user_id makes (platform_user_id !~ '^[0-9]+$') evaluate to
+--       NULL rather than true, so a NULL-ID row can bypass
+--       'reconnect_token_unusable' and fall through to 'bootstrap' or
+--       'bootstrap_no_story_gain'. Route ANY row where
+--       platform_user_id_numeric IS NOT TRUE (false OR NULL) regardless of
+--       predicted_outcome bucket to support review first before admitting any
+--       account to the allowlist.
 --     - Every 'reconnect_*' value belongs in the reconnect report, after
 --       checking the per-row columns (platform_user_id_numeric,
 --       operational_token_present, needs_reauth, token_expired,
@@ -178,9 +186,16 @@ SELECT id AS social_account_id, user_id, platform_username, connected_at,
        --      'account_identity_invalid' ('blocked') only for blank/null
        --      platform_user_id (not non-blank alphanumeric IDs). Because this
        --      inventory CASE conservatively groups missing operational tokens
-       --      and non-numeric/blank platform_user_id under 'reconnect_token_unusable',
-       --      treat these as inventory-only flags and use the persisted job's
-       --      reason_code for actual live refusals. Operators MUST inspect
+       --      and non-numeric/blank platform_user_id under 'reconnect_token_unusable'
+       --      — while a NULL platform_user_id evaluates (platform_user_id !~ '^[0-9]+$')
+       --      as NULL (not true) and can fall through to 'bootstrap' or
+       --      'bootstrap_no_story_gain' — treat these as inventory-only flags
+       --      and use the persisted job's reason_code for actual live refusals.
+       --      Operators MUST check platform_user_id_numeric IS NOT TRUE
+       --      (false OR NULL) across ALL inventory rows regardless of
+       --      predicted_outcome bucket (including rows classified as
+       --      'bootstrap') and route every such row to support review first
+       --      before admitting any account to an allowlist, inspect
        --      platform_user_id_numeric alongside operational_token_present,
        --      needs_reauth, and token_expired to separate identity failures from
        --      token failures, and inspect login_kind, page_id_known,
