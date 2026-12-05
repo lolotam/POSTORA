@@ -155,9 +155,9 @@ Reading the result:
   exclusion rests on a **stored, possibly stale** hint, not on a live read.
 - `publish_scope_hint` is null when the legacy connect recorded nothing. Those
   accounts stay in `bootstrap`: the live read decides.
-- Every `reconnect_*` value belongs in the reconnect report of §4. **`predicted_outcome` is an inventory-specific triage/precedence sort column (forecast only — NOT an exhaustive classification or exact mirror of `begin_analytics_legacy_bootstrap` runtime refusals at `20261114190000:141-151`):**
-  - **Inventory order vs. runtime precedence:** the inventory `CASE` evaluates `reconnect_publish_scope_not_granted` first, then `reconnect_token_unusable` (unusable Instagram token OR non-numeric/blank `platform_user_id`), then `reconnect_direct_login`, then `reconnect_linked_page_unavailable` (`login_kind = 'page_linked'` and `NOT page_row_usable`, or missing `page_id`), then `reconnect_page_token_only`. At runtime, `begin_analytics_legacy_bootstrap` checks `token_invalid` (`NOT a.is_active OR needs_reauth OR token_expires_at <= clock_timestamp()`, `:141-142`) first, then blank `platform_user_id` (`account_identity_invalid` → `blocked`, `:143-144`), then `linked_page_missing` (`:145-146`), then `linked_page_unavailable` **only when `candidate_source = 'legacy_page'`** (`:147-149`), then `stored_user_credential_missing` (`:150`).
-  - **Identity vs. token failure (`platform_user_id_numeric`):** because the inventory `CASE` groups `platform_user_id !~ '^[0-9]+$'` under `reconnect_token_unusable`, operators MUST inspect **`platform_user_id_numeric`** alongside `operational_token_present`, `needs_reauth`, and `token_expired` on `reconnect_token_unusable` rows to separate **identity failures** (`platform_user_id_numeric` is false or null — route to support review first, matching `account_identity_invalid`) from **token failures** (operational token missing/expired/`needs_reauth` with a valid numeric ID). Also inspect `login_kind`, `page_id_known`, and `page_row_usable` on `reconnect_token_unusable` rows so overlapping `page_linked` cases still reconnect both Page and Instagram per §4.
+- Every `reconnect_*` value belongs in the reconnect report of §4. **`predicted_outcome` is an inventory-only triage/precedence bucket (forecast only — NOT an exhaustive classification or 1-to-1 mirror of `begin_analytics_legacy_bootstrap` runtime refusals at `20261114190000:141-151`):**
+  - **Inventory order vs. runtime precedence:** the inventory `CASE` evaluates `reconnect_publish_scope_not_granted` first, then `reconnect_token_unusable` (unusable/missing Instagram operational token OR non-numeric/blank `platform_user_id`), then `reconnect_direct_login`, then `reconnect_linked_page_unavailable` (`login_kind = 'page_linked'` and `NOT page_row_usable`, or missing `page_id`), then `reconnect_page_token_only`. At runtime, `begin_analytics_legacy_bootstrap` checks `token_invalid` (`NOT a.is_active OR needs_reauth OR token_expires_at <= clock_timestamp()`, `:141-142` — it does **not** check `operational_token_present`, i.e. `a.access_token`, at this step) first, then blank/null `platform_user_id` (`account_identity_invalid` → `blocked`, `:143-144` — non-blank alphanumeric IDs pass this guard), then `linked_page_missing` (`:145-146`), then `linked_page_unavailable` **only when `candidate_source = 'legacy_page'`** (`:147-149`), then `stored_user_credential_missing` (`NULLIF(candidate, '') IS NULL`, `:150` — checking the selected protected grant, `a.access_token`, or `legacy_page` token separately). Use the inventory flags conservatively for triage, and always use the reconciled `analytics_legacy_bootstrap_jobs (state, reason_code)` when explaining or acting on an actual live refusal.
+  - **Identity vs. token failure (`platform_user_id_numeric`):** because the inventory `CASE` groups `platform_user_id !~ '^[0-9]+$'` and missing `operational_token_present` under the inventory-only `reconnect_token_unusable` flag, operators MUST inspect **`platform_user_id_numeric`** alongside `operational_token_present`, `needs_reauth`, `token_expired`, and `attaches_shared_grant` on `reconnect_token_unusable` rows to separate **identity flags** (`platform_user_id_numeric` is false or null — route to support review first) from **token flags** (operational token missing/expired/`needs_reauth` with a valid numeric ID, noting that a missing operational token with a valid protected grant can still be evaluated separately via `candidate`). Also inspect `login_kind`, `page_id_known`, `page_row_usable`, and `attaches_shared_grant` on `reconnect_token_unusable` rows: for overlapping `page_linked` cases where `NOT page_row_usable` or `NOT page_id_known`, **if `attaches_shared_grant = true` AND `page_id_known = true`, verify the validity of the protected grant first** before requesting a Page relink alongside the Instagram reconnect per §4.
   - **Protected grant vs. legacy Page usability (`attaches_shared_grant = true` AND `page_id_known = true`):** `begin_analytics_legacy_bootstrap` emits `linked_page_unavailable` only for `candidate_source = 'legacy_page'` (`20261114190000:147-149`), whereas the inventory `CASE` routes any `login_kind = 'page_linked' AND NOT page_row_usable` to `reconnect_linked_page_unavailable` whether `attaches_shared_grant` is `true` or `false`. For `reconnect_linked_page_unavailable` rows where **`attaches_shared_grant = true` AND `page_id_known = true`**, operators MUST verify the validity of the bound protected grant (and Page link/authority) before requesting a Page relink. **NEVER** apply the `NOT page_row_usable` rule to `login_kind = 'direct'` accounts — direct-login accounts have no Facebook Page, so `page_row_usable = false` is expected and they MUST stay `reconnect_direct_login`.
 - **Grant expiry preflight (read-only).** `scripts/ops/instagram-capability-backfill-inventory.sql` exposes grant usability booleans (`protected_user_token_usable`, `page_protected_user_token_usable`), not `facebook_user_credentials.token_expires_at`. Before admitting any candidate under a manual-coverage exception (§7.5), also run the read-only grant `token_expires_at` preflight check of §7.2.
 - **`reconnect_bootstrap_already_refused` is not final.** The dispatcher can
@@ -373,10 +373,10 @@ Reading the result:
 - **Connect branch.** Read `credential_facebook_user_mode` and
   `credential_facebook_user_protected_pilot_user_ids` (needed for §7.4 and
   §10).
-- **The refresh cron command and cadence setting.** Read all `refresh-tokens` cron jobs (schedule, `active` flag, and command) and `protected_page_refresh_cadence`, for §6.1–§6.2 and the URL of §6.8:
+- **The refresh cron command and cadence setting.** Read all `refresh-tokens` cron jobs (schedule, `active` flag, execution context `database`/`username`/`nodename`/`nodeport`, and command) and `protected_page_refresh_cadence`, for §6.1–§6.2 and the URL of §6.8:
 
   ```sql
-  SELECT jobid, jobname, schedule, active, command
+  SELECT jobid, jobname, schedule, active, database, username, nodename, nodeport, command
     FROM cron.job
    WHERE command ILIKE '%refresh-tokens%';
 
@@ -515,7 +515,7 @@ No scope is ever marked authoritative for these accounts.
 | `reconnect_direct_login` (bootstrap: `direct_verification_unsupported`) | the customer reconnects the Instagram account |
 | `reconnect_page_token_only` (bootstrap: `stored_user_credential_missing`) | the customer reconnects the Instagram account |
 | `reconnect_linked_page_unavailable` (bootstrap: `linked_page_unavailable` when `candidate_source = 'legacy_page'`; `linked_page_missing` when the account has no Page id at all; inventory triage label applies to remaining `login_kind = 'page_linked'` accounts after `reconnect_publish_scope_not_granted` and `reconnect_token_unusable` whenever the linked Page is missing or unusable, never to `login_kind = 'direct'`) | **if `attaches_shared_grant = true` AND `page_id_known = true`, verify the validity of the protected grant first** before requesting a Page relink (runtime does not emit `linked_page_unavailable` for `candidate_source = 'protected'` at `20261114190000:147`); otherwise the customer reconnects the Facebook Page and the Instagram account |
-| `reconnect_token_unusable` (inventory triage bucket covering both unusable Instagram token → bootstrap `token_invalid` and non-numeric/blank `platform_user_id` → bootstrap `account_identity_invalid`) | inspect **`platform_user_id_numeric`** alongside `operational_token_present`, `needs_reauth`, and `token_expired` to separate **identity failure** (`platform_user_id_numeric` is false or null → support looks at the account first, matching `account_identity_invalid`) from **token failure** (valid numeric ID with unusable token); also inspect `login_kind`, `page_id_known`, and `page_row_usable` so if `login_kind = 'page_linked'` and (`NOT page_row_usable` or `NOT page_id_known`), the customer reconnects **both the Facebook Page and the Instagram account**, otherwise the customer reconnects the Instagram account |
+| `reconnect_token_unusable` (inventory-only triage flag covering unusable/missing Instagram operational token and non-numeric/blank `platform_user_id` — **not** a 1-to-1 predictor of runtime `token_invalid` or `account_identity_invalid`; always use the reconciled `analytics_legacy_bootstrap_jobs (state, reason_code)` when explaining or acting on an actual live refusal, as runtime checks `token_invalid` via `is_active`/`needs_reauth`/`token_expires_at`, `account_identity_invalid` only for blank/null IDs, and the selected credential candidate separately via `stored_user_credential_missing`) | inspect **`platform_user_id_numeric`** alongside `operational_token_present`, `needs_reauth`, `token_expired`, and `attaches_shared_grant` to separate **identity flags** (`platform_user_id_numeric` is false or null → support looks at the account first) from **token flags** (valid numeric ID with unusable/missing operational token; note a missing operational token with a usable protected grant is evaluated via `candidate` at runtime); also inspect `login_kind`, `page_id_known`, `page_row_usable`, and `attaches_shared_grant` so if `login_kind = 'page_linked'` and (`NOT page_row_usable` or `NOT page_id_known`), **verify the validity of the protected grant first when `attaches_shared_grant = true AND page_id_known = true`** before requesting a Page relink alongside the Instagram reconnect (keeping Instagram token/identity remediation separate), otherwise the customer reconnects **both the Facebook Page and the Instagram account** (or the Instagram account only for `direct` / usable Page) |
 | `reconnect_publish_scope_not_granted`, `bootstrap_no_story_gain`, or a bootstrap result whose row is `ok` without `instagram_content_publish` | the customer reconnects and grants the publish permission |
 | `reconnect_bootstrap_already_refused`, or a bootstrap result of `identity_mismatch`, `app_mismatch` or `account_identity_invalid` | support looks at the account first; then the customer reconnects |
 | `stale_capture`, `provider_error`, `provider_malformed`, `budget_exhausted` or `rate_limited` | **not a reconnect**: transient. The job is in `retry` (or `permission_pending`) with a `retry_at`; it is run again later, within three attempts per account per day. It moves to a reconnect class only if it is still failing when the backfill closes |
@@ -559,7 +559,7 @@ Nothing in §6 or later runs before Waleed answers a card that states:
   the `account_type = 'BUSINESS'` requirement before supervised refresh);
 - the result of the `account_type` probe, and whether the Page-linked Story
   history item of §3.2.4 was conclusive;
-- the canary account with its `token_expires_at` (`token_expires_at IS NOT NULL AND token_expires_at > now() + interval '8 days'` — **tight-deadline / short-expiry canary waivers are disallowed**, because `refresh-tokens/index.ts` and SQL have no per-account sweep exclusion), the **mandatory canary sweep-exclusion & single quiescence gate** required before **every** canary (§6.1–§6.2: after read-only pre-mutation checks pass, pause in one transaction every `active = true` `refresh-tokens` `cron.job` that fails the fail-closed allow-rule — remaining unpaused ONLY when its body is a fixed, parseable JSON literal with a non-empty string array `platforms` excluding `'instagram'` case-insensitively AND no `accountId`/`accountIds` targeting the canary — recording `paused_by_run_jobids`; verify `protected_page_refresh_cadence.mode IN ('off', 'report')` or unset in `app_settings`; verify prior runs of paused jobs finished via `cron.job_run_details` after confirming `cron.log_run = on` plus `pg_stat_activity` snapshots; and pass the single quiescence gate by tracking observed `net.http_request_queue` IDs, recording `queue_empty_at`, matching `net._http_response` JSON handler bodies, and waiting `>= 180 s` after `queue_empty_at` after verifying deployed gateway/`workerTimeoutMs` ~`150 s` ceilings, corroborated only by `system_logs (source, created_at)`, `token_refresh_history (trigger_type, created_at)`, and open `meta_account_refresh_captures`), its release condition (kept active through **every** canary outcome including unknown-delivery escalation until pending drain/refresh requests finish on the server side, §6.10 closure is verified, baseline policy + `enabled = false` are restored/verified via `baseline_policy_restored_by_run`, and only `paused_by_run_jobids` matching the snapshot are restored — or guarded pre-enqueue abort restoration if aborted before confirmed enqueue), the explicit **canary rollback-window close deadline** (strictly before releasing the sweep pause or any earliest eligible scheduled `refresh-tokens` sweep tick across expiry and cadence paths), and **every
+- the canary account with its `token_expires_at` (`token_expires_at IS NOT NULL AND token_expires_at > now() + interval '8 days'` — **tight-deadline / short-expiry canary waivers are disallowed**, because `refresh-tokens/index.ts` and SQL have no per-account sweep exclusion), the **mandatory canary sweep-exclusion & single quiescence gate** required before **every** canary (§6.1–§6.2: after read-only pre-mutation checks pass — including `rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')` with zero masked `pg_stat_activity` rows and `cron.job` `database = current_database()` / local `nodename` execution-context checks — pause in one transaction every `active = true` `refresh-tokens` `cron.job` that fails the fail-closed allow-rule — remaining unpaused ONLY when its command is a single verified `refresh-tokens` invocation (single literal `net.http_post` call; never multi-statement/wrapped/multi-call) whose actual `body` argument is a fixed, parseable JSON literal with a non-empty string array `platforms` excluding `'instagram'` case-insensitively AND no `accountId`/`accountIds` targeting the canary — recording `paused_by_run_jobids`; verify `protected_page_refresh_cadence.mode IN ('off', 'report')` or unset in `app_settings`; verify prior runs of paused jobs finished via `cron.job_run_details` after confirming `cron.log_run = on` plus unmasked `pg_stat_activity` snapshots; and pass the single quiescence gate by tracking observed `net.http_request_queue` IDs, recording `queue_empty_at`, matching `net._http_response` JSON handler bodies, and waiting `>= 180 s` after `queue_empty_at` after verifying deployed gateway/`workerTimeoutMs` ~`150 s` ceilings, corroborated only by `system_logs (source, created_at)`, `token_refresh_history (trigger_type, created_at)`, and open `meta_account_refresh_captures`), its release condition (kept paused (`active = false`) through **every** canary outcome including unknown-delivery escalation until pending drain/refresh requests finish on the server side, §6.10 closure is verified, baseline policy + `enabled = false` are restored/verified via `baseline_policy_restored_by_run`, and only `paused_by_run_jobids` matching the snapshot are restored — or guarded pre-enqueue abort restoration after full expected-paused-state and quiescence verification if aborted before confirmed enqueue), the explicit **canary rollback-window close deadline** (strictly before releasing the sweep pause or any earliest eligible scheduled `refresh-tokens` sweep tick across expiry and cadence paths), and **every
   publication the canary makes on it: one real, public Reel, its Story, and a
   second ordinary post after the supervised refresh.** If the canary is a customer
   account, the customer's agreement must cover all three;
@@ -684,36 +684,51 @@ revertible:
      dispatchability and worker lease/pause state (§7.2), agreement between
      the §3.2.3 baseline and live `app_settings` / `analytics-legacy-bootstrap-drain`
      cron state, `protected_page_refresh_cadence` in `app_settings` (`mode IN ('off', 'report')`
-     or unset/absent — never `'on'`, failing closed on unreadable shape), and
+     or unset/absent — never `'on'`, failing closed on unreadable shape),
      `cron.log_run = 'on'` (`SHOW cron.log_run;`, failing closed if `cron.log_run`
-     is disabled because `cron.job_run_details` cannot verify prior cron runs).
+     is disabled because `cron.job_run_details` cannot verify prior cron runs),
+     and full `pg_stat_activity` visibility (`rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')`
+     verified via `pg_roles` **and** zero `pg_stat_activity` rows with `state IS NULL`
+     or `query = '<insufficient privilege>'`; masked activity is inconclusive,
+     never absent).
   2. **Fail-closed `cron.job` filter & single-transaction pause:** before taking
      the baseline, verify cross-owner visibility of **all owners' rows** in both
      `cron.job` and `cron.job_run_details` (via `pg_policies` / `relrowsecurity`
      and operator role privileges, since `pg_cron` may restrict a role to its
      own rows) and authority to pause all selected jobs (`cron.alter_job`),
      stopping before any mutation if either cannot be established; then inspect
-     the **entire `cron.job` table** (`SELECT jobid, jobname, schedule, active, command FROM cron.job ORDER BY jobid;`)
+     the **entire `cron.job` table** (`SELECT jobid, jobname, schedule, active, database, username, nodename, nodeport, command FROM cron.job ORDER BY jobid;`)
      and any SQL wrapper/function definitions called by scheduled jobs (e.g., via
      `pg_get_functiondef(...)`), recording the baseline `active` flag, `schedule`,
-     and `command` of every job so indirect `refresh-tokens` enqueue producers are
-     caught under the same fail-closed pause rule and post-quiescence recheck.
-     A `refresh-tokens` job may remain unpaused **ONLY IF** its command contains
-     a fixed, parseable JSON literal body with a **non-empty string array
-     `platforms`** excluding `'instagram'` (case-insensitive) **AND** no
-     `accountId` or `accountIds` targeting the canary (such as
-     `refresh-tokens-short-lived` and `refresh-tokens-medium-lived` if verified).
-     **Pause ANY job that could reach the canary — including any ambiguous,
-     dynamic/non-literal, missing-`platforms`, `platforms: null`, empty
-     `"platforms": []`, non-string-array, or canary-targeting body.** Pause all
-     selected `active = true` jobs in **ONE transaction** (`BEGIN; ... COMMIT;`)
-     via `SELECT cron.alter_job(<jobid>, active := false);` and record the
-     exact `paused_by_run_jobids` list actually transitioned `true -> false` by
-     this run (rolling back the entire transaction if any job fails to pause).
+     `database`, `username`, `nodename`, `nodeport`, and `command` of every job
+     so indirect `refresh-tokens` enqueue producers and cross-database/remote-node
+     execution contexts are caught under the same fail-closed pause rule and
+     post-quiescence recheck. Require `database = current_database()` (`'postgres'`)
+     and local `nodename` (and an inspected local `username` whose wrappers are
+     resolvable in this session) — **fail closed if any refresh-capable (or
+     ambiguous) job targets another `database` or remote `nodename` whose
+     `net.http_request_queue` is not inspected in this session**.
+     A `refresh-tokens` job may remain unpaused **ONLY IF** its command is a
+     **single verified `refresh-tokens` invocation** (a single literal
+     `net.http_post` call — never multi-statement, wrapped, looped, or multi-call
+     commands) whose actual `body` argument is a fixed, parseable JSON literal
+     with a **non-empty string array `platforms`** excluding `'instagram'`
+     (case-insensitive) **AND** no `accountId` or `accountIds` targeting the
+     canary (such as `refresh-tokens-short-lived` and `refresh-tokens-medium-lived`
+     if verified). **Pause ANY job that could reach the canary — including any
+     multi-statement, multi-call, SQL-wrapped, ambiguous, dynamic/non-literal,
+     missing-`platforms`, `platforms: null`, empty `"platforms": []`,
+     non-string-array, or canary-targeting command/body.** Pause all selected
+     `active = true` jobs in **ONE transaction** (`BEGIN; ... COMMIT;`) via
+     `SELECT cron.alter_job(<jobid>, active := false);` and record the exact
+     `paused_by_run_jobids` list actually transitioned `true -> false` by this
+     run (rolling back the entire transaction if any job fails to pause).
   3. **Verify prior runs of paused jobs finished + pass the ONE single quiescence gate (§6.2):**
      confirm via `cron.job_run_details` (valid only after confirming `cron.log_run = 'on'`)
      and fresh `pg_stat_activity` snapshots (excluding `pg_backend_pid()`, `state = 'idle'`,
-     and explicitly allowed continuing jobs) that all prior runs of paused jobs
+     and explicitly allowed continuing jobs, **and failing closed if any row has
+     `state IS NULL` or `query = '<insufficient privilege>'`** — masked activity
+     is inconclusive, never absent) that all prior runs of paused jobs
      have ended; record any observed `net.http_request_queue` request IDs, wait
      until `net.http_request_queue` is empty for `refresh-tokens`, and record
      `queue_empty_at`. Because **queue emptiness proves only that requests exited
@@ -729,12 +744,22 @@ revertible:
      sufficient alone). If ambiguous delivery cannot be disproven, **fail closed
      and escalate**.
   If any of (1)–(3) cannot be verified, **do not start the canary**: if (1) or
-  (2) fails before any pause commits, nothing changed; if (1)–(3) fails
-  *without* ambiguous/unresolved `refresh-tokens` delivery (and before
-  `app_settings` mutation / enqueue), restore only `paused_by_run_jobids`
-  matching the pre-pause snapshot; **if Step 3 encounters ambiguous/unresolved
-  `refresh-tokens` delivery, keep `paused_by_run_jobids` paused and escalate per
-  §6.2 Step 3**. Enforce an explicit **single-operator change freeze** on
+  (2) fails before any pause commits, nothing changed; **if Step 2 loses its
+  `COMMIT` acknowledgement** (unknown commit outcome), **keep the single-operator
+  change freeze in place, stop before enabling `app_settings`, and run a
+  read-only `cron.job` reconciliation** against the Step 1 baseline snapshot and
+  `<selected-active-jobids>` before restoring anything (if live `cron.job`
+  matches the unmodified Step 1 baseline, it rolled back; if `<selected-active-jobids>`
+  all flipped `active = true -> false` cleanly, record those verified jobids as
+  `paused_by_run_jobids` and reconcile through Step 3 before any restore; if any
+  partial or unexpected `cron.job` change appears, keep paused jobs paused
+  (`active = false`) and escalate); if (1)–(3) fails *without* ambiguous/unresolved
+  `refresh-tokens` delivery (and before `app_settings` mutation / enqueue), restore
+  only `paused_by_run_jobids` matching the pre-pause snapshot (after verifying
+  full expected-paused-state and quiescence); **if Step 3 encounters
+  ambiguous/unresolved `refresh-tokens` delivery (or masked `pg_stat_activity`),
+  keep `paused_by_run_jobids` paused (`active = false`) and escalate per §6.2
+  Step 3**. Enforce an explicit **single-operator change freeze** on
   `cron.job` (no adding, editing, or enabling refresh jobs or wrappers) and
   `app_settings` (`protected_page_refresh_cadence`, bootstrap keys) across the
   entire canary window — including during unknown-delivery escalation (**§6.10
@@ -743,13 +768,14 @@ revertible:
   on the server side, §6.10 rollback-window closure is verified (or confirmed
   pre-enqueue abort restoration in §6.2), baseline policy + `analytics_legacy_bootstrap_enabled = false`
   are restored and verified (`baseline_policy_restored_by_run`), and the **full
-  `cron.job` table** + `protected_page_refresh_cadence` are re-verified against
-  the expected paused state (the Step 1 baseline snapshot with only
-  `paused_by_run_jobids` rows having `active = false`) — both during
-  unknown-delivery escalation and before final closure/unpause, escalating
-  immediately on any newly added, edited, or re-enabled producer or cadence
-  drift — before restoring `paused_by_run_jobids` and verifying `cron.job`
-  matches the unmodified Step 1 baseline snapshot.
+  `cron.job` table** (including `database, username, nodename, nodeport`) +
+  `protected_page_refresh_cadence` are re-verified against the expected paused
+  state (the Step 1 baseline snapshot with only `paused_by_run_jobids` rows
+  having `active = false`) — both during unknown-delivery escalation and before
+  final closure/unpause, escalating immediately on any newly added, edited, or
+  re-enabled producer, execution-context change, or cadence drift — before
+  restoring `paused_by_run_jobids` and verifying `cron.job` matches the
+  unmodified Step 1 baseline snapshot.
 - **canary rollback-window close requirement**: the canary's rollback (revert)
   window MUST be verified and explicitly closed **strictly before releasing the
   `refresh-tokens` sweep pause** (and before any earliest eligible scheduled
@@ -783,7 +809,11 @@ any setting).** Run ALL read checks first:
    `('off', 'report')` or the key is unset/absent (never `'on'`; fail closed on
    unreadable or unexpected shape).
 5. `SHOW cron.log_run;` is `'on'` (so `cron.job_run_details` can verify
-   refresh cron runs; fail closed if disabled); **before taking the baseline**,
+   refresh cron runs; fail closed if disabled); verify full `pg_stat_activity`
+   visibility (`rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')`
+   via `pg_roles` **and** zero `pg_stat_activity` rows with `state IS NULL` or
+   `query = '<insufficient privilege>'`, because masked activity is
+   inconclusive, never absent); **before taking the baseline**,
    verify cross-owner visibility of **all owners' rows** in both `cron.job` and
    `cron.job_run_details` (via `pg_policies` / `relrowsecurity` and operator role
    privileges, since `pg_cron` may restrict a role to its own rows) and
@@ -792,18 +822,26 @@ any setting).** Run ALL read checks first:
    `cron.job` table** (`ORDER BY jobid`, without filtering on `command`), plus
    inspect any SQL wrapper/function definitions called by scheduled jobs (e.g.
    `pg_get_functiondef(...)`) to catch indirect `refresh-tokens` enqueue
-   producers, recording each job's `jobid`, `jobname`, `schedule`, `active`, and
-   `command`. Apply the **fail-closed `cron.job`
+   producers, recording each job's `jobid`, `jobname`, `schedule`, `active`,
+   `database`, `username`, `nodename`, `nodeport`, and `command`. Require
+   `database = current_database()` (`'postgres'`) and local `nodename` (fail
+   closed if any `refresh-tokens`-capable or ambiguous job targets another
+   `database` or remote `nodename` whose `net.http_request_queue` is not
+   inspected in this session). Apply the **fail-closed `cron.job`
    filter** only to jobs that produce, or could ambiguously produce,
    `refresh-tokens` requests (unrelated maintenance or publishing jobs proven
    not to produce `refresh-tokens` requests remain under full-table drift
    checks without needing a `platforms` literal): such a job may stay unpaused
-   **ONLY IF** its `command` specifies a fixed, parseable JSON literal body with
-   a **non-empty string array `platforms`** excluding `'instagram'`
-   (case-insensitive) **AND** no `accountId` or `accountIds` targeting the
-   canary. Any `refresh-tokens`-producing (or ambiguous) job that is dynamic/non-literal,
-   unparseable, missing-`platforms`, `platforms: null`, empty `"platforms": []`,
-   non-string-array, or canary-targeting MUST be selected for pausing.
+   **ONLY IF** its `command` is a **single verified `refresh-tokens` invocation**
+   (a single literal `net.http_post` call — never multi-statement, wrapped,
+   looped, or multi-call commands) whose actual `body` argument is a fixed,
+   parseable JSON literal with a **non-empty string array `platforms`**
+   excluding `'instagram'` (case-insensitive) **AND** no `accountId` or
+   `accountIds` targeting the canary. Any `refresh-tokens`-producing (or
+   ambiguous) job that is multi-statement, multi-call, SQL-wrapped,
+   dynamic/non-literal, unparseable, missing-`platforms`, `platforms: null`,
+   empty `"platforms": []`, non-string-array, or canary-targeting MUST be
+   selected for pausing.
 
 If any Step 1 check fails, **stop before mutating anything** and the canary waits.
 
@@ -811,9 +849,23 @@ If any Step 1 check fails, **stop before mutating anything** and the canary wait
 -- Step 1 read-only inspection queries (run BEFORE any mutation)
 SHOW cron.log_run;
 
-SELECT jobid, jobname, schedule, active, command
+SELECT current_user,
+       r.rolsuper,
+       pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER') AS has_read_all_stats,
+       (r.rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')) AS activity_visibility_ok
+  FROM pg_roles AS r
+ WHERE r.rolname = current_user;
+
+-- Must return 0 rows (any row with state IS NULL or query = '<insufficient privilege>' fails closed):
+SELECT pid, usename, application_name, state, query_start, left(query, 200) AS query_head
+  FROM pg_stat_activity
+ WHERE pid <> pg_backend_pid()
+   AND (state IS NULL OR query = '<insufficient privilege>');
+
+SELECT jobid, jobname, schedule, active, database, username, nodename, nodeport, command
   FROM cron.job
  ORDER BY jobid;
+-- Require database = current_database() ('postgres') and local nodename for every refresh-capable/ambiguous job.
 -- Also inspect pg_get_functiondef(p.oid) for any SQL wrapper/function invoked by cron.job.
 
 SELECT key, value
@@ -834,7 +886,7 @@ alter fails so partial pauses never stick):
 ```sql
 BEGIN;
 -- Inspect inside the transaction, pause only active = true jobs that fail the
--- fixed non-empty non-Instagram JSON literal allow-rule, and record exact jobids:
+-- single-invocation non-empty non-Instagram JSON literal allow-rule, and record exact jobids:
 SELECT jobid, cron.alter_job(jobid, active := false) AS altered
   FROM cron.job
  WHERE jobid = ANY ('{<selected-active-jobids>}'::bigint[])
@@ -842,6 +894,19 @@ SELECT jobid, cron.alter_job(jobid, active := false) AS altered
 -- Record the returned jobid list as paused_by_run_jobids.
 COMMIT;
 ```
+
+**Lost-`COMMIT`-acknowledgement reconciliation (Step 2):** if the session
+disconnects or loses the `COMMIT` acknowledgement for Step 2, **do NOT enable
+`app_settings` and do NOT blindly assume rollback or unpause anything**. Keep
+the single-operator change freeze in place and inspect live `cron.job`
+(`SELECT jobid, jobname, schedule, active, database, username, nodename, nodeport, command FROM cron.job ORDER BY jobid;`)
+against the Step 1 baseline snapshot and `<selected-active-jobids>`: (1) if live
+`cron.job` still matches the unmodified Step 1 baseline, the transaction rolled
+back (nothing changed); (2) if `<selected-active-jobids>` all transitioned
+`active = true -> false` cleanly with no other drift, record those verified
+jobids as `paused_by_run_jobids` and reconcile through Step 3 before any
+restoration; (3) if any partial or unexpected `cron.job` change appears, keep
+paused jobs paused (`active = false`) and escalate immediately to the owner.
 
 **Step 3 — Verify paused cron runs finished + ONE unified quiescence gate.**
 After Step 2 commits:
@@ -854,7 +919,9 @@ After Step 2 commits:
    status = 'running'` must return zero rows), **and** take
    fresh snapshots of `pg_stat_activity` excluding `pg_backend_pid()`,
    `state = 'idle'`, and explicitly allowed continuing jobs (verified
-   non-Instagram `refresh-tokens` runs or unrelated DB sessions) to prove no
+   non-Instagram `refresh-tokens` runs or unrelated DB sessions) — **and failing
+   closed if any row has `state IS NULL` or `query = '<insufficient privilege>'`**
+   (masked activity is inconclusive, never absent) — to prove no
    cron worker is still running a paused job or calling `net.http_post` for
    `refresh-tokens`.
 2. **Track queue exit and establish `queue_empty_at`:** record any `id`s currently
@@ -904,12 +971,19 @@ SELECT runid, jobid, status, start_time, end_time
  WHERE jobid = ANY ('{<all-non-exempt-refresh-jobids>}'::bigint[])
    AND (end_time IS NULL OR status = 'running');
 
--- Step 3B: Fresh pg_stat_activity snapshot (exclude own backend, idle, and explicitly allowed continuing jobs)
+-- Step 3B: Fresh pg_stat_activity snapshot (exclude own backend, idle, and explicitly allowed continuing jobs;
+-- fail closed if any row returns state IS NULL or query = '<insufficient privilege>')
 SELECT pid, usename, application_name, state, query_start, left(query, 200) AS query_head
   FROM pg_stat_activity
  WHERE pid <> pg_backend_pid()
-   AND state <> 'idle'
-   AND (query ILIKE '%refresh-tokens%' OR application_name ILIKE '%pg_cron%');
+   AND (
+     state IS NULL
+     OR query = '<insufficient privilege>'
+     OR (
+       state <> 'idle'
+       AND (query ILIKE '%refresh-tokens%' OR application_name ILIKE '%pg_cron%')
+     )
+   );
 
 -- Step 3C: Observed pg_net queue IDs, then queue_empty_at once empty
 SELECT id, method, url
@@ -945,40 +1019,63 @@ SELECT id, operation, status, captured_at, expires_at
 quiescence passes and immediately before recording `run_started_at` and enabling
 the bootstrap worker, **re-run all Step 1 prechecks**:
 - Canary `token_expires_at IS NOT NULL AND token_expires_at > now() + interval '8 days'`.
+- **Card 1 rollback-window close deadline margin:** re-verify that the explicit
+  Card 1 approved rollback-window close deadline remains **in the future with
+  sufficient remaining margin** to complete the drain, Story/Reel publication,
+  supervised force refresh, and second ordinary post (or revert via §9 if
+  needed) before that deadline expires.
 - Dispatchability and worker `lease_until` / `pause_until` (§7.2).
 - Baseline agreement (`analytics_legacy_bootstrap_enabled = false`,
   `analytics_legacy_bootstrap_policy = baseline`, `analytics-legacy-bootstrap-drain`
   `active = false`).
-- `protected_page_refresh_cadence` is `'off'`, `'report'`, or unset (never `'on'`).
+- `protected_page_refresh_cadence` is `'off'`, `'report'`, or unset (never `'on'`),
+  matching the Step 1 baseline.
+- Activity visibility still holds (`rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')`
+  and zero `pg_stat_activity` rows with `state IS NULL` or `query = '<insufficient privilege>'`;
+  masked activity is inconclusive, never absent).
 - **Full `cron.job` drift & fail-closed filter recheck (under single-operator
-  change freeze):** re-inspect the **entire `cron.job` table** (and SQL wrapper
-  definitions) against the expected paused state (the Step 1 baseline snapshot
-  with only `paused_by_run_jobids` rows having `active = false`) — escalate
-  immediately on any newly added, edited, or re-enabled producer or
-  `protected_page_refresh_cadence` drift — and confirm zero `active = true` jobs
-  that produce, or could ambiguously produce, `refresh-tokens` requests fail the
-  fixed, parseable JSON literal non-empty non-Instagram `platforms` allow-rule
-  (and zero target the canary via `accountId` / `accountIds`; unrelated
-  maintenance or publishing jobs proven not to produce `refresh-tokens` requests
-  still undergo full-table drift checks without requiring a `platforms` literal).
-- Quiescence still holds (`net.http_request_queue` has zero `refresh-tokens`
-  rows, elapsed time since `queue_empty_at` exceeds `>= 180 s` and the verified
-  end-to-end dequeue-to-termination bound + safety margin, and no new runs for
-  `<all-non-exempt-refresh-jobids>` appear in `cron.job_run_details` or
-  `pg_stat_activity`).
+  change freeze):** re-inspect the **entire `cron.job` table** (`SELECT jobid, jobname, schedule, active, database, username, nodename, nodeport, command FROM cron.job ORDER BY jobid;`,
+  plus SQL wrapper definitions) against the expected paused state (the Step 1
+  baseline snapshot with only `paused_by_run_jobids` rows having `active = false`,
+  and unchanged `schedule`, `database`, `username`, `nodename`, `nodeport`, and
+  `command`, with `database = current_database()` (`'postgres'`) and local
+  `nodename` for every refresh-capable or ambiguous job) — escalate immediately
+  on any newly added, edited, or re-enabled producer, execution-context change
+  / uninspected cross-database or remote-node job, or `protected_page_refresh_cadence`
+  drift — and confirm zero `active = true` jobs that produce, or could
+  ambiguously produce, `refresh-tokens` requests fail the single verified
+  `refresh-tokens` invocation (single literal `net.http_post` call; never
+  multi-statement/wrapped/multi-call) fixed, parseable JSON literal non-empty
+  non-Instagram `platforms` allow-rule (and zero target the canary via
+  `accountId` / `accountIds`; unrelated maintenance or publishing jobs proven
+  not to produce `refresh-tokens` requests still undergo full-table drift
+  checks without requiring a `platforms` literal).
+- Quiescence still holds (`net.http_request_queue` has zero non-exempt/unattributed
+  `refresh-tokens` rows, elapsed time since `queue_empty_at` exceeds `>= 180 s`
+  and the verified end-to-end dequeue-to-termination bound + safety margin, and
+  no new runs for `<all-non-exempt-refresh-jobids>` or unattributed refresh
+  sessions appear in `cron.job_run_details` or `pg_stat_activity`, with zero
+  masked `pg_stat_activity` rows).
 
-If Step 4 detects any **new `refresh-tokens` run, producer/cadence drift, or
-unresolved/ambiguous delivery**, **keep `paused_by_run_jobids` paused (`active =
-false`)**, do **NOT** enable `app_settings`, and route back through the **Step 3
-quiescence gate** (escalating immediately on any freeze breach or unresolved
-delivery) until the new activity is reconciled on the server side. **Only** on a
-clean Step 4 failure or operator abort with **no** new refresh activity, **no**
-producer/cadence drift, and **no** unresolved delivery (after verifying
-`app_settings` still matches the baseline and zero `refresh-tokens` / bootstrap
-requests were enqueued) may the operator **unpause ONLY `paused_by_run_jobids`**
-that still match the expected paused state (`active = false` and unchanged
-`schedule` / `command`), verify `cron.job` matches the unmodified Step 1 baseline
-snapshot, and let the canary wait.
+If Step 4 detects any **new non-exempt or unattributed `refresh-tokens` run,
+masked `pg_stat_activity`, producer/cadence drift, or unresolved/ambiguous
+delivery** (explicitly excluding verified continuing non-Instagram jobs
+permitted in Step 3 under the single-invocation JSON allow-rule), **keep
+`paused_by_run_jobids` paused (`active = false`)**, do **NOT** enable
+`app_settings`, and route back through the **Step 3 quiescence gate**
+(escalating immediately on any freeze breach, execution-context mismatch, or
+unresolved delivery) until the new activity is reconciled on the server side.
+**Only** on a clean Step 4 failure (including an insufficient Card 1 deadline
+margin) or operator abort with **no** new non-exempt or unattributed refresh
+activity (excluding verified continuing non-Instagram jobs permitted in Step 3),
+**no** masked `pg_stat_activity`, **no** producer/cadence drift, and **no**
+unresolved delivery (after verifying `app_settings` still matches the baseline
+and zero non-exempt/unattributed `refresh-tokens` or bootstrap requests were
+enqueued) may the operator **unpause ONLY `paused_by_run_jobids`** that still
+match the expected paused state (`active = false` and unchanged `schedule`,
+`database`, `username`, `nodename`, `nodeport`, and `command`), verify
+`cron.job` matches the unmodified Step 1 baseline snapshot, and let the canary
+wait.
 
 **Record the run start time** and keep it. The revert of §9 needs it, and it
 must be the instant *before* the settings commit:
@@ -1070,12 +1167,27 @@ enabled with a temporary allowlist or stranding `paused_by_run_jobids`:
        only after confirmed `UPDATE 1` + `COMMIT`);
      - verify restoration via `SELECT` (`analytics_legacy_bootstrap_enabled = false`,
        `analytics_legacy_bootstrap_policy = <baseline>`, `analytics-legacy-bootstrap-drain`
-       `cron.job.active = false`, `protected_page_refresh_cadence` still `'off'`,
-       `'report'`, or unset, and zero install/drain rows since `run_started_at` —
-       escalating immediately on any mismatch);
-     - unpause **ONLY `paused_by_run_jobids`** that still match this run's
-       pre-pause snapshot (`active = false` and unchanged `schedule` / `command`),
-       and verify `cron.job` matches the recorded baseline snapshot; and
+       `cron.job.active = false`, `protected_page_refresh_cadence` matching the
+       run-type-specific baseline — `'off'`, `'report'`, or unset for canary
+       runs and non-exception fleet runs, or matching the card-approved `'on'`
+       baseline when a fleet card explicitly accepts cadence sweeps — and zero
+       install/drain rows since `run_started_at`, escalating immediately on any
+       mismatch);
+     - **for canary runs with `paused_by_run_jobids`**, BEFORE restoring any
+       paused job, complete the **full expected-paused-state & quiescence check**:
+       verify the **full `cron.job` table** (`SELECT jobid, jobname, schedule, active, database, username, nodename, nodeport, command FROM cron.job ORDER BY jobid;`
+       plus SQL wrappers) matches the Step 1 baseline snapshot with only
+       `paused_by_run_jobids` rows having `active = false`, verify
+       `protected_page_refresh_cadence` still matches the recorded Step 1
+       baseline, and verify quiescence (zero non-exempt/unattributed
+       `refresh-tokens` rows in `net.http_request_queue`, zero new/running
+       non-exempt refresh runs in `cron.job_run_details` / `pg_stat_activity`,
+       and zero masked `pg_stat_activity` rows). If any drift or new/unresolved
+       refresh activity appears, **keep `paused_by_run_jobids` paused (`active =
+       false`)** and escalate immediately. Only when both checks pass, unpause
+       **ONLY `paused_by_run_jobids`** back to their recorded baseline `active`
+       state and verify `cron.job` matches the unmodified Step 1 baseline
+       snapshot; and
      - record outcome **`safe_abort_pre_enqueue`** (blocks fleet progression; no
        rollback-window closure receipt is demanded for a non-enqueued account).
   2. **If enqueue MAY have committed (ambiguous enqueue):** any attempted enqueue
@@ -1252,7 +1364,7 @@ Everything else is **unknown delivery**, not completion:
 
 In the unknown-delivery case (including an ambiguous drain enqueue), the worker
 stays disabled, no new request is issued, **the canary's `paused_by_run_jobids`
-`refresh-tokens` cron pauses stay active**, **revert is blocked for EVERY
+`refresh-tokens` cron jobs stay paused (`active = false`)**, **revert is blocked for EVERY
 account that could have been dispatched from this run's allowlist even if zero
 rows exist for that account**, and nothing is re-enabled until server-side
 completion or cancellation is established for that request id. Expired leases
@@ -1417,6 +1529,17 @@ explicitly **waived** during refresh verification, while
 reconciliation**, so a later expiry is not a success criterion. The grant's own
 expiry is read from the bound `facebook_user_credentials.token_expires_at`.
 
+**Record pre-release refresh reconciliation evidence (for §11 item 5).** Before
+releasing `paused_by_run_jobids` in §6.10, record the request-linked refresh
+reconciliation evidence from this step: the recorded `request_id`, the
+`net._http_response` handler JSON `status` / `error_code`, the pre-release
+`instagram_account_capabilities (credential_generation, generation_reason,
+permission_read_state, scopes_read_at)`, and the pre-release `social_accounts`
+health fields (`needs_reauth`, `failure_count`, `last_refresh_error`,
+`token_expires_at`). This pre-release snapshot is the reconciled refresh
+evidence/receipt used in §11 item 5 so subsequent post-closure scheduled sweeps
+cannot overwrite or mask a `committed_refresh_failed` closure.
+
 ### 6.9 Publish a second ordinary post
 
 A post that is not a Story, after the refresh, to prove ordinary publishing
@@ -1430,7 +1553,7 @@ that matches what happened — **never revert on an unresolved refresh,
 unresolved drain, or unknown delivery** (any ambiguous/unresolved drain blocks
 revert for every account that could have been dispatched from this run's
 allowlist, even if zero rows exist for that account), and **keep the canary's
-`refresh-tokens` sweep pause (`paused_by_run_jobids`) active until pending
+`paused_by_run_jobids` paused (`active = false`) until pending
 drain/refresh requests finish and rollback-window closure is verified**:
 
 Before releasing `paused_by_run_jobids` in any resolved branch (1–4) below:
@@ -1438,21 +1561,26 @@ Before releasing `paused_by_run_jobids` in any resolved branch (1–4) below:
   - If `baseline_policy_restored_by_run` is **not** `true`, run the §7.3 close
     transaction once (`UPDATE 1` + `COMMIT` -> record
     `baseline_policy_restored_by_run = true` only after confirmed `UPDATE 1` +
-    `COMMIT`; escalate immediately on 0 rows or ambiguous commit).
+    `COMMIT`; if the `COMMIT` acknowledgement is lost, follow §7.3's read-only
+    `SELECT` reconciliation path before retrying or marking restored; escalate
+    immediately on 0 rows or unexplained drift).
   - If `baseline_policy_restored_by_run = true` is **already** recorded (for
-    example, when resuming closure after a §6.10 item 5 unknown-delivery
-    escalation already restored the baseline policy with `enabled = false`),
+    example, when resuming closure after an escalation or reconcilable lost
+    `COMMIT` ack already restored the baseline policy with `enabled = false`),
     **do NOT re-run the one-time §7.3 `UPDATE`**; instead run the §7.3 `SELECT`
     verification to confirm `analytics_legacy_bootstrap_policy = <baseline>`,
     `analytics_legacy_bootstrap_enabled = false`, `analytics-legacy-bootstrap-drain`
     `cron.job.active = false`, and `protected_page_refresh_cadence` is `'off'`,
     `'report'`, or unset (never `'on'`), escalating immediately on any mismatch.
 - **Snapshot-matched release (under single-operator change freeze):** confirm
-  the **full `cron.job` table** (plus wrappers), `paused_by_run_jobids`, and
+  the **full `cron.job` table** (`SELECT jobid, jobname, schedule, active, database, username, nodename, nodeport, command FROM cron.job ORDER BY jobid;`,
+  plus wrappers), `paused_by_run_jobids`, and
   `protected_page_refresh_cadence` still match the expected paused state (the
   Step 1 baseline snapshot with only `paused_by_run_jobids` rows having
-  `active = false`, plus baseline `protected_page_refresh_cadence`; escalating
-  immediately on any added, edited, or re-enabled producer or cadence drift),
+  `active = false` and unchanged `schedule`, `database`, `username`, `nodename`,
+  `nodeport`, and `command`, plus baseline `protected_page_refresh_cadence`;
+  escalating immediately on any added, edited, or re-enabled producer,
+  execution-context change, or cadence drift),
   then unpause **ONLY `paused_by_run_jobids`** back to `active = true` (their
   recorded baseline `active` state) and verify `cron.job` matches the unmodified
   Step 1 baseline snapshot.
@@ -1735,12 +1863,24 @@ SELECT a.id AS social_account_id,
 
 ### 7.3 Per run
 
-The order is the canary's: preflight, then record the run start time and,
-with guarded updates in one transaction (the stored policy still equals the
-baseline, the switch is still `false`), set the allowlist to exactly the run's
-ids (**at most 5, Instagram ids only, never a `curemedkw` account**) with
-`max_accounts_per_run` 5, the SQL ceiling, and enable the worker; then invoke
-once from inside the database and keep the request id.
+The fleet run does **not** pause `refresh-tokens` cron jobs globally (`paused_by_run_jobids`
+is for the canary; fleet runs rely on §7.1's `> 8 days` expiry buffer, the
+low-activity window outside sweep ticks, and Card 2's §7.5 refresh decision,
+including approved `'on'` cadence baselines). Instead, each fleet run executes the
+**fleet's own dispatch preflight** (§7.2, baseline settings and
+`analytics-legacy-bootstrap-drain` `active = false` checks, each candidate's
+`token_expires_at > now() + interval '8 days'`, and Card 2's read-only grant
+`token_expires_at` preflight), and reuses **only the shared execution
+mechanics** from canary §6.2–§6.4: record the run start time and, with guarded
+updates in one transaction (the stored policy still equals the baseline, the
+switch is still `false`, `baseline_policy_restored_by_run = false`), set the
+allowlist to exactly the run's ids (**at most 5, Instagram ids only, never a
+`curemedkw` account**) with `max_accounts_per_run` 5, the SQL ceiling, and
+enable the worker (taking §6.2's `safe_abort_pre_enqueue` recovery with the
+fleet's run-type-specific cadence check and no `paused_by_run_jobids` unpause if
+aborted before confirmed enqueue); then invoke once from inside the database and
+keep the request id, followed by §6.4's wait-then-guarded-shutdown and DB
+reconciliation.
 
 **The drain is waited for while the run's policy is still enabled** up to the
 **75 s enqueue-to-response deadline** (covering up to 30 s of `pg_net` queue
@@ -1921,7 +2061,11 @@ above — never refreshed. The refresh and its result table are those of §6.8
 verification explicitly waives `instagram_content_publish` while keeping
 `permission_read_state = 'ok'`, non-null `scopes_read_at`, and confirmed
 `BUSINESS`**); each refresh is a production write per account and is listed on
-the card. Nothing is published on customer accounts.
+the card. Record the same pre-release request-linked refresh reconciliation
+evidence as §6.8 (`request_id`, handler JSON `status` / `error_code`,
+reconciled `credential_generation`, `generation_reason`, and `social_accounts`
+health fields) for every attempted account so §11 item 5 verifies the supervised
+outcome from reconciled pre-release evidence. Nothing is published on customer accounts.
 
 **Close of each run and of the fleet: one transaction (idempotent via
 `baseline_policy_restored_by_run`).** The close is one transaction that locks
@@ -1936,18 +2080,44 @@ else has taken the worker (or the close already ran): the transaction changes
 neither row, the run stops, and the owner is told.
 
 Record `baseline_policy_restored_by_run = true` **only after confirmed `UPDATE 1`
-+ `COMMIT`** (never before `COMMIT`; if `UPDATE` updates 0 rows or the commit
-outcome is ambiguous, escalate immediately without marking restored). Whenever
-`baseline_policy_restored_by_run = true` is already recorded (for example, when
-resuming closure after an escalation or abort that already restored the
-baseline), **do NOT re-run the one-time `UPDATE` below** — use the `SELECT`
-verification query instead to confirm baseline policy, `enabled = false`,
-`analytics-legacy-bootstrap-drain` `cron.job.active = false`, and
-`protected_page_refresh_cadence` (for canary runs and fleet runs without an
-owner-approved cadence-sweep exception: `'off'`, `'report'`, or unset — never
-`'on'`; when a fleet card explicitly accepts `protected_page_refresh_cadence =
-'on'`, verify it matches that approved baseline),
-escalating immediately on any mismatch:
++ `COMMIT`** (never before `COMMIT`; if `UPDATE` updates 0 rows, escalate
+immediately without marking restored).
+
+**Lost-`COMMIT`-acknowledgement reconciliation (unknown commit outcome):** if
+the session disconnects or loses the `COMMIT` acknowledgement for the restore
+transaction, treat it as an **unknown outcome** — do **not** assume it rolled
+back, do **not** mark `baseline_policy_restored_by_run = true`, and do **not**
+blind-retry the `UPDATE` (if PostgreSQL committed, a blind retry will match 0
+rows because `<the-policy-this-run-wrote>` is gone). On escalation, run the
+read-only `SELECT` reconciliation query below against BOTH the Step 1 baseline
+snapshot and `<the-policy-this-run-wrote>`:
+1. **Already restored at baseline:** if `analytics_legacy_bootstrap_policy = <baseline>`,
+   `analytics_legacy_bootstrap_enabled = false`, `analytics-legacy-bootstrap-drain`
+   `cron.job.active = false`, and `protected_page_refresh_cadence` matches the
+   run-type-specific baseline, the original `COMMIT` applied — **do NOT re-run
+   the `UPDATE`**, record `baseline_policy_restored_by_run = true` (noting
+   read-only `SELECT` reconciliation after lost `COMMIT` ack), and proceed with
+   any remaining close checks.
+2. **Still holding this run's written policy with `enabled = false`:** the
+   original restore did not apply — re-run the guarded one-time `UPDATE 1` +
+   `COMMIT` once and record `baseline_policy_restored_by_run = true` only after
+   confirmed `UPDATE 1` + `COMMIT`.
+3. **Any other state (`enabled = true`, or `policy` matches neither baseline nor
+   this run's value):** another actor took the worker or state drifted — make no
+   write, keep `paused_by_run_jobids` paused (`active = false`) if in a canary
+   window, and escalate immediately to the owner.
+
+Whenever `baseline_policy_restored_by_run = true` is already recorded (for
+example, after confirmed `UPDATE 1` + `COMMIT`, or after read-only `SELECT`
+reconciliation of a lost `COMMIT` ack, or when resuming closure after an
+escalation or abort that already restored the baseline), **do NOT re-run the
+one-time `UPDATE` below** — use the `SELECT` verification query instead to
+confirm baseline policy, `enabled = false`, `analytics-legacy-bootstrap-drain`
+`cron.job.active = false`, and `protected_page_refresh_cadence` (for canary runs
+and fleet runs without an owner-approved cadence-sweep exception: `'off'`,
+`'report'`, or unset — never `'on'`; when a fleet card explicitly accepts
+`protected_page_refresh_cadence = 'on'`, verify it matches that approved
+baseline), escalating immediately on any mismatch:
 
 ```sql
 BEGIN;
@@ -1966,7 +2136,8 @@ UPDATE public.app_settings
                 WHERE key = 'analytics_legacy_bootstrap_enabled' AND value = 'false'::jsonb);
 
 -- One row updated + COMMIT confirmed -> record baseline_policy_restored_by_run = true.
--- Zero rows (when not already restored) or ambiguous commit -> report/escalate, do not force.
+-- Zero rows (when not already restored) -> report/escalate, do not force.
+-- Lost COMMIT ack -> run the read-only SELECT reconciliation below before retrying or marking restored.
 SELECT key, value
   FROM public.app_settings
  WHERE key IN ('analytics_legacy_bootstrap_enabled','analytics_legacy_bootstrap_policy')
@@ -1974,7 +2145,7 @@ SELECT key, value
 COMMIT;
 
 -- Read-only verification path when baseline_policy_restored_by_run = true
--- (and for pre-release snapshot/cadence verification):
+-- (and for lost-COMMIT-ack reconciliation or pre-release snapshot/cadence verification):
 SELECT key, value
   FROM public.app_settings
  WHERE key IN (
@@ -1984,7 +2155,7 @@ SELECT key, value
  )
  ORDER BY key;
 
-SELECT jobid, jobname, active, schedule, command
+SELECT jobid, jobname, active, database, username, nodename, nodeport, schedule, command
   FROM cron.job
  ORDER BY jobid;
 ```
@@ -2256,9 +2427,11 @@ master switch is still `false` (recording `baseline_policy_restored_by_run =
 true` only after confirmed `UPDATE 1` + `COMMIT`), and changes neither row when
 either condition fails. If `baseline_policy_restored_by_run = true` is already
 recorded, use §7.3's `SELECT` verification instead of re-running the one-time
-`UPDATE`; if the policy is not ours, the switch has been re-enabled, or any
-mismatch/ambiguous commit occurs, another operator changed the settings — report
-and escalate instead of overwriting.
+`UPDATE`; if the `COMMIT` acknowledgement was lost, follow §7.3's read-only
+`SELECT` reconciliation path before retrying or marking restored; if the policy
+is not ours, the switch has been re-enabled, or any unexplained mismatch occurs,
+another operator changed the settings — report and escalate instead of
+overwriting.
 
 Then, per account, one of:
 
@@ -2330,7 +2503,10 @@ like the ones installed before 2026-11-15.
    protected refresh (`credential_generation = receipt.capability_generation`),
    and `credential_refreshed` (on success) or `credential_refresh_failed` (on
    committed failure) afterwards, with strict `credential_generation >
-   receipt.capability_generation`.
+   receipt.capability_generation` against the install receipt (while on runs
+   where an owner card explicitly approved scheduled sweeps, live
+   `credential_generation >= reconciled_refresh_generation` against the
+   reconciled refresh evidence/receipt captured in §6.8 / §7.3).
 3. Every id of every run was reconciled against its database rows and has a
    terminal outcome; each terminal refusal appears in the final reconnect
    report; every response entry belonged to its run. No bootstrap receipt, job
@@ -2384,11 +2560,16 @@ like the ones installed before 2026-11-15.
      `analytics_legacy_bootstrap_policy = <baseline>` verified via §7.3
      `SELECT` when `baseline_policy_restored_by_run = true`,
      `analytics-legacy-bootstrap-drain` `active = false`,
-     `protected_page_refresh_cadence` `'off'`, `'report'`, or unset, and
-     `paused_by_run_jobids` restored to baseline `active` state matching the
-     snapshot) and record **`safe_abort_pre_enqueue`** **without** demanding a
-     rollback-window closure receipt for an unattested/non-enqueued account
-     (**blocks fleet progression**).
+     `protected_page_refresh_cadence` matching the run-type-specific baseline —
+     `'off'`, `'report'`, or unset for canary runs and non-exception fleet runs,
+     or matching the card-approved `'on'` baseline when a fleet card explicitly
+     accepts cadence sweeps — and, for canary runs with `paused_by_run_jobids`,
+     full expected-paused-state `cron.job` + cadence check and quiescence
+     verification completed before restoring `paused_by_run_jobids` to baseline
+     `active` state matching the unmodified Step 1 snapshot) and record
+     **`safe_abort_pre_enqueue`** **without** demanding a rollback-window
+     closure receipt for an unattested/non-enqueued account (**blocks fleet
+     progression**).
    - **Safe abort record (no install after enqueue):** if §6.4/§6.5 resolved
      cleanly on the server side with zero install receipt / binding / capability
      row attributable to the run (and no unresolved drain or force refresh), §9
@@ -2430,6 +2611,31 @@ like the ones installed before 2026-11-15.
      verified.
 5. **Supervised force-refresh verification (successful refreshes vs. failure
    commits vs. post-refresh failures) + mandatory pre-call `BUSINESS` proof:**
+   - **Pre-release reconciliation evidence vs. live health (prevents post-closure
+     sweep masking):** verify every supervised force-refresh outcome (`refreshed`
+     vs. `committed_refresh_failed` failure commit or post-refresh
+     verification/publication failure) against the **pre-release request-linked
+     reconciliation evidence captured in §6.8 / §7.3 BEFORE `paused_by_run_jobids`
+     release** (`request_id`, handler JSON outcome, `reconciled_refresh_generation`,
+     `generation_reason`, and pre-release `social_accounts` health fields), and
+     **check live account health separately**. Because scheduled refreshes may
+     resume after closure (or run under an owner-approved sweep card), a later
+     authorized sweep can advance `credential_generation`, change
+     `generation_reason`, and clear `failure_count` / `last_refresh_error` —
+     never let a post-closure sweep mask a `committed_refresh_failed` closure or
+     make an approved sweep run fail final verification:
+     - Against the **install receipt** (`analytics_legacy_bootstrap_receipts`
+       scoped to the same `social_account_id` and `receipt.id`), require strict
+       `reconciled_refresh_generation > receipt.capability_generation` (and
+       monotonic live `credential_generation > receipt.capability_generation`).
+     - When **an owner card explicitly approves scheduled sweeps** (for
+       example, an approved fleet cadence-sweep card or permitted post-closure
+       sweep), reconcile the supervised outcome against the pre-release refresh
+       receipt/evidence (`reconciled_refresh_generation`) and accept live
+       `credential_generation >= reconciled_refresh_generation` (`=` if no later
+       sweep ran, `>` if an approved sweep advanced it afterwards); when no
+       post-closure sweep was approved/run, `live.credential_generation =
+       reconciled_refresh_generation`.
    - **Pre-call `BUSINESS` proof for EVERY attempted account:** pre-call
      `BUSINESS` evidence is on record for **every account that had a supervised
      force-refresh attempt invoked** (`refresh-tokens` with `force: true` —
@@ -2442,35 +2648,46 @@ like the ones installed before 2026-11-15.
      and any analytics-only approved account is listed with that approval
      (analytics-only approval waives only the publish scope, never `BUSINESS`).
    - **Successful supervised refreshes (reported as `refreshed` and verified):**
-     apply the refresh-success assertions only to these accounts: `needs_reauth
-     = false`, `failure_count` and `last_refresh_error` cleared, strict
-     `credential_generation > receipt.capability_generation` (for the same
-     account and install receipt) with `generation_reason =
-     'credential_refreshed'`, `permission_read_state = 'ok'` with non-null
+     apply the refresh-success assertions only to these accounts (verified from
+     §6.8 / §7.3 pre-release reconciliation evidence, with live state checked
+     separately): `needs_reauth = false`, `failure_count` and
+     `last_refresh_error` cleared, strict `reconciled_refresh_generation >
+     receipt.capability_generation` (for the same account and install receipt)
+     with pre-release `generation_reason = 'credential_refreshed'` (and live
+     `credential_generation >= reconciled_refresh_generation` when scheduled
+     sweeps are owner-approved), `permission_read_state = 'ok'` with non-null
      `scopes_read_at` (and `instagram_content_publish` for canary/Story-ready
      accounts; waived for owner-approved analytics-only Business accounts per
-     §6.8), `social_accounts.token_expires_at IS NULL`, and bound
-     `facebook_user_credentials.token_expires_at` verified (and in
+     §6.8), `social_accounts.token_expires_at IS NULL` at reconciliation, and
+     bound `facebook_user_credentials.token_expires_at` verified (and in
      manual-coverage runs re-checked to return exact 1 non-null row pre-refresh
      per §7.3).
    - **Committed failure (`failure commit` — `failed` or `needs_reauth` from
      `record_meta_refresh_failure`):** do **not** apply success assertions.
-     Verify separately using its failure record (`failed` or `needs_reauth`
-     status, `failure_count` / `last_refresh_error` / `needs_reauth` state),
-     strict `credential_generation > receipt.capability_generation` with
-     `generation_reason = 'credential_refresh_failed'`, **no revert**
+     Verify separately from the **§6.8 / §7.3 pre-release reconciliation
+     evidence captured before pause release** using its failure record
+     (`failed` or `needs_reauth` status, `failure_count` / `last_refresh_error`
+     / `needs_reauth` state), strict `reconciled_refresh_generation >
+     receipt.capability_generation` with pre-release `generation_reason =
+     'credential_refresh_failed'` (accepting live `credential_generation >=
+     reconciled_refresh_generation` if an approved post-closure sweep ran later;
+     checking current live health separately so a later sweep does not erase
+     the `committed_refresh_failed` closure record), **no revert**
      (`REVERT_GENERATION_MOVED`), and closure/recovery evidence
      (`committed_refresh_failed` on canary + §7.4 protected reconnect recovery,
      never counting toward fleet progression).
    - **Refresh commit followed by post-refresh verification or publication
      failure (`generation_reason = 'credential_refreshed'`, then §6.8
      verification or §6.9 second ordinary post failed):** do **not** apply the
-     full success/publication pass. Verify separately using strict
-     `credential_generation > receipt.capability_generation` with
-     `generation_reason = 'credential_refreshed'`, recorded failing
+     full success/publication pass. Verify separately from the **§6.8 / §7.3
+     pre-release reconciliation evidence captured before pause release** using
+     strict `reconciled_refresh_generation > receipt.capability_generation` with
+     pre-release `generation_reason = 'credential_refreshed'` (and live
+     `credential_generation >= reconciled_refresh_generation`), recorded failing
      post-refresh verification or publication step, **no revert**
      (`REVERT_GENERATION_MOVED`), closure outcome `committed_refresh_failed`,
-     recovery/investigation escalation, and blocked fleet progression.
+     recovery/investigation escalation, and blocked fleet progression (checking
+     current live health separately).
    Accounts installed but deliberately not refreshed (confirmed non-Business,
    inconclusive read, not Story-ready, or deferred) are listed with their
    explicit terminal outcome or deadline and reason. Each force-refresh attempt
@@ -2496,8 +2713,13 @@ like the ones installed before 2026-11-15.
    transaction returned explicit `ROLLBACK` before commit, never inferred from
    empty queue/response/install tables after an unacknowledged commit), which
    verify pre-enqueue restoration (baseline `policy`, `enabled = false`, drain
-   inactive, cadence inert, zero install/drain rows, and `paused_by_run_jobids`
-   restored matching snapshot) **without** demanding a rollback-window closure
+   inactive, `protected_page_refresh_cadence` matching the run-type-specific
+   baseline — `'off'`, `'report'`, or unset for canary and non-exception fleet
+   runs, or matching the card-approved `'on'` baseline for approved fleet runs —
+   zero install/drain rows, and, for canary runs with `paused_by_run_jobids`,
+   full expected-paused-state `cron.job` + cadence check and quiescence
+   verification completed before restoring `paused_by_run_jobids` matching
+   the unmodified Step 1 snapshot) **without** demanding a rollback-window closure
    receipt for a non-enqueued account. **The operator's attempt-budget
    exclusion list is empty of the accounts whose moment has passed, and every
    account still on it is listed in the report with the moment it clears.** Any
@@ -2505,11 +2727,17 @@ like the ones installed before 2026-11-15.
    only after verifying under `/tmp/postora-deploy.lock` that it was not a
    symlink and still belonged to the backfill, and any borrowed marker was left
    untouched.
-9. Two weeks later: the after-query again; the backfilled accounts are
-   still `needs_reauth = false`, their bound credential has not expired (with
-   zero `NULL`-expiry grants left under an unapproved manual-coverage
-   exception), and a refresh attempt has been recorded for them since the
-   backfill; and a count of active Instagram accounts connected since the
+9. Two weeks later: the after-query again; for **verified successes** (accounts
+   verified as Story-ready or owner-approved analytics-only successes whose
+   supervised refresh succeeded), confirm they are still `needs_reauth = false`,
+   their bound credential has not expired (with zero `NULL`-expiry grants left
+   under an unapproved manual-coverage exception), and a refresh attempt has
+   been recorded for them since the backfill; check **committed-failure /
+   latched accounts and approved retained exceptions**
+   (`installed_non_business_exception`, `installed_inconclusive_exception`)
+   separately against their recorded §7.4 recovery plan or owner-approved
+   exception plan (monitoring owner, reconnect deadline, or next review date);
+   and report a count of active Instagram accounts connected since the
    backfill that have no row, which measures the recurrence of the legacy
    connect branch.
 
