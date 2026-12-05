@@ -185,15 +185,36 @@ async function findOwnedWhatsAppAccount(
   return data ? { id: data.id } : null;
 }
 
-async function findInstance(admin: any, socialAccountId: string): Promise<EvolutionInstanceRow> {
+/** The service-role slice the pairing-row lookup uses. */
+interface InstanceLookupAdmin {
+  from(table: string): {
+    select(columns: string): {
+      eq(column: string, value: string): {
+        maybeSingle(): PromiseLike<{ data: unknown; error: unknown }>;
+      };
+    };
+  };
+}
+
+// A missing pairing row is null; a failed read still throws, so it can never read
+// as "no instance" (AGENTS.md rule 3).
+async function findInstanceOrNull(
+  admin: InstanceLookupAdmin,
+  socialAccountId: string,
+): Promise<EvolutionInstanceRow | null> {
   const { data, error } = await admin
     .from("whatsapp_evolution_instances")
     .select("social_account_id, instance_name, jwt_key, last_qr, last_sync_at, sync_started_at, last_sync_outcome")
     .eq("social_account_id", socialAccountId)
     .maybeSingle();
   if (error) throw error;
+  return (data as EvolutionInstanceRow | null) ?? null;
+}
+
+async function findInstance(admin: InstanceLookupAdmin, socialAccountId: string): Promise<EvolutionInstanceRow> {
+  const data = await findInstanceOrNull(admin, socialAccountId);
   if (!data) throw new BridgeError("Direct QR instance not found", 404);
-  return data as EvolutionInstanceRow;
+  return data;
 }
 
 /**
@@ -423,7 +444,9 @@ async function resubscribeWebhook(context: Awaited<ReturnType<typeof authenticat
 async function getQrStatus(admin: any, userId: string, body: BridgeBody) {
   if (!body.social_account_id) throw new BridgeError("social_account_id is required", 400);
   const account = await findOwnedAccount(admin, userId, body.social_account_id);
-  const instance = await findInstance(admin, body.social_account_id);
+  // Ownership first: an unknown or foreign account is still a 404. A missing pairing
+  // row is answered by getQrStatusResult as instance_not_found (issue #663).
+  const instance = await findInstanceOrNull(admin, body.social_account_id);
   const api = createEvolutionApi();
   try {
     return await getQrStatusResult({

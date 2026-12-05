@@ -1250,3 +1250,49 @@ Deno.test("getQrStatusResult: instance_not_found + close on active account deact
   assertEquals(rpcCalls.filter((c) => c.name === "save_owned_evolution_state").length, 0);
   assertEquals(autoImportCalls, 0);
 });
+
+Deno.test("getQrStatusResult: a missing instance row answers instance_not_found, writes one refusal log and makes no claim or provider call (issue #663)", async () => {
+  const getQrStatusResult = await loadGetQrStatusResult();
+  for (const refreshQr of [false, true]) {
+    const { deps, calls } = createDeps();
+
+    const result = await getQrStatusResult(deps, {
+      account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+      instance: null,
+      refreshQr,
+    });
+
+    assertEquals(result, { success: true, social_account_id: "acc-1", qr: null, state: "instance_not_found" });
+    assertEquals(targets(calls), ["logMissingInstance"]);
+  }
+});
+
+Deno.test("getQrStatusResult: a missing instance row wins over a durable number_mismatch (issue #663)", async () => {
+  const getQrStatusResult = await loadGetQrStatusResult();
+  const { deps, calls } = createDeps();
+
+  const result = await getQrStatusResult(deps, {
+    account: { id: "acc-1", platform_user_id: "96597950350", is_active: true, account_metadata: { number_mismatch: true } },
+    instance: null,
+    refreshQr: false,
+  });
+
+  assertEquals(result, { success: true, social_account_id: "acc-1", qr: null, state: "instance_not_found" });
+  assertEquals(targets(calls), ["logMissingInstance"]);
+});
+
+Deno.test("getQrStatusResult: a missing instance row still answers instance_not_found when the refusal log rejects (issue #663)", async () => {
+  const getQrStatusResult = await loadGetQrStatusResult();
+  const { deps } = createDeps();
+
+  const result = await getQrStatusResult(
+    { ...deps, logMissingInstance: () => Promise.reject(new Error("system_logs unavailable")) },
+    {
+      account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+      instance: null,
+      refreshQr: true,
+    },
+  );
+
+  assertEquals(result, { success: true, social_account_id: "acc-1", qr: null, state: "instance_not_found" });
+});

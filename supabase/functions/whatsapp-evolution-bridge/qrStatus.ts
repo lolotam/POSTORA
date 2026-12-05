@@ -66,7 +66,8 @@ export interface QrStatusDeps {
 
 export interface QrStatusInput {
   account: QrStatusAccount & { is_active: boolean };
-  instance: QrStatusInstance;
+  /** `null` when the account exists but its pairing row is gone (issue #663). */
+  instance: QrStatusInstance | null;
   refreshQr: boolean;
 }
 
@@ -318,6 +319,21 @@ export async function getQrStatusResult(
   input: QrStatusInput,
 ): Promise<QrStatusResult> {
   const { account, instance } = input;
+  // Issue #663: the owner's account exists but its pairing row was removed before
+  // this request could read it. No provider call is possible without an instance
+  // name, and reconnect_qr refuses the same account (reconnect.ts answers
+  // reconnect_unavailable), so restarting setup is the only action that works.
+  // That is why this is answered before a durable number_mismatch, whose card
+  // offers a reconnect.
+  if (!instance) {
+    await recordMissingInstanceRefusal(deps.logMissingInstance, account.id);
+    return {
+      success: true,
+      social_account_id: account.id,
+      qr: null,
+      state: "instance_not_found",
+    };
+  }
   // A durable mismatch from an earlier refusal is answered before any provider call:
   // the session was already logged out, so polling would only see a closed instance
   // and could never clear the flag that must reach the owner.
