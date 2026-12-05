@@ -567,7 +567,7 @@ Nothing in §6 or later runs before Waleed answers a card that states:
   the `account_type = 'BUSINESS'` requirement before supervised refresh);
 - the result of the `account_type` probe, and whether the Page-linked Story
   history item of §3.2.4 was conclusive;
-- the canary account with its `token_expires_at` (`token_expires_at IS NOT NULL AND token_expires_at > now() + interval '8 days'` — **tight-deadline / short-expiry canary waivers are disallowed**, because `refresh-tokens/index.ts` and SQL have no per-account sweep exclusion), the **mandatory canary sweep-exclusion & single quiescence gate** required before **every** canary (§6.1–§6.2: after read-only pre-mutation checks pass — including `rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')` with zero masked `pg_stat_activity` rows scoped by `backend_type`, `current_setting('cron.use_background_workers', true)` + `current_setting('port')::int` + `cron.job` `(database, nodename, nodeport)` execution-context checks — pause in one transaction every `active = true` `refresh-tokens` `cron.job` that fails the fail-closed allow-rule — remaining unpaused ONLY when its command is a single verified `refresh-tokens` invocation (single literal `net.http_post` call; never multi-statement/wrapped/multi-call) whose actual `body` argument is a fixed, parseable JSON literal with a non-empty string array `platforms` excluding `'instagram'` case-insensitively AND no `accountId`/`accountIds` targeting the canary — recording `orig_pid`, `orig_backend_start`, `orig_xid = pg_current_xact_id()` before `COMMIT` and `paused_by_run_jobids`; verify `protected_page_refresh_cadence.mode IN ('off', 'report')` or unset in `app_settings`; verify prior runs of paused jobs finished via `cron.job_run_details` after confirming `cron.log_run = on` plus `backend_type`-aware unmasked `pg_stat_activity` snapshots; and pass the single quiescence gate by selecting `body` from `net.http_request_queue` with the unified positive JSON-body attribution rule shared by Step 3 and Step 4, tracking non-exempt/unattributed IDs, recording `queue_empty_at`, matching `net._http_response` JSON handler bodies, and waiting `>= 180 s` after `queue_empty_at` after verifying deployed gateway/`workerTimeoutMs` ~`150 s` ceilings, corroborated only by `system_logs (source, created_at)`, `token_refresh_history (trigger_type, created_at)`, and open `meta_account_refresh_captures`), its release condition (kept paused (`active = false`) through **every** canary outcome including unknown-delivery escalation until pending drain/refresh requests finish on the server side, §6.10 closure is verified, baseline policy + `enabled = false` are restored/verified via `baseline_policy_restored_by_run`, and only `paused_by_run_jobids` matching the snapshot are restored — or guarded pre-enqueue abort restoration requiring full expected-paused-state and full Step 3 quiescence proof if aborted before confirmed enqueue), the explicit **canary rollback-window close deadline** (strictly before releasing the sweep pause or any earliest eligible scheduled `refresh-tokens` sweep tick across expiry and cadence paths), and **every
+- the canary account with its `token_expires_at` (`token_expires_at IS NOT NULL AND token_expires_at > now() + interval '8 days'` — **tight-deadline / short-expiry canary waivers are disallowed**, because `refresh-tokens/index.ts` and SQL have no per-account sweep exclusion), the **mandatory canary sweep-exclusion & single quiescence gate** required before **every** canary (§6.1–§6.2: after read-only pre-mutation checks pass — including `current_setting('track_activities') = 'on'` AND `rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')` with zero `pg_stat_activity` rows (`pid <> pg_backend_pid()`) having `query = '<insufficient privilege>'`, `state = 'disabled'`, or `state IS NULL` on `('client backend', 'parallel worker', 'background worker')`, while allowing `state IS NULL` on `pg_net%` and PostgreSQL auxiliary processes; `current_setting('cron.use_background_workers', true)` + `current_setting('port')::int` + `pg_control_system().system_identifier` + `cron.job` `(database, nodename, nodeport)` execution-context checks requiring `database = current_database()` in every mode and strict loopback/cluster-verified `(nodename, nodeport)` in connection mode — pause in one transaction **EVERY** `active = true` `cron.job` that invokes or could ambiguously invoke `refresh-tokens` — **zero exempt `refresh-tokens` jobs allowed during canary**, while unrelated non-`refresh-tokens` jobs whose literal target URL is another function stay active — recording `orig_pid`, `orig_backend_start`, `orig_xid = pg_current_xact_id()` before `COMMIT` and `paused_by_run_jobids`; verify `protected_page_refresh_cadence.mode IN ('off', 'report')` or unset in `app_settings`; verify prior runs of all `refresh-tokens` jobs finished via `cron.job_run_details` after confirming `cron.log_run = on` plus visibility-gated `pg_stat_activity` snapshots; and pass the single quiescence gate by draining **every** `/functions/v1/refresh-tokens` row and any unparseable/ambiguous row in `net.http_request_queue`, tracking all observed `id`s, recording `queue_empty_at`, matching `net._http_response` JSON handler bodies, verifying `pg_net` worker liveness separately via `EXISTS (SELECT 1 FROM pg_stat_activity WHERE backend_type LIKE 'pg_net%')`, and waiting `>= 180 s` after `queue_empty_at` after verifying deployed gateway/`workerTimeoutMs` ~`150 s` ceilings, corroborated only by `system_logs (source, created_at)`, `token_refresh_history (trigger_type, created_at)`, and open `meta_account_refresh_captures`), its release condition (kept paused (`active = false`) through **every** canary outcome including unknown-delivery escalation until pending drain/refresh requests finish on the server side, §6.10 closure is verified, baseline policy + `enabled = false` are restored/verified via `baseline_policy_restored_by_run`, and only `paused_by_run_jobids` matching the snapshot are restored — or guarded pre-enqueue abort restoration requiring bootstrap-scoped no-enqueue proof, full expected-paused-state, and full Step 3 quiescence proof if aborted before confirmed enqueue), the explicit **canary rollback-window close deadline** (strictly before releasing the sweep pause or any earliest eligible scheduled `refresh-tokens` sweep tick across expiry and cadence paths), and **every
   publication the canary makes on it: one real, public Reel, its Story, and a
   second ordinary post after the supervised refresh.** If the canary is a customer
   account, the customer's agreement must cover all three;
@@ -666,9 +666,9 @@ revertible:
   (`capability_state = 'missing'`), and `attaches_shared_grant = false`;
 - its `token_expires_at` is **non-null**, is recorded on the card, and is **more
   than 8 days away**: in `supabase/functions/refresh-tokens/index.ts`, scheduled
-  sweeps (`cron.job` entries invoking `refresh-tokens`, e.g.,
-  `refresh-tokens-long-lived` `30 */6 * * *` in `20260118004934` or
-  `refresh-social-tokens-hourly` `0 * * * *` if present) select Instagram
+  sweeps (`cron.job` entries invoking `refresh-tokens`; in live Contabo
+  production `cron.job` has only one `refresh-tokens` job: `jobid = 16`,
+  `jobname = 'refresh-tokens'`, `schedule = '0 * * * *'`) select Instagram
   accounts via **two** paths: (1) expiry-driven selection inside 7 days before
   expiry (`tokenNeedsRefresh` at `refresh-tokens/index.ts:4343-4380`,
   `_shared/tokenExpiryConstants.ts:83-88`), and (2) protected cadence selection
@@ -695,53 +695,58 @@ revertible:
      or unset/absent — never `'on'`, failing closed on unreadable shape),
      `cron.log_run = 'on'` (`SHOW cron.log_run;`, failing closed if `cron.log_run`
      is disabled because `cron.job_run_details` cannot verify prior cron runs),
-     and full `pg_stat_activity` visibility (`rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')`
-     verified via `pg_roles` **and** zero `pg_stat_activity` rows with
-     `query = '<insufficient privilege>'` across all rows OR `state IS NULL`
-     outside the expected non-SQL auxiliary background processes
-     `backend_type IN ('autovacuum launcher', 'background writer', 'checkpointer', 'logical replication launcher', 'pg_cron launcher', 'walwriter', 'archiver', 'slotsync worker', 'io worker')`
-     — keeping `client backend`, `background worker`, `parallel worker`, and
-     `pg_net%` subject to `state IS NULL` via `COALESCE(backend_type, '') NOT IN (...)`;
-     masked activity is inconclusive, never absent).
-  2. **Fail-closed `cron.job` filter & single-transaction pause:** before taking
-     the baseline, verify cross-owner visibility of **all owners' rows** in both
-     `cron.job` and `cron.job_run_details` (via `pg_policies` / `relrowsecurity`
-     and operator role privileges, since `pg_cron` may restrict a role to its
-     own rows) and authority to pause all selected jobs (`cron.alter_job`),
-     stopping before any mutation if either cannot be established; inspect
-     `current_setting('cron.use_background_workers', true)` and
-     `current_setting('port')::int` (live Contabo production runs
-     `cron.use_background_workers = 'off'` and `port = '5432'`, so `pg_cron`
-     runs job executions as `client backend` connections to `localhost:5432`
-     with `cron.job` `(nodename, nodeport, database, username)` =
-     `('localhost', 5432, 'postgres', 'postgres')` and
-     `('localhost', 5432, 'postgres', 'supabase_admin')`); then inspect
-     the **entire `cron.job` table** (`SELECT jobid, jobname, schedule, active, database, username, nodename, nodeport, command FROM cron.job ORDER BY jobid;`)
+     and full `pg_stat_activity` visibility (`current_setting('track_activities') = 'on'`
+     **and** `(rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER'))`
+     verified via `pg_roles` **and** `0` rows in `pg_stat_activity` where
+     `pid <> pg_backend_pid()` AND `(query = '<insufficient privilege>' OR state = 'disabled' OR (backend_type IN ('client backend', 'parallel worker', 'background worker') AND state IS NULL))`
+     — explicitly allowing `state IS NULL` for `backend_type LIKE 'pg_net%'` as
+     well as PostgreSQL auxiliary processes `'autovacuum launcher'`,
+     `'background writer'`, `'checkpointer'`, `'logical replication launcher'`,
+     `'pg_cron launcher'`, `'walwriter'`, `'archiver'`, `'slotsync worker'`,
+     `'io worker'`; masked or untracked activity is inconclusive, never absent).
+  2. **Fail-closed `cron.job` filter & single-transaction pause (ZERO exempt `refresh-tokens` jobs):**
+     before taking the baseline, verify cross-owner visibility of **all owners'
+     rows** in both `cron.job` and `cron.job_run_details` (via `pg_policies` /
+     `relrowsecurity` and operator role privileges, since `pg_cron` may restrict
+     a role to its own rows) and authority to pause all selected jobs
+     (`cron.alter_job`), stopping before any mutation if either cannot be
+     established; inspect `current_setting('cron.use_background_workers', true)`,
+     `current_setting('port')::int`, and `pg_control_system().system_identifier`
+     (verified live Contabo production facts: `cron.job` has ONLY ONE
+     `refresh-tokens` job in production — `jobid = 16`, `jobname = 'refresh-tokens'`,
+     `schedule = '0 * * * *'`, `nodename = 'localhost'`, `nodeport = 5432`,
+     `database = 'postgres'`, `username = 'supabase_admin'` — and every
+     `cron.job` row on Contabo uses `nodename = 'localhost', nodeport = 5432,
+     database = 'postgres'`; `pg_stat_activity` shows `pg_net 0.20.3 worker |
+     state = 'idle'`, `track_activities = 'on'`, `cron.use_background_workers =
+     'off'`, `port = '5432'`); then inspect the **entire `cron.job` table**
+     (`SELECT jobid, jobname, schedule, active, database, username, nodename, nodeport, command FROM cron.job ORDER BY jobid;`)
      and any SQL wrapper/function definitions called by scheduled jobs (e.g., via
      `pg_get_functiondef(...)`), recording the baseline `active` flag, `schedule`,
      `database`, `username`, `nodename`, `nodeport`, and `command` of every job
      so indirect `refresh-tokens` enqueue producers and cross-database/remote-node
      execution contexts are caught under the same fail-closed pause rule and
-     post-quiescence recheck. For connection-based `pg_cron`
-     (`current_setting('cron.use_background_workers', true) = 'off'`), require
-     for every refresh-capable or ambiguous job: `database = current_database()`
-     (`'postgres'`), `(nodename IN ('localhost', '127.0.0.1', '::1', '') OR nodename LIKE '/var/run/postgresql%')`,
-     **AND** `nodeport = current_setting('port')::int` (`5432`) (plus an
-     inspected local `username` whose wrappers are resolvable in this session)
-     — **fail closed if execution mode/`port` is uncertain or any
-     refresh-capable (or ambiguous) job mismatches `(database, nodename, nodeport)`
-     or targets an uninspected database/listener**.
-     A `refresh-tokens` job may remain unpaused **ONLY IF** its command is a
-     **single verified `refresh-tokens` invocation** (a single literal
-     `net.http_post` call — never multi-statement, wrapped, looped, or multi-call
-     commands) whose actual `body` argument is a fixed, parseable JSON literal
-     with a **non-empty string array `platforms`** excluding `'instagram'`
-     (case-insensitive) **AND** no `accountId` or `accountIds` targeting the
-     canary (such as `refresh-tokens-short-lived` and `refresh-tokens-medium-lived`
-     if verified). **Pause ANY job that could reach the canary — including any
-     multi-statement, multi-call, SQL-wrapped, ambiguous, dynamic/non-literal,
-     missing-`platforms`, `platforms: null`, empty `"platforms": []`,
-     non-string-array, or canary-targeting command/body.** Pause all selected
+     post-quiescence recheck. Require `database = current_database()` (`'postgres'`)
+     in **EVERY** `pg_cron` mode (both background-worker and connection mode).
+     In connection mode (`current_setting('cron.use_background_workers', true) = 'off'`),
+     reject empty `nodename` (`''`) and wildcard/unverified socket prefixes
+     (`LIKE '/var/run/postgresql%'`); accept **ONLY** `nodename IN ('localhost',
+     '127.0.0.1', '::1')` **AND** `nodeport = current_setting('port')::int`
+     (`5432`) verified to resolve to the inspected cluster
+     (`pg_control_system().system_identifier`), **failing closed otherwise** (or
+     if execution mode/`port` is uncertain, wrappers are unresolvable, or any
+     refresh-capable or ambiguous job targets another database/listener).
+     During the canary window, pause **EVERY `active = true` `cron.job` that
+     invokes or could ambiguously invoke `refresh-tokens`** (**ZERO exempt
+     `refresh-tokens` jobs allowed during canary!** — including any direct
+     `refresh-tokens` URL, multi-statement, multi-call, SQL-wrapped,
+     dynamic/non-literal, or ambiguous command), while unrelated
+     non-`refresh-tokens` jobs (whose literal target URL is another function
+     such as `process-scheduled-posts`, `observability-collector`, etc., and whose
+     wrappers if any do not invoke `refresh-tokens`) stay active under full-table
+     drift checks. Exempting any future `refresh-tokens` cron job during canary
+     is disallowed unless durable request-ID attribution and shared-grant
+     isolation are implemented in code/SQL first. Pause all selected
      `active = true` jobs in **ONE transaction** (`BEGIN; ... COMMIT;`) after
      first selecting and recording `orig_pid = pg_backend_pid()`,
      `orig_backend_start`, and `orig_xid = pg_current_xact_id()` inside `BEGIN`
@@ -751,29 +756,39 @@ revertible:
      run (rolling back the entire transaction if any job fails to pause).
   3. **Verify prior runs of paused jobs finished + pass the ONE single quiescence gate (§6.2):**
      confirm via `cron.job_run_details` (valid only after confirming `cron.log_run = 'on'`)
-     and fresh `pg_stat_activity` snapshots (including `backend_type`; excluding
-     `pg_backend_pid()`, `state = 'idle'`, and explicitly allowed continuing
-     jobs, **and failing closed if any row has `query = '<insufficient privilege>'`
-     across all rows OR `state IS NULL` outside the expected non-SQL auxiliary
-     background processes `backend_type IN ('autovacuum launcher', 'background writer', 'checkpointer', 'logical replication launcher', 'pg_cron launcher', 'walwriter', 'archiver', 'slotsync worker', 'io worker')`**
-     — keeping `client backend`, `background worker`, `parallel worker`, and
-     `pg_net%` subject to `state IS NULL`; masked activity is inconclusive,
-     never absent) that all prior runs of paused jobs have ended; select
-     `id, method, url, body` from `net.http_request_queue` using the **exact
-     same positive JSON-body attribution rule as Step 4** (counting every
-     unattributable row or response as non-exempt), record any observed
-     non-exempt/unattributed `net.http_request_queue` request IDs, wait until
-     `net.http_request_queue` has zero non-exempt/unattributed `refresh-tokens`
-     rows, and record `queue_empty_at`. Because **queue emptiness proves only
-     that requests exited the `pg_net` queue, NOT that execution finished**,
-     verify handler completion on `net._http_response` by observed request ID
-     (inspecting the final JSON body from `refresh-tokens`, and treating any
-     unattributable `refresh-tokens` response as non-exempt — timeouts or
-     gateway responses leave delivery ambiguous) **and** wait at least **180
-     seconds after `queue_empty_at`** after verifying deployed gateway and
-     edge-worker timeout ceilings (`$VOL/main/index.ts` `workerTimeoutMs`
-     ceiling ~`150 s` per `deploy-edge-function.md:172-173` and
-     `ai-image-worker/worker.ts:12`), using `system_logs (source, created_at)`,
+     for all `refresh-tokens`-producing or ambiguous `jobid`s from the Step 1
+     `cron.job` snapshot (`<all-refresh-jobids>`, including jobs already
+     `active = false` prior to Step 2) and fresh `pg_stat_activity` snapshots
+     (including `backend_type`; excluding `pg_backend_pid()`, `state = 'idle'`,
+     and verified unrelated non-`refresh-tokens` cron jobs whose literal target
+     URL is another function, **and failing closed if any row matches
+     `query = '<insufficient privilege>' OR state = 'disabled' OR (backend_type IN
+     ('client backend', 'parallel worker', 'background worker') AND state IS NULL)`**
+     — explicitly allowing `state IS NULL` for `backend_type LIKE 'pg_net%'` and
+     PostgreSQL auxiliary processes `'autovacuum launcher'`,
+     `'background writer'`, `'checkpointer'`, `'logical replication launcher'`,
+     `'pg_cron launcher'`, `'walwriter'`, `'archiver'`, `'slotsync worker'`,
+     `'io worker'`; masked or untracked activity is inconclusive, never absent)
+     that all prior runs of paused jobs have ended; select `id, method, url,
+     body` from `net.http_request_queue` (`WHERE url ILIKE '%/functions/v1/refresh-tokens%'`
+     plus any unparseable/ambiguous queue row whose URL is not positively an
+     unrelated non-`refresh-tokens` function — **every**
+     `/functions/v1/refresh-tokens` row and any unparseable/ambiguous row is
+     non-exempt), record all observed `id`s, wait until all paused cron producers
+     have stopped and `net.http_request_queue` has zero
+     `/functions/v1/refresh-tokens` or unparseable/ambiguous rows, and record
+     `queue_empty_at`. Because **queue emptiness proves only that requests exited
+     the `pg_net` queue, NOT that execution finished**, verify handler
+     completion on `net._http_response` by observed request ID (inspecting the
+     final JSON body from `refresh-tokens` — every `refresh-tokens` response is
+     non-exempt, and timeouts or gateway responses leave delivery ambiguous),
+     verify `pg_net` worker liveness separately via
+     `EXISTS (SELECT 1 FROM pg_stat_activity WHERE backend_type LIKE 'pg_net%')`
+     (do **not** require non-NULL `state` on `pg_net%` for liveness) **and** wait
+     at least **180 seconds after `queue_empty_at`** after verifying deployed
+     gateway and edge-worker timeout ceilings (`$VOL/main/index.ts`
+     `workerTimeoutMs` ceiling ~`150 s` per `deploy-edge-function.md:172-173`
+     and `ai-image-worker/worker.ts:12`), using `system_logs (source, created_at)`,
      `token_refresh_history (trigger_type, created_at)`, and open
      `meta_account_refresh_captures` as corroborating evidence only (never
      sufficient alone). If ambiguous delivery cannot be disproven, **fail closed
@@ -798,12 +813,13 @@ revertible:
   ambiguous/unresolved `refresh-tokens` delivery (and before `app_settings`
   mutation / enqueue), restore only `paused_by_run_jobids` matching the
   pre-pause snapshot (after verifying full expected-paused-state including
-  `(database, nodename, nodeport)` and full Step 3 quiescence proof — reusing
-  Step 3's completed window ONLY when zero new non-exempt/unattributed
-  `cron.job_run_details` or `net.http_request_queue` activity occurred since
+  `(database, nodename, nodeport)` / `system_identifier` and full Step 3
+  quiescence proof — reusing Step 3's completed window ONLY when zero new
+  `refresh-tokens` or unparseable/ambiguous `cron.job_run_details`,
+  `net.http_request_queue`, or `net._http_response` activity occurred since
   Step 3 passed); **if Step 3 encounters ambiguous/unresolved `refresh-tokens`
-  delivery (or masked `pg_stat_activity`), keep `paused_by_run_jobids` paused
-  (`active = false`) and escalate per §6.2 Step 3**. Enforce an explicit
+  delivery (or masked/untracked `pg_stat_activity`), keep `paused_by_run_jobids`
+  paused (`active = false`) and escalate per §6.2 Step 3**. Enforce an explicit
   **single-operator change freeze** on `cron.job` (no adding, editing, or
   enabling refresh jobs or wrappers) and `app_settings`
   (`protected_page_refresh_cadence`, bootstrap keys) across the entire canary
@@ -1026,63 +1042,58 @@ if `orig_xact_status` contradicts the snapshot, keep paused jobs paused
 
 **Step 3 — Verify paused cron runs finished + ONE unified quiescence gate.**
 After Step 2 commits:
-1. **Confirm prior runs of ALL non-exempt refresh-producing jobs ended:** because
+1. **Confirm prior runs of ALL `refresh-tokens` or ambiguous jobs ended:** because
    `cron.log_run = 'on'` was confirmed in Step 1, query `cron.job_run_details`
-   for **all non-exempt `refresh-tokens`-producing `jobid`s from the Step 1
-   `cron.job` snapshot** (`<all-non-exempt-refresh-jobids>`, including jobs that
+   for **all `refresh-tokens`-producing or ambiguous `jobid`s from the Step 1
+   `cron.job` snapshot** (`<all-refresh-jobids>`, including jobs that
    were already `active = false` prior to Step 2 so an in-flight run from an
    externally disabled job cannot overlap the canary; `end_time IS NULL OR
    status = 'running'` must return zero rows), **and** take
    fresh snapshots of `pg_stat_activity` (selecting `backend_type`, excluding
-   `pg_backend_pid()`, `state = 'idle'`, and explicitly allowed continuing jobs
-   — **failing closed if any row has `query = '<insufficient privilege>'` across
-   all rows OR `state IS NULL` outside the expected non-SQL auxiliary
-   background processes `backend_type IN ('autovacuum launcher', 'background writer', 'checkpointer', 'logical replication launcher', 'pg_cron launcher', 'walwriter', 'archiver', 'slotsync worker', 'io worker')`**,
-   keeping `client backend`, `background worker`, `parallel worker`, and
-   `pg_net%` subject to `state IS NULL`; masked activity is inconclusive, never
-   absent) to prove no cron worker (`client backend` when
-   `cron.use_background_workers = 'off'`) is still running a paused job or
-   calling `net.http_post` for `refresh-tokens`.
-2. **Track queue exit and establish `queue_empty_at` under the unified Step 3 / Step 4 attribution rule:**
-   select `id, method, url, body` from `net.http_request_queue` (`WHERE url ILIKE '%/functions/v1/refresh-tokens%'`),
-   decoding `body` (e.g. `convert_from(body, 'UTF8')::jsonb` for `bytea` on
-   `pg_net 0.20.3`, verified in §3.2.3) and applying the **exact same positive
-   JSON-body attribution rule as Step 4**:
-   - A `refresh-tokens` queue row is **positively attributed to an exempt
-     continuing job** (and excluded) **ONLY IF** `method = 'POST'`, `body`
-     decodes and parses cleanly as a JSON object with a non-empty string array
-     `platforms` excluding `'instagram'` (case-insensitive) and zero
-     `accountId`/`accountIds`, **AND** the parsed JSON `body` matches one of the
-     verified `active = true` continuing non-Instagram `cron.job` fixed literal
-     bodies from Step 1 / Step 4.
-   - **Any unattributable `net.http_request_queue` row** (`NULL`/empty `body`,
-     decode/parse failure, missing/empty/non-string-array `platforms`,
-     `'instagram'` in `platforms`, `accountId`/`accountIds` present, or body not
-     matching a verified exempt continuing job) **counts as non-exempt in BOTH
-     Step 3 and Step 4**.
-   Record all observed non-exempt/unattributed `id`s, wait until all paused
-   cron producers have stopped and `net.http_request_queue` has zero
-   non-exempt/unattributed `refresh-tokens` rows, and record `queue_empty_at`:
+   `pg_backend_pid()`, `state = 'idle'`, and verified unrelated
+   non-`refresh-tokens` cron jobs whose literal target URL is another function
+   — **failing closed if any row matches `query = '<insufficient privilege>' OR
+   state = 'disabled' OR (backend_type IN ('client backend', 'parallel worker',
+   'background worker') AND state IS NULL)`**, while explicitly allowing
+   `state IS NULL` for `backend_type LIKE 'pg_net%'` and PostgreSQL auxiliary
+   processes `'autovacuum launcher'`, `'background writer'`, `'checkpointer'`,
+   `'logical replication launcher'`, `'pg_cron launcher'`, `'walwriter'`,
+   `'archiver'`, `'slotsync worker'`, `'io worker'`; masked or untracked
+   activity is inconclusive, never absent) to prove no cron worker (`client
+   backend` when `cron.use_background_workers = 'off'`) is still running a
+   paused job or calling `net.http_post` for `refresh-tokens`.
+2. **Track queue exit and establish `queue_empty_at` (ZERO exempt `refresh-tokens` rows):**
+   select `id, method, url, body` from `net.http_request_queue` (`WHERE url ILIKE
+   '%/functions/v1/refresh-tokens%'` plus any unparseable/ambiguous queue row
+   whose URL is not positively an unrelated non-`refresh-tokens` function).
+   Because **zero exempt `refresh-tokens` jobs are allowed during canary**,
+   **every** `/functions/v1/refresh-tokens` row in `net.http_request_queue`
+   (and any unparseable/ambiguous row) is **non-exempt** in BOTH Step 3 and
+   Step 4. Record all observed `id`s, wait until all paused cron producers have
+   stopped and `net.http_request_queue` has zero `/functions/v1/refresh-tokens`
+   or unparseable/ambiguous rows, and record `queue_empty_at`:
    - Queue emptiness proves **only** that requests exited `net.http_request_queue`,
      **NOT** that the Edge handler finished execution.
 3. **Prove handler execution completion (do NOT use any "last cron run > 180 s
    and queue is empty" shortcut — a request can remain queued after a cron job
    ends):**
-   - Match every observed non-exempt/unattributed request ID in
-     `net._http_response` (`SELECT id, status_code, timed_out, error_msg, content FROM net._http_response WHERE id = ANY ('{<observed-request-ids>}'::bigint[]);`)
+   - Match every observed request ID in `net._http_response`
+     (`SELECT id, status_code, timed_out, error_msg, content FROM net._http_response WHERE id = ANY ('{<observed-request-ids>}'::bigint[]);`)
      and inspect the final JSON body from `refresh-tokens` (confirming handler
      completion keys such as `message`, `results`, `refreshed`, `checked`, or
      `error_code` with `COALESCE(timed_out, false) = false` and `error_msg IS
      NULL` — because some `pg_net` versions leave `timed_out` `NULL` on normal
-     completed HTTP responses; any unattributable `refresh-tokens` response
-     counts as non-exempt in both Step 3 and Step 4, and transport timeouts,
-     empty/non-JSON bodies, or gateway `502`/`504` responses leave delivery
-     ambiguous).
-   - Verify `pg_net` background-worker liveness (`pg_stat_activity` showing
-     `backend_type LIKE 'pg_net%'` with non-NULL `state`),
-     `net.http_post` `timeout_milliseconds` / `pg_net` config, deployed gateway
-     queue/upstream timeouts, and `$VOL/main/index.ts` `workerTimeoutMs`
-     (`~150 s` per `deploy-edge-function.md:172-173` and
+     completed HTTP responses; every `refresh-tokens` response is non-exempt in
+     both Step 3 and Step 4, and transport timeouts, empty/non-JSON bodies, or
+     gateway `502`/`504` responses leave delivery ambiguous).
+   - Verify `pg_net` worker liveness separately via
+     `EXISTS (SELECT 1 FROM pg_stat_activity WHERE backend_type LIKE 'pg_net%')`
+     (do **not** require non-NULL `state` on `pg_net%` for liveness — live
+     Contabo PostgreSQL shows `pg_net 0.20.3 worker | state = 'idle'`, and
+     `state IS NULL` on `pg_net%` does not fail visibility or liveness),
+     confirming `net.http_post` `timeout_milliseconds` / `pg_net` config,
+     deployed gateway queue/upstream timeouts, and `$VOL/main/index.ts`
+     `workerTimeoutMs` (`~150 s` per `deploy-edge-function.md:172-173` and
      `ai-image-worker/worker.ts:12`) together establish a **hard end-to-end
      bound from `pg_net` dequeue through handler termination** strictly
      `< 180 s`, and wait **at least 180 seconds after `queue_empty_at`** (or
@@ -1092,7 +1103,7 @@ After Step 2 commits:
      lifetime once started).
    - Check corroborating evidence within the attested window (`>= '<window_start>'::timestamptz`):
      - `public.system_logs` via `(source, created_at)` (`WHERE source = 'refresh-tokens' AND created_at >= '<window_start>'::timestamptz`),
-     - `public.token_refresh_history` via `(trigger_type, created_at)` (`WHERE trigger_type IN ('cron', 'manual', 'force') AND created_at >= '<window_start>'::timestamptz`, separating explicitly allowed continuing sweeps only when attributable via `platform` / `cron_category`), and
+     - `public.token_refresh_history` via `(trigger_type, created_at)` (`WHERE trigger_type IN ('cron', 'manual', 'force') AND created_at >= '<window_start>'::timestamptz` — zero exempt continuing `refresh-tokens` sweeps exist during canary), and
      - open `public.meta_account_refresh_captures` (`WHERE status = 'open'`).
      **Open captures and logs are corroborating evidence only** — capture expiry
      (`expires_at <= clock_timestamp()`) or absence of a log line alone **never**
@@ -1102,48 +1113,49 @@ After Step 2 commits:
      escalate**.
 
 ```sql
--- Step 3A: Prior runs of ALL non-exempt refresh-producing jobs finished (only valid when cron.log_run = 'on')
+-- Step 3A: Prior runs of ALL refresh-producing or ambiguous jobs finished (only valid when cron.log_run = 'on')
 SELECT runid, jobid, status, start_time, end_time
   FROM cron.job_run_details
- WHERE jobid = ANY ('{<all-non-exempt-refresh-jobids>}'::bigint[])
+ WHERE jobid = ANY ('{<all-refresh-jobids>}'::bigint[])
    AND (end_time IS NULL OR status = 'running');
 
--- Step 3B: Fresh pg_stat_activity snapshot (exclude own backend, idle, and explicitly allowed continuing jobs;
--- fail closed if query = '<insufficient privilege>' on ANY row, or state IS NULL outside expected auxiliary processes)
+-- Step 3B: Fresh pg_stat_activity snapshot (exclude own backend, idle, and verified unrelated non-refresh-tokens jobs;
+-- fail closed on query = '<insufficient privilege>' or state = 'disabled' on ANY row,
+-- or state IS NULL on client backend / parallel worker / background worker — allowing state IS NULL for pg_net% and auxiliary processes)
 SELECT pid, backend_type, usename, application_name, state, query_start, left(query, 200) AS query_head
   FROM pg_stat_activity
  WHERE pid <> pg_backend_pid()
    AND (
      query = '<insufficient privilege>'
+     OR state = 'disabled'
      OR (
-       state IS NULL
-       AND COALESCE(backend_type, '') NOT IN (
-         'autovacuum launcher',
-         'background writer',
-         'checkpointer',
-         'logical replication launcher',
-         'pg_cron launcher',
-         'walwriter',
-         'archiver',
-         'slotsync worker',
-         'io worker'
-       )
+       backend_type IN ('client backend', 'parallel worker', 'background worker')
+       AND state IS NULL
      )
      OR (
        state <> 'idle'
        AND (query ILIKE '%refresh-tokens%' OR application_name ILIKE '%pg_cron%')
      )
    );
+-- If application_name ILIKE '%pg_cron%' appears above, it must return 0 rows unless matched to a verified
+-- unrelated non-refresh-tokens job from the Step 1 snapshot whose literal target URL is another function.
 
--- Step 3C: Unified Step 3 & Step 4 pg_net queue inspection (select body for positive JSON-body attribution;
--- any row whose body fails positive attribution to a verified continuing non-Instagram cron.job counts as non-exempt)
+-- Step 3C: Unified Step 3 & Step 4 pg_net queue inspection (ZERO exempt refresh-tokens jobs during canary;
+-- EVERY /functions/v1/refresh-tokens row and any unparseable/ambiguous row is non-exempt)
 SELECT id, method, url, body
   FROM net.http_request_queue
- WHERE url ILIKE '%/functions/v1/refresh-tokens%';
--- After all paused cron producers finished and zero non-exempt/unattributed rows remain in queue above:
+ WHERE url ILIKE '%/functions/v1/refresh-tokens%'
+    OR url IS NULL
+    OR btrim(url) = '';
+-- After all paused cron producers finished and zero rows remain in the query above:
 SELECT clock_timestamp() AS queue_empty_at;
 
--- Step 3D: Reconcile observed request IDs in net._http_response (and wait >= 180s after queue_empty_at)
+-- Step 3D: Reconcile observed request IDs in net._http_response, verify pg_net worker liveness separately
+-- (do NOT require non-NULL state on pg_net% for liveness), and wait >= 180s after queue_empty_at:
+SELECT EXISTS (
+  SELECT 1 FROM pg_stat_activity WHERE backend_type LIKE 'pg_net%'
+) AS pg_net_worker_alive;
+
 SELECT id, status_code, timed_out, error_msg, content
   FROM net._http_response
  WHERE id = ANY ('{<observed-request-ids>}'::bigint[]);
@@ -1181,62 +1193,61 @@ the bootstrap worker, **re-run all Step 1 prechecks**:
   `active = false`).
 - `protected_page_refresh_cadence` is `'off'`, `'report'`, or unset (never `'on'`),
   matching the Step 1 baseline.
-- Activity visibility still holds (`rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER')`
-  and zero `pg_stat_activity` rows with `query = '<insufficient privilege>'`
-  across all rows OR `state IS NULL` outside the expected non-SQL auxiliary
-  background processes `backend_type IN ('autovacuum launcher', 'background writer', 'checkpointer', 'logical replication launcher', 'pg_cron launcher', 'walwriter', 'archiver', 'slotsync worker', 'io worker')`,
-  keeping `client backend`, `background worker`, `parallel worker`, and
-  `pg_net%` subject to `state IS NULL`; masked activity is inconclusive, never
-  absent).
+- Activity visibility still holds (`current_setting('track_activities') = 'on'`
+  and `(rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER'))`
+  and `0` rows in `pg_stat_activity` where `pid <> pg_backend_pid()` AND
+  `(query = '<insufficient privilege>' OR state = 'disabled' OR (backend_type IN ('client backend', 'parallel worker', 'background worker') AND state IS NULL))`,
+  explicitly allowing `state IS NULL` for `backend_type LIKE 'pg_net%'` and
+  PostgreSQL auxiliary processes `'autovacuum launcher'`, `'background writer'`,
+  `'checkpointer'`, `'logical replication launcher'`, `'pg_cron launcher'`,
+  `'walwriter'`, `'archiver'`, `'slotsync worker'`, `'io worker'`; masked or
+  untracked activity is inconclusive, never absent), and `pg_net` worker
+  liveness holds via `EXISTS (SELECT 1 FROM pg_stat_activity WHERE backend_type LIKE 'pg_net%')`.
 - **Full `cron.job` drift & fail-closed filter recheck (under single-operator
-  change freeze):** re-inspect `current_setting('cron.use_background_workers', true)`
-  and `current_setting('port')::int` alongside the **entire `cron.job` table**
+  change freeze):** re-inspect `current_setting('cron.use_background_workers', true)`,
+  `current_setting('port')::int`, and `pg_control_system().system_identifier`
+  alongside the **entire `cron.job` table**
   (`SELECT jobid, jobname, schedule, active, database, username, nodename, nodeport, command FROM cron.job ORDER BY jobid;`,
   plus SQL wrapper definitions) against the expected paused state (the Step 1
   baseline snapshot with only `paused_by_run_jobids` rows having `active = false`,
   and unchanged `schedule`, `database`, `username`, `nodename`, `nodeport`, and
-  `command`; for `cron.use_background_workers = 'off'`, requiring
-  `database = current_database()` (`'postgres'`),
-  `(nodename IN ('localhost', '127.0.0.1', '::1', '') OR nodename LIKE '/var/run/postgresql%')`,
-  **AND** `nodeport = current_setting('port')::int` (`5432`) for every
-  refresh-capable or ambiguous job) — escalate immediately on any newly added,
+  `command`; requiring `database = current_database()` (`'postgres'`) in every
+  mode, and in connection mode `cron.use_background_workers = 'off'` accepting
+  ONLY `nodename IN ('localhost', '127.0.0.1', '::1')` AND
+  `nodeport = current_setting('port')::int` (`5432`) verified to resolve to
+  the inspected cluster's `system_identifier`, rejecting `''` and
+  `LIKE '/var/run/postgresql%'`) — escalate immediately on any newly added,
   edited, or re-enabled producer, execution-context change / mismatched port or
   uninspected database/listener, or `protected_page_refresh_cadence` drift —
-  and confirm zero `active = true` jobs that produce, or could ambiguously
-  produce, `refresh-tokens` requests fail the single verified `refresh-tokens`
-  invocation (single literal `net.http_post` call; never
-  multi-statement/wrapped/multi-call) fixed, parseable JSON literal non-empty
-  non-Instagram `platforms` allow-rule (and zero target the canary via
-  `accountId` / `accountIds`; unrelated maintenance or publishing jobs proven
-  not to produce `refresh-tokens` requests still undergo full-table drift
-  checks without requiring a `platforms` literal).
-- Quiescence still holds under the **exact same Step 3 `net.http_request_queue`
-  (`SELECT id, method, url, body ...`) and `net._http_response` positive
-  JSON-body attribution rule** (`net.http_request_queue` has zero
-  non-exempt/unattributed `refresh-tokens` rows, zero unattributable
-  `refresh-tokens` responses exist, elapsed time since `queue_empty_at` exceeds
-  `>= 180 s` and the verified end-to-end dequeue-to-termination bound + safety
-  margin, and no new runs for `<all-non-exempt-refresh-jobids>` or unattributed
-  refresh sessions appear in `cron.job_run_details` or `pg_stat_activity`,
-  with zero masked `pg_stat_activity` rows under the `backend_type`-scoped
-  visibility gate).
+  and confirm **ZERO `active = true` `cron.job`s** invoke or could ambiguously
+  invoke `refresh-tokens` (**zero exempt `refresh-tokens` jobs allowed during
+  canary**, while unrelated non-`refresh-tokens` jobs whose literal target URL
+  is another function stay active under full-table drift checks).
+- Quiescence still holds (**ZERO exempt `refresh-tokens` rows/responses**):
+  `net.http_request_queue` has zero `/functions/v1/refresh-tokens` or
+  unparseable/ambiguous rows, zero new `refresh-tokens` responses in
+  `net._http_response` occurred after `queue_empty_at`, elapsed time since
+  `queue_empty_at` exceeds `>= 180 s` and the verified end-to-end
+  dequeue-to-termination bound + safety margin, and no new runs for
+  `<all-refresh-jobids>` or unattributed refresh sessions appear in
+  `cron.job_run_details` or `pg_stat_activity`, with zero masked, untracked,
+  or unexpected-NULL-state `pg_stat_activity` rows under the Step 1 visibility
+  gate.
 
-If Step 4 detects any **new non-exempt or unattributed `refresh-tokens` run,
-masked `pg_stat_activity`, producer/cadence drift, or unresolved/ambiguous
-delivery** (explicitly excluding verified continuing non-Instagram jobs
-positively attributed in Step 3 and Step 4 under the single-invocation JSON
-allow-rule), **keep `paused_by_run_jobids` paused (`active = false`)**, do
-**NOT** enable `app_settings`, and route back through the **Step 3 quiescence
-gate** (escalating immediately on any freeze breach, execution-context
-mismatch, or unresolved delivery) until the new activity is reconciled on the
-server side. **Only** on a clean Step 4 failure (including an insufficient Card 1
-deadline margin) or operator abort with **no** new non-exempt or unattributed
-refresh activity (excluding verified continuing non-Instagram jobs positively
-attributed in Step 3 and Step 4), **no** masked `pg_stat_activity`, **no**
-producer/cadence drift, and **no** unresolved delivery (after verifying
-`app_settings` still matches the baseline and zero non-exempt/unattributed
-`refresh-tokens` or bootstrap requests were enqueued) may the operator **unpause
-ONLY `paused_by_run_jobids`** that still match the expected paused state
+If Step 4 detects any **new `refresh-tokens` or unparseable/ambiguous run/row/response,
+masked/untracked `pg_stat_activity`, producer/cadence drift, or
+unresolved/ambiguous delivery**, **keep `paused_by_run_jobids` paused
+(`active = false`)**, do **NOT** enable `app_settings`, and route back through
+the **Step 3 quiescence gate** (escalating immediately on any freeze breach,
+execution-context mismatch, or unresolved delivery) until the new activity is
+reconciled on the server side. **Only** on a clean Step 4 failure (including an
+insufficient Card 1 deadline margin) or operator abort with **no** new
+`refresh-tokens` or unparseable/ambiguous activity, **no** masked/untracked
+`pg_stat_activity`, **no** producer/cadence drift, and **no** unresolved
+delivery (after verifying `app_settings` still matches the baseline and zero
+`analytics-legacy-bootstrap` or unparseable/ambiguous queue/response rows or
+`refresh-tokens` requests were enqueued) may the operator **unpause ONLY
+`paused_by_run_jobids`** that still match the expected paused state
 (`active = false` and unchanged `schedule`, `database`, `username`, `nodename`,
 `nodeport`, and `command`), verify `cron.job` matches the unmodified Step 1
 baseline snapshot, and let the canary wait.
@@ -1321,9 +1332,16 @@ enabled with a temporary allowlist or stranding `paused_by_run_jobids`:
      applies **ONLY** when positive proof establishes no §6.3 `net.http_post`
      enqueue statement was issued in this run — or its client transaction
      returned an explicit `ROLLBACK` before any commit attempt — **AND** DB
-     reconciliation confirms zero new `net.http_request_queue` /
-     `net._http_response` / bootstrap job, receipt, or audit rows for this run
-     since `run_started_at`):
+     reconciliation confirms zero new `analytics-legacy-bootstrap` rows in
+     `net.http_request_queue` / `net._http_response` (plus zero unparseable or
+     ambiguous queue rows whose target is not positively an unrelated
+     non-bootstrap, non-`refresh-tokens` function such as
+     `process-scheduled-posts` or `observability-collector`) and zero new
+     attributable bootstrap DB rows (`analytics_legacy_bootstrap_jobs` moves,
+     `analytics_legacy_bootstrap_receipts`, `analytics_legacy_bootstrap_audit`,
+     or bootstrap-attributed `facebook_user_credential_bindings` /
+     `instagram_account_capabilities`) for this run since `run_started_at`,
+     rather than failing on unrelated `pg_net` traffic):
      - run the guarded shutdown below (`enabled = true -> false` where
        `policy = <the-policy-this-run-wrote>`);
      - run the §7.3 close transaction to restore `analytics_legacy_bootstrap_policy`
@@ -1335,27 +1353,33 @@ enabled with a temporary allowlist or stranding `paused_by_run_jobids`:
        run-type-specific baseline — `'off'`, `'report'`, or unset for canary
        runs and non-exception fleet runs, or matching the card-approved `'on'`
        baseline when a fleet card explicitly accepts cadence sweeps — and zero
-       install/drain rows since `run_started_at`, escalating immediately on any
-       mismatch);
-     - **for canary runs with `paused_by_run_jobids`**, BEFORE restoring any
+       attributable bootstrap install/drain rows since `run_started_at`,
+       escalating immediately on any mismatch);
+     - **for canary runs with `paused_by_run_jobids`**, keep the canary
+       `refresh-tokens` quiescence requirement intact — BEFORE restoring any
        paused job, complete the **full expected-paused-state & full Step 3
-       quiescence proof**: verify `current_setting('cron.use_background_workers',
-       true)` / `current_setting('port')::int` and the **full `cron.job` table**
+       quiescence proof**: verify `current_setting('track_activities') = 'on'`,
+       `current_setting('cron.use_background_workers', true)` /
+       `current_setting('port')::int` / `pg_control_system().system_identifier`,
+       and the **full `cron.job` table**
        (`SELECT jobid, jobname, schedule, active, database, username, nodename, nodeport, command FROM cron.job ORDER BY jobid;`
        plus SQL wrappers) match the Step 1 baseline snapshot with only
        `paused_by_run_jobids` rows having `active = false`, verify
        `protected_page_refresh_cadence` still matches the recorded Step 1
        baseline, and require the **full Step 3 quiescence proof**
        (`queue_empty_at` + matched `net._http_response` handler JSON bodies for
-       all observed non-exempt/unattributed IDs + verified end-to-end bound +
-       `>= 180 s` elapsed after `queue_empty_at`, with `backend_type`-scoped
-       zero masked `pg_stat_activity` rows). Step 3's completed quiescence
+       all observed `refresh-tokens` / ambiguous IDs + `pg_net` worker liveness
+       via `EXISTS (SELECT 1 FROM pg_stat_activity WHERE backend_type LIKE 'pg_net%')`
+       + verified end-to-end bound + `>= 180 s` elapsed after `queue_empty_at`,
+       with zero rows in `pg_stat_activity` matching `query = '<insufficient privilege>'
+       OR state = 'disabled' OR (backend_type IN ('client backend', 'parallel worker',
+       'background worker') AND state IS NULL)`). Step 3's completed quiescence
        window may be reused **ONLY IF** expected-paused-state holds **AND** zero
-       new non-exempt/unattributed `cron.job_run_details` runs AND zero new
-       non-exempt/unattributed `net.http_request_queue` (selected with `body`
-       under the unified positive JSON-body attribution rule) or
-       `net._http_response` activity occurred since Step 3 passed (plus zero
-       running non-exempt sessions and zero masked `pg_stat_activity` rows).
+       new `refresh-tokens` or unparseable/ambiguous `cron.job_run_details`
+       runs, `net.http_request_queue` rows, or `net._http_response` activity
+       occurred since Step 3 passed (plus zero running `refresh-tokens` /
+       unattributed `pg_cron` sessions and zero masked, untracked, or
+       unexpected-NULL-state `pg_stat_activity` rows).
        Otherwise, **re-establish full Step 3 quiescence** (`queue_empty_at` +
        matched `net._http_response` + `>= 180 s` elapsed bound) **OR keep
        `paused_by_run_jobids` paused (`active = false`) and escalate
@@ -1693,7 +1717,11 @@ Read the result:
 
 A committed refresh is verified by: `needs_reauth = false`; `failure_count` and
 `last_refresh_error` cleared; the capability generation one higher than the
-install receipt's, with `generation_reason = 'credential_refreshed'`; and
+recorded pre-attempt generation (`install_receipt.capability_generation + 1`
+for the single-attempt canary, or `pre_attempt_generation + 1` for each
+committed fleet attempt including an allowed §7.4 retry while maintaining
+strict `reconciled_refresh_generation > install_receipt.capability_generation`),
+with `generation_reason = 'credential_refreshed'`; and
 `permission_read_state` still `ok` with non-null `scopes_read_at` **and
 `instagram_content_publish` in `granted_scopes` for the canary and Story-ready
 accounts**. **Analytics-only waiver (§7.3):** for owner-approved analytics-only
@@ -1712,12 +1740,15 @@ reconciliation evidence from this step: the recorded `request_id`, the
 `instagram_account_capabilities (credential_generation, generation_reason,
 permission_read_state, scopes_read_at, granted_scopes,
 has_instagram_content_publish)` (where `has_instagram_content_publish` is
-computed as `'instagram_content_publish' = ANY (granted_scopes)`), and the
-pre-release `social_accounts` health fields (`needs_reauth`, `failure_count`,
-`last_refresh_error`, `token_expires_at`). This pre-release snapshot is the
-reconciled refresh evidence/receipt used in §11 item 5 so subsequent post-closure
-scheduled sweeps cannot overwrite or mask a `committed_refresh_failed` closure or
-mutate `granted_scopes` before final verification.
+computed as `'instagram_content_publish' = ANY (granted_scopes)`), the bound
+grant/credential ID (`facebook_user_credential_bindings.credential_id`), the
+bound grant's `token_expires_at` (`facebook_user_credentials.token_expires_at`),
+and the pre-release `social_accounts` health fields (`needs_reauth`,
+`failure_count`, `last_refresh_error`, `token_expires_at`). This pre-release
+snapshot is the reconciled refresh evidence/receipt used in §11 item 5 (with
+live expiry verified separately in §11) so subsequent post-closure scheduled
+sweeps cannot overwrite or mask a `committed_refresh_failed` closure or mutate
+`granted_scopes` before final verification.
 
 ### 6.9 Publish a second ordinary post
 
@@ -1768,12 +1799,13 @@ Before releasing `paused_by_run_jobids` in any resolved branch (1–4) below:
 1. **Success path (§6.5–§6.9 all passed):** the supervised refresh of §6.8
    committed and verified and the second ordinary post (§6.9) succeeded. Close
    the canary with the §7.3 close transaction (or §7.3 `SELECT` verification if
-   `baseline_policy_restored_by_run = true`), record the rollback-window closure
-   timestamp and method (`supervised_refresh` via §6.8), and **only after
-   closure and snapshot/baseline checks are verified** restore `paused_by_run_jobids`
-   back to their recorded baseline `active` state. Only a **successful refreshed
-   canary with all three publications verified** satisfies the fleet-progression
-   gate on Card 2 (§5.2, §11.4).
+   `baseline_policy_restored_by_run = true`), record `run_closed_at = clock_timestamp()`
+   and the rollback-window closure timestamp and method (`supervised_refresh`
+   via §6.8), and **only after closure and snapshot/baseline checks are
+   verified** restore `paused_by_run_jobids` back to their recorded baseline
+   `active` state. Only a **successful refreshed canary with all three
+   publications verified** satisfies the fleet-progression gate on Card 2
+   (§5.2, §11.4).
 2. **Known pre-refresh failure with no install attributable to the run (no
    unresolved drain or unresolved force refresh):** if §6.4/§6.5 fails or stops
    **with no install receipt attributable to this run** (for example:
@@ -1849,7 +1881,7 @@ Before releasing `paused_by_run_jobids` in any resolved branch (1–4) below:
    the owner** with the recorded `request_id` (and note the paused
    `refresh-tokens` cron job(s) so the owner decides explicitly on an escalation
    card if resolution takes long enough to affect other
-   `refresh-tokens-long-lived` accounts).
+   `refresh-tokens` (`jobid = 16`) accounts).
 
 ---
 
@@ -2250,59 +2282,122 @@ the card.
 (for §11 item 5):** because fleet runs do **not** pause `refresh-tokens` cron
 jobs globally (`paused_by_run_jobids` is for the canary), an approved scheduled
 sweep can run concurrently with or right after a supervised fleet force refresh.
-To prevent a sweep from being misattributed to the supervised request:
+To prevent a sweep from being misattributed to the supervised request (and
+because `token_refresh_history` is best-effort/post-refresh only and
+`created_at >= attempt_started_at` misses captures opened before
+`attempt_started_at`):
 1. **Before enqueueing** `{"accountId": "<account-id>", "force": true}`, record
-   `attempt_started_at = clock_timestamp()` and `pre_refresh_generation` from
-   `instagram_account_capabilities` alongside the immediate `request_id`.
+   `attempt_started_at = clock_timestamp()`, `pre_attempt_generation` from
+   `instagram_account_capabilities`, and the account's bound grant ID
+   (`bound_credential_id` from `facebook_user_credential_bindings`) alongside
+   the immediate `request_id`.
 2. **After `net._http_response` confirms handler completion**, capture
    `captured_at = clock_timestamp()` together with the reconciled capability
    fields (`credential_generation`, `generation_reason`,
    `permission_read_state`, `scopes_read_at`, `granted_scopes`,
-   `has_instagram_content_publish := ('instagram_content_publish' = ANY (granted_scopes))`)
-   and `social_accounts` health fields (`needs_reauth`, `failure_count`,
-   `last_refresh_error`, `token_expires_at`), AND inspect:
+   `has_instagram_content_publish := ('instagram_content_publish' = ANY (granted_scopes))`),
+   the bound grant/credential ID (`bound_credential_id`) and its
+   `facebook_user_credentials.token_expires_at` (`grant_token_expires_at`), and
+   `social_accounts` health fields (`needs_reauth`, `failure_count`,
+   `last_refresh_error`, `token_expires_at`), AND inspect BOTH active-interval
+   `meta_account_refresh_captures` (for the account **or** its bound grant,
+   including captures opened `< attempt_started_at` that were not already
+   terminal before `attempt_started_at`) **and** independent sweep non-overlap
+   evidence across `[attempt_started_at - 180 s, captured_at]`:
    ```sql
+   -- (a) Active-interval captures touching <account-id> OR <bound-credential-id>
+   -- (includes captures opened < attempt_started_at not already terminal before attempt_started_at):
+   SELECT id, operation, status, captured_at, expires_at, created_at, updated_at,
+          capture -> 'credential' ->> 'credential_id' AS captured_credential_id,
+          capture -> 'targets' AS captured_targets
+     FROM public.meta_account_refresh_captures
+    WHERE user_id = '<owner-id>'::uuid
+      AND created_at <= '<captured_at>'::timestamptz
+      AND (status = 'open' OR updated_at >= '<attempt_started_at>'::timestamptz)
+      AND (
+        capture -> 'targets' @> jsonb_build_array(jsonb_build_object('social_account_id', '<account-id>'))
+        OR (capture -> 'credential' ->> 'credential_id') = '<bound-credential-id>'
+      )
+    ORDER BY created_at ASC;
+
+   -- (b) Independent sweep non-overlap proof across [attempt_started_at - 180 s, captured_at]:
+   SELECT key, value
+     FROM public.app_settings
+    WHERE key = 'protected_page_refresh_cadence';
+
+   SELECT jobid, jobname, active
+     FROM cron.job
+    WHERE command ILIKE '%refresh-tokens%';
+
+   SELECT runid, jobid, status, start_time, end_time
+     FROM cron.job_run_details
+    WHERE jobid IN (SELECT jobid FROM cron.job WHERE command ILIKE '%refresh-tokens%')
+      AND start_time <= '<captured_at>'::timestamptz
+      AND (end_time IS NULL OR status = 'running' OR end_time >= '<attempt_started_at>'::timestamptz - interval '180 seconds')
+    ORDER BY start_time ASC;
+
+   SELECT id, method, url, body
+     FROM net.http_request_queue
+    WHERE url ILIKE '%/functions/v1/refresh-tokens%'
+       OR url IS NULL
+       OR btrim(url) = '';
+
+   SELECT id, created, status_code, timed_out, error_msg
+     FROM net._http_response
+    WHERE created >= '<attempt_started_at>'::timestamptz - interval '180 seconds'
+      AND created <= '<captured_at>'::timestamptz
+      AND id <> '<request-id>'::bigint
+    ORDER BY created ASC;
+
+   -- Corroborating evidence only (best-effort; NEVER sufficient alone to prove no_overlap_verified):
    SELECT id, account_id, status, error_message, trigger_type, cron_category, created_at
      FROM public.token_refresh_history
     WHERE account_id = '<account-id>'::uuid
       AND created_at >= '<attempt_started_at>'::timestamptz
       AND created_at <= '<captured_at>'::timestamptz
     ORDER BY created_at ASC;
-
-   SELECT id, operation, status, captured_at, created_at, updated_at,
-          capture -> 'targets' -> 0 ->> 'capability_generation' AS captured_pre_generation
-     FROM public.meta_account_refresh_captures
-    WHERE user_id = '<owner-id>'::uuid
-      AND created_at >= '<attempt_started_at>'::timestamptz
-      AND created_at <= '<captured_at>'::timestamptz
-      AND capture -> 'targets' @> jsonb_build_array(jsonb_build_object('social_account_id', '<account-id>'))
-    ORDER BY created_at ASC;
    ```
-   Also inspect `cron.job_run_details` / `net.http_request_queue` /
-   `net._http_response` for any `refresh-tokens` sweep overlapping
-   `[attempt_started_at, captured_at]`.
-3. **Require a verified no-overlap window across `[attempt_started_at, captured_at]`:**
-   record `attempt_started_at`, `captured_at`, the matched
-   `token_refresh_history` (`id`, `trigger_type`, `created_at`) /
-   `meta_account_refresh_captures` (`id`, `status`, `captured_at`) references,
-   and `no_overlap_verified = true` **ONLY IF**:
-   - zero non-`force` rows (`trigger_type <> 'force'`) exist in
-     `public.token_refresh_history` for `<account-id>` inside
-     `[attempt_started_at, captured_at]`;
-   - at most one `'force'` row in `token_refresh_history` (matching handler JSON
-     `status`) and at most one matching `meta_account_refresh_captures` row (with
-     `captured_pre_generation = pre_refresh_generation`) exist inside
-     `[attempt_started_at, captured_at]`, with `reconciled_refresh_generation`
-     in `{pre_refresh_generation, pre_refresh_generation + 1}`; and
-   - zero overlapping `refresh-tokens` sweep executions touched `<account-id>`
-     in `[attempt_started_at, captured_at]`.
-   **Any interleaved sweep generation or overlap inside
-   `[attempt_started_at, captured_at]`** (any `trigger_type <> 'force'` row,
+3. **Require BOTH (a) and (b) to set `no_overlap_verified = true`:**
+   record `attempt_started_at`, `captured_at`, `pre_attempt_generation`,
+   `bound_credential_id`, `grant_token_expires_at`, the matched
+   `meta_account_refresh_captures` / `token_refresh_history` references, and
+   `no_overlap_verified = true` **ONLY IF**:
+   - **(a) Zero other intersecting `meta_account_refresh_captures` for `<account-id>` or `<bound-credential-id>`:**
+     `0` captures opened `< attempt_started_at` that were not already terminal
+     (`status IN ('completed', 'failed', 'superseded') AND updated_at < attempt_started_at`)
+     before `attempt_started_at`, `0` captures on `<bound-credential-id>` touching
+     sibling accounts, and at most the single supervised capture created
+     `>= attempt_started_at` for `<account-id>` (matching
+     `captured_pre_generation = pre_attempt_generation`);
+   - **(b) Independent sweep non-overlap proof across `[attempt_started_at - 180 s, captured_at]`:**
+     `protected_page_refresh_cadence` is inert (`'off'`, `'report'`, or unset)
+     OR `refresh-tokens` `cron.job`s are explicitly paused (`active = false`)
+     for the attempt window, `SHOW cron.log_run;` = `'on'` with `0` overlapping
+     `refresh-tokens` runs in `cron.job_run_details`, and `0` cron/unattributed
+     `refresh-tokens` rows exist in `net.http_request_queue` or
+     `net._http_response` during `[attempt_started_at - 180 s, captured_at]`
+     (running strictly between hourly `0 * * * *` ticks or under an explicit
+     sweep pause) with `0` active `refresh-tokens` / `pg_cron` sessions in
+     `pg_stat_activity` (visibility gate passing); and
+   - **Generation & corroborating history:** each committed attempt advances
+     `credential_generation` to `pre_attempt_generation + 1` (or stays
+     `pre_attempt_generation` on an uncommitted deferral) while maintaining
+     strict `reconciled_refresh_generation > install_receipt.capability_generation`
+     (so an allowed §7.4 retry after a committed failure advances
+     `pre_attempt_generation + 1` per committed attempt instead of canary's
+     single-attempt `install + 1`), with `0` `trigger_type <> 'force'` rows
+     and at most `1` `'force'` row matching handler `status` in
+     `token_refresh_history` (noting `token_refresh_history` alone never proves
+     non-overlap).
+   **If (a), (b), or the generation check fails or is inconclusive** (including
+   any capture opened `< attempt_started_at` still active/closing during the
+   window, any overlapping `refresh-tokens` cron run or queue/response row in
+   `[attempt_started_at - 180 s, captured_at]`, active cadence without pause,
    multiple captures/history rows, mismatched `captured_pre_generation`, or
-   generation jump `> pre_refresh_generation + 1`) **MUST be treated as
-   unresolved / unattributable** (`no_overlap_verified = false`): do **NOT**
-   attribute that generation or outcome to the supervised request, do **NOT**
-   pass §11 item 5, and escalate immediately to the owner.
+   generation `<> pre_attempt_generation + 1` on a committed attempt), set
+   `no_overlap_verified = false` and **treat the receipt's attribution as
+   unresolved / unattributable**: do **NOT** pass §11 item 5, and escalate
+   immediately to the owner.
 
 Nothing is published on customer accounts.
 
@@ -2323,7 +2418,8 @@ is told.
 
 Record `baseline_policy_restored_by_run = true` **only after confirmed `UPDATE 1`
 + `COMMIT`** (never before `COMMIT`; if `UPDATE` updates 0 rows, escalate
-immediately without marking restored).
+immediately without marking restored), and record `run_closed_at = clock_timestamp()`
+once closure checks complete (for the two-week check in §11 item 9).
 
 **Lost-`COMMIT`-acknowledgement reconciliation (unknown commit outcome):** if
 the session disconnects or loses the `COMMIT` acknowledgement for the restore
@@ -2788,10 +2884,11 @@ like the ones installed before 2026-11-15.
    protected refresh (`credential_generation = receipt.capability_generation`),
    and `credential_refreshed` (on success) or `credential_refresh_failed` (on
    committed failure) afterwards, with strict `credential_generation >
-   receipt.capability_generation` against the install receipt (while on runs
-   where an owner card explicitly approved scheduled sweeps, live
-   `credential_generation >= reconciled_refresh_generation` against the
-   reconciled refresh evidence/receipt captured in §6.8 / §7.3).
+   receipt.capability_generation` against the install receipt (while against
+   the reconciled refresh evidence/receipt captured in §6.8 / §7.3, require
+   `live.credential_generation = reconciled_refresh_generation` unless an owner
+   card explicitly approved scheduled sweeps AND the advance is attributable to
+   an approved post-closure sweep, per item 5 below).
 3. Every id of every run was reconciled against its database rows and has a
    terminal outcome; each terminal refusal appears in the final reconnect
    report; every response entry belonged to its run. No bootstrap receipt, job
@@ -2834,9 +2931,14 @@ like the ones installed before 2026-11-15.
      **ONLY** when positive proof establishes no `net.http_post` enqueue
      statement was issued in this run (or its client transaction returned an
      explicit `ROLLBACK` before any commit attempt) alongside DB reconciliation
-     confirming zero enqueue/install rows since `run_started_at`. Any attempted
-     enqueue whose commit acknowledgement was lost or is unknown **NEVER**
-     qualifies as `safe_abort_pre_enqueue` — absence of rows in
+     confirming zero new `analytics-legacy-bootstrap` queue/response rows in
+     `net.http_request_queue` / `net._http_response` (plus zero unparseable or
+     ambiguous queue rows whose target is not positively an unrelated
+     non-bootstrap, non-`refresh-tokens` function) and zero new attributable
+     bootstrap DB rows since `run_started_at` (not failing on unrelated `pg_net`
+     traffic such as `process-scheduled-posts`, `observability-collector`, etc.).
+     Any attempted enqueue whose commit acknowledgement was lost or is unknown
+     **NEVER** qualifies as `safe_abort_pre_enqueue` — absence of rows in
      `net.http_request_queue`, `net._http_response`, or install/drain tables is
      **NOT** proof of rollback and **MUST** enter the unknown-delivery branch
      below (keep `paused_by_run_jobids` paused (`active = false`), block revert, and escalate).
@@ -2848,13 +2950,19 @@ like the ones installed before 2026-11-15.
      `protected_page_refresh_cadence` matching the run-type-specific baseline —
      `'off'`, `'report'`, or unset for canary runs and non-exception fleet runs,
      or matching the card-approved `'on'` baseline when a fleet card explicitly
-     accepts cadence sweeps — and, for canary runs with `paused_by_run_jobids`,
-     full expected-paused-state `cron.job` + `cron.use_background_workers` /
-     `port` + cadence check and full Step 3 quiescence proof (`queue_empty_at`
-     + matched `net._http_response` + `>= 180 s` elapsed bound, reusing Step 3's
-     completed window ONLY when zero new non-exempt/unattributed
-     `cron.job_run_details` or `net.http_request_queue` activity occurred since
-     Step 3 passed) completed before restoring `paused_by_run_jobids` to
+     accepts cadence sweeps — zero attributable bootstrap install/drain rows,
+     and, for canary runs with `paused_by_run_jobids`, keeping the canary
+     `refresh-tokens` quiescence requirement intact: `track_activities = 'on'`,
+     `cron.use_background_workers` / `port` / `pg_control_system().system_identifier`
+     + full expected-paused-state `cron.job` (`database = current_database()`,
+     loopback-only `nodename` / `nodeport` in connection mode) + cadence check,
+     `pg_net` worker liveness via `EXISTS (SELECT 1 FROM pg_stat_activity WHERE backend_type LIKE 'pg_net%')`,
+     and full Step 3 quiescence proof — `queue_empty_at` + matched
+     `net._http_response` + `>= 180 s` elapsed bound with zero masked/disabled/unexpected-NULL-state
+     `pg_stat_activity` rows, reusing Step 3's completed window ONLY when zero
+     new `refresh-tokens` or unparseable/ambiguous `cron.job_run_details`,
+     `net.http_request_queue`, or `net._http_response` activity occurred since
+     Step 3 passed — completed before restoring `paused_by_run_jobids` to
      baseline `active` state matching the unmodified Step 1 snapshot) and record
      **`safe_abort_pre_enqueue`** **without** demanding a rollback-window
      closure receipt for an unattested/non-enqueued account (**blocks fleet
@@ -2907,33 +3015,40 @@ like the ones installed before 2026-11-15.
      reconciliation evidence captured in §6.8 / §7.3 BEFORE `paused_by_run_jobids`
      release** (`request_id`, handler JSON outcome, `reconciled_refresh_generation`,
      `generation_reason`, `permission_read_state`, `scopes_read_at`,
-     `granted_scopes`, `has_instagram_content_publish`, and pre-release
-     `social_accounts` health fields — plus, for fleet runs, `attempt_started_at`,
-     `captured_at`, `token_refresh_history` (`trigger_type`, `created_at`),
-     `meta_account_refresh_captures` references, and verified no-overlap
-     `no_overlap_verified = true` across `[attempt_started_at, captured_at]`), and
-     **check live account health separately**. For fleet supervised refreshes,
-     require `no_overlap_verified = true` across `[attempt_started_at, captured_at]`
-     (any interleaved sweep generation or overlap in that window renders the
-     supervised refresh unresolved/unattributable and fails this check). Because
-     scheduled refreshes may resume after closure (or run under an
-     owner-approved sweep card), a later authorized sweep can advance
-     `credential_generation`, change `generation_reason`, and clear
+     `granted_scopes`, `has_instagram_content_publish`, bound grant/credential
+     ID `bound_credential_id`, bound grant's `facebook_user_credentials.token_expires_at`
+     `grant_token_expires_at`, and pre-release `social_accounts` health fields
+     — plus, for fleet runs, `attempt_started_at`, `captured_at`,
+     `pre_attempt_generation`, `meta_account_refresh_captures` /
+     `token_refresh_history` (`trigger_type`, `created_at`) references, and
+     verified `no_overlap_verified = true` requiring BOTH zero other
+     intersecting `meta_account_refresh_captures` for the account or its bound
+     grant including pre-`attempt_started_at` non-terminal captures AND
+     independent sweep non-overlap proof across `[attempt_started_at - 180 s,
+     captured_at]`), and **check live account health and live expiry
+     separately**. For fleet supervised refreshes, require
+     `no_overlap_verified = true` across `[attempt_started_at, captured_at]`
+     and `[attempt_started_at - 180 s, captured_at]` per §7.3 (any missing
+     sweep non-overlap proof, pre-existing active capture, or interleaved sweep
+     generation renders the supervised refresh unresolved/unattributable and
+     fails this check). Because scheduled refreshes may resume after closure
+     (or run under an owner-approved sweep card), a later authorized sweep can
+     advance `credential_generation`, change `generation_reason`, and clear
      `failure_count` / `last_refresh_error` — never let a post-closure sweep
      mask a `committed_refresh_failed` closure or make an approved sweep run
      fail final verification:
      - Against the **install receipt** (`analytics_legacy_bootstrap_receipts`
        scoped to the same `social_account_id` and `receipt.id`), require strict
        `reconciled_refresh_generation > receipt.capability_generation` (and
-       monotonic live `credential_generation > receipt.capability_generation`).
-     - When **an owner card explicitly approves scheduled sweeps** (for
-       example, an approved fleet cadence-sweep card or permitted post-closure
-       sweep), reconcile the supervised outcome against the pre-release refresh
-       receipt/evidence (`reconciled_refresh_generation`) and accept live
-       `credential_generation >= reconciled_refresh_generation` (`=` if no later
-       sweep ran, `>` if an approved sweep advanced it afterwards); when no
-       post-closure sweep was approved/run, `live.credential_generation =
-       reconciled_refresh_generation`.
+       monotonic live `credential_generation > receipt.capability_generation`;
+       for fleet runs where an allowed §7.4 retry followed a committed failure,
+       each committed attempt must satisfy `reconciled_refresh_generation =
+       pre_attempt_generation + 1` while keeping strict
+       `reconciled_refresh_generation > receipt.capability_generation`).
+     - **Common generation gate:** require
+       `live.credential_generation = reconciled_refresh_generation` unless an
+       owner card explicitly approved scheduled sweeps **AND** any advance
+       (`>`) is attributable to an approved post-closure sweep.
    - **Pre-call `BUSINESS` proof for EVERY attempted account:** pre-call
      `BUSINESS` evidence is on record for **every account that had a supervised
      force-refresh attempt invoked** (`refresh-tokens` with `force: true` —
@@ -2947,33 +3062,40 @@ like the ones installed before 2026-11-15.
      (analytics-only approval waives only the publish scope, never `BUSINESS`).
    - **Successful supervised refreshes (reported as `refreshed` and verified):**
      apply the refresh-success assertions only to these accounts (verified from
-     §6.8 / §7.3 pre-release reconciliation evidence, with live state checked
-     separately): `needs_reauth = false`, `failure_count` and
+     §6.8 / §7.3 pre-release reconciliation evidence, with live state and live
+     expiry checked separately): `needs_reauth = false`, `failure_count` and
      `last_refresh_error` cleared, strict `reconciled_refresh_generation >
-     receipt.capability_generation` (for the same account and install receipt)
-     with pre-release `generation_reason = 'credential_refreshed'` (and live
-     `credential_generation >= reconciled_refresh_generation` when scheduled
-     sweeps are owner-approved), `permission_read_state = 'ok'` with non-null
+     receipt.capability_generation` (for the same account and install receipt,
+     and `pre_attempt_generation + 1` for each committed fleet attempt) with
+     pre-release `generation_reason = 'credential_refreshed'` (and satisfying
+     the common generation gate above: `live.credential_generation =
+     reconciled_refresh_generation` unless an owner card explicitly approved
+     scheduled sweeps AND the advance is attributable to an approved
+     post-closure sweep), `permission_read_state = 'ok'` with non-null
      `scopes_read_at` and **`has_instagram_content_publish = true` (from the
      saved pre-release `granted_scopes` / `has_instagram_content_publish`
      evidence captured in §6.8 / §7.3** for canary and Story-ready accounts;
      waived for owner-approved analytics-only Business accounts per §6.8),
      `social_accounts.token_expires_at IS NULL` at reconciliation, and
-     bound `facebook_user_credentials.token_expires_at` verified (and in
-     manual-coverage runs re-checked to return exact 1 non-null row pre-refresh
-     per §7.3), plus `no_overlap_verified = true` across `[attempt_started_at,
-     captured_at]` for fleet runs.
+     bound grant ID + `facebook_user_credentials.token_expires_at` verified both
+     in the saved §6.8 / §7.3 pre-release evidence and separately against live
+     `facebook_user_credentials.token_expires_at` (and in manual-coverage runs
+     re-checked to return exact 1 non-null row pre-refresh per §7.3), plus
+     `no_overlap_verified = true` per §7.3 for fleet runs.
    - **Committed failure (`failure commit` — `failed` or `needs_reauth` from
      `record_meta_refresh_failure`):** do **not** apply success assertions.
      Verify separately from the **§6.8 / §7.3 pre-release reconciliation
      evidence captured before pause release** using its failure record
      (`failed` or `needs_reauth` status, `failure_count` / `last_refresh_error`
      / `needs_reauth` state), strict `reconciled_refresh_generation >
-     receipt.capability_generation` with pre-release `generation_reason =
-     'credential_refresh_failed'` (accepting live `credential_generation >=
-     reconciled_refresh_generation` if an approved post-closure sweep ran later;
-     checking current live health separately so a later sweep does not erase
-     the `committed_refresh_failed` closure record), **no revert**
+     receipt.capability_generation` (`pre_attempt_generation + 1` per committed
+     attempt) with pre-release `generation_reason = 'credential_refresh_failed'`,
+     satisfying the common generation gate above
+     (`live.credential_generation = reconciled_refresh_generation` unless an
+     owner card explicitly approved scheduled sweeps AND the advance is
+     attributable to an approved post-closure sweep; checking current live health
+     and live grant expiry separately so a later sweep does not erase the
+     `committed_refresh_failed` closure record), **no revert**
      (`REVERT_GENERATION_MOVED`), and closure/recovery evidence
      (`committed_refresh_failed` on canary + §7.4 protected reconnect recovery,
      never counting toward fleet progression).
@@ -2982,13 +3104,17 @@ like the ones installed before 2026-11-15.
      verification or §6.9 second ordinary post failed):** do **not** apply the
      full success/publication pass. Verify separately from the **§6.8 / §7.3
      pre-release reconciliation evidence captured before pause release** using
-     strict `reconciled_refresh_generation > receipt.capability_generation` with
-     pre-release `generation_reason = 'credential_refreshed'` (and live
-     `credential_generation >= reconciled_refresh_generation`), recorded failing
-     post-refresh verification or publication step, **no revert**
-     (`REVERT_GENERATION_MOVED`), closure outcome `committed_refresh_failed`,
-     recovery/investigation escalation, and blocked fleet progression (checking
-     current live health separately).
+     strict `reconciled_refresh_generation > receipt.capability_generation`
+     (`pre_attempt_generation + 1` per committed attempt) with pre-release
+     `generation_reason = 'credential_refreshed'`, satisfying the common
+     generation gate above (`live.credential_generation =
+     reconciled_refresh_generation` unless an owner card explicitly approved
+     scheduled sweeps AND the advance is attributable to an approved
+     post-closure sweep), recorded failing post-refresh verification or
+     publication step, **no revert** (`REVERT_GENERATION_MOVED`), closure
+     outcome `committed_refresh_failed`, recovery/investigation escalation, and
+     blocked fleet progression (checking current live health and live grant
+     expiry separately).
    Accounts installed but deliberately not refreshed (confirmed non-Business,
    inconclusive read, not Story-ready, or deferred) are listed with their
    explicit terminal outcome or deadline and reason. Each force-refresh attempt
@@ -3017,15 +3143,24 @@ like the ones installed before 2026-11-15.
    inactive, `protected_page_refresh_cadence` matching the run-type-specific
    baseline — `'off'`, `'report'`, or unset for canary and non-exception fleet
    runs, or matching the card-approved `'on'` baseline for approved fleet runs —
-   zero install/drain rows, and, for canary runs with `paused_by_run_jobids`,
-   full expected-paused-state `cron.job` + `cron.use_background_workers` /
-   `port` + cadence check and full Step 3 quiescence proof (`queue_empty_at` +
-   matched `net._http_response` + `>= 180 s` elapsed bound, reusing Step 3's
-   completed window ONLY when zero new non-exempt/unattributed
-   `cron.job_run_details` or `net.http_request_queue` activity occurred since
-   Step 3 passed) completed before restoring `paused_by_run_jobids` matching
-   the unmodified Step 1 snapshot) **without** demanding a rollback-window closure
-   receipt for a non-enqueued account. **The operator's attempt-budget
+   zero new `analytics-legacy-bootstrap` queue/response rows, zero
+   unparseable/ambiguous queue rows not targeting an unrelated function, and
+   zero new attributable bootstrap DB rows since `run_started_at`, without
+   failing on unrelated `pg_net` traffic, and, for canary runs with
+   `paused_by_run_jobids`, keeping the canary `refresh-tokens` quiescence
+   requirement intact: `track_activities = 'on'`, full expected-paused-state
+   `cron.job` + `cron.use_background_workers` / `port` /
+   `pg_control_system().system_identifier` + cadence check, `pg_net` worker
+   liveness via `EXISTS (SELECT 1 FROM pg_stat_activity WHERE backend_type LIKE 'pg_net%')`,
+   and full Step 3 quiescence proof — `queue_empty_at` + matched
+   `net._http_response` + `>= 180 s` elapsed bound with zero
+   masked/disabled/unexpected-NULL-state `pg_stat_activity` rows, reusing Step
+   3's completed window ONLY when zero new `refresh-tokens` or
+   unparseable/ambiguous `cron.job_run_details`, `net.http_request_queue`, or
+   `net._http_response` activity occurred since Step 3 passed — completed
+   before restoring `paused_by_run_jobids` matching the unmodified Step 1
+   snapshot) **without** demanding a rollback-window closure receipt for a
+   non-enqueued account. **The operator's attempt-budget
    exclusion list is empty of the accounts whose moment has passed, and every
    account still on it is listed in the report with the moment it clears.** Any
    backfill-created `/etc/dokploy/postora-edge-deploy.paused` marker was removed
@@ -3037,7 +3172,9 @@ like the ones installed before 2026-11-15.
    supervised refresh succeeded), confirm they are still `needs_reauth = false`,
    their bound credential has not expired (with zero `NULL`-expiry grants left
    under an unapproved manual-coverage exception), and a refresh attempt has
-   been recorded for them since the backfill; check **committed-failure /
+   been recorded for them strictly after the backfill run's close timestamp
+   (`created_at > run_closed_at`, excluding the supervised backfill refresh
+   attempt itself); check **committed-failure /
    latched accounts and approved retained exceptions**
    (`installed_non_business_exception`, `installed_inconclusive_exception`)
    separately against their recorded §7.4 recovery plan or owner-approved
