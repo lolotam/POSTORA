@@ -25,7 +25,15 @@
 --   predicted_outcome is an inventory-specific precedence/triage sort column
 --   (NOT an exhaustive classification or exact mirror of
 --   begin_analytics_legacy_bootstrap runtime refusals):
---     - predicted_outcome = 'bootstrap' is the candidate list for the allowlist.
+--     - predicted_outcome = 'bootstrap' is the candidate list for the allowlist,
+--       ONLY AFTER verifying platform_user_id_numeric IS TRUE: a NULL
+--       platform_user_id makes (platform_user_id !~ '^[0-9]+$') evaluate to
+--       NULL rather than true, so a NULL-ID row can bypass
+--       'reconnect_token_unusable' and fall through to 'bootstrap' or
+--       'bootstrap_no_story_gain'. Route ANY row where
+--       platform_user_id_numeric IS NOT TRUE (false OR NULL) regardless of
+--       predicted_outcome bucket to support review first before admitting any
+--       account to the allowlist.
 --     - Every 'reconnect_*' value belongs in the reconnect report, after
 --       checking the per-row columns (platform_user_id_numeric,
 --       operational_token_present, needs_reauth, token_expired,
@@ -169,14 +177,33 @@ SELECT id AS social_account_id, user_id, platform_username, connected_at,
        -- Inventory-specific triage/precedence sort column (forecast only — NOT
        -- an exhaustive classification or exact mirror of
        -- begin_analytics_legacy_bootstrap runtime refusals):
-       --   1. Identity vs. token failure: runtime emits 'account_identity_invalid'
-       --      ('blocked') for blank platform_user_id after 'token_invalid',
-       --      whereas this CASE groups non-numeric/blank platform_user_id under
-       --      'reconnect_token_unusable'. Operators MUST inspect
+       --   1. Inventory-only flags vs. runtime refusals: at runtime,
+       --      begin_analytics_legacy_bootstrap emits 'token_invalid' for
+       --      (NOT a.is_active OR needs_reauth OR token_expires_at <= clock_timestamp())
+       --      — it does NOT check operational_token_present here, while the
+       --      selected credential candidate is checked separately for
+       --      'stored_user_credential_missing' — and emits
+       --      'account_identity_invalid' ('blocked') only for blank/null
+       --      platform_user_id (not non-blank alphanumeric IDs). Because this
+       --      inventory CASE conservatively groups missing operational tokens
+       --      and non-numeric/blank platform_user_id under 'reconnect_token_unusable'
+       --      — while a NULL platform_user_id evaluates (platform_user_id !~ '^[0-9]+$')
+       --      as NULL (not true) and can fall through to 'bootstrap' or
+       --      'bootstrap_no_story_gain' — treat these as inventory-only flags
+       --      and use the persisted job's reason_code for actual live refusals.
+       --      Operators MUST check platform_user_id_numeric IS NOT TRUE
+       --      (false OR NULL) across ALL inventory rows regardless of
+       --      predicted_outcome bucket (including rows classified as
+       --      'bootstrap') and route every such row to support review first
+       --      before admitting any account to an allowlist, inspect
        --      platform_user_id_numeric alongside operational_token_present,
        --      needs_reauth, and token_expired to separate identity failures from
-       --      token failures, and inspect login_kind, page_id_known, and
-       --      page_row_usable so overlapping page_linked cases reconnect both.
+       --      token failures, and inspect login_kind, page_id_known,
+       --      page_row_usable, and attaches_shared_grant: for overlapping
+       --      page_linked cases with NOT page_row_usable or NOT page_id_known,
+       --      if attaches_shared_grant = true AND page_id_known = true, verify
+       --      the validity of the protected grant before requesting a Page
+       --      relink alongside the Instagram reconnect.
        --   2. Protected grant vs. legacy Page usability: runtime raises
        --      'linked_page_unavailable' only when candidate_source = 'legacy_page',
        --      whereas this CASE conservatively routes any page_linked row with
