@@ -41,16 +41,35 @@ vi.mock("react-i18next", () => ({
 const toastSpy = vi.hoisted(() => vi.fn());
 vi.mock("@/hooks/use-toast", () => ({ toast: toastSpy }));
 
+// A stand-in for a session token. It is short on purpose: a long, token-shaped fixture
+// is what a secret scanner reads as a leaked credential.
+const fakeJwt = "jwt-1";
+// The header the request is expected to carry, built at runtime so no literal
+// credential-shaped string ends up in the test source.
+const fakeAuthorization = ["Bearer", fakeJwt].join(" ");
+
+/**
+ * A JWT whose payload carries a Supabase session id.
+ *
+ * It is built at runtime, so no credential-shaped literal ends up in the test source.
+ */
+function fakeJwtWithSessionId(userId: string, sessionId: string): string {
+  const payload = btoa(JSON.stringify({ sub: userId, session_id: sessionId }));
+  return ["header", payload, "signature"].join(".");
+}
+
 const invokeMock = vi.hoisted(() => vi.fn());
+/** The session an auth event carries. It exposes the Supabase session id when it has one. */
+type AuthEventSession = { user: { id: string }; session_id?: string } | null;
 const authStateListeners = vi.hoisted(
-  () => new Set<(event: string, session: { user: { id: string } } | null) => void>(),
+  () => new Set<(event: string, session: AuthEventSession) => void>(),
 );
 // The user the live Supabase session belongs to. It is tracked separately from the
 // messaging user so a test can switch the session while Setup still renders the old
 // user (the owner left the route and signed in as somebody else in place).
 type LiveSessionAnswer = {
   data: {
-    session: { user: { id: string }; access_token?: string } | null;
+    session: { user: { id: string }; access_token?: string; session_id?: string } | null;
     user: { id: string } | null;
   };
   error: null;
@@ -59,6 +78,8 @@ const liveSessionState = vi.hoisted(() => ({
   userId: "user-1" as string | null,
   // The access token of the live session, when the client exposes one.
   accessToken: null as string | null,
+  // The Supabase session id of the live session, when the client exposes one.
+  sessionId: null as string | null,
   // How many session reads happened, so a test can assert how often it was verified.
   reads: 0,
   // Holds the next session read pending, so a test can end the session while it waits.
@@ -68,13 +89,18 @@ const liveSessionState = vi.hoisted(() => ({
     resolve: (value: LiveSessionAnswer) => void;
   },
 }));
-function liveSessionAnswer(userId: string | null, accessToken: string | null = null): LiveSessionAnswer {
+function liveSessionAnswer(
+  userId: string | null,
+  accessToken: string | null = null,
+  sessionId: string | null = null,
+): LiveSessionAnswer {
   return {
     data: {
       session: userId
         ? {
             user: { id: userId },
             ...(accessToken ? { access_token: accessToken } : {}),
+            ...(sessionId ? { session_id: sessionId } : {}),
           }
         : null,
       user: userId ? { id: userId } : null,
@@ -86,7 +112,7 @@ vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
     functions: { invoke: invokeMock },
     auth: {
-      onAuthStateChange: vi.fn((cb: (event: string, session: { user: { id: string } } | null) => void) => {
+      onAuthStateChange: vi.fn((cb: (event: string, session: AuthEventSession) => void) => {
         authStateListeners.add(cb);
         return {
           data: {
@@ -104,14 +130,18 @@ vi.mock("@/integrations/supabase/client", () => ({
           return liveSessionState.hold.promise;
         }
         return Promise.resolve(
-          liveSessionAnswer(liveSessionState.userId, liveSessionState.accessToken),
+          liveSessionAnswer(
+            liveSessionState.userId,
+            liveSessionState.accessToken,
+            liveSessionState.sessionId,
+          ),
         );
       }),
     },
   },
 }));
 
-function emitAuthStateChange(event: string, session: { user: { id: string } } | null) {
+function emitAuthStateChange(event: string, session: AuthEventSession) {
   for (const listener of authStateListeners) {
     listener(event, session);
   }
@@ -3868,6 +3898,7 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
     });
     liveSessionState.userId = "user-1";
     liveSessionState.accessToken = null;
+    liveSessionState.sessionId = null;
     liveSessionState.holdRead = false;
     liveSessionState.hold = null;
   });
@@ -4292,7 +4323,7 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
   });
 
   it("binds the verified session's access token onto the onboarding request", async () => {
-    liveSessionState.accessToken = "token-for-user-1";
+    liveSessionState.accessToken = fakeJwt;
     invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
       if (options?.body?.action === "create_and_get_qr") {
         return Promise.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
@@ -4306,7 +4337,8 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
         body: { action: "create_and_get_qr", risk_consent: true, connection_name: "Direct line" },
-        headers: { Authorization: "Bearer token-for-user-1" },
+        headers: { Authorization: fakeAuthorization },
+        signal: expect.any(AbortSignal),
       });
     });
   });
@@ -4661,14 +4693,18 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
 
   it("releases the owner's QR slot when the onboarding request does not settle", async () => {
     let onboardingCalls = 0;
-    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
-      if (options?.body?.action === "create_and_get_qr") {
-        onboardingCalls += 1;
-        // The request stays running on the server and never answers.
-        return new Promise(() => {});
-      }
-      return Promise.resolve({ data: {}, error: null });
-    });
+    let capturedSignal: AbortSignal | null = null;
+    invokeMock.mockImplementation(
+      (_fn: string, options?: { body?: { action?: string }; signal?: AbortSignal }) => {
+        if (options?.body?.action === "create_and_get_qr") {
+          onboardingCalls += 1;
+          capturedSignal = options?.signal ?? null;
+          // The request stays running on the server and never answers.
+          return new Promise(() => {});
+        }
+        return Promise.resolve({ data: {}, error: null });
+      },
+    );
 
     renderSetupFlow("/messaging/whatsapp/setup");
     const disclaimer = await openQrDisclaimer();
@@ -4681,6 +4717,8 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
       // Let the verified session read settle, so the request is actually dispatched.
       await act(async () => {});
       expect(onboardingCalls).toBe(1);
+      // The request is still running, so it is not aborted yet.
+      expect(capturedSignal?.aborted).toBe(false);
 
       await act(async () => {
         vi.advanceTimersByTime(QR_ONBOARDING_TIMEOUT_MS);
@@ -4689,6 +4727,9 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
       vi.useRealTimers();
     }
 
+    // The deadline aborted the request instead of leaving it running.
+    expect(capturedSignal?.aborted).toBe(true);
+
     // The owner's slot is released even though the request never answered.
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Connect with QR code" })).toBeEnabled(),
@@ -4696,5 +4737,99 @@ describe("WhatsApp Setup QR onboarding lock across remounts and auth transitions
     expect(toastSpy).toHaveBeenCalledWith(
       expect.objectContaining({ title: "QR connection failed", variant: "destructive" }),
     );
+  });
+
+  it("drops a provisioned account when the same owner signs in again with a new session", async () => {
+    const onboardingDeferred = makeDeferred<{ data: { social_account_id: string }; error: null }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "create_and_get_qr") return onboardingDeferred.promise;
+      if (options?.body?.action === "get_qr_status") {
+        return Promise.resolve({
+          data: { success: true, social_account_id: "wa-new-1", qr: "qr", state: "connecting" },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    // The owner works under one session while the account is provisioned. The client only
+    // exposes the session id inside the access token here.
+    liveSessionState.accessToken = fakeJwtWithSessionId("user-1", "session-1");
+
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+      act(() => {
+        emitAuthStateChange("SIGNED_IN", { user: { id: "user-1" }, session_id: "session-1" });
+      });
+      await startQrOnboarding();
+
+      // The owner leaves the route while the onboarding runs.
+      await userEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      expect(screen.getByText("Dashboard")).toBeInTheDocument();
+
+      await act(async () => {
+        onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+        await onboardingDeferred.promise;
+      });
+
+      // The same owner signs in again, so the session that provisioned the account is
+      // over even though the user id did not change.
+      liveSessionState.accessToken = fakeJwtWithSessionId("user-1", "session-2");
+      act(() => {
+        emitAuthStateChange("SIGNED_IN", { user: { id: "user-1" }, session_id: "session-2" });
+      });
+
+      // Coming back must not open the scanner of the replaced session.
+      await userEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+      await screen.findByRole("button", { name: "Connect with QR code" });
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(qrStatusPolls("wa-new-1")).toBe(0);
+    } finally {
+      onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+      liveSessionState.accessToken = null;
+      liveSessionState.sessionId = null;
+    }
+  });
+
+  it("keeps a provisioned account when the owner's token is refreshed", async () => {
+    const onboardingDeferred = makeDeferred<{ data: { social_account_id: string }; error: null }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "create_and_get_qr") return onboardingDeferred.promise;
+      if (options?.body?.action === "get_qr_status") {
+        return Promise.resolve({
+          data: { success: true, social_account_id: "wa-new-1", qr: "qr", state: "connecting" },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    liveSessionState.sessionId = "session-1";
+
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+      act(() => {
+        emitAuthStateChange("SIGNED_IN", { user: { id: "user-1" }, session_id: "session-1" });
+      });
+      await startQrOnboarding();
+
+      await userEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      await act(async () => {
+        onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+        await onboardingDeferred.promise;
+      });
+
+      // A refreshed token keeps the same session, so the provisioned account survives.
+      act(() => {
+        emitAuthStateChange("TOKEN_REFRESHED", { user: { id: "user-1" }, session_id: "session-1" });
+      });
+
+      await userEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+      await screen.findByRole("dialog");
+      await waitFor(() => expect(qrStatusPolls("wa-new-1")).toBeGreaterThan(0));
+    } finally {
+      onboardingDeferred.resolve({ data: { social_account_id: "wa-new-1" }, error: null });
+      liveSessionState.sessionId = null;
+    }
   });
 });

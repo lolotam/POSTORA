@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { REFUSAL_BODY_TIMEOUT_MS } from "@/lib/whatsappOperationCodes";
-import { QR_RECONNECT_TIMEOUT_MS, WhatsAppSetup, type WhatsAppQrReconnectLock } from "../WhatsAppSetup";
+import { QR_ONBOARDING_TIMEOUT_MS, QR_RECONNECT_TIMEOUT_MS, WhatsAppSetup, type WhatsAppQrReconnectLock } from "../WhatsAppSetup";
 import type { ReconnectableWhatsAppAccount } from "@/hooks/useReconnectableWhatsApp";
 
 const translate = vi.hoisted(() => (
@@ -27,6 +27,13 @@ vi.mock("react-i18next", () => ({
 
 const toastSpy = vi.hoisted(() => vi.fn());
 vi.mock("@/hooks/use-toast", () => ({ toast: toastSpy }));
+
+// A stand-in for a session token. It is short on purpose: a long, token-shaped fixture
+// is what a secret scanner reads as a leaked credential.
+const fakeJwt = "jwt-1";
+// The header the request is expected to carry, built at runtime so no literal
+// credential-shaped string ends up in the test source.
+const fakeAuthorization = ["Bearer", fakeJwt].join(" ");
 
 const invoke = vi.hoisted(() => vi.fn());
 const discardPendingQr = vi.hoisted(() => vi.fn());
@@ -240,6 +247,7 @@ describe("WhatsAppSetup QR reconnect", () => {
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
         body: { action: "create_and_get_qr", risk_consent: true, connection_name: "Direct line" },
+        signal: expect.any(AbortSignal),
       });
     });
 
@@ -263,7 +271,7 @@ describe("WhatsAppSetup QR reconnect", () => {
       reconnectingId: null,
       tryAcquire: vi.fn(() => vi.fn()),
       captureLiveSessionGuard: () => ({
-        verify: async () => ({ active: false, accessToken: null }),
+        verify: async () => ({ status: "ended" as const, active: false, accessToken: null }),
         reportProvisionedAccount: vi.fn(),
       }),
       onboardingBusy: false,
@@ -286,7 +294,7 @@ describe("WhatsAppSetup QR reconnect", () => {
       reconnectingId: null,
       tryAcquire: vi.fn(() => vi.fn()),
       captureLiveSessionGuard: () => ({
-        verify: async () => ({ active: true, accessToken: "token-for-user-1" }),
+        verify: async () => ({ status: "active" as const, active: true, accessToken: fakeJwt }),
         reportProvisionedAccount: vi.fn(),
       }),
       onboardingBusy: false,
@@ -302,7 +310,8 @@ describe("WhatsAppSetup QR reconnect", () => {
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
         body: { action: "create_and_get_qr", risk_consent: true, connection_name: "Direct line" },
-        headers: { Authorization: "Bearer token-for-user-1" },
+        headers: { Authorization: fakeAuthorization },
+        signal: expect.any(AbortSignal),
       });
     });
   });
@@ -1351,6 +1360,7 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
         body: { action: "create_and_get_qr", risk_consent: true, connection_name: "Sales line" },
+        signal: expect.any(AbortSignal),
       });
     });
 
@@ -1502,6 +1512,226 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     });
 
     await waitFor(() => expect(connectQrBtn).toBeEnabled());
+  });
+
+  it("aborts the onboarding request when its deadline fires, so the request stops running", async () => {
+    let capturedSignal: AbortSignal | null = null;
+    invoke.mockImplementation((_fn: string, options?: { signal?: AbortSignal }) => {
+      capturedSignal = options?.signal ?? null;
+      // The request never answers, so only the deadline can end it.
+      return new Promise(() => {});
+    });
+
+    renderSetup();
+
+    fireEvent.click(screen.getByRole("button", { name: "Connect with QR code" }));
+    const nameDialog = await screen.findByRole("dialog", { name: "Name this connection" });
+    fireEvent.change(within(nameDialog).getByLabelText("Connection name"), {
+      target: { value: "Direct line" },
+    });
+    fireEvent.click(within(nameDialog).getByRole("button", { name: "Continue" }));
+    const disclaimer = await screen.findByRole("dialog", {
+      name: "Before you connect with Direct QR",
+    });
+    fireEvent.click(within(disclaimer).getByRole("checkbox"));
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(within(disclaimer).getByRole("button", { name: "Continue to QR scanner" }));
+
+      await act(async () => {});
+      expect(capturedSignal).not.toBeNull();
+      // The request is still running, so it is not aborted yet.
+      expect(capturedSignal?.aborted).toBe(false);
+
+      await act(async () => {
+        vi.advanceTimersByTime(QR_ONBOARDING_TIMEOUT_MS);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // The deadline aborted the request instead of leaving it running.
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  it("keeps the provisioned account for a later resume when the session cannot be confirmed after the request", async () => {
+    const reportProvisionedAccount = vi.fn();
+    let verification = 0;
+    const lock: WhatsAppQrReconnectLock = {
+      reconnectingId: null,
+      tryAcquire: vi.fn(() => vi.fn()),
+      captureLiveSessionGuard: () => ({
+        verify: async () => {
+          verification += 1;
+          // The first read confirms the session, the second one cannot read it any more.
+          return verification === 1
+            ? { status: "active" as const, active: true, accessToken: null }
+            : { status: "unavailable" as const, active: false, accessToken: null };
+        },
+        reportProvisionedAccount,
+      }),
+      onboardingBusy: false,
+      tryAcquireOnboarding: vi.fn(() => vi.fn()),
+    };
+
+    invoke.mockResolvedValue({ data: { social_account_id: "wa-new-1" }, error: null });
+
+    renderSetup(lock);
+    const invalidateQueriesSpy = vi.spyOn(currentQueryClient, "invalidateQueries");
+
+    await startQrOnboarding();
+
+    // The account is not dropped, but it is not opened either.
+    await waitFor(() => expect(reportProvisionedAccount).toHaveBeenCalledWith("wa-new-1"));
+    expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument();
+    expect(invalidateQueriesSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: ["social_accounts"] }),
+    );
+    expect(invalidateQueriesSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: ["messaging_accounts"] }),
+    );
+    expect(invalidateQueriesSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: ["whatsapp-reconnectable-qr"] }),
+    );
+    expect(toastSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "QR connection failed", variant: "destructive" }),
+    );
+  });
+
+  it("refreshes the account lists when the onboarding request fails, so a row the server already wrote is not missed", async () => {
+    const lock: WhatsAppQrReconnectLock = {
+      reconnectingId: null,
+      tryAcquire: vi.fn(() => vi.fn()),
+      captureLiveSessionGuard: () => ({
+        verify: async () => ({ status: "active" as const, active: true, accessToken: null }),
+        reportProvisionedAccount: vi.fn(),
+      }),
+      onboardingBusy: false,
+      tryAcquireOnboarding: vi.fn(() => vi.fn()),
+    };
+
+    // The transport dropped after the server may already have inserted the row.
+    invoke.mockResolvedValue({ data: null, error: { message: "Bridge unavailable" } });
+
+    renderSetup(lock);
+    const invalidateQueriesSpy = vi.spyOn(currentQueryClient, "invalidateQueries");
+
+    await startQrOnboarding();
+
+    await waitFor(() =>
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "QR connection failed", description: "Bridge unavailable" }),
+      ),
+    );
+    expect(invalidateQueriesSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: ["social_accounts"] }),
+    );
+    expect(invalidateQueriesSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: ["messaging_accounts"] }),
+    );
+    expect(invalidateQueriesSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: ["whatsapp-reconnectable-qr"] }),
+    );
+  });
+
+  it("waits for a running reconnect to finish before it resumes a provisioned account", async () => {
+    const clearProvisionedAccount = vi.fn();
+    const baseLock: WhatsAppQrReconnectLock = {
+      reconnectingId: "qr-acc-1",
+      tryAcquire: vi.fn(() => vi.fn()),
+      captureLiveSessionGuard: () => ({
+        verify: async () => ({ status: "active" as const, active: true, accessToken: null }),
+        reportProvisionedAccount: vi.fn(),
+      }),
+      onboardingBusy: false,
+      pendingProvisionedAccountId: "wa-new-1",
+      clearProvisionedAccount,
+    };
+
+    const view = renderSetup(baseLock);
+
+    // The reconnect still owns the scanner, so the resume waits for it.
+    await waitFor(() => expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument());
+
+    view.rerender(
+      <QueryClientProvider client={currentQueryClient}>
+        <MemoryRouter>
+          <WhatsAppSetup
+            connectedAccounts={[]}
+            qrReconnectLock={{ ...baseLock, reconnectingId: null }}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("qr-scanner")).toHaveAttribute("data-account-id", "wa-new-1"),
+    );
+  });
+
+  it("clears the pending provisioned account when the owner connects as new instead", async () => {
+    const clearProvisionedAccount = vi.fn();
+    const lock: WhatsAppQrReconnectLock = {
+      reconnectingId: null,
+      tryAcquire: vi.fn(() => vi.fn()),
+      captureLiveSessionGuard: () => ({
+        verify: async () => ({ status: "active" as const, active: true, accessToken: null }),
+        reportProvisionedAccount: vi.fn(),
+      }),
+      onboardingBusy: false,
+      pendingProvisionedAccountId: "wa-new-1",
+      clearProvisionedAccount,
+    };
+
+    renderSetup(lock);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("qr-scanner")).toHaveAttribute("data-account-id", "wa-new-1"),
+    );
+
+    fireEvent.click(screen.getByTestId("mock-connect-as-new"));
+
+    expect(clearProvisionedAccount).toHaveBeenCalledWith("wa-new-1");
+  });
+
+  it("closes an open scanner when the session it was opened under is invalidated, without discarding the account", async () => {
+    const baseLock: WhatsAppQrReconnectLock = {
+      reconnectingId: null,
+      tryAcquire: vi.fn(() => vi.fn()),
+      captureLiveSessionGuard: () => ({
+        verify: async () => ({ status: "active" as const, active: true, accessToken: null }),
+        reportProvisionedAccount: vi.fn(),
+      }),
+      onboardingBusy: false,
+      sessionEpoch: 0,
+    };
+
+    invoke.mockResolvedValue({
+      data: { success: true, social_account_id: "qr-acc-1", qr: "qr-code", state: "connecting" },
+      error: null,
+    });
+
+    const view = renderSetup(baseLock);
+
+    const qrRow = screen
+      .getByText("Direct QR Support")
+      .closest("[data-testid='reconnectable-account']") as HTMLElement;
+    fireEvent.click(within(qrRow).getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => expect(screen.getByTestId("qr-scanner")).toBeInTheDocument());
+
+    // The session was invalidated, so the epoch moved.
+    view.rerender(
+      <QueryClientProvider client={currentQueryClient}>
+        <MemoryRouter>
+          <WhatsAppSetup connectedAccounts={[]} qrReconnectLock={{ ...baseLock, sessionEpoch: 1 }} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.queryByTestId("qr-scanner")).not.toBeInTheDocument());
+    // The session was invalidated, not the account abandoned, so nothing is discarded.
+    expect(discardPendingQr).not.toHaveBeenCalled();
   });
 });
 

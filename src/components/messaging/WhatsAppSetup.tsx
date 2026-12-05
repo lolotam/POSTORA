@@ -119,6 +119,18 @@ export const LIVE_SESSION_READ_TIMEOUT_MS = 5_000;
  */
 export const QR_ONBOARDING_TIMEOUT_MS = 160_000;
 
+/**
+ * How often a pending resume retries a live-session verification that could not be read.
+ *
+ * A read that fails is not a proof that the session ended, so the resume is retried a
+ * bounded number of times before it is given up. The bound keeps a session that stays
+ * unreadable from polling forever.
+ */
+export const PENDING_RESUME_MAX_RETRIES = 2;
+
+/** The pause between two pending-resume verification attempts. */
+export const PENDING_RESUME_RETRY_DELAY_MS = 1_000;
+
 function makeTimeoutResponse(): QrReconnectResponse {
   return {
     data: null,
@@ -176,12 +188,38 @@ async function requestQrReconnect(accountId: string): Promise<QrReconnectRespons
   }
 }
 
+/**
+ * The outcome of a live-session verification.
+ *
+ * `ended` and `unavailable` both fail closed, but they are not the same thing:
+ * `ended` means the session is gone or belongs to somebody else, while
+ * `unavailable` means the session could not be read at all and is therefore
+ * neither confirmed nor refuted.
+ */
+export type QrLiveSessionStatus = "active" | "ended" | "unavailable";
+
 /** The outcome of a live-session verification. */
 export interface QrLiveSessionCheck {
+  /** Why the live session is (not) the session that started the request. */
+  status: QrLiveSessionStatus;
   /** True while the live session still belongs to the owner that started the request. */
   active: boolean;
   /** The access token of that verified session, when the client exposes one. */
   accessToken: string | null;
+}
+
+/**
+ * The status of a live-session check.
+ *
+ * A check that carries no `status` (an older caller, or a test double) is read
+ * through its `active` flag instead, so such a check behaves exactly as it did
+ * before the status was introduced.
+ */
+function readLiveSessionStatus(check: {
+  status?: QrLiveSessionStatus;
+  active: boolean;
+}): QrLiveSessionStatus {
+  return check.status ?? (check.active ? "active" : "ended");
 }
 
 /**
@@ -209,7 +247,9 @@ interface QrOnboardingResponse {
  *
  * The deadline is longer than the edge worker's own timeout, so a request that is still
  * running on the server is never cut short; it only stops a request that never settles
- * from pinning the owner's QR slot forever.
+ * from pinning the owner's QR slot forever. The request itself is aborted when the
+ * deadline fires, so the browser does not keep the connection (and the server-side
+ * work) alive for a result nobody will read.
  *
  * The verified session's access token is bound onto the call when there is one, so the
  * request cannot run under a session other than the one that was verified. The client
@@ -219,17 +259,39 @@ async function requestQrOnboarding(
   body: { action: string; risk_consent: boolean; connection_name: string | null },
   accessToken: string | null,
 ): Promise<QrOnboardingResponse> {
+  const controller = new AbortController();
+  let timedOut = false;
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<QrOnboardingResponse>((resolve) => {
     timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
       resolve({ data: null, error: new Error("QR onboarding request timed out") });
     }, QR_ONBOARDING_TIMEOUT_MS);
   });
 
-  const attemptPromise: Promise<QrOnboardingResponse> = supabase.functions.invoke(
-    "whatsapp-evolution-bridge",
-    accessToken ? { body, headers: { Authorization: `Bearer ${accessToken}` } } : { body },
-  );
+  const attemptPromise = (async (): Promise<QrOnboardingResponse> => {
+    try {
+      const { data, error } = await supabase.functions.invoke(
+        "whatsapp-evolution-bridge",
+        accessToken
+          ? { body, headers: { Authorization: `Bearer ${accessToken}` }, signal: controller.signal }
+          : { body, signal: controller.signal },
+      );
+      if (timedOut || controller.signal.aborted) {
+        return { data: null, error: new Error("QR onboarding request timed out") };
+      }
+      return { data, error };
+    } catch (err) {
+      if (timedOut || controller.signal.aborted) {
+        return { data: null, error: new Error("QR onboarding request timed out") };
+      }
+      return {
+        data: null,
+        error: err instanceof Error ? err : new Error("QR onboarding request failed"),
+      };
+    }
+  })();
 
   try {
     return await Promise.race([attemptPromise, timeoutPromise]);
@@ -263,6 +325,14 @@ export interface WhatsAppQrReconnectLock {
    * handled: an older scanner closing must not wipe a newer provisioned account.
    */
   clearProvisionedAccount?: (expectedAccountId: string) => void;
+  /**
+   * The epoch of the authenticated session the owner is currently working under.
+   *
+   * It moves whenever that session is invalidated (a sign-out, a user switch, or a
+   * replaced session), so a scanner that was opened under an older epoch belongs to a
+   * session that is no longer the owner's and has to be closed.
+   */
+  sessionEpoch?: number;
 }
 
 /**
@@ -385,6 +455,40 @@ export function WhatsAppSetup({
   const isQrOperationLocked = () => isQrOnboardingLocked() || isQrReconnectLocked();
   const qrOperationBusy = qrConnecting || qrReconnectingId !== null || onboardingBusy;
 
+  // The session epoch the open scanner was opened under. A scanner that outlives the
+  // session it was opened for is closed as soon as the epoch moves, because the account
+  // it shows belongs to a session that is no longer the owner's.
+  const qrScannerOpenedEpochRef = useRef<number | null>(null);
+  const latestSessionEpochRef = useRef<number | null>(null);
+  latestSessionEpochRef.current = qrReconnectLock?.sessionEpoch ?? null;
+  // The provisioned account whose scanner was opened from a pending resume. It is
+  // cleared when that scanner is closed, so a later visit does not reopen it.
+  const resumedProvisionedAccountRef = useRef<string | null>(null);
+
+  /**
+   * Opens the scanner for an account and remembers the session epoch it was opened
+   * under, so a later session invalidation can close it again.
+   */
+  const openQrScanner = (accountId: string) => {
+    qrScannerOpenedEpochRef.current = latestSessionEpochRef.current;
+    setQrAccountId(accountId);
+  };
+
+  // A scanner that was opened under an older session epoch shows an account that
+  // belongs to a session the owner no longer holds, so it is closed as soon as the
+  // epoch moves. It is not a dismissal: the provisioned account is kept, because the
+  // session was invalidated rather than the account being abandoned.
+  useLayoutEffect(() => {
+    if (qrAccountId === null) return;
+    if (qrScannerOpenedEpochRef.current === null) return;
+    const currentEpoch = qrReconnectLock?.sessionEpoch;
+    if (currentEpoch === undefined) return;
+    if (currentEpoch === qrScannerOpenedEpochRef.current) return;
+    qrScannerOpenedEpochRef.current = null;
+    resumedProvisionedAccountRef.current = null;
+    setQrAccountId(null);
+  }, [qrAccountId, qrReconnectLock?.sessionEpoch]);
+
   /**
    * Takes the owner's QR slot for an onboarding. Without a parent lock the component
    * owns the lock for as long as it stays mounted.
@@ -473,7 +577,11 @@ export function WhatsAppSetup({
       return qrReconnectLock.captureLiveSessionGuard();
     }
     return {
-      verify: async () => ({ active: isMountedRef.current, accessToken: null }),
+      verify: async () => ({
+        status: isMountedRef.current ? ("active" as const) : ("ended" as const),
+        active: isMountedRef.current,
+        accessToken: null,
+      }),
       // Without a parent lock there is no store above the component that could keep a
       // provisioned account for a later visit, so there is nothing to report to.
       reportProvisionedAccount: () => {},
@@ -529,7 +637,7 @@ export function WhatsAppSetup({
     }
     if (!isMountedRef.current) return;
     qrOpenerRef.current = opener ?? null;
-    setQrAccountId(accountId);
+    openQrScanner(accountId);
   };
 
   /**
@@ -543,6 +651,9 @@ export function WhatsAppSetup({
     name: string | null,
   ): Promise<string | null> => {
     const liveSession = await session.verify();
+    // The request is only sent for a session that is confirmed to be the owner's. A
+    // session that ended, or one that could not be read at all, fails closed here so
+    // nothing is provisioned under a session nobody can confirm.
     if (!liveSession.active) return null;
 
     const { data, error } = await requestQrOnboarding(
@@ -559,6 +670,41 @@ export function WhatsAppSetup({
     return provisionedAccountId;
   };
 
+  /**
+   * Refreshes the account lists, so a row the server already wrote shows up right away
+   * instead of waiting for the next stale-time window.
+   */
+  const refreshAccountLists = () => {
+    queryClient.invalidateQueries({ queryKey: ["social_accounts"] });
+    queryClient.invalidateQueries({ queryKey: ["messaging_accounts"] });
+    queryClient.invalidateQueries({ queryKey: ["whatsapp-reconnectable-qr"] });
+  };
+
+  /**
+   * Keeps a provisioned account whose session could not be confirmed.
+   *
+   * The account is not dropped, because the server already created it, but no scanner is
+   * opened for it either: an unverified scanner would expose an account the owner may
+   * not own. The owner is told about it instead.
+   */
+  const keepUnconfirmedProvisionedAccount = (
+    accountId: string,
+    session: QrOnboardingSession,
+  ) => {
+    session.reportProvisionedAccount(accountId);
+    refreshAccountLists();
+    if (!isMountedRef.current) return;
+    toast({
+      platform: "whatsapp",
+      title: t("setup.qrFailed", "QR connection failed"),
+      description: t(
+        "setup.qrSessionUnconfirmed",
+        "The connection was created, but your session could not be confirmed. It is kept, so you can pick it up again.",
+      ),
+      variant: "destructive",
+    });
+  };
+
   const handleQrOnboardingProceed = async () => {
     setQrDisclaimerOpen(false);
     if (isQrOperationLocked()) return;
@@ -572,21 +718,35 @@ export function WhatsAppSetup({
       if (!provisionedAccountId) return;
       // The owner may have signed out or switched users while the request ran, so the
       // result is dropped instead of opening a scanner or a toast for the wrong session.
-      if (!(await session.verify()).active) return;
+      const postStatus = readLiveSessionStatus(await session.verify());
+      if (postStatus === "ended") return;
+      if (postStatus === "unavailable") {
+        keepUnconfirmedProvisionedAccount(provisionedAccountId, session);
+        return;
+      }
       if (isMountedRef.current) {
-        setQrAccountId(provisionedAccountId);
+        // A fresh onboarding supersedes an account that was waiting to be resumed, so
+        // the old pending entry is cleared before the new scanner is opened.
+        const priorPendingAccountId = qrReconnectLock?.pendingProvisionedAccountId ?? null;
+        if (priorPendingAccountId) {
+          qrReconnectLock?.clearProvisionedAccount?.(priorPendingAccountId);
+        }
+        resumedProvisionedAccountRef.current = null;
+        openQrScanner(provisionedAccountId);
       } else {
         // The component is gone, but the server already provisioned the account. The id is
         // kept above the component so the scanner can still be opened for it when the
         // owner comes back, instead of orphaning the Evolution instance.
         session.reportProvisionedAccount(provisionedAccountId);
-        queryClient.invalidateQueries({ queryKey: ["social_accounts"] });
-        queryClient.invalidateQueries({ queryKey: ["messaging_accounts"] });
-        queryClient.invalidateQueries({ queryKey: ["whatsapp-reconnectable-qr"] });
+        refreshAccountLists();
       }
     } catch (error) {
-      if ((await session.verify()).active) {
+      const failureCheck = await session.verify();
+      if (failureCheck.active) {
         toast({ platform: "whatsapp", title: t("setup.qrFailed", "QR connection failed"), description: error instanceof Error ? error.message : t("setup.qrFailedFallback", "Unable to start QR connection"), variant: "destructive" });
+        // The request failed on the way out, but the server may already have inserted the
+        // row before the transport dropped, so the account lists are refreshed right away.
+        refreshAccountLists();
       }
     } finally {
       qrOnboardingLockRef.current = false;
@@ -595,10 +755,33 @@ export function WhatsAppSetup({
     }
   };
 
+  // The live state the pending resume has to yield to. It is kept in a ref and synced
+  // on every render, so the checks that run after an await read the state of the moment
+  // they run and not the state the effect was closed over.
+  const latestResumeContextRef = useRef<{
+    qrAccountId: string | null;
+    focusedAccountId: string | null;
+    qrConnecting: boolean;
+    qrReconnectLock: WhatsAppQrReconnectLock | undefined;
+    isQrOperationLocked: () => boolean;
+  }>({
+    qrAccountId: null,
+    focusedAccountId: null,
+    qrConnecting: false,
+    qrReconnectLock: undefined,
+    isQrOperationLocked: () => false,
+  });
+  latestResumeContextRef.current = {
+    qrAccountId,
+    focusedAccountId,
+    qrConnecting,
+    qrReconnectLock,
+    isQrOperationLocked,
+  };
+
   // An onboarding that resolved while this component was unmounted provisioned an account
   // the owner still has to scan, so the scanner is opened for it as soon as the component
   // mounts again for the same owner.
-  const resumedProvisionedAccountRef = useRef<string | null>(null);
   useEffect(() => {
     const provisionedAccountId = qrReconnectLock?.pendingProvisionedAccountId;
     if (!provisionedAccountId) return;
@@ -606,26 +789,60 @@ export function WhatsAppSetup({
     // account is a new one, so a `?account=` filter for another account must not open
     // it: the pending entry stays untouched and resumes on the unfiltered page.
     if (focusedAccountId && focusedAccountId !== provisionedAccountId) return;
+    // An active QR operation owns the scanner: a reconnect that is running, or a scanner
+    // that is already open, must not be replaced by a resumed one. The pending entry stays
+    // in the store, so this effect runs again once that operation is done.
+    if (qrAccountId !== null || qrOperationBusy) return;
+    if (latestResumeContextRef.current.isQrOperationLocked()) return;
     // The scanner for this account is already open, so it must not be opened twice.
     if (resumedProvisionedAccountRef.current === provisionedAccountId) return;
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let verificationRetries = 0;
     const openPendingScanner = async () => {
       // The rendered owner is not enough to trust the resume: the live session can
       // belong to somebody else by now, and the scanner would then expose another
       // owner's account.
       const liveSession = await captureQrLiveSessionGuard().verify();
-      if (!liveSession.active || cancelled || !isMountedRef.current) return;
-      // The filter or the pending entry can change while the verification awaits.
-      if (focusedAccountId && focusedAccountId !== provisionedAccountId) return;
-      if (qrReconnectLock?.pendingProvisionedAccountId !== provisionedAccountId) return;
+      if (cancelled || !isMountedRef.current) return;
+      const status = readLiveSessionStatus(liveSession);
+      if (status === "ended") return;
+      if (status === "unavailable") {
+        // The session could not be read. That is not a proof that it ended, so the
+        // verification is retried a bounded number of times before the resume is given
+        // up. The scanner stays closed until the session is confirmed.
+        if (verificationRetries >= PENDING_RESUME_MAX_RETRIES) return;
+        verificationRetries += 1;
+        retryTimer = setTimeout(() => {
+          void openPendingScanner();
+        }, PENDING_RESUME_RETRY_DELAY_MS);
+        return;
+      }
+      // The filter or the pending entry can change while the verification awaits, so the
+      // live state is read again here instead of the state this effect was closed over.
+      const live = latestResumeContextRef.current;
+      if (live.qrAccountId !== null) return;
+      if (live.qrConnecting) return;
+      if (live.isQrOperationLocked()) return;
+      if ((live.qrReconnectLock?.reconnectingId ?? null) !== null) return;
+      if ((live.qrReconnectLock?.onboardingBusy ?? false)) return;
+      if (live.focusedAccountId && live.focusedAccountId !== provisionedAccountId) return;
+      if (live.qrReconnectLock?.pendingProvisionedAccountId !== provisionedAccountId) return;
       resumedProvisionedAccountRef.current = provisionedAccountId;
-      setQrAccountId(provisionedAccountId);
+      openQrScanner(provisionedAccountId);
     };
     void openPendingScanner();
     return () => {
       cancelled = true;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
     };
-  }, [captureQrLiveSessionGuard, focusedAccountId, qrReconnectLock]);
+  }, [
+    captureQrLiveSessionGuard,
+    focusedAccountId,
+    qrReconnectLock,
+    qrAccountId,
+    qrOperationBusy,
+  ]);
 
   const handleConnect = (mode: "cloud_api" | "coexistence") => {
     if (tpStatus === "pending") {
@@ -1027,6 +1244,16 @@ export function WhatsAppSetup({
               }}
               onConnectAsNew={() => {
                 if (isQrOperationLocked()) return;
+                // The scanner is abandoned for a fresh attempt, so the account it showed
+                // is no longer waiting to be resumed. Only the account that is actually
+                // closed is cleared, so an older scanner cannot wipe a newer one.
+                const closingAccountId = qrAccountId;
+                if (resumedProvisionedAccountRef.current === closingAccountId) {
+                  resumedProvisionedAccountRef.current = null;
+                }
+                if (closingAccountId) {
+                  qrReconnectLock?.clearProvisionedAccount?.(closingAccountId);
+                }
                 setQrAccountId(null);
                 setQrNameOpen(true);
               }}
