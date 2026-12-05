@@ -50,6 +50,7 @@ vi.mock("@/integrations/supabase/client", () => ({
 type TestMessagingAccount = MessagingAccount & { is_active?: boolean };
 
 const messagingState = vi.hoisted(() => ({
+  userId: "user-1" as string | undefined,
   accounts: [] as TestMessagingAccount[],
   isLoading: false,
   isError: false,
@@ -63,7 +64,7 @@ vi.mock("@/hooks/useMessaging", async () => {
   return {
     useMessagingAccounts: () => {
       const fetchAccounts = messagingState.fetchAccounts;
-      const accountsQueryKey = buildKey("user-1");
+      const accountsQueryKey = buildKey(messagingState.userId);
       const query = useQuery<TestMessagingAccount[]>({
         queryKey: accountsQueryKey,
         queryFn: () => (fetchAccounts ? fetchAccounts() : Promise.resolve(messagingState.accounts)),
@@ -121,7 +122,7 @@ vi.mock("@/hooks/useReconnectableWhatsApp", async () => {
   return {
     useReconnectableWhatsApp: () =>
       useQuery({
-        queryKey: ["whatsapp-reconnectable", "user-1"],
+        queryKey: ["whatsapp-reconnectable", messagingState.userId],
         queryFn: () => Promise.resolve(reconnectableState.meta),
       }),
   };
@@ -131,7 +132,7 @@ vi.mock("@/hooks/useReconnectableQrAccounts", async () => {
   return {
     useReconnectableQrAccounts: () =>
       useQuery({
-        queryKey: ["whatsapp-reconnectable-qr", "user-1"],
+        queryKey: ["whatsapp-reconnectable-qr", messagingState.userId],
         queryFn: () =>
           reconnectableState.fetchQr
             ? reconnectableState.fetchQr()
@@ -232,6 +233,18 @@ function NavControls() {
   );
 }
 
+function DashboardDestination() {
+  const navigate = useNavigate();
+  return (
+    <div>
+      <div>Dashboard</div>
+      <button type="button" onClick={() => navigate("/messaging/whatsapp/setup")}>
+        Return to setup
+      </button>
+    </div>
+  );
+}
+
 function renderSetupFlow(initialEntry: string) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -256,7 +269,7 @@ function renderSetupFlow(initialEntry: string) {
               </>
             }
           />
-          <Route path="/dashboard" element={<div>Dashboard</div>} />
+          <Route path="/dashboard" element={<DashboardDestination />} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -1613,6 +1626,7 @@ describe("WhatsApp Setup follow-ups (Issue #633)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     invokeMock.mockReset();
+    messagingState.userId = "user-1";
     messagingState.isLoading = false;
     messagingState.isError = false;
     messagingState.fetchAccounts = null;
@@ -2244,6 +2258,7 @@ describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", 
   beforeEach(() => {
     vi.clearAllMocks();
     invokeMock.mockReset();
+    messagingState.userId = "user-1";
     messagingState.isLoading = false;
     messagingState.isError = false;
     messagingState.fetchAccounts = null;
@@ -2337,5 +2352,180 @@ describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", 
     await waitFor(() => expect(remountedReconnectBtn).toBeEnabled());
     expect(remountedDeleteBtn).toBeEnabled();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  async function startQrOnboarding() {
+    await userEvent.click(screen.getByRole("button", { name: "Connect with QR code" }));
+    await userEvent.type(screen.getByLabelText("Connection name"), "Sales line");
+    await userEvent.click(screen.getByRole("button", { name: "Continue" }));
+    const disclaimerDialog = await screen.findByRole("dialog");
+    await userEvent.click(within(disclaimerDialog).getByRole("checkbox"));
+    await userEvent.click(within(disclaimerDialog).getByRole("button", { name: "Continue to QR scanner" }));
+  }
+
+  it("preserves the QR onboarding lock on Delete, Direct QR Reconnect, and Connect with QR across Connect-tab remounts", async () => {
+    const deferredCreateQr = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    reconnectableState.meta = [
+      {
+        id: "meta-acc-1",
+        platform_user_id: "15551234567",
+        platform_username: "Meta Support",
+        connection_mode: "coexistence",
+        updated_at: "2026-10-01T12:00:00Z",
+      },
+    ];
+    invokeMock.mockReturnValue(deferredCreateQr.promise);
+
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+      await screen.findAllByTestId("reconnectable-account");
+
+      await startQrOnboarding();
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith("whatsapp-evolution-bridge", {
+          body: { action: "create_and_get_qr", risk_consent: true, connection_name: "Sales line" },
+        });
+      });
+
+      // Switch away from Connect (unmounting WhatsAppSetup) and back (remounting WhatsAppSetup).
+      await userEvent.click(screen.getByRole("tab", { name: "Webhooks" }));
+      expect(screen.getByTestId("webhooks-manager")).toBeInTheDocument();
+      expect(screen.queryByTestId("reconnectable-account")).not.toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole("tab", { name: "Connect" }));
+      const qrRow = (await screen.findByText("Direct QR Support")).closest("[data-testid='reconnectable-account']") as HTMLElement;
+      const metaRow = screen.getByText("Meta Support").closest("[data-testid='reconnectable-account']") as HTMLElement;
+      const qrDeleteBtn = within(qrRow).getByRole("button", { name: "Delete permanently" });
+      const metaDeleteBtn = within(metaRow).getByRole("button", { name: "Delete permanently" });
+      const qrReconnectBtn = within(qrRow).getByRole("button", { name: "Reconnect" });
+      const connectQrBtn = screen.getByRole("button", { name: "Connect with QR code" });
+
+      expect(qrDeleteBtn).toBeDisabled();
+      expect(metaDeleteBtn).toBeDisabled();
+      expect(qrReconnectBtn).toBeDisabled();
+      expect(connectQrBtn).toBeDisabled();
+
+      // Attempting disabled clicks must not dispatch overlapping bridge requests.
+      await userEvent.click(qrReconnectBtn);
+      await userEvent.click(connectQrBtn);
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        deferredCreateQr.resolve({
+          data: { success: true, social_account_id: "qr-new-1", qr: "qr-code", state: "connecting" },
+          error: null,
+        });
+        await deferredCreateQr.promise;
+      });
+
+      await waitFor(() => expect(qrDeleteBtn).toBeEnabled());
+      expect(metaDeleteBtn).toBeEnabled();
+      expect(qrReconnectBtn).toBeEnabled();
+      expect(connectQrBtn).toBeEnabled();
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    } finally {
+      deferredCreateQr.resolve({
+        data: { success: true, social_account_id: "qr-new-1", qr: "cleanup", state: "connecting" },
+        error: null,
+      });
+    }
+  });
+
+  it("scopes the route-level QR onboarding lock per user across leaving Setup and switching users without reload", async () => {
+    const userADeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    const userBDeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    let createQrCalls = 0;
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "create_and_get_qr") {
+        createQrCalls += 1;
+        return createQrCalls === 1 ? userADeferred.promise : userBDeferred.promise;
+      }
+      return Promise.resolve({ data: { success: true, state: "connecting" }, error: null });
+    });
+
+    try {
+      const view = renderSetupFlow("/messaging/whatsapp/setup");
+      await screen.findByTestId("reconnectable-account");
+
+      await startQrOnboarding();
+      await waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(1));
+
+      // Leave Setup completely and return as the same user: lock remains held.
+      await userEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      expect(screen.getByText("Dashboard")).toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+
+      const userARow = await screen.findByTestId("reconnectable-account");
+      expect(within(userARow).getByRole("button", { name: "Delete permanently" })).toBeDisabled();
+      expect(within(userARow).getByRole("button", { name: "Reconnect" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Connect with QR code" })).toBeDisabled();
+
+      // Switch to User B without reload: User B must not inherit User A's onboarding lock.
+      view.unmount();
+      messagingState.userId = "user-2";
+      reconnectableState.qr = [
+        {
+          id: "qr-acc-2",
+          platform_user_id: "96597950351",
+          platform_username: "User B QR",
+          connection_mode: "evolution_qr",
+          updated_at: "2026-10-02T12:00:00Z",
+        },
+      ];
+      const userBView = renderSetupFlow("/messaging/whatsapp/setup");
+      const userBRow = await screen.findByTestId("reconnectable-account");
+      const userBDeleteBtn = within(userBRow).getByRole("button", { name: "Delete permanently" });
+      const userBConnectBtn = screen.getByRole("button", { name: "Connect with QR code" });
+      expect(userBDeleteBtn).toBeEnabled();
+      expect(userBConnectBtn).toBeEnabled();
+
+      // User B starts onboarding; User A's earlier request settling must not unlock User B.
+      await startQrOnboarding();
+      await waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2));
+      expect(userBDeleteBtn).toBeDisabled();
+
+      await act(async () => {
+        userADeferred.resolve({
+          data: { success: true, social_account_id: "qr-new-a", qr: "qr-a", state: "connecting" },
+          error: null,
+        });
+        await userADeferred.promise;
+      });
+      expect(userBDeleteBtn).toBeDisabled();
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+      await act(async () => {
+        userBDeferred.resolve({
+          data: { success: true, social_account_id: "qr-new-b", qr: "qr-b", state: "connecting" },
+          error: null,
+        });
+        await userBDeferred.promise;
+      });
+      // Close the scanner opened for User B, then verify unlocked.
+      await screen.findByRole("dialog");
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      await waitFor(() => expect(userBDeleteBtn).toBeEnabled());
+      expect(userBConnectBtn).toBeEnabled();
+      userBView.unmount();
+    } finally {
+      userADeferred.resolve({
+        data: { success: true, social_account_id: "qr-new-a", qr: "cleanup-a", state: "connecting" },
+        error: null,
+      });
+      userBDeferred.resolve({
+        data: { success: true, social_account_id: "qr-new-b", qr: "cleanup-b", state: "connecting" },
+        error: null,
+      });
+    }
   });
 });

@@ -1,4 +1,4 @@
-import { type MutableRefObject, useRef, useState } from "react";
+import { type MutableRefObject, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import "@/i18n";
 import { useQueryClient } from "@tanstack/react-query";
@@ -85,6 +85,13 @@ export interface WhatsAppQrReconnectLock {
   onReconnectingIdChange: (accountId: string | null) => void;
 }
 
+export interface WhatsAppQrOnboardingLock {
+  isPending: boolean;
+  tryAcquire: () => (() => void) | null;
+  isLocked: () => boolean;
+  captureUserGuard?: () => () => boolean;
+}
+
 /**
  * Returns focus to the button that opened a dialog only when it is still mounted, enabled,
  * and not the document body; otherwise lands on the always-present card title.
@@ -107,6 +114,8 @@ interface WhatsAppSetupProps {
   onConnectClick?: () => void;
   /** Parent-owned QR reconnect lock so in-flight state survives Connect-tab unmount/remount. */
   qrReconnectLock?: WhatsAppQrReconnectLock;
+  /** Parent-owned QR onboarding lock so in-flight create_and_get_qr survives remounts. */
+  qrOnboardingLock?: WhatsAppQrOnboardingLock;
 }
 
 export function WhatsAppSetup({
@@ -115,6 +124,7 @@ export function WhatsAppSetup({
   onSwitchDisconnect,
   onReconnected,
   qrReconnectLock,
+  qrOnboardingLock,
 }: WhatsAppSetupProps) {
   const { t } = useTranslation("whatsapp");
   const whatsappAccounts = connectedAccounts.filter(
@@ -149,7 +159,30 @@ export function WhatsAppSetup({
   const [qrDisclaimerOpen, setQrDisclaimerOpen] = useState(false);
   const [qrAccountId, setQrAccountId] = useState<string | null>(null);
   const qrOpenerRef = useRef<HTMLElement | null>(null);
-  const [qrConnecting, setQrConnecting] = useState(false);
+  const [internalQrConnecting, setInternalQrConnecting] = useState(false);
+  const internalQrOnboardingLockRef = useRef<symbol | null>(null);
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+  const qrConnecting = qrOnboardingLock ? qrOnboardingLock.isPending : internalQrConnecting;
+  const isQrOnboardingLocked = () =>
+    qrOnboardingLock ? qrOnboardingLock.isLocked() : internalQrOnboardingLockRef.current !== null;
+  const tryAcquireQrOnboardingLock = (): (() => void) | null => {
+    if (qrOnboardingLock) return qrOnboardingLock.tryAcquire();
+    if (internalQrOnboardingLockRef.current !== null) return null;
+    const token = Symbol("qr-onboarding");
+    internalQrOnboardingLockRef.current = token;
+    setInternalQrConnecting(true);
+    return () => {
+      if (internalQrOnboardingLockRef.current !== token) return;
+      internalQrOnboardingLockRef.current = null;
+      setInternalQrConnecting(false);
+    };
+  };
   const [switchTarget, setSwitchTarget] = useState<MessagingAccount | null>(null);
   const [disconnectTarget, setDisconnectTarget] = useState<MessagingAccount | null>(null);
   const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
@@ -170,11 +203,16 @@ export function WhatsAppSetup({
   // disconnecting — the reassurance that a disconnect is reversible.
   const disconnectSummary = useWhatsAppSetupSummary(disconnectTarget?.id ?? null);
 
+  const isQrReconnectLocked = () =>
+    qrReconnectLockRef.current !== null || qrReconnectingId !== null;
+  const isQrOperationLocked = () => isQrOnboardingLocked() || isQrReconnectLocked();
+  const qrOperationBusy = qrConnecting || qrReconnectingId !== null;
+
   // Mirrors the bridge's validation (trim, non-empty, <= 60) so an invalid name is
   // never sent for the server to substitute.
   const trimmedName = nameDraft.trim();
   const confirmConnectionName = () => {
-    if (!trimmedName || trimmedName.length > 60) return;
+    if (!trimmedName || trimmedName.length > 60 || isQrOperationLocked()) return;
     setConnectionName(trimmedName);
     setQrNameOpen(false);
     setQrDisclaimerOpen(true);
@@ -236,7 +274,7 @@ export function WhatsAppSetup({
   // so closing the scanner mid-request keeps the row (and other lists' delete icons) locked
   // until the request settles.
   const invokeReconnectQr = async (accountId: string): Promise<QrReconnectResponse | null> => {
-    if (qrReconnectLockRef.current !== null) return null;
+    if (isQrOnboardingLocked() || qrReconnectLockRef.current !== null) return null;
     qrReconnectLockRef.current = accountId;
     setQrReconnectingId(accountId);
     try {
@@ -276,6 +314,27 @@ export function WhatsAppSetup({
     }
     qrOpenerRef.current = opener ?? null;
     setQrAccountId(accountId);
+  };
+
+  const handleQrOnboardingProceed = async () => {
+    setQrDisclaimerOpen(false);
+    if (isQrReconnectLocked()) return;
+    const releaseLock = tryAcquireQrOnboardingLock();
+    if (!releaseLock) return;
+    const isCurrentUser = qrOnboardingLock?.captureUserGuard?.() ?? (() => true);
+    try {
+      const { data, error } = await supabase.functions.invoke("whatsapp-evolution-bridge", {
+        body: { action: "create_and_get_qr", risk_consent: true, connection_name: connectionName },
+      });
+      if (!isCurrentUser()) return;
+      if (error || data?.error) throw new Error(error?.message || data?.error || t("setup.qrFailedFallback", "Unable to start QR connection"));
+      if (isMountedRef.current) setQrAccountId(data.social_account_id);
+    } catch (error) {
+      if (!isCurrentUser()) return;
+      toast({ platform: "whatsapp", title: t("setup.qrFailed", "QR connection failed"), description: error instanceof Error ? error.message : t("setup.qrFailedFallback", "Unable to start QR connection"), variant: "destructive" });
+    } finally {
+      releaseLock();
+    }
   };
 
   const handleConnect = (mode: "cloud_api" | "coexistence") => {
@@ -602,7 +661,7 @@ export function WhatsAppSetup({
                   </div>
                   <DisconnectedAccountActions
                     reconnectPending={qrReconnectingId === account.id}
-                    reconnectLocked={qrReconnectingId !== null && qrReconnectingId !== account.id}
+                    reconnectLocked={(qrReconnectingId !== null && qrReconnectingId !== account.id) || qrConnecting}
                     deletePending={isDeleting(account.id)}
                     deleteLocked={deleteLocked}
                     onReconnect={(event) => void handleQrReconnect(account.id, event.currentTarget)}
@@ -659,9 +718,11 @@ export function WhatsAppSetup({
                 queryClient.invalidateQueries({ queryKey: ["whatsapp-reconnectable-qr"] });
               }}
               onConnectAsNew={() => {
+                if (isQrOperationLocked()) return;
                 setQrAccountId(null);
                 setQrNameOpen(true);
               }}
+              connectAsNewLocked={qrOperationBusy}
             />
           )}
         </DialogContent>
@@ -790,10 +851,11 @@ export function WhatsAppSetup({
                 </ul>
                 <Button
                   onClick={() => {
+                    if (isQrOperationLocked()) return;
                     setNameDraft("");
                     setQrNameOpen(true);
                   }}
-                  disabled={qrConnecting}
+                  disabled={qrOperationBusy}
                   variant="outline"
                   className="w-full gap-2 border-input"
                 >
@@ -929,7 +991,7 @@ export function WhatsAppSetup({
             >
               {t("common:cancel", "Cancel")}
             </Button>
-            <Button disabled={!trimmedName} onClick={confirmConnectionName}>
+            <Button disabled={!trimmedName || qrOperationBusy} onClick={confirmConnectionName}>
               {t("common:continue", "Continue")}
             </Button>
           </DialogFooter>
@@ -939,21 +1001,7 @@ export function WhatsAppSetup({
       <WhatsAppQrDisclaimerDialog
         open={qrDisclaimerOpen}
         onOpenChange={setQrDisclaimerOpen}
-        onProceed={async () => {
-          setQrDisclaimerOpen(false);
-          setQrConnecting(true);
-          try {
-            const { data, error } = await supabase.functions.invoke("whatsapp-evolution-bridge", {
-              body: { action: "create_and_get_qr", risk_consent: true, connection_name: connectionName },
-            });
-            if (error || data?.error) throw new Error(error?.message || data?.error || t("setup.qrFailedFallback", "Unable to start QR connection"));
-            setQrAccountId(data.social_account_id);
-          } catch (error) {
-            toast({ platform: "whatsapp", title: t("setup.qrFailed", "QR connection failed"), description: error instanceof Error ? error.message : t("setup.qrFailedFallback", "Unable to start QR connection"), variant: "destructive" });
-          } finally {
-            setQrConnecting(false);
-          }
-        }}
+        onProceed={handleQrOnboardingProceed}
       />
 
       {/* Requirements Info */}
