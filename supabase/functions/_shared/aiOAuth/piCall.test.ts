@@ -1,5 +1,5 @@
 import { assert, assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { callPiOAuth, defaultPiCallDeps, type PiCallDeps } from "./piCall.ts";
+import { callPiOAuth, defaultPiCallDeps, extractStreamErrorInfo, sanitizeHttpStatus, type PiCallDeps } from "./piCall.ts";
 
 interface Captured {
   model: unknown;
@@ -399,12 +399,85 @@ Deno.test("piCall strips short opaque request credentials echoed in upstream err
       shortCred,
       1000,
     );
-    const detailHeader = streamRes.headers.get("x-oauth-error-detail") ?? "";
+    assertEquals(streamRes.status, 422);
+    assertEquals(streamRes.headers.get("x-oauth-local-refusal"), "1");
+    const detailHeader = streamRes.headers.get("x-oauth-error-detail");
     const codeHeader = streamRes.headers.get("x-oauth-upstream-code");
     const streamText = await streamRes.text();
+    assert(detailHeader !== null && detailHeader.includes("stream rejected") && detailHeader.includes("[REDACTED]"));
     assert(!detailHeader.includes(shortCred), "stream detail header must not leak short credential");
     assertEquals(codeHeader, null);
     assert(!streamText.includes(shortCred), "stream response body must not leak short credential");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+Deno.test("Issue #567: numeric stream status outside HTTP range or matching credential is omitted, and raw compat bodies are not echoed", async () => {
+  const original = globalThis.fetch;
+
+  // 1. Direct numeric status validation: out-of-range and credential-matching statuses are dropped.
+  assertEquals(sanitizeHttpStatus(40199, "key-1"), undefined);
+  assertEquals(sanitizeHttpStatus(404.5, "key-1"), undefined);
+  assertEquals(sanitizeHttpStatus(429, "429"), undefined);
+  assertEquals(sanitizeHttpStatus(429, "key-1"), 429);
+
+  assertEquals(
+    extractStreamErrorInfo({ error: { status: 40199, errorMessage: "rate limited" } }, "key-1").upstreamStatus,
+    undefined,
+  );
+  assertEquals(
+    extractStreamErrorInfo({ error: { status: 429, errorMessage: "rate limited" } }, "429").upstreamStatus,
+    undefined,
+  );
+  assertEquals(
+    extractStreamErrorInfo({ error: { status: 429, errorMessage: "rate limited" } }, "key-1").upstreamStatus,
+    429,
+  );
+
+  // 2. End-to-end SSE stream error: HTTP status in message is omitted when it matches apiKey, preserved otherwise.
+  for (const [cred, expectHeader] of [
+    ["429", null],
+    ["key-1", "429"],
+  ] as const) {
+    const sseBody = [
+      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", content: [], model: "claude-sonnet-4-5", stop_reason: null, usage: { input_tokens: 1, output_tokens: 0 } } })}\n\n`,
+      `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "HTTP 429: rate limited" } })}\n\n`,
+    ].join("");
+    globalThis.fetch = async () =>
+      new Response(sseBody, { status: 200, headers: { "content-type": "text/event-stream" } });
+    try {
+      const res = await callPiOAuth(
+        defaultPiCallDeps(),
+        "anthropic",
+        "claude-sonnet-4-5",
+        { messages: [{ role: "user", content: "hi" }] },
+        cred,
+        1000,
+      );
+      assertEquals(res.status, 422);
+      assertEquals(res.headers.get("x-oauth-upstream-status"), expectHeader);
+    } finally {
+      globalThis.fetch = original;
+    }
+  }
+
+  // 2. Non-2xx compat response without error.message/msg uses fixed diagnostic rather than echoing raw body.
+  const encodedCred = "cred/with\\slash";
+  globalThis.fetch = async () =>
+    new Response(`raw-text ${JSON.stringify(encodedCred)} ${encodeURIComponent(encodedCred)}`, { status: 500 });
+  try {
+    const res = await callPiOAuth(
+      defaultPiCallDeps({ allowedModels: { "kimi-coding": ["kimi-for-coding"] } }),
+      "kimi-coding",
+      "kimi-for-coding",
+      { messages: [{ role: "user", content: "hi" }] },
+      encodedCred,
+      1000,
+    );
+    assertEquals(res.status, 500);
+    const json = await res.json();
+    assertEquals(json.error.message, "Upstream HTTP 500 (status 500)");
   } finally {
     globalThis.fetch = original;
   }

@@ -42,11 +42,24 @@ export function redactProviderUrl(message: string): string {
     );
 }
 
+function expandKnownSecretVariants(secret: string): string[] {
+  const variants = new Set<string>([secret]);
+  const urlEncoded = encodeURIComponent(secret);
+  variants.add(urlEncoded);
+  variants.add(urlEncoded.replace(/%[0-9A-F]{2}/g, (hex) => hex.toLowerCase()));
+  variants.add(new URLSearchParams([["k", secret]]).toString().slice(2));
+  const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+  variants.add(jsonEscaped);
+  variants.add(jsonEscaped.replace(/\//g, "\\/"));
+  return Array.from(variants).filter((v) => v.length > 0);
+}
+
 function normalizeKnownSecrets(knownSecrets?: string | readonly string[]): string[] {
   const raw = typeof knownSecrets === "string"
     ? (knownSecrets ? [knownSecrets] : [])
     : (knownSecrets ?? []).filter((s) => typeof s === "string" && s.length > 0);
-  return Array.from(new Set(raw)).sort((a, b) => b.length - a.length);
+  const expanded = raw.flatMap(expandKnownSecretVariants);
+  return Array.from(new Set(expanded)).sort((a, b) => b.length - a.length);
 }
 
 /**

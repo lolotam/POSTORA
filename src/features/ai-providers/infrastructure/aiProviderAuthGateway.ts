@@ -78,8 +78,9 @@ const capabilitySchema = capabilityFields
   )
   .transform(({ preferred_flow, flow, ...rest }): Omit<typeof rest, never> & { flow: CapabilityOAuthFlow } => {
     const resolved: CapabilityOAuthFlow =
-      parseKnownFlow(preferred_flow)
-      ?? (flow === undefined ? "pkce_paste" : parseKnownFlow(flow) ?? "unknown");
+      preferred_flow === undefined && flow === undefined
+        ? "pkce_paste"
+        : parseKnownFlow(preferred_flow) ?? parseKnownFlow(flow) ?? "unknown";
     return { ...rest, flow: resolved };
   });
 const KNOWN_PROVIDER_CODES: readonly unknown[] = capabilityFields.shape.provider_code.options;

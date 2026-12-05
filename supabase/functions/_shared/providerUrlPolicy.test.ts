@@ -76,3 +76,17 @@ Deno.test('sanitizeErrorCode and redactProviderError strip short non-token-shape
     'upstream code [REDACTED] and secondary [REDACTED]',
   );
 });
+
+Deno.test('Issue #567: redactProviderError strips URL-encoded and JSON-escaped forms of known secrets', () => {
+  const apiKey = 'ak/1+2="3"\\4';
+  const urlEncodedUpper = encodeURIComponent(apiKey);
+  const urlEncodedLower = urlEncodedUpper.toLowerCase();
+  const jsonEscaped = JSON.stringify(apiKey).slice(1, -1);
+  const slashEscaped = jsonEscaped.replace(/\//g, '\\/');
+
+  for (const encoded of [urlEncodedUpper, urlEncodedLower, jsonEscaped, slashEscaped]) {
+    const out = redactProviderError(`failed calling path/${encoded}/tokens`, apiKey, 200);
+    assertEquals(out.includes(encoded), false, `encoded form ${encoded} must be redacted`);
+    assertEquals(out.includes('[REDACTED]'), true);
+  }
+});

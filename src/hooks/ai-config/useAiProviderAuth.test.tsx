@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -193,5 +193,94 @@ describe("useAiProviderAuth", () => {
     await pollHook.current.mutateAsync({ provider: "openai-codex", attemptId: "att-1" });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-provider-auth"] });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+  });
+
+  it("Issue #567: boundedly polls capabilities after login until background model sync finishes, then invalidates catalog queries", async () => {
+    vi.useFakeTimers();
+    try {
+      const capBefore = {
+        enabled: true,
+        providers: [
+          {
+            provider_code: "moonshot",
+            oauth_provider: "kimi-coding",
+            name: "Kimi Code",
+            active: true,
+            status: "not_connected",
+            account_label: null,
+            expires_at: null,
+            models: [],
+            models_synced_at: null,
+            models_error: null,
+            flow: "device_code",
+          },
+        ],
+      };
+      const capSyncing = {
+        enabled: true,
+        providers: [{ ...capBefore.providers[0], status: "connected", models_synced_at: null }],
+      };
+      const capSynced = {
+        enabled: true,
+        providers: [
+          {
+            ...capBefore.providers[0],
+            status: "connected",
+            models: ["kimi-k2-thinking"],
+            models_synced_at: "2026-12-01T00:00:03.000Z",
+          },
+        ],
+      };
+
+      invoke
+        .mockResolvedValueOnce({ data: capBefore, error: null })
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "kimi-user" }, error: null })
+        .mockResolvedValueOnce({ data: capSyncing, error: null })
+        .mockResolvedValueOnce({ data: capSynced, error: null });
+
+      const { client, wrapper } = queryWrapper();
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      const flush = async () => {
+        await act(async () => {
+          await Promise.resolve();
+          await vi.advanceTimersByTimeAsync(1);
+          await Promise.resolve();
+          await vi.advanceTimersByTimeAsync(1);
+        });
+      };
+
+      const { result: capsHook } = renderHook(() => useAiProviderAuthCapabilities(), { wrapper });
+      await flush();
+      expect(capsHook.current.isSuccess).toBe(true);
+      expect(capsHook.current.data?.providers[0].status).toBe("not_connected");
+
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "kimi-coding", pasted: "code#state" });
+      });
+      await flush();
+
+      // First immediate refetch still sees models_synced_at: null (sync running in background).
+      expect(capsHook.current.data?.providers[0].status).toBe("connected");
+      expect(capsHook.current.data?.providers[0].models_synced_at).toBeNull();
+      invalidate.mockClear();
+
+      // Bounded poll picks up the finished background sync and invalidates catalog queries.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_050);
+      });
+      await flush();
+      expect(capsHook.current.data?.providers[0].models_synced_at).toBe("2026-12-01T00:00:03.000Z");
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+
+      // Polling stops once models_synced_at has advanced.
+      const callsAtCompletion = invoke.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6_000);
+      });
+      expect(invoke.mock.calls.length).toBe(callsAtCompletion);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -14,7 +14,7 @@ import {
   type DeviceAttemptState,
 } from "./deviceClients.ts";
 import { generatePkce } from "./pkce.ts";
-import { redactProviderError } from "../ai-routing-errors.ts";
+import { redactProviderError, sanitizeErrorCode } from "../ai-routing-errors.ts";
 
 export interface LoginDeps {
   admin: SupabaseClient;
@@ -31,6 +31,35 @@ const EXCHANGE_TIMEOUT_MS = 15_000;
 const POLL_WORK_TIMEOUT_MS = 40_000;
 const POLL_LEASE_MS = POLL_WORK_TIMEOUT_MS + 10_000;
 
+function formatExchangeHttpError(
+  status: number,
+  body: string,
+  knownSecrets: string | readonly string[],
+): string {
+  let detail = "";
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown; error_description?: unknown };
+    const rawDesc = typeof parsed?.error_description === "string"
+      ? parsed.error_description.trim()
+      : parsed?.error && typeof parsed.error === "object" && typeof (parsed.error as { message?: unknown }).message === "string"
+        ? String((parsed.error as { message: string }).message).trim()
+        : "";
+    if (rawDesc) {
+      detail = redactProviderError(rawDesc, knownSecrets, 200);
+    } else {
+      const rawCode = typeof parsed?.error === "string"
+        ? parsed.error
+        : parsed?.error && typeof parsed.error === "object"
+          ? (parsed.error as { code?: unknown; error?: unknown }).code ?? (parsed.error as { error?: unknown }).error
+          : undefined;
+      detail = sanitizeErrorCode(rawCode, knownSecrets) ?? "";
+    }
+  } catch {
+    // Non-JSON exchange failure: keep fixed status-only message rather than echoing raw body.
+  }
+  return `token exchange failed with status ${status}${detail ? `: ${detail}` : ""}`;
+}
+
 /** One bounded POST to the token endpoint; the signal also cuts a stalled body read. */
 async function exchangeCode(
   deps: LoginDeps,
@@ -44,10 +73,7 @@ async function exchangeCode(
     });
     if (!response.ok) {
       const body = await response.text().catch(() => "");
-      throw new AiOAuthError(
-        "exchange_failed",
-        redactProviderError(`token exchange failed with status ${response.status}: ${body}`, knownSecrets),
-      );
+      throw new AiOAuthError("exchange_failed", formatExchangeHttpError(response.status, body, knownSecrets));
     }
     return (await response.json()) as unknown;
   } catch (cause) {
@@ -166,7 +192,7 @@ export async function finishLogin(
   const token = await exchangeCode(
     deps,
     client.exchangeRequest(parsed.code, parsed.state, stored.code_verifier),
-    [parsed.code, stored.code_verifier],
+    [parsed.code, parsed.state, stored.code_verifier],
   );
   // Every provider answers with its own token shape, so the client reads it.
   const { credentials, expiresAt, accountLabel } = client.credentialsFromToken(token, deps.now());
@@ -251,7 +277,8 @@ export async function cancelDeviceLogin(
     .delete()
     .eq("provider_code", provider)
     .eq("scope_kind", "platform")
-    .eq("user_id", userId);
+    .eq("user_id", userId)
+    .like("return_to", '%"kind":"device_code"%');
   if (attemptId) {
     query = query.eq("state", attemptId);
   }
@@ -270,7 +297,8 @@ export async function cancelPendingProviderDevices(
     .from("oauth_states")
     .delete()
     .eq("provider_code", provider)
-    .eq("scope_kind", "platform");
+    .eq("scope_kind", "platform")
+    .like("return_to", '%"kind":"device_code"%');
   if (error) {
     throw new Error("Could not cancel pending device login sessions");
   }

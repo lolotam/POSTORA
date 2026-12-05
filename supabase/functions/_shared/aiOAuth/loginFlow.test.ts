@@ -20,12 +20,17 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
   const queryFilters: Array<{ op: string; filters: Array<{ op: string; column: string; value: unknown }> }> = [];
   const rows = stateRows;
 
-  type Filter = { op: "eq" | "gt" | "lte"; column: string; value: unknown };
+  type Filter = { op: "eq" | "gt" | "lte" | "like"; column: string; value: unknown };
 
   function matches(row: Record<string, unknown>, filters: Filter[]) {
     return filters.every((f) => {
       if (f.op === "eq") return row[f.column] === f.value;
       if (f.op === "gt") return String(row[f.column] ?? "") > String(f.value);
+      if (f.op === "like") {
+        if (typeof row[f.column] !== "string") return false;
+        const escaped = String(f.value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/%/g, ".*");
+        return new RegExp(`^${escaped}$`).test(String(row[f.column]));
+      }
       return String(row[f.column] ?? "") <= String(f.value);
     });
   }
@@ -108,6 +113,10 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
             },
             lte(column: string, value: unknown) {
               filters.push({ op: "lte", column, value });
+              return builder;
+            },
+            like(column: string, value: unknown) {
+              filters.push({ op: "like", column, value });
               return builder;
             },
             select(_cols: string) {
@@ -795,4 +804,64 @@ Deno.test("in-flight poll lease prevents a second poll while upstream is slow, a
   assertEquals(retryAfterVaultFail.code, "invalid_state");
   assertEquals(upstreamPollCount, 2);
   failSave = false;
+});
+
+Deno.test("Issue #567: cancelling device login preserves pending PKCE rows and finishLogin redacts state on error", async () => {
+  const nowMs = 1_700_000_000_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "pkce-state-secret",
+      provider_code: "openai-codex",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "pkce-verifier-secret",
+      redirect_uri: "http://localhost:1455/auth/callback",
+      expires_at: new Date(nowMs + 60_000).toISOString(),
+    },
+    {
+      state: "device-attempt-1",
+      provider_code: "openai-codex",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-nonce-1",
+      redirect_uri: "https://auth.openai.com/codex/device",
+      return_to: JSON.stringify({ kind: "device_code", provider: "openai-codex" }),
+      expires_at: new Date(nowMs + 60_000).toISOString(),
+    },
+  ]);
+
+  await cancelDeviceLogin({ admin: admin as never }, "openai-codex", "user-1");
+  assertEquals(rows.map((r) => r.state), ["pkce-state-secret"]);
+
+  rows.push({
+    state: "device-attempt-2",
+    provider_code: "openai-codex",
+    scope_kind: "platform",
+    user_id: "user-1",
+    code_verifier: "cas-nonce-2",
+    redirect_uri: "https://auth.openai.com/codex/device",
+    return_to: JSON.stringify({ kind: "device_code", provider: "openai-codex" }),
+    expires_at: new Date(nowMs + 60_000).toISOString(),
+  });
+  await cancelPendingProviderDevices({ admin: admin as never }, "openai-codex");
+  assertEquals(rows.map((r) => r.state), ["pkce-state-secret"]);
+
+  // finishLogin redacts state and never leaks raw non-JSON exchange response text.
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => nowMs,
+    fetch: async () =>
+      new Response(
+        JSON.stringify({ error_description: "bad state pkce-state-secret and code pkce-code-secret" }),
+        { status: 400 },
+      ),
+  };
+  const err = await assertRejects(
+    () => finishLogin(deps, "openai-codex", "http://localhost:1455/auth/callback?code=pkce-code-secret&state=pkce-state-secret", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "exchange_failed");
+  assertEquals(err.message.includes("pkce-state-secret"), false);
+  assertEquals(err.message.includes("pkce-code-secret"), false);
+  assert(err.message.includes("[REDACTED]"));
 });

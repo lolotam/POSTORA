@@ -39,7 +39,12 @@ function extractHttpStatus(message: string): number | undefined {
   return code >= 400 && code <= 599 ? code : undefined;
 }
 
-function extractStreamErrorInfo(event: unknown, apiKey: string): {
+export function sanitizeHttpStatus(raw: unknown, knownSecrets: string | readonly string[]): number | undefined {
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 100 || raw > 599) return undefined;
+  return sanitizeErrorCode(String(raw), knownSecrets) ? raw : undefined;
+}
+
+export function extractStreamErrorInfo(event: unknown, apiKey: string): {
   detail: string;
   upstreamStatus?: number;
   upstreamCode?: string;
@@ -56,9 +61,11 @@ function extractStreamErrorInfo(event: unknown, apiKey: string): {
       : typeof ev.message === "string"
         ? ev.message
         : "upstream stream error";
-  const upstreamStatus = typeof errObj?.status === "number"
+  const redactedMessage = redactProviderError(rawMessage, apiKey, 500);
+  const rawStatus = typeof errObj?.status === "number"
     ? errObj.status
-    : extractHttpStatus(rawMessage);
+    : extractHttpStatus(redactedMessage);
+  const upstreamStatus = sanitizeHttpStatus(rawStatus, apiKey);
   const upstreamCode = sanitizeErrorCode(
     typeof errObj?.code === "string"
       ? errObj.code
@@ -68,7 +75,7 @@ function extractStreamErrorInfo(event: unknown, apiKey: string): {
     apiKey,
   );
   return {
-    detail: redactProviderError(rawMessage, apiKey, 300),
+    detail: redactedMessage.slice(0, 300),
     upstreamStatus,
     upstreamCode,
   };
@@ -170,11 +177,9 @@ async function completeOpenAICompatible(
         upstreamMessage = parsed.error.message.trim();
       } else if (typeof parsed.msg === "string" && parsed.msg.trim()) {
         upstreamMessage = parsed.msg.trim();
-      } else if (rawText.trim()) {
-        upstreamMessage = rawText.trim();
       }
     } catch {
-      if (rawText.trim()) upstreamMessage = rawText.trim();
+      // Unparseable upstream body: retain fixed HTTP status diagnostic rather than raw response text.
     }
     throw new UpstreamHttpError(
       response.status,
@@ -464,8 +469,9 @@ function unsupported(
     const safeDetail = sanitizeHeaderValue(redactProviderError(diag.detail, apiKey, 300), 300);
     if (safeDetail) headers["x-oauth-error-detail"] = safeDetail;
   }
-  if (diag?.upstreamStatus !== undefined) {
-    headers["x-oauth-upstream-status"] = String(diag.upstreamStatus);
+  const safeStatus = sanitizeHttpStatus(diag?.upstreamStatus, apiKey);
+  if (safeStatus !== undefined) {
+    headers["x-oauth-upstream-status"] = String(safeStatus);
   }
   const safeCode = sanitizeErrorCode(diag?.upstreamCode, apiKey);
   if (safeCode) {
@@ -550,9 +556,12 @@ export async function callPiOAuth(
     }
 
     if (assistant.stopReason === "error" || assistant.errorMessage) {
-      const message = assistant.errorMessage ?? `pi-ai completed with stopReason ${assistant.stopReason}`;
-      const inferredStatus = extractHttpStatus(message) ?? 502;
-      return errorShape(redactProviderError(message, apiKey), inferredStatus, undefined, apiKey);
+      const safeMessage = redactProviderError(
+        assistant.errorMessage ?? `pi-ai completed with stopReason ${assistant.stopReason}`,
+        apiKey,
+      );
+      const inferredStatus = sanitizeHttpStatus(extractHttpStatus(safeMessage), apiKey) ?? 502;
+      return errorShape(safeMessage, inferredStatus, undefined, apiKey);
     }
 
     const text = assistant.content
@@ -587,8 +596,9 @@ export async function callPiOAuth(
     }
     const name = cause instanceof Error ? cause.name : "";
     const rawMsg = cause instanceof Error ? cause.message : "pi-ai request failed";
-    const status = name === "TimeoutError" ? 504 : (extractHttpStatus(rawMsg) ?? 502);
-    return errorShape(redactProviderError(`${rawMsg} (status ${status})`, apiKey), status, undefined, apiKey);
+    const safeMsg = redactProviderError(rawMsg, apiKey);
+    const status = name === "TimeoutError" ? 504 : (sanitizeHttpStatus(extractHttpStatus(safeMsg), apiKey) ?? 502);
+    return errorShape(redactProviderError(`${safeMsg} (status ${status})`, apiKey), status, undefined, apiKey);
   }
 }
 

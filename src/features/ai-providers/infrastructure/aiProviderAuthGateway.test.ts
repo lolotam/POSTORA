@@ -100,6 +100,21 @@ describe("aiProviderAuthGateway.capabilities across a rolling deploy", () => {
     ]);
   });
 
+  it("resolves an explicit unknown preferred_flow without legacy flow to unknown instead of paste login", async () => {
+    invoke.mockResolvedValueOnce({
+      data: {
+        enabled: true,
+        providers: [
+          { ...claude, preferred_flow: "future_qr_v2" },
+        ],
+      },
+      error: null,
+    });
+
+    const result = await aiProviderAuthGateway.capabilities();
+    expect(result.providers[0].flow).toBe("unknown");
+  });
+
   it("sends cancel_device with provider and attempt_id", async () => {
     invoke.mockResolvedValueOnce({ data: { status: "cancelled" }, error: null });
     await aiProviderAuthGateway.cancelDevice("openai-codex", "att-cancel-1");
