@@ -4,6 +4,20 @@ import { HEALTH_TARGET_TIMEOUT_MS } from '../_shared/aiProviderHealth.ts';
 import { ProviderReadError } from '../_shared/providerEndpoint.ts';
 import { createHealthHandlerPorts, createHealthRunPorts, OAUTH_MODEL_DISCOVERY_TIMEOUT_MS } from './deps.ts';
 
+function rpcCatalogSuccess(init?: RequestInit) {
+  const body = JSON.parse(String(init?.body ?? "{}")) as { p_rows?: Array<Record<string, unknown>> };
+  const pRows = Array.isArray(body.p_rows) ? body.p_rows : [];
+  const inserted = pRows.filter((r) => r.expected_new === true).length;
+  const updated = pRows.length - inserted;
+  return Response.json({
+    applied: pRows.length,
+    skipped: 0,
+    inserted,
+    updated,
+    applied_model_ids: pRows.map((r) => String(r.model_id)),
+  });
+}
+
 Deno.test('cron-secret requests reach the in-handler authorizer through the gateway', async () => {
   const config = await Deno.readTextFile(new URL('../../config.toml', import.meta.url));
   const section = config.split('[functions.ai-provider-health]')[1]?.split('[functions.')[0];
@@ -308,7 +322,7 @@ Deno.test('probeOAuth budgets model discovery below the probe deadline and falls
     let probedModel = '';
     const admin = createClient('https://database.example.test', crypto.randomUUID(), {
       global: {
-        fetch: (async (input) => {
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
           const url = new URL(String(input));
           const table = url.pathname.split('/').pop();
           if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
@@ -327,10 +341,10 @@ Deno.test('probeOAuth budgets model discovery below the probe deadline and falls
             if (url.searchParams.get('on_conflict')) stampWrites++;
             return Response.json(hasCached ? { value: { at: new Date(Date.now()).toISOString() } } : null);
           }
-          if (url.pathname.endsWith('/write_ai_health_catalog')) {
+          if (url.pathname.endsWith('/write_ai_health_catalog_fenced')) {
             catalogWrites++;
             stampWrites++;
-            return Response.json(null);
+            return rpcCatalogSuccess(init);
           }
           return Response.json([]);
         }) as typeof fetch,
@@ -389,7 +403,7 @@ Deno.test('discoverOAuthModels skips the 3s sub-timeout on first run when provid
     let probedModel = '';
     const admin = createClient('https://database.example.test', crypto.randomUUID(), {
       global: {
-        fetch: (async (input) => {
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
           const url = new URL(String(input));
           const table = url.pathname.split('/').pop();
           if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
@@ -922,7 +936,7 @@ Deno.test('Issue #597 round 3: probeOAuth and syncOAuthCatalogue enforce inactiv
   }) =>
     createClient('https://database.example.test', crypto.randomUUID(), {
       global: {
-        fetch: ((input) => {
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
           const url = new URL(String(input));
           const table = url.pathname.split('/').pop();
           if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
@@ -947,9 +961,9 @@ Deno.test('Issue #597 round 3: probeOAuth and syncOAuthCatalogue enforce inactiv
             }
             return Promise.resolve(Response.json(opts.modelRows));
           }
-          if (url.pathname.endsWith('/write_ai_health_catalog')) {
+          if (url.pathname.endsWith('/write_ai_health_catalog_fenced')) {
             opts.onWrite?.();
-            return Promise.resolve(Response.json(null));
+            return Promise.resolve(rpcCatalogSuccess(init));
           }
           if (table === 'system_settings') {
             return Promise.resolve(Response.json(null));
@@ -1456,9 +1470,9 @@ Deno.test('PRRT_kwDOTBx00c6_rhhI: standalone syncOAuthCatalogue keeps outer dead
               }
               return Promise.resolve(Response.json([]));
             }
-            if (url.pathname.endsWith('/write_ai_health_catalog')) {
+            if (url.pathname.endsWith('/write_ai_health_catalog_fenced')) {
               catalogWrites++;
-              return Promise.resolve(Response.json(null));
+              return Promise.resolve(rpcCatalogSuccess(init));
             }
             if (table === 'system_settings') {
               return Promise.resolve(Response.json(null));
@@ -1498,7 +1512,7 @@ Deno.test('PRRT_kwDOTBx00c6_rhhI: standalone syncOAuthCatalogue keeps outer dead
       let catalogWrites = 0;
       const admin = createClient('https://database.example.test', crypto.randomUUID(), {
         global: {
-          fetch: ((input) => {
+          fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
             const url = new URL(String(input));
             const table = url.pathname.split('/').pop();
             if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
@@ -1516,9 +1530,9 @@ Deno.test('PRRT_kwDOTBx00c6_rhhI: standalone syncOAuthCatalogue keeps outer dead
                 headers: { 'content-type': 'application/json' },
               }));
             }
-            if (url.pathname.endsWith('/write_ai_health_catalog')) {
+            if (url.pathname.endsWith('/write_ai_health_catalog_fenced')) {
               catalogWrites++;
-              return Promise.resolve(Response.json(null));
+              return Promise.resolve(rpcCatalogSuccess(init));
             }
             return Promise.resolve(Response.json(null));
           }) as typeof fetch,
@@ -1552,7 +1566,7 @@ Deno.test('PRRT_kwDOTBx00c6_rhhI: standalone syncOAuthCatalogue keeps outer dead
     const parentController = new AbortController();
     const abortAdmin = createClient('https://database.example.test', crypto.randomUUID(), {
       global: {
-        fetch: ((input) => {
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
           const url = new URL(String(input));
           const table = url.pathname.split('/').pop();
           if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
@@ -1625,7 +1639,7 @@ Deno.test('PRRT_kwDOTBx00c6_rhhM: partial discovery excludes sync_deactivated mo
       let catalogWrites = 0;
       const admin = createClient('https://database.example.test', crypto.randomUUID(), {
         global: {
-          fetch: ((input) => {
+          fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
             const url = new URL(String(input));
             const table = url.pathname.split('/').pop();
             if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
@@ -1640,9 +1654,9 @@ Deno.test('PRRT_kwDOTBx00c6_rhhM: partial discovery excludes sync_deactivated mo
               if (url.searchParams.get('on_conflict')) catalogWrites++;
               return Promise.resolve(Response.json(scenario.rows));
             }
-            if (url.pathname.endsWith('/write_ai_health_catalog')) {
+            if (url.pathname.endsWith('/write_ai_health_catalog_fenced')) {
               catalogWrites++;
-              return Promise.resolve(Response.json(null));
+              return Promise.resolve(rpcCatalogSuccess(init));
             }
             return Promise.resolve(Response.json([]));
           }) as typeof fetch,
@@ -1677,7 +1691,7 @@ Deno.test('PRRT_kwDOTBx00c6_rhhM: partial discovery excludes sync_deactivated mo
     let catalogWrites = 0;
     const onlySyncDeactivatedAdmin = createClient('https://database.example.test', crypto.randomUUID(), {
       global: {
-        fetch: ((input) => {
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
           const url = new URL(String(input));
           const table = url.pathname.split('/').pop();
           if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
@@ -1694,9 +1708,9 @@ Deno.test('PRRT_kwDOTBx00c6_rhhM: partial discovery excludes sync_deactivated mo
               { id: 'r1', model_id: 'glm-4.5', name: 'GLM 4.5', is_active: false, capabilities: ['chat'], metadata: { sync_deactivated: true } },
             ]));
           }
-          if (url.pathname.endsWith('/write_ai_health_catalog')) {
+          if (url.pathname.endsWith('/write_ai_health_catalog_fenced')) {
             catalogWrites++;
-            return Promise.resolve(Response.json(null));
+            return Promise.resolve(rpcCatalogSuccess(init));
           }
           return Promise.resolve(Response.json([]));
         }) as typeof fetch,
@@ -1809,7 +1823,7 @@ Deno.test('PRRT_kwDOTBx00c6_tDMe: selectOAuthProbeModel prefers active live cand
     let chatCalls = 0;
     const adminDisabledOnly = createClient('https://database.example.test', crypto.randomUUID(), {
       global: {
-        fetch: ((input) => {
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
           const url = new URL(String(input));
           const table = url.pathname.split('/').pop();
           if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
@@ -1877,7 +1891,7 @@ Deno.test('PRRT_kwDOTBx00c6_tDMR: mixed malformed Codex and Anthropic /models pa
       let catalogWrites = 0;
       const admin = createClient('https://database.example.test', crypto.randomUUID(), {
         global: {
-          fetch: ((input) => {
+          fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
             const url = new URL(String(input));
             const table = url.pathname.split('/').pop();
             if (url.pathname.endsWith('/get_ai_oauth_credentials')) {
@@ -1894,9 +1908,9 @@ Deno.test('PRRT_kwDOTBx00c6_tDMR: mixed malformed Codex and Anthropic /models pa
                 { id: 'r1', model_id: spec.syncDeactivatedId, name: spec.syncDeactivatedId, is_active: false, capabilities: ['chat'], metadata: { sync_deactivated: true } },
               ]));
             }
-            if (url.pathname.endsWith('/write_ai_health_catalog')) {
+            if (url.pathname.endsWith('/write_ai_health_catalog_fenced')) {
               catalogWrites++;
-              return Promise.resolve(Response.json(null));
+              return Promise.resolve(rpcCatalogSuccess(init));
             }
             return Promise.resolve(Response.json([]));
           }) as typeof fetch,
