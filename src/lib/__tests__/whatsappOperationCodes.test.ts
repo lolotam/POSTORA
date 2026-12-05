@@ -83,4 +83,76 @@ describe("whatsappOperationCodes", () => {
     );
     await expect(readEdgeRefusalCode(error)).resolves.toBe("workspace_missing");
   });
+
+  it("cancels a real ReadableStream refusal body on timeout without cloning/teeing it", async () => {
+    vi.useFakeTimers();
+    const cancelSpy = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({
+      pull() {
+        // Leave the stream open indefinitely without enqueuing or closing.
+        return new Promise<void>(() => {});
+      },
+      cancel(reason) {
+        cancelSpy(reason);
+      },
+    });
+    const stalledResponse = new Response(stream, { status: 502 });
+    const cloneSpy = vi.spyOn(stalledResponse, "clone");
+
+    const pending = readBridgeRefusalCode({
+      data: null,
+      error: makeRefusalError(stalledResponse),
+    });
+
+    await vi.advanceTimersByTimeAsync(REFUSAL_BODY_TIMEOUT_MS);
+
+    await expect(pending).resolves.toBeNull();
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(cloneSpy).not.toHaveBeenCalled();
+  });
+
+  it("cancels a real ReadableStream refusal body immediately when the caller signal aborts", async () => {
+    const cancelSpy = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({
+      pull() {
+        return new Promise<void>(() => {});
+      },
+      cancel(reason) {
+        cancelSpy(reason);
+      },
+    });
+    const stalledResponse = new Response(stream, { status: 409 });
+    const cloneSpy = vi.spyOn(stalledResponse, "clone");
+    const controller = new AbortController();
+
+    const pending = readEdgeRefusalCode(makeRefusalError(stalledResponse), {
+      signal: controller.signal,
+    });
+
+    controller.abort();
+
+    await expect(pending).resolves.toBeNull();
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(cloneSpy).not.toHaveBeenCalled();
+  });
+
+  it("reads a multi-chunk real ReadableStream refusal body directly without cloning", async () => {
+    const encoder = new TextEncoder();
+    const payload = JSON.stringify({ code: "account_operation_in_progress", error: "busy" });
+    const splitAt = Math.floor(payload.length / 2);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(payload.slice(0, splitAt)));
+        controller.enqueue(encoder.encode(payload.slice(splitAt)));
+        controller.close();
+      },
+    });
+    const response = new Response(stream, { status: 409 });
+    const cloneSpy = vi.spyOn(response, "clone");
+
+    await expect(readBridgeRefusalCode({ data: null, error: makeRefusalError(response) })).resolves.toBe(
+      "account_operation_in_progress",
+    );
+    expect(cloneSpy).not.toHaveBeenCalled();
+  });
 });

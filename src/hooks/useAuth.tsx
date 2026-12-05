@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, ReactNode } from "react";
 import { User, Session } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
+import { emitSignedOutEvent } from "@/lib/authEvents";
 
 interface Profile {
   id: string;
@@ -106,6 +107,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         } else {
           setProfile(null);
           profileRequestRef.current = null;
+          if (event === "SIGNED_OUT") {
+            emitSignedOutEvent();
+          }
         }
       }
     );
@@ -178,6 +182,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setSession(null);
     setProfile(null);
     profileRequestRef.current = null;
+    emitSignedOutEvent();
   };
 
   const refreshProfile = async () => {

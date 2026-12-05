@@ -1,6 +1,6 @@
 import { Profiler, Suspense } from "react";
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   BrowserRouter,
@@ -14,8 +14,10 @@ import {
   useLocation,
   useNavigate,
 } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Setup from "@/pages/whatsapp/Setup";
+import { QR_RECONNECT_TIMEOUT_MS } from "@/components/messaging/WhatsAppSetup";
+import { emitSignedOutEvent } from "@/lib/authEvents";
 import type { MessagingAccount } from "@/hooks/useMessaging";
 import { socialAccountsQueryKey } from "@/hooks/useSocialAccounts";
 
@@ -50,6 +52,7 @@ vi.mock("@/integrations/supabase/client", () => ({
 type TestMessagingAccount = MessagingAccount & { is_active?: boolean };
 
 const messagingState = vi.hoisted(() => ({
+  userId: "user-1" as string | undefined,
   accounts: [] as TestMessagingAccount[],
   isLoading: false,
   isError: false,
@@ -63,7 +66,7 @@ vi.mock("@/hooks/useMessaging", async () => {
   return {
     useMessagingAccounts: () => {
       const fetchAccounts = messagingState.fetchAccounts;
-      const accountsQueryKey = buildKey("user-1");
+      const accountsQueryKey = buildKey(messagingState.userId);
       const query = useQuery<TestMessagingAccount[]>({
         queryKey: accountsQueryKey,
         queryFn: () => (fetchAccounts ? fetchAccounts() : Promise.resolve(messagingState.accounts)),
@@ -121,7 +124,7 @@ vi.mock("@/hooks/useReconnectableWhatsApp", async () => {
   return {
     useReconnectableWhatsApp: () =>
       useQuery({
-        queryKey: ["whatsapp-reconnectable", "user-1"],
+        queryKey: ["whatsapp-reconnectable", messagingState.userId],
         queryFn: () => Promise.resolve(reconnectableState.meta),
       }),
   };
@@ -131,7 +134,7 @@ vi.mock("@/hooks/useReconnectableQrAccounts", async () => {
   return {
     useReconnectableQrAccounts: () =>
       useQuery({
-        queryKey: ["whatsapp-reconnectable-qr", "user-1"],
+        queryKey: ["whatsapp-reconnectable-qr", messagingState.userId],
         queryFn: () =>
           reconnectableState.fetchQr
             ? reconnectableState.fetchQr()
@@ -290,6 +293,7 @@ describe("WhatsApp Setup mode-switch disconnect cleanup (Issue #570 Item #5)", (
   beforeEach(() => {
     vi.clearAllMocks();
     messagingState.isLoading = false;
+    messagingState.userId = "user-1";
     messagingState.isError = false;
     messagingState.fetchAccounts = null;
     reconnectableState.meta = [];
@@ -801,6 +805,7 @@ describe("WhatsApp Setup disconnect cleanup under a Data Router (Issue #570 Item
   beforeEach(() => {
     vi.clearAllMocks();
     messagingState.isLoading = false;
+    messagingState.userId = "user-1";
     messagingState.isError = false;
     messagingState.fetchAccounts = null;
     reconnectableState.meta = [];
@@ -1172,6 +1177,7 @@ describe("WhatsApp Setup round-3 P2 follow-ups (Issue #614)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     messagingState.isLoading = false;
+    messagingState.userId = "user-1";
     messagingState.isError = false;
     messagingState.fetchAccounts = null;
     reconnectableState.meta = [];
@@ -1626,6 +1632,7 @@ describe("WhatsApp Setup follow-ups (Issue #633)", () => {
     vi.clearAllMocks();
     invokeMock.mockReset();
     messagingState.isLoading = false;
+    messagingState.userId = "user-1";
     messagingState.isError = false;
     messagingState.fetchAccounts = null;
     reconnectableState.meta = [];
@@ -2257,6 +2264,7 @@ describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", 
     vi.clearAllMocks();
     invokeMock.mockReset();
     messagingState.isLoading = false;
+    messagingState.userId = "user-1";
     messagingState.isError = false;
     messagingState.fetchAccounts = null;
     messagingState.accounts = [];
@@ -2508,6 +2516,224 @@ describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", 
     } finally {
       deferredRetry.resolve({
         data: { success: true, qr: "cleanup-qr", state: "connecting" },
+        error: null,
+      });
+    }
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    emitSignedOutEvent();
+  });
+
+  it("releases the route-level reconnect lock and shows the generic error after QR_RECONNECT_TIMEOUT_MS if functions.invoke stalls (Issue #644)", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    invokeMock.mockImplementation((_fn: string, options?: { signal?: AbortSignal }) => {
+      capturedSignal = options?.signal;
+      return new Promise<never>(() => {});
+    });
+
+    vi.useFakeTimers();
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const initialRow = screen.getByTestId("reconnectable-account");
+      fireEvent.click(within(initialRow).getByRole("button", { name: "Reconnect" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(capturedSignal).toBeInstanceOf(AbortSignal);
+      expect(capturedSignal?.aborted).toBe(false);
+
+      // Leave Setup while the invocation is stalled.
+      fireEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      expect(screen.getByText("Dashboard")).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(QR_RECONNECT_TIMEOUT_MS);
+      });
+
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Couldn't start the reconnect. Try again in a minute.",
+          variant: "destructive",
+        }),
+      );
+
+      // Returning to Setup after the deadline shows both buttons unlocked.
+      fireEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const returnedRow = screen.getByTestId("reconnectable-account");
+      expect(within(returnedRow).getByRole("button", { name: "Reconnect" })).toBeEnabled();
+      expect(within(returnedRow).getByRole("button", { name: "Delete permanently" })).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("scopes the route-level reconnect lock by authenticated user so switching users without reload never inherits or clobbers another user's lock (Issue #644)", async () => {
+    const userADeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    const userBDeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { social_account_id?: string } }) => {
+      if (options?.body?.social_account_id === "qr-acc-1") return userADeferred.promise;
+      if (options?.body?.social_account_id === "qr-acc-2") return userBDeferred.promise;
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    try {
+      // User A starts a QR reconnect that remains in flight.
+      const view = renderSetupFlow("/messaging/whatsapp/setup");
+      const userARow = await screen.findByTestId("reconnectable-account");
+      await userEvent.click(within(userARow).getByRole("button", { name: "Reconnect" }));
+      expect(within(userARow).getByRole("button", { name: "Reconnect" })).toBeDisabled();
+      expect(within(userARow).getByRole("button", { name: "Delete permanently" })).toBeDisabled();
+
+      // Switch to User B in the same tab without a full page reload.
+      view.unmount();
+      messagingState.userId = "user-2";
+      reconnectableState.qr = [
+        {
+          id: "qr-acc-2",
+          platform_user_id: "96597950351",
+          platform_username: "User B QR",
+          connection_mode: "evolution_qr",
+          updated_at: "2026-10-02T12:00:00Z",
+        },
+      ];
+      const userBView = renderSetupFlow("/messaging/whatsapp/setup");
+
+      const userBRow = await screen.findByTestId("reconnectable-account");
+      const userBReconnectBtn = within(userBRow).getByRole("button", { name: "Reconnect" });
+      const userBDeleteBtn = within(userBRow).getByRole("button", { name: "Delete permanently" });
+
+      // User B must not inherit User A's pending lock.
+      expect(userBReconnectBtn).toBeEnabled();
+      expect(userBDeleteBtn).toBeEnabled();
+
+      // User B acquires their own lock; User A's stale request settling later must not release it.
+      await userEvent.click(userBReconnectBtn);
+      expect(userBReconnectBtn).toBeDisabled();
+      expect(userBDeleteBtn).toBeDisabled();
+
+      await act(async () => {
+        userADeferred.resolve({
+          data: { success: true, social_account_id: "qr-acc-1", qr: "user-a-qr", state: "connecting" },
+          error: null,
+        });
+        await userADeferred.promise;
+      });
+
+      expect(userBReconnectBtn).toBeDisabled();
+      expect(userBDeleteBtn).toBeDisabled();
+
+      await act(async () => {
+        userBDeferred.resolve({
+          data: { success: true, social_account_id: "qr-acc-2", qr: "user-b-qr", state: "connecting" },
+          error: null,
+        });
+        await userBDeferred.promise;
+      });
+
+      await waitFor(() => expect(userBReconnectBtn).toBeEnabled());
+      expect(userBDeleteBtn).toBeEnabled();
+      userBView.unmount();
+    } finally {
+      userADeferred.resolve({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "cleanup-a", state: "connecting" },
+        error: null,
+      });
+      userBDeferred.resolve({
+        data: { success: true, social_account_id: "qr-acc-2", qr: "cleanup-b", state: "connecting" },
+        error: null,
+      });
+    }
+  });
+
+  it("clears the user's reconnect lock on sign-out and keeps a pre-signout request from releasing a post-signin lock (Issue #644)", async () => {
+    const preSignOutDeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    const postSignInDeferred = makeDeferred<{
+      data: { success: boolean; social_account_id: string; qr: string; state: string };
+      error: null;
+    }>();
+    let callCount = 0;
+
+    invokeMock.mockImplementation(() => {
+      callCount += 1;
+      return callCount === 1 ? preSignOutDeferred.promise : postSignInDeferred.promise;
+    });
+
+    try {
+      const view = renderSetupFlow("/messaging/whatsapp/setup");
+      const firstRow = await screen.findByTestId("reconnectable-account");
+      await userEvent.click(within(firstRow).getByRole("button", { name: "Reconnect" }));
+      expect(within(firstRow).getByRole("button", { name: "Reconnect" })).toBeDisabled();
+
+      // User signs out while Setup is unmounted, then signs back in as the same user.
+      view.unmount();
+      act(() => {
+        emitSignedOutEvent();
+      });
+
+      const signedBackInView = renderSetupFlow("/messaging/whatsapp/setup");
+      const rowAfterSignIn = await screen.findByTestId("reconnectable-account");
+      const reconnectBtn = within(rowAfterSignIn).getByRole("button", { name: "Reconnect" });
+      const deleteBtn = within(rowAfterSignIn).getByRole("button", { name: "Delete permanently" });
+
+      expect(reconnectBtn).toBeEnabled();
+      expect(deleteBtn).toBeEnabled();
+
+      // Start a new reconnect after signing back in.
+      await userEvent.click(reconnectBtn);
+      expect(reconnectBtn).toBeDisabled();
+      expect(deleteBtn).toBeDisabled();
+
+      // Pre-signout request settles later and must NOT unlock the post-signin request.
+      await act(async () => {
+        preSignOutDeferred.resolve({
+          data: { success: true, social_account_id: "qr-acc-1", qr: "stale-qr", state: "connecting" },
+          error: null,
+        });
+        await preSignOutDeferred.promise;
+      });
+
+      expect(reconnectBtn).toBeDisabled();
+      expect(deleteBtn).toBeDisabled();
+
+      await act(async () => {
+        postSignInDeferred.resolve({
+          data: { success: true, social_account_id: "qr-acc-1", qr: "fresh-qr", state: "connecting" },
+          error: null,
+        });
+        await postSignInDeferred.promise;
+      });
+
+      await waitFor(() => expect(reconnectBtn).toBeEnabled());
+      expect(deleteBtn).toBeEnabled();
+      signedBackInView.unmount();
+    } finally {
+      preSignOutDeferred.resolve({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "cleanup-1", state: "connecting" },
+        error: null,
+      });
+      postSignInDeferred.resolve({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "cleanup-2", state: "connecting" },
         error: null,
       });
     }

@@ -1,4 +1,4 @@
-import { type MutableRefObject, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import "@/i18n";
 import { useQueryClient } from "@tanstack/react-query";
@@ -79,10 +79,72 @@ import { AccountSetupSummaryList } from "./AccountSetupSummaryList";
 import { useWhatsAppSetupSummary } from "@/hooks/useWhatsAppSetupSummary";
 import { supabase } from "@/integrations/supabase/client";
 
+/**
+ * Upper bound on a single QR reconnect request (invoke + refusal-body decode).
+ * `reconnect_qr` runs up to five sequential Evolution calls (each bounded at 10s
+ * fetch + 10s body on the server) within the 60s edge worker wall-clock and 180s
+ * DB operation claim. Bounding the client at 60s gives slow-but-healthy reconnects
+ * full headroom while guaranteeing the shared lock cannot stay wedged forever if
+ * `functions.invoke` never settles.
+ */
+export const QR_RECONNECT_TIMEOUT_MS = 60_000;
+
+/** Runs one `reconnect_qr` edge call + refusal decode under a single bounded deadline. */
+async function requestQrReconnect(accountId: string): Promise<QrReconnectResponse> {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<QrReconnectResponse>((resolve) => {
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      resolve({
+        data: null,
+        error: new Error("QR reconnect request timed out"),
+        refusalCode: null,
+      });
+    }, QR_RECONNECT_TIMEOUT_MS);
+  });
+
+  const attemptPromise = (async (): Promise<QrReconnectResponse> => {
+    try {
+      const { data, error } = await supabase.functions.invoke("whatsapp-evolution-bridge", {
+        body: { action: "reconnect_qr", social_account_id: accountId },
+        signal: controller.signal,
+      });
+      if (timedOut || controller.signal.aborted) {
+        return {
+          data: null,
+          error: new Error("QR reconnect request timed out"),
+          refusalCode: null,
+        };
+      }
+      // Decode any refusal body before releasing the lock so slow refusal reads
+      // cannot unlock the row early or force callers to read the response body twice.
+      const refusalCode =
+        error || data?.error
+          ? await readBridgeRefusalCode({ data, error }, { signal: controller.signal })
+          : null;
+      return { data, error, refusalCode };
+    } catch (err) {
+      return {
+        data: null,
+        error: err instanceof Error ? err : new Error("QR reconnect request failed"),
+        refusalCode: null,
+      };
+    }
+  })();
+
+  try {
+    return await Promise.race([attemptPromise, timeoutPromise]);
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+  }
+}
+
 export interface WhatsAppQrReconnectLock {
-  lockRef: MutableRefObject<string | null>;
   reconnectingId: string | null;
-  onReconnectingIdChange: (accountId: string | null) => void;
+  tryAcquire: (accountId: string) => (() => void) | null;
 }
 
 /**
@@ -154,10 +216,21 @@ export function WhatsAppSetup({
   const [disconnectTarget, setDisconnectTarget] = useState<MessagingAccount | null>(null);
   const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
   const [internalQrReconnectingId, setInternalQrReconnectingId] = useState<string | null>(null);
-  const internalQrReconnectLockRef = useRef<string | null>(null);
-  const qrReconnectLockRef = qrReconnectLock?.lockRef ?? internalQrReconnectLockRef;
+  const internalQrReconnectLockRef = useRef<symbol | null>(null);
   const qrReconnectingId = qrReconnectLock ? qrReconnectLock.reconnectingId : internalQrReconnectingId;
-  const setQrReconnectingId = qrReconnectLock?.onReconnectingIdChange ?? setInternalQrReconnectingId;
+  const tryAcquireQrReconnectLock =
+    qrReconnectLock?.tryAcquire ??
+    ((accountId: string) => {
+      if (internalQrReconnectLockRef.current !== null) return null;
+      const token = Symbol(accountId);
+      internalQrReconnectLockRef.current = token;
+      setInternalQrReconnectingId(accountId);
+      return () => {
+        if (internalQrReconnectLockRef.current !== token) return;
+        internalQrReconnectLockRef.current = null;
+        setInternalQrReconnectingId(null);
+      };
+    });
   const [deleteTarget, setDeleteTarget] = useState<ReconnectableWhatsAppAccount | null>(null);
   const deleteOpenerRef = useRef<HTMLElement | null>(null);
   // The confirmation the delete belongs to. A request that settles after the owner closed
@@ -236,21 +309,12 @@ export function WhatsAppSetup({
   // so closing the scanner mid-request keeps the row (and other lists' delete icons) locked
   // until the request settles.
   const invokeReconnectQr = async (accountId: string): Promise<QrReconnectResponse | null> => {
-    if (qrReconnectLockRef.current !== null) return null;
-    qrReconnectLockRef.current = accountId;
-    setQrReconnectingId(accountId);
+    const releaseLock = tryAcquireQrReconnectLock(accountId);
+    if (!releaseLock) return null;
     try {
-      const { data, error } = await supabase.functions.invoke("whatsapp-evolution-bridge", {
-        body: { action: "reconnect_qr", social_account_id: accountId },
-      });
-      // Decode any refusal body before releasing the lock so slow Response.clone().json()
-      // reads cannot unlock the row early or force callers to read the response body twice.
-      const refusalCode =
-        error || data?.error ? await readBridgeRefusalCode({ data, error }) : null;
-      return { data, error, refusalCode };
+      return await requestQrReconnect(accountId);
     } finally {
-      qrReconnectLockRef.current = null;
-      setQrReconnectingId(null);
+      releaseLock();
     }
   };
 
