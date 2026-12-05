@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { QueryClientContext, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { AlertTriangle, Loader2, Settings2 } from "lucide-react";
 import {
@@ -13,11 +13,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { WebhookManager } from "@/components/messaging/WebhookManager";
 import { WhatsAppDiagnostics } from "@/components/messaging/WhatsAppDiagnostics";
-import {
-  WhatsAppSetup,
-  type WhatsAppQrOnboardingLock,
-  type WhatsAppQrReconnectLock,
-} from "@/components/messaging/WhatsAppSetup";
+import { WhatsAppSetup, type WhatsAppQrReconnectLock } from "@/components/messaging/WhatsAppSetup";
 import { BringOverSetupBanner } from "@/components/messaging/BringOverSetupBanner";
 import { UndeliveredStoreOrdersBanner } from "@/components/dashboard/UndeliveredStoreOrdersBanner";
 import { WhatsAppPageHeader } from "@/components/whatsapp/WhatsAppPageHeader";
@@ -167,42 +163,6 @@ function lastConnectedMs(account: MessagingAccount): number {
   return Number.isFinite(updated) ? updated : 0;
 }
 
-/**
- * Module-level owner for the QR onboarding lock (`create_and_get_qr`) so switching away
- * from the Connect tab or leaving /messaging/whatsapp/setup while onboarding is in flight
- * keeps permanent delete, QR reconnect, and Connect-with-QR locked across remounts, while
- * isolating state per authenticated user.
- */
-const ANONYMOUS_QR_ONBOARDING_SCOPE = "__anonymous__";
-const setupQrOnboardingLocksByUser = new Map<string, symbol>();
-const setupQrOnboardingListeners = new Set<() => void>();
-let activeSetupOnboardingUserScope: string | null = null;
-
-function notifyQrOnboardingListeners(): void {
-  for (const listener of setupQrOnboardingListeners) {
-    listener();
-  }
-}
-
-function subscribeQrOnboardingLock(listener: () => void): () => void {
-  setupQrOnboardingListeners.add(listener);
-  return () => {
-    setupQrOnboardingListeners.delete(listener);
-  };
-}
-
-function tryAcquireSetupQrOnboardingLock(userScopeKey: string): (() => void) | null {
-  if (setupQrOnboardingLocksByUser.has(userScopeKey)) return null;
-  const token = Symbol("qr-onboarding");
-  setupQrOnboardingLocksByUser.set(userScopeKey, token);
-  notifyQrOnboardingListeners();
-  return () => {
-    if (setupQrOnboardingLocksByUser.get(userScopeKey) !== token) return;
-    setupQrOnboardingLocksByUser.delete(userScopeKey);
-    notifyQrOnboardingListeners();
-  };
-}
-
 export default function Setup() {
   const { t } = useTranslation("whatsapp");
   const {
@@ -241,54 +201,6 @@ export default function Setup() {
     isError: accountsError,
   });
   const accountsQueryKeyRef = useRef<QueryKey | undefined>(accountsQueryKey);
-  const queryUserId =
-    Array.isArray(accountsQueryKey) && typeof accountsQueryKey[1] === "string"
-      ? accountsQueryKey[1]
-      : undefined;
-  const userScopeKey = queryUserId ?? ANONYMOUS_QR_ONBOARDING_SCOPE;
-  const prevOnboardingUserScopeRef = useRef(userScopeKey);
-  useEffect(() => {
-    const prevScope = prevOnboardingUserScopeRef.current;
-    prevOnboardingUserScopeRef.current = userScopeKey;
-    if (
-      prevScope !== userScopeKey &&
-      prevScope !== ANONYMOUS_QR_ONBOARDING_SCOPE &&
-      userScopeKey === ANONYMOUS_QR_ONBOARDING_SCOPE &&
-      setupQrOnboardingLocksByUser.delete(prevScope)
-    ) {
-      notifyQrOnboardingListeners();
-    }
-  }, [userScopeKey]);
-  const getQrOnboardingPendingSnapshot = useCallback(
-    () => setupQrOnboardingLocksByUser.has(userScopeKey),
-    [userScopeKey],
-  );
-  const qrOnboardingPending = useSyncExternalStore(
-    subscribeQrOnboardingLock,
-    getQrOnboardingPendingSnapshot,
-    getQrOnboardingPendingSnapshot,
-  );
-  const tryAcquireQrOnboardingLock = useCallback(
-    () => tryAcquireSetupQrOnboardingLock(userScopeKey),
-    [userScopeKey],
-  );
-  const isQrOnboardingLocked = useCallback(
-    () => setupQrOnboardingLocksByUser.has(userScopeKey),
-    [userScopeKey],
-  );
-  const captureOnboardingUserGuard = useCallback(() => {
-    const startUserScope = userScopeKey;
-    return () => activeSetupOnboardingUserScope === startUserScope;
-  }, [userScopeKey]);
-  const qrOnboardingLock = useMemo<WhatsAppQrOnboardingLock>(
-    () => ({
-      isPending: qrOnboardingPending,
-      tryAcquire: tryAcquireQrOnboardingLock,
-      isLocked: isQrOnboardingLocked,
-      captureUserGuard: captureOnboardingUserGuard,
-    }),
-    [qrOnboardingPending, tryAcquireQrOnboardingLock, isQrOnboardingLocked, captureOnboardingUserGuard],
-  );
   // Owned above <Tabs> so an in-flight reconnect_qr lock survives Connect-tab unmount/remount
   // as well as setupScopeKey changes.
   const qrReconnectLockRef = useRef<string | null>(null);
@@ -403,7 +315,6 @@ export default function Setup() {
   const queuedTabRef = useRef<string | null>(null);
 
   useLayoutEffect(() => {
-    activeSetupOnboardingUserScope = userScopeKey;
     setupPathnameRef.current = location.pathname;
     locationRef.current = {
       pathname: location.pathname,
@@ -913,7 +824,6 @@ export default function Setup() {
               onSwitchDisconnect={handleSwitchDisconnect}
               onReconnected={handleAccountReconnected}
               qrReconnectLock={qrReconnectLock}
-              qrOnboardingLock={qrOnboardingLock}
             />
           </TabsContent>
 
