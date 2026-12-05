@@ -726,4 +726,105 @@ describe('SubscriptionLoginSection', () => {
       open.mockRestore();
     }
   });
+
+  it('Issue #567 round 2: tolerates skewed browser clock via expires_in_sec and lets legacy servers without expires_in_sec poll', async () => {
+    vi.useFakeTimers();
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    try {
+      h.caps = {
+        enabled: true,
+        providers: [
+          {
+            provider_code: 'openai',
+            oauth_provider: 'openai-codex',
+            name: 'OpenAI',
+            active: true,
+            status: 'not_connected',
+            account_label: null,
+            expires_at: null,
+            models: ['gpt-5.4-codex'],
+            flow: 'device_code',
+            supports_paste_fallback: true,
+          },
+        ],
+      };
+
+      // Browser clock is 1 hour ahead of server UTC, so server expires_at looks 45m in the past.
+      const serverNow = new Date('2026-12-01T00:00:00.000Z').getTime();
+      const skewedBrowserNow = serverNow + 60 * 60 * 1000;
+      vi.setSystemTime(skewedBrowserNow);
+
+      // 1. With expires_in_sec: uses relative lifetime anchored to browser clock and completes polling.
+      h.startDevice.mockResolvedValueOnce({
+        attempt_id: 'dev-skew-1',
+        verification_uri: 'https://auth.openai.com/codex/device',
+        user_code: 'SKEW-1',
+        interval_sec: 5,
+        expires_at: new Date(serverNow + 15 * 60 * 1000).toISOString(),
+        expires_in_sec: 900,
+      });
+      h.pollDevice.mockResolvedValueOnce({ status: 'connected', account_label: 'skew@example.com' });
+
+      const { unmount } = render(<SubscriptionLoginSection providerCode="openai" />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByTestId('device-user-code')).toBeInTheDocument();
+      expect(screen.queryByText(/code expired/i)).not.toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(h.pollDevice).toHaveBeenCalledTimes(1);
+      expect(toast.success).toHaveBeenCalledWith('Subscription connected');
+      unmount();
+
+      // 2. Without expires_in_sec (legacy edge deploy): still schedules poll instead of preflight-expiring.
+      h.pollDevice.mockReset();
+      h.startDevice.mockResolvedValueOnce({
+        attempt_id: 'dev-skew-legacy',
+        verification_uri: 'https://auth.openai.com/codex/device',
+        user_code: 'SKEW-2',
+        interval_sec: 5,
+        expires_at: new Date(serverNow + 15 * 60 * 1000).toISOString(),
+      });
+      h.pollDevice.mockResolvedValueOnce({ status: 'connected', account_label: 'legacy@example.com' });
+
+      const view2 = render(<SubscriptionLoginSection providerCode="openai" />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByTestId('device-user-code')).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(h.pollDevice).toHaveBeenCalledTimes(1);
+      view2.unmount();
+
+      // 3. When relative expires_in_sec <= interval_sec, marks expired locally before polling.
+      h.pollDevice.mockReset();
+      h.startDevice.mockResolvedValueOnce({
+        attempt_id: 'dev-short-ttl',
+        verification_uri: 'https://auth.openai.com/codex/device',
+        user_code: 'SHORT-1',
+        interval_sec: 5,
+        expires_at: new Date(serverNow + 3_000).toISOString(),
+        expires_in_sec: 3,
+      });
+
+      render(<SubscriptionLoginSection providerCode="openai" />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Sign in with OpenAI/i }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText(/code expired/i)).toBeInTheDocument();
+      expect(h.pollDevice).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      open.mockRestore();
+    }
+  });
 });

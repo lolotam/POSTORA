@@ -10,7 +10,7 @@ import { callPiOAuth, defaultPiCallDeps } from "../_shared/aiOAuth/piCall.ts";
 import { defaultCredentialDeps, getFreshOAuthCredential } from "../_shared/aiOAuth/credentials.ts";
 import {
   cancelDeviceLogin,
-  cancelPendingProviderDevices,
+  cancelPendingProviderLogins,
   finishLogin,
   pollDeviceLogin,
   startDeviceLogin,
@@ -121,9 +121,10 @@ Deno.serve(async (req) => {
       if (typeof runtime?.waitUntil === "function") runtime.waitUntil(work);
     },
     disconnect: async (provider) => {
-      // Fence any in-flight device polls for this provider before removing the
-      // stored connection so a racing poll cannot re-save credentials.
-      await cancelPendingProviderDevices(loginDeps, provider);
+      // Fence any in-flight device polls or pending PKCE logins for this
+      // provider before removing the stored connection so neither can re-save
+      // credentials after disconnect.
+      await cancelPendingProviderLogins(loginDeps, provider);
       // Reporting not_connected after a failed delete would leave a live
       // credential the admin believes is gone.
       const { error } = await admin.rpc("delete_ai_oauth_connection", { p_oauth_provider: provider });

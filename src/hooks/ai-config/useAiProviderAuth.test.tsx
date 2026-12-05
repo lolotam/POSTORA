@@ -283,4 +283,90 @@ describe("useAiProviderAuth", () => {
       vi.useRealTimers();
     }
   });
+
+  it("Issue #567 round 2: cold-cache watch seeds baseline from first read, survives transient errors, and runs without mounted observer", async () => {
+    vi.useFakeTimers();
+    try {
+      const makeCaps = (syncedAt: string | null, modelsError: string | null = null) => ({
+        enabled: true,
+        providers: [
+          {
+            provider_code: "openrouter",
+            oauth_provider: "openrouter",
+            name: "OpenRouter",
+            active: true,
+            status: "connected",
+            account_label: "or-user",
+            expires_at: null,
+            models: ["openai/gpt-4o"],
+            models_synced_at: syncedAt,
+            models_error: modelsError,
+            flow: "pkce_callback",
+          },
+        ],
+      });
+
+      const oldSyncedAt = "2026-12-01T00:00:00.000Z";
+      const freshSyncedAt = "2026-12-01T00:00:08.000Z";
+
+      // Sequence with NO mounted capabilities observer (e.g. AiOpenRouterCallback / closed dialog):
+      // 1) finishLogin succeeds -> starts QueryClient-scoped timer with baselineKnown=false.
+      // 2) poll 1 (t=2s): cold cache returns existing oldSyncedAt -> seeds baseline, must NOT complete.
+      // 3) poll 2 (t=4s): transient models_error -> must NOT terminate watch.
+      // 4) poll 3 (t=6s): transient gateway rejection -> must NOT terminate watch.
+      // 5) poll 4 (t=8s): models_synced_at advances to freshSyncedAt -> completes, invalidates, stops.
+      invoke
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "or-user" }, error: null })
+        .mockResolvedValueOnce({ data: makeCaps(oldSyncedAt, null), error: null })
+        .mockResolvedValueOnce({ data: makeCaps(oldSyncedAt, "model_catalog_read_failed"), error: null })
+        .mockResolvedValueOnce({ data: null, error: { message: "transient network error" } })
+        .mockResolvedValueOnce({ data: makeCaps(freshSyncedAt, null), error: null });
+
+      const { client, wrapper } = queryWrapper();
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "openrouter", pasted: "https://postora.cloud/cb?code=c&state=s" });
+      });
+      invalidate.mockClear();
+
+      // Poll 1: seeds baseline with oldSyncedAt without invalidating catalog queries as completed.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(2);
+      expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+
+      // Poll 2: transient models_error keeps the watch running.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(3);
+      expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+
+      // Poll 3: transient gateway rejection keeps the watch running.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(4);
+      expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+
+      // Poll 4: models_synced_at advances -> invalidates catalog queries and stops polling.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(5);
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-chat-list-policy"] });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-provider-health"] });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(invoke).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

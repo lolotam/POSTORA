@@ -1,5 +1,5 @@
 import { complete, stream, getModel } from "npm:@mariozechner/pi-ai@0.73.1";
-import { redactProviderError, sanitizeErrorCode, sanitizeHeaderValue } from "../ai-routing-errors.ts";
+import { redactProviderError, redactSensitiveTokens, sanitizeErrorCode, sanitizeHeaderValue } from "../ai-routing-errors.ts";
 import { OAUTH_PROVIDER_CODE, supportsOAuthToolTransport, type OAuthProviderId } from "./clients.ts";
 import { CODEX_CLIENT_VERSION, resolveOAuthModelTemplate } from "./models.ts";
 import { needsToolTransport, OAuthContinuation, parseArguments, ToolContractError, toolDefinitions, toToolContext, validatedTranscript, type TranscriptMessage } from "./toolTranscript.ts";
@@ -61,10 +61,10 @@ export function extractStreamErrorInfo(event: unknown, apiKey: string): {
       : typeof ev.message === "string"
         ? ev.message
         : "upstream stream error";
-  const redactedMessage = redactProviderError(rawMessage, apiKey, 500);
+  const fullRedacted = redactSensitiveTokens(rawMessage, apiKey);
   const rawStatus = typeof errObj?.status === "number"
     ? errObj.status
-    : extractHttpStatus(redactedMessage);
+    : extractHttpStatus(fullRedacted);
   const upstreamStatus = sanitizeHttpStatus(rawStatus, apiKey);
   const upstreamCode = sanitizeErrorCode(
     typeof errObj?.code === "string"
@@ -75,7 +75,7 @@ export function extractStreamErrorInfo(event: unknown, apiKey: string): {
     apiKey,
   );
   return {
-    detail: redactedMessage.slice(0, 300),
+    detail: fullRedacted.slice(0, 300),
     upstreamStatus,
     upstreamCode,
   };
@@ -556,12 +556,12 @@ export async function callPiOAuth(
     }
 
     if (assistant.stopReason === "error" || assistant.errorMessage) {
-      const safeMessage = redactProviderError(
+      const fullRedacted = redactSensitiveTokens(
         assistant.errorMessage ?? `pi-ai completed with stopReason ${assistant.stopReason}`,
         apiKey,
       );
-      const inferredStatus = sanitizeHttpStatus(extractHttpStatus(safeMessage), apiKey) ?? 502;
-      return errorShape(safeMessage, inferredStatus, undefined, apiKey);
+      const inferredStatus = sanitizeHttpStatus(extractHttpStatus(fullRedacted), apiKey) ?? 502;
+      return errorShape(fullRedacted.slice(0, 500), inferredStatus, undefined, apiKey);
     }
 
     const text = assistant.content
@@ -596,8 +596,9 @@ export async function callPiOAuth(
     }
     const name = cause instanceof Error ? cause.name : "";
     const rawMsg = cause instanceof Error ? cause.message : "pi-ai request failed";
-    const safeMsg = redactProviderError(rawMsg, apiKey);
-    const status = name === "TimeoutError" ? 504 : (sanitizeHttpStatus(extractHttpStatus(safeMsg), apiKey) ?? 502);
+    const fullRedacted = redactSensitiveTokens(rawMsg, apiKey);
+    const status = name === "TimeoutError" ? 504 : (sanitizeHttpStatus(extractHttpStatus(fullRedacted), apiKey) ?? 502);
+    const safeMsg = fullRedacted.slice(0, 500);
     return errorShape(redactProviderError(`${safeMsg} (status ${status})`, apiKey), status, undefined, apiKey);
   }
 }
@@ -624,10 +625,11 @@ function validatedAssistant(
 ): TranscriptMessage {
   const { provider, modelId, continuation } = options;
   if (assistant.errorMessage) {
+    const fullRedacted = redactSensitiveTokens(assistant.errorMessage, apiKey);
     throw new ToolContractError(
       "response_invalid",
-      redactProviderError(assistant.errorMessage, apiKey, 300),
-      extractHttpStatus(assistant.errorMessage),
+      fullRedacted.slice(0, 300),
+      sanitizeHttpStatus(extractHttpStatus(fullRedacted), apiKey),
     );
   }
   if (!["stop", "toolUse"].includes(assistant.stopReason)) {

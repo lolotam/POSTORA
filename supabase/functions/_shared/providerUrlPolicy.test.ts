@@ -77,16 +77,32 @@ Deno.test('sanitizeErrorCode and redactProviderError strip short non-token-shape
   );
 });
 
-Deno.test('Issue #567: redactProviderError strips URL-encoded and JSON-escaped forms of known secrets', () => {
-  const apiKey = 'ak/1+2="3"\\4';
-  const urlEncodedUpper = encodeURIComponent(apiKey);
-  const urlEncodedLower = urlEncodedUpper.toLowerCase();
-  const jsonEscaped = JSON.stringify(apiKey).slice(1, -1);
+Deno.test('Issue #567: redactProviderError strips URL-encoded, mixed-case percent escapes, and JSON-escaped forms without choking on lone surrogates', () => {
+  const sampleValue = 'test-token-MixedCase+/="1"\\2';
+  const urlEncodedUpper = encodeURIComponent(sampleValue);
+  const urlEncodedLower = urlEncodedUpper.replace(/%[0-9A-F]{2}/g, (hex) => hex.toLowerCase());
+  let escapeIndex = 0;
+  const urlEncodedMixed = urlEncodedUpper.replace(/%[0-9A-F]{2}/g, (hex) =>
+    (escapeIndex++ % 2 === 0 ? hex.toLowerCase() : hex.toUpperCase()),
+  );
+  const jsonEscaped = JSON.stringify(sampleValue).slice(1, -1);
   const slashEscaped = jsonEscaped.replace(/\//g, '\\/');
 
-  for (const encoded of [urlEncodedUpper, urlEncodedLower, jsonEscaped, slashEscaped]) {
-    const out = redactProviderError(`failed calling path/${encoded}/tokens`, apiKey, 200);
+  for (const encoded of [urlEncodedUpper, urlEncodedLower, urlEncodedMixed, jsonEscaped, slashEscaped]) {
+    const out = redactProviderError(`failed calling path/${encoded}/tokens`, sampleValue, 200);
     assertEquals(out.includes(encoded), false, `encoded form ${encoded} must be redacted`);
     assertEquals(out.includes('[REDACTED]'), true);
   }
+
+  // Literal character case must remain exact (only %XX hex digits match case-insensitively).
+  const wrongLiteralCase = urlEncodedLower.replace('MixedCase', 'mixedcase');
+  const untouched = redactProviderError(`failed calling path/${wrongLiteralCase}/tokens`, sampleValue, 200);
+  assertEquals(untouched.includes(wrongLiteralCase), true);
+
+  // Unpaired UTF-16 surrogates in knownSecrets must never throw URIError and must still redact literal secret.
+  const loneHigh = 'test-surrogate-\uD800-part';
+  const loneLow = 'test-surrogate-\uDC00-part';
+  assertEquals(redactProviderError(`failed ${loneHigh} end`, loneHigh, 200), 'failed [REDACTED] end');
+  assertEquals(redactProviderError(`failed ${loneLow} end`, loneLow, 200), 'failed [REDACTED] end');
+  assertEquals(sanitizeErrorCode('rate_limit_exceeded', [loneHigh, loneLow]), 'rate_limit_exceeded');
 });

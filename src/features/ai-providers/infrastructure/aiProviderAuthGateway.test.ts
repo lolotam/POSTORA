@@ -122,4 +122,20 @@ describe("aiProviderAuthGateway.capabilities across a rolling deploy", () => {
       body: { action: "cancel_device", oauth_provider: "openai-codex", attempt_id: "att-cancel-1" },
     });
   });
+
+  it("parses start_device with optional expires_in_sec for clock-skew-safe scheduling", async () => {
+    invoke.mockResolvedValueOnce({
+      data: {
+        attempt_id: "att-1",
+        verification_uri: "https://auth.openai.com/codex/device",
+        user_code: "ABCD-1234",
+        interval_sec: 5,
+        expires_at: "2026-12-01T00:15:00.000Z",
+        expires_in_sec: 900,
+      },
+      error: null,
+    });
+    const res = await aiProviderAuthGateway.startDevice("openai-codex");
+    expect(res.expires_in_sec).toBe(900);
+  });
 });

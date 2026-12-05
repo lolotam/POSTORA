@@ -3,7 +3,7 @@ import { AiOAuthError } from "./errors.ts";
 import { OAUTH_PROVIDER_CODE, type OAuthProviderId } from "./clients.ts";
 import {
   cancelDeviceLogin,
-  cancelPendingProviderDevices,
+  cancelPendingProviderLogins,
   finishLogin,
   parseAuthorizationInput,
   pollDeviceLogin,
@@ -703,7 +703,7 @@ Deno.test("disconnect and cancel fence an in-flight poll so it cannot save crede
 
     await upstreamStarted;
     if (mode === "disconnect") {
-      await cancelPendingProviderDevices(deps, "openai-codex");
+      await cancelPendingProviderLogins(deps, "openai-codex");
     } else {
       await cancelDeviceLogin(deps, "openai-codex", "user-1", started.attemptId);
     }
@@ -806,9 +806,9 @@ Deno.test("in-flight poll lease prevents a second poll while upstream is slow, a
   failSave = false;
 });
 
-Deno.test("Issue #567: cancelling device login preserves pending PKCE rows and finishLogin redacts state on error", async () => {
+Deno.test("Issue #567: cancelling device login preserves pending PKCE rows, disconnect invalidates both, and finishLogin redacts state and status", async () => {
   const nowMs = 1_700_000_000_000;
-  const { admin, rows } = fakeAdmin([
+  const { admin, rows, rpcCalls } = fakeAdmin([
     {
       state: "pkce-state-secret",
       provider_code: "openai-codex",
@@ -828,11 +828,22 @@ Deno.test("Issue #567: cancelling device login preserves pending PKCE rows and f
       return_to: JSON.stringify({ kind: "device_code", provider: "openai-codex" }),
       expires_at: new Date(nowMs + 60_000).toISOString(),
     },
+    {
+      state: "other-provider-pkce",
+      provider_code: "anthropic",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "other-verifier",
+      redirect_uri: "https://platform.claude.com/oauth/code/callback",
+      expires_at: new Date(nowMs + 60_000).toISOString(),
+    },
   ]);
 
+  // Cancelling device login keeps pending PKCE rows for the same provider.
   await cancelDeviceLogin({ admin: admin as never }, "openai-codex", "user-1");
-  assertEquals(rows.map((r) => r.state), ["pkce-state-secret"]);
+  assertEquals(rows.map((r) => r.state), ["pkce-state-secret", "other-provider-pkce"]);
 
+  // Disconnecting invalidates both device_code and PKCE rows for that provider, leaving other providers intact.
   rows.push({
     state: "device-attempt-2",
     provider_code: "openai-codex",
@@ -843,25 +854,48 @@ Deno.test("Issue #567: cancelling device login preserves pending PKCE rows and f
     return_to: JSON.stringify({ kind: "device_code", provider: "openai-codex" }),
     expires_at: new Date(nowMs + 60_000).toISOString(),
   });
-  await cancelPendingProviderDevices({ admin: admin as never }, "openai-codex");
-  assertEquals(rows.map((r) => r.state), ["pkce-state-secret"]);
+  await cancelPendingProviderLogins({ admin: admin as never }, "openai-codex");
+  assertEquals(rows.map((r) => r.state), ["other-provider-pkce"]);
 
-  // finishLogin redacts state and never leaks raw non-JSON exchange response text.
+  // A pending PKCE state invalidated by disconnect cannot complete afterwards.
+  const postDisconnectErr = await assertRejects(
+    () =>
+      finishLogin(
+        { admin: admin as never, now: () => nowMs, fetch: neverFetch() },
+        "openai-codex",
+        "http://localhost:1455/auth/callback?code=pkce-code-secret&state=pkce-state-secret",
+        "user-1",
+      ),
+    AiOAuthError,
+  );
+  assertEquals(postDisconnectErr.code, "invalid_state");
+  assertEquals(rpcCalls.length, 0);
+
+  // finishLogin redacts state and numeric credentials matching status in exchange error messages.
+  rows.push({
+    state: "pkce-state-secret",
+    provider_code: "openai-codex",
+    scope_kind: "platform",
+    user_id: "user-1",
+    code_verifier: "pkce-verifier-secret",
+    redirect_uri: "http://localhost:1455/auth/callback",
+    expires_at: new Date(nowMs + 60_000).toISOString(),
+  });
   const deps: LoginDeps = {
     admin: admin as never,
     now: () => nowMs,
     fetch: async () =>
       new Response(
-        JSON.stringify({ error_description: "bad state pkce-state-secret and code pkce-code-secret" }),
+        JSON.stringify({ error_description: "bad state pkce-state-secret and code 400" }),
         { status: 400 },
       ),
   };
   const err = await assertRejects(
-    () => finishLogin(deps, "openai-codex", "http://localhost:1455/auth/callback?code=pkce-code-secret&state=pkce-state-secret", "user-1"),
+    () => finishLogin(deps, "openai-codex", "http://localhost:1455/auth/callback?code=400&state=pkce-state-secret", "user-1"),
     AiOAuthError,
   );
   assertEquals(err.code, "exchange_failed");
   assertEquals(err.message.includes("pkce-state-secret"), false);
-  assertEquals(err.message.includes("pkce-code-secret"), false);
+  assertEquals(err.message.includes("400"), false);
   assert(err.message.includes("[REDACTED]"));
 });

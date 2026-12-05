@@ -114,6 +114,7 @@ const startDeviceSchema = z.object({
   user_code: z.string().nullable(),
   interval_sec: z.number().positive(),
   expires_at: z.string(),
+  expires_in_sec: z.number().nonnegative().optional(),
 });
 const pollDeviceSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("pending"), interval_sec: z.number().positive() }),

@@ -42,24 +42,103 @@ export function redactProviderUrl(message: string): string {
     );
 }
 
-function expandKnownSecretVariants(secret: string): string[] {
-  const variants = new Set<string>([secret]);
-  const urlEncoded = encodeURIComponent(secret);
-  variants.add(urlEncoded);
-  variants.add(urlEncoded.replace(/%[0-9A-F]{2}/g, (hex) => hex.toLowerCase()));
-  variants.add(new URLSearchParams([["k", secret]]).toString().slice(2));
-  const jsonEscaped = JSON.stringify(secret).slice(1, -1);
-  variants.add(jsonEscaped);
-  variants.add(jsonEscaped.replace(/\//g, "\\/"));
-  return Array.from(variants).filter((v) => v.length > 0);
+type SecretMatcher =
+  | { kind: "literal"; length: number; value: string; canonicalLower: string }
+  | { kind: "percent"; length: number; regex: RegExp; canonicalLower: string };
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function normalizeKnownSecrets(knownSecrets?: string | readonly string[]): string[] {
+function buildPercentInsensitiveRegex(encoded: string): RegExp {
+  const pattern = encoded
+    .split(/(%[0-9A-Fa-f]{2})/g)
+    .map((part) => {
+      if (!/^%[0-9A-Fa-f]{2}$/.test(part)) return escapeRegExp(part);
+      const h1 = /[A-Fa-f]/.test(part[1]) ? `[${part[1].toLowerCase()}${part[1].toUpperCase()}]` : part[1];
+      const h2 = /[A-Fa-f]/.test(part[2]) ? `[${part[2].toLowerCase()}${part[2].toUpperCase()}]` : part[2];
+      return `%${h1}${h2}`;
+    })
+    .join("");
+  return new RegExp(pattern, "g");
+}
+
+function addEncodedVariant(
+  encoded: string,
+  secret: string,
+  percentMap: Map<string, SecretMatcher>,
+  literalSet: Set<string>,
+): void {
+  if (!encoded || encoded === secret) return;
+  if (/%[0-9A-Fa-f]{2}/.test(encoded)) {
+    const key = encoded.replace(/%[0-9A-Fa-f]{2}/g, (hex) => hex.toLowerCase());
+    if (!percentMap.has(key)) {
+      percentMap.set(key, {
+        kind: "percent",
+        length: encoded.length,
+        regex: buildPercentInsensitiveRegex(encoded),
+        canonicalLower: key.toLowerCase(),
+      });
+    }
+    return;
+  }
+  literalSet.add(encoded);
+}
+
+function buildSecretMatchers(knownSecrets?: string | readonly string[]): SecretMatcher[] {
   const raw = typeof knownSecrets === "string"
     ? (knownSecrets ? [knownSecrets] : [])
     : (knownSecrets ?? []).filter((s) => typeof s === "string" && s.length > 0);
-  const expanded = raw.flatMap(expandKnownSecretVariants);
-  return Array.from(new Set(expanded)).sort((a, b) => b.length - a.length);
+  const literalSet = new Set<string>();
+  const percentMap = new Map<string, SecretMatcher>();
+
+  for (const secret of raw) {
+    literalSet.add(secret);
+    // Unpaired UTF-16 surrogates throw URIError in encodeURIComponent; keep literal/JSON variants.
+    try {
+      addEncodedVariant(encodeURIComponent(secret), secret, percentMap, literalSet);
+    } catch {
+      // Ignore unencodable malformed UTF-16 sequences; literal secret remains registered.
+    }
+    try {
+      addEncodedVariant(new URLSearchParams([["k", secret]]).toString().slice(2), secret, percentMap, literalSet);
+    } catch {
+      // Ignore unencodable malformed UTF-16 sequences; literal secret remains registered.
+    }
+    try {
+      const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+      if (jsonEscaped) {
+        literalSet.add(jsonEscaped);
+        literalSet.add(jsonEscaped.replace(/\//g, "\\/"));
+      }
+    } catch {
+      // Ignore unexpected JSON serialization failures.
+    }
+  }
+
+  const matchers: SecretMatcher[] = [
+    ...Array.from(literalSet, (value): SecretMatcher => ({
+      kind: "literal",
+      length: value.length,
+      value,
+      canonicalLower: value.toLowerCase(),
+    })),
+    ...Array.from(percentMap.values()),
+  ];
+  return matchers.sort((a, b) => b.length - a.length);
+}
+
+function applySecretMatchers(message: string, matchers: readonly SecretMatcher[]): string {
+  let out = message;
+  for (const matcher of matchers) {
+    if (matcher.kind === "literal") {
+      out = out.split(matcher.value).join("[REDACTED]");
+    } else {
+      matcher.regex.lastIndex = 0;
+      out = out.replace(matcher.regex, "[REDACTED]");
+    }
+  }
+  return out;
 }
 
 /**
@@ -68,10 +147,7 @@ function normalizeKnownSecrets(knownSecrets?: string | readonly string[]): strin
  * BEFORE truncating so a boundary slice never leaves a secret prefix intact.
  */
 export function redactSensitiveTokens(message: string, knownSecrets?: string | readonly string[]): string {
-  let out = message;
-  for (const secret of normalizeKnownSecrets(knownSecrets)) {
-    out = out.split(secret).join("[REDACTED]");
-  }
+  let out = applySecretMatchers(message, buildSecretMatchers(knownSecrets));
   out = redactProviderUrl(out)
     .replace(/["']?(authorization|x-api-key)["']?\s*[:=]\s*[^\r\n,}]+/gi, "$1: [REDACTED]")
     .replace(
@@ -110,11 +186,11 @@ export function sanitizeErrorCode(
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  const secrets = normalizeKnownSecrets(knownSecrets);
-  const redacted = redactSensitiveTokens(trimmed, secrets);
+  const matchers = buildSecretMatchers(knownSecrets);
+  const redacted = redactSensitiveTokens(trimmed, knownSecrets);
   if (redacted !== trimmed) return undefined;
   const normalized = redacted.toLowerCase();
-  if (secrets.some((s) => s.length >= 4 && normalized.includes(s.toLowerCase()))) {
+  if (matchers.some((m) => m.length >= 4 && normalized.includes(m.canonicalLower))) {
     return undefined;
   }
   return /^[a-z0-9_.-]{1,64}$/.test(normalized) ? normalized : undefined;

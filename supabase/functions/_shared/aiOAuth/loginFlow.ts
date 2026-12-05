@@ -57,7 +57,11 @@ function formatExchangeHttpError(
   } catch {
     // Non-JSON exchange failure: keep fixed status-only message rather than echoing raw body.
   }
-  return `token exchange failed with status ${status}${detail ? `: ${detail}` : ""}`;
+  return redactProviderError(
+    `token exchange failed with status ${status}${detail ? `: ${detail}` : ""}`,
+    knownSecrets,
+    300,
+  );
 }
 
 /** One bounded POST to the token endpoint; the signal also cuts a stalled body read. */
@@ -288,8 +292,8 @@ export async function cancelDeviceLogin(
   }
 }
 
-/** Invalidates all pending platform device-login attempts for a provider on disconnect. */
-export async function cancelPendingProviderDevices(
+/** Invalidates all pending platform OAuth attempts (device and PKCE) for a provider on disconnect. */
+export async function cancelPendingProviderLogins(
   deps: Pick<LoginDeps, "admin">,
   provider: OAuthProviderId,
 ): Promise<void> {
@@ -297,10 +301,9 @@ export async function cancelPendingProviderDevices(
     .from("oauth_states")
     .delete()
     .eq("provider_code", provider)
-    .eq("scope_kind", "platform")
-    .like("return_to", '%"kind":"device_code"%');
+    .eq("scope_kind", "platform");
   if (error) {
-    throw new Error("Could not cancel pending device login sessions");
+    throw new Error("Could not cancel pending login sessions");
   }
 }
 
@@ -318,6 +321,7 @@ export async function startDeviceLogin(
   userCode: string | null;
   intervalSec: number;
   expiresAt: string;
+  expiresInSec: number;
 }> {
   if (!isDeviceAuthProvider(provider)) {
     throw new AiOAuthError("oauth_unsupported_provider", `${provider} does not use device-code login`);
@@ -340,12 +344,17 @@ export async function startDeviceLogin(
   if (error) {
     throw new AiOAuthError("device_start_failed", `could not persist device login state: ${error.message}`);
   }
+  const expiresAtMs = new Date(started.expiresAt).getTime();
+  const expiresInSec = Number.isFinite(expiresAtMs)
+    ? Math.max(0, Math.floor((expiresAtMs - deps.now()) / 1000))
+    : 0;
   return {
     attemptId,
     verificationUri: started.verificationUri,
     userCode: started.userCode,
     intervalSec: started.intervalSec,
     expiresAt: started.expiresAt,
+    expiresInSec,
   };
 }
 

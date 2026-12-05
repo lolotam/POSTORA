@@ -482,3 +482,45 @@ Deno.test("Issue #567: numeric stream status outside HTTP range or matching cred
     globalThis.fetch = original;
   }
 });
+
+Deno.test("Issue #567 round 2: extracts HTTP status from untruncated redacted text past 500 chars across all piCall paths", async () => {
+  const longPrefix = `${"detail ".repeat(80)}tail `;
+  assert(longPrefix.length > 500);
+
+  // 1. Stream error info extracts status after char 500 and still truncates detail to 300.
+  const streamInfo = extractStreamErrorInfo(
+    { error: { errorMessage: `${longPrefix}HTTP 429 rate limited key-secret-1` } },
+    "key-secret-1",
+  );
+  assertEquals(streamInfo.upstreamStatus, 429);
+  assertEquals(streamInfo.detail.length <= 300, true);
+  assertEquals(streamInfo.detail.includes("key-secret-1"), false);
+
+  // 2. Assistant stopReason error extracts status after char 500 and truncates returned message to 500.
+  const { deps: assistantErrDeps } = captureDeps({
+    stopReason: "error",
+    errorMessage: `${longPrefix}status 429 key-secret-2`,
+  });
+  const assistantRes = await callPiOAuth(assistantErrDeps, "anthropic", "claude-sonnet-4-5", BODY, "key-secret-2", 1000);
+  assertEquals(assistantRes.status, 429);
+  const assistantJson = await assistantRes.json();
+  assertEquals(assistantJson.error.message.length <= 500, true);
+  assertEquals(assistantJson.error.message.includes("key-secret-2"), false);
+
+  // 3. Thrown provider error extracts status after char 500 and still refuses credential-matching status.
+  const thrownDeps: PiCallDeps = {
+    getModel: () => ({ id: "m" }),
+    complete: async () => {
+      throw new Error(`${longPrefix}HTTP 503 upstream overloaded`);
+    },
+  };
+  const thrownRes = await callPiOAuth(thrownDeps, "anthropic", "claude-sonnet-4-5", BODY, "key-secret-3", 1000);
+  assertEquals(thrownRes.status, 503);
+  const thrownJson = await thrownRes.json();
+  assertEquals(thrownJson.error.message.length <= 500, true);
+
+  const matchingCredRes = await callPiOAuth(thrownDeps, "anthropic", "claude-sonnet-4-5", BODY, "503", 1000);
+  assertEquals(matchingCredRes.status, 502);
+  const matchingCredText = await matchingCredRes.text();
+  assertEquals(matchingCredText.includes("503"), false);
+});

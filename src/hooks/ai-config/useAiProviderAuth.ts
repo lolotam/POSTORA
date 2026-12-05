@@ -17,9 +17,11 @@ const POST_CONNECT_SYNC_MAX_POLLS = 5;
 const POST_CONNECT_SYNC_WINDOW_MS = 15_000;
 
 interface SyncWatch {
+  baselineKnown: boolean;
   baselineSyncedAt: string | null;
   remainingPolls: number;
   expiresAt: number;
+  timerId: ReturnType<typeof setTimeout> | null;
 }
 
 const pendingSyncWatches = new WeakMap<QueryClient, Map<OAuthProviderId, SyncWatch>>();
@@ -33,22 +35,21 @@ function getSyncWatches(queryClient: QueryClient): Map<OAuthProviderId, SyncWatc
   return watches;
 }
 
+function clearSyncWatch(queryClient: QueryClient, provider: OAuthProviderId): void {
+  const watches = pendingSyncWatches.get(queryClient);
+  const existing = watches?.get(provider);
+  if (!existing) return;
+  if (existing.timerId !== null) {
+    clearTimeout(existing.timerId);
+    existing.timerId = null;
+  }
+  watches?.delete(provider);
+}
+
 function invalidateModelCatalogQueries(queryClient: QueryClient): void {
   queryClient.invalidateQueries({ queryKey: CHAT_LIST_POLICY_QUERY_KEY });
   queryClient.invalidateQueries({ queryKey: ["ai-config"] });
   queryClient.invalidateQueries({ queryKey: AI_PROVIDER_HEALTH_QUERY_KEY });
-}
-
-function trackPostConnectSync(queryClient: QueryClient, provider: OAuthProviderId): void {
-  const current = queryClient.getQueryData<AiOAuthCapabilities>(AI_PROVIDER_AUTH_QUERY_KEY);
-  const baselineSyncedAt = current?.providers.find((p) => p.oauth_provider === provider)?.models_synced_at ?? null;
-  getSyncWatches(queryClient).set(provider, {
-    baselineSyncedAt,
-    remainingPolls: POST_CONNECT_SYNC_MAX_POLLS,
-    expiresAt: Date.now() + POST_CONNECT_SYNC_WINDOW_MS,
-  });
-  invalidateModelCatalogQueries(queryClient);
-  queryClient.invalidateQueries({ queryKey: AI_PROVIDER_AUTH_QUERY_KEY });
 }
 
 function consumeSyncWatches(queryClient: QueryClient, data: AiOAuthCapabilities): boolean {
@@ -56,44 +57,92 @@ function consumeSyncWatches(queryClient: QueryClient, data: AiOAuthCapabilities)
   if (!watches || watches.size === 0) return false;
   let syncCompleted = false;
   const now = Date.now();
-  for (const [provider, watch] of watches.entries()) {
+  for (const [provider, watch] of Array.from(watches.entries())) {
     const cap = data.providers.find((p) => p.oauth_provider === provider);
-    const syncedAt = cap?.models_synced_at ?? null;
-    const changed = syncedAt !== null && syncedAt !== watch.baselineSyncedAt;
-    const errored = Boolean(cap?.models_error);
     watch.remainingPolls -= 1;
-    if (changed) syncCompleted = true;
-    if (changed || errored || watch.remainingPolls <= 0 || now >= watch.expiresAt) {
-      watches.delete(provider);
+    let changed = false;
+    if (cap) {
+      const syncedAt = cap.models_synced_at ?? null;
+      if (!watch.baselineKnown) {
+        // Cold-cache watch: establish baseline from the first successful snapshot without completing.
+        watch.baselineKnown = true;
+        watch.baselineSyncedAt = syncedAt;
+      } else if (syncedAt !== null && syncedAt !== watch.baselineSyncedAt) {
+        changed = true;
+        syncCompleted = true;
+      }
+    }
+    if (changed || watch.remainingPolls <= 0 || now >= watch.expiresAt) {
+      clearSyncWatch(queryClient, provider);
     }
   }
   return syncCompleted;
 }
 
-function hasActiveSyncWatches(queryClient: QueryClient): boolean {
-  const watches = pendingSyncWatches.get(queryClient);
-  if (!watches || watches.size === 0) return false;
-  const now = Date.now();
-  for (const [provider, watch] of watches.entries()) {
-    if (watch.remainingPolls <= 0 || now >= watch.expiresAt) {
-      watches.delete(provider);
-    }
+async function fetchAndTrackCapabilities(queryClient: QueryClient): Promise<AiOAuthCapabilities> {
+  const data = await aiProviderAuthGateway.capabilities();
+  if (consumeSyncWatches(queryClient, data)) {
+    invalidateModelCatalogQueries(queryClient);
   }
-  return watches.size > 0;
+  return data;
+}
+
+function scheduleWatchTick(queryClient: QueryClient, provider: OAuthProviderId, watch: SyncWatch): void {
+  const watches = pendingSyncWatches.get(queryClient);
+  if (!watches || watches.get(provider) !== watch) return;
+  if (watch.remainingPolls <= 0 || Date.now() >= watch.expiresAt) {
+    clearSyncWatch(queryClient, provider);
+    return;
+  }
+  if (watch.timerId !== null) clearTimeout(watch.timerId);
+  watch.timerId = setTimeout(async () => {
+    if (pendingSyncWatches.get(queryClient)?.get(provider) !== watch) return;
+    watch.timerId = null;
+    if (watch.remainingPolls <= 0 || Date.now() >= watch.expiresAt) {
+      clearSyncWatch(queryClient, provider);
+      return;
+    }
+    const pollsBeforeFetch = watch.remainingPolls;
+    try {
+      await queryClient.fetchQuery({
+        queryKey: AI_PROVIDER_AUTH_QUERY_KEY,
+        queryFn: () => fetchAndTrackCapabilities(queryClient),
+        staleTime: 0,
+      });
+    } catch {
+      // Transient capabilities read failure must not stop tracking an independent background sync.
+      if (pendingSyncWatches.get(queryClient)?.get(provider) === watch && watch.remainingPolls === pollsBeforeFetch) {
+        watch.remainingPolls -= 1;
+      }
+    }
+    if (pendingSyncWatches.get(queryClient)?.get(provider) === watch) {
+      scheduleWatchTick(queryClient, provider, watch);
+    }
+  }, POST_CONNECT_SYNC_POLL_MS);
+}
+
+function trackPostConnectSync(queryClient: QueryClient, provider: OAuthProviderId): void {
+  clearSyncWatch(queryClient, provider);
+  const current = queryClient.getQueryData<AiOAuthCapabilities>(AI_PROVIDER_AUTH_QUERY_KEY);
+  const existingProvider = current?.providers.find((p) => p.oauth_provider === provider);
+  const watch: SyncWatch = {
+    baselineKnown: existingProvider !== undefined,
+    baselineSyncedAt: existingProvider?.models_synced_at ?? null,
+    remainingPolls: POST_CONNECT_SYNC_MAX_POLLS,
+    expiresAt: Date.now() + POST_CONNECT_SYNC_WINDOW_MS,
+    timerId: null,
+  };
+  getSyncWatches(queryClient).set(provider, watch);
+  invalidateModelCatalogQueries(queryClient);
+  queryClient.invalidateQueries({ queryKey: AI_PROVIDER_AUTH_QUERY_KEY });
+  scheduleWatchTick(queryClient, provider, watch);
 }
 
 export function useAiProviderAuthCapabilities({ enabled = true }: { enabled?: boolean } = {}) {
   const queryClient = useQueryClient();
   return useQuery({
     queryKey: AI_PROVIDER_AUTH_QUERY_KEY,
-    queryFn: async () => {
-      const data = await aiProviderAuthGateway.capabilities();
-      if (consumeSyncWatches(queryClient, data)) {
-        invalidateModelCatalogQueries(queryClient);
-      }
-      return data;
-    },
-    refetchInterval: () => (hasActiveSyncWatches(queryClient) ? POST_CONNECT_SYNC_POLL_MS : false),
+    queryFn: () => fetchAndTrackCapabilities(queryClient),
     retry: false,
     enabled,
   });
@@ -154,7 +203,7 @@ export function useDisconnectAiOAuth() {
   return useMutation({
     mutationFn: (provider: OAuthProviderId) => aiProviderAuthGateway.disconnect(provider),
     onSuccess: (_result, provider) => {
-      pendingSyncWatches.get(queryClient)?.delete(provider);
+      clearSyncWatch(queryClient, provider);
       // The server confirmed the delete, so the cache says so at once: a
       // refetch that fails afterwards must not leave the login shown as connected.
       queryClient.setQueryData<AiOAuthCapabilities>(AI_PROVIDER_AUTH_QUERY_KEY, (current) =>

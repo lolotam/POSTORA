@@ -970,4 +970,36 @@ Deno.test("Issue #567: refresh clients decide reauth from raw error code and use
   assertEquals(codexExchangeErr.code, "exchange_failed");
   assertEquals(codexExchangeErr.message.includes("secret_auth_code_99"), false);
   assertEquals(codexExchangeErr.message.includes("secret_verifier_99"), false);
+
+  // 4. OAuth error formatters redact status numbers when a short numeric credential matches the HTTP status.
+  const numericAuthErr = await assertRejects(
+    () =>
+      pollDeviceAuthorization(
+        { ...codexAttempt, deviceAuthId: "da_status", userCode: "UC-STATUS" },
+        async (input) => {
+          if (String(input).endsWith("/deviceauth/token")) {
+            return Response.json({ authorization_code: "400", code_verifier: "ver_status" });
+          }
+          return Response.json({ error: "invalid_grant", error_description: "bad code" }, { status: 400 });
+        },
+        now,
+      ),
+    AiOAuthError,
+  );
+  assertEquals(numericAuthErr.code, "exchange_failed");
+  assertEquals(numericAuthErr.message.includes("400"), false);
+  assert(numericAuthErr.message.includes("[REDACTED]"));
+
+  const numericRefreshErr = await assertRejects(
+    () =>
+      refreshKimiCredentials(
+        async () => Response.json({ error: "server_error" }, { status: 503 }),
+        "503",
+        now,
+      ),
+    AiOAuthError,
+  );
+  assertEquals(numericRefreshErr.code, "refresh_failed");
+  assertEquals(numericRefreshErr.message.includes("503"), false);
+  assert(numericRefreshErr.message.includes("[REDACTED]"));
 });
