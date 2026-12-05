@@ -242,7 +242,14 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   // Monotonic sequence for every poll request so out-of-order slower ordinary polls
   // cannot overwrite newer responses or clear an active pin.
   const pollSequence = useRef(0);
+  // The newest poll whose answer was applied. Only a valid answer moves it: a
+  // failure says nothing about the older polls that are still in flight, so a
+  // pending terminal answer must still be able to land.
   const lastAppliedPollSequence = useRef(0);
+  // The newest poll that failed. It invalidates the answers older than it, but it
+  // never invalidates the terminal answer of an older poll: the session being gone
+  // cancels a pending completion whatever else the bridge answered.
+  const lastFailedPollSequence = useRef(0);
   // True while the reconnect_qr request is in flight: the poll interval pauses so no
   // new status poll starts behind it.
   const reconnectInFlight = useRef(false);
@@ -296,16 +303,25 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     setSecondsLeft(QR_LIFETIME_MS / 1000);
   }, []);
 
-  const clearPollingTimers = useCallback((expectedRunId: number) => {
-    if (pollTimerRef.current !== null && pollTimerRef.current.runId === expectedRunId) {
+  // Both intervals of a run. They are installed together and always carry the same
+  // run id, so they are stopped together.
+  const stopPollingTimers = useCallback(() => {
+    if (pollTimerRef.current !== null) {
       window.clearInterval(pollTimerRef.current.id);
       pollTimerRef.current = null;
     }
-    if (countdownTimerRef.current !== null && countdownTimerRef.current.runId === expectedRunId) {
+    if (countdownTimerRef.current !== null) {
       window.clearInterval(countdownTimerRef.current.id);
       countdownTimerRef.current = null;
     }
   }, []);
+
+  // The intervals of a run are dropped, but only when they still belong to it: an
+  // answer of an older run must not stop the intervals of the run on screen.
+  const clearPollingTimers = useCallback((expectedRunId: number) => {
+    if (pollTimerRef.current?.runId !== expectedRunId) return;
+    stopPollingTimers();
+  }, [stopPollingTimers]);
 
   // The pending completion is dropped: the session is gone, the popup was closed,
   // or the owner moved to another account. Nothing may report completion after it.
@@ -386,7 +402,11 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     } catch (err) {
       if (isStaleAccount(startedGeneration, targetAccountId)) return null;
       if (generation !== pollGeneration.current || sequence <= lastAppliedPollSequence.current) return null;
-      lastAppliedPollSequence.current = sequence;
+      // A failure is not an answer: it does not move the applied watermark, so a
+      // terminal answer that is still in flight can still land and cancel the
+      // completion. It only invalidates the answers older than it.
+      if (sequence <= lastFailedPollSequence.current) return null;
+      lastFailedPollSequence.current = sequence;
       if (!refreshQr) {
         setError(err instanceof Error ? err.message : statusFallbackRef.current);
         return null;
@@ -395,9 +415,10 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     }
     if (isStaleAccount(startedGeneration, targetAccountId)) return null;
     if (generation !== pollGeneration.current || sequence <= lastAppliedPollSequence.current) return null;
-    lastAppliedPollSequence.current = sequence;
     const { data, error: invokeError } = invokeResult ?? { data: null, error: null };
     if (invokeError || !data || data.error) {
+      if (sequence <= lastFailedPollSequence.current) return null;
+      lastFailedPollSequence.current = sequence;
       const message = invokeError?.message || data?.error || statusFallbackRef.current;
       if (!refreshQr) {
         setError(message);
@@ -405,6 +426,11 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       }
       throw new Error(message);
     }
+    // A valid answer older than a newer failure is dropped: the failure is the newer
+    // news. The terminal answer is the exception — the session is gone, so nothing
+    // may keep waiting for a scan.
+    if (sequence <= lastFailedPollSequence.current && data.state !== "instance_not_found") return null;
+    lastAppliedPollSequence.current = sequence;
     if (data.state === "instance_not_found") {
       // The session is gone, so nothing may report it as connected: a completion
       // armed by an earlier "open" is dropped, and no later one is armed.
@@ -450,6 +476,36 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     return { skipped: refreshQr && !meaning.fresh };
   }, [cancelCompletionTimer, clearPollingTimers, clearSkippedRefreshRetry, isStaleAccount, restartQrClock, socialAccountId]);
 
+  // The polling and countdown intervals of a run. They are installed by the polling
+  // effect and installed again when a reconnect brings the scanner back to life, so
+  // a fresh code is never shown without a polling timer behind it.
+  const installPollingTimers = useCallback((effectRunId: number) => {
+    if (pollTimerRef.current === null || pollTimerRef.current.runId !== effectRunId) {
+      if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current.id);
+      pollTimerRef.current = {
+        id: window.setInterval(() => {
+          // The scanner is gone: a tick in the window between the removal and the
+          // deferred passive cleanup must not send a request for a closed dialog.
+          if (!isMounted.current) return;
+          if (reconnectInFlight.current || renewalInFlight.current || statusRef.current.state === "instance_not_found") return;
+          void pollStatus();
+        }, 2000),
+        runId: effectRunId,
+      };
+    }
+    if (countdownTimerRef.current === null || countdownTimerRef.current.runId !== effectRunId) {
+      if (countdownTimerRef.current !== null) window.clearInterval(countdownTimerRef.current.id);
+      countdownTimerRef.current = {
+        id: window.setInterval(() => {
+          if (!isMounted.current) return;
+          if (statusRef.current.state === "instance_not_found") return;
+          setSecondsLeft(secondsUntil(qrDeadline.current));
+        }, 1000),
+        runId: effectRunId,
+      };
+    }
+  }, [pollStatus]);
+
   // The account changed. The reset runs in a layout effect, so it lands in the
   // same commit as the prop change: there is no window in which the new account
   // is on screen but the previous account's state, locks and timers still own it.
@@ -482,26 +538,13 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   useEffect(() => {
     const effectRunId = ++pollingEffectRun.current;
     void pollStatus();
-    pollTimerRef.current = {
-      id: window.setInterval(() => {
-        if (reconnectInFlight.current || renewalInFlight.current || statusRef.current.state === "instance_not_found") return;
-        void pollStatus();
-      }, 2000),
-      runId: effectRunId,
-    };
-    countdownTimerRef.current = {
-      id: window.setInterval(() => {
-        if (statusRef.current.state === "instance_not_found") return;
-        setSecondsLeft(secondsUntil(qrDeadline.current));
-      }, 1000),
-      runId: effectRunId,
-    };
+    installPollingTimers(effectRunId);
     return () => {
       // Invalidate any in-flight poll from this account/effect run before the next run installs timers.
       pollGeneration.current += 1;
       clearPollingTimers(effectRunId);
     };
-  }, [clearPollingTimers, pollStatus]);
+  }, [clearPollingTimers, installPollingTimers, pollStatus]);
 
   // Closing the popup unmounts the scanner: a completion still pending, or a poll answer
   // still in flight, belongs to that closed popup and must not close a newer one.
@@ -514,11 +557,18 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       isMounted.current = false;
       cancelCompletionTimer();
       clearSkippedRefreshRetry();
+      // The intervals stop in the layout phase too: a tick that lands between the
+      // removal and the deferred passive cleanup must not send a request for a
+      // closed dialog.
+      stopPollingTimers();
       pollGeneration.current += 1;
     };
-  }, [cancelCompletionTimer, clearSkippedRefreshRetry]);
+  }, [cancelCompletionTimer, clearSkippedRefreshRetry, stopPollingTimers]);
 
   const refreshQr = async () => {
+    // The session is gone: there is nothing left to renew, and a renewal would
+    // overwrite the terminal state.
+    if (statusRef.current.state === "instance_not_found") return;
     // The renewal belongs to the account that asked for it: an answer that lands
     // after the owner moved on must not touch the new account.
     const startedGeneration = accountGeneration.current;
@@ -566,6 +616,9 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   refreshQrRef.current = refreshQr;
   useEffect(() => {
     if (!expired || !awaitingScan) return;
+    // The session may have been reported gone between the render that zeroed the
+    // countdown and this effect: a terminal session is never renewed.
+    if (statusRef.current.state === "instance_not_found") return;
     if (reconnectInFlight.current) return;
     // The live clock is checked as well: switching to another account resets the
     // deadline in the same commit, and the countdown state update that follows has
@@ -642,6 +695,11 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       setError(null);
       setBusyNotice(null);
       restartQrClock();
+      // The preflight poll of this rescan may have reported the session as gone, and
+      // that stops both intervals. The reconnect brought the scanner back to life, so
+      // the polling and countdown intervals are installed again before the fresh code
+      // is shown: a code nobody polls for is a code that never connects.
+      installPollingTimers(pollingEffectRun.current);
       // The reconnect response is authoritative: a status answer issued before it
       // completed belongs to the abandoned attempt and must not overwrite the fresh
       // QR with a stale state. On failure there is no fresh QR, so the racing refresh

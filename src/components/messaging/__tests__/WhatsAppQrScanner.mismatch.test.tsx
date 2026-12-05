@@ -652,7 +652,7 @@ describe("WhatsAppQrScanner mismatch handling", () => {
 
   it("displays the translated fallback message instead of raw English text when a mismatch retry times out", async () => {
     translateOverride.fn = (key: string) =>
-      key === "qr.refreshFailedFallback" ? "Ù…Ù‚Ø¯Ø±Ù†Ø§Ø´ Ù†Ø­Ø¯Ù‘Ø« ÙƒÙˆØ¯ QR" : undefined;
+      key === "qr.refreshFailedFallback" ? "مقدرناش نحدّث كود QR" : undefined;
 
     const onReconnectQr = vi.fn().mockResolvedValue({
       data: null,
@@ -692,7 +692,7 @@ describe("WhatsAppQrScanner mismatch handling", () => {
       expect(toastSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           title: "QR refresh failed",
-          description: "Ù…Ù‚Ø¯Ø±Ù†Ø§Ø´ Ù†Ø­Ø¯Ù‘Ø« ÙƒÙˆØ¯ QR",
+          description: "مقدرناش نحدّث كود QR",
           variant: "destructive",
         }),
       );
@@ -1023,6 +1023,136 @@ describe("WhatsAppQrScanner mismatch handling", () => {
       "src",
       "data:image/png;base64,acc2-fresh-qr",
     );
+  });
+
+  it("keeps polling after a reconnect that follows a terminal preflight poll (issue #680)", async () => {
+    // The preflight poll of the rescan reports the session as gone, which stops both
+    // intervals. The reconnect then answers with a fresh code: the scanner must show
+    // it AND poll for the pairing again, or the code on screen never connects.
+    vi.useFakeTimers();
+
+    let resolveReconnect!: (value: unknown) => void;
+    const reconnectPromise = new Promise((resolve) => {
+      resolveReconnect = resolve;
+    });
+    const onReconnectQr = vi.fn().mockReturnValue(reconnectPromise);
+
+    let pollCount = 0;
+    invoke.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      if (options?.body?.action === "reconnect_qr") return reconnectPromise;
+      pollCount += 1;
+      if (pollCount === 1) {
+        return Promise.resolve({
+          data: { qr: null, state: "number_mismatch", expected_last4: "0350" },
+          error: null,
+        });
+      }
+      if (pollCount === 2) {
+        // The preflight poll of the rescan: the session is gone.
+        return Promise.resolve({ data: { qr: null, state: "instance_not_found" }, error: null });
+      }
+      return Promise.resolve({ data: { qr: null, state: "open" }, error: null });
+    });
+
+    render(
+      <WhatsAppQrScanner
+        socialAccountId="acc-qr-1"
+        onComplete={vi.fn()}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(
+      screen.getByText("You scanned a different phone. This connection belongs to the number ending 0350."),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(onReconnectQr).toHaveBeenCalledTimes(1);
+    expect(pollCount).toBe(2);
+
+    // The reconnect answers with a fresh code.
+    await act(async () => {
+      resolveReconnect({ data: { qr: "resumed-qr", state: "connecting" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,resumed-qr",
+    );
+
+    // The polling interval is alive again: the next poll reads the pairing.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(pollCount).toBe(3);
+    expect(screen.getByText("WhatsApp connected")).toBeInTheDocument();
+  });
+
+  it("drops the pending completion when the scanner is unmounted (issue #680)", async () => {
+    // The "open" answer arms a completion 1.5s later. The dialog is closed before it
+    // fires: the teardown has to drop the completion in the same commit that removes
+    // the scanner, not in the deferred passive cleanup.
+    vi.useFakeTimers();
+
+    invoke.mockResolvedValue({ data: { qr: null, state: "open" }, error: null });
+    const onComplete = vi.fn();
+
+    // The sibling is mounted after the scanner, so React runs the scanner's own
+    // teardown first: the completion it armed is already dropped when the sibling's
+    // teardown advances the timers.
+    function TimerTrigger() {
+      useLayoutEffect(
+        () => () => {
+          vi.advanceTimersByTime(1500);
+        },
+        [],
+      );
+      return null;
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <>
+          <WhatsAppQrScanner socialAccountId="acc-qr-1" onComplete={onComplete} />
+          <TimerTrigger />
+        </>,
+      );
+    });
+
+    // The open answer arms the completion.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("WhatsApp connected")).toBeInTheDocument();
+
+    // The dialog is closed.
+    await act(async () => {
+      root.render(null);
+    });
+
+    // The completion must not report a connection for a closed dialog.
+    expect(onComplete).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(onComplete).not.toHaveBeenCalled();
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
   });
 
   it("shows no toast when a reconnect fails in the window right after the scanner was unmounted (issue #664)", async () => {

@@ -1146,6 +1146,99 @@ describe("WhatsAppQrScanner expiry", () => {
     expect(onComplete).not.toHaveBeenCalled();
   });
 
+  it("keeps the terminal state when a newer poll fails before an older poll reports the session is gone (issue #680)", async () => {
+    // The "open" answer arms a completion 1.5s later. A newer poll fails before the
+    // older poll reports the session is gone: the failure must not swallow the
+    // terminal answer, or the dialog reports a connection that is not there.
+    const pending: Array<{
+      resolve: (value: unknown) => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+
+    invoke.mockImplementation(() => new Promise((resolve, reject) => {
+      pending.push({ resolve, reject });
+    }));
+
+    const onComplete = vi.fn();
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={onComplete} />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(pending).toHaveLength(3);
+
+    // The open answer lands first and arms the completion.
+    await act(async () => {
+      pending[0].resolve({ data: { qr: null, state: "open" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // The newer poll fails.
+    await act(async () => {
+      pending[2].reject(new Error("bridge timeout"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // The older poll reports the session is gone.
+    await act(async () => {
+      pending[1].resolve({ data: { qr: null, state: "instance_not_found" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(
+      screen.getByText("This WhatsApp setup session is no longer available. Close this dialog and restart setup."),
+    ).toBeInTheDocument();
+
+    // Well past the 1.5s the completion would have fired in.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(onComplete).not.toHaveBeenCalled();
+  });
+
+  it("does not renew a session the bridge already reported as gone (issue #680)", async () => {
+    // The bridge reports the session as gone while the refresh button is still on
+    // screen. A renewal would ask the bridge for a session that is not there any
+    // more, and its answer would overwrite the terminal state.
+    let resolvePendingPoll!: (value: unknown) => void;
+    const pendingPoll = new Promise((resolve) => {
+      resolvePendingPoll = resolve;
+    });
+
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => {
+      if (options.body.refresh_qr) return { data: { qr: "fresh-qr", state: "connecting" }, error: null };
+      return pendingPoll;
+    });
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // The scanner card is on screen with its refresh button.
+    expect(screen.getByRole("button", { name: "Refresh QR code" })).toBeInTheDocument();
+
+    await act(async () => {
+      resolvePendingPoll({ data: { qr: null, state: "instance_not_found" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+      // The terminal answer has landed, but the card that replaces the scanner card
+      // has not been rendered yet.
+      fireEvent.click(screen.getByRole("button", { name: "Refresh QR code" }));
+    });
+
+    // Nothing is asked of the bridge for a session that is gone.
+    expect(refreshCalls()).toBe(0);
+    expect(
+      screen.getByText("This WhatsApp setup session is no longer available. Close this dialog and restart setup."),
+    ).toBeInTheDocument();
+  });
+
   it("does not renew the code of the account the owner switched to when the previous one expires in the same commit (issue #664)", async () => {
     // The countdown of the first account reaches zero in the same commit that
     // switches to the second one. The second account's clock is reset in that same
