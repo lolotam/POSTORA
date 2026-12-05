@@ -40,8 +40,11 @@ for (const scenario of ["valid JSON", "invalid JSON", "master off", "reauth", "s
           access: crypto.randomUUID(), refresh: crypto.randomUUID(), expires: Date.now() + 3_600_000 } : null;
       return Promise.resolve(Response.json(data));
     } } });
-    const run = await runTriage([tier], input, () => { throw new Error("OAuth must never resolve an API key"); }, scenario === "stalled credential" ? 100 : 1500,
-      fetch, Date.now, (selected, body, timeoutMs, signal) => callChatCompletion(admin as unknown as AiRoutingAdmin, selected, body, timeoutMs, signal, {
+    const run = await runTriage([tier], input, () => { throw new Error("OAuth must never resolve an API key"); }, scenario === "stalled credential" ? 50 : 1500,
+      fetch, Date.now, (selected, body, timeoutMs, signal) => callChatCompletion(admin as unknown as AiRoutingAdmin, selected, body,
+        // Keep callOAuthTier's credential-refresh timeout well past the triage budget
+        // so the triage deadline always aborts the stalled read first (issue #657).
+        scenario === "stalled credential" ? 60_000 : timeoutMs, signal, {
         pi: { ...defaultPiCallDeps(), complete: async (_model, context, options) => {
           inferred = true;
           assertEquals(options.maxTokens, 200);
