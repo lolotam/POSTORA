@@ -1032,4 +1032,237 @@ describe("WhatsAppQrScanner expiry", () => {
     expect(acc2PollCount).toBe(2);
     expect(screen.getByText("43s remaining")).toBeInTheDocument();
   });
+
+  it("cancels the pending completion when the bridge reports the session is gone right after it opened (issue #680)", async () => {
+    // The "open" answer arms a completion 1.5s later. The next poll reports the
+    // session is gone inside that window: the completion must be dropped, or the
+    // owner is told the connection is live when it is not.
+    let resolveFirstPoll!: (value: unknown) => void;
+    const firstPoll = new Promise((resolve) => {
+      resolveFirstPoll = resolve;
+    });
+    let pollCount = 0;
+
+    invoke.mockImplementation(async (_name: string, options: { body: { action?: string } }) => {
+      if (options.body.action === "reconnect_qr") return { data: {}, error: null };
+      pollCount += 1;
+      if (pollCount === 1) return firstPoll;
+      return { data: { qr: null, state: "instance_not_found" }, error: null };
+    });
+
+    const onComplete = vi.fn();
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={onComplete} />);
+
+    // The first answer lands late, so the completion is armed just before the
+    // next poll.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1900);
+    });
+    await act(async () => {
+      resolveFirstPoll({ data: { qr: null, state: "open" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(pollCount).toBe(1);
+
+    // The next poll reports the session is gone, inside the completion window.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(pollCount).toBe(2);
+    expect(
+      screen.getByText(
+        "This WhatsApp setup session is no longer available. Close this dialog and restart setup.",
+      ),
+    ).toBeInTheDocument();
+
+    // Well past the 1.5s the completion would have fired in.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(onComplete).not.toHaveBeenCalled();
+  });
+
+  it("keeps the terminal state when an overlapping poll answers with open after the session was reported gone (issue #680)", async () => {
+    // The session is gone, so the terminal answer invalidates every poll that was
+    // already issued: an overlapping answer that lands later must not replace the
+    // terminal state, and must not arm a completion of its own.
+    let resolveFirstPoll!: (value: unknown) => void;
+    const firstPoll = new Promise((resolve) => {
+      resolveFirstPoll = resolve;
+    });
+    let resolveSecondPoll!: (value: unknown) => void;
+    const secondPoll = new Promise((resolve) => {
+      resolveSecondPoll = resolve;
+    });
+    let pollCount = 0;
+
+    invoke.mockImplementation((_name: string, options: { body: { action?: string } }) => {
+      if (options.body.action === "get_qr_status") {
+        pollCount += 1;
+        if (pollCount === 1) return firstPoll;
+        if (pollCount === 2) return secondPoll;
+        return Promise.resolve({ data: { qr: "stored-qr", state: "connecting" }, error: null });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    const onComplete = vi.fn();
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={onComplete} />);
+
+    // The second poll is issued while the first one is still in flight.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(pollCount).toBe(2);
+
+    // The first answer reports the session is gone.
+    await act(async () => {
+      resolveFirstPoll({ data: { qr: null, state: "instance_not_found" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(
+      screen.getByText(
+        "This WhatsApp setup session is no longer available. Close this dialog and restart setup.",
+      ),
+    ).toBeInTheDocument();
+
+    // The overlapping answer arrives afterwards and reports a live session.
+    await act(async () => {
+      resolveSecondPoll({ data: { qr: null, state: "open" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // The terminal state stays, and no completion is armed.
+    expect(
+      screen.getByText(
+        "This WhatsApp setup session is no longer available. Close this dialog and restart setup.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("WhatsApp connected")).not.toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(onComplete).not.toHaveBeenCalled();
+  });
+
+  it("keeps the terminal state when a newer poll fails before an older poll reports the session is gone (issue #680)", async () => {
+    // The "open" answer arms a completion 1.5s later. A newer poll fails before the
+    // older poll reports the session is gone: the failure must not swallow the
+    // terminal answer, or the dialog reports a connection that is not there.
+    const pending: Array<{
+      resolve: (value: unknown) => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+
+    invoke.mockImplementation(() => new Promise((resolve, reject) => {
+      pending.push({ resolve, reject });
+    }));
+
+    const onComplete = vi.fn();
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={onComplete} />);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(pending).toHaveLength(3);
+
+    // The open answer lands first and arms the completion.
+    await act(async () => {
+      pending[0].resolve({ data: { qr: null, state: "open" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // The newer poll fails.
+    await act(async () => {
+      pending[2].reject(new Error("bridge timeout"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // The older poll reports the session is gone.
+    await act(async () => {
+      pending[1].resolve({ data: { qr: null, state: "instance_not_found" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(
+      screen.getByText("This WhatsApp setup session is no longer available. Close this dialog and restart setup."),
+    ).toBeInTheDocument();
+
+    // Well past the 1.5s the completion would have fired in.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(onComplete).not.toHaveBeenCalled();
+  });
+
+  it("does not renew a session the bridge already reported as gone (issue #680)", async () => {
+    // The bridge reports the session as gone while the refresh button is still on
+    // screen. A renewal would ask the bridge for a session that is not there any
+    // more, and its answer would overwrite the terminal state.
+    let resolvePendingPoll!: (value: unknown) => void;
+    const pendingPoll = new Promise((resolve) => {
+      resolvePendingPoll = resolve;
+    });
+
+    invoke.mockImplementation(async (_name: string, options: { body: { refresh_qr?: boolean } }) => {
+      if (options.body.refresh_qr) return { data: { qr: "fresh-qr", state: "connecting" }, error: null };
+      return pendingPoll;
+    });
+
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // The scanner card is on screen with its refresh button.
+    expect(screen.getByRole("button", { name: "Refresh QR code" })).toBeInTheDocument();
+
+    await act(async () => {
+      resolvePendingPoll({ data: { qr: null, state: "instance_not_found" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+      // The terminal answer has landed, but the card that replaces the scanner card
+      // has not been rendered yet.
+      fireEvent.click(screen.getByRole("button", { name: "Refresh QR code" }));
+    });
+
+    // Nothing is asked of the bridge for a session that is gone.
+    expect(refreshCalls()).toBe(0);
+    expect(
+      screen.getByText("This WhatsApp setup session is no longer available. Close this dialog and restart setup."),
+    ).toBeInTheDocument();
+  });
+
+  it("does not renew the code of the account the owner switched to when the previous one expires in the same commit (issue #664)", async () => {
+    // The countdown of the first account reaches zero in the same commit that
+    // switches to the second one. The second account's clock is reset in that same
+    // commit, so the expiry of the first account must not renew the second
+    // account's code.
+    invoke.mockImplementation(async (_name: string, options: { body: { social_account_id?: string } }) => (
+      options.body.social_account_id === "acc-1"
+        ? { data: { qr: "acc1-qr", state: "connecting" }, error: null }
+        : { data: { qr: "acc2-qr", state: "connecting" }, error: null }
+    ));
+
+    const { rerender } = render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+
+    // The countdown hits zero and the account changes in the same act, so both land
+    // in the same commit.
+    await act(async () => {
+      vi.advanceTimersByTime(QR_LIFETIME_MS);
+      rerender(<WhatsAppQrScanner socialAccountId="acc-2" onComplete={vi.fn()} />);
+    });
+
+    const renewalsForSecondAccount = invoke.mock.calls.filter(
+      ([, options]) =>
+        options?.body?.social_account_id === "acc-2" && options?.body?.refresh_qr === true,
+    );
+    expect(renewalsForSecondAccount).toHaveLength(0);
+  });
 });
