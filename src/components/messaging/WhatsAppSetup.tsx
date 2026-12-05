@@ -1,4 +1,4 @@
-import { type MutableRefObject, useRef, useState } from "react";
+import { type MutableRefObject, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import "@/i18n";
 import { useQueryClient } from "@tanstack/react-query";
@@ -150,6 +150,15 @@ export function WhatsAppSetup({
   const [qrAccountId, setQrAccountId] = useState<string | null>(null);
   const qrOpenerRef = useRef<HTMLElement | null>(null);
   const [qrConnecting, setQrConnecting] = useState(false);
+  const qrOnboardingLockRef = useRef(false);
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+  const isQrOnboardingLocked = () => qrOnboardingLockRef.current;
   const [switchTarget, setSwitchTarget] = useState<MessagingAccount | null>(null);
   const [disconnectTarget, setDisconnectTarget] = useState<MessagingAccount | null>(null);
   const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
@@ -170,11 +179,16 @@ export function WhatsAppSetup({
   // disconnecting — the reassurance that a disconnect is reversible.
   const disconnectSummary = useWhatsAppSetupSummary(disconnectTarget?.id ?? null);
 
+  const isQrReconnectLocked = () =>
+    qrReconnectLockRef.current !== null || qrReconnectingId !== null;
+  const isQrOperationLocked = () => isQrOnboardingLocked() || isQrReconnectLocked();
+  const qrOperationBusy = qrConnecting || qrReconnectingId !== null;
+
   // Mirrors the bridge's validation (trim, non-empty, <= 60) so an invalid name is
   // never sent for the server to substitute.
   const trimmedName = nameDraft.trim();
   const confirmConnectionName = () => {
-    if (!trimmedName || trimmedName.length > 60) return;
+    if (!trimmedName || trimmedName.length > 60 || isQrOperationLocked()) return;
     setConnectionName(trimmedName);
     setQrNameOpen(false);
     setQrDisclaimerOpen(true);
@@ -236,7 +250,7 @@ export function WhatsAppSetup({
   // so closing the scanner mid-request keeps the row (and other lists' delete icons) locked
   // until the request settles.
   const invokeReconnectQr = async (accountId: string): Promise<QrReconnectResponse | null> => {
-    if (qrReconnectLockRef.current !== null) return null;
+    if (isQrOnboardingLocked() || qrReconnectLockRef.current !== null) return null;
     qrReconnectLockRef.current = accountId;
     setQrReconnectingId(accountId);
     try {
@@ -276,6 +290,27 @@ export function WhatsAppSetup({
     }
     qrOpenerRef.current = opener ?? null;
     setQrAccountId(accountId);
+  };
+
+  const handleQrOnboardingProceed = async () => {
+    setQrDisclaimerOpen(false);
+    if (isQrOperationLocked()) return;
+    qrOnboardingLockRef.current = true;
+    setQrConnecting(true);
+    try {
+      const { data, error } = await supabase.functions.invoke("whatsapp-evolution-bridge", {
+        body: { action: "create_and_get_qr", risk_consent: true, connection_name: connectionName },
+      });
+      if (error || data?.error) throw new Error(error?.message || data?.error || t("setup.qrFailedFallback", "Unable to start QR connection"));
+      if (isMountedRef.current) setQrAccountId(data.social_account_id);
+    } catch (error) {
+      if (isMountedRef.current) {
+        toast({ platform: "whatsapp", title: t("setup.qrFailed", "QR connection failed"), description: error instanceof Error ? error.message : t("setup.qrFailedFallback", "Unable to start QR connection"), variant: "destructive" });
+      }
+    } finally {
+      qrOnboardingLockRef.current = false;
+      if (isMountedRef.current) setQrConnecting(false);
+    }
   };
 
   const handleConnect = (mode: "cloud_api" | "coexistence") => {
@@ -393,6 +428,10 @@ export function WhatsAppSetup({
   };
 
   const isDeleting = (accountId: string) => deleteDisconnected.isPending && deleteDisconnected.variables === accountId;
+  // Share one lock across Meta and Direct QR rows so any active delete, QR reconnect,
+  // or QR onboarding request prevents a permanent-delete confirmation from opening and
+  // racing with the QR scanner dialog.
+  const deleteLocked = deleteDisconnected.isPending || qrReconnectingId !== null || qrConnecting;
 
   const hideConnectButtons = tpStatus === "not_started";
 
@@ -577,7 +616,7 @@ export function WhatsAppSetup({
                   <DisconnectedAccountActions
                     reconnectPending={reconnect.isPending}
                     deletePending={isDeleting(account.id)}
-                    deleteLocked={deleteDisconnected.isPending || qrReconnectingId !== null}
+                    deleteLocked={deleteLocked}
                     onReconnect={() => reconnect.mutate(account.id)}
                     onDelete={(event) => openDeleteDialog(account, event.currentTarget)}
                   />
@@ -598,9 +637,9 @@ export function WhatsAppSetup({
                   </div>
                   <DisconnectedAccountActions
                     reconnectPending={qrReconnectingId === account.id}
-                    reconnectLocked={qrReconnectingId !== null && qrReconnectingId !== account.id}
+                    reconnectLocked={(qrReconnectingId !== null && qrReconnectingId !== account.id) || qrConnecting}
                     deletePending={isDeleting(account.id)}
-                    deleteLocked={deleteDisconnected.isPending || qrReconnectingId !== null}
+                    deleteLocked={deleteLocked}
                     onReconnect={(event) => void handleQrReconnect(account.id, event.currentTarget)}
                     onDelete={(event) => openDeleteDialog(account, event.currentTarget)}
                   />
@@ -655,9 +694,11 @@ export function WhatsAppSetup({
                 queryClient.invalidateQueries({ queryKey: ["whatsapp-reconnectable-qr"] });
               }}
               onConnectAsNew={() => {
+                if (isQrOperationLocked()) return;
                 setQrAccountId(null);
                 setQrNameOpen(true);
               }}
+              connectAsNewLocked={qrOperationBusy}
             />
           )}
         </DialogContent>
@@ -786,10 +827,11 @@ export function WhatsAppSetup({
                 </ul>
                 <Button
                   onClick={() => {
+                    if (isQrOperationLocked()) return;
                     setNameDraft("");
                     setQrNameOpen(true);
                   }}
-                  disabled={qrConnecting}
+                  disabled={qrOperationBusy}
                   variant="outline"
                   className="w-full gap-2 border-input"
                 >
@@ -925,7 +967,7 @@ export function WhatsAppSetup({
             >
               {t("common:cancel", "Cancel")}
             </Button>
-            <Button disabled={!trimmedName} onClick={confirmConnectionName}>
+            <Button disabled={!trimmedName || qrOperationBusy} onClick={confirmConnectionName}>
               {t("common:continue", "Continue")}
             </Button>
           </DialogFooter>
@@ -935,21 +977,7 @@ export function WhatsAppSetup({
       <WhatsAppQrDisclaimerDialog
         open={qrDisclaimerOpen}
         onOpenChange={setQrDisclaimerOpen}
-        onProceed={async () => {
-          setQrDisclaimerOpen(false);
-          setQrConnecting(true);
-          try {
-            const { data, error } = await supabase.functions.invoke("whatsapp-evolution-bridge", {
-              body: { action: "create_and_get_qr", risk_consent: true, connection_name: connectionName },
-            });
-            if (error || data?.error) throw new Error(error?.message || data?.error || t("setup.qrFailedFallback", "Unable to start QR connection"));
-            setQrAccountId(data.social_account_id);
-          } catch (error) {
-            toast({ platform: "whatsapp", title: t("setup.qrFailed", "QR connection failed"), description: error instanceof Error ? error.message : t("setup.qrFailedFallback", "Unable to start QR connection"), variant: "destructive" });
-          } finally {
-            setQrConnecting(false);
-          }
-        }}
+        onProceed={handleQrOnboardingProceed}
       />
 
       {/* Requirements Info */}

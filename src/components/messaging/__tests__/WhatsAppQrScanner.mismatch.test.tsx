@@ -636,4 +636,76 @@ describe("WhatsAppQrScanner mismatch handling", () => {
     });
     expect(cloneSpy).not.toHaveBeenCalled();
   });
+
+  it("disables Connect as a new account while a mismatch reconnect retry is pending or connectAsNewLocked is true", async () => {
+    let resolveRetry!: (value: { data: { qr: string; state: string }; error: null }) => void;
+    const onReconnectQr = vi.fn(
+      () =>
+        new Promise<{ data: { qr: string; state: string }; error: null }>((resolve) => {
+          resolveRetry = resolve;
+        }),
+    );
+    const onConnectAsNew = vi.fn();
+
+    invoke.mockResolvedValue({
+      data: {
+        success: true,
+        social_account_id: "acc-qr-1",
+        qr: null,
+        state: "number_mismatch",
+        expected_last4: "0350",
+      },
+      error: null,
+    });
+
+    const { rerender } = render(
+      <WhatsAppQrScanner
+        socialAccountId="acc-qr-1"
+        onComplete={vi.fn()}
+        onConnectAsNew={onConnectAsNew}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+
+    const connectAsNewBtn = await screen.findByRole("button", { name: "Connect as a new account" });
+    expect(connectAsNewBtn).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+    expect(connectAsNewBtn).toBeDisabled();
+    fireEvent.click(connectAsNewBtn);
+    expect(onConnectAsNew).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveRetry({ data: { qr: "new-qr", state: "connecting" }, error: null });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toBeInTheDocument();
+    });
+
+    // When another QR flow holds the lock via connectAsNewLocked, the button stays disabled.
+    invoke.mockResolvedValue({
+      data: {
+        success: true,
+        social_account_id: "acc-qr-1",
+        qr: null,
+        state: "number_mismatch",
+        expected_last4: "0350",
+      },
+      error: null,
+    });
+    rerender(
+      <WhatsAppQrScanner
+        socialAccountId="acc-qr-2"
+        onComplete={vi.fn()}
+        onConnectAsNew={onConnectAsNew}
+        connectAsNewLocked
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+
+    const lockedBtn = await screen.findByRole("button", { name: "Connect as a new account" });
+    expect(lockedBtn).toBeDisabled();
+  });
 });

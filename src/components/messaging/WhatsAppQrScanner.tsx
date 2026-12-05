@@ -23,6 +23,8 @@ interface WhatsAppQrScannerProps {
   onComplete: () => void;
   /** Offered on a number mismatch: abandon this connection and onboard a new one. */
   onConnectAsNew?: () => void;
+  /** Disables "Connect as a new account" while another QR flow is already in flight. */
+  connectAsNewLocked?: boolean;
   /** Optional locked bridge caller so retries share the parent's reconnect lock. */
   onReconnectQr?: () => Promise<QrReconnectResponse | null>;
 }
@@ -204,7 +206,7 @@ function qrImageSource(qr: string): string {
   return qr.startsWith("data:image/") ? qr : `data:image/png;base64,${qr}`;
 }
 
-export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew, onReconnectQr }: WhatsAppQrScannerProps) {
+export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew, connectAsNewLocked = false, onReconnectQr }: WhatsAppQrScannerProps) {
   const { t } = useTranslation("whatsapp");
   const tRef = useRef(t);
   tRef.current = t;
@@ -582,7 +584,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
               {t("qr.mismatchRescan", "Scan the right phone")}
             </Button>
             {onConnectAsNew && (
-              <Button variant="outline" onClick={() => onConnectAsNew()}>
+              <Button variant="outline" onClick={() => onConnectAsNew()} disabled={isReconnecting || connectAsNewLocked}>
                 {t("qr.mismatchConnectNew", "Connect as a new account")}
               </Button>
             )}
