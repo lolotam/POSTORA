@@ -40,6 +40,17 @@ type LiveRouterLocation = {
   key?: string;
 };
 
+/**
+ * The automatic `?account=` cleanup this page owns: the location key of the navigation it
+ * wrote and the account it was clearing.
+ */
+type CleanupNavigation = {
+  key: string;
+  accountId: string;
+  /** Set when a reconnect landed while a blocker held the cleanup: restore the filter on commit. */
+  restoreOnCommit: boolean;
+};
+
 /** Strips a router basename prefix on path boundaries, returning null when outside it. */
 function stripRouterBasename(pathname: string, basename: string): string | null {
   const trimmed = basename.trim();
@@ -94,6 +105,11 @@ function asSetupLocation(
   };
 }
 
+type RouterBlockerLike = {
+  state: string;
+  location?: { key?: string };
+};
+
 /**
  * A blocker that is `"blocked"` or `"proceeding"` is as busy as a running loader: a replace
  * written while one is active would reset the blocker and discard the user's answer.
@@ -104,6 +120,46 @@ function hasActiveBlocker(blockers: ReadonlyMap<string, { state: string }> | und
     if (blocker.state === "blocked" || blocker.state === "proceeding") return true;
   }
   return false;
+}
+
+/**
+ * The locations of every blocker that currently holds a navigation, keyed by location key. A
+ * blocked navigation never reaches `router.state.navigation`: it waits in the router's
+ * blocker map instead, so that map is the only place its key survives.
+ */
+function collectActiveBlockerLocations(
+  blockers: ReadonlyMap<string, RouterBlockerLike> | undefined,
+): ReadonlyMap<string, { key?: string }> {
+  const locations = new Map<string, { key?: string }>();
+  if (!blockers) return locations;
+  for (const blocker of blockers.values()) {
+    if (blocker.state !== "blocked" && blocker.state !== "proceeding") continue;
+    const key = blocker.location?.key;
+    if (key) locations.set(key, blocker.location);
+  }
+  return locations;
+}
+
+/** True while a blocker holds the navigation with `key`. */
+function hasActiveBlockerForKey(
+  blockers: ReadonlyMap<string, RouterBlockerLike> | undefined,
+  key: string,
+): boolean {
+  return collectActiveBlockerLocations(blockers).has(key);
+}
+
+/**
+ * The location key of the blocker that holds the navigation this page just wrote. A key that
+ * was already blocked before the write belongs to an older navigation.
+ */
+function findBlockedNavigationKey(
+  blockers: ReadonlyMap<string, RouterBlockerLike> | undefined,
+  previousKeys: ReadonlySet<string>,
+): string | null {
+  for (const key of collectActiveBlockerLocations(blockers).keys()) {
+    if (!previousKeys.has(key)) return key;
+  }
+  return null;
 }
 
 function isDataRouterBusy(dataContext: React.ContextType<typeof UNSAFE_DataRouterContext>): boolean {
@@ -361,7 +417,9 @@ export default function Setup() {
   // The location key of the automatic cleanup replace this page wrote, plus the account it
   // was clearing. A reconnect that lands before that navigation commits supersedes it with
   // an account-preserving replace, so the filter survives for the number that came back.
-  const cleanupNavigationRef = useRef<{ key: string; accountId: string } | null>(null);
+  // `restoreOnCommit` marks a cleanup that a blocker holds: it cannot be rewritten while the
+  // user answers the blocker, so the account filter is restored once that cleanup commits.
+  const cleanupNavigationRef = useRef<CleanupNavigation | null>(null);
   const clearDisconnectMarkers = useCallback((accountIds: readonly string[]) => {
     if (accountIds.length === 0) return;
     const queuedIds = pendingDisconnectedIdsRef.current;
@@ -548,6 +606,46 @@ export default function Setup() {
   }, []);
 
   /**
+   * Writes a Setup URL and records the navigation this page owns, so a reconnect that lands
+   * before it commits can supersede it instead of dropping `?account=`.
+   *
+   * A blocked navigation never reaches `router.state.navigation` — it waits inside the
+   * router's blocker map — so both places are read for the key of the write that just
+   * happened. `cleanedAccountId` is the account the write removed from the URL, or null when
+   * the write did not clean an account up and therefore owns no cleanup.
+   */
+  const replaceWithCleanupTracking = useCallback(
+    (
+      liveLocation: LiveRouterLocation,
+      nextParams: URLSearchParams,
+      cleanedAccountId: string | null,
+    ): string | null => {
+      const dataContext = dataRouterContextRef.current;
+      const prevNavigationKey = dataContext?.router.state.navigation.location?.key ?? null;
+      const prevBlockerKeys = new Set(
+        collectActiveBlockerLocations(dataContext?.router.state.blockers).keys(),
+      );
+      replaceLiveLocationSearch(liveLocation, nextParams);
+      const routerState = dataContext?.router.state;
+      let trackedKey: string | null = null;
+      const pendingNavigation = routerState?.navigation;
+      if (pendingNavigation?.state === "loading") {
+        const pendingKey = pendingNavigation.location?.key ?? null;
+        if (pendingKey && pendingKey !== prevNavigationKey) trackedKey = pendingKey;
+      }
+      if (!trackedKey) {
+        trackedKey = findBlockedNavigationKey(routerState?.blockers, prevBlockerKeys);
+      }
+      cleanupNavigationRef.current =
+        trackedKey && cleanedAccountId
+          ? { key: trackedKey, accountId: cleanedAccountId, restoreOnCommit: false }
+          : null;
+      return trackedKey;
+    },
+    [replaceLiveLocationSearch],
+  );
+
+  /**
    * Supersedes an in-flight automatic cleanup replace for a number that just reconnected.
    *
    * The cleanup navigation drops `?account=` from its destination, so committing it after a
@@ -558,7 +656,16 @@ export default function Setup() {
     (accountId: string) => {
       const cleanupNavigation = cleanupNavigationRef.current;
       if (!cleanupNavigation || cleanupNavigation.accountId !== accountId) return;
-      const navigation = dataRouterContextRef.current?.router.state.navigation;
+      const routerState = dataRouterContextRef.current?.router.state;
+      if (!routerState) return;
+      // A blocked cleanup waits inside the router's blocker map. Writing over it now would
+      // reset the blocker and throw away the user's answer, so the filter is restored once
+      // that cleanup commits instead.
+      if (hasActiveBlockerForKey(routerState.blockers, cleanupNavigation.key)) {
+        cleanupNavigation.restoreOnCommit = true;
+        return;
+      }
+      const navigation = routerState.navigation;
       const pendingLocation =
         navigation?.state === "loading" ? navigation.location : undefined;
       if (!pendingLocation || pendingLocation.key !== cleanupNavigation.key) return;
@@ -568,8 +675,15 @@ export default function Setup() {
       if (!liveLocation) return;
       const nextParams = new URLSearchParams(liveLocation.search);
       nextParams.set("account", accountId);
-      replaceLiveLocationSearch(liveLocation, nextParams);
+      // The cleanup can be a tab write this page owns, so its tab ownership moves with it.
+      const wasOwnTab = tabNavigationKeyRef.current === cleanupNavigation.key;
       cleanupNavigationRef.current = null;
+      replaceLiveLocationSearch(liveLocation, nextParams);
+      if (wasOwnTab) {
+        const nextNavigation = dataRouterContextRef.current?.router.state.navigation;
+        tabNavigationKeyRef.current =
+          nextNavigation?.state === "loading" ? nextNavigation.location?.key ?? null : null;
+      }
     },
     [replaceLiveLocationSearch, resolveSetupLocation],
   );
@@ -646,8 +760,14 @@ export default function Setup() {
       }
 
       clearDisconnectMarkers(reactivatedIds);
+      // The accounts list says the number is active again, so a cleanup that is still waiting
+      // on a loader must not commit without `?account=`: it would drop the filter from a
+      // number that is live.
+      for (const id of reactivatedIds) {
+        supersedeInFlightCleanupNavigation(id);
+      }
     },
-    [clearDisconnectMarkers, queryClient],
+    [clearDisconnectMarkers, queryClient, supersedeInFlightCleanupNavigation],
   );
 
   const flushPendingDisconnectCleanup = useCallback(() => {
@@ -694,28 +814,17 @@ export default function Setup() {
     const currentAccount = liveParams.get("account")?.trim();
     if (!currentAccount || !queuedIds.has(currentAccount)) return;
 
-    const dataContext = dataRouterContextRef.current;
-    const prevNavigationKey = dataContext?.router.state.navigation.location?.key ?? null;
     liveParams.delete("account");
-    replaceLiveLocationSearch(liveLocation, liveParams);
     // Remember the navigation this cleanup wrote: a reconnect that lands before it commits
     // supersedes it instead of letting it drop `?account=` from a number that is live again.
-    const pendingNavigation = dataContext?.router.state.navigation;
-    const pendingKey =
-      pendingNavigation?.state === "loading"
-        ? pendingNavigation.location?.key ?? null
-        : null;
-    cleanupNavigationRef.current =
-      pendingKey && pendingKey !== prevNavigationKey
-        ? { key: pendingKey, accountId: currentAccount }
-        : null;
+    replaceWithCleanupTracking(liveLocation, liveParams, currentAccount);
     if (hasActiveBlocker(dataRouterContextRef.current?.router.state.blockers)) {
       blockedCleanupTokenRef.current = cleanupToken;
     }
   }, [
     readCommittedSetupLocation,
     reconcileReactivatedDisconnects,
-    replaceLiveLocationSearch,
+    replaceWithCleanupTracking,
     resolveSetupLocation,
   ]);
 
@@ -743,22 +852,24 @@ export default function Setup() {
       // queued until the committed location confirms ?account= is gone, so a blocker that
       // cancels this write leaves the cleanup retryable.
       const currentAccount = nextParams.get("account")?.trim();
-      if (currentAccount && pendingDisconnectedIdsRef.current.has(currentAccount)) {
-        nextParams.delete("account");
-      }
-
-      const dataContext = dataRouterContextRef.current;
-      const prevNavigationKey = dataContext?.router.state.navigation.location?.key ?? null;
-      replaceLiveLocationSearch(liveLocation, nextParams);
-      const pendingNav = dataContext?.router.state.navigation;
-      tabNavigationKeyRef.current =
-        pendingNav?.state === "loading" &&
-        pendingNav.location?.key &&
-        pendingNav.location.key !== prevNavigationKey
-          ? pendingNav.location.key
+      const cleanedAccountId =
+        currentAccount && pendingDisconnectedIdsRef.current.has(currentAccount)
+          ? currentAccount
           : null;
+      if (cleanedAccountId) nextParams.delete("account");
+
+      // The tab write can carry the cleanup, so it is tracked like a standalone cleanup: a
+      // reconnect that lands before it commits has to keep `?account=` on its destination.
+      const trackedKey = replaceWithCleanupTracking(liveLocation, nextParams, cleanedAccountId);
+      const pendingNav = dataRouterContextRef.current?.router.state.navigation;
+      tabNavigationKeyRef.current =
+        trackedKey && pendingNav?.state === "loading" ? trackedKey : null;
     },
-    [reconcileReactivatedDisconnects, replaceLiveLocationSearch, resolveSetupLocation],
+    [
+      reconcileReactivatedDisconnects,
+      replaceWithCleanupTracking,
+      resolveSetupLocation,
+    ],
   );
 
   const applyQueuedTab = useCallback(() => {
@@ -787,6 +898,29 @@ export default function Setup() {
     flushPendingDisconnectCleanup();
   }, [dataRouterState?.navigation.state, dataRouterState?.blockers, location, flushPendingDisconnectCleanup]);
 
+  /**
+   * Restores `?account=` after a cleanup this page owned committed without it while a blocker
+   * held it. The number is active again, so the filter the cleanup removed has to come back.
+   */
+  const restoreAccountAfterCleanupCommit = useCallback(
+    (finishedCleanup: CleanupNavigation) => {
+      if (!isMountedRef.current) return;
+      const accountId = finishedCleanup.accountId;
+      // The number is disconnected again: its filter must stay removed.
+      if (pendingDisconnectedIdsRef.current.has(accountId)) return;
+      if (disconnectedSwitchIdsRef.current.has(accountId)) return;
+      if (isDataRouterBusy(dataRouterContextRef.current)) return;
+      const liveLocation = resolveSetupLocation();
+      if (!liveLocation) return;
+      const nextParams = new URLSearchParams(liveLocation.search);
+      // Another filter already owns the committed URL; it is not this cleanup's to replace.
+      if (nextParams.has("account")) return;
+      nextParams.set("account", accountId);
+      replaceLiveLocationSearch(liveLocation, nextParams);
+    },
+    [replaceLiveLocationSearch, resolveSetupLocation],
+  );
+
   useEffect(() => {
     const router = dataRouterContext?.router;
     if (!router) return;
@@ -800,14 +934,43 @@ export default function Setup() {
       ) {
         tabNavigationKeyRef.current = null;
       }
+      // The cleanup belongs to the navigation it was written for. Once that navigation
+      // committed, moved on, or was cancelled, the ownership is dropped: React Router reuses
+      // a history entry's key on Back and Forward, so a stale key would make a later POP to
+      // that same entry look like this page's own cleanup and hijack the user's Back.
+      const cleanupNavigation = cleanupNavigationRef.current;
+      let finishedCleanup: CleanupNavigation | null = null;
+      if (cleanupNavigation) {
+        const stillLoading =
+          nextState.navigation.state === "loading" &&
+          nextState.navigation.location?.key === cleanupNavigation.key;
+        const stillBlocked = hasActiveBlockerForKey(
+          nextState.blockers,
+          cleanupNavigation.key,
+        );
+        if (!stillLoading && !stillBlocked) {
+          finishedCleanup = cleanupNavigation;
+          cleanupNavigationRef.current = null;
+        }
+      }
       if (nextState.navigation.state !== "idle") return;
       queueMicrotask(() => {
+        // A cleanup that a blocker held until a reconnect landed restores the filter before
+        // the deferred tab and the queued cleanup run on top of the committed location.
+        if (finishedCleanup?.restoreOnCommit) {
+          restoreAccountAfterCleanupCommit(finishedCleanup);
+        }
         // The deferred tab goes first: it folds any queued cleanup into its own single write.
         applyQueuedTab();
         flushPendingDisconnectCleanup();
       });
     });
-  }, [dataRouterContext, applyQueuedTab, flushPendingDisconnectCleanup]);
+  }, [
+    dataRouterContext,
+    applyQueuedTab,
+    flushPendingDisconnectCleanup,
+    restoreAccountAfterCleanupCommit,
+  ]);
 
   const handleSwitchDisconnect = useCallback(
     async (accountId: string) => {
