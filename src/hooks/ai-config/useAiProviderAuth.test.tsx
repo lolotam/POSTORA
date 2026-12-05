@@ -752,4 +752,236 @@ describe("useAiProviderAuth", () => {
       vi.useRealTimers();
     }
   });
+
+  it("Issue #675 round 2: settling older observer and newer poll in the same turn keeps the newer catalogue", async () => {
+    vi.useFakeTimers();
+    try {
+      const provider = {
+        provider_code: "moonshot",
+        oauth_provider: "kimi-coding",
+        name: "Kimi Code",
+        active: true,
+        status: "not_connected",
+        account_label: null,
+        expires_at: null,
+        models: [] as string[],
+        models_synced_at: null as string | null,
+        models_error: null,
+        flow: "device_code",
+      };
+      const syncedAt = "2026-12-01T00:00:05.000Z";
+      const capBefore = { enabled: true, providers: [provider] };
+      const capSyncing = { enabled: true, providers: [{ ...provider, status: "connected" }] };
+      const capSynced = {
+        enabled: true,
+        providers: [{ ...provider, status: "connected", models: ["kimi-k2-thinking"], models_synced_at: syncedAt }],
+      };
+
+      let resolveObserverRead!: (value: unknown) => void;
+      let resolvePollRead!: (value: unknown) => void;
+      invoke
+        .mockResolvedValueOnce({ data: capBefore, error: null })
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "kimi-user" }, error: null })
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveObserverRead = resolve; }))
+        .mockImplementationOnce(() => new Promise((resolve) => { resolvePollRead = resolve; }));
+
+      const { client, wrapper } = queryWrapper();
+      const flush = async () => {
+        await act(async () => {
+          await Promise.resolve();
+          await vi.advanceTimersByTimeAsync(1);
+          await Promise.resolve();
+          await vi.advanceTimersByTimeAsync(1);
+        });
+      };
+
+      const { result: capsHook } = renderHook(() => useAiProviderAuthCapabilities(), { wrapper });
+      await flush();
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "kimi-coding", pasted: "code#state" });
+      });
+      await flush();
+
+      // Start the background poll so both gateway reads are simultaneously in flight.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_050);
+      });
+      expect(invoke).toHaveBeenCalledTimes(4);
+
+      // Settle both reads synchronously in the same turn before promise continuations flush.
+      await act(async () => {
+        resolveObserverRead({ data: capSyncing, error: null });
+        resolvePollRead({ data: capSynced, error: null });
+      });
+      await flush();
+
+      expect(
+        client.getQueryData<typeof capSynced>(["ai-provider-auth"])?.providers[0].models_synced_at,
+      ).toBe(syncedAt);
+      expect(capsHook.current.data?.providers[0].models_synced_at).toBe(syncedAt);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Issue #675 round 2: concurrent multi-provider sync polls both publish their completed rows and retire cleanly", async () => {
+    vi.useFakeTimers();
+    try {
+      const capsWith = (openrouterSyncedAt: string | null, kimiSyncedAt: string | null) => ({
+        enabled: true,
+        providers: [
+          {
+            provider_code: "openrouter",
+            oauth_provider: "openrouter",
+            name: "OpenRouter",
+            active: true,
+            status: "connected",
+            account_label: "or-user",
+            expires_at: null,
+            models: openrouterSyncedAt ? ["openai/gpt-4o"] : [],
+            models_synced_at: openrouterSyncedAt,
+            models_error: null,
+            flow: "pkce_callback",
+          },
+          {
+            provider_code: "moonshot",
+            oauth_provider: "kimi-coding",
+            name: "Kimi Code",
+            active: true,
+            status: "connected",
+            account_label: "kimi-user",
+            expires_at: null,
+            models: kimiSyncedAt ? ["kimi-k2-thinking"] : [],
+            models_synced_at: kimiSyncedAt,
+            models_error: null,
+            flow: "device_code",
+          },
+        ],
+      });
+      const baseA = "2026-12-01T00:00:00.000Z";
+      const baseB = "2026-12-01T00:00:01.000Z";
+      const syncedA = "2026-12-01T00:00:10.000Z";
+      const syncedB = "2026-12-01T00:00:12.000Z";
+
+      let resolvePollA!: (value: unknown) => void;
+      let resolvePollB!: (value: unknown) => void;
+      invoke
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "or-user" }, error: null })
+        .mockImplementationOnce(() => new Promise((resolve) => { resolvePollA = resolve; }))
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "kimi-user" }, error: null })
+        .mockImplementationOnce(() => new Promise((resolve) => { resolvePollB = resolve; }));
+
+      const { client, wrapper } = queryWrapper();
+      client.setQueryData(["ai-provider-auth"], capsWith(baseA, baseB));
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "openrouter", pasted: "https://postora.cloud/cb?code=c&state=s" });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_050);
+      });
+      expect(invoke).toHaveBeenCalledTimes(2);
+
+      // Provider B signs in while A's poll is in flight, then B's poll starts too.
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "kimi-coding", pasted: "code#state" });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_050);
+      });
+      expect(invoke).toHaveBeenCalledTimes(4);
+
+      // A's poll resolves with A's completed sync (carrying stale baseB for B).
+      await act(async () => {
+        resolvePollA({ data: capsWith(syncedA, baseB), error: null });
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      // B's poll resolves with B's completed sync.
+      await act(async () => {
+        resolvePollB({ data: capsWith(syncedA, syncedB), error: null });
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      const cached = client.getQueryData<ReturnType<typeof capsWith>>(["ai-provider-auth"]);
+      expect(cached?.providers.find((p) => p.oauth_provider === "openrouter")?.models_synced_at).toBe(syncedA);
+      expect(cached?.providers.find((p) => p.oauth_provider === "kimi-coding")?.models_synced_at).toBe(syncedB);
+
+      const callsAfterBoth = invoke.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(8_000);
+      });
+      expect(invoke.mock.calls.length).toBe(callsAfterBoth);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Issue #675 round 2: cold-cache observer re-reads under the new epoch when sign-in races the initial fetch", async () => {
+    vi.useFakeTimers();
+    try {
+      const disconnectedCap = {
+        enabled: true,
+        providers: [
+          {
+            provider_code: "moonshot",
+            oauth_provider: "kimi-coding",
+            name: "Kimi Code",
+            active: true,
+            status: "not_connected",
+            account_label: null,
+            expires_at: null,
+            models: [] as string[],
+            models_synced_at: null as string | null,
+            models_error: null,
+            flow: "device_code",
+          },
+        ],
+      };
+      const connectedCap = {
+        enabled: true,
+        providers: [
+          {
+            ...disconnectedCap.providers[0],
+            status: "connected",
+            account_label: "kimi-user",
+            models: ["kimi-k2-thinking"],
+            models_synced_at: "2026-12-01T00:00:04.000Z",
+          },
+        ],
+      };
+
+      let resolveInitialColdRead!: (value: unknown) => void;
+      invoke
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveInitialColdRead = resolve; }))
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "kimi-user" }, error: null })
+        .mockResolvedValueOnce({ data: connectedCap, error: null });
+
+      const { client, wrapper } = queryWrapper();
+      const { result: capsHook } = renderHook(() => useAiProviderAuthCapabilities(), { wrapper });
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+
+      // Sign-in finishes while the initial cold-cache capabilities query is still pending.
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "kimi-coding", pasted: "code#state" });
+      });
+
+      // Resolve the pre-login initial read; cold-cache epoch fence must discard it and re-read.
+      await act(async () => {
+        resolveInitialColdRead({ data: disconnectedCap, error: null });
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      expect(capsHook.current.data?.providers[0].status).toBe("connected");
+      expect(
+        client.getQueryData<typeof connectedCap>(["ai-provider-auth"])?.providers[0].status,
+      ).toBe("connected");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -36,10 +36,11 @@ const POLL_WORK_TIMEOUT_MS = 40_000;
 const POLL_LEASE_MS = POLL_WORK_TIMEOUT_MS + 10_000;
 // Rollout note (#669 review, #675): a finish handler older than this claim marker deletes
 // its state row without checking return_to, so it could consume a row this handler has
-// claimed. Postora runs a single edge-runtime `functions` container that a deploy replaces
-// as a whole (docs/runbooks/deploy-edge-function.md), so old and new handlers never serve
-// together. If edge functions ever run as several replicas, drain every replica older than
-// the claim marker before routing finish requests to this code.
+// claimed. Note that postora-edge-deploy.sh syncs the mounted functions volume before
+// restarting the single `functions` container: when upgrading from a pre-marker commit,
+// quiesce/drain in-flight finish requests before syncing the live volume unless the edge
+// router guarantees per-worker module isolation; likewise drain pre-marker replicas before
+// routing finish traffic here if multi-replica edge deploys are ever introduced.
 const PKCE_EXCHANGING_MARKER = '{"kind":"pkce","exchanging":true}';
 
 function formatExchangeHttpError(

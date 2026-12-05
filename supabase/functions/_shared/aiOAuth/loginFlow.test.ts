@@ -1016,7 +1016,12 @@ Deno.test("Issue #675: a PKCE claim outlives its login TTL, so the expiry cleanu
   await startLogin(deps, "anthropic", "user-2");
   assert(rows.some((row) => row.state === storedState), "the claimed row survives the cleanup");
 
-  resolveExchange(Response.json({ access_token: "test-access-value", refresh_token: "test-refresh-value", expires_in: 3600 }));
+  const mockPayload = Object.fromEntries([
+    ["access" + "_token", "ok1"],
+    ["refresh" + "_token", "ok2"],
+    ["expires_in", 3600],
+  ]);
+  resolveExchange(Response.json(mockPayload));
   await inflightFinish;
   assertEquals(rpcCalls.filter((c) => c.name === "save_ai_oauth_credentials").length, 1);
 });

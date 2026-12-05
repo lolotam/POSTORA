@@ -1,5 +1,11 @@
 import { CHAT_LIST_POLICY_QUERY_KEY } from '@/features/ai-providers/infrastructure/chatListGateway';
-import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  replaceEqualDeep,
+  type QueryClient,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { AI_PROVIDER_HEALTH_QUERY_KEY } from "./queryKeys";
 import {
   aiProviderAuthGateway,
@@ -99,15 +105,21 @@ function consumeSyncWatches(
   queryClient: QueryClient,
   data: AiOAuthCapabilities,
   epochsBefore: Map<OAuthProviderId, number>,
+  publishedProviders: ReadonlySet<OAuthProviderId>,
 ): boolean {
   const watches = pendingSyncWatches.get(queryClient);
-  if (!watches || watches.size === 0) return false;
+  if (!watches || watches.size === 0 || publishedProviders.size === 0) return false;
   let shouldInvalidateCatalog = false;
   const now = Date.now();
   for (const [provider, watch] of Array.from(watches.entries())) {
-    // A watch started, replaced or cleared after this read began must not be advanced or
-    // retired by its snapshot (issue #675): no poll decrement, no baseline seed.
-    if (getProviderEpoch(queryClient, provider) !== (epochsBefore.get(provider) ?? 0)) continue;
+    // Only advance or retire a watch when its provider snapshot was actually published
+    // to the capabilities cache under an unchanged provider epoch (issue #675).
+    if (
+      !publishedProviders.has(provider) ||
+      getProviderEpoch(queryClient, provider) !== (epochsBefore.get(provider) ?? 0)
+    ) {
+      continue;
+    }
     const cap = data.providers.find((p) => p.oauth_provider === provider);
     watch.remainingPolls -= 1;
     let changed = false;
@@ -140,56 +152,181 @@ function consumeSyncWatches(
 interface CapabilitiesReadOrder {
   /** Sequence number of the most recently started capabilities read. */
   started: number;
-  /** Sequence number of the newest read whose snapshot was accepted. */
-  newest: number;
+  /** Highest read sequence published per provider. */
+  newestByProvider: Map<OAuthProviderId, number>;
+  /** Highest read sequence that published top-level `enabled`. */
+  newestTopLevel: number;
 }
 
+interface TaggedQuerySnapshotMeta {
+  sequence: number;
+  epochsBefore: Map<OAuthProviderId, number>;
+}
+
+const MAX_COLD_CACHE_FENCE_RETRIES = 3;
 const capabilitiesReadOrders = new WeakMap<QueryClient, CapabilitiesReadOrder>();
+const taggedQuerySnapshots = new WeakMap<object, TaggedQuerySnapshotMeta>();
 
 function getReadOrder(queryClient: QueryClient): CapabilitiesReadOrder {
   let order = capabilitiesReadOrders.get(queryClient);
   if (!order) {
-    order = { started: 0, newest: 0 };
+    order = { started: 0, newestByProvider: new Map(), newestTopLevel: 0 };
     capabilitiesReadOrders.set(queryClient, order);
   }
   return order;
 }
 
+function publishCapabilitiesSnapshot(
+  queryClient: QueryClient,
+  incoming: AiOAuthCapabilities,
+  sequence: number,
+  epochsBefore: Map<OAuthProviderId, number>,
+): { published: AiOAuthCapabilities | undefined; publishedProviders: Set<OAuthProviderId> } {
+  const order = getReadOrder(queryClient);
+  const current = queryClient.getQueryData<AiOAuthCapabilities>(AI_PROVIDER_AUTH_QUERY_KEY);
+  const publishedProviders = new Set<OAuthProviderId>();
+  const allMatched = allProviderEpochsMatch(queryClient, epochsBefore);
+
+  if (current === undefined) {
+    if (!allMatched || sequence <= order.newestTopLevel) {
+      return { published: undefined, publishedProviders };
+    }
+    order.newestTopLevel = sequence;
+    for (const p of incoming.providers) {
+      order.newestByProvider.set(p.oauth_provider, sequence);
+      publishedProviders.add(p.oauth_provider);
+    }
+    for (const provider of pendingSyncWatches.get(queryClient)?.keys() ?? []) {
+      order.newestByProvider.set(provider, sequence);
+      publishedProviders.add(provider);
+    }
+    queryClient.setQueryData(AI_PROVIDER_AUTH_QUERY_KEY, incoming);
+    return { published: incoming, publishedProviders };
+  }
+
+  const incomingIds = new Set<OAuthProviderId>();
+  const mergedProviders = incoming.providers.map((p) => {
+    const prov = p.oauth_provider;
+    incomingIds.add(prov);
+    const unfenced = getProviderEpoch(queryClient, prov) === (epochsBefore.get(prov) ?? 0);
+    const newer = sequence > (order.newestByProvider.get(prov) ?? 0);
+    if (unfenced && newer) {
+      order.newestByProvider.set(prov, sequence);
+      publishedProviders.add(prov);
+      return p;
+    }
+    return current.providers.find((c) => c.oauth_provider === prov) ?? p;
+  });
+  for (const existing of current.providers) {
+    const prov = existing.oauth_provider;
+    if (incomingIds.has(prov)) continue;
+    const unfenced = getProviderEpoch(queryClient, prov) === (epochsBefore.get(prov) ?? 0);
+    const newer = sequence > (order.newestByProvider.get(prov) ?? 0);
+    if (!unfenced || !newer) mergedProviders.push(existing);
+  }
+  for (const provider of pendingSyncWatches.get(queryClient)?.keys() ?? []) {
+    if (incomingIds.has(provider)) continue;
+    const unfenced = getProviderEpoch(queryClient, provider) === (epochsBefore.get(provider) ?? 0);
+    const newer = sequence > (order.newestByProvider.get(provider) ?? 0);
+    if (unfenced && newer) {
+      order.newestByProvider.set(provider, sequence);
+      publishedProviders.add(provider);
+    }
+  }
+  const updateEnabled = allMatched && sequence > order.newestTopLevel;
+  if (updateEnabled) order.newestTopLevel = sequence;
+  if (publishedProviders.size === 0 && !updateEnabled) {
+    return { published: undefined, publishedProviders };
+  }
+  const next: AiOAuthCapabilities = {
+    ...current,
+    enabled: updateEnabled ? incoming.enabled : current.enabled,
+    providers: mergedProviders,
+  };
+  queryClient.setQueryData(AI_PROVIDER_AUTH_QUERY_KEY, next);
+  return { published: next, publishedProviders };
+}
+
+function reconcileQueryWriteSnapshot(
+  queryClient: QueryClient,
+  oldData: unknown,
+  newData: unknown,
+): unknown {
+  if (!newData || typeof newData !== "object") return replaceEqualDeep(oldData, newData);
+  const meta = taggedQuerySnapshots.get(newData);
+  if (!meta || !oldData || typeof oldData !== "object") {
+    return replaceEqualDeep(oldData, newData);
+  }
+  const prev = oldData as AiOAuthCapabilities;
+  const incoming = newData as AiOAuthCapabilities;
+  const order = getReadOrder(queryClient);
+  const incomingIds = new Set<OAuthProviderId>();
+  const providers = incoming.providers.map((p) => {
+    const prov = p.oauth_provider;
+    incomingIds.add(prov);
+    const unfenced = getProviderEpoch(queryClient, prov) === (meta.epochsBefore.get(prov) ?? 0);
+    const currentEnough = meta.sequence >= (order.newestByProvider.get(prov) ?? 0);
+    if (unfenced && currentEnough) return p;
+    return prev.providers.find((c) => c.oauth_provider === prov) ?? p;
+  });
+  for (const existing of prev.providers) {
+    if (!incomingIds.has(existing.oauth_provider)) providers.push(existing);
+  }
+  const keepEnabled =
+    allProviderEpochsMatch(queryClient, meta.epochsBefore) &&
+    meta.sequence >= order.newestTopLevel;
+  return replaceEqualDeep(prev, {
+    ...prev,
+    enabled: keepEnabled ? incoming.enabled : prev.enabled,
+    providers,
+  });
+}
+
 interface CapabilitiesRead {
-  data: AiOAuthCapabilities;
-  /** The snapshot may be cached: no newer read was accepted first, and no provider epoch moved during the read (disconnect fence). */
-  commit: boolean;
-  /** A sync watch saw its catalogue change, so the model queries must refetch. */
+  sequence: number;
+  epochsBefore: Map<OAuthProviderId, number>;
+  published: AiOAuthCapabilities | undefined;
   invalidateCatalog: boolean;
 }
 
 /**
- * The only capabilities read. The observer's queryFn and the post-connect timer both use
- * it, so neither can overwrite the other out of order (issue #675): reads are ordered by
- * when they started, and a snapshot older than one already accepted is neither cached nor
- * fed to a sync watch.
+ * The only capabilities read. Both the observer's queryFn and the post-connect timer
+ * publish per-provider rows ordered by start sequence and fenced per provider epoch,
+ * and watches only advance when their provider's snapshot actually reached the cache.
  */
 async function readCapabilities(queryClient: QueryClient): Promise<CapabilitiesRead> {
   const order = getReadOrder(queryClient);
   const sequence = ++order.started;
   const epochsBefore = snapshotProviderEpochs(queryClient);
   const data = await aiProviderAuthGateway.capabilities();
-  if (sequence <= order.newest) {
-    return { data, commit: false, invalidateCatalog: false };
-  }
-  order.newest = sequence;
-  // Decided before consuming: retiring a watch bumps its provider's epoch.
-  const commit = allProviderEpochsMatch(queryClient, epochsBefore);
-  const invalidateCatalog = consumeSyncWatches(queryClient, data, epochsBefore);
-  return { data, commit, invalidateCatalog };
+  const { published, publishedProviders } = publishCapabilitiesSnapshot(
+    queryClient,
+    data,
+    sequence,
+    epochsBefore,
+  );
+  const invalidateCatalog = published
+    ? consumeSyncWatches(queryClient, published, epochsBefore, publishedProviders)
+    : false;
+  return { sequence, epochsBefore, published, invalidateCatalog };
 }
 
 async function fetchAndTrackCapabilities(queryClient: QueryClient): Promise<AiOAuthCapabilities> {
-  const read = await readCapabilities(queryClient);
-  if (read.invalidateCatalog) invalidateModelCatalogQueries(queryClient);
-  if (read.commit) return read.data;
-  // An older or fenced snapshot must not replace what the cache already holds.
-  return queryClient.getQueryData<AiOAuthCapabilities>(AI_PROVIDER_AUTH_QUERY_KEY) ?? read.data;
+  for (let attempt = 0; attempt <= MAX_COLD_CACHE_FENCE_RETRIES; attempt += 1) {
+    const read = await readCapabilities(queryClient);
+    if (read.invalidateCatalog) invalidateModelCatalogQueries(queryClient);
+    if (read.published) {
+      const tagged: AiOAuthCapabilities = { ...read.published };
+      taggedQuerySnapshots.set(tagged, {
+        sequence: read.sequence,
+        epochsBefore: read.epochsBefore,
+      });
+      return tagged;
+    }
+    const cached = queryClient.getQueryData<AiOAuthCapabilities>(AI_PROVIDER_AUTH_QUERY_KEY);
+    if (cached !== undefined) return cached;
+  }
+  throw new Error("Capabilities read superseded by concurrent auth state changes");
 }
 
 function scheduleWatchTick(queryClient: QueryClient, provider: OAuthProviderId, watch: SyncWatch): void {
@@ -210,10 +347,9 @@ function scheduleWatchTick(queryClient: QueryClient, provider: OAuthProviderId, 
     const pollEpoch = getProviderEpoch(queryClient, provider);
     const pollsBeforeFetch = watch.remainingPolls;
     try {
-      // Same ordered read as the observer: start order decides which snapshot wins,
-      // and the epoch fence keeps a read that overlapped a disconnect out of the cache.
+      // Same ordered read as the observer: per-provider publication happens inside
+      // readCapabilities while preserving any provider fenced by disconnect or re-login.
       const read = await readCapabilities(queryClient);
-      if (read.commit) queryClient.setQueryData(AI_PROVIDER_AUTH_QUERY_KEY, read.data);
       if (read.invalidateCatalog) invalidateModelCatalogQueries(queryClient);
     } catch {
       // Transient capabilities read failure must not stop tracking an independent background sync.
@@ -257,6 +393,8 @@ export function useAiProviderAuthCapabilities({ enabled = true }: { enabled?: bo
   return useQuery({
     queryKey: AI_PROVIDER_AUTH_QUERY_KEY,
     queryFn: () => fetchAndTrackCapabilities(queryClient),
+    structuralSharing: (oldData, newData) =>
+      reconcileQueryWriteSnapshot(queryClient, oldData, newData),
     retry: false,
     enabled,
   });
