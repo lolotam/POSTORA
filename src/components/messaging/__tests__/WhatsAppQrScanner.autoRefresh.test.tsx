@@ -977,4 +977,59 @@ describe("WhatsAppQrScanner expiry", () => {
     });
     expect(invoke).toHaveBeenCalledTimes(1);
   });
+
+  it("ignores a stale instance_not_found response from a previous account and keeps the new account's timers running", async () => {
+    let resolveAcc1!: (value: { data: unknown; error: unknown }) => void;
+    const acc1FirstPoll = new Promise<{ data: unknown; error: unknown }>((resolve) => {
+      resolveAcc1 = resolve;
+    });
+    let resolveAcc2!: (value: { data: unknown; error: unknown }) => void;
+    const acc2FirstPoll = new Promise<{ data: unknown; error: unknown }>((resolve) => {
+      resolveAcc2 = resolve;
+    });
+    let acc2PollCount = 0;
+
+    invoke.mockImplementation((_name: string, options: { body: { social_account_id?: string } }) => {
+      if (options.body.social_account_id === "acc-1") {
+        return acc1FirstPoll;
+      }
+      acc2PollCount += 1;
+      if (acc2PollCount === 1) {
+        return acc2FirstPoll;
+      }
+      return Promise.resolve({ data: { qr: "acc2-qr-next", state: "connecting" }, error: null });
+    });
+
+    const { rerender } = render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    rerender(<WhatsAppQrScanner socialAccountId="acc-2" onComplete={vi.fn()} />);
+
+    // Stale instance_not_found from acc-1 lands before acc-2's first response.
+    await act(async () => {
+      resolveAcc1({ data: { qr: null, state: "instance_not_found" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(
+      screen.queryByText("This WhatsApp setup session is no longer available. Close this dialog and restart setup."),
+    ).not.toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(2);
+
+    await act(async () => {
+      resolveAcc2({ data: { qr: "acc2-qr", state: "connecting" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,acc2-qr",
+    );
+    expect(screen.getByText("45s remaining")).toBeInTheDocument();
+
+    // Advance 2s: countdown ticks down and acc-2's polling interval continues firing.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(acc2PollCount).toBe(2);
+    expect(screen.getByText("43s remaining")).toBeInTheDocument();
+  });
 });

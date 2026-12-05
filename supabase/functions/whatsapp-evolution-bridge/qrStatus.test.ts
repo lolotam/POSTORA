@@ -951,7 +951,85 @@ Deno.test("buildQrStatusDeps: instance_not_found + open writes a system_logs ref
   });
 });
 
-Deno.test("getQrStatusResult: instance_not_found + open bounds hanging logMissingInstance to ~250ms and still returns instance_not_found (issue #639)", async () => {
+async function flushMicrotasks(): Promise<void> {
+  for (let index = 0; index < 40; index++) await Promise.resolve();
+}
+
+interface FakeTimeoutClock {
+  delays: number[];
+  fireNext(): void;
+  clearedCount(): number;
+}
+
+async function withFakeTimeouts<T>(fn: (clock: FakeTimeoutClock) => Promise<T>): Promise<T> {
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const timers = new Map<number, () => void>();
+  const delays: number[] = [];
+  let nextId = 1;
+  let cleared = 0;
+
+  globalThis.setTimeout = ((handler: Parameters<typeof setTimeout>[0], timeout?: number, ...args: unknown[]) => {
+    const id = nextId++;
+    delays.push(typeof timeout === "number" ? timeout : 0);
+    timers.set(id, () => {
+      if (typeof handler === "function") {
+        (handler as (...cbArgs: unknown[]) => void)(...args);
+      }
+    });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+
+  globalThis.clearTimeout = ((id?: number) => {
+    if (id !== undefined && timers.delete(id)) {
+      cleared += 1;
+    }
+  }) as typeof clearTimeout;
+
+  try {
+    return await fn({
+      delays,
+      fireNext() {
+        const first = timers.entries().next();
+        if (first.done) throw new Error("No pending fake timeout to fire");
+        const [id, callback] = first.value;
+        timers.delete(id);
+        callback();
+      },
+      clearedCount: () => cleared,
+    });
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+  }
+}
+
+async function withEdgeRuntime<T>(
+  runtime: { waitUntil(promise: Promise<unknown>): void } | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const globalWithRuntime = globalThis as typeof globalThis & {
+    EdgeRuntime?: { waitUntil(promise: Promise<unknown>): void };
+  };
+  const hadOwn = Object.prototype.hasOwnProperty.call(globalWithRuntime, "EdgeRuntime");
+  const previous = globalWithRuntime.EdgeRuntime;
+  if (runtime === undefined) {
+    delete globalWithRuntime.EdgeRuntime;
+  } else {
+    globalWithRuntime.EdgeRuntime = runtime;
+  }
+  try {
+    return await fn();
+  } finally {
+    if (hadOwn) {
+      globalWithRuntime.EdgeRuntime = previous;
+    } else {
+      delete globalWithRuntime.EdgeRuntime;
+    }
+  }
+}
+
+Deno.test("getQrStatusResult: instance_not_found + open bounds slow logMissingInstance at 250ms deterministically and hands pending write to EdgeRuntime.waitUntil (issue #639)", async () => {
   const getQrStatusResult = await loadGetQrStatusResult();
   const { deps, calls } = createDeps({
     save: { data: { ok: false, reason: "instance_not_found" }, error: null },
@@ -959,26 +1037,105 @@ Deno.test("getQrStatusResult: instance_not_found + open bounds hanging logMissin
   });
 
   const loggedAccounts: string[] = [];
-  const boundedDeps = {
-    ...deps,
-    logMissingInstance: (accountId: string) => {
-      loggedAccounts.push(accountId);
-      return new Promise<void>(() => {});
-    },
-  };
-
-  const startedAt = performance.now();
-  const result = await getQrStatusResult(boundedDeps, {
-    account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
-    instance: { instance_name: "postora_acc-1", last_qr: null },
-    refreshQr: true,
+  const waitUntilPromises: Promise<unknown>[] = [];
+  let resolveLog!: () => void;
+  let logSettled = false;
+  const pendingLog = new Promise<void>((resolve) => {
+    resolveLog = () => {
+      logSettled = true;
+      resolve();
+    };
   });
-  const elapsedMs = performance.now() - startedAt;
 
-  assertEquals(result.state, "instance_not_found");
-  assertEquals(loggedAccounts, ["acc-1"]);
-  assert(elapsedMs >= 200 && elapsedMs < 1000, `Expected bounded wait ~250ms, got ${elapsedMs}ms`);
-  assertEquals(calls.filter((c) => c.target === "reconcile").length, 0);
+  await withEdgeRuntime({ waitUntil: (promise) => waitUntilPromises.push(promise) }, async () => {
+    await withFakeTimeouts(async (clock) => {
+      const boundedDeps = {
+        ...deps,
+        logMissingInstance: (accountId: string) => {
+          loggedAccounts.push(accountId);
+          return pendingLog;
+        },
+      };
+
+      let resultSettled = false;
+      const resultPromise = getQrStatusResult(boundedDeps, {
+        account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+        instance: { instance_name: "postora_acc-1", last_qr: null },
+        refreshQr: true,
+      }).then((value: unknown) => {
+        resultSettled = true;
+        return value as { state: string };
+      });
+
+      await flushMicrotasks();
+      assertEquals(loggedAccounts, ["acc-1"]);
+      assertEquals(clock.delays, [250]);
+      assertEquals(resultSettled, false);
+      assertEquals(waitUntilPromises.length, 0);
+
+      clock.fireNext();
+      await flushMicrotasks();
+
+      const result = await resultPromise;
+      assertEquals(resultSettled, true);
+      assertEquals(result.state, "instance_not_found");
+      assertEquals(logSettled, false);
+      assertEquals(waitUntilPromises.length, 1);
+      assertEquals(calls.filter((c) => c.target === "reconcile").length, 0);
+
+      resolveLog();
+      await Promise.all(waitUntilPromises);
+      assertEquals(logSettled, true);
+    });
+  });
+});
+
+Deno.test("getQrStatusResult: instance_not_found + open clears the 250ms timer without waitUntil when logMissingInstance settles first, and tolerates missing EdgeRuntime (issue #639)", async () => {
+  const getQrStatusResult = await loadGetQrStatusResult();
+  const { deps } = createDeps({
+    save: { data: { ok: false, reason: "instance_not_found" }, error: null },
+    connectionState: () => Promise.resolve({ instance: { state: "open" } }),
+  });
+
+  const waitUntilPromises: Promise<unknown>[] = [];
+  await withEdgeRuntime({ waitUntil: (promise) => waitUntilPromises.push(promise) }, async () => {
+    await withFakeTimeouts(async (clock) => {
+      const result = await getQrStatusResult(
+        { ...deps, logMissingInstance: () => Promise.resolve() },
+        {
+          account: { id: "acc-fast", platform_user_id: "pending_acc-fast", is_active: false, account_metadata: {} },
+          instance: { instance_name: "postora_acc-fast", last_qr: null },
+          refreshQr: true,
+        },
+      );
+      assertEquals(result.state, "instance_not_found");
+      assertEquals(waitUntilPromises.length, 0);
+      assertEquals(clock.clearedCount(), 1);
+    });
+  });
+
+  await withEdgeRuntime(undefined, async () => {
+    await withFakeTimeouts(async (clock) => {
+      let settled = false;
+      const resultPromise = getQrStatusResult(
+        { ...deps, logMissingInstance: () => new Promise<void>(() => {}) },
+        {
+          account: { id: "acc-no-rt", platform_user_id: "pending_acc-no-rt", is_active: false, account_metadata: {} },
+          instance: { instance_name: "postora_acc-no-rt", last_qr: null },
+          refreshQr: true,
+        },
+      ).then((value: unknown) => {
+        settled = true;
+        return value as { state: string };
+      });
+
+      await flushMicrotasks();
+      assertEquals(settled, false);
+      clock.fireNext();
+      await flushMicrotasks();
+      assertEquals((await resultPromise).state, "instance_not_found");
+    });
+  });
 });
 
 Deno.test("getQrStatusResult: instance_not_found + open still returns instance_not_found when logMissingInstance rejects (issue #639)", async () => {

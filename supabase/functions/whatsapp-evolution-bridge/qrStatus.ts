@@ -123,6 +123,11 @@ async function recordMissingInstanceRefusal(
       console.warn(
         `[whatsapp-evolution-bridge] account ${accountId}: missing-instance refusal log exceeded ${MISSING_INSTANCE_LOG_TIMEOUT_MS}ms`,
       );
+      const edgeRuntime = (globalThis as { EdgeRuntime?: { waitUntil?: (promise: Promise<unknown>) => void } })
+        .EdgeRuntime;
+      if (typeof edgeRuntime?.waitUntil === "function") {
+        edgeRuntime.waitUntil(logWrite);
+      }
     }
   } finally {
     if (timer !== undefined) clearTimeout(timer);
