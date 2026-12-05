@@ -55,6 +55,62 @@ type PlatformNodeData = {
   scheduledAt?: string;
 };
 
+async function cleanupCreatedMediaRows(mediaFileIds: string[]): Promise<void> {
+  if (mediaFileIds.length === 0) return;
+  try {
+    const cleanupResult = await supabase
+      .from("media_files")
+      .delete()
+      .in("id", mediaFileIds);
+    if (cleanupResult?.error) {
+      console.error("Media cleanup error:", cleanupResult.error);
+    }
+  } catch (cleanupError) {
+    console.error("Media cleanup error:", cleanupError);
+  }
+}
+
+async function persistWorkflowMediaFiles(
+  userId: string,
+  mediaFiles: ReadonlyArray<{ url: string; type: string }>,
+): Promise<string[]> {
+  if (mediaFiles.length === 0) return [];
+
+  const rows = mediaFiles.map((media) => ({
+    user_id: userId,
+    file_path: media.url,
+    file_type: media.type,
+    mime_type: media.type === "video" ? "video/mp4" : "image/jpeg",
+  }));
+
+  const { data: mediaRecords, error } = await supabase
+    .from("media_files")
+    .insert(rows)
+    .select("id");
+
+  if (error) {
+    console.error("Media insert error:", error);
+    throw new Error(
+      isMediaQuotaMessage(error.message)
+        ? mediaQuotaHumanMessage(error.message)
+        : error.message || "Failed to save media attachment.",
+    );
+  }
+
+  const mediaFileIds = Array.isArray(mediaRecords)
+    ? mediaRecords
+        .map((record) => record?.id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+
+  if (mediaFileIds.length !== mediaFiles.length) {
+    await cleanupCreatedMediaRows(mediaFileIds);
+    throw new Error("Failed to save media attachment.");
+  }
+
+  return mediaFileIds;
+}
+
 export function useCanvasWorkflow() {
   const { user } = useAuth();
   const { toast } = useToast();
@@ -333,38 +389,11 @@ export function useCanvasWorkflow() {
 
       const platforms = enabledPlatforms.length > 0 ? enabledPlatforms : [...new Set(selectedAccountIds.map(() => 'unknown'))];
 
-      // Create media file records
-      const mediaFileIds: string[] = [];
-      let lastMediaInsertError: string | null = null;
-      if (mediaFiles.length > 0) {
-        for (const media of mediaFiles) {
-          const { data: mediaRecord, error } = await supabase
-            .from("media_files")
-            .insert({
-              user_id: user.id,
-              file_path: media.url,
-              file_type: media.type,
-              mime_type: media.type === "video" ? "video/mp4" : "image/jpeg",
-            })
-            .select("id")
-            .single();
-          if (error) {
-            if (isMediaQuotaMessage(error.message)) {
-              // The post is not created: remove the rows this run already added.
-              if (mediaFileIds.length > 0) await supabase.from("media_files").delete().in("id", mediaFileIds);
-              throw new Error(mediaQuotaHumanMessage(error.message));
-            }
-            console.error("Media insert error:", error);
-            lastMediaInsertError = error.message;
-          } else if (mediaRecord) {
-            mediaFileIds.push(mediaRecord.id);
-          }
-        }
-      }
+      const scheduledAtIso = scheduledTime ? scheduledTime.toISOString() : null;
+      const publishRequestedAtIso = scheduledTime ? null : new Date().toISOString();
 
-      if (!caption.trim() && mediaFileIds.length === 0) {
-        throw new Error(lastMediaInsertError || "Add a caption or media to publish.");
-      }
+      // Create media file records
+      const mediaFileIds = await persistWorkflowMediaFiles(user.id, mediaFiles);
 
       // Create the post
       const { data: post, error: postError } = await supabase
@@ -375,8 +404,8 @@ export function useCanvasWorkflow() {
           platforms: platforms as string[],
           media_file_ids: mediaFileIds.length > 0 ? mediaFileIds : null,
           status: "pending",
-          publish_requested_at: scheduledTime ? null : new Date().toISOString(),
-          scheduled_at: scheduledTime?.toISOString() || null,
+          publish_requested_at: publishRequestedAtIso,
+          scheduled_at: scheduledAtIso,
           metadata: {
             platform_settings: platformSettings,
             source: "canvas",
