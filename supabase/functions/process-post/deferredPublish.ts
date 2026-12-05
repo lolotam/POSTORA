@@ -620,8 +620,15 @@ export async function casUpdatePendingResponseData(
 ): Promise<{ updated: boolean; error: string | null; responseData: Record<string, unknown> }> {
   const db = supabase as PlatformPostsWriter;
   const nextDeferred = readJsonObject(nextResponseData.deferred);
-  const persistedResponseData = nextDeferred
-    ? { ...nextResponseData, deferred: mergeDeferredFields(freshResponseData, nextDeferred) }
+  const mergedDeferred = nextDeferred ? mergeDeferredFields(freshResponseData, nextDeferred) : null;
+  if (mergedDeferred) {
+    // Explicit `undefined` entries remove obsolete optional keys (e.g. `carousel_children`).
+    for (const [key, value] of Object.entries(mergedDeferred)) {
+      if (value === undefined) delete mergedDeferred[key];
+    }
+  }
+  const persistedResponseData = mergedDeferred
+    ? { ...nextResponseData, deferred: mergedDeferred }
     : nextResponseData;
   const rawDeferred = readJsonObject(freshResponseData.deferred) ??
     (freshDeferral as unknown as Record<string, unknown>);
@@ -636,6 +643,119 @@ export async function casUpdatePendingResponseData(
   const { data: updatedRows, error: updateError } = await updateQuery.select("id");
   if (updateError) return { updated: false, error: updateError.message, responseData: persistedResponseData };
   return { updated: (updatedRows ?? []).length === 1, error: null, responseData: persistedResponseData };
+}
+
+export type CarouselCheckpointResult =
+  | { ok: true; responseData: Record<string, unknown>; deferral: Deferral }
+  | { ok: false; reason: "ownership_lost" | "cas_exhausted" | "error"; error: string };
+
+function validateCheckpointLease(execution: Deferral, nowMs: number): CarouselCheckpointResult | null {
+  const leaseEndMs = Date.parse(execution.claimed_until ?? "");
+  if (!Number.isFinite(leaseEndMs) || leaseEndMs <= nowMs) {
+    return {
+      ok: false,
+      reason: "ownership_lost",
+      error: "Deferred carousel reconciliation lease is missing or expired",
+    };
+  }
+  return null;
+}
+
+async function tryCarouselCheckpointAttempt(
+  db: PlatformPostsWriter,
+  platformPostId: string,
+  execution: Deferral,
+  next: Deferral,
+  now: Date | (() => Date) = () => new Date(),
+): Promise<{ retry: true } | { retry: false; result: CarouselCheckpointResult }> {
+  const getNow = typeof now === "function" ? now : () => now;
+  const preReadLeaseError = validateCheckpointLease(execution, getNow().getTime());
+  if (preReadLeaseError) {
+    return { retry: false, result: preReadLeaseError };
+  }
+  const { data: latestRow, error: readError } = await db
+    .from("platform_posts")
+    .select("status, response_data")
+    .eq("id", platformPostId)
+    .maybeSingle();
+  if (readError) return { retry: false, result: { ok: false, reason: "error", error: readError.message } };
+  const owned = readOwnedDeferredRow(latestRow, execution);
+  if (!owned) {
+    return {
+      retry: false,
+      result: { ok: false, reason: "ownership_lost", error: "Deferred carousel execution ownership changed before checkpoint" },
+    };
+  }
+  const writeNowMs = getNow().getTime();
+  const preWriteLeaseError = validateCheckpointLease(execution, writeNowMs);
+  if (preWriteLeaseError) {
+    return { retry: false, result: preWriteLeaseError };
+  }
+  const leaseEndMs = Date.parse(execution.claimed_until ?? "");
+  const renewedClaimedUntil = new Date(Math.max(leaseEndMs, writeNowMs + GIVE_UP_LEASE_MS)).toISOString();
+  const { freshResponseData, freshDeferral } = owned;
+  const mergedDeferred = mergeDeferredFields(freshResponseData, {
+    container_id: next.container_id,
+    carousel_children: next.carousel_children,
+    claimed_until: renewedClaimedUntil,
+  });
+  const cas = await casUpdatePendingResponseData(
+    db,
+    platformPostId,
+    freshResponseData,
+    freshDeferral,
+    { ...freshResponseData, deferred: mergedDeferred },
+  );
+  if (cas.error) return { retry: false, result: { ok: false, reason: "error", error: cas.error } };
+  if (!cas.updated) return { retry: true };
+  if (getNow().getTime() >= Date.parse(renewedClaimedUntil)) {
+    return {
+      retry: false,
+      result: { ok: false, reason: "ownership_lost", error: "Deferred carousel reconciliation lease expired during checkpoint" },
+    };
+  }
+  const persistedDeferral = readDeferral(cas.responseData) ?? {
+    ...freshDeferral,
+    container_id: next.container_id,
+    claimed_until: renewedClaimedUntil,
+  };
+  persistedDeferral.claimed_until = renewedClaimedUntil;
+  if (next.carousel_children === undefined) delete persistedDeferral.carousel_children;
+  return { retry: false, result: { ok: true, responseData: cas.responseData, deferral: persistedDeferral } };
+}
+
+/**
+ * Re-reads the live pending row, verifies execution ownership and an active lease,
+ * renews `claimed_until` through the subsequent provider publish, merges the parent
+ * container checkpoint onto the live `response_data.deferred` (removing obsolete
+ * `carousel_children` when absent), and persists under a full-JSONB CAS.
+ */
+export async function checkpointDeferredContainer(
+  supabase: unknown,
+  platformPostId: string,
+  execution: Deferral,
+  next: Deferral,
+  now: Date | (() => Date) = () => new Date(),
+): Promise<CarouselCheckpointResult> {
+  if (!execution.container_id) {
+    return { ok: false, reason: "error", error: "Missing deferred container checkpoint" };
+  }
+  const getNow = typeof now === "function" ? now : () => now;
+  const initialLeaseError = validateCheckpointLease(execution, getNow().getTime());
+  if (initialLeaseError) {
+    return initialLeaseError;
+  }
+  const db = supabase as PlatformPostsWriter;
+  const MAX_ATTEMPTS = 3;
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const step = await tryCarouselCheckpointAttempt(db, platformPostId, execution, next, getNow);
+    if (!step.retry) return step.result;
+  }
+  return {
+    ok: false,
+    reason: "cas_exhausted",
+    error: "Could not checkpoint the Threads carousel due to concurrent row updates",
+  };
 }
 
 export type ResumedFailureSettlementResult =
