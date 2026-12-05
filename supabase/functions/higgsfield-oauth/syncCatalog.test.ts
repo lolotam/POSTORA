@@ -39,13 +39,28 @@ function fixture(failure?: "read" | "write") {
       assertEquals(args.p_holder, holder);
       if (failure === "write") return reply({ message: "database failed" }, 400);
       // Atomic boundary: all rows are submitted together and no table write is permitted.
+      let inserted = 0;
+      let updated = 0;
+      const applied_model_ids: string[] = [];
       for (const row of args.p_rows as Array<Record<string, unknown>>) {
         assertEquals(row.auth_method, "api_key");
         const existing = rows.find((r) => r.model_id === row.model_id && r.auth_method === row.auth_method);
-        if (existing) Object.assign(existing, row);
-        else rows.push({ ...row, id: "api-new" });
+        if (existing) {
+          Object.assign(existing, row);
+          updated++;
+        } else {
+          rows.push({ ...row, id: "api-new" });
+          inserted++;
+        }
+        applied_model_ids.push(String(row.model_id));
       }
-      return reply(null);
+      return reply({
+        applied: inserted + updated,
+        skipped: 0,
+        inserted,
+        updated,
+        applied_model_ids,
+      });
     }
     assertEquals(method, "GET", "catalogue rows must be written only in the fenced transaction");
     if (op === "ai_providers") return reply({ id: "provider" });

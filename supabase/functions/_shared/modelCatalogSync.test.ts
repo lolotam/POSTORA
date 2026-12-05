@@ -1,5 +1,5 @@
 // deno-lint-ignore-file no-import-prefix
-import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
+import { assertEquals, assertThrows } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
   type ExistingModelRow, mapAnthropicCatalog, mapDeepSeekCatalog, mapGeminiCatalog, mapIdOnlyChatCatalog,
   mapOpenAICatalog, mapOpenRouterCatalog, mapVercelCatalog, mapXaiCatalog, planCatalogSync,
@@ -409,4 +409,16 @@ Deno.test("Issue #597: catalogue-derived tool_calling refusal can be re-enabled 
   const afterTag = planCatalogSync([rowAfterNegative], upgradedWithTag, new Set());
   assertEquals(afterTag.updates[0].metadata.tool_calling, false);
   assertEquals(supportsAgentApiTools(afterTag.updates[0]), false);
+});
+
+Deno.test("PRRT_kwDOTBx00c6__8Kc: planCatalogSync rejects duplicate model_id entries", () => {
+  const mapped = mapVercelCatalog([
+    { id: "openai/gpt-5.5", name: "First", type: "language" },
+    { id: "openai/gpt-5.5", name: "Second", type: "language" },
+  ]);
+  assertThrows(
+    () => planCatalogSync([], mapped, new Set()),
+    Error,
+    "Duplicate model_id",
+  );
 });

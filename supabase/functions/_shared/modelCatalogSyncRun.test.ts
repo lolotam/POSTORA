@@ -146,9 +146,21 @@ Deno.test("health catalogues use the fenced transaction for both models and stam
     assertEquals(pRows.length, 2);
     assertEquals(pRows.every((r) => r.expected_new === true), true);
     fenced = true;
-    const query = Object.assign(Promise.resolve({ data: { applied: 2, skipped: 0 }, error: null }), {
-      abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query,
-    });
+    const query = Object.assign(
+      Promise.resolve({
+        data: {
+          applied: 2,
+          skipped: 0,
+          inserted: 2,
+          updated: 0,
+          applied_model_ids: ["openai/gpt-5.5", "typesafe-ai/jev"],
+        },
+        error: null,
+      }),
+      {
+        abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query,
+      },
+    );
     return query;
   };
   const report = await runCatalogSync(db, 'vercel', vercelFetch, { leaseHolder: 'request-holder', signal: AbortSignal.timeout(1000) });
@@ -619,7 +631,7 @@ Deno.test("PRRT_kwDOTBx00c6_vvDD: concurrent duplicate insert and conditional PA
   assertEquals(failingPatchDb.writes.some((w) => w.table === "system_settings"), false);
 });
 
-Deno.test("Issue #646: leased RPC sends snapshot control keys and handles skipped counts and RPC errors", async () => {
+Deno.test("Issue #646: leased RPC sends snapshot control keys, derives actual per-operation counts, and handles RPC errors", async () => {
   const { db } = fakeDb({
     models: [
       syncedRow({ id: "m-upd", model_id: "openai/gpt-5.5", name: "Old", is_active: false, metadata: { sync_deactivated: true }, updated_at: "2026-12-04T00:00:00.000Z" }),
@@ -628,11 +640,25 @@ Deno.test("Issue #646: leased RPC sends snapshot control keys and handles skippe
     settings: [],
   });
   let sentRows: Array<Record<string, unknown>> = [];
+  // Partial conflict: openai/fresh (insert) and openai/gone (deactivate) apply;
+  // openai/gpt-5.5 (reactivation update) is skipped due to concurrent admin edit.
   db.rpc = (_name, args) => {
     sentRows = args.p_rows as Array<Record<string, unknown>>;
-    const query = Object.assign(Promise.resolve({ data: { applied: 2, skipped: 1 }, error: null }), {
-      abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query,
-    });
+    const query = Object.assign(
+      Promise.resolve({
+        data: {
+          applied: 2,
+          skipped: 1,
+          inserted: 1,
+          updated: 1,
+          applied_model_ids: ["openai/fresh", "openai/gone"],
+        },
+        error: null,
+      }),
+      {
+        abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query,
+      },
+    );
     return query;
   };
   const partialReport = await runCatalogSync(
@@ -644,7 +670,12 @@ Deno.test("Issue #646: leased RPC sends snapshot control keys and handles skippe
     ]),
     { leaseHolder: "holder-1" },
   );
-  assertEquals(partialReport.skipped, 1);
+  // Planned was: added=1, reactivated=1 (activated=2), updated=1, deactivated=1.
+  // Because openai/gpt-5.5 was skipped, actual counts must be: added=1, activated=1, updated=0, deactivated=1, skipped=1.
+  assertEquals(
+    [partialReport.added, partialReport.activated, partialReport.updated, partialReport.deactivated, partialReport.skipped],
+    [1, 1, 0, 1, 1],
+  );
 
   const byModel = new Map(sentRows.map((r) => [r.model_id, r]));
   const freshRow = byModel.get("openai/fresh")!;
@@ -662,11 +693,56 @@ Deno.test("Issue #646: leased RPC sends snapshot control keys and handles skippe
   assertEquals(deactRow.expected_is_active, true);
   assertEquals(deactRow.expected_updated_at, null);
 
-  // When all leased rows are fenced/skipped (applied: 0), report zeros counts without throwing.
+  // Second partial conflict: reactivation applies, deactivation is skipped -> activated=2, updated=1, deactivated=0.
   db.rpc = () => {
-    const query = Object.assign(Promise.resolve({ data: { applied: 0, skipped: 3 }, error: null }), {
-      abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query,
-    });
+    const query = Object.assign(
+      Promise.resolve({
+        data: {
+          applied: 2,
+          skipped: 1,
+          inserted: 1,
+          updated: 1,
+          applied_model_ids: ["openai/fresh", "openai/gpt-5.5"],
+        },
+        error: null,
+      }),
+      {
+        abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query,
+      },
+    );
+    return query;
+  };
+  const partialReactivateReport = await runCatalogSync(
+    db,
+    "vercel",
+    catalogue([
+      { id: "openai/gpt-5.5", name: "GPT-5.5", type: "language" },
+      { id: "openai/fresh", name: "Fresh", type: "language" },
+    ]),
+    { leaseHolder: "holder-1b" },
+  );
+  assertEquals(
+    [
+      partialReactivateReport.added,
+      partialReactivateReport.activated,
+      partialReactivateReport.updated,
+      partialReactivateReport.deactivated,
+      partialReactivateReport.skipped,
+    ],
+    [1, 2, 1, 0, 1],
+  );
+
+  // When all leased rows are fenced/skipped (applied: 0), report zero counts without throwing.
+  db.rpc = () => {
+    const query = Object.assign(
+      Promise.resolve({
+        data: { applied: 0, skipped: 2, inserted: 0, updated: 0, applied_model_ids: [] },
+        error: null,
+      }),
+      {
+        abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query,
+      },
+    );
     return query;
   };
   const allSkipped = await runCatalogSync(
@@ -675,7 +751,7 @@ Deno.test("Issue #646: leased RPC sends snapshot control keys and handles skippe
     catalogue([{ id: "openai/gpt-5.5", name: "GPT-5.5", type: "language" }]),
     { leaseHolder: "holder-2" },
   );
-  assertEquals([allSkipped.added, allSkipped.activated, allSkipped.updated, allSkipped.deactivated, allSkipped.skipped], [0, 0, 0, 0, 3]);
+  assertEquals([allSkipped.added, allSkipped.activated, allSkipped.updated, allSkipped.deactivated, allSkipped.skipped], [0, 0, 0, 0, 2]);
 
   // A DB error on the RPC still fails before claiming success.
   db.rpc = () => {
@@ -691,7 +767,60 @@ Deno.test("Issue #646: leased RPC sends snapshot control keys and handles skippe
   );
 });
 
-Deno.test("Issue #646: failed patch batch aborts and awaits sibling queries before rejecting", async () => {
+Deno.test("PRRT_kwDOTBx00c6__8KL: null or malformed write_ai_health_catalog RPC results fail the sync", async () => {
+  const malformedResponses: Array<[string, unknown]> = [
+    ["null (void RPC during deploy skew)", null],
+    ["boolean true", true],
+    ["empty object", {}],
+    ["negative skipped", { applied: 2, skipped: -1, inserted: 1, updated: 1, applied_model_ids: ["openai/gpt-5.5"] }],
+    ["non-integer applied", { applied: 0.5, skipped: 0.5, inserted: 0, updated: 0, applied_model_ids: [] }],
+    ["sum mismatch (applied+skipped != submitted)", { applied: 1, skipped: 1, inserted: 1, updated: 0, applied_model_ids: ["openai/gpt-5.5"] }],
+    ["kind mismatch (inserted+updated != applied)", { applied: 1, skipped: 0, inserted: 0, updated: 0, applied_model_ids: ["openai/gpt-5.5"] }],
+    ["unknown applied_model_id", { applied: 1, skipped: 0, inserted: 1, updated: 0, applied_model_ids: ["openai/not-submitted"] }],
+    ["duplicate applied_model_id", { applied: 1, skipped: 0, inserted: 1, updated: 0, applied_model_ids: ["openai/gpt-5.5", "openai/gpt-5.5"] }],
+  ];
+  for (const [label, responseData] of malformedResponses) {
+    const { db } = fakeDb({ models: [], settings: [] });
+    db.rpc = () => {
+      const query = Object.assign(Promise.resolve({ data: responseData, error: null }), {
+        abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query,
+      });
+      return query;
+    };
+    await assertRejects(
+      () => runCatalogSync(db, "vercel", catalogue([{ id: "openai/gpt-5.5", name: "GPT-5.5", type: "language" }]), { leaseHolder: "holder-skew" }),
+      CatalogStorageError,
+      "Model sync failed; see server logs",
+      `Expected failure for ${label}`,
+    );
+  }
+});
+
+Deno.test("PRRT_kwDOTBx00c6__8Kc: duplicate model_ids in upstream catalogue fail before any DB write", async () => {
+  const { db, writes } = fakeDb({ models: [], settings: [] });
+  let rpcCalled = false;
+  db.rpc = () => {
+    rpcCalled = true;
+    throw new Error("must not call rpc");
+  };
+  await assertRejects(
+    () => runCatalogSync(
+      db,
+      "vercel",
+      catalogue([
+        { id: "openai/gpt-5.5", name: "First", type: "language" },
+        { id: "openai/gpt-5.5", name: "Second", type: "language" },
+      ]),
+      { leaseHolder: "holder-dup" },
+    ),
+    CatalogSyncError,
+    "duplicate model_id",
+  );
+  assertEquals(rpcCalled, false);
+  assertEquals(writes.length, 0);
+});
+
+Deno.test("PRRT_kwDOTBx00c6__8KG: failed unleased patch batch drains sibling queries without aborting them", async () => {
   let siblingSettled = false;
   let siblingAborted = false;
   let callIndex = 0;
@@ -736,17 +865,23 @@ Deno.test("Issue #646: failed patch batch aborts and awaits sibling queries befo
             abortSignal: (s: AbortSignal) => { attachedSignal = s; return q; },
             eq: () => q, is: () => q, like: () => q, select: () => q,
             maybeSingle: () => Promise.resolve({ data: null, error: null }),
-            then: (resolve: (v: Result) => void) => {
+            then: (resolve: (v: Result) => void, reject?: (err: unknown) => void) => {
               if (idx === 0) {
-                return Promise.resolve({ data: null, error: { message: "patch failure" } }).then(resolve);
+                return Promise.resolve({ data: null, error: { message: "patch failure" } }).then(resolve, reject);
               }
-              return new Promise<Result>((res) => {
-                attachedSignal?.addEventListener("abort", () => { siblingAborted = true; }, { once: true });
+              return new Promise<Result>((res, rej) => {
+                // Simulate real fetch(): aborting settles the client promise immediately while
+                // the server statement finishes 15ms later. Draining without aborting guarantees
+                // siblingSettled is already true when runCatalogSync rejects.
+                attachedSignal?.addEventListener("abort", () => {
+                  siblingAborted = true;
+                  rej(new DOMException("Aborted", "AbortError"));
+                }, { once: true });
                 setTimeout(() => {
                   siblingSettled = true;
                   res({ data: [{ id: "m2" }], error: null });
                 }, 15);
-              }).then(resolve);
+              }).then(resolve, reject);
             },
           };
           return q as never;
@@ -761,6 +896,19 @@ Deno.test("Issue #646: failed patch batch aborts and awaits sibling queries befo
     ])),
     CatalogStorageError,
   );
-  assertEquals(siblingAborted, true);
+  assertEquals(siblingAborted, false);
   assertEquals(siblingSettled, true);
+});
+
+Deno.test("PRRT_kwDOTBx00c6__8KX: fence migration wraps DROP, CREATE, REVOKE, and GRANT in one transaction", async () => {
+  const migrationUrl = new URL("../../migrations/20261205120000_write_ai_health_catalog_fence.sql", import.meta.url);
+  const sql = await Deno.readTextFile(migrationUrl);
+  const beginIdx = sql.search(/^\s*BEGIN\s*;/m);
+  const dropIdx = sql.indexOf("DROP FUNCTION IF EXISTS public.write_ai_health_catalog");
+  const createIdx = sql.indexOf("CREATE OR REPLACE FUNCTION public.write_ai_health_catalog");
+  const revokeIdx = sql.indexOf("REVOKE ALL ON FUNCTION public.write_ai_health_catalog");
+  const grantIdx = sql.indexOf("GRANT EXECUTE ON FUNCTION public.write_ai_health_catalog");
+  const commitIdx = sql.search(/^\s*COMMIT\s*;/m);
+  assertEquals(beginIdx >= 0, true, "migration must open an explicit BEGIN; transaction");
+  assertEquals(beginIdx < dropIdx && dropIdx < createIdx && createIdx < revokeIdx && revokeIdx < grantIdx && grantIdx < commitIdx, true);
 });

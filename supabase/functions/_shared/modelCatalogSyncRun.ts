@@ -226,33 +226,27 @@ async function runPatchBatch(
   batch: PatchTask[],
   signal: AbortSignal,
 ): Promise<Array<{ task: PatchTask; matched: boolean }>> {
-  const batchController = new AbortController();
-  const onParentAbort = () => batchController.abort(signal.reason);
-  signal.addEventListener("abort", onParentAbort, { once: true });
-  try {
-    const settled = await Promise.allSettled(batch.map(async (task) => {
-      let query = db.from("ai_models").update(task.patch).eq("id", task.orig.id).eq("is_active", task.orig.is_active);
-      if (task.orig.updated_at !== undefined && task.orig.updated_at !== null) {
-        query = query.eq("updated_at", task.orig.updated_at);
-      } else if (task.orig.updated_at === null) {
-        query = query.is("updated_at", null);
-      }
-      const { data, error } = await query.select("id").abortSignal(batchController.signal);
-      if (error) {
-        batchController.abort();
-        throw catalogueWriteError(error);
-      }
-      return { task, matched: Array.isArray(data) && data.length > 0 };
-    }));
-    // Wait for every query in the batch to settle before rejecting so no late
-    // sibling PATCH can outlive a failed sync into a caller's recovery read.
-    for (const entry of settled) {
-      if (entry.status === "rejected") throw entry.reason;
+  // Do not abort sibling PATCHes when one fails: aborting a client-side HTTP
+  // request can settle its Promise before PostgREST finishes the server-side
+  // statement, letting a late write outlive a failed sync into a recovery read.
+  // Callers that need request-timeout atomicity use the leased RPC instead.
+  const settled = await Promise.allSettled(batch.map(async (task) => {
+    let query = db.from("ai_models").update(task.patch).eq("id", task.orig.id).eq("is_active", task.orig.is_active);
+    if (task.orig.updated_at !== undefined && task.orig.updated_at !== null) {
+      query = query.eq("updated_at", task.orig.updated_at);
+    } else if (task.orig.updated_at === null) {
+      query = query.is("updated_at", null);
     }
-    return settled.map((entry) => (entry as PromiseFulfilledResult<{ task: PatchTask; matched: boolean }>).value);
-  } finally {
-    signal.removeEventListener("abort", onParentAbort);
+    const { data, error } = await query.select("id").abortSignal(signal);
+    if (error) {
+      throw catalogueWriteError(error);
+    }
+    return { task, matched: Array.isArray(data) && data.length > 0 };
+  }));
+  for (const entry of settled) {
+    if (entry.status === "rejected") throw entry.reason;
   }
+  return settled.map((entry) => (entry as PromiseFulfilledResult<{ task: PatchTask; matched: boolean }>).value);
 }
 
 async function applyConditionalPatches(
@@ -279,14 +273,60 @@ async function applyConditionalPatches(
   return { updated, reactivated, deactivated };
 }
 
-function parseCatalogRpcCounts(data: unknown): { applied: number; skipped: number } | null {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
-  const record = data as { applied?: unknown; skipped?: unknown };
-  if (typeof record.applied !== "number" || !Number.isFinite(record.applied)) return null;
-  if (typeof record.skipped !== "number" || !Number.isFinite(record.skipped)) return null;
+interface CatalogRpcResult {
+  applied: number;
+  skipped: number;
+  inserted: number;
+  updated: number;
+  appliedModelIds: Set<string>;
+}
+
+const isNonNegativeInt = (v: unknown): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+
+function parseCatalogRpcResult(
+  data: unknown,
+  expectedTotal: number,
+  submittedModelIds: Set<string>,
+): CatalogRpcResult {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    console.warn("[model-sync] write_ai_health_catalog returned non-object response");
+    throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
+  }
+  const record = data as {
+    applied?: unknown;
+    skipped?: unknown;
+    inserted?: unknown;
+    updated?: unknown;
+    applied_model_ids?: unknown;
+  };
+  if (
+    !isNonNegativeInt(record.applied) ||
+    !isNonNegativeInt(record.skipped) ||
+    !isNonNegativeInt(record.inserted) ||
+    !isNonNegativeInt(record.updated) ||
+    record.applied + record.skipped !== expectedTotal ||
+    record.inserted + record.updated !== record.applied ||
+    !Array.isArray(record.applied_model_ids) ||
+    record.applied_model_ids.length !== record.applied
+  ) {
+    console.warn("[model-sync] write_ai_health_catalog returned invalid counts");
+    throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
+  }
+  const appliedModelIds = new Set<string>();
+  for (const id of record.applied_model_ids) {
+    if (typeof id !== "string" || !submittedModelIds.has(id) || appliedModelIds.has(id)) {
+      console.warn("[model-sync] write_ai_health_catalog returned invalid applied_model_ids");
+      throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
+    }
+    appliedModelIds.add(id);
+  }
   return {
-    applied: Math.max(0, record.applied),
-    skipped: Math.max(0, record.skipped),
+    applied: record.applied,
+    skipped: record.skipped,
+    inserted: record.inserted,
+    updated: record.updated,
+    appliedModelIds,
   };
 }
 
@@ -339,6 +379,13 @@ export async function runCatalogSync(
     mapped = source.map(source.list(body));
   }
   if (!mapped.models.length) throw new CatalogSyncError(`${providerCode} returned an empty model catalogue`);
+  const seenModels = new Set<string>();
+  for (const model of mapped.models) {
+    if (seenModels.has(model.model_id)) {
+      throw new CatalogSyncError(`${providerCode} returned duplicate model_id: ${model.model_id}`);
+    }
+    seenModels.add(model.model_id);
+  }
 
   const { data: settings, error: settingsError } = await bounded(db.from("system_settings")
     .select("key, value").like("key", "default_ai_model%"));
@@ -396,16 +443,21 @@ export async function runCatalogSync(
         p_holder: options.leaseHolder, p_rows: leasedRows, p_stamp_key: stampKey, p_at: now,
       }));
       if (error) throw catalogueWriteError(error);
-      const rpcCounts = parseCatalogRpcCounts(data);
-      if (rpcCounts) {
-        skippedCount = rpcCounts.skipped;
-        if (rpcCounts.applied === 0) {
-          addedCount = 0;
-          reactivatedCount = 0;
-          updatedCount = 0;
-          deactivatedCount = 0;
-        }
+      const submittedModelIds = new Set(leasedRows.map((r) => r.model_id));
+      const rpcResult = parseCatalogRpcResult(data, leasedRows.length, submittedModelIds);
+      const actualAdded = insertRows.filter((r) => rpcResult.appliedModelIds.has(r.model_id)).length;
+      const actualReactivated = plan.updates.filter((u) => u.reactivate && rpcResult.appliedModelIds.has(u.model_id)).length;
+      const actualUpdated = plan.updates.filter((u) => rpcResult.appliedModelIds.has(u.model_id)).length;
+      const actualDeactivated = deactivated.filter((r) => rpcResult.appliedModelIds.has(r.model_id)).length;
+      if (actualAdded !== rpcResult.inserted || actualUpdated + actualDeactivated !== rpcResult.updated) {
+        console.warn("[model-sync] write_ai_health_catalog per-kind counts disagreed with applied_model_ids");
+        throw new CatalogStorageError(GENERIC_SYNC_FAILURE);
       }
+      addedCount = actualAdded;
+      reactivatedCount = actualReactivated;
+      updatedCount = actualUpdated;
+      deactivatedCount = actualDeactivated;
+      skippedCount = rpcResult.skipped;
     } else {
       const writeSignal = options.signal ?? AbortSignal.timeout(WRITE_DEADLINE_MS);
       if (insertRows.length) {

@@ -10,6 +10,9 @@
 --   (d) legacy row without control keys still upserts
 --   (e) expired or unowned lease raises
 --   (f) function is not executable by anon or authenticated (service_role only)
+--   (g) incomplete or contradictory fence control keys raise (never legacy upsert)
+--   (h) duplicate (provider_id, model_id, auth_method) in batch raises
+--   (i) mixed partial batch reports exact inserted/updated/skipped/applied_model_ids
 --
 -- Run with psql AS A SUPERUSER against a THROWAWAY database with every
 -- migration applied. NEVER against production: it writes rows.
@@ -107,8 +110,11 @@ BEGIN
     'fence-test-stamp-a',
     v_now
   );
-  IF v_res IS DISTINCT FROM jsonb_build_object('applied', 1, 'skipped', 0) THEN
-    RAISE EXCEPTION 'FAIL: expected applied=1, skipped=0 on new insert, got %', v_res;
+  IF v_res IS DISTINCT FROM jsonb_build_object(
+    'applied', 1, 'skipped', 0, 'inserted', 1, 'updated', 0,
+    'applied_model_ids', jsonb_build_array('fence-new-model')
+  ) THEN
+    RAISE EXCEPTION 'FAIL: expected applied=1, skipped=0, inserted=1, updated=0 on new insert, got %', v_res;
   END IF;
   IF NOT EXISTS (
     SELECT 1 FROM public.ai_models
@@ -139,7 +145,10 @@ BEGIN
     'fence-test-stamp-a2',
     clock_timestamp()
   );
-  IF v_res IS DISTINCT FROM jsonb_build_object('applied', 0, 'skipped', 1) THEN
+  IF v_res IS DISTINCT FROM jsonb_build_object(
+    'applied', 0, 'skipped', 1, 'inserted', 0, 'updated', 0,
+    'applied_model_ids', '[]'::jsonb
+  ) THEN
     RAISE EXCEPTION 'FAIL: expected applied=0, skipped=1 on duplicate expected_new, got %', v_res;
   END IF;
   IF EXISTS (
@@ -213,7 +222,10 @@ BEGIN
     clock_timestamp()
   );
 
-  IF v_res IS DISTINCT FROM jsonb_build_object('applied', 0, 'skipped', 1) THEN
+  IF v_res IS DISTINCT FROM jsonb_build_object(
+    'applied', 0, 'skipped', 1, 'inserted', 0, 'updated', 0,
+    'applied_model_ids', '[]'::jsonb
+  ) THEN
     RAISE EXCEPTION 'FAIL: expected applied=0, skipped=1 on stale snapshot, got %', v_res;
   END IF;
 
@@ -230,7 +242,12 @@ BEGIN
     RAISE EXCEPTION 'FAIL: freshness stamp advanced despite skipped=1 (got %)', v_stamp_at;
   END IF;
 
-  -- Mixed batch: one valid expected_new insert + one stale fenced update -> applied=1, skipped=1, stamp still held back.
+  -- Seed a matching update row to test a 3-way mixed batch (insert + applied update + stale update).
+  DELETE FROM public.ai_models WHERE provider_id = v_provider AND model_id = 'fence-mixed-upd-model' AND auth_method = 'api_key';
+  INSERT INTO public.ai_models(provider_id, model_id, name, capabilities, metadata, is_active, updated_at, auth_method)
+    VALUES (v_provider, 'fence-mixed-upd-model', 'Before Mixed', ARRAY['chat'], '{}'::jsonb, true, v_snapshot_updated, 'api_key');
+
+  -- Mixed batch: one valid expected_new insert + one matching update + one stale fenced update -> applied=2 (1 inserted, 1 updated), skipped=1, stamp held back.
   v_res := public.write_ai_health_catalog(
     v_holder,
     jsonb_build_array(
@@ -244,6 +261,18 @@ BEGIN
         'updated_at', clock_timestamp(),
         'auth_method', 'api_key',
         'expected_new', true
+      ),
+      jsonb_build_object(
+        'provider_id', v_provider,
+        'model_id', 'fence-mixed-upd-model',
+        'name', 'After Mixed',
+        'capabilities', jsonb_build_array('chat'),
+        'metadata', '{}'::jsonb,
+        'is_active', true,
+        'updated_at', clock_timestamp(),
+        'auth_method', 'api_key',
+        'expected_is_active', true,
+        'expected_updated_at', v_snapshot_updated
       ),
       jsonb_build_object(
         'provider_id', v_provider,
@@ -261,8 +290,11 @@ BEGIN
     'fence-test-stamp-b',
     clock_timestamp()
   );
-  IF v_res IS DISTINCT FROM jsonb_build_object('applied', 1, 'skipped', 1) THEN
-    RAISE EXCEPTION 'FAIL: expected applied=1, skipped=1 on mixed batch, got %', v_res;
+  IF v_res IS DISTINCT FROM jsonb_build_object(
+    'applied', 2, 'skipped', 1, 'inserted', 1, 'updated', 1,
+    'applied_model_ids', jsonb_build_array('fence-mixed-new-model', 'fence-mixed-upd-model')
+  ) THEN
+    RAISE EXCEPTION 'FAIL: expected applied=2, skipped=1, inserted=1, updated=1 on mixed batch, got %', v_res;
   END IF;
   IF NOT EXISTS (
     SELECT 1 FROM public.ai_models
@@ -324,8 +356,11 @@ BEGIN
     clock_timestamp()
   );
 
-  IF v_res IS DISTINCT FROM jsonb_build_object('applied', 1, 'skipped', 0) THEN
-    RAISE EXCEPTION 'FAIL: expected applied=1, skipped=0 on matching fence, got %', v_res;
+  IF v_res IS DISTINCT FROM jsonb_build_object(
+    'applied', 1, 'skipped', 0, 'inserted', 0, 'updated', 1,
+    'applied_model_ids', jsonb_build_array('fence-match-model')
+  ) THEN
+    RAISE EXCEPTION 'FAIL: expected applied=1, skipped=0, inserted=0, updated=1 on matching fence, got %', v_res;
   END IF;
 
   SELECT name, is_active INTO STRICT v_name, v_active
@@ -383,8 +418,11 @@ BEGIN
     clock_timestamp()
   );
 
-  IF v_res IS DISTINCT FROM jsonb_build_object('applied', 1, 'skipped', 0) THEN
-    RAISE EXCEPTION 'FAIL: expected applied=1, skipped=0 on legacy upsert, got %', v_res;
+  IF v_res IS DISTINCT FROM jsonb_build_object(
+    'applied', 1, 'skipped', 0, 'inserted', 0, 'updated', 1,
+    'applied_model_ids', jsonb_build_array('fence-legacy-model')
+  ) THEN
+    RAISE EXCEPTION 'FAIL: expected applied=1, skipped=0, inserted=0, updated=1 on legacy upsert, got %', v_res;
   END IF;
   SELECT name, is_active INTO STRICT v_name, v_active
     FROM public.ai_models
@@ -425,6 +463,195 @@ BEGIN
     IF SQLERRM NOT LIKE 'Health catalogue lease expired%' THEN RAISE; END IF;
   END;
 END $fence_expired_lease$;
+ROLLBACK;
+
+-- ===========================================================================
+-- (g) Incomplete or contradictory fence controls MUST raise and NEVER fall
+--     through to the legacy unconditional upsert. Also verify explicit null
+--     expected_updated_at matches a stored NULL updated_at.
+-- ===========================================================================
+\echo '--- (g) incomplete or contradictory fence controls raise ---'
+BEGIN;
+DELETE FROM public.cron_run_leases WHERE job = 'ai-provider-health';
+DELETE FROM public.system_settings WHERE key LIKE 'fence-test-stamp%';
+DO $fence_incomplete_controls$
+DECLARE
+  v_holder uuid := gen_random_uuid();
+  v_provider uuid;
+  v_snapshot_updated timestamptz := now() - interval '10 minutes';
+  v_base jsonb;
+  v_case record;
+  v_res jsonb;
+  v_name text;
+  v_active boolean;
+BEGIN
+  INSERT INTO public.ai_providers(provider_code, name, api_endpoint, api_key_env_var, api_type, supports_streaming, is_active)
+    VALUES ('openai', 'OpenAI', 'https://api.openai.com/v1', 'OPENAI_API_KEY', 'openai', true, false)
+    ON CONFLICT (provider_code) DO NOTHING;
+  SELECT id INTO STRICT v_provider FROM public.ai_providers WHERE provider_code = 'openai';
+  PERFORM public.acquire_cron_run_lease('ai-provider-health', v_holder, interval '2 minutes');
+
+  DELETE FROM public.ai_models WHERE provider_id = v_provider AND model_id = 'fence-incomplete-model' AND auth_method = 'api_key';
+  INSERT INTO public.ai_models(provider_id, model_id, name, capabilities, metadata, is_active, updated_at, auth_method)
+    VALUES (v_provider, 'fence-incomplete-model', 'Admin Locked', ARRAY['chat'], '{}'::jsonb, false, v_snapshot_updated, 'api_key');
+
+  v_base := jsonb_build_object(
+    'provider_id', v_provider,
+    'model_id', 'fence-incomplete-model',
+    'name', 'Overwrite Attempt',
+    'capabilities', jsonb_build_array('chat'),
+    'metadata', '{}'::jsonb,
+    'is_active', true,
+    'updated_at', clock_timestamp(),
+    'auth_method', 'api_key'
+  );
+
+  FOR v_case IN
+    SELECT * FROM (VALUES
+      ('expected_new=false alone', v_base || jsonb_build_object('expected_new', false)),
+      ('expected_new=null alone', v_base || jsonb_build_object('expected_new', NULL)),
+      ('expected_is_active=null with expected_updated_at', v_base || jsonb_build_object('expected_is_active', NULL, 'expected_updated_at', v_snapshot_updated)),
+      ('expected_is_active without expected_updated_at', v_base || jsonb_build_object('expected_is_active', false)),
+      ('expected_updated_at alone (non-null)', v_base || jsonb_build_object('expected_updated_at', v_snapshot_updated)),
+      ('expected_updated_at alone (null)', v_base || jsonb_build_object('expected_updated_at', NULL)),
+      ('expected_new=true + expected_is_active', v_base || jsonb_build_object('expected_new', true, 'expected_is_active', false, 'expected_updated_at', v_snapshot_updated)),
+      ('expected_new=true + expected_updated_at', v_base || jsonb_build_object('expected_new', true, 'expected_updated_at', NULL)),
+      ('expected_new=true + expected_is_active=null', v_base || jsonb_build_object('expected_new', true, 'expected_is_active', NULL))
+    ) AS t(label, row_json)
+  LOOP
+    BEGIN
+      PERFORM public.write_ai_health_catalog(v_holder, jsonb_build_array(v_case.row_json), 'fence-test-stamp-g', clock_timestamp());
+      RAISE EXCEPTION 'FAIL: invalid control combination (%) was ACCEPTED', v_case.label;
+    EXCEPTION WHEN invalid_parameter_value THEN
+      NULL;
+    END;
+  END LOOP;
+
+  -- Confirm the Admin Locked row was never modified by any of those invalid calls.
+  SELECT name, is_active INTO STRICT v_name, v_active
+    FROM public.ai_models
+   WHERE provider_id = v_provider AND model_id = 'fence-incomplete-model' AND auth_method = 'api_key';
+  IF v_name IS DISTINCT FROM 'Admin Locked' OR v_active IS DISTINCT FROM false THEN
+    RAISE EXCEPTION 'FAIL: invalid controls modified row (name=%, is_active=%)', v_name, v_active;
+  END IF;
+
+  -- Explicit expected_updated_at = null + expected_is_active = false is a valid fenced update
+  -- (not rejected as incomplete), and fences out a row whose updated_at is non-null.
+  v_res := public.write_ai_health_catalog(
+    v_holder,
+    jsonb_build_array(
+      jsonb_build_object(
+        'provider_id', v_provider,
+        'model_id', 'fence-incomplete-model',
+        'name', 'Null Ts Overwrite Attempt',
+        'capabilities', jsonb_build_array('chat'),
+        'metadata', '{}'::jsonb,
+        'is_active', true,
+        'updated_at', clock_timestamp(),
+        'auth_method', 'api_key',
+        'expected_is_active', false,
+        'expected_updated_at', NULL
+      )
+    ),
+    'fence-test-stamp-g-null-ts',
+    clock_timestamp()
+  );
+  IF v_res IS DISTINCT FROM jsonb_build_object(
+    'applied', 0, 'skipped', 1, 'inserted', 0, 'updated', 0,
+    'applied_model_ids', '[]'::jsonb
+  ) THEN
+    RAISE EXCEPTION 'FAIL: expected explicit null expected_updated_at with expected_is_active to fence safely, got %', v_res;
+  END IF;
+END $fence_incomplete_controls$;
+ROLLBACK;
+
+-- ===========================================================================
+-- (h) Duplicate (provider_id, model_id, auth_method) in a single batch raises.
+-- ===========================================================================
+\echo '--- (h) duplicate target key in batch raises ---'
+BEGIN;
+DELETE FROM public.cron_run_leases WHERE job = 'ai-provider-health';
+DELETE FROM public.system_settings WHERE key LIKE 'fence-test-stamp%';
+DO $fence_duplicate_rows$
+DECLARE
+  v_holder uuid := gen_random_uuid();
+  v_provider uuid;
+  v_snapshot_updated timestamptz := now() - interval '10 minutes';
+  v_name text;
+BEGIN
+  INSERT INTO public.ai_providers(provider_code, name, api_endpoint, api_key_env_var, api_type, supports_streaming, is_active)
+    VALUES ('openai', 'OpenAI', 'https://api.openai.com/v1', 'OPENAI_API_KEY', 'openai', true, false)
+    ON CONFLICT (provider_code) DO NOTHING;
+  SELECT id INTO STRICT v_provider FROM public.ai_providers WHERE provider_code = 'openai';
+  PERFORM public.acquire_cron_run_lease('ai-provider-health', v_holder, interval '2 minutes');
+
+  DELETE FROM public.ai_models WHERE provider_id = v_provider AND model_id IN ('fence-dup-upd', 'fence-dup-new') AND auth_method = 'api_key';
+  INSERT INTO public.ai_models(provider_id, model_id, name, capabilities, metadata, is_active, updated_at, auth_method)
+    VALUES (v_provider, 'fence-dup-upd', 'Original Name', ARRAY['chat'], '{}'::jsonb, true, v_snapshot_updated, 'api_key');
+
+  -- Duplicate update target key in same batch must raise.
+  BEGIN
+    PERFORM public.write_ai_health_catalog(
+      v_holder,
+      jsonb_build_array(
+        jsonb_build_object(
+          'provider_id', v_provider, 'model_id', 'fence-dup-upd', 'name', 'First Write',
+          'capabilities', jsonb_build_array('chat'), 'metadata', '{}'::jsonb,
+          'is_active', true, 'updated_at', clock_timestamp(), 'auth_method', 'api_key',
+          'expected_is_active', true, 'expected_updated_at', v_snapshot_updated
+        ),
+        jsonb_build_object(
+          'provider_id', v_provider, 'model_id', 'fence-dup-upd', 'name', 'Second Write',
+          'capabilities', jsonb_build_array('chat'), 'metadata', '{}'::jsonb,
+          'is_active', true, 'updated_at', clock_timestamp(), 'auth_method', 'api_key',
+          'expected_is_active', true, 'expected_updated_at', v_snapshot_updated
+        )
+      ),
+      'fence-test-stamp-h1',
+      clock_timestamp()
+    );
+    RAISE EXCEPTION 'FAIL: duplicate update target key in batch was ACCEPTED';
+  EXCEPTION WHEN invalid_parameter_value THEN
+    NULL;
+  END;
+
+  SELECT name INTO STRICT v_name
+    FROM public.ai_models
+   WHERE provider_id = v_provider AND model_id = 'fence-dup-upd' AND auth_method = 'api_key';
+  IF v_name IS DISTINCT FROM 'Original Name' THEN
+    RAISE EXCEPTION 'FAIL: duplicate update batch modified row (name=%)', v_name;
+  END IF;
+
+  -- Duplicate insert target key in same batch must raise.
+  BEGIN
+    PERFORM public.write_ai_health_catalog(
+      v_holder,
+      jsonb_build_array(
+        jsonb_build_object(
+          'provider_id', v_provider, 'model_id', 'fence-dup-new', 'name', 'First Insert',
+          'capabilities', jsonb_build_array('chat'), 'metadata', '{}'::jsonb,
+          'is_active', true, 'updated_at', clock_timestamp(), 'auth_method', 'api_key',
+          'expected_new', true
+        ),
+        jsonb_build_object(
+          'provider_id', v_provider, 'model_id', 'fence-dup-new', 'name', 'Second Insert',
+          'capabilities', jsonb_build_array('chat'), 'metadata', '{}'::jsonb,
+          'is_active', true, 'updated_at', clock_timestamp(), 'auth_method', 'api_key',
+          'expected_new', true
+        )
+      ),
+      'fence-test-stamp-h2',
+      clock_timestamp()
+    );
+    RAISE EXCEPTION 'FAIL: duplicate insert target key in batch was ACCEPTED';
+  EXCEPTION WHEN invalid_parameter_value THEN
+    NULL;
+  END;
+
+  IF EXISTS (SELECT 1 FROM public.ai_models WHERE provider_id = v_provider AND model_id = 'fence-dup-new') THEN
+    RAISE EXCEPTION 'FAIL: duplicate insert batch left row behind';
+  END IF;
+END $fence_duplicate_rows$;
 ROLLBACK;
 
 \echo '=== write_ai_health_catalog_fence: ALL CHECKS PASSED ==='
