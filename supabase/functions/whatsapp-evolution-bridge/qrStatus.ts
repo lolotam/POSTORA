@@ -90,6 +90,45 @@ interface QrStatusAdmin {
 
 type BuiltQrStatusDeps = Omit<QrStatusDeps, "autoImport">;
 
+const MISSING_INSTANCE_LOG_TIMEOUT_MS = 250;
+
+/**
+ * Records the missing-instance refusal within a short race budget so a slow
+ * `system_logs` write never delays the `instance_not_found` response.
+ */
+async function recordMissingInstanceRefusal(
+  logMissingInstance: QrStatusDeps["logMissingInstance"],
+  accountId: string,
+): Promise<void> {
+  if (!logMissingInstance) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const logWrite = Promise.resolve()
+    .then(() => logMissingInstance(accountId))
+    .catch((err) => {
+      console.error(
+        `[whatsapp-evolution-bridge] account ${accountId}: missing-instance refusal log failed:`,
+        err instanceof Error ? err.message : "unknown error",
+      );
+    });
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      resolve();
+    }, MISSING_INSTANCE_LOG_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([logWrite, timeout]);
+    if (timedOut) {
+      console.warn(
+        `[whatsapp-evolution-bridge] account ${accountId}: missing-instance refusal log exceeded ${MISSING_INSTANCE_LOG_TIMEOUT_MS}ms`,
+      );
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 /** Removes an Evolution instance whose account was deleted under the poll.
  *
  * Nothing manages the instance any more, so a failed removal is logged, never
@@ -307,7 +346,7 @@ export async function getQrStatusResult(
     // Without a pairing instance row, an open session cannot be activated or synced safely;
     // refuse activation, write a refusal log row (AGENTS.md rule 4), and return an explicit
     // status so the scanner stops waiting immediately instead of polling until 404.
-    await deps.logMissingInstance?.(account.id);
+    await recordMissingInstanceRefusal(deps.logMissingInstance, account.id);
     return {
       success: true,
       social_account_id: account.id,

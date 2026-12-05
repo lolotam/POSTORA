@@ -15,8 +15,13 @@ const translate = vi.hoisted(() => (
   if (!vars || typeof vars !== "object") return template;
   return template.replace(/\{\{(\w+)\}\}/g, (_, name: string) => String(vars[name] ?? ""));
 });
+let freshTranslatePerRender = false;
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: translate }),
+  useTranslation: () => ({
+    t: freshTranslatePerRender
+      ? (...args: Parameters<typeof translate>) => translate(...args)
+      : translate,
+  }),
   initReactI18next: { type: "3rdParty", init: () => {} },
 }));
 
@@ -37,6 +42,7 @@ function refreshCalls(): number {
 describe("WhatsAppQrScanner expiry", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    freshTranslatePerRender = false;
     vi.useFakeTimers();
   });
 
@@ -740,6 +746,11 @@ describe("WhatsAppQrScanner expiry", () => {
       failPoll: () => Promise.resolve({ data: { error: "bridge payload failure" }, error: null }),
       expectedError: "bridge payload failure",
     },
+    {
+      label: "null data and null error",
+      failPoll: () => Promise.resolve({ data: null, error: null }),
+      expectedError: "Unable to read QR status",
+    },
   ])(
     "ignores a stale in-flight open poll after a newer poll fails with $label (issue #618)",
     async ({ failPoll, expectedError }) => {
@@ -802,6 +813,12 @@ describe("WhatsAppQrScanner expiry", () => {
       settleFirst: (resolve: (value: { data: unknown; error: unknown }) => void) =>
         resolve({ data: null, error: { message: "stale invoke failure" } }),
       staleError: "stale invoke failure",
+    },
+    {
+      label: "null data and null error payload",
+      settleFirst: (resolve: (value: { data: unknown; error: unknown }) => void) =>
+        resolve({ data: null, error: null }),
+      staleError: "Unable to read QR status",
     },
   ])(
     "does not let an older poll ($label) overwrite a newer resolved poll in the same microtask checkpoint (issue #639)",
@@ -880,9 +897,84 @@ describe("WhatsAppQrScanner expiry", () => {
     expect(screen.queryByRole("img", { name: "WhatsApp connection QR code" })).not.toBeInTheDocument();
 
     const callsAfterMissing = invoke.mock.calls.length;
+    expect(vi.getTimerCount()).toBe(0);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);
     });
     expect(invoke.mock.calls.length).toBe(callsAfterMissing);
+  });
+
+  it("shows generic status error without unhandled rejection when invoke returns null data and null error on mount, interval, and restartScan", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let pollStep = 0;
+      invoke.mockImplementation(async (_name: string, options: { body: { action?: string } }) => {
+        if (options.body.action === "reconnect_qr") {
+          return { data: { qr: "reconnected-qr", state: "connecting" }, error: null };
+        }
+        pollStep += 1;
+        if (pollStep === 1 || pollStep === 3 || pollStep === 5) {
+          return { data: null, error: null };
+        }
+        if (pollStep === 2) {
+          return { data: { qr: "stored-qr", state: "connecting" }, error: null };
+        }
+        return { data: { qr: null, state: "number_mismatch", expected_last4: "0350" }, error: null };
+      });
+
+      render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+      // Mount poll (#1) returns { data: null, error: null }
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("Unable to read QR status")).toBeInTheDocument();
+
+      // Interval poll (#2) recovers, then interval poll (#3) returns { data: null, error: null }
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(screen.queryByText("Unable to read QR status")).not.toBeInTheDocument();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(screen.getByText("Unable to read QR status")).toBeInTheDocument();
+
+      // Poll (#4) reports mismatch, then restartScan triggers void pollStatus() (#5 -> { data: null, error: null })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+        "src",
+        "data:image/png;base64,reconnected-qr",
+      );
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("does not re-poll when translation function t changes identity across renders", async () => {
+    freshTranslatePerRender = true;
+    invoke.mockResolvedValue({ data: { qr: "stored-qr", state: "connecting" }, error: null });
+
+    const { rerender } = render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    rerender(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(invoke).toHaveBeenCalledTimes(1);
   });
 });

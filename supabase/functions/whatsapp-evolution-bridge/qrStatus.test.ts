@@ -951,6 +951,57 @@ Deno.test("buildQrStatusDeps: instance_not_found + open writes a system_logs ref
   });
 });
 
+Deno.test("getQrStatusResult: instance_not_found + open bounds hanging logMissingInstance to ~250ms and still returns instance_not_found (issue #639)", async () => {
+  const getQrStatusResult = await loadGetQrStatusResult();
+  const { deps, calls } = createDeps({
+    save: { data: { ok: false, reason: "instance_not_found" }, error: null },
+    connectionState: () => Promise.resolve({ instance: { state: "open" } }),
+  });
+
+  const loggedAccounts: string[] = [];
+  const boundedDeps = {
+    ...deps,
+    logMissingInstance: (accountId: string) => {
+      loggedAccounts.push(accountId);
+      return new Promise<void>(() => {});
+    },
+  };
+
+  const startedAt = performance.now();
+  const result = await getQrStatusResult(boundedDeps, {
+    account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+    instance: { instance_name: "postora_acc-1", last_qr: null },
+    refreshQr: true,
+  });
+  const elapsedMs = performance.now() - startedAt;
+
+  assertEquals(result.state, "instance_not_found");
+  assertEquals(loggedAccounts, ["acc-1"]);
+  assert(elapsedMs >= 200 && elapsedMs < 1000, `Expected bounded wait ~250ms, got ${elapsedMs}ms`);
+  assertEquals(calls.filter((c) => c.target === "reconcile").length, 0);
+});
+
+Deno.test("getQrStatusResult: instance_not_found + open still returns instance_not_found when logMissingInstance rejects (issue #639)", async () => {
+  const getQrStatusResult = await loadGetQrStatusResult();
+  const { deps } = createDeps({
+    save: { data: { ok: false, reason: "instance_not_found" }, error: null },
+    connectionState: () => Promise.resolve({ instance: { state: "open" } }),
+  });
+
+  const failingLogDeps = {
+    ...deps,
+    logMissingInstance: () => Promise.reject(new Error("system_logs unavailable")),
+  };
+
+  const result = await getQrStatusResult(failingLogDeps, {
+    account: { id: "acc-1", platform_user_id: "pending_acc-1", is_active: false, account_metadata: {} },
+    instance: { instance_name: "postora_acc-1", last_qr: null },
+    refreshQr: true,
+  });
+
+  assertEquals(result.state, "instance_not_found");
+});
+
 Deno.test("getQrStatusResult: instance_not_found + close on active account deactivates once via reconcile and skips saveConnectionState and autoImport (issue #618 sir8)", async () => {
   const { buildQrStatusDeps, getQrStatusResult } = await import("./qrStatus.ts");
   const rpcCalls: RecordedRpc[] = [];
