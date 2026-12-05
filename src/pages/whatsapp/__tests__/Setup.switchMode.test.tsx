@@ -232,6 +232,18 @@ function NavControls() {
   );
 }
 
+function DashboardDestination() {
+  const navigate = useNavigate();
+  return (
+    <div>
+      <div>Dashboard</div>
+      <button type="button" onClick={() => navigate("/messaging/whatsapp/setup")}>
+        Return to setup
+      </button>
+    </div>
+  );
+}
+
 function renderSetupFlow(initialEntry: string) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -256,7 +268,7 @@ function renderSetupFlow(initialEntry: string) {
               </>
             }
           />
-          <Route path="/dashboard" element={<div>Dashboard</div>} />
+          <Route path="/dashboard" element={<DashboardDestination />} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -2337,5 +2349,167 @@ describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", 
     await waitFor(() => expect(remountedReconnectBtn).toBeEnabled());
     expect(remountedDeleteBtn).toBeEnabled();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("keeps Reconnect and Delete locked and blocks a second reconnect_qr across leaving and returning to the Setup route (Issue #644)", async () => {
+    const deferredRetry = makeDeferred<{
+      data: { success: boolean; qr: string; state: string };
+      error: null;
+    }>();
+    let reconnectCalls = 0;
+
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      const action = options?.body?.action;
+      if (action === "reconnect_qr") {
+        reconnectCalls += 1;
+        if (reconnectCalls === 1) {
+          return Promise.resolve({
+            data: { success: true, social_account_id: "qr-acc-1", qr: "initial-qr", state: "connecting" },
+            error: null,
+          });
+        }
+        if (reconnectCalls === 2) {
+          return deferredRetry.promise;
+        }
+        return Promise.resolve({
+          data: { success: true, social_account_id: "qr-acc-1", qr: "post-settle-qr", state: "connecting" },
+          error: null,
+        });
+      }
+      if (action === "get_qr_status") {
+        return Promise.resolve({
+          data: {
+            success: true,
+            social_account_id: "qr-acc-1",
+            qr: null,
+            state: "number_mismatch",
+            expected_last4: "0350",
+          },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+
+      const initialRow = await screen.findByTestId("reconnectable-account");
+      await userEvent.click(within(initialRow).getByRole("button", { name: "Reconnect" }));
+
+      const dialog = await screen.findByRole("dialog");
+      const retryBtn = await within(dialog).findByRole("button", { name: "Scan the right phone" });
+      await userEvent.click(retryBtn);
+      expect(reconnectCalls).toBe(2);
+
+      // Leave the Setup route completely (unmounting Setup) while the mismatch retry is still pending.
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      await userEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      expect(screen.getByText("Dashboard")).toBeInTheDocument();
+      expect(screen.queryByTestId("reconnectable-account")).not.toBeInTheDocument();
+
+      // Return to Setup while the deferred retry is still in flight: buttons stay locked.
+      await userEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+      const returnedRow = await screen.findByTestId("reconnectable-account");
+      const returnedReconnectBtn = within(returnedRow).getByRole("button", { name: "Reconnect" });
+      const returnedDeleteBtn = within(returnedRow).getByRole("button", { name: "Delete permanently" });
+
+      expect(returnedReconnectBtn).toBeDisabled();
+      expect(returnedDeleteBtn).toBeDisabled();
+
+      // Clicking Reconnect again must not send a second reconnect_qr until the first settles.
+      await userEvent.click(returnedReconnectBtn);
+      expect(reconnectCalls).toBe(2);
+
+      await act(async () => {
+        deferredRetry.resolve({
+          data: { success: true, qr: "retried-qr", state: "connecting" },
+          error: null,
+        });
+        await deferredRetry.promise;
+      });
+
+      await waitFor(() => expect(returnedReconnectBtn).toBeEnabled());
+      expect(returnedDeleteBtn).toBeEnabled();
+
+      // Once settled, a new reconnect attempt is allowed again.
+      await userEvent.click(returnedReconnectBtn);
+      await waitFor(() => expect(reconnectCalls).toBe(3));
+    } finally {
+      deferredRetry.resolve({
+        data: { success: true, qr: "cleanup-qr", state: "connecting" },
+        error: null,
+      });
+    }
+  });
+
+  it("releases the route-level reconnect lock if the deferred retry settles while away from Setup", async () => {
+    const deferredRetry = makeDeferred<{
+      data: { success: boolean; qr: string; state: string };
+      error: null;
+    }>();
+    let reconnectCalls = 0;
+
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      const action = options?.body?.action;
+      if (action === "reconnect_qr") {
+        reconnectCalls += 1;
+        if (reconnectCalls === 1) {
+          return Promise.resolve({
+            data: { success: true, social_account_id: "qr-acc-1", qr: "initial-qr", state: "connecting" },
+            error: null,
+          });
+        }
+        return deferredRetry.promise;
+      }
+      if (action === "get_qr_status") {
+        return Promise.resolve({
+          data: {
+            success: true,
+            social_account_id: "qr-acc-1",
+            qr: null,
+            state: "number_mismatch",
+            expected_last4: "0350",
+          },
+          error: null,
+        });
+      }
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    try {
+      renderSetupFlow("/messaging/whatsapp/setup");
+
+      const initialRow = await screen.findByTestId("reconnectable-account");
+      await userEvent.click(within(initialRow).getByRole("button", { name: "Reconnect" }));
+
+      const dialog = await screen.findByRole("dialog");
+      await userEvent.click(await within(dialog).findByRole("button", { name: "Scan the right phone" }));
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+      await userEvent.click(screen.getByRole("button", { name: "Leave setup" }));
+      expect(screen.getByText("Dashboard")).toBeInTheDocument();
+
+      // Settle while Setup is unmounted, then return to Setup.
+      await act(async () => {
+        deferredRetry.resolve({
+          data: { success: true, qr: "retried-qr", state: "connecting" },
+          error: null,
+        });
+        await deferredRetry.promise;
+      });
+
+      await userEvent.click(screen.getByRole("button", { name: "Return to setup" }));
+      const returnedRow = await screen.findByTestId("reconnectable-account");
+      expect(within(returnedRow).getByRole("button", { name: "Reconnect" })).toBeEnabled();
+      expect(within(returnedRow).getByRole("button", { name: "Delete permanently" })).toBeEnabled();
+    } finally {
+      deferredRetry.resolve({
+        data: { success: true, qr: "cleanup-qr", state: "connecting" },
+        error: null,
+      });
+    }
   });
 });

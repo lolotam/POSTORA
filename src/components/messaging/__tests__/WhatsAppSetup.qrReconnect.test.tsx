@@ -1,7 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { REFUSAL_BODY_TIMEOUT_MS } from "@/lib/whatsappOperationCodes";
 import { WhatsAppSetup } from "../WhatsAppSetup";
 import type { ReconnectableWhatsAppAccount } from "@/hooks/useReconnectableWhatsApp";
 
@@ -914,6 +915,68 @@ describe("WhatsAppSetup previously connected icons and permanent delete", () => 
     expect(cloneSpy).toHaveBeenCalledTimes(1);
     expect(reconnectBtn).toBeEnabled();
     expect(deleteBtn).toBeEnabled();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("releases the reconnect lock and shows the generic reconnect error when the refusal body never resolves (Issue #644)", async () => {
+    mockMetaAccounts.current = [];
+    const jsonSpy = vi.fn(() => new Promise<never>(() => {}));
+    const stalledResponse = new Response(null, { status: 502 });
+    vi.spyOn(stalledResponse, "clone").mockReturnValue({
+      json: jsonSpy,
+    } as unknown as Response);
+
+    invoke
+      .mockResolvedValueOnce({
+        data: null,
+        error: Object.assign(new Error("Edge Function returned a non-2xx status code"), {
+          context: stalledResponse,
+        }),
+      })
+      .mockResolvedValueOnce({
+        data: { success: true, social_account_id: "qr-acc-1", qr: "recovered-qr", state: "connecting" },
+        error: null,
+      });
+
+    vi.useFakeTimers();
+    try {
+      renderSetup();
+
+      const reconnectBtn = screen.getByRole("button", { name: "Reconnect" });
+      const deleteBtn = screen.getByRole("button", { name: "Delete permanently" });
+      fireEvent.click(reconnectBtn);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(jsonSpy).toHaveBeenCalledTimes(1);
+      expect(reconnectBtn).toBeDisabled();
+      expect(deleteBtn).toBeDisabled();
+      expect(toastSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(REFUSAL_BODY_TIMEOUT_MS);
+      });
+
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Couldn't start the reconnect. Try again in a minute.",
+          variant: "destructive",
+        }),
+      );
+      expect(reconnectBtn).toBeEnabled();
+      expect(deleteBtn).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Confirm the underlying ref lock was also released, allowing a fresh reconnect attempt.
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
   });
 
   it("disables delete icons on both lists while a deferred QR reconnect response is pending", async () => {

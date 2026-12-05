@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { QueryClientContext, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { AlertTriangle, Loader2, Settings2 } from "lucide-react";
 import {
@@ -163,6 +163,39 @@ function lastConnectedMs(account: MessagingAccount): number {
   return Number.isFinite(updated) ? updated : 0;
 }
 
+/**
+ * Module-level owner for the QR reconnect lock so leaving /messaging/whatsapp/setup
+ * and returning while a reconnect_qr (or mismatch retry) is still in flight preserves
+ * the disabled state and synchronous mutual exclusion across Setup remounts.
+ *
+ * A module-level store is smaller and fits better than an app-level Context here:
+ * WhatsAppWorkspaceProvider unmounts whenever the user leaves /messaging/whatsapp/*,
+ * and the lock is transient UI state owned only by the Setup route rather than global
+ * app state.
+ */
+const setupQrReconnectLockRef: { current: string | null } = { current: null };
+let setupQrReconnectingId: string | null = null;
+const setupQrReconnectListeners = new Set<() => void>();
+
+function subscribeQrReconnectLock(listener: () => void): () => void {
+  setupQrReconnectListeners.add(listener);
+  return () => {
+    setupQrReconnectListeners.delete(listener);
+  };
+}
+
+function getQrReconnectingIdSnapshot(): string | null {
+  return setupQrReconnectingId;
+}
+
+function setSetupQrReconnectingId(accountId: string | null): void {
+  if (setupQrReconnectingId === accountId) return;
+  setupQrReconnectingId = accountId;
+  for (const listener of setupQrReconnectListeners) {
+    listener();
+  }
+}
+
 export default function Setup() {
   const { t } = useTranslation("whatsapp");
   const {
@@ -201,21 +234,21 @@ export default function Setup() {
     isError: accountsError,
   });
   const accountsQueryKeyRef = useRef<QueryKey | undefined>(accountsQueryKey);
-  // Owned above <Tabs> so an in-flight reconnect_qr lock survives Connect-tab unmount/remount
-  // as well as setupScopeKey changes.
-  const qrReconnectLockRef = useRef<string | null>(null);
-  const [qrReconnectingId, setQrReconnectingId] = useState<string | null>(null);
-  const handleQrReconnectingIdChange = useCallback((accountId: string | null) => {
-    if (!isMountedRef.current) return;
-    setQrReconnectingId(accountId);
-  }, []);
+  // Owned in a module-level store above the Setup route so an in-flight reconnect_qr
+  // lock survives Connect-tab switches, setupScopeKey changes, and route navigation away
+  // from and back to Setup.
+  const qrReconnectingId = useSyncExternalStore(
+    subscribeQrReconnectLock,
+    getQrReconnectingIdSnapshot,
+    getQrReconnectingIdSnapshot,
+  );
   const qrReconnectLock = useMemo<WhatsAppQrReconnectLock>(
     () => ({
-      lockRef: qrReconnectLockRef,
+      lockRef: setupQrReconnectLockRef,
       reconnectingId: qrReconnectingId,
-      onReconnectingIdChange: handleQrReconnectingIdChange,
+      onReconnectingIdChange: setSetupQrReconnectingId,
     }),
-    [qrReconnectingId, handleQrReconnectingIdChange],
+    [qrReconnectingId],
   );
   const blockedCleanupTokenRef = useRef<string | null>(null);
   const clearDisconnectMarkers = useCallback((accountIds: readonly string[]) => {

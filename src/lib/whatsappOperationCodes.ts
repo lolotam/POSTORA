@@ -30,12 +30,35 @@ export const WHATSAPP_WORKSPACE_MISSING = "workspace_missing";
  */
 export const POSTGREST_LOCK_NOT_AVAILABLE = "55P03";
 
-/** The JSON body of a refused edge function call, or null when there is none. */
+/**
+ * Upper bound on reading a tiny JSON refusal body once HTTP headers have arrived.
+ * Refusal payloads are under a kilobyte; 3 seconds tolerates slow mobile or proxy
+ * buffering while ensuring a stalled response stream cannot wedge the shared
+ * reconnect lock indefinitely.
+ */
+export const REFUSAL_BODY_TIMEOUT_MS = 3_000;
+
+/** The JSON body of a refused edge function call, or null when there is none or reading stalls. */
 async function refusalBody(error: unknown): Promise<Record<string, unknown> | null> {
   const context = (error as { context?: unknown } | null)?.context;
   if (!context || typeof (context as Response).clone !== "function") return null;
-  const body = await (context as Response).clone().json().catch(() => null);
-  return body && typeof body === "object" ? (body as Record<string, unknown>) : null;
+  let cloned: Response;
+  try {
+    cloned = (context as Response).clone();
+  } catch {
+    return null;
+  }
+  const jsonPromise = Promise.resolve(cloned.json()).catch(() => null);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), REFUSAL_BODY_TIMEOUT_MS);
+  });
+  try {
+    const body = await Promise.race([jsonPromise, timeoutPromise]);
+    return body && typeof body === "object" ? (body as Record<string, unknown>) : null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /**
