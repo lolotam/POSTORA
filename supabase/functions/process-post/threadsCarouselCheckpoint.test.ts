@@ -1,17 +1,239 @@
 import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { newDeferral } from "./deferredPublish.ts";
 
-Deno.test("checkpointContainer clears obsolete carousel_children while preserving custom deferred keys across parent checkpoint", async () => {
-  const ORIGIN = "https://threads-carousel-checkpoint.invalid";
-  const CDN_ORIGIN = "https://media-fixture.invalid";
-  const SVC = "fixture-service";
-  const OWNER = "11000000-0000-4000-8000-000000000001";
-  const ACCOUNT = "22000000-0000-4000-8000-000000000001";
-  const POST = "33000000-0000-4000-8000-000000000001";
-  const ROW_ID = "44000000-0000-4000-8000-000000000001";
-  const M1 = "55000000-0000-4000-8000-000000000001";
-  const M2 = "55000000-0000-4000-8000-000000000002";
+const ORIGIN = "https://threads-carousel-checkpoint.invalid";
+const CDN_ORIGIN = "https://media-fixture.invalid";
+const SVC = "fixture-service";
+const OWNER = "11000000-0000-4000-8000-000000000001";
+const ACCOUNT = "22000000-0000-4000-8000-000000000001";
+const POST = "33000000-0000-4000-8000-000000000001";
+const ROW_ID = "44000000-0000-4000-8000-000000000001";
+const M1 = "55000000-0000-4000-8000-000000000001";
+const M2 = "55000000-0000-4000-8000-000000000002";
 
+function deepEqualJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== typeof b) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+      a.every((item, index) => deepEqualJson(item, b[index]));
+  }
+  if (typeof a === "object") {
+    const keysA = Object.keys(a as Record<string, unknown>);
+    const keysB = Object.keys(b as Record<string, unknown>);
+    return keysA.length === keysB.length &&
+      keysA.every((key) =>
+        Object.prototype.hasOwnProperty.call(b, key) &&
+        deepEqualJson((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])
+      );
+  }
+  return false;
+}
+
+function resolvePath(obj: unknown, pathParts: string[]): unknown {
+  let current: unknown = obj;
+  for (const part of pathParts) {
+    if (!current || typeof current !== "object" || Array.isArray(current)) return undefined;
+    current = (current as Record<string, unknown>)[part];
+  }
+  return current;
+}
+
+function matchesCasFilters(
+  row: { id: string; status: string; response_data: Record<string, unknown> },
+  params: URLSearchParams,
+): boolean {
+  for (const [key, filter] of params.entries()) {
+    if (key === "select") continue;
+    const isNullFilter = filter === "is.null";
+    const isEqFilter = filter.startsWith("eq.");
+    if (!isNullFilter && !isEqFilter) continue;
+    const expected = isNullFilter ? null : filter.slice(3);
+    if (key === "id") {
+      if (isNullFilter || row.id !== expected) return false;
+      continue;
+    }
+    if (key === "status") {
+      if (isNullFilter || row.status !== expected) return false;
+      continue;
+    }
+    if (key === "response_data") {
+      if (isNullFilter || !deepEqualJson(row.response_data, JSON.parse(expected!))) return false;
+      continue;
+    }
+    if (!key.startsWith("response_data->")) continue;
+    const rest = key.slice("response_data->".length);
+    const textIdx = rest.lastIndexOf("->>");
+    if (textIdx !== -1) {
+      const val = resolvePath(row.response_data, [...rest.slice(0, textIdx).split("->"), rest.slice(textIdx + 3)]);
+      if (isNullFilter) {
+        if (val !== undefined && val !== null) return false;
+      } else if (val === undefined || val === null || String(val) !== expected) {
+        return false;
+      }
+      continue;
+    }
+    const val = resolvePath(row.response_data, rest.split("->"));
+    if (isNullFilter) {
+      if (val !== undefined && val !== null) return false;
+    } else if (val === undefined || val === null || !deepEqualJson(val, JSON.parse(expected!))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+interface CarouselRow {
+  id: string;
+  post_id: string;
+  social_account_id: string;
+  platform: string;
+  status: string;
+  platform_post_url: string | null;
+  error_message: string | null;
+  response_data: Record<string, unknown>;
+}
+
+function createCarouselHarness(
+  nowMs: number,
+  extraDeferred: Record<string, unknown>,
+  hooks: {
+    onParentCreate?: (row: CarouselRow) => void;
+    onPatchAttempt?: (attempt: number, row: CarouselRow) => boolean;
+    finishParentOnSecondPoll?: boolean;
+  } = {},
+) {
+  let parentCreates = 0;
+  let parentPolls = 0;
+  let patchAttempts = 0;
+  const publishedCreationIds: Array<string | null> = [];
+  const patchedDeferreds: Array<Record<string, unknown>> = [];
+  const systemLogs: Array<Record<string, unknown>> = [];
+
+  let row: CarouselRow = {
+    id: ROW_ID,
+    post_id: POST,
+    social_account_id: ACCOUNT,
+    platform: "threads",
+    status: "pending",
+    platform_post_url: null,
+    error_message: null,
+    response_data: {
+      deferred: {
+        ...newDeferral("threads_carousel", "child-1", new Date(nowMs - 60_000)),
+        carousel_children: ["child-1", "child-2"],
+        claimed_until: new Date(nowMs + 120_000).toISOString(),
+        ...extraDeferred,
+      },
+      account_username: "th_user",
+      account_metadata: {},
+    },
+  };
+
+  globalThis.fetch = async (input, init) => {
+    const req = new Request(input, init);
+    const url = new URL(req.url);
+    if (url.hostname === "graph.threads.net") {
+      if (req.method === "POST" && url.pathname === "/v1.0/th-user-1/threads") {
+        parentCreates += 1;
+        hooks.onParentCreate?.(row);
+        return Response.json({ id: "parent-1" });
+      }
+      if (req.method === "POST" && url.pathname === "/v1.0/th-user-1/threads_publish") {
+        const creationId = url.searchParams.get("creation_id");
+        publishedCreationIds.push(creationId);
+        if (creationId !== "parent-1") {
+          return Response.json({ error: { message: `unexpected creation_id: ${creationId}` } }, { status: 400 });
+        }
+        return Response.json({ id: "pub-1" });
+      }
+      if (url.pathname === "/v1.0/child-1" || url.pathname === "/v1.0/child-2") {
+        return Response.json({ status: "FINISHED" });
+      }
+      if (url.pathname === "/v1.0/parent-1") {
+        parentPolls += 1;
+        const finished = hooks.finishParentOnSecondPoll && parentPolls > 1;
+        return Response.json({ status: finished ? "FINISHED" : "IN_PROGRESS" });
+      }
+      if (url.pathname === "/v1.0/pub-1") {
+        return Response.json({ id: "pub-1", permalink: "https://www.threads.com/@th_user/post/pub-1" });
+      }
+    }
+    if (url.origin !== ORIGIN) throw new Error(`Unexpected fetch ${req.url}`);
+    const table = url.pathname.replace("/rest/v1/", "");
+    if (table === "platform_posts") {
+      if (req.method === "PATCH") {
+        patchAttempts += 1;
+        if (hooks.onPatchAttempt?.(patchAttempts, row)) return Response.json([]);
+        if (!matchesCasFilters(row, url.searchParams)) return Response.json([]);
+        const body = await req.json() as { response_data?: Record<string, unknown> };
+        if (body.response_data) {
+          row = { ...row, response_data: body.response_data };
+          patchedDeferreds.push(structuredClone(body.response_data.deferred as Record<string, unknown>));
+        }
+        return Response.json([row]);
+      }
+      if (url.searchParams.get("id") === `eq.${ROW_ID}`) return Response.json(row);
+      return Response.json([row]);
+    }
+    if (table === "posts") {
+      if (req.method === "PATCH") return Response.json([{ id: POST }]);
+      return Response.json({
+        id: POST,
+        user_id: OWNER,
+        caption: "Threads carousel",
+        status: "processing",
+        platforms: ["threads"],
+        created_at: new Date(nowMs).toISOString(),
+        media_file_ids: [M1, M2],
+        metadata: { selected_account_ids: [ACCOUNT] },
+      });
+    }
+    if (table === "social_accounts") {
+      return Response.json([{
+        id: ACCOUNT,
+        user_id: OWNER,
+        platform: "threads",
+        platform_user_id: "th-user-1",
+        platform_username: "th_user",
+        access_token: "tok",
+        is_active: true,
+        account_metadata: {},
+      }]);
+    }
+    if (table === "media_files") {
+      return Response.json([
+        { id: M1, user_id: OWNER, file_type: "image", mime_type: "image/jpeg", storage_bucket: "openinary", file_path: `${CDN_ORIGIN}/1.jpg` },
+        { id: M2, user_id: OWNER, file_type: "image", mime_type: "image/jpeg", storage_bucket: "openinary", file_path: `${CDN_ORIGIN}/2.jpg` },
+      ]);
+    }
+    if (table === "media_file_providers") return Response.json([]);
+    if (table === "app_settings") {
+      return Response.json(url.searchParams.get("key") === "eq.cdn_storage"
+        ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
+        : null);
+    }
+    if (table === "profiles") return Response.json({ id: OWNER, preferred_timezone: "UTC" });
+    if (table === "rpc/partner_settle_platform_post") {
+      const payload = await req.json() as Record<string, unknown>;
+      row = { ...row, status: String(payload.p_status), platform_post_url: String(payload.p_provider_post_url ?? "") };
+      return Response.json({ platform_post_id: ROW_ID, settled: true });
+    }
+    if (table === "system_logs") {
+      systemLogs.push(await req.json() as Record<string, unknown>);
+      return new Response(null, { status: 201 });
+    }
+    if (table === "api_logs") return req.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
+    return Response.json([]);
+  };
+
+  return {
+    getRow: () => row,
+    getStats: () => ({ parentCreates, patchAttempts, publishedCreationIds, patchedDeferreds, systemLogs }),
+  };
+}
+
+Deno.test("Threads carousel checkpoint CAS, ownership fencing, and parent publish verification (#654)", async (test) => {
   const envSnapshot = new Map(
     ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_ANON_KEY"].map((k) => [k, Deno.env.get(k)]),
   );
@@ -24,169 +246,101 @@ Deno.test("checkpointContainer clears obsolete carousel_children while preservin
 
   try {
     const { handleProcessPostRequest } = await import("./index.ts?threads-carousel-checkpoint");
-    let nowMs = Date.now();
-    let parentCreates = 0;
-    let parentPolls = 0;
-    const patchedDeferreds: Array<Record<string, unknown>> = [];
-    const customPreserve = { tag: "keep-me", nested: { count: 2 } };
-    let row: {
-      id: string;
-      post_id: string;
-      social_account_id: string;
-      platform: string;
-      status: string;
-      platform_post_url: string | null;
-      error_message: string | null;
-      response_data: Record<string, unknown>;
-    } = {
-      id: ROW_ID,
-      post_id: POST,
-      social_account_id: ACCOUNT,
-      platform: "threads",
-      status: "pending",
-      platform_post_url: null,
-      error_message: null,
-      response_data: {
-        deferred: {
-          ...newDeferral("threads_carousel", "child-1", new Date(nowMs - 60_000)),
-          carousel_children: ["child-1", "child-2"],
-          claimed_until: new Date(nowMs + 120_000).toISOString(),
-          custom_preserve: customPreserve,
-        },
-        account_username: "th_user",
-        account_metadata: {},
-      },
-    };
 
-    const matchesDeferredEq = (params: URLSearchParams): boolean => {
-      const expectedContainer = params.get("response_data->deferred->>container_id");
-      if (expectedContainer?.startsWith("eq.")) {
-        const current = (row.response_data.deferred as Record<string, unknown>)?.container_id;
-        if (String(current) !== expectedContainer.slice(3)) return false;
-      }
-      return true;
-    };
+    await test.step("checkpointContainer clears obsolete carousel_children, preserves custom keys, and publishes parent-1", async () => {
+      let nowMs = Date.now();
+      const customPreserve = { tag: "keep-me", nested: { count: 2 } };
+      const harness = createCarouselHarness(nowMs, { custom_preserve: customPreserve }, { finishParentOnSecondPoll: true });
 
-    globalThis.fetch = async (input, init) => {
-      const req = new Request(input, init);
-      const url = new URL(req.url);
-      if (url.hostname === "graph.threads.net") {
-        if (req.method === "POST" && url.pathname === "/v1.0/th-user-1/threads") {
-          parentCreates += 1;
-          return Response.json({ id: "parent-1" });
-        }
-        if (req.method === "POST" && url.pathname === "/v1.0/th-user-1/threads_publish") {
-          return Response.json({ id: "pub-1" });
-        }
-        if (url.pathname === "/v1.0/child-1" || url.pathname === "/v1.0/child-2") {
-          return Response.json({ status: "FINISHED" });
-        }
-        if (url.pathname === "/v1.0/parent-1") {
-          parentPolls += 1;
-          return Response.json({ status: parentPolls === 1 ? "IN_PROGRESS" : "FINISHED" });
-        }
-        if (url.pathname === "/v1.0/pub-1") {
-          return Response.json({ id: "pub-1", permalink: "https://www.threads.com/@th_user/post/pub-1" });
-        }
-      }
-      if (url.origin !== ORIGIN) throw new Error(`Unexpected fetch ${req.url}`);
-      const table = url.pathname.replace("/rest/v1/", "");
-      if (table === "platform_posts") {
-        if (req.method === "PATCH") {
-          if (!matchesDeferredEq(url.searchParams)) return Response.json([]);
-          const body = await req.json() as { response_data?: Record<string, unknown> };
-          if (body.response_data) {
-            row = { ...row, response_data: body.response_data };
-            patchedDeferreds.push(structuredClone(body.response_data.deferred as Record<string, unknown>));
-          }
-          return Response.json([row]);
-        }
-        if (url.searchParams.get("id") === `eq.${ROW_ID}`) return Response.json(row);
-        return Response.json([row]);
-      }
-      if (table === "posts") {
-        if (req.method === "PATCH") return Response.json([{ id: POST }]);
-        return Response.json({
-          id: POST,
-          user_id: OWNER,
-          caption: "Threads carousel",
-          status: "processing",
-          platforms: ["threads"],
-          created_at: new Date(nowMs).toISOString(),
-          media_file_ids: [M1, M2],
-          metadata: { selected_account_ids: [ACCOUNT] },
+      const res1 = await handleProcessPostRequest(
+        new Request(`${ORIGIN}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+          body: JSON.stringify({ post_id: POST, resume_platform_post_id: ROW_ID }),
+        }),
+        { now: () => nowMs },
+      );
+      assertEquals(res1.status, 200);
+      const stats1 = harness.getStats();
+      assertEquals(stats1.parentCreates, 1);
+      assertEquals(stats1.publishedCreationIds, [], "must not publish during first resume while parent is still processing");
+      assert(stats1.patchedDeferreds.length >= 2, "expected parent checkpoint PATCH and still-processing reschedule PATCH");
+      assertEquals(stats1.patchedDeferreds[0].container_id, "parent-1");
+      assertEquals("carousel_children" in stats1.patchedDeferreds[0], false, "checkpointContainer must delete obsolete carousel_children");
+      assertEquals(stats1.patchedDeferreds[0].custom_preserve, customPreserve);
+
+      const finalDeferred = harness.getRow().response_data.deferred as Record<string, unknown>;
+      assertEquals(finalDeferred.container_id, "parent-1");
+      assertEquals("carousel_children" in finalDeferred, false);
+      assertEquals(finalDeferred.custom_preserve, customPreserve);
+
+      // Subsequent resume must reuse parent-1 without recreating another parent container.
+      nowMs += 60_000;
+      (harness.getRow().response_data.deferred as Record<string, unknown>).claimed_until = new Date(nowMs + 120_000).toISOString();
+      const res2 = await handleProcessPostRequest(
+        new Request(`${ORIGIN}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+          body: JSON.stringify({ post_id: POST, resume_platform_post_id: ROW_ID }),
+        }),
+        { now: () => nowMs },
+      );
+      assertEquals(res2.status, 200);
+      const stats2 = harness.getStats();
+      assertEquals(stats2.parentCreates, 1, "must reuse checkpointed parent-1 instead of creating a duplicate parent");
+      assertEquals(stats2.publishedCreationIds, ["parent-1"], "must publish the checkpointed parent-1 container exactly once");
+      assertEquals(harness.getRow().status, "success");
+    });
+
+    await test.step("checkpointContainer refuses stale snapshot on lease renewal and preserves concurrent live metadata", async () => {
+      for (const mode of ["lease_renewed", "benign_cas_retry"] as const) {
+        const nowMs = Date.now();
+        const harness = createCarouselHarness(nowMs, { custom_preserve: "keep" }, {
+          onParentCreate: (row) => {
+            if (mode === "lease_renewed") {
+              (row.response_data.deferred as Record<string, unknown>).claimed_until = new Date(nowMs + 900_000).toISOString();
+            } else {
+              row.response_data.live_note = "concurrent-top";
+            }
+          },
+          onPatchAttempt: (attempt, row) => {
+            if (mode === "benign_cas_retry" && attempt === 1) {
+              (row.response_data.deferred as Record<string, unknown>).benign_extra = "added-during-cas";
+              return true;
+            }
+            return false;
+          },
         });
-      }
-      if (table === "social_accounts") {
-        return Response.json([{
-          id: ACCOUNT,
-          user_id: OWNER,
-          platform: "threads",
-          platform_user_id: "th-user-1",
-          platform_username: "th_user",
-          access_token: "tok",
-          is_active: true,
-          account_metadata: {},
-        }]);
-      }
-      if (table === "media_files") {
-        return Response.json([
-          { id: M1, user_id: OWNER, file_type: "image", mime_type: "image/jpeg", storage_bucket: "openinary", file_path: `${CDN_ORIGIN}/1.jpg` },
-          { id: M2, user_id: OWNER, file_type: "image", mime_type: "image/jpeg", storage_bucket: "openinary", file_path: `${CDN_ORIGIN}/2.jpg` },
-        ]);
-      }
-      if (table === "media_file_providers") return Response.json([]);
-      if (table === "app_settings") {
-        return Response.json(url.searchParams.get("key") === "eq.cdn_storage"
-          ? { value: { openinary: { serverUrl: CDN_ORIGIN } } }
-          : null);
-      }
-      if (table === "profiles") return Response.json({ id: OWNER, preferred_timezone: "UTC" });
-      if (table === "rpc/partner_settle_platform_post") {
-        const payload = await req.json() as Record<string, unknown>;
-        row = { ...row, status: String(payload.p_status), platform_post_url: String(payload.p_provider_post_url ?? "") };
-        return Response.json({ platform_post_id: ROW_ID, settled: true });
-      }
-      if (table === "system_logs") return new Response(null, { status: 201 });
-      if (table === "api_logs") return req.method === "HEAD" ? new Response(null, { headers: { "content-range": "*/0" } }) : new Response(null, { status: 201 });
-      return Response.json([]);
-    };
 
-    const res1 = await handleProcessPostRequest(
-      new Request(`${ORIGIN}/functions/v1/process-post`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
-        body: JSON.stringify({ post_id: POST, resume_platform_post_id: ROW_ID }),
-      }),
-      { now: () => nowMs },
-    );
-    assertEquals(res1.status, 200);
-    assertEquals(parentCreates, 1);
-    assert(patchedDeferreds.length >= 2, "expected parent checkpoint PATCH and still-processing reschedule PATCH");
-    const checkpointed = patchedDeferreds[0];
-    assertEquals(checkpointed.container_id, "parent-1");
-    assertEquals("carousel_children" in checkpointed, false, "checkpointContainer must delete obsolete carousel_children");
-    assertEquals(checkpointed.custom_preserve, customPreserve);
+        const res = await handleProcessPostRequest(
+          new Request(`${ORIGIN}/functions/v1/process-post`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+            body: JSON.stringify({ post_id: POST, resume_platform_post_id: ROW_ID }),
+          }),
+          { now: () => nowMs },
+        );
 
-    const finalDeferred = row.response_data.deferred as Record<string, unknown>;
-    assertEquals(finalDeferred.container_id, "parent-1");
-    assertEquals("carousel_children" in finalDeferred, false);
-    assertEquals(finalDeferred.custom_preserve, customPreserve);
-
-    // Subsequent resume must reuse parent-1 without recreating another parent container.
-    nowMs += 60_000;
-    (row.response_data.deferred as Record<string, unknown>).claimed_until = new Date(nowMs + 120_000).toISOString();
-    const res2 = await handleProcessPostRequest(
-      new Request(`${ORIGIN}/functions/v1/process-post`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
-        body: JSON.stringify({ post_id: POST, resume_platform_post_id: ROW_ID }),
-      }),
-      { now: () => nowMs },
-    );
-    assertEquals(res2.status, 200);
-    assertEquals(parentCreates, 1, "must reuse checkpointed parent-1 instead of creating a duplicate parent");
-    assertEquals(row.status, "success");
+        const stats = harness.getStats();
+        const row = harness.getRow();
+        if (mode === "lease_renewed") {
+          assertEquals(res.status, 503);
+          assertEquals(stats.patchAttempts, 0);
+          assertEquals(stats.publishedCreationIds, []);
+          assertEquals((row.response_data.deferred as Record<string, unknown>).container_id, "child-1");
+          assert(stats.systemLogs.some((l) => (l.metadata as Record<string, unknown>)?.event === "deferred_settlement_ownership_lost"));
+        } else {
+          assertEquals(res.status, 200);
+          assertEquals(stats.publishedCreationIds, []);
+          assertEquals(row.response_data.live_note, "concurrent-top");
+          const savedDef = row.response_data.deferred as Record<string, unknown>;
+          assertEquals(savedDef.container_id, "parent-1");
+          assertEquals(savedDef.custom_preserve, "keep");
+          assertEquals(savedDef.benign_extra, "added-during-cas");
+          assertEquals("carousel_children" in savedDef, false);
+        }
+      }
+    });
   } finally {
     globalThis.fetch = previousFetch;
     Deno.serve = previousServe;

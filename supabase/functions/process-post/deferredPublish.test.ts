@@ -6,6 +6,7 @@ import {
   abandonReason,
   accountTiming,
   applyDeferredRowCasFilters,
+  checkpointDeferredContainer,
   claimFollowUps,
   FOLLOW_UP_REQUEST_MS,
   followUpTimeoutMs,
@@ -1545,5 +1546,72 @@ Deno.test("full response_data JSONB CAS detects unguarded mutations and preserve
     const responseDataFilter = parsedUrl.searchParams.get("response_data");
     assert(responseDataFilter && responseDataFilter.startsWith("eq."));
     assertEquals(JSON.parse(responseDataFilter!.slice(3)), realisticPayload);
+  });
+});
+
+Deno.test("checkpointDeferredContainer fences carousel checkpoint against live row ownership and concurrent metadata (#654)", async (test) => {
+  const claimedAt = "2026-10-29T12:03:00.000Z";
+  const childDeferral = {
+    ...newDeferral("threads_carousel", "child-1", NOW),
+    carousel_children: ["child-1", "child-2"],
+    claimed_until: claimedAt,
+  };
+  const nextParentDeferral = {
+    ...newDeferral("threads_carousel", "parent-1", NOW),
+    claimed_until: claimedAt,
+  };
+
+  await test.step("refuses with ownership_lost when lease or attempts changed concurrently", async () => {
+    for (const race of ["claimed_until", "attempts", "terminal"] as const) {
+      const { db, getCounts, getRow } = casRowDb({
+        id: "pp-1",
+        status: race === "terminal" ? "failed" : "pending",
+        response_data: {
+          deferred: {
+            ...childDeferral,
+            ...(race === "claimed_until" ? { claimed_until: "2026-10-29T12:10:00.000Z" } : {}),
+            ...(race === "attempts" ? { attempts: 1 } : {}),
+          },
+        },
+      });
+      const res = await checkpointDeferredContainer(db, "pp-1", childDeferral, nextParentDeferral);
+      assertEquals(res.ok, false);
+      if (!res.ok) assertEquals(res.reason, "ownership_lost");
+      assertEquals(getCounts(), { reads: 1, updateAttempt: 0 });
+      assertEquals((getRow().response_data.deferred as Record<string, unknown>).container_id, "child-1");
+    }
+  });
+
+  await test.step("merges onto live row, survives benign CAS retry, preserves metadata, and removes carousel_children", async () => {
+    const { db, getCounts, getRow } = casRowDb(
+      {
+        id: "pp-1",
+        status: "pending",
+        response_data: {
+          deferred: { ...childDeferral, custom_preserve: { keep: true } },
+          account_username: "th_user",
+        },
+      },
+      (attempt, row) => {
+        if (attempt === 1) {
+          row.response_data.concurrent_top_level = "preserved";
+          (row.response_data.deferred as Record<string, unknown>).concurrent_nested = { v: 2 };
+        }
+      },
+    );
+    const res = await checkpointDeferredContainer(db, "pp-1", childDeferral, nextParentDeferral);
+    assertEquals(res.ok, true);
+    assertEquals(getCounts(), { reads: 2, updateAttempt: 2 });
+    const saved = getRow().response_data;
+    assertEquals(saved.concurrent_top_level, "preserved");
+    const savedDef = saved.deferred as Record<string, unknown>;
+    assertEquals(savedDef.container_id, "parent-1");
+    assertEquals(savedDef.custom_preserve, { keep: true });
+    assertEquals(savedDef.concurrent_nested, { v: 2 });
+    assertEquals("carousel_children" in savedDef, false);
+    if (res.ok) {
+      assertEquals(res.deferral.container_id, "parent-1");
+      assertEquals("carousel_children" in res.deferral, false);
+    }
   });
 });

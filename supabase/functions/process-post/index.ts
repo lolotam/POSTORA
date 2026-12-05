@@ -161,6 +161,7 @@ import {
   applyDeferredRowCasFilters,
   bufferAfterFinishedMs,
   casUpdatePendingResponseData,
+  checkpointDeferredContainer,
   type ContainerWait,
   ContainerStillProcessing,
   claimFollowUps,
@@ -2536,8 +2537,12 @@ async function finishDeferredPost(
   post: PostData,
   platformPostId: string,
   thisRun: { results: PlatformResultSummary[]; hasSuccess: boolean; hasFailed: boolean },
-  imageFence?: { processingStartedAt: string; content: Record<string, unknown> },
+  options?: {
+    imageFence?: { processingStartedAt: string; content: Record<string, unknown> };
+    requireReadableResults?: boolean;
+  },
 ): Promise<{ finalStatus: string; notified: boolean }> {
+  const imageFence = options?.imageFence;
   let imageFinalization: {
     status: string;
     stale: boolean;
@@ -2615,13 +2620,21 @@ async function finishDeferredPost(
   }
   if (outcome.degraded) {
     console.warn(`[process-post] notifying with a partial read: ${outcome.degraded}`);
-    if (imageFinalization) {
-      await writeLogRow(supabase, {
+    if (imageFinalization || options?.requireReadableResults) {
+      const logError = await writeLogRow(supabase, {
         level: "error", category: "post", source: "process-post", user_id: post.user_id,
-        message: "Threads image final notification withheld because authorized platform post rows could not be completely read",
-        metadata: { event: "threads_image_notification_read_degraded", post_id: post.id, platform_post_id: platformPostId, degraded: outcome.degraded },
+        message: imageFinalization
+          ? "Threads image final notification withheld because authorized platform post rows could not be completely read"
+          : "Unconfirmed terminal notification withheld because platform post rows could not be completely read",
+        metadata: {
+          event: imageFinalization ? "threads_image_notification_read_degraded" : "unconfirmed_terminal_notification_read_degraded",
+          post_id: post.id,
+          platform_post_id: platformPostId,
+          degraded: outcome.degraded,
+        },
       });
-      return { finalStatus: imageFinalization.status, notified: false };
+      if (logError) console.error("[process-post] could not log degraded notification refusal:", logError);
+      return { finalStatus: imageFinalization ? imageFinalization.status : outcome.status, notified: false };
     }
   }
   if (imageFinalization) {
@@ -3024,7 +3037,7 @@ export async function handleProcessPostRequest(
             error_message: typeof row.error_message === "string" ? row.error_message : null,
             story_on_reel: rowResponseData?.story_recorded_on_reel_row === true,
           }]);
-        const finished = await finishDeferredPost(supabase, post, row.id, fallbackSummary, fence);
+        const finished = await finishDeferredPost(supabase, post, row.id, fallbackSummary, { imageFence: fence });
         return createJsonResponse({
           success: true,
           status: "skipped",
@@ -3122,7 +3135,7 @@ export async function handleProcessPostRequest(
               results: recordedStoryResults(carried.recorded),
               hasSuccess: carried.recorded.length > 0,
               hasFailed: false,
-            });
+            }, { requireReadableResults: true });
             return recovery.errorResponse;
           }
           if (recovery.kind === "already_terminal") {
@@ -3210,7 +3223,7 @@ export async function handleProcessPostRequest(
               results: recordedStoryResults(carried.recorded),
               hasSuccess: carried.recorded.length > 0,
               hasFailed: false,
-            }, imageAttemptFence(deferral, row.response_data));
+            }, { imageFence: imageAttemptFence(deferral, row.response_data), requireReadableResults: true });
             return resolved.errorResponse;
           }
           const { stored, summary: storedSummary } = resolved;
@@ -3218,7 +3231,7 @@ export async function handleProcessPostRequest(
             results: [...storedSummary.results, ...recordedStoryResults(carried.recorded)],
             hasSuccess: storedSummary.hasSuccess || carried.recorded.length > 0,
             hasFailed: storedSummary.hasFailed,
-          }, imageAttemptFence(deferral, row.response_data));
+          }, { imageFence: imageAttemptFence(deferral, row.response_data) });
           return createJsonResponse({
             success: true,
             status: stored.status,
@@ -3232,7 +3245,7 @@ export async function handleProcessPostRequest(
             results: [{ platform: row.platform, status: "failed", error_message: abandon }, ...recordedStoryResults(carried.recorded)],
             hasSuccess: carried.recorded.length > 0,
             hasFailed: true,
-          }, imageAttemptFence(deferral, row.response_data))
+          }, { imageFence: imageAttemptFence(deferral, row.response_data) })
           : { finalStatus: post.status as string, notified: false };
         return createJsonResponse({ success: true, status: "failed", reason: abandon, post_status: finished.finalStatus, notified: finished.notified });
       }
@@ -3243,24 +3256,23 @@ export async function handleProcessPostRequest(
         unrecordedStory: readUnrecordedStory(row.response_data),
         accountUpdatedAt: typeof resumeResponseData?.account_updated_at === "string" ? resumeResponseData.account_updated_at : null,
         checkpointContainer: async (next) => {
-          const previous = resume?.deferral.container_id;
-          if (!previous) throw new Error("Missing deferred container checkpoint");
-          const mergedDeferred = mergeDeferredFields(resumeResponseData, next as unknown as Record<string, unknown>);
-          if (next.carousel_children === undefined) delete mergedDeferred.carousel_children;
-          const responseData = {
-            ...resumeResponseData,
-            deferred: mergedDeferred,
-          };
-          const { data: changed, error: checkpointError } = await supabase
-            .from("platform_posts")
-            .update({ response_data: responseData })
-            .eq("id", row.id)
-            .eq("status", "pending")
-            .eq("response_data->deferred->>container_id", previous)
-            .select("id");
-          if (checkpointError || changed?.length !== 1) throw new Error("Could not checkpoint the Threads carousel; nothing was published");
-          resumeResponseData = responseData;
-          if (resume) resume.deferral = next;
+          const expectedDeferral = resume?.deferral ?? deferral;
+          const result = await checkpointDeferredContainer(supabase, row.id, expectedDeferral, next);
+          if (!result.ok) {
+            if (result.reason === "ownership_lost") {
+              const logError = await writeLogRow(
+                supabase,
+                deferredSettlementOwnershipLostLog(post.user_id, post_id, row.id, {
+                  platform: row.platform,
+                  phase: "carousel_checkpoint",
+                }),
+              );
+              if (logError) console.error("[process-post] could not log carousel checkpoint ownership loss:", logError);
+            }
+            throw new Error(result.error);
+          }
+          resumeResponseData = result.responseData;
+          if (resume) resume.deferral = result.deferral;
         },
         // Compare-and-set: only a pending row owned by this execution and not yet marked.
         markFollowUpsStarted: async () => {
@@ -4697,7 +4709,10 @@ export async function handleProcessPostRequest(
         post,
         resume.platformPostId,
         { results: platformResults, hasSuccess, hasFailed },
-        imageAttemptFence(resume.deferral, resumeResponseData),
+        {
+          imageFence: imageAttemptFence(resume.deferral, resumeResponseData),
+          requireReadableResults: Boolean(unconfirmedTerminalReadResponse),
+        },
       );
       if (unconfirmedTerminalReadResponse) {
         return unconfirmedTerminalReadResponse;
