@@ -385,6 +385,120 @@ describe("Canvas publish submission", () => {
     expect(postInserts).toHaveLength(0);
     expect(supabase.functions.invoke).not.toHaveBeenCalled();
   });
+
+  it("rejects media-only publish when all media_files inserts fail with non-quota errors and surfaces the error (sHvJ)", async () => {
+    const postInserts: Array<Record<string, unknown>> = [];
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    (supabase.from as Mock).mockImplementation((table: string) => ({
+      insert: (payload: Record<string, unknown>) => {
+        if (table === "media_files") {
+          return {
+            select: () => ({
+              single: async () => ({ data: null, error: { message: "media write failed" } }),
+            }),
+          };
+        }
+        postInserts.push(payload);
+        return { select: () => ({ single: async () => ({ data: { id: "post-1" }, error: null }) }) };
+      },
+    }));
+
+    const mediaOnlyNodes = [
+      {
+        id: "m-1",
+        type: "media",
+        position: { x: 0, y: 0 },
+        data: { mediaFiles: [{ id: "f1", url: "https://cdn.example.com/a.jpg", type: "image" }] },
+      },
+      {
+        id: "p-1",
+        type: "platform",
+        position: { x: 200, y: 0 },
+        data: { enabledPlatforms: ["facebook"], selectedAccountIds: ["fb-acc-1"] },
+      },
+    ];
+    const mediaOnlyEdges = [
+      { id: "e1", source: "m-1", target: "p-1", sourceHandle: "media", targetHandle: "media" },
+    ];
+
+    const { result } = renderWorkflow();
+    await act(async () => {
+      expect(await result.current.executeWorkflow(mediaOnlyNodes, mediaOnlyEdges, undefined, "p-1")).toEqual({
+        status: "failed",
+        errors: ["media write failed"],
+      });
+    });
+
+    expect(postInserts).toHaveLength(0);
+    expect(supabase.functions.invoke).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Execution failed",
+        description: "media write failed",
+        variant: "destructive",
+      }),
+    );
+  });
+
+  it("includes connected Image Generator generatedImage in publish media persistence and validation (sHvP)", async () => {
+    (supabase.functions.invoke as Mock).mockResolvedValue({
+      data: { accepted: true, post_id: "post-1", status: "processing" },
+      error: null,
+    });
+    const mediaInserts: Array<Record<string, unknown>> = [];
+    const postInserts: Array<Record<string, unknown>> = [];
+
+    (supabase.from as Mock).mockImplementation((table: string) => ({
+      insert: (payload: Record<string, unknown>) => {
+        if (table === "media_files") {
+          mediaInserts.push(payload);
+          return { select: () => ({ single: async () => ({ data: { id: "gen-media-1" }, error: null }) }) };
+        }
+        postInserts.push(payload);
+        return { select: () => ({ single: async () => ({ data: { id: "post-1" }, error: null }) }) };
+      },
+    }));
+
+    const genImageNodes = [
+      {
+        id: "c-1",
+        type: "caption",
+        position: { x: 0, y: 0 },
+        data: { caption: "Prompt", generatedImage: "https://cdn.example.com/gen.png" },
+      },
+      {
+        id: "p-1",
+        type: "platform",
+        position: { x: 250, y: 0 },
+        data: { enabledPlatforms: ["instagram"], selectedAccountIds: ["ig-acc-1"] },
+      },
+    ];
+    const genImageEdges = [
+      { id: "e1", source: "c-1", target: "p-1", sourceHandle: "image-out", targetHandle: "media" },
+    ];
+
+    const { result } = renderWorkflow();
+    await act(async () => {
+      expect(await result.current.executeWorkflow(genImageNodes, genImageEdges, undefined, "p-1")).toEqual({
+        status: "submitted",
+        postId: "post-1",
+      });
+    });
+
+    expect(mediaInserts).toEqual([
+      expect.objectContaining({
+        user_id: "user-1",
+        file_path: "https://cdn.example.com/gen.png",
+        file_type: "image",
+      }),
+    ]);
+    expect(postInserts[0]).toMatchObject({
+      caption: "",
+      media_file_ids: ["gen-media-1"],
+      platforms: ["instagram"],
+    });
+  });
 });
 
 describe("Canvas workflow save generation guard", () => {
@@ -931,5 +1045,59 @@ describe("Canvas workflow save generation guard", () => {
       permanent: true,
     });
     errorSpy.mockRestore();
+  });
+
+  it("invalidates an in-flight insert via invalidateSaveSession without cancelling a pending loadWorkflow (sHvC)", async () => {
+    let resolveInsert!: (value: { data: { id: string }; error: null }) => void;
+    let resolveLoad!: (value: { data: Record<string, unknown>; error: null }) => void;
+
+    const insertSingle = vi.fn(
+      () =>
+        new Promise<{ data: { id: string }; error: null }>((resolve) => {
+          resolveInsert = resolve;
+        }),
+    );
+    const loadSingle = vi.fn(
+      () =>
+        new Promise<{ data: Record<string, unknown>; error: null }>((resolve) => {
+          resolveLoad = resolve;
+        }),
+    );
+
+    (supabase.from as Mock).mockReturnValue({
+      insert: () => ({ select: () => ({ single: insertSingle }) }),
+      select: () => ({ eq: () => ({ eq: () => ({ single: loadSingle }) }) }),
+    });
+
+    const client = new QueryClient();
+    const { result } = renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+
+    let pendingSave!: Promise<string | null>;
+    let pendingLoad!: ReturnType<typeof result.current.loadWorkflow>;
+    act(() => {
+      pendingSave = result.current.saveWorkflow({ name: "Draft B", nodes: [], edges: [] });
+      pendingLoad = result.current.loadWorkflow("wf-2");
+    });
+
+    act(() => {
+      result.current.invalidateSaveSession();
+    });
+
+    await act(async () => {
+      resolveInsert({ data: { id: "wf-b-stale" }, error: null });
+      await pendingSave;
+    });
+    expect(result.current.currentWorkflowId).toBeNull();
+
+    await act(async () => {
+      resolveLoad({
+        data: { id: "wf-2", name: "Workflow 2", nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } },
+        error: null,
+      });
+      const loaded = await pendingLoad;
+      expect(loaded?.id).toBe("wf-2");
+    });
   });
 });

@@ -20,6 +20,7 @@ import * as snapshotModule from "@/lib/canvas/snapshot";
 const workflowMock = vi.hoisted(() => ({
   authUser: { id: "user-1" } as { id: string } | null,
   currentWorkflowId: null as string | null,
+  saveSessionEpoch: 0,
   lastSaveFailure: null as { message: string; permanent: boolean; status?: number } | null,
   toast: vi.fn(),
   viewport: { x: 0, y: 0, zoom: 1 },
@@ -260,12 +261,18 @@ vi.mock("@/hooks/useCanvasWorkflow", async () => {
       }, []);
 
       const commitLoadedWorkflowId = React.useCallback((id: string) => {
+        workflowMock.saveSessionEpoch += 1;
         workflowMock.currentWorkflowId = id;
+      }, []);
+
+      const invalidateSaveSession = React.useCallback(() => {
+        workflowMock.saveSessionEpoch += 1;
       }, []);
 
       const setCurrentWorkflowId = React.useCallback((id: string | null) => {
         loadEpochRef.current += 1;
         setIsLoading(false);
+        workflowMock.saveSessionEpoch += 1;
         workflowMock.currentWorkflowId = id;
       }, []);
 
@@ -278,6 +285,7 @@ vi.mock("@/hooks/useCanvasWorkflow", async () => {
         getLastSaveFailure: () => workflowMock.lastSaveFailure,
         loadWorkflow,
         commitLoadedWorkflowId,
+        invalidateSaveSession,
         cancelPendingLoad,
         executeWorkflow: workflowMock.executeWorkflow,
         setCurrentWorkflowId,
@@ -371,6 +379,7 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     vi.clearAllMocks();
     workflowMock.authUser = { id: "user-1" };
     workflowMock.currentWorkflowId = null;
+    workflowMock.saveSessionEpoch = 0;
     workflowMock.lastSaveFailure = null;
     workflowMock.toast.mockReset();
     workflowMock.viewport = { x: 0, y: 0, zoom: 1 };
@@ -2915,6 +2924,9 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     fireEvent.drop(screen.getByTestId("react-flow-mock"), {
       dataTransfer: { getData: () => "text_caption" },
     });
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "media" },
+    });
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
       await Promise.resolve();
@@ -2930,13 +2942,21 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     expect(workflowMock.currentWorkflowId).toBe("wf-draft");
     expect(screen.getByText("Saved")).toBeInTheDocument();
 
-    // Undo one step earlier to the pre-drop draft entry; workflowId must stay "wf-draft"
+    // Undo one step earlier to the pre-second-drop draft entry; workflowId must stay "wf-draft"
     fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
     expect(workflowMock.currentWorkflowId).toBe("wf-draft");
     expect(screen.getByText("Unsaved")).toBeInTheDocument();
 
+    // Undo one more step reaches the original blank boundary without backfilling wf-draft
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBeNull();
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+
     // 2) Late save on wf-1 must NOT alter wf-2's dirty/clean state
     await act(async () => {
+      fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
       fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
       await Promise.resolve();
     });
@@ -3291,6 +3311,217 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
         id: "wf-draft-async",
         name: "Updated Draft After Undo Clear",
       }),
+      undefined,
+    );
+  });
+
+  it("treats the original blank canvas as an unsaved boundary so Drop -> Save -> Undo does not autosave empty over the saved workflow (sHu2)", async () => {
+    workflowMock.saveWorkflow.mockImplementationOnce(async () => {
+      workflowMock.currentWorkflowId = "wf-fresh";
+      return "wf-fresh";
+    });
+
+    renderCanvasWithShell();
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "text_caption" },
+    });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await Promise.resolve();
+    });
+    expect(workflowMock.currentWorkflowId).toBe("wf-fresh");
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+    workflowMock.saveWorkflow.mockClear();
+
+    vi.useFakeTimers();
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBeNull();
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(10000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBe("wf-fresh");
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+  });
+
+  it("never reuses an in-flight draft epoch when Undoing across Clear and starting a new draft (sHu6)", async () => {
+    let resolveSaveB!: (id: string | null) => void;
+    renderCanvasWithShell();
+
+    // Draft A
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "text_caption" },
+    });
+    const moreTrigger = document.querySelector('button[aria-haspopup="menu"]');
+    await userEvent.click(moreTrigger as HTMLElement);
+    await userEvent.click(await screen.findByRole("menuitem", { name: /clear canvas/i }));
+
+    // Draft B
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "media" },
+    });
+    workflowMock.saveWorkflow.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveSaveB = resolve;
+        }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    // Undo back to Clear marker, then back to Draft A, then Clear again into Draft C with two edits
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+
+    await userEvent.click(moreTrigger as HTMLElement);
+    await userEvent.click(await screen.findByRole("menuitem", { name: /clear canvas/i }));
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "text_caption" },
+    });
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "media" },
+    });
+    expect(screen.getByText("2 nodes")).toBeInTheDocument();
+
+    // B's insert finishes: must NOT assign wf-b onto C's history entries
+    await act(async () => {
+      resolveSaveB("wf-b");
+      await Promise.resolve();
+    });
+
+    vi.useFakeTimers();
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBeNull();
+
+    await act(async () => {
+      vi.advanceTimersByTime(10000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+  });
+
+  it("invalidates the hook save session when Undoing across Clear between two unsaved drafts (sHvC)", async () => {
+    let resolveSaveB!: (id: string | null) => void;
+    renderCanvasWithShell();
+
+    // Draft A -> Clear -> Draft B
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "text_caption" },
+    });
+    const moreTrigger = document.querySelector('button[aria-haspopup="menu"]');
+    await userEvent.click(moreTrigger as HTMLElement);
+    await userEvent.click(await screen.findByRole("menuitem", { name: /clear canvas/i }));
+
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "media" },
+    });
+
+    // Mirror useCanvasWorkflow's sessionEpochRef check around saveWorkflow insert
+    const startSessionEpoch = workflowMock.saveSessionEpoch;
+    workflowMock.saveWorkflow
+      .mockImplementationOnce(
+        () =>
+          new Promise<string | null>((resolve) => {
+            resolveSaveB = (id) => {
+              if (id !== null && workflowMock.saveSessionEpoch === startSessionEpoch) {
+                workflowMock.currentWorkflowId = id;
+              }
+              resolve(id);
+            };
+          }),
+      )
+      .mockResolvedValueOnce("wf-a");
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    // Undo to Clear marker and then back to Draft A (both have workflowId=null)
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBeNull();
+
+    // B's insert resolves: hook save session was invalidated so Draft A stays unbound
+    await act(async () => {
+      resolveSaveB("wf-b");
+      await Promise.resolve();
+    });
+    expect(workflowMock.currentWorkflowId).toBeNull();
+
+    // Saving Draft A inserts a new workflow instead of overwriting wf-b
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ id: undefined }),
+      undefined,
+    );
+  });
+
+  it("binds returned workflowId and saved baseline to a restored draft when Save completes after Clear -> Undo Clear (sHvG)", async () => {
+    let resolveInsert!: (id: string | null) => void;
+    workflowMock.saveWorkflow
+      .mockImplementationOnce(
+        () =>
+          new Promise<string | null>((resolve) => {
+            resolveInsert = resolve;
+          }),
+      )
+      .mockResolvedValueOnce("wf-restored");
+
+    renderCanvasWithShell();
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "text_caption" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    // Clear, then immediately Undo Clear before insert completes
+    const moreTrigger = document.querySelector('button[aria-haspopup="menu"]');
+    await userEvent.click(moreTrigger as HTMLElement);
+    await userEvent.click(await screen.findByRole("menuitem", { name: /clear canvas/i }));
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBeNull();
+
+    // Insert resolves -> live restored draft binds wf-restored and becomes Saved
+    await act(async () => {
+      resolveInsert("wf-restored");
+      await Promise.resolve();
+    });
+    expect(workflowMock.currentWorkflowId).toBe("wf-restored");
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+
+    // Editing and saving again updates wf-restored instead of inserting a duplicate
+    fireEvent.click(screen.getByRole("button", { name: "Untitled Workflow" }));
+    const renameInput = screen.getByDisplayValue("Untitled Workflow");
+    fireEvent.change(renameInput, { target: { value: "Restored Draft Renamed" } });
+    fireEvent.blur(renameInput);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ id: "wf-restored", name: "Restored Draft Renamed" }),
       undefined,
     );
   });

@@ -188,6 +188,7 @@ function CanvasInner() {
   // Keep active canvas session identity separate from load ordering so a failed load never
   // invalidates an in-flight save of the currently open workflow.
   const canvasSessionRef = useRef(0);
+  const draftEpochAllocatorRef = useRef(1);
   const draftSessionEpochRef = useRef(1);
   const loadRequestRef = useRef(0);
   const {
@@ -246,6 +247,7 @@ function CanvasInner() {
     getLastSaveFailure,
     loadWorkflow,
     commitLoadedWorkflowId,
+    invalidateSaveSession,
     cancelPendingLoad,
     executeWorkflow,
     setCurrentWorkflowId,
@@ -430,7 +432,8 @@ function CanvasInner() {
   const applyWorkflowData = useCallback(
     (data: { id?: string; name: string; nodes: Node[]; edges: Edge[]; viewport?: Viewport }) => {
       canvasSessionRef.current += 1;
-      draftSessionEpochRef.current += 1;
+      draftEpochAllocatorRef.current += 1;
+      draftSessionEpochRef.current = draftEpochAllocatorRef.current;
       resetDeleteConfirmation();
       if (data.id) {
         commitLoadedWorkflowId(data.id);
@@ -562,7 +565,19 @@ function CanvasInner() {
               setHistory(updatedHistory);
             }
           }
-          if (canvasSessionRef.current === saveSession) {
+          const currentHistoryEntry =
+            historyIndexRef.current >= 0 ? historyRef.current[historyIndexRef.current] : undefined;
+          const restoredOriginatingDraft =
+            targetWorkflowId === null &&
+            saveUserId === userIdRef.current &&
+            currentWorkflowIdRef.current === null &&
+            !currentHistoryEntry?.isClearedBlank &&
+            draftSessionEpochRef.current === originDraftEpoch;
+
+          if (canvasSessionRef.current === saveSession || restoredOriginatingDraft) {
+            if (canvasSessionRef.current !== saveSession) {
+              commitLoadedWorkflowId(savedId);
+            }
             currentWorkflowIdRef.current = savedId;
             updateBaselineSnapshot(savedSnapshot);
             hasUnsavedChangesRef.current = isDraggingNodeRef.current || getLiveSnapshot() !== savedSnapshot;
@@ -597,7 +612,7 @@ function CanvasInner() {
         setIsSavePending(false);
       }
     },
-    [invalidatePendingLoad, saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, getLiveSnapshot, toast, updateBaselineSnapshot],
+    [invalidatePendingLoad, saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, getLiveSnapshot, toast, updateBaselineSnapshot, commitLoadedWorkflowId],
   );
 
   const autoSaveDelay = getAutosaveDelayMs(autoSaveFailureCount);
@@ -728,6 +743,13 @@ function CanvasInner() {
     const currentIndex = historyIndexRef.current;
     const truncated = currentHistory.slice(0, currentIndex + 1);
     const liveEntry = captureLiveHistoryEntry();
+    if (
+      currentWorkflowIdRef.current === null &&
+      liveEntry.nodes.length === 0 &&
+      liveEntry.edges.length === 0
+    ) {
+      liveEntry.isClearedBlank = true;
+    }
     const tipEntry = currentIndex >= 0 ? truncated[currentIndex] : undefined;
     if (tipEntry && areHistoryEntriesEquivalent(liveEntry, tipEntry)) {
       if (truncated.length !== currentHistory.length) {
@@ -874,7 +896,8 @@ function CanvasInner() {
     (options?: { preserveSearchParam?: boolean }) => {
       debouncedAutoSaveRef.current?.cancel();
       canvasSessionRef.current += 1;
-      draftSessionEpochRef.current += 1;
+      draftEpochAllocatorRef.current += 1;
+      draftSessionEpochRef.current = draftEpochAllocatorRef.current;
       invalidatePendingLoad();
       resetDeleteConfirmation();
       updateHasExplicitViewport(false);
@@ -1063,6 +1086,10 @@ function CanvasInner() {
       const crossedClearBoundary = Boolean(
         entry.isClearedBlank || previousEntry?.isClearedBlank,
       );
+      const draftEpochChanged =
+        entry.draftSessionEpoch !== undefined &&
+        previousEntry?.draftSessionEpoch !== undefined &&
+        entry.draftSessionEpoch !== previousEntry.draftSessionEpoch;
       if (identityChanged || crossedClearBoundary) {
         canvasSessionRef.current += 1;
         debouncedAutoSaveRef.current?.cancel();
@@ -1077,8 +1104,13 @@ function CanvasInner() {
       if (entry.workflowId !== undefined && entry.workflowId !== currentWorkflowIdRef.current) {
         setCurrentWorkflowId(entry.workflowId);
         currentWorkflowIdRef.current = entry.workflowId;
+      } else if (crossedClearBoundary || draftEpochChanged) {
+        invalidateSaveSession();
       }
-      if (entry.draftSessionEpoch !== undefined) {
+      if (entry.isClearedBlank) {
+        draftEpochAllocatorRef.current += 1;
+        draftSessionEpochRef.current = draftEpochAllocatorRef.current;
+      } else if (entry.draftSessionEpoch !== undefined) {
         draftSessionEpochRef.current = entry.draftSessionEpoch;
       }
       const nextName =
@@ -1124,6 +1156,7 @@ function CanvasInner() {
     },
     [
       invalidatePendingLoad,
+      invalidateSaveSession,
       resetDeleteConfirmation,
       setNodes,
       setEdges,

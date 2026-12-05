@@ -97,6 +97,10 @@ export function useCanvasWorkflow() {
     }
   }, []);
 
+  const invalidateSaveSession = useCallback(() => {
+    sessionEpochRef.current += 1;
+  }, []);
+
   const commitLoadedWorkflowId = useCallback((workflowId: string) => {
     sessionEpochRef.current += 1;
     setCurrentWorkflowId(workflowId);
@@ -312,12 +316,15 @@ export function useCanvasWorkflow() {
 
       // Get media files from media node
       const mediaData = mediaNode?.data as { mediaFiles?: { url: string; type: string }[] } | undefined;
-      const mediaFiles = mediaData?.mediaFiles || [];
+      const mediaFiles = [...(mediaData?.mediaFiles || [])];
 
       // Also check image gen node for generated images
       const imageGenData = captionNode?.data as { generatedImage?: unknown } | undefined;
-      if (imageGenData?.generatedImage) {
-        // Could add generated image to media
+      if (typeof imageGenData?.generatedImage === "string" && imageGenData.generatedImage.trim()) {
+        const generatedImageUrl = imageGenData.generatedImage.trim();
+        if (!mediaFiles.some((file) => file.url === generatedImageUrl)) {
+          mediaFiles.push({ url: generatedImageUrl, type: "image" });
+        }
       }
 
       if (!caption.trim() && mediaFiles.length === 0) {
@@ -328,6 +335,7 @@ export function useCanvasWorkflow() {
 
       // Create media file records
       const mediaFileIds: string[] = [];
+      let lastMediaInsertError: string | null = null;
       if (mediaFiles.length > 0) {
         for (const media of mediaFiles) {
           const { data: mediaRecord, error } = await supabase
@@ -347,10 +355,15 @@ export function useCanvasWorkflow() {
               throw new Error(mediaQuotaHumanMessage(error.message));
             }
             console.error("Media insert error:", error);
+            lastMediaInsertError = error.message;
           } else if (mediaRecord) {
             mediaFileIds.push(mediaRecord.id);
           }
         }
+      }
+
+      if (!caption.trim() && mediaFileIds.length === 0) {
+        throw new Error(lastMediaInsertError || "Add a caption or media to publish.");
       }
 
       // Create the post
@@ -441,6 +454,7 @@ export function useCanvasWorkflow() {
     getLastSaveFailure,
     loadWorkflow,
     commitLoadedWorkflowId,
+    invalidateSaveSession,
     cancelPendingLoad,
     listWorkflows,
     executeWorkflow,
