@@ -19,12 +19,19 @@
 -- WHAT IT IS FOR
 --   It is the stand-in for the worker's dry-run mode, which does not exist:
 --   begin_analytics_legacy_bootstrap writes a job row and audit rows, so it
---   cannot be used as a dry run. This query applies the same predicates the
---   worker uses to choose a token candidate and writes nothing.
+--   cannot be used as a dry run. This query approximates the candidate
+--   predicates and writes nothing.
 --
---   predicted_outcome = 'bootstrap' is the candidate list for the allowlist.
---   Every 'reconnect_*' value belongs in the reconnect report. The query is a
---   forecast; the worker makes the real decision from live Graph reads.
+--   predicted_outcome is an inventory-specific precedence/triage sort column
+--   (NOT an exhaustive classification or exact mirror of
+--   begin_analytics_legacy_bootstrap runtime refusals):
+--     - predicted_outcome = 'bootstrap' is the candidate list for the allowlist.
+--     - Every 'reconnect_*' value belongs in the reconnect report, after
+--       checking the per-row columns (platform_user_id_numeric,
+--       operational_token_present, needs_reauth, token_expired,
+--       attaches_shared_grant, page_id_known, page_row_usable).
+--     - The query is a forecast; the worker makes the real decision from live
+--       Graph reads.
 --
 --   A forecast is not a verdict. 'reconnect_bootstrap_already_refused' is
 --   NOT final: the dispatcher takes an account again whose inputs moved
@@ -159,6 +166,24 @@ SELECT id AS social_account_id, user_id, platform_username, connected_at,
        page_id IS NOT NULL AS page_id_known, page_row_present, page_row_usable, page_user_token_present,
        in_bootstrap_policy, bootstrap_state, bootstrap_reason, bootstrap_installed,
        bootstrap_attempts, bootstrap_retry_at, bootstrap_updated_at,
+       -- Inventory-specific triage/precedence sort column (forecast only — NOT
+       -- an exhaustive classification or exact mirror of
+       -- begin_analytics_legacy_bootstrap runtime refusals):
+       --   1. Identity vs. token failure: runtime emits 'account_identity_invalid'
+       --      ('blocked') for blank platform_user_id after 'token_invalid',
+       --      whereas this CASE groups non-numeric/blank platform_user_id under
+       --      'reconnect_token_unusable'. Operators MUST inspect
+       --      platform_user_id_numeric alongside operational_token_present,
+       --      needs_reauth, and token_expired to separate identity failures from
+       --      token failures, and inspect login_kind, page_id_known, and
+       --      page_row_usable so overlapping page_linked cases reconnect both.
+       --   2. Protected grant vs. legacy Page usability: runtime raises
+       --      'linked_page_unavailable' only when candidate_source = 'legacy_page',
+       --      whereas this CASE conservatively routes any page_linked row with
+       --      NOT page_row_usable to 'reconnect_linked_page_unavailable'. For
+       --      accounts with attaches_shared_grant = true AND page_id_known = true,
+       --      verify the validity of the protected grant before requesting a Page
+       --      relink.
        CASE
          WHEN capability_state = 'authoritative_without_publish_scope' THEN 'reconnect_publish_scope_not_granted'
          WHEN needs_reauth OR NOT operational_token_present

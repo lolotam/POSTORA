@@ -49,7 +49,11 @@ protocol as [`instagram-capability-backfill.md`](instagram-capability-backfill.m
 # Run inside the Dokploy container so /tmp/postora-deploy.lock matches the scheduler's lock.
 exec 200>/tmp/postora-deploy.lock
 flock -w 180 200 || { echo "ERROR: could not acquire /tmp/postora-deploy.lock; DO NOT PROCEED" >&2; exit 1; }
-if [ -f /etc/dokploy/postora-edge-deploy.paused ]; then
+if [ -L /etc/dokploy/postora-edge-deploy.paused ]; then
+  echo "ERROR: symlink exists at /etc/dokploy/postora-edge-deploy.paused (dangling or redirected symlink); stop and investigate; DO NOT PROCEED" >&2
+  flock -u 200
+  exit 1
+elif [ -f /etc/dokploy/postora-edge-deploy.paused ]; then
   echo "EXISTING PAUSE MARKER: coordinate handoff or wait for current owner; DO NOT overwrite or delete" >&2
   cat /etc/dokploy/postora-edge-deploy.paused >&2 || true
   flock -u 200
@@ -75,19 +79,23 @@ printf 'stamp=%s\ninode=%s\n' "$MARKER_STAMP" "$MARKER_INODE"
 flock -u 200
 ```
 
-Record the printed `stamp` and `inode`. **If a regular-file marker (`-f`) already exists**, do **not** `touch`,
-overwrite, or delete it: exit and coordinate with its current owner — either wait until that owner
-finishes and removes their marker (then re-acquire your own marker under `/tmp/postora-deploy.lock`),
-or obtain that owner's explicit agreement to hold their marker in place through your hotfix window
-(leaving removal to that owner). If `-e` exists without `-f` (for example a directory or non-regular file),
-`postora-edge-deploy.sh` (`[ -f "$PAUSE_MARKER" ]`) does **not** treat it as paused — fail and stop to investigate.
+Record the printed `stamp` and `inode`. **Reject symlinks (`-L`) first under `/tmp/postora-deploy.lock`**:
+a dangling symlink fails both `-f` and `-e` (and a symlink to a regular file passes `-f`), so checking
+`-L` before `-f` and `-e` prevents writing through a symlink. **If a regular-file marker (`-f`) already
+exists**, do **not** `touch`, overwrite, or delete it: exit and coordinate with its current owner — either
+wait until that owner finishes and removes their marker (then re-acquire your own marker under
+`/tmp/postora-deploy.lock`), or obtain that owner's explicit agreement to hold their marker in place
+through your hotfix window (leaving removal to that owner). If `-e` exists without `-f` (for example a
+directory or non-regular file), `postora-edge-deploy.sh` (`[ -f "$PAUSE_MARKER" ]`) does **not** treat
+it as paused — fail and stop to investigate.
 
 Once your fix is merged and you are ready to resume (and **only** if you created the marker):
 
 ```bash
 exec 200>/tmp/postora-deploy.lock
 flock -w 180 200 || { echo "ERROR: could not acquire /tmp/postora-deploy.lock; DO NOT PROCEED" >&2; exit 1; }
-if [ ! -f /etc/dokploy/postora-edge-deploy.paused ] \
+if [ -L /etc/dokploy/postora-edge-deploy.paused ] \
+   || [ ! -f /etc/dokploy/postora-edge-deploy.paused ] \
    || ! CURRENT_STAMP="$(cat /etc/dokploy/postora-edge-deploy.paused)" \
    || ! CURRENT_INODE="$(stat -c '%i' /etc/dokploy/postora-edge-deploy.paused)" \
    || [ "$CURRENT_STAMP" != "$MARKER_STAMP" ] \
