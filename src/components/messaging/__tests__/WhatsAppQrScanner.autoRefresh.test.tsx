@@ -1032,4 +1032,53 @@ describe("WhatsAppQrScanner expiry", () => {
     expect(acc2PollCount).toBe(2);
     expect(screen.getByText("43s remaining")).toBeInTheDocument();
   });
+
+  it("cancels the pending completion when the bridge reports the session is gone right after it opened (issue #680)", async () => {
+    // The "open" answer arms a completion 1.5s later. The next poll reports the
+    // session is gone inside that window: the completion must be dropped, or the
+    // owner is told the connection is live when it is not.
+    let resolveFirstPoll!: (value: unknown) => void;
+    const firstPoll = new Promise((resolve) => {
+      resolveFirstPoll = resolve;
+    });
+    let pollCount = 0;
+
+    invoke.mockImplementation(async (_name: string, options: { body: { action?: string } }) => {
+      if (options.body.action === "reconnect_qr") return { data: {}, error: null };
+      pollCount += 1;
+      if (pollCount === 1) return firstPoll;
+      return { data: { qr: null, state: "instance_not_found" }, error: null };
+    });
+
+    const onComplete = vi.fn();
+    render(<WhatsAppQrScanner socialAccountId="acc-1" onComplete={onComplete} />);
+
+    // The first answer lands late, so the completion is armed just before the
+    // next poll.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1900);
+    });
+    await act(async () => {
+      resolveFirstPoll({ data: { qr: null, state: "open" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(pollCount).toBe(1);
+
+    // The next poll reports the session is gone, inside the completion window.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(pollCount).toBe(2);
+    expect(
+      screen.getByText(
+        "This WhatsApp setup session is no longer available. Close this dialog and restart setup.",
+      ),
+    ).toBeInTheDocument();
+
+    // Well past the 1.5s the completion would have fired in.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(onComplete).not.toHaveBeenCalled();
+  });
 });

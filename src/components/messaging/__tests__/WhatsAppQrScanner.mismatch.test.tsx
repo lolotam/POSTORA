@@ -817,4 +817,209 @@ describe("WhatsAppQrScanner mismatch handling", () => {
     const lockedBtn = await screen.findByRole("button", { name: "Connect as a new account" });
     expect(lockedBtn).toBeDisabled();
   });
+
+  it("keeps the new account's QR when a reconnect for the previous account resolves late (issue #664)", async () => {
+    vi.useFakeTimers();
+
+    let resolveAcc1Reconnect!: (value: unknown) => void;
+    const acc1Reconnect = new Promise((resolve) => {
+      resolveAcc1Reconnect = resolve;
+    });
+    const onReconnectQr = vi.fn().mockReturnValue(acc1Reconnect);
+
+    invoke.mockImplementation(async (_fn: string, options: { body: { social_account_id?: string } }) => (
+      options.body.social_account_id === "acc-1"
+        ? { data: { qr: null, state: "number_mismatch", expected_last4: "0350" }, error: null }
+        : { data: { qr: "acc2-qr", state: "connecting" }, error: null }
+    ));
+
+    const { rerender } = render(
+      <WhatsAppQrScanner
+        socialAccountId="acc-1"
+        onComplete={vi.fn()}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // Start a rescan for the first account and leave it in flight.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+    });
+    expect(onReconnectQr).toHaveBeenCalledTimes(1);
+
+    // The owner switches to another account while the rescan is in flight.
+    rerender(
+      <WhatsAppQrScanner
+        socialAccountId="acc-2"
+        onComplete={vi.fn()}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,acc2-qr",
+    );
+
+    // The stale reconnect for the first account answers with its own QR.
+    await act(async () => {
+      resolveAcc1Reconnect({ data: { qr: "old-qr", state: "connecting" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // The old account's QR must not land on the account now on screen.
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,acc2-qr",
+    );
+  });
+
+  it("does not show a stale reconnect refusal on the new account (issue #664)", async () => {
+    vi.useFakeTimers();
+
+    let resolveAcc1Reconnect!: (value: unknown) => void;
+    const acc1Reconnect = new Promise((resolve) => {
+      resolveAcc1Reconnect = resolve;
+    });
+    const onReconnectQr = vi.fn().mockReturnValue(acc1Reconnect);
+
+    invoke.mockImplementation(async (_fn: string, options: { body: { social_account_id?: string } }) => (
+      options.body.social_account_id === "acc-1"
+        ? { data: { qr: null, state: "number_mismatch", expected_last4: "0350" }, error: null }
+        : { data: { qr: "acc2-qr", state: "connecting" }, error: null }
+    ));
+
+    const { rerender } = render(
+      <WhatsAppQrScanner
+        socialAccountId="acc-1"
+        onComplete={vi.fn()}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+    });
+    expect(onReconnectQr).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <WhatsAppQrScanner
+        socialAccountId="acc-2"
+        onComplete={vi.fn()}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // The refused rescan of the first account lands after the switch.
+    await act(async () => {
+      resolveAcc1Reconnect({
+        data: null,
+        error: { message: "Edge Function returned a non-2xx status code" },
+        refusalCode: "account_operation_in_progress",
+      });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(toastSpy).not.toHaveBeenCalled();
+    expect(
+      screen.queryByText("This number is busy with another action right now. Wait a minute and try again."),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,acc2-qr",
+    );
+  });
+
+  it("keeps the new account's reconnect lock when the previous account's reconnect lands late (issue #664)", async () => {
+    vi.useFakeTimers();
+
+    let resolveAcc1Reconnect!: (value: unknown) => void;
+    const acc1Reconnect = new Promise((resolve) => {
+      resolveAcc1Reconnect = resolve;
+    });
+    let resolveAcc2Reconnect!: (value: unknown) => void;
+    const acc2Reconnect = new Promise((resolve) => {
+      resolveAcc2Reconnect = resolve;
+    });
+    const onReconnectQr = vi
+      .fn()
+      .mockReturnValueOnce(acc1Reconnect)
+      .mockReturnValueOnce(acc2Reconnect);
+
+    // Both accounts stay in the mismatch state, so the rescan button is on screen
+    // before and after the switch.
+    invoke.mockImplementation(async () => (
+      { data: { qr: null, state: "number_mismatch", expected_last4: "0350" }, error: null }
+    ));
+
+    const { rerender } = render(
+      <WhatsAppQrScanner
+        socialAccountId="acc-1"
+        onComplete={vi.fn()}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+    });
+    expect(onReconnectQr).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <WhatsAppQrScanner
+        socialAccountId="acc-2"
+        onComplete={vi.fn()}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // The new account starts unblocked: the previous account's lock is gone.
+    const rescanButton = screen.getByRole("button", { name: "Scan the right phone" });
+    expect(rescanButton).toBeEnabled();
+
+    await act(async () => {
+      fireEvent.click(rescanButton);
+    });
+    expect(onReconnectQr).toHaveBeenCalledTimes(2);
+    expect(rescanButton).toBeDisabled();
+
+    // The previous account's reconnect lands and must not release the new lock.
+    await act(async () => {
+      resolveAcc1Reconnect({ data: { qr: "old-qr", state: "connecting" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(rescanButton).toBeDisabled();
+
+    await act(async () => {
+      resolveAcc2Reconnect({ data: { qr: "acc2-fresh-qr", state: "connecting" }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.getByRole("img", { name: "WhatsApp connection QR code" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,acc2-fresh-qr",
+    );
+  });
 });

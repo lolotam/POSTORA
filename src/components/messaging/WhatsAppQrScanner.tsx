@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import "@/i18n";
 import { RefreshCw, CheckCircle2, Loader2 } from "lucide-react";
@@ -266,7 +266,21 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   statusRef.current = status;
   const completionTimer = useRef<number | null>(null);
   const pollingEffectRun = useRef(0);
+  // The account the scanner's state (QR, timers, locks) belongs to. It moves
+  // forward when the prop changes, and everything that belonged to the previous
+  // account is dropped with it.
   const lastAccountIdRef = useRef(socialAccountId);
+  // Bumped whenever the account changes, so work that started for a previous
+  // account can be told apart from work that started for the current one.
+  const accountGeneration = useRef(0);
+  // The account on screen right now. It moves forward in the same commit as the
+  // prop change, so an answer for the previous account is recognised as stale
+  // from the moment the new account takes the screen.
+  const currentAccountIdRef = useRef(socialAccountId);
+  // Closing the popup unmounts the scanner: a completion still pending, or a poll
+  // answer still in flight, belongs to that closed popup and must not close a
+  // newer one.
+  const isMounted = useRef(true);
   const pollTimerRef = useRef<OwnedTimer | null>(null);
   const countdownTimerRef = useRef<OwnedTimer | null>(null);
   // The parent passes a new onComplete on every render; reading it through a ref keeps
@@ -292,6 +306,26 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       countdownTimerRef.current = null;
     }
   }, []);
+
+  // The pending completion is dropped: the session is gone, the popup was closed,
+  // or the owner moved to another account. Nothing may report completion after it.
+  const cancelCompletionTimer = useCallback(() => {
+    if (completionTimer.current !== null) {
+      window.clearTimeout(completionTimer.current);
+      completionTimer.current = null;
+    }
+  }, []);
+
+  // A response belongs to the account that asked for it. Once the owner switched
+  // accounts, the answer is stale and must not touch the new account's state.
+  // The account id is checked as well as the generation, so an answer is dropped
+  // whichever of the two moved on. A closed popup is stale too: it has no account
+  // left to answer for.
+  const isStaleAccount = useCallback((startedGeneration: number, targetAccountId: string) => (
+    !isMounted.current
+    || startedGeneration !== accountGeneration.current
+    || targetAccountId !== currentAccountIdRef.current
+  ), []);
 
   // The pending retry of a skipped refresh is dropped: the refresh worked, the owner
   // rescanned, or the number was claimed by something else.
@@ -336,13 +370,19 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
   const pollStatus = useCallback(async (refreshQr = false): Promise<PollAnswer | null> => {
     const effectRunId = pollingEffectRun.current;
     const generation = pollGeneration.current;
+    // The account this poll was issued for, and the generation it started in. Both
+    // are compared after every await, so an answer that belongs to a previous
+    // account never reaches the account now on screen.
+    const startedGeneration = accountGeneration.current;
+    const targetAccountId = socialAccountId;
     const sequence = ++pollSequence.current;
     let invokeResult: { data: (QrStatusAnswer & { error?: string; expected_last4?: string | null }) | null; error: { message?: string } | null } | null | undefined;
     try {
       invokeResult = await supabase.functions.invoke("whatsapp-evolution-bridge", {
-        body: { action: "get_qr_status", social_account_id: socialAccountId, refresh_qr: refreshQr },
+        body: { action: "get_qr_status", social_account_id: targetAccountId, refresh_qr: refreshQr },
       });
     } catch (err) {
+      if (isStaleAccount(startedGeneration, targetAccountId)) return null;
       if (generation !== pollGeneration.current || sequence <= lastAppliedPollSequence.current) return null;
       lastAppliedPollSequence.current = sequence;
       if (!refreshQr) {
@@ -351,6 +391,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       }
       throw err;
     }
+    if (isStaleAccount(startedGeneration, targetAccountId)) return null;
     if (generation !== pollGeneration.current || sequence <= lastAppliedPollSequence.current) return null;
     lastAppliedPollSequence.current = sequence;
     const { data, error: invokeError } = invokeResult ?? { data: null, error: null };
@@ -364,6 +405,10 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     }
     if (data.state === "instance_not_found") {
       clearPollingTimers(effectRunId);
+      // The session is gone, so nothing may report it as connected: a completion
+      // armed by an earlier "open" is dropped, and no later one is armed.
+      cancelCompletionTimer();
+      completionReported.current = false;
       storedQrRef.current = null;
       pinnedQrRef.current = null;
       setStatus({ qr: null, state: "instance_not_found", expectedLast4: null });
@@ -394,27 +439,38 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     // the one nobody can scan any more.
     if (refreshQr && meaning.fresh) restartQrClock();
     return { skipped: refreshQr && !meaning.fresh };
-  }, [clearPollingTimers, restartQrClock, socialAccountId]);
+  }, [cancelCompletionTimer, clearPollingTimers, isStaleAccount, restartQrClock, socialAccountId]);
+
+  // The account changed. The reset runs in a layout effect, so it lands in the
+  // same commit as the prop change: there is no window in which the new account
+  // is on screen but the previous account's state, locks and timers still own it.
+  useLayoutEffect(() => {
+    if (lastAccountIdRef.current === socialAccountId) return;
+    lastAccountIdRef.current = socialAccountId;
+    currentAccountIdRef.current = socialAccountId;
+    // The account changed, so the work that belonged to the previous one is over:
+    // its answers are stale and its locks must not follow the owner to the new
+    // account, which starts unblocked.
+    accountGeneration.current += 1;
+    reconnectInFlight.current = false;
+    renewalInFlight.current = false;
+    setIsReconnecting(false);
+    setIsRefreshing(false);
+    clearSkippedRefreshRetry();
+    cancelCompletionTimer();
+    storedQrRef.current = null;
+    pinnedQrRef.current = null;
+    mismatchSeen.current = false;
+    completionReported.current = false;
+    const resetStatus: QrStatus = { qr: null, state: null, expectedLast4: null };
+    statusRef.current = resetStatus;
+    setStatus(resetStatus);
+    setError(null);
+    setBusyNotice(null);
+    restartQrClock();
+  }, [cancelCompletionTimer, clearSkippedRefreshRetry, restartQrClock, socialAccountId]);
 
   useEffect(() => {
-    if (lastAccountIdRef.current !== socialAccountId) {
-      lastAccountIdRef.current = socialAccountId;
-      clearSkippedRefreshRetry();
-      if (completionTimer.current !== null) {
-        window.clearTimeout(completionTimer.current);
-        completionTimer.current = null;
-      }
-      storedQrRef.current = null;
-      pinnedQrRef.current = null;
-      mismatchSeen.current = false;
-      completionReported.current = false;
-      const resetStatus: QrStatus = { qr: null, state: null, expectedLast4: null };
-      statusRef.current = resetStatus;
-      setStatus(resetStatus);
-      setError(null);
-      setBusyNotice(null);
-      restartQrClock();
-    }
     const effectRunId = ++pollingEffectRun.current;
     void pollStatus();
     pollTimerRef.current = {
@@ -436,22 +492,25 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       pollGeneration.current += 1;
       clearPollingTimers(effectRunId);
     };
-  }, [clearPollingTimers, clearSkippedRefreshRetry, pollStatus, restartQrClock, socialAccountId]);
+  }, [clearPollingTimers, pollStatus]);
 
-  const isMounted = useRef(true);
   // Closing the popup unmounts the scanner: a completion still pending, or a poll answer
   // still in flight, belongs to that closed popup and must not close a newer one.
   useEffect(() => {
     isMounted.current = true;
     return () => {
       isMounted.current = false;
-      if (completionTimer.current !== null) window.clearTimeout(completionTimer.current);
+      cancelCompletionTimer();
       if (skippedRetryTimer.current !== null) window.clearTimeout(skippedRetryTimer.current);
       pollGeneration.current += 1;
     };
-  }, []);
+  }, [cancelCompletionTimer]);
 
   const refreshQr = async () => {
+    // The renewal belongs to the account that asked for it: an answer that lands
+    // after the owner moved on must not touch the new account.
+    const startedGeneration = accountGeneration.current;
+    const targetAccountId = socialAccountId;
     if (renewalInFlight.current) return;
     renewalInFlight.current = true;
     // A status poll issued before this renewal may still carry the expired stored code;
@@ -460,6 +519,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
     setIsRefreshing(true);
     try {
       const answer = await pollStatus(true);
+      if (isStaleAccount(startedGeneration, targetAccountId)) return;
       if (answer?.skipped) {
         scheduleSkippedRefreshRetry();
       } else {
@@ -469,12 +529,17 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
         setBusyNotice(null);
       }
     } catch (err) {
+      if (isStaleAccount(startedGeneration, targetAccountId)) return;
       const message = err instanceof Error ? err.message : t("qr.refreshFailedFallback", "Unable to refresh QR code");
       setError(message);
       toast({ platform: "whatsapp", title: t("qr.refreshFailed", "QR refresh failed"), description: message, variant: "destructive" });
     } finally {
-      renewalInFlight.current = false;
-      setIsRefreshing(false);
+      // The lock belongs to the account that took it: a renewal that landed after the
+      // owner moved on must not release the new account's lock.
+      if (!isStaleAccount(startedGeneration, targetAccountId)) {
+        renewalInFlight.current = false;
+        setIsRefreshing(false);
+      }
     }
   };
 
@@ -502,6 +567,10 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
 
   // The owner chose to scan the right phone: restart the same connection's QR flow.
   const restartScan = async () => {
+    // The rescan belongs to the account that asked for it: an answer that lands
+    // after the owner moved on must not touch the new account.
+    const startedGeneration = accountGeneration.current;
+    const targetAccountId = socialAccountId;
     if (reconnectInFlight.current) return;
     setIsReconnecting(true);
     // Invalidate everything already in flight before the new attempt starts.
@@ -517,9 +586,9 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       const invokeResult = onReconnectQr
         ? await onReconnectQr()
         : await supabase.functions.invoke("whatsapp-evolution-bridge", {
-            body: { action: "reconnect_qr", social_account_id: socialAccountId },
+            body: { action: "reconnect_qr", social_account_id: targetAccountId },
           });
-      if (!invokeResult || !isMounted.current) return;
+      if (!invokeResult || isStaleAccount(startedGeneration, targetAccountId)) return;
       if ("timedOut" in invokeResult && invokeResult.timedOut) {
         throw new Error(t("qr.refreshFailedFallback", "Unable to refresh QR code"));
       }
@@ -535,7 +604,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
           predecodedCode !== undefined
             ? predecodedCode
             : await readBridgeRefusalCode({ data, error: invokeError });
-        if (!isMounted.current) return;
+        if (isStaleAccount(startedGeneration, targetAccountId)) return;
         if (code === WHATSAPP_OPERATION_IN_PROGRESS) {
           const message = t(
             "qr.busy",
@@ -548,6 +617,7 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
         }
         throw new Error(invokeError?.message || data?.error || t("qr.refreshFailedFallback", "Unable to refresh QR code"));
       }
+      if (isStaleAccount(startedGeneration, targetAccountId)) return;
       mismatchSeen.current = false;
       setStatus({ qr: data.qr || null, state: data.state || null, expectedLast4: null });
       setError(null);
@@ -559,13 +629,17 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
       // is left to land and describe the current state.
       pollGeneration.current += 1;
     } catch (err) {
-      if (!isMounted.current) return;
+      if (isStaleAccount(startedGeneration, targetAccountId)) return;
       const message = err instanceof Error ? err.message : t("qr.refreshFailedFallback", "Unable to refresh QR code");
       setError(message);
       toast({ platform: "whatsapp", title: t("qr.refreshFailed", "QR refresh failed"), description: message, variant: "destructive" });
     } finally {
-      reconnectInFlight.current = false;
-      if (isMounted.current) setIsReconnecting(false);
+      // The lock belongs to the account that took it: a rescan that landed after the
+      // owner moved on must not release the new account's lock.
+      if (!isStaleAccount(startedGeneration, targetAccountId)) {
+        reconnectInFlight.current = false;
+        setIsReconnecting(false);
+      }
     }
   };
 
