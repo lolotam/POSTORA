@@ -47,8 +47,12 @@ type LiveRouterLocation = {
 type CleanupNavigation = {
   key: string;
   accountId: string;
+  /** The search of the URL this cleanup writes, so its own commit can be recognised. */
+  destinationSearch: string;
   /** Set when a reconnect landed while a blocker held the cleanup: restore the filter on commit. */
   restoreOnCommit: boolean;
+  /** True once a blocker let the cleanup through: it then commits under a new location key. */
+  blockerProceeding: boolean;
 };
 
 /** Strips a router basename prefix on path boundaries, returning null when outside it. */
@@ -140,12 +144,17 @@ function collectActiveBlockerLocations(
   return locations;
 }
 
-/** True while a blocker holds the navigation with `key`. */
-function hasActiveBlockerForKey(
+/** The blocker that holds the navigation with `key`, or null while no blocker holds it. */
+function findActiveBlockerForKey(
   blockers: ReadonlyMap<string, RouterBlockerLike> | undefined,
   key: string,
-): boolean {
-  return collectActiveBlockerLocations(blockers).has(key);
+): RouterBlockerLike | null {
+  if (!blockers) return null;
+  for (const blocker of blockers.values()) {
+    if (blocker.state !== "blocked" && blocker.state !== "proceeding") continue;
+    if (blocker.location?.key === key) return blocker;
+  }
+  return null;
 }
 
 /**
@@ -622,9 +631,18 @@ export default function Setup() {
     ): string | null => {
       const dataContext = dataRouterContextRef.current;
       const prevNavigationKey = dataContext?.router.state.navigation.location?.key ?? null;
-      const prevBlockerKeys = new Set(
-        collectActiveBlockerLocations(dataContext?.router.state.blockers).keys(),
+      const prevBlockerLocations = collectActiveBlockerLocations(
+        dataContext?.router.state.blockers,
       );
+      const prevBlockerKeys = new Set(prevBlockerLocations.keys());
+      // A write that supersedes this page's own pending cleanup inherits its ownership: the
+      // new destination is account-free as well, so the cleanup is still pending.
+      const ownedCleanup = cleanupNavigationRef.current;
+      const supersededCleanup =
+        ownedCleanup &&
+        (prevNavigationKey === ownedCleanup.key || prevBlockerLocations.has(ownedCleanup.key))
+          ? ownedCleanup
+          : null;
       replaceLiveLocationSearch(liveLocation, nextParams);
       const routerState = dataContext?.router.state;
       let trackedKey: string | null = null;
@@ -636,9 +654,22 @@ export default function Setup() {
       if (!trackedKey) {
         trackedKey = findBlockedNavigationKey(routerState?.blockers, prevBlockerKeys);
       }
+      // A destination that keeps `?account=` carries no cleanup, so it inherits none either.
+      const inheritedAccountId = nextParams.has("account")
+        ? null
+        : supersededCleanup?.accountId ?? null;
+      const cleanupAccountId = cleanedAccountId ?? inheritedAccountId;
       cleanupNavigationRef.current =
-        trackedKey && cleanedAccountId
-          ? { key: trackedKey, accountId: cleanedAccountId, restoreOnCommit: false }
+        trackedKey && cleanupAccountId
+          ? {
+              key: trackedKey,
+              accountId: cleanupAccountId,
+              destinationSearch: nextParams.toString(),
+              // The same cleanup continues under the new key, so a reconnect that already
+              // marked it for restoration still applies.
+              restoreOnCommit: supersededCleanup?.restoreOnCommit ?? false,
+              blockerProceeding: false,
+            }
           : null;
       return trackedKey;
     },
@@ -661,7 +692,7 @@ export default function Setup() {
       // A blocked cleanup waits inside the router's blocker map. Writing over it now would
       // reset the blocker and throw away the user's answer, so the filter is restored once
       // that cleanup commits instead.
-      if (hasActiveBlockerForKey(routerState.blockers, cleanupNavigation.key)) {
+      if (findActiveBlockerForKey(routerState.blockers, cleanupNavigation.key)) {
         cleanupNavigation.restoreOnCommit = true;
         return;
       }
@@ -915,6 +946,15 @@ export default function Setup() {
       const nextParams = new URLSearchParams(liveLocation.search);
       // Another filter already owns the committed URL; it is not this cleanup's to replace.
       if (nextParams.has("account")) return;
+      if (finishedCleanup.blockerProceeding) {
+        // A cleanup a blocker let through commits under a new location key, so its own
+        // destination is the only identity that commit has.
+        if (nextParams.toString() !== finishedCleanup.destinationSearch) return;
+      } else if (liveLocation.key !== finishedCleanup.key) {
+        // A cleanup that was cancelled or superseded committed under a different key, and
+        // that navigation is not this page's to change.
+        return;
+      }
       nextParams.set("account", accountId);
       replaceLiveLocationSearch(liveLocation, nextParams);
     },
@@ -941,14 +981,16 @@ export default function Setup() {
       const cleanupNavigation = cleanupNavigationRef.current;
       let finishedCleanup: CleanupNavigation | null = null;
       if (cleanupNavigation) {
+        const blocker = findActiveBlockerForKey(nextState.blockers, cleanupNavigation.key);
         const stillLoading =
           nextState.navigation.state === "loading" &&
           nextState.navigation.location?.key === cleanupNavigation.key;
-        const stillBlocked = hasActiveBlockerForKey(
-          nextState.blockers,
-          cleanupNavigation.key,
-        );
-        if (!stillLoading && !stillBlocked) {
+        // A cleanup a blocker let through commits under a new location key: the router
+        // navigates again instead of committing the blocked one.
+        if (blocker?.state === "proceeding") {
+          cleanupNavigation.blockerProceeding = true;
+        }
+        if (!stillLoading && !blocker) {
           finishedCleanup = cleanupNavigation;
           cleanupNavigationRef.current = null;
         }
