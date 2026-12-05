@@ -1,5 +1,5 @@
 import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
-import { newDeferral } from "./deferredPublish.ts";
+import { GIVE_UP_LEASE_MS, newDeferral } from "./deferredPublish.ts";
 
 const ORIGIN = "https://threads-carousel-checkpoint.invalid";
 const CDN_ORIGIN = "https://media-fixture.invalid";
@@ -100,12 +100,18 @@ function createCarouselHarness(
   hooks: {
     onParentCreate?: (row: CarouselRow) => void;
     onPatchAttempt?: (attempt: number, row: CarouselRow) => boolean;
+    onCheckpointRead?: (readCount: number, row: CarouselRow) => Response | null;
+    onPatchError?: (attempt: number) => string | null;
     finishParentOnSecondPoll?: boolean;
+    finishParentImmediately?: boolean;
+    extraPostMetadata?: Record<string, unknown>;
   } = {},
 ) {
   let parentCreates = 0;
   let parentPolls = 0;
   let patchAttempts = 0;
+  let rowReads = 0;
+  let settleCalls = 0;
   const publishedCreationIds: Array<string | null> = [];
   const patchedDeferreds: Array<Record<string, unknown>> = [];
   const systemLogs: Array<Record<string, unknown>> = [];
@@ -135,24 +141,30 @@ function createCarouselHarness(
     const url = new URL(req.url);
     if (url.hostname === "graph.threads.net") {
       if (req.method === "POST" && url.pathname === "/v1.0/th-user-1/threads") {
+        if (url.searchParams.has("reply_to_id")) {
+          return Response.json({ id: "reply-1" });
+        }
         parentCreates += 1;
         hooks.onParentCreate?.(row);
         return Response.json({ id: "parent-1" });
       }
       if (req.method === "POST" && url.pathname === "/v1.0/th-user-1/threads_publish") {
         const creationId = url.searchParams.get("creation_id");
+        if (creationId === "reply-1") {
+          return Response.json({ id: "reply-pub-1" });
+        }
         publishedCreationIds.push(creationId);
         if (creationId !== "parent-1") {
           return Response.json({ error: { message: `unexpected creation_id: ${creationId}` } }, { status: 400 });
         }
         return Response.json({ id: "pub-1" });
       }
-      if (url.pathname === "/v1.0/child-1" || url.pathname === "/v1.0/child-2") {
+      if (url.pathname === "/v1.0/child-1" || url.pathname === "/v1.0/child-2" || url.pathname === "/v1.0/reply-1") {
         return Response.json({ status: "FINISHED" });
       }
       if (url.pathname === "/v1.0/parent-1") {
         parentPolls += 1;
-        const finished = hooks.finishParentOnSecondPoll && parentPolls > 1;
+        const finished = hooks.finishParentImmediately || (hooks.finishParentOnSecondPoll && parentPolls > 1);
         return Response.json({ status: finished ? "FINISHED" : "IN_PROGRESS" });
       }
       if (url.pathname === "/v1.0/pub-1") {
@@ -164,6 +176,8 @@ function createCarouselHarness(
     if (table === "platform_posts") {
       if (req.method === "PATCH") {
         patchAttempts += 1;
+        const patchErr = hooks.onPatchError?.(patchAttempts);
+        if (patchErr) return Response.json({ message: patchErr }, { status: 500 });
         if (hooks.onPatchAttempt?.(patchAttempts, row)) return Response.json([]);
         if (!matchesCasFilters(row, url.searchParams)) return Response.json([]);
         const body = await req.json() as { response_data?: Record<string, unknown> };
@@ -173,7 +187,12 @@ function createCarouselHarness(
         }
         return Response.json([row]);
       }
-      if (url.searchParams.get("id") === `eq.${ROW_ID}`) return Response.json(row);
+      if (url.searchParams.get("id") === `eq.${ROW_ID}`) {
+        rowReads += 1;
+        const customRead = hooks.onCheckpointRead?.(rowReads, row);
+        if (customRead) return customRead;
+        return Response.json(row);
+      }
       return Response.json([row]);
     }
     if (table === "posts") {
@@ -186,7 +205,7 @@ function createCarouselHarness(
         platforms: ["threads"],
         created_at: new Date(nowMs).toISOString(),
         media_file_ids: [M1, M2],
-        metadata: { selected_account_ids: [ACCOUNT] },
+        metadata: { selected_account_ids: [ACCOUNT], ...hooks.extraPostMetadata },
       });
     }
     if (table === "social_accounts") {
@@ -215,6 +234,7 @@ function createCarouselHarness(
     }
     if (table === "profiles") return Response.json({ id: OWNER, preferred_timezone: "UTC" });
     if (table === "rpc/partner_settle_platform_post") {
+      settleCalls += 1;
       const payload = await req.json() as Record<string, unknown>;
       row = { ...row, status: String(payload.p_status), platform_post_url: String(payload.p_provider_post_url ?? "") };
       return Response.json({ platform_post_id: ROW_ID, settled: true });
@@ -229,7 +249,7 @@ function createCarouselHarness(
 
   return {
     getRow: () => row,
-    getStats: () => ({ parentCreates, patchAttempts, publishedCreationIds, patchedDeferreds, systemLogs }),
+    getStats: () => ({ parentCreates, patchAttempts, settleCalls, publishedCreationIds, patchedDeferreds, systemLogs }),
   };
 }
 
@@ -339,6 +359,111 @@ Deno.test("Threads carousel checkpoint CAS, ownership fencing, and parent publis
           assertEquals(savedDef.benign_extra, "added-during-cas");
           assertEquals("carousel_children" in savedDef, false);
         }
+      }
+    });
+
+    await test.step("missing or expired lease refuses checkpoint with 503, and short lease renews through publish and follow-ups (PRRT_kwDOTBx00c7AGRK_)", async () => {
+      for (const mode of ["missing_lease", "expired_before_checkpoint", "expired_across_retry"] as const) {
+        let nowMs = Date.now();
+        const extraDeferred = mode === "missing_lease"
+          ? { claimed_until: undefined }
+          : mode === "expired_before_checkpoint"
+          ? { claimed_until: new Date(nowMs - 1_000).toISOString() }
+          : { claimed_until: new Date(nowMs + 5_000).toISOString() };
+        const harness = createCarouselHarness(nowMs, extraDeferred, {
+          onPatchAttempt: (attempt, row) => {
+            if (mode === "expired_across_retry" && attempt === 1) {
+              row.response_data.live_note = "miss-before-expiry";
+              nowMs += 5_000;
+              return true;
+            }
+            return false;
+          },
+        });
+        const res = await handleProcessPostRequest(
+          new Request(`${ORIGIN}/functions/v1/process-post`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+            body: JSON.stringify({ post_id: POST, resume_platform_post_id: ROW_ID }),
+          }),
+          { now: () => nowMs },
+        );
+        const stats = harness.getStats();
+        assertEquals(res.status, 503, `${mode}: must return 503`);
+        assertEquals(harness.getRow().status, "pending", `${mode}: row must stay pending`);
+        assertEquals(stats.publishedCreationIds, [], `${mode}: 0 threads_publish calls`);
+        assertEquals(stats.settleCalls, 0, `${mode}: 0 settlement RPC calls`);
+        assert(stats.systemLogs.some((l) => (l.metadata as Record<string, unknown>)?.event === "deferred_settlement_ownership_lost"));
+        assert(stats.systemLogs.some((l) => (l.metadata as Record<string, unknown>)?.event === "threads_checkpoint_refused"));
+      }
+
+      // Short lease renews on checkpoint and covers publish, markFollowUpsStarted, and settlement.
+      const nowMs = Date.now();
+      const shortLease = new Date(nowMs + 10_000).toISOString();
+      const expectedRenewedLease = new Date(nowMs + GIVE_UP_LEASE_MS).toISOString();
+      const harness = createCarouselHarness(nowMs, { claimed_until: shortLease }, {
+        finishParentImmediately: true,
+        extraPostMetadata: { threads_first_comment: "First comment!" },
+      });
+      const res = await handleProcessPostRequest(
+        new Request(`${ORIGIN}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+          body: JSON.stringify({ post_id: POST, resume_platform_post_id: ROW_ID }),
+        }),
+        { now: () => nowMs },
+      );
+      const stats = harness.getStats();
+      assertEquals(res.status, 200);
+      assertEquals(stats.publishedCreationIds, ["parent-1"]);
+      assertEquals(stats.settleCalls, 1);
+      assertEquals(harness.getRow().status, "success");
+      assertEquals(stats.patchedDeferreds.length, 2, "checkpoint PATCH + markFollowUpsStarted PATCH");
+      assertEquals(stats.patchedDeferreds[0].claimed_until, expectedRenewedLease);
+      assertEquals(stats.patchedDeferreds[1].claimed_until, expectedRenewedLease);
+      assertEquals(typeof stats.patchedDeferreds[1].followups_started_at, "string");
+    });
+
+    await test.step("transient DB read/write errors and 3-attempt CAS exhaustion return 503 without settling failed (PRRT_kwDOTBx00c7AGRLG)", async () => {
+      for (const mode of ["read_error", "patch_error", "three_cas_misses"] as const) {
+        const nowMs = Date.now();
+        const harness = createCarouselHarness(nowMs, {}, {
+          onCheckpointRead: (readCount) => {
+            if (mode === "read_error" && readCount >= 2) {
+              return Response.json({ message: "checkpoint read timeout" }, { status: 500 });
+            }
+            return null;
+          },
+          onPatchError: () => mode === "patch_error" ? "checkpoint patch timeout" : null,
+          onPatchAttempt: (attempt, row) => {
+            if (mode === "three_cas_misses") {
+              (row.response_data.deferred as Record<string, unknown>).concurrent_bump = attempt;
+              return true;
+            }
+            return false;
+          },
+        });
+
+        const res = await handleProcessPostRequest(
+          new Request(`${ORIGIN}/functions/v1/process-post`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+            body: JSON.stringify({ post_id: POST, resume_platform_post_id: ROW_ID }),
+          }),
+          { now: () => nowMs },
+        );
+        const stats = harness.getStats();
+        assertEquals(res.status, 503, `${mode}: must return 503`);
+        assertEquals(harness.getRow().status, "pending", `${mode}: must leave row pending, never failed`);
+        assertEquals(stats.publishedCreationIds, [], `${mode}: 0 threads_publish calls`);
+        assertEquals(stats.settleCalls, 0, `${mode}: 0 settlement calls`);
+        if (mode === "three_cas_misses") {
+          assertEquals(stats.patchAttempts, 3, "must exhaust 3 CAS attempts");
+        }
+        assert(
+          stats.systemLogs.some((l) => (l.metadata as Record<string, unknown>)?.event === "threads_checkpoint_refused"),
+          `${mode}: must log threads_checkpoint_refused`,
+        );
       }
     });
   } finally {
