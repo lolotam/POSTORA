@@ -62,6 +62,7 @@ Deno.test("a terminal post reports all of its rows, not only the account that wa
   assertEquals(outcome.results.length, 3);
   assertEquals(outcome.hasFailed, true);
   assertEquals(outcome.degraded, null);
+  assertEquals(outcome.usedFallbackResults, false);
 });
 
 Deno.test("a post that is still processing is in progress, whatever its rows say", async () => {
@@ -86,10 +87,12 @@ Deno.test("with the post row unreadable, the rows decide: no pending row means t
   const completed = await readPostOutcome(withSuccess.reader, "post-1", FALLBACK, noSleep);
   assertEquals(completed.kind === "terminal" && completed.status, "completed");
   assertEquals(completed.kind === "terminal" && completed.degraded?.includes("post status unreadable"), true);
+  assertEquals(completed.kind === "terminal" && completed.usedFallbackResults, false);
 
   const onlyFailures = reader([failed("timeout")], [ok([REEL])]);
   const failedPost = await readPostOutcome(onlyFailures.reader, "post-1", FALLBACK, noSleep);
   assertEquals(failedPost.kind === "terminal" && failedPost.status, "failed");
+  assertEquals(failedPost.kind === "terminal" && failedPost.usedFallbackResults, false);
   assertEquals(withSuccess.calls.post, 2);
 });
 
@@ -105,6 +108,7 @@ Deno.test("a terminal post whose rows cannot be read reports this run's account 
   if (outcome.kind !== "terminal") return;
   assertEquals(outcome.results, FALLBACK.results);
   assertEquals(outcome.degraded?.includes("platform rows unreadable"), true);
+  assertEquals(outcome.usedFallbackResults, true);
 });
 
 Deno.test("when neither read works the outcome is unknown, never not-finished", async () => {
@@ -155,6 +159,7 @@ Deno.test("when the abandoned reel's carried story is recorded, the degraded fal
   if (outcome.kind === "terminal") {
     assertEquals(outcome.results, fallback.results);
     assertEquals(outcome.hasSuccess, true);
+    assertEquals(outcome.usedFallbackResults, true);
   }
 });
 
@@ -202,4 +207,32 @@ Deno.test("a reel row holding the account's live story reports the story and the
     hasSuccess: true,
     hasFailed: true,
   });
+});
+
+Deno.test("usedFallbackResults distinguishes derived parent status from fallback destination results", async () => {
+  const derivedParent = await readPostOutcome(
+    reader([failed("parent timeout")], [ok([STORY, REEL])]).reader,
+    "post-1",
+    FALLBACK,
+    noSleep,
+  );
+  assertEquals(derivedParent.kind, "terminal");
+  if (derivedParent.kind === "terminal") {
+    assertEquals(derivedParent.status, "completed");
+    assertEquals(derivedParent.usedFallbackResults, false);
+    assertEquals(derivedParent.results.length, 2);
+  }
+
+  const fallbackRows = await readPostOutcome(
+    reader([ok({ status: "failed" })], [failed("rows timeout")]).reader,
+    "post-1",
+    FALLBACK,
+    noSleep,
+  );
+  assertEquals(fallbackRows.kind, "terminal");
+  if (fallbackRows.kind === "terminal") {
+    assertEquals(fallbackRows.status, "failed");
+    assertEquals(fallbackRows.usedFallbackResults, true);
+    assertEquals(fallbackRows.results, FALLBACK.results);
+  }
 });

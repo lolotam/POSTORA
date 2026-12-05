@@ -43,7 +43,7 @@ export interface ResultsSummary {
 }
 
 export type PostOutcome =
-  | ({ kind: "terminal"; status: "completed" | "failed"; degraded: string | null } & ResultsSummary)
+  | ({ kind: "terminal"; status: "completed" | "failed"; degraded: string | null; usedFallbackResults: boolean } & ResultsSummary)
   | { kind: "in_progress" }
   | { kind: "unknown"; error: string };
 
@@ -193,8 +193,14 @@ export async function readPostOutcome(
     if (post.data.status !== "completed" && post.data.status !== "failed") return { kind: "in_progress" };
     const status = post.data.status;
     return rowSummary
-      ? { kind: "terminal", status, degraded: null, ...rowSummary }
-      : { kind: "terminal", status, degraded: `platform rows unreadable (${rows.error ?? "none found"}); reporting this run's account only`, ...fallback };
+      ? { kind: "terminal", status, degraded: null, usedFallbackResults: false, ...rowSummary }
+      : {
+        kind: "terminal",
+        status,
+        degraded: `platform rows unreadable (${rows.error ?? "none found"}); reporting this run's account only`,
+        usedFallbackResults: true,
+        ...fallback,
+      };
   }
 
   const postProblem = post.error ?? "post not found";
@@ -204,6 +210,7 @@ export async function readPostOutcome(
       kind: "terminal",
       status: rowSummary.hasSuccess ? "completed" : "failed",
       degraded: `post status unreadable (${postProblem}); derived from its platform rows`,
+      usedFallbackResults: false,
       ...rowSummary,
     };
   }
