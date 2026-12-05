@@ -1,5 +1,5 @@
 import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
-import { GIVE_UP_LEASE_MS, newDeferral } from "./deferredPublish.ts";
+import { GIVE_UP_LEASE_MS, MIN_CAROUSEL_PUBLISH_LEASE_MS, newDeferral } from "./deferredPublish.ts";
 
 const ORIGIN = "https://threads-carousel-checkpoint.invalid";
 const CDN_ORIGIN = "https://media-fixture.invalid";
@@ -99,6 +99,7 @@ function createCarouselHarness(
   extraDeferred: Record<string, unknown>,
   hooks: {
     onParentCreate?: (row: CarouselRow) => void;
+    onParentPoll?: (row: CarouselRow) => void;
     onPatchAttempt?: (attempt: number, row: CarouselRow) => boolean;
     onCheckpointRead?: (readCount: number, row: CarouselRow) => Response | null;
     onPatchError?: (attempt: number) => string | null;
@@ -116,6 +117,16 @@ function createCarouselHarness(
   const patchedDeferreds: Array<Record<string, unknown>> = [];
   const systemLogs: Array<Record<string, unknown>> = [];
 
+  const deferred: Record<string, unknown> = {
+    ...newDeferral("threads_carousel", "child-1", new Date(nowMs - 60_000)),
+    carousel_children: ["child-1", "child-2"],
+    claimed_until: new Date(nowMs + 120_000).toISOString(),
+    ...extraDeferred,
+  };
+  if ("carousel_children" in extraDeferred && extraDeferred.carousel_children === undefined) {
+    delete deferred.carousel_children;
+  }
+
   let row: CarouselRow = {
     id: ROW_ID,
     post_id: POST,
@@ -125,12 +136,7 @@ function createCarouselHarness(
     platform_post_url: null,
     error_message: null,
     response_data: {
-      deferred: {
-        ...newDeferral("threads_carousel", "child-1", new Date(nowMs - 60_000)),
-        carousel_children: ["child-1", "child-2"],
-        claimed_until: new Date(nowMs + 120_000).toISOString(),
-        ...extraDeferred,
-      },
+      deferred,
       account_username: "th_user",
       account_metadata: {},
     },
@@ -164,6 +170,7 @@ function createCarouselHarness(
       }
       if (url.pathname === "/v1.0/parent-1") {
         parentPolls += 1;
+        hooks.onParentPoll?.(row);
         const finished = hooks.finishParentImmediately || (hooks.finishParentOnSecondPoll && parentPolls > 1);
         return Response.json({ status: finished ? "FINISHED" : "IN_PROGRESS" });
       }
@@ -465,6 +472,86 @@ Deno.test("Threads carousel checkpoint CAS, ownership fencing, and parent publis
           `${mode}: must log threads_checkpoint_refused`,
         );
       }
+    });
+
+    await test.step("already-checkpointed parent refuses publish on lease loss during poll and renews short lease (< MIN_CAROUSEL_PUBLISH_LEASE_MS) before publish (PRRT_kwDOTBx00c7AGocv/PRRT_kwDOTBx00c7AGoc3)", async () => {
+      for (const mode of ["expired_during_poll", "stolen_during_poll"] as const) {
+        let nowMs = Date.now();
+        const harness = createCarouselHarness(
+          nowMs,
+          {
+            container_id: "parent-1",
+            carousel_children: undefined,
+            claimed_until: new Date(nowMs + 45_000).toISOString(),
+          },
+          {
+            finishParentImmediately: true,
+            onParentPoll: (row) => {
+              if (mode === "expired_during_poll") {
+                nowMs += 45_000;
+              } else {
+                (row.response_data.deferred as Record<string, unknown>).claimed_until = new Date(nowMs + 300_000).toISOString();
+              }
+            },
+          },
+        );
+
+        const res = await handleProcessPostRequest(
+          new Request(`${ORIGIN}/functions/v1/process-post`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+            body: JSON.stringify({ post_id: POST, resume_platform_post_id: ROW_ID }),
+          }),
+          { now: () => nowMs },
+        );
+        const stats = harness.getStats();
+        assertEquals(res.status, 503, `${mode}: must return 503`);
+        assertEquals(harness.getRow().status, "pending", `${mode}: row must stay pending`);
+        assertEquals(stats.parentCreates, 0, `${mode}: must not recreate parent`);
+        assertEquals(stats.publishedCreationIds, [], `${mode}: 0 threads_publish calls`);
+        assertEquals(stats.settleCalls, 0, `${mode}: 0 settlement calls`);
+        assert(
+          stats.systemLogs.some((l) => (l.metadata as Record<string, unknown>)?.event === "threads_checkpoint_refused"),
+          `${mode}: must log threads_checkpoint_refused`,
+        );
+        assert(
+          stats.systemLogs.some((l) =>
+            (l.metadata as Record<string, unknown>)?.event === "deferred_settlement_ownership_lost" &&
+            (l.metadata as Record<string, unknown>)?.phase === "carousel_publish_guard"
+          ),
+          `${mode}: must log deferred_settlement_ownership_lost for carousel_publish_guard`,
+        );
+      }
+
+      const nowMs = Date.now();
+      const shortLease = new Date(nowMs + MIN_CAROUSEL_PUBLISH_LEASE_MS - 10_000).toISOString();
+      const expectedRenewedLease = new Date(nowMs + GIVE_UP_LEASE_MS).toISOString();
+      const harness = createCarouselHarness(
+        nowMs,
+        {
+          container_id: "parent-1",
+          carousel_children: undefined,
+          claimed_until: shortLease,
+        },
+        { finishParentImmediately: true },
+      );
+
+      const res = await handleProcessPostRequest(
+        new Request(`${ORIGIN}/functions/v1/process-post`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SVC}` },
+          body: JSON.stringify({ post_id: POST, resume_platform_post_id: ROW_ID }),
+        }),
+        { now: () => nowMs },
+      );
+      const stats = harness.getStats();
+      assertEquals(res.status, 200);
+      assertEquals(stats.parentCreates, 0, "must reuse already-checkpointed parent-1");
+      assertEquals(stats.publishedCreationIds, ["parent-1"], "must publish once after renewing short lease");
+      assertEquals(stats.settleCalls, 1);
+      assertEquals(harness.getRow().status, "success");
+      assertEquals(stats.patchAttempts, 1, "beforeSend guard must renew short lease once via CAS PATCH");
+      assertEquals(stats.patchedDeferreds[0].claimed_until, expectedRenewedLease);
     });
   } finally {
     globalThis.fetch = previousFetch;

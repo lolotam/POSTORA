@@ -25,6 +25,8 @@ export type ThreadsMediaType = "IMAGE" | "VIDEO" | "TEXT";
 export const DEFERRAL_GIVE_UP_MS = 30 * 60 * 1000;
 /** Lease renewal window acquired by legacy give-up CAS before calling settlement. */
 export const GIVE_UP_LEASE_MS = 3 * 60 * 1000;
+/** Minimum lease headroom required to cover publishThreadsContainer (20_000 ms timeout + margin). */
+export const MIN_CAROUSEL_PUBLISH_LEASE_MS = 30_000;
 /** Meta suggests checking a container about once a minute. */
 export const DEFERRAL_RECHECK_MS = 60 * 1000;
 /** Time a first run may spend waiting for containers; the rest is for publishing. */
@@ -82,6 +84,8 @@ export interface ResumeContext {
   deferral: Deferral;
   /** Persist the parent before publishing it so another run never recreates a published carousel. */
   checkpointContainer?: (deferral: Deferral) => Promise<void>;
+  /** Re-verify live lease ownership and headroom right before publishing a checkpointed carousel. */
+  ensureCarouselPublishLease?: (containerId: string) => Promise<void>;
   /** A live story the first run could not record; the resumed run records it. */
   unrecordedStory?: StoryRef | null;
   /**
@@ -661,6 +665,10 @@ function validateCheckpointLease(execution: Deferral, nowMs: number): CarouselCh
   return null;
 }
 
+// Client-side PostgREST JSONB CAS + lease checks cannot enforce clock_timestamp() atomically under
+// a PostgreSQL row lock; moving this into a FOR UPDATE RPC requires a DB migration and is tracked
+// in Heavy Issue #647 item 2 (0 migrations allowed in #654). ensureCarouselPublishLease re-verifies
+// live ownership immediately before publishThreadsContainer.
 async function tryCarouselCheckpointAttempt(
   db: PlatformPostsWriter,
   platformPostId: string,
@@ -708,7 +716,7 @@ async function tryCarouselCheckpointAttempt(
   );
   if (cas.error) return { retry: false, result: { ok: false, reason: "error", error: cas.error } };
   if (!cas.updated) return { retry: true };
-  if (getNow().getTime() >= Date.parse(renewedClaimedUntil)) {
+  if (Date.parse(renewedClaimedUntil) - getNow().getTime() < MIN_CAROUSEL_PUBLISH_LEASE_MS) {
     return {
       retry: false,
       result: { ok: false, reason: "ownership_lost", error: "Deferred carousel reconciliation lease expired during checkpoint" },
@@ -722,6 +730,66 @@ async function tryCarouselCheckpointAttempt(
   persistedDeferral.claimed_until = renewedClaimedUntil;
   if (next.carousel_children === undefined) delete persistedDeferral.carousel_children;
   return { retry: false, result: { ok: true, responseData: cas.responseData, deferral: persistedDeferral } };
+}
+
+/**
+ * Verifies live ownership and sufficient lease headroom immediately before publishing
+ * a checkpointed Threads carousel parent container, renewing `claimed_until` under CAS
+ * only when remaining headroom is below `MIN_CAROUSEL_PUBLISH_LEASE_MS`.
+ */
+export async function ensureCarouselPublishLease(
+  supabase: unknown,
+  platformPostId: string,
+  execution: Deferral,
+  containerId: string,
+  now: Date | (() => Date) = () => new Date(),
+): Promise<CarouselCheckpointResult> {
+  const getNow = typeof now === "function" ? now : () => now;
+  const initialLeaseError = validateCheckpointLease(execution, getNow().getTime());
+  if (initialLeaseError) {
+    return initialLeaseError;
+  }
+  const db = supabase as PlatformPostsWriter;
+  const { data: latestRow, error: readError } = await db
+    .from("platform_posts")
+    .select("status, response_data")
+    .eq("id", platformPostId)
+    .maybeSingle();
+  if (readError) return { ok: false, reason: "error", error: readError.message };
+  const owned = readOwnedDeferredRow(latestRow, execution);
+  const readNowMs = getNow().getTime();
+  const liveLeaseError = owned ? validateCheckpointLease(owned.freshDeferral, readNowMs) : null;
+  if (
+    !owned ||
+    owned.freshDeferral.container_id !== containerId ||
+    owned.freshDeferral.carousel_children ||
+    liveLeaseError
+  ) {
+    return liveLeaseError ?? {
+      ok: false,
+      reason: "ownership_lost",
+      error: "Deferred carousel execution ownership changed before publish",
+    };
+  }
+  const remainingMs = Date.parse(owned.freshDeferral.claimed_until!) - readNowMs;
+  if (remainingMs >= MIN_CAROUSEL_PUBLISH_LEASE_MS) {
+    return {
+      ok: true,
+      responseData: owned.freshResponseData,
+      deferral: owned.freshDeferral,
+    };
+  }
+  return await checkpointDeferredContainer(
+    supabase,
+    platformPostId,
+    execution,
+    {
+      ...owned.freshDeferral,
+      container_id: containerId,
+      carousel_children: undefined,
+    },
+    getNow,
+  );
 }
 
 /**

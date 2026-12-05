@@ -161,6 +161,7 @@ import {
   applyDeferredRowCasFilters,
   bufferAfterFinishedMs,
   casUpdatePendingResponseData,
+  type CarouselCheckpointResult,
   checkpointDeferredContainer,
   type ContainerWait,
   ContainerStillProcessing,
@@ -169,6 +170,7 @@ import {
   deferrableDeadline,
   type DeferredKind,
   deferralGiveUpMessage,
+  ensureCarouselPublishLease,
   GIVE_UP_LEASE_MS,
   giveUpMessage,
   hasDeferredSettlementOwnership,
@@ -2465,6 +2467,7 @@ function postReaderFor(
   expectedStatuses?: Record<string, string>,
   imageFence?: { processingStartedAt: string; content: Record<string, unknown> },
   requiredTerminalPlatformPostIds?: string[],
+  requireExactRowCount = false,
 ): PostReader {
   return {
     postStatus: async (postId) => {
@@ -2485,7 +2488,10 @@ function postReaderFor(
     platformRows: async (postId) => {
       let query = supabase
         .from("platform_posts")
-        .select("id, platform, status, platform_post_url, error_message, story_on_reel:response_data->story_recorded_on_reel_row")
+        .select(
+          "id, platform, status, platform_post_url, error_message, story_on_reel:response_data->story_recorded_on_reel_row",
+          requireExactRowCount ? { count: "exact" } : undefined,
+        )
         .eq("post_id", postId);
       if (Array.isArray(authorizedPlatformPostIds)) {
         if (authorizedPlatformPostIds.length === 0) {
@@ -2509,6 +2515,24 @@ function postReaderFor(
               details: "",
               hint: "",
               code: "PGRST_DEGRADED_ROW_SET",
+            },
+          };
+        }
+      }
+      if (requireExactRowCount) {
+        const rows = (res.data ?? []) as Array<{ status?: unknown }>;
+        if (
+          typeof res.count !== "number" ||
+          rows.length !== res.count ||
+          rows.some((r) => r.status !== "success" && r.status !== "failed")
+        ) {
+          return {
+            data: null,
+            error: {
+              message: `Platform post row list count mismatch or non-terminal sibling (count=${res.count}, got=${rows.length})`,
+              details: "",
+              hint: "",
+              code: "PGRST_INCOMPLETE_TERMINAL_ROW_SET",
             },
           };
         }
@@ -2564,6 +2588,7 @@ async function finishDeferredPost(
   options?: {
     imageFence?: { processingStartedAt: string; content: Record<string, unknown> };
     requireReadableResults?: boolean;
+    knownTerminalPlatformPostIds?: string[];
   },
 ): Promise<{ finalStatus: string; notified: boolean }> {
   const imageFence = options?.imageFence;
@@ -2631,12 +2656,18 @@ async function finishDeferredPost(
   }
 
   let requiredIds: string[] | undefined = undefined;
+  let requireExactRowCount = false;
   if (!imageFinalization && options?.requireReadableResults) {
     const idSet = new Set<string>([platformPostId]);
+    for (const id of options.knownTerminalPlatformPostIds ?? []) {
+      if (typeof id === "string" && id.length > 0) idSet.add(id);
+    }
+    let hasClosedCandidateScope = false;
     const candidate = (post.metadata as Record<string, unknown> | null | undefined)?.legacy_notification_candidate;
     if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
       const candObj = candidate as Record<string, unknown>;
       if (candObj.fanout_closed === true) {
+        hasClosedCandidateScope = true;
         for (const field of ["exact_platform_post_ids", "retained_platform_post_ids"] as const) {
           const list = candObj[field];
           if (Array.isArray(list)) {
@@ -2648,6 +2679,7 @@ async function finishDeferredPost(
       }
     }
     requiredIds = Array.from(idSet);
+    requireExactRowCount = !hasClosedCandidateScope;
   }
 
   const outcome = await readPostOutcome(
@@ -2657,6 +2689,7 @@ async function finishDeferredPost(
       undefined,
       undefined,
       requiredIds,
+      requireExactRowCount,
     ),
     post.id,
     thisRun,
@@ -3097,6 +3130,7 @@ export async function handleProcessPostRequest(
         const finished = await finishDeferredPost(supabase, post, row.id, fallbackSummary, {
           imageFence: fence,
           requireReadableResults: !fence,
+          knownTerminalPlatformPostIds: [row.id],
         });
         return createJsonResponse({
           success: true,
@@ -3172,10 +3206,12 @@ export async function handleProcessPostRequest(
       if (abandon) {
         // A live story the first run could not record is recorded before the reel is given up,
         // so the post rolls up with it and it is not lost with the abandoned row.
+        const preLoopRecordedStoryRowIds: string[] = [];
         const carried = await recordCarriedStory(supabase, {
           postId: post_id,
           socialAccountId: row.social_account_id,
           rowData: (row.response_data as Record<string, unknown> | null) ?? null,
+          onRecorded: (id) => preLoopRecordedStoryRowIds.push(id),
         });
         if (deferral.media_type !== "IMAGE") {
           const recovery = await recoverUnrecordedCarriedStory(supabase, {
@@ -3196,7 +3232,10 @@ export async function handleProcessPostRequest(
               results: recordedStoryResults(carried.recorded),
               hasSuccess: carried.recorded.length > 0,
               hasFailed: false,
-            }, { requireReadableResults: true });
+            }, {
+              requireReadableResults: true,
+              knownTerminalPlatformPostIds: [row.id, ...preLoopRecordedStoryRowIds],
+            });
             return recovery.errorResponse;
           }
           if (recovery.kind === "already_terminal") {
@@ -3284,7 +3323,11 @@ export async function handleProcessPostRequest(
               results: recordedStoryResults(carried.recorded),
               hasSuccess: carried.recorded.length > 0,
               hasFailed: false,
-            }, { imageFence: imageAttemptFence(deferral, row.response_data), requireReadableResults: true });
+            }, {
+              imageFence: imageAttemptFence(deferral, row.response_data),
+              requireReadableResults: true,
+              knownTerminalPlatformPostIds: [row.id, ...preLoopRecordedStoryRowIds],
+            });
             return resolved.errorResponse;
           }
           const { stored, summary: storedSummary } = resolved;
@@ -3310,6 +3353,27 @@ export async function handleProcessPostRequest(
           : { finalStatus: post.status as string, notified: false };
         return createJsonResponse({ success: true, status: "failed", reason: abandon, post_status: finished.finalStatus, notified: finished.notified });
       }
+      const applyCarouselLeaseResult = async (
+        result: CarouselCheckpointResult,
+        phase: "carousel_checkpoint" | "carousel_publish_guard",
+      ) => {
+        if (!result.ok) {
+          if (result.reason === "ownership_lost") {
+            const logError = await writeLogRow(
+              supabase,
+              deferredSettlementOwnershipLostLog(post.user_id, post_id, row.id, {
+                platform: row.platform,
+                phase,
+              }),
+            );
+            if (logError) console.error(`[process-post] could not log ${phase} ownership loss:`, logError);
+          }
+          throw new ThreadsCheckpointUnavailable(result.error);
+        }
+        resumeResponseData = result.responseData;
+        if (resume) resume.deferral = result.deferral;
+        deferral = result.deferral;
+      };
       resumeResponseData ??= readJsonObject(row.response_data) ?? { deferred: deferral };
       resume = {
         platformPostId: row.id,
@@ -3319,22 +3383,12 @@ export async function handleProcessPostRequest(
         checkpointContainer: async (next) => {
           const expectedDeferral = resume?.deferral ?? deferral;
           const result = await checkpointDeferredContainer(supabase, row.id, expectedDeferral, next, nowDate);
-          if (!result.ok) {
-            if (result.reason === "ownership_lost") {
-              const logError = await writeLogRow(
-                supabase,
-                deferredSettlementOwnershipLostLog(post.user_id, post_id, row.id, {
-                  platform: row.platform,
-                  phase: "carousel_checkpoint",
-                }),
-              );
-              if (logError) console.error("[process-post] could not log carousel checkpoint ownership loss:", logError);
-            }
-            throw new ThreadsCheckpointUnavailable(result.error);
-          }
-          resumeResponseData = result.responseData;
-          if (resume) resume.deferral = result.deferral;
-          deferral = result.deferral;
+          await applyCarouselLeaseResult(result, "carousel_checkpoint");
+        },
+        ensureCarouselPublishLease: async (containerId) => {
+          const expectedDeferral = resume?.deferral ?? deferral;
+          const result = await ensureCarouselPublishLease(supabase, row.id, expectedDeferral, containerId, nowDate);
+          await applyCarouselLeaseResult(result, "carousel_publish_guard");
         },
         // Compare-and-set: only a pending row owned by this execution and not yet marked.
         markFollowUpsStarted: async () => {
@@ -4775,6 +4829,7 @@ export async function handleProcessPostRequest(
         {
           imageFence: imageAttemptFence(resume.deferral, resumeResponseData),
           requireReadableResults: Boolean(unconfirmedTerminalReadResponse),
+          knownTerminalPlatformPostIds: [resume.platformPostId, ...exactPlatformPostIds],
         },
       );
       if (unconfirmedTerminalReadResponse) {
@@ -10296,6 +10351,7 @@ export async function postToThreads(
   publishUrl.searchParams.set("creation_id", containerId);
 
   const resumedImage = timing.resume?.deferral.media_type === "IMAGE" ? timing.resume : null;
+  const resumedCarousel = !resumedImage && timing.resume?.deferral.kind === "threads_carousel" ? timing.resume : null;
   // FINISHED or a readable status failure after an unanswered send still cannot prove non-acceptance.
   if (resumedImage && hasUnresolvedThreadsPublish(resumedImage.deferral)) {
     throw new ContainerStillProcessing("threads", containerId);
@@ -10306,12 +10362,18 @@ export async function postToThreads(
     return await response.json();
   }, containerId, containerParams.media_type === "CAROUSEL" ? "threads_carousel" : "threads",
   workerPublishDeadline(WORKER_STARTED_AT_MS), Date.now, {
-    beforeSend: resumedImage ? async () => {
-      const marked = await resumedImage.markPublishStarted?.();
-      if (!marked || "error" in marked || !marked.claimed) {
-        throw new ThreadsCheckpointUnavailable("Threads image publish attempt could not be persisted; nothing was sent");
+    beforeSend: resumedImage
+      ? async () => {
+        const marked = await resumedImage.markPublishStarted?.();
+        if (!marked || "error" in marked || !marked.claimed) {
+          throw new ThreadsCheckpointUnavailable("Threads image publish attempt could not be persisted; nothing was sent");
+        }
       }
-    } : undefined,
+      : resumedCarousel
+      ? async () => {
+        await resumedCarousel.ensureCarouselPublishLease?.(containerId);
+      }
+      : undefined,
     onDefinitelyUnsent: resumedImage?.releasePublishUnsent,
     onUnknown: resumedImage ? () => {
       resumedImage.deferral = withUnresolvedThreadsPublish(resumedImage.deferral);
