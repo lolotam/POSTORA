@@ -127,6 +127,61 @@ function backfillDraftHistoryWorkflowId(
   return changed ? updated : (prevHistory as CanvasHistoryEntry[]);
 }
 
+function resolveSavedDraftHistory({
+  history,
+  savedId,
+  savedSnapshot,
+  originDraftEpoch,
+  savedOriginEntry,
+  entriesAtSaveStart,
+  isBlankSave,
+}: {
+  history: readonly CanvasHistoryEntry[];
+  savedId: string;
+  savedSnapshot: string;
+  originDraftEpoch: number;
+  savedOriginEntry: CanvasHistoryEntry | undefined;
+  entriesAtSaveStart: ReadonlySet<CanvasHistoryEntry>;
+  isBlankSave: boolean;
+}): { history: CanvasHistoryEntry[]; boundBlankEntries: CanvasHistoryEntry[] } {
+  const backfilled = backfillDraftHistoryWorkflowId(history, originDraftEpoch, savedId);
+  const boundBlankEntries: CanvasHistoryEntry[] = [];
+  let changed = backfilled !== history;
+
+  const updated = backfilled.map((entry) => {
+    const isExactBlankOrigin =
+      savedOriginEntry !== undefined &&
+      entry === savedOriginEntry &&
+      isUnsavedBlankHistoryEntry(entry);
+    const isRestoredInFlightBlankOrigin =
+      isBlankSave &&
+      !entriesAtSaveStart.has(entry) &&
+      entry.workflowId === null &&
+      entry.draftSessionEpoch === originDraftEpoch &&
+      serializeCanvasSnapshot(entry.nodes, entry.edges, entry.workflowName ?? "") === savedSnapshot;
+
+    if (!isExactBlankOrigin && !isRestoredInFlightBlankOrigin) {
+      return entry;
+    }
+
+    const { isClearedBlank: _cleared, ...rest } = entry;
+    const boundEntry: CanvasHistoryEntry = {
+      ...rest,
+      workflowId: savedId,
+      baselineSnapshot: savedSnapshot,
+      draftSessionEpoch: originDraftEpoch,
+    };
+    boundBlankEntries.push(boundEntry);
+    changed = true;
+    return boundEntry;
+  });
+
+  return {
+    history: changed ? updated : (history as CanvasHistoryEntry[]),
+    boundBlankEntries,
+  };
+}
+
 function isUnsavedBlankHistoryEntry(
   entry: Pick<CanvasHistoryEntry, "workflowId" | "nodes" | "edges">,
 ): boolean {
@@ -560,6 +615,22 @@ function CanvasInner() {
       const cleanEdges = stripTransientEdgesState(edges);
       const snapshotName = workflowName;
       const savedSnapshot = serializeCanvasSnapshot(cleanNodes, cleanEdges, snapshotName);
+      const isBlankSave = cleanNodes.length === 0 && cleanEdges.length === 0;
+      const entriesAtSaveStart = targetWorkflowId === null ? new Set(historyRef.current) : undefined;
+      const currentTipAtSaveStart =
+        targetWorkflowId === null && historyIndexRef.current >= 0
+          ? historyRef.current[historyIndexRef.current]
+          : undefined;
+      const savedOriginEntry =
+        currentTipAtSaveStart &&
+        (currentTipAtSaveStart.workflowId ?? null) === null &&
+        serializeCanvasSnapshot(
+          currentTipAtSaveStart.nodes,
+          currentTipAtSaveStart.edges,
+          currentTipAtSaveStart.workflowName ?? "",
+        ) === savedSnapshot
+          ? currentTipAtSaveStart
+          : undefined;
       setIsSavePending(true);
       try {
         const savedId = await saveWorkflow(
@@ -577,29 +648,45 @@ function CanvasInner() {
             getWorkflowBaselineKey(saveUserId, savedId),
             savedSnapshot,
           );
+          let boundBlankEntries: CanvasHistoryEntry[] = [];
           if (targetWorkflowId === null) {
-            const updatedHistory = backfillDraftHistoryWorkflowId(
-              historyRef.current,
-              originDraftEpoch,
+            const resolved = resolveSavedDraftHistory({
+              history: historyRef.current,
               savedId,
-            );
-            if (updatedHistory !== historyRef.current) {
-              historyRef.current = updatedHistory;
-              setHistory(updatedHistory);
+              savedSnapshot,
+              originDraftEpoch,
+              savedOriginEntry,
+              entriesAtSaveStart: entriesAtSaveStart ?? new Set(),
+              isBlankSave,
+            });
+            boundBlankEntries = resolved.boundBlankEntries;
+            if (resolved.history !== historyRef.current) {
+              historyRef.current = resolved.history;
+              setHistory(resolved.history);
             }
           }
           const currentHistoryEntry =
             historyIndexRef.current >= 0 ? historyRef.current[historyIndexRef.current] : undefined;
-          const restoredOriginatingDraft =
+          const canRestoreDraftSession =
             targetWorkflowId === null &&
             saveUserId === userIdRef.current &&
-            currentWorkflowIdRef.current === null &&
-            !currentHistoryEntry?.isClearedBlank &&
-            draftSessionEpochRef.current === originDraftEpoch;
+            currentWorkflowIdRef.current === null;
+          const restoredBoundBlankOrigin =
+            canRestoreDraftSession &&
+            currentHistoryEntry !== undefined &&
+            boundBlankEntries.includes(currentHistoryEntry);
+          const restoredOriginatingDraft =
+            restoredBoundBlankOrigin ||
+            (canRestoreDraftSession &&
+              !currentHistoryEntry?.isClearedBlank &&
+              draftSessionEpochRef.current === originDraftEpoch);
 
           if (canvasSessionRef.current === saveSession || restoredOriginatingDraft) {
             if (canvasSessionRef.current !== saveSession) {
               commitLoadedWorkflowId(savedId);
+            }
+            if (restoredBoundBlankOrigin) {
+              draftSessionEpochRef.current = originDraftEpoch;
             }
             currentWorkflowIdRef.current = savedId;
             updateBaselineSnapshot(savedSnapshot);

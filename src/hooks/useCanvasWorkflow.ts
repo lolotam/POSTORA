@@ -74,33 +74,40 @@ async function persistWorkflowMediaFiles(
   userId: string,
   mediaFiles: ReadonlyArray<{ url: string; type: string }>,
 ): Promise<string[]> {
-  const mediaFileIds: string[] = [];
-  for (const media of mediaFiles) {
-    const { data: mediaRecord, error } = await supabase
-      .from("media_files")
-      .insert({
-        user_id: userId,
-        file_path: media.url,
-        file_type: media.type,
-        mime_type: media.type === "video" ? "video/mp4" : "image/jpeg",
-      })
-      .select("id")
-      .single();
-    if (!error && mediaRecord?.id) {
-      mediaFileIds.push(mediaRecord.id);
-      continue;
-    }
+  if (mediaFiles.length === 0) return [];
+
+  const rows = mediaFiles.map((media) => ({
+    user_id: userId,
+    file_path: media.url,
+    file_type: media.type,
+    mime_type: media.type === "video" ? "video/mp4" : "image/jpeg",
+  }));
+
+  const { data: mediaRecords, error } = await supabase
+    .from("media_files")
+    .insert(rows)
+    .select("id");
+
+  if (error) {
+    console.error("Media insert error:", error);
+    throw new Error(
+      isMediaQuotaMessage(error.message)
+        ? mediaQuotaHumanMessage(error.message)
+        : error.message || "Failed to save media attachment.",
+    );
+  }
+
+  const mediaFileIds = Array.isArray(mediaRecords)
+    ? mediaRecords
+        .map((record) => record?.id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+
+  if (mediaFileIds.length !== mediaFiles.length) {
     await cleanupCreatedMediaRows(mediaFileIds);
-    if (error) {
-      console.error("Media insert error:", error);
-      throw new Error(
-        isMediaQuotaMessage(error.message)
-          ? mediaQuotaHumanMessage(error.message)
-          : error.message || "Failed to save media attachment.",
-      );
-    }
     throw new Error("Failed to save media attachment.");
   }
+
   return mediaFileIds;
 }
 
@@ -386,26 +393,34 @@ export function useCanvasWorkflow() {
       const mediaFileIds = await persistWorkflowMediaFiles(user.id, mediaFiles);
 
       // Create the post
-      const { data: post, error: postError } = await supabase
-        .from("posts")
-        .insert({
-          user_id: user.id,
-          caption,
-          platforms: platforms as string[],
-          media_file_ids: mediaFileIds.length > 0 ? mediaFileIds : null,
-          status: "pending",
-          publish_requested_at: scheduledTime ? null : new Date().toISOString(),
-          scheduled_at: scheduledTime?.toISOString() || null,
-          metadata: {
-            platform_settings: platformSettings,
-            source: "canvas",
-            selected_account_ids: selectedAccountIds,
-          },
-        })
-        .select("id")
-        .single();
+      let post: { id: string } | null = null;
+      try {
+        const { data, error: postError } = await supabase
+          .from("posts")
+          .insert({
+            user_id: user.id,
+            caption,
+            platforms: platforms as string[],
+            media_file_ids: mediaFileIds.length > 0 ? mediaFileIds : null,
+            status: "pending",
+            publish_requested_at: scheduledTime ? null : new Date().toISOString(),
+            scheduled_at: scheduledTime?.toISOString() || null,
+            metadata: {
+              platform_settings: platformSettings,
+              source: "canvas",
+              selected_account_ids: selectedAccountIds,
+            },
+          })
+          .select("id")
+          .single();
 
-      if (postError) throw new Error(postError.message);
+        if (postError) throw new Error(postError.message);
+        if (!data?.id) throw new Error("Failed to create post.");
+        post = data;
+      } catch (postInsertError) {
+        await cleanupCreatedMediaRows(mediaFileIds);
+        throw postInsertError;
+      }
 
       if (scheduledTime) {
         toast({ 

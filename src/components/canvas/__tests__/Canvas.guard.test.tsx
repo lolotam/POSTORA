@@ -3604,4 +3604,126 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     expect(workflowMock.currentWorkflowId).toBe("wf-saved-656");
     expect(screen.getByText("Saved")).toBeInTheDocument();
   });
+
+  it("binds an explicitly saved empty draft without a duplicate undo step while keeping earlier blank entries unbound (#667)", async () => {
+    workflowMock.saveWorkflow.mockImplementationOnce(async () => {
+      workflowMock.currentWorkflowId = "wf-empty-667";
+      return "wf-empty-667";
+    });
+
+    renderCanvasWithShell();
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    // 1) Rename the unsaved draft
+    fireEvent.click(screen.getByRole("button", { name: "Untitled Workflow" }));
+    const renameInput = screen.getByDisplayValue("Untitled Workflow");
+    fireEvent.change(renameInput, { target: { value: "Named Empty Draft" } });
+    fireEvent.blur(renameInput);
+
+    // 2) Add and delete its only node
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "text_caption" },
+    });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Select All Nodes" }));
+    fireEvent.keyDown(window, { key: "Delete" });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Delete Node" }));
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    // 3) Undo and Redo the deletion
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    // 4) Explicitly save the empty workflow with Ctrl+S
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: undefined,
+        name: "Named Empty Draft",
+        nodes: [],
+        edges: [],
+      }),
+      undefined,
+    );
+    expect(workflowMock.currentWorkflowId).toBe("wf-empty-667");
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+    workflowMock.saveWorkflow.mockClear();
+
+    // 5) First Undo must immediately restore the deleted node (no duplicate empty undo step)
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+
+    // 6) Redo returns directly to the explicitly saved empty draft
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBe("wf-empty-667");
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+
+    // 7) Undoing twice reaches the earlier pre-drop blank entry, which remains unbound (null workflowId)
+    vi.useFakeTimers();
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    expect(workflowMock.currentWorkflowId).toBeNull();
+
+    await act(async () => {
+      vi.advanceTimersByTime(10000);
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).not.toHaveBeenCalled();
+  });
+
+  it("keeps an in-flight explicit save of a blank redo entry bound across Undo -> Redo (#667)", async () => {
+    let resolveRedoSave!: (id: string | null) => void;
+    workflowMock.saveWorkflow
+      .mockImplementationOnce(
+        () =>
+          new Promise<string | null>((resolve) => {
+            resolveRedoSave = resolve;
+          }),
+      )
+      .mockResolvedValueOnce("wf-redo-empty");
+
+    renderCanvasWithShell();
+
+    fireEvent.click(screen.getByRole("button", { name: "Untitled Workflow" }));
+    fireEvent.change(screen.getByDisplayValue("Untitled Workflow"), {
+      target: { value: "Redo Empty Draft" },
+    });
+    fireEvent.blur(screen.getByDisplayValue("Redo Empty Draft"));
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "text_caption" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Select All Nodes" }));
+    fireEvent.keyDown(window, { key: "Delete" });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Delete Node" }));
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveRedoSave("wf-redo-empty");
+      await Promise.resolve();
+    });
+    expect(workflowMock.currentWorkflowId).toBe("wf-redo-empty");
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+  });
 });
