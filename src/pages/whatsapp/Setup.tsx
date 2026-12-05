@@ -358,6 +358,10 @@ export default function Setup() {
     [captureSessionGuard, qrReconnectingId, tryAcquireQrReconnectLock],
   );
   const blockedCleanupTokenRef = useRef<string | null>(null);
+  // The location key of the automatic cleanup replace this page wrote, plus the account it
+  // was clearing. A reconnect that lands before that navigation commits supersedes it with
+  // an account-preserving replace, so the filter survives for the number that came back.
+  const cleanupNavigationRef = useRef<{ key: string; accountId: string } | null>(null);
   const clearDisconnectMarkers = useCallback((accountIds: readonly string[]) => {
     if (accountIds.length === 0) return;
     const queuedIds = pendingDisconnectedIdsRef.current;
@@ -405,24 +409,6 @@ export default function Setup() {
       return next;
     });
   }, []);
-  const handleAccountReconnected = useCallback(
-    (accountId: string) => {
-      if (!isMountedRef.current) return;
-      clearDisconnectMarkers([accountId]);
-      const isAlreadyActive = accountsSnapshotRef.current.accounts.some(
-        (account) => account.platform === "whatsapp" && account.id === accountId,
-      );
-      if (!isAlreadyActive) {
-        setPendingReconnectRefreshIds((prev) => {
-          if (prev.has(accountId)) return prev;
-          const next = new Set(prev);
-          next.add(accountId);
-          return next;
-        });
-      }
-    },
-    [clearDisconnectMarkers],
-  );
   const markDisconnectedAccountEvicted = useCallback((accountId: string) => {
     if (!isMountedRef.current) return;
     if (
@@ -504,6 +490,7 @@ export default function Setup() {
     const queuedTab = queuedTabRef;
     const tabNavigationKey = tabNavigationKeyRef;
     const blockedCleanupToken = blockedCleanupTokenRef;
+    const cleanupNavigation = cleanupNavigationRef;
     return () => {
       isMountedRef.current = false;
       pendingDisconnectedIds.clear();
@@ -511,6 +498,7 @@ export default function Setup() {
       queuedTab.current = null;
       tabNavigationKey.current = null;
       blockedCleanupToken.current = null;
+      cleanupNavigation.current = null;
     };
   }, []);
 
@@ -558,6 +546,55 @@ export default function Setup() {
       { replace: true, state: liveLocation.state },
     );
   }, []);
+
+  /**
+   * Supersedes an in-flight automatic cleanup replace for a number that just reconnected.
+   *
+   * The cleanup navigation drops `?account=` from its destination, so committing it after a
+   * successful reconnect would strip the filter from a number that is active again. Only the
+   * navigation this page wrote is superseded — an external navigation stays untouched.
+   */
+  const supersedeInFlightCleanupNavigation = useCallback(
+    (accountId: string) => {
+      const cleanupNavigation = cleanupNavigationRef.current;
+      if (!cleanupNavigation || cleanupNavigation.accountId !== accountId) return;
+      const navigation = dataRouterContextRef.current?.router.state.navigation;
+      const pendingLocation =
+        navigation?.state === "loading" ? navigation.location : undefined;
+      if (!pendingLocation || pendingLocation.key !== cleanupNavigation.key) return;
+      // The pending destination is this page's own cleanup, so reading and rewriting the
+      // in-flight URL is safe — but only while that navigation still points at Setup.
+      const liveLocation = resolveSetupLocation({ allowPendingSamePage: true });
+      if (!liveLocation) return;
+      const nextParams = new URLSearchParams(liveLocation.search);
+      nextParams.set("account", accountId);
+      replaceLiveLocationSearch(liveLocation, nextParams);
+      cleanupNavigationRef.current = null;
+    },
+    [replaceLiveLocationSearch, resolveSetupLocation],
+  );
+
+  const handleAccountReconnected = useCallback(
+    (accountId: string) => {
+      if (!isMountedRef.current) return;
+      clearDisconnectMarkers([accountId]);
+      // A cleanup replace still waiting on a loader would commit without `?account=` and
+      // drop the filter from the number that just reconnected.
+      supersedeInFlightCleanupNavigation(accountId);
+      const isAlreadyActive = accountsSnapshotRef.current.accounts.some(
+        (account) => account.platform === "whatsapp" && account.id === accountId,
+      );
+      if (!isAlreadyActive) {
+        setPendingReconnectRefreshIds((prev) => {
+          if (prev.has(accountId)) return prev;
+          const next = new Set(prev);
+          next.add(accountId);
+          return next;
+        });
+      }
+    },
+    [clearDisconnectMarkers, supersedeInFlightCleanupNavigation],
+  );
 
   /** The committed Setup location, or null when the router currently sits on another route. */
   const readCommittedSetupLocation = useCallback((): LiveRouterLocation | null => {
@@ -657,8 +694,21 @@ export default function Setup() {
     const currentAccount = liveParams.get("account")?.trim();
     if (!currentAccount || !queuedIds.has(currentAccount)) return;
 
+    const dataContext = dataRouterContextRef.current;
+    const prevNavigationKey = dataContext?.router.state.navigation.location?.key ?? null;
     liveParams.delete("account");
     replaceLiveLocationSearch(liveLocation, liveParams);
+    // Remember the navigation this cleanup wrote: a reconnect that lands before it commits
+    // supersedes it instead of letting it drop `?account=` from a number that is live again.
+    const pendingNavigation = dataContext?.router.state.navigation;
+    const pendingKey =
+      pendingNavigation?.state === "loading"
+        ? pendingNavigation.location?.key ?? null
+        : null;
+    cleanupNavigationRef.current =
+      pendingKey && pendingKey !== prevNavigationKey
+        ? { key: pendingKey, accountId: currentAccount }
+        : null;
     if (hasActiveBlocker(dataRouterContextRef.current?.router.state.blockers)) {
       blockedCleanupTokenRef.current = cleanupToken;
     }
@@ -791,7 +841,11 @@ export default function Setup() {
   const isPendingReconnectRefresh = Boolean(
     rawRequestedAccountId &&
       pendingReconnectRefreshIds.has(rawRequestedAccountId) &&
-      !whatsappAccounts.some((account) => account.id === rawRequestedAccountId),
+      !whatsappAccounts.some((account) => account.id === rawRequestedAccountId) &&
+      // A failed accounts refresh can never deliver the reactivated row, so the pending
+      // marker must not keep the page scoped: the account lookup error and its Retry are
+      // the only way back, and holding the marker would hide both them and the controls.
+      !accountsError,
   );
   const isAccountTransitionScoped = isPendingSwitchCleanup || isPendingReconnectRefresh;
 
@@ -816,7 +870,14 @@ export default function Setup() {
       const next = new Set(prev);
       let changed = false;
       for (const id of prev) {
-        if (activeIds.has(id) || (!routerBusy && id !== rawRequestedAccountId)) {
+        // A failed accounts refresh releases the marker: it can never confirm the
+        // reactivated row, so keeping it would strand the page in a scoped state that
+        // hides the account error and its Retry action.
+        if (
+          accountsError ||
+          activeIds.has(id) ||
+          (!routerBusy && id !== rawRequestedAccountId)
+        ) {
           next.delete(id);
           changed = true;
         }
@@ -824,6 +885,7 @@ export default function Setup() {
       return changed ? next : prev;
     });
   }, [
+    accountsError,
     dataRouterState?.navigation.state,
     dataRouterState?.blockers,
     pendingReconnectRefreshIds,

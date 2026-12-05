@@ -3119,3 +3119,203 @@ describe("WhatsApp Setup QR reconnect lock across Connect-tab unmount/remount", 
     }
   });
 });
+
+describe("WhatsApp Setup reconnect races with cleanup and failed refreshes (Issue #653)", () => {
+  const cloudLineAccount: TestMessagingAccount = {
+    id: "acc-wa-1",
+    platform: "whatsapp",
+    platform_user_id: "wa-phone-1",
+    platform_username: "Cloud Line",
+    avatar_url: null,
+    connection_mode: "cloud_api",
+    connected_at: "2026-02-01T00:00:00Z",
+    is_active: true,
+  };
+  const coexLineAccount: TestMessagingAccount = {
+    id: "acc-wa-2",
+    platform: "whatsapp",
+    platform_user_id: "wa-phone-2",
+    platform_username: "Coex Line",
+    avatar_url: null,
+    connection_mode: "coexistence",
+    connected_at: "2026-03-01T00:00:00Z",
+    is_active: true,
+  };
+  const disconnectedCloudLineRow: ReconnectableRow = {
+    id: "acc-wa-1",
+    platform_user_id: "wa-phone-1",
+    platform_username: "Cloud Line",
+    connection_mode: "cloud_api",
+    updated_at: "2026-04-01T00:00:00Z",
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    invokeMock.mockReset();
+    messagingState.isLoading = false;
+    messagingState.userId = "user-1";
+    messagingState.isError = false;
+    messagingState.fetchAccounts = null;
+    reconnectableState.meta = [];
+    reconnectableState.qr = [];
+    reconnectableState.fetchQr = null;
+    cleanupBlockState.cleanupAttempts = [];
+    cleanupBlockState.blockCleanup = true;
+    messagingState.accounts = [cloudLineAccount, coexLineAccount];
+  });
+
+  it("supersedes an in-flight cleanup replace with an account-preserving replace when the number reconnects before it commits", async () => {
+    let serverAccounts: TestMessagingAccount[] = [cloudLineAccount, coexLineAccount];
+    messagingState.fetchAccounts = async () => [...serverAccounts];
+
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    const reconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      const action = options?.body?.action;
+      if (action === "disconnect") return disconnectDeferred.promise;
+      if (action === "reconnect") return reconnectDeferred.promise;
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    const navLoaderDeferred = makeDeferred<null>();
+    let loaderCalls = 0;
+    const { router } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      // Only the initial load resolves; every later navigation waits on the same loader,
+      // so the cleanup replace stays in flight while the reconnect lands.
+      loader: () => {
+        loaderCalls += 1;
+        return loaderCalls === 1 ? null : navLoaderDeferred.promise;
+      },
+    });
+
+    expect(await screen.findByText("Cloud Line")).toBeInTheDocument();
+    await startModeSwitchDisconnect();
+
+    serverAccounts = [coexLineAccount];
+    reconnectableState.meta = [disconnectedCloudLineRow];
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    // The automatic cleanup replace is in flight and still waits on the Setup loader.
+    await waitFor(() => {
+      expect(router.state.navigation.state).toBe("loading");
+      expect(router.state.navigation.location?.search).toBe("");
+    });
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+
+    // The committed page still renders the scoped "Previously connected" row.
+    const reconnectRow = await screen.findByTestId("reconnectable-account");
+    expect(within(reconnectRow).getByText("Cloud Line")).toBeInTheDocument();
+
+    serverAccounts = [cloudLineAccount, coexLineAccount];
+    reconnectableState.meta = [];
+    await userEvent.click(within(reconnectRow).getByRole("button", { name: "Reconnect" }));
+    await act(async () => {
+      reconnectDeferred.resolve({ data: { success: true }, error: null });
+      await reconnectDeferred.promise;
+    });
+
+    // The pending cleanup navigation is replaced by one that keeps ?account=.
+    await waitFor(() => {
+      expect(router.state.navigation.state).toBe("loading");
+      expect(router.state.navigation.location?.search).toBe("?account=acc-wa-1");
+    });
+
+    await act(async () => {
+      navLoaderDeferred.resolve(null);
+      await navLoaderDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(router.state.navigation.state).toBe("idle");
+      expect(router.state.location.search).toBe("?account=acc-wa-1");
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Switch to Coexistence" })).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
+  });
+
+  it("surfaces the account lookup error and recovers through Retry when the accounts refresh after a reconnect fails", async () => {
+    const reconnectAccountsDeferred = makeDeferred<TestMessagingAccount[]>();
+    let fetchCount = 0;
+    messagingState.fetchAccounts = () => {
+      fetchCount += 1;
+      if (fetchCount === 1) return Promise.resolve([cloudLineAccount, coexLineAccount]);
+      if (fetchCount === 2) return Promise.resolve([coexLineAccount]);
+      if (fetchCount === 3) return reconnectAccountsDeferred.promise;
+      return Promise.resolve([cloudLineAccount, coexLineAccount]);
+    };
+
+    const disconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    const reconnectDeferred = makeDeferred<{ data: { success: boolean }; error: null }>();
+    invokeMock.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
+      const action = options?.body?.action;
+      if (action === "disconnect") return disconnectDeferred.promise;
+      if (action === "reconnect") return reconnectDeferred.promise;
+      return Promise.resolve({ data: {}, error: null });
+    });
+
+    const { router, client } = await renderDataRouterSetup({
+      initialEntry: "/messaging/whatsapp/setup?account=acc-wa-1",
+      controls: <CleanupBlocker />,
+    });
+
+    expect(await screen.findByText("Cloud Line")).toBeInTheDocument();
+    await startModeSwitchDisconnect();
+
+    reconnectableState.meta = [disconnectedCloudLineRow];
+    await act(async () => {
+      disconnectDeferred.resolve({ data: { success: true }, error: null });
+      await disconnectDeferred.promise;
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("cleanup-blocker-state")).toHaveTextContent("blocked");
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Cancel cleanup navigation" }));
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+
+    const reconnectRow = await screen.findByTestId("reconnectable-account");
+    reconnectableState.meta = [];
+    await userEvent.click(within(reconnectRow).getByRole("button", { name: "Reconnect" }));
+    await act(async () => {
+      reconnectDeferred.resolve({ data: { success: true }, error: null });
+      await reconnectDeferred.promise;
+    });
+
+    // The accounts refresh that should deliver the reactivated row fails.
+    await waitFor(() => {
+      expect(client.getQueryState(socialAccountsQueryKey("user-1"))?.fetchStatus).toBe("fetching");
+    });
+    await act(async () => {
+      reconnectAccountsDeferred.reject(new Error("Temporary network failure"));
+      await reconnectAccountsDeferred.promise.catch(() => undefined);
+    });
+
+    // The failed refresh surfaces the account lookup error with its Retry action.
+    await waitFor(() => {
+      expect(
+        screen.getByText("Could not verify the requested WhatsApp number. Please try again."),
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+    // The disconnect cleanup markers stay cleared: no new cleanup is queued for this id.
+    expect(cleanupBlockState.cleanupAttempts).toEqual([""]);
+    expect(screen.queryByTestId("reconnectable-account")).not.toBeInTheDocument();
+
+    // Retry recovers once the accounts list loads again.
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Switch to Coexistence" })).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(router.state.location.search).toBe("?account=acc-wa-1");
+  });
+});
