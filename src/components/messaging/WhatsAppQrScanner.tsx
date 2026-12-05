@@ -16,6 +16,8 @@ export interface QrReconnectResponse {
   error: { message?: string; context?: unknown } | null;
   /** Pre-decoded refusal code when the parent already inspected the response body under its lock. */
   refusalCode?: string | null;
+  /** True when the client deadline aborted the reconnect request before a response settled. */
+  timedOut?: boolean;
 }
 
 interface WhatsAppQrScannerProps {
@@ -518,6 +520,9 @@ export function WhatsAppQrScanner({ socialAccountId, onComplete, onConnectAsNew,
             body: { action: "reconnect_qr", social_account_id: socialAccountId },
           });
       if (!invokeResult || !isMounted.current) return;
+      if ("timedOut" in invokeResult && invokeResult.timedOut) {
+        throw new Error(t("qr.refreshFailedFallback", "Unable to refresh QR code"));
+      }
       const { data, error: invokeError } = invokeResult;
       if (invokeError || !data || data.error) {
         // The bridge answers a refusal with the code as its message, so the code is read
