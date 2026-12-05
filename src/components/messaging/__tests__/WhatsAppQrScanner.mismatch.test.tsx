@@ -3,12 +3,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { supabase } from "@/integrations/supabase/client";
 import { WhatsAppQrScanner } from "../WhatsAppQrScanner";
 
+const translateOverride = vi.hoisted(() => ({
+  fn: null as ((key: string, fallback?: string) => string | undefined) | null,
+}));
+
 const translate = vi.hoisted(() => (
   key: string,
   fallback?: string | Record<string, unknown>,
   options?: Record<string, unknown>,
 ) => {
-  const template = typeof fallback === "string" ? fallback : key;
+  const overridden = translateOverride.fn && typeof fallback === "string"
+    ? translateOverride.fn(key, fallback)
+    : undefined;
+  const template = overridden ?? (typeof fallback === "string" ? fallback : key);
   const vars = typeof fallback === "string" ? options : fallback;
   if (!vars || typeof vars !== "object") return template;
   return template.replace(/\{\{(\w+)\}\}/g, (_, name: string) => String(vars[name] ?? ""));
@@ -21,6 +28,9 @@ vi.mock("react-i18next", () => ({
   initReactI18next: { type: "3rdParty", init: () => {} },
 }));
 
+const toastSpy = vi.hoisted(() => vi.fn());
+vi.mock("@/hooks/use-toast", () => ({ toast: toastSpy }));
+
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
@@ -31,6 +41,7 @@ vi.mock("@/integrations/supabase/client", () => ({
 describe("WhatsAppQrScanner mismatch handling", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    translateOverride.fn = null;
   });
 
   afterEach(() => {
@@ -226,13 +237,13 @@ describe("WhatsAppQrScanner mismatch handling", () => {
   it("NEW: a poll answer that started before 'Scan the right phone' and resolves after it with number_mismatch is ignored", async () => {
     vi.useFakeTimers();
 
-    let resolveLatePoll!: (value: any) => void;
+    let resolveLatePoll!: (value: unknown) => void;
     const latePollPromise = new Promise((resolve) => {
       resolveLatePoll = resolve;
     });
 
     let pollCount = 0;
-    invoke.mockImplementation((fn: string, options: any) => {
+    invoke.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
       if (options?.body?.action === "reconnect_qr") {
         return Promise.resolve({
           data: {
@@ -318,12 +329,12 @@ describe("WhatsAppQrScanner mismatch handling", () => {
 
     let getQrStatusCallsDuringReconnect = 0;
     let isReconnectInFlight = false;
-    let resolveReconnect!: (value: any) => void;
+    let resolveReconnect!: (value: unknown) => void;
     const reconnectPromise = new Promise((resolve) => {
       resolveReconnect = resolve;
     });
 
-    invoke.mockImplementation((fn: string, options: any) => {
+    invoke.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
       const action = options?.body?.action;
       if (action === "reconnect_qr") {
         isReconnectInFlight = true;
@@ -401,18 +412,18 @@ describe("WhatsAppQrScanner mismatch handling", () => {
   it("a get_qr_status answer issued BEFORE reconnect finished and resolves AFTER it with number_mismatch is ignored (fresh QR stays, onComplete fires on later open)", async () => {
     vi.useFakeTimers();
 
-    let resolveInFlightPoll!: (value: any) => void;
+    let resolveInFlightPoll!: (value: unknown) => void;
     const inFlightPollPromise = new Promise((resolve) => {
       resolveInFlightPoll = resolve;
     });
 
-    let resolveReconnect!: (value: any) => void;
+    let resolveReconnect!: (value: unknown) => void;
     const reconnectPromise = new Promise((resolve) => {
       resolveReconnect = resolve;
     });
 
     let pollCount = 0;
-    invoke.mockImplementation((fn: string, options: any) => {
+    invoke.mockImplementation((_fn: string, options?: { body?: { action?: string } }) => {
       const action = options?.body?.action;
       if (action === "reconnect_qr") {
         return reconnectPromise;
@@ -635,6 +646,104 @@ describe("WhatsAppQrScanner mismatch handling", () => {
       ).toBeInTheDocument();
     });
     expect(cloneSpy).not.toHaveBeenCalled();
+  });
+
+  it("displays the translated fallback message instead of raw English text when a mismatch retry times out", async () => {
+    translateOverride.fn = (key: string) =>
+      key === "qr.refreshFailedFallback" ? "مقدرناش نحدّث كود QR" : undefined;
+
+    const onReconnectQr = vi.fn().mockResolvedValue({
+      data: null,
+      error: new Error("QR reconnect request timed out"),
+      refusalCode: null,
+      timedOut: true,
+    });
+
+    invoke.mockResolvedValue({
+      data: {
+        success: true,
+        social_account_id: "acc-qr-1",
+        qr: null,
+        state: "number_mismatch",
+        expected_last4: "0350",
+      },
+      error: null,
+    });
+
+    render(
+      <WhatsAppQrScanner
+        socialAccountId="acc-qr-1"
+        onComplete={vi.fn()}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("You scanned a different phone. This connection belongs to the number ending 0350."),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+
+    await waitFor(() => {
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "QR refresh failed",
+          description: "مقدرناش نحدّث كود QR",
+          variant: "destructive",
+        }),
+      );
+    });
+    expect(toastSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        description: "QR reconnect request timed out",
+      }),
+    );
+  });
+
+  it("drops a mismatch-retry result and shows no toast or QR update when onReconnectQr returns null for a stale session", async () => {
+    let resolveRetry!: (value: null) => void;
+    const retryPromise = new Promise<null>((resolve) => {
+      resolveRetry = resolve;
+    });
+    const onReconnectQr = vi.fn().mockReturnValue(retryPromise);
+
+    invoke.mockResolvedValue({
+      data: {
+        success: true,
+        social_account_id: "acc-qr-1",
+        qr: null,
+        state: "number_mismatch",
+        expected_last4: "0350",
+      },
+      error: null,
+    });
+
+    render(
+      <WhatsAppQrScanner
+        socialAccountId="acc-qr-1"
+        onComplete={vi.fn()}
+        onReconnectQr={onReconnectQr}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("You scanned a different phone. This connection belongs to the number ending 0350."),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Scan the right phone" }));
+    expect(onReconnectQr).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveRetry(null);
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole("img", { name: "WhatsApp connection QR code" })).not.toBeInTheDocument();
+    expect(toastSpy).not.toHaveBeenCalled();
   });
 
   it("disables Connect as a new account while a mismatch reconnect retry is pending or connectAsNewLocked is true", async () => {

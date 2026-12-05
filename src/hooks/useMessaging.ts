@@ -132,6 +132,7 @@ export function useMessagingAccounts() {
     isError,
     refetch,
     accountsQueryKey: socialAccountsQueryKey(user?.id),
+    userId: user?.id ?? null,
   };
 }
 

@@ -30,12 +30,147 @@ export const WHATSAPP_WORKSPACE_MISSING = "workspace_missing";
  */
 export const POSTGREST_LOCK_NOT_AVAILABLE = "55P03";
 
-/** The JSON body of a refused edge function call, or null when there is none. */
-async function refusalBody(error: unknown): Promise<Record<string, unknown> | null> {
+/**
+ * Upper bound on reading a tiny JSON refusal body once HTTP headers have arrived.
+ * Refusal payloads are under a kilobyte; 3 seconds tolerates slow mobile or proxy
+ * buffering while ensuring a stalled response stream cannot wedge the shared
+ * reconnect lock indefinitely.
+ */
+export const REFUSAL_BODY_TIMEOUT_MS = 3_000;
+
+/** Upper bound on refusal JSON payload bytes; real refusal responses are <1 KB. */
+const MAX_REFUSAL_BODY_BYTES = 64 * 1024;
+
+/** Creates a deadline promise that resolves to null on REFUSAL_BODY_TIMEOUT_MS or caller abort. */
+function createRefusalDeadline(
+  onDeadline?: () => void,
+  signal?: AbortSignal,
+): { promise: Promise<null>; cleanup: () => void } {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  let fired = false;
+  const promise = new Promise<null>((resolve) => {
+    const stop = () => {
+      if (fired) return;
+      fired = true;
+      onDeadline?.();
+      resolve(null);
+    };
+    timer = setTimeout(stop, REFUSAL_BODY_TIMEOUT_MS);
+    if (signal) {
+      onAbort = stop;
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  return {
+    promise,
+    cleanup: () => {
+      fired = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+/** Reads UTF-8 JSON chunks from a stream reader up to MAX_REFUSAL_BODY_BYTES. */
+async function readBoundedJsonFromReader(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  isCancelled: () => boolean,
+): Promise<Record<string, unknown> | null> {
+  const decoder = new TextDecoder();
+  const chunks: string[] = [];
+  let totalBytes = 0;
+  while (!isCancelled()) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    totalBytes += value.byteLength;
+    if (totalBytes > MAX_REFUSAL_BODY_BYTES) {
+      void reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(decoder.decode(value, { stream: true }));
+  }
+  if (isCancelled()) return null;
+  chunks.push(decoder.decode());
+  const text = chunks.join("");
+  if (!text) return null;
+  const parsed: unknown = JSON.parse(text);
+  return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+}
+
+/**
+ * Reads and parses a Response's ReadableStream directly without clone()/tee() so a
+ * timeout or caller abort can cancel the underlying stream instead of leaving a
+ * teed branch reading in the background.
+ */
+async function readJsonStream(
+  body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+  if (signal?.aborted || body.locked) return null;
+  let reader: ReadableStreamDefaultReader<Uint8Array>;
+  try {
+    reader = body.getReader();
+  } catch {
+    return null;
+  }
+
+  let settled = false;
+  const deadline = createRefusalDeadline(() => {
+    settled = true;
+    void reader.cancel().catch(() => {});
+  }, signal);
+
+  const readPromise = readBoundedJsonFromReader(reader, () => settled)
+    .catch(() => null)
+    .finally(() => {
+      settled = true;
+    });
+
+  try {
+    return await Promise.race([readPromise, deadline.promise]);
+  } finally {
+    settled = true;
+    deadline.cleanup();
+    try {
+      reader.releaseLock();
+    } catch {
+      // A stalled reader whose read() never settled stays locked until cancelled/closed.
+    }
+  }
+}
+
+/** The JSON body of a refused edge function call, or null when there is none or reading stalls. */
+async function refusalBody(
+  error: unknown,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+  if (signal?.aborted) return null;
   const context = (error as { context?: unknown } | null)?.context;
-  if (!context || typeof (context as Response).clone !== "function") return null;
-  const body = await (context as Response).clone().json().catch(() => null);
-  return body && typeof body === "object" ? (body as Record<string, unknown>) : null;
+  if (!context || typeof context !== "object") return null;
+
+  const response = context as Response;
+  if (response.bodyUsed) return null;
+  if (response.body && typeof response.body.getReader === "function") {
+    return readJsonStream(response.body, signal);
+  }
+
+  if (typeof response.clone !== "function") return null;
+  let cloned: Response;
+  try {
+    cloned = response.clone();
+  } catch {
+    return null;
+  }
+  const jsonPromise = Promise.resolve(cloned.json()).catch(() => null);
+  const deadline = createRefusalDeadline(undefined, signal);
+  try {
+    const body = await Promise.race([jsonPromise, deadline.promise]);
+    return body && typeof body === "object" ? (body as Record<string, unknown>) : null;
+  } finally {
+    deadline.cleanup();
+  }
 }
 
 /**
@@ -44,8 +179,11 @@ async function refusalBody(error: unknown): Promise<Record<string, unknown> | nu
  * Only the `code` field counts: the `error` field of that function is a sentence written
  * for the reader, not a value to branch on.
  */
-export async function readEdgeRefusalCode(error: unknown): Promise<string | null> {
-  const code = (await refusalBody(error))?.code;
+export async function readEdgeRefusalCode(
+  error: unknown,
+  options?: { signal?: AbortSignal },
+): Promise<string | null> {
+  const code = (await refusalBody(error, options?.signal))?.code;
   return typeof code === "string" && code ? code : null;
 }
 
@@ -56,11 +194,14 @@ export async function readEdgeRefusalCode(error: unknown): Promise<string | null
  * the message is read when the body carries no `code`. The same body can also arrive in a
  * 200, which is why the body of a successful call is passed in as well.
  */
-export async function readBridgeRefusalCode(outcome: {
-  data?: unknown;
-  error?: unknown;
-}): Promise<string | null> {
-  const body = await refusalBody(outcome.error);
+export async function readBridgeRefusalCode(
+  outcome: {
+    data?: unknown;
+    error?: unknown;
+  },
+  options?: { signal?: AbortSignal },
+): Promise<string | null> {
+  const body = await refusalBody(outcome.error, options?.signal);
   const code = body?.code;
   if (typeof code === "string" && code) return code;
   const message = body?.error;
