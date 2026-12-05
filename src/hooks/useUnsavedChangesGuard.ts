@@ -35,12 +35,8 @@ export function useUnsavedChangesGuard(isDirty: boolean) {
     setPending(false);
   }, [releaseActiveAttempt]);
 
-  const guard = useCallback(
+  const armPendingGuard = useCallback(
     (proceed: () => void) => {
-      if (!isDirty) {
-        proceed();
-        return;
-      }
       releaseActiveAttempt();
       const guardToken = ++guardTokenRef.current;
       heldTransition.current = proceed;
@@ -53,7 +49,18 @@ export function useUnsavedChangesGuard(isDirty: boolean) {
         }) ?? null;
       setPending(true);
     },
-    [isDirty, registerBlockedDismiss, releaseActiveAttempt],
+    [registerBlockedDismiss, releaseActiveAttempt],
+  );
+
+  const guard = useCallback(
+    (proceed: () => void) => {
+      if (!isDirty) {
+        proceed();
+        return;
+      }
+      armPendingGuard(proceed);
+    },
+    [armPendingGuard, isDirty],
   );
 
   const confirmDiscard = useCallback(
@@ -108,5 +115,5 @@ export function useUnsavedChangesGuard(isDirty: boolean) {
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [isDirty]);
 
-  return { guard, pending, confirmDiscard, cancel };
+  return { guard, forceGuard: armPendingGuard, pending, confirmDiscard, cancel };
 }

@@ -1,4 +1,5 @@
 import type { Edge, Node, Viewport } from "@xyflow/react";
+import { getNodeTypeDefinition, VALID_CONNECTIONS } from "@/lib/canvas/nodeTypes";
 
 let fallbackNodeIdCounter = 0;
 
@@ -142,8 +143,9 @@ function isValidIsoDatetime(value: unknown): boolean {
     const offsetMinute = Number(match[9]);
     if (offsetHour < 0 || offsetHour > 23 || offsetMinute < 0 || offsetMinute > 59) return false;
   }
-  // Validate the local calendar date before offset conversion so valid offsets crossing UTC midnight pass.
-  const calendarDate = new Date(Date.UTC(year, month - 1, day));
+  // Use setUTCFullYear rather than Date.UTC so 4-digit years 0000-0099 are not mapped to 1900-1999.
+  const calendarDate = new Date(0);
+  calendarDate.setUTCFullYear(year, month - 1, day);
   if (
     calendarDate.getUTCFullYear() !== year ||
     calendarDate.getUTCMonth() + 1 !== month ||
@@ -172,10 +174,70 @@ function isValidMediaFilesList(value: unknown): boolean {
   return value.every((entry) => isValidMediaFileEntry(entry));
 }
 
+type FieldValidator = (value: unknown) => boolean;
+
+const isOptionalBoolean: FieldValidator = (value) => value === undefined || typeof value === "boolean";
+
+const isOneOf =
+  (allowed: readonly string[]): FieldValidator =>
+  (value) =>
+    value === undefined || (typeof value === "string" && allowed.includes(value));
+
+const PLATFORM_SETTINGS_VALIDATORS: Readonly<Record<string, Readonly<Record<string, FieldValidator>>>> = {
+  instagram: {
+    postType: isOneOf(["feed", "reel", "story"]),
+    location: isOptionalString,
+    firstComment: isOptionalString,
+    shareToFeed: isOptionalBoolean,
+  },
+  facebook: {
+    postType: isOneOf(["feed", "reel", "story"]),
+    audience: isOneOf(["public", "friends", "only_me"]),
+    location: isOptionalString,
+  },
+  twitter: {
+    replySettings: isOneOf(["everyone", "following", "mentioned"]),
+    threadMode: isOptionalBoolean,
+  },
+  linkedin: {
+    visibility: isOneOf(["public", "connections"]),
+  },
+  tiktok: {
+    privacyLevel: isOneOf(["public", "friends", "private"]),
+    allowComments: isOptionalBoolean,
+    allowDuet: isOptionalBoolean,
+    allowStitch: isOptionalBoolean,
+  },
+  youtube: {
+    visibility: isOneOf(["public", "unlisted", "private"]),
+    videoType: isOneOf(["standard", "shorts"]),
+  },
+  threads: {
+    replyControl: isOneOf(["everyone", "following", "mentioned"]),
+  },
+};
+
 function isValidPlatformSettings(value: unknown): boolean {
   if (value === undefined) return true;
   if (!isPlainObjectEntry(value)) return false;
-  return Object.values(value).every((entry) => entry === undefined || isPlainObjectEntry(entry));
+  return Object.entries(value).every(([platform, entry]) => {
+    if (entry === undefined) return true;
+    if (!isPlainObjectEntry(entry)) return false;
+    const validators = PLATFORM_SETTINGS_VALIDATORS[platform];
+    if (!validators) return true;
+    return Object.entries(validators).every(([field, validate]) => validate(entry[field]));
+  });
+}
+
+function isValidExecutionResults(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isPlainObjectEntry(value)) return false;
+  return Object.values(value).every(
+    (entry) =>
+      isPlainObjectEntry(entry) &&
+      typeof entry.success === "boolean" &&
+      isOptionalString(entry.error),
+  );
 }
 
 function isValidNodeDataForType(type: unknown, data: Record<string, unknown>): boolean {
@@ -192,7 +254,7 @@ function isValidNodeDataForType(type: unknown, data: Record<string, unknown>): b
         isOptionalStringArray(data.enabledPlatforms) &&
         (data.scheduledAt === undefined || isValidIsoDatetime(data.scheduledAt)) &&
         isValidPlatformSettings(data.settings) &&
-        (data.executionResults === undefined || isPlainObjectEntry(data.executionResults))
+        isValidExecutionResults(data.executionResults)
       );
     default:
       return true;
@@ -288,3 +350,134 @@ export function serializeCanvasSnapshot(
 }
 
 export const EMPTY_CANVAS_SNAPSHOT = serializeCanvasSnapshot([], [], "Untitled Workflow");
+
+export interface PlatformExecutionScope {
+  platformNode: Node;
+  textCaptionNode?: Node;
+  captionNode?: Node;
+  mediaNode?: Node;
+  nodes: Node[];
+  edges: Edge[];
+}
+
+function isValidCanvasGraphEdge(
+  sourceType: string | undefined,
+  targetType: string | undefined,
+  edge: Edge,
+): boolean {
+  if (!sourceType || !targetType) {
+    return false;
+  }
+  const sourceDef = getNodeTypeDefinition(sourceType);
+  const targetDef = getNodeTypeDefinition(targetType);
+  if (!sourceDef || !targetDef || sourceDef.outputs.length === 0 || targetDef.inputs.length === 0) {
+    return false;
+  }
+
+  const candidateOutputs =
+    edge.sourceHandle != null && edge.sourceHandle !== ""
+      ? sourceDef.outputs.filter((port) => port.id === edge.sourceHandle)
+      : sourceDef.outputs;
+  const candidateInputs =
+    edge.targetHandle != null && edge.targetHandle !== ""
+      ? targetDef.inputs.filter((port) => port.id === edge.targetHandle)
+      : targetDef.inputs;
+
+  if (candidateOutputs.length === 0 || candidateInputs.length === 0) {
+    return false;
+  }
+
+  return candidateOutputs.some((outPort) => {
+    const allowedTargets = VALID_CONNECTIONS[outPort.id];
+    if (!allowedTargets || allowedTargets.length === 0) {
+      return false;
+    }
+    return candidateInputs.some((inPort) => allowedTargets.includes(inPort.id));
+  });
+}
+
+function collectUpstreamContentNodeIds(
+  platformNode: Node,
+  nodeById: ReadonlyMap<string, Node>,
+  validEdges: readonly Edge[],
+): Set<string> {
+  const upstreamIds = new Set<string>();
+  const queue: string[] = [];
+
+  for (const edge of validEdges) {
+    if (edge.target !== platformNode.id) continue;
+    const sourceNode = nodeById.get(edge.source);
+    if (!sourceNode || sourceNode.type === "platform") continue;
+    if (!isValidCanvasGraphEdge(sourceNode.type, platformNode.type, edge)) continue;
+    if (!upstreamIds.has(sourceNode.id)) {
+      upstreamIds.add(sourceNode.id);
+      queue.push(sourceNode.id);
+    }
+  }
+
+  for (let i = 0; i < queue.length; i += 1) {
+    const currentId = queue[i];
+    const currentNode = nodeById.get(currentId);
+    if (!currentNode) continue;
+    for (const edge of validEdges) {
+      if (edge.target !== currentId) continue;
+      const ancestor = nodeById.get(edge.source);
+      // Never traverse across another platform branch or through undeclared ports.
+      if (!ancestor || ancestor.type === "platform" || upstreamIds.has(ancestor.id)) continue;
+      if (!isValidCanvasGraphEdge(ancestor.type, currentNode.type, edge)) continue;
+      upstreamIds.add(ancestor.id);
+      queue.push(ancestor.id);
+    }
+  }
+
+  return upstreamIds;
+}
+
+/**
+ * Resolves the target Platform node and its upstream content branch.
+ * Falls back to canvas-wide non-platform nodes only when the original graph has a
+ * single Platform node and zero valid edges (legacy unwired canvas).
+ */
+export function resolvePlatformExecutionScope(
+  nodes: readonly Node[],
+  edges: readonly Edge[],
+  targetPlatformNodeId?: string,
+): PlatformExecutionScope | null {
+  const platformNodes = nodes.filter((node) => node.type === "platform");
+  const platformNode = targetPlatformNodeId
+    ? platformNodes.find((node) => node.id === targetPlatformNodeId)
+    : platformNodes[0];
+  if (!platformNode) {
+    return null;
+  }
+
+  const nodeById = new Map(nodes.map((node) => [node.id, node]));
+  const validEdges = edges.filter(
+    (edge) => edge.source !== edge.target && nodeById.has(edge.source) && nodeById.has(edge.target),
+  );
+  const upstreamIds = collectUpstreamContentNodeIds(platformNode, nodeById, validEdges);
+
+  const allowLegacyFallback =
+    upstreamIds.size === 0 && platformNodes.length === 1 && validEdges.length === 0;
+  const contentNodes = allowLegacyFallback
+    ? nodes.filter((node) => node.type !== "platform")
+    : nodes.filter((node) => upstreamIds.has(node.id) && node.type !== "platform");
+
+  const scopedNodeIds = new Set<string>([...contentNodes.map((node) => node.id), platformNode.id]);
+  const scopedNodes = nodes.filter((node) => scopedNodeIds.has(node.id));
+  const scopedEdges = validEdges.filter(
+    (edge) =>
+      scopedNodeIds.has(edge.source) &&
+      scopedNodeIds.has(edge.target) &&
+      isValidCanvasGraphEdge(nodeById.get(edge.source)?.type, nodeById.get(edge.target)?.type, edge),
+  );
+
+  return {
+    platformNode,
+    textCaptionNode: contentNodes.find((node) => node.type === "text_caption"),
+    captionNode: contentNodes.find((node) => node.type === "caption"),
+    mediaNode: contentNodes.find((node) => node.type === "media"),
+    nodes: scopedNodes,
+    edges: scopedEdges,
+  };
+}
