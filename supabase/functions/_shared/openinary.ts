@@ -2,6 +2,8 @@
  * This module decides where bytes are written; src/lib/openinary.ts derives the URL a browser reads. Change one and change the other, or reads stop finding writes.
  */
 
+import { cancelStreamBestEffort } from "./mediaUrlSecurity.ts";
+
 export interface OpeninaryConfig { serverUrl: string; apiKey: string; folderPrefix: string }
 export interface OpeninaryFile { name: string; path: string; size: number; mtime?: string }
 export interface OpeninaryFolder { name: string; path: string }
@@ -174,15 +176,15 @@ export function openinaryUploadBaseUrl(config: OpeninaryConfig, override = Deno.
   return (override?.trim() || config.serverUrl).replace(/\/+$/, "");
 }
 
-/**
- * A multipart/form-data body (`folder`, then the file) streamed from `source`, so a large
- * file never sits in worker memory. The body errors, failing the upload, if the source
- * sends more or fewer bytes than `byteCount`: Content-Length is promised up front.
- */
-export function streamedMultipart(
+function createStreamedMultipart(
   fields: Record<string, string>,
   file: { field: string; name: string; mime: string; source: ReadableStream<Uint8Array>; byteCount: number },
-): { body: ReadableStream<Uint8Array>; contentType: string; contentLength: number } {
+): {
+  body: ReadableStream<Uint8Array>;
+  contentType: string;
+  contentLength: number;
+  cancelSource: () => Promise<void>;
+} {
   const boundary = `postora-${crypto.randomUUID()}`;
   const encoder = new TextEncoder();
   const preamble = encoder.encode(
@@ -208,7 +210,7 @@ export function streamedMultipart(
       if (!done) {
         sent += value.byteLength;
         if (sent > file.byteCount) {
-          await reader.cancel().catch(() => {});
+          await cancelStreamBestEffort(() => reader.cancel());
           controller.error(new Error(`Source sent more than the ${file.byteCount} bytes it declared`));
           return;
         }
@@ -224,7 +226,7 @@ export function streamedMultipart(
       controller.close();
     },
     cancel(reason) {
-      return reader.cancel(reason);
+      return cancelStreamBestEffort(() => reader.cancel(reason));
     },
   });
 
@@ -232,7 +234,21 @@ export function streamedMultipart(
     body,
     contentType: `multipart/form-data; boundary=${boundary}`,
     contentLength: preamble.byteLength + file.byteCount + epilogue.byteLength,
+    cancelSource: () => cancelStreamBestEffort(() => reader.cancel()),
   };
+}
+
+/**
+ * A multipart/form-data body (`folder`, then the file) streamed from `source`, so a large
+ * file never sits in worker memory. The body errors, failing the upload, if the source
+ * sends more or fewer bytes than `byteCount`: Content-Length is promised up front.
+ */
+export function streamedMultipart(
+  fields: Record<string, string>,
+  file: { field: string; name: string; mime: string; source: ReadableStream<Uint8Array>; byteCount: number },
+): { body: ReadableStream<Uint8Array>; contentType: string; contentLength: number } {
+  const { body, contentType, contentLength } = createStreamedMultipart(fields, file);
+  return { body, contentType, contentLength };
 }
 
 /**
@@ -248,20 +264,22 @@ export async function uploadStreamToOpeninary(
 ): Promise<OpeninaryUploadResult> {
   const fileName = `${target.baseName}.${target.extension}`;
   const requested = `${target.folder}/${fileName}`;
+  let cancelSource: (() => Promise<void>) | null = null;
   try {
     const existing = await (options.lister ?? listOpeninaryFolder)(config, target.folder);
     const match = existing.find((file) => file.name === fileName && shouldAdoptOpeninaryFile(file, requested, target.byteCount));
     if (match) {
-      await source.cancel().catch(() => {});
+      await cancelStreamBestEffort(() => source.cancel());
       return { success: true, adopted: true, path: match.path, url: openinaryDeliveryUrl(config, match.path) };
     }
-    const multipart = streamedMultipart({ folder: target.folder }, {
+    const multipart = createStreamedMultipart({ folder: target.folder }, {
       field: "files",
       name: fileName,
       mime: target.mimeType || "application/octet-stream",
       source,
       byteCount: target.byteCount,
     });
+    cancelSource = multipart.cancelSource;
     const response = await (options.fetcher ?? fetch)(`${options.uploadBaseUrl ?? openinaryUploadBaseUrl(config)}/api/upload`, {
       method: "POST",
       headers: {
@@ -274,9 +292,13 @@ export async function uploadStreamToOpeninary(
       // Required by fetch for a streamed request body.
       duplex: "half",
     } as RequestInit);
-    return await uploadOutcome(config, response, requested);
+    const outcome = await uploadOutcome(config, response, requested);
+    if (!outcome.success) {
+      await cancelSource();
+    }
+    return outcome;
   } catch (error) {
-    await source.cancel().catch(() => {});
+    await (cancelSource ? cancelSource() : cancelStreamBestEffort(() => source.cancel()));
     return { success: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
