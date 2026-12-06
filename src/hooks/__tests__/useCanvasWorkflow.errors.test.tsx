@@ -6,6 +6,7 @@ import { supabase } from "@/integrations/supabase/client";
 import {
   useCanvasWorkflow,
   CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
+  CANVAS_PUBLISH_HANDOFF_UNCONFIRMED_MESSAGE,
   CANVAS_TOO_MANY_PUBLISH_ATTEMPTS_MESSAGE,
   __resetPendingCanvasSubmissionsForTests,
 } from "../useCanvasWorkflow";
@@ -2706,6 +2707,13 @@ describe("Canvas shared attempt settlement and store fencing", () => {
     failMedia: (call: number) => { message: string } | null;
     // A promise every reconciliation read waits for.
     readBarrier: Promise<void> | null;
+    // A promise every media insert waits for.
+    mediaBarrier: Promise<void> | null;
+    // The post row a reconciliation read finds. It stays null while the read
+    // must not find a post.
+    foundRow: { id: string; status: string; scheduled_at: string | null } | null;
+    // The media rows a cleanup delete removed.
+    mediaDeletes: number;
   }
 
   interface PendingInsert {
@@ -2729,6 +2737,9 @@ describe("Canvas shared attempt settlement and store fencing", () => {
       failInsert: () => null,
       failMedia: () => null,
       readBarrier: null,
+      mediaBarrier: null,
+      foundRow: null,
+      mediaDeletes: 0,
     };
 
     (supabase.from as Mock).mockImplementation((table: string) => {
@@ -2740,13 +2751,19 @@ describe("Canvas shared attempt settlement and store fencing", () => {
             mediaInserts.push(...rows);
             const failure = state.failMedia(state.mediaCall);
             return {
-              select: async () => ({
-                data: failure ? null : rows.map(() => ({ id: `media-row-${++mediaCounter}` })),
-                error: failure,
-              }),
+              select: async () => {
+                if (state.mediaBarrier) await state.mediaBarrier;
+                return {
+                  data: failure ? null : rows.map(() => ({ id: `media-row-${++mediaCounter}` })),
+                  error: failure,
+                };
+              },
             };
           },
-          delete: () => ({ in: async () => ({ error: null }) }),
+          delete: () => {
+            state.mediaDeletes += 1;
+            return { in: async () => ({ error: null }) };
+          },
         };
       }
       return {
@@ -2778,7 +2795,7 @@ describe("Canvas shared attempt settlement and store fencing", () => {
             maybeSingle: async () => {
               state.readCalls += 1;
               if (state.readBarrier) await state.readBarrier;
-              return { data: null, error: null };
+              return { data: state.foundRow, error: null };
             },
           }),
         }),
@@ -3203,5 +3220,143 @@ describe("Canvas shared attempt settlement and store fencing", () => {
       (call) => (call[0] as { description?: string } | undefined)?.description === translatedMessage,
     );
     expect(reportedToasts).toHaveLength(2);
+  });
+
+  it("reports a committed post as unconfirmed instead of failed when the owner signed out before the publish handoff (PRRT_kwDOTBx00c7APBz-)", async () => {
+    const store = createAttemptStore();
+    // The post insert stays pending until the test releases it.
+    store.state.hangInsert = (call) => call === 1;
+
+    const { result } = renderWorkflow();
+    let run!: ReturnType<typeof result.current.executeWorkflow>;
+    act(() => {
+      run = result.current.executeWorkflow(publishNodes("signed out"), publishEdges, undefined, "p-1");
+    });
+    await waitFor(() => expect(store.postInserts).toHaveLength(1));
+
+    // The owner signs out while the post row is still being written.
+    await act(async () => {
+      authListenerState.handler?.("SIGNED_IN", { user: { id: "user-1" } });
+      authListenerState.handler?.("SIGNED_OUT", null);
+    });
+
+    // The insert of the post row commits after the sign out, so the row is
+    // durable and the server scheduler can still pick it up.
+    await act(async () => {
+      store.releaseInserts("success");
+      expect(await run).toEqual({
+        status: "unknown",
+        errors: [CANVAS_PUBLISH_HANDOFF_UNCONFIRMED_MESSAGE],
+      });
+    });
+
+    // The publish handoff was never dispatched under the superseded lease, and
+    // the durable post is never reported as a failure.
+    expect(supabase.functions.invoke).not.toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Execution failed" }));
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Publish status unconfirmed",
+      description: CANVAS_PUBLISH_HANDOFF_UNCONFIRMED_MESSAGE,
+    }));
+
+    // The store of the signed out owner stays empty, so a retry starts a fresh
+    // attempt instead of reconciling the committed post.
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes("signed out"), publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "submitted", postId: String(store.postInserts[1].id) });
+    });
+    expect(store.postInserts).toHaveLength(2);
+    expect(String(store.postInserts[1].id)).not.toBe(String(store.postInserts[0].id));
+  });
+
+  it("reports a reconciled pending post as unconfirmed instead of failed when the lease expired before the publish handoff (PRRT_kwDOTBx00c7APBz-)", async () => {
+    const store = createAttemptStore();
+    // The first attempt loses the acknowledgement of its insert, so the post
+    // row stays unconfirmed and a later attempt reconciles it.
+    store.state.failInsert = (call) => (call === 1 ? { message: "504 Gateway Time-out" } : null);
+
+    const firstVisit = renderWorkflow();
+    await act(async () => {
+      expect(
+        await firstVisit.result.current.executeWorkflow(publishNodes("reconcile me"), publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+    expect(store.postInserts).toHaveLength(1);
+    const postId = String(store.postInserts[0].id);
+
+    // The reconciliation reads a row that is still pending.
+    store.state.foundRow = { id: postId, status: "pending", scheduled_at: null };
+    let releaseRead!: () => void;
+    const readBarrier = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    store.state.readBarrier = readBarrier;
+
+    const secondVisit = renderWorkflow();
+    let secondRun!: ReturnType<typeof secondVisit.result.current.executeWorkflow>;
+    act(() => {
+      secondRun = secondVisit.result.current.executeWorkflow(publishNodes("reconcile me"), publishEdges, undefined, "p-1");
+    });
+    await waitFor(() => expect(store.state.readCalls).toBe(1));
+
+    // The owner signs out while the reconciliation read is pending, so the
+    // lease of the attempt expires before the publish handoff.
+    await act(async () => {
+      authListenerState.handler?.("SIGNED_IN", { user: { id: "user-1" } });
+      authListenerState.handler?.("SIGNED_OUT", null);
+    });
+
+    store.state.readBarrier = null;
+    await act(async () => {
+      releaseRead();
+      expect(await secondRun).toEqual({
+        status: "unknown",
+        errors: [CANVAS_PUBLISH_HANDOFF_UNCONFIRMED_MESSAGE],
+      });
+    });
+
+    // The pending row was never handed over under the expired lease, and it is
+    // not reported as a failure.
+    expect(supabase.functions.invoke).not.toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Execution failed" }));
+  });
+
+  it("never deletes the media rows of a superseded attempt under a replaced session (PRRT_kwDOTBx00c7APB0D)", async () => {
+    const store = createAttemptStore();
+    // The media rows stay pending until the test releases them.
+    let releaseMedia!: () => void;
+    const mediaBarrier = new Promise<void>((resolve) => {
+      releaseMedia = resolve;
+    });
+    store.state.mediaBarrier = mediaBarrier;
+
+    const { result } = renderWorkflow();
+    let run!: ReturnType<typeof result.current.executeWorkflow>;
+    act(() => {
+      run = result.current.executeWorkflow(publishNodes("media me"), publishEdges, undefined, "p-1");
+    });
+    await waitFor(() => expect(store.mediaInserts).toHaveLength(1));
+
+    // The owner signs out while the media rows are still being written.
+    await act(async () => {
+      authListenerState.handler?.("SIGNED_IN", { user: { id: "user-1" } });
+      authListenerState.handler?.("SIGNED_OUT", null);
+    });
+
+    store.state.mediaBarrier = null;
+    await act(async () => {
+      releaseMedia();
+      expect(await run).toEqual({
+        status: "failed",
+        errors: ["The publish attempt was replaced by a newer session."],
+      });
+    });
+
+    // The post was never written, and the media rows are not deleted through
+    // the session that replaced the owner: the delete would run with the
+    // credentials of the wrong user.
+    expect(store.postInserts).toHaveLength(0);
+    expect(store.state.mediaDeletes).toBe(0);
   });
 });

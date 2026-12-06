@@ -34,6 +34,13 @@ export const CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE =
 export const CANVAS_TOO_MANY_PUBLISH_ATTEMPTS_MESSAGE =
   "Too many publish attempts are already in progress. Please wait for them to finish before retrying.";
 
+// The post row of a publish attempt is already committed, so the server
+// scheduler can still pick it up. A publish handoff that cannot be confirmed
+// must therefore never be reported as a failure: the owner is told to check
+// the post list instead of retrying a post that may go live.
+export const CANVAS_PUBLISH_HANDOFF_UNCONFIRMED_MESSAGE =
+  "The post was saved and may still publish automatically. Check History before retrying.";
+
 const POSTGRES_SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
 
 // These SQLSTATEs are not rejections: the server cannot tell whether the
@@ -482,6 +489,13 @@ function deleteAttempt(lease: AttemptLease): void {
 function assertLiveAttempt(lease: AttemptLease): void {
   if (isLiveLease(lease)) return;
   throw new SupersededAttemptError();
+}
+
+// The lease of an attempt that this run still owns under the current session.
+// A lease that is not live must not trigger another write, and its store must
+// not be repopulated for a session that no longer exists.
+function isAttemptLeaseLive(lease: AttemptLease | null): boolean {
+  return lease !== null && isLiveLease(lease);
 }
 
 function clearPendingSubmissionsForUser(userId: string): void {
@@ -1000,6 +1014,27 @@ export function useCanvasWorkflow() {
     return { status: "submitted", postId: params.postId };
   }, [toast, queryClient, t]);
 
+  // A durable post row is already committed, so the server scheduler can still
+  // publish it. The publish handoff of a superseded attempt must not be
+  // dispatched, and the owner must never see a failure for a post that may
+  // still go live. The attempt settles with the unconfirmed report, so a
+  // joiner surfaces the very same outcome instead of a failure.
+  const throwUnconfirmedPublishHandoff: (lease: AttemptLease | null) => never = useCallback(
+    (lease: AttemptLease | null): never => {
+      const message = CANVAS_PUBLISH_HANDOFF_UNCONFIRMED_MESSAGE;
+      if (lease) {
+        settleAttempt(lease, {
+          outcome: "unknown",
+          errorMessage: message,
+          result: { status: "unknown", errors: [message] },
+        });
+      }
+      invalidatePostQueries(queryClient);
+      throw new Error(message);
+    },
+    [queryClient],
+  );
+
   // Finishes a submission whose post row turned out to exist already: the post
   // is scheduled, handed over to the publishing queue, or reported as running.
   const completeReconciledPost = useCallback(async (params: {
@@ -1048,8 +1083,12 @@ export function useCanvasWorkflow() {
 
     if (status === "pending") {
       // The attempt must still own its reservation before it hands the post
-      // over to the publishing queue: a newer session owns it now.
-      assertLiveAttempt(params.lease);
+      // over to the publishing queue: a newer session owns it now. The post
+      // row is already committed, so a handoff that cannot be dispatched is
+      // an unconfirmed publish, never a failure.
+      if (!isAttemptLeaseLive(params.lease)) {
+        throwUnconfirmedPublishHandoff(params.lease);
+      }
       const reconciledAcceptance = await enqueuePostPublish({
         postId: params.existingPost.id,
         mode: "publish_now",
@@ -1099,7 +1138,7 @@ export function useCanvasWorkflow() {
       result: { status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] },
     });
     throwUnknownPostOutcome();
-  }, [toast, queryClient, t, reportSubmittedPost, throwUnknownPostOutcome]);
+  }, [toast, queryClient, t, reportSubmittedPost, throwUnconfirmedPublishHandoff, throwUnknownPostOutcome]);
 
   // Finishes a submission whose post row was just written. The row is either
   // scheduled, handed over to the publishing queue, or reported as unknown so
@@ -1190,8 +1229,12 @@ export function useCanvasWorkflow() {
     // being handed over. The retry identity itself is already kept by the
     // shared entry, so a lost acknowledgement cannot turn the next retry into
     // a second post and a second media batch. The attempt must also still own
-    // its reservation here, because a newer session owns it now.
-    assertLiveAttempt(params.lease);
+    // its reservation here, because a newer session owns it now. The post row
+    // is already committed, so a handoff that cannot be dispatched is an
+    // unconfirmed publish, never a failure.
+    if (!isAttemptLeaseLive(params.lease)) {
+      throwUnconfirmedPublishHandoff(params.lease);
+    }
     const acceptance = await enqueuePostPublish({ postId, mode: "publish_now" });
     if (acceptance.accepted === false) {
       // The publish request was not confirmed, so the pending submission is
@@ -1216,7 +1259,7 @@ export function useCanvasWorkflow() {
       postId,
       lease: params.lease,
     });
-  }, [toast, t, completeReconciledPost, reportSubmittedPost, throwUnknownPostOutcome]);
+  }, [toast, t, completeReconciledPost, reportSubmittedPost, throwUnconfirmedPublishHandoff, throwUnknownPostOutcome]);
 
   // Reconciles an attempt whose outcome is unknown: the very same post row is
   // read, and the very same client post id and media rows are reused when the
@@ -1528,8 +1571,13 @@ export function useCanvasWorkflow() {
       const mediaFileIds = await persistWorkflowMediaFiles(user.id, mediaFiles);
       if (!isLiveLease(claimedLease)) {
         // The attempt was taken over while the media was written, so the rows
-        // are removed again: no post will reference them.
-        await cleanupCreatedMediaRows(mediaFileIds);
+        // are removed again: no post will reference them. The delete runs only
+        // under the session that created the rows: a signed out or replaced
+        // session would delete them with the wrong credentials, so they are
+        // left for the server side cleanup instead.
+        if (claimedLease.authGeneration === authSessionGeneration) {
+          await cleanupCreatedMediaRows(mediaFileIds);
+        }
         throw new SupersededAttemptError();
       }
       updateAttemptMedia(claimedLease, mediaFileIds);
@@ -1562,7 +1610,7 @@ export function useCanvasWorkflow() {
       console.error("Execute workflow error:", error);
       const message = error instanceof Error ? error.message : String(error);
       executionFailureMessage = message;
-      if (message === CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE) {
+      if (message === CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE || message === CANVAS_PUBLISH_HANDOFF_UNCONFIRMED_MESSAGE) {
         // The publish outcome is unknown, so it must not be reported as a failure.
         toast({ title: "Publish status unconfirmed", description: message, variant: "destructive" });
         return { status: "unknown", errors: [message] };
