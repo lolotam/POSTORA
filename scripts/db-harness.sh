@@ -610,8 +610,11 @@ restore_armed_db_connections() {
     # It is stopped AND REAPED HERE, so the server releases the advisory
     # locks before the fallback session tries to take them.
     echo "db-harness: warning: the lock session did not answer the restore request" >&2
-    exec 4>&- 2>/dev/null || true
-    exec 3<&- 2>/dev/null || true
+    # The redirections are wrapped in a brace group: a BARE `exec ... 2>/dev/null`
+    # would apply the stderr redirection to the SHELL itself and silence every
+    # later diagnostic for the rest of the run.
+    { exec 4>&-; } 2>/dev/null || true
+    { exec 3<&-; } 2>/dev/null || true
     # The watchdog goes first, so it does not fire a spurious TERM during the
     # cleanup.
     if [ -n "${HARNESS_WATCHDOG_PID:-}" ]; then
@@ -622,10 +625,20 @@ restore_armed_db_connections() {
     kill_lock_session
     # The server side is released explicitly too, so the advisory locks are
     # gone before the fallback session tries to take them.
-    if [ -n "${LOCK_BACKEND_PID:-}" ]; then
+    #
+    # BOTH the pid AND the start time have to match: a pid alone is reused by
+    # PostgreSQL, so terminating by pid could kill an unrelated backend that
+    # happens to have the same number.
+    if [ -n "${LOCK_BACKEND_PID:-}" ] && [ -n "${LOCK_BACKEND_START:-}" ]; then
       PGCONNECT_TIMEOUT=3 PGOPTIONS='-c statement_timeout=3000' \
         run_bounded_psql 4 -X -q -A -t --no-psqlrc -v ON_ERROR_STOP=1 "$LOCK_URL" \
-        -c "select pg_terminate_backend(${LOCK_BACKEND_PID})" >/dev/null 2>&1 || true
+        -v "lock_pid=$LOCK_BACKEND_PID" -v "lock_start=$LOCK_BACKEND_START" \
+        >/dev/null 2>&1 <<'SQL' || true
+SELECT pg_terminate_backend(pid)
+  FROM pg_stat_activity
+ WHERE pid = :'lock_pid'::int
+   AND to_char(backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = :'lock_start';
+SQL
     fi
     restore_via_fresh_session
   fi
@@ -655,10 +668,14 @@ restore_armed_db_connections() {
 restore_via_lock_session() {
   local tag="res_${RANDOM}_$$" outcome=""
   RESTORE_OUTCOME=""
-  {
+  # Every write to the lock FIFO goes through a SUB-SHELL: if the lock session
+  # is already gone the write raises SIGPIPE, and a bare `} >&4` would take the
+  # PARENT HARNESS SHELL down with it. In a sub-shell only the sub-shell dies,
+  # and the fallback recovery takes over.
+  (
     printf "\\set armed_db '%s'\n" "$ARMED_RESTORE_DB"
     printf "\\set armed_oid '%s'\n" "$ARMED_RESTORE_OID"
-  } >&4
+  ) >&4 || { RESTORE_OUTCOME=""; return 0; }
   outcome="$(lock_session_rpc "$tag" <<'SQL'
 CASE
   WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = :'armed_db') THEN 'absent'
@@ -682,11 +699,11 @@ SQL
   # The ALTER and its tagged sentinel, in the SAME session (it holds both
   # locks). :armed_allow is allowlisted as true|false, so it expands to the SQL
   # boolean keyword and never to a quoted identifier.
-  {
+  (
     printf "\\set armed_allow '%s'\n" "$ARMED_RESTORE_ALLOW"
     printf "ALTER DATABASE :\"armed_db\" WITH ALLOW_CONNECTIONS :armed_allow;\n"
     printf "SELECT '%s|restored';\n" "$tag"
-  } >&4
+  ) >&4 || { RESTORE_OUTCOME=""; return 0; }
   outcome="$(lock_session_await "$tag")" || outcome=""
   RESTORE_OUTCOME="$outcome"
   return 0
@@ -764,12 +781,15 @@ run_bounded_psql() {
   local rc=0
   psql "$@" <&0 &
   local pid=$!
+  # The deadline sleeper is FULLY redirected: it must not hold the caller's
+  # stdout open, or a command substitution would wait for the whole sleep
+  # before it returns.
   (
     sleep "$secs"
     kill -TERM "$pid" 2>/dev/null || true
     sleep 1
     kill -KILL "$pid" 2>/dev/null || true
-  ) &
+  ) </dev/null >/dev/null 2>&1 &
   local killer=$!
   wait "$pid" || rc=$?
   kill "$killer" 2>/dev/null || true
@@ -874,14 +894,14 @@ run_guarded_psql() {
   if ! publish_active_command "$pid" "$app"; then
     # The command cannot be recorded, so it must not run: close the gate,
     # stop the child and report the failure.
-    exec 7>&- 2>/dev/null || true
+    { exec 7>&-; } 2>/dev/null || true
     kill -TERM "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     rm -f "$gate" 2>/dev/null || true
     return 2
   fi
   printf 'go\n' >&7 || true
-  exec 7>&- 2>/dev/null || true
+  { exec 7>&-; } 2>/dev/null || true
   wait "$pid" || rc=$?
   rm -f "$gate" 2>/dev/null || true
   rm -f "$HARNESS_LOCK_DIR/active" 2>/dev/null || true
@@ -918,9 +938,11 @@ lock_session_rpc() {
     sql="$sql$line
 "
   done
-  {
+  # A SUB-SHELL, not a brace group: a group would run in the current shell and
+  # a SIGPIPE from the dead lock session would take the harness down with it.
+  (
     printf "SELECT '%s|' || (\n%s\n);\n" "$tag" "$sql"
-  } >&4
+  ) >&4 || return 1
   lock_session_await "$tag"
 }
 
@@ -991,16 +1013,10 @@ SQL
     )" || answer=""
     if [ "$answer" != "1" ]; then
       echo "db-harness: FATAL: maintenance lock session died unexpectedly; aborting active run" >&2
-      # The active CLIENT goes first and immediately: a psql that keeps
-      # running would keep writing to a database this run no longer owns.
-      local active_pid=""
-      if [ -n "${HARNESS_LOCK_DIR:-}" ] && [ -f "$HARNESS_LOCK_DIR/active" ]; then
-        IFS='|' read -r active_pid _ < "$HARNESS_LOCK_DIR/active" 2>/dev/null || true
-      fi
-      if [ -n "$active_pid" ] && kill -0 "$active_pid" 2>/dev/null; then
-        kill -TERM "$active_pid" 2>/dev/null || true
-      fi
-      # Then the server side, bounded.
+      # kill_active_psql reads BOTH the pid and the application name from the
+      # ONE active record and stops the CLIENT first, then the server side.
+      # There is no separate pid-only kill here: two kills of the same command
+      # would race each other and the second one could hit a recycled pid.
       kill_active_psql
       # Then the harness itself, ALWAYS - even when the server termination
       # failed or timed out. A trapped SIGTERM interrupts `wait`, so the run
@@ -1029,8 +1045,10 @@ harness_lock_cleanup() {
     HARNESS_WATCHDOG_PID=""
   fi
   # 3. Close the FIFOs, stop the lock session, remove the temporary files.
-  exec 4>&- 2>/dev/null || true
-  exec 3<&- 2>/dev/null || true
+  #    The redirections are wrapped: a BARE `exec ... 2>/dev/null` would silence
+  #    the shell's stderr for the rest of the run.
+  { exec 4>&-; } 2>/dev/null || true
+  { exec 3<&-; } 2>/dev/null || true
   if [ -n "$HARNESS_LOCK_PID" ]; then
     kill "$HARNESS_LOCK_PID" 2>/dev/null || true
     wait "$HARNESS_LOCK_PID" 2>/dev/null || true
@@ -1076,7 +1094,10 @@ acquire_harness_locks() {
   exec 3<"$HARNESS_LOCK_DIR/out"
 
   # The lock session must really be in the canonical 'postgres' database.
-  printf "SELECT current_database();\n" >&4
+  # Every write to the FIFO goes through a SUB-SHELL: if the helper is already
+  # gone the write raises SIGPIPE, and only the sub-shell may die.
+  ( printf "SELECT current_database();\n" ) >&4 \
+    || fail 2 "the maintenance lock helper is gone (see $HARNESS_LOCK_DIR/err)"
   if ! IFS= read -r -t 30 answer <&3; then
     fail 2 "the maintenance lock helper did not answer (see $HARNESS_LOCK_DIR/err)"
   fi
@@ -1091,8 +1112,10 @@ acquire_harness_locks() {
     first="$ISOLATED_DB_NAME"; second="$HARNESS_DB_NAME"
   fi
   for lock_name in "$first" "$second"; do
-    printf "\\set lock_db '%s'\n" "$lock_name" >&4
-    printf "SELECT pg_try_advisory_lock(hashtext('postora_db_harness'), hashtext(:'lock_db'));\n" >&4
+    (
+      printf "\\set lock_db '%s'\n" "$lock_name"
+      printf "SELECT pg_try_advisory_lock(hashtext('postora_db_harness'), hashtext(:'lock_db'));\n"
+    ) >&4 || fail 2 "the maintenance lock helper is gone (see $HARNESS_LOCK_DIR/err)"
     if ! IFS= read -r -t 30 answer <&3; then
       fail 2 "the maintenance lock helper did not answer for '$lock_name' (see $HARNESS_LOCK_DIR/err)"
     fi
@@ -1102,13 +1125,13 @@ acquire_harness_locks() {
   done
 
   # The identity of the lock session, for the heartbeat and the watchdog.
-  {
+  (
     cat <<'SQL'
 SELECT pg_backend_pid()::text || '|' || to_char(backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
   FROM pg_stat_activity
  WHERE pid = pg_backend_pid();
 SQL
-  } >&4
+  ) >&4 || fail 2 "the maintenance lock helper is gone (see $HARNESS_LOCK_DIR/err)"
   if ! IFS= read -r -t 30 identity <&3; then
     fail 2 "the maintenance lock helper did not report its identity (see $HARNESS_LOCK_DIR/err)"
   fi
@@ -1116,13 +1139,13 @@ SQL
   LOCK_BACKEND_START="${identity#*|}"
   # The heartbeat compares the session's CURRENT identity with this one, so a
   # session that was restarted under the same name is detected.
-  {
+  (
     printf "\\set lock_pid '%s'\n" "$LOCK_BACKEND_PID"
     printf "\\set lock_start '%s'\n" "$LOCK_BACKEND_START"
-  } >&4
+  ) >&4 || fail 2 "the maintenance lock helper is gone (see $HARNESS_LOCK_DIR/err)"
 
   # Both locks must really be granted by THIS session.
-  {
+  (
     cat <<'SQL'
 SELECT count(DISTINCT objid)
   FROM pg_locks
@@ -1131,7 +1154,7 @@ SELECT count(DISTINCT objid)
    AND granted
    AND classid = hashtext('postora_db_harness');
 SQL
-  } >&4
+  ) >&4 || fail 2 "the maintenance lock helper is gone (see $HARNESS_LOCK_DIR/err)"
   if ! IFS= read -r -t 30 answer <&3; then
     fail 2 "the maintenance lock helper did not report its locks (see $HARNESS_LOCK_DIR/err)"
   fi
