@@ -32,6 +32,12 @@ const EXCHANGE_TIMEOUT_MS = 15_000;
 // or the global expiry cleanup (deleteExpiredStateRows) can delete it mid-exchange and
 // turn a spent authorization code into invalid_state (issue #675).
 const PKCE_CLAIM_TTL_MS = EXCHANGE_TIMEOUT_MS + 30_000;
+// The lifetime a claimed row must still have when the token exchange STARTS.
+// The claim's deadline is computed before the claim is sent to PostgREST, so a
+// slow database can spend most of it in transit. The exchange is bounded at
+// EXCHANGE_TIMEOUT_MS and the atomic save that follows it needs its own room,
+// so a claim with less than this much left is extended before the exchange.
+const PKCE_EXCHANGE_MARGIN_MS = EXCHANGE_TIMEOUT_MS + 5_000;
 // Bounds one poll's upstream provider work; the in-flight CAS lease exceeds it
 // by 10s so a second poll cannot overtake an active upstream request.
 const POLL_WORK_TIMEOUT_MS = 40_000;
@@ -219,7 +225,37 @@ export async function finishLogin(
   if (claimed.error || !claimed.data) {
     throw new AiOAuthError("invalid_state", "login state is unknown, expired or already used");
   }
-  const stored = claimed.data as { code_verifier: string };
+  const stored = claimed.data as { code_verifier: string; expires_at?: unknown };
+
+  // The claim's deadline was computed BEFORE the update was sent to PostgREST.
+  // A slow database can spend most of the TTL in transit or on a lock, and the
+  // single-use authorization code would then be redeemed after the claimed row
+  // expired: the cleanup deletes the row mid-exchange and the credentials the
+  // provider just issued are lost. The remaining lifetime is therefore
+  // re-checked AFTER the claim commits, and the still-owned claim is extended
+  // before the exchange starts.
+  const claimExpiresAtMs = new Date(String(stored.expires_at ?? "")).getTime();
+  const remainingClaimMs = claimExpiresAtMs - deps.now();
+  if (remainingClaimMs < PKCE_EXCHANGE_MARGIN_MS) {
+    const extended = await deps.admin
+      .from("oauth_states")
+      .update({
+        expires_at: new Date(deps.now() + PKCE_CLAIM_TTL_MS).toISOString(),
+      })
+      .eq("state", parsed.state)
+      .eq("provider_code", provider)
+      .eq("scope_kind", "platform")
+      .eq("user_id", userId)
+      // The claim marker AND the nonce: only the worker that owns the claim may
+      // extend it, so a cancelled or superseded login is never resurrected.
+      .eq("return_to", PKCE_EXCHANGING_MARKER)
+      .eq("code_verifier", stored.code_verifier)
+      .select("expires_at")
+      .maybeSingle();
+    if (extended.error || !extended.data) {
+      throw new AiOAuthError("invalid_state", "login state was cancelled or superseded");
+    }
+  }
 
   let token: unknown;
   try {
@@ -1607,35 +1643,94 @@ async function deleteRowOrRethrowLiveLease(
   throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
 }
 
+/**
+ * The deadline reached while a predecessor may still hold credentials.
+ *
+ * The original authorization window closed, so no NEW upstream work may start.
+ * It must NOT discard the state though: a worker that already redeemed the
+ * single-use device code needs the row to store the credentials it received
+ * (both the atomic save and the recovery read look the row up). The row is
+ * therefore marked terminal with a bounded recovery window instead of being
+ * deleted, and the outcome stays retryable until that window closes.
+ */
+async function expireWithPredecessorRecovery(
+  deps: LoginDeps,
+  args: {
+    attemptId: string;
+    provider: OAuthProviderId;
+    userId: string;
+    casVersion: string;
+    attempt: LeasedDeviceAttemptState;
+    rowExpiresAtMs: number;
+    outcomeMessage: string;
+  },
+): Promise<DevicePollStatusResult> {
+  const marked = await markDeviceStateTerminal(deps, {
+    attemptId: args.attemptId,
+    provider: args.provider,
+    userId: args.userId,
+    expectedCasVersion: args.casVersion,
+    attempt: args.attempt,
+    rowExpiresAtMs: args.rowExpiresAtMs,
+    now: deps.now(),
+    terminalStatus: "expired",
+  });
+  return applyExpiredRecoveryOutcome(deps, {
+    attemptId: args.attemptId,
+    provider: args.provider,
+    userId: args.userId,
+    attempt: args.attempt,
+    outcomeMessage: args.outcomeMessage,
+    marked,
+  });
+}
+
 async function expireOrRejectPastDeadline(
   deps: LoginDeps,
-  provider: OAuthProviderId,
-  attemptId: string,
-  userId: string,
-  casVersion: string,
-  originalExpiresAtMs: number,
-  rowExpiresAtMs: number,
-  leaseUntilMs: number | undefined,
-  currentMs: number,
-  runCleanup: boolean,
+  args: {
+    provider: OAuthProviderId;
+    attemptId: string;
+    userId: string;
+    casVersion: string;
+    attempt: LeasedDeviceAttemptState;
+    originalExpiresAtMs: number;
+    rowExpiresAtMs: number;
+    currentMs: number;
+    runCleanup: boolean;
+  },
 ): Promise<DevicePollStatusResult | null> {
-  if (originalExpiresAtMs > currentMs) return null;
+  if (args.originalExpiresAtMs > args.currentMs) return null;
   // Preserve an active in-flight lease held by another poll until its bounded deadline elapses.
   const activeLeaseUntilMs = Math.max(
-    rowExpiresAtMs > originalExpiresAtMs ? rowExpiresAtMs : 0,
-    leaseUntilMs ?? 0,
+    args.rowExpiresAtMs > args.originalExpiresAtMs ? args.rowExpiresAtMs : 0,
+    args.attempt.leaseUntilMs ?? 0,
   );
-  if (activeLeaseUntilMs > currentMs) {
+  if (activeLeaseUntilMs > args.currentMs) {
     throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
+  }
+  // A latched predecessor lease means another worker may still be storing the
+  // credentials it already received for this single-use device code: the row
+  // must survive the deadline, so it enters the bounded recovery window
+  // instead of being destroyed.
+  if (hasPredecessorLease(args.attempt)) {
+    return await expireWithPredecessorRecovery(deps, {
+      attemptId: args.attemptId,
+      provider: args.provider,
+      userId: args.userId,
+      casVersion: args.casVersion,
+      attempt: args.attempt,
+      rowExpiresAtMs: args.rowExpiresAtMs,
+      outcomeMessage: "Device login expired. Start sign-in again.",
+    });
   }
   return await deleteRowOrRethrowLiveLease(
     deps,
-    provider,
-    attemptId,
-    userId,
-    casVersion,
-    originalExpiresAtMs,
-    runCleanup,
+    args.provider,
+    args.attemptId,
+    args.userId,
+    args.casVersion,
+    args.originalExpiresAtMs,
+    args.runCleanup,
   );
 }
 
@@ -1721,18 +1816,17 @@ export async function pollDeviceLogin(
   const originalExpiresAtMs = Number.isFinite(attempt.expiresAtMs)
     ? attempt.expiresAtMs
     : rowExpiresAtMs;
-  const expiredAtRead = await expireOrRejectPastDeadline(
-    deps,
+  const expiredAtRead = await expireOrRejectPastDeadline(deps, {
     provider,
     attemptId,
     userId,
-    row.code_verifier,
+    casVersion: row.code_verifier,
+    attempt,
     originalExpiresAtMs,
     rowExpiresAtMs,
-    attempt.leaseUntilMs,
-    now,
-    true,
-  );
+    currentMs: now,
+    runCleanup: true,
+  });
   if (expiredAtRead) return expiredAtRead;
   const originalExpiresAt = new Date(originalExpiresAtMs).toISOString();
   // The sweep never touches this poll's own row: the post-cleanup deadline check
@@ -1743,18 +1837,17 @@ export async function pollDeviceLogin(
   const leaseStartNow = deps.now();
   // Check post-cleanup expiration BEFORE cooldown so an expired session is never
   // masked behind HTTP 429 poll_too_fast.
-  const expiredBeforeCas = await expireOrRejectPastDeadline(
-    deps,
+  const expiredBeforeCas = await expireOrRejectPastDeadline(deps, {
     provider,
     attemptId,
     userId,
-    row.code_verifier,
+    casVersion: row.code_verifier,
+    attempt,
     originalExpiresAtMs,
     rowExpiresAtMs,
-    attempt.leaseUntilMs,
-    leaseStartNow,
-    false,
-  );
+    currentMs: leaseStartNow,
+    runCleanup: false,
+  });
   if (expiredBeforeCas) return expiredBeforeCas;
   const blockedUntilMs = Math.max(attempt.nextPollAt, attempt.leaseUntilMs ?? 0);
   if (leaseStartNow < blockedUntilMs) {
@@ -1768,7 +1861,6 @@ export async function pollDeviceLogin(
   // SQL credential save completes or fails, while `expiresAtMs` stays pinned to
   // the original authorization deadline.
   const nextCasVersion = crypto.randomUUID();
-  const leaseDeadlineMs = Math.max(originalExpiresAtMs, leaseStartNow + POLL_LEASE_MS + 30_000);
   const leasedState: LeasedDeviceAttemptState = {
     ...attempt,
     expiresAtMs: originalExpiresAtMs,
@@ -1797,6 +1889,20 @@ export async function pollDeviceLogin(
   // upstream call that overlaps a later poll.
   const pollNow = deps.now();
   if (originalExpiresAtMs <= pollNow) {
+    // The authorization window closed. A latched predecessor lease means
+    // another worker may still be storing credentials it already received, so
+    // the row enters the bounded recovery window instead of being destroyed.
+    if (hasPredecessorLease(attempt)) {
+      return await expireWithPredecessorRecovery(deps, {
+        attemptId,
+        provider,
+        userId,
+        casVersion: nextCasVersion,
+        attempt,
+        rowExpiresAtMs,
+        outcomeMessage: "Device login expired. Start sign-in again.",
+      });
+    }
     return await deleteRowOrRethrowLiveLease(
       deps,
       provider,
@@ -1808,7 +1914,13 @@ export async function pollDeviceLogin(
     );
   }
   const minRequiredLeaseEnd = pollNow + POLL_WORK_TIMEOUT_MS;
-  if (leasedState.nextPollAt < minRequiredLeaseEnd || leaseDeadlineMs < minRequiredLeaseEnd) {
+  // The WORK lease is what fences the credential save, so it is what must
+  // cover the bounded upstream work and the save that follows it. The session
+  // expiry is NOT a work margin (it can be minutes away), and the cooldown is
+  // not one either: a provider may hand out a huge interval, which would let
+  // the check pass while the work lease is already too short to save.
+  const workLeaseUntilMs = leasedState.leaseUntilMs ?? 0;
+  if (workLeaseUntilMs < minRequiredLeaseEnd || leasedState.nextPollAt < minRequiredLeaseEnd) {
     await releasePollLease(deps, provider, attemptId, userId, nextCasVersion, {
       ...attempt,
       expiresAtMs: originalExpiresAtMs,
@@ -1842,6 +1954,21 @@ export async function pollDeviceLogin(
   if (outcome.status === "pending") {
     const afterUpstreamNow = deps.now();
     if (originalExpiresAtMs <= afterUpstreamNow) {
+      // The authorization window closed during the upstream call. A latched
+      // predecessor lease means another worker may still be storing credentials
+      // it already received, so the row enters the bounded recovery window
+      // instead of being destroyed.
+      if (hasPredecessorLease(attempt)) {
+        return await expireWithPredecessorRecovery(deps, {
+          attemptId,
+          provider,
+          userId,
+          casVersion: nextCasVersion,
+          attempt,
+          rowExpiresAtMs,
+          outcomeMessage: "Device login expired. Start sign-in again.",
+        });
+      }
       return await deleteRowOrRethrowLiveLease(
         deps,
         provider,
@@ -1866,6 +1993,17 @@ export async function pollDeviceLogin(
   if (outcome.status === "slow_down") {
     const afterUpstreamNow = deps.now();
     if (originalExpiresAtMs <= afterUpstreamNow) {
+      if (hasPredecessorLease(attempt)) {
+        return await expireWithPredecessorRecovery(deps, {
+          attemptId,
+          provider,
+          userId,
+          casVersion: nextCasVersion,
+          attempt,
+          rowExpiresAtMs,
+          outcomeMessage: "Device login expired. Start sign-in again.",
+        });
+      }
       return await deleteRowOrRethrowLiveLease(
         deps,
         provider,
@@ -1893,6 +2031,24 @@ export async function pollDeviceLogin(
     throw new AiOAuthError("exchange_failed", outcome.message);
   }
   if (outcome.status === "expired") {
+    if (outcome.localCooldownExhausted) {
+      // The LOCAL cooldown is exhausted: the next permitted poll would fall
+      // past the authorization deadline, so this session is over. The provider
+      // never reported the device code as spent, so NO new credential-recovery
+      // window may be opened here - a recovery exists for credentials that
+      // were already issued, and this outcome proves nothing about that. The
+      // row is settled like an ordinary expiry, and an ALREADY open recovery
+      // window is preserved.
+      return await deleteRowOrRethrowLiveLease(
+        deps,
+        provider,
+        attemptId,
+        userId,
+        nextCasVersion,
+        originalExpiresAtMs,
+        true,
+      );
+    }
     if (!hasPredecessorLease(attempt)) {
       // No predecessor worker ever held this row's lease, so nobody can hold
       // credentials for it: the session is over and the row is destroyed.

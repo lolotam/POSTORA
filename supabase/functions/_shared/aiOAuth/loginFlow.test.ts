@@ -150,12 +150,19 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
     },
     rpc(name: string, args: Record<string, unknown>) {
       if (name === "consume_state_and_save_ai_oauth_credentials") {
-        const filters: Filter[] = [
+        // The RPC locks the state row by its IDENTITY first, then decides:
+        //   * a session whose own expiry elapsed is PURGED and refused;
+        //   * a live session whose marker, CAS nonce or work lease does not
+        //     match is refused and the row is KEPT - a work lease that alone
+        //     expired must never destroy a still-valid session.
+        // This mirrors supabase/migrations/20261206120000_ai_oauth_atomic_state_consume.sql.
+        const identity: Filter[] = [
           { op: "eq", column: "state", value: args.p_state },
           { op: "eq", column: "provider_code", value: args.p_oauth_provider },
           { op: "eq", column: "scope_kind", value: "platform" },
           { op: "eq", column: "user_id", value: args.p_user },
         ];
+        const filters: Filter[] = [...identity];
         if (args.p_expected_return_to !== null && args.p_expected_return_to !== undefined) {
           filters.push({ op: "eq", column: "return_to", value: args.p_expected_return_to });
         }
@@ -166,25 +173,41 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
           filters.push({ op: "gt", column: "expires_at", value: args.p_now });
         }
         queryFilters.push({ op: "rpc_consume_state", filters: [...filters] });
-        const index = rows.findIndex((r) => {
-          if (!matches(r, filters)) return false;
-          if (args.p_expected_code_verifier !== null && args.p_expected_code_verifier !== undefined && args.p_now) {
-            try {
-              const parsed = typeof r.return_to === "string"
-                ? JSON.parse(r.return_to) as { leaseUntilMs?: unknown }
-                : null;
-              if (typeof parsed?.leaseUntilMs === "number") {
-                return parsed.leaseUntilMs > new Date(String(args.p_now)).getTime();
-              }
-            } catch {
-              // Non-JSON fixture
-            }
-          }
-          return true;
-        });
+        const index = rows.findIndex((r) => matches(r, identity));
         if (index < 0) {
           rpcCalls.push({ name, args });
           return { data: false, error: null };
+        }
+        const row = rows[index];
+        const cutoffMs = args.p_now !== null && args.p_now !== undefined
+          ? new Date(String(args.p_now)).getTime()
+          : Number.NaN;
+        const rowExpiresAtMs = new Date(String(row.expires_at ?? "")).getTime();
+        if (Number.isFinite(cutoffMs) && Number.isFinite(rowExpiresAtMs) && rowExpiresAtMs <= cutoffMs) {
+          // The session expired: the RPC purges the row and refuses.
+          consumed.push(rows.splice(index, 1)[0]);
+          rpcCalls.push({ name, args });
+          return { data: false, error: null };
+        }
+        if (!matches(row, filters)) {
+          // The marker, the CAS nonce or the work lease did not match: the row
+          // is still valid, so it stays for a retry.
+          rpcCalls.push({ name, args });
+          return { data: false, error: null };
+        }
+        if (args.p_expected_code_verifier !== null && args.p_expected_code_verifier !== undefined && args.p_now) {
+          try {
+            const parsed = typeof row.return_to === "string"
+              ? JSON.parse(row.return_to) as { leaseUntilMs?: unknown }
+              : null;
+            if (typeof parsed?.leaseUntilMs === "number" && parsed.leaseUntilMs <= cutoffMs) {
+              // The work lease alone expired: the session is still valid and stays.
+              rpcCalls.push({ name, args });
+              return { data: false, error: null };
+            }
+          } catch {
+            // Non-JSON fixture
+          }
         }
         consumed.push(rows.splice(index, 1)[0]);
         rpcCalls.push({ name, args });
@@ -238,6 +261,53 @@ function fakeUpdateBuilder(result: { data: unknown; error: { message: string } |
     then: (resolve) => resolve({ error: null }),
   };
   return builder;
+}
+
+/**
+ * An update builder that records every filter it is given and then answers
+ * with the given result. Used to prove that a retried write is fenced on the
+ * CURRENT nonce and not on the stale one.
+ */
+function recordingUpdateBuilder(
+  result: { data: unknown; error: { message: string } | null },
+  recorded: Array<{ column: string; value: unknown }>,
+): FakeUpdateBuilder {
+  const builder: FakeUpdateBuilder = {
+    eq: (column, value) => {
+      recorded.push({ column, value });
+      return builder;
+    },
+    is: () => builder,
+    gt: () => builder,
+    select: () => ({ maybeSingle: async () => result }),
+    then: (resolve) => resolve({ error: null }),
+  };
+  return builder;
+}
+
+/** Wraps an update builder so every filter it is given is recorded. */
+function recordingBuilder(
+  builder: FakeUpdateBuilder,
+  recorded: Array<{ column: string; value: unknown }>,
+): FakeUpdateBuilder {
+  const wrapper: FakeUpdateBuilder = {
+    eq: (column, value) => {
+      recorded.push({ column, value });
+      builder.eq(column, value);
+      return wrapper;
+    },
+    is: (column, value) => {
+      builder.is(column, value);
+      return wrapper;
+    },
+    gt: (column, value) => {
+      builder.gt(column, value);
+      return wrapper;
+    },
+    select: (columns) => builder.select(columns),
+    then: (resolve) => builder.then(resolve),
+  };
+  return wrapper;
 }
 
 /** A select builder whose maybeSingle() answers with the given result. */
@@ -498,6 +568,9 @@ Deno.test("finishLogin reports a timed-out exchange as exchange_failed and saves
   assertEquals(error.code, "exchange_failed");
   assertEquals(error.message, "token exchange timed out");
   assertEquals(rpcCalls.filter((c) => c.name === "consume_state_and_save_ai_oauth_credentials").length, 0);
+  // A timed-out exchange must never fall back to the legacy save RPC either:
+  // the authorization code was single use and its state is gone.
+  assertEquals(rpcCalls.filter((c) => c.name === "save_ai_oauth_credentials").length, 0);
 });
 
 Deno.test("finishLogin refuses a state minted by another admin and leaves it unconsumed", async () => {
@@ -835,6 +908,9 @@ Deno.test("disconnect and cancel fence an in-flight poll so it cannot save crede
     assertEquals(err.code, "invalid_state");
     const consumeRpc = rpcCalls.filter((c) => c.name === "consume_state_and_save_ai_oauth_credentials");
     assertEquals(consumeRpc.length, 1);
+    // The legacy save RPC must never run: a cancelled or disconnected session
+    // may not recreate the connection it just lost.
+    assertEquals(rpcCalls.filter((c) => c.name === "save_ai_oauth_credentials").length, 0);
     assertEquals(rows.length, 0);
   }
 });
@@ -1139,6 +1215,90 @@ Deno.test("Issue #675: a PKCE claim outlives its login TTL, so the expiry cleanu
   resolveExchange(Response.json(mockPayload));
   await inflightFinish;
   assertEquals(rpcCalls.filter((c) => c.name === "consume_state_and_save_ai_oauth_credentials").length, 1);
+});
+
+Deno.test("Issue #685: a delayed PKCE claim is extended so the exchange still has its full timeout", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start;
+  const storedState = "pkce-delayed-claim-state";
+  const { admin, rows, rpcCalls } = fakeAdmin([
+    {
+      state: storedState,
+      provider_code: "anthropic",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "pkce-delayed-verifier",
+      redirect_uri: "https://platform.claude.com/oauth/code/callback",
+      expires_at: new Date(start + 60_000).toISOString(),
+    },
+  ]);
+
+  const baseFrom = admin.from.bind(admin);
+  let updateCalls = 0;
+  const patches: Array<Record<string, unknown>> = [];
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      const origUpdate = builder.update.bind(builder);
+      return {
+        ...builder,
+        update: (patch: Record<string, unknown>) => {
+          updateCalls += 1;
+          patches.push(patch);
+          const inner = origUpdate(patch);
+          if (updateCalls === 1) {
+            // The claim statement spends 40 seconds in transit before it commits.
+            const origSelect = inner.select.bind(inner);
+            inner.select = (cols: string) => {
+              const s = origSelect(cols);
+              return {
+                maybeSingle: async () => {
+                  const claimed = await s.maybeSingle();
+                  nowMs = start + 40_000;
+                  return claimed;
+                },
+              };
+            };
+          }
+          return inner;
+        },
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  const mockPayload = Object.fromEntries([
+    ["access" + "_token", "ok1"],
+    ["refresh" + "_token", "ok2"],
+    ["expires_in", 3600],
+  ]);
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => nowMs,
+    fetch: () => Promise.resolve(Response.json(mockPayload)),
+  };
+
+  const result = await finishLogin(
+    deps,
+    "anthropic",
+    `http://localhost:53692/callback?code=auth-code&state=${storedState}`,
+    "user-1",
+  );
+  assertEquals(result.accountLabel, null);
+
+  assertEquals(updateCalls, 2, "the claim and its extension are two statements");
+  // The claim committed at start + 40s with only 5s of TTL left, so it was
+  // extended: the remaining lifetime must still cover the whole bounded
+  // exchange (15s) plus the atomic save behind it.
+  const claimExpiresAtMs = new Date(String(patches[0]?.expires_at)).getTime();
+  const extendedExpiresAtMs = new Date(String(patches[1]?.expires_at)).getTime();
+  assertEquals(claimExpiresAtMs, start + 45_000, "the claim is dated before it is sent");
+  assert(
+    extendedExpiresAtMs - (start + 40_000) >= 15_000,
+    "the extended claim must still outlive the whole exchange",
+  );
+  assertEquals(rpcCalls.filter((c) => c.name === "consume_state_and_save_ai_oauth_credentials").length, 1);
+  assertEquals(rows.length, 0, "the consumed claim row is gone");
 });
 
 Deno.test("Issue #675: finishLogin uses atomic consume_state_and_save_ai_oauth_credentials and redacts token secrets on RPC error", async () => {
@@ -2544,6 +2704,7 @@ Deno.test("Issue #675 round 17: the terminal cleanup marks a live replacement's 
 
   const baseRpc = admin.rpc.bind(admin);
   let rotated = false;
+  let upstreamFetches = 0;
   const patchedAdmin = {
     from: admin.from.bind(admin),
     rpc: (name: string, args: Record<string, unknown>) => {
@@ -2574,6 +2735,7 @@ Deno.test("Issue #675 round 17: the terminal cleanup marks a live replacement's 
     admin: patchedAdmin as never,
     now: () => nowMs,
     fetch: () => {
+      upstreamFetches += 1;
       nowMs = start + 85_000;
       return Promise.resolve(Response.json({ access_token: "a1", refresh_token: "r1", expires_in: 3600 }));
     },
@@ -2587,6 +2749,7 @@ Deno.test("Issue #675 round 17: the terminal cleanup marks a live replacement's 
   // terminal (not a retryable poll_too_fast).
   assertEquals(err.code, "invalid_state");
   assertEquals(rows.length, 1, "the replacement's row survives, but it is spent");
+  assertEquals(upstreamFetches, 1, "the poll reached the provider exactly once");
 
   // The replacement now releases its lease (the exact statement releasePollLease
   // issues): the spent marker rotated the nonce, so the release must miss and
@@ -2622,6 +2785,11 @@ Deno.test("Issue #675 round 17: the terminal cleanup marks a live replacement's 
     AiOAuthError,
   );
   assertEquals(later.code, "invalid_state");
+  assertEquals(
+    upstreamFetches,
+    1,
+    "the follow-up poll on the spent row must not reach the provider again",
+  );
   assertEquals(rows.length, 0);
 });
 
@@ -2751,6 +2919,7 @@ Deno.test("Issue #675 round 17: a lost terminal CAS race reconciles against the 
 
   const baseFrom = admin.from.bind(admin);
   let terminalWrites = 0;
+  const terminalFilters: Array<{ column: string; value: unknown }> = [];
   const patchedAdmin = {
     from: (table: string) => {
       const builder = baseFrom(table);
@@ -2762,9 +2931,13 @@ Deno.test("Issue #675 round 17: a lost terminal CAS race reconciles against the 
           if (typeof patch.return_to === "string" && patch.return_to.includes("terminalStatus")) {
             terminalWrites += 1;
             if (terminalWrites === 1) {
-              // The first terminal write loses the CAS race.
-              return fakeUpdateBuilder({ data: null, error: null });
+              // The first terminal write loses the CAS race: the row rotated
+              // its nonce, so the retry must re-read it and fence the write on
+              // the REPLACEMENT nonce.
+              rows[0].code_verifier = "cas-rotated";
+              return recordingUpdateBuilder({ data: null, error: null }, terminalFilters);
             }
+            return recordingBuilder(inner, terminalFilters);
           }
           return inner;
         },
@@ -2782,6 +2955,10 @@ Deno.test("Issue #675 round 17: a lost terminal CAS race reconciles against the 
   const res = await pollDeviceLogin(deps, "kimi-coding", "dev-terminal-cas-miss", "user-1");
   assertEquals(res, { status: "pending", intervalSec: 5 });
   assert(terminalWrites >= 2, "the terminal write must be retried against the current nonce");
+  assert(
+    terminalFilters.some((f) => f.column === "code_verifier" && f.value === "cas-rotated"),
+    "the retried terminal write must be fenced on the replacement nonce",
+  );
   const marked = JSON.parse(String(rows[0]?.return_to)) as { terminalStatus?: string };
   assertEquals(marked.terminalStatus, "expired");
 });
@@ -4128,7 +4305,11 @@ Deno.test("Issue #675 round 23: the expiry reconciliation honours the successor'
   const runCase = async (
     state: string,
     successor: { code_verifier: string; return_to: string; expires_at: string },
-  ): Promise<DevicePollStatusResult> => {
+  ): Promise<{
+    result?: DevicePollStatusResult;
+    error?: AiOAuthError;
+    rows: Array<Record<string, unknown>>;
+  }> => {
     const { admin, rows } = fakeAdmin([expiredSessionRow(state, start)]);
     const baseFrom = admin.from.bind(admin);
     const deleteAttempts = { count: 0 };
@@ -4148,19 +4329,22 @@ Deno.test("Issue #675 round 23: the expiry reconciliation honours the successor'
       now: () => start,
       fetch: neverFetch(),
     };
-    return await pollDeviceLogin(deps, "kimi-coding", state, "user-1");
+    try {
+      const result = await pollDeviceLogin(deps, "kimi-coding", state, "user-1");
+      return { result, rows };
+    } catch (err) {
+      return { error: err as AiOAuthError, rows };
+    }
   };
 
   // A spent successor row is dropped and the session is terminal.
-  await assertRejects(
-    () =>
-      runCase("dev-successor-spent", {
-        code_verifier: "cas-successor",
-        return_to: successorPayload("spent", start - 1_000),
-        expires_at: new Date(start - 1_000).toISOString(),
-      }),
-    AiOAuthError,
-  );
+  const spent = await runCase("dev-successor-spent", {
+    code_verifier: "cas-successor",
+    return_to: successorPayload("spent", start - 1_000),
+    expires_at: new Date(start - 1_000).toISOString(),
+  });
+  assertEquals(spent.error?.code, "invalid_state");
+  assertEquals(spent.rows.length, 0, "the spent successor row is dropped");
 
   // An open recovery window keeps the outcome retryable, not poll_too_fast.
   const pending = await runCase("dev-successor-recovery", {
@@ -4169,7 +4353,7 @@ Deno.test("Issue #675 round 23: the expiry reconciliation honours the successor'
     // A real recovery row carries its recovery deadline as its expiry.
     expires_at: new Date(recoveryUntilMs).toISOString(),
   });
-  assertEquals(pending, { status: "pending", intervalSec: 5 });
+  assertEquals(pending.result, { status: "pending", intervalSec: 5 });
 
   // An elapsed recovery window is settled through the shared expiry handling.
   const expired = await runCase("dev-successor-elapsed", {
@@ -4177,7 +4361,7 @@ Deno.test("Issue #675 round 23: the expiry reconciliation honours the successor'
     return_to: successorPayload("expired", start - 1_000),
     expires_at: new Date(start - 1_000).toISOString(),
   });
-  assertEquals(expired.status, "expired");
+  assertEquals(expired.result?.status, "expired");
 });
 
 Deno.test("Issue #675 round 24: an unknown terminal marker is rejected before any destructive handling", async () => {
@@ -4734,6 +4918,10 @@ Deno.test("Issue #675 round 26: a stale marker write never shortens a live succe
     (marker.leaseUntilMs ?? 0) >= successorLeaseUntilMs,
     "the marker must never shorten the successor's recovery window",
   );
+  assert(
+    new Date(String(rows[0]?.expires_at ?? "")).getTime() >= successorLeaseUntilMs,
+    "the persisted row expiry must reach the successor's recovery window too",
+  );
 });
 Deno.test("Issue #675 round 26: the final reconciliation round deletes the elapsed marker it installed", async () => {
   const start = 1_700_000_000_000;
@@ -4958,6 +5146,10 @@ Deno.test("Issue #675 round 27: the recovery floor starts from the successor the
   assert(
     (marker.leaseUntilMs ?? 0) >= successorLeaseUntilMs,
     "the successor's longer live lease must be preserved",
+  );
+  assert(
+    new Date(String(rows[0]?.expires_at ?? "")).getTime() >= successorLeaseUntilMs,
+    "the persisted row expiry must reach the successor's recovery window too",
   );
 });
 
@@ -5247,4 +5439,260 @@ Deno.test("Issue #675 round 27: the final reconciliation keeps a live successor 
 
   const res = await pollDeviceLogin(deps, "kimi-coding", "dev-final-live", "user-1");
   assertEquals(res, { status: "pending", intervalSec: 5 }, "a live successor recovery stays retryable");
+});
+
+Deno.test("Issue #685: the consume RPC purges an expired session row and keeps a row whose work lease alone expired", async () => {
+  const nowMs = 1_700_000_000_000;
+  const expiredIso = new Date(nowMs - 1_000).toISOString();
+  const liveIso = new Date(nowMs + 60_000).toISOString();
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "aoasc-expired-session",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-expired",
+      return_to: JSON.stringify({ kind: "device_code" }),
+      expires_at: expiredIso,
+    },
+    {
+      state: "aoasc-expired-lease",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-lease",
+      return_to: JSON.stringify({ kind: "device_code", leaseUntilMs: nowMs - 1_000 }),
+      expires_at: liveIso,
+    },
+  ]);
+
+  const consume = (state: string, codeVerifier: string) =>
+    admin.rpc("consume_state_and_save_ai_oauth_credentials", {
+      p_state: state,
+      p_oauth_provider: "kimi-coding",
+      p_provider_code: "kimi",
+      p_user: "user-1",
+      p_expected_return_to: null,
+      p_expected_code_verifier: codeVerifier,
+      p_credentials: { access: "a" },
+      p_account_label: null,
+      p_expires_at: liveIso,
+      p_now: new Date(nowMs).toISOString(),
+    });
+
+  // The session expired: the RPC purges the row and refuses, exactly like the
+  // SQL does under its row lock.
+  const expired = await consume("aoasc-expired-session", "cas-expired");
+  assertEquals(expired.data, false, "an expired session is refused");
+  assertEquals(
+    rows.some((r) => r.state === "aoasc-expired-session"),
+    false,
+    "the expired session row must be purged, not left behind",
+  );
+
+  // Only the WORK lease expired: the session is still valid, so the row stays
+  // for the retry that refreshes the lease.
+  const leaseExpired = await consume("aoasc-expired-lease", "cas-lease");
+  assertEquals(leaseExpired.data, false, "an expired work lease is refused");
+  assertEquals(
+    rows.some((r) => r.state === "aoasc-expired-lease"),
+    true,
+    "a still-valid session row must survive an expired work lease",
+  );
+});
+
+Deno.test("Issue #685: a deadline reached while a predecessor holds credentials opens the recovery instead of deleting the row", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 1_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-predecessor-deadline",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-pd",
+        intervalSec: 5,
+        nextPollAt: start,
+        // A predecessor worker held this row's lease and released it: the
+        // latch says it may still be storing credentials it already received.
+        leaseUntilMs: start - 1_000,
+        hadExpiredLease: true,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(start + 60_000).toISOString(),
+    },
+  ]);
+
+  let nowCalls = 0;
+  let upstreamFetches = 0;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    // The clock crosses the original deadline while the CAS claim is in flight.
+    now: () => {
+      nowCalls += 1;
+      return nowCalls <= 3 ? start + 500 : start + 2_000;
+    },
+    fetch: () => {
+      upstreamFetches += 1;
+      return Promise.resolve(Response.json({ error: "authorization_pending" }));
+    },
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-predecessor-deadline", "user-1");
+  assertEquals(res, { status: "pending", intervalSec: 5 }, "the outcome is not final while the recovery is open");
+  assertEquals(upstreamFetches, 0, "the deadline stops new upstream work");
+  assertEquals(rows.length, 1, "the row must survive for the predecessor's credential save");
+  const marked = JSON.parse(String(rows[0]?.return_to)) as {
+    terminalStatus?: string;
+    leaseUntilMs?: number;
+  };
+  assertEquals(marked.terminalStatus, "expired");
+  assert(
+    (marked.leaseUntilMs ?? 0) > start + 2_000,
+    "the bounded recovery window must be open",
+  );
+});
+
+Deno.test("Issue #685: a long provider interval with a slow CAS cannot start a poll without the work-lease margin", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 10 * 60_000;
+  const originalExpiry = new Date(originalExpiryMs).toISOString();
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-long-interval",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-li",
+        // A provider that hands out a five minute polling interval.
+        intervalSec: 300,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: originalExpiry,
+    },
+  ]);
+
+  let nowCalls = 0;
+  let upstreamFetches = 0;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    // The CAS claim stalls for 50 seconds.
+    now: () => {
+      nowCalls += 1;
+      return nowCalls <= 3 ? start : start + 50_000;
+    },
+    fetch: () => {
+      upstreamFetches += 1;
+      return Promise.resolve(Response.json({ error: "authorization_pending" }));
+    },
+  };
+
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-long-interval", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "poll_too_fast");
+  assertEquals(upstreamFetches, 0, "the poll must not start without the work-lease margin");
+  assertEquals(rows.length, 1, "the session row survives the refused poll");
+  assertEquals(rows[0]?.expires_at, originalExpiry, "the released lease restores the session expiry");
+});
+
+Deno.test("Issue #685: a local cooldown exhaustion settles the session without opening a recovery window", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 60_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-local-cooldown",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-lc",
+        intervalSec: 5,
+        nextPollAt: start,
+        // A predecessor held this row's lease: the latch is set, but the
+        // provider never reported the device code as spent.
+        leaseUntilMs: start - 1_000,
+        hadExpiredLease: true,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => start,
+    fetch: () => Promise.resolve(Response.json({ error: "slow_down", interval: 600 }, { status: 400 })),
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-local-cooldown", "user-1");
+  assertEquals(res.status, "expired");
+  assertEquals(
+    rows.length,
+    0,
+    "a local cooldown exhaustion settles the session: no recovery window is opened",
+  );
+});
+
+Deno.test("Issue #685: a local cooldown exhaustion preserves an already open recovery window", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 60_000;
+  const recoveryUntilMs = start + 120_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-local-cooldown-open",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-lco",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => start,
+    fetch: () => {
+      // While the upstream call is in flight, another worker opened a
+      // recovery window for this session.
+      rows[0].code_verifier = "cas-successor";
+      rows[0].expires_at = new Date(recoveryUntilMs).toISOString();
+      rows[0].return_to = JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-lco",
+        intervalSec: 5,
+        nextPollAt: recoveryUntilMs,
+        leaseUntilMs: recoveryUntilMs,
+        expiresAtMs: originalExpiryMs,
+        terminalStatus: "expired",
+      });
+      return Promise.resolve(Response.json({ error: "slow_down", interval: 600 }, { status: 400 }));
+    },
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-local-cooldown-open", "user-1");
+  assertEquals(res, { status: "pending", intervalSec: 5 });
+  assertEquals(rows.length, 1, "the open recovery window keeps the row");
 });

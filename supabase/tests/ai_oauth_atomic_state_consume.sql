@@ -23,6 +23,13 @@
 --       overlapping commit orders (disconnect-holds-lock-first and
 --       consume-holds-lock-first), asserting zero connection rows and zero
 --       Vault secrets survive disconnect in either order.
+--
+--       (f) COMMITS its fixtures (the dblink sessions must see them) and it
+--       disconnects the canonical 'xai' provider, so it runs ONLY against a
+--       disposable harness database: a `current_database()` guard refuses any
+--       other database BEFORE the setup, and the suite removes its own
+--       leftovers before the precheck, so a failed run never blocks a rerun
+--       (psql's ON_ERROR_STOP aborts the file before the end-of-file cleanup).
 -- ============================================================================
 
 \set ON_ERROR_STOP on
@@ -230,11 +237,21 @@ BEGIN
     RAISE EXCEPTION 'FAIL: expected refresh lease to be claimed';
   END IF;
 
+  -- The successful device fixture carries a LIVE persisted work lease, so the
+  -- success path really exercises "a leased row may still store credentials".
+  -- The expired-lease fixture below stays the negative control for the same
+  -- column: without a live case, a regression that refused every leased row
+  -- would still pass this suite.
   INSERT INTO public.oauth_states
     (state, provider_code, code_verifier, redirect_uri, scope_kind, user_id, return_to, expires_at)
   VALUES
     ('aoasc-dev-1', 'xai', 'cas-good', 'https://example.com/device',
-     'platform', v_user, '{"kind":"device_code"}', clock_timestamp() + interval '5 minutes');
+     'platform', v_user,
+     jsonb_build_object(
+       'kind', 'device_code',
+       'leaseUntilMs', (floor(extract(epoch FROM clock_timestamp() + interval '5 minutes') * 1000))::bigint
+     )::text,
+     clock_timestamp() + interval '5 minutes');
 
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
     'aoasc-dev-1', 'xai', 'aoasc_tx_prov', v_user,
@@ -323,6 +340,54 @@ ROLLBACK;
 -- ===========================================================================
 \echo '--- (f) two-session advisory-lock contention (both lock orders) ---'
 CREATE EXTENSION IF NOT EXISTS dblink WITH SCHEMA extensions;
+
+-- THE DISPOSABLE-DATABASE GUARD.
+--
+-- This section COMMITS its fixtures (the dblink sessions must see them) and it
+-- disconnects the CANONICAL 'xai' provider through
+-- public.delete_ai_oauth_connection('xai'). On a shared database that would
+-- delete a real user's xai connection, so the suite refuses to run anywhere
+-- except a disposable harness database - and it refuses BEFORE any setup, so
+-- a shared database fails fast without a single row being touched.
+--
+-- The name rule is the one the other race runners in this repository use
+-- (scripts/ci/test-meta-owned-analytics-races.py): a disposable database whose
+-- name ends in '_harness'.
+DO $aoasc_disposable_guard$
+DECLARE
+  v_db text := current_database();
+BEGIN
+  IF v_db !~ '^[a-z][a-z0-9_]*_harness$' THEN
+    RAISE EXCEPTION
+      'FAIL: ai_oauth_atomic_state_consume.sql (f) commits fixtures and disconnects the canonical ''xai'' provider, so it may only run against a disposable harness database (current_database() = %)', v_db;
+  END IF;
+END $aoasc_disposable_guard$;
+
+-- THE LEFTOVER CLEANUP.
+--
+-- The contention fixtures are COMMITTED, and psql's ON_ERROR_STOP aborts the
+-- whole file the moment an assertion fails, so the cleanup at the end of the
+-- file never runs. The committed 'aoasc_race_xai' provider alone would then
+-- make the NEXT run fail its own precheck, even after the original defect was
+-- fixed. The suite therefore removes its OWN leftovers FIRST, before the
+-- precheck: a failed run never blocks a rerun.
+--
+-- Only rows this suite owns are removed: the temporary provider code, the
+-- 'aoasc-%' state rows and the canonical 'xai' connection this suite itself
+-- creates and destroys.
+DO $aoasc_preflight_cleanup$
+BEGIN
+  DROP FUNCTION IF EXISTS public.aoasc_test_run_disconnect();
+  DROP FUNCTION IF EXISTS public.aoasc_test_wait_advisory_contender(text, text);
+  DROP FUNCTION IF EXISTS public.aoasc_test_wait_row_lock_contender(text);
+
+  DELETE FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai';
+  DELETE FROM public.oauth_states WHERE state LIKE 'aoasc-%';
+  DELETE FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai';
+  IF to_regclass('vault.secrets') IS NOT NULL THEN
+    DELETE FROM vault.secrets WHERE name = 'ai_oauth_xai';
+  END IF;
+END $aoasc_preflight_cleanup$;
 
 DO $aoasc_precheck$
 BEGIN
@@ -661,6 +726,17 @@ DROP FUNCTION
   public.aoasc_test_wait_advisory_contender(text, text),
   public.aoasc_test_wait_row_lock_contender(text);
 
+DELETE FROM public.oauth_states WHERE state LIKE 'aoasc-%';
 DELETE FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai';
+
+-- Leave nothing behind: the canonical 'xai' connection and its Vault secret
+-- are gone too, so the next run starts from exactly the state this one did.
+DO $aoasc_final_cleanup$
+BEGIN
+  DELETE FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai';
+  IF to_regclass('vault.secrets') IS NOT NULL THEN
+    DELETE FROM vault.secrets WHERE name = 'ai_oauth_xai';
+  END IF;
+END $aoasc_final_cleanup$;
 
 \echo '=== ai_oauth_atomic_state_consume: ALL CHECKS PASSED ==='

@@ -56,7 +56,7 @@ export interface DeviceStartResult {
 export type DevicePollResult =
   | { status: "pending"; intervalSec: number }
   | { status: "slow_down"; intervalSec: number }
-  | { status: "expired"; message: string }
+  | { status: "expired"; message: string; localCooldownExhausted?: boolean }
   | { status: "denied"; message: string }
   | {
     status: "complete";
@@ -85,6 +85,16 @@ function clampPollIntervalSec(raw: unknown, fallbackSec: number): number {
   return Math.max(1, Math.ceil(parsed));
 }
 
+/**
+ * The outcome of a provider's `slow_down`.
+ *
+ * When the next permitted poll would already fall past the authorization
+ * deadline, no further upstream call can happen: the session is over. That is
+ * a LOCAL calculation and it says NOTHING about the device code: the provider
+ * never reported it as spent. The flag says so, so the caller can settle the
+ * session without opening a credential-recovery window for a code that was
+ * never redeemed.
+ */
 function slowDownOutcome(
   nextIntervalSec: number,
   attempt: DeviceAttemptState,
@@ -92,7 +102,7 @@ function slowDownOutcome(
   expiredMessage: string,
 ): DevicePollResult {
   if (now + nextIntervalSec * 1000 >= attempt.expiresAtMs) {
-    return { status: "expired", message: expiredMessage };
+    return { status: "expired", message: expiredMessage, localCooldownExhausted: true };
   }
   return { status: "slow_down", intervalSec: nextIntervalSec };
 }

@@ -38,10 +38,21 @@ interface SyncWatch {
   remainingPolls: number;
   expiresAt: number;
   timerId: ReturnType<typeof setTimeout> | null;
+  /** The watch's own generation: a retired watch's timer can never act again. */
+  generation: number;
 }
 
 const pendingSyncWatches = new WeakMap<QueryClient, Map<OAuthProviderId, SyncWatch>>();
 const providerAuthEpochs = new WeakMap<QueryClient, Map<OAuthProviderId, number>>();
+/**
+ * The watch lifecycle counter, SEPARATE from the auth epochs.
+ *
+ * The auth epochs fence a capabilities read against an AUTH transition (a
+ * login, a disconnect, a reset). A watch is not an auth transition: retiring a
+ * completed or exhausted watch must never freeze a read that is already in
+ * flight, so the watch keeps its own generation.
+ */
+const syncWatchGenerations = new WeakMap<QueryClient, Map<OAuthProviderId, number>>();
 
 function getProviderEpochs(queryClient: QueryClient): Map<OAuthProviderId, number> {
   let epochs = providerAuthEpochs.get(queryClient);
@@ -85,8 +96,49 @@ function getSyncWatches(queryClient: QueryClient): Map<OAuthProviderId, SyncWatc
   return watches;
 }
 
+/** The generation of the provider's current watch (0 when there is none). */
+function getWatchGeneration(queryClient: QueryClient, provider: OAuthProviderId): number {
+  return syncWatchGenerations.get(queryClient)?.get(provider) ?? 0;
+}
+
+/** Retires the provider's current watch and returns the new generation. */
+function bumpWatchGeneration(queryClient: QueryClient, provider: OAuthProviderId): number {
+  let generations = syncWatchGenerations.get(queryClient);
+  if (!generations) {
+    generations = new Map();
+    syncWatchGenerations.set(queryClient, generations);
+  }
+  const next = (generations.get(provider) ?? 0) + 1;
+  generations.set(provider, next);
+  return next;
+}
+
+/**
+ * True while the watch is still the provider's current watch.
+ *
+ * A retired watch (completed, exhausted, replaced) fails this test, so its
+ * timer can never touch the cache again.
+ */
+function isCurrentSyncWatch(
+  queryClient: QueryClient,
+  provider: OAuthProviderId,
+  watch: SyncWatch,
+): boolean {
+  return (
+    pendingSyncWatches.get(queryClient)?.get(provider) === watch &&
+    getWatchGeneration(queryClient, provider) === watch.generation
+  );
+}
+
+/**
+ * Retires the provider's sync watch and its timer.
+ *
+ * It does NOT touch the auth epochs: retiring a watch is not an auth
+ * transition, and fencing a capabilities read because a background watch
+ * finished would freeze a fresh snapshot that no login or disconnect caused.
+ */
 function clearSyncWatch(queryClient: QueryClient, provider: OAuthProviderId): void {
-  bumpProviderEpoch(queryClient, provider);
+  bumpWatchGeneration(queryClient, provider);
   const watches = pendingSyncWatches.get(queryClient);
   const existing = watches?.get(provider);
   if (!existing) return;
@@ -373,6 +425,36 @@ async function fetchAndTrackCapabilities(queryClient: QueryClient): Promise<AiOA
   throw new Error("Capabilities read superseded by concurrent auth state changes");
 }
 
+/**
+ * Bounded immediate retry for a cold-cache background read.
+ *
+ * A cold-cache publication is all-or-nothing: an UNRELATED provider's epoch
+ * change (a disconnect, a re-login) discards the whole snapshot, including the
+ * rows that did not change. The observer path retries (see
+ * fetchAndTrackCapabilities), but the background watch did not: it waited for
+ * the next timer tick, and a poll that lands near the end of the watch window
+ * can expire before it ever publishes. ONE immediate retry under fresh epochs
+ * is the bound - a second unrelated change simply means the next tick.
+ */
+const MAX_COLD_CACHE_BACKGROUND_RETRIES = 1;
+
+async function readCapabilitiesWithColdCacheRetry(
+  queryClient: QueryClient,
+): Promise<CapabilitiesRead> {
+  let read = await readCapabilities(queryClient);
+  for (let attempt = 0; attempt < MAX_COLD_CACHE_BACKGROUND_RETRIES; attempt += 1) {
+    if (read.published) return read;
+    // Only a COLD cache needs the retry: a warm cache that refused to publish
+    // is fenced per provider on purpose, and re-reading it would only spend a
+    // gateway call for the same fenced answer.
+    if (queryClient.getQueryData<AiOAuthCapabilities>(AI_PROVIDER_AUTH_QUERY_KEY) !== undefined) {
+      return read;
+    }
+    read = await readCapabilities(queryClient);
+  }
+  return read;
+}
+
 function scheduleWatchTick(queryClient: QueryClient, provider: OAuthProviderId, watch: SyncWatch): void {
   const watches = pendingSyncWatches.get(queryClient);
   if (!watches || watches.get(provider) !== watch) return;
@@ -382,7 +464,7 @@ function scheduleWatchTick(queryClient: QueryClient, provider: OAuthProviderId, 
   }
   if (watch.timerId !== null) clearTimeout(watch.timerId);
   watch.timerId = setTimeout(async () => {
-    if (pendingSyncWatches.get(queryClient)?.get(provider) !== watch) return;
+    if (!isCurrentSyncWatch(queryClient, provider, watch)) return;
     watch.timerId = null;
     if (watch.remainingPolls <= 0 || Date.now() >= watch.expiresAt) {
       finalizeExpiredWatch(queryClient, provider, watch);
@@ -393,12 +475,12 @@ function scheduleWatchTick(queryClient: QueryClient, provider: OAuthProviderId, 
     try {
       // Same ordered read as the observer: per-provider publication happens inside
       // readCapabilities while preserving any provider fenced by disconnect or re-login.
-      const read = await readCapabilities(queryClient);
+      const read = await readCapabilitiesWithColdCacheRetry(queryClient);
       if (read.invalidateCatalog) invalidateModelCatalogQueries(queryClient);
     } catch {
       // Transient capabilities read failure must not stop tracking an independent background sync.
       if (
-        pendingSyncWatches.get(queryClient)?.get(provider) === watch &&
+        isCurrentSyncWatch(queryClient, provider, watch) &&
         getProviderEpoch(queryClient, provider) === pollEpoch &&
         watch.remainingPolls === pollsBeforeFetch
       ) {
@@ -406,7 +488,7 @@ function scheduleWatchTick(queryClient: QueryClient, provider: OAuthProviderId, 
       }
     }
     if (
-      pendingSyncWatches.get(queryClient)?.get(provider) === watch &&
+      isCurrentSyncWatch(queryClient, provider, watch) &&
       getProviderEpoch(queryClient, provider) === pollEpoch
     ) {
       scheduleWatchTick(queryClient, provider, watch);
@@ -415,6 +497,9 @@ function scheduleWatchTick(queryClient: QueryClient, provider: OAuthProviderId, 
 }
 
 function trackPostConnectSync(queryClient: QueryClient, provider: OAuthProviderId): void {
+  // A finished login IS an auth transition: a capabilities read that started
+  // before it must not publish the provider's pre-login state.
+  bumpProviderEpoch(queryClient, provider);
   clearSyncWatch(queryClient, provider);
   const current = queryClient.getQueryData<AiOAuthCapabilities>(AI_PROVIDER_AUTH_QUERY_KEY);
   const existingProvider = current?.providers.find((p) => p.oauth_provider === provider);
@@ -425,6 +510,7 @@ function trackPostConnectSync(queryClient: QueryClient, provider: OAuthProviderI
     remainingPolls: POST_CONNECT_SYNC_MAX_POLLS,
     expiresAt: Date.now() + POST_CONNECT_SYNC_WINDOW_MS,
     timerId: null,
+    generation: getWatchGeneration(queryClient, provider),
   };
   getSyncWatches(queryClient).set(provider, watch);
   invalidateModelCatalogQueries(queryClient);
@@ -506,6 +592,9 @@ export function useDisconnectAiOAuth() {
   return useMutation({
     mutationFn: (provider: OAuthProviderId) => aiProviderAuthGateway.disconnect(provider),
     onSuccess: async (_result, provider) => {
+      // A disconnect IS an auth transition: a capabilities read that started
+      // before it must not publish the provider's connected state.
+      bumpProviderEpoch(queryClient, provider);
       clearSyncWatch(queryClient, provider);
       const order = getReadOrder(queryClient);
       order.cancelledUpTo = order.started;

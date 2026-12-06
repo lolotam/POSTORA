@@ -338,6 +338,47 @@ Deno.test("deviceClients honors provider backoff intervals > 30s, expires if wai
   assertEquals(zaiErr.message, "Z.ai request failed (500)");
 });
 
+Deno.test("Issue #685: a local cooldown exhaustion is marked apart from a provider-reported spent code", async () => {
+  const now = 1_700_000_000_000;
+  const attempt = {
+    kind: "device_code" as const,
+    provider: "kimi-coding" as const,
+    intervalSec: 5,
+    nextPollAt: now,
+    expiresAtMs: now + 60_000,
+    verificationUri: "https://auth.kimi.ai/device",
+    userCode: "UC-1",
+    deviceCode: "dc_1",
+  };
+
+  // A slow_down whose next permitted poll would fall past the deadline is a
+  // LOCAL calculation: the provider never said the device code was spent.
+  const local = await pollDeviceAuthorization(
+    attempt,
+    async () => Response.json({ error: "slow_down", interval: 90 }, { status: 400 }),
+    now,
+  );
+  assert(local.status === "expired", "the local cooldown exhaustion must expire the session");
+  assertEquals(local.localCooldownExhausted, true);
+
+  // A slow_down that still fits into the session stays a slow_down.
+  const slowed = await pollDeviceAuthorization(
+    attempt,
+    async () => Response.json({ error: "slow_down", interval: 10 }, { status: 400 }),
+    now,
+  );
+  assertEquals(slowed, { status: "slow_down", intervalSec: 10 });
+
+  // The provider reporting the code as spent carries no local flag.
+  const spent = await pollDeviceAuthorization(
+    attempt,
+    async () => Response.json({ error: "expired_token" }, { status: 400 }),
+    now,
+  );
+  assert(spent.status === "expired", "a provider-reported expiry must expire the session");
+  assertEquals(spent.localCooldownExhausted, undefined);
+});
+
 Deno.test("MiniMax device poll maps a redeemed device code to expired and an explicit refusal to denied", async () => {
   const now = 1_700_000_000_000;
   const started = await startDeviceAuthorization(

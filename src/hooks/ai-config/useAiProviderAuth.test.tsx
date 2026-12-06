@@ -1396,4 +1396,190 @@ describe("useAiProviderAuth", () => {
       vi.useRealTimers();
     }
   });
+
+  it("Issue #685: a cold-cache background read retries once under fresh epochs when an unrelated provider disconnects", async () => {
+    vi.useFakeTimers();
+    try {
+      const provA = {
+        provider_code: "claude",
+        oauth_provider: "anthropic",
+        name: "Claude",
+        active: true,
+        status: "connected",
+        account_label: "claude-user",
+        expires_at: null,
+        models: ["claude-sonnet-4"],
+        models_synced_at: "2026-12-01T00:00:00.000Z",
+        models_error: null,
+        flow: "pkce_callback",
+      };
+      const provB = {
+        provider_code: "moonshot",
+        oauth_provider: "kimi-coding",
+        name: "Kimi Code",
+        active: true,
+        status: "connected",
+        account_label: "kimi-user",
+        expires_at: null,
+        models: ["kimi-k2-thinking"],
+        models_synced_at: "2026-12-01T00:00:00.000Z",
+        models_error: null,
+        flow: "device_code",
+      };
+      const syncedB = "2026-12-01T00:00:09.000Z";
+
+      let resolvePollB!: (value: unknown) => void;
+      invoke
+        // 1. the finished login
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "kimi-user" }, error: null })
+        // 2. provider B's first watch poll, still in flight
+        .mockImplementationOnce(() => new Promise((resolve) => { resolvePollB = resolve; }))
+        // 3. provider A's disconnect
+        .mockResolvedValueOnce({ data: { status: "not_connected" }, error: null })
+        // 4. the bounded retry of the cold-cache read
+        .mockResolvedValueOnce({
+          data: { enabled: true, providers: [provA, { ...provB, models_synced_at: syncedB }] },
+          error: null,
+        });
+
+      // No capabilities observer is mounted, so the cache stays COLD.
+      const { client, wrapper } = queryWrapper();
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+      const { result: disconnectHook } = renderHook(() => useDisconnectAiOAuth(), { wrapper });
+
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "kimi-coding", pasted: "code#state" });
+      });
+
+      // Provider B's first watch poll starts and stays in flight.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_050);
+      });
+      expect(invoke).toHaveBeenCalledTimes(2);
+
+      // Provider A disconnects while B's poll is still running: A's epoch
+      // change fences the cold-cache publication of B's snapshot.
+      await act(async () => {
+        await disconnectHook.current.mutateAsync("anthropic");
+      });
+      expect(client.getQueryData(["ai-provider-auth"])).toBeUndefined();
+
+      // The poll resolves with B's synced snapshot.
+      await act(async () => {
+        resolvePollB({
+          data: { enabled: true, providers: [provA, { ...provB, models_synced_at: syncedB }] },
+          error: null,
+        });
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      const cached = client.getQueryData<{
+        providers: Array<{ oauth_provider: string; models_synced_at: string | null }>;
+      }>(["ai-provider-auth"]);
+      expect(
+        cached?.providers.find((p) => p.oauth_provider === "kimi-coding")?.models_synced_at,
+      ).toBe(syncedB);
+      expect(invoke).toHaveBeenCalledTimes(4);
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["ai-config"] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Issue #685: a completed watch never fences an observer read that started after it", async () => {
+    vi.useFakeTimers();
+    try {
+      const provA = {
+        provider_code: "openrouter",
+        oauth_provider: "openrouter",
+        name: "OpenRouter",
+        active: true,
+        status: "connected",
+        account_label: "or-user",
+        expires_at: null,
+        models: ["openai/gpt-4o"],
+        models_synced_at: "2026-12-01T00:00:00.000Z",
+        models_error: null,
+        flow: "pkce_callback",
+      };
+      const watchSyncedAt = "2026-12-01T00:00:08.000Z";
+      const observerSyncedAt = "2026-12-01T00:00:09.000Z";
+
+      let resolveWatchPoll!: (value: unknown) => void;
+      let resolveObserverRead!: (value: unknown) => void;
+      invoke
+        // 1. the observer's initial read
+        .mockResolvedValueOnce({ data: { enabled: false, providers: [provA] }, error: null })
+        // 2. the finished login
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "or-user" }, error: null })
+        // 3. the observer refetch the login triggers
+        .mockResolvedValueOnce({ data: { enabled: false, providers: [provA] }, error: null })
+        // 4. the background watch poll, still in flight
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveWatchPoll = resolve; }))
+        // 5. an observer read that starts AFTER the watch poll
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveObserverRead = resolve; }));
+
+      const { client, wrapper } = queryWrapper();
+      renderHook(() => useAiProviderAuthCapabilities(), { wrapper });
+      await act(async () => {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "openrouter", pasted: "code#state" });
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(invoke).toHaveBeenCalledTimes(3);
+
+      // The background watch poll starts and stays in flight.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_050);
+      });
+      expect(invoke).toHaveBeenCalledTimes(4);
+
+      // A later observer read starts while the watch poll is still in flight.
+      await act(async () => {
+        void client.invalidateQueries({ queryKey: ["ai-provider-auth"] });
+        await Promise.resolve();
+      });
+      expect(invoke).toHaveBeenCalledTimes(5);
+
+      // The watch poll completes the watch (the sync advanced).
+      await act(async () => {
+        resolveWatchPoll({
+          data: { enabled: false, providers: [{ ...provA, models_synced_at: watchSyncedAt }] },
+          error: null,
+        });
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      // The observer's read resolves afterwards: retiring the watch is not an
+      // auth transition, so it must not freeze this fresh snapshot.
+      await act(async () => {
+        resolveObserverRead({
+          data: { enabled: true, providers: [{ ...provA, models_synced_at: observerSyncedAt }] },
+          error: null,
+        });
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      const cached = client.getQueryData<{
+        enabled: boolean;
+        providers: Array<{ oauth_provider: string; models_synced_at: string | null }>;
+      }>(["ai-provider-auth"]);
+      expect(cached?.enabled).toBe(true);
+      expect(cached?.providers[0]?.models_synced_at).toBe(observerSyncedAt);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
