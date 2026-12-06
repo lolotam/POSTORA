@@ -453,29 +453,18 @@ async function releasePollLease(
   return !error && Boolean(data);
 }
 
-async function expireOrRejectPastDeadline(
+async function deleteRowOrRethrowLiveLease(
   deps: LoginDeps,
   provider: OAuthProviderId,
   attemptId: string,
   userId: string,
   casVersion: string,
   originalExpiresAtMs: number,
-  rowExpiresAtMs: number,
-  leaseUntilMs: number | undefined,
   currentMs: number,
-  runCleanup: boolean,
-): Promise<DevicePollStatusResult | null> {
-  if (originalExpiresAtMs > currentMs) return null;
-  // Preserve an active in-flight lease held by another poll until its bounded deadline elapses.
-  const activeLeaseUntilMs = Math.max(
-    rowExpiresAtMs > originalExpiresAtMs ? rowExpiresAtMs : 0,
-    leaseUntilMs ?? 0,
-  );
-  if (activeLeaseUntilMs > currentMs) {
-    throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
-  }
+  allowReread: boolean,
+): Promise<void> {
   const deleted = await deleteDeviceStateRow(deps, attemptId, userId, casVersion);
-  if (!deleted && rowExpiresAtMs > 0) {
+  if (!deleted && allowReread) {
     // Another poll may have acquired an active lease after our initial read; re-read before returning expired.
     const fresh = await deps.admin
       .from("oauth_states")
@@ -505,6 +494,39 @@ async function expireOrRejectPastDeadline(
       }
     }
   }
+}
+
+async function expireOrRejectPastDeadline(
+  deps: LoginDeps,
+  provider: OAuthProviderId,
+  attemptId: string,
+  userId: string,
+  casVersion: string,
+  originalExpiresAtMs: number,
+  rowExpiresAtMs: number,
+  leaseUntilMs: number | undefined,
+  currentMs: number,
+  runCleanup: boolean,
+): Promise<DevicePollStatusResult | null> {
+  if (originalExpiresAtMs > currentMs) return null;
+  // Preserve an active in-flight lease held by another poll until its bounded deadline elapses.
+  const activeLeaseUntilMs = Math.max(
+    rowExpiresAtMs > originalExpiresAtMs ? rowExpiresAtMs : 0,
+    leaseUntilMs ?? 0,
+  );
+  if (activeLeaseUntilMs > currentMs) {
+    throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
+  }
+  await deleteRowOrRethrowLiveLease(
+    deps,
+    provider,
+    attemptId,
+    userId,
+    casVersion,
+    originalExpiresAtMs,
+    currentMs,
+    rowExpiresAtMs > 0,
+  );
   if (runCleanup) await deleteExpiredStateRows(deps);
   return { status: "expired", message: "Device login expired. Start sign-in again." };
 }
@@ -540,7 +562,16 @@ export async function pollDeviceLogin(
   const now = deps.now();
   const rowExpiresAtMs = new Date(row.expires_at).getTime();
   if (rowExpiresAtMs <= now) {
-    await deleteDeviceStateRow(deps, attemptId, userId, row.code_verifier);
+    await deleteRowOrRethrowLiveLease(
+      deps,
+      provider,
+      attemptId,
+      userId,
+      row.code_verifier,
+      rowExpiresAtMs,
+      now,
+      true,
+    );
     await deleteExpiredStateRows(deps);
     return { status: "expired", message: "Device login expired. Start sign-in again." };
   }
@@ -593,14 +624,12 @@ export async function pollDeviceLogin(
   // SQL credential save completes or fails, while `expiresAtMs` stays pinned to
   // the original authorization deadline.
   const nextCasVersion = crypto.randomUUID();
-  const leaseDeadlineMs = Math.max(
-    originalExpiresAtMs,
-    leaseStartNow + POLL_LEASE_MS + 30_000,
-  );
+  const activeLeaseUntilMs = leaseStartNow + POLL_LEASE_MS + 30_000;
+  const leaseDeadlineMs = Math.max(originalExpiresAtMs, activeLeaseUntilMs);
   const leasedState: LeasedDeviceAttemptState = {
     ...attempt,
     expiresAtMs: originalExpiresAtMs,
-    leaseUntilMs: leaseDeadlineMs,
+    leaseUntilMs: activeLeaseUntilMs,
     nextPollAt: leaseStartNow + Math.max(attempt.intervalSec * 1000, POLL_LEASE_MS),
   };
   const cas = await deps.admin

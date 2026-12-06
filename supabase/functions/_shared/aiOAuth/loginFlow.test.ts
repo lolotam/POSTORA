@@ -1572,3 +1572,122 @@ Deno.test("Issue #675 round 9 (16411c6d): post-cleanup deadline check runs befor
   assertEquals(res.status, "expired");
   assertEquals(rows.length, 0);
 });
+
+Deno.test("Issue #675 round 10 (3b90e0b6): initial rowExpiresAtMs<=now branch re-reads and throws poll_too_fast if live lease took over", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 20_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-initial-miss",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-im",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => {
+      // Simulate another poll rotating CAS and extending the lease right before first clock read!
+      rows[0].code_verifier = "cas-live";
+      rows[0].expires_at = new Date(start + 99_000).toISOString();
+      rows[0].return_to = JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-im",
+        intervalSec: 5,
+        nextPollAt: start + 69_000,
+        leaseUntilMs: start + 99_000,
+        expiresAtMs: originalExpiryMs,
+      });
+      return start + 21_000;
+    },
+    fetch: neverFetch(),
+  };
+
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-initial-miss", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "poll_too_fast");
+  assertEquals(rows[0]?.code_verifier, "cas-live");
+});
+
+Deno.test("Issue #675 round 10 (67028f7d): abandoned CAS lease recovers after bounded 80s work lease even on 10-minute session", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start;
+  const originalExpiryMs = start + 10 * 60_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-10m-recover",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-10m",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  let attemptNum = 0;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => nowMs,
+    fetch: () => {
+      attemptNum += 1;
+      return Promise.resolve(Response.json({ error: "authorization_pending" }));
+    },
+  };
+
+  // Throw ONLY on the second update (releasePollLease), allowing the initial CAS lease update to persist.
+  const baseFrom = admin.from.bind(admin);
+  let updateCalls = 0;
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      const origUpdate = builder.update.bind(builder);
+      return {
+        ...builder,
+        update: (patch: Record<string, unknown>) => {
+          updateCalls += 1;
+          if (updateCalls === 2) {
+            throw new Error("simulated crash before release");
+          }
+          return origUpdate(patch);
+        },
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  // Worker 1 acquires CAS (sets leaseUntilMs = start + 80s, NOT start + 600s) then crashes before releasing.
+  await assertRejects(
+    () => pollDeviceLogin({ ...deps, admin: patchedAdmin as never }, "kimi-coding", "dev-10m-recover", "user-1"),
+    Error,
+  );
+  const stored = JSON.parse(String(rows[0]?.return_to)) as { leaseUntilMs?: number };
+  assertEquals(stored.leaseUntilMs, start + 80_000);
+
+  // At start + 85s (< 10-minute session expiry, > 80s work lease), Poll #2 recovers cleanly!
+  nowMs = start + 85_000;
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-10m-recover", "user-1");
+  assertEquals(res, { status: "pending", intervalSec: 5 });
+  assertEquals(attemptNum, 2);
+});
