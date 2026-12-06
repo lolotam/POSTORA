@@ -410,8 +410,8 @@ jobs:
         run: |
           set -euo pipefail
           fn="supabase/functions"
-          deno check --node-modules-dir=none "${fn}/generate-image/index.ts" "${fn}/ai-image-worker/index.ts" "${fn}/ai-generation-status/index.ts" "${fn}/generate-video/index.ts"
-          deno test --allow-env --allow-read --allow-net=127.0.0.1 --node-modules-dir=none "${fn}/generate-image/" "${fn}/ai-image-worker/" "${fn}/ai-generation-status/" "${fn}/_shared/vercelGateway.test.ts"
+          deno check --node-modules-dir=none "${fn}/generate-image/index.ts" "${fn}/ai-image-worker/index.ts" "${fn}/ai-generation-status/index.ts" "${fn}/generate-video/index.ts" "${fn}/_shared/higgsfieldImageModels.ts" "${fn}/higgsfield-oauth/index.ts"
+          deno test --allow-env --allow-read --allow-net=127.0.0.1 --node-modules-dir=none "${fn}/generate-image/" "${fn}/ai-image-worker/" "${fn}/ai-generation-status/" "${fn}/_shared/higgsfieldImageModels.test.ts" "${fn}/_shared/vercelGateway.test.ts"
 
       # The AI agent suites ship live suites (files ending in .live.test.ts) that
       # call real providers. Deno's directory discovery runs those too, and

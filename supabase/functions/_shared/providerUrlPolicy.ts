@@ -9,6 +9,7 @@ const PROVIDER_HOSTS = new Set([
   'api.z.ai', 'open.bigmodel.cn', 'api.minimax.io', 'api.minimaxi.com',
   'api.elevenlabs.io', 'api.perplexity.ai', 'api.jina.ai', 'api.exa.ai',
   'api.search.brave.com', 'api.firecrawl.dev', 'api.apify.com', 'api.moonshot.ai',
+  'api.atlascloud.ai',
 ]);
 
 export function assertProviderUrl(value: string): URL {

@@ -11,6 +11,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { useDeleteCanvasNode } from "./useDeleteCanvasNode";
+import { AI_IMAGE_TRIAL_EXHAUSTED, readAiImageInvokeError } from "@/lib/aiImageErrors";
+import { trialExhaustedToast } from "@/components/ai/aiImageTrialToast";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -124,11 +126,24 @@ function CaptionNodeComponent({ id, data, selected }: NodeProps) {
         setGeneratedImage(imageUrl);
         toast({ title: "Image generated!", description: "Your AI-generated image is ready." });
       }
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error("Generation error:", error);
+      // A spent Free trial is the one failure the user can act on, so it
+      // gets the upgrade path instead of a dead-end message.
+      const failure = await readAiImageInvokeError(error);
+      if (failure.code === AI_IMAGE_TRIAL_EXHAUSTED) {
+        toast(
+          trialExhaustedToast({
+            title: "Free AI images used up",
+            description: failure.message,
+            upgradeLabel: "Upgrade to use",
+          }),
+        );
+        return;
+      }
       toast({ 
         title: "Generation failed", 
-        description: error.message || "Failed to generate image.",
+        description: failure.message || "Failed to generate image.",
         variant: "destructive" 
       });
     } finally {

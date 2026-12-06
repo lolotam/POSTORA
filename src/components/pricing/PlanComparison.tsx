@@ -1,4 +1,5 @@
 import { Check, Sparkles, ImagePlus, Hash } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { SubscriptionPlan } from "@/hooks/useSubscriptionPlans";
 import { FREE_TIER_FALLBACK } from "@/hooks/useQuotas";
 
@@ -15,12 +16,18 @@ interface PlanComparisonProps {
 }
 
 export function PlanComparison({ plans, tierLimits }: PlanComparisonProps) {
+  const { t } = useTranslation("billing");
+
   const getRateLimit = (planSlug: string, endpoint: string) =>
     tierLimits.find((t) => t.plan_slug === planSlug && t.endpoint === endpoint);
 
   const formatRateLimit = (limit: TierRateLimit | undefined) => {
     if (!limit) return "—";
-    return `${limit.max_requests_per_hour}/hr, ${limit.max_requests_per_day}/day`;
+    return t("pricing.planComparison.rate", {
+      defaultValue: "{{hour}}/hr, {{day}}/day",
+      hour: limit.max_requests_per_hour,
+      day: limit.max_requests_per_day,
+    });
   };
 
   const rows = [
@@ -35,7 +42,16 @@ export function PlanComparison({ plans, tierLimits }: PlanComparisonProps) {
     },
     { label: "Scheduling", render: (plan: SubscriptionPlan) => plan.slug === "free" ? "Basic" : "Unlimited" },
     { label: "AI Caption Generation", icon: <Sparkles className="w-4 h-4" />, render: (plan: SubscriptionPlan) => formatRateLimit(getRateLimit(plan.slug, "generate-caption")) },
-    { label: "AI Image Generation", icon: <ImagePlus className="w-4 h-4" />, render: (plan: SubscriptionPlan) => formatRateLimit(getRateLimit(plan.slug, "generate-image")) },
+    {
+      label: t("pricing.planComparison.aiImageLabel", "AI Image Generation"),
+      icon: <ImagePlus className="w-4 h-4" />,
+      render: (plan: SubscriptionPlan) =>
+        // The Free plan gets a lifetime trial, not a window, so it is shown
+        // as what it is instead of as a rate.
+        plan.slug === "free"
+          ? t("pricing.planComparison.aiImageFree", "3 free images (one-time)")
+          : formatRateLimit(getRateLimit(plan.slug, "generate-image")),
+    },
     { label: "AI Hashtag Generation", icon: <Hash className="w-4 h-4" />, render: (plan: SubscriptionPlan) => formatRateLimit(getRateLimit(plan.slug, "generate-hashtags")) },
     { label: "Analytics", render: (plan: SubscriptionPlan) => plan.slug === "free" ? <span className="text-muted-foreground">—</span> : <Check className="w-5 h-5 text-green-500 mx-auto" /> },
     { label: "API Access", render: (plan: SubscriptionPlan) => plan.slug === "business" ? <Check className="w-5 h-5 text-green-500 mx-auto" /> : <span className="text-muted-foreground">—</span> },

@@ -106,3 +106,8 @@ Deno.test('Issue #567: redactProviderError strips URL-encoded, mixed-case percen
   assertEquals(redactProviderError(`failed ${loneLow} end`, loneLow, 200), 'failed [REDACTED] end');
   assertEquals(sanitizeErrorCode('rate_limit_exceeded', [loneHigh, loneLow]), 'rate_limit_exceeded');
 });
+
+Deno.test('the AtlasCloud host passes the exact-host policy', () => {
+  assertEquals(assertProviderUrl('https://api.atlascloud.ai/api/v1').hostname, 'api.atlascloud.ai');
+  assertThrows(() => assertProviderUrl('https://api.atlascloud.ai.evil.test/api/v1'));
+});

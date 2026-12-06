@@ -1,5 +1,5 @@
 import { resolveAiImageResponse } from "@/lib/aiGenerationJobWatcher";
-import { useState, useRef, useCallback } from "react";
+import { useState, useRef, useCallback, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -31,8 +31,16 @@ import { StockMediaPicker, SelectedMedia } from "./StockMediaPicker";
 import { ResolvedModelCards } from "@/components/ai/ResolvedModelCards";
 import { useResolvedImageModels } from "@/hooks/useResolvedImageModels";
 import { UploadedFile } from "@/hooks/usePostForm";
-import { useAIRateLimit } from "@/hooks/useAIRateLimit";
+import { useAiImageAccess } from "@/hooks/useAiImageAccess";
+import { useAiImageSource, type AiImageSourceChoice } from "@/hooks/useAiImageSource";
+import { ToastAction } from "@/components/ui/toast";
 import { RateLimitIndicator } from "./RateLimitIndicator";
+import {
+  AI_IMAGE_TRIAL_EXHAUSTED,
+  aiImageErrorHadNoResponse,
+  readAiImageInvokeError,
+} from "@/lib/aiImageErrors";
+import { trialExhaustedToast } from "@/components/ai/aiImageTrialToast";
 import { DraggableReferenceImage, ReferenceImage, ReferenceType } from "./DraggableReferenceImage";
 import { ReferencePresets } from "./ReferencePresets";
 import { Icon3D, GradientHeading, Reveal, GradientDivider, GradientRingCard } from "@/components/fx";
@@ -125,9 +133,114 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
   const fileInputRef = useRef<HTMLInputElement>(null);
   const { toast } = useToast();
   const { profile } = useAuth();
-  const { imageLimit, refreshLimits } = useAIRateLimit();
+  const access = useAiImageAccess();
+  const { refresh: refreshAccess } = access;
+  const {
+    connected: byoConnected,
+    saved: savedSource,
+    loadError: sourceLoadError,
+    isLoading: sourceLoading,
+    reload: reloadSource,
+  } = useAiImageSource();
 
-  const isRateLimited = imageLimit.remainingHour === 0 && imageLimit.limitPerHour > 0;
+  // The server owns the limits; the screen only mirrors what it was told.
+  // An admin bypasses every window and the trial, so nothing is shown.
+  const isAdmin = access.mode === "admin";
+  // A 403 from the server switches the screen to the locked state at once;
+  // the next refresh confirms it.
+  const [trialLockedByServer, setTrialLockedByServer] = useState(false);
+  const isTrialLocked = access.isTrialLocked || trialLockedByServer;
+
+  /**
+   * Reads the access again, and counts the read.
+   *
+   * The count is what makes the lock liftable: the hook answers the same
+   * value when nothing changed, so an effect that watched the value alone
+   * would never run again after a refusal. Every read bumps the count, and
+   * the effect below then sees the fresh answer.
+   */
+  const [accessReads, setAccessReads] = useState(0);
+  const readAccess = useCallback(async () => {
+    await refreshAccess();
+    setAccessReads((count) => count + 1);
+  }, [refreshAccess]);
+
+  useEffect(() => {
+    // The server is the authority: when a fresh read says the trial is open
+    // again, the lock from the last refusal is lifted.
+    if (!access.isTrialLocked) setTrialLockedByServer(false);
+  }, [accessReads, access.isTrialLocked]);
+
+  // Which account may pay. The saved row is the default; a pick in this
+  // session wins until the user picks something else.
+  const [sourceChoice, setSourceChoice] = useState<"automatic" | AiImageSourceChoice | null>(null);
+  const source = sourceChoice ?? savedSource.imageSource ?? "automatic";
+  const [byoModelChoice, setByoModelChoice] = useState<string | null>(null);
+  const byoModel = byoModelChoice ?? savedSource.byoModelId ?? "";
+  // The own account spends nothing of the plan, so the trial and the plan
+  // windows do not apply to it.
+  const usesOwnAccount = source === "byo";
+  // The window is closed (hourly or daily). The server refuses the request,
+  // so the screen says when it opens again instead of offering an upgrade.
+  const windowBlockReason = access.window?.blockReason ?? null;
+  const isWindowBlocked = !isAdmin && windowBlockReason !== null;
+  // The locks only apply to the plan-paid source.
+  const isPlanLocked = isTrialLocked && !usesOwnAccount;
+  const isPlanWindowBlocked = isWindowBlocked && !usesOwnAccount;
+
+  // The own-account models, read from the user's own Higgsfield account.
+  const [ownModels, setOwnModels] = useState<{ id: string; name: string }[]>([]);
+  const [ownModelsLoading, setOwnModelsLoading] = useState(false);
+  const [ownModelsFailed, setOwnModelsFailed] = useState(false);
+
+  useEffect(() => {
+    if (!usesOwnAccount) return;
+    let cancelled = false;
+    setOwnModelsLoading(true);
+    setOwnModelsFailed(false);
+    void supabase.functions
+      .invoke("higgsfield-oauth", { body: { action: "list_image_models" } })
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (error || !data || data.error) {
+          setOwnModels([]);
+          setOwnModelsFailed(true);
+          return;
+        }
+        const models = Array.isArray(data.models) ? (data.models as { id: string; name: string }[]) : [];
+        setOwnModels(models.filter((model) => typeof model?.id === "string"));
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setOwnModels([]);
+        setOwnModelsFailed(true);
+      })
+      .finally(() => {
+        if (!cancelled) setOwnModelsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [usesOwnAccount]);
+
+  const handleSourceChange = (value: "automatic" | AiImageSourceChoice) => {
+    // The pick is for THIS generation only. The saved default belongs to the
+    // Settings card: a per-call choice must never rewrite it, or a user who
+    // tries one image on their own account would silently change every later
+    // image too.
+    // "Automatic" has no row: the server then keeps the legacy routing.
+    setSourceChoice(value);
+  };
+
+  const handleByoModelChange = (modelId: string) => {
+    // For this generation only, like the source pick above.
+    setByoModelChoice(modelId);
+  };
+
+  // The request id of the attempt in flight. A retry after a network failure
+  // must reuse it (the server may have admitted the first one), while any
+  // answer or a changed form starts a new attempt.
+  const pendingRequestRef = useRef<{ id: string; signature: string; retryable: boolean } | null>(null);
 
   // DnD sensors for drag-and-drop
   const sensors = useSensors(
@@ -245,11 +358,71 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
     setIsStockPickerOpen(false);
   };
 
+  // What makes an attempt different from the last one. The request id is tied
+  // to it: a changed form is a new request, never a replay of the old one.
+  const currentFormSignature = useCallback(
+    // The billing source and the model belong to the signature: the same
+    // prompt on another account is another request, and it must never reuse
+    // the request id of the previous one.
+    () => JSON.stringify([
+      prompt,
+      aspectRatio,
+      selectedPlatform,
+      source,
+      byoModel,
+      referenceImages.map((r) => [r.id, r.type]),
+    ]),
+    [prompt, aspectRatio, selectedPlatform, source, byoModel, referenceImages],
+  );
+
+  /**
+   * The request id to send. A retry of an attempt the server never answered
+   * keeps the id (that attempt may have been admitted), while an answered
+   * attempt or a changed form starts a new one.
+   */
+  const requestIdForAttempt = useCallback(() => {
+    const signature = currentFormSignature();
+    const pending = pendingRequestRef.current;
+    if (pending && pending.signature === signature && pending.retryable) return pending.id;
+    const id = crypto.randomUUID();
+    pendingRequestRef.current = { id, signature, retryable: false };
+    return id;
+  }, [currentFormSignature]);
+
+  /** The moment the closed window opens again, in the user's own time. */
+  const formatRetryTime = useCallback(() => {
+    const retryAt = access.retryAt;
+    if (!retryAt) return "";
+    return retryAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }, [access.retryAt]);
   const handleGenerate = async () => {
+    // The saved source is not resolved yet: sending no source would route
+    // the request through the plan admission and spend the user's trial or
+    // plan entitlement instead of their own account.
+    if (sourceLoading) {
+      toast({
+        title: t("imageGen.sourceStillLoading", "Still loading your image source"),
+        description: t("imageGen.sourceStillLoadingDesc", "One moment, then try again."),
+        variant: "destructive",
+      });
+      return;
+    }
+
     if (!prompt.trim()) {
       toast({
         title: t("imageGen.toastEnterPrompt", "Enter a prompt"),
         description: t("imageGen.toastDescribePrompt", "Describe the image you want to generate."),
+        variant: "destructive",
+      });
+      return;
+    }
+
+    // The own account needs a model of its own; the server would answer 400,
+    // so the screen asks for it first.
+    if (usesOwnAccount && !byoModel) {
+      toast({
+        title: t("imageGen.byoModelRequired", "Pick a model"),
+        description: t("imageGen.byoModelRequiredDesc", "Choose one of your own Higgsfield models first."),
         variant: "destructive",
       });
       return;
@@ -268,11 +441,17 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
         priority: idx + 1,
       }));
 
+      const requestId = requestIdForAttempt();
+
       const { data: raw, error } = await supabase.functions.invoke("generate-image", {
         body: {
           prompt,
           aspectRatio,
           async: true,
+          request_id: requestId,
+          // "Automatic" sends no source, so the server keeps its legacy routing.
+          source: source === "automatic" ? undefined : source,
+          model: usesOwnAccount ? byoModel : undefined,
           referenceImage: supportsReference && referenceImages.length > 0 ? referenceImages[0].url : undefined,
           referenceImages: supportsReference && referenceImages.length > 0 ? referenceImagesData : undefined,
           width: selectedRatio ? selectedRatio.width : 1024,
@@ -284,19 +463,51 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
       console.log('[ImageGenerator] generate-image raw response', { raw, error });
 
       if (error) {
-        console.error('Image generation error:', error);
-        const status = (error as any)?.status;
-        const errorMessage = (error as any)?.message || error?.toString() || 'Unknown error';
+        console.error("Image generation error:", error);
 
-        // Try to parse the actual error from the edge function response
-        let actualError = errorMessage;
-        try {
-          if (typeof (error as any)?.context?.body === 'string') {
-            const parsed = JSON.parse((error as any).context.body);
-            actualError = parsed.message || parsed.error || actualError;
-          }
-        } catch (e) {
-          // Keep the original error message
+        // A call that never reached the function was never admitted, so the
+        // same request id may be sent again; the server admits it once.
+        if (aiImageErrorHadNoResponse(error)) {
+          if (pendingRequestRef.current) pendingRequestRef.current.retryable = true;
+        }
+
+        const failure = await readAiImageInvokeError(error);
+        const status = failure.status;
+        const actualError = failure.message || "Unknown error";
+
+        // The Free lifetime trial is spent: lock the screen and offer the
+        // upgrade. A rate limit must never look like this.
+        if (failure.code === AI_IMAGE_TRIAL_EXHAUSTED) {
+          setTrialLockedByServer(true);
+          void refreshAccess();
+          toast(
+            trialExhaustedToast({
+              title: t("imageGen.trialExhaustedTitle", "Free AI images used up"),
+              description: actualError,
+              upgradeLabel: t("imageGen.upgradeToUse", "Upgrade to use"),
+            }),
+          );
+          return;
+        }
+
+        // The own account is not connected. The selector is not changed
+        // behind the user's back; the toast points at the place where the
+        // account is connected.
+        if (failure.code === "ai_byo_not_connected") {
+          toast({
+            title: t("imageGen.byoNotConnectedTitle", "Higgsfield account not connected"),
+            description: t("imageGen.byoNotConnectedDesc", "Connect your own Higgsfield account in Settings, then try again."),
+            variant: "destructive",
+            action: (
+              <ToastAction
+                altText={t("imageGen.openSettings", "Open Settings")}
+                onClick={() => window.location.assign("/settings")}
+              >
+                {t("imageGen.openSettings", "Open Settings")}
+              </ToastAction>
+            ),
+          });
+          return;
         }
 
         if (status === 401 || actualError.toLowerCase().includes("invalid jwt") || actualError.toLowerCase().includes("unauthorized")) {
@@ -307,8 +518,10 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
           handleAIError({ status: 402, message: actualError }, "Image generation");
           return;
         }
-        if (status === 429 || actualError.toLowerCase().includes("rate limit")) {
-          handleAIError({ status: 429, message: "Too many requests. Please wait a moment and try again." }, "Image generation");
+        if (status === 429 || failure.code === "ai_rate_limited" || actualError.toLowerCase().includes("rate limit")) {
+          // The window opens again on its own; no upgrade is offered here.
+          void refreshAccess();
+          handleAIError({ status: 429, message: t("imageGen.tooManyRequests", "Too many requests. Please wait a moment and try again.") }, "Image generation");
           return;
         }
 
@@ -325,17 +538,42 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
       // New structured failure shape from edge function (returns 200 with success:false)
       if (data && data.success === false) {
         const code = data.error_code as string | undefined;
-        const message = (data.message as string | undefined) || 'Image generation failed';
-        console.error('[ImageGenerator] structured failure', { code, message, data });
-        if (code === 'ai_credits_exhausted' || code === 'ai_quota_exhausted') {
-          handleAIError({ status: 402, message }, 'Image generation');
-        } else if (code === 'ai_rate_limited') {
-          handleAIError({ status: 429, message }, 'Image generation');
+        const message = (data.message as string | undefined) || "Image generation failed";
+        console.error("[ImageGenerator] structured failure", { code, message, data });
+        if (code === "ai_byo_not_connected") {
+          toast({
+            title: t("imageGen.byoNotConnectedTitle", "Higgsfield account not connected"),
+            description: t("imageGen.byoNotConnectedDesc", "Connect your own Higgsfield account in Settings, then try again."),
+            variant: "destructive",
+            action: (
+              <ToastAction
+                altText={t("imageGen.openSettings", "Open Settings")}
+                onClick={() => window.location.assign("/settings")}
+              >
+                {t("imageGen.openSettings", "Open Settings")}
+              </ToastAction>
+            ),
+          });
+        } else if (code === AI_IMAGE_TRIAL_EXHAUSTED) {
+          setTrialLockedByServer(true);
+          void refreshAccess();
+          toast(
+            trialExhaustedToast({
+              title: t("imageGen.trialExhaustedTitle", "Free AI images used up"),
+              description: message,
+              upgradeLabel: t("imageGen.upgradeToUse", "Upgrade to use"),
+            }),
+          );
+        } else if (code === "ai_credits_exhausted" || code === "ai_quota_exhausted") {
+          handleAIError({ status: 402, message }, "Image generation");
+        } else if (code === "ai_rate_limited") {
+          void refreshAccess();
+          handleAIError({ status: 429, message }, "Image generation");
         } else {
           toast({
             title: t("imageGen.toastFailed", "Image generation Failed"),
             description: message,
-            variant: 'destructive',
+            variant: "destructive",
           });
         }
         return;
@@ -363,8 +601,8 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
           title: t("imageGen.toastSuccess", "Image generated!"),
           description: t("imageGen.toastSuccessDesc", "Your AI image is ready. Click 'Use Image' to add it to your post."),
         });
-        // Refresh rate limits after successful generation
-        refreshLimits();
+        // The windows and the trial moved: read them again.
+        void refreshAccess();
       }
     } catch (error) {
       handleAIError(error, "Image generation");
@@ -417,7 +655,15 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
 
   return (
     <>
-      <Dialog open={open} onOpenChange={setOpen}>
+      <Dialog
+        open={open}
+        onOpenChange={(next) => {
+          setOpen(next);
+          // Opening the dialog is a fresh look at the access: the trial may
+          // have been reset, or spent, since the last read.
+          if (next) void readAccess();
+        }}
+      >
         <DialogTrigger asChild>
           <Button 
             variant="outline" 
@@ -439,14 +685,15 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
               <GradientHeading as="h2" size="lg" preset="sky-violet-pink" className="!text-2xl md:!text-3xl">
                 {t("imageGen.title", "AI Image Generator")}
               </GradientHeading>
-              {imageLimit.limitPerHour > 0 && (
+              {/* An admin pays no plan entitlement, so there is nothing to show. */}
+              {!isAdmin && !usesOwnAccount && access.window?.limitHour != null && (
                 <RateLimitIndicator
-                  limitPerHour={imageLimit.limitPerHour}
-                  limitPerDay={imageLimit.limitPerDay}
-                  remainingHour={imageLimit.remainingHour}
-                  remainingDay={imageLimit.remainingDay}
-                  resetTimeHour={imageLimit.resetTimeHour}
-                  resetTimeDay={imageLimit.resetTimeDay}
+                  limitPerHour={access.window.limitHour}
+                  limitPerDay={access.window.limitDay ?? 0}
+                  remainingHour={Math.max(0, access.window.limitHour - (access.window.usedHour ?? 0))}
+                  remainingDay={Math.max(0, (access.window.limitDay ?? 0) - (access.window.usedDay ?? 0))}
+                  resetTimeHour={access.retryAt}
+                  resetTimeDay={access.retryAt}
                   label={t("imageGen.rateLimitLabel", "Image Generation")}
                   compact
                   className="ms-auto"
@@ -456,18 +703,111 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
           </DialogHeader>
 
           <div className="space-y-6 pt-4">
-            {/* Rate Limit Warning */}
-            {isRateLimited && (
+            {/* The Free lifetime trial is spent: the form stays visible, locked. */}
+            {isPlanLocked && (
+              <Reveal>
+                <GradientRingCard variant="rose" hoverLift={false} ringIntensity="subtle" innerClassName="p-3 space-y-2">
+                  <p className="text-sm font-medium text-rose-700 dark:text-rose-300">
+                    {t("imageGen.trialExhaustedTitle", "Free AI images used up")}
+                  </p>
+                  <p className="text-xs text-rose-600/80 dark:text-rose-300/80">
+                    {t("imageGen.trialExhaustedDesc", "You have used all {{count}} free AI images. Upgrade to keep generating images.", { count: access.trial?.limit ?? 0 })}
+                  </p>
+                  <a
+                    href="/pricing"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:text-primary/80"
+                  >
+                    {t("imageGen.upgradeToUse", "Upgrade to use")}
+                  </a>
+                  {byoConnected ? (
+                    <p className="text-xs text-rose-600/80 dark:text-rose-300/80">
+                      {t("imageGen.switchToOwnAccount", "Switch the image source to your own Higgsfield account to keep generating.")}
+                    </p>
+                  ) : (
+                    <a
+                      href="/settings"
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:text-primary/80"
+                    >
+                      {t("imageGen.connectInSettings", "Connect Higgsfield in Settings to keep generating with your own account.")}
+                    </a>
+                  )}
+                </GradientRingCard>
+              </Reveal>
+            )}
+
+            {/* The plan window is closed. It opens again on its own, so no upgrade. */}
+            {!isPlanLocked && isPlanWindowBlocked && (
               <Reveal>
                 <GradientRingCard variant="rose" hoverLift={false} ringIntensity="subtle" innerClassName="p-3">
                   <p className="text-sm font-medium text-rose-700 dark:text-rose-300">
-                    {t("imageGen.hourlyLimitReached", "You've reached your hourly image generation limit.")}
+                    {windowBlockReason === "daily"
+                      ? t("imageGen.dailyLimitReached", "You've reached your daily image generation limit.")
+                      : t("imageGen.hourlyLimitReached", "You've reached your hourly image generation limit.")}
                   </p>
                   <p className="text-xs text-rose-600/80 dark:text-rose-300/80 mt-1">
-                    {t("imageGen.waitReset", "Please wait for it to reset before generating more images.")}
+                    {access.retryAt
+                      ? t("imageGen.tryAgainAt", "Try again at {{time}}.", { time: formatRetryTime() })
+                      : t("imageGen.waitReset", "Please wait for it to reset before generating more images.")}
                   </p>
                 </GradientRingCard>
               </Reveal>
+            )}
+
+            {/* The Free trial counter: how many of the lifetime images are left. */}
+            {!isAdmin && !usesOwnAccount && access.mode === "trial" && access.trial && !isPlanLocked && (
+              <p className="text-xs text-muted-foreground">
+                {t("imageGen.trialRemaining", "{{remaining}} of {{limit}} free images left", {
+                  remaining: access.trial.remaining,
+                  limit: access.trial.limit,
+                })}
+              </p>
+            )}
+
+            {/* Which account may pay. The selector only exists when the user
+                has an own Higgsfield account to choose. */}
+            {byoConnected && (
+              <div className="space-y-2">
+                <Label>{t("imageGen.sourceLabel", "Image source")}</Label>
+                <Select value={source} onValueChange={(value) => handleSourceChange(value as "automatic" | AiImageSourceChoice)}>
+                  <SelectTrigger>
+                    <SelectValue placeholder={t("imageGen.sourceAutomatic", "Automatic — Higgsfield models use your account")} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="automatic">
+                      {t("imageGen.sourceAutomatic", "Automatic — Higgsfield models use your account")}
+                    </SelectItem>
+                    <SelectItem value="platform">{t("imageGen.sourcePlatform", "Postora plan")}</SelectItem>
+                    <SelectItem value="byo">{t("imageGen.sourceByo", "My own Higgsfield account")}</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  {t("imageGen.sourceHint", "Automatic sends no source: the server uses your own account when a Higgsfield model runs.")}
+                </p>
+              </div>
+            )}
+
+            {/* The own account runs one model of the user's own list. */}
+            {usesOwnAccount && (
+              <div className="space-y-2">
+                <Label>{t("imageGen.byoModelLabel", "Your Higgsfield model")}</Label>
+                <Select value={byoModel} onValueChange={handleByoModelChange} disabled={ownModelsLoading}>
+                  <SelectTrigger>
+                    <SelectValue placeholder={t("imageGen.byoModelPlaceholder", "Pick a model")} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {ownModels.map((model) => (
+                      <SelectItem key={model.id} value={model.id}>
+                        {model.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {ownModelsFailed && (
+                  <p className="text-xs text-destructive">
+                    {t("imageGen.byoModelsFailed", "We could not read your Higgsfield models.")}
+                  </p>
+                )}
+              </div>
             )}
 
             {/* Prompt */}
@@ -478,7 +818,7 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
                 onChange={(e) => setPrompt(e.target.value)}
                 placeholder={t("imageGen.promptPlaceholder", "A professional product photo of a modern smartphone on a marble surface with soft lighting...")}
                 className="min-h-[100px]"
-                disabled={isRateLimited}
+                disabled={isPlanLocked}
               />
             </div>
 
@@ -627,10 +967,30 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
 
             <GradientDivider />
 
+            {/* The saved source could not be read, so nothing is sent until it is. */}
+            {sourceLoadError && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/5 p-3">
+                <p className="text-xs text-destructive">
+                  {t("imageGen.sourceLoadError", "We could not read your image source settings.")}
+                </p>
+                <Button type="button" variant="outline" size="sm" onClick={() => void reloadSource()}>
+                  {t("imageGen.retry", "Retry")}
+                </Button>
+              </div>
+            )}
+
             {/* Generate Button */}
             <Button
               onClick={handleGenerate}
-              disabled={isGenerating || !prompt.trim() || isRateLimited}
+              disabled={
+                isGenerating ||
+                !prompt.trim() ||
+                isPlanLocked ||
+                isPlanWindowBlocked ||
+                sourceLoadError ||
+                sourceLoading ||
+                (usesOwnAccount && !byoModel)
+              }
               className="w-full text-white shadow-lg hover:opacity-95 transition-all border-0 bg-neutral-900 dark:bg-neutral-800"
             >
               {isGenerating ? (
@@ -640,7 +1000,9 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
                     ? t("imageGen.generatingSlow", "Generating… up to 2 minutes")
                     : t("imageGen.generating", "Generating...")}
                 </>
-              ) : isRateLimited ? (
+              ) : isPlanLocked ? (
+                t("imageGen.trialExhaustedBtn", "Free images used up")
+              ) : isPlanWindowBlocked ? (
                 t("imageGen.rateLimitReached", "Rate limit reached")
               ) : (
                 <>

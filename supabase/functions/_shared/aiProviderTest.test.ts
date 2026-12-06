@@ -358,3 +358,28 @@ for (const provider_code of ['openai', 'zai', 'xai', 'minimax']) {
     assertEquals(cancelled, true);
   });
 }
+
+const ATLAS_TARGET = { id: "1", provider_code: "atlascloud", api_type: "atlascloud", api_endpoint: "https://api.atlascloud.ai/api/v1" };
+
+Deno.test("atlascloud has its own probe and never the OpenAI one", async () => {
+  assertEquals(kind("atlascloud", "atlascloud"), "atlascloud");
+  const seen: Array<{ url: string; headers: Record<string, string> }> = [];
+  const fetchImpl = (async (input: string | URL, init?: RequestInit) => {
+    seen.push({ url: String(input), headers: (init?.headers ?? {}) as Record<string, string> });
+    // The prediction cannot exist, so a 404 means the key authenticated.
+    return new Response("{}", { status: 404 });
+  }) as typeof fetch;
+  await probeProvider({}, ATLAS_TARGET, ["fixture", "key"].join("-"), 1000, fetchImpl);
+  assertEquals(seen.length, 1);
+  assertEquals(seen[0].url.startsWith("https://api.atlascloud.ai/api/v1/model/prediction/"), true);
+  assertEquals(seen[0].headers["Authorization"], `Bearer ${["fixture", "key"].join("-")}`);
+});
+
+Deno.test("an atlascloud probe that is refused fails with the provider's status", async () => {
+  const fetchImpl = (async () => new Response("unauthorized", { status: 401 })) as typeof fetch;
+  const error = await assertRejects(
+    () => probeProvider({}, ATLAS_TARGET, ["fixture", "key"].join("-"), 1000, fetchImpl),
+    ProviderTestError,
+  ) as unknown as ProviderTestError;
+  assertEquals(error.status, 401);
+});

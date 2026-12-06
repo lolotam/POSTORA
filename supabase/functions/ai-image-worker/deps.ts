@@ -1,5 +1,7 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
 import { defaultImageRunDeps, runImageGeneration } from "../generate-image/runImageGeneration.ts";
+import { resolveHiggsfieldCredential } from "../_shared/higgsfield-oauth.ts";
+import { findOwnHiggsfieldImageModel } from "../_shared/higgsfieldImageModels.ts";
 import type { AiImageWorkerPorts, ClaimedImageJob } from "./worker.ts";
 
 export function createAiImageWorkerPorts(admin: SupabaseClient, workerStartedAtMs: number): AiImageWorkerPorts {
@@ -26,6 +28,21 @@ export function createAiImageWorkerPorts(admin: SupabaseClient, workerStartedAtM
       return !error && (data?.length ?? 0) === 1;
     },
     run: (job, onDispatch) => runImageGeneration(defaultImageRunDeps(admin, { onDispatch, recordHiggsfieldSuccess: async () => {} }), job),
+    async resolveByoModel(userId, modelId) {
+      // The own-account credential only: an own-account model must never be
+      // looked up with the platform's token.
+      try {
+        const credential = await resolveHiggsfieldCredential(admin, userId, { require: "byo" });
+        const model = await findOwnHiggsfieldImageModel(admin, userId, credential, modelId);
+        return model ? { modelId: model.id, metadata: model.metadata } : null;
+      } catch (err) {
+        console.error(
+          "[ai-image-worker] own-account model lookup failed:",
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
+      }
+    },
     async complete(c, signal) {
       const { data, error } = await admin.rpc("complete_ai_image_job", {
         p_job_id: c.jobId, p_claim_token: c.claimToken, p_status: c.status, p_result_url: c.resultUrl,

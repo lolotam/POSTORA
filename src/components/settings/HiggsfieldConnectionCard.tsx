@@ -1,35 +1,27 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link2, Loader2, Unlink } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Label } from "@/components/ui/label";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { useToast } from "@/hooks/use-toast";
+import { useAiImageSource, type AiImageSourceChoice } from "@/hooks/useAiImageSource";
 import { HIGGSFIELD_CALLBACK_PATH } from "@/lib/higgsfieldOAuthReturn";
 
 export function HiggsfieldConnectionCard() {
   const { t } = useTranslation("accounts");
   const { toast } = useToast();
-  const [connected, setConnected] = useState(false);
-  const [account, setAccount] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // The connection and the saved default live in one hook, so the card and
+  // the generator always read the same state.
+  const { connected, account, saved, save, reload } = useAiImageSource();
   const invoke = async (body: Record<string, unknown>) => {
     const { data, error } = await supabase.functions.invoke("higgsfield-oauth", { body });
     if (error || data?.error) throw error ?? new Error(data.error);
     return data;
   };
-  useEffect(() => {
-    void invoke({ action: "status", scope_kind: "user" })
-      .then((data) => {
-        const user = data?.user ?? data;
-        setConnected(!!(data?.connected ?? user?.connected));
-        setAccount(user?.account_email ?? data?.account_id ?? null);
-      })
-      .catch(() => {
-        setConnected(false);
-        setAccount(null);
-      });
-  }, []);
   const connect = async () => {
     setBusy(true);
     try {
@@ -54,8 +46,9 @@ export function HiggsfieldConnectionCard() {
     setBusy(true);
     try {
       await invoke({ action: "disconnect", scope_kind: "user" });
-      setConnected(false);
-      setAccount(null);
+      // The saved default points at an account that no longer exists.
+      await save({ imageSource: null });
+      await reload();
       toast({ title: t("higgsfield.toast.disconnected", "Higgsfield disconnected") });
     } catch (e) {
       toast({
@@ -93,6 +86,42 @@ export function HiggsfieldConnectionCard() {
           )}
           {connected ? t("higgsfield.actions.disconnect", "Disconnect") : t("higgsfield.actions.connect", "Connect with Higgsfield")}
         </Button>
+        {/* Which account pays for the images by default. */}
+        {connected && (
+          <div className="space-y-2">
+            <Label>{t("higgsfield.defaultSource.label", "Default image source")}</Label>
+            <RadioGroup
+              value={saved.imageSource ?? "automatic"}
+              onValueChange={(value) => {
+                void save({
+                  imageSource: value === "automatic" ? null : (value as AiImageSourceChoice),
+                });
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <RadioGroupItem value="automatic" id="higgsfield-source-automatic" />
+                <Label htmlFor="higgsfield-source-automatic" className="font-normal">
+                  {t("higgsfield.defaultSource.automatic", "Automatic — my account is used when a Higgsfield model runs")}
+                </Label>
+              </div>
+              <div className="flex items-center gap-2">
+                <RadioGroupItem value="platform" id="higgsfield-source-platform" />
+                <Label htmlFor="higgsfield-source-platform" className="font-normal">
+                  {t("higgsfield.defaultSource.platform", "Postora plan — counts against my plan limits")}
+                </Label>
+              </div>
+              <div className="flex items-center gap-2">
+                <RadioGroupItem value="byo" id="higgsfield-source-byo" />
+                <Label htmlFor="higgsfield-source-byo" className="font-normal">
+                  {t("higgsfield.defaultSource.byo", "My own Higgsfield account — does not use my plan")}
+                </Label>
+              </div>
+            </RadioGroup>
+            <p className="text-xs text-muted-foreground">
+              {t("higgsfield.defaultSource.hint", "This is the default in the image generator. You can still change the source per generation.")}
+            </p>
+          </div>
+        )}
         <p className="text-xs text-muted-foreground">
           {t("higgsfield.hint", "Disconnect deletes stored tokens but does not revoke Higgsfield’s grant. Remove the app from your Higgsfield account settings to end the grant.")}
         </p>

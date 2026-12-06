@@ -1,6 +1,6 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
 import { encode as base64Encode, decode as base64Decode } from "https://deno.land/std@0.168.0/encoding/base64.ts";
-import { HiggsfieldAuthError, resolveHiggsfieldCredential } from "../_shared/higgsfield-oauth.ts";
+import { HiggsfieldAuthError, resolveHiggsfieldCredential, HIGGSFIELD_MCP_RESOURCE } from "../_shared/higgsfield-oauth.ts";
 import { HiggsfieldMcpClient, McpError, findJobId, findOutputUrl } from "../_shared/higgsfield-mcp.ts";
 import { checkByoGenerationLimits } from "../_shared/higgsfield-rate-limit.ts";
 import { mergeModelSpec, sanitizeParams, missingRequiredParams, resolveAspectRatio, defaultParamsFor } from "../_shared/higgsfield-model-spec.ts";
@@ -9,14 +9,29 @@ import { vercelGenerateImage } from "../_shared/vercelGateway.ts";
 import { pickRequestedModelRow } from "./modelChoice.ts";
 import { isPublicHttpsUrl, parseDataUrl } from "../_shared/image-references.ts";
 import { withinCallBudget, assertTimeLeft, budgetSignal, timeLeftMs, NotEnoughTimeError, type CallBudget } from "./callBudget.ts";
+import { pollAtlasJob, submitAtlasJob, type AtlasFailureKind } from "../_shared/atlasCloudImage.ts";
+import { fetchOutputImage, MAX_OUTPUT_BYTES } from "../_shared/aiImageIo.ts";
+import { resolveProviderKey } from "../_shared/providerKeys.ts";
+import { redactProviderError } from "../_shared/ai-routing-errors.ts";
+import type { RowReader } from "../_shared/providerEndpoint.ts";
 
-export const PROVIDER_MIN_MS: Record<string, number> = { higgsfield: 45_000, openai: 45_000, google: 20_000, vercel: 20_000 };
+export const PROVIDER_MIN_MS: Record<string, number> = { higgsfield: 45_000, openai: 45_000, google: 20_000, vercel: 20_000, atlascloud: 30_000 };
 export class ProviderOutcomeUnknownError extends Error {}
 export interface ImageJobInput { userId: string; prompt: string; requestedModel?: string; aspectRatio?: string; quality?: string;
-  references: ReferenceInput[]; budget: CallBudget }
+  references: ReferenceInput[]; budget: CallBudget;
+  /**
+   * Which credential the request may spend. Absent = legacy routing: the
+   * admin chain, with the user's own Higgsfield connection when one exists.
+   */
+  source?: "platform" | "byo";
+  /** The own-account rate limit was already checked before this job started. */
+  byoLimitsChecked?: boolean;
+  /** The own-account model to run. Only set for source "byo". */
+  byoModel?: { modelId: string; metadata: unknown } }
 export type ImageRunResult =
   | { kind: "succeeded"; imageUrl: string; description: string; usedModel: ResolvedModel; credentialSource: "platform" | "byo"; attemptErrors: string[] }
-  | { kind: "refused"; status: 402 | 429; message: string; errorCode: "ai_quota_exhausted" | "ai_rate_limited" }
+  | { kind: "refused"; status: 409 | 429 | 503; message: string;
+      errorCode: "ai_byo_not_connected" | "ai_rate_limited" | "ai_no_active_image_model" }
   | { kind: "outcome_unknown"; message: string; usedModel: ResolvedModel; credentialSource: "platform" | "byo" }
   | { kind: "lease_lost" }
   | { kind: "failed"; message: string };
@@ -24,16 +39,18 @@ export interface ImageRunDeps {
   onDispatch(): Promise<boolean>;
   resolveChain(requestedModel?: string): Promise<ResolvedModel[]>;
   getApiKey(m: ResolvedModel): Promise<string | null>;
-  generateWithModel(m: ResolvedModel, apiKey: string, prompt: string, aspectRatio: string, references: ReferenceInput[], budget: CallBudget): Promise<{ imageUrl: string; description: string }>;
-  resolveHiggsfieldCredential(userId: string): Promise<{ source: "platform" | "byo" }>;
+  generateWithModel(m: ResolvedModel, apiKey: string, prompt: string, aspectRatio: string, references: ReferenceInput[], budget: CallBudget, context?: { userId?: string }): Promise<{ imageUrl: string; description: string }>;
+  /**
+   * "require" narrows which credential may be spent: "platform" never touches
+   * the user's own account, "byo" never the platform's.
+   */
+  resolveHiggsfieldCredential(userId: string, opts?: { require?: "platform" | "byo" }): Promise<{ source: "platform" | "byo" }>;
   checkByoLimits(userId: string): Promise<{ allowed: boolean; error?: string }>;
-  reserveQuota(userId: string): Promise<boolean>;
-  releaseQuota(userId: string): Promise<void>;
   /** Throws ProviderOutcomeUnknownError when generate_image was sent and the outcome is not a definitive rejection. */
   generateWithHiggsfield(input: { m: ResolvedModel; cred: unknown; prompt: string; rawPrompt: string; aspectRatio?: string;
-    references: ReferenceInput[]; userId: string; budget: CallBudget }): Promise<{ url: string; params: Record<string, unknown> }>;
+    references: ReferenceInput[]; userId: string; budget: CallBudget; byoMetadata?: unknown }): Promise<{ url: string; params: Record<string, unknown> }>;
   recordHiggsfieldSuccess(row: { userId: string; m: ResolvedModel; credentialSource: string; url: string; rawPrompt: string;
-    params: Record<string, unknown>; reserved: boolean }): Promise<void>;
+    params: Record<string, unknown> }): Promise<void>;
 }
 
 // =====================================================================
@@ -56,20 +73,11 @@ export interface ResolvedModel {
   admin_params: Record<string, string | number | boolean>;
 }
 
-// Last resort when no configured model can run. Must be a model the key can
-// actually call: imagen-4.0-generate-001 was 404ing because Imagen is not
-// offered on this account and does not support generateContent anyway, which
-// left the chain with no working floor. gemini-2.5-flash-image is available and
-// was this app's own previous default.
-const HARDCODED_FALLBACK: ResolvedModel = {
-  provider_code: 'gemini',
-  model_id: 'gemini-2.5-flash-image',
-  api_endpoint: 'https://generativelanguage.googleapis.com/v1beta',
-  api_key_env_var: 'GOOGLE_AI_STUDIO_KEY',
-  api_type: 'google',
-  source: 'hardcoded',
-  admin_params: {},
-};
+// The floor of the chain, and only while the administrator keeps that model
+// active. It is not a free-standing fallback any more: an administrator
+// decides which models may run at all, so an inactive row must not be used.
+const HARDCODED_FALLBACK_PROVIDER = 'gemini';
+const HARDCODED_FALLBACK_MODEL = 'gemini-2.5-flash-image';
 
 async function lookupModelByProviderAndId(
   supabaseAdmin: SupabaseClient,
@@ -158,8 +166,8 @@ async function resolveModelChain(supabaseAdmin: SupabaseClient, requestedModelId
   push(await getSystemSettingModel(supabaseAdmin, 'default_ai_model_image_fallback', 'fallback'));
   // 4. Admin second fallback
   push(await getSystemSettingModel(supabaseAdmin, 'default_ai_model_image_fallback_2', 'fallback_2'));
-  // 5. Hardcoded last-resort
-  push(HARDCODED_FALLBACK);
+  // 5. Hardcoded floor, but only while the administrator keeps it active.
+  push(await lookupModelByProviderAndId(supabaseAdmin, HARDCODED_FALLBACK_PROVIDER, HARDCODED_FALLBACK_MODEL, 'hardcoded'));
 
   return chain;
 }
@@ -464,6 +472,160 @@ async function callGoogleGenerateContent(
   return { imageUrl: `data:${mime};base64,${b64}`, description: textPart?.text || 'Image generated successfully' };
 }
 
+// ── AtlasCloud ────────────────────────────────────────────────────────
+// A job is submitted once and then polled: AtlasCloud bills the submission, so
+// the request is never repeated. A submit that timed out, or a prediction that
+// never confirmed, may still be running and billing upstream, so it ends as an
+// unknown outcome: the chain stops there and nothing is refunded.
+
+/** The ten aspect ratios AtlasCloud accepts; any other one is left out. */
+const ATLAS_ASPECT_RATIOS = new Set(["1:1", "3:2", "2:3", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"]);
+
+/** The time the output download needs; the polling stops that much earlier. */
+const ATLAS_DOWNLOAD_RESERVE_MS = 20_000;
+
+/** The longest a job is polled, even when the call budget is unbounded. */
+const ATLAS_MAX_POLL_MS = 90_000;
+
+/** How often a pending prediction is checked. */
+const ATLAS_POLL_INTERVAL_MS = 2_000;
+
+/** The aspect ratio AtlasCloud gets, or nothing when the request asks for one it does not support. */
+function atlasAspectRatio(ratio: string | undefined): string | undefined {
+  return ratio && ATLAS_ASPECT_RATIOS.has(ratio) ? ratio : undefined;
+}
+
+/**
+ * The failure text the caller sees.
+ *
+ * The markers are stable, because describeImageFailure maps them to the codes
+ * the UI shows: a refused key is a configuration problem, an empty balance is a
+ * credits problem, and a throttled provider is a rate limit.
+ *
+ * The provider's own words are NOT in this text. This text ends up in a
+ * client-facing message, and a provider body can carry anything at all; the
+ * detail goes to the log instead (logAtlasFailure).
+ */
+function atlasFailureText(kind: AtlasFailureKind, detail: string): string {
+  if (kind === "provider_rejected") {
+    return /HTTP 402|balance|credit/i.test(detail)
+      ? "AtlasCloud credits exhausted"
+      : "AtlasCloud key refused";
+  }
+  if (kind === "rate_limited") return "AtlasCloud rate limited";
+  return `AtlasCloud ${kind}`;
+}
+
+/**
+ * The provider's own words about a failure: the log, never the client.
+ *
+ * The detail is redacted first, because a provider body can echo a key or a
+ * token back.
+ */
+function logAtlasFailure(kind: AtlasFailureKind, detail: string, context: { userId?: string }): void {
+  console.error(JSON.stringify({
+    event: "atlas_failure",
+    kind,
+    detail: redactProviderError(detail, ""),
+    user_id: context.userId ?? null,
+  }));
+}
+
+export interface AtlasCallOptions {
+  fetchFn?: typeof fetch;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  intervalMs?: number;
+  requestTimeoutMs?: number;
+}
+
+/**
+ * One AtlasCloud image: submit once, poll until the budget leaves room for the
+ * download, then hand the image over.
+ */
+export async function generateWithAtlasCloud(
+  m: ResolvedModel,
+  apiKey: string,
+  prompt: string,
+  aspectRatio: string,
+  references: ReferenceInput[],
+  budget: CallBudget,
+  context: { userId?: string } = {},
+  options: AtlasCallOptions = {},
+): Promise<{ imageUrl: string; description: string }> {
+  // AtlasCloud takes no reference image, so the chain hands over to a model that can.
+  if (references.length > 0) throw new Error("cannot take a reference image");
+  assertTimeLeft(budget, PROVIDER_MIN_MS.atlascloud);
+
+  const body: Record<string, unknown> = {
+    model: m.model_id,
+    prompt,
+    output_format: "png",
+    enable_sync_mode: false,
+    enable_base64_output: false,
+  };
+  const ratio = atlasAspectRatio(aspectRatio);
+  if (ratio) body.aspect_ratio = ratio;
+
+  const call = {
+    apiKey,
+    ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
+    ...(options.requestTimeoutMs !== undefined ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
+  };
+  const submitted = await submitAtlasJob({ ...call, body });
+  if (!submitted.ok) {
+    // The provider's own words go to the log; the message the caller sees
+    // carries no provider text at all.
+    logAtlasFailure(submitted.kind, submitted.detail, context);
+    // A submit that timed out, or one the provider never confirmed, may have
+    // been accepted and billed upstream. The chain stops here: a fallback model
+    // would bill a second image for the same request.
+    if (submitted.kind === "timeout" || submitted.kind === "unconfirmed") {
+      throw new ProviderOutcomeUnknownError("AtlasCloud did not confirm the image job");
+    }
+    throw new Error(atlasFailureText(submitted.kind, submitted.detail));
+  }
+
+  const predictionId = submitted.predictionId;
+  const now = options.now ?? (() => budget.now());
+  const pollDeadline = Math.min(budget.deadlineMs - ATLAS_DOWNLOAD_RESERVE_MS, now() + ATLAS_MAX_POLL_MS);
+  const checked = await pollAtlasJob({
+    ...call,
+    predictionId,
+    deadline: pollDeadline,
+    now,
+    ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
+    intervalMs: options.intervalMs ?? ATLAS_POLL_INTERVAL_MS,
+  });
+
+  if (checked.ok && checked.state === "done") {
+    const image = await fetchOutputImage(checked.outputUrl, {
+      redirect: "error",
+      maxBytes: MAX_OUTPUT_BYTES,
+      ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
+    });
+    // The image exists and was billed, so a failed download hands the URL over
+    // instead of failing a request that already cost money.
+    if (!image.ok) {
+      console.warn(JSON.stringify({ event: "atlas_output_download_failed", prediction_id: predictionId, user_id: context.userId ?? null, error: image.error }));
+      return { imageUrl: checked.outputUrl, description: `Generated with AtlasCloud ${m.model_id}` };
+    }
+    // The bytes are copied into a buffer of their own, so the encoding sees exactly them.
+    const encoded = base64Encode(new Uint8Array(image.bytes).buffer as ArrayBuffer);
+    return { imageUrl: `data:${image.mime};base64,${encoded}`, description: `Generated with AtlasCloud ${m.model_id}` };
+  }
+  if (!checked.ok) logAtlasFailure(checked.kind, checked.detail, context);
+  if (!checked.ok && checked.kind === "failed") {
+    // The provider reported a failed job: nothing was produced, so the chain may continue.
+    // It is the only definite failure: every other answer may describe a job
+    // that is still running and billing.
+    throw new Error(atlasFailureText(checked.kind, checked.detail));
+  }
+  // Accepted but never confirmed: the job may still be running and billing.
+  console.error(JSON.stringify({ event: "atlas_outcome_unknown", prediction_id: predictionId, user_id: context.userId ?? null }));
+  throw new ProviderOutcomeUnknownError(`AtlasCloud prediction ${predictionId} did not finish before the deadline`);
+}
+
 export async function generateWithModel(
   m: ResolvedModel,
   apiKey: string,
@@ -471,7 +633,11 @@ export async function generateWithModel(
   aspectRatio: string,
   references: ReferenceInput[],
   budget: CallBudget,
+  context?: { userId?: string },
 ): Promise<{ imageUrl: string; description: string }> {
+  if (m.api_type === 'atlascloud' || m.provider_code === 'atlascloud') {
+    return generateWithAtlasCloud(m, apiKey, prompt, aspectRatio, references, budget, context ?? {});
+  }
   if (m.provider_code === 'vercel') {
     if (references.length > 0) throw new Error('cannot take a reference image');
     assertTimeLeft(budget, PROVIDER_MIN_MS.vercel);
@@ -533,8 +699,6 @@ export function isDefinitiveHiggsfieldRejection(err: unknown): boolean {
 
 export async function runImageGeneration(deps: ImageRunDeps, job: ImageJobInput): Promise<ImageRunResult> {
   const fullPrompt = buildImagePrompt(job.prompt, job.references, job.aspectRatio, job.quality);
-  const chain = await deps.resolveChain(job.requestedModel);
-  console.log("[generate-image] resolved model chain:", chain.map((c) => `${c.source}:${c.provider_code}/${c.model_id}`).join(" → "));
   const attemptErrors: string[] = [];
   let dispatched = false;
   const dispatchOnce = async () => (dispatched ||= await deps.onDispatch());
@@ -543,6 +707,18 @@ export async function runImageGeneration(deps: ImageRunDeps, job: ImageJobInput)
     console.error(msg);
     attemptErrors.push(msg);
   };
+
+  // An own-account job runs exactly one model: no admin model is tried, and no
+  // platform key can ever pay for it.
+  const chain = job.source === "byo" ? byoChain(job) : await deps.resolveChain(job.requestedModel);
+  console.log("[generate-image] resolved model chain:", chain.map((c) => `${c.source}:${c.provider_code}/${c.model_id}`).join(" → "));
+  if (chain.length === 0) {
+    return { kind: "refused", status: 503, message: noActiveModelMessage(job), errorCode: "ai_no_active_image_model" };
+  }
+
+  // Which credential the request may spend. "platform" never touches the
+  // user's own account; "byo" never touches the platform's.
+  const requireCredential = job.source === "byo" ? "byo" : job.source === "platform" ? "platform" : undefined;
 
   for (const m of chain) {
     const isHiggsfield = m.provider_code === "higgsfield" || m.api_type === "higgsfield";
@@ -554,40 +730,40 @@ export async function runImageGeneration(deps: ImageRunDeps, job: ImageJobInput)
     if (isHiggsfield) {
       let cred: { source: "platform" | "byo" };
       try {
-        cred = await deps.resolveHiggsfieldCredential(job.userId);
+        cred = await deps.resolveHiggsfieldCredential(job.userId, requireCredential ? { require: requireCredential } : undefined);
       } catch (err) {
+        // An own-account job cannot fall back to the platform, so the user has
+        // to connect their account instead.
+        if (job.source === "byo") return byoNotConnected();
         record(m, err);
         continue;
       }
-      if (cred.source === "byo") {
+      if (job.source === "byo" && cred.source !== "byo") return byoNotConnected();
+      if (job.source === "platform" && cred.source !== "platform") {
+        record(m, new Error("the platform credential was required but another one was resolved"));
+        continue;
+      }
+      if (cred.source === "byo" && !job.byoLimitsChecked) {
         const byo = await deps.checkByoLimits(job.userId);
         if (!byo.allowed) return { kind: "refused", status: 429, message: byo.error ?? "Rate limit exceeded", errorCode: "ai_rate_limited" };
       }
       if (!(await dispatchOnce())) return { kind: "lease_lost" };
-      let reserved = false;
-      if (cred.source === "platform") {
-        if (!(await deps.reserveQuota(job.userId))) {
-          return { kind: "refused", status: 402, message: "Daily AI generation limit reached", errorCode: "ai_quota_exhausted" };
-        }
-        reserved = true;
-      }
       let out: { url: string; params: Record<string, unknown> };
       try {
         out = await deps.generateWithHiggsfield({ m, cred, prompt: fullPrompt, rawPrompt: job.prompt, aspectRatio: job.aspectRatio,
-          references: job.references, userId: job.userId, budget: job.budget });
+          references: job.references, userId: job.userId, budget: job.budget, byoMetadata: job.byoModel?.metadata });
       } catch (err) {
         if (err instanceof ProviderOutcomeUnknownError) {
           // Possibly billed upstream: no refund and no fallback (a second image could follow).
           console.error(`[generate-image] ${m.model_id}: outcome unknown, not refunded:`, err.message);
           return { kind: "outcome_unknown", message: err.message, usedModel: m, credentialSource: cred.source };
         }
-        if (reserved) await deps.releaseQuota(job.userId);
         record(m, err);
         continue;
       }
       try {
         await deps.recordHiggsfieldSuccess({ userId: job.userId, m, credentialSource: cred.source, url: out.url,
-          rawPrompt: job.prompt, params: out.params, reserved });
+          rawPrompt: job.prompt, params: out.params });
       } catch (err) {
         console.error("[generate-image] could not record the Higgsfield job row:", err instanceof Error ? err.message : err);
       }
@@ -606,33 +782,71 @@ export async function runImageGeneration(deps: ImageRunDeps, job: ImageJobInput)
       console.log(`[generate-image] attempt ${m.source} ${m.provider_code}/${m.model_id}`);
       // Platform-key providers reserve no user quota and a timed-out reply is discarded, so falling
       // back costs only the platform; the user never sees two images.
-      const result = await deps.generateWithModel(m, apiKey, fullPrompt, job.aspectRatio ?? "", job.references, job.budget);
+      const result = await deps.generateWithModel(m, apiKey, fullPrompt, job.aspectRatio ?? "", job.references, job.budget, { userId: job.userId });
       return { kind: "succeeded", imageUrl: result.imageUrl, description: result.description, usedModel: m, credentialSource: "platform", attemptErrors };
     } catch (err) {
+      if (err instanceof ProviderOutcomeUnknownError) {
+        // The provider may have accepted and billed the request, so the chain
+        // stops here: a fallback image could be billed as well.
+        console.error(`[generate-image] ${m.provider_code}/${m.model_id}: outcome unknown:`, err.message);
+        return { kind: "outcome_unknown", message: err.message, usedModel: m, credentialSource: "platform" };
+      }
       record(m, err);
     }
   }
   return { kind: "failed", message: `All image providers failed. Attempts: ${attemptErrors.join(" | ")}` };
 }
 
-// The SDK client stays at the infrastructure adapter seam.
+/**
+ * The own-account chain: the model the user picked and nothing else.
+ *
+ * The provider is Higgsfield by definition here, so the model runs on the
+ * user's own token even when the administrator never activated it.
+ */
+function byoChain(job: ImageJobInput): ResolvedModel[] {
+  const modelId = job.byoModel?.modelId?.trim();
+  if (!modelId) return [];
+  return [{
+    provider_code: "higgsfield",
+    model_id: modelId,
+    api_endpoint: HIGGSFIELD_MCP_RESOURCE,
+    api_key_env_var: "HIGGSFIELD_ACCESS_TOKEN",
+    api_type: "higgsfield",
+    source: "requested",
+    admin_params: {},
+  }];
+}
+
+/** The user's own account is required but not usable. */
+function byoNotConnected(): ImageRunResult {
+  return {
+    kind: "refused",
+    status: 409,
+    message: "Connect your Higgsfield account in Settings to use your own models.",
+    errorCode: "ai_byo_not_connected",
+  };
+}
+
+/** Why there is no model to run, which differs between the two sources. */
+function noActiveModelMessage(job: ImageJobInput): string {
+  return job.source === "byo"
+    ? "No own-account image model was selected for this request."
+    : "No image model is active. An administrator must activate an image model in Admin › AI Configuration.";
+}
+
 export function defaultImageRunDeps(admin: SupabaseClient, overrides: Pick<ImageRunDeps, "onDispatch" | "recordHiggsfieldSuccess">): ImageRunDeps {
   return {
     ...overrides,
     resolveChain: (requested) => resolveModelChain(admin, requested),
-    getApiKey: (model) => getProviderApiKey(admin, model),
+    // AtlasCloud reads its key through the one resolver the admin test and the health
+    // check use, so all three read the same credential.
+    getApiKey: (model) => model.provider_code === "atlascloud"
+      ? resolveProviderKey(admin as unknown as RowReader, "atlascloud")
+      : getProviderApiKey(admin, model),
     generateWithModel,
-    resolveHiggsfieldCredential: (userId) => resolveHiggsfieldCredential(admin, userId),
+    resolveHiggsfieldCredential: (userId, opts) => resolveHiggsfieldCredential(admin, userId, opts),
     checkByoLimits: (userId) => checkByoGenerationLimits(admin, userId),
-    async reserveQuota(userId) {
-      const { data } = await admin.rpc('reserve_ai_generation_quota', { p_user_id: userId });
-      const quota = Array.isArray(data) ? data[0] : data;
-      return quota?.allowed === true;
-    },
-    async releaseQuota(userId) {
-      await admin.rpc('release_ai_generation_quota', { p_user_id: userId });
-    },
-    async generateWithHiggsfield({ m, cred, prompt, aspectRatio, references, userId, budget }) {
+    async generateWithHiggsfield({ m, cred, prompt, aspectRatio, references, userId, budget, byoMetadata }) {
       // Removed once the attempt is over: cleanup-media only walks media_files
       // rows, and these staging objects are deliberately not recorded there,
       // so nothing else would ever collect them.
@@ -642,7 +856,9 @@ export function defaultImageRunDeps(admin: SupabaseClient, overrides: Pick<Image
           .select('metadata, ai_providers!inner(provider_code)').eq('ai_providers.provider_code', m.provider_code)
           .eq('auth_method', 'api_key').eq('model_id', m.model_id).maybeSingle();
         if (catalogError) throw new Error('Image model configuration could not be read');
-        const spec = mergeModelSpec(m.model_id, catalog?.metadata, 'image');
+        // An own-account model has no catalogue row, so the metadata it was
+        // picked by is the only description of the knobs it accepts.
+        const spec = mergeModelSpec(m.model_id, catalog?.metadata ?? byoMetadata, 'image');
         // Spec defaults are the floor, the administrator overrides them, and the
         // user's aspect ratio is applied last. sanitizeParams then drops anything
         // this model does not declare, so falling through to a model with
