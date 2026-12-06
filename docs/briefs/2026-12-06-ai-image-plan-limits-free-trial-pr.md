@@ -1,6 +1,6 @@
 # PR body — AI image plan limits, Free lifetime trial, AtlasCloud provider, Higgsfield own-account source
 
-**Tier: HEAVY** (migrations + entitlement). Plan:
+**Tier: HEAVY** (migrations + entitlement), no exception. Implementers: Claude Sonnet (chunks 1-2), MiniMax `mcode` M3.1-Flash high (chunks 3-9 and fixes). Plan by Claude Fable 5.2, one debate round by Codex. Merge approved in advance by Waleed once every gate is green. Plan:
 `docs/superpowers/plans/2026-12-06-ai-image-plan-limits-free-trial.md` (v2). Rulings D1–D15 live in the
 session decisions log. Branch: `feat/ai-image-plan-limits-free-trial`.
 
@@ -77,8 +77,9 @@ the old handler is live, because the new handler needs its RPCs).
   namespaces carry pre-existing debt that this PR does not touch
 - `deno check` and `deno test` for `generate-image`, `ai-image-worker`, `ai-generation-status`,
   `_shared/higgsfieldImageModels` and `_shared/aiProviderTest`
-- `scripts/db-harness.sh` for the SQL suites `ai_image_admission`,
-  `ai_image_admission_concurrency` and `ai_image_source_settings`
+- SQL suites `ai_image_admission`, `ai_image_admission_concurrency`, `ai_image_source_settings`:
+  NOT run locally (no Docker); the two non-race suites passed in a pglite emulator against a
+  stubbed baseline. CI's `Postgres baseline plus delta` job is their first real run.
 
 ## Follow-up issues (not in this PR)
 
@@ -86,3 +87,5 @@ the old handler is live, because the new handler needs its RPCs).
 - #698 — captions and hashtags: `past_due` and the canonical subscription ordering
 - #699 — `PlanComparison` full translation
 - #700 — Atlas: edit the models once the input-image field is confirmed
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
