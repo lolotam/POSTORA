@@ -1,4 +1,4 @@
-/**
+﻿/**
  * The ACTUAL registered `instagram-insights-sync` route.
  *
  * WHAT THIS SUITE IS
@@ -121,6 +121,11 @@ export function createClient(url, key, options) {
       eq(_column, value) { selectedKey = value; return builder; },
       async maybeSingle() {
         probe.settingReads.push({ settingKey: selectedKey, clientKey: key });
+        // The capability bootstrap reads the account row with the service
+        // client. It is the one table read the route makes on its own.
+        if (table === "social_accounts") {
+          return { data: { id: ${JSON.stringify(ACCOUNT_ID)}, user_id: ${JSON.stringify(OWNER_ID)}, ig_auth_type: "business_login", is_active: true }, error: null };
+        }
         const row = probe.appSettings[selectedKey];
         return row ? row : { data: null, error: null };
       },
@@ -382,6 +387,45 @@ Deno.test("the actual registered route enqueues as the verified caller", async (
   assertEquals(probe.inserts[0]!.clientKey, SERVICE_ROLE_KEY);
   assertEquals(probe.inserts[0]!.row.user_id, OWNER_ID);
   assertEquals(JSON.stringify(probe.inserts[0]!.row).includes(BEARER), false);
+});
+
+Deno.test("an account with no capability record is repaired and the enqueue is retried", async () => {
+  const probe = newProbe();
+  probe.rpc = {
+    data: {
+      accepted: false,
+      refused: true,
+      reason_code: "reconnect_required",
+      captured_on: CAPTURED_ON,
+    },
+    error: null,
+  };
+  const handler = await loadRoute(probe);
+
+  const response = await handler(
+    request({ action: "enqueue", social_account_id: ACCOUNT_ID }),
+  );
+
+  // The refusal is the statement's own answer. The route repairs the missing
+  // capability record with the service client and asks the statement again.
+  assertEquals(response.status, 409);
+  const names = probe.rpcCalls.map((call) => call.name);
+  assertEquals(names[0], "enqueue_instagram_collection_job");
+  assertEquals(names.includes("read_instagram_account_capability"), true);
+  assertEquals(names[names.length - 1], "enqueue_instagram_collection_job");
+
+  // The owner statement always ran as the verified caller on the public key.
+  for (const call of probe.rpcCalls.filter((entry) => entry.name === "enqueue_instagram_collection_job")) {
+    assertEquals(call.key, ANON_KEY);
+    assertEquals(call.authorization, `Bearer ${BEARER}`);
+  }
+
+  // The repair read the account row with the service client, never with the
+  // caller's bearer.
+  assertEquals(probe.settingReads.length, 3);
+  for (const read of probe.settingReads) {
+    assertEquals(read.clientKey, SERVICE_ROLE_KEY);
+  }
 });
 
 Deno.test("the actual registered route reads a status as the verified caller", async () => {

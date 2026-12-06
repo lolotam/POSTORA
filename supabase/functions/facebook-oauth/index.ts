@@ -58,6 +58,8 @@ import {
   PROTECTED_OPERATION_BUDGET_MS,
 } from "../_shared/metaOAuthProtectedBoundary.ts";
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
+import { createServiceRpcCaller } from "../_shared/facebookUserCredentialStore.ts";
+import { commitAndEnqueueOwnerCollection } from "../_shared/instagramCapabilityLifecycle.ts";
 import {
   POST_COMMIT_DEADLINE_MS,
   permissionRpcSignal,
@@ -146,7 +148,8 @@ async function mergeUpsertInstagram(
   tokenExpiresAt: string | null,
   igAuthType: string,
   accountMetadata: Record<string, unknown>,
-) {
+  facebookUserToken: string | null = null,
+): Promise<{ error: unknown; socialAccountId: string | null }> {
   const normalizedIncoming = normalizeUsername(igUsername);
 
   // Search for existing Instagram account by normalized username
@@ -187,27 +190,105 @@ async function mergeUpsertInstagram(
     last_refresh_error: null,
   };
 
+  let savedId: string | null = null;
   if (existingId) {
-    const { error } = await supabase
+    const { data: updated, error } = await supabase
       .from("social_accounts")
       .update(accountData)
-      .eq("id", existingId);
+      .eq("id", existingId)
+      .select("id")
+      .single();
     if (error) {
       console.error("Error updating existing Instagram account:", error);
-    } else {
-      console.log("Updated existing Instagram account (merge by username):", existingId);
+      return { error, socialAccountId: null };
     }
-    return error;
+    console.log("Updated existing Instagram account (merge by username):", existingId);
+    savedId = updated?.id ?? existingId;
   } else {
-    const { error } = await supabase
+    const { data: inserted, error } = await supabase
       .from("social_accounts")
-      .upsert(accountData, { onConflict: "user_id,platform,platform_user_id" });
+      .upsert(accountData, { onConflict: "user_id,platform,platform_user_id" })
+      .select("id")
+      .single();
     if (error) {
       console.error("Error upserting Instagram account:", error);
-    } else {
-      console.log("Upserted Instagram account:", igUsername);
+      return { error, socialAccountId: null };
     }
-    return error;
+    console.log("Upserted Instagram account:", igUsername);
+    savedId = inserted?.id ?? null;
+  }
+
+  if (savedId) {
+    await commitPageLinkedCapabilityAndEnqueue({
+      userId: user_id,
+      socialAccountId: savedId,
+      facebookUserToken,
+    });
+  }
+
+  return { error: null, socialAccountId: savedId };
+}
+
+/**
+ * The capability record, the Facebook user credential binding and the first
+ * owner collection job of one page-linked Instagram account.
+ *
+ * The page link of this route only wrote `public.social_accounts`. Without a
+ * capability row the collection enqueue refuses the account with
+ * `reconnect_required`, and without the credential binding the official Meta
+ * competitor discovery has no authority to read through.
+ *
+ * The Facebook user token is bound only when this flow holds one. The
+ * operational token of the account is a page token, and a page token is never
+ * bound as a user credential.
+ */
+async function commitPageLinkedCapabilityAndEnqueue(input: {
+  userId: string;
+  socialAccountId: string;
+  facebookUserToken: string | null;
+}): Promise<void> {
+  const rpc = createServiceRpcCaller(
+    createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY),
+  );
+
+  // This flow does not read the Meta permission list, so no scope is
+  // claimed. The record stays in the unknown state until a permission read
+  // proves otherwise.
+  const outcome = await commitAndEnqueueOwnerCollection({
+    rpc,
+    userId: input.userId,
+    socialAccountId: input.socialAccountId,
+    loginKind: "page_linked",
+    evidence: { state: "unknown" },
+    facebookUserToken: input.facebookUserToken,
+    reason: "facebook_page_oauth",
+  });
+
+  if (!outcome.capability.committed) {
+    console.error("facebook-oauth capability commit refused:", {
+      event: "instagram_capability_commit_refused",
+      social_account_id: input.socialAccountId,
+      code: outcome.capability.refusal?.code ?? null,
+      reason: outcome.capability.refusal?.reason ?? null,
+    });
+    return;
+  }
+
+  if (outcome.binding && !outcome.binding.bound) {
+    console.error("facebook-oauth credential binding refused:", {
+      event: "instagram_credential_binding_refused",
+      social_account_id: input.socialAccountId,
+      code: outcome.binding.refusal?.code ?? null,
+      reason: outcome.binding.refusal?.reason ?? null,
+    });
+  }
+
+  if (outcome.enqueue && !outcome.enqueue.accepted) {
+    console.error("facebook-oauth initial collection enqueue refused:", {
+      event: "instagram_initial_collection_enqueue_refused",
+      social_account_id: input.socialAccountId,
+      reason_code: outcome.enqueue.reasonCode,
+    });
   }
 }
 
@@ -1479,6 +1560,7 @@ Deno.serve(async (req) => {
               facebook_page_id: selectedPage.id,
               type: "business",
             },
+            longLivedUserToken,
           );
           hasInstagram = true;
         }
@@ -1657,6 +1739,7 @@ Deno.serve(async (req) => {
                 facebook_page_id: page.id,
                 type: "business",
               },
+              longLivedUserToken,
             );
             hasInstagram = true;
           }
@@ -1727,7 +1810,7 @@ Deno.serve(async (req) => {
         instagram_account_id,
       );
 
-      const igError = await mergeUpsertInstagram(
+      const igResult = await mergeUpsertInstagram(
         supabase,
         user_id,
         instagram_account_id,
@@ -1740,10 +1823,14 @@ Deno.serve(async (req) => {
         {
           type: "standalone_business",
         },
+        // The provider token of this route is the Facebook user token of the
+        // grant, so it is the credential the official Meta competitor
+        // discovery needs.
+        longLivedToken,
       );
 
-      if (igError) {
-        throw igError;
+      if (igResult.error) {
+        throw igResult.error;
       }
 
       console.log("Standalone Instagram account stored:", instagram_username);
