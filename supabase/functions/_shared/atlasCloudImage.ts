@@ -7,6 +7,12 @@
  *
  * Failures are classified here, once, so the HTTP adapters answer consistently and never
  * relay provider text to the caller (`detail` is for the log only).
+ *
+ * THE ONE RULE: a job that may have been billed is never a definite failure.
+ * Only a CONFIRMED rejection (a 4xx that says the request was refused, or a
+ * body with an explicit error code) may end the job; everything else that does
+ * not say whether the job was started is "unconfirmed", and the caller must
+ * not fall through to another provider for it.
  */
 
 
@@ -18,9 +24,16 @@ export type AtlasFailureKind =
   | "provider_rejected" // our key or balance was refused: an operator problem, not the caller's
   | "rate_limited"
   | "timeout"
-  | "unreachable"
   | "failed"
-  | "bad_response";
+  | "bad_response"
+  // The provider may have accepted and billed the job without saying so: the
+  // outcome is unknown rather than a failure. Callers must not fall back to
+  // another provider, because that would bill a second image.
+  //
+  // It covers every answer that does not say whether the job was started: a
+  // 5xx, a 408, a connection that broke after the request was sent, a 2xx
+  // without a prediction id, and a prediction that cannot be read.
+  | "unconfirmed";
 
 export interface AtlasFailure {
   ok: false;
@@ -47,9 +60,9 @@ const STATUS_FOR_KIND: Record<AtlasFailureKind, number> = {
   provider_rejected: 503,
   rate_limited: 429,
   timeout: 504,
-  unreachable: 502,
   failed: 502,
   bad_response: 502,
+  unconfirmed: 502,
 };
 
 function failure(kind: AtlasFailureKind, detail: string): AtlasFailure {
@@ -66,33 +79,101 @@ function isTimeout(error: unknown): boolean {
   return error.name === "AbortError" || error.name === "TimeoutError" || /timed out|aborted/i.test(error.message);
 }
 
+/**
+ * A connection that broke after the request was sent.
+ *
+ * The provider may have accepted and billed the job before the connection
+ * broke, so the outcome is unknown: the caller must not fall back to another
+ * provider, because that would bill a second image for the same request.
+ *
+ * Our own deadline is the one exception: it is a deadline, not a broken
+ * connection, and it keeps its own kind so the HTTP adapters can answer 504.
+ */
 function networkFailure(step: string, error: unknown): AtlasFailure {
   const detail = `${step}: ${error instanceof Error ? error.message : String(error)}`;
-  return failure(isTimeout(error) ? "timeout" : "unreachable", detail);
+  return failure(isTimeout(error) ? "timeout" : "unconfirmed", detail);
 }
 
 /**
- * An answer that means "stop now", as opposed to a transient server or network problem. Every
- * status >= 500 is transient here, whatever its body says (a gateway page about its "load
- * balancer" is not a balance problem); the balance words only count in a 4xx answer.
+ * A CONFIRMED rejection: the provider refused the request, so no job was
+ * started and nothing was billed. Only a confirmed rejection may fall through
+ * to another provider.
+ *
+ * Every status >= 500 is transient here, whatever its body says (a gateway
+ * page about its "load balancer" is not a balance problem); the balance words
+ * only count in a 4xx answer.
+ *
+ * A 408 is not a confirmed rejection: the provider's own timeout says nothing
+ * about whether it started the job. A 429 IS one: the provider states that it
+ * refused to take the request at all.
  */
-function terminalHttpFailure(status: number, text: string): AtlasFailure | null {
+function confirmedRejection(status: number, text: string): AtlasFailure | null {
   if (status < 400 || status >= 500) return null;
+  if (status === 408) return null;
   const detail = `HTTP ${status}: ${text.slice(0, 300)}`;
   if (status === 401 || status === 402 || status === 403 || BALANCE_WORDS.test(text)) return failure("provider_rejected", detail);
   if (status === 429) return failure("rate_limited", detail);
   return failure("failed", detail);
 }
 
-/** https with a real host, or null. The URL is fetched by this runtime, so it must be well formed. */
-function httpsOutputUrl(value: unknown): string | null {
+/**
+ * The hosts an AtlasCloud output may live on.
+ *
+ * The provider serves its results from its own domain, so that is the only
+ * place an output may come from. The URL is fetched by this runtime and handed
+ * to the browser, so a host that is not on the list is refused: it could point
+ * anywhere, including the network this service runs in.
+ *
+ * ONE list, so a new output host is one line. Extend it only with a host
+ * AtlasCloud itself documents.
+ */
+export const ATLAS_OUTPUT_HOSTS = ["atlascloud.ai"] as const;
+
+/** An IP literal is never an Atlas host, and it is what a server-side request forgery would use. */
+function isIpLiteral(host: string): boolean {
+  // A URL keeps an IPv6 literal in brackets: https://[::1]/x -> "[::1]".
+  if (host.startsWith("[")) return true;
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+}
+
+/** The loopback and private names that never belong to a public CDN. */
+function isPrivateHost(host: string): boolean {
+  return host === "localhost" || host.endsWith(".localhost") ||
+    host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa");
+}
+
+/**
+ * Whether an output host may be used: one of the Atlas hosts, or a subdomain
+ * of one. Everything else is refused.
+ */
+export function isAllowedAtlasOutputHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (!host) return false;
+  if (isIpLiteral(host) || isPrivateHost(host)) return false;
+  return ATLAS_OUTPUT_HOSTS.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+}
+
+/**
+ * The output URL of a finished prediction, or null when it may not be used.
+ *
+ * https only, on an Atlas host: the URL is fetched by this runtime, so it has
+ * to be well formed AND on the list. A refused host is logged, never silently
+ * dropped.
+ */
+function atlasOutputUrl(value: unknown): string | null {
   if (typeof value !== "string") return null;
+  let url: URL;
   try {
-    const url = new URL(value);
-    return url.protocol === "https:" && url.hostname ? url.toString() : null;
+    url = new URL(value);
   } catch {
     return null;
   }
+  if (url.protocol !== "https:" || !url.hostname) return null;
+  if (!isAllowedAtlasOutputHost(url.hostname)) {
+    console.warn(JSON.stringify({ event: "atlas_output_host_refused", host: url.hostname }));
+    return null;
+  }
+  return url.toString();
 }
 
 interface BodyAnswer {
@@ -147,27 +228,68 @@ export async function submitAtlasJob(opts: CallOptions & { body: Record<string, 
   }
 
   if (!submit.ok) {
-    return terminalHttpFailure(submit.status, submit.text) ?? failure("failed", `HTTP ${submit.status}: ${submit.text.slice(0, 300)}`);
+    // A confirmed rejection is the only answer that lets the caller move on to
+    // another provider: the provider refused, so no job was started.
+    const rejection = confirmedRejection(submit.status, submit.text);
+    if (rejection) return rejection;
+    // Everything else (a 5xx, a 408) says nothing about whether the job was
+    // started, so it may have been accepted and billed: the outcome is unknown.
+    return failure("unconfirmed", `submit: HTTP ${submit.status}: ${submit.text.slice(0, 300)}`);
   }
 
   const submitted = parseJson(submit.text) as
     | { code?: unknown; message?: unknown; data?: { id?: unknown } }
     | null;
-  const predictionId = submitted?.data?.id;
-  if (typeof predictionId !== "string" || !predictionId || (submitted?.code !== undefined && submitted.code !== 200)) {
-    const message = typeof submitted?.message === "string" ? submitted.message : "no prediction id";
-    return BALANCE_WORDS.test(message) ? failure("provider_rejected", `submit: ${message}`) : failure("bad_response", `submit: ${message}`);
-  }
-  return { ok: true, predictionId };
+  const predictionId = typeof submitted?.data?.id === "string" ? submitted.data.id : "";
+  const hasId = predictionId.length > 0;
+  // An explicit error code is the provider's own verdict: the request was refused.
+  const codeIsError = submitted?.code !== undefined && submitted.code !== 200;
+  const message = typeof submitted?.message === "string" ? submitted.message : "no prediction id";
+  if (hasId && !codeIsError) return { ok: true, predictionId };
+
+  // A balance message is final: the provider refused on its own account, so no
+  // job was started and nothing was billed.
+  if (BALANCE_WORDS.test(message)) return failure("provider_rejected", `submit: ${message}`);
+  // An explicit error code is final too: the provider rejected the request.
+  if (codeIsError) return failure("bad_response", `submit: ${message}`);
+  // A 2xx without a prediction id and without an error of its own says nothing
+  // about the job: the provider may have accepted and billed it. The caller
+  // must treat this as an unknown outcome and must not try another provider.
+  return failure("unconfirmed", `submit: ${message}`);
 }
 
 /**
- * One look at a prediction. A refused key or a missing prediction is final at once. Anything
- * transient reads as "still pending", so the caller's own deadline or retry decides when to
- * give up: a server error, a network failure, and a 429 (that only says this status query was
- * throttled; the paid job keeps running). A 200 that is not a prediction at all is a
- * `bad_response`; an unfamiliar status string is still pending.
+ * One look at a prediction.
+ *
+ * A refused key is final at once: the provider will not run the job for a key
+ * it refuses. A prediction that cannot be read (a 404, a 200 that is not a
+ * prediction at all) is NOT a definite failure: the job may still be running
+ * and billing, so it ends as `unconfirmed`. Anything transient reads as
+ * "still pending", so the caller's own deadline or retry decides when to give
+ * up: a server error, a network failure, and a 429 (that only says this status
+ * query was throttled; the paid job keeps running). Only a terminal
+ * prediction status that names a failure is a definite failure.
  */
+/**
+ * A poll answer that is not a prediction status.
+ *
+ * Only an operator answer is final: a refused key or an empty balance says
+ * the provider will not run the job for us. Everything else (a 404, a 408, any
+ * other 4xx) says nothing about a job that may still be running and billing,
+ * so it ends as `unconfirmed` and the chain must not move on.
+ *
+ * A server error and a 429 are transient: they only say that this status
+ * query failed or was throttled, while the paid job keeps running.
+ */
+function pollHttpFailure(predictionId: string, status: number, text: string): AtlasCheckResult {
+  if (status >= 500) return { ok: true, state: "pending" };
+  if (status === 429) return { ok: true, state: "pending" };
+  if (status === 401 || status === 402 || status === 403 || BALANCE_WORDS.test(text)) {
+    return failure("provider_rejected", `prediction ${predictionId}: HTTP ${status}: ${text.slice(0, 300)}`);
+  }
+  return failure("unconfirmed", `prediction ${predictionId}: HTTP ${status}: ${text.slice(0, 300)}`);
+}
+
 export async function checkAtlasJob(opts: CallOptions & { predictionId: string }): Promise<AtlasCheckResult> {
   let poll: BodyAnswer;
   try {
@@ -181,14 +303,15 @@ export async function checkAtlasJob(opts: CallOptions & { predictionId: string }
     return { ok: true, state: "pending" };
   }
   if (!poll.ok) {
-    if (poll.status === 429) return { ok: true, state: "pending" };
-    return terminalHttpFailure(poll.status, poll.text) ?? { ok: true, state: "pending" };
+    return pollHttpFailure(opts.predictionId, poll.status, poll.text);
   }
 
   const result = parseJson(poll.text) as { data?: { status?: unknown; outputs?: unknown; error?: unknown } } | null;
   const data = result?.data;
   if (!data || typeof data !== "object" || typeof data.status !== "string") {
-    return failure("bad_response", `prediction ${opts.predictionId}: answer without a status`);
+    // The answer is not a prediction at all: it says nothing about the job, so
+    // the outcome is unknown rather than a definite failure.
+    return failure("unconfirmed", `prediction ${opts.predictionId}: answer without a status`);
   }
   const status = data.status.toLowerCase();
   if (FAILED_STATES.has(status)) {
@@ -197,8 +320,13 @@ export async function checkAtlasJob(opts: CallOptions & { predictionId: string }
   }
   if (DONE_STATES.has(status)) {
     const first = Array.isArray(data.outputs) ? data.outputs[0] : undefined;
-    const outputUrl = httpsOutputUrl(first);
-    return outputUrl ? { ok: true, state: "done", outputUrl } : failure("bad_response", `prediction ${opts.predictionId}: completed without a valid https output`);
+    const outputUrl = atlasOutputUrl(first);
+    // The job finished, so it was billed. An output we may not fetch or hand
+    // over is not a definite failure: the outcome stays unknown and the chain
+    // must not bill a second image.
+    return outputUrl
+      ? { ok: true, state: "done", outputUrl }
+      : failure("unconfirmed", `prediction ${opts.predictionId}: completed without a usable https output`);
   }
   return { ok: true, state: "pending" };
 }

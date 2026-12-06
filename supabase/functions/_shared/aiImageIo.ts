@@ -197,9 +197,9 @@ export type FetchedImage =
  */
 export async function fetchOutputImage(
   url: string,
-  options: { fetchFn?: typeof fetch; maxBytes?: number; timeoutMs?: number } = {},
+  options: { fetchFn?: typeof fetch; maxBytes?: number; timeoutMs?: number; redirect?: RequestRedirect } = {},
 ): Promise<FetchedImage> {
-  const { fetchFn = fetch, maxBytes = MAX_OUTPUT_BYTES, timeoutMs = DEFAULT_OUTPUT_TIMEOUT_MS } = options;
+  const { fetchFn = fetch, maxBytes = MAX_OUTPUT_BYTES, timeoutMs = DEFAULT_OUTPUT_TIMEOUT_MS, redirect } = options;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
@@ -210,7 +210,9 @@ export async function fetchOutputImage(
   });
 
   const download = async (): Promise<FetchedImage> => {
-    const response = await fetchFn(url, { signal: controller.signal });
+    // The redirect mode is the caller's choice: the default follows, a provider whose
+    // output must not be redirected away passes "error".
+    const response = await fetchFn(url, { signal: controller.signal, ...(redirect ? { redirect } : {}) });
     if (!response.ok) return { ok: false, error: `output fetch failed: HTTP ${response.status}` };
     const declared = Number(response.headers.get("content-length"));
     if (Number.isFinite(declared) && declared > maxBytes) {

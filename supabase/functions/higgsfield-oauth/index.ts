@@ -13,7 +13,9 @@ import {
   getValidAccessToken,
   loadConnection,
   persistTokens,
+  resolveHiggsfieldCredential,
 } from "../_shared/higgsfield-oauth.ts";
+import { listOwnHiggsfieldImageModels } from "../_shared/higgsfieldImageModels.ts";
 import { syncHiggsfieldCatalog } from "./syncCatalog.ts";
 
 const corsHeaders = {
@@ -226,6 +228,31 @@ Deno.serve(async (req) => {
         ...scoped,
         platform: platformStatus,
         user: userStatus,
+      });
+    }
+    if (action === "list_image_models") {
+      // User scope only: the list must come from the caller's own account, so
+      // the platform catalogue is never shown as a personal model list.
+      if (scope === "platform") {
+        return json({ error: "Only your own Higgsfield account can be listed" }, 403);
+      }
+      let credential;
+      try {
+        credential = await resolveHiggsfieldCredential(db, caller.userId, { require: "byo" });
+      } catch (e) {
+        if (e instanceof HiggsfieldAuthError) {
+          return json({ error: e.message, error_code: "ai_byo_not_connected" }, 409);
+        }
+        throw e;
+      }
+      const models = await listOwnHiggsfieldImageModels(db, caller.userId, credential);
+      return json({
+        success: true,
+        models: models.map((model) => ({
+          id: model.id,
+          name: model.name,
+          aspect_ratios: model.aspectRatios,
+        })),
       });
     }
     if (action === "disconnect") {

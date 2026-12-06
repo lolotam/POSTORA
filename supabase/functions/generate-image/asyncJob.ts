@@ -4,7 +4,14 @@ const KICK_TIMEOUT_MS = 10_000;
 
 export function buildEnqueueArgs(
   userId: string,
-  input: { prompt: string; requestedModel?: string; aspectRatio?: string; quality?: string },
+  input: {
+    prompt: string;
+    requestedModel?: string;
+    aspectRatio?: string;
+    quality?: string;
+    /** Which account may pay. Absent keeps the legacy routing. */
+    imageSource?: "platform" | "byo";
+  },
   references: ReferenceInput[],
 ) {
   return {
@@ -15,6 +22,8 @@ export function buildEnqueueArgs(
       aspectRatio: input.aspectRatio ?? null,
       quality: input.quality ?? null,
       requestedModel: input.requestedModel ?? null,
+      // The source travels with the job so the worker knows whose account pays.
+      ...(input.imageSource ? { image_source: input.imageSource } : {}),
       // Non-terminal job params are scanned by the media-retention sweep, so a queued
       // job's library references stay protected until the worker has read them.
       reference_urls: references.map((r) => r.url).filter((u) => !u.startsWith("data:")),

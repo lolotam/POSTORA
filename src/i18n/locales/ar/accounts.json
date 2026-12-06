@@ -169,6 +169,13 @@
       "disconnect": "فصل"
     },
     "connectedAs": "متوصل باسم {{account}}",
+    "defaultSource": {
+      "label": "مصدر الصور الافتراضي",
+      "automatic": "تلقائي — حسابي بيتستخدم لما نموذج Higgsfield يشتغل",
+      "platform": "خطة Postora — بيتحسب من حصة خطتي",
+      "byo": "حساب Higgsfield بتاعي — مش بيستخدم خطتي",
+      "hint": "ده الافتراضي في مولد الصور. تقدر تغير المصدر لكل توليد."
+    },
     "errors": {
       "noAuthUrl": "Higgsfield مرجعش رابط تفويض",
       "unknown": "خطأ غير معروف"

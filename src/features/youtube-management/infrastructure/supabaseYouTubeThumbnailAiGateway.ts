@@ -1,5 +1,10 @@
 import { supabase } from "@/integrations/supabase/client";
 import { resolveAiImageResponse } from "@/lib/aiGenerationJobWatcher";
+import {
+  AI_IMAGE_TRIAL_EXHAUSTED,
+  AiImageTrialExhaustedError,
+  readAiImageInvokeError,
+} from "@/lib/aiImageErrors";
 import type { YouTubeThumbnailAiGateway } from "../application/ports";
 
 // Bounded timeout for the initial generate-image submission call.
@@ -36,7 +41,15 @@ export class SupabaseYouTubeThumbnailAiGateway implements YouTubeThumbnailAiGate
       timeout: YOUTUBE_THUMBNAIL_AI_SUBMIT_TIMEOUT_MS,
       ...(params.signal ? { signal: params.signal } : {}),
     });
-    if (error) throw error;
+    if (error) {
+      // The server's own reason travels with the failure, so the UI can tell
+      // a spent Free trial (which has an upgrade path) from a provider error.
+      const failure = await readAiImageInvokeError(error);
+      if (failure.code === AI_IMAGE_TRIAL_EXHAUSTED) {
+        throw new AiImageTrialExhaustedError(failure.message || "Free AI images used up");
+      }
+      throw error;
+    }
 
     const data = await resolveAiImageResponse(raw);
     if (!data) throw new Error("Image generation failed");

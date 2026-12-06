@@ -564,66 +564,107 @@ async function refreshByoConnection(
   return tokens.access_token;
 }
 
-/** Resolve BYO first; a BYO connection is never silently replaced by platform credentials. */
-export async function resolveHiggsfieldCredential(
+/** Which credential a caller is allowed to spend. */
+export interface HiggsfieldCredentialRequirement {
+  /**
+   * "platform" resolves the admin's account only, so a connected user's own
+   * account is never touched. "byo" resolves the user's own account only and
+   * throws when there is none, so the caller can ask the user to connect
+   * instead of silently spending the platform's account.
+   */
+  require?: "platform" | "byo";
+}
+
+/**
+ * Resolve the user's own Higgsfield credential.
+ *
+ * Returns null when the user has no connection at all. A connection that
+ * exists but cannot be used is an error, not a miss: falling back to the
+ * platform token there would bill the admin for the user's own generation.
+ */
+async function resolveByoCredential(
   supabaseAdmin: { from: (table: string) => any },
   userId: string,
-): Promise<HiggsfieldCredential> {
+): Promise<HiggsfieldCredential | null> {
   const { data: byo, error: byoError } = await supabaseAdmin
     .from("higgsfield_connections")
         .select("access_token, refresh_token, expires_at, scope, account_id, account_email, meta")
     .eq("user_id", userId)
     .maybeSingle();
   if (byoError) throw new Error(`Higgsfield connection lookup failed: ${byoError.message}`);
-  if (byo) {
-    const expiresAt = byo.expires_at ? Date.parse(byo.expires_at) : NaN;
-    if (
-      byo.access_token &&
-      (!Number.isFinite(expiresAt) || expiresAt - Date.now() > REFRESH_SKEW_MS)
-    ) {
+  if (!byo) return null;
+  const expiresAt = byo.expires_at ? Date.parse(byo.expires_at) : NaN;
+  if (
+    byo.access_token &&
+    (!Number.isFinite(expiresAt) || expiresAt - Date.now() > REFRESH_SKEW_MS)
+  ) {
+    return {
+      accessToken: byo.access_token,
+      source: "byo",
+      accountId: byo.account_id ?? byo.account_email ?? null,
+      refresh: () => refreshByoConnection(supabaseAdmin, userId),
+    };
+  }
+  if (byo.refresh_token) {
+    const { data: client } = await supabaseAdmin
+      .from("oauth_clients")
+      .select("client_id, client_secret, issuer, redirect_uri")
+        .eq("provider_code", HIGGSFIELD_PROVIDER_CODE)
+        .eq("redirect_uri", byo.meta?.redirect_uri ?? "")
+      .maybeSingle();
+    if (client) {
+      const tokens = await refreshTokens({
+        client: client as OAuthClient,
+        refreshToken: byo.refresh_token,
+      });
+      const { error } = await supabaseAdmin
+        .from("higgsfield_connections")
+        .update({
+          access_token: tokens.access_token,
+          refresh_token: tokens.refresh_token ?? byo.refresh_token,
+          expires_at: tokens.expires_at,
+          scope: tokens.scope ?? byo.scope,
+          account_id: tokens.account_id ?? byo.account_id,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("user_id", userId);
+      if (error) throw new Error(`Failed to persist Higgsfield BYO refresh: ${error.message}`);
       return {
-        accessToken: byo.access_token,
+        accessToken: tokens.access_token,
         source: "byo",
-        accountId: byo.account_id ?? byo.account_email ?? null,
+        accountId: tokens.account_id ?? byo.account_id ?? byo.account_email ?? null,
         refresh: () => refreshByoConnection(supabaseAdmin, userId),
       };
     }
-    if (byo.refresh_token) {
-      const { data: client } = await supabaseAdmin
-        .from("oauth_clients")
-        .select("client_id, client_secret, issuer, redirect_uri")
-          .eq("provider_code", HIGGSFIELD_PROVIDER_CODE)
-          .eq("redirect_uri", byo.meta?.redirect_uri ?? "")
-        .maybeSingle();
-      if (client) {
-        const tokens = await refreshTokens({
-          client: client as OAuthClient,
-          refreshToken: byo.refresh_token,
-        });
-        const { error } = await supabaseAdmin
-          .from("higgsfield_connections")
-          .update({
-            access_token: tokens.access_token,
-            refresh_token: tokens.refresh_token ?? byo.refresh_token,
-            expires_at: tokens.expires_at,
-            scope: tokens.scope ?? byo.scope,
-            account_id: tokens.account_id ?? byo.account_id,
-            updated_at: new Date().toISOString(),
-          })
-          .eq("user_id", userId);
-        if (error) throw new Error(`Failed to persist Higgsfield BYO refresh: ${error.message}`);
-        return {
-          accessToken: tokens.access_token,
-          source: "byo",
-          accountId: tokens.account_id ?? byo.account_id ?? byo.account_email ?? null,
-          refresh: () => refreshByoConnection(supabaseAdmin, userId),
-        };
-      }
+  }
+  throw new HiggsfieldAuthError(
+    "HIGGSFIELD_REAUTH_REQUIRED",
+    "Reconnect your Higgsfield account.",
+  );
+}
+
+/**
+ * Resolve a Higgsfield credential.
+ *
+ * Without `opts.require` the behaviour is unchanged: the user's own
+ * connection first, the platform account otherwise. `require` narrows it, so a
+ * platform-paid job can never run on the user's own token and an own-account
+ * job can never run on the platform's token.
+ */
+export async function resolveHiggsfieldCredential(
+  supabaseAdmin: HiggsfieldAdminClient,
+  userId: string,
+  opts: HiggsfieldCredentialRequirement = {},
+): Promise<HiggsfieldCredential> {
+  if (opts.require !== "platform") {
+    const byo = await resolveByoCredential(supabaseAdmin, userId);
+    if (byo) return byo;
+    if (opts.require === "byo") {
+      throw new HiggsfieldAuthError(
+        "HIGGSFIELD_NOT_CONNECTED",
+        "Connect your Higgsfield account in Settings to use your own models.",
+      );
     }
-    throw new HiggsfieldAuthError(
-      "HIGGSFIELD_REAUTH_REQUIRED",
-      "Reconnect your Higgsfield account.",
-    );
   }
   const platform = await loadConnection(supabaseAdmin);
   if (platform?.access_token) {
@@ -670,3 +711,11 @@ export async function consumeOAuthState(
     throw new Error("Authorization state belongs to a different user");
   return data as OAuthState;
 }
+
+/**
+ * The client seam `resolveHiggsfieldCredential` takes.
+ *
+ * That resolver only hands the client to the readers it calls, so the query
+ * surface stays with those readers; the seam stays opaque here on purpose.
+ */
+export type HiggsfieldAdminClient = { from: (table: string) => unknown };
