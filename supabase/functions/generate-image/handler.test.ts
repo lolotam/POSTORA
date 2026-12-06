@@ -26,6 +26,8 @@ interface FakeOptions {
   byoJobCount?: number;
   googleOk?: boolean;
   higgsfieldUnknown?: boolean;
+  /** The Higgsfield tool call answers with a finished image instead of timing out. */
+  higgsfieldSucceed?: boolean;
 }
 
 function fakeClient(opts: FakeOptions) {
@@ -127,7 +129,22 @@ function run(body: unknown, opts: Partial<FakeOptions> = {}) {
     if (url.endsWith("/functions/v1/ai-image-worker")) return new Response("{}", { status: 202 });
     if (url === "https://mcp.higgsfield.ai/mcp") {
       const rpc = JSON.parse(String(init?.body));
-      if (rpc.method === "tools/call") throw new DOMException("generation timed out", "TimeoutError");
+      if (rpc.method === "tools/call") {
+        if (!opts.higgsfieldSucceed) throw new DOMException("generation timed out", "TimeoutError");
+        return Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            structuredContent: {
+              generation: {
+                id: "0d9d0f2c-1c4a-4a1a-9f0e-3a6b1d2c4e5f",
+                status: "completed",
+                results: { rawUrl: "https://cdn.higgsfield.ai/generated.png" },
+              },
+            },
+          },
+        });
+      }
       return Response.json({ jsonrpc: "2.0", id: rpc.id, result: {} });
     }
     if (!url.includes(":generateContent")) throw new Error(`unexpected fetch ${url}`);
@@ -192,6 +209,32 @@ Deno.test("an unknown provider outcome is not refunded", async () => {
   const { res, json, calls } = await run({ prompt: "a cat" }, { higgsfieldUnknown: true });
   assertEquals(res.status, 200);
   assertEquals(json.error_code, "ai_outcome_unknown");
+  assertEquals(rpcArgs(calls, "settle_ai_image_admission"), { p_admission_id: "adm-1", p_refund: false });
+});
+
+// An untagged request runs on the user's own Higgsfield account when they
+// have one, so no Free trial unit may be spent on it. An explicit platform
+// request always spends the unit: the platform was asked to pay.
+
+Deno.test("an untagged request paid by the user's own account refunds the trial unit", async () => {
+  const { res, json, calls } = await run({ prompt: "a cat" }, {
+    higgsfieldUnknown: true,
+    higgsfieldSucceed: true,
+    byoConnected: true,
+  });
+  assertEquals(res.status, 200);
+  assertEquals(json.imageUrl, "https://cdn.higgsfield.ai/generated.png");
+  assertEquals(rpcArgs(calls, "settle_ai_image_admission"), { p_admission_id: "adm-1", p_refund: true });
+});
+
+Deno.test("an explicit platform request that succeeds does not refund the trial unit", async () => {
+  const { res, json, calls } = await run({ prompt: "a cat", source: "platform" }, {
+    higgsfieldUnknown: true,
+    higgsfieldSucceed: true,
+    byoConnected: true,
+  });
+  assertEquals(res.status, 200);
+  assertEquals(json.imageUrl, "https://cdn.higgsfield.ai/generated.png");
   assertEquals(rpcArgs(calls, "settle_ai_image_admission"), { p_admission_id: "adm-1", p_refund: false });
 });
 

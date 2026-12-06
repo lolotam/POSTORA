@@ -27,6 +27,11 @@
 --       admission; a second completion is a no-op
 --   F   grants, RLS, search_path, get_my_ai_image_access (caller only),
 --       the purge cron
+--   G   the delete trigger and the own-account refund
+--       (20261206120300): deleting an undispatched queued job refunds the
+--       trial unit, deleting a dispatched running job settles without a
+--       refund, an untagged job that succeeded on the user's own account
+--       refunds, and a job tagged image_source = 'platform' does not
 --
 -- Cross-session behaviour (the advisory lock, 30 parallel admissions, the
 -- same request id ten times, two users not blocking each other) is in
@@ -136,6 +141,11 @@ UPDATE public.subscription_plans SET features = '["AI Image Generation (50/hour,
 
 \ir ../migrations/20261206120000_ai_image_plan_limits_free_trial.sql
 \ir ../migrations/20261206120000_ai_image_plan_limits_free_trial.sql
+-- The delete trigger and the own-account refund are applied on top of Migration
+-- A: A re-creates settle_ai_image_admission_on_job_end, so the newer body has to
+-- come after it. Twice, because every file in this directory is idempotent.
+\ir ../migrations/20261206120300_ai_image_admission_job_delete.sql
+\ir ../migrations/20261206120300_ai_image_admission_job_delete.sql
 
 DO $a1$
 BEGIN
@@ -782,6 +792,79 @@ BEGIN
 END
 $f10$;
 RESET ROLE;
+
+-- ===========================================================================
+-- G  the delete trigger and the own-account refund (20261206120300)
+-- ===========================================================================
+DO $g$
+DECLARE
+  j uuid;
+  tok uuid;
+  adm uuid;
+  ok boolean;
+  r jsonb;
+BEGIN
+  -- G0 the delete trigger exists once, and nobody can run it by hand
+  ASSERT (SELECT count(*) FROM pg_trigger t WHERE t.tgrelid = 'public.ai_generation_jobs'::regclass
+             AND t.tgname = 'ai_image_admission_settle_on_job_delete' AND NOT t.tgisinternal) = 1,
+    'G0 one delete settle trigger';
+  ASSERT NOT has_function_privilege('service_role', 'public.settle_ai_image_admission_on_job_delete()', 'EXECUTE')
+     AND NOT has_function_privilege('authenticated', 'public.settle_ai_image_admission_on_job_delete()', 'EXECUTE')
+     AND NOT has_function_privilege('anon', 'public.settle_ai_image_admission_on_job_delete()', 'EXECUTE'),
+    'G0 the delete trigger function is executable by nobody';
+
+  -- G1 a queued job that is deleted before it ran refunds the trial unit:
+  --    nothing was billed, so the unit must come back
+  r := pg_temp.aia_admit(pg_temp.aia_user(75), 'delete-req-0001', true, '{"prompt":"p"}'::jsonb);
+  adm := (r ->> 'admission_id')::uuid;
+  j := (r ->> 'job_id')::uuid;
+  ASSERT pg_temp.aia_used(pg_temp.aia_user(75)) = 1 AND pg_temp.aia_state(j) = 'reserved', 'G1 charged and reserved';
+  DELETE FROM public.ai_generation_jobs WHERE id = j;
+  ASSERT (SELECT state FROM public.ai_image_admissions WHERE id = adm) = 'refunded'
+     AND pg_temp.aia_used(pg_temp.aia_user(75)) = 0,
+    'G1 deleting an undispatched queued job refunds the trial unit';
+
+  -- G2 a running job that was already dispatched and is then deleted settles
+  --    without a refund: the provider may already have billed it
+  r := pg_temp.aia_admit(pg_temp.aia_user(76), 'delete-req-0002', true, '{"prompt":"p"}'::jsonb);
+  adm := (r ->> 'admission_id')::uuid;
+  j := (r ->> 'job_id')::uuid;
+  UPDATE public.ai_generation_jobs SET status = 'running', claim_token = gen_random_uuid(), claimed_at = now(),
+         attempts = 1, dispatched_at = now() WHERE id = j;
+  DELETE FROM public.ai_generation_jobs WHERE id = j;
+  ASSERT (SELECT state FROM public.ai_image_admissions WHERE id = adm) = 'settled'
+     AND pg_temp.aia_used(pg_temp.aia_user(76)) = 1,
+    'G2 deleting a dispatched running job settles without a refund';
+
+  -- G3 an untagged job that ran on the user's OWN account gives the trial
+  --    unit back: the user paid Higgsfield, so Postora must not charge them
+  r := pg_temp.aia_admit(pg_temp.aia_user(77), 'byo-req-0001', true, '{"prompt":"p"}'::jsonb);
+  adm := (r ->> 'admission_id')::uuid;
+  j := (r ->> 'job_id')::uuid;
+  tok := gen_random_uuid();
+  UPDATE public.ai_generation_jobs SET status = 'running', claim_token = tok, claimed_at = now(), attempts = 1,
+         dispatched_at = now() WHERE id = j;
+  ok := public.complete_ai_image_job(j, tok, 'succeeded', 'https://x.invalid/i.png', NULL, NULL, 'higgsfield', 'm',
+                                     'byo', '{}'::jsonb);
+  ASSERT ok AND (SELECT state FROM public.ai_image_admissions WHERE id = adm) = 'refunded'
+     AND pg_temp.aia_used(pg_temp.aia_user(77)) = 0,
+    'G3 an untagged job that succeeded on the own account refunds the trial unit';
+
+  -- G4 a job tagged image_source = 'platform' keeps its unit even when the
+  --    row reports the own account: the tag says the platform was asked to pay
+  r := pg_temp.aia_admit(pg_temp.aia_user(78), 'platform-req-0001', true, '{"prompt":"p","image_source":"platform"}'::jsonb);
+  adm := (r ->> 'admission_id')::uuid;
+  j := (r ->> 'job_id')::uuid;
+  tok := gen_random_uuid();
+  UPDATE public.ai_generation_jobs SET status = 'running', claim_token = tok, claimed_at = now(), attempts = 1,
+         dispatched_at = now() WHERE id = j;
+  ok := public.complete_ai_image_job(j, tok, 'succeeded', 'https://x.invalid/i.png', NULL, NULL, 'higgsfield', 'm',
+                                     'byo', '{}'::jsonb);
+  ASSERT ok AND (SELECT state FROM public.ai_image_admissions WHERE id = adm) = 'settled'
+     AND pg_temp.aia_used(pg_temp.aia_user(78)) = 1,
+    'G4 a job tagged image_source = platform keeps the trial unit';
+END
+$g$;
 
 ROLLBACK;
 \echo '=== ai_image_admission: ALL CHECKS PASSED ==='
