@@ -624,40 +624,46 @@ restore_armed_db_connections() {
 # RESTORE THROUGH THE LIVE LOCK SESSION.
 #
 # The lock session holds BOTH advisory locks, so it can check the OID and run
-# the ALTER DATABASE with no competing run in between. It answers with one
-# sentinel line: 'restored', 'mismatch' or 'absent'.
+# the ALTER DATABASE with no competing run in between. It answers with ONE
+# tagged line: 'restored', 'mismatch' or 'absent'.
 restore_via_lock_session() {
-  local outcome=""
+  local tag="res_${RANDOM}_$$" outcome=""
   {
-    printf "%s\n" "\\set armed_db '$ARMED_RESTORE_DB'" \
-      "\\set armed_oid '$ARMED_RESTORE_OID'" \
-      "\\set armed_allow '$ARMED_RESTORE_ALLOW'"
-    cat <<'SQL'
-SELECT CASE
-         WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = :'armed_db')
-           THEN 'absent'
-         WHEN (SELECT oid::text FROM pg_catalog.pg_database WHERE datname = :'armed_db') <> :'armed_oid'
-           THEN 'mismatch'
-         ELSE 'restore'
-       END;
+    printf "\\set armed_db '%s'\n" "$ARMED_RESTORE_DB"
+    printf "\\set armed_oid '%s'\n" "$ARMED_RESTORE_OID"
+  } >&4
+  outcome="$(lock_session_rpc "$tag" <<'SQL'
+CASE
+  WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = :'armed_db') THEN 'absent'
+  WHEN (SELECT oid::text FROM pg_catalog.pg_database WHERE datname = :'armed_db') <> :'armed_oid' THEN 'mismatch'
+  ELSE 'restore'
+END
 SQL
-  } >&4
-  if ! IFS= read -r -t 30 outcome <&3; then
-    return 0
-  fi
-  if [ "$outcome" != "restore" ]; then
-    printf '%s' "$outcome"
-    return 0
-  fi
+  )" || outcome=""
+  case "$outcome" in
+    absent|mismatch)
+      printf '%s' "$outcome"
+      return 0
+      ;;
+    restore) : ;;
+    *)
+      # The lock session did not answer (or answered something unexpected).
+      # It is closed BEFORE the fresh session tries to take the advisory lock,
+      # otherwise that session could never acquire it.
+      echo "db-harness: warning: the lock session did not answer the restore request" >&2
+      kill_lock_session
+      return 0
+      ;;
+  esac
+  # The ALTER and its tagged sentinel, in the SAME session (it holds both
+  # locks). :armed_allow is allowlisted as true|false, so it expands to the SQL
+  # boolean keyword and never to a quoted identifier.
   {
-    printf "%s\n" "\\set armed_db '$ARMED_RESTORE_DB'" \
-      "\\set armed_allow '$ARMED_RESTORE_ALLOW'"
-    printf "%s\n" 'ALTER DATABASE :"armed_db" WITH ALLOW_CONNECTIONS :"armed_allow";'
-    printf "%s\n" "SELECT 'restored';"
+    printf "\\set armed_allow '%s'\n" "$ARMED_RESTORE_ALLOW"
+    printf "ALTER DATABASE :\"armed_db\" WITH ALLOW_CONNECTIONS :armed_allow;\n"
+    printf "SELECT '%s|restored';\n" "$tag"
   } >&4
-  if ! IFS= read -r -t 30 outcome <&3; then
-    return 0
-  fi
+  outcome="$(lock_session_await "$tag")" || outcome=""
   printf '%s' "$outcome"
 }
 
@@ -665,29 +671,33 @@ SQL
 #
 # One psql invocation: the advisory lock is taken, the OID is checked and the
 # ALTER DATABASE runs in the SAME session, so no competing run can interleave.
-# Two bounded attempts, a second apart.
+# The attempt is bounded (a connect and a statement timeout) and it is only
+# repeated while the lock could not be taken.
 restore_via_fresh_session() {
   local attempt outcome=""
   for attempt in 1 2; do
-    outcome="$(psql -X -q -A -t --no-psqlrc -v ON_ERROR_STOP=1 "$LOCK_URL" \
+    outcome="$(PGCONNECT_TIMEOUT=5 PGOPTIONS='-c lock_timeout=5000 -c statement_timeout=5000' \
+      psql -X -q -A -t --no-psqlrc -v ON_ERROR_STOP=1 "$LOCK_URL" \
       -v "armed_db=$ARMED_RESTORE_DB" -v "armed_oid=$ARMED_RESTORE_OID" \
       -v "armed_allow=$ARMED_RESTORE_ALLOW" 2>/dev/null <<'SQL'
-SELECT CASE
-         WHEN NOT pg_try_advisory_lock(hashtext('postora_db_harness'), hashtext(:'armed_db'))
-           THEN 'locked'
-         WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = :'armed_db')
-           THEN 'absent'
-         WHEN (SELECT oid::text FROM pg_catalog.pg_database WHERE datname = :'armed_db') <> :'armed_oid'
-           THEN 'mismatch'
-         ELSE 'restore'
-       END AS outcome,
-       (SELECT count(*) FROM pg_catalog.pg_database
-         WHERE datname = :'armed_db' AND oid::text = :'armed_oid') = 1 AS oid_matches
-\gset
-\if :oid_matches
-ALTER DATABASE :"armed_db" WITH ALLOW_CONNECTIONS :"armed_allow";
+SELECT pg_try_advisory_lock(hashtext('postora_db_harness'), hashtext(:'armed_db')) AS lock_ok \gset
+\if :lock_ok
+  SELECT CASE
+           WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = :'armed_db') THEN 'absent'
+           WHEN (SELECT oid::text FROM pg_catalog.pg_database WHERE datname = :'armed_db') <> :'armed_oid' THEN 'mismatch'
+           ELSE 'restore'
+         END AS outcome,
+         (SELECT count(*) FROM pg_catalog.pg_database
+           WHERE datname = :'armed_db' AND oid::text = :'armed_oid') = 1 AS oid_matches \gset
+  \if :oid_matches
+    ALTER DATABASE :"armed_db" WITH ALLOW_CONNECTIONS :armed_allow;
+    SELECT 'restored';
+  \else
+    SELECT :'outcome';
+  \endif
+\else
+  SELECT 'locked';
 \endif
-SELECT CASE WHEN :'oid_matches'::boolean THEN 'restored' ELSE :'outcome' END;
 SQL
     )" || outcome=""
     case "$outcome" in
@@ -696,6 +706,19 @@ SQL
     esac
   done
   printf '%s' "$outcome"
+}
+
+# PUBLISH THE ACTIVE COMMAND, ATOMICALLY.
+#
+# One file holds the client pid and the application name of the command that
+# is running right now. It is written to a temporary file and renamed, so a
+# reader never sees a half-written record.
+publish_active_command() {
+  local pid="$1" app="$2"
+  [ -n "${HARNESS_LOCK_DIR:-}" ] || return 0
+  local tmp="$HARNESS_LOCK_DIR/active.$$.$RANDOM"
+  printf '%s|%s' "$pid" "$app" > "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$HARNESS_LOCK_DIR/active" 2>/dev/null || true
 }
 
 # STOP THE ACTIVE FOREGROUND DATABASE COMMAND.
@@ -709,23 +732,29 @@ SQL
 # it talks to the client again, so the server side is terminated by its
 # application name first.
 kill_active_psql() {
-  if [ -z "${HARNESS_LOCK_DIR:-}" ] || [ ! -f "$HARNESS_LOCK_DIR/active_pid" ]; then
+  if [ -z "${HARNESS_LOCK_DIR:-}" ] || [ ! -f "$HARNESS_LOCK_DIR/active" ]; then
     return 0
   fi
   local pid app
-  pid="$(cat "$HARNESS_LOCK_DIR/active_pid" 2>/dev/null || true)"
-  app="$(cat "$HARNESS_LOCK_DIR/active_app" 2>/dev/null || true)"
+  # ONE file, ONE read: the pid and the application name can never come from
+  # two different records.
+  IFS='|' read -r pid app < "$HARNESS_LOCK_DIR/active" 2>/dev/null || true
+  # The CLIENT first: it unblocks a command that is still waiting for its gate
+  # and it stops the command from reading more input.
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
+  # Then the SERVER side, with a bounded attempt: a server that does not
+  # answer must never hang the run.
   if [ -n "$app" ]; then
-    psql -X -q -A -t --no-psqlrc -v ON_ERROR_STOP=1 "$LOCK_URL" \
+    PGCONNECT_TIMEOUT=3 PGOPTIONS='-c statement_timeout=3000' \
+      psql -X -q -A -t --no-psqlrc -v ON_ERROR_STOP=1 "$LOCK_URL" \
       -v "active_app=$app" >/dev/null 2>&1 <<'SQL' || true
 SELECT pg_terminate_backend(pid)
   FROM pg_stat_activity
  WHERE application_name = :'active_app'
    AND pid <> pg_backend_pid();
 SQL
-  fi
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    kill -TERM "$pid" 2>/dev/null || true
   fi
   :
 }
@@ -736,6 +765,13 @@ SQL
 # an interrupted run) can terminate it immediately - on the client AND on the
 # server. Its exit code is returned unchanged, and `wait` inside the function
 # is not aborted by set -e (the status is captured first).
+#
+# THE STDIN PROBLEM. A background command does NOT inherit the shell's stdin
+# in a non-interactive shell: psql would read from /dev/null and every
+# statement of a heredoc or a redirected file would be LOST. The stdin is
+# therefore handed over explicitly (<&0), and the GATE makes sure psql only
+# starts once the active command is published - otherwise a killer could find
+# a running command that is not recorded yet.
 run_guarded_psql() {
   local rc=0
   local app="db_harness_guard_$$_${RANDOM}"
@@ -754,17 +790,105 @@ run_guarded_psql() {
       *) args+=("$arg") ;;
     esac
   done
-  psql "${args[@]}" &
+  if [ -z "${HARNESS_LOCK_DIR:-}" ]; then
+    # No lock directory: no guard, but the stdin still has to reach psql.
+    psql "${args[@]}" <&0 &
+    local pid=$!
+    wait "$pid" || rc=$?
+    return "$rc"
+  fi
+  local gate="$HARNESS_LOCK_DIR/gate.$$.$RANDOM"
+  mkfifo "$gate" 2>/dev/null || true
+  ( IFS= read -r _ < "$gate" && exec psql "${args[@]}" ) <&0 &
   local pid=$!
-  if [ -n "${HARNESS_LOCK_DIR:-}" ]; then
-    printf '%s' "$pid" > "$HARNESS_LOCK_DIR/active_pid" 2>/dev/null || true
-    printf '%s' "$app" > "$HARNESS_LOCK_DIR/active_app" 2>/dev/null || true
-  fi
+  publish_active_command "$pid" "$app"
+  printf 'go\n' > "$gate" 2>/dev/null || true
   wait "$pid" || rc=$?
-  if [ -n "${HARNESS_LOCK_DIR:-}" ]; then
-    rm -f "$HARNESS_LOCK_DIR/active_pid" "$HARNESS_LOCK_DIR/active_app" 2>/dev/null || true
-  fi
+  rm -f "$gate" 2>/dev/null || true
+  rm -f "$HARNESS_LOCK_DIR/active" 2>/dev/null || true
   return "$rc"
+}
+
+# A TAGGED REPLY OVER THE LOCK SESSION.
+#
+# The FIFO is a STREAM: a reply that an earlier query left in it can still be
+# sitting in the pipe. Every reply therefore carries a tag, and a reply with
+# another tag is skipped, so a stale line can never be mistaken for the
+# answer. Returns the payload after the tag, or non-zero on timeout/EOF.
+lock_session_await() {
+  local tag="$1" line=""
+  while IFS= read -r -t 15 line <&3; do
+    case "$line" in
+      "$tag|"*)
+        printf '%s' "${line#"$tag"|}"
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+# A TAGGED RPC OVER THE LOCK SESSION.
+#
+# The SQL arrives on stdin as an EXPRESSION; it is sent as
+# "SELECT '<tag>|' || (<expression>);" and the tagged reply is read back.
+lock_session_rpc() {
+  local tag="$1"
+  local sql="" line=""
+  while IFS= read -r line; do
+    sql="$sql$line
+"
+  done
+  {
+    printf "SELECT '%s|' || (\n%s\n);\n" "$tag" "$sql"
+  } >&4
+  lock_session_await "$tag"
+}
+
+# CLOSE THE LOCK SESSION CLEANLY.
+#
+# The session holds both advisory locks, so it has to go before another
+# session can take them.
+kill_lock_session() {
+  if [ -n "${HARNESS_LOCK_PID:-}" ]; then
+    kill "$HARNESS_LOCK_PID" 2>/dev/null || true
+    wait "$HARNESS_LOCK_PID" 2>/dev/null || true
+    HARNESS_LOCK_PID=""
+  fi
+}
+
+# ASSERT THE LOCK IS STILL HELD.
+#
+# A heartbeat over the lock session itself: the same backend, and BOTH
+# advisory locks still granted. It is called before every step that touches
+# the databases, so a run that lost its lock stops instead of carrying on.
+assert_harness_locks_alive() {
+  if [ -z "$HARNESS_LOCK_PID" ] || ! kill -0 "$HARNESS_LOCK_PID" 2>/dev/null; then
+    echo "db-harness: FATAL: the maintenance lock session died unexpectedly; aborting active run" >&2
+    exit 143
+  fi
+  local tag="hb_${RANDOM}_$$" answer=""
+  answer="$(lock_session_rpc "$tag" <<'SQL'
+CASE
+  WHEN (SELECT count(*)
+          FROM pg_stat_activity
+         WHERE pid = :'lock_pid'::int
+           AND to_char(backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = :'lock_start') = 1
+   AND (SELECT count(DISTINCT objid)
+          FROM pg_locks
+         WHERE pid = pg_backend_pid()
+           AND locktype = 'advisory'
+           AND granted
+           AND classid = hashtext('postora_db_harness')) = 2
+  THEN 'ok'
+  ELSE 'lost'
+END
+SQL
+  )" || answer=""
+  if [ "$answer" != "ok" ]; then
+    echo "db-harness: FATAL: the maintenance lock is no longer held; aborting active run" >&2
+    exit 143
+  fi
 }
 
 # THE LOCK WATCHDOG.
@@ -880,6 +1004,9 @@ harness_cleanup() {
   if [ -n "${ERR:-}" ]; then
     rm -f "$ERR" "$OUT" "$BOTH" 2>/dev/null || true
   fi
+  if [ -n "${BASELINE_TMP:-}" ]; then
+    rm -f "$BASELINE_TMP" 2>/dev/null || true
+  fi
   :
 }
 trap harness_cleanup EXIT
@@ -940,6 +1067,12 @@ SQL
   fi
   LOCK_BACKEND_PID="${identity%%|*}"
   LOCK_BACKEND_START="${identity#*|}"
+  # The heartbeat compares the session's CURRENT identity with this one, so a
+  # session that was restarted under the same name is detected.
+  {
+    printf "\\set lock_pid '%s'\n" "$LOCK_BACKEND_PID"
+    printf "\\set lock_start '%s'\n" "$LOCK_BACKEND_START"
+  } >&4
 
   # Both locks must really be granted by THIS session.
   {
@@ -1013,9 +1146,13 @@ recreate_disposable_db() {
     fail 2 "REFUSING: the staging database name '$stg_db' collides with the maintenance or the target database"
   fi
 
-  psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "create database \"$stg_db\"" \
+  # Every DDL below runs under the run's guard: the lock is checked first and
+  # the command itself is tracked, so a lost lock stops it immediately.
+  assert_harness_locks_alive
+  run_guarded_psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "create database \"$stg_db\"" \
     || fail 2 "could not create the staging database '$stg_db'"
-  if ! psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
+  assert_harness_locks_alive
+  if ! run_guarded_psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
     -c "comment on database \"$stg_db\" is 'postora_disposable_harness:${HARNESS_RUN_ID}'"; then
     # The staging database carries NO marker yet, so it is 'foreign' and
     # drop_owned_disposable_db would refuse it - and its exit would mask the
@@ -1103,14 +1240,16 @@ SQL
     ARMED_RESTORE_DB="$target_db"
     ARMED_RESTORE_OID="${old_identity%%|*}"
     ARMED_RESTORE_ALLOW="${old_identity#*|}"
-    if ! psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
+    assert_harness_locks_alive
+    if ! run_guarded_psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
       -c "alter database \"$target_db\" with allow_connections false"; then
       restore_armed_db_connections || true
       drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" \
         || echo "db-harness: warning: the staging database '$stg_db' was left in place" >&2
       fail 2 "could not close database '$target_db' to new connections"
     fi
-    psql "${PSQL_COMMON[@]}" "$DB_URL" -Atq \
+    assert_harness_locks_alive
+    run_guarded_psql "${PSQL_COMMON[@]}" "$DB_URL" -Atq \
       -v "target_db=$target_db" >/dev/null 2>&1 <<'SQL' || true
 SELECT pg_terminate_backend(pid)
   FROM pg_stat_activity
@@ -1118,13 +1257,17 @@ SELECT pg_terminate_backend(pid)
    AND pid <> pg_backend_pid()
 SQL
 
-    # THE SWAP: both renames in ONE transaction. A failure rolls the first
-    # rename back, so the target is never left missing.
-    if ! psql "${PSQL_COMMON[@]}" "$DB_URL" -v ON_ERROR_STOP=1 -q \
-      -c "BEGIN" \
-      -c "alter database \"$target_db\" rename to \"$old_db\"" \
-      -c "alter database \"$stg_db\" rename to \"$target_db\"" \
-      -c "COMMIT"; then
+    # THE SWAP: both renames in ONE transaction, sent as ONE statement stream
+    # so the server runs them in a single transaction (a failure rolls the
+    # first rename back and the target is never left missing).
+    assert_harness_locks_alive
+    if ! run_guarded_psql "${PSQL_COMMON[@]}" "$DB_URL" -v ON_ERROR_STOP=1 -q <<SQL
+BEGIN;
+ALTER DATABASE "$target_db" RENAME TO "$old_db";
+ALTER DATABASE "$stg_db" RENAME TO "$target_db";
+COMMIT;
+SQL
+    then
       # The transaction rolled back: the old database is still the target.
       restore_armed_db_connections || true
       drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" \
@@ -1152,10 +1295,13 @@ SQL
 
   # 'absent' -> no drop at all: the rename simply fails if another process
   # created an unmarked database in the meantime, and nothing is destroyed.
-  if ! psql "${PSQL_COMMON[@]}" "$DB_URL" -v ON_ERROR_STOP=1 -q \
-    -c "BEGIN" \
-    -c "alter database \"$stg_db\" rename to \"$target_db\"" \
-    -c "COMMIT"; then
+  assert_harness_locks_alive
+  if ! run_guarded_psql "${PSQL_COMMON[@]}" "$DB_URL" -v ON_ERROR_STOP=1 -q <<SQL
+BEGIN;
+ALTER DATABASE "$stg_db" RENAME TO "$target_db";
+COMMIT;
+SQL
+  then
     drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" \
       || echo "db-harness: warning: the staging database '$stg_db' was left in place" >&2
     fail 2 "could not install the disposable database '$target_db'"
@@ -1236,8 +1382,10 @@ HARNESS_URL="$(harness_url)"
 # interface takes an arbitrary connection string. Everything user-facing uses
 # this redacted form instead.
 redacted_url() {
-  # strip any user[:password]@ between the scheme and the host
-  printf '%s' "$HARNESS_URL" | sed -E 's#(://)[^/@]*@#\1***@#'
+  # The shared redactor: it masks the authority credentials AND the
+  # query-string secrets (?password=, ?sslpassword=, ...). Anything echoed to a
+  # log goes through it.
+  redact "$HARNESS_URL"
 }
 GOT_DB="$(psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -Atqc "select current_database()" 2>/dev/null)" \
   || fail 2 "could not connect to the harness database via '$(redacted_url)'
@@ -1385,8 +1533,14 @@ CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
 VECTOR_PREP
 
 assert_harness_locks_alive
-# No pipe: the psql pid has to be tracked directly, so the watchdog can stop it.
-run_guarded_psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q < <(grep -v '^CREATE SCHEMA public;$' "$BASELINE")
+# The filtered baseline goes to a FILE, and the file is what psql reads. A
+# pipeline would hand psql the pipe as its stdin - and a background command
+# does not inherit the shell's stdin, so the whole restore would be lost.
+BASELINE_TMP="$(mktemp)"
+if ! grep -v '^CREATE SCHEMA public;$' "$BASELINE" > "$BASELINE_TMP"; then
+  fail 2 "could not filter baseline schema $BASELINE"
+fi
+run_guarded_psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q < "$BASELINE_TMP"
 
 # --- 4b. supabase_vault --------------------------------------------------------
 # Production reclaim triggers delete from vault.secrets. The baseline dump is
