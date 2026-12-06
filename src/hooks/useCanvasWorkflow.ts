@@ -5,7 +5,7 @@ import { Node, Edge, type Viewport } from "@xyflow/react";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useQuotas } from "@/hooks/useQuotas";
 import { isMediaQuotaMessage, mediaQuotaHumanMessage } from "@/components/media/uploadErrors";
 import {
@@ -30,6 +30,15 @@ export const CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE =
 
 const POSTGRES_SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
 
+// These SQLSTATEs are not rejections: the server cannot tell whether the
+// statement committed, so the insert outcome stays unknown instead of being
+// reported as a confirmed rollback.
+const UNKNOWN_OUTCOME_SQLSTATES = new Set(["08007", "40003"]);
+
+// SQLSTATE class 08 (connection exception) means the session died around the
+// statement, so the same "did it commit?" ambiguity applies to every code in it.
+const UNKNOWN_OUTCOME_SQLSTATE_CLASS_PREFIX = "08";
+
 function isConfirmedDatabaseError(error: { code?: unknown } | null | undefined): boolean {
   if (!error) return false;
   const code = error.code;
@@ -37,6 +46,8 @@ function isConfirmedDatabaseError(error: { code?: unknown } | null | undefined):
   // PostgREST client/proxy codes (PGRST*) are not SQLSTATEs, so a failed
   // lookup would otherwise look like a confirmed database rejection.
   if (!POSTGRES_SQLSTATE_PATTERN.test(code) || /^PGRST/i.test(code)) return false;
+  if (UNKNOWN_OUTCOME_SQLSTATES.has(code)) return false;
+  if (code.startsWith(UNKNOWN_OUTCOME_SQLSTATE_CLASS_PREFIX)) return false;
   return true;
 }
 
@@ -63,9 +74,157 @@ export interface WorkflowData {
 }
 
 interface ExecutionResult {
-  status: "submitted" | "scheduled" | "failed";
+  status: "submitted" | "scheduled" | "failed" | "unknown";
   postId?: string;
   errors?: string[];
+}
+
+// A submission whose outcome could not be confirmed. It keeps the client
+// generated post id and the already persisted media rows so a retry can
+// reconcile the original transaction instead of creating a duplicate post.
+interface PendingUnknownSubmission {
+  userId: string;
+  fingerprint: string;
+  postId: string;
+  mediaFileIds: string[];
+}
+
+interface ReconciledPost {
+  id: string;
+  status: string | null;
+  scheduled_at: string | null;
+}
+
+type PostReconciliation =
+  | { status: "found"; post: ReconciledPost }
+  | { status: "absent" }
+  | { status: "unknown" };
+
+type PostInsertOutcome =
+  | { status: "inserted"; postId: string }
+  | { status: "rejected"; error: { message?: string; code?: string } }
+  | { status: "unknown" };
+
+// Reads the post row of an unconfirmed submission. A failed read is reported as
+// unknown so it is never mistaken for an absent row.
+async function readPostRow(postId: string): Promise<PostReconciliation> {
+  try {
+    const { data, error } = await supabase
+      .from("posts")
+      .select("id, status, scheduled_at")
+      .eq("id", postId)
+      .maybeSingle();
+    if (error) {
+      console.error("Post reconciliation read error:", error);
+      return { status: "unknown" };
+    }
+    if (data && typeof data.id === "string" && data.id.length > 0) {
+      return {
+        status: "found",
+        post: {
+          id: data.id,
+          status: data.status ?? null,
+          scheduled_at: data.scheduled_at ?? null,
+        },
+      };
+    }
+    return { status: "absent" };
+  } catch (readError) {
+    console.error("Post reconciliation read failed:", readError);
+    return { status: "unknown" };
+  }
+}
+
+// Inserts the pending post row. The outcome is only "rejected" when the
+// database confirmed the refusal, otherwise the commit status stays unknown.
+async function insertPendingPost(params: {
+  clientPostId: string;
+  userId: string;
+  caption: string;
+  platforms: string[];
+  mediaFileIds: string[];
+  publishRequestedAtIso: string | null;
+  scheduledAtIso: string | null;
+  platformSettings: Json;
+  selectedAccountIds: string[];
+}): Promise<PostInsertOutcome> {
+  try {
+    const insertResult = await supabase
+      .from("posts")
+      .insert({
+        id: params.clientPostId,
+        user_id: params.userId,
+        caption: params.caption,
+        platforms: params.platforms,
+        media_file_ids: params.mediaFileIds.length > 0 ? params.mediaFileIds : null,
+        status: "pending",
+        publish_requested_at: params.publishRequestedAtIso,
+        scheduled_at: params.scheduledAtIso,
+        metadata: {
+          platform_settings: params.platformSettings,
+          source: "canvas",
+          selected_account_ids: params.selectedAccountIds,
+        },
+      })
+      .select("id")
+      .single();
+    const post = (insertResult.data ?? null) as { id?: string } | null;
+    const error = (insertResult.error ?? null) as { message?: string; code?: string } | null;
+    if (error) {
+      return isConfirmedDatabaseError(error)
+        ? { status: "rejected", error }
+        : { status: "unknown" };
+    }
+    if (!post || typeof post.id !== "string" || post.id.trim().length === 0) {
+      return { status: "unknown" };
+    }
+    return { status: "inserted", postId: post.id };
+  } catch (transportError) {
+    console.error("Post insert transport error:", transportError);
+    return { status: "unknown" };
+  }
+}
+
+// Client generated primary key so a retry of the same submission reuses the
+// same row instead of inserting a second post for the same content.
+function createClientPostId(): string {
+  const cryptoRef = globalThis.crypto;
+  if (typeof cryptoRef?.randomUUID === "function") {
+    return cryptoRef.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  cryptoRef.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// Identifies the published content so a retry is only reconciled against the
+// submission it actually belongs to.
+function buildSubmissionFingerprint(input: {
+  caption: string;
+  platforms: readonly string[];
+  mediaFiles: ReadonlyArray<{ url: string; type: string }>;
+  selectedAccountIds: readonly string[];
+  scheduledAtIso: string | null;
+  platformSettings: unknown;
+}): string {
+  return JSON.stringify({
+    caption: input.caption,
+    platforms: [...input.platforms].sort(),
+    mediaFiles: input.mediaFiles.map((file) => [file.url, file.type]),
+    selectedAccountIds: [...input.selectedAccountIds].sort(),
+    scheduledAtIso: input.scheduledAtIso,
+    platformSettings: input.platformSettings ?? null,
+  });
+}
+
+// The post list must show the reconciled row, whether it was scheduled or
+// handed over to the publishing queue.
+function invalidatePostQueries(queryClient: QueryClient): void {
+  queryClient.invalidateQueries({ queryKey: ["posts"] });
+  queryClient.invalidateQueries({ queryKey: ["platform-posts"] });
 }
 
 type PlatformNodeData = {
@@ -150,6 +309,14 @@ export function useCanvasWorkflow() {
   const savingRef = useRef(false);
   const executingRef = useRef(false);
   const lastSaveFailureRef = useRef<SaveFailureInfo | null>(null);
+  // Submission whose outcome could not be confirmed, kept so a retry reconciles
+  // the original post instead of creating a duplicate one.
+  const pendingUnknownSubmissionRef = useRef<PendingUnknownSubmission | null>(null);
+
+  useEffect(() => {
+    // A different owner can never own the pending submission.
+    pendingUnknownSubmissionRef.current = null;
+  }, [user?.id]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -176,13 +343,13 @@ export function useCanvasWorkflow() {
   // Unknown publish outcome: keep the already-committed media rows, reconcile the
   // post list in the UI and tell the owner to check before retrying.
   const throwUnknownPostOutcome = useCallback((): never => {
-    queryClient.invalidateQueries({ queryKey: ["posts"] });
-    queryClient.invalidateQueries({ queryKey: ["platform-posts"] });
+    invalidatePostQueries(queryClient);
     throw new Error(CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE);
   }, [queryClient]);
 
   const invalidateSaveSession = useCallback(() => {
     sessionEpochRef.current += 1;
+    pendingUnknownSubmissionRef.current = null;
   }, []);
 
   const commitLoadedWorkflowId = useCallback((workflowId: string) => {
@@ -350,6 +517,43 @@ export function useCanvasWorkflow() {
     }
   }, [user]);
 
+  // Finishes a submission whose post row turned out to exist already: the post
+  // is scheduled, handed over to the publishing queue, or reported as running.
+  const completeReconciledPost = useCallback(async (params: {
+    existingPost: ReconciledPost;
+    scheduledTime: Date | null;
+  }): Promise<ExecutionResult> => {
+    const existingScheduledAt = params.existingPost.scheduled_at
+      ? new Date(params.existingPost.scheduled_at)
+      : null;
+    const displayTime = params.scheduledTime ?? existingScheduledAt;
+    if (displayTime) {
+      toast({
+        title: "Post scheduled!",
+        description: `Your post will be published on ${displayTime.toLocaleDateString()} at ${displayTime.toLocaleTimeString()}.`,
+      });
+      invalidatePostQueries(queryClient);
+      return { status: "scheduled", postId: params.existingPost.id };
+    }
+    if (params.existingPost.status === "pending") {
+      const reconciledAcceptance = await enqueuePostPublish({
+        postId: params.existingPost.id,
+        mode: "publish_now",
+      });
+      if (reconciledAcceptance.accepted === false) {
+        throw new Error(
+          t(
+            "publishing.unconfirmed",
+            "Could not confirm the publish request. Check History for its status.",
+          ),
+        );
+      }
+    }
+    toast({ title: t("publishing.submitted", "Submitted, publishing") });
+    invalidatePostQueries(queryClient);
+    return { status: "submitted", postId: params.existingPost.id };
+  }, [toast, queryClient, t]);
+
   const executeWorkflow = useCallback(async (
     nodes: Node[],
     edges: Edge[],
@@ -420,47 +624,95 @@ export function useCanvasWorkflow() {
       const scheduledAtIso = scheduledTime ? scheduledTime.toISOString() : null;
       const publishRequestedAtIso = scheduledTime ? null : new Date().toISOString();
 
-      // Create media file records
-      const mediaFileIds = await persistWorkflowMediaFiles(user.id, mediaFiles);
+      const fingerprint = buildSubmissionFingerprint({
+        caption,
+        platforms,
+        mediaFiles,
+        selectedAccountIds,
+        scheduledAtIso,
+        platformSettings,
+      });
 
-      // Create the post
-      let post: { id: string } | null = null;
-      let postError: { message?: string; code?: string } | null = null;
-      try {
-        const insertResult = await supabase
-          .from("posts")
-          .insert({
-            user_id: user.id,
-            caption,
-            platforms: platforms as string[],
-            media_file_ids: mediaFileIds.length > 0 ? mediaFileIds : null,
-            status: "pending",
-            publish_requested_at: publishRequestedAtIso,
-            scheduled_at: scheduledAtIso,
-            metadata: {
-              platform_settings: platformSettings,
-              source: "canvas",
-              selected_account_ids: selectedAccountIds,
-            },
-          })
-          .select("id")
-          .single();
-        post = (insertResult.data ?? null) as { id: string } | null;
-        postError = (insertResult.error ?? null) as { message?: string; code?: string } | null;
-      } catch (transportError) {
-        console.error("Post insert transport error:", transportError);
-        // The transport failed, so the insert may or may not have committed.
-        throwUnknownPostOutcome();
+      // Only the very same submission is reconciled. Anything else starts a new post.
+      const pendingSubmission = pendingUnknownSubmissionRef.current;
+      if (
+        pendingSubmission &&
+        (pendingSubmission.userId !== user.id || pendingSubmission.fingerprint !== fingerprint)
+      ) {
+        pendingUnknownSubmissionRef.current = null;
       }
+      const matchingPendingSubmission =
+        pendingSubmission &&
+        pendingSubmission.userId === user.id &&
+        pendingSubmission.fingerprint === fingerprint
+          ? pendingSubmission
+          : null;
 
-      if (postError) {
-        if (isConfirmedDatabaseError(postError)) {
-          throw new Error(postError.message || "Failed to create post.");
+      let mediaFileIds: string[];
+      let clientPostId: string;
+      let postId: string;
+
+      if (matchingPendingSubmission) {
+        // The previous attempt may have committed after the acknowledgement was
+        // lost, so the original row is read before anything is inserted again.
+        const reconciliation = await readPostRow(matchingPendingSubmission.postId);
+        if (reconciliation.status === "unknown") {
+          // A failed read must never be read as an absent row.
+          throwUnknownPostOutcome();
         }
-        throwUnknownPostOutcome();
+        if (reconciliation.status === "found") {
+          pendingUnknownSubmissionRef.current = null;
+          return await completeReconciledPost({ existingPost: reconciliation.post, scheduledTime });
+        }
+        // The row is confirmed absent: the same ids are reused so a late commit
+        // of the original transaction cannot turn into a duplicate post, and the
+        // already persisted media rows are not written a second time.
+        clientPostId = matchingPendingSubmission.postId;
+        mediaFileIds = matchingPendingSubmission.mediaFileIds;
+      } else {
+        // Create media file records
+        mediaFileIds = await persistWorkflowMediaFiles(user.id, mediaFiles);
+        clientPostId = createClientPostId();
       }
 
-      if (!post || typeof post.id !== "string" || post.id.trim().length === 0) {
+      const insertOutcome = await insertPendingPost({
+        clientPostId,
+        userId: user.id,
+        caption,
+        platforms,
+        mediaFileIds,
+        publishRequestedAtIso,
+        scheduledAtIso,
+        platformSettings,
+        selectedAccountIds,
+      });
+
+      if (insertOutcome.status === "inserted") {
+        pendingUnknownSubmissionRef.current = null;
+        postId = insertOutcome.postId;
+      } else if (insertOutcome.status === "rejected") {
+        // A unique violation on the client generated id means the original
+        // transaction committed between the lookup and this insert.
+        if (insertOutcome.error.code === "23505" && matchingPendingSubmission) {
+          const reconciliation = await readPostRow(clientPostId);
+          if (reconciliation.status === "unknown") {
+            throwUnknownPostOutcome();
+          }
+          if (reconciliation.status === "found") {
+            pendingUnknownSubmissionRef.current = null;
+            return await completeReconciledPost({ existingPost: reconciliation.post, scheduledTime });
+          }
+        }
+        // The pending submission is kept: a confirmed rejection of this insert
+        // does not prove that the original transaction did not commit later.
+        throw new Error(insertOutcome.error.message || "Failed to create post.");
+      } else {
+        pendingUnknownSubmissionRef.current = {
+          userId: user.id,
+          fingerprint,
+          postId: clientPostId,
+          mediaFileIds,
+        };
         throwUnknownPostOutcome();
       }
 
@@ -469,28 +721,33 @@ export function useCanvasWorkflow() {
           title: "Post scheduled!", 
           description: `Your post will be published on ${scheduledTime.toLocaleDateString()} at ${scheduledTime.toLocaleTimeString()}.` 
         });
-        return { status: "scheduled", postId: post.id };
+        return { status: "scheduled", postId };
       }
 
-      const acceptance = await enqueuePostPublish({ postId: post.id, mode: "publish_now" });
+      const acceptance = await enqueuePostPublish({ postId, mode: "publish_now" });
       if (acceptance.accepted === false) {
         throw new Error(t("publishing.unconfirmed", "Could not confirm the publish request. Check History for its status."));
       }
       toast({ title: t("publishing.submitted", "Submitted, publishing") });
 
-      queryClient.invalidateQueries({ queryKey: ["posts"] });
-      queryClient.invalidateQueries({ queryKey: ["platform-posts"] });
+      invalidatePostQueries(queryClient);
 
-      return { status: "submitted", postId: post.id };
+      return { status: "submitted", postId };
     } catch (error: unknown) {
       console.error("Execute workflow error:", error);
-      toast({ title: "Execution failed", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
-      return { status: "failed", errors: [error instanceof Error ? error.message : String(error)] };
+      const message = error instanceof Error ? error.message : String(error);
+      if (message === CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE) {
+        // The publish outcome is unknown, so it must not be reported as a failure.
+        toast({ title: "Publish status unconfirmed", description: message, variant: "destructive" });
+        return { status: "unknown", errors: [message] };
+      }
+      toast({ title: "Execution failed", description: message, variant: "destructive" });
+      return { status: "failed", errors: [message] };
     } finally {
       executingRef.current = false;
       setIsExecuting(false);
     }
-  }, [user, toast, queryClient, canCreatePost, t, throwUnknownPostOutcome]);
+  }, [user, toast, queryClient, canCreatePost, t, throwUnknownPostOutcome, completeReconciledPost]);
 
   const createExecution = useCallback(async (
     workflowId: string,

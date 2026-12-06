@@ -1004,6 +1004,20 @@ describe("Canvas publish submission", () => {
         error: null,
       }),
     },
+    {
+      label: "an unknown transaction resolution SQLSTATE",
+      singleImpl: async () => ({
+        data: null,
+        error: { message: "transaction resolution unknown", code: "08007" },
+      }),
+    },
+    {
+      label: "an unknown statement completion SQLSTATE",
+      singleImpl: async () => ({
+        data: null,
+        error: { message: "statement completion unknown", code: "40003" },
+      }),
+    },
   ])(
     "warns about the unknown publish outcome and keeps the committed media_files when posts.insert fails with $label (#671 item 3)",
     async ({ singleImpl }) => {
@@ -1014,7 +1028,7 @@ describe("Canvas publish submission", () => {
 
       await act(async () => {
         expect(await result.current.executeWorkflow(publishFailureNodes, publishFailureEdges, undefined, "p-1")).toEqual({
-          status: "failed",
+          status: "unknown",
           errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE],
         });
       });
@@ -1025,13 +1039,188 @@ describe("Canvas publish submission", () => {
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["posts"] });
       expect(toast).toHaveBeenCalledWith(
         expect.objectContaining({
-          title: "Execution failed",
+          title: "Publish status unconfirmed",
           description: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
           variant: "destructive",
         }),
       );
     },
   );
+
+  function mockReconcilingPosts(options: {
+    insertSingle: () => Promise<unknown>;
+    maybeSingle: () => Promise<{ data: unknown; error: unknown }>;
+  }) {
+    const postInserts: Array<Record<string, unknown>> = [];
+    const mediaInserts: Array<Record<string, unknown>> = [];
+    let reconcileCalls = 0;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    (supabase.from as Mock).mockImplementation((table: string) => {
+      if (table === "media_files") {
+        return {
+          insert: (payload: Record<string, unknown> | Array<Record<string, unknown>>) => {
+            const rows = Array.isArray(payload) ? payload : [payload];
+            mediaInserts.push(...rows);
+            return {
+              select: async () => ({
+                data: rows.map((_, idx) => ({ id: `media-row-${idx + 1}` })),
+                error: null,
+              }),
+            };
+          },
+          delete: () => ({ in: async () => ({ error: null }) }),
+        };
+      }
+      return {
+        insert: (payload: Record<string, unknown>) => {
+          postInserts.push(payload);
+          return { select: () => ({ single: options.insertSingle }) };
+        },
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => {
+              reconcileCalls += 1;
+              return options.maybeSingle();
+            },
+          }),
+        }),
+      };
+    });
+
+    return {
+      postInserts,
+      mediaInserts,
+      getReconcileCalls: () => reconcileCalls,
+    };
+  }
+
+  it("reconciles a late committed post instead of inserting a duplicate post and media row (#671 retry)", async () => {
+    let committedPostId = "";
+    const { postInserts, mediaInserts, getReconcileCalls } = mockReconcilingPosts({
+      insertSingle: async () => ({
+        data: null,
+        error: { message: "504 Gateway Time-out" },
+      }),
+      maybeSingle: async () => ({
+        data: { id: committedPostId, status: "processing", scheduled_at: null },
+        error: null,
+      }),
+    });
+
+    const { result } = renderWorkflow();
+
+    await act(async () => {
+      expect(await result.current.executeWorkflow(publishFailureNodes, publishFailureEdges, undefined, "p-1")).toEqual({
+        status: "unknown",
+        errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE],
+      });
+    });
+
+    expect(postInserts).toHaveLength(1);
+    expect(mediaInserts).toHaveLength(2);
+    committedPostId = String(postInserts[0].id);
+    expect(committedPostId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+
+    // The original transaction committed after the acknowledgement was lost, so the
+    // retry reconciles that row instead of publishing the content twice.
+    await act(async () => {
+      expect(await result.current.executeWorkflow(publishFailureNodes, publishFailureEdges, undefined, "p-1")).toEqual({
+        status: "submitted",
+        postId: committedPostId,
+      });
+    });
+
+    expect(getReconcileCalls()).toBe(1);
+    expect(postInserts).toHaveLength(1);
+    expect(mediaInserts).toHaveLength(2);
+  });
+
+  it("keeps the publish outcome unknown when the reconciliation read itself fails (#671 retry)", async () => {
+    const { postInserts, getReconcileCalls } = mockReconcilingPosts({
+      insertSingle: async () => ({
+        data: null,
+        error: { message: "504 Gateway Time-out" },
+      }),
+      maybeSingle: async () => ({
+        data: null,
+        error: { message: "statement timeout" },
+      }),
+    });
+
+    const { result } = renderWorkflow();
+
+    await act(async () => {
+      expect(await result.current.executeWorkflow(publishFailureNodes, publishFailureEdges, undefined, "p-1")).toEqual({
+        status: "unknown",
+        errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE],
+      });
+    });
+    expect(postInserts).toHaveLength(1);
+
+    // A failed read says nothing about the row, so the retry must not insert again.
+    await act(async () => {
+      expect(await result.current.executeWorkflow(publishFailureNodes, publishFailureEdges, undefined, "p-1")).toEqual({
+        status: "unknown",
+        errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE],
+      });
+    });
+
+    expect(getReconcileCalls()).toBe(1);
+    expect(postInserts).toHaveLength(1);
+    expect(supabase.functions.invoke).not.toHaveBeenCalled();
+  });
+
+  it("reuses the same post id when the reconciliation read confirms the row is absent (#671 retry)", async () => {
+    let insertCount = 0;
+    let reconcileCount = 0;
+    const { postInserts, mediaInserts } = mockReconcilingPosts({
+      insertSingle: async () => {
+        insertCount += 1;
+        if (insertCount === 1) {
+          return { data: null, error: { message: "504 Gateway Time-out" } };
+        }
+        // The original transaction committed between the read and this insert.
+        return {
+          data: null,
+          error: { message: 'duplicate key value violates unique constraint "posts_pkey"', code: "23505" },
+        };
+      },
+      maybeSingle: async () => {
+        reconcileCount += 1;
+        if (reconcileCount === 1) {
+          return { data: null, error: null };
+        }
+        return {
+          data: { id: String(postInserts[0].id), status: "processing", scheduled_at: null },
+          error: null,
+        };
+      },
+    });
+
+    const { result } = renderWorkflow();
+
+    await act(async () => {
+      expect(await result.current.executeWorkflow(publishFailureNodes, publishFailureEdges, undefined, "p-1")).toEqual({
+        status: "unknown",
+        errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE],
+      });
+    });
+    expect(postInserts).toHaveLength(1);
+    expect(mediaInserts).toHaveLength(2);
+
+    await act(async () => {
+      expect(await result.current.executeWorkflow(publishFailureNodes, publishFailureEdges, undefined, "p-1")).toEqual({
+        status: "submitted",
+        postId: String(postInserts[0].id),
+      });
+    });
+
+    // The same client generated id and the already persisted media rows are reused.
+    expect(postInserts).toHaveLength(2);
+    expect(postInserts[1].id).toBe(postInserts[0].id);
+    expect(mediaInserts).toHaveLength(2);
+  });
 });
 
 describe("Canvas workflow save generation guard", () => {

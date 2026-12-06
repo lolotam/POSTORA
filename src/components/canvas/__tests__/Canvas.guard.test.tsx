@@ -25,7 +25,9 @@ const workflowMock = vi.hoisted(() => ({
   toast: vi.fn(),
   viewport: { x: 0, y: 0, zoom: 1 },
   setViewport: vi.fn(),
-  executeWorkflow: vi.fn(async () => ({ status: "submitted" })),
+  executeWorkflow: vi.fn<
+    (...args: unknown[]) => Promise<{ status: string; postId?: string; errors?: string[] }>
+  >(async () => ({ status: "submitted" })),
   loadedWorkflow: {
     id: "wf-1",
     name: "Sample",
@@ -2002,8 +2004,12 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
   });
 
   it("invokes the latest executeWorkflow when a loaded PlatformNode publishes after hook updates (gb9a)", async () => {
-    const initialExecute = vi.fn(async () => ({ status: "submitted" }));
-    const updatedExecute = vi.fn(async () => ({ status: "submitted" }));
+    const initialExecute = vi.fn<
+      (...args: unknown[]) => Promise<{ status: string; postId?: string; errors?: string[] }>
+    >(async () => ({ status: "submitted" }));
+    const updatedExecute = vi.fn<
+      (...args: unknown[]) => Promise<{ status: string; postId?: string; errors?: string[] }>
+    >(async () => ({ status: "submitted" }));
     workflowMock.executeWorkflow = initialExecute;
     workflowMock.loadedWorkflow = {
       id: "wf-1",
@@ -3969,6 +3975,120 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     expect(workflowMock.saveWorkflow).toHaveBeenLastCalledWith(
       expect.objectContaining({ id: undefined }),
       undefined,
+    );
+  });
+
+  it("keeps the redo branch when a blank save starts from an earlier blank entry (PRRT_kwDOTBx00c7ANqUK)", async () => {
+    workflowMock.saveWorkflow.mockResolvedValueOnce("wf-blank-redo-671");
+
+    renderCanvasWithShell();
+
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "text_caption" },
+    });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+
+    // Deleting the only node leaves the pre-deletion entry as the history tip
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Select All Nodes" }));
+    fireEvent.keyDown(window, { key: "Delete" });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Delete Node" }));
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    // Undo twice: the canvas sits on the earlier blank entry while the node
+    // addition is still reachable through the redo branch.
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    // Rename the blank canvas so the save cannot reuse the untouched entry
+    fireEvent.click(screen.getByRole("button", { name: "Untitled Workflow" }));
+    const renameInput = screen.getByDisplayValue("Untitled Workflow");
+    fireEvent.change(renameInput, { target: { value: "Renamed Blank" } });
+    fireEvent.blur(renameInput);
+
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+      await Promise.resolve();
+    });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+
+    // The redo branch survived the blank save, so the node is restored again.
+    fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+  });
+
+  it("binds a pending blank save onto the first Undo after Clear instead of a duplicated entry (PRRT_kwDOTBx00c7ANqUN)", async () => {
+    let resolveBlankSave!: (id: string | null) => void;
+    workflowMock.saveWorkflow.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveBlankSave = resolve;
+        }),
+    );
+
+    renderCanvasWithShell();
+
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "text_caption" },
+    });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+
+    // Deleting the only node leaves the pre-deletion entry as the history tip
+    fireEvent.click(screen.getByRole("button", { name: "Simulate Select All Nodes" }));
+    fireEvent.keyDown(window, { key: "Delete" });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Delete Node" }));
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    // Start a slow blank save: the captured blank entry becomes the history tip
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true });
+    expect(workflowMock.saveWorkflow).toHaveBeenCalledTimes(1);
+
+    // Clear while that save is still in flight
+    const moreTrigger = document.querySelector('button[aria-haspopup="menu"]');
+    await userEvent.click(moreTrigger as HTMLElement);
+    await userEvent.click(await screen.findByRole("menuitem", { name: /clear canvas/i }));
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    // Undo returns to the pending blank entry, not to a duplicated copy of it
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveBlankSave("wf-clear-671");
+      await Promise.resolve();
+    });
+
+    // The resolved draft binds onto that restored blank entry on the first Undo
+    expect(workflowMock.currentWorkflowId).toBe("wf-clear-671");
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+  });
+
+  it("does not report an unknown publish outcome as a platform failure (PRRT_kwDOTBx00c7ANqUR)", async () => {
+    workflowMock.executeWorkflow.mockResolvedValue({
+      status: "unknown",
+      errors: ["Could not confirm whether the post was created. Check your posts before retrying."],
+    });
+    workflowMock.loadedWorkflow = {
+      id: "wf-1",
+      name: "Sample",
+      nodes: [{ id: "p1", type: "platform", position: { x: 0, y: 0 }, data: { enabledPlatforms: ["instagram"] } }],
+      edges: [],
+      viewport: { x: 0, y: 0, zoom: 1 },
+    };
+
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Invoke Platform Publish" }));
+      await Promise.resolve();
+    });
+
+    expect(workflowMock.executeWorkflow).toHaveBeenCalledTimes(1);
+    expect(workflowMock.toast).not.toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Some platforms failed" }),
     );
   });
 });
