@@ -15,6 +15,9 @@ import { PostsGrid } from "@/components/brand-intelligence/PostsGrid";
 import { PostDetailDrawer } from "@/components/brand-intelligence/PostDetailDrawer";
 import { ScrapeHistory } from "@/components/brand-intelligence/ScrapeHistory";
 import { useBrandScrape } from "@/hooks/useBrandScrape";
+import { useProfileOAuth } from "@/hooks/useProfileOAuth";
+import { useSocialAccounts } from "@/hooks/useSocialAccounts";
+import { useSocialProfiles } from "@/hooks/useSocialProfiles";
 import type { BrandPost, BrandScrapeFilters } from "@/types/brand-intelligence";
 import { Icon3D, GradientHeading, GradientRingCard, GradientDivider, Reveal } from "@/components/fx";
 import { InstagramPerformanceScreen } from "@/features/instagram-insights";
@@ -94,7 +97,45 @@ export default function InstagramAnalytics({ defaultTab = "performance" }: Insta
   const [filters, setFilters] = useState<BrandScrapeFilters>(DEFAULT_FILTERS);
   const [selectedPost, setSelectedPost] = useState<BrandPost | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const { profile, profileSource, posts, totalPosts, hasMore, isLoading, isLoadingMore, error, loadMoreError, warning, reconnectRequired, search, loadMore, loadFromSession } = useBrandScrape(session?.user.id);
+  const { profile, profileSource, posts, totalPosts, hasMore, isLoading, isLoadingMore, error, loadMoreError, warning, reconnectRequired, pageLinkRequired, search, loadMore, loadFromSession } = useBrandScrape(session?.user.id);
+  const { handleFacebookConnect } = useProfileOAuth();
+  const { data: socialProfiles = [] } = useSocialProfiles();
+  const { data: socialAccounts = [] } = useSocialAccounts();
+  const [linkingFacebookPage, setLinkingFacebookPage] = useState(false);
+
+  /**
+   * The profile the new Facebook Page link belongs to.
+   *
+   * The account that is already connected keeps its profile, so the link
+   * lands next to the account the owner knows instead of in a new profile.
+   */
+  const targetSocialProfileId = useMemo(() => {
+    const linked = (socialAccounts ?? []).find(
+      (account) => account.platform === "instagram" && account.social_profile_id,
+    )?.social_profile_id;
+    return linked ?? socialProfiles[0]?.id ?? "";
+  }, [socialAccounts, socialProfiles]);
+
+  /**
+   * The official Meta competitor data reads through `business_discovery`,
+   * which a direct Instagram login cannot reach: it needs a Facebook Page
+   * link. This starts that flow and brings the owner back to this tab.
+   */
+  const startFacebookPageLink = async () => {
+    if (!targetSocialProfileId) {
+      navigate("/profiles");
+      return;
+    }
+    setLinkingFacebookPage(true);
+    try {
+      await handleFacebookConnect("instagram", targetSocialProfileId, {
+        returnTo: `${window.location.origin}/analytics/instagram?tab=analyze`,
+      });
+    } catch (linkError) {
+      setLinkingFacebookPage(false);
+      console.error("Facebook Page link failed:", linkError);
+    }
+  };
 
   const { data: contentPostIds = new Set<string>() } = useQuery({
     queryKey: ["bi-content-post-ids", session?.user?.id],
@@ -250,10 +291,21 @@ export default function InstagramAnalytics({ defaultTab = "performance" }: Insta
             {(error || warning) && (
               <Reveal delay={120}>
                 <GradientRingCard variant="rose" padded={false} hoverLift={false} ringIntensity="subtle" innerClassName="p-4">
-                  <p className="text-sm text-rose-500">{error || warning}</p>
-                  {reconnectRequired && <Button variant="outline" className="mt-3" onClick={() => navigate("/profiles")}>
-                    {t("actions.reconnectInstagram", "Reconnect Instagram")}
-                  </Button>}
+                  <p className="text-sm text-rose-500">
+                    {pageLinkRequired
+                      ? t("instagram.competitorPageLinkRequired", "Your Instagram account is connected with Direct Login. Official Meta competitor data needs a Facebook Page link.")
+                      : (error || warning)}
+                  </p>
+                  {pageLinkRequired ? (
+                    <Button variant="outline" className="mt-3 gap-2" onClick={startFacebookPageLink} disabled={linkingFacebookPage}>
+                      {linkingFacebookPage && <Loader2 className="w-4 h-4" />}
+                      {t("actions.connectViaFacebookPage", "Connect via Facebook Page")}
+                    </Button>
+                  ) : reconnectRequired ? (
+                    <Button variant="outline" className="mt-3" onClick={() => navigate("/profiles")}>
+                      {t("actions.reconnectInstagram", "Reconnect Instagram")}
+                    </Button>
+                  ) : null}
                 </GradientRingCard>
               </Reveal>
             )}

@@ -38,7 +38,8 @@
     "transcribeVideo": "فرّغ الفيديو",
     "useForGeneration": "استخدمه لتوليد المحتوى",
     "useInPost": "استخدم في المنشور",
-    "reconnectInstagram": "إعادة ربط Instagram"
+    "reconnectInstagram": "إعادة ربط Instagram",
+    "connectViaFacebookPage": "اربط عبر صفحة فيسبوك"
   },
   "ads": {
     "adAccount": "حساب الإعلانات",
@@ -513,6 +514,7 @@
     "collectionDisabled": "جمع إحصائيات Instagram متوقف حاليًا. تواصل مع الدعم لمعرفة موعد الإتاحة.",
     "collectionNotEligible": "جمع إحصائيات Instagram لسه مش متاح للحساب ده.",
     "reconnectRequired": "هذا الاتصال يحتاج إلى التحقق للتحليلات. تواصل مع الدعم لمعرفة الخطوة التالية.",
+    "competitorPageLinkRequired": "حساب Instagram متصل عبر الدخول المباشر. بيانات المنافسين الرسمية من Meta محتاجة ربط عبر صفحة فيسبوك.",
     "syncThrottled": "طلبات المزامنة كتيرة. استنى شوية قبل ما تحاول تاني.",
     "insightsUnavailable": "إحصائيات Instagram مش متاحة مؤقتًا. جرّب تاني بعد شوية.",
     "accountNotFound": "حساب Instagram مش موجود أو مبقاش متصل.",

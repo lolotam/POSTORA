@@ -13,7 +13,15 @@ type BrandScrapeResponse = {
 };
 
 const RECONNECT_CODES = ["IG_INSIGHTS_SCOPE_MISSING", "IG_RECONNECT_REQUIRED"];
+/**
+ * The owner IS connected, but through a direct Instagram login. The official
+ * Meta competitor data reads through `business_discovery`, which a direct
+ * login cannot reach, so this needs a Facebook Page link and not a plain
+ * reconnect. The two states get different next steps.
+ */
+const PAGE_LINK_CODES = ["IG_PAGE_LINK_REQUIRED"];
 const RECONNECT_MESSAGE = "Reconnect Instagram to enable official competitor data.";
+const PAGE_LINK_MESSAGE = "Connect your Instagram through a Facebook Page to enable official competitor data.";
 
 /** What a load-more request reports. It belongs to the generation it started in and is shown only there. */
 type LoadMoreState = { generation: number; loading: boolean; error: "unavailable" | null; warning: { code: string; message: string } | null };
@@ -149,6 +157,7 @@ export function useBrandScrape(ownerId: string | undefined) {
       if (!owns()) return;
       const code = err && typeof err === "object" && "code" in err ? String(err.code) : "";
       if (RECONNECT_CODES.includes(code)) writeLoadMore(generation, { warning: { code, message: RECONNECT_MESSAGE } });
+      else if (PAGE_LINK_CODES.includes(code)) writeLoadMore(generation, { warning: { code, message: PAGE_LINK_MESSAGE } });
       else writeLoadMore(generation, { error: "unavailable" });
     } finally {
       if (loadMoreToken.current === token) loadMoreToken.current = null;
@@ -199,6 +208,8 @@ export function useBrandScrape(ownerId: string | undefined) {
   const showingSession = sameOwner && !!sessionProfile;
   const moreState = sameOwner && loadMoreState?.generation === requestGeneration.current ? loadMoreState : null;
   const shownWarning = showingSession ? null : (moreState?.warning ?? data?.warning ?? null);
+  /** The refusal the producer stated, when it stated one. */
+  const refusalCode = shownWarning?.code ?? (!showingSession && error && "code" in error ? String(error.code) : "");
 
   return {
     profile: activeProfile,
@@ -210,8 +221,9 @@ export function useBrandScrape(ownerId: string | undefined) {
     isLoadingMore: !!moreState?.loading,
     error: showingSession ? null : (error ? (error as Error).message : null),
     loadMoreError: showingSession ? null : (moreState?.error ?? null),
-    reconnectRequired: RECONNECT_CODES.includes(
-      shownWarning?.code ?? (!showingSession && error && "code" in error ? String(error.code) : "")),
+    reconnectRequired: RECONNECT_CODES.includes(refusalCode),
+    pageLinkRequired: PAGE_LINK_CODES.includes(refusalCode),
+    refusalCode: refusalCode || null,
     warning: shownWarning?.message ?? null,
     search,
     loadMore,

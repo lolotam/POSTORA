@@ -62,6 +62,7 @@ import {
 import { isPlainRecord, readOwnData } from "./receipts.ts";
 import { ownerHttpRpcName } from "./httpRpc.ts";
 import { createOwnerCollectionStore, type UserRpcCaller } from "./store.ts";
+import { bootstrapInstagramCapability } from "../_shared/instagramCapabilityLifecycle.ts";
 import { InstagramGraphProvider } from "./graphProvider.ts";
 import {
   InstagramDirectGraphProvider,
@@ -102,6 +103,138 @@ function currentEnvironment(): ServerEnvironment | null {
 }
 
 /**
+ * The login kind an account row already records.
+ *
+ * `ig_auth_type` is the column the Meta OAuth writers set when they connect
+ * an Instagram account. It says which login the account uses and nothing
+ * else, so reading it back is reading a fact that is already on the record.
+ */
+function loginKindOf(igAuthType: unknown): "direct" | "page_linked" | null {
+  if (igAuthType === "business_login") return "direct";
+  if (igAuthType === "facebook_page" || igAuthType === "facebook_business") return "page_linked";
+  return null;
+}
+
+/**
+ * The capability bootstrap for an account that was connected before the
+ * capability record existed.
+ *
+ * The owner enqueue refuses an owner target without a capability row with
+ * `reconnect_required`, and the refusal asks the owner to reconnect. That
+ * does not help: the writer that produced the gap produces it again, so the
+ * owner is stuck in a loop.
+ *
+ * The bootstrap writes the record from what the account row already says. No
+ * permission, no scope and no credential is claimed, and an account that
+ * already has a record is left exactly as it is.
+ */
+async function bootstrapCapabilityForAccount(input: {
+  environment: ServerEnvironment;
+  userId: string;
+  socialAccountId: string;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const client = createClient(input.environment.url, input.environment.serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+
+  const { data: account, error: accountError } = await client
+    .from("social_accounts")
+    .select("id, user_id, ig_auth_type, is_active")
+    .eq("id", input.socialAccountId)
+    .eq("user_id", input.userId)
+    .eq("platform", "instagram")
+    .maybeSingle();
+  if (accountError || !account) return;
+  if (account.is_active === false) return;
+
+  const loginKind = loginKindOf(account.ig_auth_type);
+  if (!loginKind) return;
+
+  const outcome = await bootstrapInstagramCapability({
+    rpc: async (name, args) =>
+      await client.rpc(name, args).abortSignal(input.signal ?? AbortSignal.timeout(5_000)),
+    userId: input.userId,
+    socialAccountId: input.socialAccountId,
+    loginKind,
+  });
+
+  if (outcome.refusal) {
+    console.error("[instagram-insights-sync] capability bootstrap refused", {
+      event: "instagram_capability_bootstrap_refused",
+      social_account_id: input.socialAccountId,
+      code: outcome.refusal.code,
+      reason: outcome.refusal.reason,
+    });
+  }
+}
+
+/**
+ * The capability bootstrap for accounts that were connected before the
+ * capability record existed.
+ *
+ * The daily sweep SKIPS an account whose account row has no capability
+ * record, so such an account is never picked up and never synced. The
+ * bootstrap writes the record from what the account row already says: the
+ * login kind comes from `social_accounts.ig_auth_type`, the column the Meta
+ * OAuth writers set when they connect the account. No permission, no scope
+ * and no credential is claimed, and an account whose login kind the account
+ * row does not state is left alone.
+ */
+async function bootstrapAccountsWithoutCapability(
+  environment: ServerEnvironment,
+  signal: AbortSignal,
+): Promise<number> {
+  const client = createClient(environment.url, environment.serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+
+  const { data: accounts, error: accountsError } = await client
+    .from("social_accounts")
+    .select("id, user_id, ig_auth_type")
+    .eq("platform", "instagram")
+    .eq("is_active", true);
+  if (accountsError || !accounts) return 0;
+
+  const { data: capabilities, error: capabilitiesError } = await client
+    .from("instagram_account_capabilities")
+    .select("social_account_id")
+    .eq("platform", "instagram");
+  if (capabilitiesError || !capabilities) return 0;
+
+  const known = new Set(capabilities.map((row) => String(row.social_account_id)));
+  let created = 0;
+  for (const account of accounts) {
+    const socialAccountId = String(account.id);
+    if (known.has(socialAccountId)) continue;
+    const loginKind = loginKindOf(account.ig_auth_type);
+    if (!loginKind) continue;
+
+    const outcome = await bootstrapInstagramCapability({
+      rpc: async (name, args) => await client.rpc(name, args).abortSignal(signal),
+      // The owner of the account, read from the account row itself. The
+      // capability write does not check the owner, so the caller has to.
+      userId: String(account.user_id),
+      socialAccountId,
+      loginKind,
+    });
+    if (outcome.created) {
+      created += 1;
+      continue;
+    }
+    if (outcome.refusal) {
+      console.error("[instagram-insights-sync] capability bootstrap refused", {
+        event: "instagram_capability_bootstrap_refused",
+        social_account_id: socialAccountId,
+        code: outcome.refusal.code,
+        reason: outcome.refusal.reason,
+      });
+    }
+  }
+  return created;
+}
+
+/**
  * The user-context RPC caller.
  *
  * It runs the statement as the verified caller, so PostgreSQL derives the
@@ -128,6 +261,66 @@ function createUserRpcCaller(
     // completed-call signal. The store reads own descriptors before a
     // SQLSTATE is allowed to mean anything, and it never reads the message.
     return await client.rpc(functionName, args);
+  };
+}
+
+/**
+ * Whether the owner enqueue refused the account because it has no usable
+ * capability record.
+ *
+ * The statement refuses BEFORE it spends the throttle, so a retry after the
+ * bootstrap is not a second request against a spent window.
+ */
+function isReconnectRequiredRefusal(answer: unknown): boolean {
+  if (!isPlainRecord(answer)) return false;
+  const error = readOwnData(answer, "error");
+  const data = readOwnData(answer, "data");
+  if (!error.present || error.value !== null || !data.present) return false;
+  if (!isPlainRecord(data.value)) return false;
+  return readOwnData(data.value, "reason_code").value === "reconnect_required";
+}
+
+/**
+ * The user-context caller with the capability bootstrap in front of the owner
+ * enqueue.
+ *
+ * The bootstrap runs ONLY when the statement refused the account for a
+ * missing capability record. An account that already has one is untouched:
+ * the request is not delayed by an extra read and the refusal of the
+ * statement is never masked.
+ */
+function createBootstrappingUserRpcCaller(
+  environment: ServerEnvironment,
+  verifiedToken: string,
+  userId: string,
+): UserRpcCaller {
+  const caller = createUserRpcCaller(environment, verifiedToken);
+  return async (functionName, args, signal) => {
+    if (functionName !== "enqueue_instagram_collection_job") {
+      return await caller(functionName, args, signal);
+    }
+    const answer = await caller(functionName, args, signal);
+    const targetId = args.p_target_id;
+    if (!isReconnectRequiredRefusal(answer)) return answer;
+    if (typeof targetId !== "string" || args.p_target_kind !== "owner") return answer;
+
+    try {
+      await bootstrapCapabilityForAccount({
+        environment,
+        userId,
+        socialAccountId: targetId,
+        signal,
+      });
+      return await caller(functionName, args, signal);
+    } catch {
+      // A failed repair never destroys the statement's own answer. The
+      // caller still receives the refusal the database published.
+      console.error("[instagram-insights-sync] capability bootstrap failed", {
+        event: "instagram_capability_bootstrap_failed",
+        social_account_id: targetId,
+      });
+      return answer;
+    }
   };
 }
 
@@ -370,8 +563,17 @@ function createDirectGraphProvider(environment: ServerEnvironment): InstagramDir
  * credential and touches no provider adapter.
  */
 function createDailyEnqueuePorts(environment: ServerEnvironment): OwnerDailyEnqueuePorts {
+  const store = createOwnerDailyEnqueueStore(createServiceRpcCaller(environment));
   return {
-    store: createOwnerDailyEnqueueStore(createServiceRpcCaller(environment)),
+    store: {
+      enqueueDailyPage: async (input) => {
+        // The sweep skips an account without a capability record, so the
+        // record is written first. The bootstrap claims no permission and no
+        // credential; it only records the login kind the account row states.
+        await bootstrapAccountsWithoutCapability(environment, input.signal);
+        return await store.enqueueDailyPage(input);
+      },
+    },
     log: (event) => {
       console.log("[instagram-insights-sync]", JSON.stringify(event));
     },
@@ -455,11 +657,11 @@ const deps: InstagramInsightsSyncDeps = {
     });
   },
 
-  createOwnerStore: (verifiedToken) => {
+  createOwnerStore: (verifiedToken, userId) => {
     const environment = currentEnvironment();
     if (!environment) throw new Error("the server configuration is not usable");
     return createOwnerCollectionStore(
-      createUserRpcCaller(environment, verifiedToken),
+      createBootstrappingUserRpcCaller(environment, verifiedToken, userId),
     );
   },
 

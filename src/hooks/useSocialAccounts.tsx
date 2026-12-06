@@ -18,6 +18,15 @@ export interface SocialAccount {
   social_profile_id: string | null;
   token_expires_at: string | null;
   needs_reauth: boolean | null;
+  /**
+   * Which login connected the account.
+   *
+   * `business_login` is the direct Instagram Business Login and
+   * `facebook_page` / `facebook_business` are the Facebook Page links. The
+   * official Meta competitor data needs the Page link, so a consumer that
+   * offers the next step has to know which one it is.
+   */
+  ig_auth_type: string | null;
   // Declared because the select below already fetches it: a fetched-but-undeclared column
   // reaches consumers as `undefined` and every guard built on it ships dead.
   auth_provider: "native" | "composio";
@@ -59,7 +68,7 @@ export function useSocialAccounts() {
       const { data, error } = await supabase
         .from("social_accounts")
         .select(`
-          id, user_id, platform, platform_user_id, platform_username, avatar_url, is_active, connected_at, connection_mode, updated_at, social_profile_id, account_metadata, token_expires_at, needs_reauth, auth_provider,
+          id, user_id, platform, platform_user_id, platform_username, avatar_url, is_active, connected_at, connection_mode, updated_at, social_profile_id, account_metadata, token_expires_at, needs_reauth, ig_auth_type, auth_provider,
           social_profiles!social_accounts_social_profile_id_fkey(id, user_id)
         `)
         .eq("user_id", user.id)
