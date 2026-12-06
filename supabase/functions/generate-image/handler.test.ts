@@ -4,7 +4,11 @@ import { handleGenerateImageRequest, type GenerateImageHandlerDeps } from "./han
 
 type Calls = { inserts: Array<[string, unknown]>; rpcs: Array<[string, unknown]>; fetches: string[] };
 function fakeClient(opts: { admin?: boolean; calls: Calls; rateLimited?: boolean; higgsfieldUnknown?: boolean }) {
-  const tableData: Record<string, unknown> = { user_roles: opts.admin ? { role: "admin" } : null };
+  const tableData: Record<string, unknown> = { user_roles: opts.admin ? { role: "admin" } : null,
+    // The chain only runs models the administrator kept active.
+    ai_models: { model_id: "gemini-2.5-flash-image", metadata: {}, admin_params: {},
+      ai_providers: { provider_code: "gemini", api_endpoint: "https://generativelanguage.googleapis.com/v1beta",
+        api_key_env_var: "GOOGLE_AI_STUDIO_KEY", api_type: "google", is_active: true } } };
   if (opts.higgsfieldUnknown) {
     Object.assign(tableData, {
       system_settings: { value: { provider_code: "higgsfield", model_id: "nano_banana_2" } },
@@ -116,6 +120,6 @@ Deno.test("sync unknown Higgsfield outcome: stable 200 error, no refund, fallbac
   assertEquals(res.status, 200);
   assertEquals(json, { success: false, error_code: "ai_outcome_unknown",
     message: "The image provider did not confirm the result. Check your Higgsfield history before trying again." });
-  assertEquals(calls.rpcs.map(([name]) => name), ["reserve_ai_generation_quota"]);
+  assertEquals(calls.rpcs.map(([name]) => name), []);
   assertEquals(calls.fetches.filter((url) => url.includes(":generateContent")), []);
 });

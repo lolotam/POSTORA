@@ -34,6 +34,11 @@ interface AiImageWorkerSummary { claimed: number; succeeded: number; failed: num
 
 const asText = (v: unknown) => (typeof v === "string" ? v : undefined);
 
+/** The source the job asked for. An absent value means legacy routing. */
+function readImageSource(value: unknown): "platform" | "byo" | undefined {
+  return value === "platform" || value === "byo" ? value : undefined;
+}
+
 export function completionFor(job: ClaimedImageJob, r: ImageRunResult | { kind: "threw"; message: string }): ImageJobCompletion | null {
   const base = { jobId: job.id, claimToken: job.claim_token, resultUrl: null, resultDataUrl: null, provider: null, modelId: null, credentialSource: null };
   switch (r.kind) {
@@ -46,12 +51,22 @@ export function completionFor(job: ClaimedImageJob, r: ImageRunResult | { kind: 
         params: { description: r.description, chain_source: r.usedModel.source, error_code: null } };
     }
     case "refused":
-      return { ...base, status: "failed", error: r.message, params: { error_code: r.errorCode } };
+      // A refusal is definite: the run stopped on purpose, so the plan window
+      // is refunded even though the job was dispatched.
+      return { ...base, status: "failed", error: r.message, params: { error_code: r.errorCode, failure_class: "definite" } };
     case "outcome_unknown":
       return { ...base, status: "failed", provider: r.usedModel.provider_code, modelId: r.usedModel.model_id, credentialSource: r.credentialSource,
         error: "The image provider did not confirm the result. Check your Higgsfield history before trying again.",
         params: { error_code: "ai_outcome_unknown" } };
+    case "failed": {
+      // Every provider refused the request, so the failure is definite and the
+      // plan window is refunded.
+      const { code, message } = describeImageFailure(r.message);
+      return { ...base, status: "failed", error: redactProviderError(message, ""), params: { error_code: code, failure_class: "definite" } };
+    }
     default: {
+      // A throw says nothing about whether the provider was billed, so no
+      // failure class is written and nothing is refunded.
       const { code, message } = describeImageFailure(r.message);
       return { ...base, status: "failed", error: redactProviderError(message, ""), params: { error_code: code } };
     }
@@ -94,11 +109,28 @@ export async function runAiImageWorker(ports: AiImageWorkerPorts): Promise<AiIma
 
     let result: ImageRunResult | { kind: "threw"; message: string };
     try {
+      const source = readImageSource(job.params.image_source);
+      const requestedModel = asText(job.params.requestedModel);
       const input: ImageJobInput = {
-        userId: job.user_id, prompt: asText(job.params.prompt) ?? "", requestedModel: asText(job.params.requestedModel),
+        userId: job.user_id, prompt: asText(job.params.prompt) ?? "", requestedModel,
         aspectRatio: asText(job.params.aspectRatio), quality: asText(job.params.quality),
         references: await ports.loadReferences(job.id), budget,
       };
+      // An untagged job keeps today's input exactly: legacy routing and the
+      // in-run own-account rate limit.
+      if (source) {
+        input.source = source;
+        if (source === "byo") {
+          // The own-account rate limit was checked when the job was admitted,
+          // so it is not checked a second time here.
+          input.byoLimitsChecked = true;
+          // An own-account model is not in the admin catalogue, so the model
+          // and the metadata it was picked by travel with the job.
+          if (requestedModel) {
+            input.byoModel = { modelId: requestedModel, metadata: job.params.byo_model_metadata ?? null };
+          }
+        }
+      }
       result = await ports.run(input, () => ports.markDispatched(job.id, job.claim_token));
     } catch (error) {
       result = { kind: "threw", message: error instanceof Error ? error.message : String(error) };

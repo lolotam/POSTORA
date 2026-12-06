@@ -1,6 +1,6 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
 import { encode as base64Encode, decode as base64Decode } from "https://deno.land/std@0.168.0/encoding/base64.ts";
-import { HiggsfieldAuthError, resolveHiggsfieldCredential } from "../_shared/higgsfield-oauth.ts";
+import { HiggsfieldAuthError, resolveHiggsfieldCredential, HIGGSFIELD_MCP_RESOURCE } from "../_shared/higgsfield-oauth.ts";
 import { HiggsfieldMcpClient, McpError, findJobId, findOutputUrl } from "../_shared/higgsfield-mcp.ts";
 import { checkByoGenerationLimits } from "../_shared/higgsfield-rate-limit.ts";
 import { mergeModelSpec, sanitizeParams, missingRequiredParams, resolveAspectRatio, defaultParamsFor } from "../_shared/higgsfield-model-spec.ts";
@@ -13,10 +13,20 @@ import { withinCallBudget, assertTimeLeft, budgetSignal, timeLeftMs, NotEnoughTi
 export const PROVIDER_MIN_MS: Record<string, number> = { higgsfield: 45_000, openai: 45_000, google: 20_000, vercel: 20_000 };
 export class ProviderOutcomeUnknownError extends Error {}
 export interface ImageJobInput { userId: string; prompt: string; requestedModel?: string; aspectRatio?: string; quality?: string;
-  references: ReferenceInput[]; budget: CallBudget }
+  references: ReferenceInput[]; budget: CallBudget;
+  /**
+   * Which credential the request may spend. Absent = legacy routing: the
+   * admin chain, with the user's own Higgsfield connection when one exists.
+   */
+  source?: "platform" | "byo";
+  /** The own-account rate limit was already checked before this job started. */
+  byoLimitsChecked?: boolean;
+  /** The own-account model to run. Only set for source "byo". */
+  byoModel?: { modelId: string; metadata: unknown } }
 export type ImageRunResult =
   | { kind: "succeeded"; imageUrl: string; description: string; usedModel: ResolvedModel; credentialSource: "platform" | "byo"; attemptErrors: string[] }
-  | { kind: "refused"; status: 402 | 429; message: string; errorCode: "ai_quota_exhausted" | "ai_rate_limited" }
+  | { kind: "refused"; status: 409 | 429 | 503; message: string;
+      errorCode: "ai_byo_not_connected" | "ai_rate_limited" | "ai_no_active_image_model" }
   | { kind: "outcome_unknown"; message: string; usedModel: ResolvedModel; credentialSource: "platform" | "byo" }
   | { kind: "lease_lost" }
   | { kind: "failed"; message: string };
@@ -25,15 +35,17 @@ export interface ImageRunDeps {
   resolveChain(requestedModel?: string): Promise<ResolvedModel[]>;
   getApiKey(m: ResolvedModel): Promise<string | null>;
   generateWithModel(m: ResolvedModel, apiKey: string, prompt: string, aspectRatio: string, references: ReferenceInput[], budget: CallBudget): Promise<{ imageUrl: string; description: string }>;
-  resolveHiggsfieldCredential(userId: string): Promise<{ source: "platform" | "byo" }>;
+  /**
+   * "require" narrows which credential may be spent: "platform" never touches
+   * the user's own account, "byo" never the platform's.
+   */
+  resolveHiggsfieldCredential(userId: string, opts?: { require?: "platform" | "byo" }): Promise<{ source: "platform" | "byo" }>;
   checkByoLimits(userId: string): Promise<{ allowed: boolean; error?: string }>;
-  reserveQuota(userId: string): Promise<boolean>;
-  releaseQuota(userId: string): Promise<void>;
   /** Throws ProviderOutcomeUnknownError when generate_image was sent and the outcome is not a definitive rejection. */
   generateWithHiggsfield(input: { m: ResolvedModel; cred: unknown; prompt: string; rawPrompt: string; aspectRatio?: string;
-    references: ReferenceInput[]; userId: string; budget: CallBudget }): Promise<{ url: string; params: Record<string, unknown> }>;
+    references: ReferenceInput[]; userId: string; budget: CallBudget; byoMetadata?: unknown }): Promise<{ url: string; params: Record<string, unknown> }>;
   recordHiggsfieldSuccess(row: { userId: string; m: ResolvedModel; credentialSource: string; url: string; rawPrompt: string;
-    params: Record<string, unknown>; reserved: boolean }): Promise<void>;
+    params: Record<string, unknown> }): Promise<void>;
 }
 
 // =====================================================================
@@ -56,20 +68,11 @@ export interface ResolvedModel {
   admin_params: Record<string, string | number | boolean>;
 }
 
-// Last resort when no configured model can run. Must be a model the key can
-// actually call: imagen-4.0-generate-001 was 404ing because Imagen is not
-// offered on this account and does not support generateContent anyway, which
-// left the chain with no working floor. gemini-2.5-flash-image is available and
-// was this app's own previous default.
-const HARDCODED_FALLBACK: ResolvedModel = {
-  provider_code: 'gemini',
-  model_id: 'gemini-2.5-flash-image',
-  api_endpoint: 'https://generativelanguage.googleapis.com/v1beta',
-  api_key_env_var: 'GOOGLE_AI_STUDIO_KEY',
-  api_type: 'google',
-  source: 'hardcoded',
-  admin_params: {},
-};
+// The floor of the chain, and only while the administrator keeps that model
+// active. It is not a free-standing fallback any more: an administrator
+// decides which models may run at all, so an inactive row must not be used.
+const HARDCODED_FALLBACK_PROVIDER = 'gemini';
+const HARDCODED_FALLBACK_MODEL = 'gemini-2.5-flash-image';
 
 async function lookupModelByProviderAndId(
   supabaseAdmin: SupabaseClient,
@@ -158,8 +161,8 @@ async function resolveModelChain(supabaseAdmin: SupabaseClient, requestedModelId
   push(await getSystemSettingModel(supabaseAdmin, 'default_ai_model_image_fallback', 'fallback'));
   // 4. Admin second fallback
   push(await getSystemSettingModel(supabaseAdmin, 'default_ai_model_image_fallback_2', 'fallback_2'));
-  // 5. Hardcoded last-resort
-  push(HARDCODED_FALLBACK);
+  // 5. Hardcoded floor, but only while the administrator keeps it active.
+  push(await lookupModelByProviderAndId(supabaseAdmin, HARDCODED_FALLBACK_PROVIDER, HARDCODED_FALLBACK_MODEL, 'hardcoded'));
 
   return chain;
 }
@@ -533,8 +536,6 @@ export function isDefinitiveHiggsfieldRejection(err: unknown): boolean {
 
 export async function runImageGeneration(deps: ImageRunDeps, job: ImageJobInput): Promise<ImageRunResult> {
   const fullPrompt = buildImagePrompt(job.prompt, job.references, job.aspectRatio, job.quality);
-  const chain = await deps.resolveChain(job.requestedModel);
-  console.log("[generate-image] resolved model chain:", chain.map((c) => `${c.source}:${c.provider_code}/${c.model_id}`).join(" → "));
   const attemptErrors: string[] = [];
   let dispatched = false;
   const dispatchOnce = async () => (dispatched ||= await deps.onDispatch());
@@ -543,6 +544,18 @@ export async function runImageGeneration(deps: ImageRunDeps, job: ImageJobInput)
     console.error(msg);
     attemptErrors.push(msg);
   };
+
+  // An own-account job runs exactly one model: no admin model is tried, and no
+  // platform key can ever pay for it.
+  const chain = job.source === "byo" ? byoChain(job) : await deps.resolveChain(job.requestedModel);
+  console.log("[generate-image] resolved model chain:", chain.map((c) => `${c.source}:${c.provider_code}/${c.model_id}`).join(" → "));
+  if (chain.length === 0) {
+    return { kind: "refused", status: 503, message: noActiveModelMessage(job), errorCode: "ai_no_active_image_model" };
+  }
+
+  // Which credential the request may spend. "platform" never touches the
+  // user's own account; "byo" never touches the platform's.
+  const requireCredential = job.source === "byo" ? "byo" : job.source === "platform" ? "platform" : undefined;
 
   for (const m of chain) {
     const isHiggsfield = m.provider_code === "higgsfield" || m.api_type === "higgsfield";
@@ -554,40 +567,40 @@ export async function runImageGeneration(deps: ImageRunDeps, job: ImageJobInput)
     if (isHiggsfield) {
       let cred: { source: "platform" | "byo" };
       try {
-        cred = await deps.resolveHiggsfieldCredential(job.userId);
+        cred = await deps.resolveHiggsfieldCredential(job.userId, requireCredential ? { require: requireCredential } : undefined);
       } catch (err) {
+        // An own-account job cannot fall back to the platform, so the user has
+        // to connect their account instead.
+        if (job.source === "byo") return byoNotConnected();
         record(m, err);
         continue;
       }
-      if (cred.source === "byo") {
+      if (job.source === "byo" && cred.source !== "byo") return byoNotConnected();
+      if (job.source === "platform" && cred.source !== "platform") {
+        record(m, new Error("the platform credential was required but another one was resolved"));
+        continue;
+      }
+      if (cred.source === "byo" && !job.byoLimitsChecked) {
         const byo = await deps.checkByoLimits(job.userId);
         if (!byo.allowed) return { kind: "refused", status: 429, message: byo.error ?? "Rate limit exceeded", errorCode: "ai_rate_limited" };
       }
       if (!(await dispatchOnce())) return { kind: "lease_lost" };
-      let reserved = false;
-      if (cred.source === "platform") {
-        if (!(await deps.reserveQuota(job.userId))) {
-          return { kind: "refused", status: 402, message: "Daily AI generation limit reached", errorCode: "ai_quota_exhausted" };
-        }
-        reserved = true;
-      }
       let out: { url: string; params: Record<string, unknown> };
       try {
         out = await deps.generateWithHiggsfield({ m, cred, prompt: fullPrompt, rawPrompt: job.prompt, aspectRatio: job.aspectRatio,
-          references: job.references, userId: job.userId, budget: job.budget });
+          references: job.references, userId: job.userId, budget: job.budget, byoMetadata: job.byoModel?.metadata });
       } catch (err) {
         if (err instanceof ProviderOutcomeUnknownError) {
           // Possibly billed upstream: no refund and no fallback (a second image could follow).
           console.error(`[generate-image] ${m.model_id}: outcome unknown, not refunded:`, err.message);
           return { kind: "outcome_unknown", message: err.message, usedModel: m, credentialSource: cred.source };
         }
-        if (reserved) await deps.releaseQuota(job.userId);
         record(m, err);
         continue;
       }
       try {
         await deps.recordHiggsfieldSuccess({ userId: job.userId, m, credentialSource: cred.source, url: out.url,
-          rawPrompt: job.prompt, params: out.params, reserved });
+          rawPrompt: job.prompt, params: out.params });
       } catch (err) {
         console.error("[generate-image] could not record the Higgsfield job row:", err instanceof Error ? err.message : err);
       }
@@ -609,30 +622,64 @@ export async function runImageGeneration(deps: ImageRunDeps, job: ImageJobInput)
       const result = await deps.generateWithModel(m, apiKey, fullPrompt, job.aspectRatio ?? "", job.references, job.budget);
       return { kind: "succeeded", imageUrl: result.imageUrl, description: result.description, usedModel: m, credentialSource: "platform", attemptErrors };
     } catch (err) {
+      if (err instanceof ProviderOutcomeUnknownError) {
+        // The provider may have accepted and billed the request, so the chain
+        // stops here: a fallback image could be billed as well.
+        console.error(`[generate-image] ${m.provider_code}/${m.model_id}: outcome unknown:`, err.message);
+        return { kind: "outcome_unknown", message: err.message, usedModel: m, credentialSource: "platform" };
+      }
       record(m, err);
     }
   }
   return { kind: "failed", message: `All image providers failed. Attempts: ${attemptErrors.join(" | ")}` };
 }
 
-// The SDK client stays at the infrastructure adapter seam.
+/**
+ * The own-account chain: the model the user picked and nothing else.
+ *
+ * The provider is Higgsfield by definition here, so the model runs on the
+ * user's own token even when the administrator never activated it.
+ */
+function byoChain(job: ImageJobInput): ResolvedModel[] {
+  const modelId = job.byoModel?.modelId?.trim();
+  if (!modelId) return [];
+  return [{
+    provider_code: "higgsfield",
+    model_id: modelId,
+    api_endpoint: HIGGSFIELD_MCP_RESOURCE,
+    api_key_env_var: "HIGGSFIELD_ACCESS_TOKEN",
+    api_type: "higgsfield",
+    source: "requested",
+    admin_params: {},
+  }];
+}
+
+/** The user's own account is required but not usable. */
+function byoNotConnected(): ImageRunResult {
+  return {
+    kind: "refused",
+    status: 409,
+    message: "Connect your Higgsfield account in Settings to use your own models.",
+    errorCode: "ai_byo_not_connected",
+  };
+}
+
+/** Why there is no model to run, which differs between the two sources. */
+function noActiveModelMessage(job: ImageJobInput): string {
+  return job.source === "byo"
+    ? "No own-account image model was selected for this request."
+    : "No image model is active. An administrator must activate an image model in Admin › AI Configuration.";
+}
+
 export function defaultImageRunDeps(admin: SupabaseClient, overrides: Pick<ImageRunDeps, "onDispatch" | "recordHiggsfieldSuccess">): ImageRunDeps {
   return {
     ...overrides,
     resolveChain: (requested) => resolveModelChain(admin, requested),
     getApiKey: (model) => getProviderApiKey(admin, model),
     generateWithModel,
-    resolveHiggsfieldCredential: (userId) => resolveHiggsfieldCredential(admin, userId),
+    resolveHiggsfieldCredential: (userId, opts) => resolveHiggsfieldCredential(admin, userId, opts),
     checkByoLimits: (userId) => checkByoGenerationLimits(admin, userId),
-    async reserveQuota(userId) {
-      const { data } = await admin.rpc('reserve_ai_generation_quota', { p_user_id: userId });
-      const quota = Array.isArray(data) ? data[0] : data;
-      return quota?.allowed === true;
-    },
-    async releaseQuota(userId) {
-      await admin.rpc('release_ai_generation_quota', { p_user_id: userId });
-    },
-    async generateWithHiggsfield({ m, cred, prompt, aspectRatio, references, userId, budget }) {
+    async generateWithHiggsfield({ m, cred, prompt, aspectRatio, references, userId, budget, byoMetadata }) {
       // Removed once the attempt is over: cleanup-media only walks media_files
       // rows, and these staging objects are deliberately not recorded there,
       // so nothing else would ever collect them.
@@ -642,7 +689,9 @@ export function defaultImageRunDeps(admin: SupabaseClient, overrides: Pick<Image
           .select('metadata, ai_providers!inner(provider_code)').eq('ai_providers.provider_code', m.provider_code)
           .eq('auth_method', 'api_key').eq('model_id', m.model_id).maybeSingle();
         if (catalogError) throw new Error('Image model configuration could not be read');
-        const spec = mergeModelSpec(m.model_id, catalog?.metadata, 'image');
+        // An own-account model has no catalogue row, so the metadata it was
+        // picked by is the only description of the knobs it accepts.
+        const spec = mergeModelSpec(m.model_id, catalog?.metadata ?? byoMetadata, 'image');
         // Spec defaults are the floor, the administrator overrides them, and the
         // user's aspect ratio is applied last. sanitizeParams then drops anything
         // this model does not declare, so falling through to a model with

@@ -1,6 +1,7 @@
 // deno-lint-ignore-file no-import-prefix
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import { runAiImageWorker, completionFor, AI_IMAGE_WORKER_LIMITS as L, type AiImageWorkerPorts, type ClaimedImageJob } from "./worker.ts";
+import type { ImageJobInput } from "../generate-image/runImageGeneration.ts";
 
 const job: ClaimedImageJob = { id: "j1", user_id: "u1", claim_token: "t1", params: { worker: true, prompt: "cat", aspectRatio: "1:1" } };
 const model = { provider_code: "google", model_id: "gemini-2.5-flash-image", source: "primary" } as never;
@@ -34,10 +35,38 @@ Deno.test("https result goes to result_url", () => {
   assertEquals([c!.resultUrl, c!.resultDataUrl, c!.credentialSource], ["https://hf.invalid/i.png", null, "byo"]);
 });
 Deno.test("refusal and unknown outcome fail with their codes", () => {
-  assertEquals(completionFor(job, { kind: "refused", status: 402, message: "Daily AI generation limit reached", errorCode: "ai_quota_exhausted" })!.params.error_code, "ai_quota_exhausted");
+  assertEquals(completionFor(job, { kind: "refused", status: 429, message: "Too many BYO jobs", errorCode: "ai_rate_limited" })!.params.error_code, "ai_rate_limited");
   const u = completionFor(job, { kind: "outcome_unknown", message: "x", usedModel: model, credentialSource: "platform" })!;
   assertEquals([u.status, u.params.error_code, u.provider], ["failed", "ai_outcome_unknown", "google"]);
 });
+
+Deno.test("only a refusal or a definite failure is marked for the refund rule", () => {
+  const refused = completionFor(job, { kind: "refused", status: 429, message: "Too many BYO jobs", errorCode: "ai_rate_limited" })!;
+  assertEquals(refused.params.failure_class, "definite");
+  const failed = completionFor(job, { kind: "failed", message: "All image providers failed. Attempts: x" })!;
+  assertEquals(failed.params.failure_class, "definite");
+  const unknown = completionFor(job, { kind: "outcome_unknown", message: "x", usedModel: model, credentialSource: "platform" })!;
+  assertEquals(unknown.params.failure_class, undefined);
+  const threw = completionFor(job, { kind: "threw", message: "payload missing" })!;
+  assertEquals(threw.params.failure_class, undefined);
+});
+
+Deno.test("the job source reaches the run input", async () => {
+  const seen: ImageJobInput[] = [];
+  const capture = (j: ImageJobInput) => { seen.push(j); return { kind: "lease_lost" } as const; };
+  const byoJob: ClaimedImageJob = { id: "j2", user_id: "u1", claim_token: "t2",
+    params: { prompt: "cat", image_source: "byo", requestedModel: "my-model", byo_model_metadata: { parameters: [] } } };
+  await runAiImageWorker(ports({ run: async (j) => capture(j) }, [byoJob]).p);
+  assertEquals([seen[0].source, seen[0].byoLimitsChecked, seen[0].byoModel],
+    ["byo", true, { modelId: "my-model", metadata: { parameters: [] } }]);
+  const platformJob: ClaimedImageJob = { id: "j3", user_id: "u1", claim_token: "t3",
+    params: { prompt: "cat", image_source: "platform" } };
+  await runAiImageWorker(ports({ run: async (j) => capture(j) }, [platformJob]).p);
+  assertEquals([seen[1].source, seen[1].byoLimitsChecked, seen[1].byoModel], ["platform", undefined, undefined]);
+  await runAiImageWorker(ports({ run: async (j) => capture(j) }, [job]).p);
+  assertEquals([seen[2].source, seen[2].byoLimitsChecked, seen[2].byoModel], [undefined, undefined, undefined]);
+});
+
 Deno.test("a thrown run (including a missing payload) fails through describeImageFailure", async () => {
   const { p, completed } = ports({ loadReferences: async () => { throw new Error("payload missing for j1"); } });
   await runAiImageWorker(p);
