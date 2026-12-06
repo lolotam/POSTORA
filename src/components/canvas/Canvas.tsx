@@ -1434,6 +1434,13 @@ function CanvasInner() {
       // to it, and the live pan/zoom is refreshed on that entry.
       mergedTipEntry = mergeBlankBoundaryMarker(tipEntry, preClearEntry);
       mergedTipEntry.viewport = preClearEntry.viewport;
+      // The explicit viewport flag has to follow the refreshed coordinates, or
+      // the reused entry keeps the flag of the cleared blank tip and an Undo
+      // drops the pan/zoom the owner just made.
+      mergedTipEntry.hasExplicitViewport = preClearEntry.hasExplicitViewport;
+      // The explicit viewport flag has to follow the refreshed coordinates, or
+      // the reused entry keeps the flag of the cleared blank tip and an Undo
+      // drops the pan/zoom the owner just made.
     }
     const newHistory = reusesTipEntry
       ? [...currentHistory.slice(0, currentIndex), mergedTipEntry, clearedBlankEntry]
