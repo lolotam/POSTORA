@@ -30,10 +30,99 @@
 --       other database BEFORE the setup, and the suite removes its own
 --       leftovers before the precheck, so a failed run never blocks a rerun
 --       (psql's ON_ERROR_STOP aborts the file before the end-of-file cleanup).
+--       The cleanup is OWNERSHIP-SCOPED: it only removes the connections this
+--       suite created (an 'aoasc-' account label) and their Vault secrets by
+--       id. A canonical 'xai' connection or 'ai_oauth_xai' secret that
+--       belongs to somebody else is never deleted - the precheck refuses the
+--       run instead.
 -- ============================================================================
 
 \set ON_ERROR_STOP on
 \echo '=== ai_oauth_atomic_state_consume: start ==='
+
+-- ===========================================================================
+-- THE GATES, BEFORE ANY FIXTURE
+--
+-- They run FIRST, so a database that holds somebody else's 'xai' state is
+-- refused BEFORE this suite creates, consumes or disconnects anything.
+-- ===========================================================================
+
+-- THE DISPOSABLE-DATABASE GUARD.
+--
+-- This suite COMMITS its fixtures (the dblink sessions must see them) and it
+-- disconnects the CANONICAL 'xai' provider through
+-- public.delete_ai_oauth_connection('xai'). On a shared database that would
+-- delete a real user's xai connection, so the suite refuses to run anywhere
+-- except a disposable harness database - and it refuses BEFORE any setup, so
+-- a shared database fails fast without a single row being touched.
+--
+-- The name rule is the one the other race runners in this repository use
+-- (scripts/ci/test-meta-owned-analytics-races.py): a disposable database whose
+-- name ends in '_harness'.
+DO $aoasc_disposable_guard$
+DECLARE
+  v_db text := current_database();
+BEGIN
+  IF v_db !~ '^[a-z][a-z0-9_]*_harness$' THEN
+    RAISE EXCEPTION
+      'FAIL: ai_oauth_atomic_state_consume.sql commits fixtures and disconnects the canonical ''xai'' provider, so it may only run against a disposable harness database (current_database() = %)', v_db;
+  END IF;
+END $aoasc_disposable_guard$;
+
+-- THE LEFTOVER CLEANUP.
+--
+-- The contention fixtures are COMMITTED, and psql's ON_ERROR_STOP aborts the
+-- whole file the moment an assertion fails, so the cleanup at the end of the
+-- file never runs. The committed 'aoasc_race_xai' provider alone would then
+-- make the NEXT run fail its own precheck, even after the original defect was
+-- fixed. The suite therefore removes its OWN leftovers FIRST, before the
+-- precheck: a failed run never blocks a rerun.
+--
+-- SCOPE: only rows THIS suite owns are removed. The connections it creates
+-- carry an 'aoasc-' account label, and their Vault secrets are removed by the
+-- id of the secret that connection points at. A canonical 'xai' connection
+-- that belongs to a real user is NEVER deleted here - the precheck below
+-- refuses the run instead, loudly, without touching it.
+DO $aoasc_preflight_cleanup$
+DECLARE
+  v_secret_ids uuid[];
+BEGIN
+  DROP FUNCTION IF EXISTS public.aoasc_test_run_disconnect();
+  DROP FUNCTION IF EXISTS public.aoasc_test_wait_advisory_contender(text, text);
+  DROP FUNCTION IF EXISTS public.aoasc_test_wait_row_lock_contender(text);
+
+  DELETE FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai';
+  DELETE FROM public.oauth_states WHERE state LIKE 'aoasc-%';
+
+  SELECT COALESCE(array_agg(credentials_secret_id), '{}'::uuid[])
+    INTO v_secret_ids
+    FROM public.ai_provider_oauth_connections
+   WHERE oauth_provider = 'xai'
+     AND account_label LIKE 'aoasc-%';
+
+  DELETE FROM public.ai_provider_oauth_connections
+   WHERE oauth_provider = 'xai'
+     AND account_label LIKE 'aoasc-%';
+
+  IF to_regclass('vault.secrets') IS NOT NULL THEN
+    DELETE FROM vault.secrets WHERE id = ANY(v_secret_ids);
+  END IF;
+END $aoasc_preflight_cleanup$;
+
+-- THE PRECHECK.
+--
+-- After the cleanup above, ANY remaining 'xai' connection, 'xai' platform
+-- state row, 'ai_oauth_xai' Vault secret or 'aoasc_race_xai' provider belongs
+-- to somebody else. The suite refuses to run rather than deleting it.
+DO $aoasc_precheck$
+BEGIN
+  IF EXISTS (SELECT 1 FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai')
+     OR EXISTS (SELECT 1 FROM public.oauth_states WHERE provider_code = 'xai' AND scope_kind = 'platform')
+     OR EXISTS (SELECT 1 FROM vault.secrets WHERE name = 'ai_oauth_xai')
+     OR EXISTS (SELECT 1 FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai') THEN
+    RAISE EXCEPTION 'FAIL: unexpected pre-existing xai / aoasc_race_xai fixture row';
+  END IF;
+END $aoasc_precheck$;
 
 -- ===========================================================================
 -- (a) Privilege surface + rollout compatibility
@@ -341,64 +430,6 @@ ROLLBACK;
 \echo '--- (f) two-session advisory-lock contention (both lock orders) ---'
 CREATE EXTENSION IF NOT EXISTS dblink WITH SCHEMA extensions;
 
--- THE DISPOSABLE-DATABASE GUARD.
---
--- This section COMMITS its fixtures (the dblink sessions must see them) and it
--- disconnects the CANONICAL 'xai' provider through
--- public.delete_ai_oauth_connection('xai'). On a shared database that would
--- delete a real user's xai connection, so the suite refuses to run anywhere
--- except a disposable harness database - and it refuses BEFORE any setup, so
--- a shared database fails fast without a single row being touched.
---
--- The name rule is the one the other race runners in this repository use
--- (scripts/ci/test-meta-owned-analytics-races.py): a disposable database whose
--- name ends in '_harness'.
-DO $aoasc_disposable_guard$
-DECLARE
-  v_db text := current_database();
-BEGIN
-  IF v_db !~ '^[a-z][a-z0-9_]*_harness$' THEN
-    RAISE EXCEPTION
-      'FAIL: ai_oauth_atomic_state_consume.sql (f) commits fixtures and disconnects the canonical ''xai'' provider, so it may only run against a disposable harness database (current_database() = %)', v_db;
-  END IF;
-END $aoasc_disposable_guard$;
-
--- THE LEFTOVER CLEANUP.
---
--- The contention fixtures are COMMITTED, and psql's ON_ERROR_STOP aborts the
--- whole file the moment an assertion fails, so the cleanup at the end of the
--- file never runs. The committed 'aoasc_race_xai' provider alone would then
--- make the NEXT run fail its own precheck, even after the original defect was
--- fixed. The suite therefore removes its OWN leftovers FIRST, before the
--- precheck: a failed run never blocks a rerun.
---
--- Only rows this suite owns are removed: the temporary provider code, the
--- 'aoasc-%' state rows and the canonical 'xai' connection this suite itself
--- creates and destroys.
-DO $aoasc_preflight_cleanup$
-BEGIN
-  DROP FUNCTION IF EXISTS public.aoasc_test_run_disconnect();
-  DROP FUNCTION IF EXISTS public.aoasc_test_wait_advisory_contender(text, text);
-  DROP FUNCTION IF EXISTS public.aoasc_test_wait_row_lock_contender(text);
-
-  DELETE FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai';
-  DELETE FROM public.oauth_states WHERE state LIKE 'aoasc-%';
-  DELETE FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai';
-  IF to_regclass('vault.secrets') IS NOT NULL THEN
-    DELETE FROM vault.secrets WHERE name = 'ai_oauth_xai';
-  END IF;
-END $aoasc_preflight_cleanup$;
-
-DO $aoasc_precheck$
-BEGIN
-  IF EXISTS (SELECT 1 FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai')
-     OR EXISTS (SELECT 1 FROM public.oauth_states WHERE provider_code = 'xai' AND scope_kind = 'platform')
-     OR EXISTS (SELECT 1 FROM vault.secrets WHERE name = 'ai_oauth_xai')
-     OR EXISTS (SELECT 1 FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai') THEN
-    RAISE EXCEPTION 'FAIL: unexpected pre-existing xai / aoasc_race_xai fixture row';
-  END IF;
-END $aoasc_precheck$;
-
 INSERT INTO public.ai_providers
   (provider_code, name, api_endpoint, api_key_env_var, api_type, supports_streaming, is_active)
 VALUES
@@ -504,7 +535,7 @@ SELECT extensions.dblink_send_query(
     '0e5eeee1-0000-4000-8000-000000000001'::uuid,
     '{"kind":"pkce","exchanging":true}', NULL,
     '{"access":"a-race","refresh":"r-race","expires":999}'::jsonb,
-    'race-acct', now() + interval '1 hour', clock_timestamp()
+    'aoasc-race-acct', now() + interval '1 hour', clock_timestamp()
   )$q$
 );
 SELECT public.aoasc_test_wait_advisory_contender('postora_aoasc_sess_1', 'postora_aoasc_sess_2');
@@ -557,7 +588,7 @@ INSERT INTO aoasc_order2_results
         '0e5eeee1-0000-4000-8000-000000000001'::uuid,
         '{"kind":"pkce","exchanging":true}', NULL,
         '{"access":"a-race","refresh":"r-race","expires":999}'::jsonb,
-        'race-acct', now() + interval '1 hour', clock_timestamp()
+        'aoasc-race-acct', now() + interval '1 hour', clock_timestamp()
       )$q$
     ) AS c(ok boolean);
 
@@ -729,13 +760,26 @@ DROP FUNCTION
 DELETE FROM public.oauth_states WHERE state LIKE 'aoasc-%';
 DELETE FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai';
 
--- Leave nothing behind: the canonical 'xai' connection and its Vault secret
--- are gone too, so the next run starts from exactly the state this one did.
+-- Leave nothing behind - but only what THIS suite owns. The connections it
+-- created carry an 'aoasc-' account label, and their Vault secrets go with
+-- them BY ID. A canonical 'xai' connection that belongs to a real user is
+-- never touched.
 DO $aoasc_final_cleanup$
+DECLARE
+  v_secret_ids uuid[];
 BEGIN
-  DELETE FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai';
+  SELECT COALESCE(array_agg(credentials_secret_id), '{}'::uuid[])
+    INTO v_secret_ids
+    FROM public.ai_provider_oauth_connections
+   WHERE oauth_provider = 'xai'
+     AND account_label LIKE 'aoasc-%';
+
+  DELETE FROM public.ai_provider_oauth_connections
+   WHERE oauth_provider = 'xai'
+     AND account_label LIKE 'aoasc-%';
+
   IF to_regclass('vault.secrets') IS NOT NULL THEN
-    DELETE FROM vault.secrets WHERE name = 'ai_oauth_xai';
+    DELETE FROM vault.secrets WHERE id = ANY(v_secret_ids);
   END IF;
 END $aoasc_final_cleanup$;
 

@@ -435,11 +435,19 @@ async function fetchAndTrackCapabilities(queryClient: QueryClient): Promise<AiOA
  * the next timer tick, and a poll that lands near the end of the watch window
  * can expire before it ever publishes. ONE immediate retry under fresh epochs
  * is the bound - a second unrelated change simply means the next tick.
+ *
+ * The retry belongs to the watch that started it: it may only fire while THAT
+ * watch is still current and while THIS provider's auth epoch is unchanged.
+ * A watch that was retired meanwhile (a disconnect cancelled it) must not
+ * resurrect a snapshot nobody is waiting for.
  */
 const MAX_COLD_CACHE_BACKGROUND_RETRIES = 1;
 
 async function readCapabilitiesWithColdCacheRetry(
   queryClient: QueryClient,
+  provider: OAuthProviderId,
+  watch: SyncWatch,
+  pollEpoch: number,
 ): Promise<CapabilitiesRead> {
   let read = await readCapabilities(queryClient);
   for (let attempt = 0; attempt < MAX_COLD_CACHE_BACKGROUND_RETRIES; attempt += 1) {
@@ -448,6 +456,15 @@ async function readCapabilitiesWithColdCacheRetry(
     // is fenced per provider on purpose, and re-reading it would only spend a
     // gateway call for the same fenced answer.
     if (queryClient.getQueryData<AiOAuthCapabilities>(AI_PROVIDER_AUTH_QUERY_KEY) !== undefined) {
+      return read;
+    }
+    // The watch may have been retired while the first read was pending (a
+    // disconnect cancels it), and this provider's own auth transition fences
+    // its snapshot: no retry may outlive the watch that asked for it.
+    if (
+      !isCurrentSyncWatch(queryClient, provider, watch) ||
+      getProviderEpoch(queryClient, provider) !== pollEpoch
+    ) {
       return read;
     }
     read = await readCapabilities(queryClient);
@@ -475,7 +492,12 @@ function scheduleWatchTick(queryClient: QueryClient, provider: OAuthProviderId, 
     try {
       // Same ordered read as the observer: per-provider publication happens inside
       // readCapabilities while preserving any provider fenced by disconnect or re-login.
-      const read = await readCapabilitiesWithColdCacheRetry(queryClient);
+      const read = await readCapabilitiesWithColdCacheRetry(
+        queryClient,
+        provider,
+        watch,
+        pollEpoch,
+      );
       if (read.invalidateCatalog) invalidateModelCatalogQueries(queryClient);
     } catch {
       // Transient capabilities read failure must not stop tracking an independent background sync.

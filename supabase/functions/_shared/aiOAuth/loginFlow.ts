@@ -41,6 +41,11 @@ const PKCE_EXCHANGE_MARGIN_MS = EXCHANGE_TIMEOUT_MS + 5_000;
 // Bounds one poll's upstream provider work; the in-flight CAS lease exceeds it
 // by 10s so a second poll cannot overtake an active upstream request.
 const POLL_WORK_TIMEOUT_MS = 40_000;
+// The work lease must ALSO cover the atomic credential save that follows the
+// upstream request. Without this margin the save can start after the lease
+// already expired, and the SQL consume RPC then refuses the credentials the
+// provider just issued.
+const POLL_SAVE_MARGIN_MS = 5_000;
 const POLL_LEASE_MS = POLL_WORK_TIMEOUT_MS + 10_000;
 // Rollout note (#669 review, #675):
 // 1. Create `/etc/dokploy/postora-edge-deploy.paused` AND acquire/release
@@ -235,8 +240,12 @@ export async function finishLogin(
   // re-checked AFTER the claim commits, and the still-owned claim is extended
   // before the exchange starts.
   const claimExpiresAtMs = new Date(String(stored.expires_at ?? "")).getTime();
-  const remainingClaimMs = claimExpiresAtMs - deps.now();
-  if (remainingClaimMs < PKCE_EXCHANGE_MARGIN_MS) {
+  // An unparseable expiry is NOT "plenty of time left": NaN comparisons are
+  // false, so the guard has to test for it explicitly.
+  if (
+    !Number.isFinite(claimExpiresAtMs) ||
+    claimExpiresAtMs - deps.now() < PKCE_EXCHANGE_MARGIN_MS
+  ) {
     const extended = await deps.admin
       .from("oauth_states")
       .update({
@@ -253,6 +262,19 @@ export async function finishLogin(
       .select("expires_at")
       .maybeSingle();
     if (extended.error || !extended.data) {
+      throw new AiOAuthError("invalid_state", "login state was cancelled or superseded");
+    }
+    // The extension itself can be slow: its own deadline was computed before
+    // the update was sent, so the remaining lifetime is re-checked AFTER it
+    // commits. A claim that cannot still cover the whole exchange is refused
+    // BEFORE the single-use authorization code is redeemed.
+    const extendedExpiresAtMs = new Date(
+      String((extended.data as { expires_at?: unknown }).expires_at ?? ""),
+    ).getTime();
+    if (
+      !Number.isFinite(extendedExpiresAtMs) ||
+      extendedExpiresAtMs - deps.now() < PKCE_EXCHANGE_MARGIN_MS
+    ) {
       throw new AiOAuthError("invalid_state", "login state was cancelled or superseded");
     }
   }
@@ -1913,7 +1935,7 @@ export async function pollDeviceLogin(
       true,
     );
   }
-  const minRequiredLeaseEnd = pollNow + POLL_WORK_TIMEOUT_MS;
+  const minRequiredLeaseEnd = pollNow + POLL_WORK_TIMEOUT_MS + POLL_SAVE_MARGIN_MS;
   // The WORK lease is what fences the credential save, so it is what must
   // cover the bounded upstream work and the save that follows it. The session
   // expiry is NOT a work margin (it can be minutes away), and the cooldown is
@@ -2036,9 +2058,24 @@ export async function pollDeviceLogin(
       // past the authorization deadline, so this session is over. The provider
       // never reported the device code as spent, so NO new credential-recovery
       // window may be opened here - a recovery exists for credentials that
-      // were already issued, and this outcome proves nothing about that. The
-      // row is settled like an ordinary expiry, and an ALREADY open recovery
-      // window is preserved.
+      // were already issued, and this outcome proves nothing about that.
+      if (hasPredecessorLease(attempt)) {
+        // A predecessor worker held this row's lease, so it may still be
+        // storing credentials it already received for this single-use device
+        // code: the row enters the bounded recovery window instead of being
+        // destroyed under our nonce.
+        return await expireWithPredecessorRecovery(deps, {
+          attemptId,
+          provider,
+          userId,
+          casVersion: nextCasVersion,
+          attempt,
+          rowExpiresAtMs,
+          outcomeMessage: "Device login expired. Start sign-in again.",
+        });
+      }
+      // Nobody can hold credentials for it: the row is settled like an
+      // ordinary expiry, and an ALREADY open recovery window is preserved.
       return await deleteRowOrRethrowLiveLease(
         deps,
         provider,

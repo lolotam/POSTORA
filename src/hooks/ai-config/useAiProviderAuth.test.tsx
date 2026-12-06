@@ -1488,6 +1488,68 @@ describe("useAiProviderAuth", () => {
     }
   });
 
+  it("Issue #685 round 29: a cold-cache retry never outlives the watch that asked for it", async () => {
+    vi.useFakeTimers();
+    try {
+      const provB = {
+        provider_code: "moonshot",
+        oauth_provider: "kimi-coding",
+        name: "Kimi Code",
+        active: true,
+        status: "connected",
+        account_label: "kimi-user",
+        expires_at: null,
+        models: ["kimi-k2-thinking"],
+        models_synced_at: "2026-12-01T00:00:00.000Z",
+        models_error: null,
+        flow: "device_code",
+      };
+
+      let resolvePollB!: (value: unknown) => void;
+      invoke
+        // 1. the finished login
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "kimi-user" }, error: null })
+        // 2. provider B's first watch poll, still in flight
+        .mockImplementationOnce(() => new Promise((resolve) => { resolvePollB = resolve; }))
+        // 3. provider B's disconnect
+        .mockResolvedValueOnce({ data: { status: "not_connected" }, error: null });
+
+      // No capabilities observer is mounted, so the cache stays COLD.
+      const { client, wrapper } = queryWrapper();
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+      const { result: disconnectHook } = renderHook(() => useDisconnectAiOAuth(), { wrapper });
+
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "kimi-coding", pasted: "code#state" });
+      });
+
+      // Provider B's first watch poll starts and stays in flight.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_050);
+      });
+      expect(invoke).toHaveBeenCalledTimes(2);
+
+      // Provider B disconnects while its own poll is still running: the watch
+      // is retired and B's auth epoch changes.
+      await act(async () => {
+        await disconnectHook.current.mutateAsync("kimi-coding");
+      });
+
+      // The poll resolves: the cold-cache publication is fenced, and no retry
+      // may fire for a watch that no longer exists.
+      await act(async () => {
+        resolvePollB({ data: { enabled: true, providers: [provB] }, error: null });
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      expect(invoke).toHaveBeenCalledTimes(3);
+      expect(client.getQueryData(["ai-provider-auth"])).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("Issue #685: a completed watch never fences an observer read that started after it", async () => {
     vi.useFakeTimers();
     try {
