@@ -39,8 +39,35 @@ const METADATA_KEYS = [
   "provider_name",
 ];
 
-/** The only client this module needs: a service-role table reader. */
-export type ModelCatalogClient = { from: (table: string) => any };
+/**
+ * The only client this module needs: a service-role table reader.
+ *
+ * The seam stays opaque on purpose: the service-role client and the test fake
+ * answer with different query builders, so the surface this module uses is
+ * asserted once, in `catalogQuery`, instead of being encoded in the type.
+ */
+export type ModelCatalogClient = { from: (table: string) => unknown };
+
+/** The query surface the catalogue reads and writes use. */
+interface ModelCatalogQuery {
+  select(columns: string): ModelCatalogQuery;
+  eq(column: string, value: unknown): ModelCatalogQuery;
+  contains(column: string, value: unknown): ModelCatalogQuery;
+  maybeSingle(): PromiseLike<{ data: unknown; error: { message: string } | null }>;
+  upsert(
+    values: Record<string, unknown>,
+    options: { onConflict: string },
+  ): PromiseLike<{ error: { message: string } | null }>;
+  then(
+    onfulfilled: (value: { data: unknown; error: { message: string } | null }) => unknown,
+    onrejected: (reason: unknown) => unknown,
+  ): PromiseLike<{ data: unknown; error: { message: string } | null }>;
+}
+
+/** The builder for one table, typed as the surface this module actually uses. */
+function catalogQuery(admin: ModelCatalogClient, table: string): ModelCatalogQuery {
+  return admin.from(table) as ModelCatalogQuery;
+}
 
 function readAspectRatios(metadata: Record<string, unknown>): string[] {
   const raw = metadata.aspect_ratios;
@@ -111,8 +138,7 @@ interface CachedModels {
 }
 
 async function readCache(admin: ModelCatalogClient, userId: string): Promise<CachedModels | null> {
-  const { data, error } = await admin
-    .from("higgsfield_user_model_cache")
+  const { data, error } = await catalogQuery(admin, "higgsfield_user_model_cache")
     .select("models, fetched_at")
     .eq("user_id", userId)
     .maybeSingle();
@@ -121,11 +147,12 @@ async function readCache(admin: ModelCatalogClient, userId: string): Promise<Cac
     return null;
   }
   if (!data) return null;
-  const stored: unknown[] = Array.isArray(data.models) ? (data.models as unknown[]) : [];
+  const row = data as { models?: unknown; fetched_at?: unknown };
+  const stored: unknown[] = Array.isArray(row.models) ? (row.models as unknown[]) : [];
   const models = stored
     .map((value: unknown) => modelFromStored(value))
     .filter((model): model is HiggsfieldImageModel => model !== null);
-  const fetchedAt = Date.parse(String(data.fetched_at ?? ""));
+  const fetchedAt = Date.parse(String(row.fetched_at ?? ""));
   return { models, fetchedAt: Number.isFinite(fetchedAt) ? fetchedAt : 0 };
 }
 
@@ -134,8 +161,7 @@ async function writeCache(
   userId: string,
   models: HiggsfieldImageModel[],
 ): Promise<void> {
-  const { error } = await admin
-    .from("higgsfield_user_model_cache")
+  const { error } = await catalogQuery(admin, "higgsfield_user_model_cache")
     .upsert(
       {
         user_id: userId,
@@ -193,8 +219,7 @@ export async function listLiveOwnImageModels(
 export async function listCatalogImageModels(
   admin: ModelCatalogClient,
 ): Promise<HiggsfieldImageModel[]> {
-  const { data, error } = await admin
-    .from("ai_models")
+  const { data, error } = await catalogQuery(admin, "ai_models")
     .select("model_id, name, metadata, ai_providers!inner(provider_code)")
     .eq("auth_method", "api_key")
     .eq("ai_providers.provider_code", "higgsfield")
@@ -203,7 +228,8 @@ export async function listCatalogImageModels(
     console.error("[higgsfield-image-models] catalogue read failed:", error.message);
     return [];
   }
-  return (data ?? []).map((row: Record<string, unknown>) => {
+  const rows = (Array.isArray(data) ? data : []) as Array<Record<string, unknown>>;
+  return rows.map((row) => {
     const metadata = (row.metadata && typeof row.metadata === "object" ? row.metadata : {}) as Record<
       string,
       unknown
