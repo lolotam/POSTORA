@@ -1,0 +1,1 @@
+{"nodes": [{"id": "$graphify-root$_supabase_tests_facebook_user_credential_bindings_sql", "label": "facebook_user_credential_bindings.sql", "file_type": "code", "source_file": "supabase/tests/facebook_user_credential_bindings.sql", "source_location": null}], "edges": []}
