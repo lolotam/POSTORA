@@ -652,7 +652,7 @@ async function resolveByoCredential(
  * job can never run on the platform's token.
  */
 export async function resolveHiggsfieldCredential(
-  supabaseAdmin: { from: (table: string) => any },
+  supabaseAdmin: HiggsfieldAdminClient,
   userId: string,
   opts: HiggsfieldCredentialRequirement = {},
 ): Promise<HiggsfieldCredential> {
@@ -711,3 +711,11 @@ export async function consumeOAuthState(
     throw new Error("Authorization state belongs to a different user");
   return data as OAuthState;
 }
+
+/**
+ * The client seam `resolveHiggsfieldCredential` takes.
+ *
+ * That resolver only hands the client to the readers it calls, so the query
+ * surface stays with those readers; the seam stays opaque here on purpose.
+ */
+export type HiggsfieldAdminClient = { from: (table: string) => unknown };
