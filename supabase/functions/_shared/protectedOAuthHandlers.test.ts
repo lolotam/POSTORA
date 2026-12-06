@@ -396,6 +396,8 @@ function installClient(current: Probe) {
     op = "select";
     one = false;
     head = false;
+    orderColumn: string | null = null;
+    limitCount: number | null = null;
 
     constructor(table: string) {
       this.table = table;
@@ -408,6 +410,15 @@ function installClient(current: Probe) {
     }
     eq(key: string, value: unknown) {
       this.filters[key] = value;
+      return this;
+    }
+    order(column: string) {
+      // The newest row first.
+      this.orderColumn = column;
+      return this;
+    }
+    limit(count: number) {
+      this.limitCount = count;
       return this;
     }
     insert(row?: Record<string, unknown>) {
@@ -470,8 +481,15 @@ function installClient(current: Probe) {
         }
         return true;
       });
-      if (this.head) return { count: rows.length, data: null, error: null };
-      return { data: this.one ? rows[0] ?? null : rows, error: null };
+      if (this.orderColumn) {
+        const column = this.orderColumn;
+        rows.sort((left, right) =>
+          String(right[column]).localeCompare(String(left[column]))
+        );
+      }
+      const bounded = this.limitCount === null ? rows : rows.slice(0, this.limitCount);
+      if (this.head) return { count: bounded.length, data: null, error: null };
+      return { data: this.one ? bounded[0] ?? null : bounded, error: null };
     }
   }
 

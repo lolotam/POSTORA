@@ -62,6 +62,10 @@ import {
 import { isPlainRecord, readOwnData } from "./receipts.ts";
 import { ownerHttpRpcName } from "./httpRpc.ts";
 import { createOwnerCollectionStore, type UserRpcCaller } from "./store.ts";
+import {
+  bootstrapInstagramCapability,
+  readServerOwnedLoginKind,
+} from "../_shared/instagramCapabilityLifecycle.ts";
 import { InstagramGraphProvider } from "./graphProvider.ts";
 import {
   InstagramDirectGraphProvider,
@@ -102,6 +106,95 @@ function currentEnvironment(): ServerEnvironment | null {
 }
 
 /**
+ * The capability bootstrap for an account that was connected before the
+ * capability record existed.
+ *
+ * The owner enqueue refuses an owner target without a capability row with
+ * `reconnect_required`, and the refusal asks the owner to reconnect. That
+ * does not help: the writer that produced the gap produces it again, so the
+ * owner is stuck in a loop.
+ *
+ * The bootstrap writes the record from what the SERVER already recorded about
+ * the account: the login kind comes from the server-owned records, never from
+ * a column the account owner can edit. No permission, no scope and no
+ * credential is claimed, and an account that already has a record is left
+ * exactly as it is.
+ */
+async function bootstrapCapabilityForAccount(input: {
+  environment: ServerEnvironment;
+  userId: string;
+  socialAccountId: string;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const client = createClient(input.environment.url, input.environment.serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+
+  const { data: account, error: accountError } = await client
+    .from("social_accounts")
+    .select("id, user_id, is_active")
+    .eq("id", input.socialAccountId)
+    .eq("user_id", input.userId)
+    .eq("platform", "instagram")
+    .maybeSingle();
+  // A failed read is NOT an account that does not exist. The difference is
+  // logged, because a read that fails quietly looks like an account that
+  // needs nothing.
+  if (accountError) {
+    console.error("[instagram-insights-sync] capability account read failed", {
+      event: "instagram_capability_account_read_failed",
+      social_account_id: input.socialAccountId,
+    });
+    return;
+  }
+  if (!account) return;
+  if (account.is_active === false) return;
+
+  // The login kind comes from the records the SERVER wrote. The display
+  // column of the account row is not proof of anything.
+  const provenance = await readServerOwnedLoginKind({
+    client,
+    userId: input.userId,
+    socialAccountId: input.socialAccountId,
+  });
+  if (provenance.refusal) {
+    console.error("[instagram-insights-sync] capability provenance read failed", {
+      event: "instagram_capability_provenance_read_failed",
+      social_account_id: input.socialAccountId,
+      reason: provenance.refusal.reason,
+    });
+    return;
+  }
+  if (!provenance.loginKind) {
+    // The server never described this account, so it certifies nothing for
+    // it. The owner reconnects, and the OAuth writer records the login kind
+    // with the connection.
+    console.error("[instagram-insights-sync] capability bootstrap has no server-owned login kind", {
+      event: "instagram_capability_bootstrap_no_provenance",
+      social_account_id: input.socialAccountId,
+    });
+    return;
+  }
+
+  const outcome = await bootstrapInstagramCapability({
+    rpc: async (name, args) =>
+      await client.rpc(name, args).abortSignal(input.signal ?? AbortSignal.timeout(5_000)),
+    userId: input.userId,
+    socialAccountId: input.socialAccountId,
+    loginKind: provenance.loginKind,
+  });
+
+  if (outcome.refusal) {
+    console.error("[instagram-insights-sync] capability bootstrap refused", {
+      event: "instagram_capability_bootstrap_refused",
+      social_account_id: input.socialAccountId,
+      code: outcome.refusal.code,
+      reason: outcome.refusal.reason,
+    });
+  }
+}
+
+/**
  * The user-context RPC caller.
  *
  * It runs the statement as the verified caller, so PostgreSQL derives the
@@ -128,6 +221,66 @@ function createUserRpcCaller(
     // completed-call signal. The store reads own descriptors before a
     // SQLSTATE is allowed to mean anything, and it never reads the message.
     return await client.rpc(functionName, args);
+  };
+}
+
+/**
+ * Whether the owner enqueue refused the account because it has no usable
+ * capability record.
+ *
+ * The statement refuses BEFORE it spends the throttle, so a retry after the
+ * bootstrap is not a second request against a spent window.
+ */
+function isReconnectRequiredRefusal(answer: unknown): boolean {
+  if (!isPlainRecord(answer)) return false;
+  const error = readOwnData(answer, "error");
+  const data = readOwnData(answer, "data");
+  if (!error.present || error.value !== null || !data.present) return false;
+  if (!isPlainRecord(data.value)) return false;
+  return readOwnData(data.value, "reason_code").value === "reconnect_required";
+}
+
+/**
+ * The user-context caller with the capability bootstrap in front of the owner
+ * enqueue.
+ *
+ * The bootstrap runs ONLY when the statement refused the account for a
+ * missing capability record. An account that already has one is untouched:
+ * the request is not delayed by an extra read and the refusal of the
+ * statement is never masked.
+ */
+function createBootstrappingUserRpcCaller(
+  environment: ServerEnvironment,
+  verifiedToken: string,
+  userId: string,
+): UserRpcCaller {
+  const caller = createUserRpcCaller(environment, verifiedToken);
+  return async (functionName, args, signal) => {
+    if (functionName !== "enqueue_instagram_collection_job") {
+      return await caller(functionName, args, signal);
+    }
+    const answer = await caller(functionName, args, signal);
+    const targetId = args.p_target_id;
+    if (!isReconnectRequiredRefusal(answer)) return answer;
+    if (typeof targetId !== "string" || args.p_target_kind !== "owner") return answer;
+
+    try {
+      await bootstrapCapabilityForAccount({
+        environment,
+        userId,
+        socialAccountId: targetId,
+        signal,
+      });
+      return await caller(functionName, args, signal);
+    } catch {
+      // A failed repair never destroys the statement's own answer. The
+      // caller still receives the refusal the database published.
+      console.error("[instagram-insights-sync] capability bootstrap failed", {
+        event: "instagram_capability_bootstrap_failed",
+        social_account_id: targetId,
+      });
+      return answer;
+    }
   };
 }
 
@@ -370,8 +523,20 @@ function createDirectGraphProvider(environment: ServerEnvironment): InstagramDir
  * credential and touches no provider adapter.
  */
 function createDailyEnqueuePorts(environment: ServerEnvironment): OwnerDailyEnqueuePorts {
+  const store = createOwnerDailyEnqueueStore(createServiceRpcCaller(environment));
   return {
-    store: createOwnerDailyEnqueueStore(createServiceRpcCaller(environment)),
+    store: {
+      enqueueDailyPage: async (input) => {
+        // The sweep enqueues one page of the owner's accounts. It does NOT
+        // pre-scan the accounts first: a global scan would read every
+        // Instagram account of every owner on every page of every sweep, and
+        // it would turn a read failure into an empty answer. The capability
+        // record of an account is written by the connection that created it,
+        // and an account that needs one is repaired when its owner asks for
+        // a collection.
+        return await store.enqueueDailyPage(input);
+      },
+    },
     log: (event) => {
       console.log("[instagram-insights-sync]", JSON.stringify(event));
     },
@@ -455,11 +620,11 @@ const deps: InstagramInsightsSyncDeps = {
     });
   },
 
-  createOwnerStore: (verifiedToken) => {
+  createOwnerStore: (verifiedToken, userId) => {
     const environment = currentEnvironment();
     if (!environment) throw new Error("the server configuration is not usable");
     return createOwnerCollectionStore(
-      createUserRpcCaller(environment, verifiedToken),
+      createBootstrappingUserRpcCaller(environment, verifiedToken, userId),
     );
   },
 

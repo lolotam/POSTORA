@@ -195,7 +195,10 @@ Deno.test("a direct-login account does not falsely establish missing Business Di
     accounts: [{ ...ACCOUNT_ROW, ig_auth_type: "business_login" }],
     rpc: () => Promise.resolve({ data: capability({ login_kind: "direct", granted_scopes: ["instagram_business_basic"] }), error: null }) });
   assertEquals(resolved.authority, null);
-  assertEquals(resolved.refusalCode, "IG_RECONNECT_REQUIRED");
+  // The owner IS connected, so the refusal names the step that is actually
+  // missing: the official Meta competitor data reads through
+  // `business_discovery`, which a direct login cannot reach.
+  assertEquals(resolved.refusalCode, "IG_PAGE_LINK_REQUIRED");
 });
 
 Deno.test("an explicitly credentialless capability cannot hide a usable protected sibling", async () => {

@@ -50,6 +50,7 @@ import {
   createMetaOAuthAttemptStoreFromClient,
   type MetaOAuthCandidate,
   type MetaOAuthFlow,
+  type MetaOAuthReceipt,
 } from "../_shared/metaOAuthAttemptStore.ts";
 import {
   PROTECTED_ATTEMPT_STATE_KEY,
@@ -82,6 +83,15 @@ import {
   type PermissionEvidenceShape,
 } from "../_shared/metaOAuthProtectedBoundary.ts";
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
+import { createServiceRpcCaller } from "../_shared/facebookUserCredentialStore.ts";
+import {
+  captureOwnerCapabilityFences,
+  capabilityFenceFor,
+  commitAndEnqueueOwnerCollection,
+  enqueueOwnerCollection,
+  type InstagramCapabilityFences,
+  type InstagramPermissionEvidence,
+} from "../_shared/instagramCapabilityLifecycle.ts";
 import { type DirectPermissionEvidence, recordDirectInstagramPermissions } from "./directPermissions.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -187,7 +197,14 @@ interface DirectProviderIdentity {
   profilePictureUrl: string | null;
   token: string | null;
   expiresIn: number | null;
-  grantedScopes: string[];
+  /**
+   * The permissions Meta actually granted, or null when Meta did not answer
+   * with a permission list. An empty list and "no answer" are different
+   * facts, so they are not the same value.
+   */
+  grantedScopes: string[] | null;
+  /** The stable code of a failed permission read. Never provider text. */
+  permissionReadError: string | null;
   message: string | null;
 }
 
@@ -214,7 +231,8 @@ async function exchangeDirectIdentity(code: string): Promise<DirectProviderIdent
       profilePictureUrl: null,
       token: null,
       expiresIn: null,
-      grantedScopes: [],
+      grantedScopes: null,
+      permissionReadError: null,
       message: "Instagram rejected the authorization code.",
     };
   }
@@ -229,7 +247,12 @@ async function exchangeDirectIdentity(code: string): Promise<DirectProviderIdent
   const finalAccessToken = (longLivedData.access_token as string) || shortLivedToken;
   const expiresIn = (longLivedData.expires_in as number) || 5184000;
 
-  let grantedScopes: string[] = [];
+  // What Meta actually answered. `null` means Meta did not answer with a
+  // permission list. That is recorded as a failed read and never as an empty
+  // scope list, because "nothing was granted" and "we do not know" are
+  // different facts and only one of them may be published.
+  let grantedScopes: string[] | null = null;
+  let permissionReadError: string | null = null;
   try {
     const permResp = await fetch(
       `https://graph.instagram.com/v22.0/me/permissions?access_token=${encodeURIComponent(finalAccessToken)}`,
@@ -239,9 +262,11 @@ async function exchangeDirectIdentity(code: string): Promise<DirectProviderIdent
       grantedScopes = permData.data
         .filter((p: { status?: string }) => p?.status === "granted")
         .map((p: { permission: string }) => p.permission);
+    } else {
+      permissionReadError = "permissions_unavailable";
     }
   } catch (_err) {
-    // best-effort; the account still saves even if Meta does not return permissions
+    permissionReadError = "permissions_request_failed";
   }
 
   // Step 3: profile. Both identities come from this one verified response.
@@ -260,6 +285,7 @@ async function exchangeDirectIdentity(code: string): Promise<DirectProviderIdent
       token: finalAccessToken,
       expiresIn,
       grantedScopes,
+      permissionReadError,
       message: null,
     };
   }
@@ -273,6 +299,7 @@ async function exchangeDirectIdentity(code: string): Promise<DirectProviderIdent
     token: finalAccessToken,
     expiresIn,
     grantedScopes,
+    permissionReadError,
     message: null,
   };
 }
@@ -281,12 +308,15 @@ async function exchangeDirectIdentity(code: string): Promise<DirectProviderIdent
  * The legacy writer. It keeps the existing behaviour of the direct Instagram
  * login: the app-scoped id stays the canonical `platform_user_id` and the
  * messaging-scoped id stays a nonsecret metadata alias.
+ *
+ * It returns the saved account id, because the capability record and the
+ * first owner collection job are bound to that id.
  */
 async function persistDirectAccount(
   user_id: string,
   social_profile_id: string | null,
   identity: DirectProviderIdentity,
-): Promise<{ kind: "ok"; username: string } | { kind: "error"; message: string }> {
+): Promise<{ kind: "ok"; username: string; socialAccountId: string } | { kind: "error"; message: string }> {
   const igUserId = identity.canonicalId ?? "";
   const username = identity.username || `ig_${igUserId}`;
   const normalized = normalizeUsername(username);
@@ -314,6 +344,7 @@ async function persistDirectAccount(
     }
   }
 
+  let savedId: string;
   const accountData = {
     user_id,
     platform: "instagram",
@@ -333,8 +364,12 @@ async function persistDirectAccount(
       token_type: "long_lived",
       flow: "direct",
       source: "instagram_business_login",
-      granted_scopes: identity.grantedScopes,
-      scopes_checked_at: new Date().toISOString(),
+      // The scope list is published only when Meta answered with one. A
+      // failed read keeps the list empty and records why, so the metadata
+      // never claims a check that did not happen.
+      granted_scopes: identity.grantedScopes ?? [],
+      scopes_checked_at: identity.grantedScopes === null ? null : new Date().toISOString(),
+      scopes_check_error: identity.permissionReadError,
     },
     connected_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
@@ -344,21 +379,89 @@ async function persistDirectAccount(
   };
 
   if (existingId) {
-    const { error } = await supabase
+    const { data: updated, error } = await supabase
       .from("social_accounts")
       .update(accountData)
-      .eq("id", existingId);
-    if (error) return { kind: "error", message: "Failed to save Instagram account" };
+      .eq("id", existingId)
+      .select("id")
+      .single();
+    if (error || !updated) {
+      return { kind: "error", message: "Failed to save Instagram account" };
+    }
+    savedId = updated.id;
   } else {
-    const { error } = await supabase
+    const { data: inserted, error } = await supabase
       .from("social_accounts")
-      .upsert(accountData, { onConflict: "user_id,platform,platform_user_id" });
-    if (error) return { kind: "error", message: "Failed to save Instagram account" };
+      .upsert(accountData, { onConflict: "user_id,platform,platform_user_id" })
+      .select("id")
+      .single();
+    if (error || !inserted) {
+      return { kind: "error", message: "Failed to save Instagram account" };
+    }
+    savedId = inserted.id;
   }
 
   await subscribeDirectAccountToWebhooks(igUserId, identity.token ?? "");
 
-  return { kind: "ok", username };
+  return { kind: "ok", username, socialAccountId: savedId };
+}
+
+/**
+ * The capability record and the first owner collection job of one direct
+ * account.
+ *
+ * The legacy writer only writes `public.social_accounts`. Without a row in
+ * `public.instagram_account_capabilities` the collection enqueue refuses the
+ * account with `reconnect_required`, so a fresh connection never gets an
+ * initial sync and the owner waits for the daily sweep. This closes that gap.
+ *
+ * The permission evidence is what Meta actually answered. A failed read is
+ * recorded as a failure and never as an empty scope list.
+ *
+ * A refusal here does not fail the connection: the account is connected and
+ * the owner can ask for a sync again. The reason is logged; the provider
+ * payload never is.
+ */
+async function commitDirectCapabilityAndEnqueue(input: {
+  userId: string;
+  socialAccountId: string;
+  identity: DirectProviderIdentity;
+  fences: InstagramCapabilityFences | null;
+}): Promise<void> {
+  const rpc = createServiceRpcCaller(createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY));
+
+  const evidence: InstagramPermissionEvidence = input.identity.grantedScopes === null
+    ? { state: "failed", errorCode: input.identity.permissionReadError ?? "permissions_unavailable" }
+    : { state: "ok", grantedScopes: input.identity.grantedScopes };
+
+  const outcome = await commitAndEnqueueOwnerCollection({
+    rpc,
+    userId: input.userId,
+    socialAccountId: input.socialAccountId,
+    loginKind: "direct",
+    evidence,
+    // The fence this callback captured BEFORE it talked to Meta. The write is
+    // conditioned on it, so a callback that resumed after a newer commit is
+    // refused instead of advancing the newer generation with its own token.
+    baseline: capabilityFenceFor(input.fences, input.socialAccountId),
+    reason: "instagram_direct_oauth",
+  });
+
+  if (!outcome.capability.committed) {
+    console.error("instagram-oauth capability commit refused:", {
+      socialAccountId: input.socialAccountId,
+      code: outcome.capability.refusal?.code ?? null,
+      reason: outcome.capability.refusal?.reason ?? null,
+    });
+    return;
+  }
+
+  if (outcome.enqueue && !outcome.enqueue.accepted) {
+    console.error("instagram-oauth initial collection enqueue refused:", {
+      socialAccountId: input.socialAccountId,
+      reasonCode: outcome.enqueue.reasonCode,
+    });
+  }
 }
 
 /**
@@ -378,12 +481,41 @@ class ProtectedDirectRefusal extends Error {
   }
 }
 
+/**
+ * The mode of the first owner collection job of a protected commit.
+ *
+ * `force` re-runs the job of the day when it already exists, so it belongs
+ * to a reconnect: the owner asked for a new grant and wants fresh data. A
+ * first connect has nothing to re-run, and the receipt of a commit can be
+ * replayed, so a replay must never restart work that is already queued or
+ * completed.
+ *
+ * The receipt of a replay is the receipt of the earlier commit, so the
+ * operation alone cannot tell a replay from a fresh commit. The commit time
+ * can: a receipt that was committed before this callback started belongs to
+ * an earlier commit. A clock that runs behind only turns a fresh reconnect
+ * into a normal enqueue, which is the safe direction, because a normal
+ * enqueue never restarts work.
+ */
+function initialCollectionEnqueueMode(
+  receipt: MetaOAuthReceipt,
+  callbackStartedAt: number,
+): "normal" | "force" {
+  if (receipt.operation !== "reconnected") return "normal";
+  const committedAt = receipt.committedAt ? Date.parse(receipt.committedAt) : Number.NaN;
+  if (!Number.isFinite(committedAt)) return "normal";
+  return committedAt < callbackStartedAt ? "normal" : "force";
+}
+
 async function handleProtectedDirectCallback(
   returnTo: string,
   userId: string,
   code: string,
   context: ProtectedAttemptStateContext,
 ): Promise<Response> {
+  // The moment this callback started. A receipt that was committed before it
+  // started is the receipt of an earlier commit, so it is a replay.
+  const callbackStartedAt = Date.now();
   const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
   const store = createMetaOAuthAttemptStoreFromClient(supabase);
   // Set only by the exchange of THIS callback; a callback that never exchanged has no evidence.
@@ -493,6 +625,29 @@ async function handleProtectedDirectCallback(
       evidence_shape: exchanged.shape,
       ...permissions,
     });
+
+    // The protected commit already opened the capability generation, so only
+    // the first owner collection job is left. Without it the owner waits for
+    // the daily sweep before the first insights page can show anything.
+    if (receipt.socialAccountId === null) {
+      console.error("[instagram-oauth] the commit named no account", {
+        event: "instagram_initial_collection_enqueue_skipped",
+      });
+    } else {
+      const initialEnqueue = await enqueueOwnerCollection({
+        rpc: async (name, args) => await supabase.rpc(name, args).abortSignal(AbortSignal.timeout(5_000)),
+        userId,
+        socialAccountId: receipt.socialAccountId,
+        mode: initialCollectionEnqueueMode(receipt, callbackStartedAt),
+      });
+      if (!initialEnqueue.accepted) {
+        console.error("[instagram-oauth] initial collection enqueue refused", {
+          event: "instagram_initial_collection_enqueue_refused",
+          social_account_id: receipt.socialAccountId,
+          reason_code: initialEnqueue.reasonCode,
+        });
+      }
+    }
 
     // Every valid receipt reasserts. The outcome is not an exactly-once claim.
     const subscription = await assertWebhookSubscription({
@@ -658,6 +813,20 @@ Deno.serve(async (req) => {
     }
 
     try {
+      // The fence is taken BEFORE the provider exchange.
+      const fences = await captureOwnerCapabilityFences(createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY), payload.user_id);
+      if (!fences) {
+        // The fence could not be read, so the write cannot be conditioned on
+        // it. The callback refuses instead of adopting the generation that a
+        // newer callback left behind.
+        console.error("instagram-oauth capability fence refused:", {
+          event: "instagram_capability_fence_refused",
+        });
+        return Response.redirect(
+          appendQuery(returnTo, { error: "capability_fence_unavailable" }),
+          302,
+        );
+      }
       const identity = await exchangeDirectIdentity(code);
       if (identity.kind === "personal") {
         return Response.redirect(
@@ -678,6 +847,12 @@ Deno.serve(async (req) => {
         console.error("instagram-oauth callback error:", persisted.message);
         return Response.redirect(appendQuery(returnTo, { error: "connect_failed" }), 302);
       }
+      await commitDirectCapabilityAndEnqueue({
+        userId: payload.user_id,
+        socialAccountId: persisted.socialAccountId,
+        identity,
+        fences,
+      });
       return Response.redirect(
         appendQuery(returnTo, { connected: "instagram", username: persisted.username }),
         302,
@@ -817,6 +992,14 @@ Deno.serve(async (req) => {
       const social_profile_id = (body.social_profile_id as string | null | undefined) ?? null;
       if (!code) return jsonResponse(req, { error: "Missing code" }, 400);
 
+      // The fence is taken BEFORE the provider exchange.
+      const fences = await captureOwnerCapabilityFences(createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY), user_id);
+      if (!fences) {
+        console.error("instagram-oauth capability fence refused:", {
+          event: "instagram_capability_fence_refused",
+        });
+        return jsonResponse(req, { error: "capability_fence_unavailable" }, 503);
+      }
       const identity = await exchangeDirectIdentity(code);
       if (identity.kind === "personal") {
         return jsonResponse(req, {
@@ -834,6 +1017,12 @@ Deno.serve(async (req) => {
       if (persisted.kind === "error") {
         return jsonResponse(req, { success: false, error: persisted.message }, 200);
       }
+      await commitDirectCapabilityAndEnqueue({
+        userId: user_id,
+        socialAccountId: persisted.socialAccountId,
+        identity,
+        fences,
+      });
       return jsonResponse(req, { success: true, username: persisted.username });
     }
 

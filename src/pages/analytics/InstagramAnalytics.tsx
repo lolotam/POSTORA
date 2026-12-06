@@ -1,13 +1,15 @@
 import { compareBrandMetric, matchesMediaTypeFilter } from "@/lib/brandMetrics";
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo, useEffect, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/hooks/useAuth";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { Button } from "@/components/ui/button";
 import { Camera, History, Loader2, SearchCheck, TrendingUp, Target } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { InstagramSelectionDialog } from "@/components/profiles/InstagramSelectionDialog";
+import { PageSelectionDialog } from "@/components/profiles/PageSelectionDialog";
 import { BrandSearchBar } from "@/components/brand-intelligence/BrandSearchBar";
 import { ProfileCard } from "@/components/brand-intelligence/ProfileCard";
 import { FilterToolbar } from "@/components/brand-intelligence/FilterToolbar";
@@ -15,6 +17,9 @@ import { PostsGrid } from "@/components/brand-intelligence/PostsGrid";
 import { PostDetailDrawer } from "@/components/brand-intelligence/PostDetailDrawer";
 import { ScrapeHistory } from "@/components/brand-intelligence/ScrapeHistory";
 import { useBrandScrape } from "@/hooks/useBrandScrape";
+import { useBrandProfile } from "@/hooks/useBrandProfile";
+import { useProfileOAuth } from "@/hooks/useProfileOAuth";
+import { useSocialAccounts } from "@/hooks/useSocialAccounts";
 import type { BrandPost, BrandScrapeFilters } from "@/types/brand-intelligence";
 import { Icon3D, GradientHeading, GradientRingCard, GradientDivider, Reveal } from "@/components/fx";
 import { InstagramPerformanceScreen } from "@/features/instagram-insights";
@@ -94,7 +99,109 @@ export default function InstagramAnalytics({ defaultTab = "performance" }: Insta
   const [filters, setFilters] = useState<BrandScrapeFilters>(DEFAULT_FILTERS);
   const [selectedPost, setSelectedPost] = useState<BrandPost | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const { profile, profileSource, posts, totalPosts, hasMore, isLoading, isLoadingMore, error, loadMoreError, warning, reconnectRequired, search, loadMore, loadFromSession } = useBrandScrape(session?.user.id);
+  const queryClient = useQueryClient();
+  const { profile, profileSource, posts, totalPosts, hasMore, isLoading, isLoadingMore, error, loadMoreError, warning, reconnectRequired, pageLinkRequired, search, loadMore, loadFromSession } = useBrandScrape(session?.user.id);
+  const {
+    handleFacebookConnect,
+    pageSelectionData,
+    selectingPage,
+    handleSelectPage,
+    handleSelectStandaloneInstagram,
+    clearPageSelection,
+    igSelectionData,
+    selectingIg,
+    connectedIgIds,
+    handleSelectIgAccount,
+    clearIgSelection,
+  } = useProfileOAuth();
+  const { activeProfileId, profiles: socialProfiles } = useBrandProfile();
+  const { data: socialAccounts = [] } = useSocialAccounts();
+  const [linkingFacebookPage, setLinkingFacebookPage] = useState(false);
+  const [pageSearchQuery, setPageSearchQuery] = useState("");
+
+  /**
+   * The profile the new Facebook Page link belongs to.
+   *
+   * The link has to land next to the Instagram account the owner already
+   * works with, so the brand the owner is in wins: the owner is working in
+   * that brand, and the link belongs there. Only an account that is really
+   * connected counts, so an account that needs a reconnect never decides
+   * where the link lands. The first eligible account of the owner is the
+   * fallback, and it is never the FIRST account of the list by accident.
+   */
+  const targetSocialProfileId = useMemo(() => {
+    const eligible = (socialAccounts ?? []).filter(
+      (account) =>
+        account.platform === "instagram" &&
+        account.is_active &&
+        !account.needs_reauth,
+    );
+    const inActiveBrand = eligible.find(
+      (account) => account.social_profile_id && account.social_profile_id === activeProfileId,
+    );
+    if (inActiveBrand?.social_profile_id) return inActiveBrand.social_profile_id;
+    const directLogin = eligible.find(
+      (account) => account.ig_auth_type === "business_login" && account.social_profile_id,
+    );
+    if (directLogin?.social_profile_id) return directLogin.social_profile_id;
+    return activeProfileId ?? socialProfiles[0]?.id ?? "";
+  }, [socialAccounts, socialProfiles, activeProfileId]);
+
+  /**
+   * The search is asked again after a selection.
+   *
+   * The refusal of the search was the state of the account BEFORE the link.
+   * The link changed it, so the answer has to be asked again instead of
+   * showing the cached refusal.
+   */
+  const refreshAfterSelection = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ["brand-scrape"] });
+  }, [queryClient]);
+
+  const onSelectPage = useCallback(
+    async (pageId: string, selectionKey?: string) => {
+      await handleSelectPage(pageId, selectionKey);
+      refreshAfterSelection();
+    },
+    [handleSelectPage, refreshAfterSelection],
+  );
+
+  const onSelectStandaloneInstagram = useCallback(
+    async (igAccount: Parameters<typeof handleSelectStandaloneInstagram>[0]) => {
+      await handleSelectStandaloneInstagram(igAccount);
+      refreshAfterSelection();
+    },
+    [handleSelectStandaloneInstagram, refreshAfterSelection],
+  );
+
+  const onSelectIgAccount = useCallback(
+    async (igUserId: string, selectionKey?: string) => {
+      await handleSelectIgAccount(igUserId, selectionKey);
+      refreshAfterSelection();
+    },
+    [handleSelectIgAccount, refreshAfterSelection],
+  );
+
+  /**
+   * The official Meta competitor data reads through `business_discovery`,
+   * which a direct Instagram login cannot reach: it needs a Facebook Page
+   * link. This starts that flow and brings the owner back to this tab.
+   */
+  const startFacebookPageLink = async () => {
+    if (!targetSocialProfileId) {
+      navigate("/profiles");
+      return;
+    }
+    setLinkingFacebookPage(true);
+    try {
+      await handleFacebookConnect("instagram", targetSocialProfileId, {
+        returnTo: `${window.location.origin}/analytics/instagram?tab=analyze`,
+      });
+    } catch (linkError) {
+      setLinkingFacebookPage(false);
+      console.error("Facebook Page link failed:", linkError);
+    }
+  };
 
   const { data: contentPostIds = new Set<string>() } = useQuery({
     queryKey: ["bi-content-post-ids", session?.user?.id],
@@ -250,10 +357,21 @@ export default function InstagramAnalytics({ defaultTab = "performance" }: Insta
             {(error || warning) && (
               <Reveal delay={120}>
                 <GradientRingCard variant="rose" padded={false} hoverLift={false} ringIntensity="subtle" innerClassName="p-4">
-                  <p className="text-sm text-rose-500">{error || warning}</p>
-                  {reconnectRequired && <Button variant="outline" className="mt-3" onClick={() => navigate("/profiles")}>
-                    {t("actions.reconnectInstagram", "Reconnect Instagram")}
-                  </Button>}
+                  <p className="text-sm text-rose-500">
+                    {pageLinkRequired
+                      ? t("instagram.competitorPageLinkRequired", "Your Instagram account is connected with Direct Login. Official Meta competitor data needs a Facebook Page link.")
+                      : (error || warning)}
+                  </p>
+                  {pageLinkRequired ? (
+                    <Button variant="outline" className="mt-3 gap-2" onClick={startFacebookPageLink} disabled={linkingFacebookPage}>
+                      {linkingFacebookPage && <Loader2 className="w-4 h-4" />}
+                      {t("actions.connectViaFacebookPage", "Connect via Facebook Page")}
+                    </Button>
+                  ) : reconnectRequired ? (
+                    <Button variant="outline" className="mt-3" onClick={() => navigate("/profiles")}>
+                      {t("actions.reconnectInstagram", "Reconnect Instagram")}
+                    </Button>
+                  ) : null}
                 </GradientRingCard>
               </Reveal>
             )}
@@ -323,6 +441,44 @@ export default function InstagramAnalytics({ defaultTab = "performance" }: Insta
           </>
         )}
       </div>
+
+      {/*
+        THE OAUTH SELECTION DIALOGS LIVE HERE.
+
+        The Page link leaves this page and comes back to it. The provider
+        hands the choice over with a selection id, and the redirect handler
+        of the OAuth hook loads it. A dialog that is not rendered has no
+        place to show the choice, so the owner would come back to a page
+        that waits for a picker nobody can see.
+      */}
+      <PageSelectionDialog
+        open={!!pageSelectionData}
+        onOpenChange={(open) => {
+          if (!open && !selectingPage) {
+            clearPageSelection();
+            setPageSearchQuery("");
+          }
+        }}
+        pages={pageSelectionData?.pages || []}
+        standaloneInstagram={pageSelectionData?.standaloneInstagram || []}
+        pageSearchQuery={pageSearchQuery}
+        onPageSearchChange={setPageSearchQuery}
+        onSelectPage={onSelectPage}
+        onSelectStandaloneInstagram={onSelectStandaloneInstagram}
+        selectingPage={selectingPage}
+        committedSelectionKeys={pageSelectionData?.committedSelectionKeys}
+      />
+
+      <InstagramSelectionDialog
+        open={!!igSelectionData}
+        onOpenChange={(open) => { if (!open && !selectingIg) clearIgSelection(); }}
+        accounts={igSelectionData?.accounts ?? []}
+        selectingId={selectingIg}
+        connectedIds={connectedIgIds}
+        committedSelectionKeys={igSelectionData?.committedSelectionKeys}
+        onSelect={onSelectIgAccount}
+        onDone={clearIgSelection}
+      />
     </>
   );
 }

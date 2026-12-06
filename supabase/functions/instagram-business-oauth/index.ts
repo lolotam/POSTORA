@@ -76,6 +76,14 @@ import {
   PROTECTED_OPERATION_BUDGET_MS,
 } from "../_shared/metaOAuthProtectedBoundary.ts";
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
+import { createServiceRpcCaller } from "../_shared/facebookUserCredentialStore.ts";
+import {
+  captureOwnerCapabilityFences,
+  capabilityFenceFor,
+  commitAndEnqueueOwnerCollection,
+  type InstagramCapabilityFences,
+  type InstagramPermissionEvidence,
+} from "../_shared/instagramCapabilityLifecycle.ts";
 import {
   POST_COMMIT_DEADLINE_MS,
   permissionRpcSignal,
@@ -172,7 +180,11 @@ interface SocialAccountWriter {
     upsert(
       payload: Record<string, unknown>,
       options?: { onConflict?: string },
-    ): PromiseLike<{ data: unknown; error: { message?: string } | null }>;
+    ): {
+      select(columns: string): {
+        single(): PromiseLike<{ data: { id: string } | null; error: { message?: string } | null }>;
+      };
+    };
   };
 }
 
@@ -301,8 +313,8 @@ async function persistOneIgAccount(
   social_profile_id: string | null,
   candidate: IgCandidate,
   expires_in: number,
-  granted_scopes: string[] = [],
-): Promise<{ success: boolean; error?: string }> {
+  granted_scopes: string[] | null = null,
+): Promise<{ success: boolean; error?: string; socialAccountId?: string }> {
   const avatarUrl = await cacheAvatarToCdn(
     candidate.ig_profile_picture_url ?? undefined,
     user_id,
@@ -331,8 +343,12 @@ async function persistOneIgAccount(
       page_access_token: candidate.page_access_token,
       ig_business_account_id: candidate.ig_user_id,
       token_type: "page_token",
-      granted_scopes,
-      scopes_checked_at: new Date().toISOString(),
+      // The scope list is published only when Meta answered with one. A
+      // failed read keeps the list empty and records why, so the metadata
+      // never claims a check that did not happen.
+      granted_scopes: granted_scopes ?? [],
+      scopes_checked_at: granted_scopes === null ? null : new Date().toISOString(),
+      scopes_check_error: granted_scopes === null ? "permissions_unavailable" : null,
     },
     connected_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
@@ -341,14 +357,93 @@ async function persistOneIgAccount(
     last_refresh_error: null,
   };
 
-  const { error } = await supabase
+  const { data: saved, error } = await supabase
     .from("social_accounts")
-    .upsert(accountData, { onConflict: "user_id,platform,platform_user_id" });
-  if (error) {
-    console.error("instagram-business-oauth save error:", error.message);
-    return { success: false, error: error.message };
+    .upsert(accountData, { onConflict: "user_id,platform,platform_user_id" })
+    .select("id")
+    .single();
+  if (error || !saved) {
+    console.error("instagram-business-oauth save error:", error?.message ?? "no row returned");
+    return { success: false, error: error?.message ?? "Save failed" };
   }
-  return { success: true };
+  return { success: true, socialAccountId: saved.id };
+}
+
+/**
+ * The capability record, the Facebook user credential binding and the first
+ * owner collection job of one page-linked Instagram account.
+ *
+ * The legacy writer of this route only wrote `public.social_accounts`. Without
+ * a capability row the collection enqueue refuses the account with
+ * `reconnect_required`, and without the credential binding the official Meta
+ * competitor discovery has no authority to read through.
+ *
+ * The Facebook user token is bound only when this flow holds one. The
+ * operational token of the account is a page token, and a page token is never
+ * bound as a user credential.
+ */
+async function commitPageLinkedCapabilityAndEnqueue(input: {
+  userId: string;
+  socialAccountId: string;
+  grantedScopes: string[] | null;
+  facebookUserToken: string | null;
+  facebookUserTokenExpiresAt: string | null;
+  fences: InstagramCapabilityFences | null;
+}): Promise<void> {
+  if (!input.socialAccountId) return;
+
+  const rpc = createServiceRpcCaller(
+    createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY),
+  );
+
+  const evidence: InstagramPermissionEvidence = input.grantedScopes === null
+    ? { state: "failed", errorCode: "permissions_unavailable" }
+    : { state: "ok", grantedScopes: input.grantedScopes };
+
+  const outcome = await commitAndEnqueueOwnerCollection({
+    rpc,
+    userId: input.userId,
+    socialAccountId: input.socialAccountId,
+    loginKind: "page_linked",
+    evidence,
+    facebookUserToken: input.facebookUserToken,
+    // The user token expires. A binding without its expiry would look valid
+    // long after Meta stopped honouring it.
+    facebookUserTokenExpiresAt: input.facebookUserTokenExpiresAt,
+    // The fence this callback captured BEFORE it talked to Meta and before it
+    // overwrote the account row. The write is conditioned on it, so a
+    // callback that resumed after a newer commit is refused instead of
+    // advancing the newer generation with its own token.
+    baseline: capabilityFenceFor(input.fences, input.socialAccountId),
+    reason: "instagram_business_oauth",
+  });
+
+  if (!outcome.capability.committed) {
+    console.error("instagram-business-oauth capability commit refused:", {
+      event: "instagram_capability_commit_refused",
+      social_account_id: input.socialAccountId,
+      code: outcome.capability.refusal?.code ?? null,
+      reason: outcome.capability.refusal?.reason ?? null,
+    });
+    return;
+  }
+
+  if (outcome.binding && !outcome.binding.bound) {
+    console.error("instagram-business-oauth credential binding refused:", {
+      event: "instagram_credential_binding_refused",
+      social_account_id: input.socialAccountId,
+      code: outcome.binding.refusal?.code ?? null,
+      reason: outcome.binding.refusal?.reason ?? null,
+    });
+  }
+
+  if (outcome.enqueue && !outcome.enqueue.accepted) {
+    console.error("instagram-business-oauth initial collection enqueue refused:", {
+      event: "instagram_initial_collection_enqueue_refused",
+      social_account_id: input.socialAccountId,
+      reason_code: outcome.enqueue.reasonCode,
+    });
+  }
 }
 
 /**
@@ -840,14 +935,31 @@ Deno.serve(async (req) => {
       }
 
 
+      // The fence is taken BEFORE the provider permission read and before the
+      // account row is overwritten.
+      const fences = await captureOwnerCapabilityFences(supabase, user_id);
+      if (!fences) {
+        // The fence could not be read, so the write cannot be conditioned on
+        // it. The connection is refused instead of committing against the
+        // generation that a newer callback left behind.
+        console.error("instagram-business-oauth capability fence refused:", {
+          event: "instagram_capability_fence_refused",
+          social_account_id: ig_user_id,
+        });
+        return jsonResponse(req, { error: "capability_fence_unavailable" }, 503);
+      }
+
       // Fetch the user's currently-granted scopes from Meta so we can persist the
       // actual permission set (used by messaging/comments UI to detect missing
       // scopes such as `instagram_manage_messages`).
-      let grantedScopes: string[] = [];
+      // `null` means Meta did not answer with a permission list. That is not
+      // the same fact as "nothing was granted", so it is never published as
+      // an empty scope list.
+      let grantedScopes: string[] | null = null;
+      const longLivedToken = (row.long_lived_token as string | undefined) ?? null;
       try {
-        const llt = row.long_lived_token as string | undefined;
-        if (llt) {
-          const permUrl = `https://graph.facebook.com/${GRAPH_VERSION}/me/permissions?access_token=${encodeURIComponent(llt)}`;
+        if (longLivedToken) {
+          const permUrl = `https://graph.facebook.com/${GRAPH_VERSION}/me/permissions?access_token=${encodeURIComponent(longLivedToken)}`;
           const permResp = await fetch(permUrl);
           const permData = await permResp.json();
           if (Array.isArray(permData?.data)) {
@@ -856,7 +968,7 @@ Deno.serve(async (req) => {
               .map((p: { permission: string }) => p.permission);
           }
         }
-      } catch (_err) { /* best-effort */ }
+      } catch (_err) { /* the capability record keeps the failure reason */ }
 
       const result = await persistOneIgAccount(
         supabase as unknown as SocialAccountWriter,
@@ -869,6 +981,19 @@ Deno.serve(async (req) => {
       if (!result.success) {
         return jsonResponse(req, { success: false, error: result.error ?? "Save failed" }, 200);
       }
+
+      await commitPageLinkedCapabilityAndEnqueue({
+        userId: user_id,
+        socialAccountId: result.socialAccountId ?? "",
+        grantedScopes,
+        facebookUserToken: longLivedToken,
+        // The long-lived token lives for the lifetime Meta granted it. The
+        // binding records that moment, so the discovery stops selecting an
+        // account whose credential Meta stopped honouring.
+        facebookUserTokenExpiresAt: new Date(Date.now() + (row.expires_in ?? 5184000) * 1000)
+          .toISOString(),
+        fences,
+      });
 
       return jsonResponse(req, {
         success: true,
