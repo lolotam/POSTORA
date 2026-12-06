@@ -1217,9 +1217,18 @@ Deno.test("Issue #675 round 5: abandoned poll lease cannot extend device session
     fetch: () => Promise.resolve(Response.json({ error: "authorization_pending" })),
   };
 
-  // Replacement poll arrives after both originalExpiryMs (start+20s) and the abandoned CAS lease
-  // window (nextPollAt=start+60s), BEFORE the bumped row.expires_at (start+90s): must expire & delete!
+  // Between originalExpiryMs (start+20s) and the persisted lease deadline (start+90s), refuse new work
+  // without extending row.expires_at or deleting an active extended row; once start+90s passes, expire cleanly.
   nowMs = start + 65_000;
+  const leaseErr = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-abandoned-1", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(leaseErr.code, "poll_too_fast");
+  assertEquals(rows.length, 1);
+  assertEquals(rows[0]?.expires_at, new Date(start + 90_000).toISOString());
+
+  nowMs = start + 91_000;
   const res = await pollDeviceLogin(deps, "kimi-coding", "dev-abandoned-1", "user-1");
   assertEquals(res.status, "expired");
   assertEquals(rows.length, 0);
@@ -1258,7 +1267,7 @@ Deno.test("Issue #675 round 5: abandoned poll lease cannot extend device session
   assertEquals(rows2.length, 0);
 });
 
-Deno.test("Issue #675 round 6: post-deadline poll refuses new work instead of deleting an active in-flight lease", async () => {
+Deno.test("Issue #675 round 6: post-deadline poll refuses new work even past cooldown until persisted lease expires_at elapses", async () => {
   const start = 1_700_000_000_000;
   let nowMs = start + 18_000;
   const originalExpiryMs = start + 20_000;
@@ -1289,13 +1298,14 @@ Deno.test("Issue #675 round 6: post-deadline poll refuses new work instead of de
   };
 
   // Poll #1 starts before originalExpiryMs and holds the active CAS lease while waiting upstream.
+  // nextPollAt is ~start+68s while row.expires_at is ~start+98s.
   const firstPollPromise = pollDeviceLogin(deps, "kimi-coding", "dev-inflight-1", "user-1");
   await new Promise((r) => setTimeout(r, 0));
   assertEquals(rows.length, 1);
 
-  // Poll #2 arrives past originalExpiryMs while Poll #1 is still in flight: must reject with poll_too_fast
-  // and leave Poll #1's active lease intact!
-  nowMs = start + 22_000;
+  // Poll #2 arrives at start + 75_000 (past nextPollAt, before lease row.expires_at ~ start + 98_000):
+  // must STILL refuse with poll_too_fast and preserve Poll #1's CAS lease!
+  nowMs = start + 75_000;
   const err = await assertRejects(
     () => pollDeviceLogin(deps, "kimi-coding", "dev-inflight-1", "user-1"),
     AiOAuthError,
@@ -1303,12 +1313,12 @@ Deno.test("Issue #675 round 6: post-deadline poll refuses new work instead of de
   assertEquals(err.code, "poll_too_fast");
   assertEquals(rows.length, 1);
 
-  // Poll #1 completes upstream approval at start + 24_000 and saves credentials cleanly.
-  nowMs = start + 24_000;
+  // Poll #1 completes upstream approval at start + 76_000 and saves credentials cleanly.
+  nowMs = start + 76_000;
   resolveUpstream(
     Response.json({
-      access_token: "acc-inflight",
-      refresh_token: "ref-inflight",
+      access_token: "a1",
+      refresh_token: "r1",
       expires_in: 3600,
     }),
   );
@@ -1316,5 +1326,43 @@ Deno.test("Issue #675 round 6: post-deadline poll refuses new work instead of de
   assertEquals(done.status, "connected");
   assertEquals(rpcCalls.length, 1);
   assertEquals(rpcCalls[0]?.name, "consume_state_and_save_ai_oauth_credentials");
+  assertEquals(rows.length, 0);
+});
+
+Deno.test("Issue #675 round 7: post-CAS deadline recheck deletes only this request's CAS version without calling upstream", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 1_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-race-expiry",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-race",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  let nowCalls = 0;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    // First deps.now() read (admission) sees start+500ms (< expiry); post-CAS recheck sees start+1500ms (>= expiry).
+    now: () => {
+      nowCalls += 1;
+      return nowCalls <= 2 ? start + 500 : start + 1_500;
+    },
+    fetch: neverFetch(),
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-race-expiry", "user-1");
+  assertEquals(res.status, "expired");
   assertEquals(rows.length, 0);
 });

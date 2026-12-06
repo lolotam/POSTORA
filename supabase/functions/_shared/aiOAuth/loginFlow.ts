@@ -35,7 +35,9 @@ const PKCE_CLAIM_TTL_MS = EXCHANGE_TIMEOUT_MS + 30_000;
 const POLL_WORK_TIMEOUT_MS = 40_000;
 const POLL_LEASE_MS = POLL_WORK_TIMEOUT_MS + 10_000;
 // Rollout note (#669 review, #675):
-// 1. Pause scheduled edge deploys via `/etc/dokploy/postora-edge-deploy.paused`.
+// 1. Create `/etc/dokploy/postora-edge-deploy.paused` AND acquire/release
+//    `postora-edge-deploy.sh`'s flock lock (treating a lock timeout as a failed
+//    pause so no in-progress deploy can still roll out across this fence).
 // 2. Stop admission of new `finish` / `poll` requests on legacy Edge workers BEFORE
 //    draining (`system_settings.value = 'false'::jsonb` for `feature_ai_provider_oauth`,
 //    which makes `handler.ts` return `409 oauth_disabled` while leaving `disconnect`
@@ -487,9 +489,9 @@ export async function pollDeviceLogin(
     : rowExpiresAtMs;
   if (originalExpiresAtMs <= now) {
     // A second poll arriving after the authorization deadline must NOT delete an
-    // active in-flight CAS lease that started before the deadline; refuse new
-    // work instead so the owning poll's bounded completion can finish or clean up.
-    if (rowExpiresAtMs > originalExpiresAtMs && now < attempt.nextPollAt) {
+    // active in-flight CAS lease that extended row.expires_at past originalExpiresAtMs;
+    // refuse new work until the lease's bounded row.expires_at passes or the owning poll clears it.
+    if (rowExpiresAtMs > originalExpiresAtMs) {
       throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
     }
     await deleteDeviceStateRow(deps, attemptId, userId, row.code_verifier);
@@ -538,12 +540,22 @@ export async function pollDeviceLogin(
     throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
   }
 
+  // Recheck the original authorization deadline AFTER acquiring the CAS lease:
+  // if time ticked past originalExpiresAtMs during deleteExpiredStateRows or CAS,
+  // clean up only our own CAS row instead of starting upstream work.
+  const pollNow = deps.now();
+  if (originalExpiresAtMs <= pollNow) {
+    await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion);
+    await deleteExpiredStateRows(deps);
+    return { status: "expired", message: "Device login expired. Start sign-in again." };
+  }
+
   let outcome: Awaited<ReturnType<typeof pollDeviceAuthorization>>;
   try {
     outcome = await pollDeviceAuthorization(
       attempt,
       deps.fetch,
-      now,
+      pollNow,
       AbortSignal.timeout(POLL_WORK_TIMEOUT_MS),
     );
   } catch (cause) {

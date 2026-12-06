@@ -10,8 +10,9 @@
 --
 -- Rollout & cutover protocol (AGENTS.md Rule 2):
 --   1. Pause scheduled automatic edge deploys (/etc/dokploy/postora-edge-deploy.paused)
---      before merging so postora-edge-deploy.sh cannot ship loginFlow.ts before
---      this migration is applied and reloaded by PostgREST.
+--      AND acquire/release postora-edge-deploy.sh's flock lock (failing closed on lock
+--      timeout so no already-running scheduled deploy can still ship loginFlow.ts)
+--      before merging or applying the migration.
 --   2. Stop admission of new `finish` / `poll` requests on legacy Edge workers BEFORE
 --      draining (set system_settings.value = 'false'::jsonb WHERE key =
 --      'feature_ai_provider_oauth', which makes handler.ts refuse start/finish/poll
