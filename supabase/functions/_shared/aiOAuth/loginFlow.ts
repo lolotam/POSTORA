@@ -6,6 +6,7 @@ import {
   OAUTH_CLIENTS,
   OAUTH_PROVIDER_CODE,
   type OAuthClient,
+  type OAuthCredentials,
   type OAuthProviderId,
 } from "./clients.ts";
 import {
@@ -335,6 +336,101 @@ async function deleteDeviceStateRow(
   }
   const { data, error } = await query.select("state").maybeSingle();
   return !error && Boolean(data);
+}
+
+/** A live `oauth_states` row as seen by the post-save re-read. */
+interface LiveDeviceStateRow {
+  code_verifier?: unknown;
+  expires_at?: unknown;
+}
+
+/**
+ * Re-reads the leased device session row. After a refused save this tells
+ * "a replacement lease took the row over" apart from "our own bounded lease
+ * expired while our CAS nonce still owns the row".
+ */
+async function readLiveDeviceStateRow(
+  deps: Pick<LoginDeps, "admin">,
+  provider: OAuthProviderId,
+  attemptId: string,
+  userId: string,
+): Promise<LiveDeviceStateRow | null> {
+  const liveCheck = await deps.admin
+    .from("oauth_states")
+    .select("code_verifier, expires_at")
+    .eq("state", attemptId)
+    .eq("provider_code", provider)
+    .eq("scope_kind", "platform")
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (liveCheck.error || !liveCheck.data) return null;
+  return liveCheck.data as LiveDeviceStateRow;
+}
+
+/**
+ * True when a CAS nonce other than `ownCasVersion` still owns a live row:
+ * another poll took the session over and its row must not be disturbed.
+ */
+function liveLeaseHeldByOther(
+  liveRow: LiveDeviceStateRow | null,
+  ownCasVersion: string,
+  nowMs: number,
+): boolean {
+  if (!liveRow) return false;
+  if (liveRow.code_verifier === ownCasVersion) return false;
+  return new Date(String(liveRow.expires_at ?? "")).getTime() > nowMs;
+}
+
+/** Outcome of the atomic consume+save RPC for one leased device session. */
+type DeviceCredentialSave =
+  | { kind: "saved" }
+  | { kind: "refused" }
+  | { kind: "failed"; message: string };
+
+/**
+ * Consumes the leased device session and saves the credentials under the
+ * per-provider advisory lock shared with delete_ai_oauth_connection. Provider
+ * secrets are redacted from transport errors here, so the first save and the
+ * fenced retry cannot drift apart; cleanup stays with the caller.
+ */
+async function saveDeviceCredentials(
+  deps: Pick<LoginDeps, "admin">,
+  args: {
+    attemptId: string;
+    provider: OAuthProviderId;
+    userId: string;
+    expectedCodeVerifier: string;
+    credentials: OAuthCredentials;
+    accountLabel: string | null;
+    expiresAt: string;
+    nowIso: string;
+  },
+): Promise<DeviceCredentialSave> {
+  const saved = await deps.admin.rpc("consume_state_and_save_ai_oauth_credentials", {
+    p_state: args.attemptId,
+    p_oauth_provider: args.provider,
+    p_provider_code: OAUTH_PROVIDER_CODE[args.provider],
+    p_user: args.userId,
+    p_expected_return_to: null,
+    p_expected_code_verifier: args.expectedCodeVerifier,
+    p_credentials: args.credentials,
+    p_account_label: args.accountLabel,
+    p_expires_at: args.expiresAt,
+    p_now: args.nowIso,
+  });
+  if (saved.error) {
+    const credSecrets = [
+      args.credentials.access,
+      args.credentials.refresh,
+      args.credentials.accountId ?? "",
+      args.credentials.location?.apiKeyId ?? "",
+    ];
+    return {
+      kind: "failed",
+      message: redactProviderError(`could not store credentials: ${saved.error.message}`, credSecrets, 300),
+    };
+  }
+  return saved.data === true ? { kind: "saved" } : { kind: "refused" };
 }
 
 /** Cancels one (or all) pending platform device-login attempts for a specific admin. */
@@ -766,59 +862,103 @@ export async function pollDeviceLogin(
   // RPC fails (e.g., Vault unavailable), Postgres rolls back the transaction so
   // deleteDeviceStateRow runs below to ensure the spent one-time session cannot
   // remain pollable.
-  const saved = await deps.admin.rpc("consume_state_and_save_ai_oauth_credentials", {
-    p_state: attemptId,
-    p_oauth_provider: provider,
-    p_provider_code: OAUTH_PROVIDER_CODE[provider],
-    p_user: userId,
-    p_expected_return_to: null,
-    p_expected_code_verifier: nextCasVersion,
-    p_credentials: outcome.credentials,
-    p_account_label: outcome.accountLabel,
-    p_expires_at: outcome.expiresAt,
-    p_now: new Date(deps.now()).toISOString(),
+  const saved = await saveDeviceCredentials(deps, {
+    attemptId,
+    provider,
+    userId,
+    expectedCodeVerifier: nextCasVersion,
+    credentials: outcome.credentials,
+    accountLabel: outcome.accountLabel,
+    expiresAt: outcome.expiresAt,
+    nowIso: new Date(deps.now()).toISOString(),
   });
-  if (saved.error) {
+  if (saved.kind === "failed") {
     await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion).catch(() => {});
-    const credSecrets = [
-      outcome.credentials.access,
-      outcome.credentials.refresh,
-      outcome.credentials.accountId ?? "",
-      outcome.credentials.location?.apiKeyId ?? "",
-    ];
-    throw new AiOAuthError(
-      "exchange_failed",
-      redactProviderError(`could not store credentials: ${saved.error.message}`, credSecrets, 300),
-    );
+    throw new AiOAuthError("exchange_failed", saved.message);
   }
-  if (saved.data !== true) {
-    // Distinguish a live session whose bounded work lease (leaseUntilMs) expired under our own
-    // CAS nonce (signal poll_too_fast so the UI retries cleanly without deleting the row) from a
-    // cancelled/superseded session (invalid_state).
-    const liveCheck = await deps.admin
-      .from("oauth_states")
-      .select("code_verifier, expires_at")
-      .eq("state", attemptId)
-      .eq("provider_code", provider)
-      .eq("scope_kind", "platform")
-      .eq("user_id", userId)
-      .maybeSingle();
-    const liveRow = !liveCheck.error && liveCheck.data
-      ? (liveCheck.data as { code_verifier?: unknown; expires_at?: unknown })
-      : null;
+  if (saved.kind === "refused") {
+    // A refused save has three shapes that must stay distinguishable:
+    //  - a replacement lease rotated the CAS nonce and extended the row: another
+    //    poll owns the session now, so report poll_too_fast and never touch the row;
+    //  - only this worker's bounded lease expired while its own CAS nonce still owns
+    //    a live row and the provider already issued the credentials: the device code
+    //    is one-time, so re-polling upstream is not an option. Refresh the lease and
+    //    retry the SAME credentials under a fresh CAS nonce;
+    //  - anything else (row gone, expired or cancelled): invalid_state.
+    const liveRow = await readLiveDeviceStateRow(deps, provider, attemptId, userId);
     const nowAfterSave = deps.now();
+    const liveExpiresMs = new Date(String(liveRow?.expires_at ?? "")).getTime();
+
+    if (liveRow && liveRow.code_verifier !== nextCasVersion && liveExpiresMs > nowAfterSave) {
+      throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
+    }
+
     if (
       liveRow &&
       liveRow.code_verifier === nextCasVersion &&
-      new Date(String(liveRow.expires_at ?? "")).getTime() > nowAfterSave
+      liveExpiresMs > nowAfterSave &&
+      originalExpiresAtMs > nowAfterSave
     ) {
-      await releasePollLease(deps, provider, attemptId, userId, nextCasVersion, {
+      const retriedCasVersion = crypto.randomUUID();
+      const retryLeaseNow = deps.now();
+      const retryLeaseUntilMs = retryLeaseNow + POLL_LEASE_MS + 30_000;
+      const retryDeadlineMs = Math.max(originalExpiresAtMs, retryLeaseUntilMs);
+      const retryState: LeasedDeviceAttemptState = {
         ...attempt,
         expiresAtMs: originalExpiresAtMs,
-        nextPollAt: nowAfterSave + attempt.intervalSec * 1000,
-      }, originalExpiresAt).catch(() => {});
-      throw new AiOAuthError("poll_too_fast", "Device poll lease expired before save; try again.");
+        leaseUntilMs: retryLeaseUntilMs,
+        nextPollAt: retryLeaseNow + Math.max(attempt.intervalSec * 1000, POLL_LEASE_MS),
+      };
+      // Fenced refresh: only the nonce that still owns the row may take it over.
+      const refreshed = await deps.admin
+        .from("oauth_states")
+        .update({
+          return_to: JSON.stringify(retryState),
+          code_verifier: retriedCasVersion,
+          expires_at: new Date(retryDeadlineMs).toISOString(),
+        })
+        .eq("state", attemptId)
+        .eq("provider_code", provider)
+        .eq("scope_kind", "platform")
+        .eq("user_id", userId)
+        .eq("code_verifier", nextCasVersion)
+        .gt("expires_at", new Date(retryLeaseNow).toISOString())
+        .select("state")
+        .maybeSingle();
+      if (refreshed.error || !refreshed.data) {
+        // Another poll rotated or deleted the row in between; only a live
+        // replacement owner may be reported as a poll already in progress.
+        const replacementRow = await readLiveDeviceStateRow(deps, provider, attemptId, userId);
+        if (liveLeaseHeldByOther(replacementRow, nextCasVersion, deps.now())) {
+          throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
+        }
+        throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
+      }
+
+      const retrySaved = await saveDeviceCredentials(deps, {
+        attemptId,
+        provider,
+        userId,
+        expectedCodeVerifier: retriedCasVersion,
+        credentials: outcome.credentials,
+        accountLabel: outcome.accountLabel,
+        expiresAt: outcome.expiresAt,
+        nowIso: new Date(deps.now()).toISOString(),
+      });
+      if (retrySaved.kind === "failed") {
+        await deleteDeviceStateRow(deps, attemptId, userId, retriedCasVersion).catch(() => {});
+        throw new AiOAuthError("exchange_failed", retrySaved.message);
+      }
+      if (retrySaved.kind === "saved") {
+        return { status: "connected", accountLabel: outcome.accountLabel };
+      }
+      const replacementRow = await readLiveDeviceStateRow(deps, provider, attemptId, userId);
+      if (liveLeaseHeldByOther(replacementRow, retriedCasVersion, deps.now())) {
+        throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
+      }
+      throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
     }
+
     throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
   }
   return { status: "connected", accountLabel: outcome.accountLabel };

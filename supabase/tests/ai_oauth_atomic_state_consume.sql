@@ -530,10 +530,12 @@ END $aoasc_assert_order2$;
 DROP TABLE aoasc_order2_results;
 
 -- Order 3: row-lock contention while leaseUntilMs expires before row unlock.
--- sess_1 locks the oauth_states row (with leaseUntilMs 250ms ahead, session 10m ahead),
+-- sess_1 locks the oauth_states row (with leaseUntilMs 1.5s ahead, session 10m ahead),
 -- sess_2 calls consume_state_and_save_ai_oauth_credentials passing p_now BEFORE leaseUntilMs
--- and blocks on the row lock. After 450ms (past leaseUntilMs), sess_1 rolls back.
--- Consume must sample cutoff AFTER acquiring the row lock, refuse with false, and keep the row.
+-- and blocks on the row lock. The lease is asserted to still be live at the moment the
+-- contender is proven blocked, then sess_1 waits until the lease really expired before it
+-- rolls back. Consume must sample cutoff AFTER acquiring the row lock, refuse with false,
+-- and keep the row.
 INSERT INTO public.oauth_states
   (state, provider_code, code_verifier, redirect_uri, scope_kind, user_id, return_to, expires_at)
 VALUES
@@ -541,7 +543,7 @@ VALUES
    'platform', '0e5eeee1-0000-4000-8000-000000000001'::uuid,
    jsonb_build_object(
      'kind', 'device_code',
-     'leaseUntilMs', (floor(extract(epoch FROM clock_timestamp() + interval '250 milliseconds') * 1000))::bigint
+     'leaseUntilMs', (floor(extract(epoch FROM clock_timestamp() + interval '1500 milliseconds') * 1000))::bigint
    )::text,
    clock_timestamp() + interval '10 minutes');
 
@@ -562,7 +564,50 @@ SELECT extensions.dblink_send_query(
   )$q$
 );
 SELECT public.aoasc_test_wait_row_lock_contender('postora_aoasc_sess_2');
-SELECT pg_sleep(0.45);
+
+-- The contended consume must have been blocked while its lease was STILL live, otherwise the
+-- refusal below would prove nothing about sampling the cutoff after the row lock.
+DO $aoasc_order3_lease_live$
+DECLARE
+  v_lease_until_ms bigint;
+  v_now_ms bigint;
+BEGIN
+  SELECT (return_to::jsonb->>'leaseUntilMs')::bigint
+    INTO STRICT v_lease_until_ms
+    FROM public.oauth_states
+   WHERE state = 'aoasc-row-lock-wait';
+
+  v_now_ms := (floor(extract(epoch FROM clock_timestamp()) * 1000))::bigint;
+  IF v_now_ms >= v_lease_until_ms THEN
+    RAISE EXCEPTION 'FAIL: Order 3 leaseUntilMs % was already expired at % while sess_2 waited on the row lock',
+      v_lease_until_ms, v_now_ms;
+  END IF;
+END $aoasc_order3_lease_live$;
+
+-- Wait (bounded) until the lease really expired before releasing sess_1's row lock, so the
+-- post-lock cutoff sampled by consume is provably past leaseUntilMs.
+DO $aoasc_order3_lease_expire$
+DECLARE
+  v_lease_until_ms bigint;
+  v_now_ms bigint;
+  v_attempts integer := 0;
+BEGIN
+  SELECT (return_to::jsonb->>'leaseUntilMs')::bigint
+    INTO STRICT v_lease_until_ms
+    FROM public.oauth_states
+   WHERE state = 'aoasc-row-lock-wait';
+
+  LOOP
+    v_now_ms := (floor(extract(epoch FROM clock_timestamp()) * 1000))::bigint;
+    EXIT WHEN v_now_ms > v_lease_until_ms + 100;
+    v_attempts := v_attempts + 1;
+    IF v_attempts > 200 THEN
+      RAISE EXCEPTION 'FAIL: Order 3 leaseUntilMs % never expired (now %)', v_lease_until_ms, v_now_ms;
+    END IF;
+    PERFORM pg_sleep(0.05);
+  END LOOP;
+END $aoasc_order3_lease_expire$;
+
 SELECT extensions.dblink_exec('aoasc_sess_1', 'ROLLBACK');
 
 CREATE TEMP TABLE aoasc_order3_results(ok boolean);
