@@ -8,11 +8,30 @@ import { corsHeaders, handleCorsOptions, jsonResponse, errorResponse, unauthoriz
 import { validateRequestBody, validationErrorResponse } from "../_shared/validate.ts";
 import { z } from "npm:zod@3.23.8";
 import { collectReferences } from "../_shared/image-references.ts";
+import type { ReferenceInput } from "../_shared/image-references.ts";
+import { checkByoGenerationLimits } from "../_shared/higgsfield-rate-limit.ts";
+import { HiggsfieldAuthError, resolveHiggsfieldCredential } from "../_shared/higgsfield-oauth.ts";
+import { findOwnHiggsfieldImageModel } from "../_shared/higgsfieldImageModels.ts";
+import { routeFor, type ImageRoute } from "./imageSource.ts";
+import {
+  admissionUnavailableResponse,
+  byoNotConnectedResponse,
+  byoRateLimitedResponse,
+  duplicateRequestResponse,
+  modelNotAvailableResponse,
+  modelRequiredResponse,
+  parseAdmission,
+  rateLimitedResponse,
+  rateLimitHeaders,
+  refundsTrial,
+  trialExhaustedResponse,
+  type GenerationKind,
+} from "./imageAccess.ts";
 
 // A reference image reaches us either as a `data:` URL — the dialog reads
 // uploads with FileReader.readAsDataURL — or as an https URL from the media
-// library and stock pickers. Both routinely run to hundreds of kilobytes, so
-// the cap is on the decoded size we are willing to forward to a provider, not
+// library and stock pickers. Both routinely run to hundreds of kilobytes, so the
+// cap is on the decoded size we are willing to forward to a provider, not
 // on something URL-shaped.
 const MAX_REFERENCE_URL_CHARS = 4_000_000;
 
@@ -32,271 +51,19 @@ const GenerateImageSchema = z.object({
   quality: z.string().max(20).optional(),
   referenceImage: z.string().min(1).max(MAX_REFERENCE_URL_CHARS).optional(),
   referenceImages: z.array(ReferenceImageSchema).max(5).optional(),
+  // Which account may pay. Absent keeps the legacy routing.
+  source: z.enum(["platform", "byo"]).optional(),
+  // The client id of this attempt, so a retry is admitted once.
+  request_id: z.string().min(8).max(100).optional(),
 }).passthrough();
 
-
-
-interface TierRateLimitConfig {
-  maxRequestsPerHour: number;
-  maxRequestsPerDay: number;
-  isActive: boolean;
-}
-
-interface RateLimitResult {
-  allowed: boolean;
-  remainingHour: number;
-  remainingDay: number;
-  limitHour: number;
-  limitDay: number;
-  retryAfter?: number;
-  blockReason?: 'hourly' | 'daily';
-}
-
-// Get user's subscription plan
-async function getUserPlan(supabaseAdmin: SupabaseClient, userId: string): Promise<string> {
-  try {
-    const { data: subscription } = await supabaseAdmin
-      .from('user_subscriptions')
-      .select(`
-        plan_id,
-        status,
-        subscription_plans!inner (slug)
-      `)
-      .eq('user_id', userId)
-      .eq('status', 'active')
-      .maybeSingle();
-
-    return subscription?.subscription_plans?.slug || 'free';
-  } catch (err) {
-    console.error('Failed to get user plan:', err);
-    return 'free';
-  }
-}
-
-// Fetch tier-based rate limit configuration from database
-async function getTierRateLimitConfig(supabaseAdmin: SupabaseClient, userId: string, planSlug: string): Promise<TierRateLimitConfig> {
-  const endpoint = 'generate-image';
-  
-  try {
-    // First check for user-specific override
-    const { data: userOverride } = await supabaseAdmin
-      .from('user_rate_limits')
-      .select('max_requests, window_minutes, expires_at')
-      .eq('user_id', userId)
-      .eq('endpoint', endpoint)
-      .maybeSingle();
-    
-    if (userOverride) {
-      // Check if override is not expired
-      if (!userOverride.expires_at || new Date(userOverride.expires_at) > new Date()) {
-        // Convert window-based limit to hourly/daily
-        const isHourly = userOverride.window_minutes <= 60;
-        return {
-          maxRequestsPerHour: isHourly ? userOverride.max_requests : Math.ceil(userOverride.max_requests / 24),
-          maxRequestsPerDay: isHourly ? userOverride.max_requests * 24 : userOverride.max_requests,
-          isActive: true,
-        };
-      }
-    }
-    
-    // Fetch tier-based limits
-    const { data: tierLimit } = await supabaseAdmin
-      .from('tier_rate_limits')
-      .select('max_requests_per_hour, max_requests_per_day, is_active')
-      .eq('plan_slug', planSlug)
-      .eq('endpoint', endpoint)
-      .maybeSingle();
-    
-    if (tierLimit) {
-      return {
-        maxRequestsPerHour: tierLimit.max_requests_per_hour,
-        maxRequestsPerDay: tierLimit.max_requests_per_day,
-        isActive: tierLimit.is_active,
-      };
-    }
-    
-    // Default fallback based on plan
-    const defaults: Record<string, TierRateLimitConfig> = {
-      free: { maxRequestsPerHour: 2, maxRequestsPerDay: 10, isActive: true },
-      pro: { maxRequestsPerHour: 15, maxRequestsPerDay: 75, isActive: true },
-      business: { maxRequestsPerHour: 50, maxRequestsPerDay: 250, isActive: true },
-    };
-    return defaults[planSlug] || defaults.free;
-  } catch (err) {
-    console.error('Failed to fetch rate limit config:', err);
-    return { maxRequestsPerHour: 2, maxRequestsPerDay: 10, isActive: true };
-  }
-}
-
-// Check rate limit for a user (both hourly and daily)
-async function checkRateLimit(supabaseAdmin: SupabaseClient, userId: string, config: TierRateLimitConfig): Promise<RateLimitResult> {
-  // If rate limiting is disabled, allow all requests
-  if (!config.isActive) {
-    return { 
-      allowed: true, 
-      remainingHour: config.maxRequestsPerHour, 
-      remainingDay: config.maxRequestsPerDay,
-      limitHour: config.maxRequestsPerHour,
-      limitDay: config.maxRequestsPerDay,
-    };
-  }
-  
-  const endpoint = 'generate-image';
-  const hourAgo = new Date(Date.now() - 60 * 60 * 1000);
-  const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  
-  try {
-    // Count requests in the last hour
-    const { count: hourCount, error: hourError } = await supabaseAdmin
-      .from('api_logs')
-      .select('id', { count: 'exact', head: true })
-      .eq('user_id', userId)
-      .eq('endpoint', endpoint)
-      .gte('created_at', hourAgo.toISOString());
-    
-    // Count requests in the last day
-    const { count: dayCount, error: dayError } = await supabaseAdmin
-      .from('api_logs')
-      .select('id', { count: 'exact', head: true })
-      .eq('user_id', userId)
-      .eq('endpoint', endpoint)
-      .gte('created_at', dayAgo.toISOString());
-    
-    if (hourError || dayError) {
-      console.error('Rate limit check error:', hourError || dayError);
-      return { 
-        allowed: true, 
-        remainingHour: config.maxRequestsPerHour, 
-        remainingDay: config.maxRequestsPerDay,
-        limitHour: config.maxRequestsPerHour,
-        limitDay: config.maxRequestsPerDay,
-      };
-    }
-    
-    const currentHourCount = hourCount || 0;
-    const currentDayCount = dayCount || 0;
-    const remainingHour = Math.max(0, config.maxRequestsPerHour - currentHourCount);
-    const remainingDay = Math.max(0, config.maxRequestsPerDay - currentDayCount);
-    
-    // Check hourly limit first
-    if (currentHourCount >= config.maxRequestsPerHour) {
-      return {
-        allowed: false,
-        remainingHour: 0,
-        remainingDay,
-        limitHour: config.maxRequestsPerHour,
-        limitDay: config.maxRequestsPerDay,
-        retryAfter: 3600, // 1 hour
-        blockReason: 'hourly',
-      };
-    }
-    
-    // Check daily limit
-    if (currentDayCount >= config.maxRequestsPerDay) {
-      return {
-        allowed: false,
-        remainingHour,
-        remainingDay: 0,
-        limitHour: config.maxRequestsPerHour,
-        limitDay: config.maxRequestsPerDay,
-        retryAfter: 86400, // 24 hours
-        blockReason: 'daily',
-      };
-    }
-    
-    return {
-      allowed: true,
-      remainingHour,
-      remainingDay,
-      limitHour: config.maxRequestsPerHour,
-      limitDay: config.maxRequestsPerDay,
-    };
-  } catch (err) {
-    console.error('Rate limit error:', err);
-    return { 
-      allowed: true, 
-      remainingHour: config.maxRequestsPerHour, 
-      remainingDay: config.maxRequestsPerDay,
-      limitHour: config.maxRequestsPerHour,
-      limitDay: config.maxRequestsPerDay,
-    };
-  }
-}
-
-// Log API request for rate limiting
-async function logApiRequest(supabaseAdmin: SupabaseClient, userId: string, statusCode: number): Promise<void> {
-  try {
-    await supabaseAdmin.from('api_logs').insert({
-      user_id: userId,
-      endpoint: 'generate-image',
-      method: 'POST',
-      status_code: statusCode,
-      ip_address: '0.0.0.0',
-    });
-  } catch (err) {
-    console.error('Failed to log API request:', err);
-  }
-}
-
-interface SubscriptionCheck {
-  allowed: boolean;
-  isAdmin: boolean;
-  planSlug: string;
-  reason?: string;
-}
-
-// Check if user has AI access based on their subscription
-async function checkAIAccess(supabase: SupabaseClient, userId: string): Promise<SubscriptionCheck> {
-  // Check if user is admin (admins always have access)
-  const { data: role } = await supabase
-    .from('user_roles')
-    .select('role')
-    .eq('user_id', userId)
-    .eq('role', 'admin')
-    .maybeSingle();
-
-  if (role) {
-    return { allowed: true, isAdmin: true, planSlug: 'admin' };
-  }
-
-  // Check user's active subscription
-  const { data: subscription, error: subError } = await supabase
-    .from('user_subscriptions')
-    .select(`
-      id,
-      status,
-      plan_id,
-      subscription_plans!inner (
-        slug,
-        features
-      )
-    `)
-    .eq('user_id', userId)
-    .eq('status', 'active')
-    .maybeSingle();
-
-  if (subError) {
-    console.error('Error checking subscription:', subError);
-    return { allowed: false, isAdmin: false, planSlug: 'free', reason: 'Error checking subscription' };
-  }
-
-  if (!subscription) {
-    return { allowed: false, isAdmin: false, planSlug: 'free', reason: 'AI Image Generation requires a Pro or Business subscription' };
-  }
-
-  const planSlug = subscription.subscription_plans?.slug || 'free';
-
-  // Only Pro and Business plans have AI image generation
-  if (planSlug !== 'pro' && planSlug !== 'business') {
-    return { 
-      allowed: false, 
-      isAdmin: false, 
-      planSlug, 
-      reason: 'AI Image Generation requires a Pro or Business subscription' 
-    };
-  }
-
-  return { allowed: true, isAdmin: false, planSlug };
+interface GenerationRequest {
+  wantsAsync: boolean;
+  prompt: string;
+  requestedModel?: string;
+  aspectRatio?: string;
+  quality?: string;
+  references: ReferenceInput[];
 }
 
 export interface GenerateImageHandlerDeps {
@@ -304,23 +71,318 @@ export interface GenerateImageHandlerDeps {
   userClient(authHeader: string): SupabaseClient;           // anon client carrying the caller's JWT
   serviceRoleCallerUserId(req: Request): Promise<string | null>;
 }
+
+/** Settle an admission. A failure is logged, never surfaced: the image is already delivered. */
+async function settleAdmission(admin: SupabaseClient, admissionId: string, refund: boolean): Promise<void> {
+  try {
+    const { error } = await admin.rpc("settle_ai_image_admission", {
+      p_admission_id: admissionId,
+      p_refund: refund,
+    });
+    if (error) {
+      console.error("event: ai_image_admission_settle_failed", error.message);
+    }
+  } catch (err) {
+    console.error(
+      "event: ai_image_admission_settle_failed",
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
+async function kickWorker(): Promise<void> {
+  await runInBackground("kick ai-image-worker", () =>
+    kickAiImageWorker(fetch, Deno.env.get("SUPABASE_URL") ?? "", Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""));
+}
+
+/**
+ * A generation on the user's own Higgsfield account.
+ *
+ * Nothing here touches the plan windows or the Free trial: the user pays
+ * Higgsfield directly. The only limit that applies is the own-account one.
+ */
+async function handleOwnAccount(
+  deps: GenerateImageHandlerDeps,
+  userId: string,
+  request: GenerationRequest,
+): Promise<Response> {
+  const supabaseAdmin = deps.admin;
+
+  let credential;
+  try {
+    credential = await resolveHiggsfieldCredential(supabaseAdmin, userId, { require: "byo" });
+  } catch (err) {
+    if (err instanceof HiggsfieldAuthError) return byoNotConnectedResponse(err.message);
+    throw err;
+  }
+
+  if (!request.requestedModel) return modelRequiredResponse();
+  const ownModel = await findOwnHiggsfieldImageModel(supabaseAdmin, userId, credential, request.requestedModel);
+  if (!ownModel) return modelNotAvailableResponse();
+
+  const limits = await checkByoGenerationLimits(supabaseAdmin, userId);
+  if (!limits.allowed) return byoRateLimitedResponse(limits.error ?? "Rate limit exceeded");
+
+  if (request.wantsAsync) {
+    const args = buildEnqueueArgs(userId, {
+      prompt: request.prompt,
+      requestedModel: request.requestedModel,
+      aspectRatio: request.aspectRatio,
+      quality: request.quality,
+      imageSource: "byo",
+    }, request.references);
+    const { data: jobId, error: queueError } = await supabaseAdmin.rpc("enqueue_ai_image_job", args);
+    if (queueError || typeof jobId !== "string") {
+      throw queueError ?? new Error("could not queue the image job");
+    }
+    await kickWorker();
+    return jsonResponse({ success: true, jobId, status: "queued", source: "byo" }, 202);
+  }
+
+  const run = await runImageGeneration(
+    defaultImageRunDeps(supabaseAdmin, {
+      onDispatch: async () => true,
+      recordHiggsfieldSuccess: async (row) => {
+        const { error: jobError } = await supabaseAdmin.from("ai_generation_jobs").insert({
+          user_id: row.userId, provider: "higgsfield", model_id: row.m.model_id, modality: "image",
+          credential_source: row.credentialSource, status: "succeeded", result_url: row.url,
+          params: { prompt: row.rawPrompt, ...row.params },
+        });
+        if (jobError) throw jobError;
+      },
+    }),
+    {
+      userId,
+      prompt: request.prompt,
+      requestedModel: request.requestedModel,
+      aspectRatio: request.aspectRatio,
+      quality: request.quality,
+      references: request.references,
+      budget: UNBOUNDED(),
+      source: "byo",
+      // The own-account limit was checked above; the run must not check it again.
+      byoLimitsChecked: true,
+      byoModel: { modelId: ownModel.id, metadata: ownModel.metadata },
+    },
+  );
+  if (run.kind === "refused") return errorResponse(run.message, run.status);
+  if (run.kind === "outcome_unknown") {
+    return jsonResponse({ success: false, error_code: "ai_outcome_unknown",
+      message: "The image provider did not confirm the result. Check your Higgsfield history before trying again." }, 200);
+  }
+  if (run.kind !== "succeeded") throw new Error(run.kind === "failed" ? run.message : "lease lost");
+
+  await logGeneration(supabaseAdmin, {
+    userId,
+    model: run.usedModel,
+    attemptErrors: run.attemptErrors,
+    prompt: request.prompt,
+    aspectRatio: request.aspectRatio,
+    quality: request.quality,
+    referenceCount: request.references.length,
+    source: "byo",
+  });
+
+  return jsonResponse({ imageUrl: run.imageUrl, description: run.description });
+}
+
+/**
+ * A generation Postora pays for.
+ *
+ * The admission RPC is the only gate: it counts the window, charges the trial
+ * and queues the job in one transaction, so nothing can slip between the
+ * check and the work.
+ */
+async function handlePlatform(
+  deps: GenerateImageHandlerDeps,
+  userId: string,
+  request: GenerationRequest,
+  route: ImageRoute,
+  requestId: string,
+): Promise<Response> {
+  const supabaseAdmin = deps.admin;
+  const args = buildEnqueueArgs(userId, {
+    prompt: request.prompt,
+    requestedModel: request.requestedModel,
+    aspectRatio: request.aspectRatio,
+    quality: request.quality,
+    // Only an explicit platform request is tagged; an untagged request keeps
+    // the legacy routing in the worker.
+    imageSource: route === "platform" ? "platform" : undefined,
+  }, request.references);
+
+  const { data, error } = await supabaseAdmin.rpc("admit_ai_image_request", {
+    p_user_id: userId,
+    p_request_id: requestId,
+    p_async: request.wantsAsync,
+    p_model_id: request.requestedModel ?? null,
+    p_params: args.p_params,
+    p_references: args.p_references,
+  });
+
+  if (error || !data) {
+    console.error("[generate-image] admission failed:", error?.message ?? "no answer");
+    return admissionUnavailableResponse();
+  }
+  const admission = parseAdmission(data);
+  if (!admission) {
+    console.error("[generate-image] admission answer unreadable");
+    return admissionUnavailableResponse();
+  }
+
+  if (admission.outcome === "trial_exhausted") {
+    console.log("[generate-image] trial exhausted for user:", userId);
+    return trialExhaustedResponse(admission);
+  }
+  if (admission.outcome === "rate_limited") {
+    console.log("[generate-image] rate limited for user:", userId, "window:", admission.blockReason);
+    return rateLimitedResponse(admission);
+  }
+  if (admission.outcome === "replayed") {
+    // The same request id was already admitted: it must not be charged twice.
+    if (request.wantsAsync) {
+      return jsonResponse({ success: true, jobId: admission.jobId, status: "queued", replayed: true }, 202);
+    }
+    return duplicateRequestResponse();
+  }
+
+  console.log("[generate-image] admitted:", admission.accessMode, admission.planSlug, "outcome: admitted");
+
+  if (request.wantsAsync) {
+    await kickWorker();
+    return new Response(
+      JSON.stringify({
+        success: true,
+        jobId: admission.jobId,
+        status: "queued",
+        ...(admission.trial ? { trial: admission.trial } : {}),
+      }),
+      {
+        status: 202,
+        headers: { ...corsHeaders, "Content-Type": "application/json", ...rateLimitHeaders(admission) },
+      },
+    );
+  }
+
+  let dispatched = false;
+  let kind: GenerationKind = "threw";
+  try {
+    const run = await runImageGeneration(
+      defaultImageRunDeps(supabaseAdmin, {
+        onDispatch: async () => {
+          dispatched = true;
+          return true;
+        },
+        recordHiggsfieldSuccess: async (row) => {
+          const { error: jobError } = await supabaseAdmin.from("ai_generation_jobs").insert({
+            user_id: row.userId, provider: "higgsfield", model_id: row.m.model_id, modality: "image",
+            credential_source: row.credentialSource, status: "succeeded", result_url: row.url,
+            params: { prompt: row.rawPrompt, ...row.params },
+          });
+          if (jobError) throw jobError;
+        },
+      }),
+      {
+        userId,
+        prompt: request.prompt,
+        requestedModel: request.requestedModel,
+        aspectRatio: request.aspectRatio,
+        quality: request.quality,
+        references: request.references,
+        budget: UNBOUNDED(),
+        source: route === "platform" ? "platform" : undefined,
+      },
+    );
+    kind = run.kind;
+    if (run.kind === "refused") return errorResponse(run.message, run.status);
+    if (run.kind === "outcome_unknown") {
+      return jsonResponse({ success: false, error_code: "ai_outcome_unknown",
+        message: "The image provider did not confirm the result. Check your Higgsfield history before trying again." }, 200);
+    }
+    if (run.kind !== "succeeded") throw new Error(run.kind === "failed" ? run.message : "lease lost");
+
+    await logGeneration(supabaseAdmin, {
+      userId,
+      model: run.usedModel,
+      attemptErrors: run.attemptErrors,
+      prompt: request.prompt,
+      aspectRatio: request.aspectRatio,
+      quality: request.quality,
+      referenceCount: request.references.length,
+      source: route,
+      mode: admission.accessMode,
+      plan: admission.planSlug,
+    });
+
+    return new Response(JSON.stringify({ imageUrl: run.imageUrl, description: run.description }), {
+      headers: { ...corsHeaders, "Content-Type": "application/json", ...rateLimitHeaders(admission) },
+    });
+  } finally {
+    // The trial unit is given back only when nothing billable happened.
+    await settleAdmission(supabaseAdmin, admission.admissionId, refundsTrial(kind, dispatched));
+  }
+}
+
+/** The generation audit row. It carries the mode and the plan, never a whole row. */
+async function logGeneration(
+  supabaseAdmin: SupabaseClient,
+  row: {
+    userId: string;
+    model: { provider_code: string; model_id: string; api_type: string; source: string };
+    attemptErrors: string[];
+    prompt: string;
+    aspectRatio?: string;
+    quality?: string;
+    referenceCount: number;
+    source: string;
+    mode?: string;
+    plan?: string;
+  },
+): Promise<void> {
+  try {
+    await supabaseAdmin.from("system_logs").insert({
+      level: "info",
+      category: "ai",
+      source: "generate-image",
+      message: `Image generated using ${row.model.provider_code}/${row.model.model_id} (${row.model.source})`,
+      user_id: row.userId,
+      metadata: {
+        feature: "image_generation",
+        model_used: row.model.model_id,
+        provider_code: row.model.provider_code,
+        api_type: row.model.api_type,
+        chain_source: row.model.source,
+        attempt_errors: row.attemptErrors,
+        prompt: row.prompt?.substring(0, 500),
+        aspect_ratio: row.aspectRatio,
+        quality: row.quality,
+        has_reference_image: row.referenceCount > 0,
+        reference_image_count: row.referenceCount,
+        source: row.source,
+        mode: row.mode ?? null,
+        plan: row.plan ?? null,
+        success: true,
+      },
+    });
+  } catch (logErr) {
+    console.error("Failed to log image generation:", logErr);
+  }
+}
+
 export async function handleGenerateImageRequest(req: Request, deps: GenerateImageHandlerDeps): Promise<Response> {
-  if (req.method === 'OPTIONS') {
+  if (req.method === "OPTIONS") {
     return handleCorsOptions();
   }
 
   try {
-    // Manual Auth Verification
-    const authHeader = req.headers.get('Authorization');
+    const authHeader = req.headers.get("Authorization");
     if (!authHeader) {
-      console.error('Missing Authorization header');
-      return unauthorizedResponse('Missing Authorization header');
+      console.error("Missing Authorization header");
+      return unauthorizedResponse("Missing Authorization header");
     }
 
-    const token = authHeader.replace('Bearer ', '');
+    const token = authHeader.replace("Bearer ", "");
     const supabaseClient = deps.userClient(authHeader);
-
-    // Create admin client for rate limiting (bypasses RLS)
     const supabaseAdmin = deps.admin;
 
     let serviceUserId: string | null;
@@ -334,187 +396,72 @@ export async function handleGenerateImageRequest(req: Request, deps: GenerateIma
       user = { id: serviceUserId };
     } else {
       const { data: { user: authUser }, error: userError } = await supabaseClient.auth.getUser(token);
-
       if (userError || !authUser) {
-        console.error('Auth User Error:', userError);
+        console.error("Auth User Error:", userError);
         return unauthorizedResponse();
       }
       user = authUser;
     }
-
-    console.log('User authenticated:', user.id);
-
-    // Check subscription-based AI access
-    const accessCheck = await checkAIAccess(supabaseClient, user.id);
-    console.log('AI access check:', accessCheck);
-
-    if (!accessCheck.allowed) {
-      return errorResponse(accessCheck.reason || 'AI features require a paid subscription', 403);
-    }
-
-    // Get tier-based rate limit config
-    const planSlug = accessCheck.isAdmin ? 'business' : accessCheck.planSlug;
-    const rateLimitConfig = await getTierRateLimitConfig(supabaseAdmin, user.id, planSlug);
-    
-    // Check rate limit BEFORE processing (per-user limit with hourly/daily)
-    const rateLimitResult = await checkRateLimit(supabaseAdmin, user.id, rateLimitConfig);
-    if (!rateLimitResult.allowed) {
-      const limitType = rateLimitResult.blockReason === 'daily' ? 'daily' : 'hourly';
-      const limitValue = rateLimitResult.blockReason === 'daily' ? rateLimitResult.limitDay : rateLimitResult.limitHour;
-      
-      console.log('Rate limit exceeded for user:', user.id, 'type:', limitType, 'plan:', planSlug);
-      return new Response(
-        JSON.stringify({
-          error: 'Rate limit exceeded',
-          message: `You've reached the ${limitType} limit of ${limitValue} AI image generations. ${limitType === 'hourly' ? 'Please wait an hour.' : 'Try again tomorrow.'}`,
-          remainingHour: 0,
-          remainingDay: rateLimitResult.remainingDay,
-          retryAfter: rateLimitResult.retryAfter,
-        }),
-        {
-          status: 429,
-          headers: {
-            ...corsHeaders,
-            'Content-Type': 'application/json',
-            'X-RateLimit-Limit-Hour': String(rateLimitResult.limitHour),
-            'X-RateLimit-Limit-Day': String(rateLimitResult.limitDay),
-            'X-RateLimit-Remaining-Hour': '0',
-            'X-RateLimit-Remaining-Day': String(rateLimitResult.remainingDay),
-            'Retry-After': String(rateLimitResult.retryAfter),
-          },
-        }
-      );
-    }
-
-    // Log this request for rate limiting
-    await logApiRequest(supabaseAdmin, user.id, 200);
 
     const rawBody = await req.json();
     const validation = validateRequestBody(GenerateImageSchema, rawBody);
     if (!validation.success) {
       return validationErrorResponse(validation, corsHeaders);
     }
-    const { async: wantsAsync, prompt, model: requestedModel, aspectRatio, quality, referenceImage, referenceImages } = validation.data;
+    const {
+      async: wantsAsync,
+      prompt,
+      model: requestedModel,
+      aspectRatio,
+      quality,
+      referenceImage,
+      referenceImages,
+      source,
+      request_id: requestId,
+    } = validation.data;
 
-    const references = collectReferences(referenceImage, referenceImages);
+    const request: GenerationRequest = {
+      wantsAsync: wantsAsync === true,
+      prompt,
+      requestedModel,
+      aspectRatio,
+      quality,
+      references: collectReferences(referenceImage, referenceImages),
+    };
 
-    if (wantsAsync === true) {
-      const { data: jobId, error: queueError } = await supabaseAdmin.rpc('enqueue_ai_image_job',
-        buildEnqueueArgs(user.id, { prompt, requestedModel, aspectRatio, quality }, references));
-      if (queueError || typeof jobId !== 'string') throw queueError ?? new Error('could not queue the image job');
-      await runInBackground('kick ai-image-worker', () =>
-        kickAiImageWorker(fetch, Deno.env.get('SUPABASE_URL') ?? '', Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''));
-      return new Response(JSON.stringify({ success: true, jobId, status: 'queued' }), {
-        status: 202,
-        headers: {
-          ...corsHeaders, 'Content-Type': 'application/json',
-          'X-RateLimit-Limit-Hour': String(rateLimitResult.limitHour),
-          'X-RateLimit-Limit-Day': String(rateLimitResult.limitDay),
-          'X-RateLimit-Remaining-Hour': String(Math.max(0, rateLimitResult.remainingHour - 1)),
-          'X-RateLimit-Remaining-Day': String(Math.max(0, rateLimitResult.remainingDay - 1)),
-        },
-      });
+    const route = routeFor(source);
+    if (route === "byo") {
+      return await handleOwnAccount(deps, user.id, request);
     }
-
-    const run = await runImageGeneration(
-      defaultImageRunDeps(supabaseAdmin, {
-        onDispatch: async () => true,
-        recordHiggsfieldSuccess: async (row) => {
-          const { error: jobError } = await supabaseAdmin.from('ai_generation_jobs').insert({
-            user_id: row.userId, provider: 'higgsfield', model_id: row.m.model_id, modality: 'image',
-            credential_source: row.credentialSource, status: 'succeeded', result_url: row.url,
-            params: { prompt: row.rawPrompt, ...row.params },
-          });
-          if (jobError) throw jobError;
-        },
-      }),
-      { userId: user.id, prompt, requestedModel, aspectRatio, quality, references, budget: UNBOUNDED() },
-    );
-    if (run.kind === 'refused') return errorResponse(run.message, run.status);
-    if (run.kind === 'outcome_unknown') {
-      return jsonResponse({ success: false, error_code: 'ai_outcome_unknown',
-        message: 'The image provider did not confirm the result. Check your Higgsfield history before trying again.' }, 200);
-    }
-    if (run.kind !== 'succeeded') throw new Error(run.kind === 'failed' ? run.message : 'lease lost');
-    const { imageUrl, description, usedModel, attemptErrors } = run;
-
-    console.log('Image generated successfully with model:', `${usedModel.provider_code}/${usedModel.model_id}`, 'source:', usedModel.source);
-
-    // Log successful image generation to system_logs
-    try {
-      await supabaseAdmin.from('system_logs').insert({
-        level: 'info',
-        category: 'ai',
-        source: 'generate-image',
-        message: `Image generated using ${usedModel.provider_code}/${usedModel.model_id} (${usedModel.source})`,
-        user_id: user.id,
-        metadata: {
-          feature: 'image_generation',
-          model_used: usedModel.model_id,
-          provider_code: usedModel.provider_code,
-          api_type: usedModel.api_type,
-          chain_source: usedModel.source,
-          attempt_errors: attemptErrors,
-          prompt: prompt?.substring(0, 500),
-          aspect_ratio: aspectRatio,
-          quality: quality,
-          has_reference_image: references.length > 0,
-          reference_image_count: references.length,
-          plan: planSlug,
-          success: true,
-        },
-      });
-    } catch (logErr) {
-      console.error('Failed to log image generation:', logErr);
-    }
-
-
-    return new Response(
-      JSON.stringify({ imageUrl, description }),
-      {
-        headers: {
-          ...corsHeaders,
-          'Content-Type': 'application/json',
-          'X-RateLimit-Limit-Hour': String(rateLimitResult.limitHour),
-          'X-RateLimit-Limit-Day': String(rateLimitResult.limitDay),
-          'X-RateLimit-Remaining-Hour': String(Math.max(0, rateLimitResult.remainingHour - 1)),
-          'X-RateLimit-Remaining-Day': String(Math.max(0, rateLimitResult.remainingDay - 1)),
-        },
-      }
-    );
-
+    // A request that names no source is never deduplicated: the id only
+    // exists when the client sent one.
+    return await handlePlatform(deps, user.id, request, route, requestId ?? crypto.randomUUID());
   } catch (error: unknown) {
     const errMsg = error instanceof Error ? error.message : String(error);
-    console.error('Error generating image:', errMsg);
+    console.error("Error generating image:", errMsg);
 
-    // Log failed image generation to system_logs
     try {
       const supabaseAdmin = deps.admin;
-      const authHeader = req.headers.get('Authorization');
-      const token = authHeader?.replace('Bearer ', '') || '';
+      const authHeader = req.headers.get("Authorization");
+      const token = authHeader?.replace("Bearer ", "") || "";
       const supabaseClient = deps.userClient(`Bearer ${token}`);
       const { data: { user: errUser } } = await supabaseClient.auth.getUser(token);
       if (errUser) {
-        await supabaseAdmin.from('system_logs').insert({
-          level: 'error',
-          category: 'ai',
-          source: 'generate-image',
+        await supabaseAdmin.from("system_logs").insert({
+          level: "error",
+          category: "ai",
+          source: "generate-image",
           message: `Image generation failed: ${errMsg}`,
           user_id: errUser.id,
-          metadata: {
-            feature: 'image_generation',
-            error: errMsg,
-            success: false,
-          },
+          metadata: { feature: "image_generation", error: errMsg, success: false },
         });
       }
     } catch (logErr) {
-      console.error('Failed to log image generation error:', logErr);
+      console.error("Failed to log image generation error:", logErr);
     }
 
     // Map known failures to readable codes and ALWAYS return CORS headers.
     const { code: error_code, message } = describeImageFailure(errMsg);
-
     return jsonResponse({ success: false, error_code, message }, 200);
   }
 }
