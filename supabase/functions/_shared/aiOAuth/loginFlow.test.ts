@@ -1410,6 +1410,165 @@ Deno.test("Issue #675 round 8: slow CAS losing upstream lease margin releases CA
   assertEquals(rows.length, 1);
   assertEquals(rows[0]?.expires_at, originalExpiry);
   assertEquals(rows[0]?.code_verifier === "cas-0", false);
-  const releasedState = JSON.parse(String(rows[0]?.return_to)) as { nextPollAt: number };
+  const releasedState = JSON.parse(String(rows[0]?.return_to)) as { nextPollAt: number; leaseUntilMs?: number };
   assertEquals(releasedState.nextPollAt, start + 20_000);
+  assertEquals(releasedState.leaseUntilMs, undefined);
+});
+
+Deno.test("Issue #675 round 9 (27baa947): leaseUntilMs prevents CAS rotation even after nextPollAt cooldown while first poll is still saving", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start;
+  const originalExpiryMs = start + 120_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-lease-until",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-lu",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  let resolveSave!: () => void;
+  const baseRpc = admin.rpc.bind(admin);
+  const patchedAdmin = {
+    ...admin,
+    rpc: async (name: string, args: Record<string, unknown>) => {
+      if (name === "consume_state_and_save_ai_oauth_credentials") {
+        await new Promise<void>((r) => { resolveSave = r; });
+      }
+      return await baseRpc(name, args);
+    },
+  };
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => nowMs,
+    fetch: tokenFetch({ access_token: "a1", refresh_token: "r1", expires_in: 3600 }),
+  };
+
+  // Poll #1 finishes HTTP exchange quickly and blocks inside consume RPC.
+  const firstPromise = pollDeviceLogin(deps, "kimi-coding", "dev-lease-until", "user-1");
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Even at start + 55s (past 50s nextPollAt cooldown, still within leaseUntilMs=start+120s and before originalExpiryMs),
+  // Poll #2 must NOT steal CAS away from Poll #1!
+  nowMs = start + 55_000;
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-lease-until", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "poll_too_fast");
+  assertEquals(rows.length, 1);
+
+  resolveSave();
+  const res = await firstPromise;
+  assertEquals(res.status, "connected");
+  assertEquals(rows.length, 0);
+});
+
+Deno.test("Issue #675 round 9 (63b973a5): failed nonce-guarded delete re-reads row and rejects with poll_too_fast if live lease took over", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start + 19_000;
+  const originalExpiryMs = start + 20_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-stale-del",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-sd",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  let simulatedLeaseRace = false;
+  let callCount = 0;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => {
+      callCount += 1;
+      if (callCount === 1) return start + 19_000;
+      if (!simulatedLeaseRace) {
+        simulatedLeaseRace = true;
+        // Simulate another poll acquiring an extended lease between Poll A's read and delete!
+        rows[0].code_verifier = "cas-other";
+        rows[0].expires_at = new Date(start + 99_000).toISOString();
+        rows[0].return_to = JSON.stringify({
+          kind: "device_code",
+          provider: "kimi-coding",
+          deviceCode: "dc-sd",
+          intervalSec: 5,
+          nextPollAt: start + 69_000,
+          leaseUntilMs: start + 99_000,
+          expiresAtMs: originalExpiryMs,
+        });
+      }
+      nowMs = start + 21_000;
+      return nowMs;
+    },
+    fetch: neverFetch(),
+  };
+
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-stale-del", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "poll_too_fast");
+  assertEquals(rows[0]?.code_verifier, "cas-other");
+});
+
+Deno.test("Issue #675 round 9 (16411c6d): post-cleanup deadline check runs before cooldown so expired sessions return expired not 429", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 1_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-cooldown-exp",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-ce",
+        intervalSec: 5,
+        // Cooldown pushed beyond originalExpiryMs by an earlier pending poll.
+        nextPollAt: start + 5_000,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  let nowCalls = 0;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    // Read before expiry (start+500ms); cleanup crosses originalExpiryMs (start+1500ms) while nextPollAt (start+5000ms) is still future!
+    now: () => {
+      nowCalls += 1;
+      return nowCalls <= 2 ? start + 500 : start + 1_500;
+    },
+    fetch: neverFetch(),
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-cooldown-exp", "user-1");
+  assertEquals(res.status, "expired");
+  assertEquals(rows.length, 0);
 });

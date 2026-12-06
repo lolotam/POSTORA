@@ -286,12 +286,17 @@ export type DevicePollStatusResult =
   | { status: "denied"; message: string }
   | { status: "connected"; accountLabel: string | null };
 
-function parseStoredDeviceState(raw: unknown, provider: OAuthProviderId): DeviceAttemptState {
+type LeasedDeviceAttemptState = DeviceAttemptState & {
+  /** Bounded timestamp covering an active in-flight CAS poll through SQL save. */
+  leaseUntilMs?: number;
+};
+
+function parseStoredDeviceState(raw: unknown, provider: OAuthProviderId): LeasedDeviceAttemptState {
   if (typeof raw !== "string" || !raw) {
     throw new AiOAuthError("invalid_state", "device login state is missing");
   }
   try {
-    const parsed = JSON.parse(raw) as DeviceAttemptState;
+    const parsed = JSON.parse(raw) as LeasedDeviceAttemptState;
     if (parsed?.kind !== "device_code" || parsed.provider !== provider) {
       throw new AiOAuthError("invalid_state", "device login state does not match provider");
     }
@@ -427,13 +432,14 @@ async function releasePollLease(
   attemptId: string,
   userId: string,
   expectedCasVersion: string,
-  nextAttempt: DeviceAttemptState,
+  nextAttempt: LeasedDeviceAttemptState,
   originalExpiresAt: string,
 ): Promise<boolean> {
+  const { leaseUntilMs: _clearedLease, ...releasedAttempt } = nextAttempt;
   const { data, error } = await deps.admin
     .from("oauth_states")
     .update({
-      return_to: JSON.stringify(nextAttempt),
+      return_to: JSON.stringify(releasedAttempt),
       code_verifier: crypto.randomUUID(),
       expires_at: originalExpiresAt,
     })
@@ -449,21 +455,56 @@ async function releasePollLease(
 
 async function expireOrRejectPastDeadline(
   deps: LoginDeps,
+  provider: OAuthProviderId,
   attemptId: string,
   userId: string,
   casVersion: string,
   originalExpiresAtMs: number,
   rowExpiresAtMs: number,
+  leaseUntilMs: number | undefined,
   currentMs: number,
   runCleanup: boolean,
 ): Promise<DevicePollStatusResult | null> {
   if (originalExpiresAtMs > currentMs) return null;
-  // Preserve an active extended lease held by another poll until its own bounded
-  // row.expires_at elapses (checked by rowExpiresAtMs > currentMs).
-  if (rowExpiresAtMs > originalExpiresAtMs && rowExpiresAtMs > currentMs) {
+  // Preserve an active in-flight lease held by another poll until its bounded deadline elapses.
+  const activeLeaseUntilMs = Math.max(
+    rowExpiresAtMs > originalExpiresAtMs ? rowExpiresAtMs : 0,
+    leaseUntilMs ?? 0,
+  );
+  if (activeLeaseUntilMs > currentMs) {
     throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
   }
-  await deleteDeviceStateRow(deps, attemptId, userId, casVersion);
+  const deleted = await deleteDeviceStateRow(deps, attemptId, userId, casVersion);
+  if (!deleted && rowExpiresAtMs > 0) {
+    // Another poll may have acquired an active lease after our initial read; re-read before returning expired.
+    const fresh = await deps.admin
+      .from("oauth_states")
+      .select("expires_at, return_to")
+      .eq("state", attemptId)
+      .eq("provider_code", provider)
+      .eq("scope_kind", "platform")
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (!fresh.error && fresh.data) {
+      const freshRow = fresh.data as { expires_at: string; return_to?: unknown };
+      const freshExpiresMs = new Date(freshRow.expires_at).getTime();
+      let freshLeaseUntil = 0;
+      try {
+        const parsed = typeof freshRow.return_to === "string"
+          ? JSON.parse(freshRow.return_to) as { leaseUntilMs?: unknown }
+          : null;
+        if (typeof parsed?.leaseUntilMs === "number") freshLeaseUntil = parsed.leaseUntilMs;
+      } catch {
+        // Ignore corrupted return_to during expiry check.
+      }
+      if (
+        (freshExpiresMs > originalExpiresAtMs && freshExpiresMs > currentMs) ||
+        freshLeaseUntil > currentMs
+      ) {
+        throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
+      }
+    }
+  }
   if (runCleanup) await deleteExpiredStateRows(deps);
   return { status: "expired", message: "Device login expired. Start sign-in again." };
 }
@@ -510,11 +551,13 @@ export async function pollDeviceLogin(
     : rowExpiresAtMs;
   const expiredAtRead = await expireOrRejectPastDeadline(
     deps,
+    provider,
     attemptId,
     userId,
     row.code_verifier,
     originalExpiresAtMs,
     rowExpiresAtMs,
+    attempt.leaseUntilMs,
     now,
     true,
   );
@@ -523,36 +566,43 @@ export async function pollDeviceLogin(
   await deleteExpiredStateRows(deps);
 
   const leaseStartNow = deps.now();
-  if (leaseStartNow < attempt.nextPollAt) {
-    throw new AiOAuthError("poll_too_fast", `Wait ${Math.ceil((attempt.nextPollAt - leaseStartNow) / 1000)}s before polling again.`);
-  }
+  // Check post-cleanup expiration BEFORE cooldown so an expired session is never
+  // masked behind HTTP 429 poll_too_fast.
   const expiredBeforeCas = await expireOrRejectPastDeadline(
     deps,
+    provider,
     attemptId,
     userId,
     row.code_verifier,
     originalExpiresAtMs,
     rowExpiresAtMs,
+    attempt.leaseUntilMs,
     leaseStartNow,
     false,
   );
   if (expiredBeforeCas) return expiredBeforeCas;
+  const blockedUntilMs = Math.max(attempt.nextPollAt, attempt.leaseUntilMs ?? 0);
+  if (leaseStartNow < blockedUntilMs) {
+    throw new AiOAuthError("poll_too_fast", `Wait ${Math.ceil((blockedUntilMs - leaseStartNow) / 1000)}s before polling again.`);
+  }
 
   // Acquire an in-flight lease covering the bounded upstream poll + margin with
   // compare-and-set on the non-secret `code_verifier` nonce so parallel polls
   // cannot overtake active upstream work and secrets stay out of query filters.
-  // Keep `expiresAtMs` in `return_to` pinned to the original authorization
-  // deadline so an abandoned CAS lease cannot extend session lifetime.
-  const leasedState: DeviceAttemptState = {
-    ...attempt,
-    expiresAtMs: originalExpiresAtMs,
-    nextPollAt: leaseStartNow + Math.max(attempt.intervalSec * 1000, POLL_LEASE_MS),
-  };
+  // Persist `leaseUntilMs` separately from `nextPollAt` so ownership holds until
+  // SQL credential save completes or fails, while `expiresAtMs` stays pinned to
+  // the original authorization deadline.
   const nextCasVersion = crypto.randomUUID();
   const leaseDeadlineMs = Math.max(
     originalExpiresAtMs,
     leaseStartNow + POLL_LEASE_MS + 30_000,
   );
+  const leasedState: LeasedDeviceAttemptState = {
+    ...attempt,
+    expiresAtMs: originalExpiresAtMs,
+    leaseUntilMs: leaseDeadlineMs,
+    nextPollAt: leaseStartNow + Math.max(attempt.intervalSec * 1000, POLL_LEASE_MS),
+  };
   const cas = await deps.admin
     .from("oauth_states")
     .update({
