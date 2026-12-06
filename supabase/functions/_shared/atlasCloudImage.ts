@@ -143,6 +143,20 @@ export const ATLAS_OUTPUT_HOSTS = ["atlascloud.ai"] as const;
  */
 const ATLAS_OSS_MEDIA_HOST = /^atlas-media\.oss-[a-z0-9-]+\.aliyuncs\.com$/;
 
+/**
+ * Seedream's media bucket on Volcengine TOS (ByteDance's object storage).
+ *
+ * The bucket is the Ark one ("ark-acg-<region>") and the region appears twice
+ * (the TOS endpoint carries it again), so the host is matched exactly:
+ * ark-acg-<region>.tos-<region>.volces.com. The host came from a live
+ * Seedream response on 2026-12-06, which served an image from
+ * https://ark-acg-ap-southeast-1.tos-ap-southeast-1.volces.com/...
+ *
+ * Only that shape is allowed: the whole volces.com domain is not, and neither
+ * is a host that merely starts with it.
+ */
+const ATLAS_SEEDREAM_HOST = /^ark-acg-[a-z0-9-]+\.tos-[a-z0-9-]+\.volces\.com$/;
+
 /** An IP literal is never an Atlas host, and it is what a server-side request forgery would use. */
 function isIpLiteral(host: string): boolean {
   // A URL keeps an IPv6 literal in brackets: https://[::1]/x -> "[::1]".
@@ -166,6 +180,8 @@ export function isAllowedAtlasOutputHost(hostname: string): boolean {
   if (isIpLiteral(host) || isPrivateHost(host)) return false;
   // The bucket is matched exactly: one bucket name, any OSS region.
   if (ATLAS_OSS_MEDIA_HOST.test(host)) return true;
+  // The Seedream bucket on Volcengine TOS, matched exactly as well.
+  if (ATLAS_SEEDREAM_HOST.test(host)) return true;
   return ATLAS_OUTPUT_HOSTS.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
 }
 

@@ -167,6 +167,31 @@ Deno.test("check: an output in the Atlas media bucket on Alibaba OSS is used", a
   }
 });
 
+Deno.test("check: an output in the Seedream bucket on Volcengine TOS is used", async () => {
+  // The host came from a live response on 2026-12-06.
+  const live = "https://ark-acg-ap-southeast-1.tos-ap-southeast-1.volces.com/image/20261206/8f1c2b3d-4e5a-6b7c-8d9e-0a1b2c3d4e5f.png";
+  for (const output of [
+    live,
+    "https://ark-acg-eu-west-1.tos-eu-west-1.volces.com/image/abc.png",
+  ]) {
+    const result = await checkAtlasJob({ ...base, predictionId: "p", fetchFn: fakeAtlas(submitted, [completed(output)]).fetchFn });
+    assertEquals(result.ok === true && result.state === "done" && result.outputUrl, output, String(output));
+  }
+});
+
+Deno.test("check: another Volcengine host is refused, only the Seedream bucket is allowed", async () => {
+  for (const output of [
+    "https://evil.volces.com/out.png",
+    "https://ark-acg-x.tos-y.volces.com.evil.com/out.png",
+    "https://ark-acg-x.tos-y.volces.com.cn/out.png",
+    "https://volces.com/out.png",
+    "http://ark-acg-ap-southeast-1.tos-ap-southeast-1.volces.com/out.png",
+  ]) {
+    const result = await checkAtlasJob({ ...base, predictionId: "p", fetchFn: fakeAtlas(submitted, [completed(output)]).fetchFn });
+    assertEquals(result.ok === false && [result.kind, result.httpStatus], ["unconfirmed", 502], String(output));
+  }
+});
+
 Deno.test("check: another Alibaba OSS host is refused, only the Atlas media bucket is allowed", async () => {
   for (const output of [
     "https://evil.aliyuncs.com/out.png",

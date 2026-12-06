@@ -411,6 +411,29 @@ Deno.test("Atlas: an aspect ratio it does not support is left out of the request
   assertEquals(JSON.parse(bodies[0]).aspect_ratio, undefined);
 });
 
+Deno.test("Atlas: a model that takes a size gets a size, and no aspect ratio", async () => {
+  // gpt-image-2 refused the aspect_ratio field outright ("Unknown parameter:
+  // aspect_ratio", live test on 2026-12-06), so the shape has to travel as the
+  // size the model accepts.
+  const sizeModel = { ...atlas, model_id: "openai/gpt-image-2/text-to-image" };
+  const { fetchFn, bodies } = atlasFetch(atlasFinished("pred-1", "https://cdn.atlascloud.ai/out.png"));
+  await generateWithAtlasCloud(sizeModel, "key", "a cat", "16:9", [], atlasBudget(() => 0), {}, { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  const body = JSON.parse(bodies[0]);
+  assertEquals(body.size, "2048x1152");
+  assertEquals(body.aspect_ratio, undefined);
+});
+
+Deno.test("Atlas: Seedream gets its own size format, and no aspect ratio", async () => {
+  // Seedream writes its sizes with an asterisk, and its outputs come from a
+  // Volcengine host (live test on 2026-12-06).
+  const seedream = { ...atlas, model_id: "bytedance/seedream-v5.0-pro/text-to-image" };
+  const { fetchFn, bodies } = atlasFetch(atlasFinished("pred-1", "https://cdn.atlascloud.ai/out.png"));
+  await generateWithAtlasCloud(seedream, "key", "a cat", "9:16", [], atlasBudget(() => 0), {}, { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  const body = JSON.parse(bodies[0]);
+  assertEquals(body.size, "1152*2048");
+  assertEquals(body.aspect_ratio, undefined);
+});
+
 Deno.test("Atlas: a reference image is refused before any request", async () => {
   let called = false;
   const fetchFn = (async () => { called = true; return new Response("{}"); }) as typeof fetch;

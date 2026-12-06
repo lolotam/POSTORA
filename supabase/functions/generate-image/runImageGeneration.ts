@@ -10,6 +10,7 @@ import { pickRequestedModelRow } from "./modelChoice.ts";
 import { isPublicHttpsUrl, parseDataUrl } from "../_shared/image-references.ts";
 import { withinCallBudget, assertTimeLeft, budgetSignal, timeLeftMs, NotEnoughTimeError, type CallBudget } from "./callBudget.ts";
 import { pollAtlasJob, submitAtlasJob, type AtlasFailureKind } from "../_shared/atlasCloudImage.ts";
+import { buildAtlasModelBody } from "./atlasModelBody.ts";
 import { fetchOutputImage, MAX_OUTPUT_BYTES } from "../_shared/aiImageIo.ts";
 import { resolveProviderKey } from "../_shared/providerKeys.ts";
 import { redactProviderError } from "../_shared/ai-routing-errors.ts";
@@ -478,9 +479,6 @@ async function callGoogleGenerateContent(
 // never confirmed, may still be running and billing upstream, so it ends as an
 // unknown outcome: the chain stops there and nothing is refunded.
 
-/** The ten aspect ratios AtlasCloud accepts; any other one is left out. */
-const ATLAS_ASPECT_RATIOS = new Set(["1:1", "3:2", "2:3", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"]);
-
 /** The time the output download needs; the polling stops that much earlier. */
 const ATLAS_DOWNLOAD_RESERVE_MS = 20_000;
 
@@ -489,11 +487,6 @@ const ATLAS_MAX_POLL_MS = 90_000;
 
 /** How often a pending prediction is checked. */
 const ATLAS_POLL_INTERVAL_MS = 2_000;
-
-/** The aspect ratio AtlasCloud gets, or nothing when the request asks for one it does not support. */
-function atlasAspectRatio(ratio: string | undefined): string | undefined {
-  return ratio && ATLAS_ASPECT_RATIOS.has(ratio) ? ratio : undefined;
-}
 
 /**
  * The failure text the caller sees.
@@ -563,9 +556,10 @@ export async function generateWithAtlasCloud(
     output_format: "png",
     enable_sync_mode: false,
     enable_base64_output: false,
+    // The shape field depends on the model: some take an aspect ratio, some a
+    // size, and sending the wrong one is refused by the provider.
+    ...buildAtlasModelBody(m.model_id, aspectRatio),
   };
-  const ratio = atlasAspectRatio(aspectRatio);
-  if (ratio) body.aspect_ratio = ratio;
 
   const call = {
     apiKey,

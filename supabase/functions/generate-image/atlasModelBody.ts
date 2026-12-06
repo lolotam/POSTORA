@@ -1,0 +1,224 @@
+/**
+ * The shape of an AtlasCloud image request: the aspect ratio, or the pixel
+ * size, the model was asked for.
+ *
+ * AtlasCloud has no single shape contract. Some models take an `aspect_ratio`
+ * ("16:9") and some take a `size` ("1024x1024"), and a model refuses the field
+ * it does not declare ("Unknown parameter: aspect_ratio" for gpt-image-2, live
+ * test on 2026-12-06). The shape is therefore looked up per model id here, and
+ * the request carries exactly the field that model takes.
+ *
+ * The module is pure: it turns a requested aspect ratio into the field the
+ * model understands, and touches nothing else.
+ */
+
+/** The aspect ratios Postora offers, and the only ones a model is asked for. */
+export const ATLAS_ASPECT_RATIOS = [
+  "1:1",
+  "3:2",
+  "2:3",
+  "3:4",
+  "4:3",
+  "4:5",
+  "5:4",
+  "9:16",
+  "16:9",
+  "21:9",
+] as const;
+
+/**
+ * The shape fields of an AtlasCloud image request.
+ *
+ * Exactly one of the two is set: a model takes either an aspect ratio or a
+ * pixel size, never both.
+ */
+export interface AtlasModelBody {
+  aspect_ratio?: string;
+  size?: string;
+}
+
+/** How a model writes its size: "1024x1024" or "1024*1024". */
+type AtlasSizeFormat = "WxH" | "W*H";
+
+interface AtlasSizeModel {
+  /** The format the model's schema writes its sizes in. */
+  format: AtlasSizeFormat;
+  /** Every size the model's schema accepts. */
+  sizes: readonly string[];
+  /** Sizes below this on the short side are not asked for. */
+  minShortSide?: number;
+  /**
+   * Sizes above this on the long side are not asked for: they cost more, and
+   * the shapes inside the band already cover every ratio we offer.
+   */
+  maxLongSide?: number;
+}
+
+/**
+ * OpenAI GPT Image 2 on AtlasCloud.
+ *
+ * The sizes are the ones the model's schema lists (live test on 2026-12-06):
+ * https://static.atlascloud.ai/model/schema/openai-gpt-image-2-text-to-image.json
+ *
+ * Two groups of that list are kept out of the choice. The 768-wide shapes
+ * (1024x768, 768x1024) are below the resolution the platform works with, and
+ * the shapes above 2048px cost more than the ones we ask for. What is left is
+ * the band 1024..2048, which still holds a size for every ratio we offer.
+ */
+const GPT_IMAGE_2: AtlasSizeModel = {
+  format: "WxH",
+  sizes: [
+    "1024x1024",
+    "1024x768",
+    "768x1024",
+    "1024x1536",
+    "1536x1024",
+    "2048x2048",
+    "2048x1152",
+    "1152x2048",
+    "2560x1088",
+    "1088x2560",
+    "2880x2160",
+    "2160x2880",
+    "3840x2160",
+    "2160x3840",
+  ],
+  minShortSide: 1024,
+  maxLongSide: 2048,
+};
+
+/**
+ * ByteDance Seedream 5.0 Pro on AtlasCloud.
+ *
+ * The sizes are the ones the model's schema lists (live test on 2026-12-06):
+ * https://static.atlascloud.ai/model/schema/bytedance-seedream-v5.0-pro-text-to-image.json
+ *
+ * This is the model's own set of resolutions, and it already carries a shape
+ * for every ratio we offer (2368*1776 is 4:3, 1776*2368 is 3:4, 2496*1664 is
+ * 3:2, 3136*1344 is 21:9), so the size asked for is the one that matches the
+ * ratio rather than a smaller near-match.
+ */
+const SEEDREAM: AtlasSizeModel = {
+  format: "W*H",
+  sizes: [
+    "2048*2048",
+    "2368*1776",
+    "1776*2368",
+    "2816*1584",
+    "1584*2816",
+    "2496*1664",
+    "1664*2496",
+    "3136*1344",
+    "1024*1024",
+    "1536*1536",
+    "1776*1328",
+    "1328*1776",
+    "2048*1152",
+    "1152*2048",
+  ],
+};
+
+/**
+ * The models that take a size instead of an aspect ratio.
+ *
+ * Every other model takes an aspect ratio: the Google Nano Banana models and
+ * FLUX 2 Pro (live test on 2026-12-06), and any model id that is not listed
+ * here, so a model added later keeps the behaviour the request already had.
+ */
+const SIZE_MODELS: Record<string, AtlasSizeModel> = {
+  "openai/gpt-image-2/text-to-image": GPT_IMAGE_2,
+  "bytedance/seedream-v5.0-pro/text-to-image": SEEDREAM,
+};
+
+/** One size of a model, read apart from the string it is written in. */
+interface Size {
+  text: string;
+  width: number;
+  height: number;
+  /** width / height */
+  ratio: number;
+  /** the longer of the two sides */
+  long: number;
+  /** width * height */
+  area: number;
+}
+
+/**
+ * The long side of the size we settle on when two sizes share a shape.
+ *
+ * 1536 is the resolution the platform works with, so a shape asked for twice
+ * comes out the same size every time.
+ */
+const REFERENCE_LONG_SIDE = 1536;
+
+/** Two ratios this close count as the same shape. */
+const RATIO_EPSILON = 1e-9;
+
+function readSize(text: string, format: AtlasSizeFormat): Size {
+  const separator = format === "WxH" ? "x" : "*";
+  const [width, height] = text.split(separator).map(Number);
+  return {
+    text,
+    width,
+    height,
+    ratio: width / height,
+    long: Math.max(width, height),
+    area: width * height,
+  };
+}
+
+/**
+ * Which of two sizes is the better answer for a requested ratio.
+ *
+ * The shape comes first: the size whose ratio is closest to the requested one
+ * wins. The distance is measured in logarithms, so a portrait and its
+ * landscape mirror are the same distance away and end up as mirrors of each
+ * other.
+ *
+ * Two sizes of the same shape are then separated by the long side (the one
+ * closest to 1536 wins) and finally by the area (the smaller one wins), so the
+ * choice never depends on the order of the list.
+ */
+function compareSizes(a: Size, b: Size, target: number): number {
+  const scoreA = Math.abs(Math.log(a.ratio / target));
+  const scoreB = Math.abs(Math.log(b.ratio / target));
+  if (Math.abs(scoreA - scoreB) > RATIO_EPSILON) return scoreA - scoreB;
+  const longA = Math.abs(a.long - REFERENCE_LONG_SIDE);
+  const longB = Math.abs(b.long - REFERENCE_LONG_SIDE);
+  if (longA !== longB) return longA - longB;
+  return a.area - b.area;
+}
+
+/** The size of the model that matches the requested ratio best. */
+function sizeForRatio(model: AtlasSizeModel, ratio: string): string {
+  const [width, height] = ratio.split(":").map(Number);
+  const target = width / height;
+  let best: Size | null = null;
+  for (const text of model.sizes) {
+    const size = readSize(text, model.format);
+    if (model.minShortSide !== undefined && Math.min(size.width, size.height) < model.minShortSide) continue;
+    if (model.maxLongSide !== undefined && size.long > model.maxLongSide) continue;
+    if (best === null || compareSizes(size, best, target) < 0) best = size;
+  }
+  return best?.text ?? model.sizes[0];
+}
+
+/**
+ * The shape fields the request carries for this model.
+ *
+ * A model that takes a size gets one, and never an aspect ratio: sending both
+ * is what AtlasCloud refused on 2026-12-06. A model that takes an aspect ratio
+ * gets that one, so a model id we do not know keeps the behaviour the request
+ * already had.
+ *
+ * A ratio we do not offer is left out, so the provider's own default applies.
+ */
+export function buildAtlasModelBody(modelId: string, aspectRatio: string | undefined): AtlasModelBody {
+  const ratio = aspectRatio && (ATLAS_ASPECT_RATIOS as readonly string[]).includes(aspectRatio)
+    ? aspectRatio
+    : undefined;
+  if (!ratio) return {};
+  const sizeModel = SIZE_MODELS[modelId];
+  if (sizeModel) return { size: sizeForRatio(sizeModel, ratio) };
+  return { aspect_ratio: ratio };
+}
