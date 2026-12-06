@@ -9,6 +9,7 @@ import {
   pollDeviceLogin,
   startDeviceLogin,
   startLogin,
+  type DevicePollStatusResult,
   type LoginDeps,
 } from "./loginFlow.ts";
 
@@ -20,11 +21,12 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
   const queryFilters: Array<{ op: string; filters: Array<{ op: string; column: string; value: unknown }> }> = [];
   const rows = stateRows;
 
-  type Filter = { op: "eq" | "gt" | "lte" | "like" | "is"; column: string; value: unknown };
+  type Filter = { op: "eq" | "neq" | "gt" | "lte" | "like" | "is"; column: string; value: unknown };
 
   function matches(row: Record<string, unknown>, filters: Filter[]) {
     return filters.every((f) => {
       if (f.op === "eq") return row[f.column] === f.value;
+      if (f.op === "neq") return row[f.column] !== f.value;
       if (f.op === "is") return (row[f.column] ?? null) === f.value;
       if (f.op === "gt") return String(row[f.column] ?? "") > String(f.value);
       if (f.op === "like") {
@@ -114,6 +116,10 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
           const builder = {
             eq(column: string, value: unknown) {
               filters.push({ op: "eq", column, value });
+              return builder;
+            },
+            neq(column: string, value: unknown) {
+              filters.push({ op: "neq", column, value });
               return builder;
             },
             gt(column: string, value: unknown) {
@@ -3938,4 +3944,232 @@ Deno.test("Issue #675 round 22: an ordinary expiry whose delete misses a consume
     AiOAuthError,
   );
   assertEquals(err.code, "invalid_state", "a consumed row must never be reported as an expiry");
+});
+
+/**
+ * A delete builder whose first attempt misses: another poll took the row over
+ * and stored `successor` on it. Later attempts delete normally.
+ */
+function successorDeleteBuilder(
+  rows: Array<Record<string, unknown>>,
+  original: {
+    eq: (column: string, value: unknown) => unknown;
+    neq: (column: string, value: unknown) => unknown;
+    gt: (column: string, value: unknown) => unknown;
+    lte: (column: string, value: unknown) => unknown;
+    like: (column: string, value: unknown) => unknown;
+    select: (cols: string) => { maybeSingle: () => Promise<{ data: unknown; error: null }> };
+    then: (resolve: (value: { error: null }) => void) => void;
+  },
+  successor: { code_verifier: string; return_to: string },
+  attempts: { count: number },
+) {
+  const builder = {
+    eq: (column: string, value: unknown) => {
+      original.eq(column, value);
+      return builder;
+    },
+    neq: (column: string, value: unknown) => {
+      original.neq(column, value);
+      return builder;
+    },
+    gt: (column: string, value: unknown) => {
+      original.gt(column, value);
+      return builder;
+    },
+    lte: (column: string, value: unknown) => {
+      original.lte(column, value);
+      return builder;
+    },
+    like: (column: string, value: unknown) => {
+      original.like(column, value);
+      return builder;
+    },
+    select: (cols: string) => {
+      if (attempts.count === 0) {
+        attempts.count += 1;
+        if (rows[0]) {
+          rows[0].code_verifier = successor.code_verifier;
+          rows[0].return_to = successor.return_to;
+        }
+        return { maybeSingle: async () => ({ data: null, error: null }) };
+      }
+      return original.select(cols);
+    },
+    then: (resolve: (value: { error: null }) => void) => {
+      original.then(resolve);
+    },
+  };
+  return builder;
+}
+
+/** An expired device session row whose payload is replaced by a successor. */
+function expiredSessionRow(state: string, nowMs: number) {
+  return {
+    state,
+    provider_code: "kimi-coding",
+    scope_kind: "platform",
+    user_id: "user-1",
+    code_verifier: "cas-0",
+    return_to: JSON.stringify({
+      kind: "device_code",
+      provider: "kimi-coding",
+      deviceCode: "dc-su",
+      intervalSec: 5,
+      nextPollAt: nowMs - 2_000,
+      expiresAtMs: nowMs - 3_000,
+    }),
+    expires_at: new Date(nowMs - 1_000).toISOString(),
+  };
+}
+
+Deno.test("Issue #675 round 23: the expiry sweep never removes the poll's own row, so a crossed deadline still reports an expiry", async () => {
+  const start = 1_700_000_000_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-sweep-race",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-sw",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: start + 1_000,
+      }),
+      expires_at: new Date(start + 1_000).toISOString(),
+    },
+  ]);
+
+  let nowCalls = 0;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => {
+      nowCalls += 1;
+      // The clock crosses the row's deadline exactly during the global sweep.
+      return nowCalls === 1 ? start : start + 2_000;
+    },
+    fetch: neverFetch(),
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-sweep-race", "user-1");
+  assertEquals(res.status, "expired", "the sweep must not turn the expiry into an invalid state");
+  assertEquals(rows.length, 0, "the expired session row is dropped");
+});
+
+Deno.test("Issue #675 round 23: an inconsistent successor payload on a CAS-miss re-read is rejected, never treated as a live poll", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 600_000;
+  const { admin, rows } = fakeAdmin([expiredSessionRow("dev-inconsistent-successor", start)]);
+
+  const baseFrom = admin.from.bind(admin);
+  const deleteAttempts = { count: 0 };
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      const origDelete = builder.delete.bind(builder);
+      return {
+        ...builder,
+        delete: () =>
+          successorDeleteBuilder(rows, origDelete(), {
+            code_verifier: "cas-successor",
+            // An inconsistent payload with a live lease: it must not be read as
+            // a live poll, and it must not be deleted either.
+            return_to: JSON.stringify({
+              kind: "device_code",
+              provider: "anthropic",
+              intervalSec: 5,
+              nextPollAt: start + 200_000,
+              leaseUntilMs: start + 200_000,
+              expiresAtMs: originalExpiryMs,
+            }),
+          }, deleteAttempts),
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => start,
+    fetch: neverFetch(),
+  };
+
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-inconsistent-successor", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "invalid_state", "an inconsistent payload must be rejected");
+  assertEquals(rows.length, 1, "the inconsistent row must not be deleted");
+});
+
+Deno.test("Issue #675 round 23: the expiry reconciliation honours the successor's terminal markers", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 600_000;
+  const recoveryUntilMs = start + 200_000;
+
+  const successorPayload = (terminalStatus: "expired" | "spent", leaseUntilMs: number) =>
+    JSON.stringify({
+      kind: "device_code",
+      provider: "kimi-coding",
+      deviceCode: "dc-su",
+      intervalSec: 5,
+      nextPollAt: leaseUntilMs,
+      leaseUntilMs,
+      expiresAtMs: originalExpiryMs,
+      terminalStatus,
+    });
+
+  const runCase = async (
+    state: string,
+    successor: { code_verifier: string; return_to: string },
+  ): Promise<DevicePollStatusResult> => {
+    const { admin, rows } = fakeAdmin([expiredSessionRow(state, start)]);
+    const baseFrom = admin.from.bind(admin);
+    const deleteAttempts = { count: 0 };
+    const patchedAdmin = {
+      from: (table: string) => {
+        const builder = baseFrom(table);
+        const origDelete = builder.delete.bind(builder);
+        return {
+          ...builder,
+          delete: () => successorDeleteBuilder(rows, origDelete(), successor, deleteAttempts),
+        };
+      },
+      rpc: admin.rpc.bind(admin),
+    };
+    const deps: LoginDeps = {
+      admin: patchedAdmin as never,
+      now: () => start,
+      fetch: neverFetch(),
+    };
+    return await pollDeviceLogin(deps, "kimi-coding", state, "user-1");
+  };
+
+  // A spent successor row is dropped and the session is terminal.
+  await assertRejects(
+    () =>
+      runCase("dev-successor-spent", {
+        code_verifier: "cas-successor",
+        return_to: successorPayload("spent", start - 1_000),
+      }),
+    AiOAuthError,
+  );
+
+  // An open recovery window keeps the outcome retryable, not poll_too_fast.
+  const pending = await runCase("dev-successor-recovery", {
+    code_verifier: "cas-successor",
+    return_to: successorPayload("expired", recoveryUntilMs),
+  });
+  assertEquals(pending, { status: "pending", intervalSec: 5 });
+
+  // An elapsed recovery window is settled through the shared expiry handling.
+  const expired = await runCase("dev-successor-elapsed", {
+    code_verifier: "cas-successor",
+    return_to: successorPayload("expired", start - 1_000),
+  });
+  assertEquals(expired.status, "expired");
 });
