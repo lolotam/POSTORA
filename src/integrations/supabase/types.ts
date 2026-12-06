@@ -2833,6 +2833,45 @@ export type Database = {
         }
         Relationships: []
       }
+      ai_image_user_settings: {
+        Row: {
+          byo_model_id: string | null
+          image_source: string
+          updated_at: string
+          user_id: string
+        }
+        Insert: {
+          byo_model_id?: string | null
+          image_source: string
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          byo_model_id?: string | null
+          image_source?: string
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
+      higgsfield_user_model_cache: {
+        Row: {
+          fetched_at: string
+          models: Json
+          user_id: string
+        }
+        Insert: {
+          fetched_at?: string
+          models: Json
+          user_id: string
+        }
+        Update: {
+          fetched_at?: string
+          models?: Json
+          user_id?: string
+        }
+        Relationships: []
+      }
       ai_knowledge_chunks: {
         Row: {
           content: string
