@@ -21,6 +21,10 @@ const workflowMock = vi.hoisted(() => ({
   authUser: { id: "user-1" } as { id: string } | null,
   currentWorkflowId: null as string | null,
   saveSessionEpoch: 0,
+  // The scope of the unsaved draft that is open. Every unsaved draft has its
+  // own scope, so the retry identity of a draft survives a Clear and an Undo.
+  unsavedDraftScope: "unsaved:draft-1",
+  unsavedDraftScopeCounter: 1,
   lastSaveFailure: null as { message: string; permanent: boolean; status?: number } | null,
   toast: vi.fn(),
   viewport: { x: 0, y: 0, zoom: 1 },
@@ -288,6 +292,23 @@ vi.mock("@/hooks/useCanvasWorkflow", async () => {
         workflowMock.currentWorkflowId = id;
       }, []);
 
+      // A new draft starts with its own scope.
+      const createNewWorkflow = React.useCallback(() => {
+        workflowMock.unsavedDraftScopeCounter += 1;
+        workflowMock.unsavedDraftScope = `unsaved:draft-${workflowMock.unsavedDraftScopeCounter}`;
+        workflowMock.saveSessionEpoch += 1;
+        workflowMock.currentWorkflowId = null;
+      }, []);
+
+      const getUnsavedDraftScope = React.useCallback(
+        () => workflowMock.unsavedDraftScope,
+        [],
+      );
+
+      const restoreUnsavedDraftScope = React.useCallback((scopeId: string) => {
+        workflowMock.unsavedDraftScope = scopeId;
+      }, []);
+
       return {
         isSaving: false,
         isLoading,
@@ -300,6 +321,9 @@ vi.mock("@/hooks/useCanvasWorkflow", async () => {
         invalidateSaveSession,
         cancelPendingLoad,
         executeWorkflow: workflowMock.executeWorkflow,
+        createNewWorkflow,
+        getUnsavedDraftScope,
+        restoreUnsavedDraftScope,
         setCurrentWorkflowId,
       };
     },
@@ -392,6 +416,8 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     workflowMock.authUser = { id: "user-1" };
     workflowMock.currentWorkflowId = null;
     workflowMock.saveSessionEpoch = 0;
+    workflowMock.unsavedDraftScope = "unsaved:draft-1";
+    workflowMock.unsavedDraftScopeCounter = 1;
     workflowMock.lastSaveFailure = null;
     workflowMock.toast.mockReset();
     workflowMock.viewport = { x: 0, y: 0, zoom: 1 };
@@ -1957,6 +1983,31 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
 
     fireEvent.keyDown(window, { key: "Z", ctrlKey: true, shiftKey: true });
     expect(screen.getByText("0 nodes")).toBeInTheDocument();
+  });
+
+  it("keeps the scope of an unsaved draft across Clear and Undo (PRRT_kwDOTBx00c7AOhBb)", async () => {
+    renderCanvasWithShell();
+    const draftScope = workflowMock.unsavedDraftScope;
+
+    // The unsaved draft records a history entry that carries its own scope.
+    fireEvent.drop(screen.getByTestId("react-flow-mock"), {
+      dataTransfer: { getData: () => "text_caption" },
+    });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+
+    // Clear starts a new draft, so the scope of the new draft is a new one.
+    const moreTrigger = document.querySelector('button[aria-haspopup="menu"]');
+    await userEvent.click(moreTrigger as HTMLElement);
+    await userEvent.click(await screen.findByRole("menuitem", { name: /clear canvas/i }));
+    expect(screen.getByText("0 nodes")).toBeInTheDocument();
+    expect(workflowMock.unsavedDraftScope).not.toBe(draftScope);
+
+    // Undo brings the draft back together with its own scope, so a retry of
+    // that draft reconciles its own post instead of the post of the draft that
+    // replaced it.
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+    expect(workflowMock.unsavedDraftScope).toBe(draftScope);
   });
 
   it("closes an armed URL-load discard dialog and does not load wf-1 when ?id= is removed while dialog is open (gb9W)", async () => {

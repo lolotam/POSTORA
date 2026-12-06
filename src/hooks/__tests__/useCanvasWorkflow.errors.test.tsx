@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -2250,5 +2250,417 @@ describe("Canvas pending publish reconciliation across remounts and branches", (
       ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
     });
     expect(store.postInserts).toHaveLength(2);
+  });
+});
+
+describe("Canvas shared publish attempt store", () => {
+  const publishNodes = [
+    { id: "tc-1", type: "text_caption", position: { x: 0, y: 0 }, data: { caption: "Shared attempt" } },
+    {
+      id: "m-1",
+      type: "media",
+      position: { x: 0, y: 120 },
+      data: { mediaFiles: [{ id: "f1", url: "https://cdn.example.com/a.jpg", type: "image" }] },
+    },
+    {
+      id: "p-1",
+      type: "platform",
+      position: { x: 250, y: 0 },
+      data: { enabledPlatforms: ["facebook"], selectedAccountIds: ["fb-acc-1"] },
+    },
+  ];
+  const publishEdges = [
+    { id: "e1", source: "tc-1", target: "p-1", sourceHandle: "caption", targetHandle: "caption" },
+    { id: "e2", source: "m-1", target: "p-1", sourceHandle: "media", targetHandle: "media" },
+  ];
+
+  interface CommittedRow {
+    id: string;
+    status: string | null;
+    scheduled_at: string | null;
+  }
+
+  // The publish attempt is mocked at the database boundary: a post insert can
+  // stay pending, the publish handoff can stay pending, and only a committed
+  // row is found by a reconciliation read.
+  function createDeferredStore() {
+    const postInserts: Array<Record<string, unknown>> = [];
+    const mediaInserts: Array<Record<string, unknown>> = [];
+    const committed = new Map<string, CommittedRow>();
+    let pendingInsert: ((outcome: unknown) => void) | null = null;
+    let queuedOutcome: unknown = null;
+    let hasQueuedOutcome = false;
+
+    (supabase.from as Mock).mockImplementation((table: string) => {
+      if (table === "media_files") {
+        return {
+          insert: (payload: Record<string, unknown> | Array<Record<string, unknown>>) => {
+            const rows = Array.isArray(payload) ? payload : [payload];
+            mediaInserts.push(...rows);
+            return {
+              select: async () => ({
+                data: rows.map((_, idx) => ({ id: `media-row-${idx + 1}` })),
+                error: null,
+              }),
+            };
+          },
+          delete: () => ({ in: async () => ({ error: null }) }),
+        };
+      }
+      if (table === "workflows") {
+        return {
+          insert: () => ({
+            select: () => ({ single: async () => ({ data: { id: "wf-saved" }, error: null }) }),
+          }),
+          update: () => ({
+            eq: () => ({
+              select: () => ({ single: async () => ({ data: { id: "wf-saved" }, error: null }) }),
+            }),
+          }),
+        };
+      }
+      return {
+        insert: (payload: Record<string, unknown>) => {
+          postInserts.push(payload);
+          const applyOutcome = (outcome: unknown) =>
+            typeof outcome === "function"
+              ? (outcome as (row: Record<string, unknown>) => unknown)(payload)
+              : outcome;
+          return {
+            select: () => ({
+              single: async () => {
+                if (hasQueuedOutcome) {
+                  hasQueuedOutcome = false;
+                  const outcome = queuedOutcome;
+                  queuedOutcome = null;
+                  return applyOutcome(outcome);
+                }
+                return new Promise((resolve) => {
+                  pendingInsert = (outcome) => resolve(applyOutcome(outcome));
+                });
+              },
+            }),
+          };
+        },
+        select: () => ({
+          eq: (_column: string, value: string) => ({
+            maybeSingle: async () => {
+              const row = committed.get(value);
+              return { data: row ?? null, error: null };
+            },
+          }),
+        }),
+      };
+    });
+
+    return {
+      postInserts,
+      mediaInserts,
+      committed,
+      resolveNextInsert: (outcome: unknown) => {
+        if (pendingInsert) {
+          const resolve = pendingInsert;
+          pendingInsert = null;
+          resolve(outcome);
+          return;
+        }
+        queuedOutcome = outcome;
+        hasQueuedOutcome = true;
+      },
+    };
+  }
+
+  function renderWorkflow() {
+    const client = new QueryClient();
+    return {
+      client,
+      ...renderHook(() => useCanvasWorkflow(), {
+        wrapper: ({ children }: { children: ReactNode }) =>
+          createElement(QueryClientProvider, { client }, children),
+      }),
+    };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    __resetPendingCanvasSubmissionsForTests();
+    quotaState.canCreatePost.mockImplementation(async () => ({ allowed: true }));
+    // The publish handoff echoes the post id it was called with, so the
+    // acknowledgement of a real attempt is confirmed.
+    (supabase.functions.invoke as Mock).mockImplementation(
+      async (_name: string, options?: { body?: { post_id?: string } }) => ({
+        data: {
+          accepted: true,
+          post_id: options?.body?.post_id ?? "post-1",
+          status: "processing",
+        },
+        error: null,
+      }),
+    );
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it("reconciles the same post when the draft is saved while the post insert is pending (PRRT_kwDOTBx00c7AOhBQ)", async () => {
+    const store = createDeferredStore();
+    const { result } = renderWorkflow();
+
+    let firstRun!: ReturnType<typeof result.current.executeWorkflow>;
+    act(() => {
+      firstRun = result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1");
+    });
+    await waitFor(() => expect(store.postInserts).toHaveLength(1));
+
+    // The draft is saved while the post insert of the first attempt is still
+    // in flight.
+    await act(async () => {
+      expect(
+        await result.current.saveWorkflow({
+          name: "Saved draft",
+          nodes: publishNodes as never,
+          edges: publishEdges as never,
+        }),
+      ).toBe("wf-saved");
+    });
+
+    // The acknowledgement of the insert is lost, so the outcome is unknown.
+    await act(async () => {
+      store.resolveNextInsert({ data: null, error: { message: "504 Gateway Time-out" } });
+      expect(await firstRun).toEqual({
+        status: "unknown",
+        errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE],
+      });
+    });
+
+    const committedPostId = String(store.postInserts[0].id);
+    store.committed.set(committedPostId, {
+      id: committedPostId,
+      status: "processing",
+      scheduled_at: null,
+    });
+
+    // The retry from the saved workflow reconciles the very same post instead
+    // of creating a second post and a second media batch.
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "submitted", postId: committedPostId });
+    });
+
+    expect(store.postInserts).toHaveLength(1);
+    expect(store.mediaInserts).toHaveLength(1);
+  });
+
+  it("creates a brand new post when the publish handoff is confirmed after the draft was saved (PRRT_kwDOTBx00c7AOhBU)", async () => {
+    const store = createDeferredStore();
+    let enqueueCalls = 0;
+    let resolveEnqueue: ((value: unknown) => void) | null = null;
+    (supabase.functions.invoke as Mock).mockImplementation(
+      (_name: string, options?: { body?: { post_id?: string } }) => {
+        enqueueCalls += 1;
+        const accepted = {
+          data: {
+            accepted: true,
+            post_id: options?.body?.post_id ?? "post-1",
+            status: "processing",
+          },
+          error: null,
+        };
+        if (enqueueCalls === 1) {
+          return new Promise((resolve) => {
+            resolveEnqueue = resolve;
+          });
+        }
+        return Promise.resolve(accepted);
+      },
+    );
+
+    const { result } = renderWorkflow();
+
+    let firstRun!: ReturnType<typeof result.current.executeWorkflow>;
+    act(() => {
+      firstRun = result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1");
+    });
+    await waitFor(() => expect(store.postInserts).toHaveLength(1));
+
+    // The insert is confirmed, so the attempt moves on to the publish handoff,
+    // which stays pending.
+    await act(async () => {
+      store.resolveNextInsert((row) => ({ data: { id: row.id }, error: null }));
+    });
+    await waitFor(() => expect(supabase.functions.invoke).toHaveBeenCalledTimes(1));
+
+    // The draft is saved while the publish handoff is still pending.
+    await act(async () => {
+      expect(
+        await result.current.saveWorkflow({
+          name: "Saved draft",
+          nodes: publishNodes as never,
+          edges: publishEdges as never,
+        }),
+      ).toBe("wf-saved");
+    });
+
+    const firstPostId = String(store.postInserts[0].id);
+    await act(async () => {
+      resolveEnqueue?.({
+        data: { accepted: true, post_id: firstPostId, status: "processing" },
+        error: null,
+      });
+      expect(await firstRun).toEqual({ status: "submitted", postId: firstPostId });
+    });
+
+    // The confirmed handoff removed the attempt for both scopes, so the next
+    // intentional publish creates a brand new post.
+    store.resolveNextInsert((row) => ({ data: { id: row.id }, error: null }));
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "submitted", postId: String(store.postInserts[1].id) });
+    });
+
+    expect(store.postInserts).toHaveLength(2);
+    expect(store.postInserts[1].id).not.toBe(store.postInserts[0].id);
+    expect(store.mediaInserts).toHaveLength(2);
+  });
+
+  it("joins the running attempt after a remount instead of creating a second post (PRRT_kwDOTBx00c7AOhBW)", async () => {
+    const store = createDeferredStore();
+    const firstVisit = renderWorkflow();
+
+    let firstRun!: ReturnType<typeof firstVisit.result.current.executeWorkflow>;
+    act(() => {
+      firstRun = firstVisit.result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1");
+    });
+    await waitFor(() => expect(store.postInserts).toHaveLength(1));
+
+    // The owner leaves the canvas while the post insert is still pending and
+    // comes back to the same draft.
+    firstVisit.unmount();
+    const secondVisit = renderWorkflow();
+
+    let secondRun!: ReturnType<typeof secondVisit.result.current.executeWorkflow>;
+    act(() => {
+      secondRun = secondVisit.result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1");
+    });
+
+    // The remounted canvas joins the running attempt, so it neither inserts a
+    // second post nor writes a second media batch.
+    const joinedPostId = String(store.postInserts[0].id);
+    await act(async () => {
+      store.resolveNextInsert((row) => ({ data: { id: row.id }, error: null }));
+      const [firstOutcome, secondOutcome] = await Promise.all([firstRun, secondRun]);
+      expect(firstOutcome).toEqual({ status: "submitted", postId: joinedPostId });
+      expect(secondOutcome).toEqual({ status: "submitted", postId: joinedPostId });
+    });
+
+    expect(store.postInserts).toHaveLength(1);
+    expect(store.mediaInserts).toHaveLength(1);
+    expect(quotaState.canCreatePost).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not repopulate the store of a new session when a late response arrives after the owner signed out (PRRT_kwDOTBx00c7AOhBY)", async () => {
+    const store = createDeferredStore();
+    const { result } = renderWorkflow();
+
+    let firstRun!: ReturnType<typeof result.current.executeWorkflow>;
+    act(() => {
+      firstRun = result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1");
+    });
+    await waitFor(() => expect(store.postInserts).toHaveLength(1));
+
+    const signedOutPostId = String(store.postInserts[0].id);
+
+    await act(async () => {
+      authListenerState.handler?.("SIGNED_IN", { user: { id: "user-1" } });
+      authListenerState.handler?.("SIGNED_OUT", null);
+    });
+
+    // The late ambiguous response must not write into the store again.
+    await act(async () => {
+      store.resolveNextInsert({ data: null, error: { message: "504 Gateway Time-out" } });
+      expect(await firstRun).toEqual({
+        status: "unknown",
+        errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE],
+      });
+    });
+
+    await act(async () => {
+      authListenerState.handler?.("SIGNED_IN", { user: { id: "user-1" } });
+    });
+
+    store.committed.set(signedOutPostId, {
+      id: signedOutPostId,
+      status: "processing",
+      scheduled_at: null,
+    });
+    store.resolveNextInsert((row) => ({ data: { id: row.id }, error: null }));
+
+    // The same owner signs back in, but the stale attempt was dropped with the
+    // session, so the next publish starts a new post.
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "submitted", postId: String(store.postInserts[1].id) });
+    });
+
+    expect(store.postInserts).toHaveLength(2);
+    expect(store.postInserts[1].id).not.toBe(signedOutPostId);
+  });
+
+  it("keeps the retry identity of an unsaved draft when another draft is saved (PRRT_kwDOTBx00c7AOhBb)", async () => {
+    const store = createDeferredStore();
+    const { result } = renderWorkflow();
+
+    const draftAScope = result.current.getUnsavedDraftScope();
+
+    // Draft A publishes and the outcome stays unknown.
+    await act(async () => {
+      store.resolveNextInsert({ data: null, error: { message: "504 Gateway Time-out" } });
+      expect(
+        await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+    const draftAPostId = String(store.postInserts[0].id);
+    store.committed.set(draftAPostId, {
+      id: draftAPostId,
+      status: "processing",
+      scheduled_at: null,
+    });
+
+    // Clear starts Draft B, which is saved as its own workflow.
+    act(() => {
+      result.current.createNewWorkflow();
+    });
+    const draftBScope = result.current.getUnsavedDraftScope();
+    expect(draftBScope).not.toBe(draftAScope);
+
+    await act(async () => {
+      expect(
+        await result.current.saveWorkflow({
+          name: "Saved draft B",
+          nodes: publishNodes as never,
+          edges: publishEdges as never,
+        }),
+      ).toBe("wf-saved");
+    });
+
+    // Undo brings Draft A back, including its own scope.
+    act(() => {
+      result.current.setCurrentWorkflowId(null);
+      result.current.restoreUnsavedDraftScope(draftAScope);
+    });
+    expect(result.current.getUnsavedDraftScope()).toBe(draftAScope);
+
+    // The retry of Draft A still reconciles the post of Draft A.
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "submitted", postId: draftAPostId });
+    });
+
+    expect(store.postInserts).toHaveLength(1);
+    expect(store.mediaInserts).toHaveLength(1);
   });
 });

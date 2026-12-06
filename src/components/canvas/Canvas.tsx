@@ -103,6 +103,10 @@ interface CanvasHistoryEntry {
   hasExplicitViewport?: boolean;
   isClearedBlank?: boolean;
   draftSessionEpoch?: number;
+  // The scope of the unsaved draft the entry describes. Every unsaved draft has
+  // its own scope, so the retry identity of a draft survives a Clear and an
+  // Undo instead of being moved to another draft.
+  unsavedDraftScope?: string;
 }
 
 function getWorkflowBaselineKey(userId: string | undefined, workflowId: string): string {
@@ -122,7 +126,7 @@ function backfillDraftHistoryWorkflowId(
     if (entry.workflowId === savedId) return entry;
     if (entry.workflowId !== undefined && entry.workflowId !== null) return entry;
     changed = true;
-    return { ...entry, workflowId: savedId };
+    return { ...entry, workflowId: savedId, unsavedDraftScope: undefined };
   });
   return changed ? updated : (prevHistory as CanvasHistoryEntry[]);
 }
@@ -158,7 +162,7 @@ function resolveSavedDraftHistory({
       return entry;
     }
 
-    const { isClearedBlank: _cleared, ...rest } = entry;
+    const { isClearedBlank: _cleared, unsavedDraftScope: _unsavedDraftScope, ...rest } = entry;
     const boundEntry: CanvasHistoryEntry = {
       ...rest,
       workflowId: savedId,
@@ -193,6 +197,7 @@ function captureBlankOriginHistoryEntry(capture: {
   workflowName: string;
   baselineSnapshot: string;
   draftSessionEpoch: number;
+  unsavedDraftScope: string;
 }): { history: CanvasHistoryEntry[]; entry: CanvasHistoryEntry; nextIndex: number } {
   const blankOriginEntry: CanvasHistoryEntry = {
     ...capture.liveEntry,
@@ -203,6 +208,7 @@ function captureBlankOriginHistoryEntry(capture: {
     baselineSnapshot: capture.baselineSnapshot,
     isClearedBlank: true,
     draftSessionEpoch: capture.draftSessionEpoch,
+    unsavedDraftScope: capture.unsavedDraftScope,
   };
   const { history, historyIndex } = capture;
 
@@ -380,6 +386,9 @@ function CanvasInner() {
     invalidateSaveSession,
     cancelPendingLoad,
     executeWorkflow,
+    createNewWorkflow,
+    getUnsavedDraftScope,
+    restoreUnsavedDraftScope,
     setCurrentWorkflowId,
   } = useCanvasWorkflow();
 
@@ -479,21 +488,25 @@ function CanvasInner() {
   }, []);
   const captureLiveHistoryEntry = useCallback((): CanvasHistoryEntry => {
     const currentViewport = parseValidViewport(pendingViewportRef.current ?? getViewport());
+    const liveWorkflowId = currentWorkflowIdRef.current;
     const entry: CanvasHistoryEntry = {
       nodes: [...nodesRef.current],
       edges: [...edgesRef.current],
-      workflowId: currentWorkflowIdRef.current,
+      workflowId: liveWorkflowId,
       workflowName: workflowNameRef.current,
       baselineSnapshot: baselineSnapshotRef.current,
       hasExplicitViewport: Boolean(currentViewport) || hasExplicitViewportRef.current,
       ...(currentViewport ? { viewport: currentViewport } : {}),
       draftSessionEpoch: draftSessionEpochRef.current,
+      // An unsaved draft carries its own scope, so the retry identity of the
+      // draft stays with the draft when the history is walked back and forth.
+      ...(liveWorkflowId === null ? { unsavedDraftScope: getUnsavedDraftScope() } : {}),
     };
     if (isUnsavedBlankHistoryEntry(entry)) {
       entry.isClearedBlank = true;
     }
     return entry;
-  }, [getViewport]);
+  }, [getViewport, getUnsavedDraftScope]);
   const runningRef = useRef(false);
   
   // Delete confirmation dialog state
@@ -707,6 +720,7 @@ function CanvasInner() {
           workflowName: snapshotName,
           baselineSnapshot: baselineSnapshotRef.current,
           draftSessionEpoch: originDraftEpoch,
+          unsavedDraftScope: getUnsavedDraftScope(),
         });
         const nextIndex = captured.nextIndex;
         historyRef.current = captured.history;
@@ -806,7 +820,7 @@ function CanvasInner() {
         setIsSavePending(false);
       }
     },
-    [invalidatePendingLoad, saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, getLiveSnapshot, toast, updateBaselineSnapshot, commitLoadedWorkflowId, captureLiveHistoryEntry],
+    [invalidatePendingLoad, saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, getLiveSnapshot, toast, updateBaselineSnapshot, commitLoadedWorkflowId, captureLiveHistoryEntry, getUnsavedDraftScope],
   );
 
   const autoSaveDelay = getAutosaveDelayMs(autoSaveFailureCount);
@@ -1106,7 +1120,9 @@ function CanvasInner() {
       isDraggingNodeRef.current = false;
       setNodes([]);
       setEdges([]);
-      setCurrentWorkflowId(null);
+      // A new draft gets its own scope, so the retry identity of the previous
+      // draft stays with that draft.
+      createNewWorkflow();
       setWorkflowName("Untitled Workflow");
       updateBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
       if (!options?.preserveSearchParam) {
@@ -1130,7 +1146,7 @@ function CanvasInner() {
       updateHasExplicitViewport,
       setNodes,
       setEdges,
-      setCurrentWorkflowId,
+      createNewWorkflow,
       updateBaselineSnapshot,
       setSearchParams,
     ],
@@ -1299,6 +1315,12 @@ function CanvasInner() {
       } else if (crossedClearBoundary || draftEpochChanged) {
         invalidateSaveSession();
       }
+      if (entry.workflowId === null && entry.unsavedDraftScope) {
+        // The entry describes an unsaved draft, so its own scope is restored:
+        // a retry of that draft reconciles its own post instead of the post of
+        // the draft that replaced it.
+        restoreUnsavedDraftScope(entry.unsavedDraftScope);
+      }
       if (entry.isClearedBlank) {
         draftEpochAllocatorRef.current += 1;
         draftSessionEpochRef.current = draftEpochAllocatorRef.current;
@@ -1353,6 +1375,7 @@ function CanvasInner() {
       setNodes,
       setEdges,
       setCurrentWorkflowId,
+      restoreUnsavedDraftScope,
       updateBaselineSnapshot,
       updateHasExplicitViewport,
       setViewport,
@@ -1420,6 +1443,8 @@ function CanvasInner() {
       hasExplicitViewport: false,
       isClearedBlank: true,
       draftSessionEpoch: draftSessionEpochRef.current,
+      // The cleared canvas is a new draft, so it carries its own scope.
+      unsavedDraftScope: getUnsavedDraftScope(),
     };
     // The pre-clear state can already be the history tip (for example while a
     // blank save of that same state is still pending). Pushing it again would
@@ -1451,7 +1476,7 @@ function CanvasInner() {
     setHistory(newHistory);
     setHistoryIndex(nextIndex);
     toast({ title: "Canvas cleared" });
-  }, [captureLiveHistoryEntry, applyBlankCanvasState, toast]);
+  }, [captureLiveHistoryEntry, applyBlankCanvasState, getUnsavedDraftScope, toast]);
 
   // Handle delete with confirmation
   const requestDeleteNodes = useCallback((nodeIds: string[]) => {
