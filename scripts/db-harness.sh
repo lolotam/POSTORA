@@ -150,6 +150,7 @@ SUITES=(
   ai_image_admission.sql
   ai_image_admission_concurrency.sql
   ai_image_source_settings.sql
+  ai_image_byo_request_dedup.sql
   cron_run_lease.sql
   tiktok_review_lifecycle.sql
   whatsapp_account_continuity.sql

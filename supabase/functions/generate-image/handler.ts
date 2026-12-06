@@ -1,10 +1,11 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
 import { buildEnqueueArgs, kickAiImageWorker } from "./asyncJob.ts";
 import { runInBackground } from "../_shared/background.ts";
-import { describeImageFailure } from "./imageFailure.ts";
+import { AI_IMAGE_OUTCOME_UNKNOWN_MESSAGE, describeImageFailure } from "./imageFailure.ts";
 import { defaultImageRunDeps, runImageGeneration, type ImageRunResult } from "./runImageGeneration.ts";
 import { UNBOUNDED } from "./callBudget.ts";
 import { corsHeaders, handleCorsOptions, jsonResponse, errorResponse, unauthorizedResponse } from "../_shared/cors.ts";
+import { redactProviderError } from "../_shared/ai-routing-errors.ts";
 import { validateRequestBody, validationErrorResponse } from "../_shared/validate.ts";
 import { z } from "npm:zod@3.23.8";
 import { collectReferences } from "../_shared/image-references.ts";
@@ -127,15 +128,50 @@ async function logRefusal(
 }
 
 /**
+ * The job a previous attempt with this request id already created, or null.
+ *
+ * The own account is paid by the user, so a retry must not start a second
+ * generation on it: the request id is the key that says "this attempt already
+ * exists".
+ */
+async function findJobByRequestId(
+  supabaseAdmin: SupabaseClient,
+  userId: string,
+  requestId: string | undefined,
+): Promise<string | null> {
+  if (!requestId) return null;
+  const { data, error } = await supabaseAdmin
+    .from("ai_generation_jobs")
+    .select("id")
+    .eq("user_id", userId)
+    .eq("request_id", requestId)
+    .eq("modality", "image")
+    .maybeSingle();
+  if (error) {
+    // A read that failed must not be read as "no such job": the request then
+    // runs, and the unique index keeps a single job row for the request id.
+    console.error("event: ai_image_byo_request_lookup_failed", error.message);
+    return null;
+  }
+  const id = (data as { id?: unknown } | null)?.id;
+  return typeof id === "string" ? id : null;
+}
+
+/**
  * A generation on the user's own Higgsfield account.
  *
  * Nothing here touches the plan windows or the Free trial: the user pays
  * Higgsfield directly. The only limit that applies is the own-account one.
+ *
+ * The request id makes the attempt idempotent: a retry of an attempt the
+ * server already answered returns the job of that attempt instead of starting
+ * a second generation on the user's own account.
  */
 async function handleOwnAccount(
   deps: GenerateImageHandlerDeps,
   userId: string,
   request: GenerationRequest,
+  requestId: string | undefined,
 ): Promise<Response> {
   const supabaseAdmin = deps.admin;
 
@@ -194,12 +230,39 @@ async function handleOwnAccount(
       quality: request.quality,
       imageSource: "byo",
     }, request.references);
-    const { data: jobId, error: queueError } = await supabaseAdmin.rpc("enqueue_ai_image_job", args);
-    if (queueError || typeof jobId !== "string") {
+    // The queueing path carries the request id, so a replay of the same
+    // request returns the job of the first attempt instead of queueing a
+    // second one.
+    const { data, error: queueError } = await supabaseAdmin.rpc("enqueue_ai_image_job_by_request", {
+      p_user_id: userId,
+      p_model_id: args.p_model_id,
+      p_params: args.p_params,
+      p_references: args.p_references,
+      p_request_id: requestId ?? null,
+    });
+    if (queueError || !data) {
       throw queueError ?? new Error("could not queue the image job");
     }
+    const queued = data as { outcome?: string; job_id?: string | null };
+    if (queued.outcome === "replayed") {
+      // The attempt was already queued: the same job, never a second one.
+      return jsonResponse({ success: true, jobId: queued.job_id ?? null, status: "queued", replayed: true }, 202);
+    }
     await kickWorker();
-    return jsonResponse({ success: true, jobId, status: "queued", source: "byo" }, 202);
+    return jsonResponse({ success: true, jobId: queued.job_id ?? null, status: "queued", source: "byo" }, 202);
+  }
+
+  // A synchronous own-account attempt that the server already answered must
+  // not run again: the user would pay their own account twice.
+  const existingJobId = await findJobByRequestId(supabaseAdmin, userId, requestId);
+  if (existingJobId) {
+    await logRefusal(supabaseAdmin, {
+      userId,
+      reason: "own_account_request_replayed",
+      errorCode: "ai_duplicate_request",
+      source: "byo",
+    });
+    return duplicateRequestResponse();
   }
 
   const run = await runImageGeneration(
@@ -210,6 +273,9 @@ async function handleOwnAccount(
           user_id: row.userId, provider: "higgsfield", model_id: row.m.model_id, modality: "image",
           credential_source: row.credentialSource, status: "succeeded", result_url: row.url,
           params: { prompt: row.rawPrompt, ...row.params },
+          // The request id makes the attempt idempotent: a replay of this
+          // request finds this row instead of creating a second one.
+          ...(requestId ? { request_id: requestId } : {}),
         });
         if (jobError) throw jobError;
       },
@@ -229,18 +295,20 @@ async function handleOwnAccount(
     },
   );
   if (run.kind === "refused") {
+    // The run names its own refusal: "no model", "not connected" or "rate
+    // limited". A hardcoded code would hide which one it was.
     await logRefusal(supabaseAdmin, {
       userId,
       reason: "own_account_run_refused",
-      errorCode: "ai_no_active_image_model",
+      errorCode: run.errorCode,
       source: "byo",
       level: "error",
     });
-    return errorResponse(run.message, run.status);
+    return jsonResponse({ success: false, error_code: run.errorCode, message: run.message }, run.status);
   }
   if (run.kind === "outcome_unknown") {
     return jsonResponse({ success: false, error_code: "ai_outcome_unknown",
-      message: "The image provider did not confirm the result. Check your Higgsfield history before trying again." }, 200);
+      message: AI_IMAGE_OUTCOME_UNKNOWN_MESSAGE }, 200);
   }
   if (run.kind !== "succeeded") throw new Error(run.kind === "failed" ? run.message : "lease lost");
 
@@ -405,7 +473,7 @@ async function handlePlatform(
     }
     if (run.kind === "outcome_unknown") {
       return jsonResponse({ success: false, error_code: "ai_outcome_unknown",
-        message: "The image provider did not confirm the result. Check your Higgsfield history before trying again." }, 200);
+        message: AI_IMAGE_OUTCOME_UNKNOWN_MESSAGE }, 200);
     }
     if (run.kind !== "succeeded") throw new Error(run.kind === "failed" ? run.message : "lease lost");
 
@@ -431,8 +499,15 @@ async function handlePlatform(
     // request runs on their own account when they have one, so no Free
     // trial unit may be spent on it. An explicit platform request always
     // spends the unit: the platform was asked to pay.
+    //
+    // An unknown outcome on the user's own account counts as paid too: the
+    // provider may have billed the USER, but Postora paid nothing for that
+    // image, so no trial unit may be spent on it.
     const ownAccountPaid =
-      run?.kind === "succeeded" && run.credentialSource === "byo" && route !== "platform";
+      run !== null &&
+      (run.kind === "succeeded" || run.kind === "outcome_unknown") &&
+      run.credentialSource === "byo" &&
+      route !== "platform";
     await settleAdmission(supabaseAdmin, admission.admissionId, refundsTrial(kind, dispatched) || ownAccountPaid);
   }
 }
@@ -545,14 +620,17 @@ export async function handleGenerateImageRequest(req: Request, deps: GenerateIma
 
     const route = routeFor(source);
     if (route === "byo") {
-      return await handleOwnAccount(deps, user.id, request);
+      return await handleOwnAccount(deps, user.id, request, requestId);
     }
     // A request that names no source is never deduplicated: the id only
     // exists when the client sent one.
     return await handlePlatform(deps, user.id, request, route, requestId ?? crypto.randomUUID());
   } catch (error: unknown) {
     const errMsg = error instanceof Error ? error.message : String(error);
-    console.error("Error generating image:", errMsg);
+    // The provider's own words go to the log, redacted: a failure body can
+    // echo a key or a token back.
+    const loggedError = redactProviderError(errMsg, "");
+    console.error("Error generating image:", loggedError);
 
     try {
       const supabaseAdmin = deps.admin;
@@ -565,9 +643,9 @@ export async function handleGenerateImageRequest(req: Request, deps: GenerateIma
           level: "error",
           category: "ai",
           source: "generate-image",
-          message: `Image generation failed: ${errMsg}`,
+          message: `Image generation failed: ${loggedError}`,
           user_id: errUser.id,
-          metadata: { feature: "image_generation", error: errMsg, success: false },
+          metadata: { feature: "image_generation", error: loggedError, success: false },
         });
       }
     } catch (logErr) {
