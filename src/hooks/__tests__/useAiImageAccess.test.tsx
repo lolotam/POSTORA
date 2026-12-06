@@ -143,6 +143,37 @@ describe("useAiImageAccess", () => {
     expect(result.current.mode).toBeNull();
   });
 
+  it("re-reads the access when the closed window opens again", async () => {
+    // The button stays disabled until the window opens, and the dialog does
+    // not remount the hook, so the read has to happen on a timer.
+    vi.useFakeTimers();
+    try {
+      rpcMock.mockResolvedValue({
+        data: [{ ...PAID_ROW, block_reason: "hourly", retry_after_seconds: 120 }],
+        error: null,
+      });
+
+      const { result } = renderHook(() => useAiImageAccess());
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(rpcMock).toHaveBeenCalledTimes(1);
+      expect(result.current.window?.blockReason).toBe("hourly");
+
+      // The window opens: the next read finds it open.
+      rpcMock.mockResolvedValue({ data: [PAID_ROW], error: null });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(121_000);
+      });
+
+      expect(rpcMock).toHaveBeenCalledTimes(2);
+      expect(result.current.window?.blockReason).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("re-reads the access on refresh", async () => {
     rpcMock.mockResolvedValue({ data: [PAID_ROW], error: null });
 
