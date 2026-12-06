@@ -7,6 +7,8 @@ import { CookieConsent } from "@/components/CookieConsent";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { LanguageToggle } from "@/components/LanguageToggle";
 import LandingHero from "@/components/landing/LandingHero";
+import { PlatformIcon, getPlatformName } from "@/components/PlatformIcon";
+import type { Platform } from "@/lib/types";
 
 // Lazy-load below-fold sections
 const LandingStory = lazy(() => import("@/components/landing/LandingStory"));
@@ -19,6 +21,14 @@ const LandingCTA = lazy(() => import("@/components/landing/LandingCTA"));
 
 const SIGNUP_URL = "https://postora.cloud/auth?mode=signup";
 const DOCS_URL = "https://postora.cloud/docs";
+
+// Postora's own social accounts, shown as icons in the footer. An entry with an empty URL is not
+// rendered, so a link appears only once its account is filled in here.
+const SOCIAL_LINKS: { platform: Platform; url: string }[] = [
+  { platform: "facebook", url: "" },
+  { platform: "instagram", url: "" },
+  { platform: "threads", url: "" },
+];
 
 // Smooth scroll function
 const scrollToSection = (e: React.MouseEvent<HTMLAnchorElement>, href: string) => {
@@ -48,8 +58,10 @@ export default function Landing() {
     return () => window.removeEventListener("scroll", handleScroll);
   }, []);
 
+  // overflow-x-clip, not overflow-hidden: a hidden overflow makes the wrapper a scroll container,
+  // which stops the sticky feature cards from sticking.
   return (
-    <div className="min-h-screen bg-background relative overflow-hidden scroll-smooth">
+    <div className="min-h-screen bg-background relative overflow-x-clip scroll-smooth">
       {/* Sticky Header */}
       <header
         className={`fixed top-0 start-0 end-0 z-50 border-b transition-all duration-300 ${isScrolled
@@ -118,7 +130,21 @@ export default function Landing() {
       <footer className="relative z-10 border-t border-border bg-card/50">
         <div className="container mx-auto px-6 py-8">
           <div className="flex flex-col md:flex-row items-center justify-between gap-6">
-            <Logo size="sm" />
+            <div className="flex items-center gap-4">
+              <Logo size="sm" />
+              {SOCIAL_LINKS.filter((s) => s.url).map((s) => (
+                <a
+                  key={s.platform}
+                  href={s.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label={getPlatformName(s.platform)}
+                  className="flex h-9 w-9 items-center justify-center rounded-full border border-border transition-colors hover:bg-muted"
+                >
+                  <PlatformIcon platform={s.platform} size="sm" />
+                </a>
+              ))}
+            </div>
             <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2">
               <a href={DOCS_URL} target="_blank" rel="noopener noreferrer" className="text-sm text-muted-foreground hover:text-foreground transition-colors">
                 {t("footer.docs", "Documentation")}

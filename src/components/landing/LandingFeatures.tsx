@@ -1,6 +1,28 @@
+import { useRef } from "react";
 import { useTranslation } from "react-i18next";
+import gsap from "gsap";
+import { ScrollTrigger } from "gsap/ScrollTrigger";
+import { useGSAP } from "@gsap/react";
 import { Send, Bot, MessageSquare, Link2, BarChart3, Check } from "lucide-react";
-import { Reveal, Icon3D, GradientRingCard, GradientHeading, GradientDivider, type GradientKey } from "@/components/fx";
+import { Reveal, Icon3D, GradientHeading, GradientDivider, type GradientKey } from "@/components/fx";
+
+gsap.registerPlugin(ScrollTrigger, useGSAP);
+
+// Each card sticks a little lower than the one before it, so the stack shows a sliver of every
+// earlier card. Keep in step with the scrub end below.
+const STICK_TOP_REM = 6;
+const STACK_STEP_PX = 18;
+
+// Card tint per gradient key, for the large icon panel on the card.
+const PANEL: Record<GradientKey, string> = {
+  sky: "from-sky-500/15 to-cyan-400/10",
+  emerald: "from-emerald-500/15 to-teal-400/10",
+  violet: "from-violet-500/15 to-fuchsia-400/10",
+  amber: "from-amber-500/15 to-orange-400/10",
+  rose: "from-rose-500/15 to-pink-400/10",
+  indigo: "from-indigo-500/15 to-blue-400/10",
+  cyan: "from-cyan-500/15 to-sky-400/10",
+};
 
 interface Feature {
   key: "publish" | "agent" | "comments" | "workflow" | "analytics";
@@ -12,6 +34,7 @@ interface Feature {
 
 export default function LandingFeatures() {
   const { t } = useTranslation("landing");
+  const root = useRef<HTMLElement>(null);
 
   const features: Feature[] = [
     {
@@ -71,8 +94,47 @@ export default function LandingFeatures() {
     },
   ];
 
+  useGSAP(
+    () => {
+      const mm = gsap.matchMedia();
+      mm.add("(prefers-reduced-motion: no-preference)", () => {
+        const cards = gsap.utils.toArray<HTMLElement>(".feat-card");
+        cards.forEach((card, i) => {
+          // Ticks land one after another as the card arrives.
+          gsap.from(card.querySelectorAll(".feat-check"), {
+            scale: 0,
+            autoAlpha: 0,
+            stagger: 0.12,
+            duration: 0.35,
+            ease: "back.out(2)",
+            scrollTrigger: { trigger: card, start: "top 75%" },
+          });
+
+          const next = cards[i + 1];
+          if (!next) return;
+          // While the next card slides up over this one, this one shrinks back into the stack.
+          gsap.to(card, {
+            scale: 0.94,
+            filter: "brightness(0.8)",
+            ease: "none",
+            scrollTrigger: {
+              trigger: next,
+              // Start once the next card is well into view, so a card is never dimmed while it is the
+              // one being read.
+              start: "top 60%",
+              end: `top ${STICK_TOP_REM * 16 + (i + 1) * STACK_STEP_PX}px`,
+              scrub: true,
+            },
+          });
+        });
+      });
+      return () => mm.revert();
+    },
+    { scope: root },
+  );
+
   return (
-    <section id="features" className="relative z-10 container mx-auto px-6 pt-24 pb-32 scroll-mt-20 md:pt-32">
+    <section ref={root} id="features" className="relative z-10 container mx-auto px-6 pt-24 pb-32 scroll-mt-20 md:pt-32">
       <Reveal className="max-w-2xl mx-auto text-center mb-12">
         <GradientHeading preset="sky-violet-pink">{t("features.heading", "Five tools in one subscription")}</GradientHeading>
         <p className="mt-4 text-muted-foreground text-base md:text-lg">
@@ -80,30 +142,43 @@ export default function LandingFeatures() {
         </p>
       </Reveal>
 
-      <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
+      <div className="mx-auto max-w-4xl space-y-8">
         {features.map((feature, i) => (
-          <Reveal key={feature.key} delay={i * 100}>
-            <GradientRingCard variant={feature.variant}>
-              <Icon3D icon={feature.icon} variant={feature.variant} size="md" />
-              <h3 className="mt-5 text-xl font-bold tracking-tight">{feature.title}</h3>
-              <ul className="mt-3 space-y-2">
-                {feature.points.map((point) => (
-                  <li key={point} className="flex items-start gap-2 text-sm md:text-base text-muted-foreground leading-relaxed">
-                    <Check className="w-4 h-4 mt-1 text-emerald-500 flex-shrink-0" />
-                    <span>{point}</span>
-                  </li>
-                ))}
-              </ul>
-              {feature.key === "agent" && (
-                <p className="mt-4 text-sm text-foreground/80 leading-relaxed">
-                  {t(
-                    "features.agent.connectors",
-                    "You control tone, reply length and language, and connect it to your store and data: Salla, Zid, Shopify, WooCommerce, MyFatoorah, Google Sheets and your database.",
-                  )}
-                </p>
-              )}
-            </GradientRingCard>
-          </Reveal>
+          <div
+            key={feature.key}
+            className="sticky"
+            style={{ top: `calc(${STICK_TOP_REM}rem + ${i * STACK_STEP_PX}px)` }}
+          >
+            <article className="feat-card grid origin-top gap-6 rounded-3xl border border-border bg-card p-6 shadow-xl md:grid-cols-[1fr_200px] md:p-10">
+              <div>
+                <span className="text-sm font-semibold text-muted-foreground">{`0${i + 1} / 0${features.length}`}</span>
+                <h3 className="mt-2 text-2xl font-bold tracking-tight md:text-3xl">{feature.title}</h3>
+                <ul className="mt-4 space-y-3">
+                  {feature.points.map((point) => (
+                    <li key={point} className="flex items-start gap-3 text-sm leading-relaxed text-muted-foreground md:text-base">
+                      <span className="feat-check mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-500/15">
+                        <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      </span>
+                      <span>{point}</span>
+                    </li>
+                  ))}
+                </ul>
+                {feature.key === "agent" && (
+                  <p className="mt-4 text-sm leading-relaxed text-foreground/80">
+                    {t(
+                      "features.agent.connectors",
+                      "You control tone, reply length and language, and connect it to your store and data: Salla, Zid, Shopify, WooCommerce, MyFatoorah, Google Sheets and your database.",
+                    )}
+                  </p>
+                )}
+              </div>
+              <div className={`hidden items-center justify-center rounded-2xl bg-gradient-to-br md:flex ${PANEL[feature.variant]}`}>
+                <div className="scale-150">
+                  <Icon3D icon={feature.icon} variant={feature.variant} size="lg" />
+                </div>
+              </div>
+            </article>
+          </div>
         ))}
       </div>
 
