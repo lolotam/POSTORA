@@ -14,6 +14,10 @@ for (const [message, code] of [
   ["gateway", "ai_gateway_error"],
   ["Google API", "ai_gateway_error"],
   ["unexpected", "ai_error"],
+  ["AtlasCloud credits exhausted: submit: HTTP 402: insufficient balance", "ai_credits_exhausted"],
+  ["AtlasCloud rate limited: submit: HTTP 429: too many requests", "ai_rate_limited"],
+  ["AtlasCloud key refused: submit: HTTP 401: unauthorized", "ai_not_configured"],
+  ["All image providers failed. Attempts: [primary] atlascloud/google/x: AtlasCloud credits exhausted", "ai_credits_exhausted"],
 ]) {
   Deno.test(`failure mapping: ${message}`, () => {
     assertEquals(describeImageFailure(message).code, code);

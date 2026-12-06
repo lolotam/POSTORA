@@ -206,3 +206,15 @@ Deno.test("fetchOutputImage refuses an error status, a non-image, an empty body 
   assertEquals((await fetchOutputImage("https://c.example/o", { fetchFn: answer(png(1, 1)), maxBytes: 10 })).ok, false);
   assertEquals((await fetchOutputImage("https://c.example/o", { fetchFn: (() => Promise.reject(new Error("dns"))) as typeof fetch })).ok, false);
 });
+
+Deno.test("fetchOutputImage passes the redirect mode the caller asks for, and keeps the default", async () => {
+  const seen: Array<string | undefined> = [];
+  const fetchFn = ((_url: string, init?: RequestInit) => {
+    seen.push(init?.redirect);
+    return Promise.resolve(new Response(png(8, 8)));
+  }) as typeof fetch;
+  await fetchOutputImage("https://cdn.example/o.png", { fetchFn, redirect: "error" });
+  assertEquals(seen[0], "error");
+  await fetchOutputImage("https://cdn.example/o.png", { fetchFn });
+  assertEquals(seen[1], undefined);
+});
