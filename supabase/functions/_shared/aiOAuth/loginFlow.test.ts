@@ -4839,3 +4839,412 @@ Deno.test("Issue #675 round 26: the final reconciliation round deletes the elaps
   assertEquals(res.status, "expired", "the elapsed marker must be settled, not reported as a failure");
   assertEquals(rows.length, 0, "the elapsed marker row is dropped");
 });
+
+/**
+ * A delete builder whose first `missCount` attempts miss and let the caller
+ * install a successor row; later attempts delete normally.
+ */
+function scriptedDeleteBuilder(
+  rows: Array<Record<string, unknown>>,
+  original: {
+    eq: (column: string, value: unknown) => unknown;
+    neq: (column: string, value: unknown) => unknown;
+    gt: (column: string, value: unknown) => unknown;
+    lte: (column: string, value: unknown) => unknown;
+    like: (column: string, value: unknown) => unknown;
+    select: (cols: string) => { maybeSingle: () => Promise<{ data: unknown; error: null }> };
+    then: (resolve: (value: { error: null }) => void) => void;
+  },
+  onMiss: (attempt: number) => void,
+  missCount: number,
+  attempts: { count: number },
+) {
+  const builder = {
+    eq: (column: string, value: unknown) => { original.eq(column, value); return builder; },
+    neq: (column: string, value: unknown) => { original.neq(column, value); return builder; },
+    gt: (column: string, value: unknown) => { original.gt(column, value); return builder; },
+    lte: (column: string, value: unknown) => { original.lte(column, value); return builder; },
+    like: (column: string, value: unknown) => { original.like(column, value); return builder; },
+    select: (cols: string) => {
+      attempts.count += 1;
+      if (attempts.count <= missCount) {
+        onMiss(attempts.count);
+        return { maybeSingle: async () => ({ data: null, error: null }) };
+      }
+      return original.select(cols);
+    },
+    then: (resolve: (value: { error: null }) => void) => { original.then(resolve); },
+  };
+  return builder;
+}
+
+/** Installs a successor row with the given payload and expiry. */
+function installSuccessor(
+  rows: Array<Record<string, unknown>>,
+  codeVerifier: string,
+  returnTo: string,
+  expiresAtMs: number,
+): void {
+  if (!rows[0]) return;
+  rows[0].code_verifier = codeVerifier;
+  rows[0].return_to = returnTo;
+  rows[0].expires_at = new Date(expiresAtMs).toISOString();
+}
+
+Deno.test("Issue #675 round 27: the recovery floor starts from the successor the caller already knows", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 10 * 60_000;
+  const successorLeaseUntilMs = start + 400_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-floor-init",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-fi",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  const baseFrom = admin.from.bind(admin);
+  const deleteAttempts = { count: 0 };
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      const origDelete = builder.delete.bind(builder);
+      return {
+        ...builder,
+        delete: () =>
+          scriptedDeleteBuilder(rows, origDelete(), () => {
+            // A successor holds a live lease LONGER than now + 120s.
+            installSuccessor(
+              rows,
+              "cas-successor",
+              JSON.stringify({
+                kind: "device_code",
+                provider: "kimi-coding",
+                deviceCode: "dc-fi",
+                intervalSec: 5,
+                nextPollAt: successorLeaseUntilMs,
+                leaseUntilMs: successorLeaseUntilMs,
+                expiresAtMs: successorLeaseUntilMs,
+              }),
+              successorLeaseUntilMs,
+            );
+          }, 1, deleteAttempts),
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => start,
+    fetch: () => Promise.resolve(Response.json({ error: "expired_token" })),
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-floor-init", "user-1");
+  assertEquals(res, { status: "pending", intervalSec: 5 });
+  assertEquals(rows.length, 1, "the successor row must survive");
+  const marker = JSON.parse(String(rows[0]?.return_to)) as { leaseUntilMs?: number };
+  assert(
+    (marker.leaseUntilMs ?? 0) >= successorLeaseUntilMs,
+    "the successor's longer live lease must be preserved",
+  );
+});
+
+Deno.test("Issue #675 round 27: a session expiry never extends the credential recovery lease", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 10 * 60_000;
+  const successorLeaseUntilMs = start + 80_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-floor-bounded",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-fb",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  const baseFrom = admin.from.bind(admin);
+  let markerWrites = 0;
+  const deleteAttempts = { count: 0 };
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      const origDelete = builder.delete.bind(builder);
+      const origUpdate = builder.update.bind(builder);
+      return {
+        ...builder,
+        delete: () =>
+          scriptedDeleteBuilder(rows, origDelete(), () => {
+            // A successor with a SHORT work lease but a long session expiry.
+            installSuccessor(
+              rows,
+              "cas-successor",
+              JSON.stringify({
+                kind: "device_code",
+                provider: "kimi-coding",
+                deviceCode: "dc-fb",
+                intervalSec: 5,
+                nextPollAt: successorLeaseUntilMs,
+                leaseUntilMs: successorLeaseUntilMs,
+                expiresAtMs: originalExpiryMs,
+              }),
+              originalExpiryMs,
+            );
+          }, 1, deleteAttempts),
+        update: (patch: Record<string, unknown>) => {
+          const inner = origUpdate(patch);
+          if (typeof patch.return_to === "string" && patch.return_to.includes("terminalStatus")) {
+            markerWrites += 1;
+            if (markerWrites === 1) {
+              // The first marker write loses its CAS, so the retry recomputes the floor.
+              return fakeUpdateBuilder({ data: null, error: null });
+            }
+          }
+          return inner;
+        },
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => start,
+    fetch: () => Promise.resolve(Response.json({ error: "expired_token" })),
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-floor-bounded", "user-1");
+  assertEquals(res, { status: "pending", intervalSec: 5 });
+  const marker = JSON.parse(String(rows[0]?.return_to)) as { leaseUntilMs?: number };
+  assert(
+    (marker.leaseUntilMs ?? 0) <= start + 120_000,
+    "the recovery lease must stay bounded to the recovery window, not the session lifetime",
+  );
+  const rowExpiresAtMs = new Date(String(rows[0]?.expires_at ?? "")).getTime();
+  assert(
+    rowExpiresAtMs <= start + 120_000,
+    "the written row expiry must stay bounded to the recovery window",
+  );
+});
+
+Deno.test("Issue #675 round 27: the final reconciliation reports a consumed row as terminal", async () => {
+  const start = 1_700_000_000_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-final-consumed",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-elapsed",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-fc",
+        intervalSec: 5,
+        nextPollAt: start - 1_000,
+        leaseUntilMs: start - 1_000,
+        expiresAtMs: start - 1_000,
+        terminalStatus: "expired",
+      }),
+      expires_at: new Date(start - 1_000).toISOString(),
+    },
+  ]);
+
+  const baseFrom = admin.from.bind(admin);
+  let markerWrites = 0;
+  const deleteAttempts = { count: 0 };
+  let nowMs = start;
+  const elapsedMarker = () => JSON.stringify({
+    kind: "device_code",
+    provider: "kimi-coding",
+    deviceCode: "dc-fc",
+    intervalSec: 5,
+    nextPollAt: start - 1_000,
+    leaseUntilMs: start - 1_000,
+    expiresAtMs: start - 1_000,
+    terminalStatus: "expired",
+  });
+  const plainSuccessor = () => JSON.stringify({
+    kind: "device_code",
+    provider: "kimi-coding",
+    deviceCode: "dc-fc",
+    intervalSec: 5,
+    nextPollAt: start - 1_000,
+    expiresAtMs: start - 1_000,
+  });
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      const origDelete = builder.delete.bind(builder);
+      const origUpdate = builder.update.bind(builder);
+      return {
+        ...builder,
+        delete: () =>
+          scriptedDeleteBuilder(rows, origDelete(), (attempt) => {
+
+            if (attempt <= 2) {
+              installSuccessor(rows, "cas-terminal", elapsedMarker(), start - 1_000);
+              return;
+            }
+            if (attempt === 3) {
+              installSuccessor(rows, "cas-plain", plainSuccessor(), start - 1_000);
+              return;
+            }
+            // The post-mark delete misses because the row was consumed.
+
+            rows.length = 0;
+          }, 4, deleteAttempts),
+        update: (patch: Record<string, unknown>) => {
+          const inner = origUpdate(patch);
+          if (typeof patch.return_to === "string" && patch.return_to.includes("terminalStatus")) {
+            markerWrites += 1;
+            if (markerWrites <= 2) {
+              return fakeUpdateBuilder({ data: null, error: null });
+            }
+            nowMs = start + 200_000;
+          }
+          return inner;
+        },
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => nowMs,
+    fetch: neverFetch(),
+  };
+
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-final-consumed", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "invalid_state", "a consumed row is terminal, not a storage failure");
+});
+
+Deno.test("Issue #675 round 27: the final reconciliation keeps a live successor retryable", async () => {
+  const start = 1_700_000_000_000;
+  // Still in the future when the reconciliation runs (the clock moved to
+  // start + 200_000 while the marker was written).
+  const recoveryUntilMs = start + 400_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-final-live",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-elapsed",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-fl",
+        intervalSec: 5,
+        nextPollAt: start - 1_000,
+        leaseUntilMs: start - 1_000,
+        expiresAtMs: start - 1_000,
+        terminalStatus: "expired",
+      }),
+      expires_at: new Date(start - 1_000).toISOString(),
+    },
+  ]);
+
+  const baseFrom = admin.from.bind(admin);
+  let markerWrites = 0;
+  const deleteAttempts = { count: 0 };
+  let nowMs = start;
+  const elapsedMarker = () => JSON.stringify({
+    kind: "device_code",
+    provider: "kimi-coding",
+    deviceCode: "dc-fl",
+    intervalSec: 5,
+    nextPollAt: start - 1_000,
+    leaseUntilMs: start - 1_000,
+    expiresAtMs: start - 1_000,
+    terminalStatus: "expired",
+  });
+  const plainSuccessor = () => JSON.stringify({
+    kind: "device_code",
+    provider: "kimi-coding",
+    deviceCode: "dc-fl",
+    intervalSec: 5,
+    nextPollAt: start - 1_000,
+    expiresAtMs: start - 1_000,
+  });
+  const openRecovery = () => JSON.stringify({
+    kind: "device_code",
+    provider: "kimi-coding",
+    deviceCode: "dc-fl",
+    intervalSec: 5,
+    nextPollAt: recoveryUntilMs,
+    leaseUntilMs: recoveryUntilMs,
+    expiresAtMs: recoveryUntilMs,
+    terminalStatus: "expired",
+  });
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      const origDelete = builder.delete.bind(builder);
+      const origUpdate = builder.update.bind(builder);
+      return {
+        ...builder,
+        delete: () =>
+          scriptedDeleteBuilder(rows, origDelete(), (attempt) => {
+
+            if (attempt <= 2) {
+              installSuccessor(rows, "cas-terminal", elapsedMarker(), start - 1_000);
+              return;
+            }
+            if (attempt === 3) {
+              installSuccessor(rows, "cas-plain", plainSuccessor(), start - 1_000);
+              return;
+            }
+            // The post-mark delete misses: a successor opened a live recovery.
+            installSuccessor(rows, "cas-live", openRecovery(), recoveryUntilMs);
+          }, 4, deleteAttempts),
+        update: (patch: Record<string, unknown>) => {
+          const inner = origUpdate(patch);
+          if (typeof patch.return_to === "string" && patch.return_to.includes("terminalStatus")) {
+            markerWrites += 1;
+            if (markerWrites <= 2) {
+              return fakeUpdateBuilder({ data: null, error: null });
+            }
+            nowMs = start + 200_000;
+          }
+          return inner;
+        },
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => nowMs,
+    fetch: neverFetch(),
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-final-live", "user-1");
+  assertEquals(res, { status: "pending", intervalSec: 5 }, "a live successor recovery stays retryable");
+});

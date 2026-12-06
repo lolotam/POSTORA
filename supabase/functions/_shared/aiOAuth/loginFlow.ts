@@ -400,6 +400,28 @@ function parseStoredDeviceState(raw: unknown, provider: OAuthProviderId): Leased
 }
 
 /**
+ * The effective live-lease deadline of a row.
+ *
+ * The recovery floor must never be the SESSION expiry: a session can keep many
+ * minutes while a work lease is only seconds long. The effective deadline is the
+ * work lease, capped by the row's own expiry (the SQL consume RPC enforces
+ * both). A row without a live lease has no floor at all.
+ */
+function effectiveLiveLeaseDeadlineMs(
+  attempt: LeasedDeviceAttemptState | null,
+  rowExpiresAtMs?: number,
+): number {
+  const leaseUntilMs = typeof attempt?.leaseUntilMs === "number" && Number.isFinite(attempt.leaseUntilMs)
+    ? attempt.leaseUntilMs
+    : 0;
+  if (leaseUntilMs <= 0) return 0;
+  if (typeof rowExpiresAtMs === "number" && Number.isFinite(rowExpiresAtMs)) {
+    return Math.min(leaseUntilMs, rowExpiresAtMs);
+  }
+  return leaseUntilMs;
+}
+
+/**
  * True while a recovery window is still open.
  *
  * BOTH deadlines must hold: the recovery marker carries its own deadline, and
@@ -726,6 +748,7 @@ async function markDeviceStateTerminal(
     userId: string;
     expectedCasVersion: string;
     attempt: LeasedDeviceAttemptState | null;
+    rowExpiresAtMs?: number;
     now: number;
     terminalStatus: "expired" | "spent";
   },
@@ -733,9 +756,10 @@ async function markDeviceStateTerminal(
   let expectedCasVersion = args.expectedCasVersion;
   // The stored state and the recovery deadline are re-derived on every round:
   // a write that stalls must never overwrite a live successor with a stale
-  // attempt or an already elapsed recovery window.
+  // attempt or an already elapsed recovery window. The floor starts from the
+  // successor the caller already knows about.
   let currentAttempt = args.attempt;
-  let minRecoveryUntilMs = 0;
+  let minRecoveryUntilMs = effectiveLiveLeaseDeadlineMs(args.attempt, args.rowExpiresAtMs);
 
   for (let round = 0; round < MAX_TERMINAL_MARK_ROUNDS; round++) {
     const roundNow = deps.now();
@@ -805,14 +829,13 @@ async function markDeviceStateTerminal(
     // The stored payload is validated before its marker is inspected: an
     // inconsistent row is never acted upon.
     const liveAttempt = parseStoredDeviceState(liveRow.return_to, args.provider);
-    // The successor's own deadlines are a FLOOR for the marker we write: a live
-    // successor lease must never be replaced by a shorter or elapsed window.
-    const liveLeaseUntilMs = typeof liveAttempt.leaseUntilMs === "number" ? liveAttempt.leaseUntilMs : 0;
+    // The successor's own LIVE LEASE is the floor for the marker we write: a
+    // live successor lease must never be replaced by a shorter or elapsed
+    // window, and the session expiry is never promoted into a lease floor.
     const liveRowExpiresMs = new Date(String(liveRow.expires_at ?? "")).getTime();
-    minRecoveryUntilMs = Math.max(
-      minRecoveryUntilMs,
-      Number.isFinite(liveLeaseUntilMs) ? liveLeaseUntilMs : 0,
-      Number.isFinite(liveRowExpiresMs) ? liveRowExpiresMs : 0,
+    minRecoveryUntilMs = effectiveLiveLeaseDeadlineMs(
+      liveAttempt,
+      Number.isFinite(liveRowExpiresMs) ? liveRowExpiresMs : undefined,
     );
     currentAttempt = liveAttempt;
     const currentCasVersion = typeof liveRow.code_verifier === "string" ? liveRow.code_verifier : null;
@@ -954,6 +977,7 @@ async function markDeviceStateSpent(
     userId: args.userId,
     expectedCasVersion: currentCasVersion,
     attempt: parseStoredDeviceState(args.liveRow.return_to, args.provider),
+    rowExpiresAtMs: new Date(String(args.liveRow.expires_at ?? "")).getTime(),
     now: args.now,
     terminalStatus: "spent",
   });
@@ -1132,6 +1156,70 @@ async function persistIssuedDeviceCredentials(
  * Shared by BOTH elapsed-recovery paths (the initial terminal read and the
  * expiry reconciliation), so they can never disagree.
  */
+/** What a re-read row means for an elapsed recovery window. */
+type ElapsedRecoveryInspection =
+  | { kind: "open_recovery" }
+  | {
+      kind: "retry";
+      casVersion: string | null;
+      liveAttempt: LeasedDeviceAttemptState;
+      liveRow: LiveDeviceStateRow;
+      rowExpiresAtMs: number;
+    };
+
+/**
+ * Inspects the session row after a delete miss and decides what it means.
+ *
+ * ONE inspector for the reconciliation loop and for the final reconciliation,
+ * so the two can never disagree:
+ *  - a storage error is reported;
+ *  - a missing row is an ambiguous completion (another worker consumed it, or
+ *    the admin cancelled it) - terminal, never an expiry;
+ *  - a spent marker is dropped and the session is terminal;
+ *  - an open recovery window keeps the outcome retryable;
+ *  - anything else must be reconciled further.
+ */
+async function inspectElapsedRecoveryRow(
+  deps: LoginDeps,
+  args: {
+    attemptId: string;
+    provider: OAuthProviderId;
+    userId: string;
+  },
+): Promise<ElapsedRecoveryInspection> {
+  const live = await readLiveDeviceStateResult(deps, args.provider, args.attemptId, args.userId);
+  if (live.kind === "error") {
+    throw storageFailure("read the device login session", live.message);
+  }
+  if (live.kind === "missing") {
+    throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
+  }
+  const liveRow = live.row;
+  // The stored payload is validated before its marker or lease is inspected.
+  const liveAttempt = parseStoredDeviceState(liveRow.return_to, args.provider);
+  const currentCasVersion = typeof liveRow.code_verifier === "string" ? liveRow.code_verifier : null;
+  const rowExpiresAtMs = new Date(String(liveRow.expires_at ?? "")).getTime();
+  const classified = classifyTerminalStateRow(liveRow);
+  // The clock is sampled AFTER the re-read: a deadline that elapsed during the
+  // delete and the read must not be reported as open.
+  const freshNow = deps.now();
+
+  if (classified?.kind === "already_spent") {
+    // The device code is definitively gone: drop the row, never report pending.
+    if (currentCasVersion) {
+      await deleteDeviceStateRowStrict(deps, args.attemptId, args.userId, currentCasVersion);
+    }
+    throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
+  }
+  if (
+    classified?.kind === "already_expired" &&
+    isRecoveryWindowOpen(classified.recoveryUntilMs, rowExpiresAtMs, freshNow)
+  ) {
+    return { kind: "open_recovery" };
+  }
+  return { kind: "retry", casVersion: currentCasVersion, liveAttempt, liveRow, rowExpiresAtMs };
+}
+
 async function settleElapsedRecoveryExpiry(
   deps: LoginDeps,
   args: {
@@ -1158,44 +1246,23 @@ async function settleElapsedRecoveryExpiry(
       }
     }
 
-    // The delete missed: re-read strictly. A storage error is reported, and a
-    // missing row is an ambiguous completion (another worker consumed the row,
-    // or the admin cancelled it) - never a false expiry.
-    const live = await readLiveDeviceStateResult(deps, args.provider, args.attemptId, args.userId);
-    if (live.kind === "error") {
-      throw storageFailure("read the device login session", live.message);
+    // The delete missed: inspect the row strictly.
+    const inspected = await inspectElapsedRecoveryRow(deps, {
+      attemptId: args.attemptId,
+      provider: args.provider,
+      userId: args.userId,
+    });
+    if (inspected.kind === "open_recovery") {
+      // The recovery window is open again: the outcome is not final yet.
+      return { status: "pending", intervalSec: args.intervalSec };
     }
-    if (live.kind === "missing") {
+    if (!inspected.casVersion) {
       throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
     }
-    const liveRow = live.row;
-    // The stored payload is validated before its marker or lease is inspected.
-    const liveAttempt = parseStoredDeviceState(liveRow.return_to, args.provider);
-    const currentCasVersion = typeof liveRow.code_verifier === "string" ? liveRow.code_verifier : null;
-    const classified = classifyTerminalStateRow(liveRow);
-    // The clock is sampled AFTER the re-read: a deadline that elapsed during the
-    // delete and the read must not be reported as open.
-    const freshNow = deps.now();
-    const freshExpiresMs = new Date(String(liveRow.expires_at ?? "")).getTime();
-
-    if (classified?.kind === "already_spent") {
-      // The device code is definitively gone: drop the row, never report pending.
-      if (currentCasVersion) {
-        await deleteDeviceStateRowStrict(deps, args.attemptId, args.userId, currentCasVersion);
-      }
-      throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
-    }
-    if (classified?.kind === "already_expired") {
-      if (isRecoveryWindowOpen(classified.recoveryUntilMs, freshExpiresMs, freshNow)) {
-        // The recovery window is open again: the outcome is not final yet.
-        return { status: "pending", intervalSec: args.intervalSec };
-      }
-      // Elapsed again: retry the delete under the current nonce (bounded).
-      targetCasVersion = currentCasVersion;
+    if (inspected.liveAttempt.terminalStatus) {
+      // Terminal but elapsed: retry the delete under the current nonce (bounded).
+      targetCasVersion = inspected.casVersion;
       continue;
-    }
-    if (!currentCasVersion) {
-      throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
     }
     // Not terminal: another worker owns a live row. Its state is not overwritten;
     // the bounded recovery is opened for it so it can still store its tokens.
@@ -1203,8 +1270,9 @@ async function settleElapsedRecoveryExpiry(
       attemptId: args.attemptId,
       provider: args.provider,
       userId: args.userId,
-      expectedCasVersion: currentCasVersion,
-      attempt: liveAttempt,
+      expectedCasVersion: inspected.casVersion,
+      attempt: inspected.liveAttempt,
+      rowExpiresAtMs: inspected.rowExpiresAtMs,
       now: deps.now(),
       terminalStatus: "expired",
     });
@@ -1245,6 +1313,17 @@ async function settleElapsedRecoveryExpiry(
     return { status: "pending", intervalSec: args.intervalSec };
   }
 
+  // The bounded budget is spent: reconcile the row ONE last time, so the outcome
+  // is never a bare storage failure (a consumed row is terminal, a live
+  // successor is still retryable).
+  const inspected = await inspectElapsedRecoveryRow(deps, {
+    attemptId: args.attemptId,
+    provider: args.provider,
+    userId: args.userId,
+  });
+  if (inspected.kind === "open_recovery") {
+    return { status: "pending", intervalSec: args.intervalSec };
+  }
   throw storageFailure(
     "settle the elapsed device login session",
     "the row kept changing ownership",
@@ -1839,6 +1918,7 @@ export async function pollDeviceLogin(
       // The stored payload is validated BEFORE its marker is inspected or the row
       // is rewritten: an inconsistent successor row is never acted upon.
       const liveAttempt = parseStoredDeviceState(live.row.return_to, provider);
+      const liveRowExpiresMs = new Date(String(live.row.expires_at ?? "")).getTime();
       // A terminal successor row is never overwritten: a spent row must not be
       // reopened as a recovery, and a recovery deadline must not be extended.
       const classified = classifyTerminalStateRow(live.row);
@@ -1848,6 +1928,7 @@ export async function pollDeviceLogin(
         userId,
         expectedCasVersion: currentCasVersion,
         attempt: liveAttempt,
+        rowExpiresAtMs: liveRowExpiresMs,
         now: deps.now(),
         terminalStatus: "expired",
       });
@@ -1870,6 +1951,7 @@ export async function pollDeviceLogin(
       userId,
       expectedCasVersion: nextCasVersion,
       attempt,
+      rowExpiresAtMs: rowExpiresAtMs,
       now: deps.now(),
       terminalStatus: "expired",
     });
