@@ -530,12 +530,138 @@ drop_owned_disposable_db() {
 # Both database names are locked, in a deterministic order, so two concurrent
 # runs can never deadlock on each other, and so the shared isolated database
 # is protected for the whole run too.
+#
+# THE LOCK LIVES IN THE CANONICAL 'postgres' DATABASE, whatever DB_URL named.
+# Two runs on the same cluster that name DIFFERENT maintenance databases
+# (postgres vs template1 vs anything else) would otherwise take their locks
+# in different databases and never see each other. LOCK_URL always points at
+# 'postgres', so both runs serialize inside the exact same database.
+LOCK_URL=""
+LOCK_BACKEND_PID=""
+LOCK_BACKEND_START=""
 HARNESS_LOCK_DIR=""
 HARNESS_LOCK_PID=""
+HARNESS_WATCHDOG_PID=""
+
+# THE ARMED CONNECTION-RESTORE STATE.
+#
+# Before the swap closes a database to new connections, the database's OID and
+# its original admission flag are recorded. If the run dies in between, the
+# cleanup restores the admission - but ONLY for that exact OID, so a database
+# that was replaced in the meantime is never touched.
+ARMED_RESTORE_DB=""
+ARMED_RESTORE_OID=""
+ARMED_RESTORE_ALLOW=""
+
+# RESTORE AN ARMED DATABASE'S CONNECTION ADMISSION.
+#
+# Only the database that was armed, and only while it still carries the very
+# same OID: a database that was replaced in the meantime keeps its own state.
+restore_armed_db_connections() {
+  if [ -z "${ARMED_RESTORE_DB:-}" ]; then
+    return 0
+  fi
+  local current_oid
+  current_oid="$(psql "${PSQL_COMMON[@]}" "$DB_URL" -Atq \
+    -v "target_db=$ARMED_RESTORE_DB" 2>/dev/null <<'SQL'
+SELECT oid::text FROM pg_catalog.pg_database WHERE datname = :'target_db'
+SQL
+  )" || current_oid=""
+  if [ -n "$ARMED_RESTORE_OID" ] && [ "$current_oid" = "$ARMED_RESTORE_OID" ]; then
+    case "$ARMED_RESTORE_ALLOW" in
+      true|false)
+        psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
+          -c "alter database \"$ARMED_RESTORE_DB\" with allow_connections $ARMED_RESTORE_ALLOW" \
+          >/dev/null 2>&1 || true
+        ;;
+    esac
+  fi
+  ARMED_RESTORE_DB=""
+  ARMED_RESTORE_OID=""
+  ARMED_RESTORE_ALLOW=""
+  :
+}
+
+# THE LOCK WATCHDOG.
+#
+# The lock is held by a session that can die (the server restarted, somebody
+# terminated the backend, the session was killed). A run that carries on
+# without the lock it believes it holds is worse than a run that stops: the
+# watchdog checks the lock session's identity every few seconds and aborts the
+# run when it is gone.
+harness_lock_watchdog() {
+  local lock_pid="$1" lock_start="$2" answer
+  while kill -0 "$$" 2>/dev/null; do
+    sleep 3
+    answer="$(psql -X -q -A -t --no-psqlrc -v ON_ERROR_STOP=1 "$LOCK_URL" \
+      -v "lock_pid=$lock_pid" -v "lock_start=$lock_start" 2>/dev/null <<'SQL'
+SELECT count(*)
+  FROM pg_stat_activity
+ WHERE pid = :'lock_pid'::int
+   AND to_char(backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = :'lock_start'
+SQL
+    )" || answer=""
+    if [ "$answer" != "1" ]; then
+      echo "db-harness: FATAL: maintenance lock session died unexpectedly; aborting active run" >&2
+      kill -TERM "$$" 2>/dev/null || true
+      return 0
+    fi
+  done
+}
+
+# ASSERT THE LOCK IS STILL HELD.
+#
+# A heartbeat over the lock session itself: the same backend, and BOTH
+# advisory locks still granted. It is called before every step that touches
+# the databases, so a run that lost its lock stops instead of carrying on.
+assert_harness_locks_alive() {
+  if [ -z "$HARNESS_LOCK_PID" ] || ! kill -0 "$HARNESS_LOCK_PID" 2>/dev/null; then
+    echo "db-harness: FATAL: the maintenance lock session died unexpectedly; aborting active run" >&2
+    exit 143
+  fi
+  local answer
+  {
+    printf "\\set lock_pid '%s'\n" "$LOCK_BACKEND_PID"
+    printf "\\set lock_start '%s'\n" "$LOCK_BACKEND_START"
+    cat <<'SQL'
+SELECT CASE
+         WHEN (SELECT count(*)
+                 FROM pg_stat_activity
+                WHERE pid = :'lock_pid'::int
+                  AND to_char(backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') = :'lock_start') = 1
+          AND (SELECT count(DISTINCT objid)
+                 FROM pg_locks
+                WHERE pid = pg_backend_pid()
+                  AND locktype = 'advisory'
+                  AND granted
+                  AND classid = hashtext('postora_db_harness')) = 2
+         THEN 'ok'
+         ELSE 'lost'
+       END;
+SQL
+  } >&4
+  if ! IFS= read -r -t 30 answer <&3; then
+    echo "db-harness: FATAL: the maintenance lock session did not answer the heartbeat; aborting active run" >&2
+    exit 143
+  fi
+  if [ "$answer" != "ok" ]; then
+    echo "db-harness: FATAL: the maintenance lock is no longer held; aborting active run" >&2
+    exit 143
+  fi
+}
 
 harness_lock_cleanup() {
-  # Closing the write end of the input FIFO gives the background psql EOF and
-  # it exits, releasing its session locks.
+  # 1. Restore an armed database's connection admission FIRST: a database that
+  #    was closed for the swap must never stay closed because the run died.
+  restore_armed_db_connections
+  # 2. Kill the watchdog BEFORE the lock session goes away, so an ordinary
+  #    shutdown never looks like a dead lock session.
+  if [ -n "$HARNESS_WATCHDOG_PID" ]; then
+    kill "$HARNESS_WATCHDOG_PID" 2>/dev/null || true
+    wait "$HARNESS_WATCHDOG_PID" 2>/dev/null || true
+    HARNESS_WATCHDOG_PID=""
+  fi
+  # 3. Close the FIFOs, stop the lock session, remove the temporary files.
   exec 4>&- 2>/dev/null || true
   exec 3<&- 2>/dev/null || true
   if [ -n "$HARNESS_LOCK_PID" ]; then
@@ -561,18 +687,32 @@ harness_cleanup() {
   :
 }
 trap harness_cleanup EXIT
+# An interrupted run must still run the cleanup (and restore an armed
+# database), and it must exit with the conventional status.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 acquire_harness_locks() {
-  local first second lock_name answer
+  local first second lock_name answer identity
+  LOCK_URL="$(harness_url postgres)"
   HARNESS_LOCK_DIR="$(mktemp -d)"
   mkfifo "$HARNESS_LOCK_DIR/in" "$HARNESS_LOCK_DIR/out"
-  psql -X -q -A -t --no-psqlrc -v ON_ERROR_STOP=1 "$DB_URL" \
+  psql -X -q -A -t --no-psqlrc -v ON_ERROR_STOP=1 "$LOCK_URL" \
     < "$HARNESS_LOCK_DIR/in" > "$HARNESS_LOCK_DIR/out" 2> "$HARNESS_LOCK_DIR/err" &
   HARNESS_LOCK_PID=$!
   # The write end FIRST: the child's stdin open blocks until a writer appears,
   # and only then does it open its stdout for writing.
   exec 4>"$HARNESS_LOCK_DIR/in"
   exec 3<"$HARNESS_LOCK_DIR/out"
+
+  # The lock session must really be in the canonical 'postgres' database.
+  printf "SELECT current_database();\n" >&4
+  if ! IFS= read -r -t 30 answer <&3; then
+    fail 2 "the maintenance lock helper did not answer (see $HARNESS_LOCK_DIR/err)"
+  fi
+  if [ "$answer" != "postgres" ]; then
+    fail 2 "REFUSING: the maintenance lock session is attached to '$answer', not to the canonical 'postgres' database"
+  fi
 
   # Deterministic order, so two runs take the same keys in the same sequence.
   if [[ "$HARNESS_DB_NAME" < "$ISOLATED_DB_NAME" ]]; then
@@ -590,6 +730,44 @@ acquire_harness_locks() {
       fail 2 "REFUSING: another db-harness run holds the maintenance lock for '$lock_name'. Wait for it to finish, or choose another HARNESS_DB_NAME."
     fi
   done
+
+  # The identity of the lock session, for the heartbeat and the watchdog.
+  {
+    cat <<'SQL'
+SELECT pg_backend_pid()::text || '|' || to_char(backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+  FROM pg_stat_activity
+ WHERE pid = pg_backend_pid();
+SQL
+  } >&4
+  if ! IFS= read -r -t 30 identity <&3; then
+    fail 2 "the maintenance lock helper did not report its identity (see $HARNESS_LOCK_DIR/err)"
+  fi
+  LOCK_BACKEND_PID="${identity%%|*}"
+  LOCK_BACKEND_START="${identity#*|}"
+
+  # Both locks must really be granted by THIS session.
+  {
+    cat <<'SQL'
+SELECT count(DISTINCT objid)
+  FROM pg_locks
+ WHERE pid = pg_backend_pid()
+   AND locktype = 'advisory'
+   AND granted
+   AND classid = hashtext('postora_db_harness');
+SQL
+  } >&4
+  if ! IFS= read -r -t 30 answer <&3; then
+    fail 2 "the maintenance lock helper did not report its locks (see $HARNESS_LOCK_DIR/err)"
+  fi
+  if [ "$answer" != "2" ]; then
+    fail 2 "REFUSING: the maintenance lock session does not hold BOTH advisory locks (got '$answer')"
+  fi
+
+  # The watchdog watches the lock session from now on.
+  (
+    harness_lock_watchdog "$LOCK_BACKEND_PID" "$LOCK_BACKEND_START"
+  ) </dev/null &
+  HARNESS_WATCHDOG_PID=$!
 }
 
 # RECREATE A DISPOSABLE DATABASE, SAFELY.
@@ -701,8 +879,26 @@ SQL
     # Close the old database to new connections and terminate the sessions
     # that are still attached to it (pg_cron, pg_net, a leftover client), so
     # the rename cannot fail on an open connection.
+    #
+    # ARM the restore FIRST: the database's OID and its original admission
+    # flag, so that a run that dies between here and the swap puts the
+    # database back exactly as it was - and only for that exact OID.
+    local old_identity
+    old_identity="$(psql "${PSQL_COMMON[@]}" "$DB_URL" -Atq \
+      -v "target_db=$target_db" 2>/dev/null <<'SQL'
+SELECT oid::text || '|' || CASE WHEN datallowconn THEN 'true' ELSE 'false' END
+  FROM pg_catalog.pg_database
+ WHERE datname = :'target_db'
+SQL
+    )" || old_identity=""
+    if [ -n "$old_identity" ]; then
+      ARMED_RESTORE_DB="$target_db"
+      ARMED_RESTORE_OID="${old_identity%%|*}"
+      ARMED_RESTORE_ALLOW="${old_identity#*|}"
+    fi
     if ! psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
       -c "alter database \"$target_db\" with allow_connections false"; then
+      restore_armed_db_connections
       drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" \
         || echo "db-harness: warning: the staging database '$stg_db' was left in place" >&2
       fail 2 "could not close database '$target_db' to new connections"
@@ -723,12 +919,17 @@ SQL
       -c "alter database \"$stg_db\" rename to \"$target_db\"" \
       -c "COMMIT"; then
       # The transaction rolled back: the old database is still the target.
-      psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
-        -c "alter database \"$target_db\" with allow_connections true" >/dev/null 2>&1 || true
+      restore_armed_db_connections
       drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" \
         || echo "db-harness: warning: the staging database '$stg_db' was left in place" >&2
       fail 2 "could not install the disposable database '$target_db'"
     fi
+
+    # The swap replaced the target with a DIFFERENT database (a different OID),
+    # so the armed restore must not touch it: disarm before anything else.
+    ARMED_RESTORE_DB=""
+    ARMED_RESTORE_OID=""
+    ARMED_RESTORE_ALLOW=""
 
     # The swap succeeded: the fresh database is the target again (it allows
     # connections by default), and only now may the backup copy go.
@@ -820,6 +1021,7 @@ STEP="create harness database"
 # The maintenance lock is taken BEFORE anything is created: from here to the
 # end of the run this harness owns both database names.
 acquire_harness_locks
+assert_harness_locks_alive
 recreate_disposable_db "$HARNESS_DB_NAME"
 HARNESS_URL="$(harness_url)"
 # HARNESS_URL carries whatever credentials DB_URL carried. It must never be
@@ -840,6 +1042,7 @@ GOT_DB="$(psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -Atqc "select current_database
 # in the dump: schema-filtered pg_dump emits unconditional CREATE SCHEMA for
 # every schema it carries and NO CREATE EXTENSION statements at all.
 STEP="prep (extensions, public schema, realtime publication)"
+assert_harness_locks_alive
 psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q <<'PREP'
 CREATE SCHEMA IF NOT EXISTS extensions;
 
@@ -974,6 +1177,7 @@ CREATE SCHEMA public;
 CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
 VECTOR_PREP
 
+assert_harness_locks_alive
 grep -v '^CREATE SCHEMA public;$' "$BASELINE" \
   | psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q
 
@@ -1127,6 +1331,7 @@ for f in "${NEW_MIGRATIONS[@]}"; do
   n=$((n + 1))
   STEP="migration $f"
   printf 'db-harness: [%3d/%d] %s\n' "$n" "${#NEW_MIGRATIONS[@]}" "$f"
+  assert_harness_locks_alive
   migration_options=()
   if [ "$f" = "20261113180100_ai_model_catalog_drop_legacy_unique.sql" ]; then
     # First prove an ordinary migration runner cannot contract a live old writer.
@@ -1195,6 +1400,7 @@ fi
 
 # --- 6. seed the one auth user the partner suite needs -----------------------
 STEP="seed auth user"
+assert_harness_locks_alive
 psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -q -c \
   "insert into auth.users (id, email) values ('$SEED_USER_ID', '$SEED_USER_EMAIL') on conflict do nothing"
 
@@ -1249,6 +1455,7 @@ for s in "${SUITES[@]}" "${ISOLATED_SUITES[@]}"; do
   # The harness must STILL own the database it is about to run fixtures in:
   # if something replaced it in the meantime, the suite would run against a
   # database this run does not own.
+  assert_harness_locks_alive
   if [ "$(db_ownership_status "$HARNESS_DB_NAME" "$HARNESS_RUN_ID")" != "owned" ]; then
     fail 2 "REFUSING: the harness database '$HARNESS_DB_NAME' is no longer owned by this run; refusing to run the suite '$s'"
   fi
@@ -1263,6 +1470,7 @@ for s in "${SUITES[@]}" "${ISOLATED_SUITES[@]}"; do
     fi
   done
   echo "db-harness: running suite $s"
+  assert_harness_locks_alive
   if ! psql "${PSQL_COMMON[@]}" "$SUITE_URL" -f "$TESTS_DIR/$s" >"$OUT" 2>"$ERR"; then
     echo "" >&2
     echo "db-harness: SUITE FAILED (sql error): $s" >&2
@@ -1432,6 +1640,7 @@ for s in "${SUITES[@]}" "${ISOLATED_SUITES[@]}"; do
     # Only THIS run's isolated database may be dropped: a concurrent run that
     # replaced it is 'foreign' under the run-scoped check, and is left alone.
     # This teardown is MANDATORY, so a refusal must stop the run.
+    assert_harness_locks_alive
     drop_owned_disposable_db "$ISOLATED_DB_NAME" "$HARNESS_RUN_ID" || exit $?
   fi
 done
@@ -1451,6 +1660,7 @@ if [ ! -f "$E2E_FIXTURE" ]; then
   echo "db-harness: FAIL: E2E fixture $E2E_FIXTURE is missing." >&2
   exit 1
 fi
+assert_harness_locks_alive
 if ! psql "${PSQL_COMMON[@]}" "$HARNESS_URL" -f "$E2E_FIXTURE" >"$OUT" 2>"$ERR"; then
   echo "db-harness: FAIL: installing the E2E fixture failed:" >&2
   sed 's/^/  /' "$ERR" >&2
