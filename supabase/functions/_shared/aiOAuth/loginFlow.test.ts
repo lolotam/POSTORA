@@ -2195,3 +2195,269 @@ Deno.test("Issue #675 round 15: an exhausted save reports poll_too_fast while an
   assertEquals(rows.length, 1, "the replacement poll's row must survive");
   assertEquals(rows[0]?.code_verifier, "cas-replacement");
 });
+
+Deno.test("Issue #675 round 16: a replacement that reports the device code as expired cannot destroy the credentials another worker holds", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start;
+  const originalExpiryMs = start + 10 * 60_000;
+  const { admin, rows, rpcCalls } = fakeAdmin([
+    {
+      state: "dev-interleaved-expiry",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-ix",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  let fetchCalls = 0;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => nowMs,
+    fetch: () => {
+      fetchCalls += 1;
+      if (fetchCalls === 1) {
+        // Worker A: the provider issues the credentials, but only after the
+        // bounded work lease already expired.
+        nowMs = start + 85_000;
+        return Promise.resolve(Response.json({ access_token: "a1", refresh_token: "r1", expires_in: 3600 }));
+      }
+      // Worker B (the replacement): the device code is already redeemed.
+      return Promise.resolve(Response.json({ error: "expired_token" }));
+    },
+  };
+
+  const baseRpc = admin.rpc.bind(admin);
+  let interleaved = false;
+  deps.admin = {
+    from: admin.from.bind(admin),
+    rpc: async (name: string, args: Record<string, unknown>) => {
+      if (name === "consume_state_and_save_ai_oauth_credentials" && !interleaved) {
+        interleaved = true;
+        // The replacement poll lands while this worker's save is in flight: it
+        // polls the same single-use device code and the provider reports it as
+        // expired, because this worker already redeemed it.
+        await pollDeviceLogin(deps, "kimi-coding", "dev-interleaved-expiry", "user-1");
+      }
+      return baseRpc(name, args);
+    },
+  } as never;
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-interleaved-expiry", "user-1");
+  assertEquals(res.status, "connected", "the worker that holds the credentials must still store them");
+  assertEquals(rows.length, 0);
+  assertEquals(fetchCalls, 2, "neither worker may poll the provider twice");
+  const consumeCalls = rpcCalls.filter((c) => c.name === "consume_state_and_save_ai_oauth_credentials");
+  assertEquals(consumeCalls.length, 2);
+  assert(
+    consumeCalls[0]?.args.p_expected_code_verifier !== consumeCalls[1]?.args.p_expected_code_verifier,
+    "the retry must run under the nonce that owns the row now",
+  );
+  assertEquals(consumeCalls[1]?.args.p_credentials, {
+    access: "a1",
+    refresh: "r1",
+    expires: start + 3_300_000,
+  });
+
+  // A later poll on the same attempt must not reach the provider either.
+  const later = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-interleaved-expiry", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(later.code, "invalid_state");
+  assertEquals(fetchCalls, 2);
+});
+
+Deno.test("Issue #675 round 16: a provider-reported expiry is never polled upstream again", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 10 * 60_000;
+  const recoveryUntilMs = start + 120_000;
+  const terminalRow = (leaseUntilMs: number) => ({
+    state: "dev-terminal",
+    provider_code: "kimi-coding",
+    scope_kind: "platform",
+    user_id: "user-1",
+    code_verifier: "cas-terminal",
+    return_to: JSON.stringify({
+      kind: "device_code",
+      provider: "kimi-coding",
+      deviceCode: "dc-tm",
+      intervalSec: 5,
+      nextPollAt: leaseUntilMs,
+      leaseUntilMs,
+      expiresAtMs: originalExpiryMs,
+      terminalStatus: "expired",
+    }),
+    expires_at: new Date(originalExpiryMs).toISOString(),
+  });
+
+  const live = fakeAdmin([terminalRow(recoveryUntilMs)]);
+  let fetchCalls = 0;
+  const liveDeps: LoginDeps = {
+    admin: live.admin as never,
+    now: () => start + 1_000,
+    fetch: () => {
+      fetchCalls += 1;
+      return Promise.resolve(Response.json({}));
+    },
+  };
+
+  const res = await pollDeviceLogin(liveDeps, "kimi-coding", "dev-terminal", "user-1");
+  assertEquals(res.status, "expired");
+  assertEquals(fetchCalls, 0, "a terminal session must never reach the provider");
+  assertEquals(live.rows.length, 1, "the recovery window keeps the row for the worker that holds the credentials");
+
+  // Past the recovery window the spent row is dropped instead of staying pollable.
+  const closed = fakeAdmin([terminalRow(start - 1_000)]);
+  const closedDeps: LoginDeps = {
+    admin: closed.admin as never,
+    now: () => start + 1_000,
+    fetch: () => {
+      fetchCalls += 1;
+      return Promise.resolve(Response.json({}));
+    },
+  };
+  const expired = await pollDeviceLogin(closedDeps, "kimi-coding", "dev-terminal", "user-1");
+  assertEquals(expired.status, "expired");
+  assertEquals(fetchCalls, 0);
+  assertEquals(closed.rows.length, 0, "the spent device code must not stay pollable");
+});
+
+Deno.test("Issue #675 round 16: an exhausted save deletes the released replacement row so the spent code is not left pollable", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start;
+  const originalExpiryMs = start + 10 * 60_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-released-cleanup",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-rc",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  const baseRpc = admin.rpc.bind(admin);
+  const patchedAdmin = {
+    from: admin.from.bind(admin),
+    rpc: (name: string, args: Record<string, unknown>) => {
+      if (name === "consume_state_and_save_ai_oauth_credentials") {
+        // The replacement poll releases the row (rotating the nonce and clearing
+        // its lease) while the save is in flight.
+        rows[0].code_verifier = "cas-replacement";
+        rows[0].return_to = JSON.stringify({
+          kind: "device_code",
+          provider: "kimi-coding",
+          deviceCode: "dc-rc",
+          intervalSec: 5,
+          nextPollAt: start + 120_000,
+          expiresAtMs: originalExpiryMs,
+        });
+      }
+      return baseRpc(name, args);
+    },
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => nowMs,
+    fetch: () => {
+      nowMs = start + 85_000;
+      return Promise.resolve(Response.json({ access_token: "a1", refresh_token: "r1", expires_in: 3600 }));
+    },
+  };
+
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-released-cleanup", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "invalid_state");
+  assertEquals(rows.length, 0, "the spent device code must not be left pollable");
+});
+
+Deno.test("Issue #675 round 16: a failed save under the replacement's nonce cleans the spent row up", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start;
+  const originalExpiryMs = start + 10 * 60_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-failed-replacement",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-fr",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  const baseRpc = admin.rpc.bind(admin);
+  let calls = 0;
+  const patchedAdmin = {
+    from: admin.from.bind(admin),
+    rpc: (name: string, args: Record<string, unknown>) => {
+      if (name === "consume_state_and_save_ai_oauth_credentials") {
+        calls += 1;
+        if (calls === 1) {
+          // The replacement poll took the row with an active lease...
+          rows[0].code_verifier = "cas-replacement";
+          rows[0].expires_at = new Date(start + 200_000).toISOString();
+          rows[0].return_to = JSON.stringify({
+            kind: "device_code",
+            provider: "kimi-coding",
+            deviceCode: "dc-fr",
+            intervalSec: 5,
+            nextPollAt: start + 120_000,
+            leaseUntilMs: start + 200_000,
+            expiresAtMs: originalExpiryMs,
+          });
+          return baseRpc(name, args);
+        }
+        // ...and the retry save under its nonce fails.
+        return { data: null, error: { message: "vault unavailable" } };
+      }
+      return baseRpc(name, args);
+    },
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => nowMs,
+    fetch: () => {
+      nowMs = start + 85_000;
+      return Promise.resolve(Response.json({ access_token: "a1", refresh_token: "r1", expires_in: 3600 }));
+    },
+  };
+
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-failed-replacement", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "exchange_failed");
+  assertEquals(rows.length, 0, "the spent device code must not be left pollable");
+});
