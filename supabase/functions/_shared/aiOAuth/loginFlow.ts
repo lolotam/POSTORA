@@ -1937,12 +1937,21 @@ export async function pollDeviceLogin(
   }
   const minRequiredLeaseEnd = pollNow + POLL_WORK_TIMEOUT_MS + POLL_SAVE_MARGIN_MS;
   // The WORK lease is what fences the credential save, so it is what must
-  // cover the bounded upstream work and the save that follows it. The session
-  // expiry is NOT a work margin (it can be minutes away), and the cooldown is
-  // not one either: a provider may hand out a huge interval, which would let
-  // the check pass while the work lease is already too short to save.
+  // cover the bounded upstream work AND the save that follows it. The session
+  // expiry is NOT a work margin (it can be minutes away).
+  //
+  // The COOLDOWN (leasedState.nextPollAt) is deliberately NOT part of this
+  // check: it is the earliest time the NEXT poll may start, not a deadline
+  // for this one, and it is derived from the claim's own start
+  // (leaseStartNow + max(intervalSec, POLL_LEASE_MS)) rather than from the
+  // work that still has to happen. Comparing the two refuses a perfectly
+  // healthy poll as soon as the claim took a few seconds (nextPollAt is at
+  // least 50s out while the requirement is 45s past pollNow), even though the
+  // work lease still has the whole upstream request and save inside it.
+  // Competing polls are fenced by the LEASE, not by the cooldown: the next
+  // poll is blocked until Math.max(attempt.nextPollAt, attempt.leaseUntilMs).
   const workLeaseUntilMs = leasedState.leaseUntilMs ?? 0;
-  if (workLeaseUntilMs < minRequiredLeaseEnd || leasedState.nextPollAt < minRequiredLeaseEnd) {
+  if (workLeaseUntilMs < minRequiredLeaseEnd) {
     await releasePollLease(deps, provider, attemptId, userId, nextCasVersion, {
       ...attempt,
       expiresAtMs: originalExpiresAtMs,

@@ -290,6 +290,25 @@ case "$HARNESS_DB_NAME" in
   Allowed: lowercase letters, digits and underscore. This value is
   interpolated into DROP DATABASE." ;;
 esac
+# THE DISPOSABLE NAMING CONTRACT, repository-wide.
+#
+# The harness database is dropped and recreated by this script, and the SQL
+# suites that disconnect a canonical provider refuse to run against anything
+# that is not a disposable harness database. Both sides enforce the SAME
+# contract, so the rule lives here too: a throwaway harness database must
+# start with a lowercase letter, use only [a-z0-9_], and end in '_harness'.
+#
+# The glob runs under LC_ALL=C (exported above), so the character classes are
+# byte-wise and never locale-dependent.
+case "$HARNESS_DB_NAME" in
+  [a-z]*_harness) : ;;
+  * )
+    fail 2 "REFUSING: HARNESS_DB_NAME='$HARNESS_DB_NAME' does not follow the disposable naming contract.
+  A throwaway harness database must start with a lowercase letter, use only
+  [a-z0-9_], and end in '_harness' (for example 'partner_api_harness').
+  This script drops and creates that database, and the SQL suites that refuse
+  to touch a shared database check the same contract." ;;
+esac
 if prod_like "$HARNESS_DB_NAME"; then
   fail 2 "REFUSING: harness database name '$HARNESS_DB_NAME' looks production-like.
   This script drops and creates databases. Point it at a throwaway server."

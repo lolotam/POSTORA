@@ -1693,10 +1693,12 @@ Deno.test("Issue #675 round 8: slow CAS losing upstream lease margin releases CA
   let nowCalls = 0;
   const deps: LoginDeps = {
     admin: admin as never,
-    // Calls 1-3 build a 50s lease from start; CAS stalls 15s so pollNow leaves only 35s (< POLL_WORK_TIMEOUT_MS=40s).
+    // Calls 1-3 build the 80s work lease from start; the CAS claim stalls 40s,
+    // so the lease has only 40s left - less than the 45s the bounded upstream
+    // request AND the credential save behind it need.
     now: () => {
       nowCalls += 1;
-      return nowCalls <= 3 ? start : start + 15_000;
+      return nowCalls <= 3 ? start : start + 40_000;
     },
     fetch: neverFetch(),
   };
@@ -1710,8 +1712,58 @@ Deno.test("Issue #675 round 8: slow CAS losing upstream lease margin releases CA
   assertEquals(rows[0]?.expires_at, originalExpiry);
   assertEquals(rows[0]?.code_verifier === "cas-0", false);
   const releasedState = JSON.parse(String(rows[0]?.return_to)) as { nextPollAt: number; leaseUntilMs?: number };
-  assertEquals(releasedState.nextPollAt, start + 20_000);
+  assertEquals(releasedState.nextPollAt, start + 45_000);
   assertEquals(releasedState.leaseUntilMs, undefined);
+});
+
+Deno.test("Issue #685 round 30: a modest claim latency still polls the provider instead of refusing", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 10 * 60_000;
+  const { admin, rows, rpcCalls } = fakeAdmin([
+    {
+      state: "dev-claim-latency",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-cl",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  let nowCalls = 0;
+  let upstreamFetches = 0;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    // The CAS claim takes 6 seconds: the cooldown (leaseStartNow + 50s) is then
+    // already behind pollNow + 45s, while the work lease (leaseStartNow + 80s)
+    // still covers the upstream request and the save behind it.
+    now: () => {
+      nowCalls += 1;
+      return nowCalls <= 3 ? start : start + 6_000;
+    },
+    fetch: () => {
+      upstreamFetches += 1;
+      return Promise.resolve(Response.json({ access_token: "a1", refresh_token: "r1", expires_in: 3600 }));
+    },
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-claim-latency", "user-1");
+  assertEquals(res.status, "connected");
+  assertEquals(upstreamFetches, 1, "the provider is polled exactly once");
+  assertEquals(
+    rpcCalls.filter((c) => c.name === "consume_state_and_save_ai_oauth_credentials").length,
+    1,
+    "the credentials are stored once",
+  );
+  assertEquals(rows.length, 0, "the consumed session row is gone");
 });
 
 Deno.test("Issue #675 round 9 (27baa947): leaseUntilMs prevents CAS rotation even after nextPollAt cooldown while first poll is still saving", async () => {

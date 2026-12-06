@@ -56,9 +56,17 @@
 -- except a disposable harness database - and it refuses BEFORE any setup, so
 -- a shared database fails fast without a single row being touched.
 --
--- The name rule is the one the other race runners in this repository use
--- (scripts/ci/test-meta-owned-analytics-races.py): a disposable database whose
--- name ends in '_harness'.
+-- The name rule is the repository-wide disposable naming contract:
+-- ^[a-z][a-z0-9_]*_harness$ - a database that starts with a lowercase letter,
+-- uses only [a-z0-9_] and ends in '_harness'.
+--
+-- The SAME contract is enforced on the other side of the door, so a database
+-- that reaches this file can never be a shared one:
+--   * scripts/db-harness.sh refuses to drop and create a HARNESS_DB_NAME that
+--     does not follow it (the harness database is created and dropped there);
+--   * the race runners require it too
+--     (scripts/ci/test-meta-owned-analytics-races.py,
+--      scripts/ci/test-instagram-capability-settlement-races.py).
 DO $aoasc_disposable_guard$
 DECLARE
   v_db text := current_database();
@@ -83,6 +91,11 @@ END $aoasc_disposable_guard$;
 -- id of the secret that connection points at. A canonical 'xai' connection
 -- that belongs to a real user is NEVER deleted here - the precheck below
 -- refuses the run instead, loudly, without touching it.
+--
+-- ORDER: the connections first, then their Vault secrets, then the temporary
+-- provider. The connections reference ai_providers.provider_code, so the
+-- provider row cannot go before them - deleting it first would abort the
+-- whole cleanup on the foreign key and leave the leftovers behind.
 DO $aoasc_preflight_cleanup$
 DECLARE
   v_secret_ids uuid[];
@@ -90,9 +103,6 @@ BEGIN
   DROP FUNCTION IF EXISTS public.aoasc_test_run_disconnect();
   DROP FUNCTION IF EXISTS public.aoasc_test_wait_advisory_contender(text, text);
   DROP FUNCTION IF EXISTS public.aoasc_test_wait_row_lock_contender(text);
-
-  DELETE FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai';
-  DELETE FROM public.oauth_states WHERE state LIKE 'aoasc-%';
 
   SELECT COALESCE(array_agg(credentials_secret_id), '{}'::uuid[])
     INTO v_secret_ids
@@ -107,6 +117,9 @@ BEGIN
   IF to_regclass('vault.secrets') IS NOT NULL THEN
     DELETE FROM vault.secrets WHERE id = ANY(v_secret_ids);
   END IF;
+
+  DELETE FROM public.oauth_states WHERE state LIKE 'aoasc-%';
+  DELETE FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai';
 END $aoasc_preflight_cleanup$;
 
 -- THE PRECHECK.
@@ -228,6 +241,9 @@ BEGIN
   VALUES
     ('aoasc_tx_prov', 'AOASC Tx Provider', 'https://api.x.ai/v1', 'XAI_API_KEY', 'openai', true, false);
 
+  -- A no-op in a clean database: the precheck above already proved that no
+  -- canonical 'xai' connection exists. It stays (inside this rolled-back
+  -- transaction) so the assertions below read an empty connection table.
   DELETE FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai';
 
   -- Expired state row is refused and purged inside the locked RPC
@@ -264,7 +280,7 @@ BEGIN
     'aoasc-pkce-1', 'xai', 'aoasc_tx_prov', v_user,
     v_marker, NULL,
     '{"access":"a1","refresh":"r1","expires":100}'::jsonb,
-    'acct-1', now() + interval '1 hour'
+    'aoasc-acct-1', now() + interval '1 hour'
   );
   IF v_saved IS DISTINCT FROM true THEN
     RAISE EXCEPTION 'FAIL: valid PKCE consume returned %, expected true', v_saved;
@@ -282,7 +298,7 @@ BEGIN
     'aoasc-pkce-1', 'xai', 'aoasc_tx_prov', v_user,
     v_marker, NULL,
     '{"access":"a2","refresh":"r2","expires":200}'::jsonb,
-    'acct-replay', now() + interval '2 hours'
+    'aoasc-acct-replay', now() + interval '2 hours'
   );
   IF v_saved IS DISTINCT FROM false THEN
     RAISE EXCEPTION 'FAIL: replay on consumed state returned %, expected false', v_saved;
@@ -382,7 +398,7 @@ BEGIN
     'aoasc-dev-1', 'xai', 'aoasc_tx_prov', v_user,
     NULL, 'cas-good',
     '{"access":"a-dev","refresh":"r-dev","expires":500}'::jsonb,
-    'dev-acct', now() + interval '1 hour'
+    'aoasc-dev-acct', now() + interval '1 hour'
   );
   IF v_saved IS DISTINCT FROM true THEN
     RAISE EXCEPTION 'FAIL: matching CAS nonce returned %, expected true', v_saved;
@@ -658,7 +674,7 @@ SELECT extensions.dblink_send_query(
     '0e5eeee1-0000-4000-8000-000000000001'::uuid,
     NULL, 'cas-rowlock',
     '{"access":"a-rl","refresh":"r-rl","expires":999}'::jsonb,
-    'rl-acct', now() + interval '1 hour', clock_timestamp()
+    'aoasc-rl-acct', now() + interval '1 hour', clock_timestamp()
   )$q$
 );
 SELECT public.aoasc_test_wait_row_lock_contender('postora_aoasc_sess_2');
@@ -757,13 +773,14 @@ DROP FUNCTION
   public.aoasc_test_wait_advisory_contender(text, text),
   public.aoasc_test_wait_row_lock_contender(text);
 
-DELETE FROM public.oauth_states WHERE state LIKE 'aoasc-%';
-DELETE FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai';
-
 -- Leave nothing behind - but only what THIS suite owns. The connections it
 -- created carry an 'aoasc-' account label, and their Vault secrets go with
 -- them BY ID. A canonical 'xai' connection that belongs to a real user is
 -- never touched.
+--
+-- ORDER: the connections first, then their Vault secrets, then the temporary
+-- provider - the connections reference ai_providers.provider_code, so the
+-- provider row cannot go before them.
 DO $aoasc_final_cleanup$
 DECLARE
   v_secret_ids uuid[];
@@ -781,6 +798,9 @@ BEGIN
   IF to_regclass('vault.secrets') IS NOT NULL THEN
     DELETE FROM vault.secrets WHERE id = ANY(v_secret_ids);
   END IF;
+
+  DELETE FROM public.oauth_states WHERE state LIKE 'aoasc-%';
+  DELETE FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai';
 END $aoasc_final_cleanup$;
 
 \echo '=== ai_oauth_atomic_state_consume: ALL CHECKS PASSED ==='
