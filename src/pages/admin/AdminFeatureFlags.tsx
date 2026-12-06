@@ -4,7 +4,7 @@ import { AdminLayout } from "@/components/admin/AdminLayout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Loader2, RefreshCw, Plus, Video, Shrink, Crop, Sparkles, Hash, Image, PenTool, FileCheck, ImageIcon, FileText, ListOrdered, ZoomIn, Mail, Crown, Unlock, Bug, Wrench, Instagram, RotateCcw, Pencil, Share2, Link, MessageSquare, MapPin, Film, Settings2, Users, Facebook, MessageCircle, Music, Youtube, Linkedin, Twitter, Globe, BookOpen, Clock, ExternalLink, Megaphone, ShoppingBag, Headphones, BarChart3, AtSign } from "lucide-react";
+import { Loader2, RefreshCw, Plus, Video, Shrink, Crop, Sparkles, Hash, Image, PenTool, FileCheck, ImageIcon, FileText, ListOrdered, ZoomIn, Mail, Crown, Unlock, Bug, Wrench, Instagram, RotateCcw, Pencil, Share2, Link, MessageSquare, MapPin, Film, Settings2, Users, Facebook, MessageCircle, Music, Youtube, Linkedin, Twitter, Globe, BookOpen, Clock, ExternalLink, Megaphone, ShoppingBag, Headphones, BarChart3, AtSign, KeyRound } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/useAuth";
@@ -42,6 +42,7 @@ const FEATURE_FLAGS = [
   { key: "feature_title_required", label: "Title Required", description: "Require a title for all media posts with configurable character limit", icon: FileText, hasCharacterLimit: true },
   { key: "feature_media_counter", label: "Media Counter", description: "Show media counter indicator in post creation", icon: ListOrdered },
   { key: "feature_atlascloud_upscale", label: "AtlasCloud 4K Upscaling", description: "Enable premium 4K image upscaling via AtlasCloud API", icon: ZoomIn },
+  { key: "feature_byok_providers", label: "Your AI Providers (BYOK)", description: "Let users add their own OpenAI, Anthropic, Gemini or OpenRouter keys under Settings and choose how requests are routed", icon: KeyRound },
   { key: "feature_email_notifications", label: "Email Notifications", description: "Token expiry warnings, connection alerts & announcements", icon: Mail },
   { key: "feature_weekly_summary", label: "Weekly Summary", description: "Receive a weekly report of your activity", icon: FileText },
   { key: "feature_platform_access", label: "Platform Access", description: "Show Platform Access overview card on the Profiles page", icon: Crown },
@@ -112,6 +113,7 @@ const DEFAULT_CATEGORIES: Record<string, string> = {
   feature_ai_thumbnails: "AI",
   feature_ai_image: "AI",
   feature_atlascloud_upscale: "AI",
+  feature_byok_providers: "AI",
   feature_instagram_via_facebook: "Social",
   feature_reuse_post_data: "Social",
   feature_platform_access: "Social",
