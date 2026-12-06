@@ -67,6 +67,30 @@ Deno.test("the job source reaches the run input", async () => {
   assertEquals([seen[2].source, seen[2].byoLimitsChecked, seen[2].byoModel], [undefined, undefined, undefined]);
 });
 
+Deno.test("the own-account model is re-read from the live catalogue", async () => {
+  const seen: ImageJobInput[] = [];
+  const capture = (j: ImageJobInput) => { seen.push(j); return { kind: "lease_lost" } as const; };
+  const byoJob: ClaimedImageJob = { id: "j4", user_id: "u1", claim_token: "t4",
+    params: { prompt: "cat", image_source: "byo", requestedModel: "my-model", byo_model_metadata: { parameters: [] } } };
+  await runAiImageWorker(ports({
+    run: async (j) => capture(j),
+    resolveByoModel: async (userId, modelId) => ({ modelId, metadata: { parameters: ["live"] } }),
+  }, [byoJob]).p);
+  assertEquals(seen[0].byoModel, { modelId: "my-model", metadata: { parameters: ["live"] } });
+});
+
+Deno.test("an own-account model that cannot be re-read falls back to the job params", async () => {
+  const seen: ImageJobInput[] = [];
+  const capture = (j: ImageJobInput) => { seen.push(j); return { kind: "lease_lost" } as const; };
+  const byoJob: ClaimedImageJob = { id: "j5", user_id: "u1", claim_token: "t5",
+    params: { prompt: "cat", image_source: "byo", requestedModel: "my-model", byo_model_metadata: { parameters: [] } } };
+  await runAiImageWorker(ports({
+    run: async (j) => capture(j),
+    resolveByoModel: async () => null,
+  }, [byoJob]).p);
+  assertEquals(seen[0].byoModel, { modelId: "my-model", metadata: { parameters: [] } });
+});
+
 Deno.test("a thrown run (including a missing payload) fails through describeImageFailure", async () => {
   const { p, completed } = ports({ loadReferences: async () => { throw new Error("payload missing for j1"); } });
   await runAiImageWorker(p);
