@@ -43,6 +43,18 @@ vi.mock("@/hooks/useAiImageAccess", () => ({
   useAiImageAccess: () => mockState.access,
 }));
 
+// The own account is not connected here, so no source is sent.
+vi.mock("@/hooks/useAiImageSource", () => ({
+  useAiImageSource: () => ({
+    connected: false,
+    account: null,
+    saved: { imageSource: null, byoModelId: null },
+    save: vi.fn(),
+    loadError: false,
+    reload: vi.fn(),
+  }),
+}));
+
 // The generator renders the resolved admin chain and the pickers; neither is
 // under test here, so both are stubbed.
 vi.mock("@/components/ai/ResolvedModelCards", () => ({
