@@ -380,7 +380,10 @@ VALUES
    '{"kind":"pkce","exchanging":true}', clock_timestamp() + interval '5 minutes');
 
 SELECT extensions.dblink_exec('aoasc_sess_1', 'BEGIN');
-SELECT extensions.dblink_exec('aoasc_sess_1', 'SELECT public.delete_ai_oauth_connection(''xai'')');
+SELECT extensions.dblink_exec(
+  'aoasc_sess_1',
+  $q$DO $$ BEGIN PERFORM public.delete_ai_oauth_connection('xai'); END $$ $q$
+);
 SELECT extensions.dblink_send_query(
   'aoasc_sess_2',
   $q$SELECT public.consume_state_and_save_ai_oauth_credentials(

@@ -1217,8 +1217,9 @@ Deno.test("Issue #675 round 5: abandoned poll lease cannot extend device session
     fetch: () => Promise.resolve(Response.json({ error: "authorization_pending" })),
   };
 
-  // Replacement poll starts AFTER originalExpiryMs, BEFORE the bumped row.expires_at: must expire immediately!
-  nowMs = start + 25_000;
+  // Replacement poll arrives after both originalExpiryMs (start+20s) and the abandoned CAS lease
+  // window (nextPollAt=start+60s), BEFORE the bumped row.expires_at (start+90s): must expire & delete!
+  nowMs = start + 65_000;
   const res = await pollDeviceLogin(deps, "kimi-coding", "dev-abandoned-1", "user-1");
   assertEquals(res.status, "expired");
   assertEquals(rows.length, 0);
@@ -1255,4 +1256,65 @@ Deno.test("Issue #675 round 5: abandoned poll lease cannot extend device session
   const expired2 = await pollDeviceLogin(deps2, "kimi-coding", "dev-abandoned-2", "user-1");
   assertEquals(expired2.status, "expired");
   assertEquals(rows2.length, 0);
+});
+
+Deno.test("Issue #675 round 6: post-deadline poll refuses new work instead of deleting an active in-flight lease", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start + 18_000;
+  const originalExpiryMs = start + 20_000;
+  const { admin, rows, rpcCalls } = fakeAdmin([
+    {
+      state: "dev-inflight-1",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-inflight-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-inflight",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  let resolveUpstream!: (res: Response) => void;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => nowMs,
+    fetch: () => new Promise<Response>((resolve) => { resolveUpstream = resolve; }),
+  };
+
+  // Poll #1 starts before originalExpiryMs and holds the active CAS lease while waiting upstream.
+  const firstPollPromise = pollDeviceLogin(deps, "kimi-coding", "dev-inflight-1", "user-1");
+  await new Promise((r) => setTimeout(r, 0));
+  assertEquals(rows.length, 1);
+
+  // Poll #2 arrives past originalExpiryMs while Poll #1 is still in flight: must reject with poll_too_fast
+  // and leave Poll #1's active lease intact!
+  nowMs = start + 22_000;
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-inflight-1", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "poll_too_fast");
+  assertEquals(rows.length, 1);
+
+  // Poll #1 completes upstream approval at start + 24_000 and saves credentials cleanly.
+  nowMs = start + 24_000;
+  resolveUpstream(
+    Response.json({
+      access_token: "acc-inflight",
+      refresh_token: "ref-inflight",
+      expires_in: 3600,
+    }),
+  );
+  const done = await firstPollPromise;
+  assertEquals(done.status, "connected");
+  assertEquals(rpcCalls.length, 1);
+  assertEquals(rpcCalls[0]?.name, "consume_state_and_save_ai_oauth_credentials");
+  assertEquals(rows.length, 0);
 });

@@ -12,11 +12,16 @@
 --   1. Pause scheduled automatic edge deploys (/etc/dokploy/postora-edge-deploy.paused)
 --      before merging so postora-edge-deploy.sh cannot ship loginFlow.ts before
 --      this migration is applied and reloaded by PostgREST.
---   2. Apply this migration (public.save_ai_oauth_credentials stays intact so
---      already-running Edge Functions keep working across the brief window, and
---      public.delete_ai_oauth_connection keeps its exact (text) -> void signature).
---   3. Drain any in-flight finish / poll requests on pre-atomic Edge workers,
---      then unpause / run postora-edge-deploy.sh to ship the updated handlers.
+--   2. Stop admission of new `finish` / `poll` requests on legacy Edge workers BEFORE
+--      draining (set system_settings.value = 'false'::jsonb WHERE key =
+--      'feature_ai_provider_oauth', which makes handler.ts refuse start/finish/poll
+--      with 409 oauth_disabled while leaving disconnect enabled), then wait for any
+--      already-admitted in-flight `finish` / `poll` requests to drain.
+--   3. Snapshot DB, apply this migration (public.save_ai_oauth_credentials stays
+--      intact for compatibility and public.delete_ai_oauth_connection keeps its exact
+--      (text) -> void signature), and confirm PostgREST schema reload.
+--   4. Unpause / run postora-edge-deploy.sh so all serving workers run the atomic
+--      handlers, then restore `feature_ai_provider_oauth` to its prior value.
 BEGIN;
 
 CREATE OR REPLACE FUNCTION public.consume_state_and_save_ai_oauth_credentials(

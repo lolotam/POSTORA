@@ -35,15 +35,16 @@ const PKCE_CLAIM_TTL_MS = EXCHANGE_TIMEOUT_MS + 30_000;
 const POLL_WORK_TIMEOUT_MS = 40_000;
 const POLL_LEASE_MS = POLL_WORK_TIMEOUT_MS + 10_000;
 // Rollout note (#669 review, #675):
-// 1. Apply migration `20261206120000_ai_oauth_atomic_state_consume.sql` (while
-//    pausing scheduled edge deploys via `/etc/dokploy/postora-edge-deploy.paused`)
-//    and confirm PostgREST reloaded before syncing this edge code so `finishLogin`
-//    and `pollDeviceLogin` never call a missing RPC after spending an upstream code.
-// 2. Drain in-flight `finish` and `poll` requests from any pre-atomic handler (as
-//    well as any pre-marker `finish` handler) before syncing the live volume or
-//    relying on the new SQL-atomic `disconnect` guarantee: a pre-atomic handler
-//    that already deleted its `oauth_states` row could otherwise still call the
-//    legacy `save_ai_oauth_credentials` RPC across cutover.
+// 1. Pause scheduled edge deploys via `/etc/dokploy/postora-edge-deploy.paused`.
+// 2. Stop admission of new `finish` / `poll` requests on legacy Edge workers BEFORE
+//    draining (`system_settings.value = 'false'::jsonb` for `feature_ai_provider_oauth`,
+//    which makes `handler.ts` return `409 oauth_disabled` while leaving `disconnect`
+//    available), then wait for any active in-flight `finish` / `poll` requests to
+//    drain so no pre-atomic worker can still call `save_ai_oauth_credentials`.
+// 3. Snapshot DB, apply `20261206120000_ai_oauth_atomic_state_consume.sql`, and
+//    confirm PostgREST reloaded schema.
+// 4. Unpause / run `postora-edge-deploy.sh`, verify all serving workers run the
+//    updated handlers, and restore `feature_ai_provider_oauth`.
 const PKCE_EXCHANGING_MARKER = '{"kind":"pkce","exchanging":true}';
 
 function formatExchangeHttpError(
@@ -473,7 +474,8 @@ export async function pollDeviceLogin(
   }
   const row = read.data as { code_verifier: string; return_to: unknown; expires_at: string };
   const now = deps.now();
-  if (new Date(row.expires_at).getTime() <= now) {
+  const rowExpiresAtMs = new Date(row.expires_at).getTime();
+  if (rowExpiresAtMs <= now) {
     await deleteDeviceStateRow(deps, attemptId, userId, row.code_verifier);
     await deleteExpiredStateRows(deps);
     return { status: "expired", message: "Device login expired. Start sign-in again." };
@@ -482,8 +484,14 @@ export async function pollDeviceLogin(
   const attempt = parseStoredDeviceState(row.return_to, provider);
   const originalExpiresAtMs = Number.isFinite(attempt.expiresAtMs)
     ? attempt.expiresAtMs
-    : new Date(row.expires_at).getTime();
+    : rowExpiresAtMs;
   if (originalExpiresAtMs <= now) {
+    // A second poll arriving after the authorization deadline must NOT delete an
+    // active in-flight CAS lease that started before the deadline; refuse new
+    // work instead so the owning poll's bounded completion can finish or clean up.
+    if (rowExpiresAtMs > originalExpiresAtMs && now < attempt.nextPollAt) {
+      throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
+    }
     await deleteDeviceStateRow(deps, attemptId, userId, row.code_verifier);
     await deleteExpiredStateRows(deps);
     return { status: "expired", message: "Device login expired. Start sign-in again." };
@@ -552,6 +560,10 @@ export async function pollDeviceLogin(
   }
 
   if (outcome.status === "pending") {
+    if (originalExpiresAtMs <= deps.now()) {
+      await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion);
+      return { status: "expired", message: "Device login expired. Start sign-in again." };
+    }
     const stillActive = await releasePollLease(deps, provider, attemptId, userId, nextCasVersion, {
       ...attempt,
       expiresAtMs: originalExpiresAtMs,
@@ -563,6 +575,10 @@ export async function pollDeviceLogin(
     return { status: "pending", intervalSec: outcome.intervalSec };
   }
   if (outcome.status === "slow_down") {
+    if (originalExpiresAtMs <= deps.now()) {
+      await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion);
+      return { status: "expired", message: "Device login expired. Start sign-in again." };
+    }
     const stillActive = await releasePollLease(deps, provider, attemptId, userId, nextCasVersion, {
       ...attempt,
       expiresAtMs: originalExpiresAtMs,
