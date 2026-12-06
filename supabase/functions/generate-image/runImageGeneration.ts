@@ -554,8 +554,10 @@ export async function generateWithAtlasCloud(
   };
   const submitted = await submitAtlasJob({ ...call, body });
   if (!submitted.ok) {
-    // A submit that timed out may have been accepted and billed upstream.
-    if (submitted.kind === "timeout") {
+    // A submit that timed out, or one the provider never confirmed, may have
+    // been accepted and billed upstream. The chain stops here: a fallback model
+    // would bill a second image for the same request.
+    if (submitted.kind === "timeout" || submitted.kind === "unconfirmed") {
       throw new ProviderOutcomeUnknownError(`AtlasCloud did not confirm the image job: ${submitted.detail}`);
     }
     throw new Error(atlasFailureText(submitted.kind, submitted.detail));
