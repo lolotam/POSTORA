@@ -87,9 +87,10 @@ export interface LandingPricingProps {
 }
 
 export default function LandingPricing({ offerStatus: offerStatusProp }: LandingPricingProps = {}) {
-  const { t } = useTranslation("billing");
-  const { t: tLanding } = useTranslation("landing");
-  const pricingPlans = buildPricingPlans(tLanding);
+  // One namespace per file: the i18n coverage check resolves every t() call in a file against a
+  // single namespace, so the offer strings this card shares with billing are copied into landing.
+  const { t } = useTranslation("landing");
+  const pricingPlans = buildPricingPlans(t);
   const { user } = useAuth();
   const { firstMonthOfferEligible, isLoading: isSubscriptionLoading } = useSubscription({
     includeOfferEligibility: true,
@@ -109,9 +110,9 @@ export default function LandingPricing({ offerStatus: offerStatusProp }: Landing
   return (
     <section id="pricing" className="relative z-10 container mx-auto px-6 pb-32 scroll-mt-20">
       <Reveal className="text-center mb-16">
-        <GradientHeading preset="sky-violet-pink">{tLanding("pricing.heading", "Clear pricing")}</GradientHeading>
+        <GradientHeading preset="sky-violet-pink">{t("pricing.heading", "Clear pricing")}</GradientHeading>
         <p className="mt-4 text-muted-foreground max-w-xl mx-auto">
-          {tLanding("pricing.subheading", "Start free and upgrade when you need to.")}
+          {t("pricing.subheading", "Start free and upgrade when you need to.")}
         </p>
       </Reveal>
 
@@ -131,7 +132,7 @@ export default function LandingPricing({ offerStatus: offerStatusProp }: Landing
                 {plan.popular && (
                   <div className="absolute -top-3 left-1/2 -translate-x-1/2">
                     <span className="px-3 py-1 rounded-full text-white text-xs font-medium shadow-lg bg-neutral-900 dark:bg-neutral-800">
-                      {tLanding("pricing.mostPopular", "Most Popular")}
+                      {t("pricing.mostPopular", "Most Popular")}
                     </span>
                   </div>
                 )}
@@ -177,7 +178,7 @@ export default function LandingPricing({ offerStatus: offerStatusProp }: Landing
                   <div className="flex items-baseline gap-1 mb-6">
                     <span className="text-4xl font-bold tracking-tight">{plan.price}</span>
                     <span className="text-muted-foreground text-sm">
-                      {plan.id === "free" ? tLanding("pricing.forever", "forever") : t("pricing.plan.perMonth", "/month")}
+                      {plan.id === "free" ? t("pricing.forever", "forever") : t("pricing.plan.perMonth", "/month")}
                     </span>
                   </div>
                 )}
@@ -203,7 +204,7 @@ export default function LandingPricing({ offerStatus: offerStatusProp }: Landing
       </div>
 
       <p className="mt-10 text-center text-sm text-muted-foreground max-w-2xl mx-auto">
-        {tLanding(
+        {t(
           "pricing.credits",
           "Need more AI? Extra credits start at $4.99 for 50. A caption costs 1 credit, an image costs 5.",
         )}

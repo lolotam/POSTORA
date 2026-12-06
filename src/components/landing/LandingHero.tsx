@@ -138,7 +138,7 @@ export default function LandingHero() {
             <span className="inline-grid text-start" aria-hidden="true">
               <span className="invisible [grid-area:1/1]">{titleLine2}</span>
               <span className="[grid-area:1/1]">
-                <span ref={typedRef} className="bg-gradient-to-r from-violet-600 via-fuchsia-500 to-rose-500 bg-clip-text text-transparent">
+                <span ref={typedRef} className="text-violet-600">
                   {titleLine2}
                 </span>
                 <span className="hero-caret invisible ms-1 inline-block h-[0.85em] w-[3px] translate-y-[0.1em] rounded-full bg-fuchsia-500 opacity-0" />
@@ -218,7 +218,7 @@ export default function LandingHero() {
             </div>
             <div className="mt-4 space-y-1.5 px-2">
               {notifications.map((n) => (
-                <div key={n.title} className="hero-notify flex items-start gap-1.5 rounded-xl bg-white/15 p-1.5 backdrop-blur">
+                <div key={n.title} className="hero-notify flex items-start gap-1.5 rounded-xl bg-white/20 p-1.5">
                   <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-white">
                     <PlatformIcon platform={n.platform} size="xs" />
                   </span>
