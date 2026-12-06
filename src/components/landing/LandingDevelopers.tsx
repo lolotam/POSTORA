@@ -17,6 +17,8 @@ interface Tool {
   body: string;
   /** Card position on the desktop board, as Tailwind classes. */
   place: string;
+  /** Header illustration (generated with Higgsfield), served from public/landing. */
+  image: string;
 }
 
 // Curves from the central Postora node (50,50) to each card's inner edge, in a 100x100 box
@@ -33,9 +35,9 @@ export default function LandingDevelopers() {
   const root = useRef<HTMLElement>(null);
 
   const tools: Tool[] = [
-    { key: "n8n", icon: Workflow, variant: "emerald", title: "n8n", body: t("developers.n8n", "An official node for publishing, and a webhook for incoming messages and comments."), place: "left-0 top-0" },
-    { key: "api", icon: Code2, variant: "sky", title: "API", body: t("developers.api", "One request publishes to every platform."), place: "right-0 top-0" },
-    { key: "mcp", icon: Bot, variant: "violet", title: "MCP", body: t("developers.mcp", "Let Claude, ChatGPT or Cursor publish from your account."), place: "left-0 bottom-0" },
+    { key: "n8n", icon: Workflow, variant: "emerald", title: "n8n", body: t("developers.n8n", "An official node for publishing, and a webhook for incoming messages and comments."), place: "left-0 top-0", image: "/landing/dev-n8n.webp" },
+    { key: "api", icon: Code2, variant: "sky", title: "API", body: t("developers.api", "One request publishes to every platform."), place: "right-0 top-0", image: "/landing/dev-api.webp" },
+    { key: "mcp", icon: Bot, variant: "violet", title: "MCP", body: t("developers.mcp", "Let Claude, ChatGPT or Cursor publish from your account."), place: "left-0 bottom-0", image: "/landing/dev-mcp.webp" },
     {
       key: "ecommerce",
       icon: ShoppingCart,
@@ -43,6 +45,7 @@ export default function LandingDevelopers() {
       title: t("developers.ecommerceTitle", "WhatsApp for stores"),
       body: t("developers.ecommerce", "Order confirmation, shipping and abandoned-cart messages from Shopify and WooCommerce."),
       place: "right-0 bottom-0",
+      image: "/landing/dev-store.webp",
     },
   ];
 
@@ -89,7 +92,7 @@ export default function LandingDevelopers() {
 
       {/* Tablet and desktop: a board with Postora in the middle wired to each tool.
           Phones: Postora on top, then the tools down a wire on the side. */}
-      <div className="dev-board relative mx-auto max-w-5xl md:h-[520px] lg:h-[460px]" dir="ltr">
+      <div className="dev-board relative mx-auto max-w-5xl md:h-[780px] lg:h-[720px]" dir="ltr">
         <svg
           className="pointer-events-none absolute inset-0 hidden h-full w-full md:block"
           viewBox="0 0 100 100"
@@ -154,12 +157,24 @@ export default function LandingDevelopers() {
             <div
               key={tool.key}
               dir={i18n.dir()}
-              className={`dev-card relative rounded-2xl border border-border bg-card p-6 shadow-lg md:absolute md:w-[31%] md:p-5 lg:p-6 ${tool.place}`}
+              className={`dev-card relative overflow-visible rounded-2xl border border-border bg-card shadow-lg md:absolute md:w-[31%] ${tool.place}`}
             >
               <span className="dev-dot absolute -left-[2.15rem] top-8 h-3.5 w-3.5 rounded-full border-2 border-background bg-fuchsia-500 md:hidden" aria-hidden="true" />
-              <Icon3D icon={tool.icon} variant={tool.variant} size="md" />
-              <h3 className="mt-4 text-xl font-bold tracking-tight">{tool.title}</h3>
-              <p className="mt-2 text-sm leading-relaxed text-muted-foreground lg:text-base">{tool.body}</p>
+              <img
+                src={tool.image}
+                alt=""
+                aria-hidden="true"
+                className="aspect-video w-full rounded-t-2xl object-cover"
+                loading="lazy"
+                decoding="async"
+              />
+              <div className="p-5 lg:p-6">
+                <div className="flex items-center gap-3">
+                  <Icon3D icon={tool.icon} variant={tool.variant} size="sm" />
+                  <h3 className="text-xl font-bold tracking-tight">{tool.title}</h3>
+                </div>
+                <p className="mt-3 text-sm leading-relaxed text-muted-foreground lg:text-base">{tool.body}</p>
+              </div>
             </div>
           ))}
         </div>
