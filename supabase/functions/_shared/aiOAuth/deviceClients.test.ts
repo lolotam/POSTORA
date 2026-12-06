@@ -316,7 +316,9 @@ Deno.test("deviceClients honors provider backoff intervals > 30s, expires if wai
   );
   assertEquals(expiredWait.status, "expired");
 
-  const embeddedJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig_secret_value";
+  const embeddedJwt = `${btoa(JSON.stringify({ alg: "HS256", typ: "JWT" }))}.${
+    btoa(JSON.stringify({ sub: "123456" }))
+  }.sig`;
   const zaiErr = await assertRejects(
     () =>
       mintZaiProjectToken(
@@ -334,6 +336,91 @@ Deno.test("deviceClients honors provider backoff intervals > 30s, expires if wai
   assertEquals(zaiErr.code, "refresh_failed");
   assertEquals(zaiErr.message.includes(embeddedJwt), false);
   assertEquals(zaiErr.message, "Z.ai request failed (500)");
+});
+
+Deno.test("Issue #685: a local cooldown exhaustion is marked apart from a provider-reported spent code", async () => {
+  const now = 1_700_000_000_000;
+  const attempt = {
+    kind: "device_code" as const,
+    provider: "kimi-coding" as const,
+    intervalSec: 5,
+    nextPollAt: now,
+    expiresAtMs: now + 60_000,
+    verificationUri: "https://auth.kimi.ai/device",
+    userCode: "UC-1",
+    deviceCode: "dc_1",
+  };
+
+  // A slow_down whose next permitted poll would fall past the deadline is a
+  // LOCAL calculation: the provider never said the device code was spent.
+  const local = await pollDeviceAuthorization(
+    attempt,
+    async () => Response.json({ error: "slow_down", interval: 90 }, { status: 400 }),
+    now,
+  );
+  assert(local.status === "expired", "the local cooldown exhaustion must expire the session");
+  assertEquals(local.localCooldownExhausted, true);
+
+  // A slow_down that still fits into the session stays a slow_down.
+  const slowed = await pollDeviceAuthorization(
+    attempt,
+    async () => Response.json({ error: "slow_down", interval: 10 }, { status: 400 }),
+    now,
+  );
+  assertEquals(slowed, { status: "slow_down", intervalSec: 10 });
+
+  // The provider reporting the code as spent carries no local flag.
+  const spent = await pollDeviceAuthorization(
+    attempt,
+    async () => Response.json({ error: "expired_token" }, { status: 400 }),
+    now,
+  );
+  assert(spent.status === "expired", "a provider-reported expiry must expire the session");
+  assertEquals(spent.localCooldownExhausted, undefined);
+});
+
+Deno.test("MiniMax device poll maps a redeemed device code to expired and an explicit refusal to denied", async () => {
+  const now = 1_700_000_000_000;
+  const started = await startDeviceAuthorization(
+    "minimax-code",
+    async (_input, init) => {
+      const form = new URLSearchParams(String(init?.body));
+      return Response.json({
+        state: form.get("state"),
+        user_code: "MM-1",
+        verification_uri: "https://account.minimax.io/login",
+        expired_in: now + 600_000,
+        interval: 2000,
+      });
+    },
+    now,
+  );
+  assertEquals(started.intervalSec, 2);
+
+  // A single-use device code that another worker already redeemed answers with
+  // `invalid_grant`: the session is spent, not refused by the user.
+  const redeemed = await pollDeviceAuthorization(
+    started.attempt,
+    async () => Response.json({ error: "invalid_grant" }, { status: 400 }),
+    now,
+  );
+  assertEquals(redeemed.status, "expired");
+
+  // An explicit refusal stays a denial.
+  const refused = await pollDeviceAuthorization(
+    started.attempt,
+    async () => Response.json({ error: "access_denied" }, { status: 400 }),
+    now,
+  );
+  assertEquals(refused.status, "denied");
+
+  // The already-expired code keeps its own mapping.
+  const expired = await pollDeviceAuthorization(
+    started.attempt,
+    async () => Response.json({ error: "expired_token" }, { status: 400 }),
+    now,
+  );
+  assertEquals(expired.status, "expired");
 });
 
 Deno.test("deviceClients refresh and poll errors strip short opaque credentials from echoed error codes and messages", async () => {
