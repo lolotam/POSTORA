@@ -181,6 +181,35 @@ function isUnsavedBlankHistoryEntry(
   return entry.workflowId === null && entry.nodes.length === 0 && entry.edges.length === 0;
 }
 
+// A blank save whose history tip describes an older state has no entry to bind
+// to, so the live blank state becomes its own entry and the resolved draft can
+// bind to it by reference identity.
+function captureBlankOriginHistoryEntry(capture: {
+  history: readonly CanvasHistoryEntry[];
+  historyIndex: number;
+  liveEntry: CanvasHistoryEntry;
+  nodes: Node[];
+  edges: Edge[];
+  workflowName: string;
+  baselineSnapshot: string;
+  draftSessionEpoch: number;
+}): { history: CanvasHistoryEntry[]; entry: CanvasHistoryEntry } {
+  const blankOriginEntry: CanvasHistoryEntry = {
+    ...capture.liveEntry,
+    nodes: capture.nodes,
+    edges: capture.edges,
+    workflowId: null,
+    workflowName: capture.workflowName,
+    baselineSnapshot: capture.baselineSnapshot,
+    isClearedBlank: true,
+    draftSessionEpoch: capture.draftSessionEpoch,
+  };
+  return {
+    history: [...capture.history.slice(0, capture.historyIndex + 1), blankOriginEntry],
+    entry: blankOriginEntry,
+  };
+}
+
 function mergeBlankBoundaryMarker(
   tipEntry: CanvasHistoryEntry,
   liveEntry: CanvasHistoryEntry,
@@ -613,7 +642,7 @@ function CanvasInner() {
         targetWorkflowId === null && historyIndexRef.current >= 0
           ? historyRef.current[historyIndexRef.current]
           : undefined;
-      const savedOriginEntry =
+      let savedOriginEntry =
         currentTipAtSaveStart &&
         (currentTipAtSaveStart.workflowId ?? null) === null &&
         serializeCanvasSnapshot(
@@ -623,6 +652,33 @@ function CanvasInner() {
         ) === savedSnapshot
           ? currentTipAtSaveStart
           : undefined;
+      if (
+        targetWorkflowId === null &&
+        isBlankSave &&
+        !savedOriginEntry &&
+        historyIndexRef.current >= 0
+      ) {
+        // The live canvas is blank but the history tip still describes the state
+        // before the last deletion, so no history entry matches this save and the
+        // resolved draft would never reach the canvas. Capture the live blank
+        // state as its own entry so the resolved save binds to it by reference.
+        const captured = captureBlankOriginHistoryEntry({
+          history: historyRef.current,
+          historyIndex: historyIndexRef.current,
+          liveEntry: captureLiveHistoryEntry(),
+          nodes: cleanNodes,
+          edges: cleanEdges,
+          workflowName: snapshotName,
+          baselineSnapshot: baselineSnapshotRef.current,
+          draftSessionEpoch: originDraftEpoch,
+        });
+        const nextIndex = captured.history.length - 1;
+        historyRef.current = captured.history;
+        historyIndexRef.current = nextIndex;
+        setHistory(captured.history);
+        setHistoryIndex(nextIndex);
+        savedOriginEntry = captured.entry;
+      }
       setIsSavePending(true);
       try {
         const savedId = await saveWorkflow(
@@ -714,7 +770,7 @@ function CanvasInner() {
         setIsSavePending(false);
       }
     },
-    [invalidatePendingLoad, saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, getLiveSnapshot, toast, updateBaselineSnapshot, commitLoadedWorkflowId],
+    [invalidatePendingLoad, saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, getLiveSnapshot, toast, updateBaselineSnapshot, commitLoadedWorkflowId, captureLiveHistoryEntry],
   );
 
   const autoSaveDelay = getAutosaveDelayMs(autoSaveFailureCount);

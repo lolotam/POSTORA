@@ -20,6 +20,26 @@ export interface SaveWorkflowOptions {
   isAutoSave?: boolean;
 }
 
+// The outcome of a posts.insert is only trustworthy when the database answers
+// with a real PostgreSQL SQLSTATE. Anything else (gateway errors, aborted
+// transports, missing rows) leaves the insert in an unknown state: the post may
+// or may not have been committed, so the owner must check their posts before
+// retrying instead of us deleting media or enqueueing a second publish.
+export const CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE =
+  "Could not confirm whether the post was created. Check your posts before retrying.";
+
+const POSTGRES_SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
+
+function isConfirmedDatabaseError(error: { code?: unknown } | null | undefined): boolean {
+  if (!error) return false;
+  const code = error.code;
+  if (typeof code !== "string") return false;
+  // PostgREST client/proxy codes (PGRST*) are not SQLSTATEs, so a failed
+  // lookup would otherwise look like a confirmed database rejection.
+  if (!POSTGRES_SQLSTATE_PATTERN.test(code) || /^PGRST/i.test(code)) return false;
+  return true;
+}
+
 class WorkflowSaveError extends Error {
   readonly permanent: boolean;
   readonly status?: number;
@@ -152,6 +172,14 @@ export function useCanvasWorkflow() {
       setIsLoading(false);
     }
   }, []);
+
+  // Unknown publish outcome: keep the already-committed media rows, reconcile the
+  // post list in the UI and tell the owner to check before retrying.
+  const throwUnknownPostOutcome = useCallback((): never => {
+    queryClient.invalidateQueries({ queryKey: ["posts"] });
+    queryClient.invalidateQueries({ queryKey: ["platform-posts"] });
+    throw new Error(CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE);
+  }, [queryClient]);
 
   const invalidateSaveSession = useCallback(() => {
     sessionEpochRef.current += 1;
@@ -396,26 +424,45 @@ export function useCanvasWorkflow() {
       const mediaFileIds = await persistWorkflowMediaFiles(user.id, mediaFiles);
 
       // Create the post
-      const { data: post, error: postError } = await supabase
-        .from("posts")
-        .insert({
-          user_id: user.id,
-          caption,
-          platforms: platforms as string[],
-          media_file_ids: mediaFileIds.length > 0 ? mediaFileIds : null,
-          status: "pending",
-          publish_requested_at: publishRequestedAtIso,
-          scheduled_at: scheduledAtIso,
-          metadata: {
-            platform_settings: platformSettings,
-            source: "canvas",
-            selected_account_ids: selectedAccountIds,
-          },
-        })
-        .select("id")
-        .single();
+      let post: { id: string } | null = null;
+      let postError: { message?: string; code?: string } | null = null;
+      try {
+        const insertResult = await supabase
+          .from("posts")
+          .insert({
+            user_id: user.id,
+            caption,
+            platforms: platforms as string[],
+            media_file_ids: mediaFileIds.length > 0 ? mediaFileIds : null,
+            status: "pending",
+            publish_requested_at: publishRequestedAtIso,
+            scheduled_at: scheduledAtIso,
+            metadata: {
+              platform_settings: platformSettings,
+              source: "canvas",
+              selected_account_ids: selectedAccountIds,
+            },
+          })
+          .select("id")
+          .single();
+        post = (insertResult.data ?? null) as { id: string } | null;
+        postError = (insertResult.error ?? null) as { message?: string; code?: string } | null;
+      } catch (transportError) {
+        console.error("Post insert transport error:", transportError);
+        // The transport failed, so the insert may or may not have committed.
+        throwUnknownPostOutcome();
+      }
 
-      if (postError) throw new Error(postError.message);
+      if (postError) {
+        if (isConfirmedDatabaseError(postError)) {
+          throw new Error(postError.message || "Failed to create post.");
+        }
+        throwUnknownPostOutcome();
+      }
+
+      if (!post || typeof post.id !== "string" || post.id.trim().length === 0) {
+        throwUnknownPostOutcome();
+      }
 
       if (scheduledTime) {
         toast({ 
@@ -443,7 +490,7 @@ export function useCanvasWorkflow() {
       executingRef.current = false;
       setIsExecuting(false);
     }
-  }, [user, toast, queryClient, canCreatePost, t]);
+  }, [user, toast, queryClient, canCreatePost, t, throwUnknownPostOutcome]);
 
   const createExecution = useCallback(async (
     workflowId: string,
