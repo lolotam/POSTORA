@@ -193,7 +193,7 @@ function captureBlankOriginHistoryEntry(capture: {
   workflowName: string;
   baselineSnapshot: string;
   draftSessionEpoch: number;
-}): { history: CanvasHistoryEntry[]; entry: CanvasHistoryEntry } {
+}): { history: CanvasHistoryEntry[]; entry: CanvasHistoryEntry; nextIndex: number } {
   const blankOriginEntry: CanvasHistoryEntry = {
     ...capture.liveEntry,
     nodes: capture.nodes,
@@ -204,9 +204,43 @@ function captureBlankOriginHistoryEntry(capture: {
     isClearedBlank: true,
     draftSessionEpoch: capture.draftSessionEpoch,
   };
+  const { history, historyIndex } = capture;
+
+  // End of history: the live blank state is appended as a new tip entry.
+  if (historyIndex >= history.length - 1) {
+    return {
+      history: [...history.slice(0, historyIndex + 1), blankOriginEntry],
+      entry: blankOriginEntry,
+      nextIndex: historyIndex + 1,
+    };
+  }
+
+  // A redo branch exists. When the current entry is the unsaved blank state the
+  // save belongs to, it is replaced in place so the redo branch survives and the
+  // resolved draft still binds to the entry by reference identity.
+  const indexedEntry = history[historyIndex];
+  if (indexedEntry && isUnsavedBlankHistoryEntry(indexedEntry)) {
+    return {
+      history: [
+        ...history.slice(0, historyIndex),
+        blankOriginEntry,
+        ...history.slice(historyIndex + 1),
+      ],
+      entry: blankOriginEntry,
+      nextIndex: historyIndex,
+    };
+  }
+
+  // The current entry describes different content, so it and the redo branch are
+  // kept and the live blank state is inserted right after the current entry.
   return {
-    history: [...capture.history.slice(0, capture.historyIndex + 1), blankOriginEntry],
+    history: [
+      ...history.slice(0, historyIndex + 1),
+      blankOriginEntry,
+      ...history.slice(historyIndex + 1),
+    ],
     entry: blankOriginEntry,
+    nextIndex: historyIndex + 1,
   };
 }
 
@@ -499,7 +533,9 @@ function CanvasInner() {
     try {
       const result = await executeWorkflow(scope.nodes, scope.edges, scheduledAt, scope.platformNode.id);
 
-      if (result.errors && result.errors.length > 0) {
+      // An unknown outcome is not a platform failure: the hook already reported
+      // that the publish status could not be confirmed.
+      if (result.status !== "unknown" && result.errors && result.errors.length > 0) {
         toast({ 
           title: "Some platforms failed", 
           description: result.errors.join(", "),
@@ -672,7 +708,7 @@ function CanvasInner() {
           baselineSnapshot: baselineSnapshotRef.current,
           draftSessionEpoch: originDraftEpoch,
         });
-        const nextIndex = captured.history.length - 1;
+        const nextIndex = captured.nextIndex;
         historyRef.current = captured.history;
         historyIndexRef.current = nextIndex;
         setHistory(captured.history);
@@ -1385,11 +1421,23 @@ function CanvasInner() {
       isClearedBlank: true,
       draftSessionEpoch: draftSessionEpochRef.current,
     };
-    const newHistory = [
-      ...currentHistory.slice(0, currentIndex + 1),
-      preClearEntry,
-      clearedBlankEntry,
-    ];
+    // The pre-clear state can already be the history tip (for example while a
+    // blank save of that same state is still pending). Pushing it again would
+    // duplicate the tip and the pending save would bind to the duplicate, so the
+    // tip entry is reused and keeps its object identity.
+    const tipEntry = currentIndex >= 0 ? currentHistory[currentIndex] : undefined;
+    const reusesTipEntry =
+      tipEntry !== undefined && areHistoryEntriesEquivalent(preClearEntry, tipEntry);
+    let mergedTipEntry = preClearEntry;
+    if (reusesTipEntry && tipEntry) {
+      // The reused entry keeps its identity so a pending blank save still binds
+      // to it, and the live pan/zoom is refreshed on that entry.
+      mergedTipEntry = mergeBlankBoundaryMarker(tipEntry, preClearEntry);
+      mergedTipEntry.viewport = preClearEntry.viewport;
+    }
+    const newHistory = reusesTipEntry
+      ? [...currentHistory.slice(0, currentIndex), mergedTipEntry, clearedBlankEntry]
+      : [...currentHistory.slice(0, currentIndex + 1), preClearEntry, clearedBlankEntry];
     const nextIndex = newHistory.length - 1;
     historyRef.current = newHistory;
     historyIndexRef.current = nextIndex;
