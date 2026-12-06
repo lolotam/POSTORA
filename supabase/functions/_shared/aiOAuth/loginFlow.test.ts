@@ -1354,10 +1354,10 @@ Deno.test("Issue #675 round 7: post-CAS deadline recheck deletes only this reque
   let nowCalls = 0;
   const deps: LoginDeps = {
     admin: admin as never,
-    // First deps.now() read (admission) sees start+500ms (< expiry); post-CAS recheck sees start+1500ms (>= expiry).
+    // Calls 1-3 (admission, deleteExpiredStateRows, leaseStartNow) see start+500ms; post-CAS recheck sees start+1500ms.
     now: () => {
       nowCalls += 1;
-      return nowCalls <= 2 ? start + 500 : start + 1_500;
+      return nowCalls <= 3 ? start + 500 : start + 1_500;
     },
     fetch: neverFetch(),
   };
@@ -1365,4 +1365,48 @@ Deno.test("Issue #675 round 7: post-CAS deadline recheck deletes only this reque
   const res = await pollDeviceLogin(deps, "kimi-coding", "dev-race-expiry", "user-1");
   assertEquals(res.status, "expired");
   assertEquals(rows.length, 0);
+});
+
+Deno.test("Issue #675 round 8: slow CAS losing upstream lease margin releases CAS and refuses without calling upstream", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 120_000;
+  const originalExpiry = new Date(originalExpiryMs).toISOString();
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-slow-cas",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-slow",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: originalExpiry,
+    },
+  ]);
+
+  let nowCalls = 0;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    // Calls 1-3 build a 50s lease from start; CAS stalls 15s so pollNow leaves only 35s (< POLL_WORK_TIMEOUT_MS=40s).
+    now: () => {
+      nowCalls += 1;
+      return nowCalls <= 3 ? start : start + 15_000;
+    },
+    fetch: neverFetch(),
+  };
+
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-slow-cas", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "poll_too_fast");
+  assertEquals(rows.length, 1);
+  assertEquals(rows[0]?.expires_at, originalExpiry);
+  assertEquals(rows[0]?.code_verifier === "cas-0", false);
 });

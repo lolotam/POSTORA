@@ -501,8 +501,13 @@ export async function pollDeviceLogin(
   const originalExpiresAt = new Date(originalExpiresAtMs).toISOString();
   await deleteExpiredStateRows(deps);
 
-  if (now < attempt.nextPollAt) {
-    throw new AiOAuthError("poll_too_fast", `Wait ${Math.ceil((attempt.nextPollAt - now) / 1000)}s before polling again.`);
+  const leaseStartNow = deps.now();
+  if (leaseStartNow < attempt.nextPollAt) {
+    throw new AiOAuthError("poll_too_fast", `Wait ${Math.ceil((attempt.nextPollAt - leaseStartNow) / 1000)}s before polling again.`);
+  }
+  if (originalExpiresAtMs <= leaseStartNow) {
+    await deleteDeviceStateRow(deps, attemptId, userId, row.code_verifier);
+    return { status: "expired", message: "Device login expired. Start sign-in again." };
   }
 
   // Acquire an in-flight lease covering the bounded upstream poll + margin with
@@ -513,12 +518,12 @@ export async function pollDeviceLogin(
   const leasedState: DeviceAttemptState = {
     ...attempt,
     expiresAtMs: originalExpiresAtMs,
-    nextPollAt: now + Math.max(attempt.intervalSec * 1000, POLL_LEASE_MS),
+    nextPollAt: leaseStartNow + Math.max(attempt.intervalSec * 1000, POLL_LEASE_MS),
   };
   const nextCasVersion = crypto.randomUUID();
   const leaseDeadlineMs = Math.max(
     originalExpiresAtMs,
-    now + POLL_LEASE_MS + 30_000,
+    leaseStartNow + POLL_LEASE_MS + 30_000,
   );
   const cas = await deps.admin
     .from("oauth_states")
@@ -540,14 +545,23 @@ export async function pollDeviceLogin(
     throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
   }
 
-  // Recheck the original authorization deadline AFTER acquiring the CAS lease:
-  // if time ticked past originalExpiresAtMs during deleteExpiredStateRows or CAS,
-  // clean up only our own CAS row instead of starting upstream work.
+  // Recheck BOTH the original authorization deadline AND remaining lease margin
+  // after acquiring CAS so slow DB cleanup/CAS cannot launch an under-protected
+  // upstream call that overlaps a later poll.
   const pollNow = deps.now();
   if (originalExpiresAtMs <= pollNow) {
     await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion);
     await deleteExpiredStateRows(deps);
     return { status: "expired", message: "Device login expired. Start sign-in again." };
+  }
+  const minRequiredLeaseEnd = pollNow + POLL_WORK_TIMEOUT_MS;
+  if (leasedState.nextPollAt < minRequiredLeaseEnd || leaseDeadlineMs < minRequiredLeaseEnd) {
+    await releasePollLease(deps, provider, attemptId, userId, nextCasVersion, {
+      ...attempt,
+      expiresAtMs: originalExpiresAtMs,
+      nextPollAt: pollNow + attempt.intervalSec * 1000,
+    }, originalExpiresAt).catch(() => {});
+    throw new AiOAuthError("poll_too_fast", "Device poll lease lacked sufficient margin; try again.");
   }
 
   let outcome: Awaited<ReturnType<typeof pollDeviceAuthorization>>;
