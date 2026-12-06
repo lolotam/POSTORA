@@ -252,6 +252,24 @@ export function modelNotAvailableResponse(): Response {
   );
 }
 
+/**
+ * The request id could not be reserved.
+ *
+ * The own-account path refuses to run without a reservation: running
+ * anyway is what let two concurrent attempts pay the user's own account
+ * twice.
+ */
+export function byoReservationUnavailableResponse(): Response {
+  return jsonResponse(
+    {
+      success: false,
+      error_code: "ai_reservation_unavailable",
+      message: "Image generation is temporarily unavailable. Please try again.",
+    },
+    503,
+  );
+}
+
 /** The own-account rate limit is closed. */
 export function byoRateLimitedResponse(message: string): Response {
   return jsonResponse({ success: false, error_code: "ai_rate_limited", message }, 429);
