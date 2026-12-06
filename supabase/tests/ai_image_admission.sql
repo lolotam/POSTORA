@@ -6,7 +6,8 @@
 --
 --   A1  the migration applies twice; the three limits are forced over other
 --       values, over is_active = false and over a missing row; the plan
---       feature text is rewritten idempotently; the purge cron exists once
+--       feature text is rewritten idempotently and an admin-authored feature
+--       that starts with the same words survives; the purge cron exists once
 --   B   ai_image_access: admin, active pro, past_due business, cancelled,
 --       expired, none, an unknown paid slug, and the winning-row rule for
 --       overlapping subscriptions (period end, created_at, id, NULL end)
@@ -126,8 +127,12 @@ UPDATE public.tier_rate_limits
  WHERE endpoint = 'generate-image';
 DELETE FROM public.tier_rate_limits WHERE endpoint = 'generate-image' AND plan_slug = 'business';
 UPDATE public.subscription_plans SET features = '["Basic"]'::jsonb WHERE slug = 'free';
-UPDATE public.subscription_plans SET features = '["30 Accounts", "AI Image Generation", "Support"]'::jsonb WHERE slug = 'pro';
-UPDATE public.subscription_plans SET features = '["AI Image Generation (50/hour, 250/day)", "Analytics"]'::jsonb WHERE slug = 'business';
+-- The Pro plan carries an admin-authored feature that starts with the same
+-- words as the legacy label: it must survive the rewrite untouched.
+UPDATE public.subscription_plans SET features = '["30 Accounts", "AI Image Generation", "AI Image Generation with brand presets", "Support"]'::jsonb WHERE slug = 'pro';
+-- The Business plan carries a second quota label: the first one is replaced in
+-- place and the further duplicate is dropped.
+UPDATE public.subscription_plans SET features = '["AI Image Generation (50/hour, 250/day)", "AI Image Generation (30/hour, 40/day)", "Analytics"]'::jsonb WHERE slug = 'business';
 
 \ir ../migrations/20261206120000_ai_image_plan_limits_free_trial.sql
 \ir ../migrations/20261206120000_ai_image_plan_limits_free_trial.sql
@@ -148,10 +153,11 @@ BEGIN
   ASSERT (SELECT features FROM public.subscription_plans WHERE slug = 'free')
          = '["Basic", "3 Free AI Images (one-time trial)"]'::jsonb, 'A1: free feature appended once';
   ASSERT (SELECT features FROM public.subscription_plans WHERE slug = 'pro')
-         = '["30 Accounts", "AI Image Generation (10/hour, 20/day)", "Support"]'::jsonb,
-    'A1: pro feature replaced in place';
+         = '["30 Accounts", "AI Image Generation (10/hour, 20/day)", "AI Image Generation with brand presets", "Support"]'::jsonb,
+    'A1: pro feature replaced in place, an admin-authored feature kept';
   ASSERT (SELECT features FROM public.subscription_plans WHERE slug = 'business')
-         = '["AI Image Generation (20/hour, 60/day)", "Analytics"]'::jsonb, 'A1: business feature replaced in place';
+         = '["AI Image Generation (20/hour, 60/day)", "Analytics"]'::jsonb,
+    'A1: business feature replaced in place, a further duplicate dropped';
   ASSERT (SELECT features FROM public.subscription_plans WHERE slug = 'agency') = '[]'::jsonb,
     'A1: a plan outside free/pro/business is untouched';
   ASSERT public.ai_image_trial_limit() = 3, 'A1: the trial is 3 images';
