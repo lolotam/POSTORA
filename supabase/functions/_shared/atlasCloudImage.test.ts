@@ -50,11 +50,39 @@ Deno.test("submit: an exhausted balance or a refused key is the operator's probl
   }
 });
 
-Deno.test("submit: a rate limit is passed on as 429, an answer without an id is a bad_response", async () => {
+Deno.test("submit: a rate limit is passed on as 429", async () => {
   const limited = await submitAtlasJob({ ...base, body: {}, fetchFn: fakeAtlas(() => new Response("slow down", { status: 429 })).fetchFn });
   assertEquals(limited.ok === false && [limited.kind, limited.httpStatus], ["rate_limited", 429]);
-  const noId = await submitAtlasJob({ ...base, body: {}, fetchFn: fakeAtlas(() => json({ code: 200, data: {} })).fetchFn });
-  assertEquals(noId.ok === false && [noId.kind, noId.httpStatus], ["bad_response", 502]);
+});
+
+Deno.test("submit: a 2xx without an id and without an error code is unconfirmed, not a definite failure", async () => {
+  // The provider answered 2xx but said nothing about the job, so it may have
+  // accepted and billed it: the outcome is unknown, not a refusal.
+  const answers = [
+    () => json({ code: 200, data: {} }),
+    () => json({ data: {} }),
+    () => json({}),
+    () => json({ data: { id: "" } }),
+    () => new Response("<html>ok</html>", { status: 200 }),
+  ];
+  for (const answer of answers) {
+    const result = await submitAtlasJob({ ...base, body: {}, fetchFn: fakeAtlas(answer).fetchFn });
+    assertEquals(result.ok === false && [result.kind, result.httpStatus], ["unconfirmed", 502], String(answer));
+  }
+});
+
+Deno.test("submit: an explicit error code stays a definite failure", async () => {
+  for (const code of [400, 401, 403, 500]) {
+    const result = await submitAtlasJob({ ...base, body: {}, fetchFn: fakeAtlas(() => json({ code, message: "the model is not available" })).fetchFn });
+    assertEquals(result.ok === false && [result.kind, result.httpStatus], ["bad_response", 502], String(code));
+  }
+});
+
+Deno.test("submit: a balance message stays a definite rejection", async () => {
+  for (const body of [{ code: 200, message: "Insufficient balance" }, { message: "not enough credit" }, { code: 400, message: "Insufficient balance" }]) {
+    const result = await submitAtlasJob({ ...base, body: {}, fetchFn: fakeAtlas(() => json(body)).fetchFn });
+    assertEquals(result.ok === false && [result.kind, result.httpStatus], ["provider_rejected", 503], JSON.stringify(body));
+  }
 });
 
 Deno.test("submit: a timeout is a 504, an unreachable provider a 502", async () => {

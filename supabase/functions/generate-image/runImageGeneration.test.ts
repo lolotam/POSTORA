@@ -438,6 +438,54 @@ Deno.test("Atlas: a submit that timed out is an unknown outcome", async () => {
     ProviderOutcomeUnknownError);
 });
 
+Deno.test("Atlas: a submit the provider never confirmed is an unknown outcome, not a definite failure", async () => {
+  // A 2xx without a prediction id and without an error of its own: the job may
+  // have been accepted and billed, so the chain must not move on to another model.
+  for (const body of [{ code: 200, data: {} }, { data: {} }, { code: 200 }]) {
+    const { fetchFn, urls } = atlasFetch(() => Response.json(body));
+    const error = await assertRejects(
+      () => generateWithAtlasCloud(atlas, "key", "p", "1:1", [], atlasBudget(() => 0), {}, { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 }),
+      ProviderOutcomeUnknownError) as unknown as Error;
+    assert(error instanceof ProviderOutcomeUnknownError, JSON.stringify(body));
+    assertEquals(urls.length, 1, JSON.stringify(body));
+  }
+});
+
+Deno.test("Atlas: a submit with an explicit error code stays a definite failure", async () => {
+  const { fetchFn, urls } = atlasFetch(() => Response.json({ code: 400, message: "the model is not available" }));
+  const error = await assertRejects(
+    () => generateWithAtlasCloud(atlas, "key", "p", "1:1", [], atlasBudget(() => 0), {}, { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 }),
+    Error) as unknown as Error;
+  assert(!(error instanceof ProviderOutcomeUnknownError));
+  assertEquals(urls.length, 1);
+});
+
+Deno.test("Atlas: an unconfirmed submit stops the chain, so no second image is billed", async () => {
+  clock.now = 0;
+  const originalFetch = globalThis.fetch;
+  const requests: string[] = [];
+  globalThis.fetch = (async (input) => {
+    const url = String(input);
+    requests.push(url);
+    // 2xx, but the provider never confirmed the job.
+    return Response.json({ code: 200, data: {} });
+  }) as typeof fetch;
+  try {
+    const attempted: string[] = [];
+    const { deps } = fakeDeps({
+      resolveChain: async () => [atlas, google],
+      generateWithModel: (m, apiKey, prompt, ratio, refs, b, ctx) => {
+        attempted.push(m.model_id);
+        return generateWithModel(m, apiKey, prompt, ratio, refs, b, ctx);
+      },
+    });
+    const result = await runImageGeneration(deps, job(200_000));
+    assertEquals(result.kind, "outcome_unknown");
+    assertEquals(attempted, ["google/nano-banana-2/text-to-image"]);
+    assertEquals(requests.filter((u) => u.includes("generateImage")).length, 1);
+  } finally { globalThis.fetch = originalFetch; clock.now = 0; }
+});
+
 Deno.test("Atlas: a prediction that never confirms is an unknown outcome", async () => {
   const { fetchFn } = atlasFetch((url) => url.includes("/generateImage")
     ? Response.json({ code: 200, data: { id: "pred-2" } })

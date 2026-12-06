@@ -20,7 +20,11 @@ export type AtlasFailureKind =
   | "timeout"
   | "unreachable"
   | "failed"
-  | "bad_response";
+  | "bad_response"
+  // A 2xx submit that carried no prediction id and no error of its own: the
+  // provider may have accepted and billed the job, so the outcome is unknown
+  // rather than a failure. Callers must not fall back to another provider.
+  | "unconfirmed";
 
 export interface AtlasFailure {
   ok: false;
@@ -50,6 +54,7 @@ const STATUS_FOR_KIND: Record<AtlasFailureKind, number> = {
   unreachable: 502,
   failed: 502,
   bad_response: 502,
+  unconfirmed: 502,
 };
 
 function failure(kind: AtlasFailureKind, detail: string): AtlasFailure {
@@ -153,12 +158,22 @@ export async function submitAtlasJob(opts: CallOptions & { body: Record<string, 
   const submitted = parseJson(submit.text) as
     | { code?: unknown; message?: unknown; data?: { id?: unknown } }
     | null;
-  const predictionId = submitted?.data?.id;
-  if (typeof predictionId !== "string" || !predictionId || (submitted?.code !== undefined && submitted.code !== 200)) {
-    const message = typeof submitted?.message === "string" ? submitted.message : "no prediction id";
-    return BALANCE_WORDS.test(message) ? failure("provider_rejected", `submit: ${message}`) : failure("bad_response", `submit: ${message}`);
-  }
-  return { ok: true, predictionId };
+  const predictionId = typeof submitted?.data?.id === "string" ? submitted.data.id : "";
+  const hasId = predictionId.length > 0;
+  // An explicit error code is the provider's own verdict: the request was refused.
+  const codeIsError = submitted?.code !== undefined && submitted.code !== 200;
+  const message = typeof submitted?.message === "string" ? submitted.message : "no prediction id";
+  if (hasId && !codeIsError) return { ok: true, predictionId };
+
+  // A balance message is final: the provider refused on its own account, so no
+  // job was started and nothing was billed.
+  if (BALANCE_WORDS.test(message)) return failure("provider_rejected", `submit: ${message}`);
+  // An explicit error code is final too: the provider rejected the request.
+  if (codeIsError) return failure("bad_response", `submit: ${message}`);
+  // A 2xx without a prediction id and without an error of its own says nothing
+  // about the job: the provider may have accepted and billed it. The caller
+  // must treat this as an unknown outcome and must not try another provider.
+  return failure("unconfirmed", `submit: ${message}`);
 }
 
 /**
