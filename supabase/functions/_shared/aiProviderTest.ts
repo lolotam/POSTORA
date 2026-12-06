@@ -26,11 +26,12 @@ import { providerFetch } from './providerUrlPolicy.ts';
 export type ProviderTestKind =
   | "firecrawl" | "apify" | "elevenlabs" | "brave" | "exa" | "jina"
   | "zai" | "xai" | "minimax" | "perplexity"
-  | "google" | "anthropic" | "openai";
+  | "google" | "anthropic" | "openai" | "atlascloud";
 
 const BY_CODE: Record<string, ProviderTestKind> = {
   firecrawl: "firecrawl", apify: "apify", elevenlabs: "elevenlabs", brave_search: "brave", exa: "exa",
   jina: "jina", zai: "zai", xai: "xai", minimax: "minimax", perplexity: "perplexity",
+  atlascloud: "atlascloud",
 };
 
 export function providerTestKind(provider: { provider_code: string; api_type?: string | null }): ProviderTestKind {
@@ -41,6 +42,12 @@ export function providerTestKind(provider: { provider_code: string; api_type?: s
   if (provider.api_type === "anthropic") return "anthropic";
   return "openai";
 }
+
+/**
+ * A prediction that cannot exist. The endpoint authenticates before it looks
+ * the id up, so the answer separates a refused key from an accepted one.
+ */
+const ATLAS_PREDICTION_PROBE_URL = "https://api.atlascloud.ai/api/v1/model/prediction/00000000-0000-0000-0000-000000000000";
 
 export interface ProviderProbeTarget {
   id: string;
@@ -144,6 +151,7 @@ export async function probeProvider(
       case 'google': return await testGemini(key, ep, timeoutMs, fetchImpl);
       case 'anthropic': return await testAnthropic(key, ep, timeoutMs, fetchImpl);
       case 'openai': return await testOpenAI(key, ep, await defaultTestModel(db, provider, signal), timeoutMs, fetchImpl);
+      case 'atlascloud': return await testAtlasCloud(key, timeoutMs, fetchImpl);
     }
   } catch (error) {
     if (error instanceof ProviderReadError) throw error;
@@ -159,6 +167,20 @@ export async function probeProvider(
     // serialises a cause just as readily as a top-level message.
     throw new Error('The provider request failed');
   }
+}
+
+/**
+ * AtlasCloud has no free "list the models" call that needs a key, so the probe
+ * asks for a prediction that cannot exist: a 404 means the key authenticated,
+ * a 401 means it did not. The call is a GET on a status endpoint, so it never
+ * bills.
+ */
+async function testAtlasCloud(key: string, timeoutMs: number, fetchImpl: typeof fetch) {
+  const res = await fetchWithTimeout(fetchImpl, ATLAS_PREDICTION_PROBE_URL, {
+    headers: { Authorization: `Bearer ${key}` },
+  }, timeoutMs);
+  if (res.ok || res.status === 404) { await res.body?.cancel().catch(() => {}); return; }
+  await handleRes(res, 'AtlasCloud', key);
 }
 
 // Jina has no chat endpoint; one tiny embedding proves the key.

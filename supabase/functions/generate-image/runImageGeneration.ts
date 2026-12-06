@@ -9,8 +9,12 @@ import { vercelGenerateImage } from "../_shared/vercelGateway.ts";
 import { pickRequestedModelRow } from "./modelChoice.ts";
 import { isPublicHttpsUrl, parseDataUrl } from "../_shared/image-references.ts";
 import { withinCallBudget, assertTimeLeft, budgetSignal, timeLeftMs, NotEnoughTimeError, type CallBudget } from "./callBudget.ts";
+import { pollAtlasJob, submitAtlasJob, type AtlasFailureKind } from "../_shared/atlasCloudImage.ts";
+import { fetchOutputImage, MAX_OUTPUT_BYTES } from "../_shared/aiImageIo.ts";
+import { resolveProviderKey } from "../_shared/providerKeys.ts";
+import type { RowReader } from "../_shared/providerEndpoint.ts";
 
-export const PROVIDER_MIN_MS: Record<string, number> = { higgsfield: 45_000, openai: 45_000, google: 20_000, vercel: 20_000 };
+export const PROVIDER_MIN_MS: Record<string, number> = { higgsfield: 45_000, openai: 45_000, google: 20_000, vercel: 20_000, atlascloud: 30_000 };
 export class ProviderOutcomeUnknownError extends Error {}
 export interface ImageJobInput { userId: string; prompt: string; requestedModel?: string; aspectRatio?: string; quality?: string;
   references: ReferenceInput[]; budget: CallBudget;
@@ -34,7 +38,7 @@ export interface ImageRunDeps {
   onDispatch(): Promise<boolean>;
   resolveChain(requestedModel?: string): Promise<ResolvedModel[]>;
   getApiKey(m: ResolvedModel): Promise<string | null>;
-  generateWithModel(m: ResolvedModel, apiKey: string, prompt: string, aspectRatio: string, references: ReferenceInput[], budget: CallBudget): Promise<{ imageUrl: string; description: string }>;
+  generateWithModel(m: ResolvedModel, apiKey: string, prompt: string, aspectRatio: string, references: ReferenceInput[], budget: CallBudget, context?: { userId?: string }): Promise<{ imageUrl: string; description: string }>;
   /**
    * "require" narrows which credential may be spent: "platform" never touches
    * the user's own account, "byo" never the platform's.
@@ -467,6 +471,133 @@ async function callGoogleGenerateContent(
   return { imageUrl: `data:${mime};base64,${b64}`, description: textPart?.text || 'Image generated successfully' };
 }
 
+// ── AtlasCloud ────────────────────────────────────────────────────────
+// A job is submitted once and then polled: AtlasCloud bills the submission, so
+// the request is never repeated. A submit that timed out, or a prediction that
+// never confirmed, may still be running and billing upstream, so it ends as an
+// unknown outcome: the chain stops there and nothing is refunded.
+
+/** The ten aspect ratios AtlasCloud accepts; any other one is left out. */
+const ATLAS_ASPECT_RATIOS = new Set(["1:1", "3:2", "2:3", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"]);
+
+/** The time the output download needs; the polling stops that much earlier. */
+const ATLAS_DOWNLOAD_RESERVE_MS = 20_000;
+
+/** The longest a job is polled, even when the call budget is unbounded. */
+const ATLAS_MAX_POLL_MS = 90_000;
+
+/** How often a pending prediction is checked. */
+const ATLAS_POLL_INTERVAL_MS = 2_000;
+
+/** The aspect ratio AtlasCloud gets, or nothing when the request asks for one it does not support. */
+function atlasAspectRatio(ratio: string | undefined): string | undefined {
+  return ratio && ATLAS_ASPECT_RATIOS.has(ratio) ? ratio : undefined;
+}
+
+/**
+ * The failure text the caller sees.
+ *
+ * The markers are stable, because describeImageFailure maps them to the codes
+ * the UI shows: a refused key is a configuration problem, an empty balance is a
+ * credits problem, and a throttled provider is a rate limit.
+ */
+function atlasFailureText(kind: AtlasFailureKind, detail: string): string {
+  if (kind === "provider_rejected") {
+    return /HTTP 402|balance|credit/i.test(detail)
+      ? `AtlasCloud credits exhausted: ${detail}`
+      : `AtlasCloud key refused: ${detail}`;
+  }
+  if (kind === "rate_limited") return `AtlasCloud rate limited: ${detail}`;
+  return `AtlasCloud ${kind}: ${detail}`;
+}
+
+export interface AtlasCallOptions {
+  fetchFn?: typeof fetch;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  intervalMs?: number;
+  requestTimeoutMs?: number;
+}
+
+/**
+ * One AtlasCloud image: submit once, poll until the budget leaves room for the
+ * download, then hand the image over.
+ */
+export async function generateWithAtlasCloud(
+  m: ResolvedModel,
+  apiKey: string,
+  prompt: string,
+  aspectRatio: string,
+  references: ReferenceInput[],
+  budget: CallBudget,
+  context: { userId?: string } = {},
+  options: AtlasCallOptions = {},
+): Promise<{ imageUrl: string; description: string }> {
+  // AtlasCloud takes no reference image, so the chain hands over to a model that can.
+  if (references.length > 0) throw new Error("cannot take a reference image");
+  assertTimeLeft(budget, PROVIDER_MIN_MS.atlascloud);
+
+  const body: Record<string, unknown> = {
+    model: m.model_id,
+    prompt,
+    output_format: "png",
+    enable_sync_mode: false,
+    enable_base64_output: false,
+  };
+  const ratio = atlasAspectRatio(aspectRatio);
+  if (ratio) body.aspect_ratio = ratio;
+
+  const call = {
+    apiKey,
+    ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
+    ...(options.requestTimeoutMs !== undefined ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
+  };
+  const submitted = await submitAtlasJob({ ...call, body });
+  if (!submitted.ok) {
+    // A submit that timed out may have been accepted and billed upstream.
+    if (submitted.kind === "timeout") {
+      throw new ProviderOutcomeUnknownError(`AtlasCloud did not confirm the image job: ${submitted.detail}`);
+    }
+    throw new Error(atlasFailureText(submitted.kind, submitted.detail));
+  }
+
+  const predictionId = submitted.predictionId;
+  const now = options.now ?? (() => budget.now());
+  const pollDeadline = Math.min(budget.deadlineMs - ATLAS_DOWNLOAD_RESERVE_MS, now() + ATLAS_MAX_POLL_MS);
+  const checked = await pollAtlasJob({
+    ...call,
+    predictionId,
+    deadline: pollDeadline,
+    now,
+    ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
+    intervalMs: options.intervalMs ?? ATLAS_POLL_INTERVAL_MS,
+  });
+
+  if (checked.ok && checked.state === "done") {
+    const image = await fetchOutputImage(checked.outputUrl, {
+      redirect: "error",
+      maxBytes: MAX_OUTPUT_BYTES,
+      ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
+    });
+    // The image exists and was billed, so a failed download hands the URL over
+    // instead of failing a request that already cost money.
+    if (!image.ok) {
+      console.warn(JSON.stringify({ event: "atlas_output_download_failed", prediction_id: predictionId, user_id: context.userId ?? null, error: image.error }));
+      return { imageUrl: checked.outputUrl, description: `Generated with AtlasCloud ${m.model_id}` };
+    }
+    // The bytes are copied into a buffer of their own, so the encoding sees exactly them.
+    const encoded = base64Encode(new Uint8Array(image.bytes).buffer as ArrayBuffer);
+    return { imageUrl: `data:${image.mime};base64,${encoded}`, description: `Generated with AtlasCloud ${m.model_id}` };
+  }
+  if (!checked.ok && checked.kind === "failed") {
+    // The provider reported a failed job: nothing was produced, so the chain may continue.
+    throw new Error(atlasFailureText(checked.kind, checked.detail));
+  }
+  // Accepted but never confirmed: the job may still be running and billing.
+  console.error(JSON.stringify({ event: "atlas_outcome_unknown", prediction_id: predictionId, user_id: context.userId ?? null }));
+  throw new ProviderOutcomeUnknownError(`AtlasCloud prediction ${predictionId} did not finish before the deadline`);
+}
+
 export async function generateWithModel(
   m: ResolvedModel,
   apiKey: string,
@@ -474,7 +605,11 @@ export async function generateWithModel(
   aspectRatio: string,
   references: ReferenceInput[],
   budget: CallBudget,
+  context?: { userId?: string },
 ): Promise<{ imageUrl: string; description: string }> {
+  if (m.api_type === 'atlascloud' || m.provider_code === 'atlascloud') {
+    return generateWithAtlasCloud(m, apiKey, prompt, aspectRatio, references, budget, context ?? {});
+  }
   if (m.provider_code === 'vercel') {
     if (references.length > 0) throw new Error('cannot take a reference image');
     assertTimeLeft(budget, PROVIDER_MIN_MS.vercel);
@@ -619,7 +754,7 @@ export async function runImageGeneration(deps: ImageRunDeps, job: ImageJobInput)
       console.log(`[generate-image] attempt ${m.source} ${m.provider_code}/${m.model_id}`);
       // Platform-key providers reserve no user quota and a timed-out reply is discarded, so falling
       // back costs only the platform; the user never sees two images.
-      const result = await deps.generateWithModel(m, apiKey, fullPrompt, job.aspectRatio ?? "", job.references, job.budget);
+      const result = await deps.generateWithModel(m, apiKey, fullPrompt, job.aspectRatio ?? "", job.references, job.budget, { userId: job.userId });
       return { kind: "succeeded", imageUrl: result.imageUrl, description: result.description, usedModel: m, credentialSource: "platform", attemptErrors };
     } catch (err) {
       if (err instanceof ProviderOutcomeUnknownError) {
@@ -675,7 +810,11 @@ export function defaultImageRunDeps(admin: SupabaseClient, overrides: Pick<Image
   return {
     ...overrides,
     resolveChain: (requested) => resolveModelChain(admin, requested),
-    getApiKey: (model) => getProviderApiKey(admin, model),
+    // AtlasCloud reads its key through the one resolver the admin test and the health
+    // check use, so all three read the same credential.
+    getApiKey: (model) => model.provider_code === "atlascloud"
+      ? resolveProviderKey(admin as unknown as RowReader, "atlascloud")
+      : getProviderApiKey(admin, model),
     generateWithModel,
     resolveHiggsfieldCredential: (userId, opts) => resolveHiggsfieldCredential(admin, userId, opts),
     checkByoLimits: (userId) => checkByoGenerationLimits(admin, userId),

@@ -4,9 +4,10 @@ import { assert, assertEquals, assertRejects } from "https://deno.land/std@0.208
 import { McpError } from "../_shared/higgsfield-mcp.ts";
 import { HiggsfieldAuthError } from "../_shared/higgsfield-oauth.ts";
 import {
-  defaultImageRunDeps, generateWithModel, runImageGeneration, isDefinitiveHiggsfieldRejection, ProviderOutcomeUnknownError, PROVIDER_MIN_MS,
+  defaultImageRunDeps, generateWithAtlasCloud, generateWithModel, runImageGeneration, isDefinitiveHiggsfieldRejection, ProviderOutcomeUnknownError, PROVIDER_MIN_MS,
   type ImageRunDeps, type ResolvedModel,
 } from "./runImageGeneration.ts";
+import { describeImageFailure } from "./imageFailure.ts";
 import type { CallBudget } from "./callBudget.ts";
 
 const google = { provider_code: "google", api_type: "google", model_id: "gemini-2.5-flash-image", api_endpoint: "https://g.invalid",
@@ -359,3 +360,138 @@ for (const scenario of ['provider-metadata', 'storage-error'] as const) {
     assert(queried);
   });
 }
+
+// ── AtlasCloud ────────────────────────────────────────────────────────
+
+const atlas = { provider_code: "atlascloud", api_type: "atlascloud", model_id: "google/nano-banana-2/text-to-image",
+  api_endpoint: "https://api.atlascloud.ai/api/v1", api_key_env_var: "ATLASCLOUD_API_KEY", admin_params: {}, source: "primary" } as unknown as ResolvedModel;
+
+/** PNG bytes: enough for the type sniffing the output download does. */
+function pngBytes() {
+  const bytes = new Uint8Array(33);
+  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+  return bytes;
+}
+
+const atlasBudget = (now: () => number, deadlineMs = 200_000): CallBudget =>
+  ({ deadlineMs, now, signal: () => new AbortController().signal });
+
+/** The Atlas calls of one test, in order. */
+function atlasFetch(answer: (url: string) => Response | Promise<Response>) {
+  const urls: string[] = [];
+  const bodies: string[] = [];
+  const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+    urls.push(String(input));
+    bodies.push(String(init?.body ?? ""));
+    return await answer(String(input));
+  }) as typeof fetch;
+  return { fetchFn, urls, bodies };
+}
+
+/** The Atlas answers of a job that finishes: a prediction id, then the image. */
+const atlasFinished = (predictionId: string, outputUrl: string) => (url: string) => {
+  if (url.includes("/generateImage")) return Response.json({ code: 200, data: { id: predictionId } });
+  if (url.includes("/prediction/")) return Response.json({ data: { status: "completed", outputs: [outputUrl] } });
+  return new Response(pngBytes(), { headers: { "Content-Type": "image/png" } });
+};
+
+Deno.test("Atlas: one submit and one poll, and the image comes back as a data URL", async () => {
+  const { fetchFn, urls, bodies } = atlasFetch(atlasFinished("pred-1", "https://cdn.atlas.example/out.png"));
+  const result = await generateWithAtlasCloud(atlas, "key", "a cat", "16:9", [], atlasBudget(() => 0), {}, { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  assertEquals(result.imageUrl.startsWith("data:image/png;base64,"), true);
+  assertEquals(urls.filter((u) => u.includes("generateImage")).length, 1);
+  const body = JSON.parse(bodies[0]);
+  assertEquals([body.model, body.prompt, body.aspect_ratio, body.output_format, body.enable_sync_mode, body.enable_base64_output],
+    ["google/nano-banana-2/text-to-image", "a cat", "16:9", "png", false, false]);
+});
+
+Deno.test("Atlas: an aspect ratio it does not support is left out of the request", async () => {
+  const { fetchFn, bodies } = atlasFetch(atlasFinished("pred-1", "https://cdn.atlas.example/out.png"));
+  await generateWithAtlasCloud(atlas, "key", "a cat", "2:1", [], atlasBudget(() => 0), {}, { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  assertEquals(JSON.parse(bodies[0]).aspect_ratio, undefined);
+});
+
+Deno.test("Atlas: a reference image is refused before any request", async () => {
+  let called = false;
+  const fetchFn = (async () => { called = true; return new Response("{}"); }) as typeof fetch;
+  await assertRejects(
+    () => generateWithAtlasCloud(atlas, "key", "p", "1:1", [{ url: "https://cdn.example/a.png", type: "style", priority: 1 }],
+      atlasBudget(() => 0), {}, { fetchFn }),
+    Error, "cannot take a reference image");
+  assertEquals(called, false);
+});
+
+Deno.test("Atlas: a refused submit is definite, costs one request, and says the balance is empty", async () => {
+  const { fetchFn, urls } = atlasFetch(() => new Response("insufficient balance", { status: 402 }));
+  const error = await assertRejects(
+    () => generateWithAtlasCloud(atlas, "key", "p", "1:1", [], atlasBudget(() => 0), {}, { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 }),
+    Error) as unknown as Error;
+  assertEquals(urls.length, 1);
+  assert(!(error instanceof ProviderOutcomeUnknownError));
+  assertEquals(describeImageFailure(error.message).code, "ai_credits_exhausted");
+});
+
+Deno.test("Atlas: a submit that timed out is an unknown outcome", async () => {
+  const fetchFn = (async () => { throw new DOMException("timed out", "TimeoutError"); }) as typeof fetch;
+  await assertRejects(
+    () => generateWithAtlasCloud(atlas, "key", "p", "1:1", [], atlasBudget(() => 0), {}, { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 }),
+    ProviderOutcomeUnknownError);
+});
+
+Deno.test("Atlas: a prediction that never confirms is an unknown outcome", async () => {
+  const { fetchFn } = atlasFetch((url) => url.includes("/generateImage")
+    ? Response.json({ code: 200, data: { id: "pred-2" } })
+    : Response.json({ data: { status: "processing" } }));
+  await assertRejects(
+    () => generateWithAtlasCloud(atlas, "key", "p", "1:1", [], atlasBudget(() => 0), {}, { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 }),
+    ProviderOutcomeUnknownError);
+});
+
+Deno.test("Atlas: a redirect on the output is not followed and the URL is handed over", async () => {
+  const { fetchFn, urls } = atlasFetch((url) => url.includes("/generateImage")
+    ? Response.json({ code: 200, data: { id: "pred-3" } })
+    : url.includes("/prediction/")
+      ? Response.json({ data: { status: "completed", outputs: ["https://cdn.atlas.example/out.png"] } })
+      : new Response(null, { status: 302, headers: { location: "https://elsewhere.example/out.png" } }));
+  const result = await generateWithAtlasCloud(atlas, "key", "p", "1:1", [], atlasBudget(() => 0), {}, { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  assertEquals(result.imageUrl, "https://cdn.atlas.example/out.png");
+  assertEquals(urls.some((u) => u.includes("elsewhere.example")), false);
+});
+
+Deno.test("Atlas: a failed download hands the URL over, because the image was already billed", async () => {
+  const { fetchFn } = atlasFetch((url) => url.includes("/generateImage")
+    ? Response.json({ code: 200, data: { id: "pred-4" } })
+    : url.includes("/prediction/")
+      ? Response.json({ data: { status: "completed", outputs: ["https://cdn.atlas.example/out.png"] } })
+      : new Response("gone", { status: 500 }));
+  const result = await generateWithAtlasCloud(atlas, "key", "p", "1:1", [], atlasBudget(() => 0), {}, { fetchFn, now: () => 0, sleep: async () => {}, intervalMs: 0 });
+  assertEquals(result.imageUrl, "https://cdn.atlas.example/out.png");
+});
+
+Deno.test("Atlas: a prediction that never confirms stops the chain", async () => {
+  clock.now = 0;
+  const originalFetch = globalThis.fetch;
+  const requests: string[] = [];
+  globalThis.fetch = (async (input) => {
+    const url = String(input);
+    requests.push(url);
+    if (url.includes("/generateImage")) return Response.json({ code: 200, data: { id: "pred-5" } });
+    // The clock moves past the polling deadline, so the job is still pending.
+    clock.now += 100_000;
+    return Response.json({ data: { status: "processing" } });
+  }) as typeof fetch;
+  try {
+    const attempted: string[] = [];
+    const { deps } = fakeDeps({
+      resolveChain: async () => [atlas, google],
+      generateWithModel: (m, apiKey, prompt, ratio, refs, b, ctx) => {
+        attempted.push(m.model_id);
+        return generateWithModel(m, apiKey, prompt, ratio, refs, b, ctx);
+      },
+    });
+    const result = await runImageGeneration(deps, job(200_000));
+    assertEquals(result.kind, "outcome_unknown");
+    assertEquals(attempted, ["google/nano-banana-2/text-to-image"]);
+    assertEquals(requests.filter((u) => u.includes("generateImage")).length, 1);
+  } finally { globalThis.fetch = originalFetch; clock.now = 0; }
+});
