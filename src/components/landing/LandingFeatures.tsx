@@ -72,7 +72,7 @@ export default function LandingFeatures() {
   ];
 
   return (
-    <section id="features" className="relative z-10 container mx-auto px-6 pb-32 scroll-mt-20">
+    <section id="features" className="relative z-10 container mx-auto px-6 pt-24 pb-32 scroll-mt-20 md:pt-32">
       <Reveal className="max-w-2xl mx-auto text-center mb-12">
         <GradientHeading preset="sky-violet-pink">{t("features.heading", "Five tools in one subscription")}</GradientHeading>
         <p className="mt-4 text-muted-foreground text-base md:text-lg">

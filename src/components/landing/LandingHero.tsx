@@ -24,6 +24,13 @@ const linkClass = "underline hover:text-neutral-900 transition-colors";
 export default function LandingHero() {
   const { t } = useTranslation("landing");
   const root = useRef<HTMLElement>(null);
+  const typedRef = useRef<HTMLSpanElement>(null);
+
+  const titleLine2 = t("hero.titleLine2", "Postora answers, sells, and publishes.");
+  const description = t(
+    "hero.description",
+    "An AI agent answers your customers' messages and comments in Arabic and English, and turns a comment into a private message with your link. From the same place, you publish and schedule to all your platforms.",
+  );
 
   // Bubbles around the phone, placed as % of the phone card.
   const bubbles = [
@@ -45,9 +52,29 @@ export default function LandingHero() {
     () => {
       const mm = gsap.matchMedia();
       mm.add("(prefers-reduced-motion: no-preference)", () => {
+        // Typing: reveal the gradient line one character at a time. Array.from keeps emoji and
+        // surrogate pairs whole; Arabic re-shapes as it grows, the way it does when typed for real.
+        const chars = Array.from(titleLine2);
+        const typed = typedRef.current;
+        const typing = { count: 0 };
+        if (typed) typed.textContent = "";
+
         const intro = gsap.timeline({ defaults: { ease: "power3.out" } });
         intro
-          .from(".hero-copy > *", { autoAlpha: 0, y: 24, stagger: 0.08, duration: 0.7 })
+          .from(".hero-badge, .hero-line1", { autoAlpha: 0, y: 24, stagger: 0.1, duration: 0.6 })
+          .set(".hero-caret", { autoAlpha: 1 })
+          .to(typing, {
+            count: chars.length,
+            duration: Math.min(2.2, chars.length * 0.05),
+            ease: "none",
+            onUpdate: () => {
+              if (typed) typed.textContent = chars.slice(0, Math.round(typing.count)).join("");
+            },
+          })
+          .to(".hero-caret", { autoAlpha: 0, duration: 0.2, repeat: 3, yoyo: true, ease: "steps(1)" })
+          .to(".hero-caret", { autoAlpha: 0, duration: 0.2 })
+          .from(".hero-word", { autoAlpha: 0, y: 8, filter: "blur(6px)", stagger: 0.025, duration: 0.45 }, "<-0.6")
+          .from(".hero-rest", { autoAlpha: 0, y: 16, stagger: 0.08, duration: 0.5 }, "-=0.3")
           .from(".hero-phone", { autoAlpha: 0, y: 40, scale: 0.96, duration: 0.9 }, 0.1)
           .from(".hero-notify", { autoAlpha: 0, y: -14, stagger: 0.18, duration: 0.5 }, 0.6)
           .from(".hero-bubble", { autoAlpha: 0, scale: 0.5, stagger: 0.12, duration: 0.6, ease: "back.out(1.8)" }, 0.8);
@@ -66,7 +93,8 @@ export default function LandingHero() {
       });
       return () => mm.revert();
     },
-    { scope: root },
+    // Re-run when the language switches so the typing restarts with the new line.
+    { scope: root, dependencies: [titleLine2, description], revertOnUpdate: true },
   );
 
   return (
@@ -85,7 +113,7 @@ export default function LandingHero() {
 
       <div className="relative container mx-auto grid items-center gap-12 px-6 pt-16 pb-10 lg:grid-cols-2 lg:pt-24">
         <div className="hero-copy text-center lg:text-start">
-          <div className="inline-flex items-center gap-2 rounded-full border border-violet-200 bg-white/70 px-4 py-2">
+          <div className="hero-badge inline-flex items-center gap-2 rounded-full border border-violet-200 bg-white/70 px-4 py-2">
             <Sparkles className="h-4 w-4 text-violet-600" />
             <span className="text-sm text-neutral-700">
               {t("hero.badge", "New: an AI agent for WhatsApp, Instagram and Facebook")}
@@ -93,21 +121,32 @@ export default function LandingHero() {
           </div>
 
           <h1 className="mt-6 text-4xl font-bold tracking-tight md:text-6xl">
-            {t("hero.titleLine1", "Your customers ask.")}
+            <span className="hero-line1 inline-block">{t("hero.titleLine1", "Your customers ask.")}</span>
             <br />
-            <span className="bg-gradient-to-r from-violet-600 via-fuchsia-500 to-rose-500 bg-clip-text text-transparent">
-              {t("hero.titleLine2", "Postora answers, sells, and publishes.")}
+            <span className="sr-only">{titleLine2}</span>
+            {/* Two copies in one grid cell: the invisible one holds the final size so nothing moves while
+                the visible one is typed out. */}
+            <span className="inline-grid text-start" aria-hidden="true">
+              <span className="invisible [grid-area:1/1]">{titleLine2}</span>
+              <span className="[grid-area:1/1]">
+                <span ref={typedRef} className="bg-gradient-to-r from-violet-600 via-fuchsia-500 to-rose-500 bg-clip-text text-transparent">
+                  {titleLine2}
+                </span>
+                <span className="hero-caret invisible ms-1 inline-block h-[0.85em] w-[3px] translate-y-[0.1em] rounded-full bg-fuchsia-500 opacity-0" />
+              </span>
             </span>
           </h1>
 
           <p className="mx-auto mt-6 max-w-xl text-lg text-neutral-600 lg:mx-0">
-            {t(
-              "hero.description",
-              "An AI agent answers your customers' messages and comments in Arabic and English, and turns a comment into a private message with your link. From the same place, you publish and schedule to all your platforms.",
-            )}
+            {description.split(" ").map((word, i) => (
+              <span key={i} className="hero-word inline-block">
+                {word}
+                {"\u00a0"}
+              </span>
+            ))}
           </p>
 
-          <div className="mt-8 flex flex-col items-center gap-4 sm:flex-row sm:justify-center lg:justify-start">
+          <div className="hero-rest mt-8 flex flex-col items-center gap-4 sm:flex-row sm:justify-center lg:justify-start">
             <a href={SIGNUP_URL}>
               <Button size="xl" className="group bg-gradient-to-r from-violet-600 to-fuchsia-500 text-white shadow-lg shadow-violet-500/25 hover:opacity-90">
                 {t("hero.primaryCta", "Start Free")}
@@ -121,9 +160,9 @@ export default function LandingHero() {
             </a>
           </div>
 
-          <p className="mt-4 text-sm text-neutral-600">{t("hero.noCard", "No credit card. The free plan is free forever.")}</p>
+          <p className="hero-rest mt-4 text-sm text-neutral-600">{t("hero.noCard", "No credit card. The free plan is free forever.")}</p>
 
-          <p className="mt-6 max-w-xl text-xs text-neutral-500 lg:max-w-lg">
+          <p className="hero-rest mt-6 max-w-xl text-xs text-neutral-500 lg:max-w-lg">
             <Trans
               t={t}
               i18nKey="hero.googleDisclosure"
@@ -134,7 +173,7 @@ export default function LandingHero() {
               }}
             />
           </p>
-          <p className="mt-2 text-xs text-neutral-500">
+          <p className="hero-rest mt-2 text-xs text-neutral-500">
             <Trans
               t={t}
               i18nKey="hero.terms"
