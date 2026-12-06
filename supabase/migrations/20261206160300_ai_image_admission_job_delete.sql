@@ -1,6 +1,6 @@
 -- ===========================================================================
 -- AI image admission: settle a deleted job, and refund an own-account image
--- (Migration D of 3; the follow-up to 20261206120000).
+-- (Migration D of 3; the follow-up to 20261206160000).
 --
 -- WHY
 --   1. A queued or running image job that is DELETED never reached the
@@ -22,7 +22,7 @@
 --   1. settle_ai_image_admission_on_job_delete()  the BEFORE DELETE hook.
 --   2. ai_image_admission_settle_on_job_delete      the trigger itself.
 --   3. settle_ai_image_admission_on_job_end()       the earlier body of
---      20261206120000 with the own-account refund added.
+--      20261206160000 with the own-account refund added.
 --
 -- IDEMPOTENT, NO BEGIN/COMMIT: supabase/tests/ai_image_admission.sql applies
 -- this file inside its transaction. APPLY AS supabase_admin: a REVOKE issued
@@ -34,7 +34,7 @@
 --   DROP TRIGGER IF EXISTS ai_image_admission_settle_on_job_delete ON public.ai_generation_jobs;
 --   DROP FUNCTION IF EXISTS public.settle_ai_image_admission_on_job_delete();
 --   -- Restore the earlier body of settle_ai_image_admission_on_job_end from
---   -- 20261206120000_ai_image_plan_limits_free_trial.sql (section 8):
+--   -- 20261206160000_ai_image_plan_limits_free_trial.sql (section 8):
 --   CREATE OR REPLACE FUNCTION public.settle_ai_image_admission_on_job_end()
 --   RETURNS trigger
 --   LANGUAGE plpgsql
@@ -106,7 +106,7 @@ CREATE TRIGGER ai_image_admission_settle_on_job_delete
 --    caller's own Higgsfield account (credential_source = 'byo') on an
 --    untagged job. The user paid Higgsfield directly, so no trial unit may be
 --    spent on it. A job tagged image_source = 'platform' asked the platform
---    to pay and keeps its unit. Everything else is the body of 20261206120000
+--    to pay and keeps its unit. Everything else is the body of 20261206160000
 --    unchanged: the failure refund table in that migration's header still
 --    describes the rule.
 -- ---------------------------------------------------------------------------

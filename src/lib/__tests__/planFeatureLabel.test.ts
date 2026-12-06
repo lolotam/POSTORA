@@ -6,7 +6,7 @@ import { isAiImageFeature, planFeatureLabel, previewPlanFeatures } from "../plan
 
 /**
  * The plan feature text is stored in English by the database
- * (supabase/migrations/20261206120000_ai_image_plan_limits_free_trial.sql,
+ * (supabase/migrations/20261206160000_ai_image_plan_limits_free_trial.sql,
  * section 12), so the Arabic bundle has to carry those three strings. This
  * suite renders them through a real i18next instance, because the bug it
  * guards against is silent: a missing key renders the English string and
