@@ -3775,3 +3775,56 @@ Deno.test("Issue #675 round 20: an open recovery window of a successor is preser
   const marker = JSON.parse(String(rows[0]?.return_to)) as { leaseUntilMs?: number };
   assertEquals(marker.leaseUntilMs, recoveryUntilMs);
 });
+
+Deno.test("Issue #675 round 21: an elapsed recovery row whose deadline is its own expiry settles instead of reporting a false expiry", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 10 * 60_000;
+  // A recovery row carries its recovery deadline as its expires_at, so it expires
+  // exactly when the recovery window closes.
+  const recoveryUntilMs = start + 120_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-recovery-expired-row",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-recovery",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-r21",
+        intervalSec: 5,
+        nextPollAt: recoveryUntilMs,
+        leaseUntilMs: recoveryUntilMs,
+        expiresAtMs: originalExpiryMs,
+        terminalStatus: "expired",
+      }),
+      expires_at: new Date(recoveryUntilMs).toISOString(),
+    },
+  ]);
+
+  const baseFrom = admin.from.bind(admin);
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      return {
+        ...builder,
+        // The credential save consumed the row before the elapsed delete ran.
+        delete: () => consumingDeleteBuilder(rows),
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => recoveryUntilMs + 1_000,
+    fetch: neverFetch(),
+  };
+
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-recovery-expired-row", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "invalid_state", "a consumed recovery row must never be reported as an expiry");
+});

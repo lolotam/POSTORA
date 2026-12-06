@@ -1422,6 +1422,41 @@ export async function pollDeviceLogin(
   const row = read.data as { code_verifier: string; return_to: unknown; expires_at: string };
   const now = deps.now();
   const rowExpiresAtMs = new Date(row.expires_at).getTime();
+
+  // A terminal marker is inspected BEFORE the generic row expiry. A recovery
+  // row's expires_at IS its recovery deadline, so the expiry branch would
+  // otherwise report a false expiry instead of settling the session - a
+  // credential save may have consumed the row in between.
+  const terminalAttempt = parseStoredAttemptState(row.return_to);
+  if (terminalAttempt?.terminalStatus === "spent") {
+    // The device code is definitively spent and no credential can be recovered
+    // from it: drop the row and never reach the provider again.
+    await deleteDeviceStateRowStrict(deps, attemptId, userId, row.code_verifier);
+    throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
+  }
+  if (terminalAttempt?.terminalStatus === "expired") {
+    // The provider already reported this device code as spent. While the bounded
+    // recovery window is open another worker may still be storing the
+    // credentials it received, so the login outcome is NOT final yet: stay
+    // retryable and never call the provider again.
+    const recoveryUntilMs = typeof terminalAttempt.leaseUntilMs === "number" ? terminalAttempt.leaseUntilMs : 0;
+    const intervalSec = Number.isFinite(terminalAttempt.intervalSec) && terminalAttempt.intervalSec > 0
+      ? terminalAttempt.intervalSec
+      : 5;
+    if (recoveryUntilMs > now) {
+      return { status: "pending", intervalSec };
+    }
+    // The recovery window closed without a successful save: settle it strictly.
+    return settleElapsedRecoveryExpiry(deps, {
+      attemptId,
+      provider,
+      userId,
+      casVersion: row.code_verifier,
+      intervalSec,
+      outcomeMessage: "Device login expired. Start sign-in again.",
+    });
+  }
+
   if (rowExpiresAtMs <= now) {
     await deleteRowOrRethrowLiveLease(
       deps,
@@ -1438,31 +1473,6 @@ export async function pollDeviceLogin(
   }
 
   const attempt = parseStoredDeviceState(row.return_to, provider);
-  if (attempt.terminalStatus === "spent") {
-    // The device code is definitively spent and no credential can be recovered
-    // from it: drop the row and never reach the provider again.
-    await deleteDeviceStateRowStrict(deps, attemptId, userId, row.code_verifier);
-    throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
-  }
-  if (attempt.terminalStatus === "expired") {
-    // The provider already reported this device code as spent. While the bounded
-    // recovery window is open another worker may still be storing the
-    // credentials it received, so the login outcome is NOT final yet: stay
-    // retryable and never call the provider again.
-    const recoveryUntilMs = typeof attempt.leaseUntilMs === "number" ? attempt.leaseUntilMs : 0;
-    if (recoveryUntilMs > now) {
-      return { status: "pending", intervalSec: attempt.intervalSec };
-    }
-    // The recovery window closed without a successful save: settle it strictly.
-    return settleElapsedRecoveryExpiry(deps, {
-      attemptId,
-      provider,
-      userId,
-      casVersion: row.code_verifier,
-      intervalSec: attempt.intervalSec,
-      outcomeMessage: "Device login expired. Start sign-in again.",
-    });
-  }
   const originalExpiresAtMs = Number.isFinite(attempt.expiresAtMs)
     ? attempt.expiresAtMs
     : rowExpiresAtMs;
