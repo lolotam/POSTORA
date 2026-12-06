@@ -25,6 +25,8 @@ import {
   compareLintLanes,
   diffSuppressionDirectives,
   extractSuppressionDirectives,
+  GateError,
+  GIT_DIFF_MAX_BUFFER,
   parseNameStatusZ,
   parseUnifiedDiff,
   readTreeDiff,
@@ -683,6 +685,70 @@ describe("git diffs and the i18n callsite report", () => {
       });
       assert.equal(refused.ok, false);
       assert.equal(refused.reason, "ambiguous_diff");
+    } finally {
+      assertSafeTemp(dir);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("git diff buffer limits", () => {
+  // PR #706: the gate failed with "refused git_diff_failed" while ESLint and
+  // i18n counts showed zero regressions. `git diff` overflowed the 64 MiB
+  // spawn buffer on the `graphify-out/graph.json` refresh, and the refusal
+  // reason hid the ENOBUFS cause.
+  test("a diff that overflows the buffer fails closed with the spawn error", () => {
+    const dir = ownedTemp();
+    try {
+      git(dir, ["init", "-b", "main"]);
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(join(dir, "src", "a.ts"), "const kept = 1;\n");
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "base"]);
+      const base = git(dir, ["rev-parse", "HEAD"]);
+
+      writeFileSync(join(dir, "src", "a.ts"), "const changed = 2;\n".repeat(40));
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "head"]);
+
+      assert.throws(
+        () => readTreeDiff(dir, base, "HEAD", { maxBuffer: 128 }),
+        (error) => {
+          assert.ok(error instanceof GateError);
+          assert.equal(error.reason, "git_diff_failed");
+          assert.match(error.detail, /ENOBUFS/);
+          return true;
+        },
+      );
+    } finally {
+      assertSafeTemp(dir);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a compact snapshot diff larger than 64 MiB is read with the default buffer", () => {
+    const dir = ownedTemp();
+    try {
+      git(dir, ["init", "-b", "main"]);
+      mkdirSync(join(dir, "graphify-out"), { recursive: true });
+      const size = 36 * 1024 * 1024;
+      writeFileSync(join(dir, "graphify-out", "graph.json"), `{"nodes":"${"a".repeat(size)}"}`);
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "base"]);
+      const base = git(dir, ["rev-parse", "HEAD"]);
+
+      writeFileSync(join(dir, "graphify-out", "graph.json"), `{"nodes":"${"b".repeat(size)}"}`);
+      git(dir, ["add", "."]);
+      git(dir, ["commit", "-m", "refresh"]);
+
+      const diff = readTreeDiff(dir, base, "HEAD");
+      assert.equal(diff.ambiguous, null);
+      assert.equal(diff.changed.get("graphify-out/graph.json")?.has(1), true);
+      assert.equal(diff.suppressions.length, 0);
+      // The buffer must stay above the size that broke PR #706 and below V8's
+      // MAX_STRING_LENGTH, or the captured stdout cannot become a string.
+      assert.ok(GIT_DIFF_MAX_BUFFER > 64 * 1024 * 1024);
+      assert.ok(GIT_DIFF_MAX_BUFFER < 536870888);
     } finally {
       assertSafeTemp(dir);
       rmSync(dir, { recursive: true, force: true });
