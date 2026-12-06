@@ -103,6 +103,10 @@ interface CanvasHistoryEntry {
   hasExplicitViewport?: boolean;
   isClearedBlank?: boolean;
   draftSessionEpoch?: number;
+  // The scope of the unsaved draft the entry describes. Every unsaved draft has
+  // its own scope, so the retry identity of a draft survives a Clear and an
+  // Undo instead of being moved to another draft.
+  unsavedDraftScope?: string;
 }
 
 function getWorkflowBaselineKey(userId: string | undefined, workflowId: string): string {
@@ -122,7 +126,7 @@ function backfillDraftHistoryWorkflowId(
     if (entry.workflowId === savedId) return entry;
     if (entry.workflowId !== undefined && entry.workflowId !== null) return entry;
     changed = true;
-    return { ...entry, workflowId: savedId };
+    return { ...entry, workflowId: savedId, unsavedDraftScope: undefined };
   });
   return changed ? updated : (prevHistory as CanvasHistoryEntry[]);
 }
@@ -158,7 +162,7 @@ function resolveSavedDraftHistory({
       return entry;
     }
 
-    const { isClearedBlank: _cleared, ...rest } = entry;
+    const { isClearedBlank: _cleared, unsavedDraftScope: _unsavedDraftScope, ...rest } = entry;
     const boundEntry: CanvasHistoryEntry = {
       ...rest,
       workflowId: savedId,
@@ -179,6 +183,71 @@ function isUnsavedBlankHistoryEntry(
   entry: Pick<CanvasHistoryEntry, "workflowId" | "nodes" | "edges">,
 ): boolean {
   return entry.workflowId === null && entry.nodes.length === 0 && entry.edges.length === 0;
+}
+
+// A blank save whose history tip describes an older state has no entry to bind
+// to, so the live blank state becomes its own entry and the resolved draft can
+// bind to it by reference identity.
+function captureBlankOriginHistoryEntry(capture: {
+  history: readonly CanvasHistoryEntry[];
+  historyIndex: number;
+  liveEntry: CanvasHistoryEntry;
+  nodes: Node[];
+  edges: Edge[];
+  workflowName: string;
+  baselineSnapshot: string;
+  draftSessionEpoch: number;
+  unsavedDraftScope: string;
+}): { history: CanvasHistoryEntry[]; entry: CanvasHistoryEntry; nextIndex: number } {
+  const blankOriginEntry: CanvasHistoryEntry = {
+    ...capture.liveEntry,
+    nodes: capture.nodes,
+    edges: capture.edges,
+    workflowId: null,
+    workflowName: capture.workflowName,
+    baselineSnapshot: capture.baselineSnapshot,
+    isClearedBlank: true,
+    draftSessionEpoch: capture.draftSessionEpoch,
+    unsavedDraftScope: capture.unsavedDraftScope,
+  };
+  const { history, historyIndex } = capture;
+
+  // End of history: the live blank state is appended as a new tip entry.
+  if (historyIndex >= history.length - 1) {
+    return {
+      history: [...history.slice(0, historyIndex + 1), blankOriginEntry],
+      entry: blankOriginEntry,
+      nextIndex: historyIndex + 1,
+    };
+  }
+
+  // A redo branch exists. When the current entry is the unsaved blank state the
+  // save belongs to, it is replaced in place so the redo branch survives and the
+  // resolved draft still binds to the entry by reference identity.
+  const indexedEntry = history[historyIndex];
+  if (indexedEntry && isUnsavedBlankHistoryEntry(indexedEntry)) {
+    return {
+      history: [
+        ...history.slice(0, historyIndex),
+        blankOriginEntry,
+        ...history.slice(historyIndex + 1),
+      ],
+      entry: blankOriginEntry,
+      nextIndex: historyIndex,
+    };
+  }
+
+  // The current entry describes different content, so it and the redo branch are
+  // kept and the live blank state is inserted right after the current entry.
+  return {
+    history: [
+      ...history.slice(0, historyIndex + 1),
+      blankOriginEntry,
+      ...history.slice(historyIndex + 1),
+    ],
+    entry: blankOriginEntry,
+    nextIndex: historyIndex + 1,
+  };
 }
 
 function mergeBlankBoundaryMarker(
@@ -317,6 +386,9 @@ function CanvasInner() {
     invalidateSaveSession,
     cancelPendingLoad,
     executeWorkflow,
+    createNewWorkflow,
+    getUnsavedDraftScope,
+    restoreUnsavedDraftScope,
     setCurrentWorkflowId,
   } = useCanvasWorkflow();
 
@@ -416,21 +488,25 @@ function CanvasInner() {
   }, []);
   const captureLiveHistoryEntry = useCallback((): CanvasHistoryEntry => {
     const currentViewport = parseValidViewport(pendingViewportRef.current ?? getViewport());
+    const liveWorkflowId = currentWorkflowIdRef.current;
     const entry: CanvasHistoryEntry = {
       nodes: [...nodesRef.current],
       edges: [...edgesRef.current],
-      workflowId: currentWorkflowIdRef.current,
+      workflowId: liveWorkflowId,
       workflowName: workflowNameRef.current,
       baselineSnapshot: baselineSnapshotRef.current,
       hasExplicitViewport: Boolean(currentViewport) || hasExplicitViewportRef.current,
       ...(currentViewport ? { viewport: currentViewport } : {}),
       draftSessionEpoch: draftSessionEpochRef.current,
+      // An unsaved draft carries its own scope, so the retry identity of the
+      // draft stays with the draft when the history is walked back and forth.
+      ...(liveWorkflowId === null ? { unsavedDraftScope: getUnsavedDraftScope() } : {}),
     };
     if (isUnsavedBlankHistoryEntry(entry)) {
       entry.isClearedBlank = true;
     }
     return entry;
-  }, [getViewport]);
+  }, [getViewport, getUnsavedDraftScope]);
   const runningRef = useRef(false);
   
   // Delete confirmation dialog state
@@ -470,7 +546,9 @@ function CanvasInner() {
     try {
       const result = await executeWorkflow(scope.nodes, scope.edges, scheduledAt, scope.platformNode.id);
 
-      if (result.errors && result.errors.length > 0) {
+      // An unknown outcome is not a platform failure: the hook already reported
+      // that the publish status could not be confirmed.
+      if (result.status !== "unknown" && result.errors && result.errors.length > 0) {
         toast({ 
           title: "Some platforms failed", 
           description: result.errors.join(", "),
@@ -613,7 +691,7 @@ function CanvasInner() {
         targetWorkflowId === null && historyIndexRef.current >= 0
           ? historyRef.current[historyIndexRef.current]
           : undefined;
-      const savedOriginEntry =
+      let savedOriginEntry =
         currentTipAtSaveStart &&
         (currentTipAtSaveStart.workflowId ?? null) === null &&
         serializeCanvasSnapshot(
@@ -623,6 +701,34 @@ function CanvasInner() {
         ) === savedSnapshot
           ? currentTipAtSaveStart
           : undefined;
+      if (
+        targetWorkflowId === null &&
+        isBlankSave &&
+        !savedOriginEntry &&
+        historyIndexRef.current >= 0
+      ) {
+        // The live canvas is blank but the history tip still describes the state
+        // before the last deletion, so no history entry matches this save and the
+        // resolved draft would never reach the canvas. Capture the live blank
+        // state as its own entry so the resolved save binds to it by reference.
+        const captured = captureBlankOriginHistoryEntry({
+          history: historyRef.current,
+          historyIndex: historyIndexRef.current,
+          liveEntry: captureLiveHistoryEntry(),
+          nodes: cleanNodes,
+          edges: cleanEdges,
+          workflowName: snapshotName,
+          baselineSnapshot: baselineSnapshotRef.current,
+          draftSessionEpoch: originDraftEpoch,
+          unsavedDraftScope: getUnsavedDraftScope(),
+        });
+        const nextIndex = captured.nextIndex;
+        historyRef.current = captured.history;
+        historyIndexRef.current = nextIndex;
+        setHistory(captured.history);
+        setHistoryIndex(nextIndex);
+        savedOriginEntry = captured.entry;
+      }
       setIsSavePending(true);
       try {
         const savedId = await saveWorkflow(
@@ -714,7 +820,7 @@ function CanvasInner() {
         setIsSavePending(false);
       }
     },
-    [invalidatePendingLoad, saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, getLiveSnapshot, toast, updateBaselineSnapshot, commitLoadedWorkflowId],
+    [invalidatePendingLoad, saveWorkflow, getLastSaveFailure, nodes, edges, workflowName, getViewport, getLiveSnapshot, toast, updateBaselineSnapshot, commitLoadedWorkflowId, captureLiveHistoryEntry, getUnsavedDraftScope],
   );
 
   const autoSaveDelay = getAutosaveDelayMs(autoSaveFailureCount);
@@ -1014,7 +1120,9 @@ function CanvasInner() {
       isDraggingNodeRef.current = false;
       setNodes([]);
       setEdges([]);
-      setCurrentWorkflowId(null);
+      // A new draft gets its own scope, so the retry identity of the previous
+      // draft stays with that draft.
+      createNewWorkflow();
       setWorkflowName("Untitled Workflow");
       updateBaselineSnapshot(EMPTY_CANVAS_SNAPSHOT);
       if (!options?.preserveSearchParam) {
@@ -1038,7 +1146,7 @@ function CanvasInner() {
       updateHasExplicitViewport,
       setNodes,
       setEdges,
-      setCurrentWorkflowId,
+      createNewWorkflow,
       updateBaselineSnapshot,
       setSearchParams,
     ],
@@ -1207,6 +1315,12 @@ function CanvasInner() {
       } else if (crossedClearBoundary || draftEpochChanged) {
         invalidateSaveSession();
       }
+      if (entry.workflowId === null && entry.unsavedDraftScope) {
+        // The entry describes an unsaved draft, so its own scope is restored:
+        // a retry of that draft reconciles its own post instead of the post of
+        // the draft that replaced it.
+        restoreUnsavedDraftScope(entry.unsavedDraftScope);
+      }
       if (entry.isClearedBlank) {
         draftEpochAllocatorRef.current += 1;
         draftSessionEpochRef.current = draftEpochAllocatorRef.current;
@@ -1261,6 +1375,7 @@ function CanvasInner() {
       setNodes,
       setEdges,
       setCurrentWorkflowId,
+      restoreUnsavedDraftScope,
       updateBaselineSnapshot,
       updateHasExplicitViewport,
       setViewport,
@@ -1328,19 +1443,40 @@ function CanvasInner() {
       hasExplicitViewport: false,
       isClearedBlank: true,
       draftSessionEpoch: draftSessionEpochRef.current,
+      // The cleared canvas is a new draft, so it carries its own scope.
+      unsavedDraftScope: getUnsavedDraftScope(),
     };
-    const newHistory = [
-      ...currentHistory.slice(0, currentIndex + 1),
-      preClearEntry,
-      clearedBlankEntry,
-    ];
+    // The pre-clear state can already be the history tip (for example while a
+    // blank save of that same state is still pending). Pushing it again would
+    // duplicate the tip and the pending save would bind to the duplicate, so the
+    // tip entry is reused and keeps its object identity.
+    const tipEntry = currentIndex >= 0 ? currentHistory[currentIndex] : undefined;
+    const reusesTipEntry =
+      tipEntry !== undefined && areHistoryEntriesEquivalent(preClearEntry, tipEntry);
+    let mergedTipEntry = preClearEntry;
+    if (reusesTipEntry && tipEntry) {
+      // The reused entry keeps its identity so a pending blank save still binds
+      // to it, and the live pan/zoom is refreshed on that entry.
+      mergedTipEntry = mergeBlankBoundaryMarker(tipEntry, preClearEntry);
+      mergedTipEntry.viewport = preClearEntry.viewport;
+      // The explicit viewport flag has to follow the refreshed coordinates, or
+      // the reused entry keeps the flag of the cleared blank tip and an Undo
+      // drops the pan/zoom the owner just made.
+      mergedTipEntry.hasExplicitViewport = preClearEntry.hasExplicitViewport;
+      // The explicit viewport flag has to follow the refreshed coordinates, or
+      // the reused entry keeps the flag of the cleared blank tip and an Undo
+      // drops the pan/zoom the owner just made.
+    }
+    const newHistory = reusesTipEntry
+      ? [...currentHistory.slice(0, currentIndex), mergedTipEntry, clearedBlankEntry]
+      : [...currentHistory.slice(0, currentIndex + 1), preClearEntry, clearedBlankEntry];
     const nextIndex = newHistory.length - 1;
     historyRef.current = newHistory;
     historyIndexRef.current = nextIndex;
     setHistory(newHistory);
     setHistoryIndex(nextIndex);
     toast({ title: "Canvas cleared" });
-  }, [captureLiveHistoryEntry, applyBlankCanvasState, toast]);
+  }, [captureLiveHistoryEntry, applyBlankCanvasState, getUnsavedDraftScope, toast]);
 
   // Handle delete with confirmation
   const requestDeleteNodes = useCallback((nodeIds: string[]) => {
