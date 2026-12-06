@@ -217,7 +217,7 @@ async function insertInstagramAccount(
 ): Promise<InstagramAccountWrite> {
   const insert = from.insert;
   if (typeof insert !== "function") return { status: "failed" };
-  let query = (insert as (values: Record<string, unknown>) => unknown).call(from, data);
+  const query = (insert as (values: Record<string, unknown>) => unknown).call(from, data);
   if (!isRecord(query)) return { status: "failed" };
 
   const answer = await readOneRow(query);

@@ -635,6 +635,8 @@ jobs:
             supabase/functions/instagram-oauth/protectedDirectRefusal.test.ts
             supabase/functions/instagram-oauth/directPermissions.test.ts
             supabase/functions/_shared/instagramCapabilityLifecycle.test.ts
+            supabase/functions/_shared/instagramAccountFence.test.ts
+            supabase/functions/_shared/metaPermissionList.test.ts
             supabase/functions/_shared/pageLinkedInstagramPermissions.test.ts
             supabase/functions/send-token-failure-alert/protectedGrantAlert.test.ts
           )
@@ -651,6 +653,10 @@ jobs:
           set -euo pipefail
           modules=(
             supabase/functions/_shared/instagramCapabilityLifecycle.ts
+            supabase/functions/_shared/instagramAccountFence.ts
+            supabase/functions/_shared/metaPermissionList.ts
+            supabase/functions/_shared/pageLinkedPermissionEvidence.ts
+            supabase/functions/_shared/serviceTableRead.ts
             supabase/functions/instagram-oauth/index.ts
             supabase/functions/facebook-oauth/index.ts
             supabase/functions/instagram-business-oauth/index.ts

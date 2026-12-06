@@ -1967,6 +1967,7 @@ BEGIN
     'expected_capability_generation', v_gen,
     'verified_provider_identity', jsonb_build_object(
       'facebook_user_id', 'fb-user-evidence',
+      'facebook_page_id', 'fb-page-evidence',
       'instagram_user_id', 'ig-evidence'
     )
   ));
