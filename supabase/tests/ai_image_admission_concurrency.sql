@@ -130,9 +130,14 @@ BEGIN
   -- Send everything before reading anything, so the sessions really overlap.
   FOR i IN 1..p_n LOOP
     v_req := CASE WHEN p_same_request THEN 'race-same-request' ELSE format('race-%s-%s', p_tag, lpad(i::text, 4, '0')) END;
+    -- %L, not %s: format() renders a boolean through its output function
+    -- as 'f'/'t', and a jsonb as bare JSON, so the remote statement would
+    -- read them as a column name and as invalid SQL.
     PERFORM extensions.dblink_send_query(format('aia_%s_%s', p_tag, i), format(
-      'SELECT public.admit_ai_image_request(%L::uuid, %L, %s, NULL::text, %s, ''[]''::jsonb)',
-      p_user, v_req, p_async, CASE WHEN p_async THEN '''{"prompt":"race"}''::jsonb' ELSE 'NULL::jsonb' END));
+      'SELECT public.admit_ai_image_request(%L::uuid, %L, %L::boolean, NULL::text, %L::jsonb, ''[]''::jsonb)',
+      p_user, v_req,
+      CASE WHEN p_async THEN 'true' ELSE 'false' END,
+      CASE WHEN p_async THEN '{"prompt":"race"}'::jsonb ELSE NULL END));
   END LOOP;
   FOR i IN 1..p_n LOOP
     v_name := format('aia_%s_%s', p_tag, i);
