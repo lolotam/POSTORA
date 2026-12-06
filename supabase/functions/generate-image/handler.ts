@@ -2,7 +2,7 @@ import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.7.1"
 import { buildEnqueueArgs, kickAiImageWorker } from "./asyncJob.ts";
 import { runInBackground } from "../_shared/background.ts";
 import { describeImageFailure } from "./imageFailure.ts";
-import { defaultImageRunDeps, runImageGeneration } from "./runImageGeneration.ts";
+import { defaultImageRunDeps, runImageGeneration, type ImageRunResult } from "./runImageGeneration.ts";
 import { UNBOUNDED } from "./callBudget.ts";
 import { corsHeaders, handleCorsOptions, jsonResponse, errorResponse, unauthorizedResponse } from "../_shared/cors.ts";
 import { validateRequestBody, validationErrorResponse } from "../_shared/validate.ts";
@@ -364,8 +364,9 @@ async function handlePlatform(
 
   let dispatched = false;
   let kind: GenerationKind = "threw";
+  let run: ImageRunResult | null = null;
   try {
-    const run = await runImageGeneration(
+    run = await runImageGeneration(
       defaultImageRunDeps(supabaseAdmin, {
         onDispatch: async () => {
           dispatched = true;
@@ -425,8 +426,14 @@ async function handlePlatform(
       headers: { ...corsHeaders, "Content-Type": "application/json", ...rateLimitHeaders(admission) },
     });
   } finally {
-    // The trial unit is given back only when nothing billable happened.
-    await settleAdmission(supabaseAdmin, admission.admissionId, refundsTrial(kind, dispatched));
+    // The trial unit is given back when nothing billable happened, and when
+    // the user's OWN Higgsfield account paid for the image: an untagged
+    // request runs on their own account when they have one, so no Free
+    // trial unit may be spent on it. An explicit platform request always
+    // spends the unit: the platform was asked to pay.
+    const ownAccountPaid =
+      run?.kind === "succeeded" && run.credentialSource === "byo" && route !== "platform";
+    await settleAdmission(supabaseAdmin, admission.admissionId, refundsTrial(kind, dispatched) || ownAccountPaid);
   }
 }
 
