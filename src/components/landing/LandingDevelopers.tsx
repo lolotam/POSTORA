@@ -29,7 +29,7 @@ const PATHS = [
 ];
 
 export default function LandingDevelopers() {
-  const { t } = useTranslation("landing");
+  const { t, i18n } = useTranslation("landing");
   const root = useRef<HTMLElement>(null);
 
   const tools: Tool[] = [
@@ -49,7 +49,7 @@ export default function LandingDevelopers() {
   useGSAP(
     () => {
       const mm = gsap.matchMedia();
-      mm.add("(min-width: 1024px) and (prefers-reduced-motion: no-preference)", () => {
+      mm.add("(min-width: 768px) and (prefers-reduced-motion: no-preference)", () => {
         gsap.set(".dev-line", { strokeDashoffset: 1 });
         gsap.set(".dev-flow", { autoAlpha: 0 });
         gsap.set(".dev-card", { autoAlpha: 0, y: 24 });
@@ -62,13 +62,18 @@ export default function LandingDevelopers() {
           .to(".dev-card", { autoAlpha: 1, y: 0, duration: 0.4, stagger: 0.15 }, "<0.3")
           .to(".dev-flow", { autoAlpha: 1, duration: 0.3 });
       });
-      mm.add("(max-width: 1023px) and (prefers-reduced-motion: no-preference)", () => {
-        gsap.from(".dev-card", {
-          autoAlpha: 0,
-          y: 24,
-          stagger: 0.12,
-          duration: 0.5,
-          scrollTrigger: { trigger: ".dev-board", start: "top 80%" },
+      mm.add("(max-width: 767px) and (prefers-reduced-motion: no-preference)", () => {
+        // Phones: the wire runs down the side, growing with the scroll, and each card lights its dot.
+        gsap.from(".dev-rail", {
+          scaleY: 0,
+          transformOrigin: "top",
+          ease: "none",
+          scrollTrigger: { trigger: ".dev-board", start: "top 70%", end: "bottom 60%", scrub: 0.6 },
+        });
+        gsap.utils.toArray<HTMLElement>(".dev-card").forEach((card) => {
+          gsap.timeline({ scrollTrigger: { trigger: card, start: "top 75%" } })
+            .from(card.querySelector(".dev-dot"), { scale: 0, duration: 0.3, ease: "back.out(2)" })
+            .from(card, { autoAlpha: 0, x: 24, duration: 0.5 }, "<");
         });
       });
       return () => mm.revert();
@@ -82,10 +87,11 @@ export default function LandingDevelopers() {
         <GradientHeading preset="emerald-cyan-sky">{t("developers.heading", "Run Postora from your own tools")}</GradientHeading>
       </Reveal>
 
-      {/* Desktop: a board with Postora in the middle wired to each tool. Phones: a plain stack. */}
-      <div className="dev-board relative mx-auto max-w-5xl lg:h-[460px]" dir="ltr">
+      {/* Tablet and desktop: a board with Postora in the middle wired to each tool.
+          Phones: Postora on top, then the tools down a wire on the side. */}
+      <div className="dev-board relative mx-auto max-w-5xl md:h-[520px] lg:h-[460px]" dir="ltr">
         <svg
-          className="pointer-events-none absolute inset-0 hidden h-full w-full lg:block"
+          className="pointer-events-none absolute inset-0 hidden h-full w-full md:block"
           viewBox="0 0 100 100"
           preserveAspectRatio="none"
           aria-hidden="true"
@@ -126,21 +132,34 @@ export default function LandingDevelopers() {
         <style>{"@keyframes dev-flow { to { stroke-dashoffset: -0.25; } }"}</style>
 
         {/* Outer box centres with a CSS transform; GSAP scales the inner one, so they never fight. */}
-        <div className="absolute left-1/2 top-1/2 hidden -translate-x-1/2 -translate-y-1/2 lg:block">
+        <div className="absolute left-1/2 top-1/2 hidden -translate-x-1/2 -translate-y-1/2 md:block">
           <div className="dev-hub flex h-24 w-24 items-center justify-center rounded-3xl bg-gradient-to-br from-violet-600 to-fuchsia-500 text-white shadow-2xl shadow-violet-500/30">
             <Send className="h-10 w-10" />
           </div>
         </div>
 
-        <div className="grid gap-6 md:grid-cols-2 lg:block" dir="auto">
+        {/* Phone hub and wire */}
+        <div className="mb-6 flex justify-start md:hidden">
+          <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-violet-600 to-fuchsia-500 text-white shadow-xl shadow-violet-500/30">
+            <Send className="h-6 w-6" />
+          </div>
+        </div>
+        <span className="dev-rail absolute left-7 top-14 bottom-0 w-0.5 rounded-full bg-gradient-to-b from-violet-600 to-fuchsia-400 md:hidden" aria-hidden="true" />
+
+        {/* The board stays ltr so the wire and dots line up; each card follows the page language.
+            md:static matters: from md up the cards are positioned against the board, not this wrapper,
+            which has no height of its own once its children are absolute. */}
+        <div className="relative grid gap-6 pl-14 md:static md:block md:pl-0">
           {tools.map((tool) => (
             <div
               key={tool.key}
-              className={`dev-card rounded-2xl border border-border bg-card p-6 shadow-lg lg:absolute lg:w-[30%] ${tool.place}`}
+              dir={i18n.dir()}
+              className={`dev-card relative rounded-2xl border border-border bg-card p-6 shadow-lg md:absolute md:w-[31%] md:p-5 lg:p-6 ${tool.place}`}
             >
+              <span className="dev-dot absolute -left-[2.15rem] top-8 h-3.5 w-3.5 rounded-full border-2 border-background bg-fuchsia-500 md:hidden" aria-hidden="true" />
               <Icon3D icon={tool.icon} variant={tool.variant} size="md" />
               <h3 className="mt-4 text-xl font-bold tracking-tight">{tool.title}</h3>
-              <p className="mt-2 text-sm leading-relaxed text-muted-foreground md:text-base">{tool.body}</p>
+              <p className="mt-2 text-sm leading-relaxed text-muted-foreground lg:text-base">{tool.body}</p>
             </div>
           ))}
         </div>

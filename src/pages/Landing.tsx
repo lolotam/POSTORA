@@ -25,8 +25,8 @@ const DOCS_URL = "https://postora.cloud/docs";
 // Postora's own social accounts, shown as icons in the footer. An entry with an empty URL is not
 // rendered, so a link appears only once its account is filled in here.
 const SOCIAL_LINKS: { platform: Platform; url: string }[] = [
-  { platform: "facebook", url: "" },
-  { platform: "instagram", url: "" },
+  { platform: "facebook", url: "https://www.facebook.com/profile.php?id=61570705767840" },
+  { platform: "instagram", url: "https://www.instagram.com/postora.cloud/" },
   { platform: "threads", url: "" },
 ];
 
