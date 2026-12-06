@@ -145,6 +145,8 @@
     "sourceLabel": "مصدر الصورة",
     "sourceLoadError": "ما قدرناش نقرا إعدادات مصدر الصورة.",
     "sourcePlatform": "خطة Postora",
+    "sourceStillLoading": "لسه بنقرا مصدر الصورة",
+    "sourceStillLoadingDesc": "لحظة واحدة وبعدين جرّب تاني.",
     "stockRef": "جاهزة",
     "switchToOwnAccount": "غيّر مصدر الصورة لحساب Higgsfield بتاعك عشان تكمل توليد.",
     "targetPlatform": "المنصة المستهدفة",
