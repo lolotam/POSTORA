@@ -18,6 +18,7 @@ import {
   admissionUnavailableResponse,
   byoNotConnectedResponse,
   byoRateLimitedResponse,
+  byoReservationUnavailableResponse,
   duplicateRequestResponse,
   modelNotAvailableResponse,
   modelRequiredResponse,
@@ -127,34 +128,86 @@ async function logRefusal(
   }
 }
 
+/** What the reservation decided about a request id. */
+interface ByoReservation {
+  outcome: "reserved" | "replayed";
+  jobId: string;
+}
+
 /**
- * The job a previous attempt with this request id already created, or null.
+ * The reservation of a request id for an own-account attempt.
  *
- * The own account is paid by the user, so a retry must not start a second
- * generation on it: the request id is the key that says "this attempt already
- * exists".
+ * The row is written BEFORE the provider is called, so two concurrent
+ * attempts with the same id cannot both pay: the first one reserves the id,
+ * the second one is told the attempt already exists. The reservation is one
+ * insert, and the partial unique index on (user_id, request_id) decides the
+ * race.
+ *
+ * A null answer means the database could not decide. The caller then runs
+ * nothing: a request that runs without a reservation is exactly the request
+ * that pays twice.
  */
-async function findJobByRequestId(
+async function reserveRequestId(
   supabaseAdmin: SupabaseClient,
   userId: string,
-  requestId: string | undefined,
-): Promise<string | null> {
-  if (!requestId) return null;
-  const { data, error } = await supabaseAdmin
-    .from("ai_generation_jobs")
-    .select("id")
-    .eq("user_id", userId)
-    .eq("request_id", requestId)
-    .eq("modality", "image")
-    .maybeSingle();
-  if (error) {
-    // A read that failed must not be read as "no such job": the request then
-    // runs, and the unique index keeps a single job row for the request id.
-    console.error("event: ai_image_byo_request_lookup_failed", error.message);
+  requestId: string,
+  modelId: string,
+  params: Record<string, unknown>,
+): Promise<ByoReservation | null> {
+  const { data, error } = await supabaseAdmin.rpc("reserve_ai_image_byo_request", {
+    p_user_id: userId,
+    p_model_id: modelId,
+    p_params: params,
+    p_request_id: requestId,
+  });
+  if (error || !data) {
+    console.error("event: ai_image_byo_reservation_failed", error?.message ?? "no answer");
     return null;
   }
-  const id = (data as { id?: unknown } | null)?.id;
-  return typeof id === "string" ? id : null;
+  const answer = data as { outcome?: string; job_id?: unknown };
+  const jobId = typeof answer.job_id === "string" ? answer.job_id : null;
+  if (!jobId || (answer.outcome !== "reserved" && answer.outcome !== "replayed")) {
+    console.error("event: ai_image_byo_reservation_unreadable");
+    return null;
+  }
+  return { outcome: answer.outcome, jobId };
+}
+
+/**
+ * Settle a reserved job row.
+ *
+ * The row the reservation wrote IS the row the attempt ends on: it is never
+ * replaced by an insert, because a second insert could hit the unique index
+ * after the provider already billed the user.
+ *
+ * A failure to write is logged and swallowed: the image is already
+ * delivered (or already lost), and losing the answer as well would make the
+ * user pay for nothing.
+ */
+async function settleReservedJob(
+  supabaseAdmin: SupabaseClient,
+  jobId: string | null,
+  row: {
+    status: "succeeded" | "failed";
+    resultUrl?: string | null;
+    error?: string | null;
+    params?: Record<string, unknown>;
+  },
+): Promise<void> {
+  if (!jobId) return;
+  const { error } = await supabaseAdmin
+    .from("ai_generation_jobs")
+    .update({
+      status: row.status,
+      result_url: row.resultUrl ?? null,
+      error: row.error ?? null,
+      params: row.params ?? {},
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", jobId);
+  if (error) {
+    console.error("event: ai_image_byo_reservation_settle_failed", error.message);
+  }
 }
 
 /**
@@ -163,9 +216,11 @@ async function findJobByRequestId(
  * Nothing here touches the plan windows or the Free trial: the user pays
  * Higgsfield directly. The only limit that applies is the own-account one.
  *
- * The request id makes the attempt idempotent: a retry of an attempt the
- * server already answered returns the job of that attempt instead of starting
- * a second generation on the user's own account.
+ * The request id makes the attempt idempotent: the synchronous path
+ * RESERVES it before the provider is called, so a retry of an attempt the
+ * server already answered — and any attempt that runs at the same time with
+ * the same id — is refused with a duplicate request instead of starting a
+ * second generation on the user's own account.
  */
 async function handleOwnAccount(
   deps: GenerateImageHandlerDeps,
@@ -252,48 +307,102 @@ async function handleOwnAccount(
     return jsonResponse({ success: true, jobId: queued.job_id ?? null, status: "queued", source: "byo" }, 202);
   }
 
-  // A synchronous own-account attempt that the server already answered must
-  // not run again: the user would pay their own account twice.
-  const existingJobId = await findJobByRequestId(supabaseAdmin, userId, requestId);
-  if (existingJobId) {
-    await logRefusal(supabaseAdmin, {
+  // A synchronous own-account attempt RESERVES its request id before the
+  // provider is called. The reservation is what makes the attempt
+  // idempotent: a replay of the same id is answered with a duplicate
+  // request, and two concurrent attempts with the same id produce ONE paid
+  // call, because the second one never reaches the provider.
+  const reservationParams: Record<string, unknown> = {
+    prompt: request.prompt,
+    image_source: "byo",
+    ...(request.aspectRatio ? { aspect_ratio: request.aspectRatio } : {}),
+    ...(request.quality ? { quality: request.quality } : {}),
+  };
+  let reservedJobId: string | null = null;
+  if (requestId) {
+    const reservation = await reserveRequestId(
+      supabaseAdmin,
       userId,
-      reason: "own_account_request_replayed",
-      errorCode: "ai_duplicate_request",
-      source: "byo",
-    });
-    return duplicateRequestResponse();
+      requestId,
+      ownModel.id,
+      reservationParams,
+    );
+    if (!reservation) {
+      await logRefusal(supabaseAdmin, {
+        userId,
+        reason: "own_account_reservation_unavailable",
+        errorCode: "ai_reservation_unavailable",
+        source: "byo",
+        level: "error",
+      });
+      return byoReservationUnavailableResponse();
+    }
+    if (reservation.outcome === "replayed") {
+      await logRefusal(supabaseAdmin, {
+        userId,
+        reason: "own_account_request_replayed",
+        errorCode: "ai_duplicate_request",
+        source: "byo",
+      });
+      return duplicateRequestResponse();
+    }
+    reservedJobId = reservation.jobId;
   }
 
-  const run = await runImageGeneration(
-    defaultImageRunDeps(supabaseAdmin, {
-      onDispatch: async () => true,
-      recordHiggsfieldSuccess: async (row) => {
-        const { error: jobError } = await supabaseAdmin.from("ai_generation_jobs").insert({
-          user_id: row.userId, provider: "higgsfield", model_id: row.m.model_id, modality: "image",
-          credential_source: row.credentialSource, status: "succeeded", result_url: row.url,
-          params: { prompt: row.rawPrompt, ...row.params },
-          // The request id makes the attempt idempotent: a replay of this
-          // request finds this row instead of creating a second one.
-          ...(requestId ? { request_id: requestId } : {}),
-        });
-        if (jobError) throw jobError;
+  let run: ImageRunResult;
+  try {
+    run = await runImageGeneration(
+      defaultImageRunDeps(supabaseAdmin, {
+        onDispatch: async () => true,
+        recordHiggsfieldSuccess: async (row) => {
+          if (reservedJobId) {
+            // The reservation IS the job row: it is settled, never replaced.
+            // A second insert could hit the unique index after the provider
+            // already billed the user.
+            await settleReservedJob(supabaseAdmin, reservedJobId, {
+              status: "succeeded",
+              resultUrl: row.url,
+              params: { ...reservationParams, prompt: row.rawPrompt, ...row.params },
+            });
+            return;
+          }
+          // No request id: there is nothing to reserve, so the row is
+          // written when the image exists.
+          const { error: jobError } = await supabaseAdmin.from("ai_generation_jobs").insert({
+            user_id: row.userId, provider: "higgsfield", model_id: row.m.model_id, modality: "image",
+            credential_source: row.credentialSource, status: "succeeded", result_url: row.url,
+            params: { prompt: row.rawPrompt, ...row.params },
+          });
+          if (jobError) throw jobError;
+        },
+      }),
+      {
+        userId,
+        prompt: request.prompt,
+        requestedModel: request.requestedModel,
+        aspectRatio: request.aspectRatio,
+        quality: request.quality,
+        references: request.references,
+        budget: UNBOUNDED(),
+        source: "byo",
+        // The own-account limit was checked above; the run must not check it again.
+        byoLimitsChecked: true,
+        byoModel: { modelId: ownModel.id, metadata: ownModel.metadata },
       },
-    }),
-    {
-      userId,
-      prompt: request.prompt,
-      requestedModel: request.requestedModel,
-      aspectRatio: request.aspectRatio,
-      quality: request.quality,
-      references: request.references,
-      budget: UNBOUNDED(),
-      source: "byo",
-      // The own-account limit was checked above; the run must not check it again.
-      byoLimitsChecked: true,
-      byoModel: { modelId: ownModel.id, metadata: ownModel.metadata },
-    },
-  );
+    );
+  } catch (err) {
+    // The attempt threw, so the provider may or may not have been billed:
+    // the reservation is settled with the error code and no failure class,
+    // exactly like the worker settles a job that threw.
+    const message = err instanceof Error ? err.message : String(err);
+    const { code } = describeImageFailure(message);
+    await settleReservedJob(supabaseAdmin, reservedJobId, {
+      status: "failed",
+      error: redactProviderError(message, ""),
+      params: { ...reservationParams, error_code: code },
+    });
+    throw err;
+  }
   if (run.kind === "refused") {
     // The run names its own refusal: "no model", "not connected" or "rate
     // limited". A hardcoded code would hide which one it was.
@@ -304,13 +413,35 @@ async function handleOwnAccount(
       source: "byo",
       level: "error",
     });
+    await settleReservedJob(supabaseAdmin, reservedJobId, {
+      status: "failed",
+      error: run.message,
+      params: { ...reservationParams, error_code: run.errorCode, failure_class: "definite" },
+    });
     return jsonResponse({ success: false, error_code: run.errorCode, message: run.message }, run.status);
   }
   if (run.kind === "outcome_unknown") {
+    // The provider may have billed the user, so the row says so and no
+    // failure class is written: nobody may read it as a definite failure.
+    await settleReservedJob(supabaseAdmin, reservedJobId, {
+      status: "failed",
+      error: AI_IMAGE_OUTCOME_UNKNOWN_MESSAGE,
+      params: { ...reservationParams, error_code: "ai_outcome_unknown" },
+    });
     return jsonResponse({ success: false, error_code: "ai_outcome_unknown",
       message: AI_IMAGE_OUTCOME_UNKNOWN_MESSAGE }, 200);
   }
-  if (run.kind !== "succeeded") throw new Error(run.kind === "failed" ? run.message : "lease lost");
+  if (run.kind !== "succeeded") {
+    // Every provider refused the request: the failure is definite.
+    const failure = run.kind === "failed" ? run.message : "the generation lease was lost";
+    const { code, message } = describeImageFailure(failure);
+    await settleReservedJob(supabaseAdmin, reservedJobId, {
+      status: "failed",
+      error: redactProviderError(message, ""),
+      params: { ...reservationParams, error_code: code, failure_class: "definite" },
+    });
+    throw new Error(run.kind === "failed" ? run.message : "lease lost");
+  }
 
   await logGeneration(supabaseAdmin, {
     userId,

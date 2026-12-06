@@ -155,6 +155,30 @@ Deno.test("check: an output on an Atlas host is used", async () => {
   }
 });
 
+Deno.test("check: an output in the Atlas media bucket on Alibaba OSS is used", async () => {
+  // The host came from a live response on 2026-12-06.
+  const live = "https://atlas-media.oss-us-west-1.aliyuncs.com/assetd-history/v1/20261206/8f1c2b3d-4e5a-6b7c-8d9e-0a1b2c3d4e5f.png";
+  for (const output of [
+    live,
+    "https://atlas-media.oss-eu-central-1.aliyuncs.com/assetd-history/v1/abc.png",
+  ]) {
+    const result = await checkAtlasJob({ ...base, predictionId: "p", fetchFn: fakeAtlas(submitted, [completed(output)]).fetchFn });
+    assertEquals(result.ok === true && result.state === "done" && result.outputUrl, output, String(output));
+  }
+});
+
+Deno.test("check: another Alibaba OSS host is refused, only the Atlas media bucket is allowed", async () => {
+  for (const output of [
+    "https://evil.aliyuncs.com/out.png",
+    "https://atlas-media-evil.oss-us-west-1.aliyuncs.com/out.png",
+    "https://atlas-media.oss-us-west-1.aliyuncs.com.evil.com/out.png",
+    "http://atlas-media.oss-us-west-1.aliyuncs.com/out.png",
+  ]) {
+    const result = await checkAtlasJob({ ...base, predictionId: "p", fetchFn: fakeAtlas(submitted, [completed(output)]).fetchFn });
+    assertEquals(result.ok === false && [result.kind, result.httpStatus], ["unconfirmed", 502], String(output));
+  }
+});
+
 Deno.test("check: a refused key is final at once; a missing prediction is an unknown outcome", async () => {
   const check = (status: number) =>
     checkAtlasJob({ ...base, predictionId: "p", fetchFn: fakeAtlas(submitted, [() => new Response("no", { status })]).fetchFn });
