@@ -31,8 +31,14 @@ import { StockMediaPicker, SelectedMedia } from "./StockMediaPicker";
 import { ResolvedModelCards } from "@/components/ai/ResolvedModelCards";
 import { useResolvedImageModels } from "@/hooks/useResolvedImageModels";
 import { UploadedFile } from "@/hooks/usePostForm";
-import { useAIRateLimit } from "@/hooks/useAIRateLimit";
+import { useAiImageAccess } from "@/hooks/useAiImageAccess";
 import { RateLimitIndicator } from "./RateLimitIndicator";
+import {
+  AI_IMAGE_TRIAL_EXHAUSTED,
+  aiImageErrorHadNoResponse,
+  readAiImageInvokeError,
+} from "@/lib/aiImageErrors";
+import { trialExhaustedToast } from "@/components/ai/aiImageTrialToast";
 import { DraggableReferenceImage, ReferenceImage, ReferenceType } from "./DraggableReferenceImage";
 import { ReferencePresets } from "./ReferencePresets";
 import { Icon3D, GradientHeading, Reveal, GradientDivider, GradientRingCard } from "@/components/fx";
@@ -125,9 +131,25 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
   const fileInputRef = useRef<HTMLInputElement>(null);
   const { toast } = useToast();
   const { profile } = useAuth();
-  const { imageLimit, refreshLimits } = useAIRateLimit();
+  const access = useAiImageAccess();
+  const { refresh: refreshAccess } = access;
 
-  const isRateLimited = imageLimit.remainingHour === 0 && imageLimit.limitPerHour > 0;
+  // The server owns the limits; the screen only mirrors what it was told.
+  // An admin bypasses every window and the trial, so nothing is shown.
+  const isAdmin = access.mode === "admin";
+  // A 403 from the server switches the screen to the locked state at once;
+  // the next refresh confirms it.
+  const [trialLockedByServer, setTrialLockedByServer] = useState(false);
+  const isTrialLocked = access.isTrialLocked || trialLockedByServer;
+  // The window is closed (hourly or daily). The server refuses the request,
+  // so the screen says when it opens again instead of offering an upgrade.
+  const windowBlockReason = access.window?.blockReason ?? null;
+  const isWindowBlocked = !isAdmin && windowBlockReason !== null;
+
+  // The request id of the attempt in flight. A retry after a network failure
+  // must reuse it (the server may have admitted the first one), while any
+  // answer or a changed form starts a new attempt.
+  const pendingRequestRef = useRef<{ id: string; signature: string; retryable: boolean } | null>(null);
 
   // DnD sensors for drag-and-drop
   const sensors = useSensors(
@@ -245,6 +267,33 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
     setIsStockPickerOpen(false);
   };
 
+  // What makes an attempt different from the last one. The request id is tied
+  // to it: a changed form is a new request, never a replay of the old one.
+  const currentFormSignature = useCallback(
+    () => JSON.stringify([prompt, aspectRatio, selectedPlatform, referenceImages.map((r) => r.id)]),
+    [prompt, aspectRatio, selectedPlatform, referenceImages],
+  );
+
+  /**
+   * The request id to send. A retry of an attempt the server never answered
+   * keeps the id (that attempt may have been admitted), while an answered
+   * attempt or a changed form starts a new one.
+   */
+  const requestIdForAttempt = useCallback(() => {
+    const signature = currentFormSignature();
+    const pending = pendingRequestRef.current;
+    if (pending && pending.signature === signature && pending.retryable) return pending.id;
+    const id = crypto.randomUUID();
+    pendingRequestRef.current = { id, signature, retryable: false };
+    return id;
+  }, [currentFormSignature]);
+
+  /** The moment the closed window opens again, in the user's own time. */
+  const formatRetryTime = useCallback(() => {
+    const retryAt = access.retryAt;
+    if (!retryAt) return "";
+    return retryAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }, [access.retryAt]);
   const handleGenerate = async () => {
     if (!prompt.trim()) {
       toast({
@@ -268,11 +317,14 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
         priority: idx + 1,
       }));
 
+      const requestId = requestIdForAttempt();
+
       const { data: raw, error } = await supabase.functions.invoke("generate-image", {
         body: {
           prompt,
           aspectRatio,
           async: true,
+          request_id: requestId,
           referenceImage: supportsReference && referenceImages.length > 0 ? referenceImages[0].url : undefined,
           referenceImages: supportsReference && referenceImages.length > 0 ? referenceImagesData : undefined,
           width: selectedRatio ? selectedRatio.width : 1024,
@@ -284,19 +336,31 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
       console.log('[ImageGenerator] generate-image raw response', { raw, error });
 
       if (error) {
-        console.error('Image generation error:', error);
-        const status = (error as any)?.status;
-        const errorMessage = (error as any)?.message || error?.toString() || 'Unknown error';
+        console.error("Image generation error:", error);
 
-        // Try to parse the actual error from the edge function response
-        let actualError = errorMessage;
-        try {
-          if (typeof (error as any)?.context?.body === 'string') {
-            const parsed = JSON.parse((error as any).context.body);
-            actualError = parsed.message || parsed.error || actualError;
-          }
-        } catch (e) {
-          // Keep the original error message
+        // A call that never reached the function was never admitted, so the
+        // same request id may be sent again; the server admits it once.
+        if (aiImageErrorHadNoResponse(error)) {
+          if (pendingRequestRef.current) pendingRequestRef.current.retryable = true;
+        }
+
+        const failure = await readAiImageInvokeError(error);
+        const status = failure.status;
+        const actualError = failure.message || "Unknown error";
+
+        // The Free lifetime trial is spent: lock the screen and offer the
+        // upgrade. A rate limit must never look like this.
+        if (failure.code === AI_IMAGE_TRIAL_EXHAUSTED) {
+          setTrialLockedByServer(true);
+          void refreshAccess();
+          toast(
+            trialExhaustedToast({
+              title: t("imageGen.trialExhaustedTitle", "Free AI images used up"),
+              description: actualError,
+              upgradeLabel: t("imageGen.upgradeToUse", "Upgrade to use"),
+            }),
+          );
+          return;
         }
 
         if (status === 401 || actualError.toLowerCase().includes("invalid jwt") || actualError.toLowerCase().includes("unauthorized")) {
@@ -307,8 +371,10 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
           handleAIError({ status: 402, message: actualError }, "Image generation");
           return;
         }
-        if (status === 429 || actualError.toLowerCase().includes("rate limit")) {
-          handleAIError({ status: 429, message: "Too many requests. Please wait a moment and try again." }, "Image generation");
+        if (status === 429 || failure.code === "ai_rate_limited" || actualError.toLowerCase().includes("rate limit")) {
+          // The window opens again on its own; no upgrade is offered here.
+          void refreshAccess();
+          handleAIError({ status: 429, message: t("imageGen.tooManyRequests", "Too many requests. Please wait a moment and try again.") }, "Image generation");
           return;
         }
 
@@ -325,17 +391,28 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
       // New structured failure shape from edge function (returns 200 with success:false)
       if (data && data.success === false) {
         const code = data.error_code as string | undefined;
-        const message = (data.message as string | undefined) || 'Image generation failed';
-        console.error('[ImageGenerator] structured failure', { code, message, data });
-        if (code === 'ai_credits_exhausted' || code === 'ai_quota_exhausted') {
-          handleAIError({ status: 402, message }, 'Image generation');
-        } else if (code === 'ai_rate_limited') {
-          handleAIError({ status: 429, message }, 'Image generation');
+        const message = (data.message as string | undefined) || "Image generation failed";
+        console.error("[ImageGenerator] structured failure", { code, message, data });
+        if (code === AI_IMAGE_TRIAL_EXHAUSTED) {
+          setTrialLockedByServer(true);
+          void refreshAccess();
+          toast(
+            trialExhaustedToast({
+              title: t("imageGen.trialExhaustedTitle", "Free AI images used up"),
+              description: message,
+              upgradeLabel: t("imageGen.upgradeToUse", "Upgrade to use"),
+            }),
+          );
+        } else if (code === "ai_credits_exhausted" || code === "ai_quota_exhausted") {
+          handleAIError({ status: 402, message }, "Image generation");
+        } else if (code === "ai_rate_limited") {
+          void refreshAccess();
+          handleAIError({ status: 429, message }, "Image generation");
         } else {
           toast({
             title: t("imageGen.toastFailed", "Image generation Failed"),
             description: message,
-            variant: 'destructive',
+            variant: "destructive",
           });
         }
         return;
@@ -363,8 +440,8 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
           title: t("imageGen.toastSuccess", "Image generated!"),
           description: t("imageGen.toastSuccessDesc", "Your AI image is ready. Click 'Use Image' to add it to your post."),
         });
-        // Refresh rate limits after successful generation
-        refreshLimits();
+        // The windows and the trial moved: read them again.
+        void refreshAccess();
       }
     } catch (error) {
       handleAIError(error, "Image generation");
@@ -439,14 +516,15 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
               <GradientHeading as="h2" size="lg" preset="sky-violet-pink" className="!text-2xl md:!text-3xl">
                 {t("imageGen.title", "AI Image Generator")}
               </GradientHeading>
-              {imageLimit.limitPerHour > 0 && (
+              {/* An admin pays no plan entitlement, so there is nothing to show. */}
+              {!isAdmin && access.window?.limitHour != null && (
                 <RateLimitIndicator
-                  limitPerHour={imageLimit.limitPerHour}
-                  limitPerDay={imageLimit.limitPerDay}
-                  remainingHour={imageLimit.remainingHour}
-                  remainingDay={imageLimit.remainingDay}
-                  resetTimeHour={imageLimit.resetTimeHour}
-                  resetTimeDay={imageLimit.resetTimeDay}
+                  limitPerHour={access.window.limitHour}
+                  limitPerDay={access.window.limitDay ?? 0}
+                  remainingHour={Math.max(0, access.window.limitHour - (access.window.usedHour ?? 0))}
+                  remainingDay={Math.max(0, (access.window.limitDay ?? 0) - (access.window.usedDay ?? 0))}
+                  resetTimeHour={access.retryAt}
+                  resetTimeDay={access.retryAt}
                   label={t("imageGen.rateLimitLabel", "Image Generation")}
                   compact
                   className="ms-auto"
@@ -456,18 +534,52 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
           </DialogHeader>
 
           <div className="space-y-6 pt-4">
-            {/* Rate Limit Warning */}
-            {isRateLimited && (
+            {/* The Free lifetime trial is spent: the form stays visible, locked. */}
+            {isTrialLocked && (
+              <Reveal>
+                <GradientRingCard variant="rose" hoverLift={false} ringIntensity="subtle" innerClassName="p-3 space-y-2">
+                  <p className="text-sm font-medium text-rose-700 dark:text-rose-300">
+                    {t("imageGen.trialExhaustedTitle", "Free AI images used up")}
+                  </p>
+                  <p className="text-xs text-rose-600/80 dark:text-rose-300/80">
+                    {t("imageGen.trialExhaustedDesc", "You have used all {{count}} free AI images. Upgrade to keep generating images.", { count: access.trial?.limit ?? 0 })}
+                  </p>
+                  <a
+                    href="/pricing"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:text-primary/80"
+                  >
+                    {t("imageGen.upgradeToUse", "Upgrade to use")}
+                  </a>
+                </GradientRingCard>
+              </Reveal>
+            )}
+
+            {/* The plan window is closed. It opens again on its own, so no upgrade. */}
+            {!isTrialLocked && isWindowBlocked && (
               <Reveal>
                 <GradientRingCard variant="rose" hoverLift={false} ringIntensity="subtle" innerClassName="p-3">
                   <p className="text-sm font-medium text-rose-700 dark:text-rose-300">
-                    {t("imageGen.hourlyLimitReached", "You've reached your hourly image generation limit.")}
+                    {windowBlockReason === "daily"
+                      ? t("imageGen.dailyLimitReached", "You've reached your daily image generation limit.")
+                      : t("imageGen.hourlyLimitReached", "You've reached your hourly image generation limit.")}
                   </p>
                   <p className="text-xs text-rose-600/80 dark:text-rose-300/80 mt-1">
-                    {t("imageGen.waitReset", "Please wait for it to reset before generating more images.")}
+                    {access.retryAt
+                      ? t("imageGen.tryAgainAt", "Try again at {{time}}.", { time: formatRetryTime() })
+                      : t("imageGen.waitReset", "Please wait for it to reset before generating more images.")}
                   </p>
                 </GradientRingCard>
               </Reveal>
+            )}
+
+            {/* The Free trial counter: how many of the lifetime images are left. */}
+            {!isAdmin && access.mode === "trial" && access.trial && !isTrialLocked && (
+              <p className="text-xs text-muted-foreground">
+                {t("imageGen.trialRemaining", "{{remaining}} of {{limit}} free images left", {
+                  remaining: access.trial.remaining,
+                  limit: access.trial.limit,
+                })}
+              </p>
             )}
 
             {/* Prompt */}
@@ -478,7 +590,7 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
                 onChange={(e) => setPrompt(e.target.value)}
                 placeholder={t("imageGen.promptPlaceholder", "A professional product photo of a modern smartphone on a marble surface with soft lighting...")}
                 className="min-h-[100px]"
-                disabled={isRateLimited}
+                disabled={isTrialLocked}
               />
             </div>
 
@@ -630,7 +742,7 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
             {/* Generate Button */}
             <Button
               onClick={handleGenerate}
-              disabled={isGenerating || !prompt.trim() || isRateLimited}
+              disabled={isGenerating || !prompt.trim() || isTrialLocked || isWindowBlocked}
               className="w-full text-white shadow-lg hover:opacity-95 transition-all border-0 bg-neutral-900 dark:bg-neutral-800"
             >
               {isGenerating ? (
@@ -640,7 +752,9 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
                     ? t("imageGen.generatingSlow", "Generating… up to 2 minutes")
                     : t("imageGen.generating", "Generating...")}
                 </>
-              ) : isRateLimited ? (
+              ) : isTrialLocked ? (
+                t("imageGen.trialExhaustedBtn", "Free images used up")
+              ) : isWindowBlocked ? (
                 t("imageGen.rateLimitReached", "Rate limit reached")
               ) : (
                 <>
