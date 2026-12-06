@@ -161,7 +161,7 @@ function consumeSyncWatches(
 interface CapabilitiesReadOrder {
   /** Sequence number of the most recently started capabilities read. */
   started: number;
-  /** Highest read sequence cancelled via useDisconnectAiOAuth / explicit query cancellation. */
+  /** Highest observer read sequence cancelled via useDisconnectAiOAuth (never blocks background polls). */
   cancelledUpTo: number;
   /** Highest read sequence published per provider. */
   newestByProvider: Map<OAuthProviderId, number>;
@@ -334,8 +334,9 @@ async function readCapabilities(
   const data = await aiProviderAuthGateway.capabilities();
   const queryWasCancelled =
     options?.fenceOnQueryIdle === true &&
-    queryClient.getQueryState(AI_PROVIDER_AUTH_QUERY_KEY)?.fetchStatus === "idle";
-  if (sequence <= order.cancelledUpTo || queryWasCancelled) {
+    (sequence <= order.cancelledUpTo ||
+      queryClient.getQueryState(AI_PROVIDER_AUTH_QUERY_KEY)?.fetchStatus === "idle");
+  if (queryWasCancelled) {
     throw new DOMException("Capabilities read cancelled", "AbortError");
   }
   const { published, publishedProviders } = publishCapabilitiesSnapshot(

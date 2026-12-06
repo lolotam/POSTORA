@@ -301,6 +301,8 @@ CREATE EXTENSION IF NOT EXISTS dblink WITH SCHEMA extensions;
 DO $aoasc_precheck$
 BEGIN
   IF EXISTS (SELECT 1 FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai')
+     OR EXISTS (SELECT 1 FROM public.oauth_states WHERE provider_code = 'xai' AND scope_kind = 'platform')
+     OR EXISTS (SELECT 1 FROM vault.secrets WHERE name = 'ai_oauth_xai')
      OR EXISTS (SELECT 1 FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai') THEN
     RAISE EXCEPTION 'FAIL: unexpected pre-existing xai / aoasc_race_xai fixture row';
   END IF;
@@ -311,68 +313,50 @@ INSERT INTO public.ai_providers
 VALUES
   ('aoasc_race_xai', 'AOASC Race XAI', 'https://api.x.ai/v1', 'XAI_API_KEY', 'openai', true, false);
 
-CREATE FUNCTION public.aoasc_test_hold_disconnect() RETURNS boolean
+CREATE FUNCTION public.aoasc_test_run_disconnect() RETURNS boolean
 LANGUAGE plpgsql SET search_path = public, pg_temp AS $fn$
 BEGIN
   PERFORM public.delete_ai_oauth_connection('xai');
-  PERFORM pg_sleep(0.35);
   RETURN true;
 END $fn$;
 
-CREATE FUNCTION public.aoasc_test_hold_consume(p_state text) RETURNS boolean
-LANGUAGE plpgsql SET search_path = public, pg_temp AS $fn$
-DECLARE
-  v_ok boolean;
-BEGIN
-  v_ok := public.consume_state_and_save_ai_oauth_credentials(
-    p_state, 'xai', 'aoasc_race_xai', '0e5eeee1-0000-4000-8000-000000000001'::uuid,
-    '{"kind":"pkce","exchanging":true}', NULL,
-    '{"access":"a-race","refresh":"r-race","expires":999}'::jsonb,
-    'race-acct', now() + interval '1 hour'
-  );
-  PERFORM pg_sleep(0.35);
-  RETURN v_ok;
-END $fn$;
-
-CREATE FUNCTION public.aoasc_test_wait_holder_sleeping(p_app text) RETURNS void
+CREATE FUNCTION public.aoasc_test_wait_advisory_contender(p_holder_app text, p_contender_app text) RETURNS void
 LANGUAGE plpgsql SET search_path = public, pg_temp AS $fn$
 DECLARE
   i integer;
 BEGIN
-  FOR i IN 1..200 LOOP
+  FOR i IN 1..300 LOOP
     IF EXISTS (
-      SELECT 1 FROM pg_stat_activity
-       WHERE application_name = p_app AND wait_event = 'PgSleep'
+      SELECT 1
+        FROM pg_stat_activity AS c
+        JOIN pg_stat_activity AS h
+          ON h.application_name = p_holder_app
+        JOIN pg_locks AS cl
+          ON cl.pid = c.pid
+         AND cl.locktype = 'advisory'
+         AND NOT cl.granted
+        JOIN pg_locks AS hl
+          ON hl.pid = h.pid
+         AND hl.locktype = 'advisory'
+         AND hl.granted
+         AND hl.database IS NOT DISTINCT FROM cl.database
+         AND hl.classid = cl.classid
+         AND hl.objid = cl.objid
+         AND hl.objsubid = cl.objsubid
+       WHERE c.application_name = p_contender_app
+         AND c.wait_event_type = 'Lock'
+         AND c.wait_event = 'advisory'
     ) THEN
       RETURN;
     END IF;
     PERFORM pg_sleep(0.01);
   END LOOP;
-  RAISE EXCEPTION 'FAIL: holder session % did not reach PgSleep barrier', p_app;
-END $fn$;
-
-CREATE FUNCTION public.aoasc_test_wait_contender_blocked(p_app text) RETURNS void
-LANGUAGE plpgsql SET search_path = public, pg_temp AS $fn$
-DECLARE
-  i integer;
-BEGIN
-  FOR i IN 1..200 LOOP
-    IF EXISTS (
-      SELECT 1 FROM pg_stat_activity
-       WHERE application_name = p_app AND wait_event_type = 'Lock'
-    ) THEN
-      RETURN;
-    END IF;
-    PERFORM pg_sleep(0.01);
-  END LOOP;
-  RAISE EXCEPTION 'FAIL: contender session % never blocked on advisory Lock', p_app;
+  RAISE EXCEPTION 'FAIL: contender session % never blocked on advisory lock held by %', p_contender_app, p_holder_app;
 END $fn$;
 
 REVOKE ALL ON FUNCTION
-  public.aoasc_test_hold_disconnect(),
-  public.aoasc_test_hold_consume(text),
-  public.aoasc_test_wait_holder_sleeping(text),
-  public.aoasc_test_wait_contender_blocked(text)
+  public.aoasc_test_run_disconnect(),
+  public.aoasc_test_wait_advisory_contender(text, text)
 FROM PUBLIC, anon, authenticated, service_role;
 
 SELECT extensions.dblink_connect(
@@ -384,9 +368,10 @@ SELECT extensions.dblink_connect(
   'dbname=' || current_database() || ' user=' || current_user || ' application_name=postora_aoasc_sess_2'
 );
 
--- Order 1: disconnect acquires the provider lock first while consume contends on the lock.
--- Disconnect must delete the claimed state; once disconnect commits, the blocked consume
--- unblocks, sees no state row, returns false, and leaves zero connection/Vault rows.
+-- Order 1: disconnect acquires the provider advisory lock in an explicit open transaction
+-- while consume contends on that exact advisory lock (verified via pg_locks). Only after
+-- the advisory lock wait is confirmed does sess_1 commit; consume then unblocks, sees no
+-- state row, returns false, and leaves zero connection/Vault rows.
 INSERT INTO public.oauth_states
   (state, provider_code, code_verifier, redirect_uri, scope_kind, user_id, return_to, expires_at)
 VALUES
@@ -394,15 +379,22 @@ VALUES
    'platform', '0e5eeee1-0000-4000-8000-000000000001'::uuid,
    '{"kind":"pkce","exchanging":true}', clock_timestamp() + interval '5 minutes');
 
-SELECT extensions.dblink_send_query('aoasc_sess_1', 'SELECT public.aoasc_test_hold_disconnect()');
-SELECT public.aoasc_test_wait_holder_sleeping('postora_aoasc_sess_1');
-SELECT extensions.dblink_send_query('aoasc_sess_2', $q$SELECT public.aoasc_test_hold_consume('aoasc-race-order-1')$q$);
-SELECT public.aoasc_test_wait_contender_blocked('postora_aoasc_sess_2');
+SELECT extensions.dblink_exec('aoasc_sess_1', 'BEGIN');
+SELECT extensions.dblink_exec('aoasc_sess_1', 'SELECT public.delete_ai_oauth_connection(''xai'')');
+SELECT extensions.dblink_send_query(
+  'aoasc_sess_2',
+  $q$SELECT public.consume_state_and_save_ai_oauth_credentials(
+    'aoasc-race-order-1', 'xai', 'aoasc_race_xai',
+    '0e5eeee1-0000-4000-8000-000000000001'::uuid,
+    '{"kind":"pkce","exchanging":true}', NULL,
+    '{"access":"a-race","refresh":"r-race","expires":999}'::jsonb,
+    'race-acct', now() + interval '1 hour', clock_timestamp()
+  )$q$
+);
+SELECT public.aoasc_test_wait_advisory_contender('postora_aoasc_sess_1', 'postora_aoasc_sess_2');
+SELECT extensions.dblink_exec('aoasc_sess_1', 'COMMIT');
 
 CREATE TEMP TABLE aoasc_order1_results(step text, ok boolean);
-INSERT INTO aoasc_order1_results
-  SELECT 'disconnect', d.ok FROM extensions.dblink_get_result('aoasc_sess_1') AS d(ok boolean);
-SELECT * FROM extensions.dblink_get_result('aoasc_sess_1') AS drained(ok boolean);
 INSERT INTO aoasc_order1_results
   SELECT 'consume', c.ok FROM extensions.dblink_get_result('aoasc_sess_2') AS c(ok boolean);
 SELECT * FROM extensions.dblink_get_result('aoasc_sess_2') AS drained(ok boolean);
@@ -427,9 +419,10 @@ BEGIN
 END $aoasc_assert_order1$;
 DROP TABLE aoasc_order1_results;
 
--- Order 2: consume acquires the provider lock first (consuming state + writing Vault/connection)
--- while disconnect contends on the lock. Once consume commits, the blocked disconnect unblocks
--- and removes the newly created connection row and Vault secret so nothing survives disconnect.
+-- Order 2: consume acquires the provider advisory lock in an explicit open transaction
+-- (consuming state + writing Vault/connection) while disconnect contends on that exact
+-- advisory lock (verified via pg_locks). Only after contention is confirmed does sess_1
+-- commit; disconnect then unblocks and removes the newly created connection + Vault secret.
 INSERT INTO public.oauth_states
   (state, provider_code, code_verifier, redirect_uri, scope_kind, user_id, return_to, expires_at)
 VALUES
@@ -437,15 +430,25 @@ VALUES
    'platform', '0e5eeee1-0000-4000-8000-000000000001'::uuid,
    '{"kind":"pkce","exchanging":true}', clock_timestamp() + interval '5 minutes');
 
-SELECT extensions.dblink_send_query('aoasc_sess_1', $q$SELECT public.aoasc_test_hold_consume('aoasc-race-order-2')$q$);
-SELECT public.aoasc_test_wait_holder_sleeping('postora_aoasc_sess_1');
-SELECT extensions.dblink_send_query('aoasc_sess_2', 'SELECT public.aoasc_test_hold_disconnect()');
-SELECT public.aoasc_test_wait_contender_blocked('postora_aoasc_sess_2');
-
+SELECT extensions.dblink_exec('aoasc_sess_1', 'BEGIN');
 CREATE TEMP TABLE aoasc_order2_results(step text, ok boolean);
 INSERT INTO aoasc_order2_results
-  SELECT 'consume', c.ok FROM extensions.dblink_get_result('aoasc_sess_1') AS c(ok boolean);
-SELECT * FROM extensions.dblink_get_result('aoasc_sess_1') AS drained(ok boolean);
+  SELECT 'consume', c.ok
+    FROM extensions.dblink(
+      'aoasc_sess_1',
+      $q$SELECT public.consume_state_and_save_ai_oauth_credentials(
+        'aoasc-race-order-2', 'xai', 'aoasc_race_xai',
+        '0e5eeee1-0000-4000-8000-000000000001'::uuid,
+        '{"kind":"pkce","exchanging":true}', NULL,
+        '{"access":"a-race","refresh":"r-race","expires":999}'::jsonb,
+        'race-acct', now() + interval '1 hour', clock_timestamp()
+      )$q$
+    ) AS c(ok boolean);
+
+SELECT extensions.dblink_send_query('aoasc_sess_2', 'SELECT public.aoasc_test_run_disconnect()');
+SELECT public.aoasc_test_wait_advisory_contender('postora_aoasc_sess_1', 'postora_aoasc_sess_2');
+SELECT extensions.dblink_exec('aoasc_sess_1', 'COMMIT');
+
 INSERT INTO aoasc_order2_results
   SELECT 'disconnect', d.ok FROM extensions.dblink_get_result('aoasc_sess_2') AS d(ok boolean);
 SELECT * FROM extensions.dblink_get_result('aoasc_sess_2') AS drained(ok boolean);
@@ -453,10 +456,15 @@ SELECT * FROM extensions.dblink_get_result('aoasc_sess_2') AS drained(ok boolean
 DO $aoasc_assert_order2$
 DECLARE
   v_consume_ok boolean;
+  v_disconnect_ok boolean;
 BEGIN
   SELECT ok INTO STRICT v_consume_ok FROM aoasc_order2_results WHERE step = 'consume';
+  SELECT ok INTO STRICT v_disconnect_ok FROM aoasc_order2_results WHERE step = 'disconnect';
   IF v_consume_ok IS DISTINCT FROM true THEN
     RAISE EXCEPTION 'FAIL: Order 2 first consume returned %, expected true', v_consume_ok;
+  END IF;
+  IF v_disconnect_ok IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'FAIL: Order 2 contending disconnect returned %, expected true', v_disconnect_ok;
   END IF;
   IF EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-race-order-2') THEN
     RAISE EXCEPTION 'FAIL: Order 2 left oauth_states row behind';
@@ -474,10 +482,8 @@ SELECT extensions.dblink_disconnect('aoasc_sess_1');
 SELECT extensions.dblink_disconnect('aoasc_sess_2');
 
 DROP FUNCTION
-  public.aoasc_test_hold_disconnect(),
-  public.aoasc_test_hold_consume(text),
-  public.aoasc_test_wait_holder_sleeping(text),
-  public.aoasc_test_wait_contender_blocked(text);
+  public.aoasc_test_run_disconnect(),
+  public.aoasc_test_wait_advisory_contender(text, text);
 
 DELETE FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai';
 

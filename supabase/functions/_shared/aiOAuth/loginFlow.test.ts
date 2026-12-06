@@ -1184,3 +1184,75 @@ Deno.test("Issue #675 round 4: releasePollLease restores original expires_at aft
   assertEquals(second.status, "expired");
   assertEquals(rows.length, 0);
 });
+
+Deno.test("Issue #675 round 5: abandoned poll lease cannot extend device session past attempt.expiresAtMs", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start;
+  const originalExpiryMs = start + 20_000;
+  const originalExpiry = new Date(originalExpiryMs).toISOString();
+  // Simulate an abandoned poll whose worker acquired the CAS lease (bumping row.expires_at
+  // by POLL_LEASE_MS + 30s) and exited before releasePollLease ran.
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-abandoned-1",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-abandoned",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-abandoned",
+        intervalSec: 5,
+        nextPollAt: start + 60_000,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(start + 90_000).toISOString(),
+    },
+  ]);
+
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => nowMs,
+    fetch: () => Promise.resolve(Response.json({ error: "authorization_pending" })),
+  };
+
+  // Replacement poll starts AFTER originalExpiryMs, BEFORE the bumped row.expires_at: must expire immediately!
+  nowMs = start + 25_000;
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-abandoned-1", "user-1");
+  assertEquals(res.status, "expired");
+  assertEquals(rows.length, 0);
+
+  // Even a replacement poll before originalExpiryMs restores originalExpiry, never bumped row.expires_at.
+  const { admin: admin2, rows: rows2 } = fakeAdmin([
+    {
+      state: "dev-abandoned-2",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-abandoned-2",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-abandoned-2",
+        intervalSec: 5,
+        nextPollAt: start + 5_000,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(start + 90_000).toISOString(),
+    },
+  ]);
+  let t2 = start + 10_000;
+  const deps2: LoginDeps = {
+    admin: admin2 as never,
+    now: () => t2,
+    fetch: () => Promise.resolve(Response.json({ error: "authorization_pending" })),
+  };
+  const pending = await pollDeviceLogin(deps2, "kimi-coding", "dev-abandoned-2", "user-1");
+  assertEquals(pending, { status: "pending", intervalSec: 5 });
+  assertEquals(rows2[0]?.expires_at, originalExpiry);
+  t2 = start + 21_000;
+  const expired2 = await pollDeviceLogin(deps2, "kimi-coding", "dev-abandoned-2", "user-1");
+  assertEquals(expired2.status, "expired");
+  assertEquals(rows2.length, 0);
+});

@@ -1294,4 +1294,106 @@ describe("useAiProviderAuth", () => {
       vi.useRealTimers();
     }
   });
+
+  it("Issue #675 round 5: disconnecting provider A does not cancel provider B's in-flight background watch poll", async () => {
+    vi.useFakeTimers();
+    try {
+      const provA = {
+        provider_code: "claude",
+        oauth_provider: "anthropic",
+        name: "Claude",
+        active: true,
+        status: "connected",
+        account_label: "claude-user",
+        expires_at: null,
+        models: ["claude-sonnet-4"],
+        models_synced_at: "2026-12-01T00:00:00.000Z",
+        models_error: null,
+        flow: "pkce_callback",
+      };
+      const provB = {
+        provider_code: "openrouter",
+        oauth_provider: "openrouter",
+        name: "OpenRouter",
+        active: true,
+        status: "connected",
+        account_label: "or-user",
+        expires_at: null,
+        models: [] as string[],
+        models_synced_at: null as string | null,
+        models_error: null,
+        flow: "pkce_callback",
+      };
+      const syncedB = "2026-12-01T00:00:09.000Z";
+
+      let resolvePollB!: (value: unknown) => void;
+      invoke
+        // 1. Cold-cache initial read sees both connected (provB unsynced)
+        .mockResolvedValueOnce({ data: { enabled: true, providers: [provA, provB] }, error: null })
+        // 2. Finish openrouter -> invalidates query and starts background watch for openrouter
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "or-user" }, error: null })
+        // 3. Observer refetch triggered by finish invalidation (still unsynced provB)
+        .mockResolvedValueOnce({ data: { enabled: true, providers: [provA, provB] }, error: null })
+        // 4. First background poll for openrouter stays in-flight when anthropic disconnects
+        .mockImplementationOnce(() => new Promise((resolve) => { resolvePollB = resolve; }))
+        // 5. Disconnect anthropic
+        .mockResolvedValueOnce({ data: { status: "not_connected" }, error: null })
+        // 6. Observer refetch after disconnect remains pending while poll B finishes
+        .mockImplementationOnce(() => new Promise(() => {}));
+
+      const { client, wrapper } = queryWrapper();
+      const invalidateSpy = vi.spyOn(client, "invalidateQueries");
+      renderHook(() => useAiProviderAuthCapabilities(), { wrapper });
+      await act(async () => {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+      const { result: disconnectHook } = renderHook(() => useDisconnectAiOAuth(), { wrapper });
+
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "openrouter", pasted: "https://postora.cloud/cb?code=c&state=s" });
+      });
+
+      // Kick off openrouter's background watch poll so it is actively in-flight
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_050);
+      });
+
+      // Disconnect anthropic while openrouter's background poll is still pending
+      await act(async () => {
+        await disconnectHook.current.mutateAsync("anthropic");
+      });
+
+      const healthInvalidationsBefore = invalidateSpy.mock.calls.filter(
+        ([arg]) => Array.isArray(arg?.queryKey) && arg.queryKey[0] === "ai-provider-health",
+      ).length;
+
+      // Complete openrouter's in-flight background poll with syncedB while anthropic stays disconnected
+      await act(async () => {
+        resolvePollB({
+          data: {
+            enabled: true,
+            providers: [provA, { ...provB, models: ["openai/gpt-4o"], models_synced_at: syncedB }],
+          },
+          error: null,
+        });
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      const providers = client.getQueryData<{
+        providers: Array<{ oauth_provider: string; status: string; models_synced_at: string | null }>;
+      }>(["ai-provider-auth"])?.providers;
+      expect(providers?.find((p) => p.oauth_provider === "anthropic")?.status).toBe("not_connected");
+      expect(providers?.find((p) => p.oauth_provider === "openrouter")?.models_synced_at).toBe(syncedB);
+      const healthInvalidationsAfter = invalidateSpy.mock.calls.filter(
+        ([arg]) => Array.isArray(arg?.queryKey) && arg.queryKey[0] === "ai-provider-health",
+      ).length;
+      expect(healthInvalidationsAfter).toBe(healthInvalidationsBefore + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
