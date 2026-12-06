@@ -1,5 +1,6 @@
 import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { Check, Zap, Sparkles, Building2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Reveal, GradientRingCard, Icon3D, GradientHeading, type GradientKey } from "@/components/fx";
@@ -11,7 +12,6 @@ interface LandingPlan {
   id: "free" | "pro" | "business";
   name: string;
   price: string;
-  period: string;
   description: string;
   features: string[];
   popular: boolean;
@@ -20,44 +20,65 @@ interface LandingPlan {
   icon: typeof Zap;
 }
 
-const pricingPlans: LandingPlan[] = [
-  {
-    id: "free",
-    name: "Free",
-    price: "$0",
-    period: "forever",
-    description: "Perfect for getting started",
-    features: ["2 social profiles", "10 posts per month", "Basic analytics", "Community support"],
-    popular: false,
-    cta: "Get Started Free",
-    variant: "sky",
-    icon: Zap,
-  },
-  {
-    id: "pro",
-    name: "Pro",
-    price: `$${PRO_REGULAR_MONTHLY_PRICE_LABEL}`,
-    period: "month",
-    description: "For growing creators",
-    features: ["10 social profiles", "Unlimited posts", "Advanced analytics", "Priority support", "AI caption generation", "Custom scheduling"],
-    popular: true,
-    cta: "Start Pro Trial",
-    variant: "violet",
-    icon: Sparkles,
-  },
-  {
-    id: "business",
-    name: "Business",
-    price: "$49",
-    period: "per month",
-    description: "For teams and agencies",
-    features: ["Unlimited profiles", "Unlimited posts", "Team collaboration", "API access", "White-label options", "Dedicated account manager"],
-    popular: false,
-    cta: "Contact Sales",
-    variant: "amber",
-    icon: Building2,
-  },
-];
+// Limits mirror the plans in Admin > Plans Builder (the same rows the in-app Pricing page reads).
+// Keep them in step when a plan changes there.
+function buildPricingPlans(t: TFunction<"landing">): LandingPlan[] {
+  return [
+    {
+      id: "free",
+      name: "Free",
+      price: "$0",
+      description: t("pricing.free.description", "For trying it out and small accounts"),
+      features: [
+        t("pricing.free.feature1", "3 connected accounts"),
+        t("pricing.free.feature2", "2 social profiles"),
+        t("pricing.free.feature3", "30 posts per month"),
+        t("pricing.free.feature4", "Free image tools"),
+        t("pricing.free.feature5", "API and n8n"),
+      ],
+      popular: false,
+      cta: t("pricing.free.cta", "Start Free"),
+      variant: "sky",
+      icon: Zap,
+    },
+    {
+      id: "pro",
+      name: "Pro",
+      price: `$${PRO_REGULAR_MONTHLY_PRICE_LABEL}`,
+      description: t("pricing.pro.description", "For creators and businesses"),
+      features: [
+        t("pricing.pro.feature1", "30 connected accounts"),
+        t("pricing.pro.feature2", "15 social profiles"),
+        t("pricing.pro.feature3", "500 posts per month"),
+        t("pricing.pro.feature4", "AI captions, hashtags and images"),
+        t("pricing.pro.feature5", "Analytics dashboard"),
+        t("pricing.pro.feature6", "Priority support"),
+      ],
+      popular: true,
+      cta: t("pricing.pro.cta", "Get Pro"),
+      variant: "violet",
+      icon: Sparkles,
+    },
+    {
+      id: "business",
+      name: "Business",
+      price: "$49.99",
+      description: t("pricing.business.description", "For agencies and teams"),
+      features: [
+        t("pricing.business.feature1", "Unlimited accounts and profiles"),
+        t("pricing.business.feature2", "Unlimited posts"),
+        t("pricing.business.feature3", "Team members"),
+        t("pricing.business.feature4", "White label"),
+        t("pricing.business.feature5", "Advanced analytics and every AI feature"),
+        t("pricing.business.feature6", "Dedicated support"),
+      ],
+      popular: false,
+      cta: t("pricing.business.cta", "Get Business"),
+      variant: "amber",
+      icon: Building2,
+    },
+  ];
+}
 
 export type LandingOfferStatus = "eligible" | "ineligible" | "unknown";
 
@@ -67,6 +88,8 @@ export interface LandingPricingProps {
 
 export default function LandingPricing({ offerStatus: offerStatusProp }: LandingPricingProps = {}) {
   const { t } = useTranslation("billing");
+  const { t: tLanding } = useTranslation("landing");
+  const pricingPlans = buildPricingPlans(tLanding);
   const { user } = useAuth();
   const { firstMonthOfferEligible, isLoading: isSubscriptionLoading } = useSubscription({
     includeOfferEligibility: true,
@@ -86,9 +109,9 @@ export default function LandingPricing({ offerStatus: offerStatusProp }: Landing
   return (
     <section id="pricing" className="relative z-10 container mx-auto px-6 pb-32 scroll-mt-20">
       <Reveal className="text-center mb-16">
-        <GradientHeading preset="sky-violet-pink">Simple, Transparent Pricing</GradientHeading>
+        <GradientHeading preset="sky-violet-pink">{tLanding("pricing.heading", "Clear pricing")}</GradientHeading>
         <p className="mt-4 text-muted-foreground max-w-xl mx-auto">
-          Choose the perfect plan for your needs. Start free and scale as you grow.
+          {tLanding("pricing.subheading", "Start free and upgrade when you need to.")}
         </p>
       </Reveal>
 
@@ -106,9 +129,9 @@ export default function LandingPricing({ offerStatus: offerStatusProp }: Landing
                 innerClassName="flex flex-col p-6 md:p-7"
               >
                 {plan.popular && (
-                  <div className="absolute -top-3 start-1/2 -translate-x-1/2">
+                  <div className="absolute -top-3 left-1/2 -translate-x-1/2">
                     <span className="px-3 py-1 rounded-full text-white text-xs font-medium shadow-lg bg-neutral-900 dark:bg-neutral-800">
-                      Most Popular
+                      {tLanding("pricing.mostPopular", "Most Popular")}
                     </span>
                   </div>
                 )}
@@ -153,7 +176,9 @@ export default function LandingPricing({ offerStatus: offerStatusProp }: Landing
                 ) : (
                   <div className="flex items-baseline gap-1 mb-6">
                     <span className="text-4xl font-bold tracking-tight">{plan.price}</span>
-                    <span className="text-muted-foreground text-sm">/{plan.period}</span>
+                    <span className="text-muted-foreground text-sm">
+                      {plan.id === "free" ? tLanding("pricing.forever", "forever") : t("pricing.plan.perMonth", "/month")}
+                    </span>
                   </div>
                 )}
 
@@ -176,6 +201,13 @@ export default function LandingPricing({ offerStatus: offerStatusProp }: Landing
           );
         })}
       </div>
+
+      <p className="mt-10 text-center text-sm text-muted-foreground max-w-2xl mx-auto">
+        {tLanding(
+          "pricing.credits",
+          "Need more AI? Extra credits start at $4.99 for 50. A caption costs 1 credit, an image costs 5.",
+        )}
+      </p>
     </section>
   );
 }

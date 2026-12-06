@@ -308,8 +308,8 @@ describe("Stripe Phase B pricing UI", () => {
         <LandingPricing offerStatus="unknown" />
       </MemoryRouter>,
     );
-    expect(screen.getByText("$19.99")).toBeInTheDocument();
-    expect(screen.getByText("/month")).toBeInTheDocument();
+    expect(within(cardFor("Pro")).getByText("$19.99")).toBeInTheDocument();
+    expect(within(cardFor("Pro")).getByText("/month")).toBeInTheDocument();
     expect(screen.getByText("New customers: $5 first month")).toBeInTheDocument();
     expect(screen.queryByText(/100/)).not.toBeInTheDocument();
 
@@ -331,8 +331,8 @@ describe("Stripe Phase B pricing UI", () => {
         <LandingPricing offerStatus="ineligible" />
       </MemoryRouter>,
     );
-    expect(screen.getByText("$19.99")).toBeInTheDocument();
-    expect(screen.getByText("/month")).toBeInTheDocument();
+    expect(within(cardFor("Pro")).getByText("$19.99")).toBeInTheDocument();
+    expect(within(cardFor("Pro")).getByText("/month")).toBeInTheDocument();
     expect(screen.queryByText(/first month/i)).not.toBeInTheDocument();
 
     await act(async () => {
@@ -343,10 +343,11 @@ describe("Stripe Phase B pricing UI", () => {
         <LandingPricing offerStatus="ineligible" />
       </MemoryRouter>,
     );
-    expect(screen.getByText("$19.99")).toBeInTheDocument();
-    expect(screen.getByText("/شهر")).toBeInTheDocument();
-    // Business plan stays untouched
-    expect(screen.getByText("$49")).toBeInTheDocument();
+    expect(within(cardFor("Pro")).getByText("$19.99")).toBeInTheDocument();
+    expect(within(cardFor("Pro")).getByText("/شهر")).toBeInTheDocument();
+    // Business keeps its regular monthly price; the first-month offer is Pro-only.
+    expect(within(cardFor("Business")).getByText("$49.99")).toBeInTheDocument();
+    expect(within(cardFor("Business")).queryByText(/لأول شهر/)).not.toBeInTheDocument();
   });
 
   it("never renders Free for a paid plan whose price is missing and uses shared $19.99 constant for Pro offer", () => {

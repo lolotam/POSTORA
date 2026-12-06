@@ -38,6 +38,7 @@ import agent from "./locales/ar/agent.json";
 import threads from "./locales/ar/threads.json";
 import billing from "./locales/ar/billing.json";
 import adminai from "./locales/ar/adminai.json";
+import landing from "./locales/ar/landing.json";
 
 /** Languages with copy behind them. Anything detected outside this list resolves to `en`. */
 export const SUPPORTED_LANGUAGES = ["en", "ar"] as const;
@@ -54,7 +55,7 @@ void i18next
     // and the language never resolves, which leaves i18next.dir() guessing from
     // an empty code. Region subtags fold onto their base language instead.
     nonExplicitSupportedLngs: true,
-    ns: ["common", "nav", "apikeys", "dashboard", "calendar", "history", "post", "postsettings", "postmedia", "postpreview", "accounts", "assets", "analytics", "automation", "whatsapp", "inbox", "agent", "threads", "billing", "adminai"],
+    ns: ["common", "nav", "apikeys", "dashboard", "calendar", "history", "post", "postsettings", "postmedia", "postpreview", "accounts", "assets", "analytics", "automation", "whatsapp", "inbox", "agent", "threads", "billing", "adminai", "landing"],
     defaultNS: "common",
     resources: {
       en: {
@@ -78,6 +79,7 @@ void i18next
         threads: {},
         billing: {},
         adminai: {},
+        landing: {},
       },
       ar: {
         common,
@@ -100,6 +102,7 @@ void i18next
         threads,
         billing,
         adminai,
+        landing,
       },
     },
     // React escapes interpolated values already; escaping here would double-encode.

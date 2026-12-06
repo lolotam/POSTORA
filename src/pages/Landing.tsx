@@ -1,35 +1,26 @@
 import { Link } from "react-router-dom";
 import { useState, useEffect, lazy, Suspense } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import { Logo } from "@/components/Logo";
 import { Button } from "@/components/ui/button";
 import { PlatformIcon, getPlatformName } from "@/components/PlatformIcon";
 import { Platform } from "@/lib/types";
 import { CookieConsent } from "@/components/CookieConsent";
 import { ThemeToggle } from "@/components/ThemeToggle";
-import { ArrowRight, Sparkles, ExternalLink } from "lucide-react";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
+import { LanguageToggle } from "@/components/LanguageToggle";
+import { ArrowRight, Sparkles } from "lucide-react";
 
 // Lazy-load below-fold sections
 const LandingDashboardMockup = lazy(() => import("@/components/landing/LandingDashboardMockup"));
 const LandingFeatures = lazy(() => import("@/components/landing/LandingFeatures"));
+const LandingByoAi = lazy(() => import("@/components/landing/LandingByoAi"));
+const LandingDevelopers = lazy(() => import("@/components/landing/LandingDevelopers"));
 const LandingPricing = lazy(() => import("@/components/landing/LandingPricing"));
-const LandingTrustedBy = lazy(() => import("@/components/landing/LandingTrustedBy"));
-const LandingTestimonials = lazy(() => import("@/components/landing/LandingTestimonials"));
 const LandingFAQ = lazy(() => import("@/components/landing/LandingFAQ"));
 const LandingCTA = lazy(() => import("@/components/landing/LandingCTA"));
 
-// Navigation items for smooth scrolling
-const navItems = [
-  { label: "Features", href: "#features" },
-  { label: "Pricing", href: "#pricing" },
-  { label: "Testimonials", href: "#testimonials" },
-  { label: "FAQ", href: "#faq" },
-];
+const SIGNUP_URL = "https://postora.cloud/auth?mode=signup";
+const DOCS_URL = "https://postora.cloud/docs";
 
 // Smooth scroll function
 const scrollToSection = (e: React.MouseEvent<HTMLAnchorElement>, href: string) => {
@@ -40,7 +31,9 @@ const scrollToSection = (e: React.MouseEvent<HTMLAnchorElement>, href: string) =
   }
 };
 
-const platforms: Platform[] = ["instagram", "facebook", "tiktok", "twitter", "linkedin", "youtube", "pinterest", "threads", "bluesky", "reddit"];
+// The nine publishing platforms. WhatsApp is listed last because Postora answers
+// customers there rather than publishing to it.
+const platforms: Platform[] = ["instagram", "facebook", "tiktok", "twitter", "linkedin", "youtube", "pinterest", "threads", "bluesky", "whatsapp"];
 
 // Vibrant particle colors for hero background
 const particleColors = [
@@ -84,8 +77,17 @@ const FloatingParticles = () => {
 // Duplicate for infinite scroll
 const duplicatedPlatforms = [...platforms, ...platforms, ...platforms];
 
+const linkClass = "underline hover:text-foreground transition-colors";
+
 export default function Landing() {
+  const { t } = useTranslation("landing");
   const [isScrolled, setIsScrolled] = useState(false);
+
+  const navItems = [
+    { label: t("nav.features", "Features"), href: "#features" },
+    { label: t("nav.pricing", "Pricing"), href: "#pricing" },
+    { label: t("nav.faq", "FAQ"), href: "#faq" },
+  ];
 
   // Track scroll position for sticky header
   useEffect(() => {
@@ -100,7 +102,7 @@ export default function Landing() {
     <div className="min-h-screen bg-background relative overflow-hidden scroll-smooth">
       {/* Background Effects */}
       <div className="absolute inset-0 overflow-hidden pointer-events-none">
-        <div className="absolute bottom-0 start-1/2 -translate-x-1/2 w-full h-1/2 bg-accent" />
+        <div className="absolute bottom-0 left-1/2 -translate-x-1/2 w-full h-1/2 bg-accent" />
         <FloatingParticles />
       </div>
 
@@ -128,35 +130,23 @@ export default function Landing() {
                 {item.label}
               </a>
             ))}
+            <a href={DOCS_URL} target="_blank" rel="noopener noreferrer" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
+              {t("nav.docs", "Docs")}
+            </a>
             <a href="https://postora.cloud/privacy" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
-              Privacy
+              {t("nav.privacy", "Privacy")}
             </a>
           </nav>
 
-          <div className="flex items-center gap-1 sm:gap-4 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-3 shrink-0">
+            <LanguageToggle />
             <ThemeToggle />
             <Link to="/auth">
-              <Button variant="ghost" size={isScrolled ? "sm" : "default"}>Sign In</Button>
+              <Button variant="ghost" size={isScrolled ? "sm" : "default"}>{t("nav.signIn", "Sign In")}</Button>
             </Link>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button variant="gradient" size={isScrolled ? "sm" : "default"}>Get Started</Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem asChild>
-                  <Link to="/auth" className="cursor-pointer">
-                    <Sparkles className="w-4 h-4 me-2" />
-                    Postora
-                  </Link>
-                </DropdownMenuItem>
-                <DropdownMenuItem asChild>
-                  <a href="https://marketero.postora.cloud" target="_blank" rel="noopener noreferrer" className="cursor-pointer">
-                    <ExternalLink className="w-4 h-4 me-2" />
-                    Marketero
-                  </a>
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
+            <a href={SIGNUP_URL}>
+              <Button variant="gradient" size={isScrolled ? "sm" : "default"}>{t("nav.startFree", "Start Free")}</Button>
+            </a>
           </div>
         </div>
       </header>
@@ -174,7 +164,7 @@ export default function Landing() {
             >
               <Sparkles className="w-4 h-4 text-primary" />
               <span className="text-sm text-muted-foreground">
-                Now supporting multi-image carousels
+                {t("hero.badge", "New: an AI agent for WhatsApp, Instagram and Facebook")}
               </span>
             </div>
 
@@ -182,65 +172,87 @@ export default function Landing() {
               className="text-5xl md:text-7xl font-bold tracking-tight mb-6 animate-fade-in"
               style={{ animationDelay: "0.1s" }}
             >
-              One Platform.
+              {t("hero.titleLine1", "Your customers ask.")}
               <br />
-              <span className="gradient-text">All Your Socials.</span>
+              <span className="gradient-text">{t("hero.titleLine2", "Postora answers, sells, and publishes.")}</span>
             </h1>
 
             <p
               className="text-xl text-muted-foreground max-w-2xl mx-auto mb-4 animate-fade-in"
               style={{ animationDelay: "0.2s" }}
             >
-              Postora helps creators and marketers schedule, create, and publish content
-              across Instagram, YouTube, TikTok, LinkedIn, and 7 more platforms — all from one beautiful dashboard.
+              {t(
+                "hero.description",
+                "An AI agent answers your customers' messages and comments in Arabic and English, and turns a comment into a private message with your link. From the same place, you publish and schedule to all your platforms.",
+              )}
             </p>
 
             <p
               className="text-sm text-muted-foreground/70 max-w-2xl mx-auto mb-10 animate-fade-in"
               style={{ animationDelay: "0.25s" }}
             >
-              Postora integrates with Google APIs (YouTube Data API) to manage publishing on your channels,
-              in full compliance with{" "}
-              <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener noreferrer" className="underline hover:text-foreground transition-colors">
-                Google's privacy policies
-              </a>
-              {" "}and{" "}
-              <a href="https://postora.cloud/google-api-disclosure" className="underline hover:text-foreground transition-colors">
-                Limited Use requirements
-              </a>.
+              <Trans
+                t={t}
+                i18nKey="hero.googleDisclosure"
+                defaults="Postora integrates with Google APIs (YouTube Data API) to manage publishing on your channels, in full compliance with <policy>Google's privacy policies</policy> and <limited>Limited Use requirements</limited>."
+                components={{
+                  policy: <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener noreferrer" className={linkClass} />,
+                  limited: <a href="https://postora.cloud/google-api-disclosure" className={linkClass} />,
+                }}
+              />
             </p>
 
             <div
-              className="flex flex-col sm:flex-row items-center justify-center gap-4 mb-16 animate-fade-in"
+              className="flex flex-col sm:flex-row items-center justify-center gap-4 mb-4 animate-fade-in"
               style={{ animationDelay: "0.3s" }}
             >
-              <a href="https://postora.cloud/auth?mode=signup">
+              <a href={SIGNUP_URL}>
                 <Button size="xl" variant="gradient" className="group">
-                  Start Posting Free
-                  <ArrowRight className="w-5 h-5 group-hover:translate-x-1 transition-transform" />
+                  {t("hero.primaryCta", "Start Free")}
+                  <ArrowRight className="w-5 h-5 group-hover:translate-x-1 transition-transform rtl:rotate-180" />
                 </Button>
               </a>
-              <a href="https://postora.cloud/docs" target="_blank" rel="noopener noreferrer">
+              <a href={DOCS_URL} target="_blank" rel="noopener noreferrer">
                 <Button size="xl" variant="outline">
-                  View Documentation
+                  {t("hero.secondaryCta", "Read the docs")}
                 </Button>
               </a>
             </div>
 
             <p
+              className="text-sm text-muted-foreground mb-12 animate-fade-in"
+              style={{ animationDelay: "0.32s" }}
+            >
+              {t("hero.noCard", "No credit card. The free plan is free forever.")}
+            </p>
+
+            <p
               className="text-xs text-muted-foreground animate-fade-in"
               style={{ animationDelay: "0.35s" }}
             >
-              By signing up, you agree to our{" "}
-              <a href="https://postora.cloud/terms" className="underline hover:text-foreground transition-colors">Terms</a>
-              {" "}and{" "}
-              <a href="https://postora.cloud/privacy" className="underline hover:text-foreground transition-colors">Privacy Policy</a>.
+              <Trans
+                t={t}
+                i18nKey="hero.terms"
+                defaults="By signing up, you agree to our <terms>Terms</terms> and <privacy>Privacy Policy</privacy>."
+                components={{
+                  terms: <a href="https://postora.cloud/terms" className={linkClass} />,
+                  privacy: <a href="https://postora.cloud/privacy" className={linkClass} />,
+                }}
+              />
             </p>
 
-            {/* Platform Icons Carousel - CSS Auto Scrolling */}
+            <p
+              className="mt-10 text-sm font-medium text-foreground animate-fade-in"
+              style={{ animationDelay: "0.38s" }}
+            >
+              {t("platforms.heading", "Publish to 9 platforms, and answer customers on WhatsApp")}
+            </p>
+
+            {/* Platform Icons Carousel - CSS Auto Scrolling. Pinned to ltr so the scroll animation keeps its direction in Arabic. */}
             <div
               className="relative overflow-hidden py-4 animate-fade-in"
               style={{ animationDelay: "0.4s" }}
+              dir="ltr"
             >
               {/* Gradient masks for smooth edges */}
               <div className="absolute start-0 top-0 bottom-0 w-20 bg-gradient-to-r from-background to-transparent z-10 pointer-events-none" />
@@ -269,9 +281,9 @@ export default function Landing() {
         <Suspense fallback={null}>
           <LandingDashboardMockup />
           <LandingFeatures />
+          <LandingByoAi />
+          <LandingDevelopers />
           <LandingPricing />
-          <LandingTrustedBy />
-          <LandingTestimonials />
           <LandingFAQ />
           <LandingCTA />
         </Suspense>
@@ -283,24 +295,24 @@ export default function Landing() {
           <div className="flex flex-col md:flex-row items-center justify-between gap-6">
             <Logo size="sm" />
             <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2">
-              <a href="https://postora.cloud/docs" target="_blank" rel="noopener noreferrer" className="text-sm text-muted-foreground hover:text-foreground transition-colors">
-                Documentation
+              <a href={DOCS_URL} target="_blank" rel="noopener noreferrer" className="text-sm text-muted-foreground hover:text-foreground transition-colors">
+                {t("footer.docs", "Documentation")}
               </a>
               <a href="https://postora.cloud/privacy" className="text-sm text-muted-foreground hover:text-foreground transition-colors">
-                Privacy Policy
+                {t("footer.privacy", "Privacy Policy")}
               </a>
               <a href="https://postora.cloud/terms" className="text-sm text-muted-foreground hover:text-foreground transition-colors">
-                Terms of Service
+                {t("footer.terms", "Terms of Service")}
               </a>
               <a href="https://postora.cloud/cookies" className="text-sm text-muted-foreground hover:text-foreground transition-colors">
-                Cookie Policy
+                {t("footer.cookies", "Cookie Policy")}
               </a>
               <a href="https://postora.cloud/google-api-disclosure" className="text-sm text-muted-foreground hover:text-foreground transition-colors">
-                Google API Disclosure
+                {t("footer.googleDisclosure", "Google API Disclosure")}
               </a>
             </div>
             <p className="text-sm text-muted-foreground">
-              © 2026 Postora. A product developed and operated by WALEED PROLIFE LLC. All rights reserved.
+              {t("footer.rights", "© 2026 Postora. A product developed and operated by WALEED PROLIFE LLC. All rights reserved.")}
             </p>
           </div>
         </div>
