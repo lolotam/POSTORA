@@ -16,22 +16,21 @@ const higgs = { ...google, provider_code: "higgsfield", api_type: "higgsfield", 
 const clock = { now: 0 };
 const budget = (deadlineMs: number): CallBudget => ({ deadlineMs, now: () => clock.now, signal: () => new AbortController().signal });
 
-function fakeDeps(over: Partial<ImageRunDeps> = {}) {
+function fakeDeps(over: Partial<ImageRunDeps> = {}, opts: { credential?: "platform" | "byo" } = {}) {
   const calls: string[] = [];
+  const credRequires: (string | undefined)[] = [];
   const deps: ImageRunDeps = {
     onDispatch: async () => { calls.push("dispatch"); return true; },
     resolveChain: async () => [google],
     getApiKey: async () => "key",
     generateWithModel: async (m) => { calls.push(`gen:${m.model_id}`); return { imageUrl: "data:image/png;base64,AA", description: "d" }; },
-    resolveHiggsfieldCredential: async () => ({ source: "platform" }),
-    checkByoLimits: async () => ({ allowed: true }),
-    reserveQuota: async () => { calls.push("reserve"); return true; },
-    releaseQuota: async () => { calls.push("release"); },
+    resolveHiggsfieldCredential: async (_userId, o) => { credRequires.push(o?.require); return { source: opts.credential ?? "platform" }; },
+    checkByoLimits: async () => { calls.push("byolimit"); return { allowed: true }; },
     generateWithHiggsfield: async () => { calls.push("hf"); return { url: "https://hf.invalid/i.png", params: {} }; },
     recordHiggsfieldSuccess: async () => { calls.push("record"); },
     ...over,
   };
-  return { deps, calls };
+  return { deps, calls, credRequires };
 }
 const job = (deadlineMs = Number.POSITIVE_INFINITY) => ({ userId: "u", prompt: "p", references: [], budget: budget(deadlineMs) });
 
@@ -41,27 +40,27 @@ Deno.test("first provider succeeds: one dispatch, no quota", async () => {
   assertEquals((await runImageGeneration(deps, job())).kind, "succeeded");
   assertEquals(calls, ["dispatch", "gen:gemini-2.5-flash-image"]);
 });
-Deno.test("B1: confirmed Higgsfield refusal refunds once and falls back", async () => {
+Deno.test("B1: confirmed Higgsfield refusal falls back without touching a quota", async () => {
   const { deps, calls } = fakeDeps({
     resolveChain: async () => [higgs, google],
     generateWithHiggsfield: async () => { calls.push("hf"); throw new McpError("rejected", undefined, "rejected"); },
   });
   assertEquals((await runImageGeneration(deps, job())).kind, "succeeded");
-  assertEquals(calls, ["dispatch", "reserve", "hf", "release", "gen:gemini-2.5-flash-image"]);
+  assertEquals(calls, ["dispatch", "hf", "gen:gemini-2.5-flash-image"]);
 });
-Deno.test("B1: timeout after acceptance: one reserve, zero releases, no second provider", async () => {
+Deno.test("B1: timeout after acceptance: no quota call, no second provider", async () => {
   const { deps, calls } = fakeDeps({
     resolveChain: async () => [higgs, google],
     generateWithHiggsfield: async () => { calls.push("hf"); throw new ProviderOutcomeUnknownError("Higgsfield did not respond within 30s"); },
   });
   const r = await runImageGeneration(deps, job());
   assertEquals(r.kind, "outcome_unknown");
-  assertEquals(calls, ["dispatch", "reserve", "hf"]);
+  assertEquals(calls, ["dispatch", "hf"]);
 });
 Deno.test("B1: a produced image is returned even if its bookkeeping insert fails", async () => {
   const { deps, calls } = fakeDeps({ resolveChain: async () => [higgs], recordHiggsfieldSuccess: async () => { throw new Error("db"); } });
   assertEquals((await runImageGeneration(deps, job())).kind, "succeeded");
-  assert(!calls.includes("release"));
+  assert(!calls.includes("reserve"));
 });
 Deno.test("B1: classification", () => {
   assert(isDefinitiveHiggsfieldRejection(new McpError("x", undefined, "rejected")));
@@ -69,17 +68,16 @@ Deno.test("B1: classification", () => {
   assert(!isDefinitiveHiggsfieldRejection(new McpError("Higgsfield did not respond within 30s")));
   assert(!isDefinitiveHiggsfieldRejection(new TypeError("network")));
 });
-Deno.test("platform quota refused: 402 refusal, no provider call", async () => {
-  const { deps, calls } = fakeDeps({ resolveChain: async () => [higgs], reserveQuota: async () => false });
-  assertEquals(await runImageGeneration(deps, job()),
-    { kind: "refused", status: 402, message: "Daily AI generation limit reached", errorCode: "ai_quota_exhausted" });
-  assert(!calls.includes("hf"));
+Deno.test("D6: the platform path reserves no second quota", async () => {
+  const { deps, calls } = fakeDeps({ resolveChain: async () => [higgs] });
+  assertEquals((await runImageGeneration(deps, job())).kind, "succeeded");
+  assertEquals(calls, ["dispatch", "hf", "record"]);
 });
 Deno.test("BYO limit refused before any dispatch", async () => {
   const { deps, calls } = fakeDeps({ resolveChain: async () => [higgs], resolveHiggsfieldCredential: async () => ({ source: "byo" }),
-    checkByoLimits: async () => ({ allowed: false, error: "Too many BYO jobs" }) });
+    checkByoLimits: async () => { calls.push("byolimit"); return { allowed: false, error: "Too many BYO jobs" }; } });
   assertEquals(await runImageGeneration(deps, job()), { kind: "refused", status: 429, message: "Too many BYO jobs", errorCode: "ai_rate_limited" });
-  assertEquals(calls, []);
+  assertEquals(calls, ["byolimit"]);
 });
 Deno.test("lost lease aborts before any billable call", async () => {
   const { deps, calls } = fakeDeps({ onDispatch: async () => false });
@@ -109,6 +107,125 @@ Deno.test("every candidate failing reports today's message", async () => {
   assert(r.kind === "failed" && r.message.startsWith("All image providers failed. Attempts: "));
 });
 
+// ── Active models only [D3] ───────────────────────────────────────────
+
+Deno.test("D3: an empty chain is refused with ai_no_active_image_model", async () => {
+  const { deps, calls } = fakeDeps({ resolveChain: async () => [] });
+  const r = await runImageGeneration(deps, job());
+  assertEquals(r, { kind: "refused", status: 503,
+    message: "No image model is active. An administrator must activate an image model in Admin › AI Configuration.",
+    errorCode: "ai_no_active_image_model" });
+  assertEquals(calls, []);
+});
+
+/** A database fake that answers the chain lookups the model resolver makes. */
+function chainDatabase(models: Array<{ model_id: string; provider_code: string; is_active: boolean; provider_active?: boolean }>) {
+  const builder = (table: string) => {
+    const filters: Record<string, unknown> = {};
+    const b: Record<string, unknown> = {};
+    b.select = () => b;
+    b.eq = (column: string, value: unknown) => { filters[column] = value; return b; };
+    b.contains = () => b;
+    b.maybeSingle = async () => {
+      if (table === "system_settings") return { data: null, error: null };
+      const rows = models.filter((m) =>
+        (filters.model_id === undefined || m.model_id === filters.model_id) &&
+        (filters["ai_providers.provider_code"] === undefined || m.provider_code === filters["ai_providers.provider_code"]) &&
+        (filters.is_active === undefined || m.is_active === filters.is_active));
+      const row = rows[0];
+      return {
+        data: row ? {
+          model_id: row.model_id, admin_params: {},
+          ai_providers: { provider_code: row.provider_code, api_endpoint: "https://p.invalid", api_key_env_var: "PK",
+            api_type: "openai", is_active: row.provider_active !== false },
+        } : null,
+        error: null,
+      };
+    };
+    return b;
+  };
+  return { from: builder } as unknown as Parameters<typeof defaultImageRunDeps>[0];
+}
+const chainDeps = (admin: Parameters<typeof defaultImageRunDeps>[0]) =>
+  defaultImageRunDeps(admin, { onDispatch: async () => true, recordHiggsfieldSuccess: async () => {} });
+
+Deno.test("D3: the hardcoded floor is used only while that model row is active", async () => {
+  const inactive = chainDeps(chainDatabase([{ model_id: "gemini-2.5-flash-image", provider_code: "gemini", is_active: false }]));
+  assertEquals(await inactive.resolveChain(), []);
+  const inactiveProvider = chainDeps(chainDatabase([
+    { model_id: "gemini-2.5-flash-image", provider_code: "gemini", is_active: true, provider_active: false },
+  ]));
+  assertEquals(await inactiveProvider.resolveChain(), []);
+  const active = chainDeps(chainDatabase([{ model_id: "gemini-2.5-flash-image", provider_code: "gemini", is_active: true }]));
+  assertEquals((await active.resolveChain()).map((m) => `${m.source}:${m.provider_code}/${m.model_id}`),
+    ["hardcoded:gemini/gemini-2.5-flash-image"]);
+});
+
+// ── Credential by source [D5][D12] ────────────────────────────────────
+
+Deno.test("a platform source asks for the platform credential only", async () => {
+  const { deps, calls, credRequires } = fakeDeps({ resolveChain: async () => [higgs] }, { credential: "platform" });
+  const r = await runImageGeneration(deps, { ...job(), source: "platform" });
+  assertEquals(r.kind, "succeeded");
+  assertEquals(credRequires, ["platform"]);
+  assertEquals(calls, ["dispatch", "hf", "record"]);
+});
+
+Deno.test("legacy routing keeps the user's own credential and the in-run limit check", async () => {
+  const { deps, calls, credRequires } = fakeDeps({ resolveChain: async () => [higgs] }, { credential: "byo" });
+  const r = await runImageGeneration(deps, job());
+  assertEquals(r.kind, "succeeded");
+  assertEquals((r as { credentialSource: string }).credentialSource, "byo");
+  assertEquals(credRequires, [undefined]);
+  assertEquals(calls, ["byolimit", "dispatch", "hf", "record"]);
+});
+
+Deno.test("an own-account job runs exactly one model and never another provider", async () => {
+  let chainResolved = false;
+  const { deps, calls, credRequires } = fakeDeps({
+    resolveChain: async () => { chainResolved = true; return [google]; },
+  }, { credential: "byo" });
+  const r = await runImageGeneration(deps, {
+    ...job(), source: "byo", byoLimitsChecked: true, byoModel: { modelId: "my-model", metadata: null },
+  });
+  assertEquals(r.kind, "succeeded");
+  assertEquals((r as { usedModel: ResolvedModel }).usedModel.model_id, "my-model");
+  assertEquals(chainResolved, false);
+  assertEquals(credRequires, ["byo"]);
+  assertEquals(calls, ["dispatch", "hf", "record"]);
+});
+
+Deno.test("an own-account job without a connection is refused with ai_byo_not_connected", async () => {
+  const { deps, calls } = fakeDeps({
+    resolveChain: async () => { throw new Error("the admin chain must not be resolved"); },
+    resolveHiggsfieldCredential: async () => { throw new HiggsfieldAuthError("HIGGSFIELD_NOT_CONNECTED", "not connected"); },
+  });
+  const r = await runImageGeneration(deps, { ...job(), source: "byo", byoModel: { modelId: "my-model", metadata: null } });
+  assertEquals(r, { kind: "refused", status: 409,
+    message: "Connect your Higgsfield account in Settings to use your own models.",
+    errorCode: "ai_byo_not_connected" });
+  assertEquals(calls, []);
+});
+
+Deno.test("an own-account job that resolves a platform credential is refused", async () => {
+  const { deps, calls } = fakeDeps({ resolveChain: async () => { throw new Error("the admin chain must not be resolved"); } },
+    { credential: "platform" });
+  const r = await runImageGeneration(deps, { ...job(), source: "byo", byoModel: { modelId: "my-model", metadata: null } });
+  assertEquals(r.kind, "refused");
+  assertEquals((r as { errorCode: string }).errorCode, "ai_byo_not_connected");
+  assertEquals(calls, []);
+});
+
+Deno.test("D10: an unknown outcome in a platform provider stops the chain", async () => {
+  const { deps, calls } = fakeDeps({
+    resolveChain: async () => [google, openai],
+    generateWithModel: async (m) => { calls.push(`gen:${m.model_id}`); throw new ProviderOutcomeUnknownError("the provider accepted the request"); },
+  });
+  const r = await runImageGeneration(deps, job());
+  assertEquals(r.kind, "outcome_unknown");
+  assertEquals(calls, ["dispatch", "gen:gemini-2.5-flash-image"]);
+});
+
 Deno.test("B2: slow references: the Google signal is taken after they are read", async () => {
   const originalFetch = globalThis.fetch;
   const seen: number[] = [];
@@ -131,16 +248,38 @@ Deno.test("B2: slow references: the Google signal is taken after they are read",
 
 // Real routing, credentials, MCP and quota adapters; only database/HTTP/clock are faked.
 function higgsfieldDatabase(rpcs: string[]) {
+  // The chain reads the catalogue, so the fake has to answer per model and per
+  // provider: the hardcoded floor only exists while its own row is active.
+  const aiModels = [
+    { model_id: "nano_banana_2", provider_code: "higgsfield", api_type: "higgsfield", metadata: {}, admin_params: {} },
+    { model_id: "gemini-2.5-flash-image", provider_code: "gemini", api_type: "google", metadata: {}, admin_params: {} },
+  ];
   return {
     from(table: string) {
-      const rows: Record<string, unknown> = {
-        system_settings: { value: { provider_code: "higgsfield", model_id: "nano_banana_2" } },
-        ai_models: { model_id: "nano_banana_2", metadata: {}, admin_params: {},
-          ai_providers: { provider_code: "higgsfield", api_type: "higgsfield", is_active: true } },
-        provider_api_keys: { access_token: ["test", "token"].join("-"), api_key: ["test", "key"].join("-") },
-      };
-      const b = new Proxy({}, { get: (_target, prop) => prop === "maybeSingle"
-        ? () => Promise.resolve({ data: rows[table] ?? null, error: null }) : () => b });
+      const filters: Record<string, unknown> = {};
+      const b = new Proxy({}, { get: (_target, prop) => {
+        if (prop === "maybeSingle") {
+          return () => {
+            if (table === "ai_models") {
+              const row = aiModels.find((m) =>
+                (filters.model_id === undefined || m.model_id === filters.model_id) &&
+                (filters["ai_providers.provider_code"] === undefined || m.provider_code === filters["ai_providers.provider_code"]));
+              return Promise.resolve({ data: row ? {
+                model_id: row.model_id, metadata: row.metadata, admin_params: row.admin_params,
+                ai_providers: { provider_code: row.provider_code, api_endpoint: "https://p.invalid", api_key_env_var: "PK",
+                  api_type: row.api_type, is_active: true },
+              } : null, error: null });
+            }
+            const rows: Record<string, unknown> = {
+              system_settings: { value: { provider_code: "higgsfield", model_id: "nano_banana_2" } },
+              provider_api_keys: { access_token: ["test", "token"].join("-"), api_key: ["test", "key"].join("-") },
+            };
+            return Promise.resolve({ data: rows[table] ?? null, error: null });
+          };
+        }
+        if (prop === "eq") return (column: string, value: unknown) => { filters[column] = value; return b; };
+        return () => b;
+      } });
       return b;
     },
     rpc(name: string) { rpcs.push(name); return Promise.resolve({ data: { allowed: true }, error: null }); },
@@ -171,7 +310,7 @@ for (const reset of [false, true]) {
         assertEquals(result.kind, "succeeded"); // must never map to ai_outcome_unknown
         assertEquals(fallbackCalls, 1);
         assertEquals(generationCalls, reset ? 1 : 0);
-        assertEquals(rpcs, ["reserve_ai_generation_quota", "release_ai_generation_quota"]);
+        assertEquals(rpcs, []);
       } finally { globalThis.fetch = realFetch; }
     });
   }

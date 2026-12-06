@@ -423,7 +423,7 @@ export async function handleGenerateImageRequest(req: Request, deps: GenerateIma
           const { error: jobError } = await supabaseAdmin.from('ai_generation_jobs').insert({
             user_id: row.userId, provider: 'higgsfield', model_id: row.m.model_id, modality: 'image',
             credential_source: row.credentialSource, status: 'succeeded', result_url: row.url,
-            params: { prompt: row.rawPrompt, ...row.params, reservation: row.reserved },
+            params: { prompt: row.rawPrompt, ...row.params },
           });
           if (jobError) throw jobError;
         },
