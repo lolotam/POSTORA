@@ -1,4 +1,6 @@
 import { toast } from "@/hooks/use-toast";
+import { isAiImageTrialExhaustedError } from "@/lib/aiImageErrors";
+import { trialExhaustedToast } from "@/components/ai/aiImageTrialToast";
 
 /**
  * Patterns that indicate sensitive database/internal information in error messages
@@ -71,6 +73,20 @@ function getRawErrorMessage(error: unknown): string {
 export function handleAIError(error: unknown, context: string = "AI request") {
   // Log detailed error for debugging (server-side/console only)
   console.error(`${context} error:`, error);
+
+  // The spent Free lifetime trial is the one AI failure with an action the
+  // user can take, so it is answered with the upgrade path and not with a
+  // dead-end message.
+  if (isAiImageTrialExhaustedError(error)) {
+    toast(
+      trialExhaustedToast({
+        title: "Free AI images used up",
+        description: getRawErrorMessage(error),
+        upgradeLabel: "Upgrade to use",
+      }),
+    );
+    return { isTrialExhaustedError: true };
+  }
 
   // Check if it's a FunctionsHttpError with status
   const status = getErrorStatus(error);

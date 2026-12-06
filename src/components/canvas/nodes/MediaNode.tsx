@@ -13,6 +13,8 @@ import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { createCanvasNodeId, deduplicateMediaFiles } from "@/lib/canvas/snapshot";
 import { useDeleteCanvasNode } from "./useDeleteCanvasNode";
+import { AI_IMAGE_TRIAL_EXHAUSTED, readAiImageInvokeError } from "@/lib/aiImageErrors";
+import { trialExhaustedToast } from "@/components/ai/aiImageTrialToast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   AlertDialog,
@@ -114,8 +116,12 @@ function MediaNodeComponent({ id, data, selected }: NodeProps) {
         }
       }
       toast({ title: "Upload complete", description: `${files.length} file(s) uploaded.` });
-    } catch (error: any) {
-      toast({ title: "Upload failed", description: error.message, variant: "destructive" });
+    } catch (error: unknown) {
+      toast({
+        title: "Upload failed",
+        description: error instanceof Error ? error.message : "Upload failed",
+        variant: "destructive",
+      });
     } finally {
       setIsUploading(false);
     }
@@ -185,8 +191,21 @@ function MediaNodeComponent({ id, data, selected }: NodeProps) {
         setShowUploadPanel(false);
         toast({ title: "Image generated!" });
       }
-    } catch (error: any) {
-      toast({ title: "Generation failed", description: error.message, variant: "destructive" });
+    } catch (error: unknown) {
+      // A spent Free trial is the one failure the user can act on, so it
+      // gets the upgrade path instead of a dead-end message.
+      const failure = await readAiImageInvokeError(error);
+      if (failure.code === AI_IMAGE_TRIAL_EXHAUSTED) {
+        toast(
+          trialExhaustedToast({
+            title: "Free AI images used up",
+            description: failure.message,
+            upgradeLabel: "Upgrade to use",
+          }),
+        );
+        return;
+      }
+      toast({ title: "Generation failed", description: failure.message, variant: "destructive" });
     } finally {
       setIsGenerating(false);
     }

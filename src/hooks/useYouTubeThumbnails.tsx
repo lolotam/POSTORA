@@ -8,6 +8,8 @@ import { useState, useCallback } from "react";
 import { useToast } from "@/hooks/use-toast";
 import { supabase } from "@/integrations/supabase/client";
 import { UploadedFile } from "@/hooks/usePostForm";
+import { AI_IMAGE_TRIAL_EXHAUSTED, readAiImageInvokeError } from "@/lib/aiImageErrors";
+import { trialExhaustedToast } from "@/components/ai/aiImageTrialToast";
 
 interface UseYouTubeThumbnailsProps {
   files: UploadedFile[];
@@ -141,6 +143,19 @@ export function useYouTubeThumbnails({
       }
     } catch (error) {
       console.error("AI thumbnail generation error:", error);
+      // A spent Free trial is the one failure the user can act on, so it
+      // gets the upgrade path instead of a dead-end message.
+      const failure = await readAiImageInvokeError(error);
+      if (failure.code === AI_IMAGE_TRIAL_EXHAUSTED) {
+        toast(
+          trialExhaustedToast({
+            title: "Free AI images used up",
+            description: failure.message,
+            upgradeLabel: "Upgrade to use",
+          }),
+        );
+        return;
+      }
       toast({ 
         title: "Failed to generate", 
         description: "Could not generate AI thumbnail.", 

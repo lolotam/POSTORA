@@ -111,6 +111,7 @@
   "imageGen": {
     "aiModel": "نموذج الذكاء الاصطناعي",
     "aspectRatio": "نسبة الأبعاد",
+    "dailyLimitReached": "وصلت للحد الأقصى لتوليد الصور في اليوم.",
     "describeImage": "اوصف صورتك",
     "download": "تحميل",
     "generateBtn": "توليد الصورة",
@@ -130,6 +131,12 @@
     "showingRatios": "عرض {{count}} نسبة لـ {{platform}}",
     "stockRef": "جاهزة",
     "targetPlatform": "المنصة المستهدفة",
+    "tooManyRequests": "طلبات كتير. استنى شوية وجرّب تاني.",
+    "trialExhaustedBtn": "خلصت الصور المجانية",
+    "trialExhaustedDesc": "استخدمت كل الصور المجانية ({{count}}). رقّي باش تكمل توليد الصور.",
+    "trialExhaustedTitle": "خلصت الصور المجانية",
+    "trialRemaining": "فضل {{remaining}} من {{limit}} صور مجانية",
+    "tryAgainAt": "جرّب تاني الساعة {{time}}.",
     "title": "مولد الصور بالذكاء الاصطناعي",
     "toastAdded": "تمت إضافة الصورة!",
     "toastAddedDesc": "تمت إضافة الصورة المولدة إلى منشورك.",
@@ -141,6 +148,7 @@
     "toastReadError": "تعذر قراءة الصورة",
     "toastSuccess": "تم توليد الصورة!",
     "toastSuccessDesc": "صورتك جاهزة. اضغط 'استخدام الصورة' عشان تضيفها لمنشورك.",
+    "upgradeToUse": "رقّي عشان تستخدم",
     "uploadRef": "رفع",
     "useImage": "استخدام الصورة",
     "waitReset": "يرجى الانتظار لحد ما يتجدد الرصيد قبل ما تولد صور تانية."
