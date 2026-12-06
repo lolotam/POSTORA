@@ -88,6 +88,9 @@
 -- 'postora_disposable_harness' || E'\n' would pass a '$' anchored pattern.
 -- \A...\Z rejects it. The bare form (no run tag) is accepted too, so a
 -- database stamped by hand can still run this suite.
+--
+-- The pattern is a DOLLAR-QUOTED literal, so the backslashes stay literal
+-- whether standard_conforming_strings is on or off.
 DO $aoasc_disposable_guard$
 DECLARE
   v_db text := current_database();
@@ -102,7 +105,7 @@ BEGIN
     RAISE EXCEPTION
       'FAIL: ai_oauth_atomic_state_consume.sql commits fixtures and disconnects the canonical ''xai'' provider, so it may only run inside a fresh disposable database created by scripts/db-harness.sh. current_database() = % does not match the disposable naming contract ^[a-z][a-z0-9_]*_harness$', v_db;
   END IF;
-  IF v_marker IS NULL OR v_marker !~ '\Apostora_disposable_harness(:[A-Za-z0-9_-]+)?\Z' THEN
+  IF v_marker IS NULL OR v_marker !~ $re$\Apostora_disposable_harness(:[A-Za-z0-9_-]+)?\Z$re$ THEN
     RAISE EXCEPTION
       'FAIL: ai_oauth_atomic_state_consume.sql commits fixtures and disconnects the canonical ''xai'' provider, so it may only run inside a fresh disposable database created by scripts/db-harness.sh. current_database() = % is not marked ''postora_disposable_harness'' (marker: %)', v_db, coalesce(v_marker, '<none>');
   END IF;
@@ -658,8 +661,10 @@ BEGIN
    WHERE d.datname = v_db;
   -- \A...\Z, not $: PostgreSQL's POSIX regex '$' also matches BEFORE a
   -- trailing newline, so a marker with a trailing newline would pass a '$'
-  -- anchored pattern.
-  IF v_marker IS NULL OR v_marker !~ '\Apostora_disposable_harness(:[A-Za-z0-9_-]+)?\Z' THEN
+  -- anchored pattern. The pattern is a DOLLAR-QUOTED literal, so the
+  -- backslashes stay literal whether standard_conforming_strings is on or
+  -- off.
+  IF v_marker IS NULL OR v_marker !~ $re$\Apostora_disposable_harness(:[A-Za-z0-9_-]+)?\Z$re$ THEN
     RAISE EXCEPTION 'FAIL: the dblink session is attached to % , which is not marked ''postora_disposable_harness''', v_db;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM public.aoasc_run_guard WHERE run_id = p_run_id) THEN

@@ -413,23 +413,63 @@ esac
 # The comparison is ANCHORED with \A...\Z on purpose: in PostgreSQL's POSIX
 # regex '$' also matches BEFORE a trailing newline, so a comment of
 # 'postora_disposable_harness' || E'\n' would pass a '$' anchored pattern.
-# \A...\Z rejects it.
+# \A...\Z rejects it. The regex is a DOLLAR-QUOTED literal, so the backslashes
+# stay literal whether standard_conforming_strings is on or off.
 #
 # WITH an expected run id, the marker must be EXACTLY that run's marker:
 # 'postora_disposable_harness:<run id>'. A database another run created (or
 # another run replaced) is 'foreign', and is never dropped.
+#
+# NOTHING is interpolated into the SQL: the database name and the expected
+# marker travel as psql variables and are referenced as :'name' / :'marker'.
+# The run id is validated as a plain identifier BEFORE any psql call, so it
+# cannot carry a quote into a superuser statement.
 db_ownership_status() {
   local target_db="$1"
   local expected_run_id="${2:-}"
-  local marker_test
+  local expected_marker
+  case "$target_db" in
+    ''|*[!a-z0-9_]* )
+      echo "db-harness: REFUSING: '$target_db' is not a plain database name" >&2
+      return 2
+      ;;
+  esac
   if [ -n "$expected_run_id" ]; then
-    marker_test="IS NOT DISTINCT FROM 'postora_disposable_harness:$expected_run_id'"
+    case "$expected_run_id" in
+      *[!A-Za-z0-9_-]* )
+        echo "db-harness: REFUSING: the expected run id '$expected_run_id' is not a plain identifier" >&2
+        return 2
+        ;;
+    esac
+    expected_marker="postora_disposable_harness:$expected_run_id"
+    # The query goes through STDIN, not -c: psql only interpolates :'variables'
+    # in a query it reads, and never in a -c command.
+    psql "${PSQL_COMMON[@]}" "$DB_URL" -Atq \
+      -v "target_db=$target_db" -v "expected_marker=$expected_marker" 2>/dev/null <<'SQL'
+SELECT CASE
+         WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = :'target_db')
+           THEN 'absent'
+         WHEN (SELECT pg_catalog.shobj_description(oid, 'pg_database')
+                 FROM pg_catalog.pg_database WHERE datname = :'target_db')
+              IS NOT DISTINCT FROM :'expected_marker'
+           THEN 'owned'
+         ELSE 'foreign'
+       END
+SQL
   else
-    marker_test="~ '\\Apostora_disposable_harness(:[A-Za-z0-9_-]+)?\\Z'"
+    psql "${PSQL_COMMON[@]}" "$DB_URL" -Atq \
+      -v "target_db=$target_db" 2>/dev/null <<'SQL'
+SELECT CASE
+         WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = :'target_db')
+           THEN 'absent'
+         WHEN (SELECT pg_catalog.shobj_description(oid, 'pg_database')
+                 FROM pg_catalog.pg_database WHERE datname = :'target_db')
+              ~ $re$\Apostora_disposable_harness(:[A-Za-z0-9_-]+)?\Z$re$
+           THEN 'owned'
+         ELSE 'foreign'
+       END
+SQL
   fi
-  psql "${PSQL_COMMON[@]}" "$DB_URL" -Atqc \
-    "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = '$target_db') THEN 'absent' WHEN (SELECT pg_catalog.shobj_description(oid, 'pg_database') FROM pg_catalog.pg_database WHERE datname = '$target_db') $marker_test THEN 'owned' ELSE 'foreign' END" \
-    2>/dev/null
 }
 
 # DROP A DISPOSABLE DATABASE, BUT ONLY IF IT IS OURS.
@@ -440,12 +480,15 @@ db_ownership_status() {
 #              owns, not even one that merely looks disposable
 #
 # With a second argument, only THAT run's database is droppable.
+#
+# It RETURNS 2 on a refusal instead of exiting: a caller that treats the drop
+# as best-effort must be able to carry on, and a caller that needs the drop
+# to have happened writes `|| exit $?`.
 drop_owned_disposable_db() {
   local target_db="$1"
   local expected_run_id="${2:-}"
   local status
-  status="$(db_ownership_status "$target_db" "$expected_run_id")" \
-    || fail 2 "could not read the ownership status of database '$target_db' from DB_URL"
+  status="$(db_ownership_status "$target_db" "$expected_run_id")" || return 2
   case "$status" in
     owned)
       psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "drop database \"$target_db\" with (force)"
@@ -455,14 +498,98 @@ drop_owned_disposable_db() {
       ;;
     foreign)
       if [ -n "$expected_run_id" ]; then
-        fail 2 "REFUSING: database '$target_db' is not owned by run '$expected_run_id' (no matching 'postora_disposable_harness' marker). Drop or rename it manually, or choose a fresh disposable name."
+        echo "db-harness: REFUSING: database '$target_db' is not owned by run '$expected_run_id' (no matching 'postora_disposable_harness' marker). Drop or rename it manually, or choose a fresh disposable name." >&2
+      else
+        echo "db-harness: REFUSING: database '$target_db' is not owned by this harness (no 'postora_disposable_harness' marker). Drop or rename it manually, or choose a fresh disposable name." >&2
       fi
-      fail 2 "REFUSING: database '$target_db' is not owned by this harness (no 'postora_disposable_harness' marker). Drop or rename it manually, or choose a fresh disposable name."
+      return 2
       ;;
     * )
-      fail 2 "REFUSING: the ownership status of database '$target_db' is not one of absent/owned/foreign (got '$status')"
+      echo "db-harness: REFUSING: the ownership status of database '$target_db' is not one of absent/owned/foreign (got '$status')" >&2
+      return 2
       ;;
   esac
+}
+
+# THE MAINTENANCE-DB SESSION LOCK.
+#
+# The harness owns the databases it creates for the WHOLE run, so a second
+# db-harness run against the same server must not start in parallel: it would
+# drop and recreate the database under the first run's feet.
+#
+# A SESSION-level advisory lock on the MAINTENANCE database does that: it
+# outlives the statement that took it (a transaction-level lock would not),
+# and it is released when the holding session ends.
+#
+# The lock is held by a BACKGROUND psql whose session stays open, and the
+# script talks to it through two FIFOs: one for the queries, one for the
+# answers. The background psql flushes every answer immediately (verified on
+# supabase/postgres:17.6.1.158), so the script never hangs; the answers are
+# read with a timeout anyway.
+#
+# Both database names are locked, in a deterministic order, so two concurrent
+# runs can never deadlock on each other, and so the shared isolated database
+# is protected for the whole run too.
+HARNESS_LOCK_DIR=""
+HARNESS_LOCK_PID=""
+
+harness_lock_cleanup() {
+  # Closing the write end of the input FIFO gives the background psql EOF and
+  # it exits, releasing its session locks.
+  exec 4>&- 2>/dev/null || true
+  exec 3<&- 2>/dev/null || true
+  if [ -n "$HARNESS_LOCK_PID" ]; then
+    kill "$HARNESS_LOCK_PID" 2>/dev/null || true
+    wait "$HARNESS_LOCK_PID" 2>/dev/null || true
+  fi
+  if [ -n "$HARNESS_LOCK_DIR" ]; then
+    rm -rf "$HARNESS_LOCK_DIR" 2>/dev/null || true
+  fi
+  :
+}
+
+# CLEANUP ON EXIT.
+#
+# The background lock helper (and its FIFOs) and the temporary suite output
+# files are torn down here. The trap must NOT change the script's exit code,
+# so every step is guarded and the trap ends with a no-op.
+harness_cleanup() {
+  harness_lock_cleanup
+  if [ -n "${ERR:-}" ]; then
+    rm -f "$ERR" "$OUT" "$BOTH" 2>/dev/null || true
+  fi
+  :
+}
+trap harness_cleanup EXIT
+
+acquire_harness_locks() {
+  local first second lock_name answer
+  HARNESS_LOCK_DIR="$(mktemp -d)"
+  mkfifo "$HARNESS_LOCK_DIR/in" "$HARNESS_LOCK_DIR/out"
+  psql -X -q -A -t --no-psqlrc -v ON_ERROR_STOP=1 "$DB_URL" \
+    < "$HARNESS_LOCK_DIR/in" > "$HARNESS_LOCK_DIR/out" 2> "$HARNESS_LOCK_DIR/err" &
+  HARNESS_LOCK_PID=$!
+  # The write end FIRST: the child's stdin open blocks until a writer appears,
+  # and only then does it open its stdout for writing.
+  exec 4>"$HARNESS_LOCK_DIR/in"
+  exec 3<"$HARNESS_LOCK_DIR/out"
+
+  # Deterministic order, so two runs take the same keys in the same sequence.
+  if [[ "$HARNESS_DB_NAME" < "$ISOLATED_DB_NAME" ]]; then
+    first="$HARNESS_DB_NAME"; second="$ISOLATED_DB_NAME"
+  else
+    first="$ISOLATED_DB_NAME"; second="$HARNESS_DB_NAME"
+  fi
+  for lock_name in "$first" "$second"; do
+    printf "\\set lock_db '%s'\n" "$lock_name" >&4
+    printf "SELECT pg_try_advisory_lock(hashtext('postora_db_harness'), hashtext(:'lock_db'));\n" >&4
+    if ! IFS= read -r -t 30 answer <&3; then
+      fail 2 "the maintenance lock helper did not answer for '$lock_name' (see $HARNESS_LOCK_DIR/err)"
+    fi
+    if [ "$answer" != "t" ]; then
+      fail 2 "REFUSING: another db-harness run holds the maintenance lock for '$lock_name'. Wait for it to finish, or choose another HARNESS_DB_NAME."
+    fi
+  done
 }
 
 # RECREATE A DISPOSABLE DATABASE, SAFELY.
@@ -475,16 +602,20 @@ drop_owned_disposable_db() {
 #   * 'foreign' -> refuse, and touch nothing
 #
 # The fresh database is created and stamped FIRST under a staging name of its
-# own, and only then installed under the target name with a RENAME.
+# own, and only then installed under the target name.
 #
-# PostgreSQL forbids ALTER DATABASE ... RENAME TO and DROP DATABASE inside a
-# transaction block, so the swap cannot be one atomic statement. The
-# backup-rename sequence below is what keeps the target from ever being
-# missing: the old database is renamed ASIDE first (it still exists, under a
-# name of its own), the staged database is renamed onto the target name, and
-# only THEN is the backup dropped. If the install rename fails, the backup is
-# renamed back - so a crash between the two renames leaves the target
-# recoverable instead of absent.
+# THE SWAP. PostgreSQL 17 ALLOWS 'ALTER DATABASE ... RENAME TO' inside a
+# transaction block, and the rename is transactional: a ROLLBACK undoes it
+# (verified on supabase/postgres:17.6.1.158). 'DROP DATABASE' is NOT
+# allowed in a transaction block ("ERROR: DROP DATABASE cannot run inside a
+# transaction block"), so the backup copy is dropped AFTER the commit. Both
+# renames therefore happen in ONE transaction: the target name is never
+# missing, not even for a moment, and a failure leaves the old database
+# exactly where it was.
+#
+# Before the swap the old database is closed to new connections and its
+# remaining sessions are terminated, so the rename cannot fail (or race) on
+# an open client.
 recreate_disposable_db() {
   local target_db="$1"
   local status stg_db old_db old_marker old_tag
@@ -526,51 +657,81 @@ recreate_disposable_db() {
     # exists if anything goes wrong.
     old_db="postora_old_$$_$(date +%s)_harness"
     if [ "${#old_db}" -gt "$MAX_IDENT_LEN" ]; then
-      drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" || true
+      drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" \
+        || echo "db-harness: warning: the staging database '$stg_db' was left in place" >&2
       fail 2 "REFUSING: the backup database name '$old_db' is ${#old_db} bytes, exceeding PostgreSQL max_identifier_length ($MAX_IDENT_LEN)"
     fi
     if [ "$old_db" = "$MAINT_DB" ] || [ "$old_db" = "$target_db" ] || [ "$old_db" = "$stg_db" ]; then
-      drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" || true
+      drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" \
+        || echo "db-harness: warning: the staging database '$stg_db' was left in place" >&2
       fail 2 "REFUSING: the backup database name '$old_db' collides with the maintenance, target or staging database"
     fi
     # Remember the exact marker the old database carries: it belongs to the
     # run that created it, NOT to this one, and the drop below is scoped to
-    # that exact marker so nobody else's database is ever removed.
-    old_marker="$(psql "${PSQL_COMMON[@]}" "$DB_URL" -Atqc \
-      "SELECT coalesce(pg_catalog.shobj_description(oid, 'pg_database'), '') FROM pg_catalog.pg_database WHERE datname = '$target_db'" 2>/dev/null)" || old_marker=""
+    # that exact marker so nobody else's database is ever removed. The suffix
+    # is validated as a plain identifier before it is used anywhere.
+    old_marker="$(psql "${PSQL_COMMON[@]}" "$DB_URL" -Atq \
+      -v "target_db=$target_db" 2>/dev/null <<'SQL'
+SELECT coalesce(pg_catalog.shobj_description(oid, 'pg_database'), '')
+  FROM pg_catalog.pg_database
+ WHERE datname = :'target_db'
+SQL
+    )" || old_marker=""
     old_tag=""
     case "$old_marker" in
-      postora_disposable_harness:*) old_tag="${old_marker#postora_disposable_harness:}" ;;
+      postora_disposable_harness:*)
+        old_tag="${old_marker#postora_disposable_harness:}"
+        case "$old_tag" in
+          ''|*[!A-Za-z0-9_-]* )
+            # The suffix is not a plain identifier: it is never handed to SQL.
+            echo "db-harness: warning: the replaced database '$old_db' carries an unexpected marker suffix; it is left in place" >&2
+            old_tag=""
+            ;;
+        esac
+        ;;
     esac
 
-    # Re-verify ownership right before the rename.
+    # Re-verify ownership right before the swap.
     if [ "$(db_ownership_status "$target_db")" != "owned" ]; then
-      drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" || true
+      drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" \
+        || echo "db-harness: warning: the staging database '$stg_db' was left in place" >&2
       fail 2 "REFUSING: database '$target_db' is no longer owned by this harness; leaving it alone"
     fi
-    if ! psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
-      -c "alter database \"$target_db\" rename to \"$old_db\""; then
-      drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" || true
-      fail 2 "could not move the old disposable database '$target_db' aside"
-    fi
 
+    # Close the old database to new connections and terminate the sessions
+    # that are still attached to it (pg_cron, pg_net, a leftover client), so
+    # the rename cannot fail on an open connection.
     if ! psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
-      -c "alter database \"$stg_db\" rename to \"$target_db\""; then
-      # The install failed (a concurrent process may have taken the target
-      # name). Put the old database back if the target name is free again,
-      # and never destroy both copies.
-      if [ "$(db_ownership_status "$target_db")" = "absent" ]; then
-        psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
-          -c "alter database \"$old_db\" rename to \"$target_db\"" \
-          || echo "db-harness: warning: could not restore '$old_db' to '$target_db'" >&2
-      else
-        echo "db-harness: warning: '$target_db' was taken by another process; the old copy stays as '$old_db'" >&2
-      fi
-      drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" || true
+      -c "alter database \"$target_db\" with allow_connections false"; then
+      drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" \
+        || echo "db-harness: warning: the staging database '$stg_db' was left in place" >&2
+      fail 2 "could not close database '$target_db' to new connections"
+    fi
+    psql "${PSQL_COMMON[@]}" "$DB_URL" -Atq \
+      -v "target_db=$target_db" >/dev/null 2>&1 <<'SQL' || true
+SELECT pg_terminate_backend(pid)
+  FROM pg_stat_activity
+ WHERE datname = :'target_db'
+   AND pid <> pg_backend_pid()
+SQL
+
+    # THE SWAP: both renames in ONE transaction. A failure rolls the first
+    # rename back, so the target is never left missing.
+    if ! psql "${PSQL_COMMON[@]}" "$DB_URL" -v ON_ERROR_STOP=1 -q \
+      -c "BEGIN" \
+      -c "alter database \"$target_db\" rename to \"$old_db\"" \
+      -c "alter database \"$stg_db\" rename to \"$target_db\"" \
+      -c "COMMIT"; then
+      # The transaction rolled back: the old database is still the target.
+      psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
+        -c "alter database \"$target_db\" with allow_connections true" >/dev/null 2>&1 || true
+      drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" \
+        || echo "db-harness: warning: the staging database '$stg_db' was left in place" >&2
       fail 2 "could not install the disposable database '$target_db'"
     fi
 
-    # The swap succeeded: now the backup can go.
+    # The swap succeeded: the fresh database is the target again (it allows
+    # connections by default), and only now may the backup copy go.
     if [ -n "$old_tag" ]; then
       drop_owned_disposable_db "$old_db" "$old_tag" \
         || echo "db-harness: warning: the replaced database '$old_db' was left in place" >&2
@@ -583,9 +744,12 @@ recreate_disposable_db() {
 
   # 'absent' -> no drop at all: the rename simply fails if another process
   # created an unmarked database in the meantime, and nothing is destroyed.
-  if ! psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
-    -c "alter database \"$stg_db\" rename to \"$target_db\""; then
-    drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" || true
+  if ! psql "${PSQL_COMMON[@]}" "$DB_URL" -v ON_ERROR_STOP=1 -q \
+    -c "BEGIN" \
+    -c "alter database \"$stg_db\" rename to \"$target_db\"" \
+    -c "COMMIT"; then
+    drop_owned_disposable_db "$stg_db" "$HARNESS_RUN_ID" \
+      || echo "db-harness: warning: the staging database '$stg_db' was left in place" >&2
     fail 2 "could not install the disposable database '$target_db'"
   fi
 }
@@ -653,6 +817,9 @@ fi
 
 # --- 2. fresh database -------------------------------------------------------
 STEP="create harness database"
+# The maintenance lock is taken BEFORE anything is created: from here to the
+# end of the run this harness owns both database names.
+acquire_harness_locks
 recreate_disposable_db "$HARNESS_DB_NAME"
 HARNESS_URL="$(harness_url)"
 # HARNESS_URL carries whatever credentials DB_URL carried. It must never be
@@ -954,7 +1121,7 @@ echo "db-harness: migrations to apply    : ${#NEW_MIGRATIONS[@]}"
 ERR="$(mktemp)"
 OUT="$(mktemp)"   # suite stdout: the TAP stream is parsed, not just discarded
 BOTH="$(mktemp)"  # stdout+stderr: NOTICE-based suites report on stderr
-trap 'rm -f "$ERR" "$OUT" "$BOTH"' EXIT
+trap harness_cleanup EXIT
 n=0
 for f in "${NEW_MIGRATIONS[@]}"; do
   n=$((n + 1))
@@ -1079,6 +1246,12 @@ for s in "${SUITES[@]}" "${ISOLATED_SUITES[@]}"; do
   STEP="suite $s"
   SUITE_URL="$HARNESS_URL"
   ISOLATED=0
+  # The harness must STILL own the database it is about to run fixtures in:
+  # if something replaced it in the meantime, the suite would run against a
+  # database this run does not own.
+  if [ "$(db_ownership_status "$HARNESS_DB_NAME" "$HARNESS_RUN_ID")" != "owned" ]; then
+    fail 2 "REFUSING: the harness database '$HARNESS_DB_NAME' is no longer owned by this run; refusing to run the suite '$s'"
+  fi
   for isolated_suite in "${ISOLATED_SUITES[@]}"; do
     if [ "$s" = "$isolated_suite" ]; then
       ISOLATED=1
@@ -1258,7 +1431,8 @@ for s in "${SUITES[@]}" "${ISOLATED_SUITES[@]}"; do
   if [ "$ISOLATED" -eq 1 ]; then
     # Only THIS run's isolated database may be dropped: a concurrent run that
     # replaced it is 'foreign' under the run-scoped check, and is left alone.
-    drop_owned_disposable_db "$ISOLATED_DB_NAME" "$HARNESS_RUN_ID"
+    # This teardown is MANDATORY, so a refusal must stop the run.
+    drop_owned_disposable_db "$ISOLATED_DB_NAME" "$HARNESS_RUN_ID" || exit $?
   fi
 done
 
