@@ -78,8 +78,13 @@ the old handler is live, because the new handler needs its RPCs).
 - `deno check` and `deno test` for `generate-image`, `ai-image-worker`, `ai-generation-status`,
   `_shared/higgsfieldImageModels` and `_shared/aiProviderTest`
 - SQL suites `ai_image_admission`, `ai_image_admission_concurrency`, `ai_image_source_settings`:
-  NOT run locally (no Docker); the two non-race suites passed in a pglite emulator against a
-  stubbed baseline. CI's `Postgres baseline plus delta` job is their first real run.
+  run locally on 2026-12-06 against the real harness (`scripts/db-harness.sh` on
+  `supabase/postgres:17.6.1.158`): the baseline restored, all 224 migrations newer than it applied
+  cleanly — migrations A, B and C included — and the three AI image suites each printed
+  `ALL CHECKS PASSED`. That run then stopped at `meta_owned_analytics_cron.sql`, an unrelated suite
+  that requires the container flag `-c cron.launch_active_jobs=off` (see `supabase/tests/README.md`,
+  "Running locally"), which the local container did not set. CI's `Postgres baseline plus delta` job
+  runs the same harness with that flag set.
 
 ## Follow-up issues (not in this PR)
 
