@@ -38,9 +38,13 @@ import {
 } from "lucide-react";
 import { BillingHistorySection } from "./BillingHistorySection";
 import { QuotaIndicators } from "@/components/profiles/QuotaIndicators";
+import { usePlanFeatureLabel } from "@/lib/planFeatureLabel";
 
 export function SubscriptionSection() {
   const { t } = useTranslation("accounts");
+  // Plan feature text is stored in English by the database, so it needs the
+  // billing-namespace translator to read in Arabic.
+  const planFeatureText = usePlanFeatureLabel();
   const navigate = useNavigate();
   const { toast } = useToast();
   const { subscription, isSubscribed, planName, isLoading, refetch, stripeAuthError } = useSubscription();
@@ -329,7 +333,7 @@ export function SubscriptionSection() {
                 {subscription.plan.features.slice(0, 6).map((feature, index) => (
                   <div key={index} className="flex items-center gap-2 text-sm">
                     <Check className="w-4 h-4 text-green-500 shrink-0" />
-                    <span className="text-muted-foreground">{feature}</span>
+                    <span className="text-muted-foreground">{planFeatureText(feature)}</span>
                   </div>
                 ))}
               </div>

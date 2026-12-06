@@ -23,7 +23,11 @@ export function PlanComparison({ plans, tierLimits }: PlanComparisonProps) {
 
   const formatRateLimit = (limit: TierRateLimit | undefined) => {
     if (!limit) return "—";
-    return `${limit.max_requests_per_hour}/hr, ${limit.max_requests_per_day}/day`;
+    return t("pricing.planComparison.rate", {
+      defaultValue: "{{hour}}/hr, {{day}}/day",
+      hour: limit.max_requests_per_hour,
+      day: limit.max_requests_per_day,
+    });
   };
 
   const rows = [
