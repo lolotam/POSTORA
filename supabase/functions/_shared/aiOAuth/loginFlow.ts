@@ -657,7 +657,16 @@ export async function pollDeviceLogin(
   // upstream call that overlaps a later poll.
   const pollNow = deps.now();
   if (originalExpiresAtMs <= pollNow) {
-    await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion);
+    await deleteRowOrRethrowLiveLease(
+      deps,
+      provider,
+      attemptId,
+      userId,
+      nextCasVersion,
+      originalExpiresAtMs,
+      pollNow,
+      true,
+    );
     await deleteExpiredStateRows(deps);
     return { status: "expired", message: "Device login expired. Start sign-in again." };
   }

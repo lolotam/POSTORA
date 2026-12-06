@@ -160,7 +160,22 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
           filters.push({ op: "gt", column: "expires_at", value: args.p_now });
         }
         queryFilters.push({ op: "rpc_consume_state", filters: [...filters] });
-        const index = rows.findIndex((r) => matches(r, filters));
+        const index = rows.findIndex((r) => {
+          if (!matches(r, filters)) return false;
+          if (args.p_expected_code_verifier !== null && args.p_expected_code_verifier !== undefined && args.p_now) {
+            try {
+              const parsed = typeof r.return_to === "string"
+                ? JSON.parse(r.return_to) as { leaseUntilMs?: unknown }
+                : null;
+              if (typeof parsed?.leaseUntilMs === "number") {
+                return parsed.leaseUntilMs > new Date(String(args.p_now)).getTime();
+              }
+            } catch {
+              // Non-JSON fixture
+            }
+          }
+          return true;
+        });
         if (index < 0) {
           rpcCalls.push({ name, args });
           return { data: false, error: null };
@@ -1690,4 +1705,108 @@ Deno.test("Issue #675 round 10 (67028f7d): abandoned CAS lease recovers after bo
   const res = await pollDeviceLogin(deps, "kimi-coding", "dev-10m-recover", "user-1");
   assertEquals(res, { status: "pending", intervalSec: 5 });
   assertEquals(attemptNum, 2);
+});
+
+Deno.test("Issue #675 round 11 (8c42092b): consume refuses expired leaseUntilMs on long session while leaving oauth_states row intact for retry", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start;
+  const originalExpiryMs = start + 10 * 60_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-save-lease-exp",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-sle",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  let upstreamCall = 0;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => nowMs,
+    fetch: () => {
+      upstreamCall += 1;
+      // Poll #1 gets approval slowly at start + 85s (past 80s leaseUntilMs); Poll #2 retry succeeds at start + 86s.
+      nowMs = upstreamCall === 1 ? start + 85_000 : start + 86_000;
+      return Promise.resolve(
+        Response.json({ access_token: "a1", refresh_token: "r1", expires_in: 3600 }),
+      );
+    },
+  };
+
+  // Poll #1 stalls past leaseUntilMs (80s) before calling consume RPC: consume refuses, leaves row intact!
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-save-lease-exp", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "invalid_state");
+  assertEquals(rows.length, 1);
+
+  // Retry succeeds immediately once stalled Poll #1's 80s leaseUntilMs passed while 10m session stays valid.
+  const retry = await pollDeviceLogin(deps, "kimi-coding", "dev-save-lease-exp", "user-1");
+  assertEquals(retry.status, "connected");
+  assertEquals(rows.length, 0);
+});
+
+Deno.test("Issue #675 round 11 (7e73fb95): post-CAS expiry branch uses deleteRowOrRethrowLiveLease when replacement took over", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 10_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-postcas-miss",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-pm",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  let nowCalls = 0;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => {
+      nowCalls += 1;
+      if (nowCalls <= 3) return start + 500;
+      // Right at post-CAS pollNow, simulate replacement lease taking over rows[0]!
+      rows[0].code_verifier = "cas-replacement";
+      rows[0].expires_at = new Date(start + 99_000).toISOString();
+      rows[0].return_to = JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-pm",
+        intervalSec: 5,
+        nextPollAt: start + 69_000,
+        leaseUntilMs: start + 99_000,
+        expiresAtMs: originalExpiryMs,
+      });
+      return start + 11_000;
+    },
+    fetch: neverFetch(),
+  };
+
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-postcas-miss", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "poll_too_fast");
+  assertEquals(rows[0]?.code_verifier, "cas-replacement");
 });

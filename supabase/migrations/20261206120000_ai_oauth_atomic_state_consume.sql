@@ -45,6 +45,7 @@ DECLARE
   v_consumed text;
   v_secret uuid;
   v_cutoff timestamptz := greatest(coalesce(p_now, clock_timestamp()), clock_timestamp());
+  v_cutoff_ms bigint := floor(extract(epoch FROM v_cutoff) * 1000)::bigint;
 BEGIN
   IF coalesce(btrim(p_state), '') = ''
      OR coalesce(btrim(p_oauth_provider), '') = ''
@@ -60,10 +61,12 @@ BEGIN
   -- ai_provider_oauth_connections row exists yet.
   PERFORM pg_advisory_xact_lock(hashtext('ai_oauth_conn'), hashtext(p_oauth_provider));
   v_cutoff := greatest(coalesce(p_now, clock_timestamp()), clock_timestamp());
+  v_cutoff_ms := floor(extract(epoch FROM v_cutoff) * 1000)::bigint;
 
-  -- Enforce the state row's completion deadline AFTER acquiring the advisory
-  -- lock so a completion stalled past its claim/lease TTL (including while
-  -- waiting on the lock) is refused and purged rather than accepted.
+  -- Enforce BOTH the row's expires_at AND any bounded device poll leaseUntilMs
+  -- AFTER acquiring the advisory lock so a completion stalled past its claim or
+  -- lease TTL is refused. If only leaseUntilMs expired while expires_at remains
+  -- live, keep the row intact for retry; purge only rows whose expires_at passed.
   DELETE FROM public.oauth_states
    WHERE state = p_state
      AND provider_code = p_oauth_provider
@@ -72,6 +75,12 @@ BEGIN
      AND (p_expected_return_to IS NULL OR return_to = p_expected_return_to)
      AND (p_expected_code_verifier IS NULL OR code_verifier = p_expected_code_verifier)
      AND expires_at > v_cutoff
+     AND (
+       p_expected_code_verifier IS NULL
+       OR left(btrim(coalesce(return_to, '')), 1) <> '{'
+       OR nullif(btrim(return_to::jsonb->>'leaseUntilMs'), '') IS NULL
+       OR (return_to::jsonb->>'leaseUntilMs')::bigint > v_cutoff_ms
+     )
   RETURNING state INTO v_consumed;
 
   IF NOT FOUND OR v_consumed IS NULL THEN

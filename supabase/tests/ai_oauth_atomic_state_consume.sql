@@ -246,6 +246,32 @@ BEGIN
     RAISE EXCEPTION 'FAIL: stale CAS nonce returned %, expected false', v_saved;
   END IF;
 
+  -- Expired bounded leaseUntilMs (while expires_at is still live) refuses save AND leaves row for retry
+  INSERT INTO public.oauth_states
+    (state, provider_code, code_verifier, redirect_uri, scope_kind, user_id, return_to, expires_at)
+  VALUES
+    ('aoasc-dev-lease-exp', 'xai', 'cas-lease', 'https://example.com/device',
+     'platform', v_user,
+     jsonb_build_object(
+       'kind', 'device_code',
+       'leaseUntilMs', (floor(extract(epoch FROM clock_timestamp() - interval '5 seconds') * 1000))::bigint
+     )::text,
+     clock_timestamp() + interval '10 minutes');
+
+  v_saved := public.consume_state_and_save_ai_oauth_credentials(
+    'aoasc-dev-lease-exp', 'xai', 'aoasc_tx_prov', v_user,
+    NULL, 'cas-lease',
+    '{"access":"a-exp-lease","refresh":"r-exp-lease","expires":400}'::jsonb,
+    NULL, now() + interval '1 hour'
+  );
+  IF v_saved IS DISTINCT FROM false THEN
+    RAISE EXCEPTION 'FAIL: expired device leaseUntilMs returned %, expected false', v_saved;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-dev-lease-exp') THEN
+    RAISE EXCEPTION 'FAIL: expired leaseUntilMs deleted still-valid oauth_states row instead of leaving it for retry';
+  END IF;
+  DELETE FROM public.oauth_states WHERE state = 'aoasc-dev-lease-exp';
+
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
     'aoasc-dev-1', 'xai', 'aoasc_tx_prov', v_user,
     NULL, 'cas-good',
