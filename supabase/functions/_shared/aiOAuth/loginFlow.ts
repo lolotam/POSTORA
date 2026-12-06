@@ -13,6 +13,7 @@ import {
   pollDeviceAuthorization,
   startDeviceAuthorization,
   type DeviceAttemptState,
+  type DeviceAuthProviderId,
 } from "./deviceClients.ts";
 import { generatePkce } from "./pkce.ts";
 import { redactProviderError, sanitizeErrorCode } from "../ai-routing-errors.ts";
@@ -291,10 +292,18 @@ type LeasedDeviceAttemptState = DeviceAttemptState & {
   /** Bounded timestamp covering an active in-flight CAS poll through SQL save. */
   leaseUntilMs?: number;
   /**
-   * Set when the provider reported the device code as spent. The session is
-   * terminal: it must never be polled upstream again.
+   * Set when the session must never be polled upstream again.
+   * - "expired": the provider reported the device code as spent. A bounded
+   *   recovery window may still let the worker that received the credentials
+   *   store them.
+   * - "spent": the device code is definitively gone; nothing can be recovered.
    */
-  terminalStatus?: "expired";
+  terminalStatus?: "expired" | "spent";
+  /**
+   * Latched when a predecessor worker held this row's lease, so that worker may
+   * still be storing the credentials it already received for this device code.
+   */
+  hadExpiredLease?: boolean;
 };
 
 /**
@@ -304,6 +313,37 @@ type LeasedDeviceAttemptState = DeviceAttemptState & {
  * while that recovery is still possible.
  */
 const DEVICE_CREDENTIAL_RECOVERY_MS = 120_000;
+
+/** Bounded rounds of reconciliation before a terminal marker is given up on. */
+const MAX_TERMINAL_MARK_ROUNDS = 3;
+
+/**
+ * True when a predecessor worker held this row's lease, so it may still be
+ * storing credentials it already received for this single-use device code.
+ * Latched on the attempt, so it survives a lease release.
+ */
+function hasPredecessorLease(attempt: LeasedDeviceAttemptState): boolean {
+  return attempt.hadExpiredLease === true || typeof attempt.leaseUntilMs === "number";
+}
+
+/** Reads a stored attempt state without the kind/provider validation. */
+function parseStoredAttemptState(raw: unknown): LeasedDeviceAttemptState | null {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as LeasedDeviceAttemptState | null;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads the terminal marker out of a stored attempt state. */
+function parseTerminalStatus(raw: unknown): "expired" | "spent" | undefined {
+  const parsed = parseStoredAttemptState(raw);
+  return parsed?.terminalStatus === "expired" || parsed?.terminalStatus === "spent"
+    ? parsed.terminalStatus
+    : undefined;
+}
 
 function parseStoredDeviceState(raw: unknown, provider: OAuthProviderId): LeasedDeviceAttemptState {
   if (typeof raw !== "string" || !raw) {
@@ -489,6 +529,9 @@ async function claimDeviceStateLease(
     expiresAtMs: args.originalExpiresAtMs,
     leaseUntilMs,
     nextPollAt: args.now + Math.max(args.attempt.intervalSec * 1000, POLL_LEASE_MS),
+    // Latch "a predecessor worker held this row": it may still be storing the
+    // credentials it received for this single-use device code.
+    hadExpiredLease: hasPredecessorLease(args.attempt),
   };
   const { data, error } = await deps.admin
     .from("oauth_states")
@@ -526,6 +569,13 @@ type DeviceCredentialPersist =
  * the marker makes the session non-pollable upstream (checked before any
  * upstream call) and the recovery window keeps the row alive for the worker
  * that already holds the credentials.
+ *
+ * The nonce is rotated, so a later `releasePollLease` (which CAS-checks the
+ * nonce it owns) can never revive the row into a pollable state.
+ *
+ * A storage error is never swallowed: the caller must not report a final
+ * outcome it could not persist. A CAS miss is reconciled against the row's
+ * current owner (bounded), because the row may have rotated under us.
  */
 async function markDeviceStateTerminal(
   deps: LoginDeps,
@@ -534,36 +584,79 @@ async function markDeviceStateTerminal(
     provider: OAuthProviderId;
     userId: string;
     expectedCasVersion: string;
-    attempt: LeasedDeviceAttemptState;
+    attempt: LeasedDeviceAttemptState | null;
     now: number;
+    terminalStatus: "expired" | "spent";
   },
-): Promise<boolean> {
+): Promise<"marked" | "already_terminal" | "gone"> {
   const recoveryUntilMs = args.now + DEVICE_CREDENTIAL_RECOVERY_MS;
-  const terminalState: LeasedDeviceAttemptState = {
-    ...args.attempt,
-    leaseUntilMs: recoveryUntilMs,
-    nextPollAt: recoveryUntilMs,
-    terminalStatus: "expired",
-  };
-  const { data, error } = await deps.admin
-    .from("oauth_states")
-    .update({
+  let expectedCasVersion = args.expectedCasVersion;
+
+  for (let round = 0; round < MAX_TERMINAL_MARK_ROUNDS; round++) {
+    const base = args.attempt ?? {
+      kind: "device_code" as const,
+      provider: args.provider as DeviceAuthProviderId,
+      intervalSec: 5,
+      nextPollAt: args.now,
+      expiresAtMs: args.now,
+      verificationUri: "",
+      userCode: null,
+    };
+    const terminalState: LeasedDeviceAttemptState = {
+      ...base,
+      // "expired" keeps a bounded recovery window (the worker that received the
+      // credentials may still store them); "spent" is final, so no lease is left.
+      leaseUntilMs: args.terminalStatus === "expired" ? recoveryUntilMs : undefined,
+      nextPollAt: args.terminalStatus === "expired" ? recoveryUntilMs : args.now,
+      terminalStatus: args.terminalStatus,
+    };
+    const patch: Record<string, unknown> = {
       return_to: JSON.stringify(terminalState),
-      // Rotate the nonce: the worker that reports the expiry gives the row up,
+      // Rotate the nonce: the worker that reports the outcome gives the row up,
       // so only a fenced claim can take it over again.
       code_verifier: crypto.randomUUID(),
+    };
+    if (args.terminalStatus === "expired") {
       // The recovery window also bounds the row's own lifetime: past it the row
       // is expired and the global cleanup removes it.
-      expires_at: new Date(recoveryUntilMs).toISOString(),
-    })
-    .eq("state", args.attemptId)
-    .eq("provider_code", args.provider)
-    .eq("scope_kind", "platform")
-    .eq("user_id", args.userId)
-    .eq("code_verifier", args.expectedCasVersion)
-    .select("state")
-    .maybeSingle();
-  return !error && Boolean(data);
+      patch.expires_at = new Date(recoveryUntilMs).toISOString();
+    }
+    const { data, error } = await deps.admin
+      .from("oauth_states")
+      .update(patch)
+      .eq("state", args.attemptId)
+      .eq("provider_code", args.provider)
+      .eq("scope_kind", "platform")
+      .eq("user_id", args.userId)
+      .eq("code_verifier", expectedCasVersion)
+      .select("state")
+      .maybeSingle();
+    if (error) {
+      throw new AiOAuthError(
+        "exchange_failed",
+        redactProviderError(
+          `could not mark the device login session as ${args.terminalStatus}: ${error.message}`,
+          "",
+          300,
+        ),
+      );
+    }
+    if (data) return "marked";
+
+    // CAS miss: reconcile against whoever owns the row now. The row is never
+    // recreated - a missing row means it was cancelled or already consumed.
+    const liveRow = await readLiveDeviceStateRow(deps, args.provider, args.attemptId, args.userId);
+    if (!liveRow) return "gone";
+    if (parseTerminalStatus(liveRow.return_to)) return "already_terminal";
+    const currentCasVersion = typeof liveRow.code_verifier === "string" ? liveRow.code_verifier : null;
+    if (!currentCasVersion) return "gone";
+    expectedCasVersion = currentCasVersion;
+  }
+
+  throw new AiOAuthError(
+    "exchange_failed",
+    `could not mark the device login session as ${args.terminalStatus}`,
+  );
 }
 
 /**
@@ -571,8 +664,9 @@ async function markDeviceStateTerminal(
  * device code must not stay pollable.
  *
  * The worker's own nonce is tried first. When that misses, the row is re-read:
- * a row another worker still holds under an ACTIVE lease is left alone (that
- * worker owns it), and a row nobody holds any more is deleted under its
+ * a row another worker still holds under an ACTIVE lease is MARKED SPENT (the
+ * device code is gone, so a later release of that lease must not make it
+ * pollable again), and a row nobody holds any more is deleted under its
  * CURRENT nonce. A third poll may claim the row in between, so the delete is
  * re-checked once more.
  */
@@ -594,8 +688,20 @@ async function cleanupTerminalDeviceSave(
   if (deleted) return "deleted";
 
   const liveRow = await readLiveDeviceStateRow(deps, args.provider, args.attemptId, args.userId);
-  if (leaseHeldByOther(liveRow, args.activeCasVersion, deps.now())) return "replacement_live";
-  if (typeof liveRow?.code_verifier === "string") {
+  if (!liveRow) return "kept";
+  if (leaseHeldByOther(liveRow, args.activeCasVersion, deps.now())) {
+    // Another worker holds the row under an active lease, but the device code is
+    // spent: mark it terminal so a later release cannot revive it.
+    await markDeviceStateSpent(deps, {
+      attemptId: args.attemptId,
+      provider: args.provider,
+      userId: args.userId,
+      liveRow,
+      now: deps.now(),
+    });
+    return "replacement_live";
+  }
+  if (typeof liveRow.code_verifier === "string") {
     const removed = await deleteDeviceStateRow(
       deps,
       args.attemptId,
@@ -604,9 +710,46 @@ async function cleanupTerminalDeviceSave(
     ).catch(() => false);
     if (removed) return "deleted";
     const freshRow = await readLiveDeviceStateRow(deps, args.provider, args.attemptId, args.userId);
-    if (leaseHeldByOther(freshRow, args.activeCasVersion, deps.now())) return "replacement_live";
+    if (freshRow && leaseHeldByOther(freshRow, args.activeCasVersion, deps.now())) {
+      await markDeviceStateSpent(deps, {
+        attemptId: args.attemptId,
+        provider: args.provider,
+        userId: args.userId,
+        liveRow: freshRow,
+        now: deps.now(),
+      });
+      return "replacement_live";
+    }
   }
   return "kept";
+}
+
+/**
+ * Marks the row spent under the current owner's CAS nonce and rotates the
+ * nonce, so the owner can neither release the row back to a pollable state nor
+ * have its own release overwrite the marker.
+ */
+async function markDeviceStateSpent(
+  deps: LoginDeps,
+  args: {
+    attemptId: string;
+    provider: OAuthProviderId;
+    userId: string;
+    liveRow: LiveDeviceStateRow;
+    now: number;
+  },
+): Promise<void> {
+  const currentCasVersion = typeof args.liveRow.code_verifier === "string" ? args.liveRow.code_verifier : null;
+  if (!currentCasVersion) return;
+  await markDeviceStateTerminal(deps, {
+    attemptId: args.attemptId,
+    provider: args.provider,
+    userId: args.userId,
+    expectedCasVersion: currentCasVersion,
+    attempt: parseStoredAttemptState(args.liveRow.return_to),
+    now: args.now,
+    terminalStatus: "spent",
+  });
 }
 
 /** Bounded rounds of ownership reconciliation before giving up on a save. */
@@ -964,15 +1107,23 @@ export async function pollDeviceLogin(
   }
 
   const attempt = parseStoredDeviceState(row.return_to, provider);
+  if (attempt.terminalStatus === "spent") {
+    // The device code is definitively spent and no credential can be recovered
+    // from it: drop the row and never reach the provider again.
+    await deleteDeviceStateRow(deps, attemptId, userId, row.code_verifier).catch(() => {});
+    throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
+  }
   if (attempt.terminalStatus === "expired") {
-    // The provider already reported this device code as spent: it must never be
-    // polled upstream again. The row is kept only while the bounded recovery
-    // window is live, because a worker that already holds the credentials may
-    // still need it to store them; past that the spent row is dropped.
+    // The provider already reported this device code as spent. While the bounded
+    // recovery window is open another worker may still be storing the
+    // credentials it received, so the login outcome is NOT final yet: stay
+    // retryable and never call the provider again.
     const recoveryUntilMs = typeof attempt.leaseUntilMs === "number" ? attempt.leaseUntilMs : 0;
-    if (recoveryUntilMs <= now) {
-      await deleteDeviceStateRow(deps, attemptId, userId, row.code_verifier).catch(() => {});
+    if (recoveryUntilMs > now) {
+      return { status: "pending", intervalSec: attempt.intervalSec };
     }
+    // The recovery window closed without a successful save: the session is over.
+    await deleteDeviceStateRow(deps, attemptId, userId, row.code_verifier).catch(() => {});
     return { status: "expired", message: "Device login expired. Start sign-in again." };
   }
   const originalExpiresAtMs = Number.isFinite(attempt.expiresAtMs)
@@ -1148,20 +1299,31 @@ export async function pollDeviceLogin(
     throw new AiOAuthError("exchange_failed", outcome.message);
   }
   if (outcome.status === "expired") {
-    // The provider reports the device code as spent, which usually means ANOTHER
-    // worker already redeemed it and now holds the credentials. Deleting the row
-    // here would destroy that worker's only chance to store them (the device
-    // code is single-use), so the row is marked terminal instead: it stops being
-    // pollable upstream and keeps a bounded recovery window.
-    await markDeviceStateTerminal(deps, {
+    if (!hasPredecessorLease(attempt)) {
+      // No predecessor worker ever held this row's lease, so nobody can hold
+      // credentials for it: the session is over and the row is destroyed.
+      await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion);
+      return { status: "expired", message: outcome.message };
+    }
+    // A predecessor worker held this row, so it may still be storing the
+    // credentials it received for this single-use device code. The row is marked
+    // terminal (never polled upstream again) and keeps a bounded recovery window:
+    // the login outcome is not final until that window closes.
+    const marked = await markDeviceStateTerminal(deps, {
       attemptId,
       provider,
       userId,
       expectedCasVersion: nextCasVersion,
       attempt,
       now: deps.now(),
-    }).catch(() => {});
-    return { status: "expired", message: outcome.message };
+      terminalStatus: "expired",
+    });
+    if (marked === "gone") {
+      // The row is gone: another worker consumed it (the credentials are stored)
+      // or the admin cancelled the session.
+      return { status: "expired", message: outcome.message };
+    }
+    return { status: "pending", intervalSec: attempt.intervalSec };
   }
   if (outcome.status === "denied") {
     // An explicit denial: the provider issued no credentials for this session,
@@ -1186,7 +1348,14 @@ export async function pollDeviceLogin(
     nowIso: new Date(deps.now()).toISOString(),
   });
   if (saved.kind === "failed") {
-    await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion).catch(() => {});
+    // The save failed (e.g. Vault unavailable): the spent device code must not
+    // stay pollable, and a replacement may already own the row.
+    await cleanupTerminalDeviceSave(deps, {
+      attemptId,
+      provider,
+      userId,
+      activeCasVersion: nextCasVersion,
+    });
     throw new AiOAuthError("exchange_failed", saved.message);
   }
   if (saved.kind === "refused") {

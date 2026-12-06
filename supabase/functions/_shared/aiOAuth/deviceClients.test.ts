@@ -316,7 +316,9 @@ Deno.test("deviceClients honors provider backoff intervals > 30s, expires if wai
   );
   assertEquals(expiredWait.status, "expired");
 
-  const embeddedJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig_secret_value";
+  const embeddedJwt = `${btoa(JSON.stringify({ alg: "HS256", typ: "JWT" }))}.${
+    btoa(JSON.stringify({ sub: "123456" }))
+  }.sig`;
   const zaiErr = await assertRejects(
     () =>
       mintZaiProjectToken(
@@ -334,6 +336,50 @@ Deno.test("deviceClients honors provider backoff intervals > 30s, expires if wai
   assertEquals(zaiErr.code, "refresh_failed");
   assertEquals(zaiErr.message.includes(embeddedJwt), false);
   assertEquals(zaiErr.message, "Z.ai request failed (500)");
+});
+
+Deno.test("MiniMax device poll maps a redeemed device code to expired and an explicit refusal to denied", async () => {
+  const now = 1_700_000_000_000;
+  const started = await startDeviceAuthorization(
+    "minimax-code",
+    async (_input, init) => {
+      const form = new URLSearchParams(String(init?.body));
+      return Response.json({
+        state: form.get("state"),
+        user_code: "MM-1",
+        verification_uri: "https://account.minimax.io/login",
+        expired_in: now + 600_000,
+        interval: 2000,
+      });
+    },
+    now,
+  );
+  assertEquals(started.intervalSec, 2);
+
+  // A single-use device code that another worker already redeemed answers with
+  // `invalid_grant`: the session is spent, not refused by the user.
+  const redeemed = await pollDeviceAuthorization(
+    started.attempt,
+    async () => Response.json({ error: "invalid_grant" }, { status: 400 }),
+    now,
+  );
+  assertEquals(redeemed.status, "expired");
+
+  // An explicit refusal stays a denial.
+  const refused = await pollDeviceAuthorization(
+    started.attempt,
+    async () => Response.json({ error: "access_denied" }, { status: 400 }),
+    now,
+  );
+  assertEquals(refused.status, "denied");
+
+  // The already-expired code keeps its own mapping.
+  const expired = await pollDeviceAuthorization(
+    started.attempt,
+    async () => Response.json({ error: "expired_token" }, { status: 400 }),
+    now,
+  );
+  assertEquals(expired.status, "expired");
 });
 
 Deno.test("deviceClients refresh and poll errors strip short opaque credentials from echoed error codes and messages", async () => {
