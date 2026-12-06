@@ -96,14 +96,6 @@ interface SubmissionIdentity {
 // A submission whose outcome could not be confirmed. It keeps the client
 // generated post id and the already persisted media rows so a retry can
 // reconcile the original transaction instead of creating a duplicate post.
-interface PendingUnknownSubmission {
-  userId: string;
-  fingerprint: string;
-  identity: SubmissionIdentity;
-  postId: string;
-  mediaFileIds: string[];
-}
-
 interface ReconciledPost {
   id: string;
   status: string | null;
@@ -119,6 +111,33 @@ type PostInsertOutcome =
   | { status: "inserted"; postId: string }
   | { status: "rejected"; error: { message?: string; code?: string } }
   | { status: "unknown" };
+
+// How a shared publish attempt ended. Every attempt settles its promise, so a
+// remounted canvas that waits for it never hangs.
+type AttemptSettlement =
+  | { outcome: "completed"; result: ExecutionResult }
+  | { outcome: "failed_confirmed"; errorMessage: string }
+  | { outcome: "unknown"; errorMessage: string };
+
+// The phase of a shared publish attempt.
+// - "in_flight": an attempt is running right now (the post insert or the
+//   publish handoff has not settled yet).
+// - "unknown": the attempt ran but its outcome could not be confirmed, so the
+//   client post id and the persisted media rows are kept for a reconciliation.
+type AttemptPhase = "in_flight" | "unknown";
+
+interface PendingSubmission {
+  userId: string;
+  fingerprint: string;
+  identity: SubmissionIdentity;
+  phase: AttemptPhase;
+  postId: string;
+  mediaFileIds: string[];
+  publishRequestedAtIso: string | null;
+  settled: boolean;
+  settledPromise: Promise<AttemptSettlement>;
+  settle: (settlement: AttemptSettlement) => void;
+}
 
 // Reads the post row of an unconfirmed submission. A failed read is reported as
 // unknown so it is never mistaken for an absent row.
@@ -232,8 +251,30 @@ function buildSubmissionFingerprint(identity: SubmissionIdentity): string {
   });
 }
 
-// The scope of a canvas draft that has not been saved as a workflow yet.
-const UNSAVED_WORKFLOW_SCOPE = "__unsaved_draft__";
+// Every unsaved draft gets its own scope, so saving one draft never moves the
+// retry identity of another draft.
+const UNSAVED_WORKFLOW_SCOPE_PREFIX = "unsaved:";
+
+function createUnsavedDraftScopeId(): string {
+  return `${UNSAVED_WORKFLOW_SCOPE_PREFIX}${createClientPostId()}`;
+}
+
+// The scope of the unsaved draft that is currently open. It lives outside React
+// state on purpose: leaving the canvas (for example to check History) remounts
+// the hook, and the remount must keep the same draft identity so an in-flight
+// attempt can still be joined instead of duplicated.
+let activeUnsavedDraftScope: string | null = null;
+
+function getActiveUnsavedDraftScope(): string {
+  if (!activeUnsavedDraftScope) {
+    activeUnsavedDraftScope = createUnsavedDraftScopeId();
+  }
+  return activeUnsavedDraftScope;
+}
+
+function setActiveUnsavedDraftScope(scope: string): void {
+  activeUnsavedDraftScope = scope;
+}
 
 // The number of unconfirmed submissions kept per owner. The oldest entry is
 // dropped first, so a long session cannot grow the store without a bound.
@@ -242,49 +283,177 @@ const MAX_PENDING_SUBMISSIONS_PER_USER = 32;
 // Unconfirmed submissions live outside React state on purpose: leaving the
 // canvas (for example to check History) remounts the hook, and the remount
 // must not lose the identity a retry needs to reconcile the original post.
-const pendingUnknownSubmissionsByUser = new Map<string, Map<string, PendingUnknownSubmission>>();
+const pendingSubmissionsByUser = new Map<string, Map<string, PendingSubmission>>();
 
-function readPendingSubmission(userId: string, fingerprint: string): PendingUnknownSubmission | null {
-  return pendingUnknownSubmissionsByUser.get(userId)?.get(fingerprint) ?? null;
+// A saved workflow and the unsaved draft it was created from describe the same
+// content, so both scopes have to resolve to the same canonical scope. The
+// alias table replaces the one-shot scope migration: it keeps both scopes
+// pointing at the same canonical key, so a retry finds the attempt no matter
+// which of the two scopes the owner publishes from.
+const workflowScopeAliasesByUser = new Map<string, Map<string, string>>();
+
+function resolveCanonicalWorkflowScope(userId: string, rawScope: string): string {
+  const aliases = workflowScopeAliasesByUser.get(userId);
+  if (!aliases) return rawScope;
+  let scope = rawScope;
+  const visited = new Set<string>();
+  while (!visited.has(scope)) {
+    const next = aliases.get(scope);
+    if (!next) break;
+    visited.add(scope);
+    scope = next;
+  }
+  return scope;
 }
 
-function writePendingSubmission(userId: string, entry: PendingUnknownSubmission): void {
-  let store = pendingUnknownSubmissionsByUser.get(userId);
-  if (!store) {
-    store = new Map<string, PendingUnknownSubmission>();
-    pendingUnknownSubmissionsByUser.set(userId, store);
+function bindWorkflowScopeAlias(
+  userId: string,
+  unsavedDraftScope: string,
+  savedWorkflowId: string,
+  authGeneration: number,
+): void {
+  if (authGeneration !== authSessionGeneration) return;
+  const canonicalScope = resolveCanonicalWorkflowScope(userId, unsavedDraftScope);
+  let aliases = workflowScopeAliasesByUser.get(userId);
+  if (!aliases) {
+    aliases = new Map<string, string>();
+    workflowScopeAliasesByUser.set(userId, aliases);
   }
-  if (!store.has(entry.fingerprint) && store.size >= MAX_PENDING_SUBMISSIONS_PER_USER) {
-    const oldest = store.keys().next();
-    if (!oldest.done) store.delete(oldest.value);
+  aliases.set(unsavedDraftScope, canonicalScope);
+  aliases.set(savedWorkflowId, canonicalScope);
+}
+
+function readPendingSubmission(userId: string, fingerprint: string): PendingSubmission | null {
+  return pendingSubmissionsByUser.get(userId)?.get(fingerprint) ?? null;
+}
+
+// Drops the oldest settled attempt when the store is full. An attempt that is
+// still running keeps its reservation, so it cannot lose it to a later
+// submission.
+function evictOldestSettledSubmission(store: Map<string, PendingSubmission>): void {
+  for (const [fingerprint, entry] of store) {
+    if (entry.phase !== "in_flight") {
+      store.delete(fingerprint);
+      return;
+    }
+  }
+  const oldest = store.keys().next();
+  if (!oldest.done) store.delete(oldest.value);
+}
+
+// Reserves the attempt in the shared store before the first awaited write. The
+// reservation is what keeps a remounted canvas from allocating a second post
+// and a second media batch for the same submission.
+function reservePendingSubmission(entry: PendingSubmission, authGeneration: number): boolean {
+  if (authGeneration !== authSessionGeneration) return false;
+  let store = pendingSubmissionsByUser.get(entry.userId);
+  if (!store) {
+    store = new Map<string, PendingSubmission>();
+    pendingSubmissionsByUser.set(entry.userId, store);
+  }
+  if (store.has(entry.fingerprint)) return false;
+  if (store.size >= MAX_PENDING_SUBMISSIONS_PER_USER) {
+    evictOldestSettledSubmission(store);
   }
   store.set(entry.fingerprint, entry);
+  return true;
 }
 
-function deletePendingSubmission(userId: string, fingerprint: string): void {
-  const store = pendingUnknownSubmissionsByUser.get(userId);
+// Takes over an attempt whose outcome is unknown so a single instance
+// reconciles it.
+function claimPendingSubmission(entry: PendingSubmission, authGeneration: number): boolean {
+  if (authGeneration !== authSessionGeneration) return false;
+  const current = readPendingSubmission(entry.userId, entry.fingerprint);
+  if (!current || current !== entry) return false;
+  if (current.phase !== "unknown") return false;
+  current.phase = "in_flight";
+  return true;
+}
+
+function updatePendingSubmissionMedia(
+  userId: string,
+  fingerprint: string,
+  mediaFileIds: string[],
+  authGeneration: number,
+): void {
+  if (authGeneration !== authSessionGeneration) return;
+  const entry = readPendingSubmission(userId, fingerprint);
+  if (!entry) return;
+  entry.mediaFileIds = mediaFileIds;
+}
+
+// The attempt ran but its outcome could not be confirmed, so the identity of
+// the attempt is kept: a retry reconciles this post instead of creating a
+// second one.
+function markPendingSubmissionUnknown(
+  userId: string,
+  fingerprint: string,
+  updates: { postId: string; mediaFileIds: string[]; identity: SubmissionIdentity },
+  authGeneration: number,
+): void {
+  if (authGeneration !== authSessionGeneration) return;
+  const entry = readPendingSubmission(userId, fingerprint);
+  if (!entry) return;
+  entry.phase = "unknown";
+  entry.postId = updates.postId;
+  entry.mediaFileIds = updates.mediaFileIds;
+  entry.identity = updates.identity;
+}
+
+function deletePendingSubmission(
+  userId: string,
+  fingerprint: string,
+  authGeneration: number,
+): void {
+  if (authGeneration !== authSessionGeneration) return;
+  const store = pendingSubmissionsByUser.get(userId);
   if (!store) return;
   store.delete(fingerprint);
-  if (store.size === 0) pendingUnknownSubmissionsByUser.delete(userId);
+  if (store.size === 0) pendingSubmissionsByUser.delete(userId);
 }
 
 function clearPendingSubmissionsForUser(userId: string): void {
-  pendingUnknownSubmissionsByUser.delete(userId);
+  pendingSubmissionsByUser.delete(userId);
+  workflowScopeAliasesByUser.delete(userId);
 }
 
-// A draft that is saved as a workflow keeps its pending submissions, but the
-// scope they are filed under changes with it, so a later retry still finds
-// them instead of creating a second post.
-function migratePendingSubmissionScope(userId: string, fromScope: string, toScope: string): void {
-  const store = pendingUnknownSubmissionsByUser.get(userId);
-  if (!store || store.size === 0) return;
-  for (const entry of Array.from(store.values())) {
-    if (entry.identity.workflowScope !== fromScope) continue;
-    store.delete(entry.fingerprint);
-    const identity: SubmissionIdentity = { ...entry.identity, workflowScope: toScope };
-    const fingerprint = buildSubmissionFingerprint(identity);
-    store.set(fingerprint, { ...entry, fingerprint, identity });
-  }
+function createPendingSubmission(params: {
+  userId: string;
+  fingerprint: string;
+  identity: SubmissionIdentity;
+  postId: string;
+  mediaFileIds: string[];
+  publishRequestedAtIso: string | null;
+}): PendingSubmission {
+  let settle!: (settlement: AttemptSettlement) => void;
+  const settledPromise = new Promise<AttemptSettlement>((resolve) => {
+    settle = resolve;
+  });
+  return {
+    ...params,
+    phase: "in_flight",
+    settled: false,
+    settledPromise,
+    settle,
+  };
+}
+
+function settlePendingSubmission(
+  entry: PendingSubmission | null,
+  settlement: AttemptSettlement,
+): void {
+  if (!entry || entry.settled) return;
+  entry.settled = true;
+  entry.settle(settlement);
+}
+
+// The auth session generation is bumped whenever the owner changes. A response
+// that arrives after the owner signed out must never write into the store
+// again, not even when the same owner signs back in later.
+let authSessionGeneration = 0;
+
+function bumpAuthSessionGeneration(): void {
+  authSessionGeneration += 1;
 }
 
 // The owner observed in the last auth event. `undefined` means "not known
@@ -302,12 +471,14 @@ function handleCanvasAuthStateChange(
   if (event === "SIGNED_OUT") {
     const outgoingUserId = lastObservedAuthUserId ?? null;
     lastObservedAuthUserId = null;
+    bumpAuthSessionGeneration();
     if (outgoingUserId) {
       clearPendingSubmissionsForUser(outgoingUserId);
     } else {
       // Nobody is authenticated anymore, so no unconfirmed submission can be
       // reconciled against its owner any more.
-      pendingUnknownSubmissionsByUser.clear();
+      pendingSubmissionsByUser.clear();
+      workflowScopeAliasesByUser.clear();
     }
     return;
   }
@@ -318,6 +489,7 @@ function handleCanvasAuthStateChange(
     lastObservedAuthUserId !== nextUserId
   ) {
     // A different owner can never own the pending submission.
+    bumpAuthSessionGeneration();
     clearPendingSubmissionsForUser(lastObservedAuthUserId);
   }
   lastObservedAuthUserId = nextUserId;
@@ -334,8 +506,11 @@ function ensureCanvasAuthListener(): void {
 
 // Clears the module state so a test starts from a clean slate.
 export function __resetPendingCanvasSubmissionsForTests(): void {
-  pendingUnknownSubmissionsByUser.clear();
+  pendingSubmissionsByUser.clear();
+  workflowScopeAliasesByUser.clear();
+  activeUnsavedDraftScope = null;
   lastObservedAuthUserId = undefined;
+  bumpAuthSessionGeneration();
 }
 
 // The post list must show the reconciled row, whether it was scheduled or
@@ -408,6 +583,28 @@ async function persistWorkflowMediaFiles(
   return mediaFileIds;
 }
 
+// Everything a publish attempt needs, so the reconciliation of an existing
+// attempt can reuse the very same content and identity.
+interface PublishAttemptContext {
+  userId: string;
+  fingerprint: string;
+  identity: SubmissionIdentity;
+  caption: string;
+  platforms: string[];
+  selectedAccountIds: string[];
+  platformSettings: Json;
+  scheduledAtIso: string | null;
+  publishRequestedAtIso: string | null;
+  scheduledTime: Date | null;
+  authGeneration: number;
+}
+
+// The outcome of joining an attempt that the shared store already knows.
+type SubmissionJoin =
+  | { kind: "completed"; result: ExecutionResult }
+  | { kind: "failed"; result: ExecutionResult }
+  | { kind: "reconcile"; submission: PendingSubmission };
+
 export function useCanvasWorkflow() {
   const { user } = useAuth();
   const { toast } = useToast();
@@ -430,6 +627,13 @@ export function useCanvasWorkflow() {
   // The owner of the mounted session. It only tracks transitions, so a remount
   // never drops the pending submissions of the owner that is still signed in.
   const observedUserIdRef = useRef<string | null | undefined>(undefined);
+  // The scope of the unsaved draft that is open. Every unsaved draft has its
+  // own scope, so saving one draft never migrates the retry identity of
+  // another draft.
+  const unsavedDraftScopeRef = useRef<string | null>(null);
+  if (unsavedDraftScopeRef.current === null) {
+    unsavedDraftScopeRef.current = getActiveUnsavedDraftScope();
+  }
 
   useEffect(() => {
     ensureCanvasAuthListener();
@@ -438,6 +642,7 @@ export function useCanvasWorkflow() {
     observedUserIdRef.current = nextUserId;
     if (previousUserId !== undefined && previousUserId !== null && previousUserId !== nextUserId) {
       // A different owner can never own the pending submission.
+      bumpAuthSessionGeneration();
       clearPendingSubmissionsForUser(previousUserId);
     }
   }, [user?.id]);
@@ -462,6 +667,18 @@ export function useCanvasWorkflow() {
     if (isMountedRef.current) {
       setIsLoading(false);
     }
+  }, []);
+
+  // The scope of the unsaved draft that is open. It is exposed so the canvas
+  // history can capture it with every unsaved entry and restore it on undo.
+  const getUnsavedDraftScope = useCallback(() => unsavedDraftScopeRef.current as string, []);
+
+  // Restores the scope of an unsaved draft, for example when the owner undoes
+  // back to a draft that was cleared or replaced in the meantime.
+  const restoreUnsavedDraftScope = useCallback((scopeId: string) => {
+    if (!scopeId) return;
+    unsavedDraftScopeRef.current = scopeId;
+    setActiveUnsavedDraftScope(scopeId);
   }, []);
 
   // Unknown publish outcome: keep the already-committed media rows, reconcile the
@@ -489,6 +706,16 @@ export function useCanvasWorkflow() {
     setCurrentWorkflowId(id);
   }, [cancelPendingLoad]);
 
+  // A new draft starts with a fresh scope, so the retry identity of the
+  // previous draft stays with that draft.
+  const createNewWorkflow = useCallback(() => {
+    const nextScope = createUnsavedDraftScopeId();
+    unsavedDraftScopeRef.current = nextScope;
+    setActiveUnsavedDraftScope(nextScope);
+    invalidateSaveSession();
+    selectWorkflowId(null);
+  }, [invalidateSaveSession, selectWorkflowId]);
+
   const saveWorkflow = useCallback(async (
     workflow: WorkflowData,
     options?: SaveWorkflowOptions,
@@ -507,6 +734,12 @@ export function useCanvasWorkflow() {
     savingRef.current = true;
     lastSaveFailureRef.current = null;
     const saveSession = sessionEpochRef.current;
+    // The auth generation and the origin scope are captured synchronously: a
+    // save that resolves after the owner signed out must not bind the scope
+    // alias of a session that no longer exists.
+    const authGeneration = authSessionGeneration;
+    const isNewWorkflow = !(workflow.id || currentWorkflowId);
+    const originUnsavedScope = isNewWorkflow ? unsavedDraftScopeRef.current : null;
     setIsSaving(true);
     try {
       const normalized = validateAndNormalizeLoadedGraph(workflow.nodes, workflow.edges);
@@ -547,12 +780,15 @@ export function useCanvasWorkflow() {
           throw new WorkflowSaveError(error.message, isPermanentSaveFailure(error, status), status, error.code);
         }
         result = data;
+        if (originUnsavedScope) {
+          // The draft becomes a workflow. Both scopes now describe the same
+          // content, so a publish that is still in flight under the unsaved
+          // scope and a later retry from the saved workflow resolve to the
+          // same canonical scope and therefore to the same attempt.
+          bindWorkflowScopeAlias(user.id, originUnsavedScope, result.id, authGeneration);
+        }
         if (sessionEpochRef.current === saveSession) {
           setCurrentWorkflowId(result.id);
-          // The draft becomes a workflow, so the pending submissions of the
-          // unsaved draft are re-keyed to the workflow id. A retry after the
-          // save still finds them instead of creating a second post.
-          migratePendingSubmissionScope(user.id, UNSAVED_WORKFLOW_SCOPE, result.id);
         }
       }
 
@@ -653,8 +889,14 @@ export function useCanvasWorkflow() {
     postId: string;
     userId: string;
     fingerprint: string;
+    authGeneration: number;
+    submission: PendingSubmission | null;
   }): ExecutionResult => {
-    deletePendingSubmission(params.userId, params.fingerprint);
+    deletePendingSubmission(params.userId, params.fingerprint, params.authGeneration);
+    settlePendingSubmission(params.submission, {
+      outcome: "completed",
+      result: { status: "submitted", postId: params.postId },
+    });
     toast({ title: t("publishing.submitted", "Submitted, publishing") });
     invalidatePostQueries(queryClient);
     return { status: "submitted", postId: params.postId };
@@ -667,6 +909,9 @@ export function useCanvasWorkflow() {
     scheduledTime: Date | null;
     userId: string;
     fingerprint: string;
+    identity: SubmissionIdentity;
+    authGeneration: number;
+    submission: PendingSubmission | null;
   }): Promise<ExecutionResult> => {
     const status = params.existingPost.status;
     const existingScheduledAt = params.existingPost.scheduled_at
@@ -677,7 +922,11 @@ export function useCanvasWorkflow() {
     // The status of the row decides the outcome: a failed attempt must never be
     // reported as a scheduled or as a submitted post.
     if (status === "failed" || status === "cancelled" || status === "rejected") {
-      deletePendingSubmission(params.userId, params.fingerprint);
+      deletePendingSubmission(params.userId, params.fingerprint, params.authGeneration);
+      settlePendingSubmission(params.submission, {
+        outcome: "failed_confirmed",
+        errorMessage: "The previous post attempt failed during publishing. Check History before retrying.",
+      });
       invalidatePostQueries(queryClient);
       throw new Error(
         "The previous post attempt failed during publishing. Check History before retrying.",
@@ -685,7 +934,11 @@ export function useCanvasWorkflow() {
     }
 
     if (status === "scheduled" || (status === "pending" && displayTime !== null)) {
-      deletePendingSubmission(params.userId, params.fingerprint);
+      deletePendingSubmission(params.userId, params.fingerprint, params.authGeneration);
+      settlePendingSubmission(params.submission, {
+        outcome: "completed",
+        result: { status: "scheduled", postId: params.existingPost.id },
+      });
       toast({
         title: "Post scheduled!",
         ...(displayTime
@@ -706,6 +959,20 @@ export function useCanvasWorkflow() {
       if (reconciledAcceptance.accepted === false) {
         // The publish request was not confirmed, so the retry identity is kept
         // and the next retry reconciles the same post.
+        markPendingSubmissionUnknown(
+          params.userId,
+          params.fingerprint,
+          {
+            postId: params.existingPost.id,
+            mediaFileIds: params.submission?.mediaFileIds ?? [],
+            identity: params.identity,
+          },
+          params.authGeneration,
+        );
+        settlePendingSubmission(params.submission, {
+          outcome: "unknown",
+          errorMessage: "Could not confirm the publish request. Check History for its status.",
+        });
         throw new Error(
           t(
             "publishing.unconfirmed",
@@ -717,6 +984,8 @@ export function useCanvasWorkflow() {
         postId: params.existingPost.id,
         userId: params.userId,
         fingerprint: params.fingerprint,
+        authGeneration: params.authGeneration,
+        submission: params.submission,
       });
     }
 
@@ -725,11 +994,27 @@ export function useCanvasWorkflow() {
         postId: params.existingPost.id,
         userId: params.userId,
         fingerprint: params.fingerprint,
+        authGeneration: params.authGeneration,
+        submission: params.submission,
       });
     }
 
     // An unknown or unrecognized status says nothing about the row, so the
     // outcome stays unknown and the retry identity is kept.
+    markPendingSubmissionUnknown(
+      params.userId,
+      params.fingerprint,
+      {
+        postId: params.existingPost.id,
+        mediaFileIds: params.submission?.mediaFileIds ?? [],
+        identity: params.identity,
+      },
+      params.authGeneration,
+    );
+    settlePendingSubmission(params.submission, {
+      outcome: "unknown",
+      errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
+    });
     throwUnknownPostOutcome();
   }, [toast, queryClient, t, reportSubmittedPost, throwUnknownPostOutcome]);
 
@@ -744,12 +1029,14 @@ export function useCanvasWorkflow() {
     clientPostId: string;
     mediaFileIds: string[];
     scheduledTime: Date | null;
-    matchingPendingSubmission: PendingUnknownSubmission | null;
+    hasPreviousAttempt: boolean;
+    authGeneration: number;
+    submission: PendingSubmission | null;
   }): Promise<ExecutionResult> => {
     const { insertOutcome } = params;
 
     if (insertOutcome.status === "rejected") {
-      if (params.matchingPendingSubmission) {
+      if (params.hasPreviousAttempt) {
         // The original transaction may have committed between the read and this
         // insert, so the row is read again before the rejection of the retry is
         // trusted.
@@ -760,25 +1047,46 @@ export function useCanvasWorkflow() {
             scheduledTime: params.scheduledTime,
             userId: params.userId,
             fingerprint: params.fingerprint,
+            identity: params.identity,
+            authGeneration: params.authGeneration,
+            submission: params.submission,
           });
         }
         // The fate of the original attempt is still unknown, so it must not be
         // reported as a confirmed failure. The pending submission is kept.
+        markPendingSubmissionUnknown(
+          params.userId,
+          params.fingerprint,
+          { postId: params.clientPostId, mediaFileIds: params.mediaFileIds, identity: params.identity },
+          params.authGeneration,
+        );
+        settlePendingSubmission(params.submission, {
+          outcome: "unknown",
+          errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
+        });
         throwUnknownPostOutcome();
       }
       // A fresh attempt that the database confirmed as rejected has failed.
+      deletePendingSubmission(params.userId, params.fingerprint, params.authGeneration);
+      settlePendingSubmission(params.submission, {
+        outcome: "failed_confirmed",
+        errorMessage: insertOutcome.error.message || "Failed to create post.",
+      });
       throw new Error(insertOutcome.error.message || "Failed to create post.");
     }
 
     if (insertOutcome.status === "unknown") {
       // The acknowledgement was lost. The identity of the attempt is kept, so a
       // retry reconciles this post instead of creating a second one.
-      writePendingSubmission(params.userId, {
-        userId: params.userId,
-        fingerprint: params.fingerprint,
-        identity: params.identity,
-        postId: params.clientPostId,
-        mediaFileIds: params.mediaFileIds,
+      markPendingSubmissionUnknown(
+        params.userId,
+        params.fingerprint,
+        { postId: params.clientPostId, mediaFileIds: params.mediaFileIds, identity: params.identity },
+        params.authGeneration,
+      );
+      settlePendingSubmission(params.submission, {
+        outcome: "unknown",
+        errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
       });
       throwUnknownPostOutcome();
     }
@@ -786,7 +1094,11 @@ export function useCanvasWorkflow() {
     const postId = insertOutcome.postId;
 
     if (params.scheduledTime) {
-      deletePendingSubmission(params.userId, params.fingerprint);
+      deletePendingSubmission(params.userId, params.fingerprint, params.authGeneration);
+      settlePendingSubmission(params.submission, {
+        outcome: "completed",
+        result: { status: "scheduled", postId },
+      });
       toast({
         title: "Post scheduled!",
         description: `Your post will be published on ${params.scheduledTime.toLocaleDateString()} at ${params.scheduledTime.toLocaleTimeString()}.`,
@@ -794,21 +1106,25 @@ export function useCanvasWorkflow() {
       return { status: "scheduled", postId };
     }
 
-    // The retry identity is kept until the publish handoff is confirmed, so a
-    // lost acknowledgement cannot turn the next retry into a second post and a
-    // second media batch.
-    writePendingSubmission(params.userId, {
-      userId: params.userId,
-      fingerprint: params.fingerprint,
-      identity: params.identity,
-      postId,
-      mediaFileIds: params.mediaFileIds,
-    });
-
+    // The attempt stays in flight until the publish handoff is confirmed, so a
+    // second instance joins it instead of reconciling a post that is still
+    // being handed over. The retry identity itself is already kept by the
+    // shared entry, so a lost acknowledgement cannot turn the next retry into
+    // a second post and a second media batch.
     const acceptance = await enqueuePostPublish({ postId, mode: "publish_now" });
     if (acceptance.accepted === false) {
       // The publish request was not confirmed, so the pending submission is
       // kept and the next retry reconciles the same post.
+      markPendingSubmissionUnknown(
+        params.userId,
+        params.fingerprint,
+        { postId, mediaFileIds: params.mediaFileIds, identity: params.identity },
+        params.authGeneration,
+      );
+      settlePendingSubmission(params.submission, {
+        outcome: "unknown",
+        errorMessage: "Could not confirm the publish request. Check History for its status.",
+      });
       throw new Error(
         t("publishing.unconfirmed", "Could not confirm the publish request. Check History for its status."),
       );
@@ -817,9 +1133,145 @@ export function useCanvasWorkflow() {
       postId,
       userId: params.userId,
       fingerprint: params.fingerprint,
+      authGeneration: params.authGeneration,
+      submission: params.submission,
     });
   }, [toast, t, completeReconciledPost, reportSubmittedPost, throwUnknownPostOutcome]);
 
+  // Reconciles an attempt whose outcome is unknown: the very same post row is
+  // read, and the very same client post id and media rows are reused when the
+  // row turns out to be absent.
+  const reconcilePendingSubmission = useCallback(async (params: {
+    submission: PendingSubmission;
+    context: PublishAttemptContext;
+  }): Promise<ExecutionResult> => {
+    const { submission, context } = params;
+    const reconciliation = await readPostRow(submission.postId);
+    if (reconciliation.status === "unknown") {
+      // A failed read must never be read as an absent row.
+      markPendingSubmissionUnknown(
+        context.userId,
+        context.fingerprint,
+        {
+          postId: submission.postId,
+          mediaFileIds: submission.mediaFileIds,
+          identity: context.identity,
+        },
+        context.authGeneration,
+      );
+      settlePendingSubmission(submission, {
+        outcome: "unknown",
+        errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
+      });
+      throwUnknownPostOutcome();
+    }
+    if (reconciliation.status === "found") {
+      return await completeReconciledPost({
+        existingPost: reconciliation.post,
+        scheduledTime: context.scheduledTime,
+        userId: context.userId,
+        fingerprint: context.fingerprint,
+        identity: context.identity,
+        authGeneration: context.authGeneration,
+        submission,
+      });
+    }
+
+    // The row is absent, so the same ids are reused: a late commit of the
+    // original transaction cannot turn into a duplicate post, and the already
+    // persisted media rows are not written a second time.
+    const quotaCheck = await canCreatePost();
+    if (!quotaCheck.allowed) {
+      toast({
+        title: "Post limit reached",
+        description: quotaCheck.message || "You've reached your post quota.",
+        variant: "destructive",
+      });
+      // The attempt stays reconcilable, so a later retry picks the same post
+      // up instead of creating a second one.
+      markPendingSubmissionUnknown(
+        context.userId,
+        context.fingerprint,
+        {
+          postId: submission.postId,
+          mediaFileIds: submission.mediaFileIds,
+          identity: context.identity,
+        },
+        context.authGeneration,
+      );
+      settlePendingSubmission(submission, {
+        outcome: "failed_confirmed",
+        errorMessage: quotaCheck.message || "Post quota exceeded",
+      });
+      return { status: "failed", errors: [quotaCheck.message || "Post quota exceeded"] };
+    }
+
+    const insertOutcome = await insertPendingPost({
+      clientPostId: submission.postId,
+      userId: context.userId,
+      caption: context.caption,
+      platforms: context.platforms,
+      mediaFileIds: submission.mediaFileIds,
+      publishRequestedAtIso: context.publishRequestedAtIso,
+      scheduledAtIso: context.scheduledAtIso,
+      platformSettings: context.platformSettings,
+      selectedAccountIds: context.selectedAccountIds,
+    });
+
+    return await completePendingPostInsert({
+      insertOutcome,
+      userId: context.userId,
+      fingerprint: context.fingerprint,
+      identity: context.identity,
+      clientPostId: submission.postId,
+      mediaFileIds: submission.mediaFileIds,
+      scheduledTime: context.scheduledTime,
+      hasPreviousAttempt: true,
+      authGeneration: context.authGeneration,
+      submission,
+    });
+  }, [canCreatePost, completeReconciledPost, completePendingPostInsert, throwUnknownPostOutcome, toast]);
+
+  // Joins an attempt that is already known to the shared store. A running
+  // attempt is awaited instead of being started again, and an attempt whose
+  // outcome is unknown is claimed so exactly one instance reconciles it.
+  const joinPendingSubmission = useCallback(async (
+    submission: PendingSubmission,
+    fingerprint: string,
+    authGeneration: number,
+  ): Promise<SubmissionJoin> => {
+    let current: PendingSubmission | null = submission;
+    for (let attempt = 0; attempt < 5 && current; attempt += 1) {
+      if (current.phase === "in_flight") {
+        const settlement = await current.settledPromise;
+        if (settlement.outcome === "completed") {
+          return { kind: "completed", result: settlement.result };
+        }
+        if (settlement.outcome === "failed_confirmed") {
+          toast({
+            title: "Execution failed",
+            description: settlement.errorMessage,
+            variant: "destructive",
+          });
+          return {
+            kind: "failed",
+            result: { status: "failed", errors: [settlement.errorMessage] },
+          };
+        }
+        // The attempt ended with an unknown outcome, so the same post is
+        // reconciled by this instance.
+        current = readPendingSubmission(current.userId, fingerprint) ?? current;
+        continue;
+      }
+      if (claimPendingSubmission(current, authGeneration)) {
+        return { kind: "reconcile", submission: current };
+      }
+      current = readPendingSubmission(current.userId, fingerprint);
+    }
+    // The attempt was dropped with the session of its owner.
+    toast({ title: "Login required", variant: "destructive" });
+    return { kind: "failed", result: { status: "failed", errors: ["Not authenticated"] } };
+  }, [toast]);
 
   const executeWorkflow = useCallback(async (
     nodes: Node[],
@@ -837,6 +1289,11 @@ export function useCanvasWorkflow() {
 
     executingRef.current = true;
     setIsExecuting(true);
+    // The auth session generation is captured synchronously: a response that
+    // arrives after the owner signed out must never write into the store of a
+    // session that no longer exists.
+    const authGeneration = authSessionGeneration;
+    let claimedSubmission: PendingSubmission | null = null;
 
     try {
       // The scope, the validation and the fingerprint are resolved without a
@@ -885,8 +1342,11 @@ export function useCanvasWorkflow() {
       const scheduledAtIso = scheduledTime ? scheduledTime.toISOString() : null;
       const publishRequestedAtIso = scheduledTime ? null : new Date().toISOString();
 
+      // The scope of the draft is resolved to its canonical scope, so an
+      // unsaved draft and the workflow it was saved as share one attempt.
+      const rawScope = currentWorkflowId ?? (unsavedDraftScopeRef.current as string);
       const identity: SubmissionIdentity = {
-        workflowScope: currentWorkflowId ?? UNSAVED_WORKFLOW_SCOPE,
+        workflowScope: resolveCanonicalWorkflowScope(user.id, rawScope),
         platformNodeId: platformNode.id,
         caption,
         platforms,
@@ -897,29 +1357,55 @@ export function useCanvasWorkflow() {
       };
       const fingerprint = buildSubmissionFingerprint(identity);
 
+      const context: PublishAttemptContext = {
+        userId: user.id,
+        fingerprint,
+        identity,
+        caption,
+        platforms,
+        selectedAccountIds,
+        platformSettings,
+        scheduledAtIso,
+        publishRequestedAtIso,
+        scheduledTime,
+        authGeneration,
+      };
+
       // Only the very same submission is reconciled. Anything else starts a new
       // post, and the pending submissions of the other branches are kept.
-      const matchingPendingSubmission = readPendingSubmission(user.id, fingerprint);
-
-      // The previous attempt may have committed after the acknowledgement was
-      // lost, so the original row is read before anything is inserted again.
-      const reconciliation = matchingPendingSubmission
-        ? await readPostRow(matchingPendingSubmission.postId)
-        : null;
-      if (reconciliation) {
-        if (reconciliation.status === "unknown") {
-          // A failed read must never be read as an absent row.
-          throwUnknownPostOutcome();
-        }
-        if (reconciliation.status === "found") {
-          return await completeReconciledPost({
-            existingPost: reconciliation.post,
-            scheduledTime,
-            userId: user.id,
-            fingerprint,
-          });
-        }
+      const knownSubmission = readPendingSubmission(user.id, fingerprint);
+      if (knownSubmission) {
+        const joined = await joinPendingSubmission(knownSubmission, fingerprint, authGeneration);
+        if (joined.kind !== "reconcile") return joined.result;
+        claimedSubmission = joined.submission;
+        return await reconcilePendingSubmission({ submission: joined.submission, context });
       }
+
+      // A fresh attempt is reserved in the shared store before the first
+      // awaited write, so a remounted canvas joins it instead of allocating a
+      // second post and a second media batch.
+      const clientPostId = createClientPostId();
+      const submission = createPendingSubmission({
+        userId: user.id,
+        fingerprint,
+        identity,
+        postId: clientPostId,
+        mediaFileIds: [],
+        publishRequestedAtIso,
+      });
+      if (!reservePendingSubmission(submission, authGeneration)) {
+        // Another instance reserved the same submission first.
+        const winner = readPendingSubmission(user.id, fingerprint);
+        if (!winner) {
+          toast({ title: "Login required", variant: "destructive" });
+          return { status: "failed", errors: ["Not authenticated"] };
+        }
+        const joined = await joinPendingSubmission(winner, fingerprint, authGeneration);
+        if (joined.kind !== "reconcile") return joined.result;
+        claimedSubmission = joined.submission;
+        return await reconcilePendingSubmission({ submission: joined.submission, context });
+      }
+      claimedSubmission = submission;
 
       const quotaCheck = await canCreatePost();
       if (!quotaCheck.allowed) {
@@ -928,19 +1414,16 @@ export function useCanvasWorkflow() {
           description: quotaCheck.message || "You've reached your post quota.",
           variant: "destructive",
         });
+        deletePendingSubmission(user.id, fingerprint, authGeneration);
+        settlePendingSubmission(submission, {
+          outcome: "failed_confirmed",
+          errorMessage: quotaCheck.message || "Post quota exceeded",
+        });
         return { status: "failed", errors: [quotaCheck.message || "Post quota exceeded"] };
       }
 
-      // The same ids are reused when a previous attempt is reconciled, so a
-      // late commit of the original transaction cannot turn into a duplicate
-      // post, and the already persisted media rows are not written a second
-      // time.
-      const clientPostId = matchingPendingSubmission
-        ? matchingPendingSubmission.postId
-        : createClientPostId();
-      const mediaFileIds = matchingPendingSubmission
-        ? matchingPendingSubmission.mediaFileIds
-        : await persistWorkflowMediaFiles(user.id, mediaFiles);
+      const mediaFileIds = await persistWorkflowMediaFiles(user.id, mediaFiles);
+      updatePendingSubmissionMedia(user.id, fingerprint, mediaFileIds, authGeneration);
 
       const insertOutcome = await insertPendingPost({
         clientPostId,
@@ -962,7 +1445,9 @@ export function useCanvasWorkflow() {
         clientPostId,
         mediaFileIds,
         scheduledTime,
-        matchingPendingSubmission,
+        hasPreviousAttempt: false,
+        authGeneration,
+        submission,
       });
     } catch (error: unknown) {
       console.error("Execute workflow error:", error);
@@ -975,10 +1460,28 @@ export function useCanvasWorkflow() {
       toast({ title: "Execution failed", description: message, variant: "destructive" });
       return { status: "failed", errors: [message] };
     } finally {
+      if (claimedSubmission && !claimedSubmission.settled) {
+        // The attempt ended without a confirmed outcome, so the retry identity
+        // is kept and a later attempt reconciles the same post.
+        markPendingSubmissionUnknown(
+          user?.id ?? claimedSubmission.userId,
+          claimedSubmission.fingerprint,
+          {
+            postId: claimedSubmission.postId,
+            mediaFileIds: claimedSubmission.mediaFileIds,
+            identity: claimedSubmission.identity,
+          },
+          authGeneration,
+        );
+        settlePendingSubmission(claimedSubmission, {
+          outcome: "unknown",
+          errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
+        });
+      }
       executingRef.current = false;
       setIsExecuting(false);
     }
-  }, [user, toast, canCreatePost, throwUnknownPostOutcome, completeReconciledPost, completePendingPostInsert, currentWorkflowId]);
+  }, [user, toast, canCreatePost, joinPendingSubmission, completePendingPostInsert, reconcilePendingSubmission, currentWorkflowId]);
 
   const createExecution = useCallback(async (
     workflowId: string,
@@ -1023,6 +1526,9 @@ export function useCanvasWorkflow() {
     listWorkflows,
     executeWorkflow,
     createExecution,
+    createNewWorkflow,
+    getUnsavedDraftScope,
+    restoreUnsavedDraftScope,
     setCurrentWorkflowId: selectWorkflowId,
   };
 }
