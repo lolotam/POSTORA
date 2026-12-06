@@ -11,7 +11,7 @@ import { LanguageToggle } from "@/components/LanguageToggle";
 import { ArrowRight, Sparkles } from "lucide-react";
 
 // Lazy-load below-fold sections
-const LandingDashboardMockup = lazy(() => import("@/components/landing/LandingDashboardMockup"));
+const LandingStory = lazy(() => import("@/components/landing/LandingStory"));
 const LandingFeatures = lazy(() => import("@/components/landing/LandingFeatures"));
 const LandingByoAi = lazy(() => import("@/components/landing/LandingByoAi"));
 const LandingDevelopers = lazy(() => import("@/components/landing/LandingDevelopers"));
@@ -279,7 +279,7 @@ export default function Landing() {
 
         {/* Below-fold lazy-loaded sections */}
         <Suspense fallback={null}>
-          <LandingDashboardMockup />
+          <LandingStory />
           <LandingFeatures />
           <LandingByoAi />
           <LandingDevelopers />
