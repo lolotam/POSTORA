@@ -422,10 +422,53 @@ SUPER="$(psql "${PSQL_COMMON[@]}" "$DB_URL" -Atc \
   in that image 'postgres' is deliberately not superuser and cannot touch
   the auth schema."
 
+# --- 2a. identifier length ---------------------------------------------------
+# PostgreSQL TRUNCATES identifiers longer than max_identifier_length (63 by
+# default) instead of failing: `drop database "<too long name>"` would drop a
+# DIFFERENT database than the one that was named, and `create database` would
+# create a truncated one - and the harness would then restore a baseline into
+# a database it never verified. The name is interpolated into those
+# statements, so its length has to be checked BEFORE any DDL runs.
+#
+# ${#NAME} counts characters; both names are validated as pure ASCII
+# [a-z0-9_] above, so the character count IS the byte count.
+STEP="identifier length"
+MAX_IDENT_LEN="$(psql "${PSQL_COMMON[@]}" "$DB_URL" -Atqc \
+  "select current_setting('max_identifier_length')::int" 2>/dev/null)" \
+  || fail 2 "could not read max_identifier_length from DB_URL"
+case "$MAX_IDENT_LEN" in
+  ''|*[!0-9]* )
+    fail 2 "could not read max_identifier_length from DB_URL (got '$MAX_IDENT_LEN')" ;;
+esac
+[ "$MAX_IDENT_LEN" -gt 0 ] \
+  || fail 2 "max_identifier_length is not a positive integer (got '$MAX_IDENT_LEN')"
+if [ "${#HARNESS_DB_NAME}" -gt "$MAX_IDENT_LEN" ]; then
+  fail 2 "REFUSING: HARNESS_DB_NAME='$HARNESS_DB_NAME' is ${#HARNESS_DB_NAME} bytes, exceeding PostgreSQL max_identifier_length ($MAX_IDENT_LEN) — PostgreSQL would truncate the identifier before DROP/CREATE DATABASE."
+fi
+if [ "${#ISOLATED_DB_NAME}" -gt "$MAX_IDENT_LEN" ]; then
+  fail 2 "REFUSING: ISOLATED_DB_NAME='$ISOLATED_DB_NAME' is ${#ISOLATED_DB_NAME} bytes, exceeding PostgreSQL max_identifier_length ($MAX_IDENT_LEN) — PostgreSQL would truncate the identifier before DROP/CREATE DATABASE."
+fi
+
 # --- 2. fresh database -------------------------------------------------------
 STEP="create harness database"
 psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "drop database if exists \"$HARNESS_DB_NAME\" with (force)"
 psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "create database \"$HARNESS_DB_NAME\""
+
+# THE DISPOSABLE HARNESS MARKER.
+#
+# A database NAME is not proof of ownership: a shared database could be called
+# 'something_harness'. The marker is: the harness stamps this comment on the
+# database it just created, and the SQL suites that commit fixtures and
+# disconnect a canonical provider verify it with
+# pg_catalog.shobj_description(..., 'pg_database'), so a shared database whose
+# name happens to end in '_harness' is refused immediately when a suite is run
+# directly outside the harness.
+#
+# COMMENT ON DATABASE names the database explicitly, so the session's current
+# database does not matter; this runs over DB_URL (the maintenance database)
+# on purpose, to keep the harness URL untouched.
+psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
+  -c "comment on database \"$HARNESS_DB_NAME\" is 'postora_disposable_harness'"
 HARNESS_URL="$(harness_url)"
 # HARNESS_URL carries whatever credentials DB_URL carried. It must never be
 # echoed: CI logs are retained and frequently public, and the documented local

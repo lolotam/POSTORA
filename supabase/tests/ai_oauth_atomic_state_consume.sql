@@ -67,13 +67,28 @@
 --   * the race runners require it too
 --     (scripts/ci/test-meta-owned-analytics-races.py,
 --      scripts/ci/test-instagram-capability-settlement-races.py).
+--
+-- AND the harness stamps an ownership MARKER on the database it creates:
+--   comment on database "<name>" is 'postora_disposable_harness';
+-- A name alone is not proof - a shared database could be called
+-- 'something_harness' - so the marker is checked too.
 DO $aoasc_disposable_guard$
 DECLARE
   v_db text := current_database();
+  v_marker text;
 BEGIN
+  SELECT pg_catalog.shobj_description(d.oid, 'pg_database')
+    INTO v_marker
+    FROM pg_catalog.pg_database d
+   WHERE d.datname = v_db;
+
   IF v_db !~ '^[a-z][a-z0-9_]*_harness$' THEN
     RAISE EXCEPTION
-      'FAIL: ai_oauth_atomic_state_consume.sql commits fixtures and disconnects the canonical ''xai'' provider, so it may only run against a disposable harness database (current_database() = %)', v_db;
+      'FAIL: ai_oauth_atomic_state_consume.sql commits fixtures and disconnects the canonical ''xai'' provider, so it may only run inside a fresh disposable database created by scripts/db-harness.sh. current_database() = % does not match the disposable naming contract ^[a-z][a-z0-9_]*_harness$', v_db;
+  END IF;
+  IF v_marker IS DISTINCT FROM 'postora_disposable_harness' THEN
+    RAISE EXCEPTION
+      'FAIL: ai_oauth_atomic_state_consume.sql commits fixtures and disconnects the canonical ''xai'' provider, so it may only run inside a fresh disposable database created by scripts/db-harness.sh. current_database() = % is not marked ''postora_disposable_harness'' (marker: %)', v_db, coalesce(v_marker, '<none>');
   END IF;
 END $aoasc_disposable_guard$;
 
@@ -116,6 +131,27 @@ BEGIN
 
   IF to_regclass('vault.secrets') IS NOT NULL THEN
     DELETE FROM vault.secrets WHERE id = ANY(v_secret_ids);
+  END IF;
+
+  -- ORPHANED FIXTURE SECRETS.
+  --
+  -- A secret whose connection row is gone but whose CONTENT carries the
+  -- 'aoasc-' marker is a fixture leftover: it happens when the disconnect
+  -- deletes the connection row but not the Vault secret. The marker is what
+  -- makes the difference - a REAL 'ai_oauth_xai' secret never carries it, so
+  -- a real secret is never deleted here.
+  IF to_regclass('vault.decrypted_secrets') IS NOT NULL THEN
+    DELETE FROM vault.secrets s
+     WHERE s.name = 'ai_oauth_xai'
+       AND NOT EXISTS (
+         SELECT 1 FROM public.ai_provider_oauth_connections c
+          WHERE c.credentials_secret_id = s.id
+       )
+       AND EXISTS (
+         SELECT 1 FROM vault.decrypted_secrets ds
+          WHERE ds.id = s.id
+            AND ds.decrypted_secret LIKE '%aoasc-%'
+       );
   END IF;
 
   DELETE FROM public.oauth_states WHERE state LIKE 'aoasc-%';
@@ -256,7 +292,7 @@ BEGIN
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
     'aoasc-expired-1', 'xai', 'aoasc_tx_prov', v_user,
     v_marker, NULL,
-    '{"access":"a-exp","refresh":"r-exp","expires":50}'::jsonb,
+    '{"access":"aoasc-a-exp","refresh":"aoasc-r-exp","expires":50}'::jsonb,
     NULL, now() + interval '1 hour'
   );
   IF v_saved IS DISTINCT FROM false THEN
@@ -279,7 +315,7 @@ BEGIN
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
     'aoasc-pkce-1', 'xai', 'aoasc_tx_prov', v_user,
     v_marker, NULL,
-    '{"access":"a1","refresh":"r1","expires":100}'::jsonb,
+    '{"access":"aoasc-a1","refresh":"aoasc-r1","expires":100}'::jsonb,
     'aoasc-acct-1', now() + interval '1 hour'
   );
   IF v_saved IS DISTINCT FROM true THEN
@@ -289,7 +325,7 @@ BEGIN
     RAISE EXCEPTION 'FAIL: consumed PKCE oauth_states row still exists';
   END IF;
   v_creds := public.get_ai_oauth_credentials('xai');
-  IF v_creds->>'refresh' IS DISTINCT FROM 'r1' OR v_creds->>'status' IS DISTINCT FROM 'connected' THEN
+  IF v_creds->>'refresh' IS DISTINCT FROM 'aoasc-r1' OR v_creds->>'status' IS DISTINCT FROM 'connected' THEN
     RAISE EXCEPTION 'FAIL: saved PKCE credentials read back as %', v_creds;
   END IF;
 
@@ -297,14 +333,14 @@ BEGIN
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
     'aoasc-pkce-1', 'xai', 'aoasc_tx_prov', v_user,
     v_marker, NULL,
-    '{"access":"a2","refresh":"r2","expires":200}'::jsonb,
+    '{"access":"aoasc-a2","refresh":"aoasc-r2","expires":200}'::jsonb,
     'aoasc-acct-replay', now() + interval '2 hours'
   );
   IF v_saved IS DISTINCT FROM false THEN
     RAISE EXCEPTION 'FAIL: replay on consumed state returned %, expected false', v_saved;
   END IF;
   v_creds := public.get_ai_oauth_credentials('xai');
-  IF v_creds->>'refresh' IS DISTINCT FROM 'r1' THEN
+  IF v_creds->>'refresh' IS DISTINCT FROM 'aoasc-r1' THEN
     RAISE EXCEPTION 'FAIL: refused replay mutated stored refresh token to %', v_creds->>'refresh';
   END IF;
 
@@ -317,7 +353,7 @@ BEGIN
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
     'aoasc-unclaimed', 'xai', 'aoasc_tx_prov', v_user,
     v_marker, NULL,
-    '{"access":"a3","refresh":"r3","expires":300}'::jsonb,
+    '{"access":"aoasc-a3","refresh":"aoasc-r3","expires":300}'::jsonb,
     NULL, now() + interval '1 hour'
   );
   IF v_saved IS DISTINCT FROM false OR NOT EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-unclaimed') THEN
@@ -328,7 +364,7 @@ BEGIN
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
     'aoasc-unclaimed', 'xai', 'aoasc_tx_prov', v_other_user,
     v_marker, NULL,
-    '{"access":"a3","refresh":"r3","expires":300}'::jsonb,
+    '{"access":"aoasc-a3","refresh":"aoasc-r3","expires":300}'::jsonb,
     NULL, now() + interval '1 hour'
   );
   IF v_saved IS DISTINCT FROM false THEN
@@ -361,7 +397,7 @@ BEGIN
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
     'aoasc-dev-1', 'xai', 'aoasc_tx_prov', v_user,
     NULL, 'cas-stale',
-    '{"access":"a-stale","refresh":"r-stale","expires":400}'::jsonb,
+    '{"access":"aoasc-a-stale","refresh":"aoasc-r-stale","expires":400}'::jsonb,
     NULL, now() + interval '1 hour'
   );
   IF v_saved IS DISTINCT FROM false THEN
@@ -383,7 +419,7 @@ BEGIN
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
     'aoasc-dev-lease-exp', 'xai', 'aoasc_tx_prov', v_user,
     NULL, 'cas-lease',
-    '{"access":"a-exp-lease","refresh":"r-exp-lease","expires":400}'::jsonb,
+    '{"access":"aoasc-a-exp-lease","refresh":"aoasc-r-exp-lease","expires":400}'::jsonb,
     NULL, now() + interval '1 hour'
   );
   IF v_saved IS DISTINCT FROM false THEN
@@ -397,18 +433,18 @@ BEGIN
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
     'aoasc-dev-1', 'xai', 'aoasc_tx_prov', v_user,
     NULL, 'cas-good',
-    '{"access":"a-dev","refresh":"r-dev","expires":500}'::jsonb,
+    '{"access":"aoasc-a-dev","refresh":"aoasc-r-dev","expires":500}'::jsonb,
     'aoasc-dev-acct', now() + interval '1 hour'
   );
   IF v_saved IS DISTINCT FROM true THEN
     RAISE EXCEPTION 'FAIL: matching CAS nonce returned %, expected true', v_saved;
   END IF;
-  IF public.complete_ai_oauth_refresh('xai', v_lease, '{"access":"x","refresh":"late","expires":1}'::jsonb, now()) IS DISTINCT FROM false THEN
+  IF public.complete_ai_oauth_refresh('xai', v_lease, '{"access":"aoasc-x","refresh":"aoasc-late","expires":1}'::jsonb, now()) IS DISTINCT FROM false THEN
     RAISE EXCEPTION 'FAIL: atomic login save did not void in-flight refresh lease';
   END IF;
   v_creds := public.get_ai_oauth_credentials('xai');
-  IF v_creds->>'refresh' IS DISTINCT FROM 'r-dev' THEN
-    RAISE EXCEPTION 'FAIL: expected r-dev after device save, got %', v_creds->>'refresh';
+  IF v_creds->>'refresh' IS DISTINCT FROM 'aoasc-r-dev' THEN
+    RAISE EXCEPTION 'FAIL: expected aoasc-r-dev after device save, got %', v_creds->>'refresh';
   END IF;
 
   -- Disconnect deletes platform oauth_states for target provider only, plus connection + Vault secret
@@ -550,7 +586,7 @@ SELECT extensions.dblink_send_query(
     'aoasc-race-order-1', 'xai', 'aoasc_race_xai',
     '0e5eeee1-0000-4000-8000-000000000001'::uuid,
     '{"kind":"pkce","exchanging":true}', NULL,
-    '{"access":"a-race","refresh":"r-race","expires":999}'::jsonb,
+    '{"access":"aoasc-a-race","refresh":"aoasc-r-race","expires":999}'::jsonb,
     'aoasc-race-acct', now() + interval '1 hour', clock_timestamp()
   )$q$
 );
@@ -603,7 +639,7 @@ INSERT INTO aoasc_order2_results
         'aoasc-race-order-2', 'xai', 'aoasc_race_xai',
         '0e5eeee1-0000-4000-8000-000000000001'::uuid,
         '{"kind":"pkce","exchanging":true}', NULL,
-        '{"access":"a-race","refresh":"r-race","expires":999}'::jsonb,
+        '{"access":"aoasc-a-race","refresh":"aoasc-r-race","expires":999}'::jsonb,
         'aoasc-race-acct', now() + interval '1 hour', clock_timestamp()
       )$q$
     ) AS c(ok boolean);
@@ -673,7 +709,7 @@ SELECT extensions.dblink_send_query(
     'aoasc-row-lock-wait', 'xai', 'aoasc_race_xai',
     '0e5eeee1-0000-4000-8000-000000000001'::uuid,
     NULL, 'cas-rowlock',
-    '{"access":"a-rl","refresh":"r-rl","expires":999}'::jsonb,
+    '{"access":"aoasc-a-rl","refresh":"aoasc-r-rl","expires":999}'::jsonb,
     'aoasc-rl-acct', now() + interval '1 hour', clock_timestamp()
   )$q$
 );
@@ -797,6 +833,23 @@ BEGIN
 
   IF to_regclass('vault.secrets') IS NOT NULL THEN
     DELETE FROM vault.secrets WHERE id = ANY(v_secret_ids);
+  END IF;
+
+  -- ORPHANED FIXTURE SECRETS: a secret without a connection row whose CONTENT
+  -- carries the 'aoasc-' marker is a fixture leftover and is recovered here.
+  -- A real 'ai_oauth_xai' secret never carries the marker, so it stays.
+  IF to_regclass('vault.decrypted_secrets') IS NOT NULL THEN
+    DELETE FROM vault.secrets s
+     WHERE s.name = 'ai_oauth_xai'
+       AND NOT EXISTS (
+         SELECT 1 FROM public.ai_provider_oauth_connections c
+          WHERE c.credentials_secret_id = s.id
+       )
+       AND EXISTS (
+         SELECT 1 FROM vault.decrypted_secrets ds
+          WHERE ds.id = s.id
+            AND ds.decrypted_secret LIKE '%aoasc-%'
+       );
   END IF;
 
   DELETE FROM public.oauth_states WHERE state LIKE 'aoasc-%';
