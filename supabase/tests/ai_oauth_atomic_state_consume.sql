@@ -385,6 +385,28 @@ REVOKE ALL ON FUNCTION
   public.aoasc_test_wait_advisory_contender(text, text)
 FROM PUBLIC, anon, authenticated, service_role;
 
+CREATE FUNCTION public.aoasc_test_wait_row_lock_contender(p_contender_app text) RETURNS void
+LANGUAGE plpgsql SET search_path = public, pg_temp AS $fn$
+DECLARE
+  i integer;
+BEGIN
+  FOR i IN 1..300 LOOP
+    IF EXISTS (
+      SELECT 1
+        FROM pg_stat_activity AS c
+       WHERE c.application_name = p_contender_app
+         AND c.wait_event_type = 'Lock'
+    ) THEN
+      RETURN;
+    END IF;
+    PERFORM pg_sleep(0.01);
+  END LOOP;
+  RAISE EXCEPTION 'FAIL: row-lock contender % never blocked on Lock', p_contender_app;
+END $fn$;
+
+REVOKE ALL ON FUNCTION public.aoasc_test_wait_row_lock_contender(text)
+  FROM PUBLIC, anon, authenticated, service_role;
+
 SELECT extensions.dblink_connect(
   'aoasc_sess_1',
   'dbname=' || current_database() || ' user=' || current_user || ' application_name=postora_aoasc_sess_1'
@@ -507,12 +529,72 @@ BEGIN
 END $aoasc_assert_order2$;
 DROP TABLE aoasc_order2_results;
 
+-- Order 3: row-lock contention while leaseUntilMs expires before row unlock.
+-- sess_1 locks the oauth_states row (with leaseUntilMs 250ms ahead, session 10m ahead),
+-- sess_2 calls consume_state_and_save_ai_oauth_credentials passing p_now BEFORE leaseUntilMs
+-- and blocks on the row lock. After 450ms (past leaseUntilMs), sess_1 rolls back.
+-- Consume must sample cutoff AFTER acquiring the row lock, refuse with false, and keep the row.
+INSERT INTO public.oauth_states
+  (state, provider_code, code_verifier, redirect_uri, scope_kind, user_id, return_to, expires_at)
+VALUES
+  ('aoasc-row-lock-wait', 'xai', 'cas-rowlock', 'https://example.com/device',
+   'platform', '0e5eeee1-0000-4000-8000-000000000001'::uuid,
+   jsonb_build_object(
+     'kind', 'device_code',
+     'leaseUntilMs', (floor(extract(epoch FROM clock_timestamp() + interval '250 milliseconds') * 1000))::bigint
+   )::text,
+   clock_timestamp() + interval '10 minutes');
+
+SELECT extensions.dblink_exec('aoasc_sess_1', 'BEGIN');
+SELECT * FROM extensions.dblink(
+  'aoasc_sess_1',
+  $q$SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-row-lock-wait' FOR UPDATE$q$
+) AS locked(one integer);
+
+SELECT extensions.dblink_send_query(
+  'aoasc_sess_2',
+  $q$SELECT public.consume_state_and_save_ai_oauth_credentials(
+    'aoasc-row-lock-wait', 'xai', 'aoasc_race_xai',
+    '0e5eeee1-0000-4000-8000-000000000001'::uuid,
+    NULL, 'cas-rowlock',
+    '{"access":"a-rl","refresh":"r-rl","expires":999}'::jsonb,
+    'rl-acct', now() + interval '1 hour', clock_timestamp()
+  )$q$
+);
+SELECT public.aoasc_test_wait_row_lock_contender('postora_aoasc_sess_2');
+SELECT pg_sleep(0.45);
+SELECT extensions.dblink_exec('aoasc_sess_1', 'ROLLBACK');
+
+CREATE TEMP TABLE aoasc_order3_results(ok boolean);
+INSERT INTO aoasc_order3_results
+  SELECT c.ok FROM extensions.dblink_get_result('aoasc_sess_2') AS c(ok boolean);
+SELECT * FROM extensions.dblink_get_result('aoasc_sess_2') AS drained(ok boolean);
+
+DO $aoasc_assert_order3$
+DECLARE
+  v_ok boolean;
+BEGIN
+  SELECT ok INTO STRICT v_ok FROM aoasc_order3_results;
+  IF v_ok IS DISTINCT FROM false THEN
+    RAISE EXCEPTION 'FAIL: Order 3 post-lock expired lease returned %, expected false', v_ok;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-row-lock-wait') THEN
+    RAISE EXCEPTION 'FAIL: Order 3 deleted still-valid oauth_states row when only leaseUntilMs expired';
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai') THEN
+    RAISE EXCEPTION 'FAIL: Order 3 created connection row despite expired leaseUntilMs';
+  END IF;
+END $aoasc_assert_order3$;
+DROP TABLE aoasc_order3_results;
+DELETE FROM public.oauth_states WHERE state = 'aoasc-row-lock-wait';
+
 SELECT extensions.dblink_disconnect('aoasc_sess_1');
 SELECT extensions.dblink_disconnect('aoasc_sess_2');
 
 DROP FUNCTION
   public.aoasc_test_run_disconnect(),
-  public.aoasc_test_wait_advisory_contender(text, text);
+  public.aoasc_test_wait_advisory_contender(text, text),
+  public.aoasc_test_wait_row_lock_contender(text);
 
 DELETE FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai';
 

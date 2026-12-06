@@ -1744,23 +1744,29 @@ Deno.test("Issue #675 round 11 (8c42092b): consume refuses expired leaseUntilMs 
     },
   };
 
-  // Poll #1 stalls past leaseUntilMs (80s) before calling consume RPC: consume refuses, leaves row intact!
+  // Poll #1 stalls past leaseUntilMs (80s) before calling consume RPC: consume refuses, leaves row intact,
+  // clears leaseUntilMs, and signals poll_too_fast so client polling retries cleanly (not terminal invalid_state).
   const err = await assertRejects(
     () => pollDeviceLogin(deps, "kimi-coding", "dev-save-lease-exp", "user-1"),
     AiOAuthError,
   );
-  assertEquals(err.code, "invalid_state");
+  assertEquals(err.code, "poll_too_fast");
   assertEquals(rows.length, 1);
+  const releasedRowState = JSON.parse(String(rows[0]?.return_to)) as { leaseUntilMs?: number };
+  assertEquals(releasedRowState.leaseUntilMs, undefined);
 
-  // Retry succeeds immediately once stalled Poll #1's 80s leaseUntilMs passed while 10m session stays valid.
+  // Retry recovers cleanly once the client polls again after the cleared lease.
+  nowMs = start + 95_000;
   const retry = await pollDeviceLogin(deps, "kimi-coding", "dev-save-lease-exp", "user-1");
   assertEquals(retry.status, "connected");
   assertEquals(rows.length, 0);
 });
 
-Deno.test("Issue #675 round 11 (7e73fb95): post-CAS expiry branch uses deleteRowOrRethrowLiveLease when replacement took over", async () => {
+Deno.test("Issue #675 round 12 (0c87c69f): post-CAS expiry branch uses deleteRowOrRethrowLiveLease across reachable takeover", async () => {
   const start = 1_700_000_000_000;
-  const originalExpiryMs = start + 10_000;
+  // Original session deadline = start + 100s; Poll #1 lease (start+500ms) ends at start + 80.5s,
+  // leaving a reachable [start + 80.5s .. start + 100s] takeover window for Poll #2 before deadline!
+  const originalExpiryMs = start + 100_000;
   const { admin, rows } = fakeAdmin([
     {
       state: "dev-postcas-miss",
@@ -1780,33 +1786,120 @@ Deno.test("Issue #675 round 11 (7e73fb95): post-CAS expiry branch uses deleteRow
     },
   ]);
 
-  let nowCalls = 0;
-  const deps: LoginDeps = {
+  let poll1Calls = 0;
+  const poll1Deps: LoginDeps = {
     admin: admin as never,
     now: () => {
-      nowCalls += 1;
-      if (nowCalls <= 3) return start + 500;
-      // Right at post-CAS pollNow, simulate replacement lease taking over rows[0]!
-      rows[0].code_verifier = "cas-replacement";
-      rows[0].expires_at = new Date(start + 99_000).toISOString();
-      rows[0].return_to = JSON.stringify({
-        kind: "device_code",
-        provider: "kimi-coding",
-        deviceCode: "dc-pm",
-        intervalSec: 5,
-        nextPollAt: start + 69_000,
-        leaseUntilMs: start + 99_000,
-        expiresAtMs: originalExpiryMs,
-      });
-      return start + 11_000;
+      poll1Calls += 1;
+      if (poll1Calls <= 3) return start + 500;
+      // Poll #1 CAS stalled past Poll #2 takeover (at start + 85s) AND past originalExpiryMs (at start + 101s).
+      return start + 101_000;
     },
     fetch: neverFetch(),
   };
 
+  let resolvePoll2Upstream!: (res: Response) => void;
+  const poll2Deps: LoginDeps = {
+    admin: admin as never,
+    now: () => start + 85_000,
+    fetch: () => new Promise<Response>((r) => { resolvePoll2Upstream = r; }),
+  };
+
+  // Monkey-patch update only once after Poll #1 sets cas-0 -> newCas, letting Poll #2 run legitimately at start+85s.
+  const baseFrom = admin.from.bind(admin);
+  let installedReplacement = false;
+  let poll2Promise: Promise<unknown> | undefined;
+  const racedAdmin = {
+    from: (table: string) => {
+      const b = baseFrom(table);
+      const origUpdate = b.update.bind(b);
+      return {
+        ...b,
+        update: (patch: Record<string, unknown>) => {
+          const inner = origUpdate(patch);
+          if (!installedReplacement && patch.code_verifier && patch.code_verifier !== "cas-0") {
+            installedReplacement = true;
+            // Poll #2 arrives legitimately after Poll #1's 80.5s leaseUntilMs and acquires its own replacement lease!
+            const origSelect = inner.select.bind(inner);
+            inner.select = (cols: string) => {
+              const s = origSelect(cols);
+              return {
+                maybeSingle: async () => {
+                  const casResult = await s.maybeSingle();
+                  poll2Promise = pollDeviceLogin(poll2Deps, "kimi-coding", "dev-postcas-miss", "user-1");
+                  await new Promise((r) => setTimeout(r, 10));
+                  return casResult;
+                },
+              };
+            };
+          }
+          return inner;
+        },
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
   const err = await assertRejects(
-    () => pollDeviceLogin(deps, "kimi-coding", "dev-postcas-miss", "user-1"),
+    () => pollDeviceLogin({ ...poll1Deps, admin: racedAdmin as never }, "kimi-coding", "dev-postcas-miss", "user-1"),
     AiOAuthError,
   );
   assertEquals(err.code, "poll_too_fast");
-  assertEquals(rows[0]?.code_verifier, "cas-replacement");
+  assertEquals(rows.length, 1);
+
+  resolvePoll2Upstream(Response.json({ access_token: "a2", refresh_token: "r2", expires_in: 3600 }));
+  await poll2Promise;
+  assertEquals(rows.length, 0);
+});
+
+Deno.test("Issue #675 round 12 (7a945367): post-upstream pending expiry uses deleteRowOrRethrowLiveLease when replacement took over", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 100_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-postup-miss",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-pum",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  let nowMs = start + 500;
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => nowMs,
+    fetch: () => {
+      // Simulate Poll #2 taking over at start+85s extending expires_at to start+165s, while Poll #1's upstream pending arrives at start+101s!
+      rows[0].code_verifier = "cas-poll2";
+      rows[0].expires_at = new Date(start + 165_000).toISOString();
+      rows[0].return_to = JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-pum",
+        intervalSec: 5,
+        nextPollAt: start + 135_000,
+        leaseUntilMs: start + 165_000,
+        expiresAtMs: originalExpiryMs,
+      });
+      nowMs = start + 101_000;
+      return Promise.resolve(Response.json({ error: "authorization_pending" }));
+    },
+  };
+
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-postup-miss", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "poll_too_fast");
+  assertEquals(rows[0]?.code_verifier, "cas-poll2");
 });

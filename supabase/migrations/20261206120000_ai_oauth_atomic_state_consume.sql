@@ -44,8 +44,12 @@ AS $fn$
 DECLARE
   v_consumed text;
   v_secret uuid;
-  v_cutoff timestamptz := greatest(coalesce(p_now, clock_timestamp()), clock_timestamp());
-  v_cutoff_ms bigint := floor(extract(epoch FROM v_cutoff) * 1000)::bigint;
+  v_row_state text;
+  v_row_return_to text;
+  v_row_verifier text;
+  v_row_expires_at timestamptz;
+  v_cutoff timestamptz;
+  v_cutoff_ms bigint;
 BEGIN
   IF coalesce(btrim(p_state), '') = ''
      OR coalesce(btrim(p_oauth_provider), '') = ''
@@ -60,36 +64,47 @@ BEGIN
   -- Serialize login completion and disconnect per OAuth provider even when no
   -- ai_provider_oauth_connections row exists yet.
   PERFORM pg_advisory_xact_lock(hashtext('ai_oauth_conn'), hashtext(p_oauth_provider));
-  v_cutoff := greatest(coalesce(p_now, clock_timestamp()), clock_timestamp());
-  v_cutoff_ms := floor(extract(epoch FROM v_cutoff) * 1000)::bigint;
 
-  -- Enforce BOTH the row's expires_at AND any bounded device poll leaseUntilMs
-  -- AFTER acquiring the advisory lock so a completion stalled past its claim or
-  -- lease TTL is refused. If only leaseUntilMs expired while expires_at remains
-  -- live, keep the row intact for retry; purge only rows whose expires_at passed.
-  DELETE FROM public.oauth_states
+  -- Lock the matching state row FIRST so any cutoff check runs AFTER waiting on
+  -- any concurrent state-row transaction (e.g., an uncommitted cancel/release).
+  SELECT state, return_to, code_verifier, expires_at
+    INTO v_row_state, v_row_return_to, v_row_verifier, v_row_expires_at
+    FROM public.oauth_states
    WHERE state = p_state
      AND provider_code = p_oauth_provider
      AND scope_kind = 'platform'
      AND user_id = p_user
-     AND (p_expected_return_to IS NULL OR return_to = p_expected_return_to)
-     AND (p_expected_code_verifier IS NULL OR code_verifier = p_expected_code_verifier)
-     AND expires_at > v_cutoff
+     FOR UPDATE;
+
+  v_cutoff := greatest(coalesce(p_now, clock_timestamp()), clock_timestamp());
+  v_cutoff_ms := floor(extract(epoch FROM v_cutoff) * 1000)::bigint;
+
+  IF v_row_state IS NOT NULL
+     AND (p_expected_return_to IS NULL OR v_row_return_to = p_expected_return_to)
+     AND (p_expected_code_verifier IS NULL OR v_row_verifier = p_expected_code_verifier)
+     AND v_row_expires_at > v_cutoff
      AND (
        p_expected_code_verifier IS NULL
-       OR left(btrim(coalesce(return_to, '')), 1) <> '{'
-       OR nullif(btrim(return_to::jsonb->>'leaseUntilMs'), '') IS NULL
-       OR (return_to::jsonb->>'leaseUntilMs')::bigint > v_cutoff_ms
-     )
-  RETURNING state INTO v_consumed;
-
-  IF NOT FOUND OR v_consumed IS NULL THEN
+       OR left(btrim(coalesce(v_row_return_to, '')), 1) <> '{'
+       OR nullif(btrim(v_row_return_to::jsonb->>'leaseUntilMs'), '') IS NULL
+       OR (v_row_return_to::jsonb->>'leaseUntilMs')::bigint > v_cutoff_ms
+     ) THEN
     DELETE FROM public.oauth_states
      WHERE state = p_state
        AND provider_code = p_oauth_provider
        AND scope_kind = 'platform'
        AND user_id = p_user
-       AND expires_at <= v_cutoff;
+    RETURNING state INTO v_consumed;
+  END IF;
+
+  IF v_consumed IS NULL THEN
+    IF v_row_state IS NOT NULL AND v_row_expires_at <= v_cutoff THEN
+      DELETE FROM public.oauth_states
+       WHERE state = p_state
+         AND provider_code = p_oauth_provider
+         AND scope_kind = 'platform'
+         AND user_id = p_user;
+    END IF;
     RETURN false;
   END IF;
 

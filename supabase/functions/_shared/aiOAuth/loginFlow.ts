@@ -702,8 +702,18 @@ export async function pollDeviceLogin(
   }
 
   if (outcome.status === "pending") {
-    if (originalExpiresAtMs <= deps.now()) {
-      await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion);
+    const afterUpstreamNow = deps.now();
+    if (originalExpiresAtMs <= afterUpstreamNow) {
+      await deleteRowOrRethrowLiveLease(
+        deps,
+        provider,
+        attemptId,
+        userId,
+        nextCasVersion,
+        originalExpiresAtMs,
+        afterUpstreamNow,
+        true,
+      );
       return { status: "expired", message: "Device login expired. Start sign-in again." };
     }
     const stillActive = await releasePollLease(deps, provider, attemptId, userId, nextCasVersion, {
@@ -717,8 +727,18 @@ export async function pollDeviceLogin(
     return { status: "pending", intervalSec: outcome.intervalSec };
   }
   if (outcome.status === "slow_down") {
-    if (originalExpiresAtMs <= deps.now()) {
-      await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion);
+    const afterUpstreamNow = deps.now();
+    if (originalExpiresAtMs <= afterUpstreamNow) {
+      await deleteRowOrRethrowLiveLease(
+        deps,
+        provider,
+        attemptId,
+        userId,
+        nextCasVersion,
+        originalExpiresAtMs,
+        afterUpstreamNow,
+        true,
+      );
       return { status: "expired", message: "Device login expired. Start sign-in again." };
     }
     const stillActive = await releasePollLease(deps, provider, attemptId, userId, nextCasVersion, {
@@ -772,6 +792,33 @@ export async function pollDeviceLogin(
     );
   }
   if (saved.data !== true) {
+    // Distinguish a live session whose bounded work lease (leaseUntilMs) expired under our own
+    // CAS nonce (signal poll_too_fast so the UI retries cleanly without deleting the row) from a
+    // cancelled/superseded session (invalid_state).
+    const liveCheck = await deps.admin
+      .from("oauth_states")
+      .select("code_verifier, expires_at")
+      .eq("state", attemptId)
+      .eq("provider_code", provider)
+      .eq("scope_kind", "platform")
+      .eq("user_id", userId)
+      .maybeSingle();
+    const liveRow = !liveCheck.error && liveCheck.data
+      ? (liveCheck.data as { code_verifier?: unknown; expires_at?: unknown })
+      : null;
+    const nowAfterSave = deps.now();
+    if (
+      liveRow &&
+      liveRow.code_verifier === nextCasVersion &&
+      new Date(String(liveRow.expires_at ?? "")).getTime() > nowAfterSave
+    ) {
+      await releasePollLease(deps, provider, attemptId, userId, nextCasVersion, {
+        ...attempt,
+        expiresAtMs: originalExpiresAtMs,
+        nextPollAt: nowAfterSave + attempt.intervalSec * 1000,
+      }, originalExpiresAt).catch(() => {});
+      throw new AiOAuthError("poll_too_fast", "Device poll lease expired before save; try again.");
+    }
     throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
   }
   return { status: "connected", accountLabel: outcome.accountLabel };
