@@ -214,15 +214,71 @@ describe("ImageGenerator and the AI image access", () => {
         403,
       ),
     });
+    // The server's own answer: the trial ran out between the last read and
+    // the request.
+    let spent = false;
+    mockState.access.refresh = vi.fn(async () => {
+      mockState.access = {
+        ...mockState.access,
+        trial: { limit: 3, used: spent ? 3 : 1, remaining: spent ? 0 : 2 },
+        isTrialLocked: spent,
+      };
+    });
 
     await openGenerator();
     await userEvent.type(screen.getByPlaceholderText(/professional product photo/i), "a cat");
+    spent = true;
     await userEvent.click(screen.getByRole("button", { name: /generate image/i }));
 
     await waitFor(() => expect(mockState.toast).toHaveBeenCalled());
     const toastArg = mockState.toast.mock.calls[0][0];
     expect(toastArg.description).toBe("You have used all of your free AI images.");
     expect(toastArg.action).toBeTruthy();
+
+    // The screen is locked: the banner, the upgrade path and a Generate
+    // button that cannot be pressed.
+    expect(await screen.findByText(/free ai images used up/i)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /upgrade to use/i })).toHaveAttribute("href", "/pricing");
+    expect(screen.getByRole("button", { name: /free images used up/i })).toBeDisabled();
+    expect(screen.getByPlaceholderText(/professional product photo/i)).toBeDisabled();
+  });
+
+  it("lifts the lock when a fresh read says the trial is open again", async () => {
+    let spent = false;
+    mockState.access.refresh = vi.fn(async () => {
+      mockState.access = {
+        ...mockState.access,
+        trial: spent ? { limit: 3, used: 3, remaining: 0 } : { limit: 3, used: 1, remaining: 2 },
+        isTrialLocked: spent,
+      };
+    });
+    mockState.invoke.mockResolvedValue({
+      data: null,
+      error: httpError(
+        { success: false, error_code: "ai_image_trial_exhausted", message: "No free images left." },
+        403,
+      ),
+    });
+
+    await openGenerator();
+    await userEvent.type(screen.getByPlaceholderText(/professional product photo/i), "a cat");
+    spent = true;
+    await userEvent.click(screen.getByRole("button", { name: /generate image/i }));
+    expect(await screen.findByText(/free ai images used up/i)).toBeInTheDocument();
+
+    // The trial is reset: the next read of the access says so.
+    spent = false;
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(screen.getByRole("button", { name: /generate with ai/i }));
+
+    await waitFor(() => expect(screen.queryByText(/free ai images used up/i)).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: /generate image/i })).not.toBeDisabled();
+  });
+
+  it("reads the access again when the dialog opens", async () => {
+    await openGenerator();
+
+    await waitFor(() => expect(mockState.access.refresh).toHaveBeenCalled());
   });
 
   it("sends a request id with every attempt", async () => {

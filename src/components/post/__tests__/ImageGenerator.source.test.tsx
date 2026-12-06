@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ImageGenerator } from "../ImageGenerator";
@@ -202,6 +202,44 @@ describe("ImageGenerator and the image source", () => {
     await userEvent.click(screen.getByRole("button", { name: /generate image/i }));
 
     expect(mockState.invoke).not.toHaveBeenCalled();
+  });
+
+  it("a source pick in the generator does not overwrite the saved default", async () => {
+    await openGenerator();
+    const dialog = await screen.findByRole("dialog");
+    // The source selector is the first one in the dialog.
+    await userEvent.click(within(dialog).getAllByRole("combobox")[0]);
+    await userEvent.click(await screen.findByRole("option", { name: /postora plan/i }));
+
+    // The saved default belongs to the Settings card: a per-generation pick
+    // must not rewrite it.
+    expect(mockState.save).not.toHaveBeenCalled();
+
+    await generate();
+    const body = mockState.invoke.mock.calls.find((call) => call[0] === "generate-image")?.[1].body;
+    expect(body.source).toBe("platform");
+  });
+
+  it("sends a new request id after the source changed", async () => {
+    // The billing source is part of the request: the same prompt on another
+    // account is another request, never a replay of the old one.
+    await openGenerator();
+    await userEvent.type(screen.getByPlaceholderText(/professional product photo/i), "a cat");
+    await userEvent.click(screen.getByRole("button", { name: /generate image/i }));
+    await waitFor(() => expect(mockState.invoke).toHaveBeenCalledTimes(1));
+
+    const dialog = screen.getByRole("dialog");
+    await userEvent.click(within(dialog).getAllByRole("combobox")[0]);
+    await userEvent.click(await screen.findByRole("option", { name: /postora plan/i }));
+
+    await userEvent.click(screen.getByRole("button", { name: /generate image/i }));
+    await waitFor(() => expect(mockState.invoke).toHaveBeenCalledTimes(2));
+
+    const bodies = mockState.invoke.mock.calls
+      .filter((call) => call[0] === "generate-image")
+      .map((call) => call[1].body);
+    expect(bodies[1].source).toBe("platform");
+    expect(bodies[1].request_id).not.toBe(bodies[0].request_id);
   });
 
   it("offers the settings when the own account is not connected", async () => {

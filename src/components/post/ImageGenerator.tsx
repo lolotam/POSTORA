@@ -138,7 +138,6 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
   const {
     connected: byoConnected,
     saved: savedSource,
-    save: saveSource,
     loadError: sourceLoadError,
     isLoading: sourceLoading,
     reload: reloadSource,
@@ -151,6 +150,26 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
   // the next refresh confirms it.
   const [trialLockedByServer, setTrialLockedByServer] = useState(false);
   const isTrialLocked = access.isTrialLocked || trialLockedByServer;
+
+  /**
+   * Reads the access again, and counts the read.
+   *
+   * The count is what makes the lock liftable: the hook answers the same
+   * value when nothing changed, so an effect that watched the value alone
+   * would never run again after a refusal. Every read bumps the count, and
+   * the effect below then sees the fresh answer.
+   */
+  const [accessReads, setAccessReads] = useState(0);
+  const readAccess = useCallback(async () => {
+    await refreshAccess();
+    setAccessReads((count) => count + 1);
+  }, [refreshAccess]);
+
+  useEffect(() => {
+    // The server is the authority: when a fresh read says the trial is open
+    // again, the lock from the last refusal is lifted.
+    if (!access.isTrialLocked) setTrialLockedByServer(false);
+  }, [accessReads, access.isTrialLocked]);
 
   // Which account may pay. The saved row is the default; a pick in this
   // session wins until the user picks something else.
@@ -205,14 +224,17 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
   }, [usesOwnAccount]);
 
   const handleSourceChange = (value: "automatic" | AiImageSourceChoice) => {
-    setSourceChoice(value);
+    // The pick is for THIS generation only. The saved default belongs to the
+    // Settings card: a per-call choice must never rewrite it, or a user who
+    // tries one image on their own account would silently change every later
+    // image too.
     // "Automatic" has no row: the server then keeps the legacy routing.
-    void saveSource({ imageSource: value === "automatic" ? null : value });
+    setSourceChoice(value);
   };
 
   const handleByoModelChange = (modelId: string) => {
+    // For this generation only, like the source pick above.
     setByoModelChoice(modelId);
-    void saveSource({ imageSource: "byo", byoModelId: modelId });
   };
 
   // The request id of the attempt in flight. A retry after a network failure
@@ -339,8 +361,18 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
   // What makes an attempt different from the last one. The request id is tied
   // to it: a changed form is a new request, never a replay of the old one.
   const currentFormSignature = useCallback(
-    () => JSON.stringify([prompt, aspectRatio, selectedPlatform, referenceImages.map((r) => r.id)]),
-    [prompt, aspectRatio, selectedPlatform, referenceImages],
+    // The billing source and the model belong to the signature: the same
+    // prompt on another account is another request, and it must never reuse
+    // the request id of the previous one.
+    () => JSON.stringify([
+      prompt,
+      aspectRatio,
+      selectedPlatform,
+      source,
+      byoModel,
+      referenceImages.map((r) => [r.id, r.type]),
+    ]),
+    [prompt, aspectRatio, selectedPlatform, source, byoModel, referenceImages],
   );
 
   /**
@@ -623,7 +655,15 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
 
   return (
     <>
-      <Dialog open={open} onOpenChange={setOpen}>
+      <Dialog
+        open={open}
+        onOpenChange={(next) => {
+          setOpen(next);
+          // Opening the dialog is a fresh look at the access: the trial may
+          // have been reset, or spent, since the last read.
+          if (next) void readAccess();
+        }}
+      >
         <DialogTrigger asChild>
           <Button 
             variant="outline" 
