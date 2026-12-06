@@ -676,6 +676,30 @@ END $fn$;
 REVOKE ALL ON FUNCTION public.aoasc_test_assert_target(uuid)
   FROM PUBLIC, anon, authenticated, service_role;
 
+-- THE SESSION NAMES OF THIS RUN.
+--
+-- The dblink sessions are SEPARATE backends. When the harness has to stop
+-- this file (an interrupt, a lost lock), it finds its backends by their
+-- application name - so the sessions this file opens are NAMED AFTER the
+-- session that runs it, and the harness finds them with the same prefix.
+--
+-- The names are DERIVED from the application name of the calling session:
+--   * a harness run ('dbh_...') -> '<name>_s1' and '<name>_s2';
+--   * a standalone run (no application name) -> the fixed names below.
+--
+-- The base is cut at 58 characters so the suffix always fits inside
+-- PostgreSQL's 63-byte application name limit (NAMEDATALEN - 1).
+SELECT CASE
+         WHEN starts_with(coalesce(current_setting('application_name', true), ''), 'dbh_')
+           THEN left(coalesce(current_setting('application_name', true), ''), 58) || '_s1'
+         ELSE 'postora_aoasc_sess_1'
+       END AS aoasc_sess1_app \gset
+SELECT CASE
+         WHEN starts_with(coalesce(current_setting('application_name', true), ''), 'dbh_')
+           THEN left(coalesce(current_setting('application_name', true), ''), 58) || '_s2'
+         ELSE 'postora_aoasc_sess_2'
+       END AS aoasc_sess2_app \gset
+
 -- THE DBLINK SESSIONS.
 --
 -- The connection string binds BOTH the port and the host explicitly. A
@@ -693,7 +717,7 @@ SELECT extensions.dblink_connect(
            THEN btrim(split_part(coalesce(current_setting('unix_socket_directories', true), ''), ',', 1))
          ELSE '127.0.0.1'
        END
-    || ' application_name=postora_aoasc_sess_1'
+    || ' application_name=' || :'aoasc_sess1_app'
 );
 SELECT extensions.dblink_connect(
   'aoasc_sess_2',
@@ -705,7 +729,7 @@ SELECT extensions.dblink_connect(
            THEN btrim(split_part(coalesce(current_setting('unix_socket_directories', true), ''), ',', 1))
          ELSE '127.0.0.1'
        END
-    || ' application_name=postora_aoasc_sess_2'
+    || ' application_name=' || :'aoasc_sess2_app'
 );
 
 -- BEFORE ANY MUTATION: both sessions prove they are attached to THIS run's
@@ -754,7 +778,7 @@ SELECT extensions.dblink_send_query(
     (SELECT run_id::text FROM aoasc_expected_run)
   )
 );
-SELECT public.aoasc_test_wait_advisory_contender('postora_aoasc_sess_1', 'postora_aoasc_sess_2');
+SELECT public.aoasc_test_wait_advisory_contender(:'aoasc_sess1_app', :'aoasc_sess2_app');
 SELECT extensions.dblink_exec('aoasc_sess_1', 'COMMIT');
 
 CREATE TEMP TABLE aoasc_order1_results(step text, ok boolean);
@@ -815,7 +839,7 @@ INSERT INTO aoasc_order2_results
     ) AS c(ok boolean);
 
 SELECT extensions.dblink_send_query('aoasc_sess_2', 'SELECT public.aoasc_test_run_disconnect()');
-SELECT public.aoasc_test_wait_advisory_contender('postora_aoasc_sess_1', 'postora_aoasc_sess_2');
+SELECT public.aoasc_test_wait_advisory_contender(:'aoasc_sess1_app', :'aoasc_sess2_app');
 SELECT extensions.dblink_exec('aoasc_sess_1', 'COMMIT');
 
 INSERT INTO aoasc_order2_results
@@ -889,7 +913,7 @@ SELECT extensions.dblink_send_query(
     (SELECT run_id::text FROM aoasc_expected_run)
   )
 );
-SELECT public.aoasc_test_wait_row_lock_contender('postora_aoasc_sess_2');
+SELECT public.aoasc_test_wait_row_lock_contender(:'aoasc_sess2_app');
 
 -- The contended consume must have been blocked while its lease was STILL live, otherwise
 -- the refusal below would prove nothing about sampling the cutoff after the row lock.
