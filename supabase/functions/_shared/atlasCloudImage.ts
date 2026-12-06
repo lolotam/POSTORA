@@ -125,9 +125,23 @@ function confirmedRejection(status: number, text: string): AtlasFailure | null {
  * anywhere, including the network this service runs in.
  *
  * ONE list, so a new output host is one line. Extend it only with a host
- * AtlasCloud itself documents.
+ * AtlasCloud itself documents. The one other output host is Atlas's own
+ * media bucket, which has an exact-host rule of its own below.
  */
 export const ATLAS_OUTPUT_HOSTS = ["atlascloud.ai"] as const;
+
+/**
+ * Atlas's own media bucket on Alibaba OSS, in its own region.
+ *
+ * The bucket name is fixed ("atlas-media") and the OSS region is not, so the
+ * host is matched exactly: atlas-media.oss-<region>.aliyuncs.com. The host
+ * came from a live response on 2026-12-06, which served an image from
+ * https://atlas-media.oss-us-west-1.aliyuncs.com/assetd-history/v1/.../<id>.png
+ *
+ * Only this bucket is allowed: the whole *.aliyuncs.com domain is not, and
+ * neither is a bucket whose name merely starts with "atlas-media".
+ */
+const ATLAS_OSS_MEDIA_HOST = /^atlas-media\.oss-[a-z0-9-]+\.aliyuncs\.com$/;
 
 /** An IP literal is never an Atlas host, and it is what a server-side request forgery would use. */
 function isIpLiteral(host: string): boolean {
@@ -144,12 +158,14 @@ function isPrivateHost(host: string): boolean {
 
 /**
  * Whether an output host may be used: one of the Atlas hosts, or a subdomain
- * of one. Everything else is refused.
+ * of one, or the Atlas media bucket on Alibaba OSS. Everything else is refused.
  */
 export function isAllowedAtlasOutputHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
   if (!host) return false;
   if (isIpLiteral(host) || isPrivateHost(host)) return false;
+  // The bucket is matched exactly: one bucket name, any OSS region.
+  if (ATLAS_OSS_MEDIA_HOST.test(host)) return true;
   return ATLAS_OUTPUT_HOSTS.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
 }
 
