@@ -3101,6 +3101,47 @@ describe("Canvas shell navigation guard, dirty tracking, and autosave", () => {
     expect(workflowMock.viewport).toEqual(pannedViewport);
   });
 
+  it("keeps the explicit viewport when Clear reuses the history tip (PRRT_kwDOTBx00c7AOHZw)", async () => {
+    const pannedViewport = { x: 410, y: 95, zoom: 1.9 };
+
+    // The loaded workflow carries no saved viewport, so the tip that the first
+    // Clear records has no explicit viewport of its own.
+    workflowMock.loadedWorkflow = {
+      id: "wf-1",
+      name: "Pan Flow",
+      nodes: [{ id: "n1", type: "caption", position: { x: 0, y: 0 }, data: {} }],
+      edges: [],
+      viewport: undefined,
+    };
+    workflowMock.viewport = { x: 0, y: 0, zoom: 0 };
+
+    renderCanvasWithShell();
+    await loadSampleWorkflowAndVerifyClean();
+
+    // Clear -> Undo restores the loaded workflow, whose tip has no explicit
+    // viewport.
+    const moreTrigger = document.querySelector('button[aria-haspopup="menu"]');
+    await userEvent.click(moreTrigger as HTMLElement);
+    await userEvent.click(await screen.findByRole("menuitem", { name: /clear canvas/i }));
+    workflowMock.viewport = { x: 0, y: 0, zoom: 1 };
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(screen.getByText("1 nodes")).toBeInTheDocument();
+
+    // The owner pans/zooms and clears the canvas again. The tip is reused, so
+    // it has to carry the live viewport and its explicit flag, otherwise the
+    // Undo drops the pan/zoom the owner just made.
+    workflowMock.viewport = pannedViewport;
+    workflowMock.setViewport.mockClear();
+    const moreTriggerAgain = document.querySelector('button[aria-haspopup="menu"]');
+    await userEvent.click(moreTriggerAgain as HTMLElement);
+    await userEvent.click(await screen.findByRole("menuitem", { name: /clear canvas/i }));
+    workflowMock.viewport = { x: 0, y: 0, zoom: 1 };
+
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    expect(workflowMock.setViewport).toHaveBeenCalledWith(pannedViewport);
+    expect(workflowMock.viewport).toEqual(pannedViewport);
+  });
+
   it("dismisses node deletion confirmation dialog when switching workflows via Back/Forward (#607 item 3)", async () => {
     const workflowsById: Record<string, typeof workflowMock.loadedWorkflow> = {
       "wf-a": {

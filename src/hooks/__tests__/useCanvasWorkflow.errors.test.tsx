@@ -3,18 +3,34 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { supabase } from "@/integrations/supabase/client";
-import { useCanvasWorkflow, CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE } from "../useCanvasWorkflow";
+import {
+  useCanvasWorkflow,
+  CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
+  __resetPendingCanvasSubmissionsForTests,
+} from "../useCanvasWorkflow";
 
-const { toast, authState, quotaState } = vi.hoisted(() => ({
+const { toast, authState, quotaState, authListenerState } = vi.hoisted(() => ({
   toast: vi.fn(),
   authState: { user: { id: "user-1" } as { id: string } | null },
   quotaState: {
     canCreatePost: vi.fn(async () => ({ allowed: true })),
   },
+  authListenerState: {
+    handler: null as ((event: string, session: { user?: { id?: string | null } | null } | null) => void) | null,
+  },
 }));
 
 vi.mock("@/integrations/supabase/client", () => ({
-  supabase: { from: vi.fn(), functions: { invoke: vi.fn() } },
+  supabase: {
+    from: vi.fn(),
+    functions: { invoke: vi.fn() },
+    auth: {
+      onAuthStateChange: vi.fn((handler: typeof authListenerState.handler) => {
+        authListenerState.handler = handler;
+        return { data: { subscription: { unsubscribe: vi.fn() } } };
+      }),
+    },
+  },
 }));
 
 // Supply the authenticated user, quota response and notification sink without
@@ -32,6 +48,7 @@ describe("Canvas workflow database errors", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    __resetPendingCanvasSubmissionsForTests();
     const query = {
       insert: vi.fn().mockReturnThis(),
       update: vi.fn().mockReturnThis(),
@@ -91,6 +108,7 @@ describe("Canvas publish submission", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    __resetPendingCanvasSubmissionsForTests();
     insert.mockReturnValue({ select: () => ({ single: async () => ({ data: { id: "post-1" }, error: null }) }) });
     (supabase.from as Mock).mockReturnValue({ insert });
   });
@@ -1226,6 +1244,7 @@ describe("Canvas publish submission", () => {
 describe("Canvas workflow save generation guard", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    __resetPendingCanvasSubmissionsForTests();
   });
 
   it("does not rebind currentWorkflowId when a slow insert resolves after Clear/New or Load", async () => {
@@ -1821,5 +1840,415 @@ describe("Canvas workflow save generation guard", () => {
       const loaded = await pendingLoad;
       expect(loaded?.id).toBe("wf-2");
     });
+  });
+});
+
+describe("Canvas pending publish reconciliation across remounts and branches", () => {
+  interface CommittedPost {
+    id: string;
+    status: string | null;
+    scheduled_at: string | null;
+  }
+
+  interface InsertOutcome {
+    error?: { message: string; code?: string };
+    commit?: boolean;
+  }
+
+  // The pending submissions live outside React state, so the store is mocked at
+  // the database boundary: every insert can commit or fail on its own, and the
+  // committed rows are what a reconciliation read finds.
+  function mockPendingPostStore(options: { insertOutcomes?: InsertOutcome[] } = {}) {
+    const postInserts: Array<Record<string, unknown>> = [];
+    const mediaInserts: Array<Record<string, unknown>> = [];
+    const workflowInserts: Array<Record<string, unknown>> = [];
+    const committed = new Map<string, CommittedPost>();
+    const insertOutcomes = options.insertOutcomes ?? [];
+    let mediaCounter = 0;
+    let insertCall = 0;
+
+    (supabase.from as Mock).mockImplementation((table: string) => {
+      if (table === "media_files") {
+        return {
+          insert: (payload: Record<string, unknown> | Array<Record<string, unknown>>) => {
+            const rows = Array.isArray(payload) ? payload : [payload];
+            mediaInserts.push(...rows);
+            const records = rows.map(() => ({ id: `media-row-${++mediaCounter}` }));
+            return { select: async () => ({ data: records, error: null }) };
+          },
+          delete: () => ({ in: async () => ({ error: null }) }),
+        };
+      }
+      if (table === "workflows") {
+        return {
+          insert: (payload: Record<string, unknown>) => {
+            workflowInserts.push(payload);
+            return { select: () => ({ single: async () => ({ data: { id: "wf-new" }, error: null }) }) };
+          },
+          update: () => ({
+            eq: () => ({ select: () => ({ single: async () => ({ data: { id: "wf-new" }, error: null }) }) }),
+          }),
+        };
+      }
+      return {
+        insert: (payload: Record<string, unknown>) => {
+          postInserts.push(payload);
+          insertCall += 1;
+          const outcome = insertOutcomes[insertCall - 1] ?? {};
+          if (outcome.commit) {
+            committed.set(String(payload.id), {
+              id: String(payload.id),
+              status: "processing",
+              scheduled_at: null,
+            });
+          }
+          return {
+            select: () => ({
+              single: async () =>
+                outcome.error
+                  ? { data: null, error: outcome.error }
+                  : { data: { id: payload.id }, error: null },
+            }),
+          };
+        },
+        select: () => ({
+          eq: (_column: string, value: string) => ({
+            maybeSingle: async () => {
+              const row = committed.get(value);
+              return {
+                data: row ? { id: row.id, status: row.status, scheduled_at: row.scheduled_at } : null,
+                error: null,
+              };
+            },
+          }),
+        }),
+      };
+    });
+
+    return {
+      postInserts,
+      mediaInserts,
+      workflowInserts,
+      setCommittedRow: (id: string, status: string | null, scheduledAt: string | null = null) => {
+        committed.set(id, { id, status, scheduled_at: scheduledAt });
+      },
+    };
+  }
+
+  const publishNodes = [
+    { id: "tc-1", type: "text_caption", position: { x: 0, y: 0 }, data: { caption: "Reconcile me" } },
+    {
+      id: "m-1",
+      type: "media",
+      position: { x: 0, y: 120 },
+      data: { mediaFiles: [{ id: "f1", url: "https://cdn.example.com/a.jpg", type: "image" }] },
+    },
+    {
+      id: "p-1",
+      type: "platform",
+      position: { x: 250, y: 0 },
+      data: { enabledPlatforms: ["facebook"], selectedAccountIds: ["fb-acc-1"] },
+    },
+  ];
+  const publishEdges = [
+    { id: "e1", source: "tc-1", target: "p-1", sourceHandle: "caption", targetHandle: "caption" },
+    { id: "e2", source: "m-1", target: "p-1", sourceHandle: "media", targetHandle: "media" },
+  ];
+
+  // Two platform nodes that carry exactly the same content: only the node id
+  // tells their submissions apart.
+  const twinBranchNodes = [
+    { id: "tc-1", type: "text_caption", position: { x: 0, y: 0 }, data: { caption: "Same caption" } },
+    {
+      id: "p-1",
+      type: "platform",
+      position: { x: 250, y: 0 },
+      data: { enabledPlatforms: ["facebook"], selectedAccountIds: ["fb-acc-1"] },
+    },
+    {
+      id: "p-2",
+      type: "platform",
+      position: { x: 250, y: 200 },
+      data: { enabledPlatforms: ["facebook"], selectedAccountIds: ["fb-acc-1"] },
+    },
+  ];
+  const twinBranchEdges = [
+    { id: "e1", source: "tc-1", target: "p-1", sourceHandle: "caption", targetHandle: "caption" },
+    { id: "e2", source: "tc-1", target: "p-2", sourceHandle: "caption", targetHandle: "caption" },
+  ];
+
+  function renderWorkflow() {
+    const client = new QueryClient();
+    return {
+      client,
+      ...renderHook(() => useCanvasWorkflow(), {
+        wrapper: ({ children }: { children: ReactNode }) =>
+          createElement(QueryClientProvider, { client }, children),
+      }),
+    };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    __resetPendingCanvasSubmissionsForTests();
+    quotaState.canCreatePost.mockImplementation(async () => ({ allowed: true }));
+    (supabase.functions.invoke as Mock).mockResolvedValue({
+      data: { accepted: true, post_id: "post-1", status: "processing" },
+      error: null,
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it("keeps an unconfirmed submission across a remount so the retry reconciles the committed row (PRRT_kwDOTBx00c7AOHZu)", async () => {
+    const store = mockPendingPostStore({
+      insertOutcomes: [{ error: { message: "504 Gateway Time-out" }, commit: true }],
+    });
+
+    const firstVisit = renderWorkflow();
+    await act(async () => {
+      expect(
+        await firstVisit.result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+    expect(store.postInserts).toHaveLength(1);
+    const committedPostId = String(store.postInserts[0].id);
+
+    // Leaving the canvas to check History remounts the hook.
+    firstVisit.unmount();
+
+    const secondVisit = renderWorkflow();
+    await act(async () => {
+      expect(
+        await secondVisit.result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "submitted", postId: committedPostId });
+    });
+
+    expect(store.postInserts).toHaveLength(1);
+    expect(store.mediaInserts).toHaveLength(1);
+  });
+
+  it("keeps the pending submissions of two identical branches apart (PRRT_kwDOTBx00c7AOHZu, PRRT_kwDOTBx00c7AOHZy)", async () => {
+    const store = mockPendingPostStore({
+      insertOutcomes: [
+        { error: { message: "504 Gateway Time-out" }, commit: true },
+        { error: { message: "504 Gateway Time-out" }, commit: true },
+      ],
+    });
+
+    const { result } = renderWorkflow();
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(twinBranchNodes, twinBranchEdges, undefined, "p-1"),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(twinBranchNodes, twinBranchEdges, undefined, "p-2"),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+    expect(store.postInserts).toHaveLength(2);
+
+    // The retry of the first branch reconciles the first branch only.
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(twinBranchNodes, twinBranchEdges, undefined, "p-1"),
+      ).toEqual({ status: "submitted", postId: String(store.postInserts[0].id) });
+    });
+
+    expect(store.postInserts).toHaveLength(2);
+    expect(store.mediaInserts).toHaveLength(0);
+  });
+
+  it("keeps the retry identity when the publish handoff is not confirmed (PRRT_kwDOTBx00c7AOHZv)", async () => {
+    const store = mockPendingPostStore();
+    (supabase.functions.invoke as Mock).mockResolvedValue({ data: null, error: new Error("offline") });
+
+    const { result } = renderWorkflow();
+    await act(async () => {
+      expect(await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1")).toEqual({
+        status: "failed",
+        errors: ["Could not confirm the publish request. Check History for its status."],
+      });
+    });
+    expect(store.postInserts).toHaveLength(1);
+    expect(store.mediaInserts).toHaveLength(1);
+
+    // The post row is there, so the retry reconciles it instead of inserting a
+    // second post and a second media batch.
+    const postId = String(store.postInserts[0].id);
+    store.setCommittedRow(postId, "pending");
+    (supabase.functions.invoke as Mock).mockResolvedValue({
+      data: { accepted: true, post_id: postId, status: "processing" },
+      error: null,
+    });
+
+    await act(async () => {
+      expect(await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1")).toEqual({
+        status: "submitted",
+        postId,
+      });
+    });
+
+    expect(store.postInserts).toHaveLength(1);
+    expect(store.mediaInserts).toHaveLength(1);
+  });
+
+  it("reports a failed previous attempt instead of a scheduled or submitted post (PRRT_kwDOTBx00c7AOHZx)", async () => {
+    const store = mockPendingPostStore({
+      insertOutcomes: [{ error: { message: "504 Gateway Time-out" }, commit: true }],
+    });
+
+    const { result } = renderWorkflow();
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+
+    // A scheduled post that failed while publishing keeps its scheduled time,
+    // so only the status tells the two apart.
+    const postId = String(store.postInserts[0].id);
+    store.setCommittedRow(postId, "failed", "2026-12-01T10:00:00.000Z");
+
+    await act(async () => {
+      expect(await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1")).toEqual({
+        status: "failed",
+        errors: ["The previous post attempt failed during publishing. Check History before retrying."],
+      });
+    });
+
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Execution failed",
+        description: "The previous post attempt failed during publishing. Check History before retrying.",
+      }),
+    );
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Submitted, publishing" }));
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Post scheduled!" }));
+    expect(store.postInserts).toHaveLength(1);
+  });
+
+  it("reconciles a committed post before the quota is checked (PRRT_kwDOTBx00c7AOHZ0)", async () => {
+    const store = mockPendingPostStore({
+      insertOutcomes: [{ error: { message: "504 Gateway Time-out" }, commit: true }],
+    });
+
+    const { result } = renderWorkflow();
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+
+    quotaState.canCreatePost.mockImplementation(async () => ({
+      allowed: false,
+      message: "Post limit reached",
+    }));
+    quotaState.canCreatePost.mockClear();
+
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "submitted", postId: String(store.postInserts[0].id) });
+    });
+
+    // The ambiguous insert already consumed the last quota slot, so the
+    // reconciliation must not be blocked by the quota.
+    expect(quotaState.canCreatePost).not.toHaveBeenCalled();
+    expect(store.postInserts).toHaveLength(1);
+  });
+
+  it("keeps the outcome unknown when the retry insert is rejected and the row stays absent (PRRT_kwDOTBx00c7AOHZ2)", async () => {
+    const store = mockPendingPostStore({
+      insertOutcomes: [
+        { error: { message: "504 Gateway Time-out" } },
+        { error: { message: "duplicate key value violates unique constraint", code: "23505" } },
+      ],
+    });
+
+    const { result, client } = renderWorkflow();
+    const invalidateSpy = vi.spyOn(client, "invalidateQueries");
+
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+
+    expect(store.postInserts).toHaveLength(2);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["posts"] });
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Execution failed" }));
+  });
+
+  it("keeps the pending submission reachable after the draft is saved as a workflow (PRRT_kwDOTBx00c7AOHZy)", async () => {
+    const store = mockPendingPostStore({
+      insertOutcomes: [{ error: { message: "504 Gateway Time-out" }, commit: true }],
+    });
+    const { result } = renderWorkflow();
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+    const committedPostId = String(store.postInserts[0].id);
+
+    await act(async () => {
+      expect(
+        await result.current.saveWorkflow({
+          name: "Saved draft",
+          nodes: publishNodes as never,
+          edges: publishEdges as never,
+        }),
+      ).toBe("wf-new");
+    });
+    expect(store.workflowInserts).toHaveLength(1);
+
+    // The scope of the submission moved with the draft, so the retry still
+    // reconciles the committed row instead of publishing the content twice.
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "submitted", postId: committedPostId });
+    });
+
+    expect(store.postInserts).toHaveLength(1);
+    expect(store.mediaInserts).toHaveLength(1);
+  });
+
+  it("drops the pending submissions of the owner that signed out (PRRT_kwDOTBx00c7AOHZu)", async () => {
+    const store = mockPendingPostStore({
+      insertOutcomes: [
+        { error: { message: "504 Gateway Time-out" }, commit: true },
+        { error: { message: "504 Gateway Time-out" }, commit: true },
+      ],
+    });
+
+    const { result } = renderWorkflow();
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+    expect(store.postInserts).toHaveLength(1);
+
+    await act(async () => {
+      authListenerState.handler?.("SIGNED_IN", { user: { id: "user-1" } });
+      authListenerState.handler?.("SIGNED_OUT", null);
+    });
+
+    // The owner is gone, so the retry starts a new post instead of reconciling
+    // the row of the previous owner.
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes, publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+    expect(store.postInserts).toHaveLength(2);
   });
 });
