@@ -1,7 +1,7 @@
 // deno-lint-ignore-file no-import-prefix
 import { assertEquals, assertThrows } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
-  type ExistingModelRow, mapAnthropicCatalog, mapDeepSeekCatalog, mapGeminiCatalog, mapIdOnlyChatCatalog,
+  type ExistingModelRow, mapAnthropicCatalog, mapAtlasCatalog, mapDeepSeekCatalog, mapGeminiCatalog, mapIdOnlyChatCatalog,
   mapOpenAICatalog, mapOpenRouterCatalog, mapVercelCatalog, mapXaiCatalog, planCatalogSync,
 } from "./modelCatalogSync.ts";
 import { supportsAgentApiTools } from "./agentRecovery.ts";
@@ -409,6 +409,35 @@ Deno.test("Issue #597: catalogue-derived tool_calling refusal can be re-enabled 
   const afterTag = planCatalogSync([rowAfterNegative], upgradedWithTag, new Set());
   assertEquals(afterTag.updates[0].metadata.tool_calling, false);
   assertEquals(supportsAgentApiTools(afterTag.updates[0]), false);
+});
+
+Deno.test("the AtlasCloud catalogue keeps the image models and names them by their display name", () => {
+  const mapped = mapAtlasCatalog([
+    { model: "google/nano-banana-2/text-to-image", type: "Image", displayName: "Nano Banana 2", categories: ["TEXT-TO-IMAGE"],
+      schema: "https://static.atlascloud.ai/model/schema/google-nano-banana-2-text-to-image.json",
+      price: { actual: { base_price: "0.041" } } },
+    { model: "google/nano-banana-2/edit", type: "Image", displayName: "Nano Banana 2 Edit", categories: ["IMAGE-TO-IMAGE"] },
+    { model: "some/video-model", type: "Video", displayName: "A Video Model", categories: ["TEXT-TO-VIDEO"] },
+  ]);
+  assertEquals(mapped.models.map((m) => m.model_id), ["google/nano-banana-2/text-to-image", "google/nano-banana-2/edit"]);
+  assertEquals(mapped.models[0].name, "Nano Banana 2");
+  // The app has one capability for every model that makes a picture.
+  assertEquals(mapped.models[0].capabilities, ["image"]);
+  assertEquals(mapped.models[1].capabilities, ["image"]);
+  assertEquals(mapped.skippedByType, { Video: 1 });
+  // The models are listed, not enabled: nobody has proved they work yet.
+  assertEquals(mapped.newRowsActive, false);
+});
+
+Deno.test("the AtlasCloud catalogue records the categories and the price of a model", () => {
+  const mapped = mapAtlasCatalog([
+    { model: "google/nano-banana-2/edit", type: "Image", displayName: "Nano Banana 2 Edit", categories: ["IMAGE-TO-IMAGE"],
+      price: { actual: { base_price: "0.041" } } },
+  ]);
+  const atlas = mapped.models[0].metadata.atlas as Record<string, unknown>;
+  assertEquals(atlas.categories, ["IMAGE-TO-IMAGE"]);
+  assertEquals(atlas.edit, true);
+  assertEquals(atlas.price_per_image, 0.041);
 });
 
 Deno.test("PRRT_kwDOTBx00c6__8Kc: planCatalogSync rejects duplicate model_id entries", () => {

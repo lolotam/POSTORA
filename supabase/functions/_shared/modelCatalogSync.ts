@@ -1,6 +1,8 @@
 // Pure: turns a provider's /models catalogue into ai_models rows and plans the
 // DB diff. No I/O here — modelCatalogSyncRun.ts owns fetching and writing.
 
+import { atlasCategoriesAreEdit } from "./atlasCloudCatalogue.ts";
+
 export type Capability = "chat" | "image" | "video" | "embedding" | "tts" | "stt" | "triage";
 
 export interface CatalogModel {
@@ -21,6 +23,14 @@ export interface MappedCatalog {
   managedCapabilities: Capability[];
   /** Direct providers: never remove a capability an admin gave a row. */
   additiveCapabilities?: true;
+  /**
+   * Whether a row this catalogue adds is active straight away.
+   *
+   * false for a catalogue nobody has verified yet (AtlasCloud): its models are
+   * listed so an administrator can look at them, but they only run once that
+   * administrator turns them on.
+   */
+  newRowsActive?: boolean;
 }
 
 export interface ExistingModelRow {
@@ -467,4 +477,58 @@ function xaiCapability(id: string): Capability {
 
 export function mapXaiCatalog(data: unknown[]): MappedCatalog {
   return { ...idOnly(data, xaiCapability), managedCapabilities: ["chat", "image", "video"] };
+}
+
+/**
+ * AtlasCloud's image catalogue.
+ *
+ * The catalogue lists every model the provider serves, so only the image ones
+ * are kept: the video, 3D and audio models have no runtime here. AtlasCloud has
+ * one capability for all of them — the flat `image` capability the app uses for
+ * every model that makes a picture. What separates a text-to-image model from
+ * an edit model is not a capability but the request itself: an edit model takes
+ * an input image, and that is recorded in the metadata (see atlasCloudCatalogue).
+ *
+ * The rows land inactive (newRowsActive: false): the catalogue says which
+ * models exist, not that they work, and an administrator decides which ones run.
+ */
+export function mapAtlasCatalog(data: unknown[]): MappedCatalog {
+  const models: CatalogModel[] = [];
+  const skippedByType: Record<string, number> = {};
+  for (const raw of data) {
+    const row = raw as Row;
+    const id = str(row.model);
+    if (!id) continue;
+    const type = String(row.type ?? "");
+    if (type !== "Image") {
+      skippedByType[type] = (skippedByType[type] ?? 0) + 1;
+      continue;
+    }
+    const categories = Array.isArray(row.categories)
+      ? row.categories.filter((c): c is string => typeof c === "string")
+      : [];
+    const model = baseModel({ id, name: str(row.displayName) ?? id }, ["image"]);
+    model.description = null;
+    const price = (row.price ?? {}) as Row;
+    const actual = (price.actual ?? {}) as Row;
+    const basePrice = typeof actual.base_price === "string" || typeof actual.base_price === "number"
+      ? Number(actual.base_price)
+      : null;
+    model.metadata = {
+      atlas: {
+        categories,
+        edit: atlasCategoriesAreEdit(categories),
+        schema_url: str(row.schema),
+        ...(basePrice !== null && Number.isFinite(basePrice) ? { price_per_image: basePrice } : {}),
+      },
+    };
+    models.push(model);
+  }
+  return {
+    models,
+    skippedByType,
+    managedCapabilities: ["image"],
+    additiveCapabilities: true,
+    newRowsActive: false,
+  };
 }

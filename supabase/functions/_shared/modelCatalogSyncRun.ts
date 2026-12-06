@@ -1,13 +1,14 @@
 import {
-  type ExistingModelRow, type MappedCatalog, type ModelUpdate, mapAnthropicCatalog, mapDeepSeekCatalog, mapGeminiCatalog,
+  type ExistingModelRow, type MappedCatalog, type ModelUpdate, mapAnthropicCatalog, mapAtlasCatalog, mapDeepSeekCatalog, mapGeminiCatalog,
   mapIdOnlyChatCatalog, mapOpenAICatalog, mapOpenRouterCatalog, mapVercelCatalog, mapXaiCatalog, planCatalogSync,
 } from "./modelCatalogSync.ts";
+import { ATLAS_CATALOGUE_URL, readAtlasModelFacts, type AtlasModelFacts } from "./atlasCloudCatalogue.ts";
 import { resolveProviderKey } from "./providerKeys.ts";
 import { ProviderReadError } from "./providerEndpoint.ts";
 import { providerFetch } from './providerUrlPolicy.ts';
 
 export const SYNCABLE_PROVIDERS = [
-  "vercel", "openrouter", "deepseek", "claude", "gemini", "openai", "zai", "minimax", "xai",
+  "vercel", "openrouter", "deepseek", "claude", "gemini", "openai", "zai", "minimax", "xai", "atlascloud",
 ] as const;
 
 /**
@@ -79,6 +80,20 @@ interface CatalogueSource {
   needsKey: boolean;
   list(body: unknown): unknown[];
   map(data: unknown[]): MappedCatalog;
+  /**
+   * Reads the facts a catalogue carries OUTSIDE its own list.
+   *
+   * AtlasCloud's per-model schemas say what a request looks like (the shape
+   * field, the input image field, whether the output can be base64). They are
+   * read here, at sync time, and stored on the row, so a generation never has
+   * to fetch a schema. The read is bounded and a model it could not read keeps
+   * the fallback the request path already had.
+   */
+  enrich?(
+    catalogue: MappedCatalog,
+    existing: ExistingModelRow[],
+    ctx: { fetchImpl: typeof fetch; signal?: AbortSignal },
+  ): Promise<MappedCatalog>;
 }
 const dataList = (body: unknown) => {
   const data = (body as { data?: unknown } | null)?.data;
@@ -120,7 +135,70 @@ const CATALOGUE: Record<string, CatalogueSource> = {
   zai: { request: bearer("https://api.z.ai/api/paas/v4/models"), needsKey: true, list: dataList, map: mapIdOnlyChatCatalog },
   minimax: { request: bearer("https://api.minimax.io/v1/models"), needsKey: true, list: dataList, map: mapIdOnlyChatCatalog },
   xai: { request: bearer("https://api.x.ai/v1/models"), needsKey: true, list: dataList, map: mapXaiCatalog },
+  atlascloud: {
+    // The catalogue is public: AtlasCloud asks for no key to list its models.
+    request: () => ({ url: ATLAS_CATALOGUE_URL, headers: {} as Record<string, string> }),
+    needsKey: false,
+    list: dataList,
+    map: mapAtlasCatalog,
+    enrich: enrichAtlasCatalog,
+  },
 };
+
+/**
+ * Reads the per-model schema facts of an AtlasCloud catalogue and stores them
+ * on the rows.
+ *
+ * Only the models whose facts are not stored yet are read, so a sync that runs
+ * again does not fetch the same documents again. The read is bounded (a
+ * timeout per request, a concurrency cap and a wall-clock budget), and a schema
+ * that could not be read leaves that model's row without facts: its request
+ * then falls back to what it used before this change.
+ */
+async function enrichAtlasCatalog(
+  catalogue: MappedCatalog,
+  existing: ExistingModelRow[],
+  ctx: { fetchImpl: typeof fetch; signal?: AbortSignal },
+): Promise<MappedCatalog> {
+  const storedByModelId = new Map(existing.map((row) => [row.model_id, row]));
+  const pending: string[] = [];
+  for (const model of catalogue.models) {
+    const stored = storedByModelId.get(model.model_id);
+    const storedAtlas = atlasMeta(stored?.metadata);
+    const facts = atlasFacts(storedAtlas);
+    // The stored facts are carried into the new metadata: a catalogue refresh
+    // must not drop what the previous sync learned about the model.
+    model.metadata = { ...model.metadata, atlas: { ...(model.metadata.atlas as Record<string, unknown>), ...(storedAtlas ?? {}) } };
+    if (!facts) pending.push(model.model_id);
+  }
+  if (!pending.length) return catalogue;
+
+  const read = await readAtlasModelFacts(pending, {
+    fetchImpl: ctx.fetchImpl,
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+  });
+  for (const model of catalogue.models) {
+    const facts = read.get(model.model_id);
+    if (!facts) continue;
+    model.metadata = { ...model.metadata, atlas: { ...(model.metadata.atlas as Record<string, unknown>), ...facts } };
+  }
+  return catalogue;
+}
+
+/** The `atlas` part of a model's stored metadata. */
+function atlasMeta(metadata: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
+  const atlas = metadata?.atlas;
+  return atlas && typeof atlas === "object" && !Array.isArray(atlas) ? (atlas as Record<string, unknown>) : null;
+}
+
+/** The schema facts of a stored `atlas` metadata part, or null when it has none. */
+function atlasFacts(atlas: Record<string, unknown> | null): AtlasModelFacts | null {
+  if (!atlas) return null;
+  if (typeof atlas.ratio_field !== "string" && !atlas.input_image_field && atlas.allows_base64_output === undefined) {
+    return null;
+  }
+  return atlas as unknown as AtlasModelFacts;
+}
 
 type DbError = { message: string; code?: string } | null;
 type DbResult = { data: unknown; error: DbError };
@@ -441,6 +519,16 @@ export async function runCatalogSync(
   if (existingError) throw new ProviderReadError("ai_models read failed");
   const existing = (existingData ?? []) as ExistingModelRow[];
 
+  // Some catalogues carry facts outside their own list (AtlasCloud's per-model
+  // schemas). They are read now, while the sync is running, and stored on the
+  // rows the sync is about to write.
+  if (source?.enrich) {
+    mapped = await source.enrich(mapped, existing, {
+      fetchImpl,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+  }
+
   const plan = planCatalogSync(existing, mapped, inUse);
   const now = new Date().toISOString();
   // Every row carries the same columns: a PostgREST bulk upsert nulls any a row omits.
@@ -453,7 +541,10 @@ export async function runCatalogSync(
   });
   const deactivated = existing.filter((r) => plan.deactivateIds.includes(r.id));
   const existingById = new Map(existing.map((r) => [r.id, r]));
-  const insertRows = plan.inserts.map((m) => row({ ...m, is_active: true }));
+  // A catalogue nobody has verified yet (AtlasCloud) adds its models inactive:
+  // the catalogue says which models exist, not that they work.
+  const newRowsActive = mapped.newRowsActive !== false;
+  const insertRows = plan.inserts.map((m) => row({ ...m, is_active: newRowsActive }));
   const dryRun = options.dryRun === true;
   let addedCount = plan.inserts.length;
   let reactivatedCount = plan.updates.filter((u) => u.reactivate).length;

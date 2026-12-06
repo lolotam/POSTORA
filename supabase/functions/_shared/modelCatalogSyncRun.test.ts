@@ -1272,3 +1272,89 @@ Deno.test("Issue #666: a stamp that hangs past the drain bound is never reported
   );
   assertEquals(state.stampSettled, false);
 });
+
+/** The AtlasCloud catalogue and one schema, as the sync reads them. */
+const atlasFetch = (data: unknown[], schema: unknown) =>
+  (async (url: string) => {
+    if (String(url).includes("/api/v1/models")) {
+      return new Response(JSON.stringify({ code: "200", data }), { status: 200 });
+    }
+    return new Response(JSON.stringify(schema), { status: 200 });
+  }) as typeof fetch;
+
+const ATLAS_CATALOGUE = [
+  { model: "google/nano-banana-2/text-to-image", type: "Image", displayName: "Nano Banana 2", categories: ["TEXT-TO-IMAGE"] },
+  { model: "google/nano-banana-2/edit", type: "Image", displayName: "Nano Banana 2 Edit", categories: ["IMAGE-TO-IMAGE"] },
+];
+
+const ATLAS_SCHEMA = {
+  components: {
+    schemas: {
+      Input: {
+        required: ["model", "prompt", "images"],
+        properties: {
+          model: { type: "string" },
+          prompt: { type: "string" },
+          images: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 10 },
+          size: { type: "string", enum: ["1024x1024", "2048x1152"] },
+          enable_base64_output: { type: "boolean" },
+        },
+      },
+    },
+  },
+};
+
+Deno.test("the AtlasCloud sync adds its models inactive and stores what the schema says", async () => {
+  const { db, writes } = fakeDb({ models: [], settings: [] });
+  const report = await runCatalogSync(db, "atlascloud", atlasFetch(ATLAS_CATALOGUE, ATLAS_SCHEMA));
+  assertEquals(report.added, 2);
+  const rows = upsertedRows(writes);
+  // The catalogue says which models exist, not that they work.
+  assertEquals(rows.map((r) => r.is_active), [false, false]);
+  assertEquals(rows.map((r) => r.capabilities), [["image"], ["image"]]);
+  const atlas = (rows[0].metadata as Record<string, Record<string, unknown>>).atlas;
+  assertEquals(atlas.ratio_field, "size");
+  assertEquals(atlas.size_values, ["1024x1024", "2048x1152"]);
+  assertEquals(atlas.input_image_field, "images");
+  assertEquals(atlas.input_image_is_array, true);
+  assertEquals(atlas.allows_base64_output, true);
+  assertEquals(atlas.categories, ["TEXT-TO-IMAGE"]);
+});
+
+Deno.test("an AtlasCloud model an administrator turned off stays off", async () => {
+  const models = [{
+    id: "1", model_id: "google/nano-banana-2/text-to-image", name: "Nano Banana 2", description: null,
+    is_active: false, capabilities: ["image"], context_limit: null, cost_per_1m_input_tokens: null,
+    cost_per_1m_output_tokens: null, metadata: {}, updated_at: "2026-12-07T00:00:00.000Z",
+  }];
+  const { db } = fakeDb({ models, settings: [] });
+  const report = await runCatalogSync(db, "atlascloud", atlasFetch(ATLAS_CATALOGUE, ATLAS_SCHEMA));
+  // Only the model the catalogue adds is new; the one the administrator turned
+  // off is not turned on again.
+  assertEquals(report.added, 1);
+  assertEquals(models[0].is_active, false);
+});
+
+Deno.test("the AtlasCloud sync keeps the schema facts it already stored", async () => {
+  const models = [{
+    id: "1", model_id: "google/nano-banana-2/text-to-image", name: "Nano Banana 2", description: null,
+    is_active: true, capabilities: ["image"], context_limit: null, cost_per_1m_input_tokens: null,
+    cost_per_1m_output_tokens: null,
+    metadata: { atlas: { ratio_field: "aspect_ratio", aspect_ratio_values: ["1:1"] } },
+    updated_at: "2026-12-07T00:00:00.000Z",
+  }];
+  let asked = 0;
+  const fetchImpl = (async (url: string) => {
+    if (String(url).includes("/api/v1/models")) {
+      return new Response(JSON.stringify({ code: "200", data: [ATLAS_CATALOGUE[0]] }), { status: 200 });
+    }
+    asked++;
+    return new Response(JSON.stringify(ATLAS_SCHEMA), { status: 200 });
+  }) as typeof fetch;
+  const { db } = fakeDb({ models, settings: [] });
+  await runCatalogSync(db, "atlascloud", fetchImpl);
+  // The facts are known, so the schema is not read again.
+  assertEquals(asked, 0);
+  assertEquals((models[0].metadata as Record<string, Record<string, unknown>>).atlas.aspect_ratio_values, ["1:1"]);
+});
+
