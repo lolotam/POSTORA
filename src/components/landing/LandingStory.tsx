@@ -7,12 +7,10 @@ import { useGSAP } from "@gsap/react";
 import { Heart, MessageCircle, Send, Link2, UserPlus, Sparkles, Download, Bot } from "lucide-react";
 import { PlatformIcon } from "@/components/PlatformIcon";
 import type { Platform } from "@/lib/types";
+import { HAND_PHONE_HEIGHT, HAND_PHONE_SRC, HAND_PHONE_WIDTH, SCREEN_BOX } from "./phoneFrame";
 
 gsap.registerPlugin(ScrollTrigger, useGSAP);
 
-// Screen rectangle of the phone inside /landing/hand-phone.webp, as a share of the image.
-// Measured on the generated image; change both together if the image is replaced.
-const SCREEN_BOX = { left: "26.3%", top: "9.1%", width: "48.4%", height: "78.1%" };
 
 // Desktop with motion allowed gets the pinned, scrubbed stage. It matches the Tailwind
 // `motion-safe:lg:` variants that switch between the stage and the stacked list below.
@@ -178,7 +176,7 @@ function CrmScreen({ copy }: { copy: StoryCopy }) {
       <div className="flex-1 space-y-1.5 p-3">
         {contacts.map((c) => (
           <div
-            key={c.name}
+            key={c.platform}
             className={`story-crm-row flex items-center gap-2 rounded-lg px-2 py-1.5 ${c.isNew ? "bg-emerald-50 ring-1 ring-emerald-300" : "bg-neutral-50"}`}
           >
             <PlatformIcon platform={c.platform} size="sm" />
@@ -269,6 +267,8 @@ function StoryBackdrop() {
   return (
     <img
       src="/landing/hero-bg.webp"
+      width={1920}
+      height={1080}
       alt=""
       aria-hidden="true"
       className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-60"
@@ -385,7 +385,9 @@ export default function LandingStory() {
       });
       return () => mm.revert();
     },
-    { scope: stage },
+    // Rebuild on a language change: the copy re-renders, and the timeline must start from the
+    // hidden state again instead of leaving every step visible.
+    { scope: stage, dependencies: [i18n.language], revertOnUpdate: true },
   );
 
   return (
@@ -400,7 +402,7 @@ export default function LandingStory() {
         <div className="relative container mx-auto grid h-full grid-cols-2 items-center gap-10 px-6">
           <div className="relative h-56">
             {copy.steps.map((step, i) => (
-              <div key={step.title} className="story-step absolute inset-0">
+              <div key={step.screen} className="story-step absolute inset-0">
                 <span className="text-sm font-semibold text-violet-700">{`0${i + 1}`}</span>
                 <h2 className="mt-2 text-5xl font-bold tracking-tight">{step.title}</h2>
                 <p className="mt-4 max-w-md text-lg text-neutral-600">{step.body}</p>
@@ -410,7 +412,15 @@ export default function LandingStory() {
 
           <div className="relative mx-auto w-full max-w-[420px] rounded-[2.5rem] bg-[#FCEFE1] shadow-2xl shadow-amber-900/10" dir="ltr">
             {/* The card colour matches the photo's own backdrop (#FCEFE1), so the photo reads as part of the card. */}
-            <img src="/landing/hand-phone.webp" alt="" aria-hidden="true" className="block w-full select-none rounded-[2.5rem]" decoding="async" />
+            <img
+              src={HAND_PHONE_SRC}
+              width={HAND_PHONE_WIDTH}
+              height={HAND_PHONE_HEIGHT}
+              alt=""
+              aria-hidden="true"
+              className="block h-auto w-full select-none rounded-[2.5rem]"
+              decoding="async"
+            />
 
             <div className="absolute overflow-hidden rounded-[2.2rem] bg-white" style={SCREEN_BOX} dir={dir}>
               {STAGE_SCREENS.map((s, i) => (
@@ -450,7 +460,7 @@ export default function LandingStory() {
         <StoryBackdrop />
         <ol className="relative container mx-auto space-y-16 px-6 py-16">
           {copy.steps.map((step, i) => (
-            <li key={step.title} className="grid items-center gap-8 md:grid-cols-2">
+            <li key={step.screen} className="grid items-center gap-8 md:grid-cols-2">
               <div>
                 <span className="text-sm font-semibold text-violet-700">{`0${i + 1}`}</span>
                 <h2 className="mt-2 text-3xl font-bold tracking-tight md:text-4xl">{step.title}</h2>

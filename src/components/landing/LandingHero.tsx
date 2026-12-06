@@ -1,19 +1,19 @@
 import { useRef } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import gsap from "gsap";
+import { ScrollTrigger } from "gsap/ScrollTrigger";
 import { useGSAP } from "@gsap/react";
 import { ArrowRight, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { PlatformIcon, getPlatformName } from "@/components/PlatformIcon";
 import type { Platform } from "@/lib/types";
+import { HAND_PHONE_HEIGHT, HAND_PHONE_SRC, HAND_PHONE_WIDTH, SCREEN_BOX } from "./phoneFrame";
 
-gsap.registerPlugin(useGSAP);
+gsap.registerPlugin(ScrollTrigger, useGSAP);
 
 const SIGNUP_URL = "https://postora.cloud/auth?mode=signup";
 const DOCS_URL = "https://postora.cloud/docs";
 
-// Screen rectangle of the phone inside /landing/hand-phone.webp (same image as the story section).
-const SCREEN_BOX = { left: "26.3%", top: "9.1%", width: "48.4%", height: "78.1%" };
 
 // The nine publishing platforms, then WhatsApp, where Postora answers customers rather than publishes.
 const PLATFORMS: Platform[] = ["instagram", "facebook", "tiktok", "twitter", "linkedin", "youtube", "pinterest", "threads", "bluesky", "whatsapp"];
@@ -80,7 +80,7 @@ export default function LandingHero() {
           .from(".hero-bubble", { autoAlpha: 0, scale: 0.5, stagger: 0.12, duration: 0.6, ease: "back.out(1.8)" }, 0.8);
 
         // Gentle idle float; each bubble gets its own amplitude and pace so they never move in step.
-        gsap.utils.toArray<HTMLElement>(".hero-bubble").forEach((el, i) => {
+        const floats = gsap.utils.toArray<HTMLElement>(".hero-bubble").map((el, i) =>
           gsap.to(el, {
             y: i % 2 === 0 ? -10 : 10,
             duration: 2.4 + i * 0.35,
@@ -88,7 +88,15 @@ export default function LandingHero() {
             repeat: -1,
             yoyo: true,
             delay: 1.6 + i * 0.1,
-          });
+          }),
+        );
+
+        // Pause the float while the hero is off screen, so it does not keep a frame loop running.
+        ScrollTrigger.create({
+          trigger: root.current,
+          start: "top bottom",
+          end: "bottom top",
+          onToggle: (self) => floats.forEach((tween) => (self.isActive ? tween.resume() : tween.pause())),
         });
       });
       return () => mm.revert();
@@ -108,7 +116,8 @@ export default function LandingHero() {
         alt=""
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-70"
-        fetchPriority="high"
+        width={1920}
+        height={1080}
       />
 
       <div className="relative container mx-auto grid items-center gap-12 px-6 pt-16 pb-10 lg:grid-cols-2 lg:pt-24">
@@ -190,11 +199,12 @@ export default function LandingHero() {
         <div className="hero-phone relative mx-auto w-full max-w-[300px] sm:max-w-[360px]" dir="ltr">
           <div className="rounded-[2.5rem] bg-[#FCEFE1] shadow-2xl shadow-amber-900/10">
             <img
-              src="/landing/hand-phone.webp"
+              src={HAND_PHONE_SRC}
+              width={HAND_PHONE_WIDTH}
+              height={HAND_PHONE_HEIGHT}
               alt=""
               aria-hidden="true"
-              className="block w-full select-none rounded-[2.5rem]"
-              fetchPriority="high"
+              className="block h-auto w-full select-none rounded-[2.5rem]"
             />
           </div>
 
