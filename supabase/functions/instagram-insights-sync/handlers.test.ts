@@ -518,7 +518,7 @@ Deno.test("an account with no capability record is repaired and the enqueue is r
   ];
   // The login kind comes from a server-owned record, never from a column the
   // account owner can edit.
-  probe.receiptRow = { login_kind: "direct" };
+  probe.receiptRow = { login_kind: "direct", committed_at: "2026-12-06T00:00:00+00:00" };
 
   const handler = await loadRoute(probe);
 
@@ -555,8 +555,10 @@ Deno.test("an account with no capability record is repaired and the enqueue is r
 
   // The repair read the account row and the server-owned records with the
   // service client, never with the caller's bearer. The commit receipt
-  // states the login kind, so the binding is never read.
-  assertEquals(probe.settingReads.length, 5);
+  // states the login kind, so the binding is never read. Both receipt
+  // columns are read, because the newest receipt across both of them is the
+  // one that describes the account now.
+  assertEquals(probe.settingReads.length, 6);
   for (const read of probe.settingReads) {
     assertEquals(read.clientKey, SERVICE_ROLE_KEY);
   }

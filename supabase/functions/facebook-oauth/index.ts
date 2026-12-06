@@ -1619,6 +1619,19 @@ Deno.serve(async (req) => {
       // The fence is taken BEFORE the first provider call and before the
       // account row is overwritten.
       const fences = await captureOwnerCapabilityFences(supabase, user_id);
+      if (!fences) {
+        // The fence could not be read. The write is conditioned on it, so the
+        // connection is refused instead of committing against the generation
+        // that a newer callback left behind.
+        console.error("facebook-oauth capability fence refused:", {
+          event: "instagram_capability_fence_refused",
+          social_account_id: page_id,
+        });
+        return new Response(JSON.stringify({ error: "capability_fence_unavailable" }), {
+          status: 503,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
 
       const pagesResponse = await fetch(
         `https://graph.facebook.com/v18.0/me/accounts?fields=id,name,access_token,picture,instagram_business_account&access_token=${provider_token}`
@@ -1835,6 +1848,16 @@ Deno.serve(async (req) => {
         // The fence is taken BEFORE the first provider call of this branch
         // and before the account row is overwritten.
         const fences = await captureOwnerCapabilityFences(supabase, user_id);
+        if (!fences) {
+          console.error("facebook-oauth capability fence refused:", {
+            event: "instagram_capability_fence_refused",
+            social_account_id: page.id,
+          });
+          return new Response(JSON.stringify({ error: "capability_fence_unavailable" }), {
+            status: 503,
+            headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
+        }
 
         const pictureResponse = await fetch(
           `https://graph.facebook.com/v18.0/${page.id}/picture?redirect=false&type=large&access_token=${page.access_token}`
@@ -1990,6 +2013,16 @@ Deno.serve(async (req) => {
       // The fence is taken BEFORE the provider exchange and before the
       // account row is overwritten.
       const fences = await captureOwnerCapabilityFences(supabase, user_id);
+      if (!fences) {
+        console.error("facebook-oauth capability fence refused:", {
+          event: "instagram_capability_fence_refused",
+          social_account_id: instagram_account_id,
+        });
+        return new Response(JSON.stringify({ error: "capability_fence_unavailable" }), {
+          status: 503,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
 
       const { token: longLivedToken, expiresAt } = await exchangeForLongLivedToken(provider_token);
 

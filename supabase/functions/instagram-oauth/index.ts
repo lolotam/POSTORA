@@ -815,6 +815,18 @@ Deno.serve(async (req) => {
     try {
       // The fence is taken BEFORE the provider exchange.
       const fences = await captureOwnerCapabilityFences(createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY), payload.user_id);
+      if (!fences) {
+        // The fence could not be read, so the write cannot be conditioned on
+        // it. The callback refuses instead of adopting the generation that a
+        // newer callback left behind.
+        console.error("instagram-oauth capability fence refused:", {
+          event: "instagram_capability_fence_refused",
+        });
+        return Response.redirect(
+          appendQuery(returnTo, { error: "capability_fence_unavailable" }),
+          302,
+        );
+      }
       const identity = await exchangeDirectIdentity(code);
       if (identity.kind === "personal") {
         return Response.redirect(
@@ -982,6 +994,12 @@ Deno.serve(async (req) => {
 
       // The fence is taken BEFORE the provider exchange.
       const fences = await captureOwnerCapabilityFences(createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY), user_id);
+      if (!fences) {
+        console.error("instagram-oauth capability fence refused:", {
+          event: "instagram_capability_fence_refused",
+        });
+        return jsonResponse(req, { error: "capability_fence_unavailable" }, 503);
+      }
       const identity = await exchangeDirectIdentity(code);
       if (identity.kind === "personal") {
         return jsonResponse(req, {
