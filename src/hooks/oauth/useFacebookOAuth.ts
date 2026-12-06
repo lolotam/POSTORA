@@ -66,6 +66,13 @@ export interface OAuthConnectOptions {
   mode?: "connect" | "reconnect";
   /** The owned account a reconnect targets. */
   socialAccountId?: string;
+  /**
+   * Where the browser lands after the provider comes back.
+   *
+   * It has to be an absolute URL on this origin: the server accepts only
+   * `https://*.postora.cloud` targets, so a relative path is refused.
+   */
+  returnTo?: string;
 }
 
 
@@ -103,7 +110,7 @@ export function useFacebookOAuth(
           action: "authorize",
           target_platform: targetPlatform === "instagram" ? "instagram" : "facebook",
           social_profile_id: profileId,
-          return_to: `${window.location.origin}/profiles`,
+          return_to: options.returnTo ?? `${window.location.origin}/profiles`,
           ...(options.mode === "reconnect" && options.socialAccountId
             ? { intent: "reconnect", target_social_account_id: options.socialAccountId }
             : {}),

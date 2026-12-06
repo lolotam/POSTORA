@@ -222,11 +222,15 @@ export interface InstagramInsightsSyncDeps {
    * Builds the owner store for one verified token. The token is the SAME
    * bearer that was verified, and it is used unchanged, so the database sees
    * the caller's own identity.
+   *
+   * The verified owner id travels with it: the store needs it for the
+   * capability bootstrap, which runs with the service role because the
+   * capability writes are service-only.
    */
   /** Only a verified service credential may select an explicit owner; JWT intake is unchanged. */
   readonly authenticateServiceOwner?: (request: Request, userId: string) => Promise<string | null>;
   readonly createServiceOwnerStore?: (userId: string) => OwnerCollectionStore;
-  readonly createOwnerStore: (verifiedToken: string) => OwnerCollectionStore;
+  readonly createOwnerStore: (verifiedToken: string, userId: string) => OwnerCollectionStore;
   /**
    * The service ports of the drain action. Absent means that no service
    * credential is configured, and a drain request is refused.
@@ -1095,6 +1099,7 @@ export function createInstagramInsightsSyncHandler(
 
     // --- The verified identity -----------------------------------------
     let serviceOwner: string | null = null;
+    let verifiedOwnerId: string | null = null;
     if (intake.action === "enqueue" && intake.user_id !== undefined) {
       if (!deps.authenticateServiceOwner || !deps.createServiceOwnerStore || intake.mode !== "normal") return await refuse(400, "invalid_request");
       const verified = await runBounded(() => deps.authenticateServiceOwner!(request, intake.user_id!), dependencyCeiling(deadline));
@@ -1107,6 +1112,7 @@ export function createInstagramInsightsSyncHandler(
       if (!claimsOutcome.ok) return await refuse(503, "request_unavailable");
       const owner = parseVerifiedOwner(claimsOutcome.value);
       if (!owner) return await refuse(401, "unauthorized");
+      verifiedOwnerId = owner.userId;
       context.userId = owner.userId;
     }
 
@@ -1123,7 +1129,9 @@ export function createInstagramInsightsSyncHandler(
 
     let store: OwnerCollectionStore;
     try {
-      store = serviceOwner ? deps.createServiceOwnerStore!(serviceOwner) : deps.createOwnerStore(token);
+      store = serviceOwner
+        ? deps.createServiceOwnerStore!(serviceOwner)
+        : deps.createOwnerStore(token, verifiedOwnerId!);
     } catch {
       return await refuse(503, "request_unavailable");
     }

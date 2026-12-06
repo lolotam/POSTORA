@@ -286,8 +286,8 @@ jobs:
       - name: Typecheck and test competitor discovery (brand-scrape)
         run: |
           set -euo pipefail
-          deno check --no-config --import-map=scripts/ci/deno-analytics.import-map.json --lock=scripts/ci/deno-analytics.lock --frozen --node-modules-dir=none supabase/functions/brand-scrape/index.ts supabase/functions/brand-scrape/releaseContract.test.ts supabase/functions/brand-scrape/facebookPublicPage.test.ts
-          deno test --no-config --import-map=scripts/ci/deno-analytics.import-map.json --lock=scripts/ci/deno-analytics.lock --frozen --node-modules-dir=none --allow-env --allow-read=supabase/functions/brand-scrape/index.ts supabase/functions/brand-scrape/releaseContract.test.ts supabase/functions/brand-scrape/facebookPublicPage.test.ts
+          deno check --no-config --import-map=scripts/ci/deno-analytics.import-map.json --lock=scripts/ci/deno-analytics.lock --frozen --node-modules-dir=none supabase/functions/brand-scrape/index.ts supabase/functions/brand-scrape/instagramDiscovery.ts supabase/functions/brand-scrape/instagramDiscovery.test.ts supabase/functions/brand-scrape/releaseContract.test.ts supabase/functions/brand-scrape/facebookPublicPage.test.ts
+          deno test --no-config --import-map=scripts/ci/deno-analytics.import-map.json --lock=scripts/ci/deno-analytics.lock --frozen --node-modules-dir=none --allow-env --allow-read=supabase/functions/brand-scrape/index.ts supabase/functions/brand-scrape/instagramDiscovery.test.ts supabase/functions/brand-scrape/releaseContract.test.ts supabase/functions/brand-scrape/facebookPublicPage.test.ts
 
       - name: Typecheck and test legacy analytics bootstrap
         run: |
@@ -634,6 +634,9 @@ jobs:
             supabase/functions/refresh-tokens/protectedPageReconciliation.test.ts
             supabase/functions/instagram-oauth/protectedDirectRefusal.test.ts
             supabase/functions/instagram-oauth/directPermissions.test.ts
+            supabase/functions/_shared/instagramCapabilityLifecycle.test.ts
+            supabase/functions/_shared/instagramAccountFence.test.ts
+            supabase/functions/_shared/metaPermissionList.test.ts
             supabase/functions/_shared/pageLinkedInstagramPermissions.test.ts
             supabase/functions/send-token-failure-alert/protectedGrantAlert.test.ts
           )
@@ -644,6 +647,27 @@ jobs:
             fi
           done
           deno test --no-config --import-map=scripts/ci/deno-analytics.import-map.json --lock=scripts/ci/deno-analytics.lock --frozen --node-modules-dir=none "${tests[@]}"
+
+      - name: Typecheck the Instagram and Facebook OAuth writers
+        run: |
+          set -euo pipefail
+          modules=(
+            supabase/functions/_shared/instagramCapabilityLifecycle.ts
+            supabase/functions/_shared/instagramAccountFence.ts
+            supabase/functions/_shared/metaPermissionList.ts
+            supabase/functions/_shared/pageLinkedPermissionEvidence.ts
+            supabase/functions/_shared/serviceTableRead.ts
+            supabase/functions/instagram-oauth/index.ts
+            supabase/functions/facebook-oauth/index.ts
+            supabase/functions/instagram-business-oauth/index.ts
+          )
+          for file in "${modules[@]}"; do
+            if [ ! -f "${file}" ]; then
+              echo "Instagram OAuth writer file is required: ${file}"
+              exit 1
+            fi
+          done
+          deno check --no-config --import-map=scripts/ci/deno-analytics.import-map.json --lock=scripts/ci/deno-analytics.lock --frozen --node-modules-dir=none "${modules[@]}"
 
       - name: Typecheck and test actual protected Meta request handlers
         env:

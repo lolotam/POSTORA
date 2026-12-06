@@ -7,7 +7,7 @@ import type { ViewerCandidate } from "../_shared/instagramDiscoveryViewer.ts";
 import { CredentialStoreError } from "../_shared/facebookUserCredentialStore.ts";
 import { normalizeCompetitorHandle } from "../competitor-snapshot-sync/graphProvider.ts";
 import { calculateEngagementScore, FacebookPublicPageError, scrapeFacebookPublicPage } from "./facebookPublicPage.ts";
-import { discoveryCacheKey, discoveryMedia, discoveryProfile, InstagramDiscoveryError, parseDiscoveryPlatform, resolveDiscoveryAuthority, scrapeInstagramOfficial, scrapeInstagramOwn } from "./instagramDiscovery.ts";
+import { discoveryCacheKey, discoveryMedia, discoveryProfile, discoveryRefusalMessage, InstagramDiscoveryError, parseDiscoveryPlatform, resolveDiscoveryAuthority, scrapeInstagramOfficial, scrapeInstagramOwn } from "./instagramDiscovery.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -388,7 +388,7 @@ Deno.serve(async (req) => {
       const authority = discoveryContext?.authority;
       let reconnectWarning: string | null = null;
       try {
-        if (!authority) throw new InstagramDiscoveryError(discoveryContext?.refusalCode ?? "IG_RECONNECT_REQUIRED", "Reconnect Instagram to enable official competitor data.");
+        if (!authority) throw new InstagramDiscoveryError(discoveryContext?.refusalCode ?? "IG_RECONNECT_REQUIRED", discoveryRefusalMessage(discoveryContext?.refusalCode ?? null));
         if (authority.source === "official") {
           result = await scrapeInstagramOfficial({ username: cleanUsername, viewerIgUserId: authority.account.platform_user_id,
             accessToken: authority.token, maxPosts, apiVersion: Deno.env.get("FACEBOOK_GRAPH_API_VERSION"), fetchFn: metaFetch });
@@ -408,11 +408,11 @@ Deno.serve(async (req) => {
         result = await scrapeInstagramApify(cleanUsername, apifyToken, actorId, maxPosts);
         strategyUsed = "apify";
         apiEndpoint = actorId;
-        if (error.code === "IG_INSIGHTS_SCOPE_MISSING" || error.code === "IG_RECONNECT_REQUIRED") reconnectWarning = error.code;
+        if (error.code === "IG_INSIGHTS_SCOPE_MISSING" || error.code === "IG_RECONNECT_REQUIRED" || error.code === "IG_PAGE_LINK_REQUIRED") reconnectWarning = error.code;
       }
       result.source = strategyUsed;
       result.profile.source = strategyUsed;
-      if (reconnectWarning) result.warning = { code: reconnectWarning, message: "Reconnect Instagram to enable official competitor data." };
+      if (reconnectWarning) result.warning = { code: reconnectWarning, message: discoveryRefusalMessage(reconnectWarning) };
 
     } else if (platform === "facebook") {
       const fbAppId = Deno.env.get("FACEBOOK_APP_ID");

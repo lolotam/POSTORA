@@ -58,6 +58,14 @@ import {
   PROTECTED_OPERATION_BUDGET_MS,
 } from "../_shared/metaOAuthProtectedBoundary.ts";
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
+import { createServiceRpcCaller } from "../_shared/facebookUserCredentialStore.ts";
+import {
+  captureOwnerInstagramBaseline,
+  commitFencedInstagramConnection,
+  type OwnerInstagramBaseline,
+} from "../_shared/instagramCapabilityLifecycle.ts";
+import { refreshBoundPermissionEvidence } from "../_shared/pageLinkedPermissionEvidence.ts";
+import { normalizeInstagramUsername } from "../_shared/instagramAccountFence.ts";
 import {
   POST_COMMIT_DEADLINE_MS,
   permissionRpcSignal,
@@ -110,11 +118,6 @@ interface StandaloneInstagramAccount {
 // deno-lint-ignore no-explicit-any
 type AnySupabase = any;
 
-function normalizeUsername(raw: string | null | undefined): string {
-  if (!raw) return "";
-  return raw.toLowerCase().replace(/^@/, "").trim();
-}
-
 // Helper to check if Instagram via Facebook is enabled
 async function isInstagramViaFacebookEnabled(supabase: AnySupabase): Promise<boolean> {
   try {
@@ -135,6 +138,11 @@ async function isInstagramViaFacebookEnabled(supabase: AnySupabase): Promise<boo
 }
 
 // Helper to merge-upsert an Instagram account by normalized username
+//
+// The write is fenced. The capability record is committed BEFORE the token is
+// written, and the account row is written under the guard of the baseline, so
+// a callback that resumed after a newer commit is refused while the newer
+// token is still intact.
 async function mergeUpsertInstagram(
   supabase: AnySupabase,
   user_id: string,
@@ -146,27 +154,23 @@ async function mergeUpsertInstagram(
   tokenExpiresAt: string | null,
   igAuthType: string,
   accountMetadata: Record<string, unknown>,
-) {
-  const normalizedIncoming = normalizeUsername(igUsername);
-
-  // Search for existing Instagram account by normalized username
-  const { data: existingAccounts } = await supabase
-    .from("social_accounts")
-    .select("id, platform_user_id, platform_username")
-    .eq("user_id", user_id)
-    .eq("platform", "instagram")
-    .eq("is_active", true);
-
-  let existingId: string | null = null;
-  if (existingAccounts && existingAccounts.length > 0) {
-    for (const acc of existingAccounts) {
-      if (normalizeUsername(acc.platform_username) === normalizedIncoming) {
-        existingId = acc.id;
-        console.log(`Found existing Instagram account by username match: ${acc.platform_username} (id: ${acc.id})`);
-        break;
-      }
-    }
-  }
+  options: {
+    /**
+     * The Facebook user token of the grant. It is the credential the official
+     * Meta competitor discovery reads through.
+     */
+    facebookUserToken?: string | null;
+    /** The moment that user token expires. */
+    facebookUserTokenExpiresAt?: string | null;
+    /**
+     * The Instagram baseline captured BEFORE the provider exchange. It holds
+     * the capability generation of every account of the owner AND the account
+     * rows themselves.
+     */
+    baseline: OwnerInstagramBaseline;
+  },
+): Promise<{ error: unknown; socialAccountId: string | null }> {
+  const normalizedIncoming = normalizeInstagramUsername(igUsername);
 
   const accountData = {
     user_id,
@@ -187,31 +191,143 @@ async function mergeUpsertInstagram(
     last_refresh_error: null,
   };
 
-  if (existingId) {
-    const { error } = await supabase
-      .from("social_accounts")
-      .update(accountData)
-      .eq("id", existingId);
-    if (error) {
-      console.error("Error updating existing Instagram account:", error);
-    } else {
-      console.log("Updated existing Instagram account (merge by username):", existingId);
-    }
-    return error;
-  } else {
-    const { error } = await supabase
-      .from("social_accounts")
-      .upsert(accountData, { onConflict: "user_id,platform,platform_user_id" });
-    if (error) {
-      console.error("Error upserting Instagram account:", error);
-    } else {
-      console.log("Upserted Instagram account:", igUsername);
-    }
-    return error;
+  const outcome = await commitFencedInstagramConnection({
+    rpc: createServiceRpcCaller(createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)),
+    client: supabase,
+    userId: user_id,
+    baseline: options.baseline,
+    target: { platformUserId: igUserId, normalizedUsername: normalizedIncoming },
+    accountData,
+    loginKind: "page_linked",
+    // This flow does not read the Meta permission list yet, so no scope is
+    // claimed here. The record stays in the unknown state until the refresh
+    // against the bound credential proves otherwise.
+    evidence: { state: "unknown" },
+    facebookUserToken: options.facebookUserToken ?? null,
+    facebookUserTokenExpiresAt: options.facebookUserTokenExpiresAt ?? null,
+    reason: "facebook_page_oauth",
+    // The binding replaces the credential and moves the generation, so the
+    // permission evidence of the bound generation is read and written after
+    // it. Without it the account could never pass the collection fence.
+    refreshEvidence: async ({ generation, socialAccountId }) => await refreshBoundPermissionEvidence({
+      rpc: createServiceRpcCaller(createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)),
+      userId: user_id,
+      socialAccountId,
+      generation,
+    }),
+  });
+
+  if (outcome.status !== "committed" || !outcome.socialAccountId) {
+    return { error: outcome.refusal ?? new Error("Instagram account write refused"), socialAccountId: null };
   }
+
+  return { error: null, socialAccountId: outcome.socialAccountId };
 }
 
-// Helper to exchange a short-lived token for a long-lived one (60 days)
+/**
+ * The identity of the standalone Instagram account that the grant of this
+ * request covers.
+ *
+ * The request body is not evidence: it names an account id, and a caller
+ * could name any id. The identity that is persisted has to come from the
+ * grant itself:
+ *
+ * - with a pending selection row, the server stored the candidate list of
+ *   that grant, so the selected id has to be one of its candidates;
+ * - without one, the grant is the provider token, so the server asks Meta
+ *   which standalone Instagram accounts that token covers.
+ *
+ * The verified identity is returned, so the persisted account carries the
+ * identity that was verified and not the one that was submitted. A failed
+ * verification is a refusal and never a fallback to the submitted identity.
+ */
+async function verifyStandaloneInstagramSelection(input: {
+  supabase: AnySupabase;
+  userId: string;
+  providerToken: string;
+  pendingSelectionId: string | null;
+  requestedInstagramAccountId: string;
+}): Promise<StandaloneInstagramAccount | null> {
+  const pendingSelectionId = input.pendingSelectionId;
+  if (pendingSelectionId) {
+    return await verifyStoredStandaloneCandidate({
+      supabase: input.supabase,
+      userId: input.userId,
+      pendingSelectionId,
+      requestedInstagramAccountId: input.requestedInstagramAccountId,
+    });
+  }
+  return await verifyProviderStandaloneCandidate({
+    providerToken: input.providerToken,
+    requestedInstagramAccountId: input.requestedInstagramAccountId,
+  });
+}
+
+/**
+ * The standalone candidate of a pending selection row.
+ *
+ * The row holds the candidate list that the grant produced, so the selected
+ * id has to be one of its candidates.
+ */
+async function verifyStoredStandaloneCandidate(input: {
+  supabase: AnySupabase;
+  userId: string;
+  pendingSelectionId: string;
+  requestedInstagramAccountId: string;
+}): Promise<StandaloneInstagramAccount | null> {
+  const row = await loadPendingSelectionRow(
+    input.supabase,
+    input.pendingSelectionId,
+    input.userId,
+  );
+  if (!row) return null;
+  const candidates = Array.isArray(row.ig_standalone_json) ? row.ig_standalone_json : [];
+  for (const candidate of candidates) {
+    if (
+      typeof candidate === "object" && candidate !== null &&
+      (candidate as { id?: unknown }).id === input.requestedInstagramAccountId
+    ) {
+      const stored = candidate as {
+        username?: unknown;
+        profile_picture_url?: unknown;
+      };
+      return {
+        id: input.requestedInstagramAccountId,
+        username: typeof stored.username === "string" ? stored.username : "",
+        profile_picture_url: typeof stored.profile_picture_url === "string"
+          ? stored.profile_picture_url
+          : undefined,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * The standalone candidate that the provider token of this request covers.
+ *
+ * The grant is the provider token, so Meta is asked which standalone
+ * Instagram accounts it covers and the selected id has to be one of them.
+ *
+ * The candidate set is derived exactly like the list this route offered the
+ * client: an Instagram account that is linked to one of the pages of the
+ * grant is a page-linked account and is not a standalone candidate. The
+ * verification therefore covers the same accounts the client was offered and
+ * not one more.
+ */
+async function verifyProviderStandaloneCandidate(input: {
+  providerToken: string;
+  requestedInstagramAccountId: string;
+}): Promise<StandaloneInstagramAccount | null> {
+  const pages = await fetchFacebookPages(input.providerToken);
+  const linkedIgIds = pageLinkedInstagramIds(pages);
+  const covered = await fetchStandaloneInstagramAccounts(input.providerToken, linkedIgIds);
+  for (const candidate of covered) {
+    if (candidate.id === input.requestedInstagramAccountId) return candidate;
+  }
+  return null;
+}
+
 async function exchangeForLongLivedToken(shortLivedToken: string): Promise<{ token: string; expiresAt: string | null }> {
   const appId = Deno.env.get("FACEBOOK_APP_ID");
   const appSecret = Deno.env.get("FACEBOOK_APP_SECRET");
@@ -347,6 +463,25 @@ async function fetchFacebookPages(
   }
 
   return [];
+}
+
+/**
+ * The Instagram accounts that are linked to one of the pages of a grant.
+ *
+ * An Instagram account that belongs to a Page is a page-linked account and
+ * not a standalone one, so the standalone list of a grant excludes it. Every
+ * place that builds the standalone list uses this helper, so the list the
+ * owner is offered and the list a selection is verified against stay the
+ * same set.
+ */
+function pageLinkedInstagramIds(pages: FacebookPage[]): Set<string> {
+  const linkedIgIds = new Set<string>();
+  for (const page of pages) {
+    if (page.instagram_business_account?.id) {
+      linkedIgIds.add(page.instagram_business_account.id);
+    }
+  }
+  return linkedIgIds;
 }
 
 async function fetchStandaloneInstagramAccounts(
@@ -722,10 +857,7 @@ async function handleFacebookGetCallback(req: Request): Promise<Response> {
 
   // Reuse existing helpers to enumerate pages + standalone IG.
   const pages = await fetchFacebookPages(longLivedUserToken);
-  const linkedIgIds = new Set<string>();
-  for (const p of pages) {
-    if (p.instagram_business_account?.id) linkedIgIds.add(p.instagram_business_account.id);
-  }
+  const linkedIgIds = pageLinkedInstagramIds(pages);
   const standaloneIg = igViaFbEnabled
     ? await fetchStandaloneInstagramAccounts(longLivedUserToken, linkedIgIds)
     : [];
@@ -1385,6 +1517,12 @@ Deno.serve(async (req) => {
 
       console.log("Storing Facebook Page:", page_id);
 
+      // The baseline is taken BEFORE the first provider call and before the
+      // account row is overwritten. It is not refused here: a Facebook Page
+      // without an Instagram companion writes no Instagram account, and that
+      // connection must not depend on an Instagram capability read.
+      const baseline = await captureOwnerInstagramBaseline(supabase, user_id);
+
       const pagesResponse = await fetch(
         `https://graph.facebook.com/v18.0/me/accounts?fields=id,name,access_token,picture,instagram_business_account&access_token=${provider_token}`
       );
@@ -1399,6 +1537,26 @@ Deno.serve(async (req) => {
         throw new Error("Page not found or you don't have access to it");
       }
 
+      // The Instagram companion is the only path of this action that writes
+      // an Instagram account. The baseline is required there, and the refusal
+      // happens BEFORE any account row is written.
+      const writesInstagramCompanion = Boolean(
+        igViaFbEnabled && selectedPage.instagram_business_account?.id,
+      );
+      if (writesInstagramCompanion && !baseline) {
+        // The baseline could not be read. The write is conditioned on it, so
+        // the connection is refused instead of committing against the
+        // generation that a newer callback left behind.
+        console.error("facebook-oauth capability fence refused:", {
+          event: "instagram_capability_fence_refused",
+          social_account_id: page_id,
+        });
+        return new Response(JSON.stringify({ error: "capability_fence_unavailable" }), {
+          status: 503,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
       const pictureResponse = await fetch(
         `https://graph.facebook.com/v18.0/${page_id}/picture?redirect=false&type=large&access_token=${selectedPage.access_token}`
       );
@@ -1408,7 +1566,7 @@ Deno.serve(async (req) => {
 
       const { token: longLivedPageToken, expiresAt: tokenExpiresAt } = await exchangeForLongLivedToken(selectedPage.access_token);
       // Also exchange user token for long-lived version (for ad account access)
-      const { token: longLivedUserToken } = await exchangeForLongLivedToken(provider_token);
+      const { token: longLivedUserToken, expiresAt: userTokenExpiresAt } = await exchangeForLongLivedToken(provider_token);
 
       const { error: fbError } = await supabase
         .from("social_accounts")
@@ -1448,10 +1606,10 @@ Deno.serve(async (req) => {
 
       // Only store Instagram if feature flag is enabled
       let hasInstagram = false;
-      if (igViaFbEnabled && selectedPage.instagram_business_account?.id) {
+      if (writesInstagramCompanion && baseline) {
         console.log("Found linked Instagram business account, storing...");
 
-        const igId = selectedPage.instagram_business_account.id;
+        const igId = selectedPage.instagram_business_account!.id;
         const igResponse = await fetch(
           `https://graph.facebook.com/v18.0/${igId}?fields=id,username,profile_picture_url&access_token=${selectedPage.access_token}`
         );
@@ -1478,6 +1636,11 @@ Deno.serve(async (req) => {
             {
               facebook_page_id: selectedPage.id,
               type: "business",
+            },
+            {
+              facebookUserToken: longLivedUserToken,
+              facebookUserTokenExpiresAt: userTokenExpiresAt,
+              baseline,
             },
           );
           hasInstagram = true;
@@ -1507,6 +1670,12 @@ Deno.serve(async (req) => {
       }
 
       console.log("store_account - fetching user info and pages");
+
+      // The baseline is taken BEFORE the first provider call of this action
+      // and before the account row is overwritten. A fence that is captured
+      // after the provider calls could already carry the generation of a
+      // newer callback, and the older grant would pass the check with it.
+      const baseline = await captureOwnerInstagramBaseline(supabase, user_id);
 
       const fbUserResponse = await fetch(
         `https://graph.facebook.com/v18.0/me?fields=id,name,picture.type(large)&access_token=${provider_token}`
@@ -1592,6 +1761,23 @@ Deno.serve(async (req) => {
         const page = pages[0];
         console.log("Auto-selecting single page:", page.name);
 
+        // The Instagram companion is the only path of this branch that writes
+        // an Instagram account. The baseline is required there, and the
+        // refusal happens BEFORE any account row is written.
+        const writesInstagramCompanion = Boolean(
+          igViaFbEnabled && page.instagram_business_account?.id,
+        );
+        if (writesInstagramCompanion && !baseline) {
+          console.error("facebook-oauth capability fence refused:", {
+            event: "instagram_capability_fence_refused",
+            social_account_id: page.id,
+          });
+          return new Response(JSON.stringify({ error: "capability_fence_unavailable" }), {
+            status: 503,
+            headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
+        }
+
         const pictureResponse = await fetch(
           `https://graph.facebook.com/v18.0/${page.id}/picture?redirect=false&type=large&access_token=${page.access_token}`
         );
@@ -1600,7 +1786,7 @@ Deno.serve(async (req) => {
 
         const { token: longLivedToken, expiresAt } = await exchangeForLongLivedToken(page.access_token);
         // Also exchange user token for long-lived version (for ad account access)
-        const { token: longLivedUserToken } = await exchangeForLongLivedToken(provider_token);
+        const { token: longLivedUserToken, expiresAt: userTokenExpiresAt } = await exchangeForLongLivedToken(provider_token);
 
         const { error: fbError } = await supabase
           .from("social_accounts")
@@ -1635,8 +1821,8 @@ Deno.serve(async (req) => {
 
         // Only store Instagram if feature flag is enabled
         let hasInstagram = false;
-        if (igViaFbEnabled && page.instagram_business_account?.id) {
-          const igId = page.instagram_business_account.id;
+        if (writesInstagramCompanion && baseline) {
+          const igId = page.instagram_business_account!.id;
           const igResponse = await fetch(
             `https://graph.facebook.com/v18.0/${igId}?fields=id,username,profile_picture_url&access_token=${longLivedToken}`
           );
@@ -1656,6 +1842,11 @@ Deno.serve(async (req) => {
               {
                 facebook_page_id: page.id,
                 type: "business",
+              },
+              {
+                facebookUserToken: longLivedUserToken,
+                facebookUserTokenExpiresAt: userTokenExpiresAt,
+                baseline,
               },
             );
             hasInstagram = true;
@@ -1677,12 +1868,7 @@ Deno.serve(async (req) => {
       // Multiple pages - tell frontend to show selection UI
       console.log("Multiple pages found, needs selection:", pages.length);
 
-      const linkedIgIds = new Set<string>();
-      for (const p of pages) {
-        if (p.instagram_business_account?.id) {
-          linkedIgIds.add(p.instagram_business_account.id);
-        }
-      }
+      const linkedIgIds = pageLinkedInstagramIds(pages);
 
       // Only fetch standalone Instagram if flag is enabled
       const standaloneIg = igViaFbEnabled
@@ -1711,27 +1897,68 @@ Deno.serve(async (req) => {
       if (!user_id || !provider_token) {
         throw new Error("Missing user_id or provider_token");
       }
-      const { instagram_account_id, instagram_username, instagram_profile_picture } = body;
+      const { instagram_account_id } = body;
       if (!instagram_account_id) {
         throw new Error("Missing instagram_account_id");
       }
 
-      console.log("Storing standalone Instagram account:", instagram_username);
+      console.log("Storing standalone Instagram account:", body.instagram_username);
+
+      // The baseline is taken BEFORE the provider exchange and before the
+      // account row is overwritten. A fence that is captured after the
+      // provider calls could already carry the generation of a newer
+      // callback, and the older grant would pass the check with it.
+      const baseline = await captureOwnerInstagramBaseline(supabase, user_id);
+      if (!baseline) {
+        console.error("facebook-oauth capability fence refused:", {
+          event: "instagram_capability_fence_refused",
+          social_account_id: instagram_account_id,
+        });
+        return new Response(JSON.stringify({ error: "capability_fence_unavailable" }), {
+          status: 503,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
+      // The request body is not evidence. It names an Instagram account id,
+      // and a caller could name any id. The identity that is persisted has
+      // to be the identity that the grant of THIS request covers, so the
+      // selected account is verified against the grant before anything is
+      // written.
+      const verifiedSelection = await verifyStandaloneInstagramSelection({
+        supabase,
+        userId: user_id,
+        providerToken: provider_token,
+        pendingSelectionId,
+        requestedInstagramAccountId: instagram_account_id,
+      });
+      if (!verifiedSelection) {
+        console.error("Standalone Instagram selection refused:", {
+          event: "facebook_standalone_selection_refused",
+          reason: "not_in_grant",
+        });
+        return new Response(JSON.stringify({
+          error: "The selected Instagram account is not part of the authorized Facebook selection.",
+        }), {
+          status: 403,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
 
       const { token: longLivedToken, expiresAt } = await exchangeForLongLivedToken(provider_token);
 
       const avatarUrl = await cacheAvatarToCdn(
-        instagram_profile_picture || null,
+        verifiedSelection.profile_picture_url || null,
         user_id,
         "instagram",
-        instagram_account_id,
+        verifiedSelection.id,
       );
 
-      const igError = await mergeUpsertInstagram(
+      const igResult = await mergeUpsertInstagram(
         supabase,
         user_id,
-        instagram_account_id,
-        instagram_username,
+        verifiedSelection.id,
+        verifiedSelection.username,
         longLivedToken,
         avatarUrl,
         social_profile_id,
@@ -1740,13 +1967,21 @@ Deno.serve(async (req) => {
         {
           type: "standalone_business",
         },
+        {
+          // The provider token of this route is the Facebook user token of the
+          // grant, so it is the credential the official Meta competitor
+          // discovery needs.
+          facebookUserToken: longLivedToken,
+          facebookUserTokenExpiresAt: expiresAt,
+          baseline,
+        },
       );
 
-      if (igError) {
-        throw igError;
+      if (igResult.error) {
+        throw igResult.error;
       }
 
-      console.log("Standalone Instagram account stored:", instagram_username);
+      console.log("Standalone Instagram account stored:", verifiedSelection.username);
 
       if (pendingSelectionId) {
         await supabase.from("oauth_pending_facebook_selections").delete().eq("id", pendingSelectionId);
@@ -1754,7 +1989,7 @@ Deno.serve(async (req) => {
 
       return new Response(JSON.stringify({
         success: true,
-        instagram_username,
+        instagram_username: verifiedSelection.username,
       }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });

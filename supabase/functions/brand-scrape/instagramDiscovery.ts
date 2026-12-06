@@ -68,7 +68,43 @@ export async function resolveDiscoveryAuthority(input: {
   const denied = accounts.some((account) => isBusinessDiscoveryViewerCandidate(account) && account.capability?.loginKind === "page_linked" &&
     account.capability.permissionReadState === "ok" && account.capability.scopesAuthoritative &&
     !account.capability.grantedScopes.includes("instagram_manage_insights"));
-  return { authority: null, cacheIdentity, refusalCode: denied ? "IG_INSIGHTS_SCOPE_MISSING" : "IG_RECONNECT_REQUIRED" };
+  if (denied) return { authority: null, cacheIdentity, refusalCode: "IG_INSIGHTS_SCOPE_MISSING" };
+
+  // The owner IS connected, but only through a direct Instagram login. The
+  // official Meta competitor discovery reads through `business_discovery`,
+  // which a direct login cannot reach: it needs a Facebook Page link. This
+  // is a different answer from "connect an Instagram account", and the
+  // client needs the difference to offer the right next step.
+  //
+  // A Page link that ALREADY exists is a reconnect, not a link: the owner did
+  // the Page step and the credential behind it has to be refreshed. So an
+  // existing page link is preferred over the direct-login answer, and a
+  // healthy direct account never hides it.
+  const hasPageLink = accounts.some((account) => account.capability?.loginKind === "page_linked");
+  // The Page-link answer needs POSITIVE evidence of a direct login. The
+  // service-recorded capability row is that evidence: `ig_auth_type` is a
+  // display column the account owner can edit from the browser, so a value
+  // that is absent, or present and says "direct", proves nothing on its own.
+  const hasDirectLogin = accounts.some((account) => account.is_active && !account.needs_reauth &&
+    account.access_token && account.capability?.loginKind === "direct");
+  return {
+    authority: null,
+    cacheIdentity,
+    refusalCode: !hasPageLink && hasDirectLogin ? "IG_PAGE_LINK_REQUIRED" : "IG_RECONNECT_REQUIRED",
+  };
+}
+
+/**
+ * The message one discovery refusal carries.
+ *
+ * The client localises the code; this is the fallback text and it names the
+ * step the owner actually has to take.
+ */
+export function discoveryRefusalMessage(code: string | null): string {
+  if (code === "IG_PAGE_LINK_REQUIRED") {
+    return "Connect your Instagram through a Facebook Page to enable official competitor data.";
+  }
+  return "Reconnect Instagram to enable official competitor data.";
 }
 
 export const DISCOVERY_PLATFORMS = ["instagram", "facebook", "tiktok", "threads"] as const;
