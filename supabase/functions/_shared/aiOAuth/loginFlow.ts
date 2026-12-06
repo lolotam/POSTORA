@@ -380,11 +380,36 @@ function parseStoredDeviceState(raw: unknown, provider: OAuthProviderId): Leased
     if (parsed?.kind !== "device_code" || parsed.provider !== provider) {
       throw new AiOAuthError("invalid_state", "device login state does not match provider");
     }
+    // Only the two known markers may pass: an unknown marker is a corrupted
+    // payload and must never reach a destructive cleanup path.
+    if (
+      parsed.terminalStatus !== undefined &&
+      parsed.terminalStatus !== "expired" &&
+      parsed.terminalStatus !== "spent"
+    ) {
+      throw new AiOAuthError("invalid_state", "device login state is corrupted");
+    }
     return parsed;
   } catch (err) {
     if (err instanceof AiOAuthError) throw err;
     throw new AiOAuthError("invalid_state", "device login state is corrupted");
   }
+}
+
+/**
+ * True while a recovery window is still open.
+ *
+ * BOTH deadlines must hold: the recovery marker carries its own deadline, and
+ * the row's own `expires_at` is enforced by the SQL consume RPC, so a row whose
+ * `expires_at` elapsed can no longer store credentials even if its marker
+ * window is still open.
+ */
+function isRecoveryWindowOpen(
+  recoveryUntilMs: number,
+  rowExpiresAtMs: number,
+  nowMs: number,
+): boolean {
+  return recoveryUntilMs > nowMs && rowExpiresAtMs > nowMs;
 }
 
 /**
@@ -755,7 +780,7 @@ async function markDeviceStateTerminal(
     const liveRow = live.row;
     // The stored payload is validated before its marker is inspected: an
     // inconsistent row is never acted upon.
-    const liveAttempt = parseStoredDeviceState(liveRow.return_to, args.provider);
+    parseStoredDeviceState(liveRow.return_to, args.provider);
     const currentCasVersion = typeof liveRow.code_verifier === "string" ? liveRow.code_verifier : null;
     const classified = classifyTerminalStateRow(liveRow);
     if (classified) {
@@ -768,10 +793,6 @@ async function markDeviceStateTerminal(
         continue;
       }
       return classified;
-    }
-    if (liveAttempt.terminalStatus) {
-      // A marker this code path does not know about must not be overwritten.
-      return { kind: "gone" };
     }
     if (!currentCasVersion) return { kind: "gone" };
     expectedCasVersion = currentCasVersion;
@@ -898,7 +919,7 @@ async function markDeviceStateSpent(
     provider: args.provider,
     userId: args.userId,
     expectedCasVersion: currentCasVersion,
-    attempt: parseStoredAttemptState(args.liveRow.return_to),
+    attempt: parseStoredDeviceState(args.liveRow.return_to, args.provider),
     now: args.now,
     terminalStatus: "spent",
   });
@@ -972,9 +993,6 @@ async function persistIssuedDeviceCredentials(
     // after a terminal result was reported. A recovery marker ("expired") is
     // different: it was opened exactly so this worker could store its tokens.
     if (liveAttempt.terminalStatus === "spent") {
-      return { kind: "exhausted", activeCasVersion: ownerCasVersion };
-    }
-    if (liveAttempt.terminalStatus && liveAttempt.terminalStatus !== "expired") {
       return { kind: "exhausted", activeCasVersion: ownerCasVersion };
     }
     const leaseUntilMs = liveAttempt.leaseUntilMs;
@@ -1118,6 +1136,10 @@ async function settleElapsedRecoveryExpiry(
     const liveAttempt = parseStoredDeviceState(liveRow.return_to, args.provider);
     const currentCasVersion = typeof liveRow.code_verifier === "string" ? liveRow.code_verifier : null;
     const classified = classifyTerminalStateRow(liveRow);
+    // The clock is sampled AFTER the re-read: a deadline that elapsed during the
+    // delete and the read must not be reported as open.
+    const freshNow = deps.now();
+    const freshExpiresMs = new Date(String(liveRow.expires_at ?? "")).getTime();
 
     if (classified?.kind === "already_spent") {
       // The device code is definitively gone: drop the row, never report pending.
@@ -1127,17 +1149,13 @@ async function settleElapsedRecoveryExpiry(
       throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
     }
     if (classified?.kind === "already_expired") {
-      if (classified.recoveryUntilMs > deps.now()) {
+      if (isRecoveryWindowOpen(classified.recoveryUntilMs, freshExpiresMs, freshNow)) {
         // The recovery window is open again: the outcome is not final yet.
         return { status: "pending", intervalSec: args.intervalSec };
       }
       // Elapsed again: retry the delete under the current nonce (bounded).
       targetCasVersion = currentCasVersion;
       continue;
-    }
-    if (liveAttempt.terminalStatus) {
-      // A marker this code path does not know about must not be overwritten.
-      throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
     }
     if (!currentCasVersion) {
       throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
@@ -1149,7 +1167,7 @@ async function settleElapsedRecoveryExpiry(
       provider: args.provider,
       userId: args.userId,
       expectedCasVersion: currentCasVersion,
-      attempt: parseStoredAttemptState(liveRow.return_to),
+      attempt: liveAttempt,
       now: deps.now(),
       terminalStatus: "expired",
     });
@@ -1162,7 +1180,10 @@ async function settleElapsedRecoveryExpiry(
     if (marked.kind === "gone") {
       throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
     }
-    if (marked.kind === "already_expired" && marked.recoveryUntilMs <= deps.now()) {
+    if (
+      marked.kind === "already_expired" &&
+      !isRecoveryWindowOpen(marked.recoveryUntilMs, freshExpiresMs, deps.now())
+    ) {
       // Elapsed again: retry the delete under its nonce (bounded).
       targetCasVersion = marked.currentCasVersion;
       continue;
@@ -1375,7 +1396,6 @@ async function deleteRowOrRethrowLiveLease(
   userId: string,
   casVersion: string,
   originalExpiresAtMs: number,
-  currentMs: number,
   runCleanup: boolean,
 ): Promise<DevicePollStatusResult> {
   const expired: DevicePollStatusResult = {
@@ -1402,6 +1422,10 @@ async function deleteRowOrRethrowLiveLease(
   // inconsistent row is never acted upon.
   const liveAttempt = parseStoredDeviceState(liveRow.return_to, provider);
   const currentCasVersion = typeof liveRow.code_verifier === "string" ? liveRow.code_verifier : null;
+  // The clock is sampled AFTER the re-read: the delete and the read take time,
+  // and a deadline that elapsed in between must not be reported as open.
+  const freshNow = deps.now();
+  const freshExpiresMs = new Date(String(liveRow.expires_at ?? "")).getTime();
 
   // Terminal markers are handled BEFORE the active-lease check: a recovery
   // marker carries a lease deadline and would otherwise look like a live poll.
@@ -1416,7 +1440,7 @@ async function deleteRowOrRethrowLiveLease(
     const intervalSec = Number.isFinite(liveAttempt.intervalSec) && liveAttempt.intervalSec > 0
       ? liveAttempt.intervalSec
       : 5;
-    if (recoveryUntilMs > currentMs) {
+    if (isRecoveryWindowOpen(recoveryUntilMs, freshExpiresMs, freshNow)) {
       // The recovery window is open: the outcome is not final yet.
       return { status: "pending", intervalSec };
     }
@@ -1432,11 +1456,10 @@ async function deleteRowOrRethrowLiveLease(
   }
 
   // Non-terminal: another poll may hold an active lease on this row.
-  const freshExpiresMs = new Date(String(liveRow.expires_at ?? "")).getTime();
   const freshLeaseUntil = liveAttempt.leaseUntilMs ?? 0;
   if (
-    (freshExpiresMs > originalExpiresAtMs && freshExpiresMs > currentMs) ||
-    freshLeaseUntil > currentMs
+    (freshExpiresMs > originalExpiresAtMs && freshExpiresMs > freshNow) ||
+    freshLeaseUntil > freshNow
   ) {
     // Another poll holds an active lease on this row: it may still complete.
     throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
@@ -1481,7 +1504,6 @@ async function expireOrRejectPastDeadline(
     userId,
     casVersion,
     originalExpiresAtMs,
-    currentMs,
     runCleanup,
   );
 }
@@ -1539,7 +1561,7 @@ export async function pollDeviceLogin(
     const intervalSec = Number.isFinite(attempt.intervalSec) && attempt.intervalSec > 0
       ? attempt.intervalSec
       : 5;
-    if (recoveryUntilMs > now) {
+    if (isRecoveryWindowOpen(recoveryUntilMs, rowExpiresAtMs, now)) {
       return { status: "pending", intervalSec };
     }
     // The recovery window closed without a successful save: settle it strictly.
@@ -1561,7 +1583,6 @@ export async function pollDeviceLogin(
       userId,
       row.code_verifier,
       rowExpiresAtMs,
-      now,
       true,
     );
   }
@@ -1652,7 +1673,6 @@ export async function pollDeviceLogin(
       userId,
       nextCasVersion,
       originalExpiresAtMs,
-      pollNow,
       true,
     );
   }
@@ -1698,7 +1718,6 @@ export async function pollDeviceLogin(
         userId,
         nextCasVersion,
         originalExpiresAtMs,
-        afterUpstreamNow,
         true,
       );
     }
@@ -1723,7 +1742,6 @@ export async function pollDeviceLogin(
         userId,
         nextCasVersion,
         originalExpiresAtMs,
-        afterUpstreamNow,
         true,
       );
     }
@@ -1766,6 +1784,9 @@ export async function pollDeviceLogin(
       if (!currentCasVersion) {
         throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
       }
+      // The stored payload is validated BEFORE its marker is inspected or the row
+      // is rewritten: an inconsistent successor row is never acted upon.
+      const liveAttempt = parseStoredDeviceState(live.row.return_to, provider);
       // A terminal successor row is never overwritten: a spent row must not be
       // reopened as a recovery, and a recovery deadline must not be extended.
       const classified = classifyTerminalStateRow(live.row);
@@ -1774,7 +1795,7 @@ export async function pollDeviceLogin(
         provider,
         userId,
         expectedCasVersion: currentCasVersion,
-        attempt: parseStoredAttemptState(live.row.return_to),
+        attempt: liveAttempt,
         now: deps.now(),
         terminalStatus: "expired",
       });

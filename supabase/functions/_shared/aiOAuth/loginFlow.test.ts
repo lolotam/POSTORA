@@ -3961,7 +3961,7 @@ function successorDeleteBuilder(
     select: (cols: string) => { maybeSingle: () => Promise<{ data: unknown; error: null }> };
     then: (resolve: (value: { error: null }) => void) => void;
   },
-  successor: { code_verifier: string; return_to: string },
+  successor: { code_verifier: string; return_to: string; expires_at: string },
   attempts: { count: number },
 ) {
   const builder = {
@@ -3991,6 +3991,7 @@ function successorDeleteBuilder(
         if (rows[0]) {
           rows[0].code_verifier = successor.code_verifier;
           rows[0].return_to = successor.return_to;
+          rows[0].expires_at = successor.expires_at;
         }
         return { maybeSingle: async () => ({ data: null, error: null }) };
       }
@@ -4086,6 +4087,7 @@ Deno.test("Issue #675 round 23: an inconsistent successor payload on a CAS-miss 
               leaseUntilMs: start + 200_000,
               expiresAtMs: originalExpiryMs,
             }),
+            expires_at: new Date(start + 200_000).toISOString(),
           }, deleteAttempts),
       };
     },
@@ -4125,7 +4127,7 @@ Deno.test("Issue #675 round 23: the expiry reconciliation honours the successor'
 
   const runCase = async (
     state: string,
-    successor: { code_verifier: string; return_to: string },
+    successor: { code_verifier: string; return_to: string; expires_at: string },
   ): Promise<DevicePollStatusResult> => {
     const { admin, rows } = fakeAdmin([expiredSessionRow(state, start)]);
     const baseFrom = admin.from.bind(admin);
@@ -4155,6 +4157,7 @@ Deno.test("Issue #675 round 23: the expiry reconciliation honours the successor'
       runCase("dev-successor-spent", {
         code_verifier: "cas-successor",
         return_to: successorPayload("spent", start - 1_000),
+        expires_at: new Date(start - 1_000).toISOString(),
       }),
     AiOAuthError,
   );
@@ -4163,6 +4166,8 @@ Deno.test("Issue #675 round 23: the expiry reconciliation honours the successor'
   const pending = await runCase("dev-successor-recovery", {
     code_verifier: "cas-successor",
     return_to: successorPayload("expired", recoveryUntilMs),
+    // A real recovery row carries its recovery deadline as its expiry.
+    expires_at: new Date(recoveryUntilMs).toISOString(),
   });
   assertEquals(pending, { status: "pending", intervalSec: 5 });
 
@@ -4170,6 +4175,223 @@ Deno.test("Issue #675 round 23: the expiry reconciliation honours the successor'
   const expired = await runCase("dev-successor-elapsed", {
     code_verifier: "cas-successor",
     return_to: successorPayload("expired", start - 1_000),
+    expires_at: new Date(start - 1_000).toISOString(),
   });
   assertEquals(expired.status, "expired");
+});
+
+Deno.test("Issue #675 round 24: an unknown terminal marker is rejected before any destructive handling", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 10 * 60_000;
+  const unknownMarkerPayload = JSON.stringify({
+    kind: "device_code",
+    provider: "kimi-coding",
+    deviceCode: "dc-uk",
+    intervalSec: 5,
+    nextPollAt: start,
+    expiresAtMs: originalExpiryMs,
+    terminalStatus: "paused_unknown",
+  });
+
+  // The marker is unknown on the row the poll reads.
+  const read = fakeAdmin([
+    {
+      state: "dev-unknown-marker",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: unknownMarkerPayload,
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+  const readDeps: LoginDeps = {
+    admin: read.admin as never,
+    now: () => start,
+    fetch: neverFetch(),
+  };
+  const readErr = await assertRejects(
+    () => pollDeviceLogin(readDeps, "kimi-coding", "dev-unknown-marker", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(readErr.code, "invalid_state", "an unknown marker is a corrupted payload");
+  assertEquals(read.rows.length, 1, "the unknown-marker row must not be deleted");
+
+  // The marker is unknown on a CAS-miss re-read (a successor took the row).
+  const reread = fakeAdmin([expiredSessionRow("dev-unknown-marker-reread", start)]);
+  const baseFrom = reread.admin.from.bind(reread.admin);
+  const deleteAttempts = { count: 0 };
+  const rereadAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      const origDelete = builder.delete.bind(builder);
+      return {
+        ...builder,
+        delete: () =>
+          successorDeleteBuilder(reread.rows, origDelete(), {
+            code_verifier: "cas-successor",
+            return_to: unknownMarkerPayload,
+            expires_at: new Date(start + 200_000).toISOString(),
+          }, deleteAttempts),
+      };
+    },
+    rpc: reread.admin.rpc.bind(reread.admin),
+  };
+  const rereadDeps: LoginDeps = {
+    admin: rereadAdmin as never,
+    now: () => start,
+    fetch: neverFetch(),
+  };
+  const rereadErr = await assertRejects(
+    () => pollDeviceLogin(rereadDeps, "kimi-coding", "dev-unknown-marker-reread", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(rereadErr.code, "invalid_state", "an unknown marker on a re-read is rejected");
+  assertEquals(reread.rows.length, 1, "the unknown-marker row must not be deleted");
+});
+
+Deno.test("Issue #675 round 24: an inconsistent successor in the upstream expiry branch is rejected, never classified or rewritten", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 10 * 60_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-upstream-inconsistent",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-ui",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => start,
+    fetch: () => {
+      // A successor claimed the row with an inconsistent payload.
+      rows[0].code_verifier = "cas-successor";
+      rows[0].return_to = JSON.stringify({
+        kind: "device_code",
+        provider: "anthropic",
+        intervalSec: 5,
+        nextPollAt: start + 200_000,
+        leaseUntilMs: start + 200_000,
+        expiresAtMs: originalExpiryMs,
+      });
+      rows[0].expires_at = new Date(start + 200_000).toISOString();
+      return Promise.resolve(Response.json({ error: "expired_token" }));
+    },
+  };
+
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-upstream-inconsistent", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "invalid_state", "an inconsistent successor is rejected");
+  assertEquals(rows.length, 1, "the inconsistent row must not be classified or rewritten");
+  const untouched = JSON.parse(String(rows[0]?.return_to)) as { provider?: string };
+  assertEquals(untouched.provider, "anthropic", "the inconsistent payload is left untouched");
+});
+
+Deno.test("Issue #675 round 24: a recovery deadline that elapses during the re-read settles instead of staying pending", async () => {
+  const start = 1_700_000_000_000;
+  const recoveryUntilMs = start + 1_000;
+  const { admin, rows } = fakeAdmin([expiredSessionRow("dev-recovery-clock", start)]);
+
+  const baseFrom = admin.from.bind(admin);
+  const deleteAttempts = { count: 0 };
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      const origDelete = builder.delete.bind(builder);
+      return {
+        ...builder,
+        delete: () =>
+          successorDeleteBuilder(rows, origDelete(), {
+            code_verifier: "cas-successor",
+            return_to: JSON.stringify({
+              kind: "device_code",
+              provider: "kimi-coding",
+              deviceCode: "dc-rk",
+              intervalSec: 5,
+              nextPollAt: recoveryUntilMs,
+              leaseUntilMs: recoveryUntilMs,
+              expiresAtMs: recoveryUntilMs,
+              terminalStatus: "expired",
+            }),
+            expires_at: new Date(recoveryUntilMs).toISOString(),
+          }, deleteAttempts),
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  let nowCalls = 0;
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => {
+      nowCalls += 1;
+      // The clock crosses the recovery deadline while the delete and the re-read run.
+      return nowCalls === 1 ? start : recoveryUntilMs + 1_000;
+    },
+    fetch: neverFetch(),
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-recovery-clock", "user-1");
+  assertEquals(res.status, "expired", "an elapsed recovery window must not stay pending");
+  assertEquals(rows.length, 0, "the elapsed recovery row is dropped");
+});
+
+Deno.test("Issue #675 round 24: a recovery window whose row expired settles instead of staying pending", async () => {
+  const start = 1_700_000_000_000;
+  const recoveryUntilMs = start + 200_000;
+  const { admin, rows } = fakeAdmin([expiredSessionRow("dev-recovery-row-expired", start)]);
+
+  const baseFrom = admin.from.bind(admin);
+  const deleteAttempts = { count: 0 };
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      const origDelete = builder.delete.bind(builder);
+      return {
+        ...builder,
+        delete: () =>
+          successorDeleteBuilder(rows, origDelete(), {
+            code_verifier: "cas-successor",
+            return_to: JSON.stringify({
+              kind: "device_code",
+              provider: "kimi-coding",
+              deviceCode: "dc-re",
+              intervalSec: 5,
+              nextPollAt: recoveryUntilMs,
+              leaseUntilMs: recoveryUntilMs,
+              expiresAtMs: recoveryUntilMs,
+              terminalStatus: "expired",
+            }),
+            // The marker window is open, but the row's own expiry already elapsed:
+            // the SQL consume RPC would refuse the save anyway.
+            expires_at: new Date(start - 1_000).toISOString(),
+          }, deleteAttempts),
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => start,
+    fetch: neverFetch(),
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-recovery-row-expired", "user-1");
+  assertEquals(res.status, "expired", "an expired row cannot stay pending");
+  assertEquals(rows.length, 0, "the expired recovery row is dropped");
 });
