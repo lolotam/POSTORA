@@ -119,11 +119,13 @@ type PostInsertOutcome =
   | { status: "unknown" };
 
 // How a shared publish attempt ended. Every attempt settles its promise, so a
-// remounted canvas that waits for it never hangs.
+// remounted canvas that waits for it never hangs. The settlement carries the
+// report of the owner of the attempt, so a joiner surfaces exactly the same
+// outcome instead of deriving it from the error text.
 type AttemptSettlement =
   | { outcome: "completed"; result: ExecutionResult }
-  | { outcome: "failed_confirmed"; errorMessage: string }
-  | { outcome: "unknown"; errorMessage: string };
+  | { outcome: "failed_confirmed"; errorMessage: string; result: ExecutionResult }
+  | { outcome: "unknown"; errorMessage: string; result: ExecutionResult };
 
 // The phase of a shared publish attempt.
 // - "in_flight": an attempt is running right now (the post insert or the
@@ -160,6 +162,16 @@ interface AttemptLease {
   submission: PendingSubmission;
   runId: number;
   authGeneration: number;
+}
+
+// The run lost its attempt, so it must not write anything any more: a newer
+// session owns the reservation now. The waiters of the attempt are settled
+// with this failure and the replacement reservation is left alone.
+class SupersededAttemptError extends Error {
+  constructor() {
+    super("The publish attempt was replaced by a newer session.");
+    this.name = "SupersededAttemptError";
+  }
 }
 
 // Reads the post row of an unconfirmed submission. A failed read is reported as
@@ -456,12 +468,20 @@ function markAttemptUnknown(
   lease.submission.identity = updates.identity;
 }
 
-function deleteAttempt(lease: AttemptLease | null): void {
-  if (!lease || !isLiveLease(lease)) return;
+function deleteAttempt(lease: AttemptLease): void {
+  if (!isLiveLease(lease)) return;
   const store = pendingSubmissionsByUser.get(lease.submission.userId);
   if (!store) return;
   store.delete(lease.submission.fingerprint);
   if (store.size === 0) pendingSubmissionsByUser.delete(lease.submission.userId);
+}
+
+// A run that lost its attempt must not dispatch another write: a newer session
+// owns the reservation now, and the write would publish the content a second
+// time.
+function assertLiveAttempt(lease: AttemptLease): void {
+  if (isLiveLease(lease)) return;
+  throw new SupersededAttemptError();
 }
 
 function clearPendingSubmissionsForUser(userId: string): void {
@@ -494,8 +514,7 @@ function createPendingSubmission(params: {
 
 // Settles the attempt of a lease. A run that lost the attempt to a newer one
 // must not settle it, and a settled attempt is never settled twice.
-function settleAttempt(lease: AttemptLease | null, settlement: AttemptSettlement): void {
-  if (!lease) return;
+function settleAttempt(lease: AttemptLease, settlement: AttemptSettlement): void {
   const { submission, runId } = lease;
   if (submission.runId !== runId) return;
   if (submission.settled) return;
@@ -525,7 +544,11 @@ function releaseUnsettledAttempt(params: {
     // as an unconfirmed submission.
     deleteAttempt(lease);
   }
-  settleAttempt(lease, { outcome: "failed_confirmed", errorMessage: failureMessage });
+  settleAttempt(lease, {
+    outcome: "failed_confirmed",
+    errorMessage: failureMessage,
+    result: { status: "failed", errors: [failureMessage] },
+  });
 }
 
 // The auth session generation is bumped whenever the owner changes. A response
@@ -680,9 +703,7 @@ interface PublishAttemptContext {
 
 // The outcome of joining an attempt that the shared store already knows.
 type SubmissionJoin =
-  | { kind: "completed"; result: ExecutionResult }
-  | { kind: "failed"; result: ExecutionResult }
-  | { kind: "unknown"; result: ExecutionResult }
+  | { kind: "settled"; result: ExecutionResult }
   | { kind: "reconcile"; lease: AttemptLease };
 
 export function useCanvasWorkflow() {
@@ -996,15 +1017,15 @@ export function useCanvasWorkflow() {
     // The status of the row decides the outcome: a failed attempt must never be
     // reported as a scheduled or as a submitted post.
     if (status === "failed" || status === "cancelled" || status === "rejected") {
+      const failureMessage = "The previous post attempt failed during publishing. Check History before retrying.";
       deleteAttempt(params.lease);
       settleAttempt(params.lease, {
         outcome: "failed_confirmed",
-        errorMessage: "The previous post attempt failed during publishing. Check History before retrying.",
+        errorMessage: failureMessage,
+        result: { status: "failed", errors: [failureMessage] },
       });
       invalidatePostQueries(queryClient);
-      throw new Error(
-        "The previous post attempt failed during publishing. Check History before retrying.",
-      );
+      throw new Error(failureMessage);
     }
 
     if (status === "scheduled" || (status === "pending" && displayTime !== null)) {
@@ -1026,6 +1047,9 @@ export function useCanvasWorkflow() {
     }
 
     if (status === "pending") {
+      // The attempt must still own its reservation before it hands the post
+      // over to the publishing queue: a newer session owns it now.
+      assertLiveAttempt(params.lease);
       const reconciledAcceptance = await enqueuePostPublish({
         postId: params.existingPost.id,
         mode: "publish_now",
@@ -1033,21 +1057,21 @@ export function useCanvasWorkflow() {
       if (reconciledAcceptance.accepted === false) {
         // The publish request was not confirmed, so the retry identity is kept
         // and the next retry reconciles the same post.
+        const unconfirmedMessage = t(
+          "publishing.unconfirmed",
+          "Could not confirm the publish request. Check History for its status.",
+        );
         markAttemptUnknown(params.lease, {
           postId: params.existingPost.id,
-          mediaFileIds: params.lease?.submission.mediaFileIds ?? [],
+          mediaFileIds: params.lease.submission.mediaFileIds,
           identity: params.identity,
         });
         settleAttempt(params.lease, {
           outcome: "unknown",
-          errorMessage: "Could not confirm the publish request. Check History for its status.",
+          errorMessage: unconfirmedMessage,
+          result: { status: "failed", errors: [unconfirmedMessage] },
         });
-        throw new Error(
-          t(
-            "publishing.unconfirmed",
-            "Could not confirm the publish request. Check History for its status.",
-          ),
-        );
+        throw new Error(unconfirmedMessage);
       }
       return reportSubmittedPost({
         postId: params.existingPost.id,
@@ -1066,12 +1090,13 @@ export function useCanvasWorkflow() {
     // outcome stays unknown and the retry identity is kept.
     markAttemptUnknown(params.lease, {
       postId: params.existingPost.id,
-      mediaFileIds: params.lease?.submission.mediaFileIds ?? [],
+      mediaFileIds: params.lease.submission.mediaFileIds,
       identity: params.identity,
     });
     settleAttempt(params.lease, {
       outcome: "unknown",
       errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
+      result: { status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] },
     });
     throwUnknownPostOutcome();
   }, [toast, queryClient, t, reportSubmittedPost, throwUnknownPostOutcome]);
@@ -1114,16 +1139,19 @@ export function useCanvasWorkflow() {
         settleAttempt(params.lease, {
           outcome: "unknown",
           errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
+          result: { status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] },
         });
         throwUnknownPostOutcome();
       }
       // A fresh attempt that the database confirmed as rejected has failed.
+      const rejectionMessage = insertOutcome.error.message || "Failed to create post.";
       deleteAttempt(params.lease);
       settleAttempt(params.lease, {
         outcome: "failed_confirmed",
-        errorMessage: insertOutcome.error.message || "Failed to create post.",
+        errorMessage: rejectionMessage,
+        result: { status: "failed", errors: [rejectionMessage] },
       });
-      throw new Error(insertOutcome.error.message || "Failed to create post.");
+      throw new Error(rejectionMessage);
     }
 
     if (insertOutcome.status === "unknown") {
@@ -1137,6 +1165,7 @@ export function useCanvasWorkflow() {
       settleAttempt(params.lease, {
         outcome: "unknown",
         errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
+        result: { status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] },
       });
       throwUnknownPostOutcome();
     }
@@ -1160,11 +1189,17 @@ export function useCanvasWorkflow() {
     // second instance joins it instead of reconciling a post that is still
     // being handed over. The retry identity itself is already kept by the
     // shared entry, so a lost acknowledgement cannot turn the next retry into
-    // a second post and a second media batch.
+    // a second post and a second media batch. The attempt must also still own
+    // its reservation here, because a newer session owns it now.
+    assertLiveAttempt(params.lease);
     const acceptance = await enqueuePostPublish({ postId, mode: "publish_now" });
     if (acceptance.accepted === false) {
       // The publish request was not confirmed, so the pending submission is
       // kept and the next retry reconciles the same post.
+      const unconfirmedMessage = t(
+        "publishing.unconfirmed",
+        "Could not confirm the publish request. Check History for its status.",
+      );
       markAttemptUnknown(params.lease, {
         postId,
         mediaFileIds: params.mediaFileIds,
@@ -1172,11 +1207,10 @@ export function useCanvasWorkflow() {
       });
       settleAttempt(params.lease, {
         outcome: "unknown",
-        errorMessage: "Could not confirm the publish request. Check History for its status.",
+        errorMessage: unconfirmedMessage,
+        result: { status: "failed", errors: [unconfirmedMessage] },
       });
-      throw new Error(
-        t("publishing.unconfirmed", "Could not confirm the publish request. Check History for its status."),
-      );
+      throw new Error(unconfirmedMessage);
     }
     return reportSubmittedPost({
       postId,
@@ -1204,6 +1238,7 @@ export function useCanvasWorkflow() {
       settleAttempt(lease, {
         outcome: "unknown",
         errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
+        result: { status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] },
       });
       throwUnknownPostOutcome();
     }
@@ -1233,13 +1268,18 @@ export function useCanvasWorkflow() {
         mediaFileIds: submission.mediaFileIds,
         identity: context.identity,
       });
+      const quotaMessage = quotaCheck.message || "Post quota exceeded";
       settleAttempt(lease, {
         outcome: "failed_confirmed",
-        errorMessage: quotaCheck.message || "Post quota exceeded",
+        errorMessage: quotaMessage,
+        result: { status: "failed", errors: [quotaMessage] },
       });
-      return { status: "failed", errors: [quotaCheck.message || "Post quota exceeded"] };
+      return { status: "failed", errors: [quotaMessage] };
     }
 
+    // The attempt must still own its reservation before it writes the row
+    // again: a newer session owns it now.
+    assertLiveAttempt(lease);
     // The row is written again, so the attempt has to be kept as an
     // unconfirmed submission when its outcome cannot be confirmed.
     submission.insertDispatched = true;
@@ -1267,32 +1307,19 @@ export function useCanvasWorkflow() {
   }, [canCreatePost, completeReconciledPost, completePendingPostInsert, throwUnknownPostOutcome, toast]);
 
   // Reports the outcome of an attempt this instance joined. The owner of the
-  // attempt already produced it, so it is surfaced as it is and never retried.
+  // attempt already produced it, so the very same report is surfaced instead
+  // of one derived from the error text.
   const reportJoinedSettlement = useCallback((settlement: AttemptSettlement): SubmissionJoin => {
     if (settlement.outcome === "completed") {
-      return { kind: "completed", result: settlement.result };
-    }
-    if (settlement.outcome === "unknown" && settlement.errorMessage === CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE) {
-      // The publish outcome is unknown, so it must not be reported as a failure.
-      toast({
-        title: "Publish status unconfirmed",
-        description: settlement.errorMessage,
-        variant: "destructive",
-      });
-      return {
-        kind: "unknown",
-        result: { status: "unknown", errors: [settlement.errorMessage] },
-      };
+      // The owner of the attempt already reported that it is publishing.
+      return { kind: "settled", result: settlement.result };
     }
     toast({
-      title: "Execution failed",
+      title: settlement.result.status === "unknown" ? "Publish status unconfirmed" : "Execution failed",
       description: settlement.errorMessage,
       variant: "destructive",
     });
-    return {
-      kind: "failed",
-      result: { status: "failed", errors: [settlement.errorMessage] },
-    };
+    return { kind: "settled", result: settlement.result };
   }, [toast]);
 
   // Joins an attempt that is already known to the shared store. A running
@@ -1325,7 +1352,7 @@ export function useCanvasWorkflow() {
     if (!claimed || claimed.phase !== "in_flight") {
       // The attempt was dropped with the session of its owner.
       toast({ title: "Login required", variant: "destructive" });
-      return { kind: "failed", result: { status: "failed", errors: ["Not authenticated"] } };
+      return { kind: "settled", result: { status: "failed", errors: ["Not authenticated"] } };
     }
     const settlement = await claimed.settledPromise;
     return reportJoinedSettlement(settlement);
@@ -1485,14 +1512,26 @@ export function useCanvasWorkflow() {
           variant: "destructive",
         });
         deleteAttempt(claimedLease);
+        const quotaMessage = quotaCheck.message || "Post quota exceeded";
         settleAttempt(claimedLease, {
           outcome: "failed_confirmed",
-          errorMessage: quotaCheck.message || "Post quota exceeded",
+          errorMessage: quotaMessage,
+          result: { status: "failed", errors: [quotaMessage] },
         });
-        return { status: "failed", errors: [quotaCheck.message || "Post quota exceeded"] };
+        return { status: "failed", errors: [quotaMessage] };
       }
 
+      // The attempt must still own its reservation before it writes anything:
+      // a newer session owns it now, and the write would publish the content
+      // a second time.
+      assertLiveAttempt(claimedLease);
       const mediaFileIds = await persistWorkflowMediaFiles(user.id, mediaFiles);
+      if (!isLiveLease(claimedLease)) {
+        // The attempt was taken over while the media was written, so the rows
+        // are removed again: no post will reference them.
+        await cleanupCreatedMediaRows(mediaFileIds);
+        throw new SupersededAttemptError();
+      }
       updateAttemptMedia(claimedLease, mediaFileIds);
 
       // From here on the post row is written, so the attempt has to be kept as
