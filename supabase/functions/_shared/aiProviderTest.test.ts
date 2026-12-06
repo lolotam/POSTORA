@@ -383,3 +383,45 @@ Deno.test("an atlascloud probe that is refused fails with the provider's status"
   ) as unknown as ProviderTestError;
   assertEquals(error.status, 401);
 });
+
+Deno.test("moonshot has its own probe and reads the model list instead of spending a chat completion", async () => {
+  assertEquals(kind("moonshot", "openai"), "moonshot");
+  const seen: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    seen.push({ url: String(url), method: init?.method ?? "GET", headers: (init?.headers ?? {}) as Record<string, string> });
+    return new Response('{"data":[]}', { status: 200 });
+  }) as unknown as typeof fetch;
+  await probeProvider({}, {
+    id: "p", provider_code: "moonshot", api_type: "openai", api_endpoint: "https://api.moonshot.ai/v1",
+  }, ["fixture", "key"].join("-"), 1000, fetchImpl);
+  assertEquals(seen.length, 1);
+  assertEquals(seen[0].url, "https://api.moonshot.ai/v1/models");
+  assertEquals(seen[0].method, "GET");
+  assertEquals(seen[0].headers["Authorization"], `Bearer ${["fixture", "key"].join("-")}`);
+});
+
+Deno.test("a refused moonshot key is reported as an invalid key", async () => {
+  const fetchImpl = (async () => new Response('{"error":{"message":"invalid api key"}}', { status: 401 })) as typeof fetch;
+  const error = await assertRejects(
+    () => probeProvider({}, { id: "p", provider_code: "moonshot", api_type: "openai",
+      api_endpoint: "https://api.moonshot.ai/v1" }, ["fixture", "key"].join("-"), 1000, fetchImpl),
+    ProviderTestError,
+  ) as unknown as ProviderTestError;
+  assertEquals(error.status, 401);
+  assertEquals(error.message, "Invalid API key");
+});
+
+Deno.test("an ElevenLabs answer that names a refused key says so, whatever the status", async () => {
+  // /voices answers 400 for a refused key, and the body names the reason.
+  const fetchImpl = (async () => new Response(
+    '{"detail":{"type":"authentication_error","code":"unauthorized","message":"Invalid API key","status":"invalid_api_key"}}',
+    { status: 400 },
+  )) as unknown as typeof fetch;
+  const error = await assertRejects(
+    () => probeProvider({}, ELEVENLABS_TARGET, ["fixture", "key"].join("-"), 1000, fetchImpl),
+    ProviderTestError,
+  ) as unknown as ProviderTestError;
+  assertEquals(error.message, "Invalid API key");
+  assertEquals(error.status, 401);
+});
+
