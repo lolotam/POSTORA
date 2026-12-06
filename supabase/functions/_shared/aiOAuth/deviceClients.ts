@@ -56,7 +56,7 @@ export interface DeviceStartResult {
 export type DevicePollResult =
   | { status: "pending"; intervalSec: number }
   | { status: "slow_down"; intervalSec: number }
-  | { status: "expired"; message: string }
+  | { status: "expired"; message: string; localCooldownExhausted?: boolean }
   | { status: "denied"; message: string }
   | {
     status: "complete";
@@ -85,6 +85,16 @@ function clampPollIntervalSec(raw: unknown, fallbackSec: number): number {
   return Math.max(1, Math.ceil(parsed));
 }
 
+/**
+ * The outcome of a provider's `slow_down`.
+ *
+ * When the next permitted poll would already fall past the authorization
+ * deadline, no further upstream call can happen: the session is over. That is
+ * a LOCAL calculation and it says NOTHING about the device code: the provider
+ * never reported it as spent. The flag says so, so the caller can settle the
+ * session without opening a credential-recovery window for a code that was
+ * never redeemed.
+ */
 function slowDownOutcome(
   nextIntervalSec: number,
   attempt: DeviceAttemptState,
@@ -92,7 +102,7 @@ function slowDownOutcome(
   expiredMessage: string,
 ): DevicePollResult {
   if (now + nextIntervalSec * 1000 >= attempt.expiresAtMs) {
-    return { status: "expired", message: expiredMessage };
+    return { status: "expired", message: expiredMessage, localCooldownExhausted: true };
   }
   return { status: "slow_down", intervalSec: nextIntervalSec };
 }
@@ -716,7 +726,11 @@ async function pollMiniMaxDevice(
       return slowDownOutcome(attempt.intervalSec + 5, attempt, now, "MiniMax device code expired.");
     }
     if (code === "expired_token") return { status: "expired", message: "MiniMax device code expired." };
-    if (code === "access_denied" || code === "invalid_grant") {
+    // A single-use device code that was already redeemed answers with
+    // `invalid_grant`, not with an explicit denial: the session is spent, not
+    // refused, so it must not be treated as a destructive user denial.
+    if (code === "invalid_grant") return { status: "expired", message: "MiniMax device code expired." };
+    if (code === "access_denied") {
       return { status: "denied", message: "MiniMax authorization was denied." };
     }
     const pollSecrets = compactSecrets(attempt.codeVerifier, attempt.userCode);

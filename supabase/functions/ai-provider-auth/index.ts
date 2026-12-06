@@ -10,7 +10,6 @@ import { callPiOAuth, defaultPiCallDeps } from "../_shared/aiOAuth/piCall.ts";
 import { defaultCredentialDeps, getFreshOAuthCredential } from "../_shared/aiOAuth/credentials.ts";
 import {
   cancelDeviceLogin,
-  cancelPendingProviderLogins,
   finishLogin,
   pollDeviceLogin,
   startDeviceLogin,
@@ -121,14 +120,11 @@ Deno.serve(async (req) => {
       if (typeof runtime?.waitUntil === "function") runtime.waitUntil(work);
     },
     disconnect: async (provider) => {
-      // Cancel pending and in-exchange oauth_states rows for this provider
-      // before calling delete_ai_oauth_connection so in-flight device polls and
-      // PKCE exchanges cannot consume their state afterwards (this does not
-      // provide SQL-atomic fencing across a final save_ai_oauth_credentials
-      // RPC hop already in flight).
-      await cancelPendingProviderLogins(loginDeps, provider);
-      // Reporting not_connected after a failed delete would leave a live
-      // credential the admin believes is gone.
+      // Single atomic SQL operation: delete_ai_oauth_connection acquires the
+      // per-provider advisory lock shared with consume_state_and_save_ai_oauth_credentials
+      // and deletes platform oauth_states rows, the connection row, and the
+      // Vault secret in one transaction (so a failure rolls back cleanly without
+      // partially cancelling pending logins while leaving the credential live).
       const { error } = await admin.rpc("delete_ai_oauth_connection", { p_oauth_provider: provider });
       if (error) throw new Error("OAuth disconnect failed");
     },
