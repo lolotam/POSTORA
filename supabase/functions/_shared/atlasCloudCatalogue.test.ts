@@ -134,3 +134,116 @@ Deno.test("the schema read stops when its budget is spent", async () => {
   await readAtlasModelFacts(ids, { fetchImpl, concurrency: 2, budgetMs: 1 });
   assertEquals(asked < 40, true);
 });
+
+// ── Adversarial: a schema that cannot be read, and a schema that says nothing useful ──
+
+Deno.test("adversarial: a schema that times out is skipped, and the other models are still read", async () => {
+  // A schema host that accepts the connection and then stalls must not hold the
+  // sync: the request carries its own timeout, so the model is dropped and the
+  // rest of the catalogue is still read.
+  const fetchImpl = ((url: string, init?: RequestInit) => {
+    if (!String(url).includes("slow")) {
+      return Promise.resolve(new Response(JSON.stringify(EDIT_SCHEMA), { status: 200 }));
+    }
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      const fail = () => reject(new DOMException("The operation was aborted.", "TimeoutError"));
+      if (!signal) return;
+      if (signal.aborted) fail();
+      else signal.addEventListener("abort", fail, { once: true });
+    });
+  }) as unknown as typeof fetch;
+  const facts = await readAtlasModelFacts(["a/slow/text-to-image", "a/fast/text-to-image"], {
+    fetchImpl,
+    timeoutMs: 30,
+  });
+  assertEquals([...facts.keys()], ["a/fast/text-to-image"]);
+});
+
+Deno.test("adversarial: a schema that answers with broken JSON is skipped, not fatal", async () => {
+  const fetchImpl = ((url: string) => {
+    if (String(url).includes("broken")) {
+      return Promise.resolve(new Response("<html>not json at all</html>", { status: 200 }));
+    }
+    return Promise.resolve(new Response(JSON.stringify(EDIT_SCHEMA), { status: 200 }));
+  }) as unknown as typeof fetch;
+  const facts = await readAtlasModelFacts(["a/broken/text-to-image", "a/ok/text-to-image"], { fetchImpl });
+  assertEquals([...facts.keys()], ["a/ok/text-to-image"]);
+});
+
+Deno.test("adversarial: a schema that declares fields we do not know says so, and nothing is invented", () => {
+  // A schema we do not understand must not be turned into a shape field or an
+  // input-image field: sending a field the model does not declare is refused
+  // by the provider.
+  const facts = parseAtlasSchemaFacts({
+    components: {
+      schemas: {
+        Input: {
+          properties: {
+            width: { type: "integer" },
+            height: { type: "integer" },
+            resolution: { type: "string", enum: ["1K", "2K"] },
+            guidance: { type: "number" },
+          },
+        },
+      },
+    },
+  });
+  assertEquals(facts?.ratio_field, null);
+  assertEquals(facts?.input_image_field, undefined);
+  assertEquals(facts?.allows_base64_output, false);
+});
+
+Deno.test("adversarial: a schema whose properties are not an object says nothing", () => {
+  assertEquals(parseAtlasSchemaFacts({ components: { schemas: { Input: { properties: [] } } } }), null);
+  assertEquals(parseAtlasSchemaFacts({ components: { schemas: { Input: {} } } }), null);
+  assertEquals(parseAtlasSchemaFacts({ components: { schemas: { Input: "nope" } } }), null);
+});
+
+Deno.test("adversarial: the schema is fetched as a public document: no credential, and no redirect", async () => {
+  const seen: Array<{ url: string; init: RequestInit }> = [];
+  const fetchImpl = ((url: string, init: RequestInit) => {
+    seen.push({ url: String(url), init });
+    return Promise.resolve(new Response(JSON.stringify(EDIT_SCHEMA), { status: 200 }));
+  }) as unknown as typeof fetch;
+  await readAtlasModelFacts(["a/b/text-to-image"], { fetchImpl });
+  assertEquals(seen.length, 1);
+  // A redirect could carry the request to another host, so it is refused.
+  assertEquals(seen[0].init.redirect, "error");
+  const headers = new Headers(seen[0].init.headers as HeadersInit | undefined);
+  assertEquals(headers.get("authorization"), null);
+  assertEquals(headers.get("x-api-key"), null);
+});
+
+Deno.test("adversarial: no models means no schema request at all", async () => {
+  let asked = 0;
+  const fetchImpl = (async () => {
+    asked++;
+    return new Response(JSON.stringify(EDIT_SCHEMA), { status: 200 });
+  }) as unknown as typeof fetch;
+  const facts = await readAtlasModelFacts([], { fetchImpl });
+  assertEquals(asked, 0);
+  assertEquals(facts.size, 0);
+});
+
+Deno.test("adversarial: a cancelled sync stops the schema reads", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const fetchImpl = ((_url: string, init?: RequestInit) => {
+    const signal = init?.signal;
+    return new Promise<Response>((_resolve, reject) => {
+      const fail = () => reject(new DOMException("aborted", "AbortError"));
+      if (!signal) return;
+      if (signal.aborted) fail();
+      else signal.addEventListener("abort", fail, { once: true });
+    });
+  }) as unknown as typeof fetch;
+  const facts = await readAtlasModelFacts(["a/b/text-to-image"], { fetchImpl, signal: controller.signal });
+  assertEquals(facts.size, 0);
+});
+
+Deno.test("adversarial: a schema that answers with a 404 is skipped and leaves no half-written fact", async () => {
+  const fetchImpl = (async () => new Response("not found", { status: 404 })) as unknown as typeof fetch;
+  const facts = await readAtlasModelFacts(["a/b/text-to-image"], { fetchImpl });
+  assertEquals(facts.size, 0);
+});

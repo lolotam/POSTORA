@@ -411,6 +411,137 @@ Deno.test("a refused moonshot key is reported as an invalid key", async () => {
   assertEquals(error.message, "Invalid API key");
 });
 
+// ── Adversarial: the Kimi (Moonshot) and ElevenLabs probes ──
+
+const MOONSHOT_TARGET = { id: "1", provider_code: "moonshot", api_type: "openai", api_endpoint: "https://api.moonshot.ai/v1" };
+
+Deno.test("adversarial: an expired Kimi key is refused as an invalid key, whatever the body says", async () => {
+  const bodies = [
+    '{"error":{"message":"invalid api key"}}',
+    '{"error":{"message":"Incorrect API key provided"}}',
+    '{"message":"Authentication Fails, Your api key is invalid"}',
+    "plain text error",
+  ];
+  for (const body of bodies) {
+    const fetchImpl = (async () => new Response(body, { status: 401 })) as unknown as typeof fetch;
+    const error = await assertRejects(
+      () => probeProvider({}, MOONSHOT_TARGET, `${fixtureCredentials[0]}`, 1000, fetchImpl),
+      ProviderTestError,
+    ) as unknown as ProviderTestError;
+    assertEquals(error.status, 401);
+    assertEquals(error.message, "Invalid API key");
+  }
+});
+
+Deno.test("adversarial: the Kimi key never travels in the URL", async () => {
+  const seen: Array<{ url: string; headers: Record<string, string> }> = [];
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    seen.push({ url: String(url), headers: (init?.headers ?? {}) as Record<string, string> });
+    return new Response("{}", { status: 200 });
+  }) as unknown as typeof fetch;
+  const key = `${fixtureCredentials[1]}`;
+  await probeProvider({}, MOONSHOT_TARGET, key, 1000, fetchImpl);
+  assertEquals(seen.length, 1);
+  assert(!seen[0].url.includes(key));
+  assert(!seen[0].url.includes("key="));
+  assertEquals(seen[0].headers["Authorization"], `Bearer ${key}`);
+});
+
+Deno.test("adversarial: a Kimi provider that never answers fails with a timeout, not a hang", async () => {
+  const slowFetch = (() => new Promise<Response>(() => { /* never settles */ })) as unknown as typeof fetch;
+  const error = await assertRejects(
+    () => probeProvider({}, MOONSHOT_TARGET, `${fixtureCredentials[2]}`, 50, slowFetch),
+    ProviderTestError,
+  ) as unknown as ProviderTestError;
+  assertEquals(error.status, 504);
+});
+
+Deno.test("adversarial: a Kimi key that is refused for its scope is not called an invalid key", async () => {
+  const fetchImpl = (async () => new Response("forbidden", { status: 403 })) as unknown as typeof fetch;
+  const error = await assertRejects(
+    () => probeProvider({}, MOONSHOT_TARGET, `${fixtureCredentials[3]}`, 1000, fetchImpl),
+    ProviderTestError,
+  ) as unknown as ProviderTestError;
+  assertEquals(error.status, 403);
+  assertEquals(error.message, "API key lacks required permissions");
+});
+
+Deno.test("adversarial: a Kimi provider that is throttled is reported as a rate limit, not as a bad key", async () => {
+  const fetchImpl = (async () => new Response("slow down", { status: 429 })) as unknown as typeof fetch;
+  const error = await assertRejects(
+    () => probeProvider({}, MOONSHOT_TARGET, `${fixtureCredentials[0]}`, 1000, fetchImpl),
+    ProviderTestError,
+  ) as unknown as ProviderTestError;
+  assertEquals(error.status, 429);
+  assertEquals(error.message, "Rate limit exceeded");
+});
+
+Deno.test("adversarial: an ElevenLabs key refused by its code is an invalid key, whatever the status", async () => {
+  // /voices answers 400 for a refused key, and the body names the reason in
+  // `detail.code` as well as in `detail.status`.
+  for (const body of [
+    '{"detail":{"code":"invalid_api_key"}}',
+    '{"detail":"invalid_api_key"}',
+    '{"detail":{"status":"invalid_api_key"}}',
+  ]) {
+    const fetchImpl = (async () => new Response(body, { status: 400 })) as unknown as typeof fetch;
+    const error = await assertRejects(
+      () => probeProvider({}, ELEVENLABS_TARGET, `${fixtureCredentials[1]}`, 1000, fetchImpl),
+      ProviderTestError,
+    ) as unknown as ProviderTestError;
+    assertEquals(error.message, "Invalid API key", body);
+    assertEquals(error.status, 401, body);
+  }
+});
+
+Deno.test("adversarial: an ElevenLabs key that only lacks a read scope still passes, whatever the scope name", async () => {
+  for (const body of [
+    '{"detail":{"status":"missing_permissions"}}',
+    '{"detail":{"status":"restricted"}}',
+    '{"detail":"missing_permissions"}',
+  ]) {
+    const fetchImpl = (async () => new Response(body, { status: 403 })) as unknown as typeof fetch;
+    await probeProvider({}, ELEVENLABS_TARGET, `${fixtureCredentials[2]}`, 1000, fetchImpl);
+  }
+});
+
+Deno.test("adversarial: an ElevenLabs outage that answers 500 three times is a failure, not a pass", async () => {
+  const fetchImpl = (async () => new Response("upstream boom", { status: 500 })) as unknown as typeof fetch;
+  const error = await assertRejects(
+    () => probeProvider({}, ELEVENLABS_TARGET, `${fixtureCredentials[3]}`, 1000, fetchImpl),
+    ProviderTestError,
+  ) as unknown as ProviderTestError;
+  assertEquals(error.status, 500);
+});
+
+Deno.test("adversarial: an ElevenLabs key that is refused only on a later probe is still refused", async () => {
+  // The first probe proves nothing, the second names a refused key: the probe
+  // must stop there and report the invalid key.
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls++;
+    if (calls === 1) return new Response("temporary outage", { status: 503 });
+    return new Response('{"detail":{"status":"invalid_api_key"}}', { status: 400 });
+  }) as unknown as typeof fetch;
+  const error = await assertRejects(
+    () => probeProvider({}, ELEVENLABS_TARGET, `${fixtureCredentials[0]}`, 1000, fetchImpl),
+    ProviderTestError,
+  ) as unknown as ProviderTestError;
+  assertEquals(error.message, "Invalid API key");
+  assertEquals(error.status, 401);
+});
+
+Deno.test("adversarial: neither the Kimi nor the ElevenLabs probe ever spends a chat completion", async () => {
+  const seen: string[] = [];
+  const fetchImpl = (async (url: string) => {
+    seen.push(String(url));
+    return new Response("{}", { status: 200 });
+  }) as unknown as typeof fetch;
+  await probeProvider({}, MOONSHOT_TARGET, `${fixtureCredentials[1]}`, 1000, fetchImpl);
+  await probeProvider({}, ELEVENLABS_TARGET, `${fixtureCredentials[2]}`, 1000, fetchImpl);
+  assertEquals(seen.some((url) => url.includes("chat/completions")), false);
+});
+
 Deno.test("an ElevenLabs answer that names a refused key says so, whatever the status", async () => {
   // /voices answers 400 for a refused key, and the body names the reason.
   const fetchImpl = (async () => new Response(

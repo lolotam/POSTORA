@@ -154,3 +154,78 @@ Deno.test("a size model and an aspect-ratio model never both answer a ratio", ()
     assertEquals(Object.keys(shape).join(","), "aspect_ratio", ratio);
   }
 });
+
+// ── Adversarial: stored facts that are wrong, empty or unknown ──
+
+Deno.test("adversarial: a stored fact with no values at all asks for no shape", () => {
+  // A schema that declares the field but lists no values says nothing about
+  // which value to send, so the request must carry no shape field rather than
+  // one the provider would refuse.
+  const noValues: AtlasModelFacts = { ratio_field: "aspect_ratio" };
+  assertEquals(buildAtlasModelBody("any/model", "16:9", noValues), {});
+  const noSizes: AtlasModelFacts = { ratio_field: "size" };
+  assertEquals(buildAtlasModelBody("any/model", "16:9", noSizes), {});
+});
+
+Deno.test("adversarial: a stored fact whose field name we do not know asks for no shape", () => {
+  // The facts come from a schema we do not control. An unknown field name must
+  // not be turned into a shape field: sending a field the model does not
+  // declare is refused by the provider.
+  const unknown = { ratio_field: "width" } as unknown as AtlasModelFacts;
+  assertEquals(buildAtlasModelBody("any/model", "16:9", unknown), {});
+  const empty = {} as unknown as AtlasModelFacts;
+  assertEquals(buildAtlasModelBody("any/model", "16:9", empty), {});
+});
+
+Deno.test("adversarial: an aspect ratio the stored values only list as a keyword is not sent", () => {
+  // "auto" is not a ratio: the value list was filtered when the schema was
+  // read, and a stored list that still holds it must not be matched.
+  const facts: AtlasModelFacts = { ratio_field: "aspect_ratio", aspect_ratio_values: ["auto", "16:9"] };
+  assertEquals(buildAtlasModelBody("any/model", "4:5", facts), { aspect_ratio: "16:9" });
+  assertEquals(buildAtlasModelBody("any/model", "16:9", facts), { aspect_ratio: "16:9" });
+});
+
+Deno.test("adversarial: the shape field the facts declare wins over the one the model id suggests", () => {
+  // gpt-image-2 takes a size, but a stored fact that says "aspect_ratio" is the
+  // model's own schema and wins. The two shapes must never be mixed.
+  const facts: AtlasModelFacts = { ratio_field: "aspect_ratio", aspect_ratio_values: ["1:1", "16:9"] };
+  const body = buildAtlasModelBody(GPT_IMAGE_2, "16:9", facts);
+  assertEquals(body.aspect_ratio, "16:9");
+  assertEquals(body.size, undefined);
+});
+
+Deno.test("adversarial: a stored size whose format disagrees with its values still yields the model's own value", () => {
+  // A wrong format must not rewrite the size into something the model never
+  // declared. Whatever comes out has to be one of the schema's own values.
+  const facts: AtlasModelFacts = {
+    ratio_field: "size",
+    size_values: ["2048*2048", "2496*1664"],
+    size_format: "WxH",
+  };
+  const body = buildAtlasModelBody(SEEDREAM, "16:9", facts);
+  assertEquals(typeof body.size, "string");
+  assertEquals((facts.size_values ?? []).includes(String(body.size)), true);
+  assertEquals(body.aspect_ratio, undefined);
+});
+
+Deno.test("adversarial: a ratio we do not offer is left out even when the facts are known", () => {
+  const facts: AtlasModelFacts = { ratio_field: "aspect_ratio", aspect_ratio_values: ["1:1", "16:9"] };
+  for (const ratio of ["2:1", "", "16:10", "1:1 "]) {
+    assertEquals(buildAtlasModelBody("any/model", ratio, facts), {}, ratio);
+  }
+});
+
+Deno.test("adversarial: facts never produce both a size and an aspect ratio", () => {
+  const shapes: AtlasModelFacts[] = [
+    { ratio_field: "size", size_values: ["1024x1024"], size_format: "WxH" },
+    { ratio_field: "aspect_ratio", aspect_ratio_values: ["1:1"] },
+    { ratio_field: null },
+  ];
+  for (const facts of shapes) {
+    for (const ratio of ATLAS_ASPECT_RATIOS) {
+      const body = buildAtlasModelBody("any/model", ratio, facts);
+      assertEquals(Object.keys(body).length <= 1, true, ratio);
+      assertEquals(Object.keys(body).includes("size") && Object.keys(body).includes("aspect_ratio"), false, ratio);
+    }
+  }
+});

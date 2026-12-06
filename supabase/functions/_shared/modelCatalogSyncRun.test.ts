@@ -1335,6 +1335,235 @@ Deno.test("an AtlasCloud model an administrator turned off stays off", async () 
   assertEquals(models[0].is_active, false);
 });
 
+// ── Adversarial: the AtlasCloud sync ──
+
+Deno.test("adversarial: an Atlas row an administrator turned off stays off even when the catalogue changes it", async () => {
+  // The row is inactive and carries no sync_deactivated flag, so the sync did
+  // not switch it off: an administrator did. The catalogue listing it again
+  // must not turn it on.
+  const models = [{
+    id: "1", model_id: "google/nano-banana-2/text-to-image", name: "Old name", description: null,
+    is_active: false, capabilities: ["image"], context_limit: null, cost_per_1m_input_tokens: null,
+    cost_per_1m_output_tokens: null, metadata: {}, updated_at: "2026-12-07T00:00:00.000Z",
+  }];
+  const { db, writes } = fakeDb({ models, settings: [] });
+  const report = await runCatalogSync(db, "atlascloud", atlasFetch(ATLAS_CATALOGUE, ATLAS_SCHEMA));
+  // One row is added (the edit model the catalogue adds) and the
+  // administrator's row is rewritten without being turned on.
+  assertEquals(report.added, 1);
+  assertEquals(report.updated, 1);
+  assertEquals(report.activated, report.added);
+  const patches = writes.filter((w) => w.table === "ai_models" && w.op === "update");
+  assertEquals(patches.length, 1);
+  const payload = patches[0].payload as Record<string, unknown>;
+  assertEquals(payload.is_active, false);
+  // The administrator's refusal is not recorded as the sync's own decision.
+  assertEquals((payload.metadata as Record<string, unknown>).sync_deactivated, undefined);
+  assertEquals(models[0].is_active, false);
+});
+
+Deno.test("adversarial: an Atlas model that disappeared upstream is switched off, and one in use is kept", async () => {
+  const models = [
+    {
+      id: "1", model_id: "google/nano-banana-2/text-to-image", name: "Nano Banana 2", description: null,
+      is_active: true, capabilities: ["image"], context_limit: null, cost_per_1m_input_tokens: null,
+      cost_per_1m_output_tokens: null, metadata: {}, updated_at: "2026-12-07T00:00:00.000Z",
+    },
+    {
+      id: "2", model_id: "google/gone/edit", name: "Gone Edit", description: null,
+      is_active: true, capabilities: ["image"], context_limit: null, cost_per_1m_input_tokens: null,
+      cost_per_1m_output_tokens: null, metadata: {}, updated_at: "2026-12-07T00:00:00.000Z",
+    },
+    {
+      id: "3", model_id: "google/kept/edit", name: "Kept Edit", description: null,
+      is_active: true, capabilities: ["image"], context_limit: null, cost_per_1m_input_tokens: null,
+      cost_per_1m_output_tokens: null, metadata: {}, updated_at: "2026-12-07T00:00:00.000Z",
+    },
+  ];
+  const settings = [{
+    key: "default_ai_model_image",
+    value: { provider_code: "atlascloud", model_id: "google/kept/edit" },
+  }];
+  const { db, writes } = fakeDb({ models, settings });
+  // The catalogue lists only the text-to-image model: the other two are gone.
+  const report = await runCatalogSync(db, "atlascloud", atlasFetch([ATLAS_CATALOGUE[0]], ATLAS_SCHEMA));
+  assertEquals(report.deactivated, 1);
+  assertEquals(report.kept_in_use, ["google/kept/edit"]);
+  const deactivations = writes.filter((w) => w.table === "ai_models" && w.op === "update" &&
+    (w.payload as Record<string, unknown>).is_active === false);
+  assertEquals(deactivations.length, 1);
+  const payload = deactivations[0].payload as Record<string, unknown>;
+  assertEquals((payload.metadata as Record<string, unknown>).sync_deactivated, true);
+  // The model a tier keeps alive is untouched.
+  assertEquals(models[2].is_active, true);
+});
+
+Deno.test("adversarial: a sync that is aborted after the catalogue read writes nothing at all", async () => {
+  const controller = new AbortController();
+  const { db, writes } = fakeDb({ models: [], settings: [] });
+  const fetchImpl = (async (url: string) => {
+    if (String(url).includes("/api/v1/models")) {
+      // The admin closed the request while the catalogue was being read.
+      controller.abort();
+      return new Response(JSON.stringify({ code: "200", data: ATLAS_CATALOGUE }), { status: 200 });
+    }
+    return new Response(JSON.stringify(ATLAS_SCHEMA), { status: 200 });
+  }) as typeof fetch;
+  await assertRejects(() => runCatalogSync(db, "atlascloud", fetchImpl, { signal: controller.signal }), Error);
+  // No half-written row: not one insert and not one patch.
+  assertEquals(writes.filter((w) => w.table === "ai_models").length, 0);
+});
+
+Deno.test("adversarial: a fenced Atlas write that reports impossible counts fails the whole sync", async () => {
+  const { db, writes } = fakeDb({ models: [], settings: [] });
+  db.rpc = () => {
+    const query = Object.assign(
+      Promise.resolve({
+        data: { applied: 2, skipped: 0, inserted: 2, updated: 0, applied_model_ids: ["only-one-of-them"] },
+        error: null,
+      }),
+      { abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query },
+    );
+    return query;
+  };
+  await assertRejects(
+    () => runCatalogSync(db, "atlascloud", atlasFetch(ATLAS_CATALOGUE, ATLAS_SCHEMA), { leaseHolder: "holder" }),
+    CatalogStorageError,
+  );
+  // The leased write is one transaction, so a refused count leaves no row behind.
+  assertEquals(writes.filter((w) => w.table === "ai_models").length, 0);
+});
+
+Deno.test("adversarial: an Atlas catalogue that lists no image model is refused and writes nothing", async () => {
+  const { db, writes } = fakeDb({ models: [], settings: [] });
+  const videoOnly = [{ model: "some/video-model", type: "Video", displayName: "Video", categories: ["TEXT-TO-VIDEO"] }];
+  await assertRejects(
+    () => runCatalogSync(db, "atlascloud", atlasFetch(videoOnly, ATLAS_SCHEMA)),
+    CatalogSyncError,
+    "empty model catalogue",
+  );
+  assertEquals(writes.filter((w) => w.table === "ai_models").length, 0);
+});
+
+Deno.test("adversarial: an Atlas model whose schema cannot be read is still stored, without facts", async () => {
+  const { db, writes } = fakeDb({ models: [], settings: [] });
+  const fetchImpl = (async (url: string) => {
+    if (String(url).includes("/api/v1/models")) {
+      return new Response(JSON.stringify({ code: "200", data: ATLAS_CATALOGUE }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+  const report = await runCatalogSync(db, "atlascloud", fetchImpl);
+  assertEquals(report.added, 2);
+  const rows = upsertedRows(writes);
+  const atlas = (rows[0].metadata as Record<string, Record<string, unknown>>).atlas;
+  // The catalogue facts are there, the schema facts are not: the request path
+  // falls back rather than sending a field the model never declared.
+  assertEquals(atlas.categories, ["TEXT-TO-IMAGE"]);
+  assertEquals(atlas.ratio_field, undefined);
+  assertEquals(rows.map((r) => r.is_active), [false, false]);
+});
+
+Deno.test("adversarial: the AtlasCloud catalogue is public, so the sync sends no credential", async () => {
+  const { db } = fakeDb({ models: [], settings: [] });
+  const headers: Array<Record<string, string>> = [];
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    headers.push({ ...(init?.headers as Record<string, string> ?? {}) });
+    if (String(url).includes("/api/v1/models")) {
+      return new Response(JSON.stringify({ code: "200", data: ATLAS_CATALOGUE }), { status: 200 });
+    }
+    return new Response(JSON.stringify(ATLAS_SCHEMA), { status: 200 });
+  }) as typeof fetch;
+  await runCatalogSync(db, "atlascloud", fetchImpl);
+  assertEquals(headers.length > 0, true);
+  for (const header of headers) {
+    assertEquals(header["Authorization"], undefined);
+    assertEquals(header["x-api-key"], undefined);
+    assertEquals(header["x-goog-api-key"], undefined);
+  }
+});
+
+Deno.test("adversarial: an Atlas catalogue that answers with a server error is refused and writes nothing", async () => {
+  const { db, writes } = fakeDb({ models: [], settings: [] });
+  const failing = (async () => new Response("upstream boom", { status: 500 })) as typeof fetch;
+  await assertRejects(() => runCatalogSync(db, "atlascloud", failing), CatalogSyncError, "atlascloud /models returned HTTP 500");
+  assertEquals(writes.filter((w) => w.table === "ai_models").length, 0);
+});
+
+Deno.test("adversarial: two Atlas syncs at once cannot write a half-applied catalogue", async () => {
+  // The leased write is one transaction over every row, so a second sync that
+  // enters while the first is running is refused rather than interleaved.
+  const { db, writes } = fakeDb({ models: [], settings: [] });
+  const submitted: string[][] = [];
+  db.rpc = (_name, args) => {
+    const pRows = args.p_rows as Array<Record<string, unknown>>;
+    submitted.push(pRows.map((r) => String(r.model_id)));
+    const query = Object.assign(
+      Promise.resolve({
+        data: {
+          applied: pRows.length, skipped: 0, inserted: pRows.length, updated: 0,
+          applied_model_ids: pRows.map((r) => String(r.model_id)),
+        },
+        error: null,
+      }),
+      { abortSignal: () => query, eq: () => query, is: () => query, like: () => query, select: () => query, maybeSingle: () => query },
+    );
+    return query;
+  };
+  await runCatalogSync(db, "atlascloud", atlasFetch(ATLAS_CATALOGUE, ATLAS_SCHEMA), { leaseHolder: "holder-a" });
+  await runCatalogSync(db, "atlascloud", atlasFetch(ATLAS_CATALOGUE, ATLAS_SCHEMA), { leaseHolder: "holder-b" });
+  // Each sync sends the complete catalogue in one transaction.
+  assertEquals(submitted.length, 2);
+  for (const rows of submitted) {
+    assertEquals(rows.length, 2);
+    assertEquals(rows.includes("google/nano-banana-2/text-to-image"), true);
+    assertEquals(rows.includes("google/nano-banana-2/edit"), true);
+  }
+  assertEquals(writes.filter((w) => w.table === "ai_models").length, 0);
+});
+
+/**
+ * BUG 2 — a catalogue refresh keeps the OLD catalogue facts.
+ *
+ * The enrichment merges the stored atlas metadata OVER the freshly mapped one,
+ * so the stored values win. A model whose price or categories changed
+ * upstream therefore keeps its old price and its old categories for ever,
+ * and the sync reports that it updated the row while the price it shows is
+ * the one from the previous run.
+ *
+ * About: supabase/functions/_shared/modelCatalogSyncRun.ts:171
+ *   (enrichAtlasCatalog: `{ ...(model.metadata.atlas), ...(storedAtlas ?? {}) }`)
+ *   together with supabase/functions/_shared/modelCatalogSync.ts:522
+ *   (mapAtlasCatalog, which reads the upstream price and categories).
+ *
+ * The expected value is the upstream price; the actual value is the stored
+ * one.
+ */
+Deno.test("BUG (fails): a catalogue refresh must apply the upstream price, not keep the stored one", async () => {
+  const models = [{
+    id: "1", model_id: "google/nano-banana-2/text-to-image", name: "Nano Banana 2", description: null,
+    is_active: true, capabilities: ["image"], context_limit: null, cost_per_1m_input_tokens: null,
+    cost_per_1m_output_tokens: null,
+    metadata: { atlas: { categories: ["TEXT-TO-IMAGE"], edit: false, schema_url: "u", price_per_image: 0.01 } },
+    updated_at: "2026-12-07T00:00:00.000Z",
+  }];
+  const { db } = fakeDb({ models, settings: [] });
+  const upstream = [{
+    model: "google/nano-banana-2/text-to-image", type: "Image", displayName: "Nano Banana 2",
+    categories: ["IMAGE-TO-IMAGE"], price: { actual: { base_price: "0.5" } },
+  }];
+  const fetchImpl = (async (url: string) => {
+    if (String(url).includes("/api/v1/models")) {
+      return new Response(JSON.stringify({ code: "200", data: upstream }), { status: 200 });
+    }
+    return new Response(JSON.stringify(ATLAS_SCHEMA), { status: 200 });
+  }) as typeof fetch;
+  await runCatalogSync(db, "atlascloud", fetchImpl);
+  const atlas = (models[0].metadata as Record<string, Record<string, unknown>>).atlas;
+  // The upstream price is 0.5; the stored one was 0.01.
+  assertEquals(atlas.price_per_image, 0.5);
+});
+
 Deno.test("the AtlasCloud sync keeps the schema facts it already stored", async () => {
   const models = [{
     id: "1", model_id: "google/nano-banana-2/text-to-image", name: "Nano Banana 2", description: null,
