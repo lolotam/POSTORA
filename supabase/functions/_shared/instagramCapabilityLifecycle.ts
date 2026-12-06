@@ -105,12 +105,22 @@ export type InstagramCapabilityFences = ReadonlyMap<string, InstagramCapabilityB
  *
  * An account that is not in the map had no capability row at the time of the
  * capture, so its fence is the expected absence.
+ *
+ * The three answers are three different facts:
+ *
+ *  - `undefined`: no fence was captured at all, so the write falls back to
+ *    the live generation;
+ *  - `null`: the capture FAILED, so the fence of the account is unknown and
+ *    the write is refused;
+ *  - a baseline: the generation the caller observed before it changed
+ *    anything.
  */
 export function capabilityFenceFor(
   fences: InstagramCapabilityFences | null | undefined,
   socialAccountId: string,
-): InstagramCapabilityBaseline | null {
-  if (!fences) return null;
+): InstagramCapabilityBaseline | null | undefined {
+  if (fences === null) return null;
+  if (fences === undefined) return undefined;
   return fences.get(socialAccountId) ?? { present: false, credentialGeneration: 0 };
 }
 
@@ -331,19 +341,9 @@ export async function readServerOwnedLoginKind(input: {
   // The commit receipt of the connection. The page-linked flow commits the
   // Page and its Instagram companion together, so the companion account is
   // named by its own column.
-  for (const column of ["social_account_id", "companion_social_account_id"]) {
-    const receipt = await readServiceRow(input.client, {
-      table: "meta_oauth_attempt_receipts",
-      columns: "login_kind",
-      filters: [["user_id", input.userId], [column, input.socialAccountId]],
-      // One row per connection, so the newest one is the one that describes
-      // the account now.
-      orderBy: "committed_at",
-    });
-    if (receipt.failed) return { loginKind: null, refusal: { code: null, reason: "read_failed" } };
-    const receiptKind = loginKindOfRow(receipt.row);
-    if (receiptKind) return { loginKind: receiptKind, refusal: null };
-  }
+  const receipt = await newestReceiptLoginKind(input.client, input.userId, input.socialAccountId);
+  if (receipt.refusal) return { loginKind: null, refusal: receipt.refusal };
+  if (receipt.loginKind) return { loginKind: receipt.loginKind, refusal: null };
 
   // A Facebook user credential binding exists only for a page-linked
   // account: the binding RPC refuses a direct account. Its presence is
@@ -360,12 +360,65 @@ export async function readServerOwnedLoginKind(input: {
 }
 
 /**
+ * The login kind the newest commit receipt states.
+ *
+ * The receipt of a connection names the account it created, and the receipt
+ * of a Page link also names the Instagram companion of that Page. The newest
+ * receipt across BOTH columns is the one that describes the account now: an
+ * account that was connected as the primary account once and as the
+ * companion of a newer Page link describes itself with the newer receipt,
+ * not with the older one.
+ *
+ * A failed read is a refusal and never an absent kind.
+ */
+async function newestReceiptLoginKind(
+  client: ServiceTableClient,
+  userId: string,
+  socialAccountId: string,
+): Promise<{ loginKind: InstagramLoginKind | null; refusal: InstagramCapabilityRefusal | null }> {
+  let newest: { loginKind: InstagramLoginKind; committedAt: number } | null = null;
+  for (const column of ["social_account_id", "companion_social_account_id"]) {
+    const receipt = await readServiceRow(client, {
+      table: "meta_oauth_attempt_receipts",
+      columns: "login_kind, committed_at",
+      filters: [["user_id", userId], [column, socialAccountId]],
+      // One row per connection, so the newest one is the one that describes
+      // the account now.
+      orderBy: "committed_at",
+    });
+    if (receipt.failed) return { loginKind: null, refusal: { code: null, reason: "read_failed" } };
+    const receiptKind = loginKindOfRow(receipt.row);
+    if (!receiptKind) continue;
+    const committedAt = committedAtOfRow(receipt.row);
+    if (committedAt === null) continue;
+    if (!newest || committedAt > newest.committedAt) {
+      newest = { loginKind: receiptKind, committedAt };
+    }
+  }
+  return { loginKind: newest?.loginKind ?? null, refusal: null };
+}
+
+/**
  * The login kind a server-owned row states, when it states one.
  */
 function loginKindOfRow(row: unknown): InstagramLoginKind | null {
   if (!isRecord(row)) return null;
   if (row.login_kind === "direct" || row.login_kind === "page_linked") return row.login_kind;
   return null;
+}
+
+/**
+ * The moment a server-owned row was committed, in milliseconds.
+ *
+ * The commit time of the database is the only clock both the writer and the
+ * reader trust, so it decides which of two records describes the account now.
+ */
+function committedAtOfRow(row: unknown): number | null {
+  if (!isRecord(row)) return null;
+  const committedAt = row.committed_at;
+  if (typeof committedAt !== "string") return null;
+  const parsed = Date.parse(committedAt);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 /**
@@ -683,7 +736,7 @@ export async function commitAndEnqueueOwnerCollection(
     socialAccountId: input.socialAccountId,
     loginKind: input.loginKind,
     evidence: input.evidence,
-    baseline: input.baseline ?? null,
+    baseline: input.baseline,
     reason: input.reason,
     now: input.now,
   });
@@ -915,9 +968,20 @@ async function openCapabilityRow(input: CommitInstagramCapabilityInput): Promise
     return await reconnectCapabilityRow(input, input.baseline.credentialGeneration);
   }
 
+  // The capture FAILED. The fence of the account is unknown, so the write is
+  // refused: reading the live generation now would adopt the generation of a
+  // NEWER callback that committed while this one was away.
+  if (input.baseline === null) {
+    return {
+      capability: null,
+      refusal: { code: null, reason: "read_failed" },
+      reconnect: false,
+    };
+  }
+
   // Without a captured fence the live row is the fence, and it protects only
   // the short interval between the RPCs.
-  if (!input.baseline) {
+  if (input.baseline === undefined) {
     const { capability: current, refusal: readRefusal } = await readCapability(
       input.rpc,
       input.userId,

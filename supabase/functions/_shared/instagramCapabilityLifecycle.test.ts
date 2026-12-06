@@ -431,16 +431,17 @@ function tableClient(options: {
   return {
     from(table: string) {
       let orderedBy: string | null = null;
+      let filteredBy: string | null = null;
       const builder = {
         select() { return builder; },
-        eq() { return builder; },
+        eq(column: string) { filteredBy = column; return builder; },
         order(column: string) { orderedBy = column; return builder; },
         limit() { return builder; },
         async maybeSingle() {
           if (failed.includes(table)) {
             return { data: null, error: { code: "57014", message: "read failed" } };
           }
-          const all = (rows[table] ?? []).slice();
+          const all = rowsOf(table, filteredBy).slice();
           if (orderedBy === "committed_at") {
             all.sort((left, right) =>
               String((right as { committed_at?: string }).committed_at)
@@ -454,12 +455,27 @@ function tableClient(options: {
             resolve({ data: null, error: { code: "57014", message: "read failed" } });
             return;
           }
-          resolve({ data: (rows[table] ?? []).slice(), error: null });
+          resolve({ data: rowsOf(table, filteredBy).slice(), error: null });
         },
       };
       return builder;
     },
   };
+
+  /**
+   * The rows of one table, and the rows of one COLUMN of it.
+   *
+   * A table that holds one row per column of the same account answers
+   * differently per column, so the key of the column wins over the key of
+   * the table.
+   */
+  function rowsOf(table: string, filteredBy: string | null): unknown[] {
+    if (filteredBy) {
+      const columnRows = rows[`${table}.${filteredBy}`];
+      if (columnRows) return columnRows;
+    }
+    return rows[table] ?? [];
+  }
 }
 
 Deno.test("the fence of every capability row of the owner is captured", async () => {
@@ -568,4 +584,47 @@ Deno.test("a failed provenance read is a refusal and not an absent login kind", 
 
   assertEquals(outcome.loginKind, null);
   assertEquals(outcome.refusal?.reason, "read_failed");
+});
+
+Deno.test("the newest receipt wins across the primary and the companion column", async () => {
+  const outcome = await readServerOwnedLoginKind({
+    client: tableClient({
+      rows: {
+        instagram_account_capabilities: [],
+        // The account was connected as a direct account first and as the
+        // companion of a Page link afterwards.
+        "meta_oauth_attempt_receipts.social_account_id": [
+          { login_kind: "direct", committed_at: "2026-10-01T00:00:00+00:00" },
+        ],
+        "meta_oauth_attempt_receipts.companion_social_account_id": [
+          { login_kind: "page_linked", committed_at: "2026-12-01T00:00:00+00:00" },
+        ],
+      },
+    }),
+    userId: USER_ID,
+    socialAccountId: ACCOUNT_ID,
+  });
+
+  assertEquals(outcome.loginKind, "page_linked");
+  assertEquals(outcome.refusal, null);
+});
+
+Deno.test("a fence that could not be captured refuses the commit", async () => {
+  const db = database();
+
+  const outcome = await commitAndEnqueueOwnerCollection({
+    rpc: db.rpc,
+    userId: USER_ID,
+    socialAccountId: ACCOUNT_ID,
+    loginKind: "direct",
+    evidence: { state: "unknown" },
+    // The capture failed, so the generation of the account is unknown.
+    baseline: null,
+    reason: "test",
+  });
+
+  assertEquals(outcome.capability.committed, false);
+  assertEquals(outcome.capability.refusal?.reason, "read_failed");
+  // Nothing was written and no job was queued.
+  assertEquals(db.calls.length, 0);
 });

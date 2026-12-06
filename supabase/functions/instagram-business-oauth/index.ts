@@ -387,6 +387,7 @@ async function commitPageLinkedCapabilityAndEnqueue(input: {
   socialAccountId: string;
   grantedScopes: string[] | null;
   facebookUserToken: string | null;
+  facebookUserTokenExpiresAt: string | null;
   fences: InstagramCapabilityFences | null;
 }): Promise<void> {
   if (!input.socialAccountId) return;
@@ -406,6 +407,9 @@ async function commitPageLinkedCapabilityAndEnqueue(input: {
     loginKind: "page_linked",
     evidence,
     facebookUserToken: input.facebookUserToken,
+    // The user token expires. A binding without its expiry would look valid
+    // long after Meta stopped honouring it.
+    facebookUserTokenExpiresAt: input.facebookUserTokenExpiresAt,
     // The fence this callback captured BEFORE it talked to Meta and before it
     // overwrote the account row. The write is conditioned on it, so a
     // callback that resumed after a newer commit is refused instead of
@@ -934,6 +938,16 @@ Deno.serve(async (req) => {
       // The fence is taken BEFORE the provider permission read and before the
       // account row is overwritten.
       const fences = await captureOwnerCapabilityFences(supabase, user_id);
+      if (!fences) {
+        // The fence could not be read, so the write cannot be conditioned on
+        // it. The connection is refused instead of committing against the
+        // generation that a newer callback left behind.
+        console.error("instagram-business-oauth capability fence refused:", {
+          event: "instagram_capability_fence_refused",
+          social_account_id: ig_user_id,
+        });
+        return jsonResponse(req, { error: "capability_fence_unavailable" }, 503);
+      }
 
       // Fetch the user's currently-granted scopes from Meta so we can persist the
       // actual permission set (used by messaging/comments UI to detect missing
@@ -973,6 +987,11 @@ Deno.serve(async (req) => {
         socialAccountId: result.socialAccountId ?? "",
         grantedScopes,
         facebookUserToken: longLivedToken,
+        // The long-lived token lives for the lifetime Meta granted it. The
+        // binding records that moment, so the discovery stops selecting an
+        // account whose credential Meta stopped honouring.
+        facebookUserTokenExpiresAt: new Date(Date.now() + (row.expires_in ?? 5184000) * 1000)
+          .toISOString(),
         fences,
       });
 
