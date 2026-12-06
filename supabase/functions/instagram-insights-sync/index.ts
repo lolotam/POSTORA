@@ -62,7 +62,10 @@ import {
 import { isPlainRecord, readOwnData } from "./receipts.ts";
 import { ownerHttpRpcName } from "./httpRpc.ts";
 import { createOwnerCollectionStore, type UserRpcCaller } from "./store.ts";
-import { bootstrapInstagramCapability } from "../_shared/instagramCapabilityLifecycle.ts";
+import {
+  bootstrapInstagramCapability,
+  readServerOwnedLoginKind,
+} from "../_shared/instagramCapabilityLifecycle.ts";
 import { InstagramGraphProvider } from "./graphProvider.ts";
 import {
   InstagramDirectGraphProvider,
@@ -103,19 +106,6 @@ function currentEnvironment(): ServerEnvironment | null {
 }
 
 /**
- * The login kind an account row already records.
- *
- * `ig_auth_type` is the column the Meta OAuth writers set when they connect
- * an Instagram account. It says which login the account uses and nothing
- * else, so reading it back is reading a fact that is already on the record.
- */
-function loginKindOf(igAuthType: unknown): "direct" | "page_linked" | null {
-  if (igAuthType === "business_login") return "direct";
-  if (igAuthType === "facebook_page" || igAuthType === "facebook_business") return "page_linked";
-  return null;
-}
-
-/**
  * The capability bootstrap for an account that was connected before the
  * capability record existed.
  *
@@ -124,9 +114,11 @@ function loginKindOf(igAuthType: unknown): "direct" | "page_linked" | null {
  * does not help: the writer that produced the gap produces it again, so the
  * owner is stuck in a loop.
  *
- * The bootstrap writes the record from what the account row already says. No
- * permission, no scope and no credential is claimed, and an account that
- * already has a record is left exactly as it is.
+ * The bootstrap writes the record from what the SERVER already recorded about
+ * the account: the login kind comes from the server-owned records, never from
+ * a column the account owner can edit. No permission, no scope and no
+ * credential is claimed, and an account that already has a record is left
+ * exactly as it is.
  */
 async function bootstrapCapabilityForAccount(input: {
   environment: ServerEnvironment;
@@ -140,23 +132,56 @@ async function bootstrapCapabilityForAccount(input: {
 
   const { data: account, error: accountError } = await client
     .from("social_accounts")
-    .select("id, user_id, ig_auth_type, is_active")
+    .select("id, user_id, is_active")
     .eq("id", input.socialAccountId)
     .eq("user_id", input.userId)
     .eq("platform", "instagram")
     .maybeSingle();
-  if (accountError || !account) return;
+  // A failed read is NOT an account that does not exist. The difference is
+  // logged, because a read that fails quietly looks like an account that
+  // needs nothing.
+  if (accountError) {
+    console.error("[instagram-insights-sync] capability account read failed", {
+      event: "instagram_capability_account_read_failed",
+      social_account_id: input.socialAccountId,
+    });
+    return;
+  }
+  if (!account) return;
   if (account.is_active === false) return;
 
-  const loginKind = loginKindOf(account.ig_auth_type);
-  if (!loginKind) return;
+  // The login kind comes from the records the SERVER wrote. The display
+  // column of the account row is not proof of anything.
+  const provenance = await readServerOwnedLoginKind({
+    client,
+    userId: input.userId,
+    socialAccountId: input.socialAccountId,
+  });
+  if (provenance.refusal) {
+    console.error("[instagram-insights-sync] capability provenance read failed", {
+      event: "instagram_capability_provenance_read_failed",
+      social_account_id: input.socialAccountId,
+      reason: provenance.refusal.reason,
+    });
+    return;
+  }
+  if (!provenance.loginKind) {
+    // The server never described this account, so it certifies nothing for
+    // it. The owner reconnects, and the OAuth writer records the login kind
+    // with the connection.
+    console.error("[instagram-insights-sync] capability bootstrap has no server-owned login kind", {
+      event: "instagram_capability_bootstrap_no_provenance",
+      social_account_id: input.socialAccountId,
+    });
+    return;
+  }
 
   const outcome = await bootstrapInstagramCapability({
     rpc: async (name, args) =>
       await client.rpc(name, args).abortSignal(input.signal ?? AbortSignal.timeout(5_000)),
     userId: input.userId,
     socialAccountId: input.socialAccountId,
-    loginKind,
+    loginKind: provenance.loginKind,
   });
 
   if (outcome.refusal) {
@@ -167,71 +192,6 @@ async function bootstrapCapabilityForAccount(input: {
       reason: outcome.refusal.reason,
     });
   }
-}
-
-/**
- * The capability bootstrap for accounts that were connected before the
- * capability record existed.
- *
- * The daily sweep SKIPS an account whose account row has no capability
- * record, so such an account is never picked up and never synced. The
- * bootstrap writes the record from what the account row already says: the
- * login kind comes from `social_accounts.ig_auth_type`, the column the Meta
- * OAuth writers set when they connect the account. No permission, no scope
- * and no credential is claimed, and an account whose login kind the account
- * row does not state is left alone.
- */
-async function bootstrapAccountsWithoutCapability(
-  environment: ServerEnvironment,
-  signal: AbortSignal,
-): Promise<number> {
-  const client = createClient(environment.url, environment.serviceRoleKey, {
-    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-  });
-
-  const { data: accounts, error: accountsError } = await client
-    .from("social_accounts")
-    .select("id, user_id, ig_auth_type")
-    .eq("platform", "instagram")
-    .eq("is_active", true);
-  if (accountsError || !accounts) return 0;
-
-  const { data: capabilities, error: capabilitiesError } = await client
-    .from("instagram_account_capabilities")
-    .select("social_account_id")
-    .eq("platform", "instagram");
-  if (capabilitiesError || !capabilities) return 0;
-
-  const known = new Set(capabilities.map((row) => String(row.social_account_id)));
-  let created = 0;
-  for (const account of accounts) {
-    const socialAccountId = String(account.id);
-    if (known.has(socialAccountId)) continue;
-    const loginKind = loginKindOf(account.ig_auth_type);
-    if (!loginKind) continue;
-
-    const outcome = await bootstrapInstagramCapability({
-      rpc: async (name, args) => await client.rpc(name, args).abortSignal(signal),
-      // The owner of the account, read from the account row itself. The
-      // capability write does not check the owner, so the caller has to.
-      userId: String(account.user_id),
-      socialAccountId,
-      loginKind,
-    });
-    if (outcome.created) {
-      created += 1;
-      continue;
-    }
-    if (outcome.refusal) {
-      console.error("[instagram-insights-sync] capability bootstrap refused", {
-        event: "instagram_capability_bootstrap_refused",
-        social_account_id: socialAccountId,
-        code: outcome.refusal.code,
-        reason: outcome.refusal.reason,
-      });
-    }
-  }
-  return created;
 }
 
 /**
@@ -567,10 +527,13 @@ function createDailyEnqueuePorts(environment: ServerEnvironment): OwnerDailyEnqu
   return {
     store: {
       enqueueDailyPage: async (input) => {
-        // The sweep skips an account without a capability record, so the
-        // record is written first. The bootstrap claims no permission and no
-        // credential; it only records the login kind the account row states.
-        await bootstrapAccountsWithoutCapability(environment, input.signal);
+        // The sweep enqueues one page of the owner's accounts. It does NOT
+        // pre-scan the accounts first: a global scan would read every
+        // Instagram account of every owner on every page of every sweep, and
+        // it would turn a read failure into an empty answer. The capability
+        // record of an account is written by the connection that created it,
+        // and an account that needs one is repaired when its owner asks for
+        // a collection.
         return await store.enqueueDailyPage(input);
       },
     },

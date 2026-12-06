@@ -76,6 +76,15 @@ interface Probe {
   inserts: Array<{ table: string; row: Record<string, unknown>; clientKey: string }>;
   claims: unknown;
   rpc: unknown;
+  /**
+   * The answers of the named RPCs, in the order they are asked for. An RPC
+   * without a queue answers `rpc`.
+   */
+  rpcQueues: Record<string, unknown[]>;
+  /** The server-owned rows the capability bootstrap reads. */
+  capabilityRow: unknown;
+  receiptRow: unknown;
+  bindingRow: unknown;
   appSettings: Record<string, unknown>;
 }
 
@@ -100,10 +109,56 @@ function newProbe(): Probe {
       },
       error: null,
     },
+    rpcQueues: {},
+    capabilityRow: null,
+    receiptRow: null,
+    bindingRow: null,
     appSettings: {
       collection_instagram_insights_enabled: { data: { value: true }, error: null },
       credential_facebook_user_mode: { data: { value: "protected" }, error: null },
     },
+  };
+}
+
+/** The projection of an account that has no capability row yet. */
+function absentCapability() {
+  return {
+    social_account_id: ACCOUNT_ID,
+    capability_present: false,
+    login_kind: null,
+    permission_read_state: "unknown",
+    scopes_authoritative: false,
+    granted_scopes: [],
+    scopes_read_at: null,
+    last_read_failed_at: null,
+    last_read_error_code: null,
+    credential_generation: 0,
+    credential_updated_at: null,
+    generation_reason: null,
+    reconnected_at: null,
+    has_protected_credential: false,
+    updated_at: null,
+  };
+}
+
+/** The projection the create answers with. A created row starts at zero. */
+function writtenCapability() {
+  return {
+    ...absentCapability(),
+    capability_present: true,
+    login_kind: "direct",
+    credential_generation: 0,
+    credential_updated_at: "2026-10-28T07:00:00+00:00",
+  };
+}
+
+/** The projection the reconnect answers with. The generation is open. */
+function reconnectedCapability() {
+  return {
+    ...writtenCapability(),
+    credential_generation: 1,
+    generation_reason: "capability_bootstrap",
+    reconnected_at: "2026-10-28T07:00:00+00:00",
   };
 }
 
@@ -119,15 +174,35 @@ export function createClient(url, key, options) {
     const builder = {
       select() { return builder; },
       eq(_column, value) { selectedKey = value; return builder; },
+      order() { return builder; },
+      limit() { return builder; },
       async maybeSingle() {
         probe.settingReads.push({ settingKey: selectedKey, clientKey: key });
         // The capability bootstrap reads the account row with the service
         // client. It is the one table read the route makes on its own.
         if (table === "social_accounts") {
-          return { data: { id: ${JSON.stringify(ACCOUNT_ID)}, user_id: ${JSON.stringify(OWNER_ID)}, ig_auth_type: "business_login", is_active: true }, error: null };
+          return { data: { id: ${JSON.stringify(ACCOUNT_ID)}, user_id: ${JSON.stringify(OWNER_ID)}, is_active: true }, error: null };
+        }
+        // The server-owned records that state the login kind of the account.
+        if (table === "instagram_account_capabilities") {
+          return { data: probe.capabilityRow, error: null };
+        }
+        if (table === "meta_oauth_attempt_receipts") {
+          return { data: probe.receiptRow, error: null };
+        }
+        if (table === "facebook_user_credential_bindings") {
+          return { data: probe.bindingRow, error: null };
         }
         const row = probe.appSettings[selectedKey];
         return row ? row : { data: null, error: null };
+      },
+      // A list read answers with the rows of the table. The only list read
+      // of this route is the capability fence of the owner.
+      then(resolve) {
+        const rows = table === "instagram_account_capabilities" && probe.capabilityRow
+          ? [probe.capabilityRow]
+          : [];
+        resolve({ data: rows, error: null });
       },
       async insert(row) {
         probe.inserts.push({ table, row, clientKey: key });
@@ -146,13 +221,26 @@ export function createClient(url, key, options) {
     },
     rpc(name, args) {
       probe.rpcCalls.push({ name, args, key, authorization });
-      // The bearer is the identity this fake answers for. A different
-      // Authorization value is refused. The apikey is recorded and is not
-      // the role.
-      if (authorization !== ${JSON.stringify(`Bearer ${BEARER}`)}) {
-        return Promise.resolve({ data: null, error: { code: "42501" } });
+      // A named RPC answers its own queue, in order. The queue is how the
+      // suite states that the first enqueue is refused and the retry after
+      // the repair is accepted.
+      const queue = probe.rpcQueues[name];
+      let answer;
+      if (queue && queue.length > 0) {
+        answer = queue.shift();
+      } else if (authorization !== ${JSON.stringify(`Bearer ${BEARER}`)}) {
+        // The bearer is the identity this fake answers for. A different
+        // Authorization value is refused. The apikey is recorded and is not
+        // the role.
+        answer = { data: null, error: { code: "42501" } };
+      } else {
+        answer = probe.rpc;
       }
-      return Promise.resolve(probe.rpc);
+      const pending = Promise.resolve(answer);
+      // The service client aborts its calls with a signal. The fake answers
+      // without waiting, so the signal is accepted and ignored.
+      pending.abortSignal = () => pending;
+      return pending;
     },
     from,
   };
@@ -391,27 +479,61 @@ Deno.test("the actual registered route enqueues as the verified caller", async (
 
 Deno.test("an account with no capability record is repaired and the enqueue is retried", async () => {
   const probe = newProbe();
-  probe.rpc = {
-    data: {
-      accepted: false,
-      refused: true,
-      reason_code: "reconnect_required",
-      captured_on: CAPTURED_ON,
+  // The first enqueue is refused because the account has no capability
+  // record. The repair writes the record, and the retry is accepted.
+  probe.rpcQueues["enqueue_instagram_collection_job"] = [
+    {
+      data: {
+        accepted: false,
+        refused: true,
+        reason_code: "reconnect_required",
+        captured_on: CAPTURED_ON,
+      },
+      error: null,
     },
-    error: null,
-  };
+    {
+      data: {
+        accepted: true,
+        reason: "enqueued",
+        job_id: "5c1b0003-0000-4000-8000-000000000003",
+        job_generation: 1,
+        status: "queued",
+        captured_on: CAPTURED_ON,
+        created: true,
+        accepted_at: "2026-10-28T07:00:00+00:00",
+      },
+      error: null,
+    },
+  ];
+  // The account has no capability row yet: the repair creates it and opens
+  // its generation.
+  probe.rpcQueues["read_instagram_account_capability"] = [
+    { data: absentCapability(), error: null },
+  ];
+  probe.rpcQueues["write_instagram_account_capability"] = [
+    { data: writtenCapability(), error: null },
+  ];
+  probe.rpcQueues["record_instagram_account_reconnect"] = [
+    { data: reconnectedCapability(), error: null },
+  ];
+  // The login kind comes from a server-owned record, never from a column the
+  // account owner can edit.
+  probe.receiptRow = { login_kind: "direct" };
+
   const handler = await loadRoute(probe);
 
   const response = await handler(
     request({ action: "enqueue", social_account_id: ACCOUNT_ID }),
   );
 
-  // The refusal is the statement's own answer. The route repairs the missing
-  // capability record with the service client and asks the statement again.
-  assertEquals(response.status, 409);
+  // The repair wrote the missing capability record, so the retry of the
+  // statement was accepted.
+  assertEquals(response.status, 202);
   const names = probe.rpcCalls.map((call) => call.name);
   assertEquals(names[0], "enqueue_instagram_collection_job");
   assertEquals(names.includes("read_instagram_account_capability"), true);
+  assertEquals(names.includes("write_instagram_account_capability"), true);
+  assertEquals(names.includes("record_instagram_account_reconnect"), true);
   assertEquals(names[names.length - 1], "enqueue_instagram_collection_job");
 
   // The owner statement always ran as the verified caller on the public key.
@@ -420,12 +542,64 @@ Deno.test("an account with no capability record is repaired and the enqueue is r
     assertEquals(call.authorization, `Bearer ${BEARER}`);
   }
 
-  // The repair read the account row with the service client, never with the
-  // caller's bearer.
-  assertEquals(probe.settingReads.length, 3);
+  // The repair ran with the service client, never with the caller's bearer.
+  for (
+    const call of probe.rpcCalls.filter((entry) =>
+      entry.name === "write_instagram_account_capability" ||
+      entry.name === "record_instagram_account_reconnect"
+    )
+  ) {
+    assertEquals(call.key, SERVICE_ROLE_KEY);
+    assertEquals(call.authorization, null);
+  }
+
+  // The repair read the account row and the server-owned records with the
+  // service client, never with the caller's bearer. The commit receipt
+  // states the login kind, so the binding is never read.
+  assertEquals(probe.settingReads.length, 5);
   for (const read of probe.settingReads) {
     assertEquals(read.clientKey, SERVICE_ROLE_KEY);
   }
+});
+
+Deno.test("an account the server never described is not certified by the repair", async () => {
+  const probe = newProbe();
+  probe.rpcQueues["enqueue_instagram_collection_job"] = [
+    {
+      data: {
+        accepted: false,
+        refused: true,
+        reason_code: "reconnect_required",
+        captured_on: CAPTURED_ON,
+      },
+      error: null,
+    },
+    {
+      data: {
+        accepted: false,
+        refused: true,
+        reason_code: "reconnect_required",
+        captured_on: CAPTURED_ON,
+      },
+      error: null,
+    },
+  ];
+  // No capability row, no commit receipt and no credential binding: the
+  // server never described this account, so the repair certifies nothing.
+  probe.receiptRow = null;
+  probe.bindingRow = null;
+
+  const handler = await loadRoute(probe);
+
+  const response = await handler(
+    request({ action: "enqueue", social_account_id: ACCOUNT_ID }),
+  );
+
+  // The refusal of the statement is the answer. The repair wrote nothing.
+  assertEquals(response.status, 409);
+  const names = probe.rpcCalls.map((call) => call.name);
+  assertEquals(names.includes("write_instagram_account_capability"), false);
+  assertEquals(names.includes("record_instagram_account_reconnect"), false);
 });
 
 Deno.test("the actual registered route reads a status as the verified caller", async () => {

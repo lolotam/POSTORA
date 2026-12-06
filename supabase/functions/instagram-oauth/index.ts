@@ -50,6 +50,7 @@ import {
   createMetaOAuthAttemptStoreFromClient,
   type MetaOAuthCandidate,
   type MetaOAuthFlow,
+  type MetaOAuthReceipt,
 } from "../_shared/metaOAuthAttemptStore.ts";
 import {
   PROTECTED_ATTEMPT_STATE_KEY,
@@ -84,8 +85,11 @@ import {
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
 import { createServiceRpcCaller } from "../_shared/facebookUserCredentialStore.ts";
 import {
+  captureOwnerCapabilityFences,
+  capabilityFenceFor,
   commitAndEnqueueOwnerCollection,
   enqueueOwnerCollection,
+  type InstagramCapabilityFences,
   type InstagramPermissionEvidence,
 } from "../_shared/instagramCapabilityLifecycle.ts";
 import { type DirectPermissionEvidence, recordDirectInstagramPermissions } from "./directPermissions.ts";
@@ -422,6 +426,7 @@ async function commitDirectCapabilityAndEnqueue(input: {
   userId: string;
   socialAccountId: string;
   identity: DirectProviderIdentity;
+  fences: InstagramCapabilityFences | null;
 }): Promise<void> {
   const rpc = createServiceRpcCaller(createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY));
 
@@ -435,6 +440,10 @@ async function commitDirectCapabilityAndEnqueue(input: {
     socialAccountId: input.socialAccountId,
     loginKind: "direct",
     evidence,
+    // The fence this callback captured BEFORE it talked to Meta. The write is
+    // conditioned on it, so a callback that resumed after a newer commit is
+    // refused instead of advancing the newer generation with its own token.
+    baseline: capabilityFenceFor(input.fences, input.socialAccountId),
     reason: "instagram_direct_oauth",
   });
 
@@ -472,12 +481,41 @@ class ProtectedDirectRefusal extends Error {
   }
 }
 
+/**
+ * The mode of the first owner collection job of a protected commit.
+ *
+ * `force` re-runs the job of the day when it already exists, so it belongs
+ * to a reconnect: the owner asked for a new grant and wants fresh data. A
+ * first connect has nothing to re-run, and the receipt of a commit can be
+ * replayed, so a replay must never restart work that is already queued or
+ * completed.
+ *
+ * The receipt of a replay is the receipt of the earlier commit, so the
+ * operation alone cannot tell a replay from a fresh commit. The commit time
+ * can: a receipt that was committed before this callback started belongs to
+ * an earlier commit. A clock that runs behind only turns a fresh reconnect
+ * into a normal enqueue, which is the safe direction, because a normal
+ * enqueue never restarts work.
+ */
+function initialCollectionEnqueueMode(
+  receipt: MetaOAuthReceipt,
+  callbackStartedAt: number,
+): "normal" | "force" {
+  if (receipt.operation !== "reconnected") return "normal";
+  const committedAt = receipt.committedAt ? Date.parse(receipt.committedAt) : Number.NaN;
+  if (!Number.isFinite(committedAt)) return "normal";
+  return committedAt < callbackStartedAt ? "normal" : "force";
+}
+
 async function handleProtectedDirectCallback(
   returnTo: string,
   userId: string,
   code: string,
   context: ProtectedAttemptStateContext,
 ): Promise<Response> {
+  // The moment this callback started. A receipt that was committed before it
+  // started is the receipt of an earlier commit, so it is a replay.
+  const callbackStartedAt = Date.now();
   const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
   const store = createMetaOAuthAttemptStoreFromClient(supabase);
   // Set only by the exchange of THIS callback; a callback that never exchanged has no evidence.
@@ -600,7 +638,7 @@ async function handleProtectedDirectCallback(
         rpc: async (name, args) => await supabase.rpc(name, args).abortSignal(AbortSignal.timeout(5_000)),
         userId,
         socialAccountId: receipt.socialAccountId,
-        mode: (receipt.capabilityGeneration ?? 0) > 0 ? "force" : "normal",
+        mode: initialCollectionEnqueueMode(receipt, callbackStartedAt),
       });
       if (!initialEnqueue.accepted) {
         console.error("[instagram-oauth] initial collection enqueue refused", {
@@ -775,6 +813,8 @@ Deno.serve(async (req) => {
     }
 
     try {
+      // The fence is taken BEFORE the provider exchange.
+      const fences = await captureOwnerCapabilityFences(createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY), payload.user_id);
       const identity = await exchangeDirectIdentity(code);
       if (identity.kind === "personal") {
         return Response.redirect(
@@ -799,6 +839,7 @@ Deno.serve(async (req) => {
         userId: payload.user_id,
         socialAccountId: persisted.socialAccountId,
         identity,
+        fences,
       });
       return Response.redirect(
         appendQuery(returnTo, { connected: "instagram", username: persisted.username }),
@@ -939,6 +980,8 @@ Deno.serve(async (req) => {
       const social_profile_id = (body.social_profile_id as string | null | undefined) ?? null;
       if (!code) return jsonResponse(req, { error: "Missing code" }, 400);
 
+      // The fence is taken BEFORE the provider exchange.
+      const fences = await captureOwnerCapabilityFences(createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY), user_id);
       const identity = await exchangeDirectIdentity(code);
       if (identity.kind === "personal") {
         return jsonResponse(req, {
@@ -960,6 +1003,7 @@ Deno.serve(async (req) => {
         userId: user_id,
         socialAccountId: persisted.socialAccountId,
         identity,
+        fences,
       });
       return jsonResponse(req, { success: true, username: persisted.username });
     }

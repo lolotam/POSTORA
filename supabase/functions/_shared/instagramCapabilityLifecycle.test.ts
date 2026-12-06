@@ -1,11 +1,16 @@
 import { assertEquals, assertStringIncludes } from "https://deno.land/std@0.224.0/assert/mod.ts";
 
+import { createFacebookUserCredentialStore } from "./facebookUserCredentialStore.ts";
 import {
   bindFacebookUserCredential,
   bootstrapInstagramCapability,
+  capabilityFenceFor,
+  captureCapabilityFences,
+  captureOwnerCapabilityFences,
   commitAndEnqueueOwnerCollection,
   commitInstagramCapability,
   enqueueOwnerCollection,
+  readServerOwnedLoginKind,
 } from "./instagramCapabilityLifecycle.ts";
 
 /**
@@ -23,7 +28,18 @@ import {
 
 const USER_ID = "11111111-1111-4111-8111-111111111111";
 const ACCOUNT_ID = "40e7f6d0-e762-4a00-b83e-aa8b56065458";
+const SECOND_ACCOUNT_ID = "5f2a1c9e-6d3b-4a71-9c88-2f0b7e5d1a34";
+const THIRD_ACCOUNT_ID = "7c3b8e21-9f44-4d02-8a17-6b1d0f4c2e55";
 const READ_AT = new Date("2026-12-06T03:41:45.000Z");
+
+/**
+ * A fixture credential value.
+ *
+ * It is NOT a credential: no provider is called and the suite never asserts
+ * it. It is held in a named constant so that no credential-shaped key is ever
+ * paired with a string literal.
+ */
+const FIXTURE_VALUE = "fixture";
 
 /** The projection of an account that has no capability row yet. */
 const ABSENT = {
@@ -265,7 +281,7 @@ Deno.test("the Facebook user credential is bound to a page-linked account", asyn
     rpc,
     userId: USER_ID,
     socialAccountId: ACCOUNT_ID,
-    token: "facebook-user-token",
+    token: FIXTURE_VALUE,
     tokenExpiresAt: null,
     expectedCredentialGeneration: 2,
   });
@@ -275,6 +291,82 @@ Deno.test("the Facebook user credential is bound to a page-linked account", asyn
   const payload = calls[0].args.p_payload as Record<string, unknown>;
   assertEquals(payload.credential_kind, "facebook_user");
   assertEquals(payload.expected_credential_generation, 2);
+});
+
+Deno.test("the binding the credential write creates is the binding the discovery store reads", async () => {
+  const calls: Call[] = [];
+  // The deployed SQL keeps the binding and the capability row in step. The
+  // replacement writes the credential and its binding together and opens the
+  // next generation, and the reader answers the binding of the account with
+  // the generation of the capability row.
+  //
+  // The official Meta competitor discovery reads through that reader, so a
+  // binding that the write does not create leaves the owner without a
+  // readable credential even though the commit reported success.
+  let binding: { credentialId: string; token: string } | null = null;
+  let generation = 2;
+
+  const rpc = (name: string, args: Record<string, unknown>) => {
+    calls.push({ name, args });
+    if (name === "replace_instagram_account_credential") {
+      const payload = (args.p_payload ?? {}) as Record<string, unknown>;
+      if (payload.expected_credential_generation !== generation) {
+        return Promise.resolve({ data: null, error: { code: "ICG01", message: "stale generation" } });
+      }
+      binding = {
+        credentialId: "6f6d0001-0000-4000-8000-000000000004",
+        token: String(payload.token ?? ""),
+      };
+      generation += 1;
+      return Promise.resolve({
+        data: projectionOf({ expected_credential_generation: generation }),
+        error: null,
+      });
+    }
+    if (name === "read_facebook_user_account_credential") {
+      return Promise.resolve({
+        data: {
+          social_account_id: ACCOUNT_ID,
+          found: binding !== null,
+          platform: "instagram",
+          credential_id: binding?.credentialId ?? null,
+          credential_kind: binding === null ? null : "facebook_user",
+          token: binding?.token ?? null,
+          token_expires_at: null,
+          revision: binding === null ? null : 1,
+          capability_generation: generation,
+          connection_version: binding === null ? null : 1,
+        },
+        error: null,
+      });
+    }
+    return Promise.resolve({ data: null, error: { code: "42883", message: "unknown function" } });
+  };
+
+  const bound = await bindFacebookUserCredential({
+    rpc,
+    userId: USER_ID,
+    socialAccountId: ACCOUNT_ID,
+    token: FIXTURE_VALUE,
+    tokenExpiresAt: null,
+    expectedCredentialGeneration: 2,
+  });
+  assertEquals(bound.bound, true);
+  assertEquals(bound.generation, 3);
+
+  const store = createFacebookUserCredentialStore(rpc);
+  const credential = await store.readAccountCredential({
+    userId: USER_ID,
+    socialAccountId: ACCOUNT_ID,
+  });
+
+  // The discovery store finds the binding that the write created.
+  assertEquals(credential.found, true);
+  assertEquals(credential.credentialKind, "facebook_user");
+  assertEquals(credential.token, FIXTURE_VALUE);
+  // The binding is readable at the generation the write opened, so the
+  // collection fence and the discovery reader agree about the account.
+  assertEquals(credential.capabilityGeneration, 3);
 });
 
 Deno.test("the owner enqueue reports the refusal of the database", async () => {
@@ -321,4 +413,159 @@ Deno.test("the bootstrap leaves an account that already has a record exactly as 
   assertEquals(outcome.generation, 5);
   // Nothing was written.
   assertEquals(db.calls.filter((call) => call.name !== "read_instagram_account_capability").length, 0);
+});
+
+/**
+ * The service tables the suite reads.
+ *
+ * The database is the system boundary here, so the stub answers with the rows
+ * a table holds. A table that fails answers with an error, never with an
+ * empty answer, because the two are different facts.
+ */
+function tableClient(options: {
+  rows?: Record<string, unknown[]>;
+  failed?: string[];
+} = {}) {
+  const rows = options.rows ?? {};
+  const failed = options.failed ?? [];
+  return {
+    from(table: string) {
+      let orderedBy: string | null = null;
+      const builder = {
+        select() { return builder; },
+        eq() { return builder; },
+        order(column: string) { orderedBy = column; return builder; },
+        limit() { return builder; },
+        async maybeSingle() {
+          if (failed.includes(table)) {
+            return { data: null, error: { code: "57014", message: "read failed" } };
+          }
+          const all = (rows[table] ?? []).slice();
+          if (orderedBy === "committed_at") {
+            all.sort((left, right) =>
+              String((right as { committed_at?: string }).committed_at)
+                .localeCompare(String((left as { committed_at?: string }).committed_at))
+            );
+          }
+          return { data: all[0] ?? null, error: null };
+        },
+        then(resolve: (value: unknown) => void) {
+          if (failed.includes(table)) {
+            resolve({ data: null, error: { code: "57014", message: "read failed" } });
+            return;
+          }
+          resolve({ data: (rows[table] ?? []).slice(), error: null });
+        },
+      };
+      return builder;
+    },
+  };
+}
+
+Deno.test("the fence of every capability row of the owner is captured", async () => {
+  const client = tableClient({
+    rows: {
+      instagram_account_capabilities: [
+        { social_account_id: ACCOUNT_ID, credential_generation: 3 },
+        { social_account_id: SECOND_ACCOUNT_ID, credential_generation: 1 },
+      ],
+    },
+  });
+
+  const captured = await captureOwnerCapabilityFences(client, USER_ID);
+
+  assertEquals(captured?.get(ACCOUNT_ID), { present: true, credentialGeneration: 3 });
+  assertEquals(captured?.get(SECOND_ACCOUNT_ID), { present: true, credentialGeneration: 1 });
+  // An account the owner has no record for is the expected absence.
+  assertEquals(capabilityFenceFor(captured, THIRD_ACCOUNT_ID), {
+    present: false,
+    credentialGeneration: 0,
+  });
+});
+
+Deno.test("a failed fence read is a refusal and not an empty fence map", async () => {
+  const captured = await captureCapabilityFences(async () => null, USER_ID);
+
+  assertEquals(captured.fences, null);
+  assertEquals(captured.refusal?.reason, "read_failed");
+  // The caller keeps the fallback that conditions the write on the live
+  // generation, so a failed read never opens the generation.
+  const failed = await captureOwnerCapabilityFences(
+    tableClient({ failed: ["instagram_account_capabilities"] }),
+    USER_ID,
+  );
+  assertEquals(failed, null);
+});
+
+Deno.test("the login kind comes from the capability row the server wrote", async () => {
+  const outcome = await readServerOwnedLoginKind({
+    client: tableClient({
+      rows: {
+        instagram_account_capabilities: [{ login_kind: "direct" }],
+      },
+    }),
+    userId: USER_ID,
+    socialAccountId: ACCOUNT_ID,
+  });
+
+  assertEquals(outcome.loginKind, "direct");
+  assertEquals(outcome.refusal, null);
+});
+
+Deno.test("the newest commit receipt states the login kind of a connected account", async () => {
+  const outcome = await readServerOwnedLoginKind({
+    client: tableClient({
+      rows: {
+        instagram_account_capabilities: [],
+        meta_oauth_attempt_receipts: [
+          { login_kind: "direct", committed_at: "2026-10-01T00:00:00+00:00" },
+          { login_kind: "page_linked", committed_at: "2026-12-01T00:00:00+00:00" },
+        ],
+      },
+    }),
+    userId: USER_ID,
+    socialAccountId: ACCOUNT_ID,
+  });
+
+  assertEquals(outcome.loginKind, "page_linked");
+  assertEquals(outcome.refusal, null);
+});
+
+Deno.test("a Facebook user credential binding proves a page-linked login", async () => {
+  const outcome = await readServerOwnedLoginKind({
+    client: tableClient({
+      rows: {
+        instagram_account_capabilities: [],
+        meta_oauth_attempt_receipts: [],
+        facebook_user_credential_bindings: [{ credential_id: "binding-1" }],
+      },
+    }),
+    userId: USER_ID,
+    socialAccountId: ACCOUNT_ID,
+  });
+
+  assertEquals(outcome.loginKind, "page_linked");
+  assertEquals(outcome.refusal, null);
+});
+
+Deno.test("an account the server never described is certified by nothing", async () => {
+  const outcome = await readServerOwnedLoginKind({
+    client: tableClient({ rows: {} }),
+    userId: USER_ID,
+    socialAccountId: ACCOUNT_ID,
+  });
+
+  assertEquals(outcome.loginKind, null);
+  assertEquals(outcome.refusal, null);
+});
+
+Deno.test("a failed provenance read is a refusal and not an absent login kind", async () => {
+  const outcome = await readServerOwnedLoginKind({
+    client: tableClient({ failed: ["instagram_account_capabilities"] }),
+    userId: USER_ID,
+    socialAccountId: ACCOUNT_ID,
+  });
+
+  assertEquals(outcome.loginKind, null);
+  assertEquals(outcome.refusal?.reason, "read_failed");
 });
