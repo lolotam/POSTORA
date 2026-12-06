@@ -10,7 +10,7 @@ import {
   __resetPendingCanvasSubmissionsForTests,
 } from "../useCanvasWorkflow";
 
-const { toast, authState, quotaState, authListenerState } = vi.hoisted(() => ({
+const { toast, authState, quotaState, authListenerState, translationState } = vi.hoisted(() => ({
   toast: vi.fn(),
   authState: { user: { id: "user-1" } as { id: string } | null },
   quotaState: {
@@ -19,6 +19,16 @@ const { toast, authState, quotaState, authListenerState } = vi.hoisted(() => ({
   authListenerState: {
     handler: null as ((event: string, session: { user?: { id?: string | null } | null } | null) => void) | null,
   },
+  // The translations of the keys the hook reads. A key without an entry falls
+  // back to the English default of the hook, so only a test that overrides a
+  // key sees a different message.
+  translationState: { overrides: {} as Record<string, string> },
+}));
+
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({
+    t: (key: string, fallback?: string) => translationState.overrides[key] ?? fallback ?? key,
+  }),
 }));
 
 vi.mock("@/integrations/supabase/client", () => ({
@@ -2811,6 +2821,7 @@ describe("Canvas shared attempt settlement and store fencing", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     __resetPendingCanvasSubmissionsForTests();
+    translationState.overrides = {};
     quotaState.canCreatePost.mockImplementation(async () => ({ allowed: true }));
     // The publish handoff echoes the post id it was called with, so the
     // acknowledgement of a real attempt is confirmed.
@@ -2988,8 +2999,7 @@ describe("Canvas shared attempt settlement and store fencing", () => {
     expect(store.postInserts[0].media_file_ids).toEqual(["media-row-1"]);
   });
 
-  it("never drops a running attempt when the shared store is full (PRRT_kwDOTBx00c7AOusP)", async () => {
-    const store = createAttemptStore();
+  it("never drops a running attempt when the shared store is full (PRRT_kwDOTBx00c7AOusP)", async () => {    const store = createAttemptStore();
     store.state.hangInsert = (call) => call === 1;
     store.state.failInsert = (call) => (call >= 2 ? { message: "504 Gateway Time-out" } : null);
 
@@ -3106,5 +3116,92 @@ describe("Canvas shared attempt settlement and store fencing", () => {
       expect(outcomes).toHaveLength(32);
       outcomes.forEach((outcome) => expect(outcome.status).toBe("submitted"));
     });
+  });
+
+  it("stops a superseded attempt from writing after the session changed (PRRT_kwDOTBx00c7AO7Yr)", async () => {
+    const store = createAttemptStore();
+    let resolveQuota!: (value: { allowed: boolean }) => void;
+    quotaState.canCreatePost.mockImplementationOnce(
+      () =>
+        new Promise<{ allowed: boolean }>((resolve) => {
+          resolveQuota = resolve;
+        }),
+    );
+
+    const { result } = renderWorkflow();
+    let run!: ReturnType<typeof result.current.executeWorkflow>;
+    act(() => {
+      run = result.current.executeWorkflow(publishNodes("superseded"), publishEdges, undefined, "p-1");
+    });
+
+    // The owner signs out while the attempt still waits for the quota.
+    await act(async () => {
+      authListenerState.handler?.("SIGNED_IN", { user: { id: "user-1" } });
+      authListenerState.handler?.("SIGNED_OUT", null);
+    });
+
+    await act(async () => {
+      resolveQuota({ allowed: true });
+      expect(await run).toEqual({
+        status: "failed",
+        errors: ["The publish attempt was replaced by a newer session."],
+      });
+    });
+
+    // The superseded attempt wrote neither media nor a post, so a newer
+    // session cannot publish the content a second time.
+    expect(store.mediaInserts).toHaveLength(0);
+    expect(store.postInserts).toHaveLength(0);
+  });
+
+  it("surfaces the report of the owner of a joined attempt, including its message (PRRT_kwDOTBx00c7AO7ZA)", async () => {
+    const store = createAttemptStore();
+    const translatedMessage = "Die Publish-Anfrage konnte nicht bestätigt werden.";
+    translationState.overrides["publishing.unconfirmed"] = translatedMessage;
+    // The publish handoff of the first attempt stays pending, so the second
+    // instance joins it instead of starting a new attempt.
+    let resolveHandoff!: (value: unknown) => void;
+    let handoffCalls = 0;
+    (supabase.functions.invoke as Mock).mockImplementation(() => {
+      handoffCalls += 1;
+      if (handoffCalls === 1) {
+        return new Promise((resolve) => {
+          resolveHandoff = resolve;
+        });
+      }
+      return Promise.resolve({ data: null, error: new Error("offline") });
+    });
+
+    const firstVisit = renderWorkflow();
+    let firstRun!: ReturnType<typeof firstVisit.result.current.executeWorkflow>;
+    act(() => {
+      firstRun = firstVisit.result.current.executeWorkflow(publishNodes("join me"), publishEdges, undefined, "p-1");
+    });
+    await waitFor(() => expect(store.postInserts).toHaveLength(1));
+    await waitFor(() => expect(handoffCalls).toBe(1));
+
+    // The owner leaves the canvas while the publish handoff is still running.
+    firstVisit.unmount();
+    const secondVisit = renderWorkflow();
+    let secondRun!: ReturnType<typeof secondVisit.result.current.executeWorkflow>;
+    act(() => {
+      secondRun = secondVisit.result.current.executeWorkflow(publishNodes("join me"), publishEdges, undefined, "p-1");
+    });
+
+    // The acknowledgement of the handoff is lost.
+    await act(async () => {
+      resolveHandoff({ data: null, error: new Error("offline") });
+      expect(await firstRun).toEqual({ status: "failed", errors: [translatedMessage] });
+      expect(await secondRun).toEqual({ status: "failed", errors: [translatedMessage] });
+    });
+
+    // The joiner wrote no second post and shows the very same message as the
+    // owner of the attempt, so the outcome is not derived from the text of the
+    // error any more.
+    expect(store.postInserts).toHaveLength(1);
+    const reportedToasts = toast.mock.calls.filter(
+      (call) => (call[0] as { description?: string } | undefined)?.description === translatedMessage,
+    );
+    expect(reportedToasts).toHaveLength(2);
   });
 });
