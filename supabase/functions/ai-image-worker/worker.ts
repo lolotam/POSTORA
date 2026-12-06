@@ -1,6 +1,6 @@
 // Background image generation worker. Decisions live here; deps.ts adapts them to Postgres.
 import { redactProviderError } from "../_shared/ai-routing-errors.ts";
-import { describeImageFailure } from "../generate-image/imageFailure.ts";
+import { AI_IMAGE_OUTCOME_UNKNOWN_MESSAGE, describeImageFailure } from "../generate-image/imageFailure.ts";
 import { withinCallBudget, type CallBudget } from "../generate-image/callBudget.ts";
 import type { ImageJobInput, ImageRunResult } from "../generate-image/runImageGeneration.ts";
 import type { ReferenceInput } from "../_shared/image-references.ts";
@@ -63,7 +63,7 @@ export function completionFor(job: ClaimedImageJob, r: ImageRunResult | { kind: 
       return { ...base, status: "failed", error: r.message, params: { error_code: r.errorCode, failure_class: "definite" } };
     case "outcome_unknown":
       return { ...base, status: "failed", provider: r.usedModel.provider_code, modelId: r.usedModel.model_id, credentialSource: r.credentialSource,
-        error: "The image provider did not confirm the result. Check your Higgsfield history before trying again.",
+        error: AI_IMAGE_OUTCOME_UNKNOWN_MESSAGE,
         params: { error_code: "ai_outcome_unknown" } };
     case "failed": {
       // Every provider refused the request, so the failure is definite and the
