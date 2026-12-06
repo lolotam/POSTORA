@@ -13,6 +13,9 @@
 --       keeps a second row from ever existing for the same id
 --   S5  the surface: service_role only, the browser may not reserve, and the
 --       reservation never touches the Free trial
+--   S6  the sweep settles a reservation whose attempt died with its isolate:
+--       a stale one is failed, a fresh one is untouched, and a worker job is
+--       never touched
 -- ============================================================================
 \set ON_ERROR_STOP on
 SET plpgsql.check_asserts = on;
@@ -225,6 +228,96 @@ BEGIN
     'S5 and it never charges the Free trial';
 END
 $s5$;
+
+-- =========================================================================
+-- S6  the sweep settles a reservation whose attempt died with its isolate
+--
+--      The reserved row is 'running' from the moment it is written until the
+--      handler settles it. If the isolate dies in between, nothing settles
+--      it and it counts against the own-account concurrency cap for good.
+--      The sweep is what runs when the edge function does not.
+-- =========================================================================
+DO $s6$
+DECLARE
+  u uuid := 'a2b40000-0000-4000-8000-000000000001';
+  stale jsonb;
+  fresh jsonb;
+  stale_id uuid;
+  fresh_id uuid;
+  worker_id uuid;
+  live_byo integer;
+BEGIN
+  -- The reservation the handler wrote before it called the provider.
+  stale := public.reserve_ai_image_byo_request(
+    u, 'my-model', '{"prompt":"a cat","image_source":"byo"}'::jsonb, 'req-stale-01');
+  stale_id := (stale ->> 'job_id')::uuid;
+  ASSERT (SELECT params ->> 'byo_sync_reservation' FROM public.ai_generation_jobs WHERE id = stale_id) = 'true',
+    'S6 the reservation marks its row';
+
+  fresh := public.reserve_ai_image_byo_request(
+    u, 'my-model', '{"prompt":"a cat","image_source":"byo"}'::jsonb, 'req-fresh-01');
+  fresh_id := (fresh ->> 'job_id')::uuid;
+
+  -- A worker job of the same user, old enough to be stale as well. The
+  -- worker clauses of the sweep own that row, not the reservation clause.
+  worker_id := public.enqueue_ai_image_job(
+    u, 'my-model', '{"prompt":"a dog","image_source":"byo"}'::jsonb, '[]'::jsonb);
+  UPDATE public.ai_generation_jobs
+     SET status = 'running', dispatched_at = now(), claimed_at = now(), attempts = 1,
+         created_at = now() - interval '11 minutes'
+   WHERE id = worker_id;
+
+  -- The isolate died: the row is still 'running', eleven minutes after it
+  -- was written.
+  UPDATE public.ai_generation_jobs
+     SET created_at = now() - interval '11 minutes'
+   WHERE id = stale_id;
+
+  -- Before the sweep, all three count against the own-account cap.
+  SELECT count(*) INTO live_byo FROM public.ai_generation_jobs
+   WHERE user_id = u AND credential_source = 'byo' AND status IN ('queued', 'running')
+     AND id IN (stale_id, fresh_id, worker_id);
+  ASSERT live_byo = 3, 'S6 the dead reservation counts against the cap before the sweep';
+
+  PERFORM public.sweep_ai_image_jobs();
+
+  -- The dead reservation is failed, and failed as an unknown outcome: the
+  -- provider may have been billed, so nobody may read it as definite.
+  ASSERT (SELECT status FROM public.ai_generation_jobs WHERE id = stale_id) = 'failed',
+    'S6 the sweep fails a stale reservation';
+  ASSERT (SELECT params ->> 'error_code' FROM public.ai_generation_jobs WHERE id = stale_id) = 'ai_outcome_unknown',
+    'S6 with the unknown-outcome code';
+  ASSERT (SELECT error FROM public.ai_generation_jobs WHERE id = stale_id) IS NOT NULL,
+    'S6 and a message for the user';
+
+  -- A reservation that is still young is left alone.
+  ASSERT (SELECT status FROM public.ai_generation_jobs WHERE id = fresh_id) = 'running',
+    'S6 a fresh reservation is untouched';
+  ASSERT (SELECT params ->> 'error_code' FROM public.ai_generation_jobs WHERE id = fresh_id) IS NULL,
+    'S6 and carries no error code';
+
+  -- A worker job is not the sweep's business, however old it is.
+  ASSERT (SELECT status FROM public.ai_generation_jobs WHERE id = worker_id) = 'running',
+    'S6 a worker job is untouched';
+  ASSERT (SELECT params ->> 'error_code' FROM public.ai_generation_jobs WHERE id = worker_id) IS NULL,
+    'S6 and carries no error code';
+
+  -- The point of the sweep: the dead reservation no longer counts against
+  -- the own-account concurrency cap.
+  SELECT count(*) INTO live_byo FROM public.ai_generation_jobs
+   WHERE user_id = u AND credential_source = 'byo' AND status IN ('queued', 'running')
+     AND id IN (stale_id, fresh_id, worker_id);
+  ASSERT live_byo = 2, 'S6 and the dead one does not count against the cap after the sweep';
+
+  -- The replacement kept the surface of the sweep.
+  ASSERT has_function_privilege('service_role', 'public.sweep_ai_image_jobs()', 'EXECUTE'),
+    'S6 service_role may run the sweep';
+  ASSERT NOT has_function_privilege('authenticated', 'public.sweep_ai_image_jobs()', 'EXECUTE'),
+    'S6 authenticated may not';
+  ASSERT NOT has_function_privilege('anon', 'public.sweep_ai_image_jobs()', 'EXECUTE'),
+    'S6 anon may not';
+END
+$s6$;
 
 ROLLBACK;
 \echo '=== ai_image_byo_sync_reservation: ALL CHECKS PASSED ==='
