@@ -32,9 +32,15 @@
 --       (psql's ON_ERROR_STOP aborts the file before the end-of-file cleanup).
 --       The cleanup is OWNERSHIP-SCOPED: it only removes the connections this
 --       suite created (an 'aoasc-' account label) and their Vault secrets by
---       id. A canonical 'xai' connection or 'ai_oauth_xai' secret that
---       belongs to somebody else is never deleted - the precheck refuses the
---       run instead.
+--       id, plus the ORPHANED fixture secrets whose content is EXACTLY one
+--       of this suite's synthetic payloads. A canonical 'xai' connection or
+--       'ai_oauth_xai' secret that belongs to somebody else is never deleted -
+--       the precheck refuses the run instead.
+--
+--       The dblink sessions are bound to THIS server (host + port) and prove
+--       their target BEFORE any mutation: the database name, the ownership
+--       marker and a per-run guard token (public.aoasc_run_guard) that only
+--       this run created.
 -- ============================================================================
 
 \set ON_ERROR_STOP on
@@ -92,32 +98,41 @@ BEGIN
   END IF;
 END $aoasc_disposable_guard$;
 
--- THE LEFTOVER CLEANUP.
+-- THE SHARED CLEANUP.
 --
--- The contention fixtures are COMMITTED, and psql's ON_ERROR_STOP aborts the
--- whole file the moment an assertion fails, so the cleanup at the end of the
--- file never runs. The committed 'aoasc_race_xai' provider alone would then
--- make the NEXT run fail its own precheck, even after the original defect was
--- fixed. The suite therefore removes its OWN leftovers FIRST, before the
--- precheck: a failed run never blocks a rerun.
+-- ONE function for the preflight AND the final cleanup, so the two can never
+-- drift apart: whatever this suite leaves behind is removed exactly the same
+-- way before the run and after it.
 --
--- SCOPE: only rows THIS suite owns are removed. The connections it creates
--- carry an 'aoasc-' account label, and their Vault secrets are removed by the
--- id of the secret that connection points at. A canonical 'xai' connection
--- that belongs to a real user is NEVER deleted here - the precheck below
--- refuses the run instead, loudly, without touching it.
+-- SCOPE: only rows THIS suite owns.
+--   * the connections it creates carry an 'aoasc-' account label, and their
+--     Vault secrets are removed by the id of the secret that connection points
+--     at;
+--   * an ORPHANED fixture secret (no connection row left, and its content is
+--     EXACTLY one of the synthetic payloads this suite stores) is a leftover
+--     of a disconnect that removed the connection row but not the secret. It
+--     is recovered by an EXACT payload match - never by a substring - so a
+--     real 'ai_oauth_xai' secret is never deleted here;
+--   * the 'aoasc-%' state rows, the temporary provider, the per-run guard
+--     table and the test helper functions go too.
+--
+-- A canonical 'xai' connection or 'ai_oauth_xai' secret that belongs to
+-- somebody else is NEVER deleted here - the precheck refuses the run instead,
+-- loudly, without touching it.
 --
 -- ORDER: the connections first, then their Vault secrets, then the temporary
 -- provider. The connections reference ai_providers.provider_code, so the
 -- provider row cannot go before them - deleting it first would abort the
 -- whole cleanup on the foreign key and leave the leftovers behind.
-DO $aoasc_preflight_cleanup$
+CREATE OR REPLACE FUNCTION pg_temp.aoasc_cleanup_fixtures() RETURNS void
+LANGUAGE plpgsql AS $fn$
 DECLARE
   v_secret_ids uuid[];
 BEGIN
   DROP FUNCTION IF EXISTS public.aoasc_test_run_disconnect();
   DROP FUNCTION IF EXISTS public.aoasc_test_wait_advisory_contender(text, text);
   DROP FUNCTION IF EXISTS public.aoasc_test_wait_row_lock_contender(text);
+  DROP FUNCTION IF EXISTS public.aoasc_test_assert_target(uuid);
 
   SELECT COALESCE(array_agg(credentials_secret_id), '{}'::uuid[])
     INTO v_secret_ids
@@ -133,14 +148,15 @@ BEGIN
     DELETE FROM vault.secrets WHERE id = ANY(v_secret_ids);
   END IF;
 
-  -- ORPHANED FIXTURE SECRETS.
+  -- ORPHANED FIXTURE SECRETS, matched EXACTLY.
   --
-  -- A secret whose connection row is gone but whose CONTENT carries the
-  -- 'aoasc-' marker is a fixture leftover: it happens when the disconnect
-  -- deletes the connection row but not the Vault secret. The marker is what
-  -- makes the difference - a REAL 'ai_oauth_xai' secret never carries it, so
-  -- a real secret is never deleted here.
-  IF to_regclass('vault.decrypted_secrets') IS NOT NULL THEN
+  -- The payloads below are the complete set this suite stores in the Vault
+  -- (every p_credentials / refresh payload it passes). A secret is only
+  -- recovered when its content is byte-for-byte one of them: a substring
+  -- match would delete a real secret that merely mentions 'aoasc-', and a
+  -- non-JSON secret must not make the cast fail.
+  IF to_regclass('vault.secrets') IS NOT NULL
+     AND to_regclass('vault.decrypted_secrets') IS NOT NULL THEN
     DELETE FROM vault.secrets s
      WHERE s.name = 'ai_oauth_xai'
        AND NOT EXISTS (
@@ -150,13 +166,40 @@ BEGIN
        AND EXISTS (
          SELECT 1 FROM vault.decrypted_secrets ds
           WHERE ds.id = s.id
-            AND ds.decrypted_secret LIKE '%aoasc-%'
+            AND CASE
+                  WHEN pg_input_is_valid(ds.decrypted_secret, 'jsonb')
+                    THEN ds.decrypted_secret::jsonb IN (
+                      '{"access":"aoasc-a-exp","refresh":"aoasc-r-exp","expires":50}'::jsonb,
+                      '{"access":"aoasc-a1","refresh":"aoasc-r1","expires":100}'::jsonb,
+                      '{"access":"aoasc-a2","refresh":"aoasc-r2","expires":200}'::jsonb,
+                      '{"access":"aoasc-a3","refresh":"aoasc-r3","expires":300}'::jsonb,
+                      '{"access":"aoasc-a-stale","refresh":"aoasc-r-stale","expires":400}'::jsonb,
+                      '{"access":"aoasc-a-exp-lease","refresh":"aoasc-r-exp-lease","expires":400}'::jsonb,
+                      '{"access":"aoasc-a-dev","refresh":"aoasc-r-dev","expires":500}'::jsonb,
+                      '{"access":"aoasc-x","refresh":"aoasc-late","expires":1}'::jsonb,
+                      '{"access":"aoasc-a-race","refresh":"aoasc-r-race","expires":999}'::jsonb,
+                      '{"access":"aoasc-a-rl","refresh":"aoasc-r-rl","expires":999}'::jsonb
+                    )
+                  ELSE false
+                END
        );
   END IF;
 
   DELETE FROM public.oauth_states WHERE state LIKE 'aoasc-%';
   DELETE FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai';
-END $aoasc_preflight_cleanup$;
+
+  DROP TABLE IF EXISTS public.aoasc_run_guard;
+END $fn$;
+
+-- THE LEFTOVER CLEANUP (before the run).
+--
+-- The contention fixtures are COMMITTED, and psql's ON_ERROR_STOP aborts the
+-- whole file the moment an assertion fails, so the cleanup at the end of the
+-- file never runs. The committed 'aoasc_race_xai' provider alone would then
+-- make the NEXT run fail its own precheck, even after the original defect was
+-- fixed. The suite therefore removes its OWN leftovers FIRST, before the
+-- precheck: a failed run never blocks a rerun.
+SELECT pg_temp.aoasc_cleanup_fixtures();
 
 -- THE PRECHECK.
 --
@@ -555,14 +598,92 @@ END $fn$;
 REVOKE ALL ON FUNCTION public.aoasc_test_wait_row_lock_contender(text)
   FROM PUBLIC, anon, authenticated, service_role;
 
+-- THE PER-RUN GUARD.
+--
+-- The dblink sessions are SEPARATE connections: before they touch anything,
+-- they prove that they are attached to THIS run's disposable database. The
+-- proof is a token row that only this run created, committed so the other
+-- sessions can see it.
+CREATE TABLE IF NOT EXISTS public.aoasc_run_guard(run_id uuid PRIMARY KEY);
+INSERT INTO public.aoasc_run_guard(run_id) VALUES (gen_random_uuid());
+-- The token lives ONLY in the main session; the dblink calls receive it
+-- explicitly, through format(...).
+CREATE TEMP TABLE aoasc_expected_run(run_id uuid);
+INSERT INTO aoasc_expected_run(run_id) SELECT run_id FROM public.aoasc_run_guard;
+
+-- THE TARGET ASSERTION the dblink sessions run.
+--
+-- It only READS: the database name, the ownership marker and the guard
+-- token. It takes no advisory lock and no row lock that the contention
+-- proofs depend on, so it can run BEFORE them without changing the lock
+-- order or the observed waits.
+CREATE FUNCTION public.aoasc_test_assert_target(p_run_id uuid) RETURNS boolean
+LANGUAGE plpgsql SET search_path = public, pg_temp AS $fn$
+DECLARE
+  v_db text := current_database();
+  v_marker text;
+BEGIN
+  IF v_db !~ '^[a-z][a-z0-9_]*_harness$' THEN
+    RAISE EXCEPTION 'FAIL: the dblink session is attached to % , which is not a disposable harness database', v_db;
+  END IF;
+  SELECT coalesce(pg_catalog.shobj_description(d.oid, 'pg_database'), '<unmarked>')
+    INTO v_marker
+    FROM pg_catalog.pg_database d
+   WHERE d.datname = v_db;
+  IF v_marker IS DISTINCT FROM 'postora_disposable_harness' THEN
+    RAISE EXCEPTION 'FAIL: the dblink session is attached to % , which is not marked ''postora_disposable_harness''', v_db;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.aoasc_run_guard WHERE run_id = p_run_id) THEN
+    RAISE EXCEPTION 'FAIL: the dblink session is attached to % , which does not carry this run''s guard token', v_db;
+  END IF;
+  RETURN true;
+END $fn$;
+
+REVOKE ALL ON FUNCTION public.aoasc_test_assert_target(uuid)
+  FROM PUBLIC, anon, authenticated, service_role;
+
+-- THE DBLINK SESSIONS.
+--
+-- The connection string binds BOTH the port and the host explicitly. A
+-- dblink session that falls back to the default socket or the default port
+-- could attach to a DIFFERENT server than the one running this suite - and
+-- that server would happily accept a disconnect of a canonical 'xai'
+-- provider.
 SELECT extensions.dblink_connect(
   'aoasc_sess_1',
-  'dbname=' || current_database() || ' user=' || current_user || ' application_name=postora_aoasc_sess_1'
+  'dbname=' || current_database()
+    || ' user=' || current_user
+    || ' port=' || coalesce(nullif(btrim(current_setting('port', true)), ''), '5432')
+    || ' host=' || CASE
+         WHEN btrim(split_part(coalesce(current_setting('unix_socket_directories', true), ''), ',', 1)) <> ''
+           THEN btrim(split_part(coalesce(current_setting('unix_socket_directories', true), ''), ',', 1))
+         ELSE '127.0.0.1'
+       END
+    || ' application_name=postora_aoasc_sess_1'
 );
 SELECT extensions.dblink_connect(
   'aoasc_sess_2',
-  'dbname=' || current_database() || ' user=' || current_user || ' application_name=postora_aoasc_sess_2'
+  'dbname=' || current_database()
+    || ' user=' || current_user
+    || ' port=' || coalesce(nullif(btrim(current_setting('port', true)), ''), '5432')
+    || ' host=' || CASE
+         WHEN btrim(split_part(coalesce(current_setting('unix_socket_directories', true), ''), ',', 1)) <> ''
+           THEN btrim(split_part(coalesce(current_setting('unix_socket_directories', true), ''), ',', 1))
+         ELSE '127.0.0.1'
+       END
+    || ' application_name=postora_aoasc_sess_2'
 );
+
+-- BEFORE ANY MUTATION: both sessions prove they are attached to THIS run's
+-- disposable database.
+SELECT * FROM extensions.dblink(
+  'aoasc_sess_1',
+  format($q$SELECT public.aoasc_test_assert_target('%s'::uuid)$q$, (SELECT run_id::text FROM aoasc_expected_run))
+) AS aoasc_sess_1_guard(ok boolean);
+SELECT * FROM extensions.dblink(
+  'aoasc_sess_2',
+  format($q$SELECT public.aoasc_test_assert_target('%s'::uuid)$q$, (SELECT run_id::text FROM aoasc_expected_run))
+) AS aoasc_sess_2_guard(ok boolean);
 
 -- Order 1: disconnect acquires the provider advisory lock in an explicit open transaction
 -- while consume contends on that exact advisory lock (verified via pg_locks). Only after
@@ -578,17 +699,26 @@ VALUES
 SELECT extensions.dblink_exec('aoasc_sess_1', 'BEGIN');
 SELECT extensions.dblink_exec(
   'aoasc_sess_1',
-  $q$DO $$ BEGIN PERFORM public.delete_ai_oauth_connection('xai'); END $$ $q$
+  format(
+    $q$DO $$ BEGIN PERFORM public.aoasc_test_assert_target('%s'::uuid); PERFORM public.delete_ai_oauth_connection('xai'); END $$ $q$,
+    (SELECT run_id::text FROM aoasc_expected_run)
+  )
 );
 SELECT extensions.dblink_send_query(
   'aoasc_sess_2',
-  $q$SELECT public.consume_state_and_save_ai_oauth_credentials(
-    'aoasc-race-order-1', 'xai', 'aoasc_race_xai',
-    '0e5eeee1-0000-4000-8000-000000000001'::uuid,
-    '{"kind":"pkce","exchanging":true}', NULL,
-    '{"access":"aoasc-a-race","refresh":"aoasc-r-race","expires":999}'::jsonb,
-    'aoasc-race-acct', now() + interval '1 hour', clock_timestamp()
-  )$q$
+  format(
+    $q$WITH guard AS MATERIALIZED (
+           SELECT public.aoasc_test_assert_target('%s'::uuid) AS ok
+         )
+       SELECT public.consume_state_and_save_ai_oauth_credentials(
+         'aoasc-race-order-1', 'xai', 'aoasc_race_xai',
+         '0e5eeee1-0000-4000-8000-000000000001'::uuid,
+         '{"kind":"pkce","exchanging":true}', NULL,
+         '{"access":"aoasc-a-race","refresh":"aoasc-r-race","expires":999}'::jsonb,
+         'aoasc-race-acct', now() + interval '1 hour', clock_timestamp()
+       ) FROM guard$q$,
+    (SELECT run_id::text FROM aoasc_expected_run)
+  )
 );
 SELECT public.aoasc_test_wait_advisory_contender('postora_aoasc_sess_1', 'postora_aoasc_sess_2');
 SELECT extensions.dblink_exec('aoasc_sess_1', 'COMMIT');
@@ -635,13 +765,19 @@ INSERT INTO aoasc_order2_results
   SELECT 'consume', c.ok
     FROM extensions.dblink(
       'aoasc_sess_1',
-      $q$SELECT public.consume_state_and_save_ai_oauth_credentials(
-        'aoasc-race-order-2', 'xai', 'aoasc_race_xai',
-        '0e5eeee1-0000-4000-8000-000000000001'::uuid,
-        '{"kind":"pkce","exchanging":true}', NULL,
-        '{"access":"aoasc-a-race","refresh":"aoasc-r-race","expires":999}'::jsonb,
-        'aoasc-race-acct', now() + interval '1 hour', clock_timestamp()
-      )$q$
+      format(
+        $q$WITH guard AS MATERIALIZED (
+               SELECT public.aoasc_test_assert_target('%s'::uuid) AS ok
+             )
+           SELECT public.consume_state_and_save_ai_oauth_credentials(
+             'aoasc-race-order-2', 'xai', 'aoasc_race_xai',
+             '0e5eeee1-0000-4000-8000-000000000001'::uuid,
+             '{"kind":"pkce","exchanging":true}', NULL,
+             '{"access":"aoasc-a-race","refresh":"aoasc-r-race","expires":999}'::jsonb,
+             'aoasc-race-acct', now() + interval '1 hour', clock_timestamp()
+           ) FROM guard$q$,
+        (SELECT run_id::text FROM aoasc_expected_run)
+      )
     ) AS c(ok boolean);
 
 SELECT extensions.dblink_send_query('aoasc_sess_2', 'SELECT public.aoasc_test_run_disconnect()');
@@ -705,13 +841,19 @@ SELECT * FROM extensions.dblink(
 
 SELECT extensions.dblink_send_query(
   'aoasc_sess_2',
-  $q$SELECT public.consume_state_and_save_ai_oauth_credentials(
-    'aoasc-row-lock-wait', 'xai', 'aoasc_race_xai',
-    '0e5eeee1-0000-4000-8000-000000000001'::uuid,
-    NULL, 'cas-rowlock',
-    '{"access":"aoasc-a-rl","refresh":"aoasc-r-rl","expires":999}'::jsonb,
-    'aoasc-rl-acct', now() + interval '1 hour', clock_timestamp()
-  )$q$
+  format(
+    $q$WITH guard AS MATERIALIZED (
+           SELECT public.aoasc_test_assert_target('%s'::uuid) AS ok
+         )
+       SELECT public.consume_state_and_save_ai_oauth_credentials(
+         'aoasc-row-lock-wait', 'xai', 'aoasc_race_xai',
+         '0e5eeee1-0000-4000-8000-000000000001'::uuid,
+         NULL, 'cas-rowlock',
+         '{"access":"aoasc-a-rl","refresh":"aoasc-r-rl","expires":999}'::jsonb,
+         'aoasc-rl-acct', now() + interval '1 hour', clock_timestamp()
+       ) FROM guard$q$,
+    (SELECT run_id::text FROM aoasc_expected_run)
+  )
 );
 SELECT public.aoasc_test_wait_row_lock_contender('postora_aoasc_sess_2');
 
@@ -804,56 +946,8 @@ DELETE FROM public.oauth_states WHERE state = 'aoasc-row-lock-wait';
 SELECT extensions.dblink_disconnect('aoasc_sess_1');
 SELECT extensions.dblink_disconnect('aoasc_sess_2');
 
-DROP FUNCTION
-  public.aoasc_test_run_disconnect(),
-  public.aoasc_test_wait_advisory_contender(text, text),
-  public.aoasc_test_wait_row_lock_contender(text);
-
--- Leave nothing behind - but only what THIS suite owns. The connections it
--- created carry an 'aoasc-' account label, and their Vault secrets go with
--- them BY ID. A canonical 'xai' connection that belongs to a real user is
--- never touched.
---
--- ORDER: the connections first, then their Vault secrets, then the temporary
--- provider - the connections reference ai_providers.provider_code, so the
--- provider row cannot go before them.
-DO $aoasc_final_cleanup$
-DECLARE
-  v_secret_ids uuid[];
-BEGIN
-  SELECT COALESCE(array_agg(credentials_secret_id), '{}'::uuid[])
-    INTO v_secret_ids
-    FROM public.ai_provider_oauth_connections
-   WHERE oauth_provider = 'xai'
-     AND account_label LIKE 'aoasc-%';
-
-  DELETE FROM public.ai_provider_oauth_connections
-   WHERE oauth_provider = 'xai'
-     AND account_label LIKE 'aoasc-%';
-
-  IF to_regclass('vault.secrets') IS NOT NULL THEN
-    DELETE FROM vault.secrets WHERE id = ANY(v_secret_ids);
-  END IF;
-
-  -- ORPHANED FIXTURE SECRETS: a secret without a connection row whose CONTENT
-  -- carries the 'aoasc-' marker is a fixture leftover and is recovered here.
-  -- A real 'ai_oauth_xai' secret never carries the marker, so it stays.
-  IF to_regclass('vault.decrypted_secrets') IS NOT NULL THEN
-    DELETE FROM vault.secrets s
-     WHERE s.name = 'ai_oauth_xai'
-       AND NOT EXISTS (
-         SELECT 1 FROM public.ai_provider_oauth_connections c
-          WHERE c.credentials_secret_id = s.id
-       )
-       AND EXISTS (
-         SELECT 1 FROM vault.decrypted_secrets ds
-          WHERE ds.id = s.id
-            AND ds.decrypted_secret LIKE '%aoasc-%'
-       );
-  END IF;
-
-  DELETE FROM public.oauth_states WHERE state LIKE 'aoasc-%';
-  DELETE FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai';
-END $aoasc_final_cleanup$;
+-- Leave nothing behind - but only what THIS suite owns. The SAME shared
+-- cleanup function the preflight used, so the two can never drift apart.
+SELECT pg_temp.aoasc_cleanup_fixtures();
 
 \echo '=== ai_oauth_atomic_state_consume: ALL CHECKS PASSED ==='

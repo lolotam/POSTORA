@@ -388,6 +388,38 @@ PSQL_COMMON=(-X --set=ON_ERROR_STOP=1)
 echo "db-harness: maintenance database : $MAINT_DB"
 echo "db-harness: harness database     : $HARNESS_DB_NAME (dropped + recreated)"
 
+# RECREATE A DISPOSABLE DATABASE, SAFELY.
+#
+# The harness drops and creates databases, so it must never drop a database
+# that somebody else owns. The ownership marker (a database comment) is the
+# proof: a database that already exists WITHOUT it is refused BEFORE the DROP.
+#
+#   * no database with that name  -> the drop is a no-op, then create + stamp
+#   * the 'postora_disposable_harness' marker -> drop, recreate, re-stamp
+#   * anything else -> refuse, and touch nothing
+#
+# Used for the harness database AND for the isolated suite database, so both
+# go through exactly the same ownership check.
+recreate_disposable_db() {
+  local target_db="$1"
+  local marker
+  if ! marker="$(psql "${PSQL_COMMON[@]}" "$DB_URL" -Atqc \
+    "SELECT coalesce(pg_catalog.shobj_description(oid, 'pg_database'), '<unmarked>') FROM pg_catalog.pg_database WHERE datname = '$target_db'" \
+    2>/dev/null)"; then
+    fail 2 "could not read the ownership marker of database '$target_db' from DB_URL"
+  fi
+  if [ -n "$marker" ] && [ "$marker" != "postora_disposable_harness" ]; then
+    fail 2 "REFUSING: database '$target_db' already exists without the 'postora_disposable_harness' ownership marker. Drop or rename it manually, or choose a fresh disposable name."
+  fi
+  psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "drop database if exists \"$target_db\" with (force)"
+  psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "create database \"$target_db\""
+  # COMMENT ON DATABASE names the database explicitly, so the session's current
+  # database does not matter; this runs over DB_URL (the maintenance database)
+  # on purpose, to keep the harness URL untouched.
+  psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
+    -c "comment on database \"$target_db\" is 'postora_disposable_harness'"
+}
+
 # --- 1. baseline contract, validated BEFORE touching the server ------------
 STEP="baseline contract"
 if [ ! -f "$BASELINE" ]; then
@@ -451,24 +483,7 @@ fi
 
 # --- 2. fresh database -------------------------------------------------------
 STEP="create harness database"
-psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "drop database if exists \"$HARNESS_DB_NAME\" with (force)"
-psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "create database \"$HARNESS_DB_NAME\""
-
-# THE DISPOSABLE HARNESS MARKER.
-#
-# A database NAME is not proof of ownership: a shared database could be called
-# 'something_harness'. The marker is: the harness stamps this comment on the
-# database it just created, and the SQL suites that commit fixtures and
-# disconnect a canonical provider verify it with
-# pg_catalog.shobj_description(..., 'pg_database'), so a shared database whose
-# name happens to end in '_harness' is refused immediately when a suite is run
-# directly outside the harness.
-#
-# COMMENT ON DATABASE names the database explicitly, so the session's current
-# database does not matter; this runs over DB_URL (the maintenance database)
-# on purpose, to keep the harness URL untouched.
-psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
-  -c "comment on database \"$HARNESS_DB_NAME\" is 'postora_disposable_harness'"
+recreate_disposable_db "$HARNESS_DB_NAME"
 HARNESS_URL="$(harness_url)"
 # HARNESS_URL carries whatever credentials DB_URL carried. It must never be
 # echoed: CI logs are retained and frequently public, and the documented local
@@ -897,8 +912,7 @@ for s in "${SUITES[@]}" "${ISOLATED_SUITES[@]}"; do
   for isolated_suite in "${ISOLATED_SUITES[@]}"; do
     if [ "$s" = "$isolated_suite" ]; then
       ISOLATED=1
-      psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "drop database if exists \"$ISOLATED_DB_NAME\" with (force)"
-      psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "create database \"$ISOLATED_DB_NAME\""
+      recreate_disposable_db "$ISOLATED_DB_NAME"
       SUITE_URL="$(harness_url "$ISOLATED_DB_NAME")"
       GOT_DB="$(psql "${PSQL_COMMON[@]}" "$SUITE_URL" -Atqc "select current_database()")"
       [ "$GOT_DB" = "$ISOLATED_DB_NAME" ] || fail 2 "REFUSING: isolated suite URL resolved to the wrong database."
