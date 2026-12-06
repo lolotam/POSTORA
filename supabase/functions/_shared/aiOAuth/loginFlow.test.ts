@@ -3828,3 +3828,114 @@ Deno.test("Issue #675 round 21: an elapsed recovery row whose deadline is its ow
   );
   assertEquals(err.code, "invalid_state", "a consumed recovery row must never be reported as an expiry");
 });
+
+Deno.test("Issue #675 round 22: an inconsistent stored payload is rejected before any terminal handling", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 10 * 60_000;
+  const inconsistentRows = [
+    {
+      label: "spent",
+      state: "dev-inconsistent-spent",
+      returnTo: JSON.stringify({
+        kind: "pkce",
+        provider: "kimi-coding",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+        terminalStatus: "spent",
+      }),
+    },
+    {
+      label: "expired",
+      state: "dev-inconsistent-expired",
+      returnTo: JSON.stringify({
+        kind: "device_code",
+        provider: "anthropic",
+        intervalSec: 5,
+        nextPollAt: start + 120_000,
+        leaseUntilMs: start + 120_000,
+        expiresAtMs: originalExpiryMs,
+        terminalStatus: "expired",
+      }),
+    },
+  ];
+
+  for (const fixture of inconsistentRows) {
+    const { admin, rows } = fakeAdmin([
+      {
+        state: fixture.state,
+        provider_code: "kimi-coding",
+        scope_kind: "platform",
+        user_id: "user-1",
+        code_verifier: "cas-0",
+        return_to: fixture.returnTo,
+        expires_at: new Date(originalExpiryMs).toISOString(),
+      },
+    ]);
+
+    let fetchCalls = 0;
+    const deps: LoginDeps = {
+      admin: admin as never,
+      now: () => start + 1_000,
+      fetch: () => {
+        fetchCalls += 1;
+        return Promise.resolve(Response.json({}));
+      },
+    };
+
+    const err = await assertRejects(
+      () => pollDeviceLogin(deps, "kimi-coding", fixture.state, "user-1"),
+      AiOAuthError,
+    );
+    assertEquals(err.code, "invalid_state", `the ${fixture.label} payload must be rejected`);
+    assertEquals(rows.length, 1, `the ${fixture.label} row must not be deleted`);
+    assertEquals(fetchCalls, 0, `the ${fixture.label} payload must never reach the provider`);
+  }
+});
+
+Deno.test("Issue #675 round 22: an ordinary expiry whose delete misses a consumed row is terminal, never an expiry", async () => {
+  const start = 1_700_000_000_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-generic-expiry-consumed",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-ge",
+        intervalSec: 5,
+        nextPollAt: start - 1_000,
+        expiresAtMs: start - 1_000,
+      }),
+      expires_at: new Date(start - 1_000).toISOString(),
+    },
+  ]);
+
+  const baseFrom = admin.from.bind(admin);
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      return {
+        ...builder,
+        // The credential save consumed the row before the expiry delete ran.
+        delete: () => consumingDeleteBuilder(rows),
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => start + 1_000,
+    fetch: neverFetch(),
+  };
+
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-generic-expiry-consumed", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "invalid_state", "a consumed row must never be reported as an expiry");
+});

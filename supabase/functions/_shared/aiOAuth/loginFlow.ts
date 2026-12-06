@@ -1321,6 +1321,18 @@ async function releasePollLease(
   return !error && Boolean(data);
 }
 
+/**
+ * Drops an expired device session row, but never reports a false expiry.
+ *
+ * The delete is strict: a storage error is reported and a miss means the row is
+ * not ours any more. A miss is reconciled by re-reading the row strictly:
+ *  - a missing row is an ambiguous completion (a credential save consumed it,
+ *    or the admin cancelled it) - terminal, never an expiry;
+ *  - a row another poll holds under an active lease may still complete, so it
+ *    is left alone (poll_too_fast);
+ *  - a terminal or expired unleased row is settled strictly, so no pollable
+ *    expired row is left behind.
+ */
 async function deleteRowOrRethrowLiveLease(
   deps: LoginDeps,
   provider: OAuthProviderId,
@@ -1329,32 +1341,52 @@ async function deleteRowOrRethrowLiveLease(
   casVersion: string,
   originalExpiresAtMs: number,
   currentMs: number,
-  allowReread: boolean,
+  runCleanup: boolean,
 ): Promise<void> {
-  const deleted = await deleteDeviceStateRow(deps, attemptId, userId, casVersion);
-  if (!deleted && allowReread) {
-    // Another poll may have acquired an active lease after our initial read; re-read before returning expired.
-    const fresh = await deps.admin
-      .from("oauth_states")
-      .select("expires_at, return_to")
-      .eq("state", attemptId)
-      .eq("provider_code", provider)
-      .eq("scope_kind", "platform")
-      .eq("user_id", userId)
-      .maybeSingle();
-    if (!fresh.error && fresh.data) {
-      const freshRow = fresh.data as { expires_at: string; return_to?: unknown };
-      const freshExpiresMs = new Date(freshRow.expires_at).getTime();
-      // A corrupted return_to reads as "no lease" and never blocks the expiry.
-      const freshLeaseUntil = parseLeaseUntilMs(freshRow.return_to) ?? 0;
-      if (
-        (freshExpiresMs > originalExpiresAtMs && freshExpiresMs > currentMs) ||
-        freshLeaseUntil > currentMs
-      ) {
-        throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
-      }
+  const deleted = await deleteDeviceStateRowStrict(deps, attemptId, userId, casVersion);
+  if (deleted === "deleted") {
+    if (runCleanup) await deleteExpiredStateRows(deps);
+    return;
+  }
+
+  // The delete missed: re-read strictly. A storage error is reported, and a
+  // missing row is an ambiguous completion - never a false expiry.
+  const live = await readLiveDeviceStateResult(deps, provider, attemptId, userId);
+  if (live.kind === "error") {
+    throw storageFailure("read the device login session", live.message);
+  }
+  if (live.kind === "missing") {
+    throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
+  }
+  const liveRow = live.row;
+  const freshExpiresMs = new Date(String(liveRow.expires_at ?? "")).getTime();
+  // A corrupted return_to reads as "no lease" and never blocks the expiry.
+  const freshLeaseUntil = parseLeaseUntilMs(liveRow.return_to) ?? 0;
+  if (
+    (freshExpiresMs > originalExpiresAtMs && freshExpiresMs > currentMs) ||
+    freshLeaseUntil > currentMs
+  ) {
+    // Another poll holds an active lease on this row: it may still complete.
+    throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
+  }
+
+  // Not a live successor: the row is terminal or an expired unleased row. Drop
+  // it under its current nonce so no pollable expired row is left behind.
+  const classified = classifyTerminalStateRow(liveRow);
+  if (classified?.kind === "already_expired") {
+    // A recovery marker: its recovery window is what decides, and the caller
+    // settles it through the shared expiry handling.
+    throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
+  }
+  const currentCasVersion = typeof liveRow.code_verifier === "string" ? liveRow.code_verifier : null;
+  if (currentCasVersion) {
+    const removed = await deleteDeviceStateRowStrict(deps, attemptId, userId, currentCasVersion);
+    if (removed === "deleted") {
+      if (runCleanup) await deleteExpiredStateRows(deps);
+      return;
     }
   }
+  throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
 }
 
 async function expireOrRejectPastDeadline(
@@ -1386,9 +1418,8 @@ async function expireOrRejectPastDeadline(
     casVersion,
     originalExpiresAtMs,
     currentMs,
-    rowExpiresAtMs > 0,
+    runCleanup,
   );
-  if (runCleanup) await deleteExpiredStateRows(deps);
   return { status: "expired", message: "Device login expired. Start sign-in again." };
 }
 
@@ -1423,25 +1454,27 @@ export async function pollDeviceLogin(
   const now = deps.now();
   const rowExpiresAtMs = new Date(row.expires_at).getTime();
 
-  // A terminal marker is inspected BEFORE the generic row expiry. A recovery
-  // row's expires_at IS its recovery deadline, so the expiry branch would
-  // otherwise report a false expiry instead of settling the session - a
-  // credential save may have consumed the row in between.
-  const terminalAttempt = parseStoredAttemptState(row.return_to);
-  if (terminalAttempt?.terminalStatus === "spent") {
+  // The stored device state is validated BEFORE anything is done with the row: an
+  // inconsistent payload must never delete a session or open a recovery window.
+  // The terminal marker is also inspected BEFORE the generic row expiry, because a
+  // recovery row's expires_at IS its recovery deadline - the expiry branch would
+  // otherwise report a false expiry instead of settling the session (a credential
+  // save may have consumed the row in between).
+  const attempt = parseStoredDeviceState(row.return_to, provider);
+  if (attempt.terminalStatus === "spent") {
     // The device code is definitively spent and no credential can be recovered
     // from it: drop the row and never reach the provider again.
     await deleteDeviceStateRowStrict(deps, attemptId, userId, row.code_verifier);
     throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
   }
-  if (terminalAttempt?.terminalStatus === "expired") {
+  if (attempt.terminalStatus === "expired") {
     // The provider already reported this device code as spent. While the bounded
     // recovery window is open another worker may still be storing the
     // credentials it received, so the login outcome is NOT final yet: stay
     // retryable and never call the provider again.
-    const recoveryUntilMs = typeof terminalAttempt.leaseUntilMs === "number" ? terminalAttempt.leaseUntilMs : 0;
-    const intervalSec = Number.isFinite(terminalAttempt.intervalSec) && terminalAttempt.intervalSec > 0
-      ? terminalAttempt.intervalSec
+    const recoveryUntilMs = typeof attempt.leaseUntilMs === "number" ? attempt.leaseUntilMs : 0;
+    const intervalSec = Number.isFinite(attempt.intervalSec) && attempt.intervalSec > 0
+      ? attempt.intervalSec
       : 5;
     if (recoveryUntilMs > now) {
       return { status: "pending", intervalSec };
@@ -1468,11 +1501,9 @@ export async function pollDeviceLogin(
       now,
       true,
     );
-    await deleteExpiredStateRows(deps);
     return { status: "expired", message: "Device login expired. Start sign-in again." };
   }
 
-  const attempt = parseStoredDeviceState(row.return_to, provider);
   const originalExpiresAtMs = Number.isFinite(attempt.expiresAtMs)
     ? attempt.expiresAtMs
     : rowExpiresAtMs;
@@ -1559,7 +1590,6 @@ export async function pollDeviceLogin(
       pollNow,
       true,
     );
-    await deleteExpiredStateRows(deps);
     return { status: "expired", message: "Device login expired. Start sign-in again." };
   }
   const minRequiredLeaseEnd = pollNow + POLL_WORK_TIMEOUT_MS;
