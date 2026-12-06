@@ -1191,9 +1191,105 @@ describe("useAiProviderAuth", () => {
         await vi.advanceTimersByTimeAsync(1);
       });
 
+    expect(
+      client.getQueryData<typeof capInitial>(["ai-provider-auth"])?.providers[0].models_synced_at,
+    ).toBe("2026-12-01T00:00:00.000Z");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Issue #675 round 4: unmounting the last observer while a refetch is pending does not revert a newer poll snapshot, and omitted providers stay fenced across cold absence", async () => {
+    vi.useFakeTimers();
+    try {
+      const provA = {
+        provider_code: "openrouter",
+        oauth_provider: "openrouter",
+        name: "OpenRouter",
+        active: true,
+        status: "connected",
+        account_label: "or-user",
+        expires_at: null,
+        models: [] as string[],
+        models_synced_at: null as string | null,
+        models_error: null,
+        flow: "pkce_callback",
+      };
+      const provB = {
+        provider_code: "moonshot",
+        oauth_provider: "kimi-coding",
+        name: "Kimi Code",
+        active: true,
+        status: "connected",
+        account_label: "kimi-user",
+        expires_at: null,
+        models: ["kimi-k2-thinking"],
+        models_synced_at: "2026-12-01T00:00:00.000Z",
+        models_error: null,
+        flow: "device_code",
+      };
+      const syncedA = "2026-12-01T00:00:08.000Z";
+
+      let resolveRefetch!: (value: unknown) => void;
+      invoke
+        // 1. Initial cold-cache read omits kimi-coding (absent from cache + watch map)
+        .mockResolvedValueOnce({ data: { enabled: true, providers: [provA] }, error: null })
+        // 2. Finish openrouter
+        .mockResolvedValueOnce({ data: { status: "connected", account_label: "or-user" }, error: null })
+        // 3. Stalled observer refetch triggered by finish invalidation (will carry stale kimi-coding + unsynced provA)
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveRefetch = resolve; }))
+        // 4. Newer background poll completes openrouter sync and still omits kimi-coding
+        .mockResolvedValueOnce({
+          data: {
+            enabled: true,
+            providers: [{ ...provA, models: ["openai/gpt-4o"], models_synced_at: syncedA }],
+          },
+          error: null,
+        });
+
+      const { client, wrapper } = queryWrapper();
+      const observerMount = renderHook(() => useAiProviderAuthCapabilities(), { wrapper });
+      await act(async () => {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      const { result: finishHook } = renderHook(() => useFinishAiOAuth(), { wrapper });
+      await act(async () => {
+        await finishHook.current.mutateAsync({ provider: "openrouter", pasted: "https://postora.cloud/cb?code=c&state=s" });
+      });
+
+      // Background poll publishes syncedA and advances omission watermarks for all known providers.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_050);
+      });
       expect(
-        client.getQueryData<typeof capInitial>(["ai-provider-auth"])?.providers[0].models_synced_at,
-      ).toBe("2026-12-01T00:00:00.000Z");
+        client.getQueryData<{ providers: Array<{ oauth_provider: string; models_synced_at: string | null }> }>([
+          "ai-provider-auth",
+        ])?.providers,
+      ).toEqual([expect.objectContaining({ oauth_provider: "openrouter", models_synced_at: syncedA })]);
+
+      // Unmount the last observer while the older refetch is still pending: must NOT revert syncedA!
+      act(() => {
+        observerMount.unmount();
+      });
+      expect(
+        client.getQueryData<{ providers: Array<{ oauth_provider: string; models_synced_at: string | null }> }>([
+          "ai-provider-auth",
+        ])?.providers[0]?.models_synced_at,
+      ).toBe(syncedA);
+
+      // Let the older in-flight refetch settle with stale provB + unsynced provA: neither may regress or resurrect!
+      await act(async () => {
+        resolveRefetch({ data: { enabled: true, providers: [provA, provB] }, error: null });
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      const finalProviders = client.getQueryData<{
+        providers: Array<{ oauth_provider: string; models_synced_at: string | null }>;
+      }>(["ai-provider-auth"])?.providers;
+      expect(finalProviders?.map((p) => p.oauth_provider)).toEqual(["openrouter"]);
+      expect(finalProviders?.[0]?.models_synced_at).toBe(syncedA);
     } finally {
       vi.useRealTimers();
     }

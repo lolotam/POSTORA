@@ -8,18 +8,15 @@
 -- delete_ai_oauth_connection ran before save_ai_oauth_credentials re-created
 -- the connection row and Vault secret.
 --
--- Rollout compatibility (AGENTS.md Rule 2):
---   1. public.save_ai_oauth_credentials(...) is kept intact so already-deployed
---      Edge Functions keep working between applying this migration and deploying
---      the updated Edge Functions.
---   2. public.delete_ai_oauth_connection(text) keeps its exact (text) -> void
---      signature and now acquires the per-provider advisory lock and deletes
---      platform oauth_states rows inside the same transaction as removing the
---      connection row and Vault secret.
---   3. Updated Edge Functions call public.consume_state_and_save_ai_oauth_credentials
---      for both PKCE finishLogin and device-code pollDeviceLogin, acquiring the
---      same per-provider advisory lock before consuming oauth_states and writing
---      Vault + ai_provider_oauth_connections.
+-- Rollout & cutover protocol (AGENTS.md Rule 2):
+--   1. Pause scheduled automatic edge deploys (/etc/dokploy/postora-edge-deploy.paused)
+--      before merging so postora-edge-deploy.sh cannot ship loginFlow.ts before
+--      this migration is applied and reloaded by PostgREST.
+--   2. Apply this migration (public.save_ai_oauth_credentials stays intact so
+--      already-running Edge Functions keep working across the brief window, and
+--      public.delete_ai_oauth_connection keeps its exact (text) -> void signature).
+--   3. Drain any in-flight finish / poll requests on pre-atomic Edge workers,
+--      then unpause / run postora-edge-deploy.sh to ship the updated handlers.
 BEGIN;
 
 CREATE OR REPLACE FUNCTION public.consume_state_and_save_ai_oauth_credentials(
@@ -31,7 +28,8 @@ CREATE OR REPLACE FUNCTION public.consume_state_and_save_ai_oauth_credentials(
   p_expected_code_verifier text,
   p_credentials jsonb,
   p_account_label text,
-  p_expires_at timestamptz
+  p_expires_at timestamptz,
+  p_now timestamptz DEFAULT clock_timestamp()
 ) RETURNS boolean
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -40,6 +38,7 @@ AS $fn$
 DECLARE
   v_consumed text;
   v_secret uuid;
+  v_cutoff timestamptz := greatest(coalesce(p_now, clock_timestamp()), clock_timestamp());
 BEGIN
   IF coalesce(btrim(p_state), '') = ''
      OR coalesce(btrim(p_oauth_provider), '') = ''
@@ -54,7 +53,11 @@ BEGIN
   -- Serialize login completion and disconnect per OAuth provider even when no
   -- ai_provider_oauth_connections row exists yet.
   PERFORM pg_advisory_xact_lock(hashtext('ai_oauth_conn'), hashtext(p_oauth_provider));
+  v_cutoff := greatest(coalesce(p_now, clock_timestamp()), clock_timestamp());
 
+  -- Enforce the state row's completion deadline AFTER acquiring the advisory
+  -- lock so a completion stalled past its claim/lease TTL (including while
+  -- waiting on the lock) is refused and purged rather than accepted.
   DELETE FROM public.oauth_states
    WHERE state = p_state
      AND provider_code = p_oauth_provider
@@ -62,9 +65,16 @@ BEGIN
      AND user_id = p_user
      AND (p_expected_return_to IS NULL OR return_to = p_expected_return_to)
      AND (p_expected_code_verifier IS NULL OR code_verifier = p_expected_code_verifier)
+     AND expires_at > v_cutoff
   RETURNING state INTO v_consumed;
 
   IF NOT FOUND OR v_consumed IS NULL THEN
+    DELETE FROM public.oauth_states
+     WHERE state = p_state
+       AND provider_code = p_oauth_provider
+       AND scope_kind = 'platform'
+       AND user_id = p_user
+       AND expires_at <= v_cutoff;
     RETURN false;
   END IF;
 
@@ -125,10 +135,10 @@ BEGIN
 END $fn$;
 
 REVOKE ALL ON FUNCTION public.consume_state_and_save_ai_oauth_credentials(
-  text, text, text, uuid, text, text, jsonb, text, timestamptz
+  text, text, text, uuid, text, text, jsonb, text, timestamptz, timestamptz
 ) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.consume_state_and_save_ai_oauth_credentials(
-  text, text, text, uuid, text, text, jsonb, text, timestamptz
+  text, text, text, uuid, text, text, jsonb, text, timestamptz, timestamptz
 ) TO service_role;
 
 REVOKE ALL ON FUNCTION public.delete_ai_oauth_connection(text) FROM PUBLIC, anon, authenticated;

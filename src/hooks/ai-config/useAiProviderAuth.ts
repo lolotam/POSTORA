@@ -18,6 +18,15 @@ export type { AiOAuthCapabilities, OAuthProviderId };
 /** One cache identity for every subscription-auth read and write. */
 export const AI_PROVIDER_AUTH_QUERY_KEY = ["ai-provider-auth"] as const;
 
+const KNOWN_OAUTH_PROVIDERS: readonly OAuthProviderId[] = [
+  "anthropic",
+  "openai-codex",
+  "openrouter",
+  "kimi-coding",
+  "minimax-code",
+  "zai-coding",
+];
+
 const POST_CONNECT_SYNC_POLL_MS = 2_000;
 const POST_CONNECT_SYNC_MAX_POLLS = 5;
 const POST_CONNECT_SYNC_WINDOW_MS = 15_000;
@@ -152,6 +161,8 @@ function consumeSyncWatches(
 interface CapabilitiesReadOrder {
   /** Sequence number of the most recently started capabilities read. */
   started: number;
+  /** Highest read sequence cancelled via useDisconnectAiOAuth / explicit query cancellation. */
+  cancelledUpTo: number;
   /** Highest read sequence published per provider. */
   newestByProvider: Map<OAuthProviderId, number>;
   /** Highest read sequence that published top-level `enabled`. */
@@ -171,7 +182,7 @@ const noOpQuerySnapshots = new WeakSet<object>();
 function getReadOrder(queryClient: QueryClient): CapabilitiesReadOrder {
   let order = capabilitiesReadOrders.get(queryClient);
   if (!order) {
-    order = { started: 0, newestByProvider: new Map(), newestTopLevel: 0 };
+    order = { started: 0, cancelledUpTo: 0, newestByProvider: new Map(), newestTopLevel: 0 };
     capabilitiesReadOrders.set(queryClient, order);
   }
   return order;
@@ -193,13 +204,13 @@ function publishCapabilitiesSnapshot(
       return { published: undefined, publishedProviders };
     }
     order.newestTopLevel = sequence;
+    for (const provider of KNOWN_OAUTH_PROVIDERS) {
+      order.newestByProvider.set(provider, sequence);
+      publishedProviders.add(provider);
+    }
     for (const p of incoming.providers) {
       order.newestByProvider.set(p.oauth_provider, sequence);
       publishedProviders.add(p.oauth_provider);
-    }
-    for (const provider of pendingSyncWatches.get(queryClient)?.keys() ?? []) {
-      order.newestByProvider.set(provider, sequence);
-      publishedProviders.add(provider);
     }
     queryClient.setQueryData(AI_PROVIDER_AUTH_QUERY_KEY, incoming);
     return { published: incoming, publishedProviders };
@@ -233,7 +244,7 @@ function publishCapabilitiesSnapshot(
       mergedProviders.push(existing);
     }
   }
-  for (const provider of pendingSyncWatches.get(queryClient)?.keys() ?? []) {
+  for (const provider of KNOWN_OAUTH_PROVIDERS) {
     if (incomingIds.has(provider)) continue;
     const unfenced = getProviderEpoch(queryClient, provider) === (epochsBefore.get(provider) ?? 0);
     const newer = sequence > (order.newestByProvider.get(provider) ?? 0);
@@ -315,14 +326,18 @@ interface CapabilitiesRead {
  */
 async function readCapabilities(
   queryClient: QueryClient,
-  signal?: AbortSignal,
+  options?: { fenceOnQueryIdle?: boolean },
 ): Promise<CapabilitiesRead> {
-  signal?.throwIfAborted();
   const order = getReadOrder(queryClient);
   const sequence = ++order.started;
   const epochsBefore = snapshotProviderEpochs(queryClient);
   const data = await aiProviderAuthGateway.capabilities();
-  signal?.throwIfAborted();
+  const queryWasCancelled =
+    options?.fenceOnQueryIdle === true &&
+    queryClient.getQueryState(AI_PROVIDER_AUTH_QUERY_KEY)?.fetchStatus === "idle";
+  if (sequence <= order.cancelledUpTo || queryWasCancelled) {
+    throw new DOMException("Capabilities read cancelled", "AbortError");
+  }
   const { published, publishedProviders } = publishCapabilitiesSnapshot(
     queryClient,
     data,
@@ -335,12 +350,9 @@ async function readCapabilities(
   return { sequence, epochsBefore, published, invalidateCatalog };
 }
 
-async function fetchAndTrackCapabilities(
-  queryClient: QueryClient,
-  signal?: AbortSignal,
-): Promise<AiOAuthCapabilities> {
+async function fetchAndTrackCapabilities(queryClient: QueryClient): Promise<AiOAuthCapabilities> {
   for (let attempt = 0; attempt <= MAX_COLD_CACHE_FENCE_RETRIES; attempt += 1) {
-    const read = await readCapabilities(queryClient, signal);
+    const read = await readCapabilities(queryClient, { fenceOnQueryIdle: true });
     if (read.invalidateCatalog) invalidateModelCatalogQueries(queryClient);
     if (read.published) {
       const tagged: AiOAuthCapabilities = { ...read.published };
@@ -423,7 +435,14 @@ export function useAiProviderAuthCapabilities({ enabled = true }: { enabled?: bo
   const queryClient = useQueryClient();
   return useQuery({
     queryKey: AI_PROVIDER_AUTH_QUERY_KEY,
-    queryFn: ({ signal }) => fetchAndTrackCapabilities(queryClient, signal),
+    // Deliberately do NOT read `queryFnContext.signal`: in @tanstack/query-core,
+    // accessing the `signal` getter sets `#abortSignalConsumed = true`, causing
+    // `Query.removeObserver` on last-observer unmount to call `cancel({ revert: true })`
+    // and overwrite newer manual `setQueryData` poll snapshots with stale `#revertState`!
+    // Instead, `readCapabilities` checks `fetchStatus === "idle"` / `cancelledUpTo`
+    // after awaiting the gateway so explicit `cancelQueries` still prevents stale
+    // observer publication without opting unmount into `{ revert: true }`.
+    queryFn: () => fetchAndTrackCapabilities(queryClient),
     structuralSharing: (oldData, newData) =>
       reconcileQueryWriteSnapshot(queryClient, oldData, newData),
     retry: false,
@@ -487,6 +506,8 @@ export function useDisconnectAiOAuth() {
     mutationFn: (provider: OAuthProviderId) => aiProviderAuthGateway.disconnect(provider),
     onSuccess: async (_result, provider) => {
       clearSyncWatch(queryClient, provider);
+      const order = getReadOrder(queryClient);
+      order.cancelledUpTo = order.started;
       await queryClient.cancelQueries({ queryKey: AI_PROVIDER_AUTH_QUERY_KEY }, { revert: false });
       // The server confirmed the delete, so the cache says so at once: a
       // refetch that fails afterwards must not leave the login shown as connected.

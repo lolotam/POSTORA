@@ -9,56 +9,24 @@
 --   (b) Parameter validation: missing state/provider/user/credentials or
 --       omitting both p_expected_return_to and p_expected_code_verifier raises
 --       invalid_parameter_value.
---   (c) PKCE atomic consume + save: matching claimed oauth_states row is
---       deleted, Vault secret + ai_provider_oauth_connections row are created,
---       and any active refresh_lease_token is cleared.
+--   (c) PKCE atomic consume + save + post-lock expiry enforcement (inside a
+--       self-rolling-back transaction so canonical rows are never mutated).
 --   (d) Replay / wrong marker / wrong user returns false without creating or
 --       updating any connection row or Vault secret.
---   (e) Disconnect atomic fence: delete_ai_oauth_connection deletes platform
---       oauth_states rows (while leaving user-scoped and other-provider rows
---       untouched), removes the connection row + Vault secret, and causes a
---       subsequent consume_state_and_save_ai_oauth_credentials call for the
---       disconnected session to return false with zero credentials stored.
---   (f) Device-code atomic consume + save: matching p_expected_code_verifier
---       updates existing Vault secret and deletes the device state row; stale
---       CAS nonce returns false and leaves the state row intact.
---
--- Run with psql AS A SUPERUSER against a THROWAWAY database with every
--- migration applied. NEVER against production: it writes rows.
+--   (e) Device-code atomic consume + save: matching p_expected_code_verifier
+--       updates existing Vault secret and voids active refresh_lease_token;
+--       stale CAS nonce returns false.
+--   (f) Two-session advisory-lock contention proof (dblink) using `'xai'` +
+--       a dedicated temporary provider `'aoasc_race_xai'` so no canonical
+--       provider/connection/Vault secret owned by another suite or dev DB is
+--       ever deleted: proves real `Lock` wait_event_type contention AND both
+--       overlapping commit orders (disconnect-holds-lock-first and
+--       consume-holds-lock-first), asserting zero connection rows and zero
+--       Vault secrets survive disconnect in either order.
 -- ============================================================================
 
 \set ON_ERROR_STOP on
 \echo '=== ai_oauth_atomic_state_consume: start ==='
-
--- ---------------------------------------------------------------------------
--- Leading cleanup
--- ---------------------------------------------------------------------------
-DO $aoasc_cleanup_leading$
-DECLARE
-  v_present boolean;
-BEGIN
-  DELETE FROM public.oauth_states
-   WHERE state LIKE 'aoasc-%';
-  DELETE FROM public.ai_provider_oauth_connections
-   WHERE oauth_provider IN ('anthropic', 'openai-codex');
-  SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'supabase_vault')
-    INTO v_present;
-  IF v_present THEN
-    DELETE FROM vault.secrets
-     WHERE name IN ('ai_oauth_anthropic', 'ai_oauth_openai-codex');
-  END IF;
-  DELETE FROM public.ai_providers WHERE provider_code IN ('claude', 'openai');
-END $aoasc_cleanup_leading$;
-
-INSERT INTO public.ai_providers
-  (provider_code, name, api_endpoint, api_key_env_var, api_type,
-   supports_streaming, is_active)
-VALUES
-  ('claude', 'Anthropic API', 'https://api.anthropic.com/v1',
-   'ANTHROPIC_API_KEY', 'anthropic', true, false),
-  ('openai', 'OpenAI API', 'https://api.openai.com/v1',
-   'OPENAI_API_KEY', 'openai', true, false)
-ON CONFLICT (provider_code) DO NOTHING;
 
 -- ===========================================================================
 -- (a) Privilege surface + rollout compatibility
@@ -69,7 +37,7 @@ DECLARE
   f text;
 BEGIN
   FOREACH f IN ARRAY ARRAY[
-    'consume_state_and_save_ai_oauth_credentials(text,text,text,uuid,text,text,jsonb,text,timestamptz)',
+    'consume_state_and_save_ai_oauth_credentials(text,text,text,uuid,text,text,jsonb,text,timestamptz,timestamptz)',
     'delete_ai_oauth_connection(text)',
     'save_ai_oauth_credentials(text,text,jsonb,text,timestamptz,uuid)'] LOOP
     IF has_function_privilege('anon', 'public.' || f, 'EXECUTE') THEN
@@ -115,39 +83,11 @@ END $aoasc_auth_call$;
 RESET ROLE;
 
 -- ===========================================================================
--- (b) Parameter validation
+-- (b)-(e) Single-transaction rolled-back lifecycle (touches zero committed rows)
 -- ===========================================================================
-\echo '--- (b) parameter validation ---'
-DO $aoasc_param_validation$
-DECLARE
-  v_user uuid := '0e5eeee1-0000-4000-8000-000000000001'::uuid;
-BEGIN
-  BEGIN
-    PERFORM public.consume_state_and_save_ai_oauth_credentials(
-      'aoasc-1', 'anthropic', 'claude', v_user, NULL, NULL,
-      '{"access":"a"}'::jsonb, NULL, now()
-    );
-    RAISE EXCEPTION 'FAIL: omitting both expected_return_to and expected_code_verifier was ACCEPTED';
-  EXCEPTION WHEN invalid_parameter_value THEN
-    NULL;
-  END;
-
-  BEGIN
-    PERFORM public.consume_state_and_save_ai_oauth_credentials(
-      '', 'anthropic', 'claude', v_user, 'm', NULL,
-      '{"access":"a"}'::jsonb, NULL, now()
-    );
-    RAISE EXCEPTION 'FAIL: empty p_state was ACCEPTED';
-  EXCEPTION WHEN invalid_parameter_value THEN
-    NULL;
-  END;
-END $aoasc_param_validation$;
-
--- ===========================================================================
--- (c)-(f) Vault-backed atomic state consume and disconnect serialization
--- ===========================================================================
-\echo '--- (c)-(f) atomic consume, replay refusal, and disconnect fence ---'
-DO $aoasc_lifecycle$
+\echo '--- (b)-(e) validation, expiry, replay, and refresh-lease fencing (ROLLBACK) ---'
+BEGIN;
+DO $aoasc_tx_lifecycle$
 DECLARE
   v_present boolean;
   v_user uuid := '0e5eeee1-0000-4000-8000-000000000001'::uuid;
@@ -159,22 +99,73 @@ DECLARE
   v_count integer;
   v_lease uuid;
 BEGIN
+  -- Parameter validation
+  BEGIN
+    PERFORM public.consume_state_and_save_ai_oauth_credentials(
+      'aoasc-1', 'xai', 'aoasc_tx_prov', v_user, NULL, NULL,
+      '{"access":"a"}'::jsonb, NULL, now()
+    );
+    RAISE EXCEPTION 'FAIL: omitting both expected_return_to and expected_code_verifier was ACCEPTED';
+  EXCEPTION WHEN invalid_parameter_value THEN
+    NULL;
+  END;
+
+  BEGIN
+    PERFORM public.consume_state_and_save_ai_oauth_credentials(
+      '', 'xai', 'aoasc_tx_prov', v_user, 'm', NULL,
+      '{"access":"a"}'::jsonb, NULL, now()
+    );
+    RAISE EXCEPTION 'FAIL: empty p_state was ACCEPTED';
+  EXCEPTION WHEN invalid_parameter_value THEN
+    NULL;
+  END;
+
   SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'supabase_vault')
     INTO v_present;
   IF NOT v_present THEN
-    RAISE NOTICE 'vault absent: skipping atomic state consume Vault assertions';
+    RAISE NOTICE 'vault absent: skipping Vault assertions';
     RETURN;
   END IF;
 
-  -- (c) PKCE claimed state -> atomic consume + credential save
+  INSERT INTO public.ai_providers
+    (provider_code, name, api_endpoint, api_key_env_var, api_type, supports_streaming, is_active)
+  VALUES
+    ('aoasc_tx_prov', 'AOASC Tx Provider', 'https://api.x.ai/v1', 'XAI_API_KEY', 'openai', true, false);
+
+  DELETE FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai';
+
+  -- Expired state row is refused and purged inside the locked RPC
   INSERT INTO public.oauth_states
     (state, provider_code, code_verifier, redirect_uri, scope_kind, user_id, return_to, expires_at)
   VALUES
-    ('aoasc-pkce-1', 'anthropic', 'v1', 'https://platform.claude.com/oauth/code/callback',
-     'platform', v_user, v_marker, now() + interval '5 minutes');
+    ('aoasc-expired-1', 'xai', 'v-exp', 'https://example.com/cb',
+     'platform', v_user, v_marker, clock_timestamp() - interval '1 second');
 
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
-    'aoasc-pkce-1', 'anthropic', 'claude', v_user,
+    'aoasc-expired-1', 'xai', 'aoasc_tx_prov', v_user,
+    v_marker, NULL,
+    '{"access":"a-exp","refresh":"r-exp","expires":50}'::jsonb,
+    NULL, now() + interval '1 hour'
+  );
+  IF v_saved IS DISTINCT FROM false THEN
+    RAISE EXCEPTION 'FAIL: expired oauth_states row was ACCEPTED (got %)', v_saved;
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-expired-1') THEN
+    RAISE EXCEPTION 'FAIL: expired oauth_states row was not purged on refusal';
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai') THEN
+    RAISE EXCEPTION 'FAIL: expired consume created connection row';
+  END IF;
+
+  -- Valid PKCE claimed state -> atomic consume + credential save
+  INSERT INTO public.oauth_states
+    (state, provider_code, code_verifier, redirect_uri, scope_kind, user_id, return_to, expires_at)
+  VALUES
+    ('aoasc-pkce-1', 'xai', 'v1', 'https://example.com/cb',
+     'platform', v_user, v_marker, clock_timestamp() + interval '5 minutes');
+
+  v_saved := public.consume_state_and_save_ai_oauth_credentials(
+    'aoasc-pkce-1', 'xai', 'aoasc_tx_prov', v_user,
     v_marker, NULL,
     '{"access":"a1","refresh":"r1","expires":100}'::jsonb,
     'acct-1', now() + interval '1 hour'
@@ -182,19 +173,17 @@ BEGIN
   IF v_saved IS DISTINCT FROM true THEN
     RAISE EXCEPTION 'FAIL: valid PKCE consume returned %, expected true', v_saved;
   END IF;
-
   IF EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-pkce-1') THEN
     RAISE EXCEPTION 'FAIL: consumed PKCE oauth_states row still exists';
   END IF;
-
-  v_creds := public.get_ai_oauth_credentials('anthropic');
+  v_creds := public.get_ai_oauth_credentials('xai');
   IF v_creds->>'refresh' IS DISTINCT FROM 'r1' OR v_creds->>'status' IS DISTINCT FROM 'connected' THEN
     RAISE EXCEPTION 'FAIL: saved PKCE credentials read back as %', v_creds;
   END IF;
 
-  -- (d) Second call / replay on consumed state returns false without mutating stored credentials
+  -- Replay on consumed state returns false without mutating stored credentials
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
-    'aoasc-pkce-1', 'anthropic', 'claude', v_user,
+    'aoasc-pkce-1', 'xai', 'aoasc_tx_prov', v_user,
     v_marker, NULL,
     '{"access":"a2","refresh":"r2","expires":200}'::jsonb,
     'acct-replay', now() + interval '2 hours'
@@ -202,34 +191,30 @@ BEGIN
   IF v_saved IS DISTINCT FROM false THEN
     RAISE EXCEPTION 'FAIL: replay on consumed state returned %, expected false', v_saved;
   END IF;
-  v_creds := public.get_ai_oauth_credentials('anthropic');
+  v_creds := public.get_ai_oauth_credentials('xai');
   IF v_creds->>'refresh' IS DISTINCT FROM 'r1' THEN
     RAISE EXCEPTION 'FAIL: refused replay mutated stored refresh token to %', v_creds->>'refresh';
   END IF;
 
-  -- Unclaimed PKCE row (return_to IS NULL) must NOT be consumed by finishLogin marker expectation
+  -- Unclaimed PKCE row (return_to IS NULL) and wrong-user attempts are refused
   INSERT INTO public.oauth_states
     (state, provider_code, code_verifier, redirect_uri, scope_kind, user_id, return_to, expires_at)
   VALUES
-    ('aoasc-unclaimed', 'anthropic', 'v2', 'https://platform.claude.com/oauth/code/callback',
-     'platform', v_user, NULL, now() + interval '5 minutes');
+    ('aoasc-unclaimed', 'xai', 'v2', 'https://example.com/cb',
+     'platform', v_user, NULL, clock_timestamp() + interval '5 minutes');
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
-    'aoasc-unclaimed', 'anthropic', 'claude', v_user,
+    'aoasc-unclaimed', 'xai', 'aoasc_tx_prov', v_user,
     v_marker, NULL,
     '{"access":"a3","refresh":"r3","expires":300}'::jsonb,
     NULL, now() + interval '1 hour'
   );
-  IF v_saved IS DISTINCT FROM false THEN
-    RAISE EXCEPTION 'FAIL: unclaimed row was consumed without PKCE marker';
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-unclaimed') THEN
-    RAISE EXCEPTION 'FAIL: refused unclaimed row was deleted';
+  IF v_saved IS DISTINCT FROM false OR NOT EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-unclaimed') THEN
+    RAISE EXCEPTION 'FAIL: unclaimed row was consumed or deleted';
   END IF;
 
-  -- Wrong user must NOT consume another admin's claimed state
   UPDATE public.oauth_states SET return_to = v_marker WHERE state = 'aoasc-unclaimed';
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
-    'aoasc-unclaimed', 'anthropic', 'claude', v_other_user,
+    'aoasc-unclaimed', 'xai', 'aoasc_tx_prov', v_other_user,
     v_marker, NULL,
     '{"access":"a3","refresh":"r3","expires":300}'::jsonb,
     NULL, now() + interval '1 hour'
@@ -238,8 +223,9 @@ BEGIN
     RAISE EXCEPTION 'FAIL: wrong user consumed another admin state';
   END IF;
 
-  -- (f) Device-code CAS verification + clearing refresh lease on login completion
-  v_lease := public.claim_ai_oauth_refresh('anthropic', 60, gen_random_uuid());
+  -- Device-code CAS verification + clearing refresh lease on login completion
+  -- Use the deployed 2-arg overload claim_ai_oauth_refresh(text, int).
+  v_lease := public.claim_ai_oauth_refresh('xai', 60);
   IF v_lease IS NULL THEN
     RAISE EXCEPTION 'FAIL: expected refresh lease to be claimed';
   END IF;
@@ -247,12 +233,11 @@ BEGIN
   INSERT INTO public.oauth_states
     (state, provider_code, code_verifier, redirect_uri, scope_kind, user_id, return_to, expires_at)
   VALUES
-    ('aoasc-dev-1', 'anthropic', 'cas-good', 'https://claude.ai/device',
-     'platform', v_user, '{"kind":"device_code"}', now() + interval '5 minutes');
+    ('aoasc-dev-1', 'xai', 'cas-good', 'https://example.com/device',
+     'platform', v_user, '{"kind":"device_code"}', clock_timestamp() + interval '5 minutes');
 
-  -- Stale CAS nonce returns false and leaves row + existing refresh lease untouched
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
-    'aoasc-dev-1', 'anthropic', 'claude', v_user,
+    'aoasc-dev-1', 'xai', 'aoasc_tx_prov', v_user,
     NULL, 'cas-stale',
     '{"access":"a-stale","refresh":"r-stale","expires":400}'::jsonb,
     NULL, now() + interval '1 hour'
@@ -261,9 +246,8 @@ BEGIN
     RAISE EXCEPTION 'FAIL: stale CAS nonce returned %, expected false', v_saved;
   END IF;
 
-  -- Matching CAS nonce consumes row, updates Vault secret in place, and voids active refresh lease
   v_saved := public.consume_state_and_save_ai_oauth_credentials(
-    'aoasc-dev-1', 'anthropic', 'claude', v_user,
+    'aoasc-dev-1', 'xai', 'aoasc_tx_prov', v_user,
     NULL, 'cas-good',
     '{"access":"a-dev","refresh":"r-dev","expires":500}'::jsonb,
     'dev-acct', now() + interval '1 hour'
@@ -271,91 +255,230 @@ BEGIN
   IF v_saved IS DISTINCT FROM true THEN
     RAISE EXCEPTION 'FAIL: matching CAS nonce returned %, expected true', v_saved;
   END IF;
-  IF public.complete_ai_oauth_refresh('anthropic', v_lease, '{"access":"x","refresh":"late","expires":1}'::jsonb, now()) IS DISTINCT FROM false THEN
+  IF public.complete_ai_oauth_refresh('xai', v_lease, '{"access":"x","refresh":"late","expires":1}'::jsonb, now()) IS DISTINCT FROM false THEN
     RAISE EXCEPTION 'FAIL: atomic login save did not void in-flight refresh lease';
   END IF;
-  v_creds := public.get_ai_oauth_credentials('anthropic');
+  v_creds := public.get_ai_oauth_credentials('xai');
   IF v_creds->>'refresh' IS DISTINCT FROM 'r-dev' THEN
     RAISE EXCEPTION 'FAIL: expected r-dev after device save, got %', v_creds->>'refresh';
   END IF;
 
-  -- (e) Disconnect atomically clears platform oauth_states for that provider only,
-  --     deletes the connection + Vault secret, and fences late login saves.
+  -- Disconnect deletes platform oauth_states for target provider only, plus connection + Vault secret
   INSERT INTO public.oauth_states
     (state, provider_code, code_verifier, redirect_uri, scope_kind, user_id, return_to, expires_at)
   VALUES
-    ('aoasc-inflight-anth', 'anthropic', 'v-anth', 'https://platform.claude.com/oauth/code/callback',
-     'platform', v_user, v_marker, now() + interval '5 minutes'),
-    ('aoasc-other-prov', 'openai-codex', 'v-codex', 'http://localhost:1455/auth/callback',
-     'platform', v_user, v_marker, now() + interval '5 minutes'),
-    ('aoasc-user-scope', 'anthropic', 'v-user', 'https://example.com/cb',
-     'user', v_user, NULL, now() + interval '5 minutes');
+    ('aoasc-other-prov', 'openrouter', 'v-or', 'https://example.com/cb',
+     'platform', v_user, v_marker, clock_timestamp() + interval '5 minutes'),
+    ('aoasc-user-scope', 'xai', 'v-user', 'https://example.com/cb',
+     'user', v_user, NULL, clock_timestamp() + interval '5 minutes');
 
   SELECT credentials_secret_id INTO STRICT v_secret
     FROM public.ai_provider_oauth_connections
-   WHERE oauth_provider = 'anthropic';
+   WHERE oauth_provider = 'xai';
 
-  PERFORM public.delete_ai_oauth_connection('anthropic');
+  PERFORM public.delete_ai_oauth_connection('xai');
 
-  IF EXISTS (SELECT 1 FROM public.oauth_states WHERE state IN ('aoasc-unclaimed', 'aoasc-inflight-anth')) THEN
-    RAISE EXCEPTION 'FAIL: delete_ai_oauth_connection left platform oauth_states rows for anthropic';
+  IF EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-unclaimed') THEN
+    RAISE EXCEPTION 'FAIL: delete_ai_oauth_connection left platform oauth_states row for xai';
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-other-prov') THEN
-    RAISE EXCEPTION 'FAIL: delete_ai_oauth_connection deleted another provider state row';
+  IF NOT EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-other-prov')
+     OR NOT EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-user-scope') THEN
+    RAISE EXCEPTION 'FAIL: delete_ai_oauth_connection deleted out-of-scope oauth_states rows';
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-user-scope') THEN
-    RAISE EXCEPTION 'FAIL: delete_ai_oauth_connection deleted a user-scoped state row';
+  IF EXISTS (SELECT 1 FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai')
+     OR EXISTS (SELECT 1 FROM vault.secrets WHERE id = v_secret) THEN
+    RAISE EXCEPTION 'FAIL: delete_ai_oauth_connection left connection or Vault secret';
   END IF;
-  IF EXISTS (SELECT 1 FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'anthropic') THEN
-    RAISE EXCEPTION 'FAIL: delete_ai_oauth_connection left connection row';
-  END IF;
-  IF EXISTS (SELECT 1 FROM vault.secrets WHERE id = v_secret) THEN
-    RAISE EXCEPTION 'FAIL: delete_ai_oauth_connection left Vault secret %', v_secret;
-  END IF;
+END $aoasc_tx_lifecycle$;
+ROLLBACK;
 
-  -- Late finishLogin arriving after disconnect finds state gone inside the same
-  -- locked RPC and writes neither a connection row nor a Vault secret.
-  v_saved := public.consume_state_and_save_ai_oauth_credentials(
-    'aoasc-inflight-anth', 'anthropic', 'claude', v_user,
-    v_marker, NULL,
-    '{"access":"a-late","refresh":"r-late","expires":999}'::jsonb,
-    'late-acct', now() + interval '1 hour'
-  );
-  IF v_saved IS DISTINCT FROM false THEN
-    RAISE EXCEPTION 'FAIL: late finishLogin after disconnect returned %, expected false', v_saved;
-  END IF;
-  SELECT count(*) INTO v_count
-    FROM public.ai_provider_oauth_connections
-   WHERE oauth_provider = 'anthropic';
-  IF v_count <> 0 THEN
-    RAISE EXCEPTION 'FAIL: late finishLogin re-created connection after disconnect';
-  END IF;
-  SELECT count(*) INTO v_count
-    FROM vault.secrets
-   WHERE name = 'ai_oauth_anthropic';
-  IF v_count <> 0 THEN
-    RAISE EXCEPTION 'FAIL: late finishLogin created orphan Vault secret after disconnect';
-  END IF;
-END $aoasc_lifecycle$;
+-- ===========================================================================
+-- (f) Two-session advisory-lock contention & disconnect serialization (dblink)
+-- ===========================================================================
+\echo '--- (f) two-session advisory-lock contention (both lock orders) ---'
+CREATE EXTENSION IF NOT EXISTS dblink WITH SCHEMA extensions;
 
--- ---------------------------------------------------------------------------
--- Trailing cleanup
--- ---------------------------------------------------------------------------
-DO $aoasc_cleanup_trailing$
-DECLARE
-  v_present boolean;
+DO $aoasc_precheck$
 BEGIN
-  DELETE FROM public.oauth_states
-   WHERE state LIKE 'aoasc-%';
-  DELETE FROM public.ai_provider_oauth_connections
-   WHERE oauth_provider IN ('anthropic', 'openai-codex');
-  SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'supabase_vault')
-    INTO v_present;
-  IF v_present THEN
-    DELETE FROM vault.secrets
-     WHERE name IN ('ai_oauth_anthropic', 'ai_oauth_openai-codex');
+  IF EXISTS (SELECT 1 FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai')
+     OR EXISTS (SELECT 1 FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai') THEN
+    RAISE EXCEPTION 'FAIL: unexpected pre-existing xai / aoasc_race_xai fixture row';
   END IF;
-  DELETE FROM public.ai_providers WHERE provider_code IN ('claude', 'openai');
-END $aoasc_cleanup_trailing$;
+END $aoasc_precheck$;
+
+INSERT INTO public.ai_providers
+  (provider_code, name, api_endpoint, api_key_env_var, api_type, supports_streaming, is_active)
+VALUES
+  ('aoasc_race_xai', 'AOASC Race XAI', 'https://api.x.ai/v1', 'XAI_API_KEY', 'openai', true, false);
+
+CREATE FUNCTION public.aoasc_test_hold_disconnect() RETURNS boolean
+LANGUAGE plpgsql SET search_path = public, pg_temp AS $fn$
+BEGIN
+  PERFORM public.delete_ai_oauth_connection('xai');
+  PERFORM pg_sleep(0.35);
+  RETURN true;
+END $fn$;
+
+CREATE FUNCTION public.aoasc_test_hold_consume(p_state text) RETURNS boolean
+LANGUAGE plpgsql SET search_path = public, pg_temp AS $fn$
+DECLARE
+  v_ok boolean;
+BEGIN
+  v_ok := public.consume_state_and_save_ai_oauth_credentials(
+    p_state, 'xai', 'aoasc_race_xai', '0e5eeee1-0000-4000-8000-000000000001'::uuid,
+    '{"kind":"pkce","exchanging":true}', NULL,
+    '{"access":"a-race","refresh":"r-race","expires":999}'::jsonb,
+    'race-acct', now() + interval '1 hour'
+  );
+  PERFORM pg_sleep(0.35);
+  RETURN v_ok;
+END $fn$;
+
+CREATE FUNCTION public.aoasc_test_wait_holder_sleeping(p_app text) RETURNS void
+LANGUAGE plpgsql SET search_path = public, pg_temp AS $fn$
+DECLARE
+  i integer;
+BEGIN
+  FOR i IN 1..200 LOOP
+    IF EXISTS (
+      SELECT 1 FROM pg_stat_activity
+       WHERE application_name = p_app AND wait_event = 'PgSleep'
+    ) THEN
+      RETURN;
+    END IF;
+    PERFORM pg_sleep(0.01);
+  END LOOP;
+  RAISE EXCEPTION 'FAIL: holder session % did not reach PgSleep barrier', p_app;
+END $fn$;
+
+CREATE FUNCTION public.aoasc_test_wait_contender_blocked(p_app text) RETURNS void
+LANGUAGE plpgsql SET search_path = public, pg_temp AS $fn$
+DECLARE
+  i integer;
+BEGIN
+  FOR i IN 1..200 LOOP
+    IF EXISTS (
+      SELECT 1 FROM pg_stat_activity
+       WHERE application_name = p_app AND wait_event_type = 'Lock'
+    ) THEN
+      RETURN;
+    END IF;
+    PERFORM pg_sleep(0.01);
+  END LOOP;
+  RAISE EXCEPTION 'FAIL: contender session % never blocked on advisory Lock', p_app;
+END $fn$;
+
+REVOKE ALL ON FUNCTION
+  public.aoasc_test_hold_disconnect(),
+  public.aoasc_test_hold_consume(text),
+  public.aoasc_test_wait_holder_sleeping(text),
+  public.aoasc_test_wait_contender_blocked(text)
+FROM PUBLIC, anon, authenticated, service_role;
+
+SELECT extensions.dblink_connect(
+  'aoasc_sess_1',
+  'dbname=' || current_database() || ' user=' || current_user || ' application_name=postora_aoasc_sess_1'
+);
+SELECT extensions.dblink_connect(
+  'aoasc_sess_2',
+  'dbname=' || current_database() || ' user=' || current_user || ' application_name=postora_aoasc_sess_2'
+);
+
+-- Order 1: disconnect acquires the provider lock first while consume contends on the lock.
+-- Disconnect must delete the claimed state; once disconnect commits, the blocked consume
+-- unblocks, sees no state row, returns false, and leaves zero connection/Vault rows.
+INSERT INTO public.oauth_states
+  (state, provider_code, code_verifier, redirect_uri, scope_kind, user_id, return_to, expires_at)
+VALUES
+  ('aoasc-race-order-1', 'xai', 'v-r1', 'https://example.com/cb',
+   'platform', '0e5eeee1-0000-4000-8000-000000000001'::uuid,
+   '{"kind":"pkce","exchanging":true}', clock_timestamp() + interval '5 minutes');
+
+SELECT extensions.dblink_send_query('aoasc_sess_1', 'SELECT public.aoasc_test_hold_disconnect()');
+SELECT public.aoasc_test_wait_holder_sleeping('postora_aoasc_sess_1');
+SELECT extensions.dblink_send_query('aoasc_sess_2', $q$SELECT public.aoasc_test_hold_consume('aoasc-race-order-1')$q$);
+SELECT public.aoasc_test_wait_contender_blocked('postora_aoasc_sess_2');
+
+CREATE TEMP TABLE aoasc_order1_results(step text, ok boolean);
+INSERT INTO aoasc_order1_results
+  SELECT 'disconnect', d.ok FROM extensions.dblink_get_result('aoasc_sess_1') AS d(ok boolean);
+SELECT * FROM extensions.dblink_get_result('aoasc_sess_1') AS drained(ok boolean);
+INSERT INTO aoasc_order1_results
+  SELECT 'consume', c.ok FROM extensions.dblink_get_result('aoasc_sess_2') AS c(ok boolean);
+SELECT * FROM extensions.dblink_get_result('aoasc_sess_2') AS drained(ok boolean);
+
+DO $aoasc_assert_order1$
+DECLARE
+  v_consume_ok boolean;
+BEGIN
+  SELECT ok INTO STRICT v_consume_ok FROM aoasc_order1_results WHERE step = 'consume';
+  IF v_consume_ok IS DISTINCT FROM false THEN
+    RAISE EXCEPTION 'FAIL: Order 1 consume after disconnect returned %, expected false', v_consume_ok;
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-race-order-1') THEN
+    RAISE EXCEPTION 'FAIL: Order 1 left oauth_states row behind';
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai') THEN
+    RAISE EXCEPTION 'FAIL: Order 1 left connection row behind after disconnect';
+  END IF;
+  IF EXISTS (SELECT 1 FROM vault.secrets WHERE name = 'ai_oauth_xai') THEN
+    RAISE EXCEPTION 'FAIL: Order 1 left Vault secret behind after disconnect';
+  END IF;
+END $aoasc_assert_order1$;
+DROP TABLE aoasc_order1_results;
+
+-- Order 2: consume acquires the provider lock first (consuming state + writing Vault/connection)
+-- while disconnect contends on the lock. Once consume commits, the blocked disconnect unblocks
+-- and removes the newly created connection row and Vault secret so nothing survives disconnect.
+INSERT INTO public.oauth_states
+  (state, provider_code, code_verifier, redirect_uri, scope_kind, user_id, return_to, expires_at)
+VALUES
+  ('aoasc-race-order-2', 'xai', 'v-r2', 'https://example.com/cb',
+   'platform', '0e5eeee1-0000-4000-8000-000000000001'::uuid,
+   '{"kind":"pkce","exchanging":true}', clock_timestamp() + interval '5 minutes');
+
+SELECT extensions.dblink_send_query('aoasc_sess_1', $q$SELECT public.aoasc_test_hold_consume('aoasc-race-order-2')$q$);
+SELECT public.aoasc_test_wait_holder_sleeping('postora_aoasc_sess_1');
+SELECT extensions.dblink_send_query('aoasc_sess_2', 'SELECT public.aoasc_test_hold_disconnect()');
+SELECT public.aoasc_test_wait_contender_blocked('postora_aoasc_sess_2');
+
+CREATE TEMP TABLE aoasc_order2_results(step text, ok boolean);
+INSERT INTO aoasc_order2_results
+  SELECT 'consume', c.ok FROM extensions.dblink_get_result('aoasc_sess_1') AS c(ok boolean);
+SELECT * FROM extensions.dblink_get_result('aoasc_sess_1') AS drained(ok boolean);
+INSERT INTO aoasc_order2_results
+  SELECT 'disconnect', d.ok FROM extensions.dblink_get_result('aoasc_sess_2') AS d(ok boolean);
+SELECT * FROM extensions.dblink_get_result('aoasc_sess_2') AS drained(ok boolean);
+
+DO $aoasc_assert_order2$
+DECLARE
+  v_consume_ok boolean;
+BEGIN
+  SELECT ok INTO STRICT v_consume_ok FROM aoasc_order2_results WHERE step = 'consume';
+  IF v_consume_ok IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'FAIL: Order 2 first consume returned %, expected true', v_consume_ok;
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.oauth_states WHERE state = 'aoasc-race-order-2') THEN
+    RAISE EXCEPTION 'FAIL: Order 2 left oauth_states row behind';
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.ai_provider_oauth_connections WHERE oauth_provider = 'xai') THEN
+    RAISE EXCEPTION 'FAIL: Order 2 left connection row behind after contending disconnect finished';
+  END IF;
+  IF EXISTS (SELECT 1 FROM vault.secrets WHERE name = 'ai_oauth_xai') THEN
+    RAISE EXCEPTION 'FAIL: Order 2 left Vault secret behind after contending disconnect finished';
+  END IF;
+END $aoasc_assert_order2$;
+DROP TABLE aoasc_order2_results;
+
+SELECT extensions.dblink_disconnect('aoasc_sess_1');
+SELECT extensions.dblink_disconnect('aoasc_sess_2');
+
+DROP FUNCTION
+  public.aoasc_test_hold_disconnect(),
+  public.aoasc_test_hold_consume(text),
+  public.aoasc_test_wait_holder_sleeping(text),
+  public.aoasc_test_wait_contender_blocked(text);
+
+DELETE FROM public.ai_providers WHERE provider_code = 'aoasc_race_xai';
 
 \echo '=== ai_oauth_atomic_state_consume: ALL CHECKS PASSED ==='

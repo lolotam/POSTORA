@@ -156,6 +156,9 @@ function fakeAdmin(stateRows: Array<Record<string, unknown>> = []) {
         if (args.p_expected_code_verifier !== null && args.p_expected_code_verifier !== undefined) {
           filters.push({ op: "eq", column: "code_verifier", value: args.p_expected_code_verifier });
         }
+        if (args.p_now !== null && args.p_now !== undefined) {
+          filters.push({ op: "gt", column: "expires_at", value: args.p_now });
+        }
         queryFilters.push({ op: "rpc_consume_state", filters: [...filters] });
         const index = rows.findIndex((r) => matches(r, filters));
         if (index < 0) {
@@ -1141,4 +1144,43 @@ Deno.test("Issue #675: finishLogin uses atomic consume_state_and_save_ai_oauth_c
   assertEquals(rpcErr.code, "exchange_failed");
   assertEquals(rpcErr.message.includes("tok1"), false);
   assertEquals(rpcErr.message.includes("tok2"), false);
+});
+
+Deno.test("Issue #675 round 4: releasePollLease restores original expires_at after pending so near-expiry device logins still expire", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start;
+  const originalExpiry = new Date(start + 10_000).toISOString();
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-ttl-1",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-1",
+        intervalSec: 5,
+        nextPollAt: start,
+      }),
+      expires_at: originalExpiry,
+    },
+  ]);
+
+  const deps: LoginDeps = {
+    admin: admin as never,
+    now: () => nowMs,
+    fetch: () => Promise.resolve(Response.json({ error: "authorization_pending" })),
+  };
+
+  nowMs = start + 8_000;
+  const first = await pollDeviceLogin(deps, "kimi-coding", "dev-ttl-1", "user-1");
+  assertEquals(first, { status: "pending", intervalSec: 5 });
+  assertEquals(rows[0]?.expires_at, originalExpiry);
+
+  nowMs = start + 13_000;
+  const second = await pollDeviceLogin(deps, "kimi-coding", "dev-ttl-1", "user-1");
+  assertEquals(second.status, "expired");
+  assertEquals(rows.length, 0);
 });

@@ -34,13 +34,16 @@ const PKCE_CLAIM_TTL_MS = EXCHANGE_TIMEOUT_MS + 30_000;
 // by 10s so a second poll cannot overtake an active upstream request.
 const POLL_WORK_TIMEOUT_MS = 40_000;
 const POLL_LEASE_MS = POLL_WORK_TIMEOUT_MS + 10_000;
-// Rollout note (#669 review, #675): a finish handler older than this claim marker deletes
-// its state row without checking return_to, so it could consume a row this handler has
-// claimed. Note that postora-edge-deploy.sh syncs the mounted functions volume before
-// restarting the single `functions` container: when upgrading from a pre-marker commit,
-// quiesce/drain in-flight finish requests before syncing the live volume unless the edge
-// router guarantees per-worker module isolation; likewise drain pre-marker replicas before
-// routing finish traffic here if multi-replica edge deploys are ever introduced.
+// Rollout note (#669 review, #675):
+// 1. Apply migration `20261206120000_ai_oauth_atomic_state_consume.sql` (while
+//    pausing scheduled edge deploys via `/etc/dokploy/postora-edge-deploy.paused`)
+//    and confirm PostgREST reloaded before syncing this edge code so `finishLogin`
+//    and `pollDeviceLogin` never call a missing RPC after spending an upstream code.
+// 2. Drain in-flight `finish` and `poll` requests from any pre-atomic handler (as
+//    well as any pre-marker `finish` handler) before syncing the live volume or
+//    relying on the new SQL-atomic `disconnect` guarantee: a pre-atomic handler
+//    that already deleted its `oauth_states` row could otherwise still call the
+//    legacy `save_ai_oauth_credentials` RPC across cutover.
 const PKCE_EXCHANGING_MARKER = '{"kind":"pkce","exchanging":true}';
 
 function formatExchangeHttpError(
@@ -252,6 +255,7 @@ export async function finishLogin(
     p_credentials: credentials,
     p_account_label: accountLabel,
     p_expires_at: expiresAt,
+    p_now: new Date(deps.now()).toISOString(),
   });
   if (saved.error) {
     const credSecrets = [
@@ -421,10 +425,15 @@ async function releasePollLease(
   userId: string,
   expectedCasVersion: string,
   nextAttempt: DeviceAttemptState,
+  originalExpiresAt: string,
 ): Promise<boolean> {
   const { data, error } = await deps.admin
     .from("oauth_states")
-    .update({ return_to: JSON.stringify(nextAttempt), code_verifier: crypto.randomUUID() })
+    .update({
+      return_to: JSON.stringify(nextAttempt),
+      code_verifier: crypto.randomUUID(),
+      expires_at: originalExpiresAt,
+    })
     .eq("state", attemptId)
     .eq("provider_code", provider)
     .eq("scope_kind", "platform")
@@ -484,9 +493,19 @@ export async function pollDeviceLogin(
     nextPollAt: now + Math.max(attempt.intervalSec * 1000, POLL_LEASE_MS),
   };
   const nextCasVersion = crypto.randomUUID();
+  const leaseDeadlineMs = Math.max(
+    new Date(row.expires_at).getTime(),
+    now + POLL_LEASE_MS + 30_000,
+  );
   const cas = await deps.admin
     .from("oauth_states")
-    .update({ return_to: JSON.stringify(leasedState), code_verifier: nextCasVersion })
+    .update({
+      return_to: JSON.stringify(leasedState),
+      code_verifier: nextCasVersion,
+      // Ensure an in-flight leased poll starting near the end of its initial TTL
+      // has a bounded completion deadline enforced inside the SQL consume RPC.
+      expires_at: new Date(leaseDeadlineMs).toISOString(),
+    })
     .eq("state", attemptId)
     .eq("provider_code", provider)
     .eq("scope_kind", "platform")
@@ -514,7 +533,7 @@ export async function pollDeviceLogin(
     await releasePollLease(deps, provider, attemptId, userId, nextCasVersion, {
       ...attempt,
       nextPollAt: deps.now() + attempt.intervalSec * 1000,
-    }).catch(() => {});
+    }, row.expires_at).catch(() => {});
     throw cause;
   }
 
@@ -522,7 +541,7 @@ export async function pollDeviceLogin(
     const stillActive = await releasePollLease(deps, provider, attemptId, userId, nextCasVersion, {
       ...attempt,
       nextPollAt: deps.now() + outcome.intervalSec * 1000,
-    });
+    }, row.expires_at);
     if (!stillActive) {
       throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
     }
@@ -533,7 +552,7 @@ export async function pollDeviceLogin(
       ...attempt,
       intervalSec: outcome.intervalSec,
       nextPollAt: deps.now() + outcome.intervalSec * 1000,
-    });
+    }, row.expires_at);
     if (!stillActive) {
       throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
     }
@@ -563,6 +582,7 @@ export async function pollDeviceLogin(
     p_credentials: outcome.credentials,
     p_account_label: outcome.accountLabel,
     p_expires_at: outcome.expiresAt,
+    p_now: new Date(deps.now()).toISOString(),
   });
   if (saved.error) {
     await deleteDeviceStateRow(deps, attemptId, userId, nextCasVersion).catch(() => {});
