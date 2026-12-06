@@ -26,6 +26,13 @@ export interface AiImageWorkerPorts {
   loadReferences(jobId: string): Promise<ReferenceInput[]>;          // throws if the payload row is missing
   markDispatched(jobId: string, claimToken: string): Promise<boolean>;
   run(job: ImageJobInput, onDispatch: () => Promise<boolean>): Promise<ImageRunResult>;
+  /**
+   * Re-read an own-account model from the user's live catalogue.
+   *
+   * The metadata travels with the job as a fallback, but the live list is the
+   * one the picker showed, so the run uses the same model spec.
+   */
+  resolveByoModel?(userId: string, modelId: string): Promise<{ modelId: string; metadata: unknown } | null>;
   complete(c: ImageJobCompletion, signal: AbortSignal): Promise<boolean>;
   log(level: "info" | "error", userId: string, message: string, metadata: Record<string, unknown>): Promise<void>;
 }
@@ -127,7 +134,12 @@ export async function runAiImageWorker(ports: AiImageWorkerPorts): Promise<AiIma
           // An own-account model is not in the admin catalogue, so the model
           // and the metadata it was picked by travel with the job.
           if (requestedModel) {
-            input.byoModel = { modelId: requestedModel, metadata: job.params.byo_model_metadata ?? null };
+            // The live catalogue wins; the job params are the fallback for a
+            // model that is no longer listed or an unreachable account.
+            const live = ports.resolveByoModel
+              ? await ports.resolveByoModel(job.user_id, requestedModel)
+              : null;
+            input.byoModel = live ?? { modelId: requestedModel, metadata: job.params.byo_model_metadata ?? null };
           }
         }
       }
