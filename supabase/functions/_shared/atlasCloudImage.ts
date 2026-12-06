@@ -47,13 +47,18 @@ export type AtlasSubmitResult = { ok: true; predictionId: string } | AtlasFailur
 
 export type AtlasCheckResult =
   | { ok: true; state: "pending" }
-  | { ok: true; state: "done"; outputUrl: string }
+  | { ok: true; state: "done"; outputUrl?: string; outputBase64?: string; outputMime?: string }
   | AtlasFailure;
 
 interface CallOptions {
   apiKey: string;
   fetchFn?: typeof fetch;
   requestTimeoutMs?: number;
+  /**
+   * The request asked for a base64 output, so an output that is not a URL is
+   * the image itself and no download is needed.
+   */
+  expectBase64?: boolean;
 }
 
 const STATUS_FOR_KIND: Record<AtlasFailureKind, number> = {
@@ -322,6 +327,40 @@ function pollHttpFailure(predictionId: string, status: number, text: string): At
   return failure("unconfirmed", `prediction ${predictionId}: HTTP ${status}: ${text.slice(0, 300)}`);
 }
 
+/**
+ * The image itself, when the model answered with base64 instead of a URL.
+ *
+ * The answer may be a data URL or a bare payload, and it may sit in an object
+ * (some models answer with an object per output). A URL is never base64, so a
+ * URL falls through to the download path.
+ */
+function atlasBase64Output(value: unknown): { base64: string; mime: string } | null {
+  const read = (raw: unknown): { base64: string; mime: string } | null => {
+    if (typeof raw !== "string" || raw.length < 64) return null;
+    if (/^https?:\/\//i.test(raw)) return null;
+    const dataUrl = /^data:([a-z0-9.+/-]+);base64,(.*)$/i.exec(raw);
+    if (dataUrl) {
+      const payload = dataUrl[2].replace(/\s+/g, "");
+      return payload.length >= 64 && /^[A-Za-z0-9+/=]+$/.test(payload)
+        ? { base64: payload, mime: dataUrl[1] }
+        : null;
+    }
+    const payload = raw.replace(/\s+/g, "");
+    if (!/^[A-Za-z0-9+/=]+$/.test(payload)) return null;
+    return { base64: payload, mime: "image/png" };
+  };
+  const direct = read(value);
+  if (direct) return direct;
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    for (const field of ["b64_json", "base64", "image_base64", "data", "image"]) {
+      const found = read(record[field]);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
 export async function checkAtlasJob(opts: CallOptions & { predictionId: string }): Promise<AtlasCheckResult> {
   let poll: BodyAnswer;
   try {
@@ -352,6 +391,11 @@ export async function checkAtlasJob(opts: CallOptions & { predictionId: string }
   }
   if (DONE_STATES.has(status)) {
     const first = Array.isArray(data.outputs) ? data.outputs[0] : undefined;
+    if (opts.expectBase64) {
+      const inline = atlasBase64Output(first);
+      // The image came back in the answer, so no output URL is fetched at all.
+      if (inline) return { ok: true, state: "done", outputBase64: inline.base64, outputMime: inline.mime };
+    }
     const outputUrl = atlasOutputUrl(first);
     // The job finished, so it was billed. An output we may not fetch or hand
     // over is not a definite failure: the outcome stays unknown and the chain

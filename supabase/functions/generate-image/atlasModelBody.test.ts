@@ -1,6 +1,7 @@
 // deno-lint-ignore-file no-import-prefix
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { ATLAS_ASPECT_RATIOS, buildAtlasModelBody } from "./atlasModelBody.ts";
+import type { AtlasModelFacts } from "../_shared/atlasCloudCatalogue.ts";
 
 const GPT_IMAGE_2 = "openai/gpt-image-2/text-to-image";
 const SEEDREAM = "bytedance/seedream-v5.0-pro/text-to-image";
@@ -97,6 +98,49 @@ Deno.test("a ratio we do not offer is left out, so the provider's own default ap
 Deno.test("a request with no ratio at all carries no shape", () => {
   for (const model of [GPT_IMAGE_2, SEEDREAM, NANO_BANANA_2, "some-vendor/some-model/text-to-image"]) {
     assertEquals(buildAtlasModelBody(model, undefined), {}, model);
+  }
+});
+
+Deno.test("the stored facts decide the shape, not the model id", () => {
+  // gpt-image-2's own schema: it takes a size, and the sizes are its own.
+  const facts: AtlasModelFacts = {
+    ratio_field: "size",
+    size_values: ["1024x1024", "1536x1024", "1024x1536", "2048x1152", "1152x2048"],
+    size_format: "WxH",
+  };
+  assertEquals(buildAtlasModelBody(GPT_IMAGE_2, "16:9", facts), { size: "2048x1152" });
+  assertEquals(buildAtlasModelBody(GPT_IMAGE_2, "1:1", facts), { size: "1024x1024" });
+  // The model id says nothing any more: another model with the same facts
+  // answers the same way.
+  assertEquals(buildAtlasModelBody("some-vendor/some-model/text-to-image", "16:9", facts), { size: "2048x1152" });
+});
+
+Deno.test("a stored aspect ratio that the model does not offer falls back to the closest one", () => {
+  const facts: AtlasModelFacts = {
+    ratio_field: "aspect_ratio",
+    aspect_ratio_values: ["1:1", "16:9", "9:16"],
+  };
+  assertEquals(buildAtlasModelBody("any/model", "4:5", facts), { aspect_ratio: "1:1" });
+  assertEquals(buildAtlasModelBody("any/model", "16:9", facts), { aspect_ratio: "16:9" });
+});
+
+Deno.test("a model whose schema declares no shape field gets no shape at all", () => {
+  // Sending a field the model does not declare is refused by the provider.
+  const facts: AtlasModelFacts = { ratio_field: null };
+  assertEquals(buildAtlasModelBody(GPT_IMAGE_2, "16:9", facts), {});
+  assertEquals(buildAtlasModelBody(NANO_BANANA_2, "16:9", facts), {});
+});
+
+Deno.test("a size model with the facts never answers with an aspect ratio", () => {
+  const facts: AtlasModelFacts = {
+    ratio_field: "size",
+    size_values: ["2048*2048", "2496*1664", "1664*2496"],
+    size_format: "W*H",
+  };
+  for (const ratio of ATLAS_ASPECT_RATIOS) {
+    const body = buildAtlasModelBody(SEEDREAM, ratio, facts);
+    assertEquals(body.aspect_ratio, undefined, ratio);
+    assertEquals(typeof body.size, "string", ratio);
   }
 });
 

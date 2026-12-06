@@ -11,6 +11,7 @@ import { isPublicHttpsUrl, parseDataUrl } from "../_shared/image-references.ts";
 import { withinCallBudget, assertTimeLeft, budgetSignal, timeLeftMs, NotEnoughTimeError, type CallBudget } from "./callBudget.ts";
 import { pollAtlasJob, submitAtlasJob, type AtlasFailureKind } from "../_shared/atlasCloudImage.ts";
 import { buildAtlasModelBody } from "./atlasModelBody.ts";
+import type { AtlasModelFacts } from "../_shared/atlasCloudCatalogue.ts";
 import { fetchOutputImage, MAX_OUTPUT_BYTES } from "../_shared/aiImageIo.ts";
 import { resolveProviderKey } from "../_shared/providerKeys.ts";
 import { redactProviderError } from "../_shared/ai-routing-errors.ts";
@@ -40,7 +41,7 @@ export interface ImageRunDeps {
   onDispatch(): Promise<boolean>;
   resolveChain(requestedModel?: string): Promise<ResolvedModel[]>;
   getApiKey(m: ResolvedModel): Promise<string | null>;
-  generateWithModel(m: ResolvedModel, apiKey: string, prompt: string, aspectRatio: string, references: ReferenceInput[], budget: CallBudget, context?: { userId?: string }): Promise<{ imageUrl: string; description: string }>;
+  generateWithModel(m: ResolvedModel, apiKey: string, prompt: string, aspectRatio: string, references: ReferenceInput[], budget: CallBudget, context?: ImageCallContext): Promise<{ imageUrl: string; description: string }>;
   /**
    * "require" narrows which credential may be spent: "platform" never touches
    * the user's own account, "byo" never the platform's.
@@ -72,6 +73,20 @@ export interface ResolvedModel {
   source: 'requested' | 'primary' | 'fallback' | 'fallback_2' | 'hardcoded';
   /** Administrator-set knobs for this model, from ai_models.admin_params. */
   admin_params: Record<string, string | number | boolean>;
+  /** The model's own metadata, from ai_models.metadata (AtlasCloud's schema facts live there). */
+  metadata?: Record<string, unknown> | null;
+}
+
+/**
+ * What a generation attempt is told about the caller.
+ *
+ * stageReference turns an attachment into a URL a provider can fetch: a data:
+ * URL is uploaded first, because a provider fetches by URL and cannot read a
+ * payload.
+ */
+export interface ImageCallContext {
+  userId?: string;
+  stageReference?: (url: string) => Promise<string>;
 }
 
 // The floor of the chain, and only while the administrator keeps that model
@@ -88,7 +103,7 @@ async function lookupModelByProviderAndId(
 ): Promise<ResolvedModel | null> {
   const { data } = await supabaseAdmin
     .from('ai_models')
-    .select('model_id, admin_params, ai_providers!inner(provider_code, api_endpoint, api_key_env_var, api_type, is_active)')
+    .select('model_id, admin_params, metadata, ai_providers!inner(provider_code, api_endpoint, api_key_env_var, api_type, is_active)')
     .eq('auth_method', 'api_key')
     .eq('model_id', model_id)
     .eq('ai_providers.provider_code', provider_code)
@@ -103,6 +118,7 @@ async function lookupModelByProviderAndId(
     api_type: data.ai_providers.api_type,
     source,
     admin_params: (data.admin_params ?? {}) as Record<string, string | number | boolean>,
+    metadata: (data.metadata ?? null) as Record<string, unknown> | null,
   };
 }
 
@@ -135,7 +151,7 @@ async function resolveModelChain(supabaseAdmin: SupabaseClient, requestedModelId
   if (requestedModelId) {
     const { data: rows } = await supabaseAdmin
       .from('ai_models')
-      .select('model_id, admin_params, ai_providers!inner(provider_code, api_endpoint, api_key_env_var, api_type, is_active)')
+      .select('model_id, admin_params, metadata, ai_providers!inner(provider_code, api_endpoint, api_key_env_var, api_type, is_active)')
       .eq('auth_method', 'api_key')
       .eq('model_id', requestedModelId)
       .eq('is_active', true)
@@ -144,6 +160,7 @@ async function resolveModelChain(supabaseAdmin: SupabaseClient, requestedModelId
     type ImageModelRow = {
       model_id: string;
       admin_params: Record<string, string | number | boolean> | null;
+      metadata: Record<string, unknown> | null;
       ai_providers: { provider_code: string; api_endpoint: string; api_key_env_var: string; api_type: string; is_active: boolean } | null;
     };
     const preferred = pickRequestedModelRow((rows ?? []) as ImageModelRow[], def?.value?.provider_code);
@@ -157,6 +174,7 @@ async function resolveModelChain(supabaseAdmin: SupabaseClient, requestedModelId
         api_type: provider.api_type,
         source: 'requested',
         admin_params: preferred.admin_params ?? {},
+        metadata: preferred.metadata ?? null,
       });
     }
   }
@@ -524,6 +542,46 @@ function logAtlasFailure(kind: AtlasFailureKind, detail: string, context: { user
   }));
 }
 
+/**
+ * The schema facts of a model row, when the sync stored them.
+ *
+ * They are the model's own schema, read at sync time, so the request does not
+ * have to guess which field the provider expects.
+ */
+function atlasFactsFromMetadata(metadata: Record<string, unknown> | null | undefined): AtlasModelFacts | null {
+  const atlas = metadata?.atlas;
+  if (!atlas || typeof atlas !== "object" || Array.isArray(atlas)) return null;
+  return atlas as unknown as AtlasModelFacts;
+}
+
+/**
+ * The reference images, in the field the model's schema declares.
+ *
+ * The attachments are staged first: a data: URL is uploaded and signed,
+ * because a provider fetches by URL and cannot read a payload. Only a public
+ * https URL is sent.
+ *
+ * A model whose schema declares no input image field cannot take a reference at
+ * all, and the request is refused so the chain moves on to a model that can.
+ */
+async function atlasReferenceBody(
+  facts: AtlasModelFacts | null,
+  references: ReferenceInput[],
+  context: ImageCallContext,
+): Promise<Record<string, unknown>> {
+  if (!references.length) return {};
+  const field = facts?.input_image_field;
+  if (!field || !context.stageReference) throw new Error("cannot take a reference image");
+  const limit = Math.max(1, facts?.input_image_max ?? references.length);
+  const urls: string[] = [];
+  for (const ref of references.slice(0, limit)) {
+    const url = await context.stageReference(ref.url);
+    if (!isPublicHttpsUrl(url)) throw new Error("cannot take a reference image");
+    urls.push(url);
+  }
+  return { [field]: facts?.input_image_is_array ? urls : urls[0] };
+}
+
 export interface AtlasCallOptions {
   fetchFn?: typeof fetch;
   now?: () => number;
@@ -543,22 +601,27 @@ export async function generateWithAtlasCloud(
   aspectRatio: string,
   references: ReferenceInput[],
   budget: CallBudget,
-  context: { userId?: string } = {},
+  context: ImageCallContext = {},
   options: AtlasCallOptions = {},
 ): Promise<{ imageUrl: string; description: string }> {
-  // AtlasCloud takes no reference image, so the chain hands over to a model that can.
-  if (references.length > 0) throw new Error("cannot take a reference image");
+  const facts = atlasFactsFromMetadata(m.metadata);
+  // The references go into the field the model's own schema declares.
+  const referenceBody = await atlasReferenceBody(facts, references, context);
   assertTimeLeft(budget, PROVIDER_MIN_MS.atlascloud);
 
+  const base64Output = facts?.allows_base64_output === true;
   const body: Record<string, unknown> = {
     model: m.model_id,
     prompt,
     output_format: "png",
     enable_sync_mode: false,
-    enable_base64_output: false,
+    // A model that can answer with base64 needs no output download at all, so
+    // no output URL is ever fetched.
+    enable_base64_output: base64Output,
     // The shape field depends on the model: some take an aspect ratio, some a
     // size, and sending the wrong one is refused by the provider.
-    ...buildAtlasModelBody(m.model_id, aspectRatio),
+    ...buildAtlasModelBody(m.model_id, aspectRatio, facts),
+    ...referenceBody,
   };
 
   const call = {
@@ -590,9 +653,20 @@ export async function generateWithAtlasCloud(
     now,
     ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
     intervalMs: options.intervalMs ?? ATLAS_POLL_INTERVAL_MS,
+    expectBase64: base64Output,
   });
 
   if (checked.ok && checked.state === "done") {
+    if (checked.outputBase64) {
+      // The image came back inside the answer: nothing is fetched.
+      return {
+        imageUrl: `data:${checked.outputMime ?? "image/png"};base64,${checked.outputBase64}`,
+        description: `Generated with AtlasCloud ${m.model_id}`,
+      };
+    }
+    if (!checked.outputUrl) {
+      throw new ProviderOutcomeUnknownError(`AtlasCloud prediction ${predictionId} finished without an image`);
+    }
     const image = await fetchOutputImage(checked.outputUrl, {
       redirect: "error",
       maxBytes: MAX_OUTPUT_BYTES,
@@ -627,7 +701,7 @@ export async function generateWithModel(
   aspectRatio: string,
   references: ReferenceInput[],
   budget: CallBudget,
-  context?: { userId?: string },
+  context?: ImageCallContext,
 ): Promise<{ imageUrl: string; description: string }> {
   if (m.api_type === 'atlascloud' || m.provider_code === 'atlascloud') {
     return generateWithAtlasCloud(m, apiKey, prompt, aspectRatio, references, budget, context ?? {});
@@ -837,7 +911,35 @@ export function defaultImageRunDeps(admin: SupabaseClient, overrides: Pick<Image
     getApiKey: (model) => model.provider_code === "atlascloud"
       ? resolveProviderKey(admin as unknown as RowReader, "atlascloud")
       : getProviderApiKey(admin, model),
-    generateWithModel,
+    // The references a provider fetches by URL are staged first: a data: URL is
+    // uploaded and signed, and the staged copy is removed once the attempt is
+    // over, exactly like the Higgsfield path does it.
+    generateWithModel: async (m, apiKey, prompt, aspectRatio, references, budget, context) => {
+      const stagedPaths: string[] = [];
+      try {
+        return await generateWithModel(m, apiKey, prompt, aspectRatio, references, budget, {
+          ...(context ?? {}),
+          ...(context?.userId
+            ? {
+              stageReference: async (url: string) => {
+                const staged = await stageReferenceUrl(admin, context.userId as string, url, budget);
+                if (staged.stagedPath) stagedPaths.push(staged.stagedPath);
+                return staged.url;
+              },
+            }
+            : {}),
+        });
+      } finally {
+        for (const path of stagedPaths) {
+          try {
+            await admin.storage.from("media").remove([path]);
+          } catch {
+            // The staged copy is disposable: a failure to remove it must not
+            // change the outcome of the generation.
+          }
+        }
+      }
+    },
     resolveHiggsfieldCredential: (userId, opts) => resolveHiggsfieldCredential(admin, userId, opts),
     checkByoLimits: (userId) => checkByoGenerationLimits(admin, userId),
     async generateWithHiggsfield({ m, cred, prompt, aspectRatio, references, userId, budget, byoMetadata }) {

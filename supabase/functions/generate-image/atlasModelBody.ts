@@ -26,6 +26,8 @@ export const ATLAS_ASPECT_RATIOS = [
   "21:9",
 ] as const;
 
+import type { AtlasModelFacts } from "../_shared/atlasCloudCatalogue.ts";
+
 /**
  * The shape fields of an AtlasCloud image request.
  *
@@ -204,19 +206,73 @@ function sizeForRatio(model: AtlasSizeModel, ratio: string): string {
 }
 
 /**
+ * The aspect ratio of a "16:9" style value.
+ */
+function ratioValue(ratio: string): number | null {
+  const [width, height] = ratio.split(":").map(Number);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
+  return width / height;
+}
+
+/**
+ * The ratio of a list that matches the requested one best.
+ *
+ * The requested ratio wins when the model offers it. Otherwise the closest one
+ * does, measured in logarithms, so a portrait and its landscape mirror are the
+ * same distance away.
+ */
+function closestRatio(requested: string, candidates: string[]): string | null {
+  const target = ratioValue(requested);
+  if (target === null) return null;
+  let best: { value: string; distance: number } | null = null;
+  for (const candidate of candidates) {
+    const value = ratioValue(candidate);
+    if (value === null) continue;
+    const distance = Math.abs(Math.log(value / target));
+    if (distance <= RATIO_EPSILON) return candidate;
+    if (!best || distance < best.distance) best = { value: candidate, distance };
+  }
+  return best?.value ?? null;
+}
+
+/**
  * The shape fields the request carries for this model.
+ *
+ * The facts the sync stored win: they are the model's own schema, so they say
+ * which field the shape travels in and which sizes or ratios it accepts. A
+ * model whose facts are not stored (a row synced before the facts existed)
+ * falls back to the table above.
  *
  * A model that takes a size gets one, and never an aspect ratio: sending both
  * is what AtlasCloud refused on 2026-12-06. A model that takes an aspect ratio
- * gets that one, so a model id we do not know keeps the behaviour the request
- * already had.
+ * gets that one. A model whose schema declares no shape field gets none at all:
+ * sending a field it does not declare is refused.
  *
  * A ratio we do not offer is left out, so the provider's own default applies.
  */
-export function buildAtlasModelBody(modelId: string, aspectRatio: string | undefined): AtlasModelBody {
+export function buildAtlasModelBody(
+  modelId: string,
+  aspectRatio: string | undefined,
+  facts?: AtlasModelFacts | null,
+): AtlasModelBody {
   const ratio = aspectRatio && (ATLAS_ASPECT_RATIOS as readonly string[]).includes(aspectRatio)
     ? aspectRatio
     : undefined;
+  if (facts) {
+    if (!ratio) return {};
+    if (facts.ratio_field === "aspect_ratio") {
+      const value = closestRatio(ratio, facts.aspect_ratio_values ?? []);
+      return value ? { aspect_ratio: value } : {};
+    }
+    if (facts.ratio_field === "size") {
+      const sizes = facts.size_values ?? [];
+      if (!sizes.length) return {};
+      const format = facts.size_format ?? (sizes.some((s) => s.includes("*")) ? "W*H" : "WxH");
+      return { size: sizeForRatio({ format, sizes }, ratio) };
+    }
+    // The schema declares no shape field, so the request carries none.
+    return {};
+  }
   if (!ratio) return {};
   const sizeModel = SIZE_MODELS[modelId];
   if (sizeModel) return { size: sizeForRatio(sizeModel, ratio) };
