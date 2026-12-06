@@ -26,6 +26,14 @@ export interface AiImageSourceState {
   save: (next: { imageSource: AiImageSourceChoice | null; byoModelId?: string | null }) => Promise<boolean>;
   /** The saved row could not be read, so the generator must not guess. */
   loadError: boolean;
+  /**
+   * The saved source is not resolved yet.
+   *
+   * Until it is, "no row" and "a row that says byo" look the same, so a
+   * request could go out without a source and spend the plan entitlement
+   * instead of the user's own account.
+   */
+  isLoading: boolean;
   /** Read the connection and the saved row again. */
   reload: () => Promise<void>;
 }
@@ -47,21 +55,27 @@ export function useAiImageSource(): AiImageSourceState {
   const [account, setAccount] = useState<string | null>(null);
   const [saved, setSaved] = useState<AiImageSourceSaved>(EMPTY);
   const [loadError, setLoadError] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
 
   const reload = useCallback(async () => {
-    // The connection and the saved row are read together: the row says which
-    // source the user wants and the connection says whether it can be used.
-    const [status, row] = await Promise.all([readConnection(), readSavedRow()]);
-    setConnected(status.connected);
-    setAccount(status.account);
-    if (row.error) {
-      // Without the row the generator cannot know what to send, so it stops
-      // instead of guessing a source.
-      setLoadError(true);
-      return;
+    setIsLoading(true);
+    try {
+      // The connection and the saved row are read together: the row says which
+      // source the user wants and the connection says whether it can be used.
+      const [status, row] = await Promise.all([readConnection(), readSavedRow()]);
+      setConnected(status.connected);
+      setAccount(status.account);
+      if (row.error) {
+        // Without the row the generator cannot know what to send, so it stops
+        // instead of guessing a source.
+        setLoadError(true);
+        return;
+      }
+      setLoadError(false);
+      setSaved({ imageSource: readChoice(row.value?.image_source), byoModelId: row.value?.byo_model_id ?? null });
+    } finally {
+      setIsLoading(false);
     }
-    setLoadError(false);
-    setSaved({ imageSource: readChoice(row.value?.image_source), byoModelId: row.value?.byo_model_id ?? null });
   }, []);
 
   useEffect(() => {
@@ -92,7 +106,7 @@ export function useAiImageSource(): AiImageSourceState {
     [saved.byoModelId, userId],
   );
 
-  return { connected, account, saved, save, loadError, reload };
+  return { connected, account, saved, save, loadError, isLoading, reload };
 }
 
 async function readConnection(): Promise<{ connected: boolean; account: string | null }> {

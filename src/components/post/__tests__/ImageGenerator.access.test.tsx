@@ -51,6 +51,7 @@ vi.mock("@/hooks/useAiImageSource", () => ({
     saved: { imageSource: null, byoModelId: null },
     save: vi.fn(),
     loadError: false,
+    isLoading: false,
     reload: vi.fn(),
   }),
 }));

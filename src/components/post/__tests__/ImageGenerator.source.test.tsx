@@ -29,6 +29,7 @@ const mockState = vi.hoisted(() => ({
     saved: { imageSource: null as string | null, byoModelId: null as string | null },
     save: vi.fn(),
     loadError: false,
+    isLoading: false,
     reload: vi.fn(),
   },
 }));
@@ -119,6 +120,7 @@ describe("ImageGenerator and the image source", () => {
       saved: { imageSource: null, byoModelId: null },
       save: mockState.save,
       loadError: false,
+      isLoading: false,
       reload: vi.fn(),
     };
     mockState.invoke.mockImplementation(async (name: string) => {
@@ -178,6 +180,28 @@ describe("ImageGenerator and the image source", () => {
     expect(await screen.findByText(/could not read your image source settings/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /generate image/i })).toBeDisabled();
     expect(screen.getByRole("button", { name: /^retry$/i })).toBeInTheDocument();
+  });
+
+  it("disables Generate until the saved source is resolved", async () => {
+    // A user whose saved source is "byo" must not send a request without a
+    // source: the server would route it through the plan admission and spend
+    // the trial instead of the user's own account.
+    mockState.source = { ...mockState.source, isLoading: true };
+
+    await openGenerator();
+
+    expect(screen.getByRole("button", { name: /generate image/i })).toBeDisabled();
+  });
+
+  it("sends no request while the saved source is still loading", async () => {
+    mockState.source = { ...mockState.source, isLoading: true };
+
+    await openGenerator();
+    await userEvent.type(screen.getByPlaceholderText(/professional product photo/i), "a cat");
+    // The button is disabled, so a click cannot slip a request through.
+    await userEvent.click(screen.getByRole("button", { name: /generate image/i }));
+
+    expect(mockState.invoke).not.toHaveBeenCalled();
   });
 
   it("offers the settings when the own account is not connected", async () => {

@@ -51,6 +51,33 @@ describe("useAiImageSource", () => {
     expect(result.current.loadError).toBe(false);
   });
 
+  it("is loading until the saved row is resolved", async () => {
+    let release: (value: { data: unknown; error: unknown }) => void = () => {};
+    mockState.maybeSingle.mockReturnValue(
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+
+    const { result } = renderHook(() => useAiImageSource());
+
+    // The saved row is still in flight: the generator must not submit yet.
+    expect(result.current.isLoading).toBe(true);
+
+    release({ data: { image_source: "byo", byo_model_id: "model-1" }, error: null });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.saved.imageSource).toBe("byo");
+  });
+
+  it("stops loading when the saved row cannot be read", async () => {
+    mockState.maybeSingle.mockResolvedValue({ data: null, error: { message: "denied" } });
+
+    const { result } = renderHook(() => useAiImageSource());
+
+    await waitFor(() => expect(result.current.loadError).toBe(true));
+    expect(result.current.isLoading).toBe(false);
+  });
+
   it("treats a missing row as the automatic routing", async () => {
     const { result } = renderHook(() => useAiImageSource());
 

@@ -140,6 +140,7 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
     saved: savedSource,
     save: saveSource,
     loadError: sourceLoadError,
+    isLoading: sourceLoading,
     reload: reloadSource,
   } = useAiImageSource();
 
@@ -363,6 +364,18 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
     return retryAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }, [access.retryAt]);
   const handleGenerate = async () => {
+    // The saved source is not resolved yet: sending no source would route
+    // the request through the plan admission and spend the user's trial or
+    // plan entitlement instead of their own account.
+    if (sourceLoading) {
+      toast({
+        title: t("imageGen.sourceStillLoading", "Still loading your image source"),
+        description: t("imageGen.sourceStillLoadingDesc", "One moment, then try again."),
+        variant: "destructive",
+      });
+      return;
+    }
+
     if (!prompt.trim()) {
       toast({
         title: t("imageGen.toastEnterPrompt", "Enter a prompt"),
@@ -935,6 +948,7 @@ export function ImageGenerator({ onImageGenerated, buttonClassName }: ImageGener
                 isPlanLocked ||
                 isPlanWindowBlocked ||
                 sourceLoadError ||
+                sourceLoading ||
                 (usesOwnAccount && !byoModel)
               }
               className="w-full text-white shadow-lg hover:opacity-95 transition-all border-0 bg-neutral-900 dark:bg-neutral-800"
