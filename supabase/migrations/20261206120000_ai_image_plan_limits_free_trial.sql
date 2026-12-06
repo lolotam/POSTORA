@@ -596,8 +596,14 @@ $do_cron_ai_image_admissions$;
 -- ---------------------------------------------------------------------------
 -- 12. Plan feature text. Strings are rendered as stored (PlanCard, pricing
 --     page) and are not translated, so no locale keys are needed. Idempotent:
---     the first "AI Image ..." entry is replaced in place (or appended when
+--     the first entry this feature owns is replaced in place (or appended when
 --     there is none) and any further duplicate is dropped.
+--
+--     Only the labels of this feature are rewritten: the legacy seed
+--     "AI Image Generation", the trial label and the canonical rate shape.
+--     A feature an admin wrote that merely starts with the same words
+--     ("AI Image Generation with brand presets") is left untouched, because
+--     the translator passes every unknown string through unchanged.
 -- ---------------------------------------------------------------------------
 DO $features$
 DECLARE
@@ -605,6 +611,7 @@ DECLARE
   v_elem  jsonb;
   v_out   jsonb;
   v_put   boolean;
+  v_text  text;
 BEGIN
   FOR v_plan IN
     SELECT sp.id, sp.features, w.label
@@ -620,7 +627,10 @@ BEGIN
     FOR v_elem IN
       SELECT e.value FROM jsonb_array_elements(v_plan.features) WITH ORDINALITY AS e(value, ord) ORDER BY e.ord
     LOOP
-      IF jsonb_typeof(v_elem) = 'string' AND (v_elem #>> '{}') ~* '^\s*(ai\s+image\s+generation|\d+\s+free\s+ai\s+images?)' THEN
+      v_text := lower(btrim(v_elem #>> '{}'));
+      IF jsonb_typeof(v_elem) = 'string'
+         AND (v_text IN ('ai image generation', '3 free ai images (one-time trial)')
+              OR v_text ~ '^ai image generation \( *\d+ */ *hour *, *\d+ */ *day *\)$') THEN
         IF NOT v_put THEN
           v_out := v_out || to_jsonb(v_plan.label);
           v_put := true;
