@@ -1369,7 +1369,8 @@ Deno.test("Issue #675 round 7: post-CAS deadline recheck deletes only this reque
 
 Deno.test("Issue #675 round 8: slow CAS losing upstream lease margin releases CAS and refuses without calling upstream", async () => {
   const start = 1_700_000_000_000;
-  const originalExpiryMs = start + 120_000;
+  // originalExpiryMs = start + 60s so CAS lease extends expires_at to start + 80s and releasePollLease must restore start + 60s.
+  const originalExpiryMs = start + 60_000;
   const originalExpiry = new Date(originalExpiryMs).toISOString();
   const { admin, rows } = fakeAdmin([
     {
@@ -1409,4 +1410,6 @@ Deno.test("Issue #675 round 8: slow CAS losing upstream lease margin releases CA
   assertEquals(rows.length, 1);
   assertEquals(rows[0]?.expires_at, originalExpiry);
   assertEquals(rows[0]?.code_verifier === "cas-0", false);
+  const releasedState = JSON.parse(String(rows[0]?.return_to)) as { nextPollAt: number };
+  assertEquals(releasedState.nextPollAt, start + 20_000);
 });

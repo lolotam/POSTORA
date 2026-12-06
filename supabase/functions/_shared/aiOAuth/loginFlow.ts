@@ -447,6 +447,27 @@ async function releasePollLease(
   return !error && Boolean(data);
 }
 
+async function expireOrRejectPastDeadline(
+  deps: LoginDeps,
+  attemptId: string,
+  userId: string,
+  casVersion: string,
+  originalExpiresAtMs: number,
+  rowExpiresAtMs: number,
+  currentMs: number,
+  runCleanup: boolean,
+): Promise<DevicePollStatusResult | null> {
+  if (originalExpiresAtMs > currentMs) return null;
+  // Preserve an active extended lease held by another poll until its own bounded
+  // row.expires_at elapses (checked by rowExpiresAtMs > currentMs).
+  if (rowExpiresAtMs > originalExpiresAtMs && rowExpiresAtMs > currentMs) {
+    throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
+  }
+  await deleteDeviceStateRow(deps, attemptId, userId, casVersion);
+  if (runCleanup) await deleteExpiredStateRows(deps);
+  return { status: "expired", message: "Device login expired. Start sign-in again." };
+}
+
 /**
  * Performs one bounded upstream poll for an active device session, enforcing
  * the server interval and saving Vault credentials once approved.
@@ -487,17 +508,17 @@ export async function pollDeviceLogin(
   const originalExpiresAtMs = Number.isFinite(attempt.expiresAtMs)
     ? attempt.expiresAtMs
     : rowExpiresAtMs;
-  if (originalExpiresAtMs <= now) {
-    // A second poll arriving after the authorization deadline must NOT delete an
-    // active in-flight CAS lease that extended row.expires_at past originalExpiresAtMs;
-    // refuse new work until the lease's bounded row.expires_at passes or the owning poll clears it.
-    if (rowExpiresAtMs > originalExpiresAtMs) {
-      throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
-    }
-    await deleteDeviceStateRow(deps, attemptId, userId, row.code_verifier);
-    await deleteExpiredStateRows(deps);
-    return { status: "expired", message: "Device login expired. Start sign-in again." };
-  }
+  const expiredAtRead = await expireOrRejectPastDeadline(
+    deps,
+    attemptId,
+    userId,
+    row.code_verifier,
+    originalExpiresAtMs,
+    rowExpiresAtMs,
+    now,
+    true,
+  );
+  if (expiredAtRead) return expiredAtRead;
   const originalExpiresAt = new Date(originalExpiresAtMs).toISOString();
   await deleteExpiredStateRows(deps);
 
@@ -505,10 +526,17 @@ export async function pollDeviceLogin(
   if (leaseStartNow < attempt.nextPollAt) {
     throw new AiOAuthError("poll_too_fast", `Wait ${Math.ceil((attempt.nextPollAt - leaseStartNow) / 1000)}s before polling again.`);
   }
-  if (originalExpiresAtMs <= leaseStartNow) {
-    await deleteDeviceStateRow(deps, attemptId, userId, row.code_verifier);
-    return { status: "expired", message: "Device login expired. Start sign-in again." };
-  }
+  const expiredBeforeCas = await expireOrRejectPastDeadline(
+    deps,
+    attemptId,
+    userId,
+    row.code_verifier,
+    originalExpiresAtMs,
+    rowExpiresAtMs,
+    leaseStartNow,
+    false,
+  );
+  if (expiredBeforeCas) return expiredBeforeCas;
 
   // Acquire an in-flight lease covering the bounded upstream poll + margin with
   // compare-and-set on the non-secret `code_verifier` nonce so parallel polls
