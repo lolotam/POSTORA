@@ -58,7 +58,7 @@ thumbnails, n8n-api and MCP send nothing and therefore keep legacy routing whate
   still switch a tier row off afterwards, which keeps its existing meaning (no windows for that
   plan). It never disables the lifetime trial.
 
-## 3. Migration A — `supabase/migrations/20261206120000_ai_image_plan_limits_free_trial.sql`
+## 3. Migration A — `supabase/migrations/20261206160000_ai_image_plan_limits_free_trial.sql`
 
 Idempotent, no `BEGIN/COMMIT` (the suite applies it twice). All functions `SECURITY DEFINER`,
 `SET search_path = public, pg_temp`. Rollback notes in the header.
@@ -226,7 +226,7 @@ are rendered and translated, and add Arabic keys if they are keyed on the Englis
 Rollback: drop trigger, functions, both tables, the cron job; restore the three `tier_rate_limits`
 rows and `subscription_plans.features` from the snapshot. Only after the old `generate-image` is back.
 
-## 4. Migration B — `20261206120100_atlascloud_image_provider.sql`
+## 4. Migration B — `20261206160100_atlascloud_image_provider.sql`
 
 Provider row `('atlascloud','AtlasCloud','https://api.atlascloud.ai/api/v1','ATLASCLOUD_API_KEY','atlascloud',false,true)`
 with `ON CONFLICT (provider_code) DO UPDATE`; five `ai_models` rows (`capabilities ARRAY['image']`,
@@ -235,7 +235,7 @@ with `ON CONFLICT (provider_code) DO UPDATE`; five `ai_models` rows (`capabiliti
 `bytedance/seedream-v5.0-pro/text-to-image`, `black-forest-labs/flux-2-pro/text-to-image`.
 No key in the migration; `default_ai_model_image` unchanged. Rollback: delete models, then provider.
 
-## 5. Migration C — `20261206120200_ai_image_source_settings.sql`
+## 5. Migration C — `20261206160200_ai_image_source_settings.sql`
 
 ```sql
 -- UI preference only; the server never reads it. Owner-only RLS. [D5]
@@ -520,9 +520,9 @@ old handler is live, because the new handler needs its RPCs).
 
 ## 11. Implementation chunks (one implementer pass each)
 
-1. **Migration A + suites.** `20261206120000_...sql`, `supabase/tests/ai_image_admission.sql`,
+1. **Migration A + suites.** `20261206160000_...sql`, `supabase/tests/ai_image_admission.sql`,
    `ai_image_admission_concurrency.sh`, harness registration, `types.ts`.
-2. **Migration C + suite.** `20261206120200_...sql`, `supabase/tests/ai_image_source_settings.sql`, `types.ts`.
+2. **Migration C + suite.** `20261206160200_...sql`, `supabase/tests/ai_image_source_settings.sql`, `types.ts`.
 3. **Generation core + worker.** `runImageGeneration.ts` (D3, D6, source/credential, byo chain,
    outcome-unknown stop), `_shared/higgsfield-oauth.ts` (`require`), `ai-image-worker/worker.ts`;
    their tests; `generate-video` tests green.

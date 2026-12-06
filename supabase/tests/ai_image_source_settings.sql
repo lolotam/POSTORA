@@ -1,7 +1,7 @@
 -- ============================================================================
 -- supabase/tests/ai_image_source_settings.sql
 -- AI image source settings and the own-account model cache
--- (migration 20261206120200_ai_image_source_settings.sql).
+-- (migration 20261206160200_ai_image_source_settings.sql).
 -- One transaction, labelled ASSERTs, ROLLBACK, sentinel last.
 --
 --   S1  the migration applies twice
@@ -26,8 +26,8 @@ SET plpgsql.check_asserts = on;
 BEGIN;
 
 -- Migration A is applied by the harness before any suite; C is applied twice here.
-\ir ../migrations/20261206120200_ai_image_source_settings.sql
-\ir ../migrations/20261206120200_ai_image_source_settings.sql
+\ir ../migrations/20261206160200_ai_image_source_settings.sql
+\ir ../migrations/20261206160200_ai_image_source_settings.sql
 
 INSERT INTO auth.users (id, email) VALUES
   ('a2a20000-0000-4000-8000-000000000001', 'ais-user-a@example.invalid'),

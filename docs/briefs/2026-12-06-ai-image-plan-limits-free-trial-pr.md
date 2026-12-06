@@ -48,7 +48,7 @@ session decisions log. Branch: `feat/ai-image-plan-limits-free-trial`.
 1. Snapshot the database and keep the receipt. Pre-check: at least one of `default_ai_model_image`,
    its two fallbacks, or `gemini/gemini-2.5-flash-image` resolves to an active model on an active
    provider. Without that, D3 stops every Postora image after the deploy.
-2. Migrations A (`20261206120000`), B (`20261206120100`), C (`20261206120200`). Safe with the old
+2. Migrations A (`20261206160000`), B (`20261206160100`), C (`20261206160200`). Safe with the old
    functions: no admissions exist yet, so the trigger is a no-op and `enqueue_ai_image_job` is
    unchanged for untagged params.
 3. `ai-image-worker` — source-aware, writes `failure_class`; untagged jobs behave exactly as

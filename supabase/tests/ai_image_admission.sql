@@ -1,7 +1,7 @@
 -- ============================================================================
 -- supabase/tests/ai_image_admission.sql
 -- AI image plan limits and the Free lifetime trial
--- (migration 20261206120000_ai_image_plan_limits_free_trial.sql).
+-- (migration 20261206160000_ai_image_plan_limits_free_trial.sql).
 -- One transaction, labelled ASSERTs, ROLLBACK, sentinel last.
 --
 --   A1  the migration applies twice; the three limits are forced over other
@@ -28,7 +28,7 @@
 --   F   grants, RLS, search_path, get_my_ai_image_access (caller only),
 --       the purge cron
 --   G   the delete trigger and the own-account refund
---       (20261206120300): deleting an undispatched queued job refunds the
+--       (20261206160300): deleting an undispatched queued job refunds the
 --       trial unit, deleting a dispatched running job settles without a
 --       refund, an untagged job that succeeded on the user's own account
 --       refunds, and a job tagged image_source = 'platform' does not
@@ -139,13 +139,13 @@ UPDATE public.subscription_plans SET features = '["30 Accounts", "AI Image Gener
 -- place and the further duplicate is dropped.
 UPDATE public.subscription_plans SET features = '["AI Image Generation (50/hour, 250/day)", "AI Image Generation (30/hour, 40/day)", "Analytics"]'::jsonb WHERE slug = 'business';
 
-\ir ../migrations/20261206120000_ai_image_plan_limits_free_trial.sql
-\ir ../migrations/20261206120000_ai_image_plan_limits_free_trial.sql
+\ir ../migrations/20261206160000_ai_image_plan_limits_free_trial.sql
+\ir ../migrations/20261206160000_ai_image_plan_limits_free_trial.sql
 -- The delete trigger and the own-account refund are applied on top of Migration
 -- A: A re-creates settle_ai_image_admission_on_job_end, so the newer body has to
 -- come after it. Twice, because every file in this directory is idempotent.
-\ir ../migrations/20261206120300_ai_image_admission_job_delete.sql
-\ir ../migrations/20261206120300_ai_image_admission_job_delete.sql
+\ir ../migrations/20261206160300_ai_image_admission_job_delete.sql
+\ir ../migrations/20261206160300_ai_image_admission_job_delete.sql
 
 DO $a1$
 BEGIN
@@ -794,7 +794,7 @@ $f10$;
 RESET ROLE;
 
 -- ===========================================================================
--- G  the delete trigger and the own-account refund (20261206120300)
+-- G  the delete trigger and the own-account refund (20261206160300)
 -- ===========================================================================
 DO $g$
 DECLARE

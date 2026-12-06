@@ -4,7 +4,7 @@ import type { TFunction } from "i18next";
 /**
  * Plan feature text lives in `subscription_plans.features`, which is plain
  * English written by a migration (see
- * `supabase/migrations/20261206120000_ai_image_plan_limits_free_trial.sql`,
+ * `supabase/migrations/20261206160000_ai_image_plan_limits_free_trial.sql`,
  * section 12). Those strings are rendered as stored, so an Arabic visitor read
  * English in the pricing cards and in the subscription card.
  *

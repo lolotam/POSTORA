@@ -1,7 +1,7 @@
 -- ============================================================================
 -- supabase/tests/ai_image_admission_concurrency.sql
 -- Real multi-session races for admit_ai_image_request
--- (migration 20261206120000_ai_image_plan_limits_free_trial.sql).
+-- (migration 20261206160000_ai_image_plan_limits_free_trial.sql).
 --
 -- WHY A SEPARATE FILE. ai_image_admission.sql runs in ONE rolled-back
 -- transaction, which cannot prove locking: two sessions are needed, and each
