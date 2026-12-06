@@ -730,16 +730,22 @@ async function markDeviceStateTerminal(
     terminalStatus: "expired" | "spent";
   },
 ): Promise<TerminalMarkOutcome> {
-  const recoveryUntilMs = args.now + DEVICE_CREDENTIAL_RECOVERY_MS;
   let expectedCasVersion = args.expectedCasVersion;
+  // The stored state and the recovery deadline are re-derived on every round:
+  // a write that stalls must never overwrite a live successor with a stale
+  // attempt or an already elapsed recovery window.
+  let currentAttempt = args.attempt;
+  let minRecoveryUntilMs = 0;
 
   for (let round = 0; round < MAX_TERMINAL_MARK_ROUNDS; round++) {
-    const base = args.attempt ?? {
+    const roundNow = deps.now();
+    const recoveryUntilMs = Math.max(roundNow + DEVICE_CREDENTIAL_RECOVERY_MS, minRecoveryUntilMs);
+    const base = currentAttempt ?? {
       kind: "device_code" as const,
       provider: args.provider as DeviceAuthProviderId,
       intervalSec: 5,
-      nextPollAt: args.now,
-      expiresAtMs: args.now,
+      nextPollAt: roundNow,
+      expiresAtMs: roundNow,
       verificationUri: "",
       userCode: null,
     };
@@ -748,7 +754,7 @@ async function markDeviceStateTerminal(
       // "expired" keeps a bounded recovery window (the worker that received the
       // credentials may still store them); "spent" is final, so no lease is left.
       leaseUntilMs: args.terminalStatus === "expired" ? recoveryUntilMs : undefined,
-      nextPollAt: args.terminalStatus === "expired" ? recoveryUntilMs : args.now,
+      nextPollAt: args.terminalStatus === "expired" ? recoveryUntilMs : roundNow,
       terminalStatus: args.terminalStatus,
     };
     // The nonce this write installs: the caller needs it to settle the row.
@@ -798,7 +804,17 @@ async function markDeviceStateTerminal(
     const liveRow = live.row;
     // The stored payload is validated before its marker is inspected: an
     // inconsistent row is never acted upon.
-    parseStoredDeviceState(liveRow.return_to, args.provider);
+    const liveAttempt = parseStoredDeviceState(liveRow.return_to, args.provider);
+    // The successor's own deadlines are a FLOOR for the marker we write: a live
+    // successor lease must never be replaced by a shorter or elapsed window.
+    const liveLeaseUntilMs = typeof liveAttempt.leaseUntilMs === "number" ? liveAttempt.leaseUntilMs : 0;
+    const liveRowExpiresMs = new Date(String(liveRow.expires_at ?? "")).getTime();
+    minRecoveryUntilMs = Math.max(
+      minRecoveryUntilMs,
+      Number.isFinite(liveLeaseUntilMs) ? liveLeaseUntilMs : 0,
+      Number.isFinite(liveRowExpiresMs) ? liveRowExpiresMs : 0,
+    );
+    currentAttempt = liveAttempt;
     const currentCasVersion = typeof liveRow.code_verifier === "string" ? liveRow.code_verifier : null;
     const classified = classifyTerminalStateRow(liveRow);
     if (classified) {
@@ -1204,6 +1220,23 @@ async function settleElapsedRecoveryExpiry(
     // The marked outcome carries the ROW's OWN deadlines: a predecessor's stale
     // expiry must never decide this row's recovery window.
     if (!isRecoveryWindowOpen(marked.recoveryUntilMs ?? 0, marked.rowExpiresAtMs, deps.now())) {
+      if (marked.currentCasVersion) {
+        // The marker we just installed is already elapsed: drop the row under
+        // the nonce we installed instead of burning another round.
+        const settled = await deleteDeviceStateRowStrict(
+          deps,
+          args.attemptId,
+          args.userId,
+          marked.currentCasVersion,
+        );
+        if (settled === "deleted") {
+          return { status: "expired", message: args.outcomeMessage };
+        }
+        // The nonce is dead: the next round re-reads the row instead of
+        // deleting the same dead nonce again.
+        targetCasVersion = null;
+        continue;
+      }
       // Elapsed again: retry the delete under its nonce (bounded).
       targetCasVersion = marked.currentCasVersion;
       continue;
