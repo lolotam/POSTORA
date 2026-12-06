@@ -28,6 +28,12 @@ export interface SaveWorkflowOptions {
 export const CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE =
   "Could not confirm whether the post was created. Check your posts before retrying.";
 
+// The shared attempt store of the owner is full of attempts that are still
+// running. A new attempt is refused instead of dropping one of them, because a
+// running attempt keeps the reservation that its late completion writes to.
+export const CANVAS_TOO_MANY_PUBLISH_ATTEMPTS_MESSAGE =
+  "Too many publish attempts are already in progress. Please wait for them to finish before retrying.";
+
 const POSTGRES_SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
 
 // These SQLSTATEs are not rejections: the server cannot tell whether the
@@ -137,6 +143,23 @@ interface PendingSubmission {
   settled: boolean;
   settledPromise: Promise<AttemptSettlement>;
   settle: (settlement: AttemptSettlement) => void;
+  // Whether the insert of the post row was already dispatched. A failure
+  // before that point did not write anything, so the reservation must not be
+  // kept as an unconfirmed submission.
+  insertDispatched: boolean;
+  // Identifies the run that currently owns the attempt. Every claim allocates
+  // a new run id, so a late completion of an older run can never mutate or
+  // settle the attempt of a newer run.
+  runId: number;
+}
+
+// A claim on a shared attempt: the reserved entry plus the id of the run that
+// owns it. Every mutation of the shared store is fenced by this lease, so a
+// stale run cannot touch a reservation that replaced its own.
+interface AttemptLease {
+  submission: PendingSubmission;
+  runId: number;
+  authGeneration: number;
 }
 
 // Reads the post row of an unconfirmed submission. A failed read is reported as
@@ -327,89 +350,118 @@ function readPendingSubmission(userId: string, fingerprint: string): PendingSubm
   return pendingSubmissionsByUser.get(userId)?.get(fingerprint) ?? null;
 }
 
-// Drops the oldest settled attempt when the store is full. An attempt that is
-// still running keeps its reservation, so it cannot lose it to a later
-// submission.
-function evictOldestSettledSubmission(store: Map<string, PendingSubmission>): void {
+// Drops the oldest unconfirmed attempt when the store is full. Only an
+// attempt that is no longer running may be dropped: an attempt that is still
+// running keeps its reservation, so a later submission cannot take its place
+// and let the late completion of the running attempt mutate the replacement.
+function evictOldestUnknownSubmission(store: Map<string, PendingSubmission>): boolean {
   for (const [fingerprint, entry] of store) {
-    if (entry.phase !== "in_flight") {
+    if (entry.phase === "unknown") {
       store.delete(fingerprint);
-      return;
+      return true;
     }
   }
-  const oldest = store.keys().next();
-  if (!oldest.done) store.delete(oldest.value);
+  return false;
 }
+
+// The outcome of a reservation attempt.
+type ReservationOutcome =
+  // The submission is reserved and the caller owns the attempt.
+  | "reserved"
+  // Another instance reserved the very same submission first.
+  | "taken"
+  // Every reserved attempt of the owner is still running, so a new one must
+  // wait instead of dropping a running attempt.
+  | "capacity";
 
 // Reserves the attempt in the shared store before the first awaited write. The
 // reservation is what keeps a remounted canvas from allocating a second post
 // and a second media batch for the same submission.
-function reservePendingSubmission(entry: PendingSubmission, authGeneration: number): boolean {
-  if (authGeneration !== authSessionGeneration) return false;
+function reservePendingSubmission(
+  entry: PendingSubmission,
+  authGeneration: number,
+): ReservationOutcome {
+  if (authGeneration !== authSessionGeneration) return "taken";
   let store = pendingSubmissionsByUser.get(entry.userId);
   if (!store) {
     store = new Map<string, PendingSubmission>();
     pendingSubmissionsByUser.set(entry.userId, store);
   }
-  if (store.has(entry.fingerprint)) return false;
+  if (store.has(entry.fingerprint)) return "taken";
   if (store.size >= MAX_PENDING_SUBMISSIONS_PER_USER) {
-    evictOldestSettledSubmission(store);
+    if (!evictOldestUnknownSubmission(store)) {
+      // Every reserved attempt of this owner is still running, so none of them
+      // may be dropped to make room for a new one.
+      return "capacity";
+    }
   }
   store.set(entry.fingerprint, entry);
-  return true;
+  return "reserved";
 }
 
 // Takes over an attempt whose outcome is unknown so a single instance
-// reconciles it.
+// reconciles it. The claim allocates a fresh settlement, so a caller that
+// joins the attempt afterwards waits for the outcome of this run instead of
+// reading the result of the run that ended before.
 function claimPendingSubmission(entry: PendingSubmission, authGeneration: number): boolean {
   if (authGeneration !== authSessionGeneration) return false;
   const current = readPendingSubmission(entry.userId, entry.fingerprint);
   if (!current || current !== entry) return false;
   if (current.phase !== "unknown") return false;
+  current.runId = nextAttemptRunId();
+  current.settled = false;
+  let settle!: (settlement: AttemptSettlement) => void;
+  current.settledPromise = new Promise<AttemptSettlement>((resolve) => {
+    settle = resolve;
+  });
+  current.settle = settle;
   current.phase = "in_flight";
   return true;
 }
 
-function updatePendingSubmissionMedia(
-  userId: string,
-  fingerprint: string,
-  mediaFileIds: string[],
-  authGeneration: number,
-): void {
-  if (authGeneration !== authSessionGeneration) return;
-  const entry = readPendingSubmission(userId, fingerprint);
-  if (!entry) return;
-  entry.mediaFileIds = mediaFileIds;
+// The run id of every claim and every fresh reservation. It never repeats, so
+// a run can always tell whether it still owns the attempt it started with.
+let attemptRunIdCounter = 0;
+
+function nextAttemptRunId(): number {
+  attemptRunIdCounter += 1;
+  return attemptRunIdCounter;
+}
+
+// A lease is live while the reserved entry is still the entry that is stored
+// under its fingerprint and still belongs to the run that took it. A stale
+// completion therefore cannot mutate or delete a replacement reservation.
+function isLiveLease(lease: AttemptLease): boolean {
+  if (lease.authGeneration !== authSessionGeneration) return false;
+  if (lease.submission.runId !== lease.runId) return false;
+  return readPendingSubmission(lease.submission.userId, lease.submission.fingerprint) === lease.submission;
+}
+
+function updateAttemptMedia(lease: AttemptLease, mediaFileIds: string[]): void {
+  if (!isLiveLease(lease)) return;
+  lease.submission.mediaFileIds = mediaFileIds;
 }
 
 // The attempt ran but its outcome could not be confirmed, so the identity of
 // the attempt is kept: a retry reconciles this post instead of creating a
 // second one.
-function markPendingSubmissionUnknown(
-  userId: string,
-  fingerprint: string,
+function markAttemptUnknown(
+  lease: AttemptLease,
   updates: { postId: string; mediaFileIds: string[]; identity: SubmissionIdentity },
-  authGeneration: number,
 ): void {
-  if (authGeneration !== authSessionGeneration) return;
-  const entry = readPendingSubmission(userId, fingerprint);
-  if (!entry) return;
-  entry.phase = "unknown";
-  entry.postId = updates.postId;
-  entry.mediaFileIds = updates.mediaFileIds;
-  entry.identity = updates.identity;
+  if (!isLiveLease(lease)) return;
+  lease.submission.phase = "unknown";
+  lease.submission.postId = updates.postId;
+  lease.submission.mediaFileIds = updates.mediaFileIds;
+  lease.submission.identity = updates.identity;
 }
 
-function deletePendingSubmission(
-  userId: string,
-  fingerprint: string,
-  authGeneration: number,
-): void {
-  if (authGeneration !== authSessionGeneration) return;
-  const store = pendingSubmissionsByUser.get(userId);
+function deleteAttempt(lease: AttemptLease | null): void {
+  if (!lease || !isLiveLease(lease)) return;
+  const store = pendingSubmissionsByUser.get(lease.submission.userId);
   if (!store) return;
-  store.delete(fingerprint);
-  if (store.size === 0) pendingSubmissionsByUser.delete(userId);
+  store.delete(lease.submission.fingerprint);
+  if (store.size === 0) pendingSubmissionsByUser.delete(lease.submission.userId);
 }
 
 function clearPendingSubmissionsForUser(userId: string): void {
@@ -435,16 +487,45 @@ function createPendingSubmission(params: {
     settled: false,
     settledPromise,
     settle,
+    insertDispatched: false,
+    runId: nextAttemptRunId(),
   };
 }
 
-function settlePendingSubmission(
-  entry: PendingSubmission | null,
-  settlement: AttemptSettlement,
-): void {
-  if (!entry || entry.settled) return;
-  entry.settled = true;
-  entry.settle(settlement);
+// Settles the attempt of a lease. A run that lost the attempt to a newer one
+// must not settle it, and a settled attempt is never settled twice.
+function settleAttempt(lease: AttemptLease | null, settlement: AttemptSettlement): void {
+  if (!lease) return;
+  const { submission, runId } = lease;
+  if (submission.runId !== runId) return;
+  if (submission.settled) return;
+  submission.settled = true;
+  submission.settle(settlement);
+}
+
+// Releases the attempt of a run that ended without settling it. A failure
+// before the post insert was dispatched drops the reservation, because the
+// next retry would publish the content without its media. Every other failure
+// keeps the retry identity, so a later attempt reconciles the same post.
+function releaseUnsettledAttempt(params: {
+  lease: AttemptLease;
+  failureMessage: string;
+}): void {
+  const { lease, failureMessage } = params;
+  if (lease.submission.insertDispatched) {
+    // The attempt ran but its outcome could not be confirmed, so the retry
+    // identity is kept and a later attempt reconciles the same post.
+    markAttemptUnknown(lease, {
+      postId: lease.submission.postId,
+      mediaFileIds: lease.submission.mediaFileIds,
+      identity: lease.submission.identity,
+    });
+  } else {
+    // Nothing was written, so the reservation is dropped instead of being kept
+    // as an unconfirmed submission.
+    deleteAttempt(lease);
+  }
+  settleAttempt(lease, { outcome: "failed_confirmed", errorMessage: failureMessage });
 }
 
 // The auth session generation is bumped whenever the owner changes. A response
@@ -587,7 +668,6 @@ async function persistWorkflowMediaFiles(
 // attempt can reuse the very same content and identity.
 interface PublishAttemptContext {
   userId: string;
-  fingerprint: string;
   identity: SubmissionIdentity;
   caption: string;
   platforms: string[];
@@ -596,14 +676,14 @@ interface PublishAttemptContext {
   scheduledAtIso: string | null;
   publishRequestedAtIso: string | null;
   scheduledTime: Date | null;
-  authGeneration: number;
 }
 
 // The outcome of joining an attempt that the shared store already knows.
 type SubmissionJoin =
   | { kind: "completed"; result: ExecutionResult }
   | { kind: "failed"; result: ExecutionResult }
-  | { kind: "reconcile"; submission: PendingSubmission };
+  | { kind: "unknown"; result: ExecutionResult }
+  | { kind: "reconcile"; lease: AttemptLease };
 
 export function useCanvasWorkflow() {
   const { user } = useAuth();
@@ -887,13 +967,10 @@ export function useCanvasWorkflow() {
   // dropped and the owner is told it is being published.
   const reportSubmittedPost = useCallback((params: {
     postId: string;
-    userId: string;
-    fingerprint: string;
-    authGeneration: number;
-    submission: PendingSubmission | null;
+    lease: AttemptLease | null;
   }): ExecutionResult => {
-    deletePendingSubmission(params.userId, params.fingerprint, params.authGeneration);
-    settlePendingSubmission(params.submission, {
+    deleteAttempt(params.lease);
+    settleAttempt(params.lease, {
       outcome: "completed",
       result: { status: "submitted", postId: params.postId },
     });
@@ -907,11 +984,8 @@ export function useCanvasWorkflow() {
   const completeReconciledPost = useCallback(async (params: {
     existingPost: ReconciledPost;
     scheduledTime: Date | null;
-    userId: string;
-    fingerprint: string;
     identity: SubmissionIdentity;
-    authGeneration: number;
-    submission: PendingSubmission | null;
+    lease: AttemptLease | null;
   }): Promise<ExecutionResult> => {
     const status = params.existingPost.status;
     const existingScheduledAt = params.existingPost.scheduled_at
@@ -922,8 +996,8 @@ export function useCanvasWorkflow() {
     // The status of the row decides the outcome: a failed attempt must never be
     // reported as a scheduled or as a submitted post.
     if (status === "failed" || status === "cancelled" || status === "rejected") {
-      deletePendingSubmission(params.userId, params.fingerprint, params.authGeneration);
-      settlePendingSubmission(params.submission, {
+      deleteAttempt(params.lease);
+      settleAttempt(params.lease, {
         outcome: "failed_confirmed",
         errorMessage: "The previous post attempt failed during publishing. Check History before retrying.",
       });
@@ -934,8 +1008,8 @@ export function useCanvasWorkflow() {
     }
 
     if (status === "scheduled" || (status === "pending" && displayTime !== null)) {
-      deletePendingSubmission(params.userId, params.fingerprint, params.authGeneration);
-      settlePendingSubmission(params.submission, {
+      deleteAttempt(params.lease);
+      settleAttempt(params.lease, {
         outcome: "completed",
         result: { status: "scheduled", postId: params.existingPost.id },
       });
@@ -959,17 +1033,12 @@ export function useCanvasWorkflow() {
       if (reconciledAcceptance.accepted === false) {
         // The publish request was not confirmed, so the retry identity is kept
         // and the next retry reconciles the same post.
-        markPendingSubmissionUnknown(
-          params.userId,
-          params.fingerprint,
-          {
-            postId: params.existingPost.id,
-            mediaFileIds: params.submission?.mediaFileIds ?? [],
-            identity: params.identity,
-          },
-          params.authGeneration,
-        );
-        settlePendingSubmission(params.submission, {
+        markAttemptUnknown(params.lease, {
+          postId: params.existingPost.id,
+          mediaFileIds: params.lease?.submission.mediaFileIds ?? [],
+          identity: params.identity,
+        });
+        settleAttempt(params.lease, {
           outcome: "unknown",
           errorMessage: "Could not confirm the publish request. Check History for its status.",
         });
@@ -982,36 +1051,25 @@ export function useCanvasWorkflow() {
       }
       return reportSubmittedPost({
         postId: params.existingPost.id,
-        userId: params.userId,
-        fingerprint: params.fingerprint,
-        authGeneration: params.authGeneration,
-        submission: params.submission,
+        lease: params.lease,
       });
     }
 
     if (status === "processing" || status === "completed" || status === "published") {
       return reportSubmittedPost({
         postId: params.existingPost.id,
-        userId: params.userId,
-        fingerprint: params.fingerprint,
-        authGeneration: params.authGeneration,
-        submission: params.submission,
+        lease: params.lease,
       });
     }
 
     // An unknown or unrecognized status says nothing about the row, so the
     // outcome stays unknown and the retry identity is kept.
-    markPendingSubmissionUnknown(
-      params.userId,
-      params.fingerprint,
-      {
-        postId: params.existingPost.id,
-        mediaFileIds: params.submission?.mediaFileIds ?? [],
-        identity: params.identity,
-      },
-      params.authGeneration,
-    );
-    settlePendingSubmission(params.submission, {
+    markAttemptUnknown(params.lease, {
+      postId: params.existingPost.id,
+      mediaFileIds: params.lease?.submission.mediaFileIds ?? [],
+      identity: params.identity,
+    });
+    settleAttempt(params.lease, {
       outcome: "unknown",
       errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
     });
@@ -1023,15 +1081,12 @@ export function useCanvasWorkflow() {
   // the owner checks their posts before retrying.
   const completePendingPostInsert = useCallback(async (params: {
     insertOutcome: PostInsertOutcome;
-    userId: string;
-    fingerprint: string;
     identity: SubmissionIdentity;
     clientPostId: string;
     mediaFileIds: string[];
     scheduledTime: Date | null;
     hasPreviousAttempt: boolean;
-    authGeneration: number;
-    submission: PendingSubmission | null;
+    lease: AttemptLease | null;
   }): Promise<ExecutionResult> => {
     const { insertOutcome } = params;
 
@@ -1045,30 +1100,26 @@ export function useCanvasWorkflow() {
           return await completeReconciledPost({
             existingPost: retryReconciliation.post,
             scheduledTime: params.scheduledTime,
-            userId: params.userId,
-            fingerprint: params.fingerprint,
             identity: params.identity,
-            authGeneration: params.authGeneration,
-            submission: params.submission,
+            lease: params.lease,
           });
         }
         // The fate of the original attempt is still unknown, so it must not be
         // reported as a confirmed failure. The pending submission is kept.
-        markPendingSubmissionUnknown(
-          params.userId,
-          params.fingerprint,
-          { postId: params.clientPostId, mediaFileIds: params.mediaFileIds, identity: params.identity },
-          params.authGeneration,
-        );
-        settlePendingSubmission(params.submission, {
+        markAttemptUnknown(params.lease, {
+          postId: params.clientPostId,
+          mediaFileIds: params.mediaFileIds,
+          identity: params.identity,
+        });
+        settleAttempt(params.lease, {
           outcome: "unknown",
           errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
         });
         throwUnknownPostOutcome();
       }
       // A fresh attempt that the database confirmed as rejected has failed.
-      deletePendingSubmission(params.userId, params.fingerprint, params.authGeneration);
-      settlePendingSubmission(params.submission, {
+      deleteAttempt(params.lease);
+      settleAttempt(params.lease, {
         outcome: "failed_confirmed",
         errorMessage: insertOutcome.error.message || "Failed to create post.",
       });
@@ -1078,13 +1129,12 @@ export function useCanvasWorkflow() {
     if (insertOutcome.status === "unknown") {
       // The acknowledgement was lost. The identity of the attempt is kept, so a
       // retry reconciles this post instead of creating a second one.
-      markPendingSubmissionUnknown(
-        params.userId,
-        params.fingerprint,
-        { postId: params.clientPostId, mediaFileIds: params.mediaFileIds, identity: params.identity },
-        params.authGeneration,
-      );
-      settlePendingSubmission(params.submission, {
+      markAttemptUnknown(params.lease, {
+        postId: params.clientPostId,
+        mediaFileIds: params.mediaFileIds,
+        identity: params.identity,
+      });
+      settleAttempt(params.lease, {
         outcome: "unknown",
         errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
       });
@@ -1094,8 +1144,8 @@ export function useCanvasWorkflow() {
     const postId = insertOutcome.postId;
 
     if (params.scheduledTime) {
-      deletePendingSubmission(params.userId, params.fingerprint, params.authGeneration);
-      settlePendingSubmission(params.submission, {
+      deleteAttempt(params.lease);
+      settleAttempt(params.lease, {
         outcome: "completed",
         result: { status: "scheduled", postId },
       });
@@ -1115,13 +1165,12 @@ export function useCanvasWorkflow() {
     if (acceptance.accepted === false) {
       // The publish request was not confirmed, so the pending submission is
       // kept and the next retry reconciles the same post.
-      markPendingSubmissionUnknown(
-        params.userId,
-        params.fingerprint,
-        { postId, mediaFileIds: params.mediaFileIds, identity: params.identity },
-        params.authGeneration,
-      );
-      settlePendingSubmission(params.submission, {
+      markAttemptUnknown(params.lease, {
+        postId,
+        mediaFileIds: params.mediaFileIds,
+        identity: params.identity,
+      });
+      settleAttempt(params.lease, {
         outcome: "unknown",
         errorMessage: "Could not confirm the publish request. Check History for its status.",
       });
@@ -1131,10 +1180,7 @@ export function useCanvasWorkflow() {
     }
     return reportSubmittedPost({
       postId,
-      userId: params.userId,
-      fingerprint: params.fingerprint,
-      authGeneration: params.authGeneration,
-      submission: params.submission,
+      lease: params.lease,
     });
   }, [toast, t, completeReconciledPost, reportSubmittedPost, throwUnknownPostOutcome]);
 
@@ -1142,24 +1188,20 @@ export function useCanvasWorkflow() {
   // read, and the very same client post id and media rows are reused when the
   // row turns out to be absent.
   const reconcilePendingSubmission = useCallback(async (params: {
-    submission: PendingSubmission;
+    lease: AttemptLease;
     context: PublishAttemptContext;
   }): Promise<ExecutionResult> => {
-    const { submission, context } = params;
+    const { lease, context } = params;
+    const submission = lease.submission;
     const reconciliation = await readPostRow(submission.postId);
     if (reconciliation.status === "unknown") {
       // A failed read must never be read as an absent row.
-      markPendingSubmissionUnknown(
-        context.userId,
-        context.fingerprint,
-        {
-          postId: submission.postId,
-          mediaFileIds: submission.mediaFileIds,
-          identity: context.identity,
-        },
-        context.authGeneration,
-      );
-      settlePendingSubmission(submission, {
+      markAttemptUnknown(lease, {
+        postId: submission.postId,
+        mediaFileIds: submission.mediaFileIds,
+        identity: context.identity,
+      });
+      settleAttempt(lease, {
         outcome: "unknown",
         errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
       });
@@ -1169,11 +1211,8 @@ export function useCanvasWorkflow() {
       return await completeReconciledPost({
         existingPost: reconciliation.post,
         scheduledTime: context.scheduledTime,
-        userId: context.userId,
-        fingerprint: context.fingerprint,
         identity: context.identity,
-        authGeneration: context.authGeneration,
-        submission,
+        lease,
       });
     }
 
@@ -1189,23 +1228,21 @@ export function useCanvasWorkflow() {
       });
       // The attempt stays reconcilable, so a later retry picks the same post
       // up instead of creating a second one.
-      markPendingSubmissionUnknown(
-        context.userId,
-        context.fingerprint,
-        {
-          postId: submission.postId,
-          mediaFileIds: submission.mediaFileIds,
-          identity: context.identity,
-        },
-        context.authGeneration,
-      );
-      settlePendingSubmission(submission, {
+      markAttemptUnknown(lease, {
+        postId: submission.postId,
+        mediaFileIds: submission.mediaFileIds,
+        identity: context.identity,
+      });
+      settleAttempt(lease, {
         outcome: "failed_confirmed",
         errorMessage: quotaCheck.message || "Post quota exceeded",
       });
       return { status: "failed", errors: [quotaCheck.message || "Post quota exceeded"] };
     }
 
+    // The row is written again, so the attempt has to be kept as an
+    // unconfirmed submission when its outcome cannot be confirmed.
+    submission.insertDispatched = true;
     const insertOutcome = await insertPendingPost({
       clientPostId: submission.postId,
       userId: context.userId,
@@ -1220,58 +1257,79 @@ export function useCanvasWorkflow() {
 
     return await completePendingPostInsert({
       insertOutcome,
-      userId: context.userId,
-      fingerprint: context.fingerprint,
       identity: context.identity,
       clientPostId: submission.postId,
       mediaFileIds: submission.mediaFileIds,
       scheduledTime: context.scheduledTime,
       hasPreviousAttempt: true,
-      authGeneration: context.authGeneration,
-      submission,
+      lease,
     });
   }, [canCreatePost, completeReconciledPost, completePendingPostInsert, throwUnknownPostOutcome, toast]);
 
+  // Reports the outcome of an attempt this instance joined. The owner of the
+  // attempt already produced it, so it is surfaced as it is and never retried.
+  const reportJoinedSettlement = useCallback((settlement: AttemptSettlement): SubmissionJoin => {
+    if (settlement.outcome === "completed") {
+      return { kind: "completed", result: settlement.result };
+    }
+    if (settlement.outcome === "unknown" && settlement.errorMessage === CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE) {
+      // The publish outcome is unknown, so it must not be reported as a failure.
+      toast({
+        title: "Publish status unconfirmed",
+        description: settlement.errorMessage,
+        variant: "destructive",
+      });
+      return {
+        kind: "unknown",
+        result: { status: "unknown", errors: [settlement.errorMessage] },
+      };
+    }
+    toast({
+      title: "Execution failed",
+      description: settlement.errorMessage,
+      variant: "destructive",
+    });
+    return {
+      kind: "failed",
+      result: { status: "failed", errors: [settlement.errorMessage] },
+    };
+  }, [toast]);
+
   // Joins an attempt that is already known to the shared store. A running
-  // attempt is awaited instead of being started again, and an attempt whose
-  // outcome is unknown is claimed so exactly one instance reconciles it.
+  // attempt is awaited and its outcome is surfaced as it is, and an attempt
+  // whose outcome is unknown is claimed so exactly one instance reconciles it.
+  // A join never retries the attempt of another instance: the owner of the
+  // attempt already promised an outcome for it.
   const joinPendingSubmission = useCallback(async (
     submission: PendingSubmission,
     fingerprint: string,
     authGeneration: number,
   ): Promise<SubmissionJoin> => {
-    let current: PendingSubmission | null = submission;
-    for (let attempt = 0; attempt < 5 && current; attempt += 1) {
-      if (current.phase === "in_flight") {
-        const settlement = await current.settledPromise;
-        if (settlement.outcome === "completed") {
-          return { kind: "completed", result: settlement.result };
-        }
-        if (settlement.outcome === "failed_confirmed") {
-          toast({
-            title: "Execution failed",
-            description: settlement.errorMessage,
-            variant: "destructive",
-          });
-          return {
-            kind: "failed",
-            result: { status: "failed", errors: [settlement.errorMessage] },
-          };
-        }
-        // The attempt ended with an unknown outcome, so the same post is
-        // reconciled by this instance.
-        current = readPendingSubmission(current.userId, fingerprint) ?? current;
-        continue;
-      }
-      if (claimPendingSubmission(current, authGeneration)) {
-        return { kind: "reconcile", submission: current };
-      }
-      current = readPendingSubmission(current.userId, fingerprint);
+    if (submission.phase === "in_flight") {
+      const settlement = await submission.settledPromise;
+      return reportJoinedSettlement(settlement);
     }
-    // The attempt was dropped with the session of its owner.
-    toast({ title: "Login required", variant: "destructive" });
-    return { kind: "failed", result: { status: "failed", errors: ["Not authenticated"] } };
-  }, [toast]);
+    if (claimPendingSubmission(submission, authGeneration)) {
+      return {
+        kind: "reconcile",
+        lease: {
+          submission,
+          runId: submission.runId,
+          authGeneration,
+        },
+      };
+    }
+    // Another caller claimed the very same attempt on this tick, so its
+    // outcome is the outcome of this click as well.
+    const claimed = readPendingSubmission(submission.userId, fingerprint);
+    if (!claimed || claimed.phase !== "in_flight") {
+      // The attempt was dropped with the session of its owner.
+      toast({ title: "Login required", variant: "destructive" });
+      return { kind: "failed", result: { status: "failed", errors: ["Not authenticated"] } };
+    }
+    const settlement = await claimed.settledPromise;
+    return reportJoinedSettlement(settlement);
+  }, [reportJoinedSettlement, toast]);
 
   const executeWorkflow = useCallback(async (
     nodes: Node[],
@@ -1293,7 +1351,10 @@ export function useCanvasWorkflow() {
     // arrives after the owner signed out must never write into the store of a
     // session that no longer exists.
     const authGeneration = authSessionGeneration;
-    let claimedSubmission: PendingSubmission | null = null;
+    // The lease of the attempt this click owns. It is the only thing that may
+    // write into the shared store for this attempt.
+    let claimedLease: AttemptLease | null = null;
+    let executionFailureMessage: string | null = null;
 
     try {
       // The scope, the validation and the fingerprint are resolved without a
@@ -1359,7 +1420,6 @@ export function useCanvasWorkflow() {
 
       const context: PublishAttemptContext = {
         userId: user.id,
-        fingerprint,
         identity,
         caption,
         platforms,
@@ -1368,7 +1428,6 @@ export function useCanvasWorkflow() {
         scheduledAtIso,
         publishRequestedAtIso,
         scheduledTime,
-        authGeneration,
       };
 
       // Only the very same submission is reconciled. Anything else starts a new
@@ -1377,8 +1436,8 @@ export function useCanvasWorkflow() {
       if (knownSubmission) {
         const joined = await joinPendingSubmission(knownSubmission, fingerprint, authGeneration);
         if (joined.kind !== "reconcile") return joined.result;
-        claimedSubmission = joined.submission;
-        return await reconcilePendingSubmission({ submission: joined.submission, context });
+        claimedLease = joined.lease;
+        return await reconcilePendingSubmission({ lease: joined.lease, context });
       }
 
       // A fresh attempt is reserved in the shared store before the first
@@ -1393,7 +1452,18 @@ export function useCanvasWorkflow() {
         mediaFileIds: [],
         publishRequestedAtIso,
       });
-      if (!reservePendingSubmission(submission, authGeneration)) {
+      const reservation = reservePendingSubmission(submission, authGeneration);
+      if (reservation !== "reserved") {
+        if (reservation === "capacity") {
+          // Every reserved attempt of this owner is still running, so none of
+          // them may be dropped to make room for this one.
+          toast({
+            title: "Too many publish attempts in progress",
+            description: CANVAS_TOO_MANY_PUBLISH_ATTEMPTS_MESSAGE,
+            variant: "destructive",
+          });
+          return { status: "failed", errors: [CANVAS_TOO_MANY_PUBLISH_ATTEMPTS_MESSAGE] };
+        }
         // Another instance reserved the same submission first.
         const winner = readPendingSubmission(user.id, fingerprint);
         if (!winner) {
@@ -1402,10 +1472,10 @@ export function useCanvasWorkflow() {
         }
         const joined = await joinPendingSubmission(winner, fingerprint, authGeneration);
         if (joined.kind !== "reconcile") return joined.result;
-        claimedSubmission = joined.submission;
-        return await reconcilePendingSubmission({ submission: joined.submission, context });
+        claimedLease = joined.lease;
+        return await reconcilePendingSubmission({ lease: joined.lease, context });
       }
-      claimedSubmission = submission;
+      claimedLease = { submission, runId: submission.runId, authGeneration };
 
       const quotaCheck = await canCreatePost();
       if (!quotaCheck.allowed) {
@@ -1414,8 +1484,8 @@ export function useCanvasWorkflow() {
           description: quotaCheck.message || "You've reached your post quota.",
           variant: "destructive",
         });
-        deletePendingSubmission(user.id, fingerprint, authGeneration);
-        settlePendingSubmission(submission, {
+        deleteAttempt(claimedLease);
+        settleAttempt(claimedLease, {
           outcome: "failed_confirmed",
           errorMessage: quotaCheck.message || "Post quota exceeded",
         });
@@ -1423,8 +1493,11 @@ export function useCanvasWorkflow() {
       }
 
       const mediaFileIds = await persistWorkflowMediaFiles(user.id, mediaFiles);
-      updatePendingSubmissionMedia(user.id, fingerprint, mediaFileIds, authGeneration);
+      updateAttemptMedia(claimedLease, mediaFileIds);
 
+      // From here on the post row is written, so the attempt has to be kept as
+      // an unconfirmed submission when its outcome cannot be confirmed.
+      claimedLease.submission.insertDispatched = true;
       const insertOutcome = await insertPendingPost({
         clientPostId,
         userId: user.id,
@@ -1439,19 +1512,17 @@ export function useCanvasWorkflow() {
 
       return await completePendingPostInsert({
         insertOutcome,
-        userId: user.id,
-        fingerprint,
         identity,
         clientPostId,
         mediaFileIds,
         scheduledTime,
         hasPreviousAttempt: false,
-        authGeneration,
-        submission,
+        lease: claimedLease,
       });
     } catch (error: unknown) {
       console.error("Execute workflow error:", error);
       const message = error instanceof Error ? error.message : String(error);
+      executionFailureMessage = message;
       if (message === CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE) {
         // The publish outcome is unknown, so it must not be reported as a failure.
         toast({ title: "Publish status unconfirmed", description: message, variant: "destructive" });
@@ -1460,22 +1531,13 @@ export function useCanvasWorkflow() {
       toast({ title: "Execution failed", description: message, variant: "destructive" });
       return { status: "failed", errors: [message] };
     } finally {
-      if (claimedSubmission && !claimedSubmission.settled) {
-        // The attempt ended without a confirmed outcome, so the retry identity
-        // is kept and a later attempt reconciles the same post.
-        markPendingSubmissionUnknown(
-          user?.id ?? claimedSubmission.userId,
-          claimedSubmission.fingerprint,
-          {
-            postId: claimedSubmission.postId,
-            mediaFileIds: claimedSubmission.mediaFileIds,
-            identity: claimedSubmission.identity,
-          },
-          authGeneration,
-        );
-        settlePendingSubmission(claimedSubmission, {
-          outcome: "unknown",
-          errorMessage: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
+      if (claimedLease && !claimedLease.submission.settled) {
+        // The run ended with an error it could not confirm, so it reports the
+        // failure it ran into. The waiters of the attempt see the very same
+        // outcome.
+        releaseUnsettledAttempt({
+          lease: claimedLease,
+          failureMessage: executionFailureMessage ?? "The publish attempt did not finish.",
         });
       }
       executingRef.current = false;

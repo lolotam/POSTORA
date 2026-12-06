@@ -6,6 +6,7 @@ import { supabase } from "@/integrations/supabase/client";
 import {
   useCanvasWorkflow,
   CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE,
+  CANVAS_TOO_MANY_PUBLISH_ATTEMPTS_MESSAGE,
   __resetPendingCanvasSubmissionsForTests,
 } from "../useCanvasWorkflow";
 
@@ -2662,5 +2663,448 @@ describe("Canvas shared publish attempt store", () => {
 
     expect(store.postInserts).toHaveLength(1);
     expect(store.mediaInserts).toHaveLength(1);
+  });
+});
+
+describe("Canvas shared attempt settlement and store fencing", () => {
+  // The content of an attempt. The caption and the media url are part of the
+  // fingerprint, so every caption describes its own submission.
+  const publishNodes = (caption: string) => [
+    { id: "tc-1", type: "text_caption", position: { x: 0, y: 0 }, data: { caption } },
+    {
+      id: "m-1",
+      type: "media",
+      position: { x: 0, y: 120 },
+      data: { mediaFiles: [{ id: "f1", url: `https://cdn.example.com/${caption}.jpg`, type: "image" }] },
+    },
+    { id: "p-1", type: "platform", position: { x: 250, y: 0 }, data: { enabledPlatforms: ["facebook"], selectedAccountIds: ["fb-acc-1"] } },
+  ];
+  const publishEdges = [
+    { id: "e1", source: "tc-1", target: "p-1", sourceHandle: "caption", targetHandle: "caption" },
+    { id: "e2", source: "m-1", target: "p-1", sourceHandle: "media", targetHandle: "media" },
+  ];
+
+  interface AttemptStoreState {
+    insertCall: number;
+    mediaCall: number;
+    readCalls: number;
+    // Post inserts that never settle until the test releases them.
+    hangInsert: (call: number) => boolean;
+    // Post inserts that fail with a lost acknowledgement.
+    failInsert: (call: number) => { message: string; code?: string } | null;
+    // Media inserts that fail.
+    failMedia: (call: number) => { message: string } | null;
+    // A promise every reconciliation read waits for.
+    readBarrier: Promise<void> | null;
+  }
+
+  interface PendingInsert {
+    payloadId: string;
+    resolve: (outcome: { data: { id: string } | null; error: { message: string } | null }) => void;
+  }
+
+  // The shared attempt store is mocked at the database boundary: a post insert
+  // can stay pending, lose its acknowledgement or fail, and a reconciliation
+  // read can be delayed.
+  function createAttemptStore() {
+    const postInserts: Array<Record<string, unknown>> = [];
+    const mediaInserts: Array<Record<string, unknown>> = [];
+    const pendingInserts: PendingInsert[] = [];
+    let mediaCounter = 0;
+    const state: AttemptStoreState = {
+      insertCall: 0,
+      mediaCall: 0,
+      readCalls: 0,
+      hangInsert: () => false,
+      failInsert: () => null,
+      failMedia: () => null,
+      readBarrier: null,
+    };
+
+    (supabase.from as Mock).mockImplementation((table: string) => {
+      if (table === "media_files") {
+        return {
+          insert: (payload: Record<string, unknown> | Array<Record<string, unknown>>) => {
+            const rows = Array.isArray(payload) ? payload : [payload];
+            state.mediaCall += 1;
+            mediaInserts.push(...rows);
+            const failure = state.failMedia(state.mediaCall);
+            return {
+              select: async () => ({
+                data: failure ? null : rows.map(() => ({ id: `media-row-${++mediaCounter}` })),
+                error: failure,
+              }),
+            };
+          },
+          delete: () => ({ in: async () => ({ error: null }) }),
+        };
+      }
+      return {
+        insert: (payload: Record<string, unknown>) => {
+          postInserts.push(payload);
+          state.insertCall += 1;
+          const call = state.insertCall;
+          return {
+            select: () => ({
+              single: async () => {
+                if (state.hangInsert(call)) {
+                  return new Promise((resolve) => {
+                    pendingInserts.push({
+                      payloadId: String(payload.id),
+                      resolve: (outcome) => resolve(outcome),
+                    });
+                  });
+                }
+                const failure = state.failInsert(call);
+                return failure
+                  ? { data: null, error: failure }
+                  : { data: { id: payload.id }, error: null };
+              },
+            }),
+          };
+        },
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => {
+              state.readCalls += 1;
+              if (state.readBarrier) await state.readBarrier;
+              return { data: null, error: null };
+            },
+          }),
+        }),
+      };
+    });
+
+    return {
+      postInserts,
+      mediaInserts,
+      state,
+      releaseInserts: (mode: "success" | "unknown" = "success") => {
+        const resolvers = pendingInserts.splice(0, pendingInserts.length);
+        resolvers.forEach(({ payloadId, resolve }) =>
+          resolve(
+            mode === "success"
+              ? { data: { id: payloadId }, error: null }
+              : { data: null, error: { message: "504 Gateway Time-out" } },
+          ),
+        );
+      },
+    };
+  }
+
+  function renderWorkflow() {
+    const client = new QueryClient();
+    return renderHook(() => useCanvasWorkflow(), {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client }, children),
+    });
+  }
+
+  // Lets every pending microtask run, so a promise that cannot settle is
+  // proven to be waiting instead of finished.
+  async function flush() {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    __resetPendingCanvasSubmissionsForTests();
+    quotaState.canCreatePost.mockImplementation(async () => ({ allowed: true }));
+    // The publish handoff echoes the post id it was called with, so the
+    // acknowledgement of a real attempt is confirmed.
+    (supabase.functions.invoke as Mock).mockImplementation(
+      async (_name: string, options?: { body?: { post_id?: string } }) => ({
+        data: {
+          accepted: true,
+          post_id: options?.body?.post_id ?? "post-1",
+          status: "processing",
+        },
+        error: null,
+      }),
+    );
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it("claims an unknown attempt with a fresh settlement and restores it when the reconciliation fails (PRRT_kwDOTBx00c7AOusH)", async () => {
+    const store = createAttemptStore();
+    store.state.failInsert = (call) => (call === 1 ? { message: "504 Gateway Time-out" } : null);
+
+    const firstVisit = renderWorkflow();
+    await act(async () => {
+      expect(
+        await firstVisit.result.current.executeWorkflow(publishNodes("settle me"), publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+    expect(store.postInserts).toHaveLength(1);
+    const postId = String(store.postInserts[0].id);
+    firstVisit.unmount();
+
+    // The reconciliation of the claimed attempt cannot read the row yet.
+    let releaseRead!: () => void;
+    const readBarrier = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    store.state.readBarrier = readBarrier;
+    quotaState.canCreatePost.mockImplementation(async () => {
+      throw new Error("quota lookup failed");
+    });
+
+    const secondVisit = renderWorkflow();
+    let secondRun!: ReturnType<typeof secondVisit.result.current.executeWorkflow>;
+    act(() => {
+      secondRun = secondVisit.result.current.executeWorkflow(publishNodes("settle me"), publishEdges, undefined, "p-1");
+    });
+    await flush();
+
+    // A third instance joins the claimed attempt instead of reconciling it.
+    const thirdVisit = renderWorkflow();
+    let thirdSettled = false;
+    let thirdRun!: ReturnType<typeof thirdVisit.result.current.executeWorkflow>;
+    act(() => {
+      thirdRun = thirdVisit.result.current.executeWorkflow(
+        publishNodes("settle me"),
+        publishEdges,
+        undefined,
+        "p-1",
+      ).then((outcome) => {
+        thirdSettled = true;
+        return outcome;
+      });
+    });
+    await flush();
+
+    // The joiner waits for the outcome of the claim, so it cannot have read
+    // the settled result of the run that ended before it.
+    expect(thirdSettled).toBe(false);
+
+    // The reconciliation fails unexpectedly.
+    store.state.readBarrier = null;
+    releaseRead();
+    await act(async () => {
+      expect(await secondRun).toEqual({ status: "failed", errors: ["quota lookup failed"] });
+      expect(await thirdRun).toEqual({ status: "failed", errors: ["quota lookup failed"] });
+    });
+
+    // The attempt was not stranded in flight, so a later retry reconciles it.
+    quotaState.canCreatePost.mockImplementation(async () => ({ allowed: true }));
+    await act(async () => {
+      expect(
+        await secondVisit.result.current.executeWorkflow(publishNodes("settle me"), publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "submitted", postId });
+    });
+    expect(store.postInserts).toHaveLength(2);
+    expect(store.postInserts[1].id).toBe(postId);
+    expect(store.mediaInserts).toHaveLength(1);
+  });
+
+  it("surfaces the unknown outcome of a joined attempt instead of reconciling it again (PRRT_kwDOTBx00c7AOusJ)", async () => {
+    const store = createAttemptStore();
+    store.state.hangInsert = (call) => call === 1;
+
+    const firstVisit = renderWorkflow();
+    let firstRun!: ReturnType<typeof firstVisit.result.current.executeWorkflow>;
+    act(() => {
+      firstRun = firstVisit.result.current.executeWorkflow(publishNodes("join me"), publishEdges, undefined, "p-1");
+    });
+    await waitFor(() => expect(store.postInserts).toHaveLength(1));
+
+    // The owner leaves the canvas while the post insert is still pending.
+    firstVisit.unmount();
+    const secondVisit = renderWorkflow();
+    let secondRun!: ReturnType<typeof secondVisit.result.current.executeWorkflow>;
+    act(() => {
+      secondRun = secondVisit.result.current.executeWorkflow(publishNodes("join me"), publishEdges, undefined, "p-1");
+    });
+
+    // The acknowledgement of the insert is lost, so the attempt ends with an
+    // unknown outcome.
+    await act(async () => {
+      store.releaseInserts("unknown");
+      expect(await firstRun).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      expect(await secondRun).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+
+    // The joiner neither read the post row nor wrote a second post or media
+    // batch: the warning of the owner is surfaced as it is.
+    expect(store.state.readCalls).toBe(0);
+    expect(store.postInserts).toHaveLength(1);
+    expect(store.mediaInserts).toHaveLength(1);
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Publish status unconfirmed", description: CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE }),
+    );
+
+    // Only a later click reconciles the attempt.
+    await act(async () => {
+      expect(
+        await secondVisit.result.current.executeWorkflow(publishNodes("join me"), publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "submitted", postId: String(store.postInserts[0].id) });
+    });
+    expect(store.postInserts).toHaveLength(2);
+    expect(store.mediaInserts).toHaveLength(1);
+  });
+
+  it("drops the reservation when the attempt fails before the post insert and retries with its media (PRRT_kwDOTBx00c7AOusN)", async () => {
+    const store = createAttemptStore();
+
+    // The quota check rejects before anything was written.
+    quotaState.canCreatePost.mockImplementation(async () => {
+      throw new Error("quota lookup failed");
+    });
+
+    const { result } = renderWorkflow();
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes("media me"), publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "failed", errors: ["quota lookup failed"] });
+    });
+    expect(store.mediaInserts).toHaveLength(0);
+    expect(store.postInserts).toHaveLength(0);
+
+    // The media of the attempt cannot be persisted.
+    quotaState.canCreatePost.mockImplementation(async () => ({ allowed: true }));
+    store.state.failMedia = (call) => (call === 1 ? { message: "media storage unavailable" } : null);
+
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes("media me"), publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "failed", errors: ["media storage unavailable"] });
+    });
+    expect(store.postInserts).toHaveLength(0);
+
+    // The retry runs the media persistence again and inserts the post with its
+    // media ids, because the failed attempt left no reservation behind.
+    store.state.failMedia = () => null;
+    await act(async () => {
+      expect(
+        await result.current.executeWorkflow(publishNodes("media me"), publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "submitted", postId: String(store.postInserts[0].id) });
+    });
+    expect(store.mediaInserts).toHaveLength(2);
+    expect(store.postInserts).toHaveLength(1);
+    expect(store.postInserts[0].media_file_ids).toEqual(["media-row-1"]);
+  });
+
+  it("never drops a running attempt when the shared store is full (PRRT_kwDOTBx00c7AOusP)", async () => {
+    const store = createAttemptStore();
+    store.state.hangInsert = (call) => call === 1;
+    store.state.failInsert = (call) => (call >= 2 ? { message: "504 Gateway Time-out" } : null);
+
+    // The oldest attempt of the owner stays in flight.
+    const runningVisit = renderWorkflow();
+    let runningRun!: ReturnType<typeof runningVisit.result.current.executeWorkflow>;
+    act(() => {
+      runningRun = runningVisit.result.current.executeWorkflow(publishNodes("running"), publishEdges, undefined, "p-1");
+    });
+    await waitFor(() => expect(store.postInserts).toHaveLength(1));
+    const runningPostId = String(store.postInserts[0].id);
+
+    // Every other attempt of the owner ended with an unknown outcome, so the
+    // store holds its maximum of 32 entries.
+    const sequentialVisit = renderWorkflow();
+    for (let index = 0; index < 31; index += 1) {
+      await act(async () => {
+        expect(
+          await sequentialVisit.result.current.executeWorkflow(
+            publishNodes(`unknown-${index}`),
+            publishEdges,
+            undefined,
+            "p-1",
+          ),
+        ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+      });
+    }
+    expect(store.postInserts).toHaveLength(32);
+
+    // The next attempt drops the oldest unconfirmed attempt, never the running
+    // one.
+    await act(async () => {
+      expect(
+        await sequentialVisit.result.current.executeWorkflow(
+          publishNodes("evict me"),
+          publishEdges,
+          undefined,
+          "p-1",
+        ),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+    expect(toast).not.toHaveBeenCalledWith(
+      expect.objectContaining({ description: CANVAS_TOO_MANY_PUBLISH_ATTEMPTS_MESSAGE }),
+    );
+
+    // The dropped attempt is gone, so publishing it again is a fresh attempt
+    // with its own media batch instead of a reconciliation without media.
+    await act(async () => {
+      expect(
+        await sequentialVisit.result.current.executeWorkflow(
+          publishNodes("unknown-0"),
+          publishEdges,
+          undefined,
+          "p-1",
+        ),
+      ).toEqual({ status: "unknown", errors: [CANVAS_POST_OUTCOME_UNKNOWN_MESSAGE] });
+    });
+    expect(store.mediaInserts).toHaveLength(34);
+    expect(store.postInserts).toHaveLength(34);
+    expect(store.postInserts[33].id).not.toBe(store.postInserts[1].id);
+
+    // The running attempt kept its reservation, so a second instance joins it
+    // instead of publishing the content a second time.
+    const joinVisit = renderWorkflow();
+    let joinRun!: ReturnType<typeof joinVisit.result.current.executeWorkflow>;
+    act(() => {
+      joinRun = joinVisit.result.current.executeWorkflow(publishNodes("running"), publishEdges, undefined, "p-1");
+    });
+    await flush();
+    expect(store.postInserts).toHaveLength(34);
+    expect(store.mediaInserts).toHaveLength(34);
+
+    await act(async () => {
+      store.releaseInserts("success");
+      expect(await runningRun).toEqual({ status: "submitted", postId: runningPostId });
+      expect(await joinRun).toEqual({ status: "submitted", postId: runningPostId });
+    });
+
+    // Every reserved attempt of the owner is running now, so a new attempt is
+    // refused instead of dropping one of them.
+    __resetPendingCanvasSubmissionsForTests();
+    const fullStore = createAttemptStore();
+    fullStore.state.hangInsert = () => true;
+
+    const runningAttempts: Array<ReturnType<ReturnType<typeof renderWorkflow>["result"]["current"]["executeWorkflow"]>> = [];
+    for (let index = 0; index < 32; index += 1) {
+      const visit = renderWorkflow();
+      act(() => {
+        runningAttempts.push(
+          visit.result.current.executeWorkflow(publishNodes(`busy-${index}`), publishEdges, undefined, "p-1"),
+        );
+      });
+    }
+    await flush();
+    expect(fullStore.postInserts).toHaveLength(32);
+
+    const refusedVisit = renderWorkflow();
+    await act(async () => {
+      expect(
+        await refusedVisit.result.current.executeWorkflow(publishNodes("one too many"), publishEdges, undefined, "p-1"),
+      ).toEqual({ status: "failed", errors: [CANVAS_TOO_MANY_PUBLISH_ATTEMPTS_MESSAGE] });
+    });
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({ description: CANVAS_TOO_MANY_PUBLISH_ATTEMPTS_MESSAGE }),
+    );
+    // The refused attempt wrote nothing, and every running attempt kept its
+    // reservation.
+    expect(fullStore.postInserts).toHaveLength(32);
+    expect(fullStore.mediaInserts).toHaveLength(32);
+
+    await act(async () => {
+      fullStore.releaseInserts("success");
+      const outcomes = await Promise.all(runningAttempts);
+      expect(outcomes).toHaveLength(32);
+      outcomes.forEach((outcome) => expect(outcome.status).toBe("submitted"));
+    });
   });
 });
