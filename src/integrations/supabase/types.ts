@@ -2765,6 +2765,74 @@ export type Database = {
           },
         ]
       }
+      ai_image_admissions: {
+        Row: {
+          access_mode: string
+          created_at: string
+          id: string
+          job_id: string | null
+          plan_slug: string
+          request_id: string
+          settled_at: string | null
+          state: string
+          trial_charged: boolean
+          user_id: string
+        }
+        Insert: {
+          access_mode: string
+          created_at?: string
+          id?: string
+          job_id?: string | null
+          plan_slug: string
+          request_id: string
+          settled_at?: string | null
+          state?: string
+          trial_charged?: boolean
+          user_id: string
+        }
+        Update: {
+          access_mode?: string
+          created_at?: string
+          id?: string
+          job_id?: string | null
+          plan_slug?: string
+          request_id?: string
+          settled_at?: string | null
+          state?: string
+          trial_charged?: boolean
+          user_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "ai_image_admissions_job_id_fkey"
+            columns: ["job_id"]
+            isOneToOne: false
+            referencedRelation: "ai_generation_jobs"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      ai_image_trial_usage: {
+        Row: {
+          created_at: string
+          images_used: number
+          updated_at: string
+          user_id: string
+        }
+        Insert: {
+          created_at?: string
+          images_used?: number
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          created_at?: string
+          images_used?: number
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       ai_knowledge_chunks: {
         Row: {
           content: string
@@ -13869,6 +13937,60 @@ export type Database = {
           p_params?: Json
         }
         Returns: boolean
+      }
+      ai_image_trial_limit: { Args: Record<PropertyKey, never>; Returns: number }
+      ai_image_access: {
+        Args: { p_user_id: string }
+        Returns: {
+          mode: string
+          plan_slug: string
+          trial_limit: number | null
+          trial_used: number | null
+          trial_remaining: number | null
+        }[]
+      }
+      ai_image_window_state: {
+        Args: { p_user_id: string; p_rate_plan: string }
+        Returns: {
+          enforced: boolean
+          limit_hour: number
+          limit_day: number
+          used_hour: number
+          used_day: number
+          block_reason: string | null
+          retry_after_seconds: number | null
+        }[]
+      }
+      admit_ai_image_request: {
+        Args: {
+          p_user_id: string
+          p_request_id: string
+          p_async: boolean
+          p_model_id: string | null
+          p_params: Json
+          p_references: Json
+        }
+        Returns: Json
+      }
+      settle_ai_image_admission: {
+        Args: { p_admission_id: string; p_refund: boolean }
+        Returns: boolean
+      }
+      get_my_ai_image_access: {
+        Args: Record<PropertyKey, never>
+        Returns: {
+          mode: string
+          plan_slug: string
+          trial_limit: number | null
+          trial_used: number | null
+          trial_remaining: number | null
+          limit_hour: number | null
+          limit_day: number | null
+          used_hour: number | null
+          used_day: number | null
+          block_reason: string | null
+          retry_after_seconds: number | null
+        }[]
       }
       release_ai_generation_quota: {
         Args: { p_user_id: string }
