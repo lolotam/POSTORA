@@ -48,9 +48,13 @@ session decisions log. Branch: `feat/ai-image-plan-limits-free-trial`.
 1. Snapshot the database and keep the receipt. Pre-check: at least one of `default_ai_model_image`,
    its two fallbacks, or `gemini/gemini-2.5-flash-image` resolves to an active model on an active
    provider. Without that, D3 stops every Postora image after the deploy.
-2. Migrations A (`20261206160000`), B (`20261206160100`), C (`20261206160200`). Safe with the old
-   functions: no admissions exist yet, so the trigger is a no-op and `enqueue_ai_image_job` is
-   unchanged for untagged params.
+2. Migrations, in this order:
+   A (`20261206160000`, plan limits and the Free trial), B (`20261206160100`, the AtlasCloud
+   provider), C (`20261206160200`, the source settings), D (`20261206160300`, the admission
+   job-delete and the own-account refund) and E (`20261206160400`, the own-account request
+   de-duplication). A, B, C and D are safe with the old functions: no admissions exist yet, so
+   the trigger is a no-op and `enqueue_ai_image_job` is unchanged for untagged params. E adds a
+   nullable column and an index, and nothing calls its function until the new handler is live.
 3. `ai-image-worker` — source-aware, writes `failure_class`; untagged jobs behave exactly as
    before. Wait at least 150 s (`workerLifetimeMs`) and confirm no job is still `running` under an
    old claim.
@@ -65,8 +69,10 @@ is redeployed too). Self-hosted stack: copy the files into the functions volume,
 SHA256 hashes, then `docker compose up -d --no-deps functions` — `docs/runbooks/deploy-edge-function.md`.
 
 Rollback, reverse order: frontend → `generate-image` → wait until no `queued`/`running` image job
-has `params.image_source` → `ai-image-worker` and the others → migrations C, B, A (A last, after
-the old handler is live, because the new handler needs its RPCs).
+has `params.image_source` → `ai-image-worker` and the others → migrations E, D, C, B, A — E and D
+before A, and A last, after the old handler is live, because the new handler needs its RPCs.
+Rolling back A drops the Free trial counter: back `ai_image_trial_usage` up first, or drop only
+its functions and triggers and keep the table (see the rollback header of A).
 
 ## Gates run
 
@@ -77,7 +83,8 @@ the old handler is live, because the new handler needs its RPCs).
   namespaces carry pre-existing debt that this PR does not touch
 - `deno check` and `deno test` for `generate-image`, `ai-image-worker`, `ai-generation-status`,
   `_shared/higgsfieldImageModels` and `_shared/aiProviderTest`
-- SQL suites `ai_image_admission`, `ai_image_admission_concurrency`, `ai_image_source_settings`:
+- SQL suites `ai_image_admission`, `ai_image_admission_concurrency`, `ai_image_source_settings`,
+  `ai_image_byo_request_dedup`:
   run locally on 2026-12-06 against the real harness (`scripts/db-harness.sh` on
   `supabase/postgres:17.6.1.158`): the baseline restored, all 224 migrations newer than it applied
   cleanly — migrations A, B and C included — and the three AI image suites each printed

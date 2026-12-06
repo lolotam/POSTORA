@@ -71,6 +71,13 @@
 --   DROP FUNCTION IF EXISTS public.ai_image_access(uuid);
 --   DROP FUNCTION IF EXISTS public.ai_image_trial_limit();
 --   DROP TABLE IF EXISTS public.ai_image_admissions;
+--   -- The trial usage is the user's LIFETIME count. Dropping the table
+--   -- gives every Free user their three images again, silently. Back it up
+--   -- before the drop:
+--   --   CREATE TABLE public.ai_image_trial_usage_backup AS
+--   --     SELECT * FROM public.ai_image_trial_usage;
+--   -- or drop only the functions and the triggers above and KEEP the table:
+--   -- the counter then simply stops being read, and nothing is erased.
 --   DROP TABLE IF EXISTS public.ai_image_trial_usage;
 --   -- Restore the three generate-image tier rows and subscription_plans.features
 --   -- from the snapshot taken before deploy (previous values were
@@ -594,10 +601,13 @@ END
 $do_cron_ai_image_admissions$;
 
 -- ---------------------------------------------------------------------------
--- 12. Plan feature text. Strings are rendered as stored (PlanCard, pricing
---     page) and are not translated, so no locale keys are needed. Idempotent:
---     the first entry this feature owns is replaced in place (or appended when
---     there is none) and any further duplicate is dropped.
+-- 12. Plan feature text. The strings are stored in plain English and ARE
+--     translated for the UI: src/lib/planFeatureLabel.ts translates exactly
+--     the three strings this section writes and passes every other feature
+--     string through unchanged (the plan features are editable by an admin,
+--     so an unknown string must never be swallowed). Idempotent: the first
+--     entry this feature owns is replaced in place (or appended when there is
+--     none) and any further duplicate is dropped.
 --
 --     Only the labels of this feature are rewritten: the legacy seed
 --     "AI Image Generation", the trial label and the canonical rate shape.
