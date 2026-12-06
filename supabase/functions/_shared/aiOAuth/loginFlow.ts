@@ -365,6 +365,9 @@ function classifyTerminalStateRow(liveRow: LiveDeviceStateRow): TerminalMarkOutc
     return {
       kind: "already_expired",
       recoveryUntilMs: parseLeaseUntilMs(liveRow.return_to) ?? 0,
+      // The row's OWN expiry, read from this very row: the caller's stale value
+      // belongs to a predecessor and must never decide this row's deadlines.
+      rowExpiresAtMs: new Date(String(liveRow.expires_at ?? "")).getTime(),
       currentCasVersion,
     };
   }
@@ -682,8 +685,18 @@ type DeviceCredentialPersist =
  * the admin cancelled it) that must never be reported as an expiry.
  */
 type TerminalMarkOutcome =
-  | { kind: "marked"; recoveryUntilMs: number | null; currentCasVersion: string | null }
-  | { kind: "already_expired"; recoveryUntilMs: number; currentCasVersion: string | null }
+  | {
+      kind: "marked";
+      recoveryUntilMs: number | null;
+      rowExpiresAtMs: number;
+      currentCasVersion: string | null;
+    }
+  | {
+      kind: "already_expired";
+      recoveryUntilMs: number;
+      rowExpiresAtMs: number;
+      currentCasVersion: string | null;
+    }
   | { kind: "already_spent"; currentCasVersion: string | null }
   | { kind: "gone" };
 
@@ -738,11 +751,13 @@ async function markDeviceStateTerminal(
       nextPollAt: args.terminalStatus === "expired" ? recoveryUntilMs : args.now,
       terminalStatus: args.terminalStatus,
     };
+    // The nonce this write installs: the caller needs it to settle the row.
+    const nextCasVersion = crypto.randomUUID();
     const patch: Record<string, unknown> = {
       return_to: JSON.stringify(terminalState),
       // Rotate the nonce: the worker that reports the outcome gives the row up,
       // so only a fenced claim can take it over again.
-      code_verifier: crypto.randomUUID(),
+      code_verifier: nextCasVersion,
     };
     if (args.terminalStatus === "expired") {
       // The recovery window also bounds the row's own lifetime: past it the row
@@ -766,7 +781,10 @@ async function markDeviceStateTerminal(
       return {
         kind: "marked",
         recoveryUntilMs: args.terminalStatus === "expired" ? recoveryUntilMs : null,
-        currentCasVersion: null,
+        // The write set the row's expiry to the recovery deadline; a "spent"
+        // marker keeps the row's own expiry, which is irrelevant (no recovery).
+        rowExpiresAtMs: args.terminalStatus === "expired" ? recoveryUntilMs : 0,
+        currentCasVersion: nextCasVersion,
       };
     }
 
@@ -924,9 +942,12 @@ async function markDeviceStateSpent(
     terminalStatus: "spent",
   });
   // "marked" revoked the lease; "already_spent"/"gone" mean the row is terminal
-  // anyway. A recovery marker ("expired") is promoted to "spent" by the marker
-  // itself, so it never leaves the row pollable.
-  return marked.kind !== "already_expired" || marked.recoveryUntilMs <= args.now;
+  // anyway. An open recovery marker ("already_expired") is only revocable once
+  // its recovery window has elapsed.
+  if (marked.kind === "already_expired") {
+    return !isRecoveryWindowOpen(marked.recoveryUntilMs, marked.rowExpiresAtMs, args.now);
+  }
+  return true;
 }
 
 /** Bounded rounds of ownership reconciliation before giving up on a save. */
@@ -1180,10 +1201,9 @@ async function settleElapsedRecoveryExpiry(
     if (marked.kind === "gone") {
       throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
     }
-    if (
-      marked.kind === "already_expired" &&
-      !isRecoveryWindowOpen(marked.recoveryUntilMs, freshExpiresMs, deps.now())
-    ) {
+    // The marked outcome carries the ROW's OWN deadlines: a predecessor's stale
+    // expiry must never decide this row's recovery window.
+    if (!isRecoveryWindowOpen(marked.recoveryUntilMs ?? 0, marked.rowExpiresAtMs, deps.now())) {
       // Elapsed again: retry the delete under its nonce (bounded).
       targetCasVersion = marked.currentCasVersion;
       continue;
@@ -1222,12 +1242,11 @@ async function applyExpiredRecoveryOutcome(
     marked: TerminalMarkOutcome;
   },
 ): Promise<DevicePollStatusResult> {
-  if (args.marked.kind === "marked") {
-    return { status: "pending", intervalSec: args.attempt.intervalSec };
-  }
-  if (args.marked.kind === "already_expired") {
-    if (args.marked.recoveryUntilMs > deps.now()) {
-      // Somebody else already opened the recovery window and it is still open.
+  if (args.marked.kind === "marked" || args.marked.kind === "already_expired") {
+    // The outcome carries the ROW's OWN deadlines, and the clock is sampled
+    // here: a deadline that elapsed during the write is not an open recovery.
+    if (isRecoveryWindowOpen(args.marked.recoveryUntilMs ?? 0, args.marked.rowExpiresAtMs, deps.now())) {
+      // The recovery window is open: the outcome is not final yet.
       return { status: "pending", intervalSec: args.attempt.intervalSec };
     }
     // The recovery window elapsed without a successful save: settle it strictly.

@@ -4395,3 +4395,241 @@ Deno.test("Issue #675 round 24: a recovery window whose row expired settles inst
   assertEquals(res.status, "expired", "an expired row cannot stay pending");
   assertEquals(rows.length, 0, "the expired recovery row is dropped");
 });
+
+Deno.test("Issue #675 round 25: a recovery successor keeps its own deadlines instead of the predecessor's expiry", async () => {
+  const start = 1_700_000_000_000;
+  const recoveryUntilMs = start + 200_000;
+  // The row starts as an elapsed recovery marker.
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-recovery-successor",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-elapsed",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dev-rs",
+        intervalSec: 5,
+        nextPollAt: start - 1_000,
+        leaseUntilMs: start - 1_000,
+        expiresAtMs: start - 1_000,
+        terminalStatus: "expired",
+      }),
+      expires_at: new Date(start - 1_000).toISOString(),
+    },
+  ]);
+
+  const baseFrom = admin.from.bind(admin);
+  let deleteAttempts = 0;
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      const origDelete = builder.delete.bind(builder);
+      const origUpdate = builder.update.bind(builder);
+      return {
+        ...builder,
+        delete: () => {
+          const inner = origDelete();
+          const origSelect = inner.select.bind(inner);
+          const builder2 = {
+            eq: (c: string, v: unknown) => { inner.eq(c, v); return builder2; },
+            neq: (c: string, v: unknown) => { inner.neq(c, v); return builder2; },
+            gt: (c: string, v: unknown) => { inner.gt(c, v); return builder2; },
+            lte: (c: string, v: unknown) => { inner.lte(c, v); return builder2; },
+            like: (c: string, v: unknown) => { inner.like(c, v); return builder2; },
+            select: (cols: string) => {
+              deleteAttempts += 1;
+              if (deleteAttempts === 1) {
+                // A predecessor row (expired, no marker) owns the row now.
+                if (rows[0]) {
+                  rows[0].code_verifier = "cas-predecessor";
+                  rows[0].return_to = JSON.stringify({
+                    kind: "device_code",
+                    provider: "kimi-coding",
+                    deviceCode: "dev-rs",
+                    intervalSec: 5,
+                    nextPollAt: start - 1_000,
+                    expiresAtMs: start - 1_000,
+                  });
+                }
+                return { maybeSingle: async () => ({ data: null, error: null }) };
+              }
+              return origSelect(cols);
+            },
+            then: (resolve: (value: { error: null }) => void) => resolve({ error: null }),
+          };
+          return builder2;
+        },
+        update: (patch: Record<string, unknown>) => {
+          const inner = origUpdate(patch);
+          if (typeof patch.return_to === "string" && patch.return_to.includes("terminalStatus")) {
+            // The marker write loses its CAS: a successor already owns the row
+            // with its own OPEN recovery window.
+            if (rows[0]) {
+              rows[0].code_verifier = "cas-successor";
+              rows[0].return_to = JSON.stringify({
+                kind: "device_code",
+                provider: "kimi-coding",
+                deviceCode: "dev-rs",
+                intervalSec: 5,
+                nextPollAt: recoveryUntilMs,
+                leaseUntilMs: recoveryUntilMs,
+                expiresAtMs: recoveryUntilMs,
+                terminalStatus: "expired",
+              });
+              rows[0].expires_at = new Date(recoveryUntilMs).toISOString();
+            }
+            return fakeUpdateBuilder({ data: null, error: null });
+          }
+          return inner;
+        },
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => start,
+    fetch: neverFetch(),
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-recovery-successor", "user-1");
+  assertEquals(res, { status: "pending", intervalSec: 5 });
+  assertEquals(rows.length, 1, "the successor row must survive");
+  assertEquals(rows[0]?.code_verifier, "cas-successor", "the successor row must not be deleted");
+});
+
+Deno.test("Issue #675 round 25: an upstream successor with an elapsed row expiry is settled, not left pending", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 10 * 60_000;
+  const recoveryUntilMs = start + 200_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-upstream-expired-row",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-ue",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  const baseFrom = admin.from.bind(admin);
+  const deleteAttempts = { count: 0 };
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      const origDelete = builder.delete.bind(builder);
+      return {
+        ...builder,
+        delete: () =>
+          successorDeleteBuilder(rows, origDelete(), {
+            code_verifier: "cas-successor",
+            return_to: JSON.stringify({
+              kind: "device_code",
+              provider: "kimi-coding",
+              deviceCode: "dc-ue",
+              intervalSec: 5,
+              nextPollAt: recoveryUntilMs,
+              leaseUntilMs: recoveryUntilMs,
+              expiresAtMs: recoveryUntilMs,
+              terminalStatus: "expired",
+            }),
+            // The marker window is open, but the row's own expiry elapsed.
+            expires_at: new Date(start - 1_000).toISOString(),
+          }, deleteAttempts),
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => start,
+    fetch: () => Promise.resolve(Response.json({ error: "expired_token" })),
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-upstream-expired-row", "user-1");
+  assertEquals(res.status, "expired", "an expired successor row cannot stay pending");
+  assertEquals(rows.length, 0, "the expired successor row is dropped");
+});
+
+Deno.test("Issue #675 round 25: a recovery deadline that elapses during the marker write settles the row strictly", async () => {
+  const start = 1_700_000_000_000;
+  const originalExpiryMs = start + 10 * 60_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-marker-clock",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-mc",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  const baseFrom = admin.from.bind(admin);
+  const deleteAttempts = { count: 0 };
+  let nowMs = start;
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      const origDelete = builder.delete.bind(builder);
+      const origUpdate = builder.update.bind(builder);
+      return {
+        ...builder,
+        delete: () =>
+          successorDeleteBuilder(rows, origDelete(), {
+            code_verifier: "cas-predecessor",
+            return_to: JSON.stringify({
+              kind: "device_code",
+              provider: "kimi-coding",
+              deviceCode: "dc-mc",
+              intervalSec: 5,
+              nextPollAt: start - 1_000,
+              expiresAtMs: start - 1_000,
+            }),
+            expires_at: new Date(start - 1_000).toISOString(),
+          }, deleteAttempts),
+        update: (patch: Record<string, unknown>) => {
+          const inner = origUpdate(patch);
+          if (typeof patch.return_to === "string" && patch.return_to.includes("terminalStatus")) {
+            // The clock crosses the recovery deadline while the marker is written.
+            nowMs = start + 200_000;
+          }
+          return inner;
+        },
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => nowMs,
+    fetch: () => Promise.resolve(Response.json({ error: "expired_token" })),
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-marker-clock", "user-1");
+  assertEquals(res.status, "expired", "an elapsed recovery deadline must not stay pending");
+  assertEquals(rows.length, 0, "the elapsed recovery row is dropped");
+});
