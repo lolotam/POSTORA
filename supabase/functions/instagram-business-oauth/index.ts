@@ -78,7 +78,10 @@ import {
 import { restrictedCorsHeaders } from "../_shared/cors.ts";
 import { createServiceRpcCaller } from "../_shared/facebookUserCredentialStore.ts";
 import {
+  captureOwnerCapabilityFences,
+  capabilityFenceFor,
   commitAndEnqueueOwnerCollection,
+  type InstagramCapabilityFences,
   type InstagramPermissionEvidence,
 } from "../_shared/instagramCapabilityLifecycle.ts";
 import {
@@ -384,6 +387,7 @@ async function commitPageLinkedCapabilityAndEnqueue(input: {
   socialAccountId: string;
   grantedScopes: string[] | null;
   facebookUserToken: string | null;
+  fences: InstagramCapabilityFences | null;
 }): Promise<void> {
   if (!input.socialAccountId) return;
 
@@ -402,6 +406,11 @@ async function commitPageLinkedCapabilityAndEnqueue(input: {
     loginKind: "page_linked",
     evidence,
     facebookUserToken: input.facebookUserToken,
+    // The fence this callback captured BEFORE it talked to Meta and before it
+    // overwrote the account row. The write is conditioned on it, so a
+    // callback that resumed after a newer commit is refused instead of
+    // advancing the newer generation with its own token.
+    baseline: capabilityFenceFor(input.fences, input.socialAccountId),
     reason: "instagram_business_oauth",
   });
 
@@ -922,6 +931,10 @@ Deno.serve(async (req) => {
       }
 
 
+      // The fence is taken BEFORE the provider permission read and before the
+      // account row is overwritten.
+      const fences = await captureOwnerCapabilityFences(supabase, user_id);
+
       // Fetch the user's currently-granted scopes from Meta so we can persist the
       // actual permission set (used by messaging/comments UI to detect missing
       // scopes such as `instagram_manage_messages`).
@@ -960,6 +973,7 @@ Deno.serve(async (req) => {
         socialAccountId: result.socialAccountId ?? "",
         grantedScopes,
         facebookUserToken: longLivedToken,
+        fences,
       });
 
       return jsonResponse(req, {

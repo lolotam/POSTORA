@@ -56,6 +56,11 @@
  *  5. The enqueue never runs before the capability row exists. The enqueue
  *     RPC refuses an owner target without a capability row, so the commit
  *     always comes first.
+ *  6. The write is fenced by the state the writer observed. A legacy writer
+ *     captures the capability fences of the owner's accounts BEFORE it talks
+ *     to Meta, and the commit is conditioned on that capture. A writer that
+ *     resumed after a newer commit is refused instead of advancing the newer
+ *     generation with its own stale token or permission read.
  */
 
 import {
@@ -67,6 +72,354 @@ import { readServiceEnvelope } from "./metaOAuthProtectedBoundary.ts";
 
 /** The two login kinds the capability record accepts. */
 export type InstagramLoginKind = "direct" | "page_linked";
+
+/**
+ * The capability state one writer observed BEFORE it changed anything.
+ *
+ * The generation is the fence. A writer that captured it may only commit
+ * while the row still holds it, so a callback that resumed after a newer
+ * commit is refused instead of attaching its own token or its own permission
+ * read to the newer grant.
+ *
+ * The expected absence is the same fence for an account that had no row:
+ * the write may only create the record while no record exists.
+ */
+export interface InstagramCapabilityBaseline {
+  /** True when the account had a capability row at the time of the capture. */
+  present: boolean;
+  /** The credential generation that row held. Zero when there was no row. */
+  credentialGeneration: number;
+}
+
+/**
+ * The capability fences of one owner, keyed by social account id.
+ *
+ * A legacy writer does not know WHICH of the owner's accounts it is about to
+ * write until the provider answers, so the fence is taken for all of them at
+ * once and before the provider exchange.
+ */
+export type InstagramCapabilityFences = ReadonlyMap<string, InstagramCapabilityBaseline>;
+
+/**
+ * The fence of one account inside a captured fence map.
+ *
+ * An account that is not in the map had no capability row at the time of the
+ * capture, so its fence is the expected absence.
+ */
+export function capabilityFenceFor(
+  fences: InstagramCapabilityFences | null | undefined,
+  socialAccountId: string,
+): InstagramCapabilityBaseline | null {
+  if (!fences) return null;
+  return fences.get(socialAccountId) ?? { present: false, credentialGeneration: 0 };
+}
+
+/**
+ * The smallest surface of a Supabase client the service reads need. The Edge
+ * Function owns the client, so this module never constructs one and stays
+ * testable without a database.
+ *
+ * The query builder stays `unknown` on purpose: the driver envelope is
+ * validated here and not by the type system. A typed builder port would make
+ * the compiler walk the whole generic query builder of every caller.
+ */
+export interface ServiceTableClient {
+  from(table: string): unknown;
+}
+
+/**
+ * The rows of a service-only table.
+ *
+ * `failed` is a failed read and never an empty list: the two are different
+ * facts and only one of them may be used.
+ */
+async function readServiceRows(
+  client: ServiceTableClient,
+  read: ServiceRowRead,
+): Promise<{ rows: unknown[]; failed: boolean }> {
+  const from = client.from(read.table);
+  if (!isRecord(from)) return { rows: [], failed: true };
+  const select = from.select;
+  if (typeof select !== "function") return { rows: [], failed: true };
+  const selected = (select as (columns: string) => unknown).call(from, read.columns);
+  if (!isRecord(selected)) return { rows: [], failed: true };
+
+  let filtered: unknown = selected;
+  for (const [column, value] of read.filters) {
+    const eq = (filtered as { eq?: unknown }).eq;
+    if (typeof eq !== "function") return { rows: [], failed: true };
+    filtered = (eq as (column: string, value: string) => unknown).call(filtered, column, value);
+    if (!isRecord(filtered)) return { rows: [], failed: true };
+  }
+
+  const limit = (filtered as { limit?: unknown }).limit;
+  if (typeof limit !== "function") return { rows: [], failed: true };
+  filtered = (limit as (count: number) => unknown).call(filtered, read.limit ?? SERVICE_ROW_LIMIT);
+  if (!isRecord(filtered)) return { rows: [], failed: true };
+
+  const answer = await (filtered as unknown as PromiseLike<unknown>);
+  if (!isRecord(answer)) return { rows: [], failed: true };
+  if (answer.error !== null && answer.error !== undefined) return { rows: [], failed: true };
+  const data = answer.data;
+  if (!Array.isArray(data)) return { rows: [], failed: true };
+  // A list that reached the limit is a list that may have more rows than the
+  // caller saw, so it is a failed read and not a short list.
+  if (data.length >= (read.limit ?? SERVICE_ROW_LIMIT)) return { rows: [], failed: true };
+  return { rows: data, failed: false };
+}
+
+/**
+ * One row of a service-only table.
+ *
+ * `failed` is a failed read and never an absent row: the two are different
+ * facts and only one of them may be used.
+ */
+interface ServiceRowRead {
+  /** The table the row is read from. */
+  table: string;
+  /** The columns the row answers with. */
+  columns: string;
+  /** The exact-match filters the row has to satisfy. */
+  filters: ReadonlyArray<readonly [string, string]>;
+  /**
+   * The column the newest matching row is picked by.
+   *
+   * A table whose key is the account alone answers exactly one row. A table
+   * that holds one row per CONNECTION answers one row per connection, and a
+   * single-row read of it fails for the accounts that were connected more
+   * than once. The newest row is the one that describes the account now, so
+   * the read is bounded to it.
+   */
+  orderBy?: string;
+  /**
+   * The most rows the read accepts.
+   *
+   * A list that reaches the limit is treated as a failed read, because the
+   * caller cannot know what it did not see.
+   */
+  limit?: number;
+}
+
+/**
+ * The most rows one service read accepts.
+ *
+ * It is the row limit of the API itself, so a read that hits it is a read
+ * that the API would have cut short.
+ */
+const SERVICE_ROW_LIMIT = 1000;
+
+async function readServiceRow(
+  client: ServiceTableClient,
+  read: ServiceRowRead,
+): Promise<{ row: unknown; failed: boolean }> {
+  const from = client.from(read.table);
+  if (!isRecord(from)) return { row: null, failed: true };
+  const select = from.select;
+  if (typeof select !== "function") return { row: null, failed: true };
+  const selected = (select as (columns: string) => unknown).call(from, read.columns);
+  if (!isRecord(selected)) return { row: null, failed: true };
+
+  let filtered: unknown = selected;
+  for (const [column, value] of read.filters) {
+    const eq = (filtered as { eq?: unknown }).eq;
+    if (typeof eq !== "function") return { row: null, failed: true };
+    filtered = (eq as (column: string, value: string) => unknown).call(filtered, column, value);
+    if (!isRecord(filtered)) return { row: null, failed: true };
+  }
+
+  if (read.orderBy) {
+    const order = (filtered as { order?: unknown }).order;
+    if (typeof order !== "function") return { row: null, failed: true };
+    filtered = (order as (column: string, options: { ascending: boolean }) => unknown)
+      .call(filtered, read.orderBy, { ascending: false });
+    if (!isRecord(filtered)) return { row: null, failed: true };
+
+    const limit = (filtered as { limit?: unknown }).limit;
+    if (typeof limit !== "function") return { row: null, failed: true };
+    filtered = (limit as (count: number) => unknown).call(filtered, 1);
+    if (!isRecord(filtered)) return { row: null, failed: true };
+  }
+
+  const maybeSingle = (filtered as { maybeSingle?: unknown }).maybeSingle;
+  if (typeof maybeSingle !== "function") return { row: null, failed: true };
+  const answer = await (maybeSingle as () => PromiseLike<unknown>).call(filtered);
+  if (!isRecord(answer)) return { row: null, failed: true };
+  if (answer.error !== null && answer.error !== undefined) return { row: null, failed: true };
+  return { row: answer.data, failed: false };
+}
+
+/**
+ * The capability rows of one owner, read through the service role.
+ *
+ * `public.instagram_account_capabilities` is service-role only, so this read
+ * cannot be made by an account owner. The reader answers `null` when the read
+ * failed and never an empty list for a failure: an empty list would look
+ * exactly like the expected absence and would let a stale writer through.
+ */
+export type CapabilityFenceReader = (
+  userId: string,
+) => Promise<{ socialAccountId: string; credentialGeneration: number }[] | null>;
+
+/**
+ * The fence reader of the owner's capability rows.
+ */
+export function createCapabilityFenceReader(client: ServiceTableClient): CapabilityFenceReader {
+  return async (userId) => {
+    // The owner holds one row per Instagram account, so this is a LIST read.
+    // A single-row read of it fails for every owner with more than one
+    // account, and a fence that never captures is a fence that never holds.
+    const answer = await readServiceRows(client, {
+      table: "instagram_account_capabilities",
+      columns: "social_account_id, credential_generation",
+      filters: [["user_id", userId]],
+    });
+    if (answer.failed) return null;
+
+    const rows: { socialAccountId: string; credentialGeneration: number }[] = [];
+    for (const row of answer.rows) {
+      if (!isRecord(row)) return null;
+      const socialAccountId = row.social_account_id;
+      const credentialGeneration = row.credential_generation;
+      if (typeof socialAccountId !== "string" || typeof credentialGeneration !== "number") return null;
+      if (!Number.isFinite(credentialGeneration) || credentialGeneration < 0) return null;
+      rows.push({ socialAccountId, credentialGeneration });
+    }
+    return rows;
+  };
+}
+
+/**
+ * The login kind of one account, from server-owned provenance.
+ *
+ * `social_accounts.ig_auth_type` is a display column that the account owner
+ * can edit from the browser, so it is never proof of a login kind. The
+ * server-owned records are the ones the server wrote:
+ *
+ *  - the capability row, which holds the login kind the server recorded for
+ *    the account;
+ *  - the commit receipt, which holds the login kind the server recorded when
+ *    it committed the connection;
+ *  - the Facebook user credential binding, which exists only for a
+ *    page-linked account.
+ *
+ * An account that none of them knows is an account the server never
+ * described, and the caller certifies nothing for it: the owner reconnects,
+ * and the OAuth writer records the login kind with the connection.
+ *
+ * A failed read is a refusal and never an absent kind: the two are different
+ * facts and only one of them may be repaired.
+ */
+export async function readServerOwnedLoginKind(input: {
+  client: ServiceTableClient;
+  userId: string;
+  socialAccountId: string;
+}): Promise<{ loginKind: InstagramLoginKind | null; refusal: InstagramCapabilityRefusal | null }> {
+  const ownerFilter: ReadonlyArray<readonly [string, string]> = [
+    ["user_id", input.userId],
+    ["social_account_id", input.socialAccountId],
+  ];
+
+  const capability = await readServiceRow(input.client, {
+    table: "instagram_account_capabilities",
+    columns: "login_kind",
+    filters: ownerFilter,
+  });
+  if (capability.failed) return { loginKind: null, refusal: { code: null, reason: "read_failed" } };
+  const capabilityKind = loginKindOfRow(capability.row);
+  if (capabilityKind) return { loginKind: capabilityKind, refusal: null };
+
+  // The commit receipt of the connection. The page-linked flow commits the
+  // Page and its Instagram companion together, so the companion account is
+  // named by its own column.
+  for (const column of ["social_account_id", "companion_social_account_id"]) {
+    const receipt = await readServiceRow(input.client, {
+      table: "meta_oauth_attempt_receipts",
+      columns: "login_kind",
+      filters: [["user_id", input.userId], [column, input.socialAccountId]],
+      // One row per connection, so the newest one is the one that describes
+      // the account now.
+      orderBy: "committed_at",
+    });
+    if (receipt.failed) return { loginKind: null, refusal: { code: null, reason: "read_failed" } };
+    const receiptKind = loginKindOfRow(receipt.row);
+    if (receiptKind) return { loginKind: receiptKind, refusal: null };
+  }
+
+  // A Facebook user credential binding exists only for a page-linked
+  // account: the binding RPC refuses a direct account. Its presence is
+  // therefore proof of that login kind.
+  const binding = await readServiceRow(input.client, {
+    table: "facebook_user_credential_bindings",
+    columns: "credential_id",
+    filters: ownerFilter,
+  });
+  if (binding.failed) return { loginKind: null, refusal: { code: null, reason: "read_failed" } };
+  if (binding.row) return { loginKind: "page_linked", refusal: null };
+
+  return { loginKind: null, refusal: null };
+}
+
+/**
+ * The login kind a server-owned row states, when it states one.
+ */
+function loginKindOfRow(row: unknown): InstagramLoginKind | null {
+  if (!isRecord(row)) return null;
+  if (row.login_kind === "direct" || row.login_kind === "page_linked") return row.login_kind;
+  return null;
+}
+
+/**
+ * The capability fences of one owner, captured through the service role.
+ *
+ * A legacy writer calls this BEFORE it talks to Meta and before it
+ * overwrites the account row, because it does not know which of the owner's
+ * accounts it is about to write until the provider answers.
+ *
+ * A failed read is NOT an empty fence: it is a refusal, and the caller keeps
+ * the fallback of the module, which conditions the write on the live
+ * generation. That is the protection the project had before the fences
+ * existed.
+ */
+export async function captureOwnerCapabilityFences(
+  client: ServiceTableClient,
+  userId: string,
+): Promise<InstagramCapabilityFences | null> {
+  const captured = await captureCapabilityFences(createCapabilityFenceReader(client), userId);
+  if (captured.refusal) {
+    console.error("instagram capability fence refused:", {
+      event: "instagram_capability_fence_refused",
+      reason: captured.refusal.reason,
+    });
+    return null;
+  }
+  return captured.fences;
+}
+
+/**
+ * The capability fences of one owner.
+ *
+ * A failed read is a refusal and never an empty fence map. The caller then
+ * keeps the fallback of the module, which conditions the write on the live
+ * generation: that is the protection the project had before the fences
+ * existed, and it is never reported as a captured fence.
+ */
+export async function captureCapabilityFences(
+  readFences: CapabilityFenceReader,
+  userId: string,
+): Promise<{ fences: InstagramCapabilityFences | null; refusal: InstagramCapabilityRefusal | null }> {
+  const rows = await readFences(userId);
+  if (rows === null) {
+    return { fences: null, refusal: { code: null, reason: "read_failed" } };
+  }
+  const fences = new Map<string, InstagramCapabilityBaseline>();
+  for (const row of rows) {
+    fences.set(row.socialAccountId, {
+      present: true,
+      credentialGeneration: row.credentialGeneration,
+    });
+  }
+  return { fences, refusal: null };
+}
 
 /**
  * What Meta actually said about the permissions of the token we just
@@ -127,6 +480,16 @@ export interface CommitInstagramCapabilityInput {
   socialAccountId: string;
   loginKind: InstagramLoginKind;
   evidence: InstagramPermissionEvidence;
+  /**
+   * The capability state the caller observed BEFORE it changed anything.
+   *
+   * When it is present the write is conditioned on that observation, so a
+   * writer that resumed after a newer commit is refused instead of advancing
+   * the newer generation with its own stale token or permission read. When it
+   * is absent the module reads the live generation instead, which protects
+   * only the short interval between the RPCs.
+   */
+  baseline?: InstagramCapabilityBaseline | null;
   /** The generation reason recorded on the reconnect. */
   reason: string;
   now?: () => Date;
@@ -170,6 +533,11 @@ export interface CommitAndEnqueueOwnerCollectionInput {
    */
   facebookUserToken?: string | null;
   facebookUserTokenExpiresAt?: string | null;
+  /**
+   * The capability state the caller observed BEFORE it talked to Meta and
+   * before it overwrote the account row. See `InstagramCapabilityBaseline`.
+   */
+  baseline?: InstagramCapabilityBaseline | null;
   reason: string;
   now?: () => Date;
 }
@@ -188,7 +556,12 @@ export interface BootstrapInstagramCapabilityInput {
 }
 
 export interface InstagramCapabilityBootstrap {
-  /** True when this call wrote the record. */
+  /**
+   * True when this call left the account with an open credential generation.
+   *
+   * That is the case when this call wrote the record and when this call
+   * opened the generation of a record that a previous call left at zero.
+   */
   created: boolean;
   /** The live credential generation after the write. */
   generation: number | null;
@@ -224,7 +597,30 @@ export async function bootstrapInstagramCapability(
     return { created: false, generation: null, refusal: readRefusal };
   }
   if (current) {
-    return { created: false, generation: current.credentialGeneration, refusal: null };
+    // A row that never got its generation opened is NOT a finished record:
+    // the collection worker refuses a generation that is not above zero, so
+    // the account would stay unusable and every repair would skip it. The
+    // generation that the row holds is the fence of the repair, so a row
+    // that moved in between is refused instead of being reopened blindly.
+    if (current.credentialGeneration > 0) {
+      return { created: false, generation: current.credentialGeneration, refusal: null };
+    }
+    const opened = await recordReconnect({
+      rpc: input.rpc,
+      userId: input.userId,
+      socialAccountId: input.socialAccountId,
+      loginKind: input.loginKind,
+      reason: "capability_bootstrap",
+      expectedCredentialGeneration: current.credentialGeneration,
+    });
+    if (opened.refusal) {
+      return { created: false, generation: current.credentialGeneration, refusal: opened.refusal };
+    }
+    return {
+      created: true,
+      generation: opened.capability?.credentialGeneration ?? current.credentialGeneration,
+      refusal: null,
+    };
   }
 
   const created = await writeCapability(input.rpc, input.userId, input.socialAccountId, {
@@ -242,14 +638,14 @@ export async function bootstrapInstagramCapability(
   // A created row starts at generation zero and the collection worker
   // refuses a generation that is not above zero, so the new row is opened
   // once. This is what the protected commit does as well.
-  const opened = await recordReconnect(
-    input.rpc,
-    input.userId,
-    input.socialAccountId,
-    input.loginKind,
-    "capability_bootstrap",
-    created.capability.credentialGeneration,
-  );
+  const opened = await recordReconnect({
+    rpc: input.rpc,
+    userId: input.userId,
+    socialAccountId: input.socialAccountId,
+    loginKind: input.loginKind,
+    reason: "capability_bootstrap",
+    expectedCredentialGeneration: created.capability.credentialGeneration,
+  });
   if (opened.refusal) {
     return { created: false, generation: created.capability.credentialGeneration, refusal: opened.refusal };
   }
@@ -287,6 +683,7 @@ export async function commitAndEnqueueOwnerCollection(
     socialAccountId: input.socialAccountId,
     loginKind: input.loginKind,
     evidence: input.evidence,
+    baseline: input.baseline ?? null,
     reason: input.reason,
     now: input.now,
   });
@@ -452,23 +849,23 @@ async function writeCapability(
  * permission state to `unknown`, which is what makes a later permission
  * write legal.
  */
-async function recordReconnect(
-  rpc: ServiceRpcCaller,
-  userId: string,
-  socialAccountId: string,
-  loginKind: InstagramLoginKind,
-  reason: string,
-  expectedCredentialGeneration: number,
-): Promise<{ capability: InstagramAccountCapability | null; refusal: InstagramCapabilityRefusal | null }> {
+async function recordReconnect(input: {
+  rpc: ServiceRpcCaller;
+  userId: string;
+  socialAccountId: string;
+  loginKind: InstagramLoginKind;
+  reason: string;
+  expectedCredentialGeneration: number;
+}): Promise<{ capability: InstagramAccountCapability | null; refusal: InstagramCapabilityRefusal | null }> {
   let answer: unknown;
   try {
-    answer = await rpc(RECONNECT_RPC, {
-      p_user_id: userId,
-      p_social_account_id: socialAccountId,
+    answer = await input.rpc(RECONNECT_RPC, {
+      p_user_id: input.userId,
+      p_social_account_id: input.socialAccountId,
       p_payload: {
-        login_kind: loginKind,
-        reason,
-        expected_credential_generation: expectedCredentialGeneration,
+        login_kind: input.loginKind,
+        reason: input.reason,
+        expected_credential_generation: input.expectedCredentialGeneration,
       },
     });
   } catch {
@@ -495,51 +892,89 @@ async function recordReconnect(
  * refuses a generation that is not above zero. An account that already has a
  * row is reconnected, which opens a new generation and resets the permission
  * state, so a later permission write is legal.
+ *
+ * THE FENCE
+ *
+ * When the caller captured the capability state before it changed anything,
+ * the write is conditioned on that capture and the live generation is never
+ * read here. A writer that resumed after a newer commit is then refused by
+ * the database instead of advancing the newer generation with its own stale
+ * token or permission read.
+ *
+ * Without a capture the live generation is read here, which protects only
+ * the short interval between the RPCs.
  */
 async function openCapabilityRow(input: CommitInstagramCapabilityInput): Promise<{
   capability: InstagramAccountCapability | null;
   refusal: InstagramCapabilityRefusal | null;
   reconnect: boolean;
 }> {
-  const { capability: current, refusal: readRefusal } = await readCapability(
-    input.rpc,
-    input.userId,
-    input.socialAccountId,
-  );
-  if (readRefusal) return { capability: null, refusal: readRefusal, reconnect: false };
+  // A captured fence that saw a row: the write is conditioned on the
+  // generation the caller observed.
+  if (input.baseline?.present) {
+    return await reconnectCapabilityRow(input, input.baseline.credentialGeneration);
+  }
 
-  if (!current) {
-    const created = await writeCapability(input.rpc, input.userId, input.socialAccountId, {
-      login_kind: input.loginKind,
-      expected_credential_generation: 0,
-    });
-    if (created.refusal || !created.capability) {
-      return { capability: created.capability, refusal: created.refusal, reconnect: false };
-    }
-    const opened = await recordReconnect(
+  // Without a captured fence the live row is the fence, and it protects only
+  // the short interval between the RPCs.
+  if (!input.baseline) {
+    const { capability: current, refusal: readRefusal } = await readCapability(
       input.rpc,
       input.userId,
       input.socialAccountId,
-      input.loginKind,
-      input.reason,
-      created.capability.credentialGeneration,
     );
-    return {
-      capability: opened.capability ?? created.capability,
-      refusal: opened.refusal,
-      reconnect: false,
-    };
+    if (readRefusal) return { capability: null, refusal: readRefusal, reconnect: false };
+    if (current) return await reconnectCapabilityRow(input, current.credentialGeneration);
   }
 
-  const reconnected = await recordReconnect(
-    input.rpc,
-    input.userId,
-    input.socialAccountId,
-    input.loginKind,
-    input.reason,
-    current.credentialGeneration,
-  );
-  return { capability: reconnected.capability, refusal: reconnected.refusal, reconnect: true };
+  // The expected absence: the record may only be created while no record
+  // exists.
+  const created = await writeCapability(input.rpc, input.userId, input.socialAccountId, {
+    login_kind: input.loginKind,
+    expected_credential_generation: 0,
+  });
+  if (created.refusal || !created.capability) {
+    return { capability: created.capability, refusal: created.refusal, reconnect: false };
+  }
+  const opened = await recordReconnect({
+    rpc: input.rpc,
+    userId: input.userId,
+    socialAccountId: input.socialAccountId,
+    loginKind: input.loginKind,
+    reason: input.reason,
+    expectedCredentialGeneration: created.capability.credentialGeneration,
+  });
+  return {
+    capability: opened.capability ?? created.capability,
+    refusal: opened.refusal,
+    reconnect: false,
+  };
+}
+
+/**
+ * Opens the next generation of a capability row that already exists.
+ */
+async function reconnectCapabilityRow(
+  input: CommitInstagramCapabilityInput,
+  expectedCredentialGeneration: number,
+): Promise<{
+  capability: InstagramAccountCapability | null;
+  refusal: InstagramCapabilityRefusal | null;
+  reconnect: boolean;
+}> {
+  const reconnected = await recordReconnect({
+    rpc: input.rpc,
+    userId: input.userId,
+    socialAccountId: input.socialAccountId,
+    loginKind: input.loginKind,
+    reason: input.reason,
+    expectedCredentialGeneration,
+  });
+  return {
+    capability: reconnected.capability,
+    refusal: reconnected.refusal,
+    reconnect: true,
+  };
 }
 
 /**

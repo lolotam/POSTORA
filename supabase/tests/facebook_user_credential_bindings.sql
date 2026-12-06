@@ -1434,6 +1434,16 @@ BEGIN
   ));
   ASSERT (public.read_instagram_account_credential(igd, u_a)->>'token_expires_at') IS NOT NULL,
     'S12 the compatibility writer stores a zoned expiry';
+  -- The official Meta competitor discovery reads the binding through the
+  -- ACCOUNT read, so the binding the legacy writer creates has to be the one
+  -- that read finds, and it has to report the capability generation of the
+  -- account it belongs to. A write that reported success while the read
+  -- could not see the binding would leave the owner without a credential.
+  ASSERT (public.read_facebook_user_account_credential(u_a, igd)->>'found') = 'true',
+    'S12 the compatibility writer creates a binding the account read finds';
+  ASSERT (public.read_facebook_user_account_credential(u_a, igd)->>'capability_generation')::bigint
+           = (public.read_instagram_account_capability(igd, u_a)->>'credential_generation')::bigint,
+    'S12 the account read reports the capability generation of the account';
   PERFORM public.replace_instagram_account_credential(igd, u_a, jsonb_build_object(
     'credential_kind', 'facebook_user',
     'token', 'compatibility-expiry-cleared',

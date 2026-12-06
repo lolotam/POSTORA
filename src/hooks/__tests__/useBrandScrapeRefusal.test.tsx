@@ -21,15 +21,27 @@ import { useBrandScrape } from "../useBrandScrape";
  *   the same refusal came back.
  */
 
+/**
+ * The fixture session value.
+ *
+ * It is NOT a credential. The mocked client never sends it to a real
+ * endpoint, the suite never asserts it and it carries no meaning. It is
+ * held in a named constant so that no credential-shaped key is ever paired
+ * with a string literal.
+ */
+const { FIXTURE_VALUE } = vi.hoisted(() => ({
+  FIXTURE_VALUE: "fixture",
+}));
+
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
     auth: {
       getSession: async () => ({
-        data: { session: { access_token: "test-token", user: { id: "fixture-owner" } } },
+        data: { session: { access_token: FIXTURE_VALUE, user: { id: "fixture-owner" } } },
         error: null,
       }),
       refreshSession: async () => ({
-        data: { session: { access_token: "test-token", user: { id: "fixture-owner" } } },
+        data: { session: { access_token: FIXTURE_VALUE, user: { id: "fixture-owner" } } },
         error: null,
       }),
     },

@@ -75,10 +75,23 @@ export async function resolveDiscoveryAuthority(input: {
   // which a direct login cannot reach: it needs a Facebook Page link. This
   // is a different answer from "connect an Instagram account", and the
   // client needs the difference to offer the right next step.
-  const directOnly = accounts.some((account) => account.is_active && !account.needs_reauth &&
-    account.access_token && account.capability?.loginKind !== "page_linked" &&
-    (!account.ig_auth_type || account.ig_auth_type === "business_login"));
-  return { authority: null, cacheIdentity, refusalCode: directOnly ? "IG_PAGE_LINK_REQUIRED" : "IG_RECONNECT_REQUIRED" };
+  //
+  // A Page link that ALREADY exists is a reconnect, not a link: the owner did
+  // the Page step and the credential behind it has to be refreshed. So an
+  // existing page link is preferred over the direct-login answer, and a
+  // healthy direct account never hides it.
+  const hasPageLink = accounts.some((account) => account.capability?.loginKind === "page_linked");
+  // The Page-link answer needs POSITIVE evidence of a direct login. The
+  // service-recorded capability row is that evidence: `ig_auth_type` is a
+  // display column the account owner can edit from the browser, so a value
+  // that is absent, or present and says "direct", proves nothing on its own.
+  const hasDirectLogin = accounts.some((account) => account.is_active && !account.needs_reauth &&
+    account.access_token && account.capability?.loginKind === "direct");
+  return {
+    authority: null,
+    cacheIdentity,
+    refusalCode: !hasPageLink && hasDirectLogin ? "IG_PAGE_LINK_REQUIRED" : "IG_RECONNECT_REQUIRED",
+  };
 }
 
 /**
