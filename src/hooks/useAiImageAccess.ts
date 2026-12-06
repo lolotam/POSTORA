@@ -71,6 +71,11 @@ interface AccessRow {
 const asMode = (value: string): AiImageAccessMode | null =>
   value === "admin" || value === "paid" || value === "trial" ? value : null;
 
+// The window opens again on its own, but the screen only learns that from a
+// fresh read. The margin covers the clock difference between the browser and
+// the server, so the read happens just after the window reopened.
+const RETRY_MARGIN_MS = 1_000;
+
 export function useAiImageAccess(): AiImageAccess {
   const [data, setData] = useState<AiImageAccessData>(EMPTY_DATA);
   const [isLoading, setIsLoading] = useState(true);
@@ -121,6 +126,20 @@ export function useAiImageAccess(): AiImageAccess {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // A closed window blocks the generator until it opens again. The hook is
+  // mounted for as long as the page is, and the dialog does not remount it,
+  // so without this timer the button stayed disabled until the user reloaded
+  // the page. The read that follows re-arms the timer when the window is
+  // still closed.
+  useEffect(() => {
+    if (!data.retryAt) return;
+    const delay = Math.max(0, data.retryAt.getTime() - Date.now()) + RETRY_MARGIN_MS;
+    const timer = setTimeout(() => {
+      void refresh();
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [data.retryAt, refresh]);
 
   return { ...data, isLoading, refresh };
 }
