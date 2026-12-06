@@ -342,6 +342,18 @@ async function deleteDeviceStateRow(
 interface LiveDeviceStateRow {
   code_verifier?: unknown;
   expires_at?: unknown;
+  return_to?: unknown;
+}
+
+/** Reads the bounded work lease out of a stored attempt state. */
+function parseLeaseUntilMs(returnTo: unknown): number | undefined {
+  if (typeof returnTo !== "string" || !returnTo) return undefined;
+  try {
+    const parsed = JSON.parse(returnTo) as { leaseUntilMs?: unknown };
+    return typeof parsed?.leaseUntilMs === "number" ? parsed.leaseUntilMs : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -357,7 +369,7 @@ async function readLiveDeviceStateRow(
 ): Promise<LiveDeviceStateRow | null> {
   const liveCheck = await deps.admin
     .from("oauth_states")
-    .select("code_verifier, expires_at")
+    .select("code_verifier, expires_at, return_to")
     .eq("state", attemptId)
     .eq("provider_code", provider)
     .eq("scope_kind", "platform")
@@ -368,17 +380,23 @@ async function readLiveDeviceStateRow(
 }
 
 /**
- * True when a CAS nonce other than `ownCasVersion` still owns a live row:
- * another poll took the session over and its row must not be disturbed.
+ * True when another CAS nonce still holds an ACTIVE lease on the row.
+ *
+ * `expires_at` is the session deadline, NOT the lease deadline: a released
+ * lease restores it, so it alone cannot tell "another poll is working on this
+ * session right now" from "the session is still valid but nobody holds it".
+ * An active lease is `expires_at > now` AND `leaseUntilMs > now`.
  */
-function liveLeaseHeldByOther(
+function leaseHeldByOther(
   liveRow: LiveDeviceStateRow | null,
   ownCasVersion: string,
   nowMs: number,
 ): boolean {
   if (!liveRow) return false;
   if (liveRow.code_verifier === ownCasVersion) return false;
-  return new Date(String(liveRow.expires_at ?? "")).getTime() > nowMs;
+  if (!(new Date(String(liveRow.expires_at ?? "")).getTime() > nowMs)) return false;
+  const leaseUntilMs = parseLeaseUntilMs(liveRow.return_to);
+  return typeof leaseUntilMs === "number" && leaseUntilMs > nowMs;
 }
 
 /** Outcome of the atomic consume+save RPC for one leased device session. */
@@ -431,6 +449,176 @@ async function saveDeviceCredentials(
     };
   }
   return saved.data === true ? { kind: "saved" } : { kind: "refused" };
+}
+
+/**
+ * Fenced CAS refresh of a leased device session: rotates the CAS nonce and
+ * installs a fresh bounded work lease. Only the nonce that currently owns the
+ * row may take it over, so a concurrent poll never loses its ownership.
+ */
+async function claimDeviceStateLease(
+  deps: LoginDeps,
+  args: {
+    attemptId: string;
+    provider: OAuthProviderId;
+    userId: string;
+    expectedCasVersion: string;
+    newCasVersion: string;
+    attempt: LeasedDeviceAttemptState;
+    originalExpiresAtMs: number;
+    now: number;
+  },
+): Promise<boolean> {
+  const leaseUntilMs = args.now + POLL_LEASE_MS + 30_000;
+  const deadlineMs = Math.max(args.originalExpiresAtMs, leaseUntilMs);
+  const leasedState: LeasedDeviceAttemptState = {
+    ...args.attempt,
+    expiresAtMs: args.originalExpiresAtMs,
+    leaseUntilMs,
+    nextPollAt: args.now + Math.max(args.attempt.intervalSec * 1000, POLL_LEASE_MS),
+  };
+  const { data, error } = await deps.admin
+    .from("oauth_states")
+    .update({
+      return_to: JSON.stringify(leasedState),
+      code_verifier: args.newCasVersion,
+      // Ensure an in-flight leased poll has a bounded completion deadline
+      // enforced inside the SQL consume RPC.
+      expires_at: new Date(deadlineMs).toISOString(),
+    })
+    .eq("state", args.attemptId)
+    .eq("provider_code", args.provider)
+    .eq("scope_kind", "platform")
+    .eq("user_id", args.userId)
+    .eq("code_verifier", args.expectedCasVersion)
+    .gt("expires_at", new Date(args.now).toISOString())
+    .select("state")
+    .maybeSingle();
+  return !error && Boolean(data);
+}
+
+/** Result of persisting credentials the provider already issued. */
+type DeviceCredentialPersist =
+  | { kind: "saved" }
+  | { kind: "failed"; message: string; activeCasVersion: string }
+  | { kind: "exhausted"; activeCasVersion: string };
+
+/** Bounded rounds of ownership reconciliation before giving up on a save. */
+const MAX_CREDENTIAL_PERSIST_ROUNDS = 2;
+
+/**
+ * Persists credentials the provider already issued for a leased device session.
+ *
+ * The device code is single-use: once the provider issued the tokens, the only
+ * way to finish the sign-in is to store THOSE tokens. They must never be
+ * dropped (upstream cannot issue them twice) and they must never be parked in
+ * `oauth_states` - plaintext tokens belong in Vault only (ARCHITECTURE §37).
+ *
+ * The atomic RPC fences the consume on the row's CAS nonce AND on the row's
+ * lease, so this walks the ownership states until the save lands:
+ *  - we still own the row: refresh an expired lease (fenced CAS) and save;
+ *  - a replacement owns the row WITHOUT an active lease (it released the row,
+ *    or its lease expired): claim its nonce (fenced CAS) and save;
+ *  - a replacement owns the row WITH an active lease: the RPC still accepts the
+ *    current owner's nonce while that lease is live, so save under it. That
+ *    replacement polls the same single-use device code, so it holds the very
+ *    same tokens: no sign-in is lost either way.
+ */
+async function persistIssuedDeviceCredentials(
+  deps: LoginDeps,
+  args: {
+    attemptId: string;
+    provider: OAuthProviderId;
+    userId: string;
+    attempt: LeasedDeviceAttemptState;
+    originalExpiresAtMs: number;
+    ownCasVersion: string;
+    credentials: OAuthCredentials;
+    accountLabel: string | null;
+    expiresAt: string;
+  },
+): Promise<DeviceCredentialPersist> {
+  const { attemptId, provider, userId, attempt, originalExpiresAtMs } = args;
+  let activeCasVersion = args.ownCasVersion;
+
+  for (let round = 0; round < MAX_CREDENTIAL_PERSIST_ROUNDS; round++) {
+    const liveRow = await readLiveDeviceStateRow(deps, provider, attemptId, userId);
+    if (!liveRow) return { kind: "exhausted", activeCasVersion };
+    const now = deps.now();
+    if (!(new Date(String(liveRow.expires_at ?? "")).getTime() > now)) {
+      return { kind: "exhausted", activeCasVersion };
+    }
+    const ownerCasVersion = typeof liveRow.code_verifier === "string" ? liveRow.code_verifier : null;
+    if (!ownerCasVersion) return { kind: "exhausted", activeCasVersion };
+    const leaseUntilMs = parseLeaseUntilMs(liveRow.return_to);
+    const leaseIsLive = typeof leaseUntilMs === "number" && leaseUntilMs > now;
+
+    if (ownerCasVersion !== activeCasVersion) {
+      if (leaseIsLive) {
+        // The replacement holds an active lease: save under its nonce so the
+        // already-issued tokens are never dropped.
+        const saved = await saveDeviceCredentials(deps, {
+          attemptId,
+          provider,
+          userId,
+          expectedCodeVerifier: ownerCasVersion,
+          credentials: args.credentials,
+          accountLabel: args.accountLabel,
+          expiresAt: args.expiresAt,
+          nowIso: new Date(now).toISOString(),
+        });
+        if (saved.kind === "saved") return { kind: "saved" };
+        if (saved.kind === "failed") return { kind: "failed", message: saved.message, activeCasVersion };
+        // Refused: the replacement moved on, so re-read and decide again.
+        continue;
+      }
+      // Nobody holds the row: claim it with a fresh CAS nonce and lease.
+      const claimedCasVersion = crypto.randomUUID();
+      const claimed = await claimDeviceStateLease(deps, {
+        attemptId,
+        provider,
+        userId,
+        expectedCasVersion: ownerCasVersion,
+        newCasVersion: claimedCasVersion,
+        attempt,
+        originalExpiresAtMs,
+        now,
+      });
+      if (!claimed) continue;
+      activeCasVersion = claimedCasVersion;
+    } else if (!leaseIsLive) {
+      // We own the row but our bounded lease expired: refresh it before saving.
+      const refreshedCasVersion = crypto.randomUUID();
+      const refreshed = await claimDeviceStateLease(deps, {
+        attemptId,
+        provider,
+        userId,
+        expectedCasVersion: activeCasVersion,
+        newCasVersion: refreshedCasVersion,
+        attempt,
+        originalExpiresAtMs,
+        now,
+      });
+      if (!refreshed) continue;
+      activeCasVersion = refreshedCasVersion;
+    }
+
+    const saved = await saveDeviceCredentials(deps, {
+      attemptId,
+      provider,
+      userId,
+      expectedCodeVerifier: activeCasVersion,
+      credentials: args.credentials,
+      accountLabel: args.accountLabel,
+      expiresAt: args.expiresAt,
+      nowIso: new Date(deps.now()).toISOString(),
+    });
+    if (saved.kind === "saved") return { kind: "saved" };
+    if (saved.kind === "failed") return { kind: "failed", message: saved.message, activeCasVersion };
+    // Refused again: re-read and decide again (bounded by the round cap).
+  }
+
+  return { kind: "exhausted", activeCasVersion };
 }
 
 /** Cancels one (or all) pending platform device-login attempts for a specific admin. */
@@ -573,15 +761,8 @@ async function deleteRowOrRethrowLiveLease(
     if (!fresh.error && fresh.data) {
       const freshRow = fresh.data as { expires_at: string; return_to?: unknown };
       const freshExpiresMs = new Date(freshRow.expires_at).getTime();
-      let freshLeaseUntil = 0;
-      try {
-        const parsed = typeof freshRow.return_to === "string"
-          ? JSON.parse(freshRow.return_to) as { leaseUntilMs?: unknown }
-          : null;
-        if (typeof parsed?.leaseUntilMs === "number") freshLeaseUntil = parsed.leaseUntilMs;
-      } catch {
-        // Ignore corrupted return_to during expiry check.
-      }
+      // A corrupted return_to reads as "no lease" and never blocks the expiry.
+      const freshLeaseUntil = parseLeaseUntilMs(freshRow.return_to) ?? 0;
       if (
         (freshExpiresMs > originalExpiresAtMs && freshExpiresMs > currentMs) ||
         freshLeaseUntil > currentMs
@@ -720,31 +901,24 @@ export async function pollDeviceLogin(
   // SQL credential save completes or fails, while `expiresAtMs` stays pinned to
   // the original authorization deadline.
   const nextCasVersion = crypto.randomUUID();
-  const activeLeaseUntilMs = leaseStartNow + POLL_LEASE_MS + 30_000;
-  const leaseDeadlineMs = Math.max(originalExpiresAtMs, activeLeaseUntilMs);
+  const leaseDeadlineMs = Math.max(originalExpiresAtMs, leaseStartNow + POLL_LEASE_MS + 30_000);
   const leasedState: LeasedDeviceAttemptState = {
     ...attempt,
     expiresAtMs: originalExpiresAtMs,
-    leaseUntilMs: activeLeaseUntilMs,
+    leaseUntilMs: leaseStartNow + POLL_LEASE_MS + 30_000,
     nextPollAt: leaseStartNow + Math.max(attempt.intervalSec * 1000, POLL_LEASE_MS),
   };
-  const cas = await deps.admin
-    .from("oauth_states")
-    .update({
-      return_to: JSON.stringify(leasedState),
-      code_verifier: nextCasVersion,
-      // Ensure an in-flight leased poll starting near the end of its initial TTL
-      // has a bounded completion deadline enforced inside the SQL consume RPC.
-      expires_at: new Date(leaseDeadlineMs).toISOString(),
-    })
-    .eq("state", attemptId)
-    .eq("provider_code", provider)
-    .eq("scope_kind", "platform")
-    .eq("user_id", userId)
-    .eq("code_verifier", row.code_verifier)
-    .select("state")
-    .maybeSingle();
-  if (cas.error || !cas.data) {
+  const claimed = await claimDeviceStateLease(deps, {
+    attemptId,
+    provider,
+    userId,
+    expectedCasVersion: row.code_verifier,
+    newCasVersion: nextCasVersion,
+    attempt,
+    originalExpiresAtMs,
+    now: leaseStartNow,
+  });
+  if (!claimed) {
     throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
   }
 
@@ -877,88 +1051,42 @@ export async function pollDeviceLogin(
     throw new AiOAuthError("exchange_failed", saved.message);
   }
   if (saved.kind === "refused") {
-    // A refused save has three shapes that must stay distinguishable:
-    //  - a replacement lease rotated the CAS nonce and extended the row: another
-    //    poll owns the session now, so report poll_too_fast and never touch the row;
-    //  - only this worker's bounded lease expired while its own CAS nonce still owns
-    //    a live row and the provider already issued the credentials: the device code
-    //    is one-time, so re-polling upstream is not an option. Refresh the lease and
-    //    retry the SAME credentials under a fresh CAS nonce;
-    //  - anything else (row gone, expired or cancelled): invalid_state.
-    const liveRow = await readLiveDeviceStateRow(deps, provider, attemptId, userId);
-    const nowAfterSave = deps.now();
-    const liveExpiresMs = new Date(String(liveRow?.expires_at ?? "")).getTime();
-
-    if (liveRow && liveRow.code_verifier !== nextCasVersion && liveExpiresMs > nowAfterSave) {
-      throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
+    // The provider already issued the tokens, so the device code is spent: the
+    // credentials must be persisted now and never dropped (upstream cannot
+    // issue them twice, and they must not be parked in oauth_states).
+    const persisted = await persistIssuedDeviceCredentials(deps, {
+      attemptId,
+      provider,
+      userId,
+      attempt,
+      originalExpiresAtMs,
+      ownCasVersion: nextCasVersion,
+      credentials: outcome.credentials,
+      accountLabel: outcome.accountLabel,
+      expiresAt: outcome.expiresAt,
+    });
+    if (persisted.kind === "saved") {
+      return { status: "connected", accountLabel: outcome.accountLabel };
     }
-
-    if (
-      liveRow &&
-      liveRow.code_verifier === nextCasVersion &&
-      liveExpiresMs > nowAfterSave &&
-      originalExpiresAtMs > nowAfterSave
-    ) {
-      const retriedCasVersion = crypto.randomUUID();
-      const retryLeaseNow = deps.now();
-      const retryLeaseUntilMs = retryLeaseNow + POLL_LEASE_MS + 30_000;
-      const retryDeadlineMs = Math.max(originalExpiresAtMs, retryLeaseUntilMs);
-      const retryState: LeasedDeviceAttemptState = {
-        ...attempt,
-        expiresAtMs: originalExpiresAtMs,
-        leaseUntilMs: retryLeaseUntilMs,
-        nextPollAt: retryLeaseNow + Math.max(attempt.intervalSec * 1000, POLL_LEASE_MS),
-      };
-      // Fenced refresh: only the nonce that still owns the row may take it over.
-      const refreshed = await deps.admin
-        .from("oauth_states")
-        .update({
-          return_to: JSON.stringify(retryState),
-          code_verifier: retriedCasVersion,
-          expires_at: new Date(retryDeadlineMs).toISOString(),
-        })
-        .eq("state", attemptId)
-        .eq("provider_code", provider)
-        .eq("scope_kind", "platform")
-        .eq("user_id", userId)
-        .eq("code_verifier", nextCasVersion)
-        .gt("expires_at", new Date(retryLeaseNow).toISOString())
-        .select("state")
-        .maybeSingle();
-      if (refreshed.error || !refreshed.data) {
-        // Another poll rotated or deleted the row in between; only a live
-        // replacement owner may be reported as a poll already in progress.
-        const replacementRow = await readLiveDeviceStateRow(deps, provider, attemptId, userId);
-        if (liveLeaseHeldByOther(replacementRow, nextCasVersion, deps.now())) {
-          throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
-        }
-        throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
-      }
-
-      const retrySaved = await saveDeviceCredentials(deps, {
-        attemptId,
-        provider,
-        userId,
-        expectedCodeVerifier: retriedCasVersion,
-        credentials: outcome.credentials,
-        accountLabel: outcome.accountLabel,
-        expiresAt: outcome.expiresAt,
-        nowIso: new Date(deps.now()).toISOString(),
-      });
-      if (retrySaved.kind === "failed") {
-        await deleteDeviceStateRow(deps, attemptId, userId, retriedCasVersion).catch(() => {});
-        throw new AiOAuthError("exchange_failed", retrySaved.message);
-      }
-      if (retrySaved.kind === "saved") {
-        return { status: "connected", accountLabel: outcome.accountLabel };
-      }
-      const replacementRow = await readLiveDeviceStateRow(deps, provider, attemptId, userId);
-      if (liveLeaseHeldByOther(replacementRow, retriedCasVersion, deps.now())) {
+    if (persisted.kind === "failed") {
+      await deleteDeviceStateRow(deps, attemptId, userId, persisted.activeCasVersion).catch(() => {});
+      throw new AiOAuthError("exchange_failed", persisted.message);
+    }
+    // The save could not land. A spent single-use device code must not stay
+    // pollable, so drop the row this worker owns; if the delete misses, another
+    // worker may own a live lease on the row.
+    const deleted = await deleteDeviceStateRow(
+      deps,
+      attemptId,
+      userId,
+      persisted.activeCasVersion,
+    ).catch(() => false);
+    if (!deleted) {
+      const liveRow = await readLiveDeviceStateRow(deps, provider, attemptId, userId);
+      if (leaseHeldByOther(liveRow, persisted.activeCasVersion, deps.now())) {
         throw new AiOAuthError("poll_too_fast", "Device poll already in progress.");
       }
-      throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
     }
-
     throw new AiOAuthError("invalid_state", "device login session was cancelled or superseded");
   }
   return { status: "connected", accountLabel: outcome.accountLabel };

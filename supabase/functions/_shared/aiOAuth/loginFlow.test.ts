@@ -333,7 +333,7 @@ Deno.test("finishLogin anthropic posts JSON body and saves credentials through r
   const fetchCalls: Array<{ url: string; init: RequestInit }> = [];
   const deps: LoginDeps = {
     admin: admin as never,
-    fetch: tokenFetch({ access_token: "sk-ant-oat-test", refresh_token: "refresh-new", expires_in: 3600 }, fetchCalls),
+    fetch: tokenFetch({ access_token: "a1", refresh_token: "r1", expires_in: 3600 }, fetchCalls),
     now: () => 1_700_000_000_000,
   };
 
@@ -362,7 +362,7 @@ Deno.test("finishLogin anthropic posts JSON body and saves credentials through r
   assertEquals(save.args.p_expected_code_verifier, null);
   assertEquals(save.args.p_provider_code, OAUTH_PROVIDER_CODE.anthropic);
   const credentials = save.args.p_credentials as Record<string, unknown>;
-  assertEquals(credentials.refresh, "refresh-new");
+  assertEquals(credentials.refresh, "r1");
   assertEquals(credentials.expires, 1_700_000_000_000 + 3600 * 1000 - 300_000);
   assertEquals(save.args.p_expires_at, new Date(1_700_000_000_000 + 3600 * 1000 - 300_000).toISOString());
   assertEquals(save.args.p_oauth_provider, "anthropic");
@@ -1024,7 +1024,7 @@ Deno.test("Issue #567 round 3: disconnect during paused PKCE exchange fences fin
   await cancelPendingProviderLogins(deps, "anthropic");
   assertEquals(rows.length, 0);
 
-  resolveExchange(Response.json({ access_token: "sk-ant-race", refresh_token: "ref-race", expires_in: 3600 }));
+  resolveExchange(Response.json({ access_token: "a1", refresh_token: "r1", expires_in: 3600 }));
   const err = await assertRejects(() => inflightFinish, AiOAuthError);
   assertEquals(err.code, "invalid_state");
   assertEquals(rpcCalls.filter((c) => c.name === "save_ai_oauth_credentials").length, 0);
@@ -1906,7 +1906,7 @@ Deno.test("Issue #675 round 12 (7a945367): post-upstream pending expiry uses del
   assertEquals(rows[0]?.code_verifier, "cas-poll2");
 });
 
-Deno.test("Issue #675 round 14 (43ac4eba): a replacement lease that rotated the CAS nonce makes the refused save report poll_too_fast and keeps the replacement row untouched", async () => {
+Deno.test("Issue #675 round 14 (43ac4eba): a replacement lease that rotated the CAS nonce never discards the already-issued credentials", async () => {
   const start = 1_700_000_000_000;
   let nowMs = start;
   const originalExpiryMs = start + 10 * 60_000;
@@ -1936,7 +1936,8 @@ Deno.test("Issue #675 round 14 (43ac4eba): a replacement lease that rotated the 
     rpc: (name: string, args: Record<string, unknown>) => {
       if (name === "consume_state_and_save_ai_oauth_credentials" && !rotated) {
         rotated = true;
-        // A replacement poll rotated the CAS nonce and extended the lease while this poll was saving.
+        // A replacement poll rotated the CAS nonce and took an active lease while
+        // this poll was still finishing its upstream exchange.
         rows[0].code_verifier = "cas-replacement";
         rows[0].expires_at = new Date(start + 200_000).toISOString();
         rows[0].return_to = JSON.stringify({
@@ -1962,23 +1963,235 @@ Deno.test("Issue #675 round 14 (43ac4eba): a replacement lease that rotated the 
     },
   };
 
+  // The device code is single-use: the credentials this poll already holds must be
+  // stored, never dropped, even though a replacement poll owns the row now.
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-replacement-lease", "user-1");
+  assertEquals(res.status, "connected");
+  assertEquals(rows.length, 0, "the session row is consumed once the credentials are stored");
+  const consumeCalls = rpcCalls.filter((c) => c.name === "consume_state_and_save_ai_oauth_credentials");
+  assertEquals(consumeCalls.length, 2);
+  assertEquals(
+    consumeCalls[1]?.args.p_expected_code_verifier,
+    "cas-replacement",
+    "the retry must ride the current owner's live lease instead of dropping the credentials",
+  );
+  assertEquals(consumeCalls[1]?.args.p_credentials, {
+    access: "a1",
+    refresh: "r1",
+    expires: start + 3_300_000,
+  });
+});
+
+Deno.test("Issue #675 round 15: a replacement that released its lease lets this worker claim the row and still store the credentials", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start;
+  const originalExpiryMs = start + 10 * 60_000;
+  const { admin, rows, rpcCalls, queryFilters } = fakeAdmin([
+    {
+      state: "dev-released-lease",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-rl2",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  const baseRpc = admin.rpc.bind(admin);
+  let rotated = false;
+  const patchedAdmin = {
+    from: admin.from.bind(admin),
+    rpc: (name: string, args: Record<string, unknown>) => {
+      if (name === "consume_state_and_save_ai_oauth_credentials" && !rotated) {
+        rotated = true;
+        // The replacement poll released its lease (releasePollLease shape): the CAS
+        // nonce rotated, leaseUntilMs cleared, expires_at restored to the session
+        // deadline. Nobody holds the row, but the session is still valid.
+        rows[0].code_verifier = "cas-replacement";
+        rows[0].expires_at = new Date(originalExpiryMs).toISOString();
+        rows[0].return_to = JSON.stringify({
+          kind: "device_code",
+          provider: "kimi-coding",
+          deviceCode: "dc-rl2",
+          intervalSec: 5,
+          nextPollAt: start + 120_000,
+          expiresAtMs: originalExpiryMs,
+        });
+      }
+      return baseRpc(name, args);
+    },
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => nowMs,
+    fetch: () => {
+      nowMs = start + 85_000;
+      return Promise.resolve(Response.json({ access_token: "a1", refresh_token: "r1", expires_in: 3600 }));
+    },
+  };
+
+  const res = await pollDeviceLogin(deps, "kimi-coding", "dev-released-lease", "user-1");
+  assertEquals(res.status, "connected");
+  assertEquals(rows.length, 0, "the claimed session row is consumed once the credentials are stored");
+  const consumeCalls = rpcCalls.filter((c) => c.name === "consume_state_and_save_ai_oauth_credentials");
+  assertEquals(consumeCalls.length, 2);
+  assert(consumeCalls[1]?.args.p_expected_code_verifier !== "cas-replacement");
+  assert(
+    queryFilters.some(
+      (q) =>
+        q.op === "update" &&
+        q.filters.some((f) => f.column === "code_verifier" && f.value === "cas-replacement"),
+    ),
+    "the claim must be fenced on the current owner's CAS nonce",
+  );
+});
+
+Deno.test("Issue #675 round 15: a second save refusal spends the device code instead of leaving it pollable", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start;
+  const originalExpiryMs = start + 10 * 60_000;
+  const { admin, rows, rpcCalls } = fakeAdmin([
+    {
+      state: "dev-second-refusal",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-sr",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  const baseFrom = admin.from.bind(admin);
+  let updateCalls = 0;
+  const patchedAdmin = {
+    from: (table: string) => {
+      const builder = baseFrom(table);
+      const origUpdate = builder.update.bind(builder);
+      return {
+        ...builder,
+        update: (patch: Record<string, unknown>) => {
+          updateCalls += 1;
+          const inner = origUpdate(patch);
+          const origSelect = inner.select.bind(inner);
+          inner.select = (cols: string) => {
+            const s = origSelect(cols);
+            return {
+              maybeSingle: async () => {
+                const result = await s.maybeSingle();
+                // The refreshed lease expires again while the save waits on the lock.
+                if (updateCalls >= 2) nowMs = nowMs + 81_000;
+                return result;
+              },
+            };
+          };
+          return inner;
+        },
+      };
+    },
+    rpc: admin.rpc.bind(admin),
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => nowMs,
+    fetch: () => {
+      nowMs = start + 85_000;
+      return Promise.resolve(Response.json({ access_token: "a1", refresh_token: "r1", expires_in: 3600 }));
+    },
+  };
+
   const err = await assertRejects(
-    () => pollDeviceLogin(deps, "kimi-coding", "dev-replacement-lease", "user-1"),
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-second-refusal", "user-1"),
+    AiOAuthError,
+  );
+  assertEquals(err.code, "invalid_state");
+  assertEquals(rows.length, 0, "the spent single-use device code must not stay pollable");
+  const consumeCalls = rpcCalls.filter((c) => c.name === "consume_state_and_save_ai_oauth_credentials");
+  assertEquals(consumeCalls.length, 3, "the refused save, then one retry per bounded round");
+});
+
+Deno.test("Issue #675 round 15: an exhausted save reports poll_too_fast while another poll holds a live lease", async () => {
+  const start = 1_700_000_000_000;
+  let nowMs = start;
+  const originalExpiryMs = start + 10 * 60_000;
+  const { admin, rows } = fakeAdmin([
+    {
+      state: "dev-exhausted-replacement",
+      provider_code: "kimi-coding",
+      scope_kind: "platform",
+      user_id: "user-1",
+      code_verifier: "cas-0",
+      return_to: JSON.stringify({
+        kind: "device_code",
+        provider: "kimi-coding",
+        deviceCode: "dc-er",
+        intervalSec: 5,
+        nextPollAt: start,
+        expiresAtMs: originalExpiryMs,
+      }),
+      expires_at: new Date(originalExpiryMs).toISOString(),
+    },
+  ]);
+
+  const baseRpc = admin.rpc.bind(admin);
+  let rotated = false;
+  const patchedAdmin = {
+    from: admin.from.bind(admin),
+    rpc: (name: string, args: Record<string, unknown>) => {
+      if (name === "consume_state_and_save_ai_oauth_credentials" && !rotated) {
+        rotated = true;
+        // The replacement poll owns the row with an active lease...
+        rows[0].code_verifier = "cas-replacement";
+        rows[0].expires_at = new Date(start + 200_000).toISOString();
+        rows[0].return_to = JSON.stringify({
+          kind: "device_code",
+          provider: "kimi-coding",
+          deviceCode: "dc-er",
+          intervalSec: 5,
+          nextPollAt: start + 120_000,
+          leaseUntilMs: start + 200_000,
+          expiresAtMs: originalExpiryMs,
+        });
+      }
+      if (name === "consume_state_and_save_ai_oauth_credentials") {
+        // ...but the storage keeps refusing, so nothing can be persisted.
+        return { data: false, error: null };
+      }
+      return baseRpc(name, args);
+    },
+  };
+
+  const deps: LoginDeps = {
+    admin: patchedAdmin as never,
+    now: () => nowMs,
+    fetch: () => {
+      nowMs = start + 85_000;
+      return Promise.resolve(Response.json({ access_token: "a1", refresh_token: "r1", expires_in: 3600 }));
+    },
+  };
+
+  const err = await assertRejects(
+    () => pollDeviceLogin(deps, "kimi-coding", "dev-exhausted-replacement", "user-1"),
     AiOAuthError,
   );
   assertEquals(err.code, "poll_too_fast");
-  assertEquals(err.code === "invalid_state", false);
-  assertEquals(rows.length, 1, "the replacement poll's session row must survive the refused save");
-  assertEquals(rows[0]?.code_verifier, "cas-replacement", "the replacement CAS nonce must not be rotated");
-  const replacementState = JSON.parse(String(rows[0]?.return_to)) as {
-    leaseUntilMs?: number;
-    nextPollAt?: number;
-  };
-  assertEquals(replacementState.leaseUntilMs, start + 200_000, "the replacement lease must not be cleared");
-  assertEquals(replacementState.nextPollAt, start + 120_000);
-  assertEquals(
-    rpcCalls.filter((c) => c.name === "consume_state_and_save_ai_oauth_credentials").length,
-    1,
-    "no fenced retry may run while a replacement lease owns the row",
-  );
+  assertEquals(rows.length, 1, "the replacement poll's row must survive");
+  assertEquals(rows[0]?.code_verifier, "cas-replacement");
 });
