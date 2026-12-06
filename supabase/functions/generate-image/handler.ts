@@ -96,6 +96,37 @@ async function kickWorker(): Promise<void> {
 }
 
 /**
+ * A refusal that never reached a provider.
+ *
+ * AGENTS.md rule 4: every early return that refuses work writes a log row.
+ * Without one the refusal exists only in the console, so the database cannot
+ * say why a user was turned away.
+ */
+async function logRefusal(
+  supabaseAdmin: SupabaseClient,
+  row: { userId: string; reason: string; errorCode: string; source: string; level?: "warn" | "error" },
+): Promise<void> {
+  try {
+    await supabaseAdmin.from("system_logs").insert({
+      level: row.level ?? "warn",
+      category: "ai",
+      source: "generate-image",
+      message: `Image generation refused: ${row.reason}`,
+      user_id: row.userId,
+      metadata: {
+        feature: "image_generation",
+        error_code: row.errorCode,
+        reason: row.reason,
+        source: row.source,
+        success: false,
+      },
+    });
+  } catch (logErr) {
+    console.error("Failed to log image generation refusal:", logErr);
+  }
+}
+
+/**
  * A generation on the user's own Higgsfield account.
  *
  * Nothing here touches the plan windows or the Free trial: the user pays
@@ -112,16 +143,48 @@ async function handleOwnAccount(
   try {
     credential = await resolveHiggsfieldCredential(supabaseAdmin, userId, { require: "byo" });
   } catch (err) {
-    if (err instanceof HiggsfieldAuthError) return byoNotConnectedResponse(err.message);
+    if (err instanceof HiggsfieldAuthError) {
+      await logRefusal(supabaseAdmin, {
+        userId,
+        reason: "higgsfield_account_not_connected",
+        errorCode: "ai_byo_not_connected",
+        source: "byo",
+      });
+      return byoNotConnectedResponse(err.message);
+    }
     throw err;
   }
 
-  if (!request.requestedModel) return modelRequiredResponse();
+  if (!request.requestedModel) {
+    await logRefusal(supabaseAdmin, {
+      userId,
+      reason: "own_account_model_missing",
+      errorCode: "ai_model_required",
+      source: "byo",
+    });
+    return modelRequiredResponse();
+  }
   const ownModel = await findOwnHiggsfieldImageModel(supabaseAdmin, userId, credential, request.requestedModel);
-  if (!ownModel) return modelNotAvailableResponse();
+  if (!ownModel) {
+    await logRefusal(supabaseAdmin, {
+      userId,
+      reason: "own_account_model_unavailable",
+      errorCode: "ai_model_not_available",
+      source: "byo",
+    });
+    return modelNotAvailableResponse();
+  }
 
   const limits = await checkByoGenerationLimits(supabaseAdmin, userId);
-  if (!limits.allowed) return byoRateLimitedResponse(limits.error ?? "Rate limit exceeded");
+  if (!limits.allowed) {
+    await logRefusal(supabaseAdmin, {
+      userId,
+      reason: "own_account_rate_limited",
+      errorCode: "ai_rate_limited",
+      source: "byo",
+    });
+    return byoRateLimitedResponse(limits.error ?? "Rate limit exceeded");
+  }
 
   if (request.wantsAsync) {
     const args = buildEnqueueArgs(userId, {
@@ -165,7 +228,16 @@ async function handleOwnAccount(
       byoModel: { modelId: ownModel.id, metadata: ownModel.metadata },
     },
   );
-  if (run.kind === "refused") return errorResponse(run.message, run.status);
+  if (run.kind === "refused") {
+    await logRefusal(supabaseAdmin, {
+      userId,
+      reason: "own_account_run_refused",
+      errorCode: "ai_no_active_image_model",
+      source: "byo",
+      level: "error",
+    });
+    return errorResponse(run.message, run.status);
+  }
   if (run.kind === "outcome_unknown") {
     return jsonResponse({ success: false, error_code: "ai_outcome_unknown",
       message: "The image provider did not confirm the result. Check your Higgsfield history before trying again." }, 200);
@@ -222,20 +294,46 @@ async function handlePlatform(
 
   if (error || !data) {
     console.error("[generate-image] admission failed:", error?.message ?? "no answer");
+    await logRefusal(supabaseAdmin, {
+      userId,
+      reason: "admission_unavailable",
+      errorCode: "ai_admission_unavailable",
+      source: route,
+      level: "error",
+    });
     return admissionUnavailableResponse();
   }
   const admission = parseAdmission(data);
   if (!admission) {
     console.error("[generate-image] admission answer unreadable");
+    await logRefusal(supabaseAdmin, {
+      userId,
+      reason: "admission_answer_unreadable",
+      errorCode: "ai_admission_unavailable",
+      source: route,
+      level: "error",
+    });
     return admissionUnavailableResponse();
   }
 
   if (admission.outcome === "trial_exhausted") {
     console.log("[generate-image] trial exhausted for user:", userId);
+    await logRefusal(supabaseAdmin, {
+      userId,
+      reason: "free_trial_exhausted",
+      errorCode: "ai_image_trial_exhausted",
+      source: route,
+    });
     return trialExhaustedResponse(admission);
   }
   if (admission.outcome === "rate_limited") {
     console.log("[generate-image] rate limited for user:", userId, "window:", admission.blockReason);
+    await logRefusal(supabaseAdmin, {
+      userId,
+      reason: `plan_window_closed_${admission.blockReason}`,
+      errorCode: "ai_rate_limited",
+      source: route,
+    });
     return rateLimitedResponse(admission);
   }
   if (admission.outcome === "replayed") {
@@ -294,7 +392,16 @@ async function handlePlatform(
       },
     );
     kind = run.kind;
-    if (run.kind === "refused") return errorResponse(run.message, run.status);
+    if (run.kind === "refused") {
+      await logRefusal(supabaseAdmin, {
+        userId,
+        reason: "no_active_image_model",
+        errorCode: "ai_no_active_image_model",
+        source: route,
+        level: "error",
+      });
+      return errorResponse(run.message, run.status);
+    }
     if (run.kind === "outcome_unknown") {
       return jsonResponse({ success: false, error_code: "ai_outcome_unknown",
         message: "The image provider did not confirm the result. Check your Higgsfield history before trying again." }, 200);

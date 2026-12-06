@@ -158,6 +158,12 @@ function run(body: unknown, opts: Partial<FakeOptions> = {}) {
 const rpcArgs = (calls: Calls, name: string) => calls.rpcs.find(([n]) => n === name)?.[1] as
   Record<string, unknown> | undefined;
 
+/** The refusal rows the handler writes, newest last. */
+const refusalLogs = (calls: Calls) =>
+  calls.inserts
+    .filter(([table]) => table === "system_logs")
+    .map(([, row]) => row as { level: string; metadata: { error_code?: string; reason?: string } });
+
 Deno.test("sync success: 200 { imageUrl, description } with rate-limit headers", async () => {
   const { res, json, calls } = await run({ prompt: "a cat" });
   assertEquals(res.status, 200);
@@ -324,4 +330,74 @@ Deno.test("an own-account request over the cap answers 429", async () => {
   assertEquals(res.status, 429);
   assertEquals(json.error_code, "ai_rate_limited");
   assertEquals(calls.rpcs.filter(([name]) => name === "enqueue_ai_image_job").length, 0);
+});
+
+// AGENTS.md rule 4: every early return that refuses work writes a log row.
+// Without one the refusal exists only in the console.
+
+Deno.test("an own-account request without a model writes a refusal log", async () => {
+  const { calls } = await run({ prompt: "a cat", source: "byo" }, { byoConnected: true });
+
+  const logs = refusalLogs(calls);
+  assertEquals(logs.length, 1);
+  assertEquals(logs[0].metadata.error_code, "ai_model_required");
+  assertEquals(logs[0].metadata.reason, "own_account_model_missing");
+});
+
+Deno.test("an own-account request for an unknown model writes a refusal log", async () => {
+  const { calls } = await run({ prompt: "a cat", source: "byo", model: "other-model" }, {
+    byoConnected: true,
+    byoModels: [{ id: "my-model", name: "My Model", aspectRatios: ["1:1"], metadata: {} }],
+  });
+
+  const logs = refusalLogs(calls);
+  assertEquals(logs.length, 1);
+  assertEquals(logs[0].metadata.error_code, "ai_model_not_available");
+  assertEquals(logs[0].metadata.reason, "own_account_model_unavailable");
+});
+
+Deno.test("an own-account request without a connection writes a refusal log", async () => {
+  const { calls } = await run({ prompt: "a cat", source: "byo", model: "my-model" }, {
+    byoConnected: false,
+  });
+
+  const logs = refusalLogs(calls);
+  assertEquals(logs.length, 1);
+  assertEquals(logs[0].metadata.error_code, "ai_byo_not_connected");
+});
+
+Deno.test("a spent Free trial writes a refusal log", async () => {
+  const { calls } = await run({ prompt: "a cat" }, {
+    admission: { outcome: "trial_exhausted", trial_limit: 3, trial_used: 3 },
+  });
+
+  const logs = refusalLogs(calls);
+  assertEquals(logs.length, 1);
+  assertEquals(logs[0].metadata.error_code, "ai_image_trial_exhausted");
+});
+
+Deno.test("a closed plan window writes a refusal log", async () => {
+  const { calls } = await run({ prompt: "a cat" }, {
+    admission: {
+      outcome: "rate_limited",
+      block_reason: "daily",
+      limit_hour: 10,
+      limit_day: 20,
+      remaining_hour: 4,
+      remaining_day: 0,
+      retry_after_seconds: 900,
+    },
+  });
+
+  const logs = refusalLogs(calls);
+  assertEquals(logs.length, 1);
+  assertEquals(logs[0].metadata.error_code, "ai_rate_limited");
+});
+
+Deno.test("an admission error writes a refusal log", async () => {
+  const { calls } = await run({ prompt: "a cat" }, { admissionError: "connection reset" });
+
+  const logs = refusalLogs(calls);
+  assertEquals(logs.length, 1);
+  assertEquals(logs[0].metadata.error_code, "ai_admission_unavailable");
 });
