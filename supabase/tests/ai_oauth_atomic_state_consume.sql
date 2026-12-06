@@ -41,6 +41,10 @@
 --       their target BEFORE any mutation: the database name, the ownership
 --       marker and a per-run guard token (public.aoasc_run_guard) that only
 --       this run created.
+--
+--       A session-level advisory lock serializes the suite on its database:
+--       a second invocation fails immediately instead of fighting over the
+--       same fixtures.
 -- ============================================================================
 
 \set ON_ERROR_STOP on
@@ -98,6 +102,23 @@ BEGIN
   END IF;
 END $aoasc_disposable_guard$;
 
+-- SERIALIZE THE SUITE.
+--
+-- Two invocations of this file on the same database would fight over the same
+-- fixtures: the temporary provider, the 'xai' connection, the guard table and
+-- the Vault secrets. A session-level, NON-BLOCKING advisory lock makes the
+-- second invocation fail loudly instead of corrupting the first one.
+--
+-- It is taken BEFORE any fixture is created, cleaned or read, and it is
+-- released at the very end. The lock is session-level (not transaction-level),
+-- so it survives the commits this file makes.
+DO $aoasc_suite_lock$
+BEGIN
+  IF NOT pg_try_advisory_lock(hashtext('ai_oauth_atomic_state_consume_suite'), 1) THEN
+    RAISE EXCEPTION 'FAIL: another ai_oauth_atomic_state_consume.sql invocation is already active on this database';
+  END IF;
+END $aoasc_suite_lock$;
+
 -- THE SHARED CLEANUP.
 --
 -- ONE function for the preflight AND the final cleanup, so the two can never
@@ -148,13 +169,16 @@ BEGIN
     DELETE FROM vault.secrets WHERE id = ANY(v_secret_ids);
   END IF;
 
-  -- ORPHANED FIXTURE SECRETS, matched EXACTLY.
+  -- ORPHANED FIXTURE SECRETS, matched BYTE-EXACTLY.
   --
-  -- The payloads below are the complete set this suite stores in the Vault
-  -- (every p_credentials / refresh payload it passes). A secret is only
-  -- recovered when its content is byte-for-byte one of them: a substring
-  -- match would delete a real secret that merely mentions 'aoasc-', and a
-  -- non-JSON secret must not make the cast fail.
+  -- The RPC stores the credentials as p_credentials::text, so the stored
+  -- bytes are the CANONICAL jsonb text of the payload. The list below is the
+  -- complete set of payloads this suite stores, each written as
+  -- '...'::jsonb::text so the comparison is against the very same canonical
+  -- form the RPC writes. The stored secret is compared as TEXT: it is never
+  -- parsed, never normalized and never matched by a substring, so a real
+  -- 'ai_oauth_xai' secret - or one that merely mentions 'aoasc-' in an
+  -- unknown field - is never deleted here.
   IF to_regclass('vault.secrets') IS NOT NULL
      AND to_regclass('vault.decrypted_secrets') IS NOT NULL THEN
     DELETE FROM vault.secrets s
@@ -166,22 +190,18 @@ BEGIN
        AND EXISTS (
          SELECT 1 FROM vault.decrypted_secrets ds
           WHERE ds.id = s.id
-            AND CASE
-                  WHEN pg_input_is_valid(ds.decrypted_secret, 'jsonb')
-                    THEN ds.decrypted_secret::jsonb IN (
-                      '{"access":"aoasc-a-exp","refresh":"aoasc-r-exp","expires":50}'::jsonb,
-                      '{"access":"aoasc-a1","refresh":"aoasc-r1","expires":100}'::jsonb,
-                      '{"access":"aoasc-a2","refresh":"aoasc-r2","expires":200}'::jsonb,
-                      '{"access":"aoasc-a3","refresh":"aoasc-r3","expires":300}'::jsonb,
-                      '{"access":"aoasc-a-stale","refresh":"aoasc-r-stale","expires":400}'::jsonb,
-                      '{"access":"aoasc-a-exp-lease","refresh":"aoasc-r-exp-lease","expires":400}'::jsonb,
-                      '{"access":"aoasc-a-dev","refresh":"aoasc-r-dev","expires":500}'::jsonb,
-                      '{"access":"aoasc-x","refresh":"aoasc-late","expires":1}'::jsonb,
-                      '{"access":"aoasc-a-race","refresh":"aoasc-r-race","expires":999}'::jsonb,
-                      '{"access":"aoasc-a-rl","refresh":"aoasc-r-rl","expires":999}'::jsonb
-                    )
-                  ELSE false
-                END
+            AND ds.decrypted_secret IN (
+              '{"access":"aoasc-a-exp","refresh":"aoasc-r-exp","expires":50}'::jsonb::text,
+              '{"access":"aoasc-a1","refresh":"aoasc-r1","expires":100}'::jsonb::text,
+              '{"access":"aoasc-a2","refresh":"aoasc-r2","expires":200}'::jsonb::text,
+              '{"access":"aoasc-a3","refresh":"aoasc-r3","expires":300}'::jsonb::text,
+              '{"access":"aoasc-a-stale","refresh":"aoasc-r-stale","expires":400}'::jsonb::text,
+              '{"access":"aoasc-a-exp-lease","refresh":"aoasc-r-exp-lease","expires":400}'::jsonb::text,
+              '{"access":"aoasc-a-dev","refresh":"aoasc-r-dev","expires":500}'::jsonb::text,
+              '{"access":"aoasc-x","refresh":"aoasc-late","expires":1}'::jsonb::text,
+              '{"access":"aoasc-a-race","refresh":"aoasc-r-race","expires":999}'::jsonb::text,
+              '{"access":"aoasc-a-rl","refresh":"aoasc-r-rl","expires":999}'::jsonb::text
+            )
        );
   END IF;
 
@@ -949,5 +969,16 @@ SELECT extensions.dblink_disconnect('aoasc_sess_2');
 -- Leave nothing behind - but only what THIS suite owns. The SAME shared
 -- cleanup function the preflight used, so the two can never drift apart.
 SELECT pg_temp.aoasc_cleanup_fixtures();
+
+-- RELEASE THE SUITE LOCK (and prove it was held).
+DO $aoasc_suite_unlock$
+DECLARE
+  v_released boolean;
+BEGIN
+  v_released := pg_advisory_unlock(hashtext('ai_oauth_atomic_state_consume_suite'), 1);
+  IF NOT v_released THEN
+    RAISE EXCEPTION 'FAIL: the suite advisory lock was not held, so the lock accounting is broken';
+  END IF;
+END $aoasc_suite_unlock$;
 
 \echo '=== ai_oauth_atomic_state_consume: ALL CHECKS PASSED ==='

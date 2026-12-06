@@ -388,36 +388,112 @@ PSQL_COMMON=(-X --set=ON_ERROR_STOP=1)
 echo "db-harness: maintenance database : $MAINT_DB"
 echo "db-harness: harness database     : $HARNESS_DB_NAME (dropped + recreated)"
 
+# THE OWNERSHIP STATUS OF A DATABASE.
+#
+# The status is computed IN SQL and is exactly one of three values:
+#   absent  - no database with that name
+#   owned   - the database carries the 'postora_disposable_harness' marker
+#   foreign - the database exists and is NOT ours
+#
+# The marker comparison is EXACT, so a comment that merely CONTAINS the marker
+# (or is nothing but newlines) is 'foreign', never 'owned'. Nothing here
+# depends on the shell trimming a newline: the decision is the SQL's.
+db_ownership_status() {
+  local target_db="$1"
+  psql "${PSQL_COMMON[@]}" "$DB_URL" -Atqc \
+    "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = '$target_db') THEN 'absent' WHEN (SELECT pg_catalog.shobj_description(oid, 'pg_database') FROM pg_catalog.pg_database WHERE datname = '$target_db') IS NOT DISTINCT FROM 'postora_disposable_harness' THEN 'owned' ELSE 'foreign' END" \
+    2>/dev/null
+}
+
+# DROP A DISPOSABLE DATABASE, BUT ONLY IF IT IS OURS.
+#
+#   owned   -> drop it
+#   absent  -> nothing to do (never drop)
+#   foreign -> refuse: the harness must never drop a database somebody else
+#              owns, not even one that merely looks disposable
+drop_owned_disposable_db() {
+  local target_db="$1"
+  local status
+  status="$(db_ownership_status "$target_db")" \
+    || fail 2 "could not read the ownership status of database '$target_db' from DB_URL"
+  case "$status" in
+    owned)
+      psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "drop database \"$target_db\" with (force)"
+      ;;
+    absent)
+      : # nothing to drop
+      ;;
+    foreign)
+      fail 2 "REFUSING: database '$target_db' is not owned by this harness (no 'postora_disposable_harness' marker). Drop or rename it manually, or choose a fresh disposable name."
+      ;;
+    * )
+      fail 2 "REFUSING: the ownership status of database '$target_db' is not one of absent/owned/foreign (got '$status')"
+      ;;
+  esac
+}
+
 # RECREATE A DISPOSABLE DATABASE, SAFELY.
 #
 # The harness drops and creates databases, so it must never drop a database
 # that somebody else owns. The ownership marker (a database comment) is the
-# proof: a database that already exists WITHOUT it is refused BEFORE the DROP.
+# proof:
+#   * 'absent'  -> create a fresh one and install it
+#   * 'owned'   -> the old one is ours: replace it
+#   * 'foreign' -> refuse, and touch nothing
 #
-#   * no database with that name  -> the drop is a no-op, then create + stamp
-#   * the 'postora_disposable_harness' marker -> drop, recreate, re-stamp
-#   * anything else -> refuse, and touch nothing
-#
-# Used for the harness database AND for the isolated suite database, so both
-# go through exactly the same ownership check.
+# The fresh database is created and stamped FIRST under a staging name of its
+# own, and only then installed under the target name with a RENAME. A rename
+# is atomic and refuses to overwrite an existing database, so an interrupted
+# run - or a race with another process that created an unmarked database in
+# the meantime - leaves the target exactly as it was, and never leaves the
+# target missing.
 recreate_disposable_db() {
   local target_db="$1"
-  local marker
-  if ! marker="$(psql "${PSQL_COMMON[@]}" "$DB_URL" -Atqc \
-    "SELECT coalesce(pg_catalog.shobj_description(oid, 'pg_database'), '<unmarked>') FROM pg_catalog.pg_database WHERE datname = '$target_db'" \
-    2>/dev/null)"; then
-    fail 2 "could not read the ownership marker of database '$target_db' from DB_URL"
+  local status stg_db
+  status="$(db_ownership_status "$target_db")" \
+    || fail 2 "could not read the ownership status of database '$target_db' from DB_URL"
+  case "$status" in
+    absent|owned) : ;;
+    foreign)
+      fail 2 "REFUSING: database '$target_db' already exists without the 'postora_disposable_harness' ownership marker. Drop or rename it manually, or choose a fresh disposable name."
+      ;;
+    * )
+      fail 2 "REFUSING: the ownership status of database '$target_db' is not one of absent/owned/foreign (got '$status')"
+      ;;
+  esac
+
+  stg_db="postora_stg_$$_$(date +%s)_harness"
+  if [ "${#stg_db}" -gt "$MAX_IDENT_LEN" ]; then
+    fail 2 "REFUSING: the staging database name '$stg_db' is ${#stg_db} bytes, exceeding PostgreSQL max_identifier_length ($MAX_IDENT_LEN)"
   fi
-  if [ -n "$marker" ] && [ "$marker" != "postora_disposable_harness" ]; then
-    fail 2 "REFUSING: database '$target_db' already exists without the 'postora_disposable_harness' ownership marker. Drop or rename it manually, or choose a fresh disposable name."
+  if [ "$stg_db" = "$MAINT_DB" ] || [ "$stg_db" = "$target_db" ]; then
+    fail 2 "REFUSING: the staging database name '$stg_db' collides with the maintenance or the target database"
   fi
-  psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "drop database if exists \"$target_db\" with (force)"
-  psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "create database \"$target_db\""
-  # COMMENT ON DATABASE names the database explicitly, so the session's current
-  # database does not matter; this runs over DB_URL (the maintenance database)
-  # on purpose, to keep the harness URL untouched.
-  psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
-    -c "comment on database \"$target_db\" is 'postora_disposable_harness'"
+
+  psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "create database \"$stg_db\"" \
+    || fail 2 "could not create the staging database '$stg_db'"
+  if ! psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
+    -c "comment on database \"$stg_db\" is 'postora_disposable_harness'"; then
+    drop_owned_disposable_db "$stg_db" || true
+    fail 2 "could not stamp the staging database '$stg_db'"
+  fi
+
+  if [ "$status" = "owned" ]; then
+    # The old disposable database is ours: drop it (ownership re-verified
+    # inside the helper) before the fresh one takes its place.
+    if ! drop_owned_disposable_db "$target_db"; then
+      drop_owned_disposable_db "$stg_db" || true
+      fail 2 "could not drop the disposable database '$target_db'"
+    fi
+  fi
+
+  # 'absent' -> no drop at all: the rename simply fails if another process
+  # created an unmarked database in the meantime, and nothing is destroyed.
+  if ! psql "${PSQL_COMMON[@]}" "$DB_URL" -q \
+    -c "alter database \"$stg_db\" rename to \"$target_db\""; then
+    drop_owned_disposable_db "$stg_db" || true
+    fail 2 "could not install the disposable database '$target_db'"
+  fi
 }
 
 # --- 1. baseline contract, validated BEFORE touching the server ------------
@@ -1086,7 +1162,7 @@ for s in "${SUITES[@]}" "${ISOLATED_SUITES[@]}"; do
     esac
   fi
   if [ "$ISOLATED" -eq 1 ]; then
-    psql "${PSQL_COMMON[@]}" "$DB_URL" -q -c "drop database \"$ISOLATED_DB_NAME\" with (force)"
+    drop_owned_disposable_db "$ISOLATED_DB_NAME"
   fi
 done
 
