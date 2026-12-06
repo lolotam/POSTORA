@@ -13,16 +13,9 @@ gsap.registerPlugin(ScrollTrigger, useGSAP);
 const STICK_TOP_REM = 6;
 const STACK_STEP_PX = 18;
 
-// Card tint per gradient key, for the large icon panel on the card.
-const PANEL: Record<GradientKey, string> = {
-  sky: "from-sky-500/15 to-cyan-400/10",
-  emerald: "from-emerald-500/15 to-teal-400/10",
-  violet: "from-violet-500/15 to-fuchsia-400/10",
-  amber: "from-amber-500/15 to-orange-400/10",
-  rose: "from-rose-500/15 to-pink-400/10",
-  indigo: "from-indigo-500/15 to-blue-400/10",
-  cyan: "from-cyan-500/15 to-sky-400/10",
-};
+// Side illustration per card (generated with Higgsfield), served from public/landing.
+const ART_WIDTH = 480;
+const ART_HEIGHT = 600;
 
 interface Feature {
   key: "publish" | "agent" | "comments" | "workflow" | "analytics";
@@ -151,7 +144,10 @@ export default function LandingFeatures() {
           >
             <article className="feat-card grid origin-top gap-6 rounded-3xl border border-border bg-card p-6 shadow-xl md:grid-cols-[1fr_200px] md:p-10">
               <div>
-                <span className="text-sm font-semibold text-muted-foreground">{`0${i + 1} / 0${features.length}`}</span>
+                <div className="flex items-center gap-3">
+                  <Icon3D icon={feature.icon} variant={feature.variant} size="sm" />
+                  <span className="text-sm font-semibold text-muted-foreground">{`0${i + 1} / 0${features.length}`}</span>
+                </div>
                 <h3 className="mt-2 text-2xl font-bold tracking-tight md:text-3xl">{feature.title}</h3>
                 <ul className="mt-4 space-y-3">
                   {feature.points.map((point) => (
@@ -172,11 +168,16 @@ export default function LandingFeatures() {
                   </p>
                 )}
               </div>
-              <div className={`hidden items-center justify-center rounded-2xl bg-gradient-to-br md:flex ${PANEL[feature.variant]}`}>
-                <div className="scale-150">
-                  <Icon3D icon={feature.icon} variant={feature.variant} size="lg" />
-                </div>
-              </div>
+              <img
+                src={`/landing/feat-${feature.key}.webp`}
+                width={ART_WIDTH}
+                height={ART_HEIGHT}
+                alt=""
+                aria-hidden="true"
+                className="hidden aspect-[4/5] w-full self-center rounded-2xl object-cover md:block"
+                loading="lazy"
+                decoding="async"
+              />
             </article>
           </div>
         ))}
